@@ -1,0 +1,107 @@
+# Temporary: lives only on measure/akb-0151, is never merged, and the branch is deleted after the run.
+name: Compare the pilot on AKB 0.14.0 and 0.15.1
+on:
+  push:
+    branches: [measure/akb-0151]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash # with pipefail, so that tee hides no failure
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # 1. Install and build. build.mjs has no smaller target that gives packages/core/dist.
+      - name: Install
+        id: install
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          echo "OUT=$RUNNER_TEMP/results" >> "$GITHUB_ENV"
+          cargo build --release -p worktree-napi
+          cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node
+          pnpm install --frozen-lockfile
+          pnpm --filter @cleocode/cant run build:napi
+      - name: Build
+        id: build
+        timeout-minutes: 8
+        run: pnpm run build
+
+      - name: Pilot tests on 0.15.1
+        id: pilot
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 8
+        run: pnpm exec vitest run --project @cleocode/core packages/core/src/memory/pilot --reporter=default --reporter=json --outputFile.json="$OUT/pilot.json" 2>&1 | tee "$OUT/pilot.log"
+      - name: Types
+        id: types
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 12
+        run: pnpm run typecheck 2>&1 | tee "$OUT/types.log"
+      - name: Continuity on 0.15.1
+        id: continuity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 6
+        run: node scripts/bench/memory-continuity.mjs 2>&1 | tee "$OUT/continuity.jsonl" | tail -1
+      - name: Reader and export on new
+        id: bench_new
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 26
+        working-directory: ${{ github.workspace }}
+        run: |
+          failed=0
+          grep '"version"' packages/core/vendor/akb/manifest.json | tee "$OUT/version-new.txt"
+          node scripts/bench/akb-read.mjs 10000 2>&1 | tee "$OUT/read-new.md" || failed=1
+          for round in 1 2 3; do node scripts/bench/akb-export.mjs 10000 2>&1 | tee "$OUT/export-new-$round.md" || failed=1; done
+          exit "$failed"
+      - name: Tree of 0.14.0
+        id: build_old
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 14
+        run: |
+          tree="$RUNNER_TEMP/old"
+          git worktree add --detach "$tree" f4fbfbfeadb235c65d32a0675c84b91347b9f956
+          cp crates/worktree-napi/*.node "$tree/crates/worktree-napi/"
+          cp -R packages/cant/napi "$tree/packages/cant/"
+          cp scripts/bench/akb-read.mjs scripts/bench/akb-export.mjs "$tree/scripts/bench/"
+          cd "$tree"
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - name: Reader and export on old
+        id: bench_old
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        timeout-minutes: 26
+        working-directory: ${{ runner.temp }}/old
+        run: |
+          failed=0
+          grep '"version"' packages/core/vendor/akb/manifest.json | tee "$OUT/version-old.txt"
+          node scripts/bench/akb-read.mjs 10000 2>&1 | tee "$OUT/read-old.md" || failed=1
+          for round in 1 2 3; do node scripts/bench/akb-export.mjs 10000 2>&1 | tee "$OUT/export-old-$round.md" || failed=1; done
+          exit "$failed"
+      - name: Tests of T16327
+        id: words
+        if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
+        timeout-minutes: 6
+        working-directory: ${{ runner.temp }}/old
+        run: |
+          git checkout -q 62f34f3986bffba615725c9669dbe79b2b5ea6b6 -- packages/core/src/memory/decision-cross-link.ts packages/core/src/memory/__tests__/decision-cross-link.test.ts
+          pnpm exec vitest run --project @cleocode/core packages/core/src/memory/__tests__/decision-cross-link.test.ts packages/core/src/memory/__tests__/decisions.test.ts --reporter=default --reporter=json --outputFile.json="$OUT/words.json" 2>&1 | tee "$OUT/words.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: akb-0151-results
+          path: ${{ runner.temp }}/results
+          retention-days: 7
