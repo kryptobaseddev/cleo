@@ -1929,13 +1929,14 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
   });
 
   it('records a failed worker stop as pending and stores no receipt (T15063 review)', async () => {
+    const calls: string[] = [];
     const id = await seedTask(['only criterion']);
     const { deps } = fakeDeps([pr(31, 'Closes: ' + id + ' AC1')]);
     const result = await sweepMergedClosures(
       root,
       { force: true },
       {
-        ...retiring(deps, []),
+        ...retiring(deps, calls),
         endTaskWorkers: async () => {
           throw new Error('ps failed');
         },
@@ -1945,6 +1946,8 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
       workersSignalled: [],
       pending: ['worker stop: ps failed'],
     });
+    // T16366: its session and worktree stay with a worker that may still run.
+    expect(calls).toEqual([]);
     expect(await lifecycleRows(id)).toHaveLength(0);
   });
 
@@ -3821,6 +3824,7 @@ describe('default retirement deps (T15063 review)', () => {
       workersEnded: [],
       signalled: [77],
       leftRunning: [],
+      putOff: [],
     });
     const cleanupModule = await import('../../worktree/merged-cleanup.js');
     const cleanup = vi.spyOn(cleanupModule, 'cleanupMergedWork').mockResolvedValue({
@@ -3855,6 +3859,16 @@ describe('default retirement deps (T15063 review)', () => {
         }),
         { mergeApply: true },
       );
+      stop.mockResolvedValueOnce({
+        leasesReleased: 0,
+        dequeued: false,
+        workersEnded: [],
+        signalled: [],
+        leftRunning: [],
+        putOff: [{ target: 77, reason: 'report' }],
+        serversStopped: [],
+      });
+      await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('put off');
       stop.mockRejectedValueOnce(new Error('ps failed'));
       await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('ps failed');
     } finally {
