@@ -95,6 +95,21 @@ vi.mock('../../sentient/worktree-dispatch.js', () => ({
   spawnWorktree,
 }));
 
+// The real naming, over a list of names that holds none of this project's.
+vi.mock('../agentmbx.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../agentmbx.js')>();
+  return {
+    ...real,
+    planWorkerMailbox: (...[task, project]: Parameters<typeof real.planWorkerMailbox>) =>
+      real.planWorkerMailbox(task, { ...project, root: '/work/fixture-app' }, async () => ({
+        missing: false,
+        exitCode: 0,
+        stdout: JSON.stringify({ host: 'fixture-host', identities: [] }),
+        stderr: '',
+      })),
+  };
+});
+
 // The real presence post, with the host signer and fetch injected.
 vi.mock('../../cloud/nexus-host-presence.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../cloud/nexus-host-presence.js')>();
@@ -176,11 +191,11 @@ describe('orchestrateSpawnExecute — worker mailbox in the Nexus hub directory 
     expect(init?.headers['x-nexus-host-signature']).toBe(SECRET_SIGNATURE);
     expect(init?.headers).not.toHaveProperty('authorization');
     expect(JSON.parse(init?.body ?? '{}')).toEqual({
-      agents: [{ name: 't001-worker', harness: 'codex', status: 'online', ttl_seconds: 180 }],
+      agents: [{ name: 'fixture-app-t001', harness: 'codex', status: 'online', ttl_seconds: 180 }],
     });
 
     const prompt = adapterSpawn.mock.calls[0]?.[0].prompt ?? '';
-    expect(prompt).toContain('claim `t001-worker` with `mbx_identity`');
+    expect(prompt).toContain('claim exactly `fixture-app-t001` before any other mbx tool');
   });
 
   it('makes no presence call and spawns normally without a host presence enrolment', async () => {
@@ -189,7 +204,8 @@ describe('orchestrateSpawnExecute — worker mailbox in the Nexus hub directory 
     expect(adapterSpawn).toHaveBeenCalledTimes(1);
     expect(registerSpy).not.toHaveBeenCalled();
     expect(presenceFetch).not.toHaveBeenCalled();
-    expect(adapterSpawn.mock.calls[0]?.[0].prompt ?? '').not.toContain('t001-worker');
+    // T16360: the worker has its mailbox name without the hub directory too.
+    expect(adapterSpawn.mock.calls[0]?.[0].prompt ?? '').toContain('fixture-app-t001');
   });
 
   it.each([

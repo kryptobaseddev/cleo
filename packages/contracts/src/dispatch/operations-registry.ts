@@ -1402,7 +1402,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'query',
         type: 'string',
         required: false,
-        description: 'Match against the session name',
+        description:
+          'Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.',
       },
       { name: 'limit', type: 'number', required: false, description: 'Maximum sessions to return' },
     ] satisfies ParamDef[],
@@ -9457,6 +9458,12 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string' as const,
         required: false,
         description: 'Optional owner scope',
+      },
+      {
+        name: 'project',
+        type: 'string' as const,
+        required: false,
+        description: 'Registered local project name or ID for read-only CLI search',
       },
       { name: 'limit', type: 'number' as const, required: false, description: 'Maximum matches' },
       {

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -10,6 +10,7 @@ import {
   getCleoWorktreesRoot,
   resolveTaskWorktreePath,
   resolveWorktreeRootForHash,
+  worktreeRemovalHeld,
 } from '../worktree-paths.js';
 
 describe('worktree-paths', () => {
@@ -79,6 +80,33 @@ describe('worktree-paths', () => {
       writeFileSync(join(sub, '.git'), `gitdir: ${join(main, '.git', 'modules', 'sub')}\n`);
       expect(computeProjectHash(sub)).toBe(
         createHash('sha256').update(sub).digest('hex').slice(0, 16),
+      );
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('T16400: a linked worktree is held by its main checkout, and when that is not found', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'paths-t16400-')));
+    try {
+      const main = join(base, 'project');
+      const wt = join(base, 'T1');
+      mkdirSync(join(main, '.git'), { recursive: true });
+      mkdirSync(wt);
+      expect(worktreeRemovalHeld(main)).toBeNull();
+      expect(worktreeRemovalHeld(wt)).toBeNull(); // no .git: not a linked worktree
+      const link = (target: string): void => writeFileSync(join(wt, '.git'), `gitdir: ${target}\n`);
+      link(join(main, '.git', 'worktrees', 'T1'));
+      expect(worktreeRemovalHeld(wt)).toBeNull();
+      // Repository gone, then the whole checkout gone: the hold may be on there.
+      rmSync(join(main, '.git'), { recursive: true });
+      expect(worktreeRemovalHeld(wt)).toContain('could not be found');
+      rmSync(main, { recursive: true });
+      expect(worktreeRemovalHeld(wt)).toContain('could not be found');
+      symlinkSync(wt, join(base, 'alias'), 'dir');
+      expect(worktreeRemovalHeld(join(base, 'alias'))).toContain(`main checkout of ${wt}`);
+      expect(computeProjectHash(wt)).toBe(
+        createHash('sha256').update(wt).digest('hex').slice(0, 16),
       );
     } finally {
       rmSync(base, { recursive: true, force: true });

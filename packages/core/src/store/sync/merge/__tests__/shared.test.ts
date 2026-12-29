@@ -94,6 +94,8 @@ describe('@cleocode/core/sync/merge', () => {
       'store/sync/merge/index.ts',
       'store/sync/merge/rules.ts',
       'store/sync/merge/shared.ts',
+      'store/sync/merge/sync-catalog.generated.ts',
+      'store/sync/merge/sync-catalog.ts',
       'store/sync/merge/types.ts',
       'store/sync/row-digest.ts',
       'store/sync/sealer-values.ts',

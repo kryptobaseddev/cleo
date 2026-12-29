@@ -34,6 +34,7 @@ import type { OwnerCaller } from '../security/override-cap-setting.js';
 import { allocateNextTaskId } from '../sequence/index.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 import {
   applyAcPlan,
   buildAcRowId,
@@ -2326,18 +2327,13 @@ export async function addTask(
   // reopen semantics as `coreTaskReopen` (status→pending, clear completedAt,
   // preserve completion history in notes). The reopen is reported on the result
   // so the `add` caller sees what happened.
-  const ancestorsToReopen: Task[] = [];
-  if (parentId && parentTaskForProjection) {
-    const reopenCandidates: Task[] = [
-      parentTaskForProjection,
-      ...(await dataAccessor.getAncestorChain(parentId)),
-    ];
-    for (const candidate of reopenCandidates) {
-      if (candidate.status === 'done') {
-        ancestorsToReopen.push(candidate);
-      }
-    }
-  }
+  // Loaded here: session end and briefing load this file, not that one (gate 39).
+  const ancestorsToReopen: Task[] = parentTaskForProjection
+    ? await (await import('./child-disposition.js')).doneAncestors(
+        dataAccessor,
+        parentTaskForProjection,
+      )
+    : [];
 
   const graph = await import('../memory/graph-auto-populate.js').catch(() => undefined);
 
@@ -2512,7 +2508,11 @@ export async function addTask(
       ...(parentId ? { parentId } : {}),
     });
   };
-  const racedKeyWinner = await dataAccessor.transaction(writeTask).then(
+  // T16357: sync keeps the ancestors' reopen only under its own name.
+  const racedKeyWinner = await runAsReopen(
+    ancestorsToReopen.map((t) => t.status),
+    () => dataAccessor.transaction(writeTask),
+  ).then(
     () => null,
     // T14871: a concurrent add with the same key committed first, so the
     // UNIQUE key refused this insert; answer with the winner's task.

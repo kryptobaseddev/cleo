@@ -395,7 +395,7 @@ async function explain(scope, storePath, file, found, sets, made) {
   const { searchBrainSnapshot } = await load('memory/brain-search');
   const { findGlobalBrain } = await load('memory/global-brain');
   const { memoryEligibilityClause } = await load('memory/eligibility');
-  const { recencyWeight, sourceWeight } = await load('memory/recall-ranking');
+  const { recencyWeight, sourceWeight, UNSCORED_QUALITY } = await load('memory/recall-ranking');
   const { QUALITY_SCORE_THRESHOLD } = await load('memory/quality-scoring');
   const project = scope.scope === 'project';
   const snapshot = openCleoDbSnapshot(storePath);
@@ -566,6 +566,11 @@ async function explain(scope, storePath, file, found, sets, made) {
           else if (sources.get(ahead).type === 'observation' && phraseFirst) {
             causes.push('CLEO puts the phrase in a title first');
           } else causes.push('the text scores of FTS5 and AKB order them differently');
+          return causes;
+        }
+        const quality = (name) => sources.get(name).row.quality_score ?? UNSCORED_QUALITY;
+        if (one.place === other.place && quality(ahead) > quality(behind)) {
+          causes.push('CLEO puts the better quality first where words match equally');
           return causes;
         }
         if (one.recency > other.recency) causes.push('CLEO weighs newer memories more');

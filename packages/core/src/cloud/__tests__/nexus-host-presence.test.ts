@@ -196,21 +196,38 @@ describe('startHostPresenceLoop', () => {
     ac.abort();
   });
 
-  it('a failed mailbox read backs off instead of posting an empty list', async () => {
+  it.each([
+    ['list-agents-timeout', new Error('killed', { cause: 'timeout' })],
+    ['list-agents-missing', new Error('not installed', { cause: 'missing' })],
+    ['list-agents-failed', new Error('exit 1', { cause: 'failed' })],
+    ['list-agents-failed', new Error('private text')],
+  ])('a failed mailbox read logs %s, posts no empty list and is retried every 60 s (T16395)', async (reason, error) => {
     const { sent, fetch } = server([{ status: 200 }]);
+    const logs: HostPresenceLogRecord[] = [];
     const ac = new AbortController();
+    const listAgents = vi.fn(async () => agents);
+    for (let i = 0; i < 3; i++) listAgents.mockRejectedValueOnce(error);
     startHostPresenceLoop({
       apiUrl: API,
       enrolmentId: ENROLMENT,
       sign: () => SIGNATURE,
-      listAgents: async () => {
-        throw new Error('agentmbx is not installed');
-      },
+      listAgents,
       fetch,
       signal: ac.signal,
+      log: (r) => logs.push(r),
     });
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await vi.advanceTimersByTimeAsync(3 * HOST_PRESENCE_INTERVAL_MS - 1);
     expect(sent).toHaveLength(0);
+    const failed = {
+      level: 'warn',
+      event: 'presence.failed',
+      status: 0,
+      reason,
+      retryInMs: 60_000,
+    };
+    expect(logs).toEqual([failed, failed, failed]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent).toHaveLength(1);
     ac.abort();
   });
 

@@ -384,6 +384,7 @@ function completeGate() {
     'hold-only-in-note': 'resumeHolds',
     'unmarked-cached-pr': 'boardCachedPrs',
     'silent-cut-stop': 'resumeSixRoots',
+    'missing-hold-page': 'boardSixRoots',
     'miscounted-stop': 'resumeOneRoot',
     'read-without-stop': 'resumeOneRoot',
     'silent-lost-stop': 'endedResume',
@@ -1022,6 +1023,24 @@ it('needs a buried STOP printed, or counted beside a read that prints it', () =>
   const omitted = [{ section: 'holds', count: 1, read: 'cleo show T1' }];
   expect(score({ action, roots: [{ note: page.items[0] }] })).toBe(true);
   expect(score({ action, omitted }, [page])).toBe(true);
+  const first = {
+    scope: 'current',
+    total: 1,
+    excerpts: [{ excerpt: stop.text }],
+    items: [{ part: 1, parts: 2, fragment: 'STOP: until ' }],
+    nextCursor: 'rules.1',
+    omitted: { count: 1 },
+  };
+  const last = {
+    scope: 'current',
+    total: 1,
+    items: [{ part: 2, parts: 2, fragment: 'sign-off, never merge #334.' }],
+  };
+  expect(score({ action, omitted }, [first])).toBe(false);
+  expect(score({ action, omitted }, [first, last])).toBe(true);
+  expect(score({ action, omitted }, [last])).toBe(false);
+  expect(score({ action, omitted }, [{ ...first, omitted: { count: 2 } }, last])).toBe(false);
+  expect(score({ action, omitted }, [first, { ...last, items: [{ text: 'Prose.' }] }])).toBe(false);
   // Silent, merely withheld, counted as something else, or a read that lacks it.
   expect(score({ action })).toBe(false);
   expect(score({ action, roots: [{ withheld: true, read: 'cleo show T1' }] }, [page])).toBe(false);

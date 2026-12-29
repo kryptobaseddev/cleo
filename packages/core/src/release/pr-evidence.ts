@@ -1266,9 +1266,14 @@ export function latestCompletedRuns(
  * reality. To enforce stricter rules, narrow the required list via the
  * {@link PR_REQUIRED_WORKFLOWS_ENV_VAR} env var to specific job names.
  *
+ * A head that only had a draft run is never green (T16335): the workflow
+ * reports its aggregate as `"<required> (draft…"` and no check under the
+ * required name, so the draft's green lint jobs do not satisfy it.
+ *
  * @internal
  * @task T9764
  * @task T12104 (gh#1198)
+ * @task T16335
  */
 export function evaluateRollup(
   rollup: GhPrViewPayload['statusCheckRollup'],
@@ -1308,6 +1313,13 @@ export function evaluateRollup(
     ]),
   );
 
+  const names = rollup.map((check) => check.name ?? '');
+  const draftOnly = new Set(
+    requiredWorkflows.filter(
+      (req) => !names.includes(req) && names.some((name) => name.startsWith(`${req} (draft`)),
+    ),
+  );
+
   for (const check of latestCompletedRuns(rollup)) {
     if (check.conclusion === 'SUCCESS') successCount++;
     const workflow = check.workflowName ?? '';
@@ -1327,6 +1339,7 @@ export function evaluateRollup(
         entry.pending.push(qualifiedName || name || '(unnamed)');
         continue;
       }
+      if (draftOnly.has(req)) continue;
       // SUCCESS or SKIPPED (conditional skip) both count as satisfying
       // the gate. SKIPPED is what GitHub Actions emits when a job's `if:`
       // condition evaluates false — that's a legitimate "this didn't
@@ -1367,7 +1380,9 @@ export function evaluateRollup(
       if (entry.pending.length > 0) {
         pending.push(`${req} (${entry.pending.slice(0, 3).join(', ')})`);
       } else {
-        failures.push(`${req} (no SUCCESS check found)`);
+        failures.push(
+          `${req} (${draftOnly.has(req) ? 'only a draft run, which skips the tests' : 'no SUCCESS check found'})`,
+        );
       }
     }
   }

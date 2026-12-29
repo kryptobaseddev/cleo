@@ -65,7 +65,7 @@ import type {
   WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
+import { boundedExecOptions, clearQueryCache, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import {
   _resolveMainRepoFromGitlink,
@@ -79,6 +79,7 @@ import type { RepoWorkflow } from '../release/ci-evidence.js';
 import { withLockSync } from '../store/lock.js';
 import { probePidLiveness } from '../store/pid-alive.js';
 import { createTaskCommandContext } from './command-context.js';
+import type { ComponentLanding } from './component-pr.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
 export const MERGE_CLOSE_AUDIT_ACTION = 'merge_close';
@@ -198,6 +199,11 @@ export interface MergeCloseDeps {
   comment(root: string, prNumber: number, body: string): Promise<boolean>;
   /** Required check names for the event (PR prechecks by default), including unscoped entries. */
   requiredChecks(storeRoot: string, event?: 'pull_request' | 'push'): Promise<string[]>;
+  /**
+   * The joint PR whose branch landed this merged PR's exact head, proven in
+   * git (T16335); null when the PR landed directly. Unset: no PR is followed.
+   */
+  jointLanding?(root: string, pr: MergedPrRecord): Promise<ComponentLanding | null>;
   /** Whether `gh` can run at all. */
   ghAvailable(): Promise<boolean>;
   /** Plan (`dryRun`) or record the task's gates from the PR, as `cleo done --pr`. */
@@ -1642,6 +1648,41 @@ function headCiUnfinished(pr: MergedPrRecord): boolean {
   );
 }
 
+/** The joint PR whose green CI stands for a member PR's, or why it does not. */
+type JointCi = { ok: true; pr: MergedPrRecord } | { ok: false; waiting: boolean; reason: string };
+
+/**
+ * The CI of the joint PR that landed `pr`'s exact head (T16335): git proves
+ * the landing, then the joint PR's required checks are judged on its own head
+ * by the same rule as any PR's. Null when `pr` landed directly.
+ */
+async function jointCi(
+  root: string,
+  pr: MergedPrRecord,
+  required: readonly string[],
+  deps: MergeCloseDeps,
+): Promise<JointCi | null> {
+  const landed = (await deps.jointLanding?.(root, pr)) ?? null;
+  if (landed === null) return null;
+  if (!landed.ok)
+    return {
+      ok: false,
+      waiting: landed.codeName !== 'E_EVIDENCE_CONTENT_MISMATCH',
+      reason: landed.reason,
+    };
+  const { number, headRefOid } = landed.landing;
+  const joint = await deps.viewPr(root, number);
+  if (joint === null || joint.headRefOid !== headRefOid)
+    return { ok: false, waiting: true, reason: `joint PR #${number} could not be read` };
+  const { receipt, checksStatus } = await judgeMergedPrDetailed(joint, required);
+  if (receipt.ciGreen) return { ok: true, pr: joint };
+  return {
+    ok: false,
+    waiting: checksStatus === 'pending',
+    reason: `joint PR #${number}'s required checks were not green on its head ${headRefOid?.slice(0, 12)}: ${receipt.ciReason}`,
+  };
+}
+
 /** Apply one line of one merged PR to its task. */
 async function applyDirective(
   storeRoot: string,
@@ -1651,6 +1692,7 @@ async function applyDirective(
   directive: MergeDirective,
   deps: MergeCloseDeps,
   dryRun: boolean,
+  findJointCi: () => Promise<JointCi | null>,
 ): Promise<MergeTaskOutcome & { reran?: boolean; ciWait?: boolean }> {
   const { taskId, acs } = directive;
   const context = createTaskCommandContext(storeRoot, root);
@@ -1690,12 +1732,26 @@ async function applyDirective(
   // Only failed CI, an unknown task and an unknown criterion are final; every
   // other gap waits and is re-judged each sweep (a later verdict, a later
   // Refs: merge, a transient gh or store failure).
-  if (!open && !receipt.ciGreen) {
+  // T16335: a PR that landed inside a joint branch stands on the joint PR's CI, however
+  // green its own run was: the joint branch may have undone part of its change.
+  const landed = open ? null : await findJointCi();
+  if (landed?.ok === false)
+    return {
+      ...base,
+      action: landed.waiting ? 'waiting' : 'refused',
+      reason: receipt.ciGreen
+        ? landed.reason
+        : `its own required checks were not green, and ${landed.reason}`,
+    };
+  if (!open && landed === null && !receipt.ciGreen) {
     const reason = receipt.closesNothing ?? 'CI was not green.';
     return headCiUnfinished(pr)
       ? { ...base, action: 'waiting', reason, ciWait: true }
       : { ...base, action: 'refused', reason };
   }
+  const joint = landed?.pr ?? null;
+  /** The PR whose merge commit carries the default-branch CI. */
+  const landing = joint ?? pr;
   // T14122 (D11211): satisfies: comes only from an independent reviewer's
   // `met` verdict on the PR's final head, never from the author's line.
   const verdicts = deps.reviewVerdicts
@@ -1721,7 +1777,13 @@ async function applyDirective(
       action: 'waiting',
       reason: `${NOT_VERIFIED} ${unverified.join('; ')} (cleo review records the verdicts).`,
     };
-  const audit = { prNumber: pr.number, mergeSha: pr.mergeCommitSha, kind: directive.kind, acs };
+  const audit = {
+    prNumber: pr.number,
+    mergeSha: pr.mergeCommitSha,
+    kind: directive.kind,
+    acs,
+    ...(joint ? { jointPr: joint.number, jointMergeSha: joint.mergeCommitSha } : {}),
+  };
   if (directive.kind === 'refs') {
     if (!dryRun) await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, audit);
     return { ...base, action: 'bound' };
@@ -1742,15 +1804,15 @@ async function applyDirective(
   // merge commit's green CI ran stands on that run; no local run is owed.
   const { readCiSatisfies } = await import('../release/ci-evidence.js');
   const ciProof =
-    pr.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
-      ? await deps.typedGateCiProof(storeRoot, root, task, pr.mergeCommitSha)
+    landing.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
+      ? await deps.typedGateCiProof(storeRoot, root, task, landing.mergeCommitSha)
       : { proven: new Map<string, string>(), problems: [] };
   const typedGateCiProven = ciProof.proven;
   // A failed CI read leaves the gate waiting; the reason says why it was not proven.
   const ciProblems = ciProof.problems.length > 0 ? ` (${ciProof.problems.join('; ')})` : '';
   const gateScope = {
     ...captureProjectScope(storeRoot, worktreeScope.getStore()),
-    typedGateCommit: pr.mergeCommitSha ?? undefined,
+    typedGateCommit: landing.mergeCommitSha ?? undefined,
     ...(typedGateCiProven.size > 0 ? { typedGateCiProven } : {}),
   };
   const recorded = await worktreeScope.run(gateScope, () =>
@@ -1759,15 +1821,17 @@ async function applyDirective(
   if (!recorded.ok) {
     // A merge whose own CI run was cancelled, skipped or unfinished, with no
     // later run standing in yet (ci-evidence's T12742 rule, unchanged), waits.
-    const wait = await mergeCiWait(storeRoot, root, pr, taskId, deps, dryRun, recorded.reason);
+    const ciPr = { ...pr, mergeCommitSha: landing.mergeCommitSha };
+    const wait = await mergeCiWait(storeRoot, root, ciPr, taskId, deps, dryRun, recorded.reason);
     if (wait?.final)
       return { ...base, action: 'refused', reason: `${wait.reason}: ${recorded.reason}` };
     if (wait !== null)
       return { ...base, action: 'waiting', reason: wait.reason, reran: wait.reran, ciWait: true };
     return { ...base, action: 'waiting', reason: `${recorded.reason}${ciProblems}` };
   }
+  const jointNote = joint ? `CI from joint PR #${joint.number}, which landed its exact head` : null;
   if (dryRun) {
-    const note = advisoryTypedNote(task);
+    const note = [jointNote, advisoryTypedNote(task)].filter((r) => r !== null).join('; ');
     return { ...base, action: 'closed', ...(note ? { reason: note } : {}) };
   }
   const completed = await worktreeScope.run(gateScope, () =>
@@ -1785,7 +1849,7 @@ async function applyDirective(
     ...(typedGateCiProven.size > 0 ? { typedGateCi: Object.fromEntries(typedGateCiProven) } : {}),
   });
   const closedTask = await accessor.loadSingleTask(taskId);
-  const reason = [flakeStandInReason(closedTask), advisoryTypedNote(closedTask)]
+  const reason = [jointNote, flakeStandInReason(closedTask), advisoryTypedNote(closedTask)]
     .filter((r): r is string => r !== null)
     .join('; ');
   return { ...base, action: 'closed', ...(reason ? { reason } : {}) };
@@ -1988,8 +2052,22 @@ async function applyMergedPrs(
       result.prs.push(entry);
       continue;
     }
+    let foundJointCi: Promise<JointCi | null> | undefined;
+    const findJointCi = (): Promise<JointCi | null> => {
+      foundJointCi ??= jointCi(root, pr, required, deps);
+      return foundJointCi;
+    };
     for (const directive of receipt.directives) {
-      const applied = applyDirective(storeRoot, root, pr, receipt, directive, deps, dryRun);
+      const applied = applyDirective(
+        storeRoot,
+        root,
+        pr,
+        receipt,
+        directive,
+        deps,
+        dryRun,
+        findJointCi,
+      );
       const { reran, ciWait, ...outcome } = await applied.catch(
         (err: Error): MergeTaskOutcome & { reran?: boolean; ciWait?: boolean } => ({
           taskId: directive.taskId,
@@ -2111,8 +2189,10 @@ async function retireMergedTasks(
           workersSignalled = signalled;
         })
         .catch(failed('worker stop'));
+    // T16366: a worker that may still run keeps its session, lease and worktree.
+    const workerStays = pending.length > 0;
     let sessionsEnded: string[] = [];
-    if (deps.endTaskSessions)
+    if (deps.endTaskSessions && !workerStays)
       await deps
         .endTaskSessions(storeRoot, [taskId], dryRun)
         .then((ended) => {
@@ -2121,7 +2201,9 @@ async function retireMergedTasks(
         .catch(failed('session end'));
     let cleanup: MergedCleanupResult | null = null;
     let cleanupSkipped: string | undefined;
-    if (cleanupOn && deps.cleanupMerged) {
+    if (workerStays) {
+      cleanupSkipped = "the task's worker may still run";
+    } else if (cleanupOn && deps.cleanupMerged) {
       cleanup = await deps
         .cleanupMerged(storeRoot, [taskId], dryRun, mergePreview)
         .catch((err: Error) => {
@@ -3311,6 +3393,35 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
       (name) => pins[name]?.event === undefined || pins[name]?.event === event,
     );
   },
+  async jointLanding(root, pr) {
+    const { defaultViewComponentPr, findJointLanding, landingCommitOn } = await import(
+      './component-pr.js'
+    );
+    const { resolveOriginDefault } = await import('../git/base-ref.js');
+    const defaultRef = resolveOriginDefault(root);
+    const merge = pr.mergeCommitSha;
+    if (defaultRef === null || merge === null) return null;
+    let landedBy = landingCommitOn(root, merge, defaultRef);
+    if (landedBy === null) {
+      // Right after a merge its commits exist only on the remote.
+      const { fetchOriginDefault } = await import('./change-set.js');
+      if (fetchOriginDefault(root)) {
+        clearQueryCache();
+        landedBy = landingCommitOn(root, merge, defaultRef);
+      }
+    }
+    // Landed directly: git knows, no `gh` call.
+    if (landedBy === merge) return null;
+    const view = await defaultViewComponentPr(pr.number, root);
+    if (view === null)
+      return {
+        ok: false,
+        codeName: 'E_EVIDENCE_TOOL_FAILED',
+        reason: `gh could not read the commits of PR #${pr.number}`,
+      };
+    const member = { ...view, headRefOid: pr.headRefOid, mergeCommitSha: merge };
+    return findJointLanding(root, member, defaultRef);
+  },
   async ghAvailable() {
     const { isGhCliAvailable } = await import('../release/github-pr.js');
     return isGhCliAvailable();
@@ -3412,7 +3523,11 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const signalled: number[] = [];
     for (const taskId of taskIds) {
       // T15063: a failure propagates, so the sweep keeps no receipt and retries.
-      signalled.push(...(await endTaskWorker(taskId, storeRoot, {}, { dryRun })).signalled);
+      const ended = await endTaskWorker(taskId, storeRoot, {}, { dryRun });
+      signalled.push(...ended.signalled);
+      // T16366: its session and worktree stay too, so the sweep retries like after a failure.
+      if (ended.putOff.length > 0)
+        throw new Error(`the worker of ${taskId} still runs; its end is put off`); // @sync-invariant none:local-only the sweep's retry signal, caught in retireMergedTasks; nothing is written
     }
     return signalled;
   },

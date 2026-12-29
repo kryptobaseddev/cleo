@@ -74,9 +74,8 @@ export interface StoreRestoreResult {
    */
   readonly docsBytes?: StoreRestoreDocsBytes;
   /**
-   * `true` when the store was placed but part of the backup was not (a docs
-   * byte that was missing or failed verification): the restore is not a
-   * clean success and the CLI exits non-zero (T13709).
+   * True for an incomplete backup refused before placement (restored=false)
+   * or a restore that left out other files. Either exits non-zero (T13709, T13755).
    */
   readonly partial?: boolean;
   /** What the partial restore left out, one line each. */

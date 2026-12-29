@@ -32,6 +32,7 @@ import { buildAgentSpawnArgs } from '../shared/agent-spawn-wrapper.js';
 import { leadDeniedTools } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
 import { createSpawnExecGate, mergeSanitizedChildEnv } from '../shared/signing-env.js';
+import { envStrings, trackedWorkerInstanceId } from '../shared/tracked-worker.js';
 import {
   type LeadMcpSetup,
   orcaLeadEnv,
@@ -51,18 +52,6 @@ import {
 import { reapAgentSuite } from './suite-reaper.js';
 
 /**
- * Instance id CLEO pre-assigned to a tracked worker (`options.workerInstanceId`,
- * set only under `orchestrate.leadWorker.v1`), when it is shell-safe.
- *
- * @param options - Spawn context options.
- * @returns The id, or undefined when the spawn is not tracked.
- */
-export function trackedWorkerInstanceId(options: SpawnContext['options']): string | undefined {
-  const id = options?.workerInstanceId;
-  return typeof id === 'string' && /^[A-Za-z0-9-]+$/.test(id) ? id : undefined;
-}
-
-/**
  * Claude Code settings that make a spawned worker report its own exit: a
  * `SessionEnd` hook running `cleo orchestrate worker-exit` for this instance,
  * which closes the worker record and fires SubagentStop once (T14359).
@@ -73,15 +62,6 @@ export function trackedWorkerInstanceId(options: SpawnContext['options']): strin
 export function workerExitSettings(instanceId: string): string {
   const command = `cleo orchestrate worker-exit --instance ${instanceId}`;
   return JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: 'command', command }] }] } });
-}
-
-/** The string-valued entries of `options.env`. */
-function envStrings(options: SpawnContext['options']): Record<string, string> {
-  const env = options?.env;
-  const out: Record<string, string> = {};
-  if (typeof env !== 'object' || env === null) return out;
-  for (const [key, value] of Object.entries(env)) if (typeof value === 'string') out[key] = value;
-  return out;
 }
 
 /** Internal tracking entry for a spawned process. */

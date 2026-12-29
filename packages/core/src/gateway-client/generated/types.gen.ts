@@ -2205,7 +2205,7 @@ export type QuerySessionFindData = {
          */
         scope?: string;
         /**
-         * Match against the session name
+         * Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.
          */
         query?: string;
         /**
@@ -14878,6 +14878,10 @@ export type QueryDocsSearchData = {
          * Optional owner scope
          */
         ownerId?: string;
+        /**
+         * Registered local project name or ID for read-only CLI search
+         */
+        project?: string;
         /**
          * Maximum matches
          */
