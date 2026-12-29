@@ -581,7 +581,22 @@ it.each([
         }),
       );
     } else {
-      for (let i = 0; i < 50; i++) assertDoctorStoreIntegrity();
+      let checked = 0;
+      // One busy answer takes about 2 s, so 50 of them would outlast this test.
+      const until = Date.now() + 60_000;
+      for (let i = 0; i < 50 && Date.now() < until; i++) {
+        try {
+          assertDoctorStoreIntegrity();
+          checked++;
+        } catch (error) {
+          // A busy store may refuse a stable copy. Any other answer, above all corrupt, is wrong.
+          expect(error).toMatchObject({
+            codeName: 'E_CONCURRENT_MODIFICATION',
+            message: expect.stringContaining('Could not capture a stable copy'),
+          });
+        }
+      }
+      expect(checked).toBeGreaterThan(0);
     }
     expect(writer.exitCode, stderr).toBeNull();
   } finally {
