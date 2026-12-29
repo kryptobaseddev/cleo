@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.55.0
+  version: 4.56.0
   tier: core
   install: harness
   covers:
@@ -405,6 +405,14 @@ AgentMBX's lease proof, at most once, and records it under `workers[].mailboxEnd
 names it) or `unconfirmed`. `cleo orchestrate status` checks an open one again, five times at most within half an hour.
 Unread mail stays there: your mailbox gets one message with the count, and you move the mail from
 your own session with `agentmbx identity forward <worker mailbox> <your mailbox>`.
+
+**Message about a finished worker (T16372)**: when a worker with a known lead mailbox has ended,
+that mailbox gets one message with its status, conclusion, blocker and proof, or that it ended
+without a report. The worker does not mail the same report. `workers[].leadNotice` says `delivered`,
+`unconfirmed` (with `reason`; it may have arrived) or `skipped` (the start itself failed).
+`cleo orchestrate status` repeats an unconfirmed one with the same key, five times at most. A
+missing message is no proof that a worker still runs: read `workers[].result`. A report Orca
+relays has its own delivery, see `reportDelivery`.
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
 
