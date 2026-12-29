@@ -45,7 +45,6 @@ import {
 } from './ac-table.js';
 import { normalizeAcceptance } from './acceptance-input.js';
 import type { AddRetryFlags } from './add-retry-command.js';
-import { doneAncestors } from './child-disposition.js';
 import type { DuplicateBypassAuditEntry } from './duplicate-bypass-audit.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import {
@@ -2328,8 +2327,12 @@ export async function addTask(
   // reopen semantics as `coreTaskReopen` (status→pending, clear completedAt,
   // preserve completion history in notes). The reopen is reported on the result
   // so the `add` caller sees what happened.
+  // Loaded here: session end and briefing load this file, not that one (gate 39).
   const ancestorsToReopen: Task[] = parentTaskForProjection
-    ? await doneAncestors(dataAccessor, parentTaskForProjection)
+    ? await (await import('./child-disposition.js')).doneAncestors(
+        dataAccessor,
+        parentTaskForProjection,
+      )
     : [];
 
   const graph = await import('../memory/graph-auto-populate.js').catch(() => undefined);
