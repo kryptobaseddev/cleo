@@ -139,6 +139,23 @@ const verifyMemoryEntry = lazyOperation(
   async () => (await import('@cleocode/core/memory/public-api')).verifyMemoryEntry,
 );
 
+/**
+ * What is wrong with the origins a store call names, or `undefined`. Dropping
+ * a malformed one would store the entry without its link (T16179).
+ *
+ * @param listKey - The list that carries linked task ids for this operation.
+ */
+function originParamProblem(
+  params: Record<string, unknown> | undefined,
+  listKey: 'examples' | 'applicableTypes',
+): string | undefined {
+  const doc = params?.['linkedDoc'];
+  if (doc !== undefined && typeof doc !== 'string') return 'linkedDoc must be a string';
+  const list = params?.[listKey];
+  const isStrings = Array.isArray(list) && list.every((item) => typeof item === 'string');
+  return list === undefined || isStrings ? undefined : `${listKey} must be an array of strings`;
+}
+
 // ---------------------------------------------------------------------------
 // Memory Handler Class
 // ---------------------------------------------------------------------------
@@ -1791,6 +1808,18 @@ export class MemoryHandler implements DomainHandler {
               startTime,
             );
           }
+          const problem = originParamProblem(params, 'examples');
+          if (problem) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a malformed origin is refused before any write
+              'E_INVALID_INPUT',
+              problem,
+              startTime,
+            );
+          }
           const storePatternType = paramString(params, 'type') as
             | Parameters<typeof memoryPatternStore>[0]['type']
             | undefined;
@@ -1807,6 +1836,7 @@ export class MemoryHandler implements DomainHandler {
               mitigation: paramString(params, 'mitigation'),
               examples: paramStringArray(params, 'examples'),
               successRate: paramNumber(params, 'successRate'),
+              linkedDoc: paramString(params, 'linkedDoc'),
             },
             projectRoot,
           );
@@ -1826,6 +1856,18 @@ export class MemoryHandler implements DomainHandler {
               startTime,
             );
           }
+          const problem = originParamProblem(params, 'applicableTypes');
+          if (problem) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a malformed origin is refused before any write
+              'E_INVALID_INPUT',
+              problem,
+              startTime,
+            );
+          }
           const result = await memoryLearningStore(
             {
               insight,
@@ -1834,6 +1876,7 @@ export class MemoryHandler implements DomainHandler {
               actionable: paramBool(params, 'actionable'),
               application: paramString(params, 'application'),
               applicableTypes: paramStringArray(params, 'applicableTypes'),
+              linkedDoc: paramString(params, 'linkedDoc'),
             },
             projectRoot,
           );
