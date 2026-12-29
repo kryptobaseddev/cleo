@@ -16,6 +16,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import { removeCaptureStamp } from './capture.js';
+import { readableSyncKeeps } from './readable-stream.js';
 import { CAPTURE_TRIGGER_PREFIX, TRIGGER_SUSPEND_TABLE } from './trigger-classes.js';
 
 /** What {@link dropSyncMachinery} removed. */
@@ -27,6 +28,9 @@ export interface DroppedSyncMachinery {
 /**
  * Drop every capture trigger, then every `_sync_*` table, in one
  * transaction (a savepoint when the caller holds one).
+ *
+ * @throws {Error} `E_SYNC_READABLE_KEPT` while readable sync holds something
+ *   that exists nowhere else (T15185). Nothing is dropped.
  */
 export function dropSyncMachinery(db: DatabaseSync): DroppedSyncMachinery {
   const names = (type: 'trigger' | 'table', prefix: string) =>
@@ -40,9 +44,14 @@ export function dropSyncMachinery(db: DatabaseSync): DroppedSyncMachinery {
   const triggers = names('trigger', CAPTURE_TRIGGER_PREFIX);
   const tables = names('table', '_sync_').filter((t) => t !== TRIGGER_SUSPEND_TABLE);
   const nested = db.isTransaction;
-  removeCaptureStamp(db);
   db.exec(nested ? 'SAVEPOINT drop_sync_machinery' : 'BEGIN IMMEDIATE');
   try {
+    const keeps = readableSyncKeeps(db);
+    if (keeps.length > 0) {
+      // @sync-invariant none:local-only refuses to drop this device's own bookkeeping; no synced row is involved
+      throw new Error(`E_SYNC_READABLE_KEPT: the sync tables stay: ${keeps.join('; ')}`);
+    }
+    removeCaptureStamp(db);
     for (const t of triggers) db.exec(`DROP TRIGGER IF EXISTS "${t}"`);
     for (const t of tables) db.exec(`DROP TABLE IF EXISTS "${t}"`);
     db.exec(nested ? 'RELEASE drop_sync_machinery' : 'COMMIT');

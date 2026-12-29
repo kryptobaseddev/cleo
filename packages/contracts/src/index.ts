@@ -3501,6 +3501,7 @@ export type {
   CloudStatusIncoming,
   CloudStatusLocal,
   CloudStatusOfflineDetails,
+  CloudStatusReadableStream,
   CloudStatusResult,
   CloudStatusSummary,
   CloudStatusSync,
@@ -3526,6 +3527,8 @@ export type {
   NexusDeviceListState,
   NexusErrorMapping,
   NexusStatusCheckId,
+  ReadableSyncComparison,
+  ReadableSyncState,
 } from './nexus-cloud.js';
 export {
   CLOUD_STATUS_VERDICTS,
