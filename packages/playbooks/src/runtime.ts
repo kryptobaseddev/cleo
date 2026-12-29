@@ -69,6 +69,7 @@ import {
   createApprovalGate,
   E_APPROVAL_NOT_LOCAL,
   isApprovedHere,
+  revealApprovalToken,
 } from './approval.js';
 import {
   consumePlaybookApproval,
@@ -1361,7 +1362,8 @@ export async function executePlaybook(
  *
  * @throws Error stamped with {@link E_PLAYBOOK_RESUME_BLOCKED} if the token
  *   is unknown, the gate is still `pending`, the gate was `rejected`, the
- *   run is not `paused`, or the approval node has no successor.
+ *   run is not `paused` or its bindings changed since the approval, or the
+ *   approval node has no successor.
  * @throws A typed refusal with `E_APPROVAL_ALREADY_CONSUMED` for a replay.
  */
 export async function resumePlaybook(
@@ -1414,6 +1416,13 @@ export async function resumePlaybook(
   if (run === null) {
     throw new Error(
       `${E_PLAYBOOK_RESUME_BLOCKED}: run ${approval.runId} no longer exists (deleted?)`,
+    );
+  }
+  // The token covers the run's bindings: a change that arrived by sync since is not approved.
+  if (revealApprovalToken(options.db, approval, options.approvalSecret) === null) {
+    // @sync-invariant none:local-only the synced run stays readable; only what was approved runs here
+    throw new Error(
+      `${E_PLAYBOOK_RESUME_BLOCKED}: run ${approval.runId} changed after gate ${approval.approvalId} was approved — start a new run`,
     );
   }
 

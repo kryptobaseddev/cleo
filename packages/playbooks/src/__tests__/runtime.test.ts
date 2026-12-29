@@ -514,6 +514,40 @@ describe('W4-10 / T930: playbook runtime state machine', () => {
     }
   });
 
+  it('a run that changed after the approval does not continue (T16404)', async () => {
+    const playbook: PlaybookDefinition = {
+      version: '1.0',
+      name: 'changed-run',
+      nodes: [approvalNode('gate'), agenticNode('ship')],
+      edges: [{ from: 'gate', to: 'ship' }],
+    };
+    const dispatcher = makeRecordingDispatcher(() => ({ status: 'success', output: {} }));
+    const first = await executePlaybook({
+      db,
+      playbook,
+      playbookHash: 'changed-run',
+      initialContext: { taskId: 'T1' },
+      dispatcher,
+    });
+    const token = first.approvalToken ?? '';
+    approveGate(db, token, 'owner');
+    // What a sync does that brings another device's bindings.
+    const set = (taskId: string) =>
+      db
+        .prepare('UPDATE tasks_playbook_runs SET bindings = ? WHERE run_id = ?')
+        .run(JSON.stringify({ taskId }), first.runId);
+    set('T2');
+    await expect(
+      resumePlaybook({ db, playbook, dispatcher, approvalToken: token }),
+    ).rejects.toThrowError(/E_PLAYBOOK_RESUME_BLOCKED.*changed after/);
+    expect(dispatcher.calls).toEqual([]);
+    expect(getPlaybookRun(db, first.runId)?.status).toBe('paused');
+    // The approval is not used up: what was approved still runs.
+    set('T1');
+    const done = await resumePlaybook({ db, playbook, dispatcher, approvalToken: token });
+    expect(done.terminalStatus).toBe('completed');
+  });
+
   it('ignores an invalid installation key until an approval node is reached, including on resume', async () => {
     const home = mkdtempSync(join(tmpdir(), 'playbook-lazy-key-'));
     vi.stubEnv('CLEO_HOME', home);

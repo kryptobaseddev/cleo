@@ -15,5 +15,7 @@ summary: "a playbook approval stores only the hash of its token, and an approval
   given before this version, with `E_APPROVAL_NOT_LOCAL`. The owner confirms it
   with `cleo orchestrate approve <resumeToken>` on the computer that runs the
   playbook.
+- A run whose bindings changed after the approval, for example by a sync, does
+  not continue: `E_PLAYBOOK_RESUME_BLOCKED`. Start a new run.
 - An old gate or an old receipt is cleared by its id:
   `cleo orchestrate reject <approvalId> --reason "..."`.
