@@ -2,8 +2,8 @@
  * Save the present state of any agent in one step, and read it back (T16577).
  *
  * A save is one append-only row of `tasks_saved_records`. The next save of the same agent and
- * source names the row it replaces, so the history stays. The table is local only until readable
- * sync is released. Nothing here needs a session or refuses a text for its form.
+ * source names the row it replaces, so the history stays and two devices merge as a union.
+ * Nothing here needs a session or refuses a text for its form.
  *
  * @task T16577
  * @epic T16576
@@ -76,7 +76,7 @@ export function savedStateLinks(text: string): SavedStateLinks {
 }
 
 function toState(row: Row, current: boolean): SavedState {
-  const { linksJson, partsJson, originJson, supersedes, ...rest } = row;
+  const { linksJson, partsJson, originJson, supersedes, uid: _uid, ...rest } = row;
   return {
     ...rest,
     links: JSON.parse(linksJson),
@@ -92,11 +92,11 @@ const replacedIds = (db: Pick<Db, 'select'>) =>
   db.select({ id: saved.supersedes }).from(saved).where(isNotNull(saved.supersedes));
 
 /**
- * Saved states of a project, newest first.
+ * Saved records of a project, of every kind, newest first.
  *
  * @param project - Any directory of the project.
  * @param options - `agent`: only this agent's. `history`: replaced ones too.
- * @returns The states, each whole.
+ * @returns The records, each whole.
  */
 export async function listSavedStates(
   project: string,
@@ -108,7 +108,6 @@ export async function listSavedStates(
     .from(saved)
     .where(
       and(
-        eq(saved.kind, SAVED_STATE_KIND),
         options.agent === undefined ? undefined : eq(saved.agent, options.agent),
         options.history ? undefined : notInArray(saved.id, replacedIds(db)),
       ),
@@ -250,7 +249,6 @@ async function writeState(root: string, entry: Entry) {
         };
         if (
           last?.digest === digest &&
-          last.linksJson === said.linksJson &&
           last.partsJson === said.partsJson &&
           last.taskId === said.taskId
         )
