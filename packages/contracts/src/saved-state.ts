@@ -10,7 +10,7 @@ export interface SaveStateInput {
   project: string;
   /** The whole state, in any form. */
   text: string;
-  /** Who saves. Default: `CLEO_AGENT_ID`, then the bound session. */
+  /** Who saves. Default: `CLEO_AGENT_ID`, then the name in the bound session, then its id. */
   agent?: string;
   /** Session it was written in. Default: the caller's own, when it has one. */
   sessionId?: string;

@@ -9,10 +9,11 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Task } from '@cleocode/contracts';
+import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { createSession } from '../../store/session-store.js';
 import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
 import { SYNC_CATALOG } from '../../store/sync/merge/sync-catalog.generated.js';
 import { classifyTable } from '../../store/table-classification.js';
@@ -118,6 +119,36 @@ describe('saveState', () => {
     expect(one.notes[0]).toContain('CLEO_AGENT_ID');
     expect(two.replaced).toBeUndefined();
     expect(await listSavedStates(root)).toHaveLength(2);
+  });
+
+  it('finds the state of a named agent again in its next session', async () => {
+    const start = async (id: string, names: object) =>
+      createSession(
+        {
+          id,
+          name: id,
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: AT,
+          ...names,
+        } as Session,
+        root,
+      );
+    await start('ses_1', { agentIdentifier: 'x', agentHandle: 'handle' });
+    await start('ses_2', { agentIdentifier: 'x' });
+    await start('ses_3', { agentHandle: 'handle' });
+    await start('ses_4', {});
+    const save = (sessionId: string, text: string, agent?: string) =>
+      saveState({ project: root, sessionId, text, agent });
+    const first = await save('ses_1', 'before the restart');
+    expect(first.agent).toBe('x');
+    expect(await save('ses_2', 'after it')).toMatchObject({ agent: 'x', replaced: first.id });
+    expect((await save('ses_3', 'by handle')).agent).toBe('handle');
+    expect((await save('ses_4', 'no name')).agent).toBe('ses_4');
+    vi.stubEnv('CLEO_AGENT_ID', 'helper');
+    expect((await save('ses_1', 'by env')).agent).toBe('helper');
+    expect((await save('ses_1', 'by option', 'given')).agent).toBe('given');
   });
 
   it('puts each part into its own project and keeps what cannot go there', async () => {

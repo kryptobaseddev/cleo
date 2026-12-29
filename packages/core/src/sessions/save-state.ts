@@ -129,14 +129,21 @@ export async function readSavedState(project: string, id: string): Promise<Saved
   return toState(row, !later);
 }
 
-/** Who saves: the given name, `CLEO_AGENT_ID`, the bound session, else nobody known. */
+/**
+ * Who saves or asks: the given name, `CLEO_AGENT_ID`, the name in the session record, the session
+ * id, else nobody known. A name outlives the session, so the next one finds the state again.
+ */
 async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessionId'>) {
-  const name = input.agent?.trim() || process.env['CLEO_AGENT_ID']?.trim();
+  let name = input.agent?.trim() || process.env['CLEO_AGENT_ID']?.trim();
   let sessionId = input.sessionId ?? null;
-  if (!sessionId) {
+  if (!name || !sessionId) {
     try {
-      const { resolveBoundSessionId } = await import('../store/session-store.js');
-      sessionId = await resolveBoundSessionId(root);
+      const { getSession, resolveBoundSession } = await import('../store/session-store.js');
+      const session = sessionId
+        ? await getSession(sessionId, root)
+        : (await resolveBoundSession(root))?.session;
+      sessionId ??= session?.id ?? null;
+      name ||= session?.agentIdentifier?.trim() || session?.agentHandle?.trim();
     } catch {
       // A caller without a clear session still saves.
     }
