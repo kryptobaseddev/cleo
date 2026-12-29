@@ -23,7 +23,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
@@ -105,6 +105,9 @@ export const MERGE_REFRESH_LOCK_WAIT_MS = 5 * 60_000;
 /** A refresh child lives long enough to wait for the lock and then judge its PR (T14817). */
 export const MERGE_REFRESH_CHILD_TIMEOUT_MS =
   MERGE_REFRESH_LOCK_WAIT_MS + MERGE_SWEEP_CHILD_TIMEOUT_MS;
+
+/** A claimed refresh whose process has not reported in after this long never started (T16493). */
+export const MERGE_REFRESH_START_GRACE_MS = 60_000;
 
 /** How often a waiting refresh tries the lock again. */
 const MERGE_LOCK_POLL_MS = 2_000;
@@ -1363,6 +1366,71 @@ export function claimAtMostEvery(claim: string, intervalMs: number, now = Date.n
   }
 }
 
+/** The waiting place of one PR's refresh, under `.cleo/`. */
+function refreshSlotPath(storeRoot: string, prNumber: number): string {
+  return join(storeRoot, '.cleo', `merge-refresh-${prNumber}.wait`);
+}
+
+/**
+ * Whether the holder of a waiting place is gone. It reads `<token>` until the refresh process
+ * starts and `<token> <pid>` from then on. Judging a live holder gone starts one refresh more.
+ */
+function refreshSlotStale(slot: string, held: string): boolean {
+  const age = Date.now() - statSync(slot).mtimeMs;
+  const pid = Number(held.split(' ')[1]);
+  if (!Number.isInteger(pid)) return age > MERGE_REFRESH_START_GRACE_MS;
+  return age > MERGE_REFRESH_CHILD_TIMEOUT_MS || probePidLiveness(pid) === 'gone';
+}
+
+/**
+ * Claim the one waiting place for a refresh of a PR (T16493), across processes. Call it after
+ * the verdict is recorded: the holder gives the place up before it reads any verdict, so a
+ * place that is taken covers this verdict too.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param prNumber - The PR to refresh.
+ * @returns The token to start the refresh with, or null when a waiting refresh covers the caller.
+ */
+export function claimMergeRefresh(storeRoot: string, prNumber: number): string | null {
+  const slot = refreshSlotPath(storeRoot, prNumber);
+  const token = randomUUID();
+  const create = (): boolean => {
+    try {
+      writeFileSync(slot, token, { flag: 'wx' });
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw err;
+    }
+  };
+  if (create()) return token;
+  try {
+    const held = readFileSync(slot, 'utf-8');
+    const stale = (): boolean => refreshSlotStale(slot, held);
+    return stale() && stealStaleLock(slot, held, stale, create) ? token : null;
+  } catch {
+    // Given up since: its refresh reads the verdicts after that, so it covers this one.
+    return null;
+  }
+}
+
+/**
+ * Hold a claimed waiting place as this process (T16493).
+ *
+ * @param storeRoot - CLEO store root.
+ * @param prNumber - The PR to refresh.
+ * @param token - What {@link claimMergeRefresh} returned.
+ * @returns Gives the place up; a place someone else holds by now is left alone.
+ */
+export function holdMergeRefresh(storeRoot: string, prNumber: number, token: string): () => void {
+  const slot = refreshSlotPath(storeRoot, prNumber);
+  const mine = `${token} ${process.pid}`;
+  if (lockHolds(slot, token)) writeFileSync(slot, mine);
+  return () => {
+    if (lockHolds(slot, mine) || lockHolds(slot, token)) unlinkSync(slot);
+  };
+}
+
 /**
  * Whether a read command may start a background sweep (T14101): never in CI,
  * under vitest, when turned off (`CLEO_MERGE_SWEEP=off`), inside a process git
@@ -2069,13 +2137,16 @@ async function applyMergedPrs(
         findJointCi,
       );
       const { reran, ciWait, ...outcome } = await applied.catch(
-        (err: Error): MergeTaskOutcome & { reran?: boolean; ciWait?: boolean } => ({
-          taskId: directive.taskId,
-          acs: directive.acs,
-          // A throw (gh rate limit, SQLITE_BUSY, …) is transient: re-judge next sweep.
-          action: 'waiting' as const,
-          reason: err.message,
-        }),
+        (err: Error): MergeTaskOutcome & { reran?: boolean; ciWait?: boolean } => {
+          if (err instanceof GithubLimitError) throw err;
+          return {
+            taskId: directive.taskId,
+            acs: directive.acs,
+            // A throw (SQLITE_BUSY, …) is transient: re-judge next sweep.
+            action: 'waiting' as const,
+            reason: err.message,
+          };
+        },
       );
       entry.outcomes.push(outcome);
       if (ciWait === true) silent.add(outcome);
@@ -2554,7 +2625,7 @@ async function checkOpenPrs(
     // T14878: a forced refresh (`cleo merge-close --pr N`) posts whatever the cache says.
     if (refresh.force !== true && posted[String(pr.number)] === key) {
       // The cache says posted; trust it only while GitHub still shows it (T14722).
-      const remote = await deps.getStatus(root, pr.headRefOid).catch(() => null);
+      const remote = await deps.getStatus(root, pr.headRefOid).catch(unlessLimited(null));
       if (
         remote?.state === state &&
         withoutJudgedAt(remote.description) === withoutJudgedAt(judged)
@@ -2677,6 +2748,11 @@ async function sweepUnderLock(
     acquireMergeSweepLock(storeRoot, deps.now, (info) => {
       reclaimedLock = info;
     });
+  const pr = opts.prNumbers?.[0];
+  const leaveSlot =
+    opts.refreshToken !== undefined && pr !== undefined
+      ? holdMergeRefresh(storeRoot, pr, opts.refreshToken)
+      : () => undefined;
   let release = dryRun ? () => undefined : takeLock();
   // T14817: a verdict's refresh waits for the running sweep instead of being dropped.
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
@@ -2688,12 +2764,24 @@ async function sweepUnderLock(
     await sleep(MERGE_LOCK_POLL_MS);
     release = takeLock();
   }
+  // T16493: before any verdict is read, so a later verdict starts a refresh of its own.
+  leaveSlot();
   if (release === null) {
-    return { ...empty, skippedReason: describeHeldSweepLock(storeRoot, deps.now ?? Date.now) };
+    const waited = opts.waitForLockMs
+      ? `; gave up after ${Math.round(opts.waitForLockMs / 1000)} s`
+      : '';
+    return {
+      ...empty,
+      skippedReason: describeHeldSweepLock(storeRoot, deps.now ?? Date.now) + waited,
+    };
   }
   try {
     const result = await runSweep(storeRoot, opts, deps, empty, targeted);
     return reclaimedLock !== undefined ? { ...result, reclaimedLock } : result;
+  } catch (err) {
+    // T16493: no cursor was written, so the next sweep after the reset does all of it again.
+    if (err instanceof GithubLimitError) return { ...empty, skippedReason: err.message };
+    throw err;
   } finally {
     release();
   }
@@ -2897,7 +2985,7 @@ async function runSweep(
   const mismatch =
     storeRepoMismatch(storeRoot, root) ??
     repoTargetMismatch(
-      await deps.repoTargets(storeRoot, root).catch(() => ({ gh: null, store: null })),
+      await deps.repoTargets(storeRoot, root).catch(unlessLimited({ gh: null, store: null })),
     );
   if (mismatch !== null) return { ...empty, skippedReason: mismatch };
   const state = readSweepState(storeRoot);
@@ -3177,7 +3265,7 @@ export async function mergeReceiptFor(
  * under the task `release.macosRegressionParent` names (an epic; unset, the
  * sync reads nothing), linked by issue URL in the external
  * task links so a rerun creates nothing twice; close an issue once its task is
- * done. Never throws. Under `dryRun` it creates and closes nothing.
+ * done. Throws only on a used-up GitHub limit. Under `dryRun` it creates and closes nothing.
  */
 async function syncMacosRegressionIssues(
   storeRoot: string,
@@ -3246,7 +3334,8 @@ async function syncMacosRegressionIssues(
       if (task?.status !== 'done' || dryRun) continue;
       const comment = `CLEO: ${task.id} is done; closing this macOS regression.`;
       if (await deps.closeIssue(root, issue.url, comment)) sync.closedIssues.push(issue.url);
-    } catch {
+    } catch (err) {
+      if (err instanceof GithubLimitError) throw err;
       // One issue's failure never stops the others; the next sweep retries it.
     }
   }
@@ -3299,12 +3388,51 @@ export function newestStatus(out: string): { state: string; description: string 
   }
 }
 
+/** GitHub refuses requests for now (T16493): it ends the sweep, which never retries by itself. */
+class GithubLimitError extends Error {}
+
+/** A `.catch` handler: `fallback` for any failure but a used-up GitHub limit, which ends the sweep. */
+function unlessLimited<T>(fallback: T): (err: Error) => T {
+  return (err) => {
+    if (err instanceof GithubLimitError) throw err;
+    return fallback;
+  };
+}
+
+/** The refusal with its reset time; reading that time costs no request of the limit. */
+async function githubLimitError(cwd: string): Promise<GithubLimitError> {
+  const jq =
+    '[.resources.core, .resources.graphql | select(.remaining == 0) | .reset] | max // empty';
+  const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
+  let reset = 0;
+  try {
+    const out = execFileSync(
+      'gh',
+      ['api', 'rate_limit', '--jq', jq],
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        env: ghEnv(),
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: ghQueryTimeoutMs(),
+      }),
+    );
+    reset = Number(out);
+  } catch {
+    // The time stays unknown.
+  }
+  const until = reset > 0 ? new Date(reset * 1000).toISOString() : 'a time it does not name';
+  return new GithubLimitError(
+    `GitHub refuses requests until ${until} (request limit used up); the next sweep after that refreshes the status`,
+  );
+}
+
 async function gh(args: string[], cwd: string): Promise<string | null> {
   const result = await ghOrError(args, cwd);
   return 'out' in result ? result.out : null;
 }
 
-/** Run `gh`: its stdout, or its stderr (else the error message) when it failed. */
+/** Run `gh`: its stdout, or its stderr (else the error message) when it failed. Throws only on a used-up limit. */
 async function ghOrError(
   args: string[],
   cwd: string,
@@ -3332,6 +3460,8 @@ async function ghOrError(
       (typeof err.stderr === 'string' || Buffer.isBuffer(err.stderr))
         ? err.stderr.toString().trim()
         : '';
+    // @sync-invariant none:local-only a used-up GitHub limit ends this sweep; the next one redoes it
+    if (/rate limit/i.test(stderr)) throw await githubLimitError(cwd);
     return { error: stderr || (err instanceof Error ? err.message : String(err)) };
   }
 }
