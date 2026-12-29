@@ -1010,6 +1010,17 @@ describe('leased task claims (T12502)', () => {
         actions: ['spawn_session_reclaim'],
       });
       expect(audit).toHaveLength(1);
+      // Rows about a session belong to its person, not to the shared task history (T16087).
+      expect(
+        getNativeTasksDb(env.tempDir)
+          ?.prepare(
+            "SELECT DISTINCT action, domain FROM tasks_audit_log WHERE action IN ('spawn_claim_grant', 'spawn_session_reclaim') ORDER BY action",
+          )
+          .all(),
+      ).toEqual([
+        { action: 'spawn_claim_grant', domain: 'session' },
+        { action: 'spawn_session_reclaim', domain: 'session' },
+      ]);
     });
 
     it('a worker whose session ended is replaced by a fresh session (T13425)', async () => {

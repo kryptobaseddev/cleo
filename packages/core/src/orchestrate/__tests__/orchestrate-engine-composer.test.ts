@@ -504,6 +504,15 @@ describe('T932 — orchestrate-engine integration with composeSpawnPayload', () 
     // remains auditable downstream.
     expect(data.atomicity.atomicity_waiver).toBe('orchestrator-scope-tier1-call');
     expect(data.atomicity.meta).toEqual({ fileCount: 0, hasScope: false });
+    // T16087: the record of a spawn without a worktree belongs to its person.
+    const { getNativeTasksDb } = await import('../../store/sqlite.js');
+    expect(
+      getNativeTasksDb(TEST_ROOT)
+        ?.prepare(
+          "SELECT DISTINCT domain FROM tasks_audit_log WHERE action = 'orchestrate.spawn.no-worktree'",
+        )
+        .all(),
+    ).toEqual([{ domain: 'session' }]);
   });
 
   it('T14552 — a tier-1 large-AC precheck refuses without collecting the dashboard', async () => {
