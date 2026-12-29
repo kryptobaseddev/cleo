@@ -20,12 +20,15 @@ import { canonicalJson } from './sealer-values.js';
 /** What a column's next merge needs besides its value and clock. */
 export type SyncFieldMerge = Pick<FieldState, 'leave' | 'frontier' | 'derived'>;
 
-/** A row of an upload page or a pull, without its table, uid, sequence and digest. */
+/**
+ * A row of an upload page or a pull, without its table, uid, sequence and digest.
+ * Of a deleted row `data`, `fhlc` and `merge` are empty, and `hlc` is the tombstone.
+ */
 export interface SyncRow {
   readonly deleted: boolean;
   /** Values by column, NULL ones too. Never `uid`, `birth_fp` or a value that stays on the device. */
   readonly data: Readonly<Record<string, LedgerWireValue>>;
-  /** The clock of every column of `data`. */
+  /** The clock of every column of `data`, and of no other column. */
   readonly fhlc: Readonly<Record<string, string>>;
   /** Only the columns that have such state. */
   readonly merge: Readonly<Record<string, SyncFieldMerge>>;
@@ -41,12 +44,19 @@ export interface SyncRow {
  * the row clock a store keeps can be newer than every field, when a held edit
  * was sent with its old clock, and the server refuses that one.
  *
- * @param state - The row, live or deleted.
+ * A store also keeps clocks of columns that stay on the device. They must not
+ * move `hlc` either, so only `columns` are taken. A stored field-clock map
+ * leaves out what is at the row clock (NULL: every field), so write it out with
+ * `fieldHlcsOf` (./row-meta.ts) first.
+ *
+ * @param state - The row, live or deleted, with a clock for every field.
+ * @param columns - The table's columns that travel: on the wire, without `uid` and `birth_fp`.
  * @param identity - Its birth fingerprint, and the uid it moved to.
  * @returns The row to send or to digest. Without any clock its `hlc` is empty, which the server refuses.
  */
 export function syncRowOf(
   state: RowState,
+  columns: ReadonlySet<string>,
   identity: Pick<SyncRow, 'birthFp' | 'movedTo'>,
 ): SyncRow {
   const data: Record<string, LedgerWireValue> = {};
@@ -54,6 +64,7 @@ export function syncRowOf(
   const merge: Record<string, SyncFieldMerge> = {};
   let newest = '';
   for (const [column, field] of Object.entries(state.fields)) {
+    if (!columns.has(column)) continue;
     const { value, hlc: at, leave, frontier, derived } = field;
     data[column] = value;
     fhlc[column] = at;

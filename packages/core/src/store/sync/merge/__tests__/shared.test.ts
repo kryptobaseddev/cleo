@@ -62,6 +62,7 @@ const golden = JSON.parse(readFileSync(VECTORS, 'utf8')) as {
   readonly digest: { readonly wire: readonly unknown[]; readonly text: string };
   readonly rows: ReadonlyArray<{
     readonly name: string;
+    readonly columns: readonly string[];
     readonly state: RowState;
     readonly row: SyncRow;
     readonly values: GoldenText;
@@ -199,7 +200,7 @@ describe('@cleocode/core/sync/merge', () => {
   });
 
   it.each(golden.rows.map((c) => [c.name, c] as const))('digests: %s', (_name, c) => {
-    const row = syncRowOf(c.state, c.row);
+    const row = syncRowOf(c.state, new Set(c.columns), c.row);
     expect(row).toEqual(c.row);
     expect(hashed(syncRowValuesText(row.data))).toEqual(c.values);
     expect(hashed(syncRowMergeText(row))).toEqual(c.merge);
@@ -239,9 +240,10 @@ describe('@cleocode/core/sync/merge', () => {
     const fields = Object.fromEntries(
       Object.entries(clocks).map(([c, hlc]) => [c, { value: 'x', hlc }]),
     );
+    const columns = new Set(['title', 'status']);
     const id = { birthFp: null, movedTo: null };
-    expect(syncRowOf({ live: true, tombstone: null, fields }, id).hlc).toBe(at(2));
-    expect(syncRowOf(UNSEEN_ROW, id).hlc).toBe('');
+    expect(syncRowOf({ live: true, tombstone: null, fields }, columns, id).hlc).toBe(at(2));
+    expect(syncRowOf(UNSEEN_ROW, columns, id).hlc).toBe('');
   });
 
   it('decodes a re-key op, which the field merge refuses', () => {

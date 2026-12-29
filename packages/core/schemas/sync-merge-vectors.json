@@ -3081,6 +3081,18 @@
   "rows": [
     {
       "name": "every kind of value",
+      "columns": [
+        "title",
+        "empty",
+        "gone",
+        "count",
+        "below",
+        "big",
+        "real",
+        "whole",
+        "bytes",
+        "json"
+      ],
       "state": {
         "live": true,
         "tombstone": null,
@@ -3185,6 +3197,10 @@
     },
     {
       "name": "a NULL column has the newest clock",
+      "columns": [
+        "title",
+        "note"
+      ],
       "state": {
         "live": true,
         "tombstone": null,
@@ -3225,6 +3241,11 @@
     },
     {
       "name": "clocks of one millisecond, by counter and replica",
+      "columns": [
+        "a",
+        "b",
+        "c"
+      ],
       "state": {
         "live": true,
         "tombstone": null,
@@ -3271,6 +3292,10 @@
     },
     {
       "name": "a reopen keeps its leave",
+      "columns": [
+        "status",
+        "title"
+      ],
       "state": {
         "live": true,
         "tombstone": null,
@@ -3316,6 +3341,10 @@
     },
     {
       "name": "a stage keeps its candidates under a final status",
+      "columns": [
+        "status",
+        "pipeline_stage"
+      ],
       "state": {
         "live": true,
         "tombstone": null,
@@ -3383,6 +3412,9 @@
     },
     {
       "name": "a leave newer than every field does not move the row clock",
+      "columns": [
+        "status"
+      ],
       "state": {
         "live": true,
         "tombstone": null,
@@ -3421,7 +3453,57 @@
       }
     },
     {
+      "name": "the newest clock belongs to a column that stays on the device",
+      "columns": [
+        "narrative",
+        "title"
+      ],
+      "state": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "narrative": {
+            "value": "a",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "title": {
+            "value": null,
+            "hlc": "1700000000003-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "tree_id": {
+            "value": 7,
+            "hlc": "1700000000009-000000-11111111-1111-4111-8111-111111111111",
+            "leave": "1700000000009-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      },
+      "row": {
+        "deleted": false,
+        "data": {
+          "narrative": "a",
+          "title": null
+        },
+        "fhlc": {
+          "narrative": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+          "title": "1700000000003-000000-11111111-1111-4111-8111-111111111111"
+        },
+        "merge": {},
+        "hlc": "1700000000003-000000-11111111-1111-4111-8111-111111111111",
+        "birthFp": "fp-1",
+        "movedTo": null
+      },
+      "values": {
+        "text": "{\"narrative\":\"a\"}",
+        "sha256": "e139995b4e2421609d372d591950688d4f8a58334b82c87ade02ddf1a8bcc7e6"
+      },
+      "merge": {
+        "text": "{\"birthFp\":\"fp-1\",\"deleted\":false,\"fhlc\":{\"narrative\":\"1700000000002-000000-11111111-1111-4111-8111-111111111111\",\"title\":\"1700000000003-000000-11111111-1111-4111-8111-111111111111\"},\"hlc\":\"1700000000003-000000-11111111-1111-4111-8111-111111111111\",\"merge\":{}}",
+        "sha256": "132ce687f6ab2bceef27873e36143cd952b6946e5d16627b23a5ff3e23fe0e9c"
+      }
+    },
+    {
       "name": "a deleted row",
+      "columns": [],
       "state": {
         "live": false,
         "tombstone": "1700000000007-000000-11111111-1111-4111-8111-111111111111",
@@ -3447,6 +3529,7 @@
     },
     {
       "name": "a row that moved to another uid",
+      "columns": [],
       "state": {
         "live": false,
         "tombstone": "1700000000008-000000-11111111-1111-4111-8111-111111111111",
