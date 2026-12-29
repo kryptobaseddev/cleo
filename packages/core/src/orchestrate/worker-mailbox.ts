@@ -86,10 +86,10 @@ export async function endWorkerMailbox(
     saved = next;
     return true;
   };
-  const checks = (saved?.checks ?? 0) + 1;
-  if (!(await save({ ...saved, state: saved?.state ?? 'unconfirmed', checks }))) return saved;
+  const check = { checks: (saved?.checks ?? 0) + 1, checkedAt: new Date().toISOString() };
+  if (!(await save({ ...saved, state: saved?.state ?? 'unconfirmed', ...check }))) return saved;
   const settle = async (next: Partial<WorkerMailboxEnd>): Promise<boolean> =>
-    save({ state: 'unconfirmed', checks, ...saved, reason: undefined, ...next });
+    save({ state: 'unconfirmed', ...saved, ...check, reason: undefined, ...next });
 
   const seen = await readMailboxState(mailbox, deps.runner);
   if (!seen.ok) {

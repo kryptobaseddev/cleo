@@ -93,6 +93,8 @@ export interface WorkerMailboxEnd {
   claim?: { cli: string; session: string; proof: MbxReleaseProof; attempt?: MailboxAttempt };
   /** How often it was checked; see {@link isWorkerMailboxOpen}. */
   checks: number;
+  /** ISO time of the last check. */
+  checkedAt: string;
 }
 
 /** A persisted record of one spawned worker process. */
@@ -1353,7 +1355,10 @@ async function closeWorker(
   return closed;
 }
 
-/** Checks after which an open mailbox end is left as it is, so a status read never repeats it forever. */
+/**
+ * Checks after which an open mailbox end is left as it is. The wait doubles from two minutes, so
+ * the last one runs half an hour later: AgentMBX frees an idle conversation after ten minutes.
+ */
 const MAILBOX_END_CHECKS = 5;
 
 /**
@@ -1416,6 +1421,8 @@ export async function saveWorkerMailboxEnd(
  */
 export async function settleWorkerMailbox(record: WorkerRecord, cwd: string): Promise<void> {
   if (!isWorkerMailboxOpen(record)) return;
+  const end = record.mailboxEnd;
+  if (end && Date.now() < Date.parse(end.checkedAt) + 2 ** end.checks * 60_000) return;
   try {
     const { endWorkerMailbox } = await import('./worker-mailbox.js');
     await endWorkerMailbox(record, cwd);

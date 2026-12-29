@@ -382,7 +382,7 @@ behaviour (stop event at spawn).
 stored exit (for an Orca worker, once its resources are released) CLEO gives the mailbox back with
 AgentMBX's lease proof, at most once, and records it under `workers[].mailboxEnd`: `released`,
 `free` (nobody holds it), `held` (a session CLEO cannot tie to the worker; left alone, `reason`
-names it) or `unconfirmed`. `cleo orchestrate status` checks an open one again, five times at most.
+names it) or `unconfirmed`. `cleo orchestrate status` checks an open one again, five times at most within half an hour.
 Unread mail stays there: your mailbox gets one message with the count, and you move the mail from
 your own session with `agentmbx identity forward <worker mailbox> <your mailbox>`.
 
