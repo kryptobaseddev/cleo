@@ -29,13 +29,13 @@ import {
   resolveProjectByCwd,
 } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sharedGitAddress } from '../nexus/identity.js';
 import { registerProjectOnEncounter } from '../paths.js';
 import { ensureGitignore, ensureProjectInfo } from '../scaffold/ensure-config.js';
 import {
   decideProjectIdentity,
   ensurePortableProjectId,
   normalizeRemoteUrl,
-  sharedGitAddress,
 } from '../scaffold/project-identity.js';
 
 const GIT_ENV = {

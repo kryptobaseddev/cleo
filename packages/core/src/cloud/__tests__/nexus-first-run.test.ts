@@ -309,6 +309,7 @@ describe('guided first run inside an unlinked project', () => {
       apiUrl: API,
       projectRoot,
       consent: 'prompt',
+      cloudBackup: async () => false,
       link: s.link,
       push: s.push,
     });
