@@ -239,7 +239,7 @@ function readHistory(cleoDir: string, rel: string): Buffer | undefined {
   throw new Error('history changed during three capture attempts');
 }
 
-/** Check history before swapping the project database, including on a dry run. */
+/** Inspect pooled history on a dry run, which never reaches file placement. */
 export function docsHistoryFailures(backupDir: string, backupId: string): string[] {
   const sidecar = readSidecarFile(join(backupDir, `${DOCS_BYTES_SIDECAR_LABEL}.${backupId}`));
   const failures: string[] = [];

@@ -615,11 +615,10 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     if (storeMissing && !storeFailed) captureWarnings.push(`cleo.db is missing from backup ${id}`);
     if (scope === 'project') {
       captureWarnings.push(...docsBytesMetaWarnings(dirname(source.path), id, meta));
+      // A real restore verifies each history file on placement and reports any loss as partial.
+      if (opts.dryRun) captureWarnings.push(...docsHistoryFailures(dirname(source.path), id));
     }
-    const historyFailures =
-      scope === 'project' ? docsHistoryFailures(dirname(source.path), id) : [];
-    captureWarnings.push(...historyFailures);
-    if (storeMissing || storeFailed || historyFailures.length > 0) {
+    if (storeMissing || storeFailed) {
       return {
         scope,
         target,
