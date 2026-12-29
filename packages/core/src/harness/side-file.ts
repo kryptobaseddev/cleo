@@ -71,6 +71,8 @@ export interface SideFileWrite {
   readonly tracked: boolean;
   /** The person named this file in a message of their own. */
   readonly named: boolean;
+  /** The output of a program, not text the agent wrote. */
+  readonly generated?: boolean;
   /** The new text, when the harness shows it; tells prose from data in JSON and YAML. */
   readonly text?: string;
 }
@@ -270,11 +272,12 @@ export function classifySideFile(
   if (kind !== null) {
     // `resume.md` alone may be a CV, and `status.json` the output of a program.
     const clear = !data && !(kind === 'resume' && /^resume\./.test(file));
-    const refuse = clear && !product && !write.tracked;
+    const refuse = clear && !product && !write.tracked && !write.generated;
     return { action: refuse ? 'refuse' : 'count', reason: 'tracking-name', kind };
   }
   if (product) return pass('product');
   if (write.tracked) return pass('tracked');
+  if (write.generated) return pass('data');
   if (data && (write.text === undefined || !holdsProse(write.text))) return pass('data');
   return { action: 'count', reason: 'unclear', kind: null };
 }

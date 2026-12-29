@@ -86,6 +86,13 @@ interface Op {
 
 type Token = Word | Op;
 
+/** One heredoc body. */
+interface Heredoc {
+  readonly text: string;
+  /** The shell passes the text on as written: a quoted delimiter, or nothing to expand. */
+  readonly literal: boolean;
+}
+
 /** The lexed form of a command line (or of one `$(…)` body). */
 interface Lexed {
   /** The text the token offsets index into. */
@@ -93,6 +100,8 @@ interface Lexed {
   readonly tokens: readonly Token[];
   /** Command substitution bodies, lexed the same way. */
   readonly substitutions: readonly Lexed[];
+  /** Heredoc bodies, in the order of their `<<` operators. */
+  readonly heredocs: readonly Heredoc[];
   /** Offset just past the lexed text (past the closing `)` in paren mode). */
   readonly end: number;
   /** Set when the text is not valid shell (unterminated quote or `$(`). */
@@ -144,6 +153,7 @@ interface Draft {
 /** A heredoc whose body starts after the next newline. */
 interface PendingHeredoc {
   readonly delimiter: string;
+  readonly quoted: boolean;
   readonly stripTabs: boolean;
 }
 
@@ -154,6 +164,7 @@ interface PendingHeredoc {
 function lexShell(src: string, from: number, mode: 'top' | 'paren'): Lexed {
   const tokens: Token[] = [];
   const substitutions: Lexed[] = [];
+  const heredocs: Heredoc[] = [];
   const pending: PendingHeredoc[] = [];
   let heredocDelimiterNext: { stripTabs: boolean } | null = null;
   let depth = 0;
@@ -161,7 +172,14 @@ function lexShell(src: string, from: number, mode: 'top' | 'paren'): Lexed {
   let cur = null as Draft | null;
   let i = from;
 
-  const fail = (error: string): Lexed => ({ src, tokens, substitutions, end: src.length, error });
+  const fail = (error: string): Lexed => ({
+    src,
+    tokens,
+    substitutions,
+    heredocs,
+    end: src.length,
+    error,
+  });
   const begin = (at: number): Draft => {
     cur ??= {
       start: at,
@@ -188,14 +206,19 @@ function lexShell(src: string, from: number, mode: 'top' | 'paren'): Lexed {
     tokens.push(word);
     cur = null;
     if (heredocDelimiterNext !== null) {
-      pending.push({ delimiter: word.value, stripTabs: heredocDelimiterNext.stripTabs });
+      pending.push({
+        delimiter: word.value,
+        quoted: !word.bare,
+        stripTabs: heredocDelimiterNext.stripTabs,
+      });
       heredocDelimiterNext = null;
     }
   };
-  /** Skip heredoc bodies that start at `at` (just past a newline). */
+  /** Take in heredoc bodies that start at `at` (just past a newline). */
   const skipHeredocs = (at: number): number => {
     let pos = at;
     for (const doc of pending.splice(0)) {
+      const lines: string[] = [];
       while (pos < src.length) {
         const nl = src.indexOf('\n', pos);
         const lineEnd = nl === -1 ? src.length : nl;
@@ -203,7 +226,10 @@ function lexShell(src: string, from: number, mode: 'top' | 'paren'): Lexed {
         if (doc.stripTabs) line = line.replace(/^\t+/, '');
         pos = nl === -1 ? src.length : nl + 1;
         if (line === doc.delimiter) break;
+        lines.push(line);
       }
+      const text = lines.map((line) => `${line}\n`).join('');
+      heredocs.push({ text, literal: doc.quoted || !/[$`\\]/.test(text) });
     }
     return pos;
   };
@@ -340,7 +366,7 @@ function lexShell(src: string, from: number, mode: 'top' | 'paren'): Lexed {
     } else if (OPERATOR_START.has(ch)) {
       if (mode === 'paren' && ch === ')' && depth === 0) {
         finish(i);
-        return { src, tokens, substitutions, end: i + 1, error: null };
+        return { src, tokens, substitutions, heredocs, end: i + 1, error: null };
       }
       // `2>&1`: an all-digit word glued to a redirection is its fd.
       let start = i;
@@ -370,7 +396,7 @@ function lexShell(src: string, from: number, mode: 'top' | 'paren'): Lexed {
   }
   finish(src.length);
   if (mode === 'paren') return fail('unterminated $(');
-  return { src, tokens, substitutions, end: src.length, error: null };
+  return { src, tokens, substitutions, heredocs, end: src.length, error: null };
 }
 
 /** Offset past the `))` closing a `$((` that opened before `from`, or -1. */
@@ -565,6 +591,171 @@ function afterTime(words: readonly Word[]): readonly Word[] {
 
 function values(words: readonly Word[]): string[] {
   return words.map((w) => w.value);
+}
+
+/** One file a command line writes, as far as the line shows it (T16578). */
+export interface ShellWrite {
+  /** Absolute path. */
+  readonly path: string;
+  /** The text the line itself holds, or `null` when only running it would tell. */
+  readonly text: string | null;
+  /** Added to the end of the file instead of replacing it. */
+  readonly append: boolean;
+  /** The file copied or moved here. */
+  readonly from?: string;
+  /** The output of a program, not text the agent wrote into the line. */
+  readonly generated: boolean;
+}
+
+const OUTPUT_OPS = new Set(['>', '>>', '>|', '&>', '&>>']);
+
+/** A file opened for writing in Python or Node source; the path is group 1, 2 or 3. */
+const SCRIPT_WRITE =
+  /\bopen\(\s*[rfb]?["']([^"'\n]+)["']\s*,\s*(?:mode\s*=\s*)?["'][wax]|\bPath\(\s*["']([^"'\n]+)["']\s*\)\.write_text|\bwriteFile(?:Sync)?\(\s*["']([^"'\n]+)["']/g;
+
+const SCRIPT_RUNNER = /^(?:python[\d.]*|node|bun|deno|ruby)$/;
+
+/**
+ * The files a command line writes: redirections, `tee`, `cp`, `mv`, and paths a
+ * Python or Node one-liner opens for writing. Variables set earlier in the line
+ * and in `env` are followed; a path that needs anything else is left out.
+ *
+ * Reads the line only: nothing is run and no file is opened. What it cannot see
+ * (`sh -c`, scripts on disk) is left to the check at stop.
+ *
+ * @param command - the command line.
+ * @param cwd - the directory it starts in.
+ * @param env - environment the line runs in.
+ * @returns the writes in order; empty when the line is not valid shell.
+ */
+export function shellWrites(
+  command: string,
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): ShellWrite[] {
+  const lexed = lexShell(command, 0, 'top');
+  return lexed.error === null ? writesOf(lexed, cwd, new Map(Object.entries(env))) : [];
+}
+
+function writesOf(
+  lexed: Lexed,
+  startDir: string,
+  outer: ReadonlyMap<string, string | undefined>,
+): ShellWrite[] {
+  const vars = new Map(outer);
+  const out: ShellWrite[] = lexed.substitutions.flatMap((sub) => writesOf(sub, startDir, vars));
+  let cwd = startDir;
+  let nextHeredoc = 0;
+
+  /** The word with known variables filled in, or `null` when something is unknown. */
+  const fill = (word: Word): string | null => {
+    let known = !/\$\(|`/.test(word.value);
+    const value = word.expands
+      ? word.value.replace(/\$(?:\{([^}]*)\}|([A-Za-z_]\w*|.))/g, (_all, braced, plain) => {
+          const found = vars.get(braced ?? plain);
+          if (found === undefined) known = false;
+          return found ?? '';
+        })
+      : word.value;
+    return known ? value : null;
+  };
+  const target = (word: Word | undefined): string | null => {
+    const value = word === undefined ? null : fill(word);
+    if (!value || value.startsWith('/dev/')) return null;
+    const home = vars.get('HOME');
+    return resolve(cwd, home && /^~(?=\/|$)/.test(value) ? home + value.slice(1) : value);
+  };
+
+  for (const element of splitElements(lexed.tokens)) {
+    // The text on its way through the pipe: what `cat <<E` or `echo` puts in.
+    let piped: string | null = null;
+    let stage: Token[] = [];
+    const endStage = (): void => {
+      const words: Word[] = [];
+      const targets: { word: Word; append: boolean }[] = [];
+      let body: Heredoc | undefined;
+      for (let k = 0; k < stage.length; k++) {
+        const token = stage[k] as Token;
+        if (token.kind === 'word') {
+          words.push(token);
+          continue;
+        }
+        if (!REDIRECTIONS.has(token.op)) continue;
+        const word = stage[++k];
+        if (token.op === '<<' || token.op === '<<-') body = lexed.heredocs[nextHeredoc++];
+        if (!OUTPUT_OPS.has(token.op) || word?.kind !== 'word') continue;
+        const fd = /^\d+/.exec(lexed.src.slice(token.start, token.end))?.[0];
+        if (fd === undefined || fd === '1') targets.push({ word, append: token.op.endsWith('>>') });
+      }
+      stage = [];
+
+      let first = 0;
+      for (; words[first]?.assignment; first++) {
+        const word = words[first] as Word;
+        const eq = word.value.indexOf('=');
+        vars.set(word.value.slice(0, eq), fill(word)?.slice(eq + 1));
+      }
+      const name = words[first]?.value.split('/').pop() ?? '';
+      const args = words.slice(first + 1);
+      const plain = args.filter((word) => !word.value.startsWith('-'));
+      const input: string | null = body ? (body.literal ? body.text : null) : piped;
+      let output: string | null = null;
+      if (name === 'cat' && args.length === 0) output = input;
+      else if (name === 'echo' && args.length === plain.length) {
+        const said = args.map(fill);
+        output = said.includes(null) ? null : `${said.join(' ')}\n`;
+      }
+      const written = body !== undefined || name === 'echo' || name === 'printf';
+
+      const add = (path: string | null, more: Omit<ShellWrite, 'path'>): void => {
+        if (path !== null) out.push({ path, ...more });
+      };
+      for (const { word, append } of targets)
+        add(target(word), {
+          text: output,
+          append,
+          generated: output === null && !written,
+        });
+      if (name === 'cd' && plain.length === 1) cwd = target(plain[0]) ?? cwd;
+      if (name === 'tee') {
+        output = input;
+        const append = args.some((word) => word.value === '-a' || word.value === '--append');
+        for (const word of plain)
+          add(target(word), { text: input, append, generated: input === null && !body });
+      }
+      if ((name === 'cp' || name === 'mv') && plain.length > 1) {
+        const last = target(plain[plain.length - 1]);
+        const sources = plain.slice(0, -1).map(target);
+        for (const from of sources) {
+          if (last === null || from === null) continue;
+          // Without asking the disk, a name with no ending is taken for a folder.
+          const file = from.slice(from.lastIndexOf(sep) + 1);
+          const folder = sources.length > 1 || !/\.[^/\\]+$/.test(last);
+          add(folder ? join(last, file) : last, {
+            text: null,
+            append: false,
+            from,
+            generated: false,
+          });
+        }
+      }
+      if (SCRIPT_RUNNER.test(name)) {
+        const script = body?.text ?? args.map((word) => word.value).join('\n');
+        for (const hit of script.matchAll(SCRIPT_WRITE)) {
+          const path = hit[1] ?? hit[2] ?? hit[3];
+          if (path !== undefined)
+            add(resolve(cwd, path), { text: null, append: false, generated: false });
+        }
+      }
+      piped = output;
+    };
+    for (const token of element.tokens) {
+      if (token.kind === 'op' && (token.op === '|' || token.op === '|&')) endStage();
+      else stage.push(token);
+    }
+    endStage();
+  }
+  return out;
 }
 
 /**

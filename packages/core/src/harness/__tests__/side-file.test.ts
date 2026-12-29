@@ -12,7 +12,13 @@ const SENTENCE = 'the third run failed because the lease of the other lead was s
 /** A new file; relative paths lie in the repository `/repo`. */
 const verdict = (
   file: string,
-  more: { tracked?: boolean; named?: boolean; text?: string; env?: Record<string, string> } = {},
+  more: {
+    tracked?: boolean;
+    named?: boolean;
+    generated?: boolean;
+    text?: string;
+    env?: Record<string, string>;
+  } = {},
 ) => {
   const inRepo = !file.startsWith('/');
   const { env, ...rest } = more;
@@ -78,6 +84,11 @@ describe('classifySideFile', () => {
   it('lets a file pass that git tracks or the person named', () => {
     expect(verdict('notes.md', { tracked: true }).reason).toBe('tracked');
     expect(verdict('RESUME.md', { named: true }).reason).toBe('named-by-person');
+  });
+
+  it('never refuses the output of a program', () => {
+    expect(verdict('/tmp/out.txt', { generated: true }).reason).toBe('data');
+    expect(verdict('/tmp/status.txt', { generated: true }).action).toBe('count');
   });
 
   it('tells prose from data in JSON and YAML', () => {
