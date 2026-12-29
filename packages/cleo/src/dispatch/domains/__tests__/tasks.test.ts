@@ -649,12 +649,14 @@ describe('TasksHandler', () => {
           ]);
         });
         const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
-        const http = await startHttpServer(gateway, { port: 0 });
+        const token = 'test-token';
+        const http = await startHttpServer(gateway, { port: 0, token });
         vi.mocked(getProjectRoot).mockReturnValue(root);
         try {
           const read = async (op: string, params: Record<string, unknown>, error?: string) => {
             const response = await fetch('http://127.0.0.1:' + http.port + '/query/tasks/' + op, {
               method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
               body: JSON.stringify(params),
             });
             const body = JSON.parse(await response.text());

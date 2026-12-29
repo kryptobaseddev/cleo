@@ -202,6 +202,75 @@ describe('who may read a row', () => {
     const made = plan(observation('a', { peer_scope: 'team' }), node('observation:a'));
     expect(entry(made, 'observation:a').audience).toBe('restricted');
   });
+
+  const learning = (id: string, more: Cells = {}) =>
+    row('brain_learnings', { id, insight: `learnt ${id}`, created_at: DAY_1, ...more });
+  it.each<[string, MemoryCarriedRow[]]>([
+    [
+      'decision',
+      [decision('old', { superseded_by: 'new' }), decision('new', { created_at: DAY_2 })],
+    ],
+    [
+      'observation',
+      [observation('old', { superseded_by: 'new' }), observation('new', { created_at: DAY_2 })],
+    ],
+    // A learning names no successor: it only ends.
+    ['learning', [learning('old', { invalid_at: DAY_2 }), learning('new', { created_at: DAY_2 })]],
+  ])('closes the node of a replaced %s, which would say its words as current', (type, rows) => {
+    const made = plan(...rows, node(`${type}:old`), node(`${type}:new`));
+    expect(entry(made, `${type}:old`).audience).toBe('restricted');
+    expect(entry(made, `${type}:new`).audience).toBe('personal');
+    // The memory itself stays open for its own time.
+    expect(entry(made, 'old')).toMatchObject({ to: '2026-01-02T00:00:00.000Z' });
+    expect(entry(made, 'old').audience).toBe(entry(made, 'new').audience);
+  });
+
+  it('closes a decision that only its status calls replaced, with its node', () => {
+    const made = plan(decision('a', { confirmation_state: 'superseded' }), node('decision:a'));
+    expect(made.entries.map(({ audience }) => audience)).toEqual(['restricted', 'restricted']);
+  });
+
+  it('closes what repeats a replaced document, unless that ends by itself', () => {
+    const registry = (id: string, more: Cells = {}) =>
+      row('docs_attachments', { id, slug: `doc-${id}`, created_at: DAY_1, ...more });
+    const identity = (id: string, more: Cells = {}) =>
+      row('conduit_attachments', {
+        uid: `uid-${id}`,
+        slug: `doc-${id}`,
+        created_at: DAY_1,
+        ...more,
+      });
+    const version = (id: string, more: Cells) =>
+      row('conduit_attachment_versions', { id: `v-${id}`, created_at: DAY_1, ...more });
+    const documents = [
+      registry('old', { superseded_by: 'new' }),
+      registry('new', { created_at: DAY_2 }),
+      identity('new', { created_at: DAY_2 }),
+      version('old', { attachment_uid: 'uid-old' }),
+      version('older', { slug: 'doc-old' }),
+      version('new', { attachment_uid: 'uid-new' }),
+    ];
+    const audiences = (made: MemoryAkbPlan) =>
+      Object.fromEntries(
+        made.entries.map(({ row: { table }, id, audience }) => [`${table} ${id}`, audience]),
+      );
+    const alike = {
+      'docs_attachments old': 'internal',
+      'docs_attachments new': 'internal',
+      'conduit_attachments doc-new': 'internal',
+      'conduit_attachment_versions v-old': 'restricted',
+      'conduit_attachment_versions v-older': 'restricted',
+      'conduit_attachment_versions v-new': 'internal',
+    };
+    // The identity was not told of the successor.
+    expect(audiences(plan(...documents, identity('old')))).toEqual({
+      ...alike,
+      'conduit_attachments doc-old': 'restricted',
+    });
+    const told = plan(...documents, identity('old', { superseded_by_uid: 'uid-new' }));
+    expect(audiences(told)).toEqual({ ...alike, 'conduit_attachments doc-old': 'internal' });
+    expect(entry(told, 'doc-old').successor).toBe(entry(told, 'doc-new').key);
+  });
 });
 
 /** Stated by hand: the proof takes these from the plan, so a fault in the plan shows only here. */

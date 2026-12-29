@@ -25,7 +25,7 @@ export const safestopCommand = defineCommand({
   args: {
     reason: {
       type: 'string',
-      description: 'Reason for stopping',
+      description: 'Reason for stopping, repeated in the reply (default: Manual safestop)',
       required: false,
     },
     commit: {
@@ -36,11 +36,11 @@ export const safestopCommand = defineCommand({
     handoff: {
       type: 'string',
       description:
-        'Note for the next session, stored as cleo session end --note stores it (use - to print the handoff document instead)',
+        'Note for the next session, stored as cleo session end --note stores it; with --no-session-end, added to the notes of the open session (use - to print the handoff document instead)',
     },
     'no-session-end': {
       type: 'boolean',
-      description: 'Update notes but do not end session',
+      description: 'Do not end the session; read a --handoff note with cleo session show <id>',
       default: false,
     },
     'dry-run': {
@@ -50,7 +50,15 @@ export const safestopCommand = defineCommand({
     },
   },
   async run({ args, cmd }) {
-    if (!args.reason) {
+    const noSessionEnd = negatedFlag(args, 'session-end');
+    // Only a call that asks for nothing shows help; it must not end the session (T863, T16408).
+    if (
+      args.reason === undefined &&
+      args.handoff === undefined &&
+      !args.commit &&
+      !args['dry-run'] &&
+      !noSessionEnd
+    ) {
       await showUsage(cmd);
       return;
     }
@@ -61,8 +69,9 @@ export const safestopCommand = defineCommand({
       {
         reason: args.reason,
         commit: args.commit,
-        handoff: args.handoff as string | undefined,
-        noSessionEnd: negatedFlag(args, 'session-end'),
+        // The parser gives `true` for --handoff without a value: a blank note, which is refused.
+        handoff: args.handoff && typeof args.handoff !== 'string' ? '' : args.handoff,
+        noSessionEnd,
         dryRun: args['dry-run'],
       },
       { command: 'safestop', operation: 'admin.safestop' },

@@ -1428,9 +1428,17 @@ echo '${JSON.stringify({ data: { repository } })}'
       drainWarnings();
       const from = performance.now();
       await heartbeatProjectSession(env.tempDir, LEAD, at + afterMs);
-      return [performance.now() - from > 1400, (await printed())?.map(({ code }) => code) ?? []];
+      return [performance.now() - from > 1400, (await printed()) ?? []];
     };
-    expect(await run(0)).toEqual([true, ['W_LEAD_SEAT_UNVERIFIED']]);
+    expect(await run(0)).toEqual([
+      true,
+      [
+        expect.objectContaining({
+          code: 'W_LEAD_SEAT_UNVERIFIED',
+          message: expect.stringContaining('cleo session board --lead --crash-checkpoint'),
+        }),
+      ],
+    ]);
     expect(await run(1000)).toEqual([false, []]);
   }, 30_000);
 
@@ -1550,6 +1558,33 @@ echo '${JSON.stringify({ data: { repository } })}'
       env.tempDir,
       env.accessor,
     );
+
+  it('T16442 the timeout notice recovers a newer explicit save beside the verified action', async () => {
+    await saveAction();
+    // A fresh conversation cannot reuse the prior conversation's verified seat.
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'replacement-harness');
+    seat(LEAD_HARNESS, 5);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD, Date.now() + 120_000);
+    const notice = (await printed())?.find((warning) => warning.code === 'W_LEAD_SEAT_UNVERIFIED');
+    const next = 'Wait for the release review before merging';
+    const { task } = await saveAction(next);
+    expect(task.notes?.at(-1)).toContain('"unverified":true');
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      intent: { savedNextAction: 'Merge PR #430' },
+      unverifiedSave: {
+        text: next,
+        author: expect.stringContaining(LEAD),
+        read: expect.stringContaining(
+          `cleo show T1 --recent-notes 1 --before-note ${task.notes?.length} `,
+        ),
+      },
+    });
+    expect(notice?.message).toContain('cleo session board --lead --crash-checkpoint.');
+    expect(notice?.message).toContain('unverifiedSave');
+    expect(notice?.message).not.toContain('--field');
+  }, 30_000);
+
   /**
    * Save as a caller who may not hold the seat: the note is kept and marked, with a warning.
    * `inForce` is what every reader follows: this save, unless it stays beside the lead's (T16164).

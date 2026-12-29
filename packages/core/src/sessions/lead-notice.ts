@@ -118,13 +118,13 @@ async function changeNotices(
   }
 }
 
-/** The notice for a session that may be the lead, but whose state CLEO cannot save. */
+/** An automatic checkpoint can be skipped even when an explicit save succeeded. */
 export function notSavedNotice(because: string, fix: string): Notice {
   return {
     // @sync-invariant none:local-only This advisory refuses nothing. The next command checks again.
     code: 'W_LEAD_SEAT_UNVERIFIED',
     state: because,
-    text: `The lead state of this session is not being saved, because ${because}. ${fix} Until then keep each next step with cleo update <task> --note "<next step>".`,
+    text: `Automatic lead checkpoint skipped because ${because}. Before retrying an explicit save, run cleo session board --lead --crash-checkpoint. Check intent.savedAt, intent.savedNextAction and any newer unverifiedSave. Follow unverifiedSave.read for the full note. ${fix} Until then keep each next step with cleo update <task> --note "<next step>".`,
   };
 }
 

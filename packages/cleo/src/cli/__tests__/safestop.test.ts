@@ -21,13 +21,13 @@ describe('safestopCommand (native citty)', () => {
     expect((meta as { description: string }).description).toContain('Graceful shutdown');
   });
 
-  it('has --reason arg (shows usage on bare invocation instead of throwing)', () => {
+  it('has --reason arg, which is optional', () => {
     const args = safestopCommand.args as
       | Record<string, { type: string; required?: boolean }>
       | undefined;
     expect(args?.['reason']).toBeDefined();
     expect(args?.['reason'].type).toBe('string');
-    // required: false so bare `cleo safestop` shows help and exits 0 (T863)
+    // Bare `cleo safestop` shows help and exits 0 (T863); --handoff alone is a full call (T16408).
     expect(args?.['reason'].required).toBe(false);
   });
 
