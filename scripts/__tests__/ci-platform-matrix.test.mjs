@@ -151,8 +151,12 @@ describe('detectDarwin', () => {
       const both = patch(file) + patch('scripts/ci-duration-shards.mjs');
       expect(detectDarwin([file], both).darwin, file).toBe(true);
     }
-    const other = 'scripts/__tests__/ci-platform-matrix.test.mjs';
-    expect(detectDarwin([other], patch(other)).darwin).toBe(true);
+    for (const other of [
+      'scripts/__tests__/agentmbx-rpc-daemon.test.mjs',
+      'scripts/__tests__/ci-platform-matrix.test.mjs',
+    ]) {
+      expect(detectDarwin([other], patch(other)).darwin, other).toBe(true);
+    }
   });
 
   it('a changed line that adds or removes a platform check is darwin-specific', () => {
