@@ -38,8 +38,8 @@ vi.mock('@huggingface/transformers', () => {
     pipeline: async (_task: string, _model: string, options: { local_files_only?: boolean }) => {
       state.loads.push(options);
       if (state.loadError) throw new Error(state.loadError);
-      // Every question points along the first axis.
-      return async () => ({ data: axis(0) });
+      // Every question gets the same vector.
+      return async () => ({ data: vectorAt(0) });
     },
   };
 });
@@ -67,10 +67,11 @@ vi.mock('../../store/dual-scope-db.js', async (original) => {
   };
 });
 
-/** A unit vector. Two of different axes are equally far apart. */
-function axis(index: number): Float32Array {
+/** A vector of length one at this distance from every question. */
+function vectorAt(distance: number): Float32Array {
+  const along = 1 - distance ** 2 / 2;
   const vector = new Float32Array(384);
-  vector[index] = 1;
+  vector.set([along, Math.sqrt(1 - along ** 2)]);
   return vector;
 }
 
@@ -109,11 +110,11 @@ afterEach(async () => {
   await env.cleanup();
 });
 
-/** Save an observation, with a vector along `at` when one is given. */
+/** Save an observation, with a vector at `distance` when one is given. */
 async function observe(
   id: string,
   title: string,
-  at?: number,
+  distance?: number,
   row: { createdAt?: string; invalidAt?: string } = {},
   model?: string,
 ) {
@@ -126,12 +127,12 @@ async function observe(
     sourceType: 'manual',
     ...row,
   });
-  if (at === undefined) return;
+  if (distance === undefined) return;
   const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
   const { LocalEmbeddingProvider } = await import('../embedding-local.js');
   getBrainNativeDb(env.tempDir)!
     .prepare('INSERT INTO brain_embeddings (id, embedding, model) VALUES (?, ?, ?)')
-    .run(id, axis(at), model ?? new LocalEmbeddingProvider().model);
+    .run(id, vectorAt(distance), model ?? new LocalEmbeddingProvider().model);
 }
 
 /** Ask as `cleo memory find` does when no flag is given. */
@@ -172,14 +173,34 @@ describe('memory find by meaning (T16150)', () => {
       expect(data.results).toMatchObject([{ id: 'O-sweep', type: 'observation', byMeaning: true }]);
       expect(data).toMatchObject({ meaningSearch: 'used', total: 1 });
       expect(data).not.toHaveProperty('reason');
+      expect(data).toMatchObject({ weakMatch: true, wordsCovered: { best: 0, of: 3 } });
     }
     // Loaded once for both, and only from the cache.
     expect(state.loads).toEqual([expect.objectContaining({ local_files_only: true })]);
   });
 
+  it('calls hits by meaning alone a weak match for one word too', async () => {
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    expect(await find('detritus')).toMatchObject({
+      results: [{ id: 'O-sweep', byMeaning: true }],
+      weakMatch: true,
+      wordsCovered: { best: 0, of: 1 },
+    });
+  });
+
+  it('leaves out what is too far from the question', async () => {
+    await observe('O-far', 'Tulips are planted in autumn', 1.2);
+    const none = await find(OTHER_WORDS);
+    expect(none).toMatchObject({ results: [], total: 0, meaningSearch: 'used' });
+    expect(none).not.toHaveProperty('weakMatch');
+    await observe('O-near', 'The janitor removes stale worktrees', 1.18);
+    expect((await find(OTHER_WORDS)).results.map((hit) => hit.id)).toEqual(['O-near']);
+  });
+
   it('puts them after the hits of a weak match and keeps room on a full page', async () => {
     await observe('O-sweep', 'The janitor removes stale worktrees', 0);
-    for (const n of [1, 2, 3, 4]) await observe(`O-folder-${n}`, `Folder ${n} is painted`, n);
+    for (const n of [1, 2, 3, 4])
+      await observe(`O-folder-${n}`, `Folder ${n} is painted`, 1 + n / 100);
     const query = 'forsaken scratch folder cleanup';
     const all = await find(query);
     expect(all).toMatchObject({ weakMatch: true, meaningSearch: 'used', total: 5 });
@@ -196,7 +217,7 @@ describe('memory find by meaning (T16150)', () => {
   it('returns at most five, and none that the filters or its state hide', async () => {
     await observe('O-gone', 'Retired rule', 0, { invalidAt: '2026-01-02 00:00:00' });
     for (const n of [1, 2, 3, 4, 5, 6, 7])
-      await observe(`O-${n}`, `Rule ${n}`, n, { createdAt: `2026-03-0${n} 10:00:00` });
+      await observe(`O-${n}`, `Rule ${n}`, 1 + n / 100, { createdAt: `2026-03-0${n} 10:00:00` });
     const all = await find(OTHER_WORDS);
     expect(all.results).toHaveLength(5);
     expect(JSON.stringify(all)).not.toContain('O-gone');

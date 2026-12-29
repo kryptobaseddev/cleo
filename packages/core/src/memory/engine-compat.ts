@@ -1130,8 +1130,17 @@ export async function memoryFind(
   };
 }
 
-/** At most this many entries near in meaning. Something is always nearest, so not a pageful. */
+/** At most this many entries near in meaning, so that they never fill a page. */
 const MEANING_HITS = 5;
+
+/**
+ * An entry further than this from the question is not shown for its meaning (T16150).
+ * L2 distance of Xenova/all-MiniLM-L6-v2@onnx-sha256:759c3cd2b7fe:fp32; another model
+ * needs its own. Chosen by scripts/bench/memory-meaning-distance.mjs on half of its
+ * questions. On the other half 11 of 15 answers were kept, and 2 of 15 questions
+ * without an answer still showed an entry (all 15 without a limit).
+ */
+const MEANING_DISTANCE = 1.1893;
 
 /** Nearest entries read to fill {@link MEANING_HITS} after hidden and filtered ones are left out. */
 const MEANING_POOL = 50;
@@ -1141,6 +1150,7 @@ const MEANING_POOL = 50;
  *
  * They follow the word hits, but keep up to half of the places: a weak match can fill
  * the page. The model is loaded for this alone, so any other answer costs what it did.
+ * Nearness is no proof, so an answer with any of them is a weak match.
  *
  * @param root - The project root.
  * @param params - The find as it was asked, with the user's own words.
@@ -1176,8 +1186,9 @@ async function addMeaningHits(
   const start = isoBound(params.dateStart);
   const end = isoBound(params.dateEnd);
   const hits: BrainCompactHit[] = [];
-  for (const { id, type, title } of near.results) {
-    if (hits.length === MEANING_HITS) break;
+  for (const { id, type, title, distance } of near.results) {
+    // Nearest first, so every later one is too far as well.
+    if (hits.length === MEANING_HITS || distance > MEANING_DISTANCE) break;
     if (type !== 'decision' && type !== 'pattern' && type !== 'learning' && type !== 'observation')
       continue;
     if (params.tables?.length && !params.tables.includes(`${type}s`)) continue;
@@ -1221,6 +1232,9 @@ async function addMeaningHits(
   return {
     meaningSearch: near.status,
     ...found,
+    ...(added.length
+      ? { ...(await wordEvidence(root, params.query, results)), weakMatch: true as const }
+      : {}),
     results,
     total,
     tokensEstimated: results.length * 50,

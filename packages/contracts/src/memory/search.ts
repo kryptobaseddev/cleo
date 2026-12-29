@@ -41,8 +41,8 @@ export type MemoryScope = 'project' | 'global';
  */
 export interface BrainCompactHit {
   /**
-   * One of the stored entries nearest to the question by meaning (T16150). Something
-   * is always nearest, so this alone does not show that the entry answers it.
+   * One of the stored entries nearest to the question by meaning (T16150), within a
+   * measured distance. This alone does not show that the entry answers it.
    */
   byMeaning?: true;
   /** Partial lexical evidence, including a disjunctive full-text hit or a suggested lesson. */
@@ -202,7 +202,7 @@ export interface SearchBrainCompactResult {
   wordsCovered?: { best: number; of: number };
   /**
    * `memory find` only: the search found every returned hit by some of the
-   * words only, and none holds enough of them, so ask again in other words or treat the hits as unproven (T16268). An answer in
+   * words only, and none holds enough of them, or hits were found by meaning (T16150), so ask again in other words or treat the hits as unproven (T16268). An answer in
    * other words is marked too. Its absence proves nothing: words cannot tell a
    * missing detail or a missing source.
    */
