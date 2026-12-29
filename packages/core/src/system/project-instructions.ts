@@ -31,6 +31,7 @@ import {
   providerFileReference,
   staleEmbeddedSources,
 } from '../injection.js';
+import { getCleoHome } from '../paths.js';
 
 /** The one command that repairs global files and every registered project. */
 export const PROJECT_INSTRUCTION_REMEDY = 'cleo doctor global-delivery --projects --repair';
@@ -330,7 +331,7 @@ export async function repairProjectInstructions(
   const read = (path: string): string => (existsSync(path) ? readFileSync(path, 'utf-8') : '');
   const hub = [
     read(join(homedir(), '.agents', 'AGENTS.md')),
-    read(join(homedir(), '.cleo', 'templates', 'CLEO-INJECTION.md')),
+    read(join(getCleoHome(), 'templates', 'CLEO-INJECTION.md')),
   ];
   for (const project of before.projects) {
     const files = project.files.filter((file) => needed.has(file.path));
