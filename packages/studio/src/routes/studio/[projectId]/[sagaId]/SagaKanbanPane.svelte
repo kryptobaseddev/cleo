@@ -10,29 +10,27 @@
   explorer bundle) — so the pane reuses the exact same store + write-path the
   full dispatcher board uses, with NO second store and NO direct DB read.
 
-  This component is mounted CLIENT-ONLY by the shell (`{#if browser}`) so the
-  `EventSource` SSE pane never runs during SSR — the opencode `/s/[id]`
-  pattern (a live session view that only hydrates on the client).
+  The route's explorer bundle supplies the first render. Only the selected
+  project may use cookie-scoped APIs for refreshes, details and moves.
 
   @task T11797
   @epic T11561 — E6-RESKIN-SHELL
   @saga T11555
 -->
 <script lang="ts">
-  import { Board, type BoardCard, type BoardLane } from '$lib/components/board';
-  import { DetailDrawer } from '$lib/components/tasks';
-  import {
-    createSagaBoard,
-    type SagaBoardCard,
-  } from '$lib/stores/saga-board.svelte.js';
-  import type { AgentLifecycleLane } from '$lib/components/tasks';
-  import { planLaneTransition } from '$lib/components/tasks';
   import type { Task } from '@cleocode/contracts';
   import { untrack } from 'svelte';
+  import { Board, type BoardCard } from '$lib/components/board';
+  import { type AgentLifecycleLane, DetailDrawer, planLaneTransition } from '$lib/components/tasks';
+  import IdentitySection from '$lib/components/tasks/DetailDrawer/IdentitySection.svelte';
+  import { createSagaBoard, type SagaBoardCard } from '$lib/stores/saga-board.svelte.js';
+  import { Modal } from '$lib/ui';
 
   interface Props {
     /** The saga id this pane is scoped to (shown in the empty state). */
     sagaId: string;
+    tasks: Task[];
+    snapshotOnly: boolean;
     /**
      * The id set of the saga's subtree (saga + every descendant epic / task /
      * subtask), derived server-side from the shared explorer bundle. Cards
@@ -41,58 +39,34 @@
     subtreeIds: ReadonlySet<string>;
   }
 
-  let { sagaId, subtreeIds }: Props = $props();
+  let { sagaId, subtreeIds, tasks, snapshotOnly }: Props = $props();
 
   // The shared, gateway-backed live board store (root-scoped subscription).
   // The pane mounts fresh per saga, so the root is fixed for the store's life;
   // `untrack` captures the initial `sagaId` without a reactive-read warning.
-  const board = createSagaBoard({ root: untrack(() => sagaId) });
-  let hydrated = $state(false);
+  const board = untrack(() => createSagaBoard({
+    root: sagaId,
+    initialTasks: tasks.filter((task) => subtreeIds.has(task.id)),
+  }));
 
   $effect(() => {
-    void board.hydrate().then(() => {
-      hydrated = true;
-    });
+    if (snapshotOnly) return;
+    void board.hydrate();
     board.connect();
     return () => board.disconnect();
   });
 
-  /** Lane definitions in board order (static taxonomy from the store). */
-  const lanes = $derived<BoardLane[]>(board.lanes);
-
-  /** Saga-scoped cards: the store's columns, filtered to this saga's subtree. */
-  const flatCards = $derived<Array<BoardCard & { __lane: string }>>(
-    board.columns.flatMap((col) =>
-      col.cards
-        .filter((card) => subtreeIds.has(card.id))
-        .map((card: SagaBoardCard) => ({ ...card, __lane: card.lane })),
-    ),
-  );
+  /** Keep live refreshes scoped to the same subtree as the initial render. */
+  const flatCards = $derived(board.cards.filter((card) => subtreeIds.has(card.id)));
 
   /** Identity resolver — reads the resolved lane id off each card. */
   function laneResolver(card: BoardCard): string {
-    return (card as BoardCard & { __lane?: string }).__lane ?? 'backlog';
+    return (card as SagaBoardCard).lane;
   }
 
   // ---- Selection → drawer ----
   let selectedId = $state<string | null>(null);
-  const selectedCard = $derived<(BoardCard & { __lane: string }) | null>(
-    selectedId ? (flatCards.find((c) => c.id === selectedId) ?? null) : null,
-  );
-
-  const drawerTask = $derived<Task | null>(
-    selectedCard
-      ? {
-          id: selectedCard.id,
-          title: selectedCard.title,
-          description: selectedCard.title,
-          status: selectedCard.status,
-          priority: selectedCard.priority,
-          size: (selectedCard.size ?? undefined) as Task['size'],
-          createdAt: new Date().toISOString(),
-        }
-      : null,
-  );
+  const drawerTask = $derived(selectedId ? tasks.find((task) => task.id === selectedId) : null);
 
   function handleSelect(cardId: string): void {
     selectedId = cardId;
@@ -130,7 +104,7 @@
     showToast('ok', planned.plan.summary);
   }
 
-  const liveConnected = $derived(hydrated && board.connected);
+  const liveConnected = $derived(board.hydrated && board.connected);
   const scopedTotal = $derived(flatCards.length);
 </script>
 
@@ -139,17 +113,23 @@
     <span class="count"><strong>{scopedTotal}</strong> cards in saga</span>
     <span class="live" class:connected={liveConnected}>
       <span class="live-dot" aria-hidden="true"></span>
-      {liveConnected ? 'live' : 'connecting…'}
+      {snapshotOnly ? 'Read only · Select this project for live updates' : board.error ? 'Refresh failed' : liveConnected ? 'live' : 'connecting…'}
     </span>
   </div>
 
-  {#if hydrated && scopedTotal === 0}
+  {#if scopedTotal === 0}
     <div class="empty-state">
       <p>No active cards in <code>{sagaId}</code>.</p>
     </div>
   {:else}
     <div class="board-host">
-      <Board {lanes} cards={flatCards} {laneResolver} onSelect={handleSelect} onMove={handleMove} />
+      <Board
+        lanes={board.lanes}
+        cards={flatCards}
+        {laneResolver}
+        onSelect={handleSelect}
+        onMove={snapshotOnly || !board.hydrated ? undefined : handleMove}
+      />
     </div>
   {/if}
 </div>
@@ -161,7 +141,14 @@
 {/if}
 
 {#if drawerTask}
-  <DetailDrawer task={drawerTask} onClose={closeDrawer} />
+  {#if snapshotOnly}
+    <Modal open title={drawerTask.id} onclose={closeDrawer}>
+      <IdentitySection task={drawerTask} onClose={closeDrawer} />
+      <p>{drawerTask.description}</p>
+    </Modal>
+  {:else}
+    <DetailDrawer task={drawerTask} onClose={closeDrawer} />
+  {/if}
 {/if}
 
 <style>

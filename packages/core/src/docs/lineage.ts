@@ -24,7 +24,7 @@ import {
   conduitAttachments,
   conduitAttachmentVersions,
 } from '../store/schema/cleo-project/conduit.js';
-import { getDb } from '../store/sqlite.js';
+import { getDb, type NodeSQLiteDatabase } from '../store/sqlite.js';
 import { attachmentRefs, attachments } from '../store/tasks-schema.js';
 import type { DocRef } from './slug-rename.js';
 
@@ -114,6 +114,28 @@ async function predecessorsOf(
   return [...out].sort();
 }
 
+async function resolveCurrentDoc(projectRoot: string | NodeSQLiteDatabase, slug: string) {
+  // T14288: slug (live or an alias) → the doc's identity → its head and metadata.
+  const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
+  const ref = await resolveDocRef(projectRoot, slug);
+  if (!ref) return null;
+  const links = await supersessionSlugs(projectRoot, ref);
+
+  // Walk superseded_by to the doc that is current now.
+  let current = ref;
+  let next = links.supersededBy;
+  const seen = new Set<string>([ref.slug]);
+  for (let hop = 0; next && !seen.has(next) && hop < DOC_LINEAGE_MAX_HOPS; hop += 1) {
+    seen.add(next);
+    const hit = await resolveDocRef(projectRoot, next);
+    if (!hit) break;
+    current = hit;
+    next = (await supersessionSlugs(projectRoot, hit)).supersededBy;
+  }
+
+  return { ref, links, current };
+}
+
 /**
  * Read a doc's lineage by slug.
  *
@@ -126,25 +148,10 @@ export async function readDocLineage(
   slug: string,
 ): Promise<DocsLineage | null> {
   const db = await getDb(projectRoot);
-  // T14288: slug (live or an alias) → the doc's identity → its head and metadata.
-  const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
-  const ref = await resolveDocRef(projectRoot, slug);
-  if (!ref) return null;
+  const resolved = await resolveCurrentDoc(db, slug);
+  if (!resolved) return null;
+  const { ref, links, current } = resolved;
   const row = ref.ownRow;
-  const links = await supersessionSlugs(projectRoot, ref);
-
-  // Walk superseded_by to the doc that is current now.
-  let currentSlug = ref.slug;
-  let next = links.supersededBy;
-  const seen = new Set<string>([ref.slug]);
-  for (let hop = 0; next && !seen.has(next) && hop < DOC_LINEAGE_MAX_HOPS; hop += 1) {
-    seen.add(next);
-    const hit = await resolveDocRef(projectRoot, next);
-    if (!hit) break;
-    currentSlug = hit.slug;
-    next = (await supersessionSlugs(projectRoot, hit)).supersededBy;
-  }
-
   const owners = await db
     .select({ ownerType: attachmentRefs.ownerType, ownerId: attachmentRefs.ownerId })
     .from(attachmentRefs)
@@ -160,7 +167,7 @@ export async function readDocLineage(
     supersedes: links.supersedes,
     supersededBy: links.supersededBy,
     predecessors: await predecessorsOf(projectRoot, ref, links.supersedes),
-    currentSlug,
+    currentSlug: current.slug,
     servesTasks: [...servesTasks].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))),
   };
 }
@@ -275,13 +282,10 @@ const DOC_RRF_K = 60;
  * the index is stale. Restored stores can have only the verified blob copy.
  * @internal
  */
-export async function namedTextDoc(root: string, query: string) {
+export async function namedTextDoc(root: string, query: string, snapshot?: NodeSQLiteDatabase) {
   const name = query.trim();
   if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) return null;
-  const lineage = await readDocLineage(root, name);
-  if (!lineage) return null;
-  const { resolveDocRef } = await import('./slug-rename.js');
-  const ref = await resolveDocRef(root, lineage.currentSlug, { quiet: true });
+  const ref = (await resolveCurrentDoc(snapshot ?? root, name))?.current;
   if (!ref || (ref.meta.lifecycleStatus ?? ref.ownRow.lifecycleStatus) === 'superseded')
     return null;
   const { isTextAttachment } = await import('./docs-fts.js');

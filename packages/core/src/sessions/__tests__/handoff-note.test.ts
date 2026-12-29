@@ -145,4 +145,54 @@ describe('handoff-note leaf helpers (T15739)', () => {
     expect(newestLeadHandoff('T2', [valid])).toBeNull();
     expect(newestLeadHandoff('T1', [valid, retired])).toBeNull();
   });
+
+  // V: the verified lead. N: known not the lead. U: nobody could say. O: from before classes. R: retired.
+  it.each([
+    ['V', { by: 1 }],
+    ['VN', { by: 1, beside: 2 }],
+    ['VNN', { by: 1, beside: 3 }],
+    ['VNV', { by: 3 }],
+    ['VU', { by: 2, verified: 1 }],
+    ['VUU', { by: 3, verified: 1 }],
+    ['VUN', { by: 2, beside: 3, verified: 1 }],
+    ['VNU', { by: 3, verified: 1 }],
+    ['VUV', { by: 3 }],
+    ['VO', { by: 1, beside: 2 }],
+    ['O', { by: 1 }],
+    ['OO', { by: 2 }],
+    ['N', { by: 1 }],
+    ['NN', { by: 2 }],
+    ['NU', { by: 2 }],
+    ['UN', { by: 1, beside: 2 }],
+    ['VRN', { by: 3 }],
+    ['VNR', null],
+  ])('follows one handoff of %s and names the others (T16164)', (saves, expected) => {
+    const notes = [...saves].map((kind, i) =>
+      JSON.stringify({
+        leadHandoff:
+          kind === 'R'
+            ? null
+            : {
+                sourceTaskIds: ['T1', 'T2'],
+                prNumber: 1,
+                revisionSha: HEAD_SHA,
+                receiptId: 'r-1',
+                blockers: [],
+                savedNextAction: `Action ${i + 1}`,
+              },
+        ...(kind === 'N' && { seat: 'beside', unverified: true }),
+        ...(kind === 'U' && { seat: 'provisional', unverified: true }),
+        ...(kind === 'O' && { unverified: true }),
+      }),
+    );
+    const found = newestLeadHandoff('T1', notes);
+    expect(
+      found && {
+        by: found.noteNumber,
+        ...(found.newer && { beside: found.newer.noteNumber }),
+        ...(found.lastVerified && { verified: found.lastVerified.noteNumber }),
+      },
+    ).toEqual(expected);
+    if (found) expect(!!found.unverified).toBe(saves[found.noteNumber - 1] !== 'V');
+  });
 });

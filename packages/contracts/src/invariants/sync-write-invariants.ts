@@ -672,6 +672,7 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     // T13405: the counter-key re-mint after a uid collision renames these too.
     tables: [
       'tasks_tasks',
+      'tasks_task_acceptance_criteria',
       'tasks_sessions',
       'brain_decisions',
       'brain_sticky_notes',

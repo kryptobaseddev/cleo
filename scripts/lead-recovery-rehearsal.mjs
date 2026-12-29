@@ -38,7 +38,11 @@ import {
   hasSessionStop,
   savedReceipt,
 } from './lib/lead-fixture.mjs';
-import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
+import {
+  allowSandboxStores,
+  sandboxEnvironment,
+  waitForSandboxProcesses,
+} from './lib/sandbox-env.mjs';
 import { snapshotStore } from './release-mac-smoke.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -90,7 +94,7 @@ function environment(base, project) {
     CLEO_STEWARD_UNIT_DISABLE: '1',
     CLEO_DAEMON_DISABLE: '1',
     CLEO_WARM: '0',
-    CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+    ...allowSandboxStores({ ...env, CLEO_DIR: join(project, '.cleo') }),
     GIT_CONFIG_NOSYSTEM: '1',
   };
 }
@@ -3356,6 +3360,8 @@ async function movedLane(root) {
 const controls = {
   'missing-question': {
     check: 'question',
+    // The owner's answer also outdates the action saved before it (T16089).
+    also: 'receipt',
     apply: ({ run, key }) =>
       run([
         ...['ask', 'answer', key.question.decisionId],
@@ -3390,6 +3396,8 @@ const controls = {
   },
   'missing-action': {
     check: 'receipt',
+    // The answer above outdated the saved action. Save it again, so this change is what loses it.
+    restore: ({ env, key }) => checkpoint(env, key, key.action),
     apply: ({ env, key }) => checkpoint(env, key, 'Inspect something else on PR #3335'),
   },
   'missing-task': { check: 'taskStatus', apply: ({ run }) => run(['stop']) },
@@ -3450,8 +3458,8 @@ const controls = {
 };
 
 /**
- * Apply each control to one seeded project and score it again. The check has to be
- * true right before the change and false right after it.
+ * Apply each control to one seeded project and score it again. The check, and the one it
+ * names in `also`, has to be true right before the change and false right after it.
  */
 async function controlLane(root, names) {
   return inLane(root, 'controls', async ({ project, id, owned, agent }) => {
@@ -3466,10 +3474,10 @@ async function controlLane(root, names) {
     const rows = [];
     let current = await look();
     for (const name of names) {
-      const { check, apply, restore } = controls[name];
+      const { check, also = check, apply, restore } = controls[name];
       const context = { env, run, key, agent, project, id };
       if (restore) {
-        restore(context);
+        await restore(context);
         current = await look();
       }
       const before = current.checks;
@@ -3479,7 +3487,7 @@ async function controlLane(root, names) {
         mode: 'control:' + name,
         check,
         checks: current.checks,
-        red: before[check] === true && current.checks[check] === false,
+        red: [check, also].every((fact) => before[fact] === true && current.checks[fact] === false),
       });
     }
     return rows;

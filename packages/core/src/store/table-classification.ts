@@ -2652,6 +2652,11 @@ export interface FileStateKeyRule {
  *   signal travels with those rows (T13677); the `sync.*` flags,
  *   `min_writer_version` (it follows the capture flag), replica seqs and
  *   sealer counters are this machine's.
+ * - `tasks_schema_meta`, `brain_schema_meta`: the twin-collapse keys
+ *   (`twin_collapse*`) say which bare rows were merged into their twins and
+ *   which release froze them, and the freeze guards carry that release. Without
+ *   them a restore refuses its own intact guards, and a reopened store merges
+ *   the frozen history over the current rows again (T16056).
  *
  * Every table here is classified `local-only` (asserted by the classification
  * tests), so none of it syncs or is hashed by the manifest.
@@ -2663,6 +2668,8 @@ export const FILE_STATE_KEYS: Readonly<
   Record<TableScope, Readonly<Record<string, FileStateKeyRule>>>
 > = {
   project: {
+    tasks_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
+    brain_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
     tasks_row_identity_meta: {
       exact: ['row_identity_recipe', 'row_identity_synced', 'audit_secret_scrub_v1'],
       prefixes: ['timestamp_canon_'],

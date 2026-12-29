@@ -1322,3 +1322,63 @@ export function rowIdentityColumns(scope: TableScope, table: string): string[] {
     ...(spec.storedRefUids ?? []).map((ref) => ref.column),
   ];
 }
+
+/** A table whose local key is a counter display id. */
+export interface DisplayKeyTable {
+  /** The key column. */
+  readonly column: string;
+  /** Prefix of the counter (`T`, `D`, `SN-`). */
+  readonly prefix: string;
+  /** Minimum digits (zero-padded). */
+  readonly width: number;
+}
+
+/** Tables whose key the origin re-mints (T13405). */
+export const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
+  tasks_tasks: { column: 'id', prefix: 'T', width: 3 },
+  brain_decisions: { column: 'id', prefix: 'D', width: 3 },
+  brain_sticky_notes: { column: 'id', prefix: 'SN-', width: 3 },
+};
+
+/**
+ * What an own row carries behind its number while a row that won the number
+ * holds it (T16060): `T005~held`. It lasts from the apply that places the row
+ * to the re-mint right after it, or to a later sync when that one is cut off.
+ */
+export const HELD_KEY_SUFFIX = '~held';
+
+/** The table whose rows hold a place, unique per task. */
+export const CRITERIA = 'tasks_task_acceptance_criteria';
+
+/** Parked ordinals of one place are this far apart; no task has as many criteria. */
+export const PARK_STEP = 1_000_000;
+
+/**
+ * The place a criterion's stored or sealed ordinal stands for (T16060).
+ *
+ * `UNIQUE(task_id, ordinal)` gives a place to one criterion, but two devices
+ * can give it to two while offline. A place is therefore never a reason to
+ * refuse or hold a write. The merge knows the place the newest write gave each
+ * criterion; the store shows it there, or parks it off the list while a
+ * criterion with a better claim has that place. A parked ordinal is negative
+ * and still tells the place, so which criterion is shown where depends only on
+ * the merged rows, never on the order they came in. The device that finds one
+ * parked then writes it a free place.
+ *
+ * @param ordinal - The ordinal.
+ * @returns The place.
+ */
+export function placeOf(ordinal: number): number {
+  return ordinal < 0 ? -ordinal % PARK_STEP : ordinal;
+}
+
+/**
+ * The counter display-key column of `table`, or null when its key is not a
+ * counter (T13405).
+ *
+ * @param table - A sync-set table.
+ * @returns The key column, or null.
+ */
+export function displayKeyColumn(table: string): string | null {
+  return DISPLAY_KEYS[table]?.column ?? null;
+}

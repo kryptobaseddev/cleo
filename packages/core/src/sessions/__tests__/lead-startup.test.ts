@@ -148,6 +148,37 @@ describe('lead startup host', () => {
     expect(JSON.stringify(refused)).not.toContain('private');
   });
 
+  it('T16089 keeps what changed since the save but never an arbitrary command', async () => {
+    const row = { id: 'D2', supersededBy: 'D3', read: 'cleo memory decision-get D3' };
+    const changedSinceSave = { count: 1, items: [row] };
+    const read = () => createLeadStartup(async () => ok({ ...full, changedSinceSave }))(project);
+    expect((await read()).board).toMatchObject({ changedSinceSave });
+    row.read = 'cleo memory decision-get D3 && private';
+    const refused = await read();
+    expect(refused.incomplete).toContain('decision changes');
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
+
+  it('T16164 keeps the saves named beside the handoff but never an arbitrary command', async () => {
+    const named = (n: number) => ({
+      author: 'lead (ses_1)',
+      at: '2026-12-28T00:25:35.000Z',
+      text: 'Merge #81',
+      read: `cleo show T1 --recent-notes 1 --before-note ${n} --field /data/task/notePage`,
+    });
+    const labels = {
+      unverified: true,
+      lastVerified: { ...named(1), blockers: 15, firstBlockers: ['B01'] },
+      unverifiedSave: named(3),
+    };
+    const read = () => createLeadStartup(async () => ok({ ...full, ...labels }))(project);
+    expect((await read()).board).toMatchObject(labels);
+    labels.unverifiedSave.read += ' && private';
+    const refused = await read();
+    expect(refused.board).toMatchObject({ lastVerified: labels.lastVerified, roots: full.roots });
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
+
   it('T15763 retains local counts on a verified cursor and discards them on replacement', async () => {
     const read = vi
       .fn()
