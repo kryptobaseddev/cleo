@@ -210,6 +210,8 @@ crates/cant-napi/*.node
 # packages/*/dev, packages/*/scenarios). T11484: the bare `tools/` pattern was
 # silently ignoring new files under packages/contracts/src/tools/.
 /.bg-shell/
+# scripts/remote/run results
+/.cleo-remote/
 /.tmp-dashboard-test/
 /T9220/
 /tasks-batch-T10400.json
