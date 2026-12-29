@@ -25,6 +25,7 @@ import type { CaptureTableDef } from '../capture.js';
 import { clearFieldLeaves, restoreFieldState } from '../field-leave.js';
 import { parseHlc } from '../hlc.js';
 import { mergeGroupsOf } from '../merge/rules.js';
+import { syncCatalogTable } from '../merge/sync-catalog.js';
 import type { FieldState } from '../merge/types.js';
 import { readRowMetaFull } from '../row-meta.js';
 import { canonicalJson } from '../sealer-values.js';
@@ -45,10 +46,12 @@ import {
 } from './applier.js';
 import { resolveRef } from './refs.js';
 
-/** Why a server row is kept aside. The first two are in the store as far as they can be. */
+/** Why a server row is kept aside. The first three are in the store as far as they can be. */
 export type AsideReason =
   /** It names a row that is not here. */
   | 'reference-missing'
+  /** It names a row of a personal stream that is not here: expected, that person's row is not sent to others. */
+  | 'reference-not-visible'
   /** It has a column this version does not know. */
   | 'unknown-column'
   | 'unknown-table'
@@ -94,6 +97,11 @@ interface ServerRow {
   readonly def: CaptureTableDef;
   readonly uid: string;
 }
+
+/** Whether a reference leads from a shared table of a project to a personal one. */
+const namesPersonal = (table: string, target: string): boolean =>
+  syncCatalogTable('project', table)?.class === 'portable-project' &&
+  syncCatalogTable('project', target)?.class === 'portable-personal';
 
 const same = (a: unknown, b: unknown): boolean =>
   canonicalJson(a ?? null) === canonicalJson(b ?? null);
@@ -215,7 +223,7 @@ class Pass {
     readonly now: Readonly<Record<string, FieldState>> | null;
     readonly next: Record<string, FieldState>;
     readonly refKeys: Map<string, LedgerWireValue>;
-    readonly missing: boolean;
+    readonly missing: 'reference-missing' | 'reference-not-visible' | null;
     readonly unknown: boolean;
   } {
     const { def, row, uid } = r;
@@ -226,7 +234,7 @@ class Pass {
     const before = this.o.before(def.table, uid);
     const next: Record<string, FieldState> = {};
     const refKeys = new Map<string, LedgerWireValue>();
-    let missing = false;
+    let missing: 'reference-missing' | 'reference-not-visible' | null = null;
     let unknown = false;
     for (const [col, sent] of Object.entries(row.data)) {
       if (own.has(col)) continue;
@@ -247,7 +255,8 @@ class Pass {
           refKeys.set(col, ref.key);
           value = ref.uid;
         } else {
-          missing = true;
+          if (!namesPersonal(def.table, target.table)) missing = 'reference-missing';
+          else missing ??= 'reference-not-visible';
           value = null;
         }
       }
@@ -286,11 +295,7 @@ class Pass {
       this.aside.set(key, 'refused: it has no birth fingerprint');
       return false;
     }
-    const partly: AsideReason | null = unknown
-      ? 'unknown-column'
-      : missing
-        ? 'reference-missing'
-        : null;
+    const partly: AsideReason | null = unknown ? 'unknown-column' : missing;
     const differs = (col: string): boolean => !same(now?.[col]?.value, next[col]?.value);
     // A group is captured whole, so it is written whole: a part of it would be sealed as an own change.
     const groups = mergeGroupsOf(table, Object.keys(next));
