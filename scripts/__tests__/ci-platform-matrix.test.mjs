@@ -137,6 +137,28 @@ describe('detectDarwin', () => {
     expect(detectDarwin(['packages/core/src/darwinism.ts'], '').darwin).toBe(false);
   });
 
+  it('a benchmark or its test is not darwin-specific, any other script is (T16399)', () => {
+    const patch = (file) =>
+      `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+const os = process.platform;\n`;
+    for (const file of [
+      'scripts/bench/akb-read.mjs',
+      'scripts/__tests__/agentmbx-ab.test.mjs',
+      'scripts/__tests__/akb-reference.test.mjs',
+      'scripts/__tests__/brain-recall-bench.test.mjs',
+      'scripts/__tests__/scorecard.test.mjs',
+    ]) {
+      expect(detectDarwin([file], patch(file)).darwin, file).toBe(false);
+      const both = patch(file) + patch('scripts/ci-duration-shards.mjs');
+      expect(detectDarwin([file], both).darwin, file).toBe(true);
+    }
+    for (const other of [
+      'scripts/__tests__/agentmbx-rpc-daemon.test.mjs',
+      'scripts/__tests__/ci-platform-matrix.test.mjs',
+    ]) {
+      expect(detectDarwin([other], patch(other)).darwin, other).toBe(true);
+    }
+  });
+
   it('a changed line that adds or removes a platform check is darwin-specific', () => {
     const patch = (line) => `--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n${line}\n`;
     for (const line of [
@@ -357,10 +379,14 @@ describe('ci.yml wiring (T13143)', () => {
     expect(ci.jobs['unit-tests'].strategy.matrix.include).toBe(testMatrix);
   });
 
-  it('at most three macOS shards run at once, Linux shards without a limit (T16231)', () => {
+  it('at most three macOS shards run at once, Linux shards four at a time only on a PR of its own (T16231, T16399)', () => {
     const linux = ci.jobs['unit-tests'];
     const macos = ci.jobs['unit-tests-macos'];
-    expect(linux.strategy['max-parallel']).toBeUndefined();
+    const single =
+      "github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/')";
+    expect(linux.strategy['max-parallel']).toBe(`\${{ ${single} && 4 || 256 }}`);
+    // There the first failed shard stops the others; joint, release, nightly and rerun shards finish.
+    expect(linux.strategy['fail-fast']).toContain(`|| (${single} && github.run_attempt == '1')`);
     expect(macos.strategy).toEqual({
       'max-parallel': 3,
       // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
