@@ -24,6 +24,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import type {
+  AgentKind,
   CloudFleetAgent,
   CloudFleetHost,
   CloudFleetResult,
@@ -97,6 +98,8 @@ export interface MbxSendInput {
   needsReply?: boolean;
   /** Create the recipient's mailbox when it does not exist yet (`--new-mailbox`, CLI only). */
   newMailbox?: boolean;
+  /** What the created mailbox is; only for an AgentMBX that says it stores it (T16374). */
+  mailbox?: { kind: AgentKind; role: string; task: string };
   /** Signed task/v1 metadata; supported only by the in-process signed-node transport. */
   metadata?: { task: TaskV1Meta };
   /**
@@ -828,6 +831,16 @@ export function createAgentMbxClient(
           ...(input.needsReply ? ['--needs-reply'] : []),
           ...(input.idempotencyKey ? ['--idempotency-key', input.idempotencyKey] : []),
           ...(input.newMailbox ? ['--new-mailbox'] : []),
+          ...(input.mailbox
+            ? [
+                '--mailbox-kind',
+                input.mailbox.kind,
+                '--mailbox-role',
+                input.mailbox.role,
+                '--mailbox-task',
+                input.mailbox.task,
+              ]
+            : []),
           ...sessionArgs(input.session),
           '--json',
         ],
@@ -1587,10 +1600,17 @@ export async function readMailboxState(
 
 /** The mailbox a worker is started with (T16360). */
 export interface WorkerMailbox {
-  /** Mailbox name; no mailbox of that name existed on this machine when it was planned. */
+  /**
+   * Mailbox name; no mailbox of that name existed on this machine when it was planned. A
+   * persistent role keeps its name, so its mailbox may exist (T16374).
+   */
   name: string;
   /** This machine's AgentMBX name, or `null` when AgentMBX does not say. */
   host: string | null;
+  /** This AgentMBX stores the kind, role and task of a mailbox. */
+  storesKind?: true;
+  /** Why a persistent role cannot use its mailbox now. */
+  taken?: string;
 }
 
 /** A name as the part of a mailbox name, without a leading or trailing hyphen. */
@@ -1608,15 +1628,18 @@ function mailboxPart(text: string): string {
  * cannot get an earlier worker's mail. Only when another project owns the name do six characters
  * of the project id follow the alias.
  *
+ * A persistent role is named `<project alias>-<role>` and keeps that mailbox and the mail in it
+ * from one start to the next; `taken` says when it cannot (T16374).
+ *
  * @param taskId - Task id.
- * @param project - Project root and its portable id, when it has one.
+ * @param project - Project root, its portable id when it has one, and the persistent role to name.
  * @param runner - Process runner (default {@link runAgentMbx}).
  * @returns The mailbox, or `null` when AgentMBX gives no complete list of names.
  * @task T16360
  */
 export async function planWorkerMailbox(
   taskId: string,
-  project: { root: string; id?: string },
+  project: { root: string; id?: string; role?: string },
   runner?: MbxRunner,
 ): Promise<WorkerMailbox | null> {
   const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
@@ -1629,12 +1652,18 @@ export async function planWorkerMailbox(
   const id = mailboxPart(
     project.id ?? createHash('sha256').update(project.root).digest('hex'),
   ).slice(0, 6);
+  const kinds = inventory?.['mailbox_kinds'];
+  const found = {
+    host: str(inventory, 'host') || null,
+    ...(Array.isArray(kinds) && kinds.includes('persistent') && kinds.includes('ephemeral')
+      ? { storesKind: true as const }
+      : {}),
+  };
   let mark = '';
   for (let n = 1; ; n += 1) {
-    const tail = `${mark}-${mailboxPart(taskId)}${n > 1 ? `-${n}` : ''}`;
+    const tail = `${mark}-${project.role ?? mailboxPart(taskId)}${n > 1 ? `-${n}` : ''}`;
     const name = `${alias.slice(0, Math.max(0, 40 - tail.length))}${tail}`;
-    if (!taken.has(name))
-      return MBX_NAME.test(name) ? { name, host: str(inventory, 'host') || null } : null;
+    if (!taken.has(name)) return MBX_NAME.test(name) ? { name, ...found } : null;
     const row = taken.get(name) ?? null;
     const projects = row?.['projects'];
     if (
@@ -1645,6 +1674,11 @@ export async function planWorkerMailbox(
     ) {
       mark = `-${id}`;
       n = 0;
+    } else if (project.role) {
+      if (str(row, 'role') === 'lead') return { name, ...found, taken: 'it is a lead mailbox' };
+      return row?.['claimable'] === true
+        ? { name, ...found }
+        : { name, ...found, taken: 'another session holds it' };
     }
   }
 }
@@ -1696,6 +1730,8 @@ export interface WorkerMailStart {
   leadMailbox?: string | null;
   /** One key per dispatch: a repeated send opens no second mailbox and sends no second message. */
   key: string;
+  /** The persistent role started, when it is one (T16374). */
+  role?: string;
 }
 
 /**
@@ -1732,6 +1768,13 @@ export async function workerMailReport(
           reach: `No mail reaches the worker; ${note}`,
         };
   }
+  const kindNote = mailbox.storesKind
+    ? {}
+    : {
+        kindNote:
+          'This AgentMBX does not store the kind, role and task of a mailbox yet; CLEO keeps them on the worker record.',
+      };
+  const owner = start.role ? `belongs to the role ${start.role}; you hold it` : 'is yours';
   let refusal = 'No live lead mailbox is known, so no start message was sent.';
   if (leadMailbox) {
     try {
@@ -1741,8 +1784,17 @@ export async function workerMailReport(
           as: leadMailbox,
           to: mailbox.name,
           subject: `${taskId}: your mailbox`,
-          body: `This mailbox is yours while you work on ${taskId}. Your task is in your start text. Send questions and blockers to ${leadMailbox}.`,
+          body: `This mailbox ${owner} while you work on ${taskId}. Your task is in your start text. Send questions and blockers to ${leadMailbox}.`,
           newMailbox: true,
+          ...(mailbox.storesKind
+            ? {
+                mailbox: {
+                  kind: start.role ? ('persistent' as const) : ('ephemeral' as const),
+                  role: start.role ?? 'worker',
+                  task: taskId,
+                },
+              }
+            : {}),
           idempotencyKey: start.key,
         },
         retry,
@@ -1754,6 +1806,7 @@ export async function workerMailReport(
           state: 'registered_unclaimed',
           reason: 'Registered, not claimed yet: the worker claims this mailbox when it starts.',
           reach: `Send to ${address}. The worker reads it once it has claimed the mailbox.`,
+          ...kindNote,
         };
       }
       refusal = `AgentMBX did not confirm the start message: ${outcome.warning}`;
@@ -1766,6 +1819,7 @@ export async function workerMailReport(
     state: 'not_registered',
     reason: refusal,
     reach: `The worker is told to claim ${mailbox.name}, which takes mail once it has. Until then ${note}`,
+    ...kindNote,
   };
 }
 

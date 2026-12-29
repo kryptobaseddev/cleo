@@ -158,7 +158,8 @@ const statusCommand = defineCommand({
   args: {
     epicId: {
       type: 'positional',
-      description: 'Epic ID to scope status to (omit for overall project)',
+      description:
+        'Epic ID to scope status to (omit for overall project); a task ID lists every worker of that task, finished ones included',
       required: false,
     },
     epic: {
@@ -824,6 +825,12 @@ const spawnExecuteCommand = defineCommand({
       type: 'string',
       description: 'Route worker reports to this verified, held AgentMBX mailbox.',
     },
+    role: {
+      type: 'string',
+      description:
+        'T16374: start a persistent agent under this role name, with a mailbox it keeps, instead of a ' +
+        'worker named after the task. Leads and orchestrators only; it changes no permission.',
+    },
     adapter: {
       type: 'string',
       description: 'Explicit harness (default: verified Orca rotation, otherwise native selection)',
@@ -862,6 +869,7 @@ const spawnExecuteCommand = defineCommand({
         taskId: args.taskId,
         ...(args.adapter !== undefined ? { adapterId: args.adapter } : {}),
         ...(args['lead-mbx'] !== undefined ? { leadMbx: args['lead-mbx'] } : {}),
+        ...(args.role !== undefined ? { role: args.role } : {}),
         ...(args.base !== undefined ? { baseRef: args.base } : {}),
         ...(args.override === true
           ? {

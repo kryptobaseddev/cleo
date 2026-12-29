@@ -163,7 +163,9 @@ Commands the allow-list does not hold (for example `cleo manifest append`)
 are out of reach: put that content in your returned contract instead.
 
 Scope status with `cleo orchestrate status <epicId>` (or `--epic <epicId>`);
-omit the epic for overall project status. File each finding through the runner
+omit the epic for overall project status. A finished worker leaves that list: read it with
+`cleo orchestrate status <taskId>`. Your place among orchestrator, named roles and workers, and
+`--role`: `../ct-orchestrator/references/agent-hierarchy.md`. File each finding through the runner
 with `cleo add "Finding title" --type task --parent <epicId> --acceptance "AC1|AC2"`.
 Only task creation is allowed, with a required parent and acceptance criteria;
 the parent must be your epic or a task inside its subtree (`--parent none` and

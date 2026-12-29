@@ -40,7 +40,7 @@ function noticeBody(record: WorkerRecord): string {
   return [
     `The worker of ${record.taskId} has ended: ${record.result?.status}.`,
     ...lines,
-    `Stored under ${record.recordId}: cleo orchestrate status`,
+    `Stored under ${record.recordId}: cleo orchestrate status ${record.taskId}`,
   ].join('\n');
 }
 

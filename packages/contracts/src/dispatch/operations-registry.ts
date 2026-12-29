@@ -5082,6 +5082,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Verified AgentMBX mailbox for worker reports',
       },
       {
+        name: 'role',
+        type: 'string',
+        required: false,
+        description:
+          'T16374: start a persistent agent under this role name instead of a worker named after the task; leads and orchestrators only',
+      },
+      {
         name: 'baseRef',
         type: 'string',
         required: false,

@@ -359,6 +359,8 @@ export interface BuildSpawnPromptInput {
    * one (T16360). Every tier names it, so the agent holds the mailbox its lead writes to.
    */
   workerMailbox?: string;
+  /** Persistent role the agent was started as, named in its claim (T16374). */
+  persistentRole?: string;
   /**
    * Whether `orchestrate.leadWorker.v1` is on. With it on and a
    * {@link leadMailbox} known, a tier-0 prompt (which has no Agent
@@ -1723,6 +1725,7 @@ function buildDashboardContextBlock(summary: string): string {
  * @param taskId - Task the spawned agent works on, cited in every message.
  * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
  * @param workerMailbox - Mailbox this agent claims, when spawn named one (T16360).
+ * @param persistentRole - Role it was started as, when it is a persistent one (T16374).
  * @returns Markdown section ready to concatenate into the spawn prompt.
  * @task T13943
  */
@@ -1730,9 +1733,10 @@ function buildAgentCoordinationBlock(
   taskId: string,
   leadMailbox?: string,
   workerMailbox?: string,
+  persistentRole?: string,
 ): string {
   const identity = workerMailbox
-    ? `1. ${buildClaimMailboxLine(workerMailbox)} Claude Code Agent-tool subagents share their parent session's identity.`
+    ? `1. ${buildClaimMailboxLine(workerMailbox, persistentRole)} Claude Code Agent-tool subagents share their parent session's identity.`
     : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
     ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
@@ -1755,11 +1759,12 @@ function buildAgentCoordinationBlock(
  * Build the line that tells a worker to claim the mailbox spawn named for it.
  *
  * @param workerMailbox - The mailbox name.
+ * @param role - The mailbox role: a persistent role, else `worker`.
  * @returns A single Markdown line.
  * @task T16360
  */
-function buildClaimMailboxLine(workerMailbox: string): string {
-  return `Identity first: \`mbx_whoami\`. If it shows no identity, claim exactly \`${workerMailbox}\` before any other mbx tool: \`mbx_identity {"action":"claim","name":"${workerMailbox}","role":"worker"}\`. Mail for you goes to that name.`;
+function buildClaimMailboxLine(workerMailbox: string, role = 'worker'): string {
+  return `Identity first: \`mbx_whoami\`. If it shows no identity, claim exactly \`${workerMailbox}\` before any other mbx tool: \`mbx_identity {"action":"claim","name":"${workerMailbox}","role":"${role}"}\`. Mail for you goes to that name.`;
 }
 
 /**
@@ -1979,13 +1984,18 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   }
   // T16360 — tier 0 has no Agent Coordination section, but its worker has a mailbox to claim.
   if (tier === 0 && input.workerMailbox) {
-    authoredSections.push(buildClaimMailboxLine(input.workerMailbox));
+    authoredSections.push(buildClaimMailboxLine(input.workerMailbox, input.persistentRole));
   }
   // Agent Coordination (T13943, D11172) — tier 1/2 agents coordinate over
   // AgentMBX; the CONDUIT subscription block it replaces could not run.
   if (tier >= 1) {
     authoredSections.push(
-      buildAgentCoordinationBlock(taskId, input.leadMailbox, input.workerMailbox),
+      buildAgentCoordinationBlock(
+        taskId,
+        input.leadMailbox,
+        input.workerMailbox,
+        input.persistentRole,
+      ),
     );
   } else if ((input.leadWorkerV1 || input.explicitLeadMailbox) && input.leadMailbox) {
     // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.

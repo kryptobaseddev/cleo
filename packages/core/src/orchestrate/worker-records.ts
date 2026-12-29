@@ -34,7 +34,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import type { AgentSuiteOwnership, TaskClaim, TaskStatus, WorkerReport } from '@cleocode/contracts';
+import type {
+  AgentKind,
+  AgentSuiteOwnership,
+  TaskClaim,
+  TaskStatus,
+  WorkerReport,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   type OrcaAttempt,
@@ -152,6 +158,10 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   leadMailbox: string | null;
   /** The worker's own AgentMBX mailbox, when its spawn named one (T16364). */
   mailbox?: string | null;
+  /** `persistent` for a named role, else `ephemeral`; never read to decide a permission (T16374). */
+  kind: AgentKind;
+  /** The role name, or `worker` for a worker named after its task. */
+  role: string;
   /** What became of that mailbox after the worker stopped. */
   mailboxEnd?: WorkerMailboxEnd;
   /** Whether the lead was told about the end. */
@@ -176,19 +186,22 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   report?: OrcaWorkerReport;
 }
 
-/** Input for {@link recordWorker}: a {@link WorkerRecord} before it is stored. */
-export type NewWorkerRecord = Omit<
-  WorkerRecord,
-  | 'recordId'
-  | 'startedAt'
-  | 'lastHeartbeat'
-  | 'stoppedAt'
-  | 'report'
-  | 'exitStatus'
-  | 'result'
-  | 'mailboxEnd'
-  | keyof OrcaWorkerSettlement
->;
+/** Input for {@link recordWorker}: a {@link WorkerRecord} before it is stored; no kind means ephemeral. */
+export type NewWorkerRecord = Partial<Pick<WorkerRecord, 'kind' | 'role'>> &
+  Omit<
+    WorkerRecord,
+    | 'kind'
+    | 'role'
+    | 'recordId'
+    | 'startedAt'
+    | 'lastHeartbeat'
+    | 'stoppedAt'
+    | 'report'
+    | 'exitStatus'
+    | 'result'
+    | 'mailboxEnd'
+    | keyof OrcaWorkerSettlement
+  >;
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
 interface WorkerMetadata extends OrcaWorkerSettlement {
@@ -201,6 +214,8 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   worktree: string;
   leadMailbox?: string | null;
   mailbox?: string | null;
+  /** The role of a persistent agent; absent for an ephemeral one. */
+  persistentRole?: string;
   mailboxEnd?: WorkerMailboxEnd;
   leadNotice?: WorkerNotice;
   /** The worker's session was dealt with after its stop ({@link endWorkerSession}). */
@@ -312,6 +327,8 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     worktree: meta.worktree,
     leadMailbox: meta.leadMailbox ?? null,
     ...(meta.mailbox ? { mailbox: meta.mailbox } : {}),
+    kind: meta.persistentRole ? 'persistent' : 'ephemeral',
+    role: meta.persistentRole ?? 'worker',
     ...(meta.mailboxEnd ? { mailboxEnd: meta.mailboxEnd } : {}),
     ...(meta.leadNotice ? { leadNotice: meta.leadNotice } : {}),
     ...(meta.sessionHandled ? { sessionHandled: true } : {}),
@@ -370,6 +387,7 @@ export async function recordWorker(
     worktree: worker.worktree,
     leadMailbox: worker.leadMailbox,
     ...(worker.mailbox ? { mailbox: worker.mailbox } : {}),
+    ...(worker.kind === 'persistent' && worker.role ? { persistentRole: worker.role } : {}),
     ...(worker.execution ? { execution: orcaAttemptSchema.parse(worker.execution) } : {}),
   };
   if (
@@ -1626,6 +1644,29 @@ export function isWorkerNoticeOpen(record: WorkerRecord): boolean {
   if (record.retiredAt || record.report) return false;
   const notice = record.leadNotice;
   return !notice || (notice.state === 'unconfirmed' && notice.checks < WORKER_END_CHECKS);
+}
+
+/**
+ * Whether a worker belongs in the current lists (T16374): it runs, CLEO is still handling its end,
+ * or it is the last run of a persistent role. Any other one is found by its task.
+ *
+ * @param record - The worker.
+ * @param all - Every record of the project.
+ * @returns `true` when the worker is listed without asking for its task.
+ * @task T16374
+ */
+export function isListedWorker(record: WorkerRecord, all: readonly WorkerRecord[]): boolean {
+  if (record.stoppedAt === null || isCurrentOrcaWorker(record)) return true;
+  if (isWorkerNoticeOpen(record) || isWorkerMailboxOpen(record)) return true;
+  return (
+    record.kind === 'persistent' &&
+    !all.some(
+      (other) =>
+        other.kind === 'persistent' &&
+        other.role === record.role &&
+        other.startedAt > record.startedAt,
+    )
+  );
 }
 
 /**

@@ -1006,7 +1006,18 @@ export interface WorkerMailReport {
   readonly reason: string;
   /** How to reach the worker now. */
   readonly reach: string;
+  /** Set when this machine's AgentMBX is too old to keep the kind, role and task (T16374). */
+  readonly kindNote?: string;
 }
+
+/**
+ * How long an agent is meant to live. `persistent`: a lead or a named role that is started again
+ * under the same name. `ephemeral`: a worker started for one task, gone from the current lists
+ * once it has ended. It says nothing about what the agent may do.
+ *
+ * @task T16374
+ */
+export type AgentKind = 'persistent' | 'ephemeral';
 
 /**
  * Tool policy applied to a lead spawn under the lead/worker split.
@@ -1192,6 +1203,7 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
       flags: {
         '--base': 'value',
         '--lead-mbx': 'value',
+        '--role': 'value',
         '--adapter': 'value',
         '--override': 'boolean',
         '--override-reason': 'value',

@@ -741,6 +741,27 @@ describe('worker start receipt and full lead address (T16360)', () => {
     expect(await plan(names({ state: 'held' }))).toBeNull();
   });
 
+  it('keeps the mailbox of a persistent role, unless it is held or a lead has it (T16374)', async () => {
+    const role = (...rows: object[]) =>
+      planWorkerMailbox('T454', { root, id: 'ab12cd34ef56', role: 'docs' }, names(...rows));
+    const name = 'fixture-app-docs';
+    expect(await role()).toEqual({ name, host: 'macbook' });
+    expect(await role({ name, projects: [root], claimable: true })).toEqual({
+      name,
+      host: 'macbook',
+    });
+    expect(await role({ name, projects: [root], claimable: false })).toMatchObject({
+      name,
+      taken: 'another session holds it',
+    });
+    expect(await role({ name, projects: [root], claimable: true, role: 'lead' })).toMatchObject({
+      taken: 'it is a lead mailbox',
+    });
+    expect((await role({ name, projects: ['/elsewhere/fixture-app'] }))?.name).toBe(
+      'fixture-app-ab12cd-docs',
+    );
+  });
+
   const start = {
     projectRoot: getProjectRoot(),
     mailbox: { name: 'fixture-app-t454', host: 'macbook' },
@@ -769,6 +790,56 @@ describe('worker start receipt and full lead address (T16360)', () => {
     ]);
     expect(sends[0]).toContain('--new-mailbox');
     expect(cli.calls.some((args) => args.includes('claim'))).toBe(false);
+  });
+
+  it('passes kind, role and task to an AgentMBX that stores them, and names an older one (T16374)', async () => {
+    const list: MbxRunner = async () => ({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        host: 'macbook',
+        identities: [],
+        mailbox_kinds: ['persistent', 'ephemeral'],
+      }),
+    });
+    const mailbox = await plan(list);
+    expect(mailbox?.storesKind).toBe(true);
+    const sent = async (over: object) => {
+      const cli = fakeCli();
+      const report = await workerMailReport(
+        'T454',
+        { ...start, ...over },
+        createAgentMbxClient(cli.runner),
+      );
+      const args = cli.calls.find(([verb]) => verb === 'send') ?? [];
+      const at = args.indexOf('--mailbox-kind');
+      return { report, kind: at < 0 ? null : args.slice(at, at + 6) };
+    };
+    const current = await sent({ mailbox });
+    expect(current.kind).toEqual([
+      '--mailbox-kind',
+      'ephemeral',
+      '--mailbox-role',
+      'worker',
+      '--mailbox-task',
+      'T454',
+    ]);
+    expect(current.report.kindNote).toBeUndefined();
+    expect((await sent({ mailbox, role: 'docs' })).kind).toEqual([
+      '--mailbox-kind',
+      'persistent',
+      '--mailbox-role',
+      'docs',
+      '--mailbox-task',
+      'T454',
+    ]);
+    const older = await sent({});
+    expect(older.kind).toBeNull();
+    expect(older.report).toMatchObject({
+      state: 'registered_unclaimed',
+      kindNote: expect.stringContaining('does not store'),
+    });
   });
 
   it('opens a new mailbox through the CLI, never through the daemon', async () => {
