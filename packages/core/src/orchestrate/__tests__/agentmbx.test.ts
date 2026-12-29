@@ -687,7 +687,10 @@ describe('worker start receipt and full lead address (T16360)', () => {
     ),
   });
 
-  it.each(['epic-lead', 'epic-lead@macbook'])('accepts %s and returns the bare name', async (to) => {
+  it.each([
+    'epic-lead',
+    'epic-lead@macbook',
+  ])('accepts %s and returns the bare name', async (to) => {
     const client = createAgentMbxClient(machine);
     expect(await resolveLeadMailbox(getProjectRoot(), to, client)).toBe('epic-lead');
   });
