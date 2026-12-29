@@ -19,7 +19,6 @@ import { CleoError } from '../errors.js';
 import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { assertOperationWriteFence } from './background-jobs.js';
-import { NEXT_DECISION_ID_SQL, rememberDeletedNumbers } from './gone-rows.js';
 import { getBrainDb } from './memory-sqlite.js';
 // TWIN COLLAPSE (T12535, slice 1): the sticky→tag junction reads and writes the
 // prefixed `brain_sticky_tags`, not the bare `sticky_tags` twin that
@@ -916,6 +915,7 @@ export class BrainDataAccessor {
     row: NewBrainDecisionRow,
     step?: DecisionWriteStep,
   ): Promise<BrainDecisionRow> {
+    const { NEXT_DECISION_ID_SQL } = await import('./gone-rows.js');
     const nextId = sql.raw(NEXT_DECISION_ID_SQL);
     const insert = this.db
       .insert(brainSchema.brainDecisions)
@@ -1591,6 +1591,7 @@ export class BrainDataAccessor {
     const nativeDb = this.db.$client;
     // @sync-invariant none:local-only a handle without its connection cannot write at all
     if (!nativeDb) throw new Error('deleteStickyNote: the brain handle has no connection');
+    const { rememberDeletedNumbers } = await import('./gone-rows.js');
     inSavepoint(nativeDb, 'sticky_delete', () => {
       rememberDeletedNumbers(nativeDb, 'brain_sticky_notes', [id]);
       this.db.delete(brainStickyTags).where(eq(brainStickyTags.stickyId, id)).run();
@@ -2213,6 +2214,7 @@ export async function addGlobalDecision(
   links: DecisionLinks = {},
   restate = false,
 ): Promise<string> {
+  const { NEXT_DECISION_ID_SQL } = await import('./gone-rows.js');
   // @sync-side-effect supersession.graph the decision and its supersession links commit in one capture frame
   return inGlobalCaptureFrame((db) => {
     // Before the insert, which could otherwise allocate the missing id.
