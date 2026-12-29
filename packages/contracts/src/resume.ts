@@ -580,7 +580,7 @@ export interface ResumeOrphanSession {
   closedAt: string;
   /** Open tasks it held that no session has claimed since: adopt them with {@link adopt}. */
   claims: string[];
-  /** What it was doing, derived from audit, claims, commits and PRs. */
+  /** What it was doing, derived from audit, claims, commits and PRs, or the steps its own end gave. */
   continuation: SessionContinuation | null;
   /** The one command that claims every task in {@link claims} for the caller. */
   adopt: string;
