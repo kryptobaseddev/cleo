@@ -376,6 +376,15 @@ describe('runUpgrade in a git checkout (T13489)', () => {
     expect(diff(before[0], snapshot(home))).toEqual([]);
     expect(diff(before[1], snapshot(project))).toEqual([]);
 
+    // An @ line counts only when the protocol is at its end: hub gone, hub without it, hub back.
+    const hub = join(home, '.agents', 'AGENTS.md');
+    rmSync(hub);
+    expect((await start()).missing).toEqual(['codex', 'claude-code']);
+    writeFileSync(hub, '# Owner hub rule\n');
+    expect((await start()).missing).toEqual(['codex', 'claude-code']);
+    writeFileSync(hub, USER_HUB);
+    expect((await start()).missing).toEqual(['codex']);
+
     // A file of the user's own without CLEO's text does not count; the text in the project does.
     writeFileSync(join(home, '.codex', 'AGENTS.md'), USER_GLOBAL_CODEX);
     expect((await start()).missing).toEqual(['codex']);

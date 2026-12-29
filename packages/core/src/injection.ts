@@ -20,7 +20,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { boundedExecOptions, findOnPath } from '@cleocode/paths';
 import { loadEsmSync } from './lib/load-esm-sync.js';
@@ -1139,15 +1139,9 @@ export interface RefreshStaleGlobalInstructionsOptions {
   force?: boolean;
 }
 
-/**
- * Whether `content`, read by a harness from `instructFile`, gives it the protocol:
- * as text, or for the readers of CLAUDE.md and GEMINI.md, which expand `@path`
- * lines, as a reference. No reader of AGENTS.md is known to expand them.
- */
-function carriesInstructions(content: string, instructFile: string): boolean {
-  if (new RegExp(CAAMP_SOURCE_STAMP_PATTERN_SOURCE, 'm').test(content)) return true;
-  return instructFile !== 'AGENTS.md' && /^@\S*(?:AGENTS|CLEO-INJECTION)\.md\s*$/m.test(content);
-}
+/** The protocol in a text: the stamp of its embedded file, or the note of a hub that holds it. */
+const PROTOCOL_TEXT =
+  /^<!-- (?:CAAMP:SOURCE \S*CLEO-INJECTION\.md [a-f0-9]{64} -->$|CLEO protocol embedded:)/m;
 
 /** Find the installed harnesses that neither their global file nor the project instructs. */
 async function harnessesWithoutInstructions(
@@ -1155,25 +1149,31 @@ async function harnessesWithoutInstructions(
   scan: GlobalInstructionStalenessReport,
   providers?: Provider[],
 ): Promise<string[]> {
-  const { getInstalledProviders, isHomeProject } = await import('@cleocode/caamp');
+  const { getInstalledProviders, isHomeProject, resolveInstructionDelivery } = await import(
+    '@cleocode/caamp'
+  );
   // A project in the home directory gets no instruction files (T13257).
   if (isHomeProject(projectRoot)) return [];
-  const reads = (path: string, instructFile: string): boolean => {
+  // The readers of CLAUDE.md and GEMINI.md expand `@path` lines, so there the
+  // lines are followed. No reader of AGENTS.md is known to expand them.
+  const reads = async (path: string, instructFile: string): Promise<boolean> => {
+    let text: string;
     try {
-      return carriesInstructions(readFileSync(path, 'utf-8'), instructFile);
+      text = await readFile(path, 'utf-8');
     } catch {
       return false;
     }
+    if (instructFile !== 'AGENTS.md')
+      text = (await resolveInstructionDelivery(text, dirname(path))).content;
+    return PROTOCOL_TEXT.test(text);
   };
-  return (providers ?? getInstalledProviders())
-    .filter(({ id, instructFile }) => {
-      const global = scan.files.find((file) => file.providers.includes(id));
-      return !(
-        (global && reads(global.path, instructFile)) ||
-        reads(join(projectRoot, instructFile), instructFile)
-      );
-    })
-    .map(({ id }) => id);
+  const missing: string[] = [];
+  for (const { id, instructFile } of providers ?? getInstalledProviders()) {
+    const global = scan.files.find((file) => file.providers.includes(id));
+    if (global && (await reads(global.path, instructFile))) continue;
+    if (!(await reads(join(projectRoot, instructFile), instructFile))) missing.push(id);
+  }
+  return missing;
 }
 
 /** Sentence naming the harnesses that get no instructions; names no command, since none helps yet (T16626). */
