@@ -41,7 +41,9 @@ import type {
   AkbExportOptions,
   AkbPilotEngine,
   AkbReader,
+  AkbRow,
   AkbStore,
+  AkbTables,
 } from '@cleocode/contracts/memory/akb-engine.js';
 
 /** Trusted pin, kept in code so that it cannot change together with the file. */
@@ -53,8 +55,18 @@ const FILE = fileURLToPath(new URL('../../../vendor/akb/engine-file.mjs', import
 /** The one folder that may hold AKB stores, under the CLEO home. */
 const STORES = 'akb-pilot';
 
+/** How many rows are held at once while a table is read. */
+const PAGE = 200;
+
+/** A query in an open transaction. */
+interface Sql {
+  all(sql: string, params?: Array<string | number>): Promise<AkbRow[]>;
+}
+
 /** A connection of the engine. */
 interface Driver {
+  /** One transaction. The engine's own reads wait until it is over. */
+  read<T>(use: (db: Sql) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -202,6 +214,21 @@ function guardUpdates(store: AkbStore, AkbError: VendoredEngine['AkbError']): Ak
   return store;
 }
 
+/**
+ * Whether a log beside an AKB file holds something. An immutable open does not see it,
+ * so the file alone is then not all there is. An empty log holds nothing to miss.
+ *
+ * @param file - The AKB file.
+ * @returns Whether to refuse the file.
+ * @example
+ * ```ts
+ * if (hasUnreadLog(file)) throw new Error('in use, or was not closed');
+ * ```
+ * @task T16300
+ */
+export const hasUnreadLog = (file: string): boolean =>
+  Boolean(lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size);
+
 /** The real path of a store that is safe to open. Changes nothing, but makes the folder for an export. */
 async function checkStore(path: string, forExport: boolean): Promise<string> {
   const [{ getCleoHome, getDefaultCleoHome }, { openCleoDbImmutable }] = await Promise.all([
@@ -217,9 +244,7 @@ async function checkStore(path: string, forExport: boolean): Promise<string> {
   }
   const { file, exists } = locateStore(home, path, forExport);
   if (exists) {
-    // An immutable open leaves no files behind, but does not see what is in a -wal.
-    // An empty one holds nothing to miss.
-    if (lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size) {
+    if (hasUnreadLog(file)) {
       throw new Error(
         `${file} was not opened: it is in use or was not closed, as ${file}-wal is not empty.`,
       );
@@ -256,11 +281,48 @@ async function attach(
   }
 }
 
+/** The tables that one transaction sees. AKB makes all of them with a rowid; one without is refused by SQLite. */
+function tablesOf(db: Sql): AkbTables {
+  const names = async (): Promise<string[]> => {
+    const found = await db.all(
+      `SELECT name FROM sqlite_schema WHERE type = 'table' AND name GLOB 'akb_*'
+         AND name NOT IN ('akb_meta', 'akb_identity') ORDER BY name`,
+    );
+    return found.map(({ name }) => String(name));
+  };
+  return {
+    names,
+    async *rows(name) {
+      if (!(await names()).includes(name)) throw new Error(`The AKB store has no table ${name}.`);
+      const page = (where: string) =>
+        `SELECT t.rowid AS "the rowid", t.* FROM "${name}" AS t ${where} ORDER BY t.rowid LIMIT ${PAGE}`;
+      let found = await db.all(page(''));
+      while (found.length > 0) {
+        for (const { 'the rowid': _at, ...row } of found) yield row;
+        const last = found.at(-1)?.['the rowid'];
+        found = await db.all(page('WHERE t.rowid > ?'), [Number(last)]);
+      }
+    },
+  };
+}
+
+/** What tells a file from another one, and from itself after a write. */
+function stateOf(file: string): string | undefined {
+  const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
+}
+
 async function openStore(engine: VendoredEngine, path: string): Promise<AkbReader> {
   const file = await checkStore(path, false);
+  const opened = stateOf(file);
   // Immutable, because a plain read-only open of a WAL database makes -wal and -shm files.
   const uri = `${pathToFileURL(file).href}?immutable=1`;
-  return attach(engine, engine.sqlite(uri, { readOnly: true }), {});
+  const driver = engine.sqlite(uri, { readOnly: true });
+  return Object.assign(await attach(engine, driver, {}), {
+    readTables: <T>(use: (tables: AkbTables) => Promise<T>) =>
+      driver.read((db) => use(tablesOf(db))),
+    unchanged: () => stateOf(file) === opened,
+  });
 }
 
 async function openForExport(

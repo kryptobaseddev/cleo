@@ -5,6 +5,9 @@ name: Release
 #   1. Automatic: push a v* tag (e.g. v2026.3.14, v2026.3.14-beta.1)
 #   2. Manual break-glass: workflow_dispatch with a version input
 #      (use if the tag push triggered a failed run that needs a retry)
+# T16253: a tag v<next version>-rc.candidate.<n> on a main commit publishes and
+# soaks that commit on the `candidate` dist-tag beside main's CI. A stable tag
+# on the same commit then skips its candidate round.
 on:
   push:
     tags:
@@ -66,6 +69,9 @@ jobs:
     name: Build & Verify
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # Package the public reference. Runtime lookup remains opt-in.
+      CLEO_BUILD_AKB_REFERENCE: '1'
 
     # Published so downstream jobs consume ONE derivation of these values.
     # execute-payload used to re-derive `version` with a copy of the shell below
@@ -118,6 +124,8 @@ jobs:
           RC_VERSION=""
           if [[ "$VERSION" =~ -canary\.[0-9]+$ ]]; then
             DIST_TAG="canary"
+          elif [[ "$VERSION" =~ -rc\.candidate\.[0-9]+$ ]]; then
+            DIST_TAG="candidate"
           elif [[ "$VERSION" == *"-canary"* ]]; then
             echo "::error::Canary versions require a numbered -canary.N suffix"
             exit 1
@@ -125,6 +133,9 @@ jobs:
             DIST_TAG="dev"
           elif [[ "$VERSION" == *"-beta"* ]] || [[ "$VERSION" == *"-rc"* ]]; then
             DIST_TAG="beta"
+          elif [[ "$VERSION" == *"-"* ]]; then
+            echo "::error::Unknown version suffix in $VERSION; only a version without a suffix goes to latest"
+            exit 1
           else
             DIST_TAG="latest"
             RC_VERSION="${VERSION}-rc.ci.${RUN_NUMBER}"
@@ -778,6 +789,7 @@ jobs:
     timeout-minutes: 355
     env:
       VERSION: ${{ needs.build-verify.outputs.version }}
+      CLEO_BUILD_AKB_REFERENCE: '1'
     # T14192: supervisor-attach runs whenever the GitHub Release exists, even
     # when a later step of this job fails.
     outputs:
@@ -821,6 +833,9 @@ jobs:
           rm build-output.tgz
           test -f packages/cleo/dist/cli/index.js
           test -d packages/cleo/studio-dist/client
+          test -s packages/core/dist/cleo-reference.akb
+          test -s packages/core/dist/akb-reference-reader.mjs
+          test -s packages/core/dist/akb-reference-LICENSE
           # T16107: without the release stamp an installed CLI could not migrate its stores.
           node -e 'if (JSON.parse(require("fs").readFileSync("packages/core/dist/build-provenance.json", "utf8")).release !== true) { console.error("::error::packages/core/dist is not stamped as a release build"); process.exit(1); }'
           echo "Restored the build-verify output (dist/, studio-dist/, synced manifests)."
@@ -833,14 +848,27 @@ jobs:
       # T14102: nothing ships unless the tagged commit is a first-parent commit
       # of main whose required checks (release.prRequiredWorkflows) are green
       # on its push run, whether the tag came from `cleo release cut`, a hand
-      # push, or a dispatched re-run.
+      # push, or a dispatched re-run. A candidate (T16253) runs beside main's CI,
+      # so only its place on main is checked; the stable run of the same commit
+      # still needs the green checks.
       - name: Verify the tag is a green first-parent commit of main (cleo release verify-tag)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIST_TAG: ${{ needs.build-verify.outputs.dist_tag }}
         run: |
           git fetch --quiet --unshallow origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
             || git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
           git fetch --quiet --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+          # The run publishes the commit it checked out: a dispatch without --ref has main's newest.
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "v${VERSION}^{commit}")" ]]; then
+            echo "::error::this run has $(git rev-parse HEAD), not the commit of v${VERSION}; dispatch it with --ref v${VERSION}"
+            exit 1
+          fi
+          if [[ "$DIST_TAG" == "candidate" ]]; then
+            git rev-list --first-parent origin/main | grep -cxF "$(git rev-parse HEAD)" > /dev/null \
+              || { echo "::error::v${VERSION} is not on a first-parent commit of main"; exit 1; }
+            exit 0
+          fi
           node packages/cleo/dist/cli/index.js release verify-tag "${VERSION}"
 
       - name: Measure CLI package before adding native clients
@@ -990,8 +1018,11 @@ jobs:
             --stable-version "$STABLE_VERSION" \
             --vida-repository kryptobaseddev/VidaPeps
 
+      # Not for a candidate: nobody installs it, and release notes start at the
+      # newest tag that has a GitHub Release.
       - name: Create GitHub Release (idempotent)
         id: gh_release
+        if: needs.build-verify.outputs.dist_tag != 'candidate'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_PRERELEASE: ${{ needs.build-verify.outputs.is_prerelease }}
@@ -1373,7 +1404,14 @@ jobs:
             scripts/release-sync-versions.sh "$VERSION"
           fi
           publish_release "$VERSION" "$TAG"
-          if [[ "$TAG" == "canary" ]]; then
+          if [[ "$TAG" == "candidate" ]]; then
+            # T16253: the same two gates as the candidate round above, for a commit
+            # that is not released yet. A failure leaves no receipt, and the stable
+            # run then does the round itself.
+            env "${BLOCKING_GATE_BUDGET[@]}" node scripts/execute-payload.mjs \
+              --version "$VERSION" --dist-tag candidate --output-dir /tmp/canary-postdeploy
+            node scripts/release-canary-soak.mjs --version "$VERSION" --out /tmp/canary-postdeploy/canary-soak.json
+          elif [[ "$TAG" == "canary" ]]; then
             # Retain the normalized source identity recomputed by this release run.
             node scripts/hook-pilot-evidence.mjs digest --root "$GITHUB_WORKSPACE"
             # Independent canaries stop here. A stable tag is a separate release.
@@ -1397,7 +1435,7 @@ jobs:
       # T16253: read by canary-proof.mjs when a stable release tags this commit.
       # Absent when the soak was skipped, which is then no proof.
       - name: Upload canary soak receipt
-        if: needs.build-verify.outputs.dist_tag == 'canary'
+        if: contains(fromJSON('["canary", "candidate"]'), needs.build-verify.outputs.dist_tag)
         uses: actions/upload-artifact@v4
         with:
           name: canary-soak-${{ needs.build-verify.outputs.version }}

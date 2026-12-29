@@ -18,6 +18,7 @@
  */
 
 import { createHash, hash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
@@ -758,7 +759,7 @@ async function readProjectAnchors(
     }
     if (leadPages || !holds) return result;
     // The briefing shows a saved action and no root's note, so say what it leaves out (T15916).
-    const { unshownHolds } = await import('./task-holds.js');
+    const { unshownHolds, HOLD_CHECK_BRIEF } = await import('./task-holds.js');
     const latest = result.continuation?.latestNote;
     const count = unshownHolds(holds.standing, [
       { text: latest?.text },
@@ -779,7 +780,7 @@ async function readProjectAnchors(
       };
     }
     return {
-      ...(count && { holdsWarning: holdsWarning(count, 'cleo session directive list') }),
+      ...(count && { holdsWarning: holdsWarning(count, HOLD_CHECK_BRIEF) }),
       ...holdFields(holds),
       ...result,
     };
@@ -983,7 +984,8 @@ export async function readLeadHeadPage(root: string, cursor: string) {
  * Keep one shape so declaration emit need not enumerate every combination.
  */
 export interface ResumeLeadBoard
-  extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck' | 'goal'> {
+  goal?: ResumeSummary['goal'];
   roots: Array<LeadSnapshot['roots'][number] & { historicalWarning?: string }>;
   cloud?: string;
   /** The saved action and holds when the evidence behind them no longer matches. Never verified. */
@@ -1145,7 +1147,12 @@ export async function readResumeLead(
   };
   // A refused board can still show the saved action, so it counts what it left out too (T15916).
   const finishAction = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const page = await finishHolds(source);
+    const held = await finishHolds(source);
+    // Expand a recorded goal only after holds and their read cursors have taken their space.
+    const page =
+      read.goal.status === 'none'
+        ? held
+        : fitLeadAddition(held, limit - (cloud.ageReserve ?? 0), { ...held, goal: read.goal });
     if (page.newCheckpoint || page.handoffState === 'current') return page;
     // Without --prs nobody asked whether the saved PR ended. Every hold comes first.
     const way = await read.unlessOpen();
@@ -1466,6 +1473,12 @@ async function readLeadWithWait(
       'lead.' +
       hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
   }
+  // A goal may progress independently. A tick alone must not invalidate a cached board.
+  if (recheckCursor && read.goal.status !== 'none') {
+    const progress = { ...read.goal, updatedAt: undefined };
+    recheckCursor =
+      'lead.' + hash('sha256', JSON.stringify([recheckCursor, progress]), 'base64url');
+  }
   const projectLesson = currentProjectLesson(nativeDb(projectRoot));
   if (recheckCursor && projectLesson !== undefined)
     recheckCursor =
@@ -1608,9 +1621,9 @@ async function readLeadBoard(
       leadTransfer: { ...board.leadTransfer, reason: briefReason(board.leadTransfer) },
     };
     if (Buffer.byteLength(JSON.stringify(pinned)) <= limit) return pinned;
-    // The job count replaces these pointers on a full board.
+    // Fit directives against the same job lookup allowance with or without jobs.
     const bare = { ...pinned, next: undefined, mcp: undefined };
-    if (!jobs && Buffer.byteLength(JSON.stringify(bare)) <= limit) return bare;
+    if (!board.directives && !jobs && Buffer.byteLength(JSON.stringify(bare)) <= limit) return bare;
     return withSessionHolds(
       {
         ...source,
@@ -1889,6 +1902,7 @@ async function readLeadBoard(
     moved: input.moved,
     anchors: input.a,
     cloud: input.cloud,
+    goal: input.goal,
     governed: governed?.summary,
     plain,
     pages: input.pages,
@@ -2458,7 +2472,7 @@ const handoffTooLarge = 'The saved handoff does not fit this read.';
  * (T15916). The check returns the warning, with their count and the command that prints them.
  */
 async function holdsCheck(holds: readonly TaskHold[]) {
-  const { unshownHolds } = await import('./task-holds.js');
+  const { unshownHolds, HOLD_CHECK_BRIEF } = await import('./task-holds.js');
   return (board: {
     handoff: EngineResult<ResumeLeadCheckpoint>;
     holds?: ResumeLeadHolds;
@@ -2483,7 +2497,7 @@ async function holdsCheck(holds: readonly TaskHold[]) {
         })),
       ),
     ]);
-    return count ? holdsWarning(count, 'cleo session directive list') : undefined;
+    return count ? holdsWarning(count, HOLD_CHECK_BRIEF) : undefined;
   };
 }
 
@@ -2529,6 +2543,25 @@ function leadSourceGap(
       return `${id} has no saved handoff. Its lead saves one with cleo update ${id} --checkpoint-pr or --checkpoint-task.`;
   }
   return undefined;
+}
+
+/** Keep the runtime off the cold path without a store or custom location (Goal ADR-001). */
+async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goal']>> {
+  try {
+    const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
+    if (!locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false })))
+      return { status: 'none' };
+    const { readResumeGoal } = await import('../goal/runtime.js');
+    return await readResumeGoal(root);
+  } catch {
+    return { status: 'unknown', read: 'cleo goal status' };
+  }
+}
+
+/** Both views reserve only a lookup until STOPs and PR heads have taken their space. */
+function goalRead(goal: NonNullable<ResumeSummary['goal']>) {
+  if (goal.status === 'none') return {};
+  return { goal: 'runId' in goal ? { status: 'withheld' as const, read: goal.read } : goal };
 }
 
 /** Only the saved action and blockers can name decisions outside a lead's roots. */
@@ -2631,7 +2664,7 @@ async function leadInputs(
   // A dead seat can no longer attest a native wait. Pending decisions survive it.
   const questions = await openOwnerQuestionIds(db, projectRoot);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
-  const [live, cloud] = await Promise.all([
+  const [live, cloud, goal] = await Promise.all([
     prs
       ? readLeadPrHeads(
           projectRoot,
@@ -2644,6 +2677,7 @@ async function leadInputs(
     import('../cloud/project-sync-receipt.js')
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
+    projectGoal(projectRoot),
   ]);
   const unmet = live?.nodes.length
     ? await import('../tasks/review-verdict.js')
@@ -2703,6 +2737,7 @@ async function leadInputs(
     waitSeat,
     live,
     cloud,
+    goal,
     ...checkpointEvidence(bindings, live),
     saved,
     open: stateCounts(
@@ -2871,7 +2906,7 @@ async function projectLeadSnapshot(
       next: holds
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
         : unseen
-          ? 'Partial. Run directives.omitted.read and obey every STOP or HOLD first.'
+          ? 'Run directives.omitted.read and obey every STOP or HOLD first.'
           : unresolved
             ? `${unresolvedFirst(taskHolds)} The rest is unverified. See roots[].note.`
             : 'Unverified. See roots[].note.',
@@ -2894,7 +2929,7 @@ async function projectLeadSnapshot(
         fix: holds
           ? resolveLeadHolds
           : unseen
-            ? 'cleo session directive list'
+            ? HOLD_CHECK_BRIEF
             : history
               ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
               : refreshLeadSources,
@@ -2902,6 +2937,7 @@ async function projectLeadSnapshot(
     ),
     projectId,
     anchors: a.status,
+    ...goalRead(input.goal),
     ...(input.questions?.length !== 0 && {
       pendingQuestions: pendingOwnerQuestions(input.questions),
     }),
@@ -4260,6 +4296,7 @@ async function leadResumeView(
     ? saved.savedNextAction
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const uncut: LeadViewSource = {
+    ...goalRead(read.goal),
     ...(notice && { notice }),
     ...(board.duplicateSessions && {
       duplicateSessions: board.duplicateSessions,
@@ -4277,6 +4314,7 @@ async function leadResumeView(
     ...read.labels,
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
+    ...(read.reviewChildTasks && { reviewChildTasks: 'incomplete' as const }),
     ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
@@ -4391,9 +4429,7 @@ async function leadResumeView(
     harnessJobs: jobs,
     omitted: [
       ...unshown,
-      ...(unlisted
-        ? [{ section: 'holds' as const, count: unlisted, read: 'cleo session directive list' }]
-        : []),
+      ...(unlisted ? [{ section: 'holds' as const, count: unlisted, read: HOLD_CHECK_BRIEF }] : []),
       ...fromSessions.omitted,
     ],
     cursor: ambiguous ? null : read.board.recheckCursor,
@@ -4663,7 +4699,7 @@ function leanerViews(
 
 function finishLeadView(
   view: ResumeLeadView,
-  { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
+  { cloud, pages, goal }: Awaited<ReturnType<typeof readLeadWithWait>>,
 ): ResumeLeadView {
   const { budget, ...body } = view;
   const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
@@ -4689,6 +4725,7 @@ function finishLeadView(
       break;
     }
   }
+  fitted = fitLeadAddition(fitted, limit, { ...fitted, goal });
   return { ...fitted, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(fitted)) } };
 }
 
@@ -5412,6 +5449,7 @@ async function summarize(
     ? await (await import('./orphan-recovery.js')).readHeldWork(projectRoot)
     : {};
   const summary: ResumeSummary = {
+    goal: await projectGoal(projectRoot),
     ...held,
     projectAnchors: {
       ...anchors,

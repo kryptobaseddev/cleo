@@ -3724,7 +3724,7 @@ describe('project anchors beyond recent sessions', () => {
           if (view?.holdsTotal) return;
           const whole = holds.every((text) => view?.holds.some((hold) => hold.text === text));
           const counted =
-            view?.holdsCheck?.includes('cleo session directive list') ||
+            view?.holdsCheck?.includes('cleo session board --cursor rules') ||
             view?.omitted?.some((row) => row.section === 'holds' && row.count && row.read);
           expect(whole || counted, `${label}: a hold is out of sight without a count`).toBeTruthy();
         };

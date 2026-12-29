@@ -29,6 +29,7 @@ import {
   scanTempRoots,
   taskOfCwd,
 } from '../report.js';
+import type { ScratchEntry } from '../scratch.js';
 
 const NOW = Date.parse('2026-12-18T06:00:00.000Z');
 const GIB = 1024 ** 3;
@@ -269,6 +270,84 @@ describe('buildGcReport on a fixture machine state', () => {
   });
 });
 
+describe('agent scratch folders (T16368)', () => {
+  const folder: ScratchEntry = {
+    path: '/pads/42/scratchpad/helper',
+    session: '42',
+    helper: 'helper',
+    duBytes: 100 * GIB,
+    freesNow: 2 * GIB,
+    sharedHere: 30 * GIB,
+    heldElsewhere: 4 * GIB,
+    files: 9,
+    newestMs: NOW - 3_600_000,
+    partial: false,
+    unreadable: 0,
+    checkouts: 2,
+    stores: { count: 3, names: ['cleo.db'], bytes: 90 * GIB },
+    keyFiles: { count: 1, names: ['home/nexus-vault.json'] },
+    state: 'unknown',
+    reason: 'no open file; its maker is not recorded',
+    unsaved: { count: 1, unchecked: 1, list: [] },
+  };
+  const { freesNow, sharedHere, heldElsewhere, duBytes } = folder;
+  const scratch = {
+    folders: [folder],
+    total: { freesNow, sharedHere, heldElsewhere, duBytes },
+    snapshots: ['com.apple.TimeMachine.2026-12-28-010233.local'],
+    partial: false,
+    notReached: 0,
+  };
+  const itemOf = (s: GcMachineState) =>
+    buildGcReport(s).disk.items.find((i) => i.id === `scratch:${folder.path}`);
+
+  it('counts only what deleting frees now and keeps the other sizes apart', () => {
+    const item = itemOf({ ...fixture, scratch });
+    expect(item).toMatchObject({ bytes: 2 * GIB, needsOwnerChoice: true, remedy: { apply: null } });
+    for (const part of [
+      'frees now 2.0 GiB',
+      'shared between copies here 30.0 GiB',
+      'held by a local snapshot (com.apple.TimeMachine.2026-12-28-010233.local) or by a file elsewhere 4.0 GiB',
+      '100.0 GiB by du',
+      'unknown: no open file',
+      'contains 1 key or login files: home/nexus-vault.json',
+      '1 with work found nowhere else, 1 not checked',
+    ])
+      expect(item?.detail).toContain(part);
+    expect(buildGcReport({ ...fixture, scratch }).disk.totalBytes).toBe(
+      buildGcReport(fixture).disk.totalBytes + 2 * GIB,
+    );
+  });
+
+  it('says unknown when the system cannot tell what frees', () => {
+    const item = itemOf({
+      ...fixture,
+      scratch: { ...scratch, folders: [{ ...folder, freesNow: null }] },
+    });
+    expect(item?.bytes).toBeNull();
+    expect(item?.detail).toContain('unknown on this system');
+  });
+
+  it('says when the snapshots could not be read', () => {
+    const item = itemOf({ ...fixture, scratch: { ...scratch, snapshots: null } });
+    expect(item?.detail).toContain('the snapshots could not be read');
+  });
+
+  it('says how to allow more time when it ran out', () => {
+    const report = buildGcReport({
+      ...fixture,
+      scratch: { ...scratch, partial: true, notReached: 4 },
+    });
+    expect(report.coverage).toContainEqual(
+      expect.objectContaining({
+        source: 'agent scratch',
+        status: 'partial',
+        reason: expect.stringContaining('4 folders were not reached'),
+      }),
+    );
+  });
+});
+
 describe('taskOfCwd', () => {
   it('reads the task segment of a worktree path only', () => {
     expect(taskOfCwd('/wt/h1/T7/src', '/wt')).toBe('T7');
@@ -370,10 +449,13 @@ describe('collectGcReport end to end on a fixture machine', () => {
     mkdirSync(censusDir, { recursive: true });
     writeFileSync(join(censusDir, 'latest.json'), JSON.stringify(census));
     mkdirSync(join(worktrees, 'h1', 'T2'), { recursive: true });
+    const pad = join(base, 's', '1', 'scratchpad');
+    mkdirSync(join(pad, 'helper'), { recursive: true });
     const before = snapshot(base);
 
     const opts = {
       projectRoot: null,
+      scratchPads: [pad],
       tempRoots: [tmpRoot],
       transcriptsDir: transcripts,
       censusDir,

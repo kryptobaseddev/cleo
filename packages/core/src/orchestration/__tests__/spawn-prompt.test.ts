@@ -576,6 +576,34 @@ describe('buildSpawnPrompt — agent coordination over AgentMBX (T13943)', () =>
   });
 });
 
+describe('buildSpawnPrompt — messages during the work (T16351)', () => {
+  const build = (tier: 0 | 1 | 2, leadMailbox?: string): string =>
+    buildSpawnPrompt({
+      task: BASE_TASK,
+      protocol: 'implementation',
+      projectRoot: PROJECT_ROOT,
+      tier,
+      leadWorkerV1: true,
+      ...(leadMailbox ? { leadMailbox } : {}),
+    }).prompt;
+  const ROUTE = "go through AgentMBX, never through Orca's messages.";
+  const SUBAGENT =
+    "A subagent that shares its lead's mailbox identity uses the built-in message tool or returns the question in its result.";
+  const NOTE = 'put them on the task (`cleo update T9000 --note "<question>"`)';
+
+  it.each([0, 1, 2] as const)('tier %i names the lead and the note fallback', (tier) => {
+    const prompt = build(tier, 'lead-t9000');
+    expect(prompt).toContain(`${ROUTE} Send them with \`mbx_send\` to \`lead-t9000\`. ${SUBAGENT}`);
+    expect(prompt).toContain(`Without a mailbox of your own, ${NOTE}`);
+  });
+
+  it.each([0, 1, 2] as const)('tier %i without a lead address names the note only', (tier) => {
+    const prompt = build(tier);
+    expect(prompt).toContain(`${ROUTE} ${SUBAGENT} Without a lead address, ${NOTE}`);
+    expect(prompt).not.toContain('Send them with');
+  });
+});
+
 describe('buildSpawnPrompt — tier-0 lead report line under leadWorker.v1 (T14429)', () => {
   const LINE = '**Report to your lead:** `mbx_send` to `lead-t9000`';
   const base = {
@@ -608,7 +636,7 @@ describe('buildSpawnPrompt — tier-0 lead report line under leadWorker.v1 (T144
     expect(off).not.toContain('lead-t9000');
   });
 
-  it('tier 0 with the flag on but no lead mailbox adds nothing', () => {
+  it('tier 0 with the flag on but no lead mailbox changes nothing', () => {
     const on = build({ ...base, tier: 0, leadMailbox: undefined, leadWorkerV1: true });
     const off = build({ ...base, tier: 0, leadMailbox: undefined });
     expect(on).toBe(off);
@@ -619,6 +647,20 @@ describe('buildSpawnPrompt — tier-0 lead report line under leadWorker.v1 (T144
     const off = build({ ...base, tier });
     expect(on).toBe(off);
     expect(on).not.toContain('**Report to your lead:**');
+  });
+});
+
+describe('buildSpawnPrompt — the mailbox a worker claims (T16360)', () => {
+  it.each([0, 1, 2] as const)('tier %i tells the worker to claim exactly its name', (tier) => {
+    const input = {
+      task: BASE_TASK,
+      protocol: 'implementation' as const,
+      projectRoot: PROJECT_ROOT,
+      tier,
+    };
+    const claim = '`mbx_identity {"action":"claim","name":"fixture-t9000","role":"worker"}`';
+    expect(buildSpawnPrompt({ ...input, workerMailbox: 'fixture-t9000' }).prompt).toContain(claim);
+    expect(buildSpawnPrompt(input).prompt).not.toContain('claim exactly');
   });
 });
 

@@ -441,11 +441,11 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       expect(holds).toEqual([expect.stringMatching(/^STOP: ZEBRA-RULE never merge #334\..*…$/)]);
     expect(shown.board.warning).toMatch(
-      /^1 STOP or HOLD did not fit\. Run cleo session directive list before acting\./,
+      /^1 STOP or HOLD did not fit\. Run cleo session board --cursor rules before acting\./,
     );
     expect(shown.page).toMatchObject({ handoffState: 'partial', recheckCursor: null });
     expect(shown.resume.warning).toContain(`${cut(1)}omitted[].read before acting.`);
-    expect(shown.briefing).toBe(`${cut(1)}cleo session directive list before acting.`);
+    expect(shown.briefing).toBe(`${cut(1)}cleo session board --cursor rules before acting.`);
   });
 
   it('shows each of two STOPs in one note', async () => {
@@ -509,7 +509,7 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       for (const [i, id] of ROOTS.slice(2).entries())
         expect(holds.some((text) => text.startsWith(`STOP: rule ${i} for ${id}.`))).toBe(true);
-    expect(shown.board.warning).toContain(`${cut(6)}cleo session directive list before`);
+    expect(shown.board.warning).toContain(`${cut(6)}cleo session board --cursor rules before`);
     expect(shown.resume.warning).toContain(cut(6));
     expect(shown.briefing).toContain(cut(6));
   });
@@ -893,7 +893,7 @@ describe('a passive reader after a lead restart (T15916, T15901)', () => {
       if (!text.includes(stop))
         // The board names the one command that lists every hold; the row above has the note's own.
         expect(shown.leadTransfer.next).toContain(
-          '1 STOP or HOLD did not fit. Run cleo session directive list before acting.',
+          '1 STOP or HOLD did not fit. Run cleo session board --cursor rules before acting.',
         );
       expect(text).toContain(ACTION);
       for (const blocker of blockers) expect(text).toContain(blocker);
