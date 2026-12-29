@@ -18,8 +18,10 @@ import { getProjectRoot } from '../paths.js';
 import { draftedGoals, goalContractPath, goalStatus } from './status.js';
 
 /**
- * {@link goalStatus} for a host: without each criterion's `detail` and the
- * verdict's `lines`, which can quote check output. `cleo goal status` keeps them.
+ * {@link goalStatus} for a host: only the fields the contract lists. Left out are
+ * each criterion's `detail` and the verdict's `lines`, which can quote check output,
+ * and whatever else the runtime reports, such as the harness session a run is bound
+ * to. `cleo goal status` keeps them all.
  *
  * @param opts - Project root, a task to filter by, and the environment.
  * @returns The report, or the runtime's refusal.
@@ -35,13 +37,33 @@ export async function hostedGoalStatus(
   if (!status.success) return status;
   const { live, ...report } = status.data;
   if (!live) return engineSuccess({ ...report, live });
-  const { criteria, verdict, ...run } = live;
   return engineSuccess({
     ...report,
     live: {
-      ...run,
-      criteria: criteria.map(({ detail: _detail, ...criterion }) => criterion),
-      verdict: verdict && { passed: verdict.passed, turn: verdict.turn },
+      schemaVersion: live.schemaVersion,
+      goal: live.goal,
+      runId: live.runId,
+      title: live.title,
+      status: live.status,
+      harness: live.harness,
+      refusal: live.refusal,
+      priority: live.priority,
+      turn: live.turn,
+      reason: live.reason,
+      criteria: live.criteria.map(({ id, statement, status, essential, invariant, by }) => ({
+        id,
+        statement,
+        status,
+        essential,
+        invariant,
+        by,
+      })),
+      proven: live.proven,
+      total: live.total,
+      budget: live.budget,
+      verdict: live.verdict && { passed: live.verdict.passed, turn: live.verdict.turn },
+      blocker: live.blocker,
+      updatedAt: live.updatedAt,
     },
   });
 }

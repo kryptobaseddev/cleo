@@ -94,8 +94,9 @@ afterEach(() => {
 });
 
 describe('hostedGoalStatus (T16332)', () => {
-  it('leaves out criterion detail and verdict lines, which the local status keeps', async () => {
-    fakeBin(LIVE);
+  it('leaves out check output and fields the contract does not list, which the local status keeps', async () => {
+    const bound = { harness: 'claude', sessionID: 'secret session' };
+    fakeBin({ ...LIVE, priority: 'high', bound });
     const opts = { projectRoot: root, env: { PATH: bin } };
     const hosted = await hostedGoalStatus(opts);
     expect(hosted).toMatchObject({
@@ -107,15 +108,18 @@ describe('hostedGoalStatus (T16332)', () => {
           goal: 'ship-a',
           criteria: [{ id: 'C1', status: 'pass', by: 'host' }, {}, {}, {}],
           verdict: { passed: false, turn: 3 },
+          priority: 'high',
+          budget: LIVE.budget,
         },
       },
     });
-    expect(JSON.stringify(hosted)).not.toMatch(/secret|"detail"|"lines"/);
+    expect(JSON.stringify(hosted)).not.toMatch(/secret|"detail"|"lines"|"bound"/);
     expect(await goalStatus(opts)).toMatchObject({
       data: {
         live: {
           criteria: [{ detail: 'secret detail' }, {}, {}, {}],
           verdict: { lines: ['secret verdict'] },
+          bound,
         },
       },
     });
