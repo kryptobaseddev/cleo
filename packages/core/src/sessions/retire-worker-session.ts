@@ -120,29 +120,40 @@ export function orcaCustodySettled(sessionId: string, records: readonly WorkerRe
 
 /**
  * Mark sessions `orphaned` and release the worktree task locks each holds.
- * The caller has already selected them; the rows are written one by one.
+ * The caller has already selected them; the rows are written one by one. A session
+ * whose end was killed is `ended` with the note that end was given (T16281).
  *
  * @param projectRoot - Project root.
  * @param sessions - Active sessions to orphan.
- * @returns The task ids whose worktree locks were released.
+ * @param now - Clock of a sweep: a session whose end may still run is kept. Omit it when
+ *   the process of each session is known to be gone.
+ * @returns The sessions closed and the task ids whose worktree locks were released.
  */
 export async function orphanSessionsAndReleaseLocks(
   projectRoot: string,
   sessions: readonly Session[],
-): Promise<string[]> {
-  if (sessions.length === 0) return [];
+  now?: number,
+): Promise<{ closed: string[]; locksReleased: string[] }> {
+  const closed: string[] = [];
+  const locksReleased: string[] = [];
+  if (sessions.length === 0) return { closed, locksReleased };
   const accessor = await getTaskAccessor(projectRoot);
   const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
   // T14776 AC3: a lease that expired must not free a worktree that holds unsaved work.
   const { findUnsavedTaskWork } = await import('../worktree/unsaved-gate.js');
   const keepUnsaved = (taskId: string) => findUnsavedTaskWork(projectRoot, taskId);
-  const released: string[] = [];
+  const { closeWithSavedNote } = await import('./orphan-recovery.js');
   const endedAt = new Date().toISOString();
   for (const session of sessions) {
-    await accessor.upsertSingleSession({ ...session, status: 'orphaned', endedAt });
-    released.push(...releaseSessionWorktreeLocks(projectRoot, session.id, { keepUnsaved }));
+    const recovery = await closeWithSavedNote(projectRoot, session, { now });
+    if (recovery === 'kept') continue;
+    if (recovery === 'none') {
+      await accessor.upsertSingleSession({ ...session, status: 'orphaned', endedAt });
+    }
+    closed.push(session.id);
+    locksReleased.push(...releaseSessionWorktreeLocks(projectRoot, session.id, { keepUnsaved }));
   }
-  return released;
+  return { closed, locksReleased };
 }
 
 /**
@@ -173,8 +184,7 @@ export async function retireSpawnedWorkerSession(
     const all = await (await getTaskAccessor(projectRoot)).loadSessions();
     const [worker] = await excludeLeadSessions(projectRoot, [session], all);
     if (!worker) return false;
-    await orphanSessionsAndReleaseLocks(projectRoot, [worker]);
-    return true;
+    return (await orphanSessionsAndReleaseLocks(projectRoot, [worker])).closed.length > 0;
   } catch {
     return false;
   }

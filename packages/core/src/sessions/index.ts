@@ -794,7 +794,6 @@ export async function gcSessions(
     const held = await sessionsHeldByAgents(projectRoot, now, opts.isAlive);
     stale = stale.filter((s) => !held.has(s.id));
   }
-  const orphaned = stale.map((s) => s.id);
 
   // Remove very old ended/orphaned sessions (> 30 days); never in a worker sweep.
   const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
@@ -810,9 +809,15 @@ export async function gcSessions(
         })
         .map((s) => s.id);
 
-  if (params.dryRun) return { orphaned, removed, locksReleased: [], dryRun: true };
+  if (params.dryRun) {
+    return { orphaned: stale.map((s) => s.id), removed, locksReleased: [], dryRun: true };
+  }
 
-  const locksReleased = await orphanSessionsAndReleaseLocks(projectRoot, stale);
+  const { closed: orphaned, locksReleased } = await orphanSessionsAndReleaseLocks(
+    projectRoot,
+    stale,
+    now,
+  );
   for (const id of removed) {
     await accessor.removeSingleSession(id);
   }
@@ -847,7 +852,9 @@ export interface EndStaleSessionsOptions extends GcSessionsOptions {
  * bindings dropped, worktree locks released) and requests ONE backup snapshot
  * for the whole batch, not one per session; without `apply` it writes nothing.
  * A write that fails stops the batch: `failed` names that session, `ended`
- * lists the ones ended before it, and the backup is still requested.
+ * lists the ones ended before it, and the backup is still requested. The note of
+ * an end that was killed is recovered (`closeWithSavedNote`, T16281); one saved
+ * moments ago keeps its session (`liveness-unknown`).
  *
  * @param projectRoot - Project root.
  * @param params - The age as given (`stale`), its length in ms, and `apply`.
@@ -917,10 +924,16 @@ export async function endStaleSessions(
   const keepUnsaved = (taskId: string) => findUnsavedTaskWork(projectRoot, taskId);
   const endedAt = new Date(now).toISOString();
   const writeSession = opts.writeSession ?? ((row: Session) => accessor.upsertSingleSession(row));
+  const { closeWithSavedNote } = await import('./orphan-recovery.js');
   result.ended = [];
   for (const s of stale) {
     try {
-      await writeSession({ ...s, status: 'ended', endedAt });
+      const recovery = await closeWithSavedNote(projectRoot, s, { now });
+      if (recovery === 'kept') {
+        excluded.push({ sessionId: s.id, reason: 'liveness-unknown' });
+        continue;
+      }
+      if (recovery === 'none') await writeSession({ ...s, status: 'ended', endedAt });
     } catch (err) {
       result.failed = { sessionId: s.id, message: (err as Error).message ?? String(err) };
       break;

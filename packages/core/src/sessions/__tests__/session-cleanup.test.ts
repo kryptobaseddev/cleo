@@ -18,6 +18,11 @@ vi.mock('../../config.js', () => ({
   getRawConfigValue: vi.fn(),
 }));
 
+// No session here has a note of a killed end; uncommitted-end.test.ts covers those on a real store.
+vi.mock('../orphan-recovery.js', () => ({
+  closeWithSavedNote: vi.fn(async () => 'none'),
+}));
+
 import { getRawConfigValue } from '../../config.js';
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { cleanupSessions } from '../session-cleanup.js';

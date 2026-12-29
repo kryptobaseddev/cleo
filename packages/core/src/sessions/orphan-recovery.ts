@@ -838,6 +838,64 @@ async function withStoreLocked<T>(projectRoot: string, work: () => Promise<T>): 
   return accessor.transaction(work);
 }
 
+/**
+ * Close a session whose end was killed before it committed, with the note that end was
+ * given (T16281). For the sweeps that otherwise only set a session's status: a session
+ * without such a note is left to them. It ends when the note was given, so it never
+ * stands before a newer session's note, and as `ended`: no reader shows the handoff of
+ * an `orphaned` session. The write lock covers this one session. A write that fails
+ * throws and leaves the session open with its note saved.
+ *
+ * @param projectRoot - Project root.
+ * @param session - The session, as judged by the sweep.
+ * @param opts - `now`: a note younger than the grace window may belong to an end that still
+ *   runs, so the session is kept; omit it when the process is known to be gone.
+ *   `closeNote`: a line for the session's own notes.
+ * @returns `none` when it saved no note, `closed`, or `kept` when it may still be in use.
+ * @task T16281
+ */
+export async function closeWithSavedNote(
+  projectRoot: string,
+  session: Session,
+  opts: { now?: number; closeNote?: string } = {},
+): Promise<'none' | 'closed' | 'kept'> {
+  const uncommitted = await readUncommittedEnd(session, projectRoot);
+  if (!uncommitted) return 'none';
+  const { inputs, savedAt, json } = uncommitted;
+  if (opts.now !== undefined && opts.now - Date.parse(savedAt) < ORPHAN_HARNESS_GRACE_MS) {
+    return 'kept';
+  }
+  const { computeHandoff, markRecoveredEnd } = await import('./handoff.js');
+  const given = markRecoveredEnd(inputs, session.id, savedAt);
+  const handoff = await computeHandoff(projectRoot, { sessionId: session.id, ...given });
+  return withStoreLocked(projectRoot, async () => {
+    const fresh = await getSession(session.id, projectRoot);
+    if (
+      fresh?.status !== session.status ||
+      sessionLastSeenMs(fresh) > sessionLastSeenMs(session) ||
+      (await readUncommittedEnd(fresh, projectRoot))?.json !== json
+    ) {
+      return 'kept';
+    }
+    const claimedTaskIdsAtEnd = (await heldTasks(projectRoot, session.id)).map((t) => t.id);
+    const handoffJson = JSON.stringify({
+      ...handoff,
+      ...(claimedTaskIdsAtEnd.length && { claimedTaskIdsAtEnd }),
+    });
+    await commitUncommittedEnd(session.id, given, handoffJson, projectRoot);
+    await updateSession(
+      session.id,
+      {
+        status: 'ended',
+        endedAt: savedAt,
+        ...(opts.closeNote && { notes: [...(fresh.notes ?? []), opts.closeNote] }),
+      },
+      projectRoot,
+    );
+    return 'closed';
+  });
+}
+
 async function closeOrphans(
   projectRoot: string,
   opts: OrphanProbeOptions,
