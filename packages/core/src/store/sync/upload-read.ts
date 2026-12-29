@@ -83,6 +83,8 @@ export interface UploadPage {
 /** What earlier pages of the same handshake brought to the server. */
 export interface SentBefore {
   readonly pages: number;
+  /** The highest number sent of a table. */
+  highest(stream: string, table: string): number | undefined;
   row(stream: string, table: string, uid: string): RowDigests | undefined;
   conflict(stream: string, conflictId: string): string | undefined;
 }
@@ -377,7 +379,10 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
   for (const [name, table] of catalog) {
     const pages = pagesOf(table.class);
     const highest = pages ? highestNumber(db, name, table) : 0;
-    if (pages && highest > 0) pages.highest[name] = highest;
+    // Only when it rose: every page makes the last comparison void.
+    if (pages && highest > (before?.highest(pages.stream, name) ?? 0)) {
+      pages.highest[name] = highest;
+    }
   }
 
   /** The rows that are in the report, by table: whether each is live. */

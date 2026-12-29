@@ -227,11 +227,24 @@ describe('pages and report', () => {
         p.items.rows.map((r, i) => [`${p.stream} ${r.tbl} ${r.uid}`, p.rowDigests[i]]),
       ),
     );
+    const numbers = first.pages.find((p) => p.stream === SHARED)?.items.highest ?? {};
+    expect(numbers.tasks_tasks).toBe(2);
     const before = {
       pages: first.report.pages,
+      highest: (stream: string, table: string) => (stream === SHARED ? numbers[table] : undefined),
       row: (stream: string, table: string, uid: string) => sent.get(`${stream} ${table} ${uid}`),
       conflict: () => undefined,
     };
+    // Nothing changed: no page, so the last comparison stays good.
+    expect(read({ before }).pages).toEqual([]);
+    expect(read({ before }).report).toEqual(first.report);
+    db.prepare(
+      `INSERT INTO tasks_schema_meta (key, value) VALUES ('task_id_sequence', '{"counter":77}')
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run();
+    expect(read({ before }).pages.map((p) => p.items)).toEqual([
+      { rows: [], conflicts: [], cutoffs: [], highest: { tasks_tasks: 77 } },
+    ]);
     write("UPDATE tasks_tasks SET title = 'new' WHERE id = 'T002'");
     seal();
     const next = read({ before });
@@ -348,7 +361,10 @@ describe('conflicts', () => {
       count: 1,
       rows: sha(checksumText([{ key: sent?.conflictId ?? '', value: digest }])),
     });
-    const before = { pages: 1, row: () => undefined, conflict: () => digest };
+    const before = {
+      ...{ pages: 1, row: () => undefined, conflict: () => digest },
+      highest: () => undefined,
+    };
     expect(read({ before }).pages.flatMap((p) => p.items.conflicts)).toEqual([]);
     resolveConflict(db, 1, NOW);
     const settled = read({ before });
