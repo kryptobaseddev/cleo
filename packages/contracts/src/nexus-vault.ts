@@ -315,6 +315,8 @@ export interface CloudSyncStreamResult {
   rebased: number;
   held: number;
   conflicts: number;
+  /** Conflicts of this stream still open in this store, from this and earlier syncs (T16336). */
+  openConflicts?: number;
   /** The stream position this store has staged up to, and the server's head (null when not pulled). */
   after: number | null;
   head: number | null;

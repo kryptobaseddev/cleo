@@ -110,6 +110,7 @@ import {
   VAULT_MANIFEST_FORMAT_VERSION,
   vaultFormatEntry,
 } from '../../store/vault-manifest.js';
+import { buildAcRowId } from '../../tasks/ac-identity.js';
 import {
   deriveKey,
   generateEd25519,
@@ -170,6 +171,7 @@ import {
   restoreNexusVault,
   serverRetirementsFor,
   syncDisabledRemedy,
+  unsettledWarnings,
   verifyNexusVault,
 } from '../nexus-vault.js';
 import {
@@ -6588,6 +6590,32 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     }
   });
 
+  it('C-1: a synced stream with held changes or open conflicts carries a warning, also when an earlier sync left them (T16336)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const unsettled = (r: { warnings: { code: string; message: string }[] }) =>
+      r.warnings.filter((w) => w.code === 'W_NEXUS_SYNC_UNSETTLED').map((w) => w.message);
+    const clean = await sync();
+    expect(clean.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    expect(unsettled(clean)).toEqual([]);
+    await on(m, async () => {
+      (await storeOf(dbPath))
+        .prepare(
+          `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, resolution, op_hlc, origin, created_at)
+             VALUES (?, 1, 0, 0, 'divergent', 'tasks_tasks', 'uid-C1', '["title"]', 'local', 'h', 'r', '2026-12-28T00:00:00.000Z')`,
+        )
+        .run(STREAM);
+    });
+    const left = await sync();
+    expect(left.streams[0]).toMatchObject({ status: 'synced', conflicts: 0, openConflicts: 1 });
+    expect(unsettled(left)).toEqual([expect.stringContaining('1 open conflict(s)')]);
+    const stream = { ...left.streams[0]!, held: 2, openConflicts: 0 };
+    expect(unsettledWarnings([stream])[0]?.message).toContain('2 received transaction(s)');
+    expect(unsettledWarnings([{ ...stream, status: 'refused' }])).toEqual([]);
+  });
+
   it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {
     const { m } = await journalMachine();
     await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -7692,6 +7720,36 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         (await storeOf(bDb)).prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get(),
       ),
     ).toEqual({ title: 'from A' });
+  });
+
+  it('a freshly restored device pulls an edited criterion and one added with its old text: all applied, same ids (T16294)', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const criterion = (uid: string, ordinal: number, text: string): string =>
+      `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp, created_at)
+         VALUES ('${buildAcRowId('T1', text)}', 'T1', ${ordinal}, '${text}', 'text', 'text:${ordinal}:${text}', '${uid}', 'fp-${uid}', '2026-12-28T00:00:00.000Z');`;
+    const onA = (sql: string) => on(a, async () => (await storeOf(aDb)).exec(sql));
+    await onA(criterion('one', 1, 'old'));
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    // The edit as the store writes it: the row leaves and returns with a new id.
+    await onA(
+      `BEGIN; DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'one'; ${criterion('one', 1, 'new')} COMMIT;`,
+    );
+    await onA(criterion('two', 2, 'old'));
+    await on(a, () => pushSyncStream(vopts(a, { allowUnreleased: true })));
+    await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })));
+    const r = await on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })));
+    expect(r.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    const rows = (dbPath: string) => async () =>
+      (await storeOf(dbPath))
+        .prepare('SELECT uid, id, text FROM tasks_task_acceptance_criteria ORDER BY uid')
+        .all();
+    const want = [
+      { uid: 'one', id: buildAcRowId('T1', 'new'), text: 'new' },
+      { uid: 'two', id: buildAcRowId('T1', 'old'), text: 'old' },
+    ];
+    expect(await on(a, rows(aDb))).toEqual(want);
+    expect(await on(b, rows(bDb))).toEqual(want);
   });
 
   it('a join is refused, never folded, when the store changed since its restore (T13312)', async () => {
