@@ -423,7 +423,8 @@ class FakeNexus {
    */
   features: string[] | undefined = undefined;
   /** E3's `project.syncHold` (T16381); `undefined` omits it, as servers before it do. */
-  syncHold: { held: boolean; reason?: string; since?: string } | null | undefined = undefined;
+  syncHold: { held: boolean; reason?: string; since?: string } | string | null | undefined =
+    undefined;
   /** `false` plays a server without E3 (`GET /v1/status` is not a route). */
   statusRoute = true;
   /** An HTTP status E3 fails with (a transient server error), or `null`. */
@@ -1756,6 +1757,37 @@ function link(m: Machine): void {
       },
     }),
   );
+}
+
+/** The first run's link step for machine `m`: the binding `cleo project link` would write. */
+function linkStep(m: Machine) {
+  return async () => {
+    link(m);
+    return {
+      link: {
+        apiUrl: API,
+        localProjectId: LOCAL_PROJECT,
+        remoteProjectId: REMOTE_PROJECT,
+        organizationId: ORG,
+        label: 'demo',
+        streamId: STREAM,
+        linkedAt: NOW,
+        replicaId: m.replicaId,
+        nexusDeviceId: m.deviceId,
+        attachedAt: NOW,
+      },
+      alreadyLinked: false,
+      linkPath: path.join(m.root, '.cleo', 'nexus-link.json'),
+      replica: {
+        replicaId: m.replicaId,
+        deviceId: m.deviceId,
+        reboundFrom: null,
+        presenceAt: NOW,
+      },
+      attachError: null,
+      warnings: [],
+    };
+  };
 }
 
 function sql<T>(m: Machine, query: string, ...params: Array<string | number>): T[] {
@@ -4962,37 +4994,6 @@ describe('cleo cloud verify --deep (T13291)', () => {
 });
 
 describe('guided first run against the fake server (T13102)', () => {
-  /** The first run's link step for machine `m`: the binding `cleo project link` would write. */
-  function linkStep(m: Machine) {
-    return async () => {
-      link(m);
-      return {
-        link: {
-          apiUrl: API,
-          localProjectId: LOCAL_PROJECT,
-          remoteProjectId: REMOTE_PROJECT,
-          organizationId: ORG,
-          label: 'demo',
-          streamId: STREAM,
-          linkedAt: NOW,
-          replicaId: m.replicaId,
-          nexusDeviceId: m.deviceId,
-          attachedAt: NOW,
-        },
-        alreadyLinked: false,
-        linkPath: path.join(m.root, '.cleo', 'nexus-link.json'),
-        replica: {
-          replicaId: m.replicaId,
-          deviceId: m.deviceId,
-          reboundFrom: null,
-          presenceAt: NOW,
-        },
-        attachError: null,
-        warnings: [],
-      };
-    };
-  }
-
   /** A: `cleo login nexus --yes` inside its unlinked project; B: an empty folder outside any project. */
   async function firstRunOnA() {
     const a = await machine('a', DEVICE_A, REPLICA_A);
@@ -5041,6 +5042,13 @@ describe('guided first run against the fake server (T13102)', () => {
     ],
     ['not reachable', () => fake.stopStatus(), NO_ANSWER_LINE],
     ['not visible', () => fake.hideProject(REMOTE_PROJECT), NO_ANSWER_LINE],
+    [
+      'unreadable',
+      () => {
+        fake.syncHold = 'on';
+      },
+      NO_ANSWER_LINE,
+    ],
     ['answered without the field', () => {}, null],
     [
       'answered by a server without the status route',
@@ -6282,18 +6290,43 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
   });
 
-  it.each([
-    ['not reachable', () => fake.stopStatus(), 'kept-off'],
-    ['not visible', () => fake.hideProject(REMOTE_PROJECT), 'kept-off'],
-    ['answered without the field', () => {}, 'enabled'],
-  ])('a later sign-in with the hold %s: only an answer starts a store without another snapshot (T16381)', async (_label, arrange, status) => {
-    const { m } = await journalMachine('a', { bare: true });
-    arrange();
-    const auto = await on(m, () =>
-      enableSyncPush(vopts(m, { allowUnreleased: true, keepDisabled: true })),
+  it.each(
+    (
+      [
+        ['not reachable', () => fake.stopStatus(), false],
+        ['not visible', () => fake.hideProject(REMOTE_PROJECT), false],
+        ['answered without the field', () => {}, true],
+      ] as const
+    ).flatMap(([label, arrange, starts]) =>
+      (['first', 'later'] as const).map((signIn) => ({ label, arrange, starts, signIn })),
+    ),
+  )('a $signIn sign-in with the hold $label, with the real sync step: only an answer lets a store without another snapshot start (T16381)', async ({
+    arrange,
+    starts,
+    signIn,
+  }) => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    if (signIn === 'first') fs.rmSync(path.join(m.root, '.cleo', 'nexus-link.json'));
+    else arrange();
+    const result = await on(m, () =>
+      runNexusFirstRun({
+        ...vopts(m),
+        consent: 'unattended',
+        deviceId: DEVICE_A,
+        cloudBackup: async () => false,
+        link: async () => {
+          arrange();
+          return linkStep(m)();
+        },
+      }),
     );
-    expect(auto.status).toBe(status);
-    expect(fake.stream(STREAM).checkpoints).toHaveLength(status === 'enabled' ? 1 : 0);
+    const refused = signIn === 'first' ? 'on-hold' : 'already-linked';
+    expect(result.state).toBe(signIn === 'first' && starts ? 'backed-up' : refused);
+    expect(result.warnings.filter((w) => w.code === 'W_SYNC_HELD')).toHaveLength(starts ? 0 : 1);
+    expect(fake.stream(STREAM).checkpoints.length > 0).toBe(starts);
+    await on(m, async () => {
+      expect(isSyncFlagOn(await storeOf(dbPath), 'sync.push', {})).toBe(starts);
+    });
   });
 
   it('T14911: a store disabled with a pending cut is kept off: no resumed push, pull stays off', async () => {

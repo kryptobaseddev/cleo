@@ -310,8 +310,12 @@ export const nexusCloudStatusSchema = z.object({
       organizationId: z.string().nullable(),
       organizationName: z.string().nullable(),
       role: z.string().nullable(),
-      /** `null`: never held. Absent or unreadable: the server did not say (T16381). */
-      syncHold: nexusSyncHoldSchema.nullable().optional().catch(undefined),
+      /** `null`: never held. Absent: the server does not know holds (T16381). */
+      syncHold: z
+        .union([nexusSyncHoldSchema, z.literal('unreadable')])
+        .nullable()
+        .optional()
+        .catch('unreadable'),
     })
     .nullable(),
   replica: z

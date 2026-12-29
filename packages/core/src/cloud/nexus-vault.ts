@@ -2259,7 +2259,8 @@ const serverHold = (answer: NexusSyncHold): SyncHold => ({
 /**
  * What Cleo Nexus says about a hold on the project: `null` when it never had one, `undefined` when
  * the server answers but does not know holds (an older one), `'unanswered'` when it could not be
- * asked or does not show this account the project (its `null` then means nothing).
+ * asked, its answer about the hold cannot be read, or it does not show this account the project (its
+ * `null` then means nothing).
  */
 async function askSyncHold(
   conn: Pick<NexusVaultConnection, 'find'>,
@@ -2271,7 +2272,9 @@ async function askSyncHold(
       nexusCloudStatusSchema,
     );
     if (status === null) return undefined;
-    return status.project?.registered === true ? status.project.syncHold : 'unanswered';
+    if (status.project?.registered !== true) return 'unanswered';
+    const { syncHold } = status.project;
+    return syncHold === 'unreadable' ? 'unanswered' : syncHold;
   } catch {
     return 'unanswered';
   }
