@@ -51,7 +51,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { readVerifiedBlobBytes, utf8TextOf, writeBlobStoreBytesSync } from '../store/blob-keep.js';
+import {
+  MAX_DOC_TEXT_BYTES,
+  readVerifiedBlobBytes,
+  utf8TextOf,
+  writeBlobStoreBytesSync,
+} from '../store/blob-keep.js';
 import {
   appendConduitAttachmentVersion,
   type ConduitAttachmentVersionRow,
@@ -284,10 +289,11 @@ async function readHeadSectionTexts(
   head: ConduitDocHeadRow,
 ): Promise<string[] | null> {
   const version = await getConduitAttachmentVersion(projectRoot, head.headVersionUid);
-  if (!version) return null;
+  // A whole-byte head has no section state. Older states cannot supply edits to it.
+  if (!version || version.originalSize > MAX_DOC_TEXT_BYTES) return null;
   // T14329: by content hash (blob store, then the legacy tree), whatever the key layout.
   const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), version.contentHash);
-  const text = bytes === null ? null : utf8TextOf(bytes);
+  const text = bytes === null || bytes.length > MAX_DOC_TEXT_BYTES ? null : utf8TextOf(bytes);
   return text === null ? null : splitDocIntoSections(text);
 }
 

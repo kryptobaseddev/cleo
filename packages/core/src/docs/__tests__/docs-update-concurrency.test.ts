@@ -582,7 +582,12 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
           fix: expect.any(String),
         },
       });
-      const content = '# Fruit\r\n\r\n## Huge\r\n' + '梨'.repeat(Math.ceil(MAX_DOC_TEXT_BYTES / 3));
+      const alpha = '## Alpha\n\nreplacement saved in the large version';
+      const content = joinSections([
+        S0_TEXT,
+        alpha,
+        '## Huge\r\n' + '梨'.repeat(Math.ceil(MAX_DOC_TEXT_BYTES / 3)),
+      ]);
       writeFileSync(file, content);
       for (const input of [{ content }, { file }]) {
         expect(
@@ -609,6 +614,21 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
       expect(version).toMatchObject({ contentHash: hash, parentVersionUid: head.headVersionUid });
       expect(readVerifiedBlobBytes(dir, hash)?.equals(Buffer.from(content))).toBe(true);
       expect(await readSectionCrdtState(root, uid, 'h-huge')).toBeNull();
+
+      // The old small version's Alpha is still in the section store.
+      const small = joinSections([S0_TEXT, alpha, '## Beta\n\nshort replacement']);
+      const saved = await updateDocBySlug(root, { slug: SLUG, content: small });
+      if (!saved.ok) throw Error(saved.error.message);
+      expect(saved.result.sectionConflicts ?? []).toEqual([]);
+      const last = await getConduitDocHead(root, uid);
+      if (!last) throw Error('missing final head');
+      const final = await getConduitAttachmentVersion(root, last.headVersionUid);
+      const smallHash = createHash('sha256').update(small).digest('hex');
+      expect(final).toMatchObject({
+        contentHash: smallHash,
+        parentVersionUid: next.headVersionUid,
+      });
+      expect(readVerifiedBlobBytes(dir, smallHash)?.equals(Buffer.from(small))).toBe(true);
     } finally {
       closeDb();
       delete process.env['CLEO_DIR'];
