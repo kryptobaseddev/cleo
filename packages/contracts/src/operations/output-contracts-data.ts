@@ -803,7 +803,7 @@ const adminConfigUnsetOutputContract: OperationOutputContract = {
 // ---------------------------------------------------------------------------
 
 /**
- * OUTPUT contract for `goal.status`. The three goal contracts live here, not in
+ * OUTPUT contract for `goal.status`. The goal contracts live here, not in
  * `./goal.ts`: that file is types only, so it adds no module to CLI startup.
  */
 const goalStatusOutputContract: OperationOutputContract = {
@@ -835,6 +835,54 @@ const goalStatusOutputContract: OperationOutputContract = {
     },
   },
   fieldPointers: ['/data/runtime', '/data/live', '/data/goals', '/data/goals/0/slug'],
+};
+
+/** Project view. Keep all session and evidence fields out of this schema. */
+const goalListOutputContract: OperationOutputContract = {
+  operation: 'goal.list',
+  shapeNote: 'Up to 25 live project goals in slug order. Null progress means unknown.',
+  dataSchema: {
+    type: 'object',
+    required: ['view', 'total', 'truncated', 'goals'],
+    additionalProperties: false,
+    properties: {
+      view: { type: 'string', enum: ['project'] },
+      total: { type: 'integer', minimum: 0 },
+      truncated: { type: 'boolean' },
+      goals: {
+        type: 'array',
+        maxItems: 25,
+        items: {
+          type: 'object',
+          required: ['slug', 'title', 'state', 'progress', 'agent', 'harness'],
+          additionalProperties: false,
+          properties: {
+            slug: { type: 'string' },
+            title: { type: 'string' },
+            state: { type: 'string' },
+            harness: { type: ['string', 'null'] },
+            agent: { type: ['string', 'null'] },
+            progress: {
+              type: ['object', 'null'],
+              additionalProperties: false,
+              required: ['proven', 'total'],
+              properties: {
+                proven: { type: 'integer', minimum: 0 },
+                total: { type: 'integer', minimum: 0 },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+  fieldPointers: [
+    '/data/view',
+    '/data/total',
+    '/data/truncated',
+    '/data/goals',
+    '/data/goals/0/slug',
+  ],
 };
 
 /** OUTPUT contract for `goal.progress`. */
@@ -985,6 +1033,7 @@ export const OUTPUT_CONTRACTS: OperationOutputContractRegistry = {
   'profile.pin': profilePinOutputContract,
   'profile.use': profileUseOutputContract,
   // goal.* — read a project's goals (T16332)
+  'goal.list': goalListOutputContract,
   'goal.status': goalStatusOutputContract,
   'goal.progress': goalProgressOutputContract,
   'goal.draft.show': goalDraftShowOutputContract,

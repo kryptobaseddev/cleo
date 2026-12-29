@@ -19134,6 +19134,52 @@ export type MutateAdminJanitorRunResponses = {
 
 export type MutateAdminJanitorRunResponse = MutateAdminJanitorRunResponses[keyof MutateAdminJanitorRunResponses];
 
+export type QueryGoalListData = {
+    body?: {
+        /**
+         * Only this project goal
+         */
+        slug?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/list';
+};
+
+export type QueryGoalListResponses = {
+    /**
+     * Up to 25 live project goals in slug order. Null progress means unknown.
+     */
+    200: {
+        success: true;
+        data: {
+            view: 'project';
+            total: number;
+            truncated: boolean;
+            goals: Array<{
+                slug: string;
+                title: string;
+                state: string;
+                harness: string | null;
+                agent: string | null;
+                progress: {
+                    proven: number;
+                    total: number;
+                } | null;
+            }>;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalListResponse = QueryGoalListResponses[keyof QueryGoalListResponses];
+
 export type QueryGoalStatusData = {
     body?: {
         /**

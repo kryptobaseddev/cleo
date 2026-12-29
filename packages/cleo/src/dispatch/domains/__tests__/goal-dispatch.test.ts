@@ -30,6 +30,18 @@ afterEach(() => {
 });
 
 describe('GoalHandler (T16332)', () => {
+  it('T16416 exposes a read only, distinguishes missing runtime and refuses invalid input', async () => {
+    const handler = new GoalHandler();
+    expect(handler.getSupportedOperations()).toMatchObject({
+      query: expect.arrayContaining(['list']),
+      mutate: [],
+    });
+    expect((await handler.query('list', { slug: 1 })).error?.code).toBe('E_INVALID_INPUT');
+    expect((await handler.query('list', { slug: 'other' })).error?.code).toBe('E_NOT_FOUND');
+    expect((await handler.query('list')).error?.code).toBe('E_GOAL_RUNTIME_MISSING');
+    expect((await handler.mutate('list')).success).toBe(false);
+  });
+
   it('answers status, progress and draft.show for the current project', async () => {
     const handler = new GoalHandler();
     expect(await handler.query('status', { taskId: 'T1' })).toMatchObject({

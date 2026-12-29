@@ -1,7 +1,7 @@
 /**
  * Goal domain operations: read a project's goals over a host (T16332).
  *
- * All three are queries. Starting, closing or approving a goal is not an
+ * All operations are queries. Starting, closing or approving a goal is not an
  * operation here.
  *
  * @task T16332
@@ -13,6 +13,40 @@ import type {
   GoalRuntimeRunStatus,
   GoalRuntimeStatus,
 } from '../goal-runtime.js';
+
+/** Project goals can be read by slug without a host session. */
+export interface GoalListParams {
+  /** Restrict the result to one project goal. */
+  slug?: string;
+}
+
+/** A live run without session details, check output or verdicts. */
+export interface ProjectGoal {
+  /** Project-local goal name. */
+  slug: string;
+  /** Contract title or the slug when no display title is available. */
+  title: string;
+  /** Runtime state of the unfinished run. */
+  state: string;
+  /** Only counts reported for this exact run. */
+  progress: { proven: number; total: number } | null;
+  /** Recorded harness, when available. */
+  harness: string | null;
+  /** Agent recorded by the runtime, never the host identity. */
+  agent: string | null;
+}
+
+/** Bounded view of the enrolled project's live goals. */
+export interface GoalListResult {
+  /** Independent of the caller's session. */
+  view: 'project';
+  /** Exact live matches before applying the response cap. */
+  total: number;
+  /** Whether more goals matched than fit. */
+  truncated: boolean;
+  /** Goals in slug order. */
+  goals: ProjectGoal[];
+}
 
 /** Parameters for `goal.status` and `goal.progress`. */
 export interface GoalReadParams {

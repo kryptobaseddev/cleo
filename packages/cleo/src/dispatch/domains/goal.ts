@@ -1,7 +1,7 @@
 /**
  * Goal Domain Handler (Dispatch Layer): read a project's goals (T16332).
  *
- * Queries only: `status`, `progress` and `draft.show`. Nothing here starts,
+ * Queries only: `list`, `status`, `progress` and `draft.show`. Nothing here starts,
  * closes, approves or writes a goal.
  *
  * @task T16332
@@ -16,8 +16,8 @@ export class GoalHandler implements DomainHandler {
   /**
    * Run a goal read against the current project.
    *
-   * @param operation - `status`, `progress` or `draft.show`.
-   * @param params - `taskId` for the first two, `slug` for the last.
+   * @param operation - A project list, status, progress or draft read.
+   * @param params - `slug` for list or draft.show, `taskId` for status or progress.
    */
   async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
     const startTime = Date.now();
@@ -25,6 +25,26 @@ export class GoalHandler implements DomainHandler {
       const projectRoot = getProjectRoot();
       const taskId = typeof params?.['taskId'] === 'string' ? params['taskId'] : undefined;
       switch (operation) {
+        case 'list': {
+          const slug = params?.['slug'];
+          if (slug !== undefined && typeof slug !== 'string')
+            return errorResult(
+              'query',
+              'goal',
+              operation,
+              'E_INVALID_INPUT',
+              'Expected a goal slug',
+              startTime,
+            );
+          const { listProjectGoals } = await import('@cleocode/core/goal/read.js');
+          return wrapResult(
+            await listProjectGoals({ projectRoot, slug }),
+            'query',
+            'goal',
+            operation,
+            startTime,
+          );
+        }
         case 'status': {
           const { hostedGoalStatus } = await import('@cleocode/core/goal/read.js');
           const result = await hostedGoalStatus({ projectRoot, taskId });
@@ -65,6 +85,6 @@ export class GoalHandler implements DomainHandler {
 
   /** Declared operations for introspection. */
   getSupportedOperations(): { query: string[]; mutate: string[] } {
-    return { query: ['status', 'progress', 'draft.show'], mutate: [] };
+    return { query: ['list', 'status', 'progress', 'draft.show'], mutate: [] };
   }
 }
