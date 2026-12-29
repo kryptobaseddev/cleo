@@ -567,8 +567,8 @@ export class DocsReadModel {
 
   /**
    * The current docs whose name holds every word (T16616): the one whose slug
-   * or title is exactly these words, else those with all of them in the slug,
-   * else those with all of them in the title.
+   * or title is exactly these words, else those with all of them in the slug
+   * or in the title.
    */
   private async docsNamed(
     words: string,
@@ -592,9 +592,8 @@ export class DocsReadModel {
     }
     const titled = [...titles].filter(([, title]) => foldDocName(title) === wanted);
     if (titled.length > 0) return titled.map(([slug]) => slug);
-    const bySlug = slugs.filter(holds);
-    if (bySlug.length > 0) return bySlug;
-    return [...titles].flatMap(([slug, title]) => (holds(title) ? [slug] : []));
+    const byTitle = [...titles].flatMap(([slug, title]) => (holds(title) ? [slug] : []));
+    return [...new Set([...slugs.filter(holds), ...byTitle])];
   }
 
   /**

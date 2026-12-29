@@ -348,7 +348,8 @@ async function readSource(
         fix: `cleo docs query "${slug}"`,
       });
     }
-    return { label: `doc:${slug}`, text: fetched.content };
+    // The doc that was read: some words can name it (T16616).
+    return { label: `doc:${fetched.doc.slug ?? slug}`, text: fetched.content };
   } finally {
     model.close();
   }

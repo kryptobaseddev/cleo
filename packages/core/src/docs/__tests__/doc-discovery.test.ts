@@ -78,6 +78,28 @@ describe('doc discovery (T16616)', () => {
     expect((await search('reader plan', 2))[0]).toMatchObject({ slug: 'reader-plan', score: 1 });
   });
 
+  it('never lets an old row without history lead on the same title', async () => {
+    // Its document knows nothing of this row, so it looks like any loose attachment.
+    const lost = await add(null, '# Agent goal recovery\n\nfirst draft\n');
+    await add('goal-plan', '# Agent goal recovery\n\nthe current steps\n');
+    const hits = await search('agent goal recovery');
+    expect(hits[0]).toMatchObject({ slug: 'goal-plan' });
+    expect(hits.map((hit) => hit.id)).toContain(lost.id);
+  });
+
+  it('still finds a long archived doc that holds the words, after the current ones', async () => {
+    const filler = 'Unrelated sentences about shipping crates. '.repeat(200);
+    await add('crate-plan', `# Crates\n\n${filler}walnut ledger\n`);
+    const archived = await updateDocBySlug(env.tempDir, { slug: 'crate-plan', status: 'archived' });
+    expect(archived.ok, JSON.stringify(archived)).toBe(true);
+    expect((await search('walnut ledger')).map((hit) => hit.slug)).toEqual(['crate-plan']);
+    await add('ledger-plan', '# Ledger\n\nThe walnut ledger, today.\n');
+    expect((await search('walnut ledger')).map((hit) => hit.slug)).toEqual([
+      'ledger-plan',
+      'crate-plan',
+    ]);
+  });
+
   it('gives a title, owner and state, and marks earlier versions and retired docs', async () => {
     const first = await add('queue-plan', '# Queue plan\n\none\n');
     await update('queue-plan', '# The queue\n\ntwo\n');
@@ -119,6 +141,11 @@ describe('doc discovery (T16616)', () => {
     const several = await model.resolveRef('goal plan');
     if (several.ok) throw new Error('two docs fit these words');
     expect([...several.candidates].sort()).toEqual(['goal-budget-plan', 'goal-recovery-plan']);
+    // One doc by its slug and another by its title are two.
+    await add('rules', '# Goal recovery rules\n');
+    const mixed = await model.resolveRef('goal recovery');
+    if (mixed.ok) throw new Error('two docs fit these words');
+    expect([...mixed.candidates].sort()).toEqual(['goal-recovery-plan', 'rules']);
     expect((await model.resolveRef('no such words')).ok).toBe(false);
     // A mistyped slug never opens another doc.
     expect((await model.resolveRef('goal-recovery')).ok).toBe(false);

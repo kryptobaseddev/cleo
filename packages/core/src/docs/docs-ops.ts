@@ -564,6 +564,7 @@ async function searchProjectText(
   const { readVerifiedBlobBytes } = await import('../store/blob-keep.js');
   const peerDir = snapshot ? resolveCleoDir(root) : undefined;
   const literal = new Set<number>();
+  const olderLiteral = new Set<number>();
   const titled = new Set<number>();
   const { getDb } = await import('../store/sqlite.js');
   const revisions = await olderRevisions(snapshot ?? (await getDb(root)));
@@ -599,7 +600,8 @@ async function searchProjectText(
       // Enough literal matches: only a doc with this very title can still outrank them.
       if (enough && !exactTitle) continue;
       if (exactTitle) titled.add(candidates.length);
-      else if (word && row.slug && !older && word.test(text)) literal.add(candidates.length);
+      else if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text))
+        (older ? olderLiteral : literal).add(candidates.length);
       candidates.push({ row, content: text, revisionOf, older });
     } catch {
       // Skip unreadable blobs — they should not crash the whole search.
@@ -622,13 +624,25 @@ async function searchProjectText(
     if (titled.has(hit.index)) continue;
     if (literal.delete(hit.index)) ranked.push(hit);
     else {
+      olderLiteral.delete(hit.index);
       const group = candidates[hit.index]?.older ? older : remainder;
       if (group.length < limit) group.push(hit);
     }
   }
   for (const index of literal) ranked.push({ index, score: 0 });
+  // A retired doc that holds the words stays findable, however long it is.
+  for (const index of olderLiteral) older.push({ index, score: 0 });
 
-  const byTitle = [...titled].map((index): SimilarityRankResult => ({ index, score: 1 }));
+  // Several docs can carry the title: a named one first, then the newest. An old version
+  // without recorded history looks like a loose attachment, and neither may lead.
+  const byTitle = [...titled]
+    .map((index) => ({ index, row: candidates[index]?.row }))
+    .sort(
+      (a, b) =>
+        Number(!a.row?.slug) - Number(!b.row?.slug) ||
+        (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
+    )
+    .map(({ index }): SimilarityRankResult => ({ index, score: 1 }));
   const ordered = [...byTitle, ...ranked, ...remainder, ...older];
   const hits: DocsProjectSearchHit[] = ordered.slice(0, limit).map((r) => {
     const c = candidates[r.index];
