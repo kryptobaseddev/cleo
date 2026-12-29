@@ -1026,6 +1026,13 @@ echo '${JSON.stringify({ data: { repository } })}'
   it('T16040 the stop note of a held server names the job, never its command line', async () => {
     const old = 'Supervised server stopped (ttl): node ./earlier-server: 1 min. Log: old.log';
     await updateTask({ taskId: 'T1', notes: old }, env.tempDir, env.accessor);
+    // The derived task list holds claimed tasks only.
+    await env.accessor.updateTaskFields('T1', {
+      claimedBySession: LEAD,
+      claimedByAgent: 'lead',
+      claimedAt: '2026-12-24T00:00:00.000Z',
+      leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+    });
     await saveAction();
     const logPath = join(env.cleoDir, 'server.log');
     const { id } = await registerBackgroundJob(env.tempDir, {
