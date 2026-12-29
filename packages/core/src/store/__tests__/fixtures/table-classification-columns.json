@@ -1790,7 +1790,6 @@
       "title",
       "turn_budget",
       "turns_used",
-      "uid",
       "updated_at"
     ],
     "tasks_goal_file": [
@@ -1799,8 +1798,7 @@
       "id",
       "part",
       "path",
-      "sha256",
-      "uid"
+      "sha256"
     ],
     "tasks_goal_wait": [
       "abandonment_reason",

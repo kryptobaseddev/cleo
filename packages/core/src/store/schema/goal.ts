@@ -108,11 +108,8 @@ export const tasksGoal = sqliteTable(
     files: jsonb<GoalFileCopy[]>('files'),
     /** Raised by one with every change of the copy. */
     revision: integer('revision').notNull().default(0),
-    /** Portable natural row identity. */
-    uid: text('uid'),
   },
   (table) => [
-    uniqueIndex('uq_tasks_goal_uid').on(table.uid),
     // Dominant lookup: "the active goal for THIS (session, agent)". Keying the
     // index on (session_id, agent_id, status) lets getActiveGoal hit an index
     // instead of scanning, and structurally scopes the read per agent.
@@ -135,7 +132,7 @@ export type NewTasksGoalRow = typeof tasksGoal.$inferInsert;
 export const tasksGoalFile = sqliteTable(
   'tasks_goal_file',
   {
-    /** `<goal id>/<path>#<part>`: the same on every device. */
+    /** `<goal id>/<path>#<part>`. */
     id: text('id').primaryKey(),
     /** The `tasks_goal` row the file belongs to. */
     goalId: text('goal_id').notNull(),
@@ -147,13 +144,8 @@ export const tasksGoalFile = sqliteTable(
     body: blob('body', { mode: 'buffer' }).notNull(),
     /** SHA-256 of this part. */
     sha256: text('sha256').notNull(),
-    /** Portable natural row identity. */
-    uid: text('uid'),
   },
-  (table) => [
-    index('idx_tasks_goal_file_goal').on(table.goalId, table.path, table.part),
-    uniqueIndex('uq_tasks_goal_file_uid').on(table.uid),
-  ],
+  (table) => [index('idx_tasks_goal_file_goal').on(table.goalId, table.path, table.part)],
 );
 
 /** Durable external-wait descriptor and its current terminal/resume state. */

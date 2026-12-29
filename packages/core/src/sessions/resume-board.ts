@@ -2516,6 +2516,8 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
     const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
     if (!locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false })))
       return { status: 'none' };
+    const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
+    await copyChangedGoalsInBackground(root);
     const { readResumeGoal } = await import('../goal/runtime.js');
     return await readResumeGoal(root);
   } catch {

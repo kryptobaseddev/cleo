@@ -120,6 +120,10 @@ export interface ContractGoal {
   readonly runId: string | null;
   /** Tasks the contract names or proves. */
   readonly tasks: readonly string[];
+  /** Goal folder from the project root, as the runtime exported it. */
+  readonly dir: string;
+  /** Which of the runtime's stores the folder is in, such as `canonical`. */
+  readonly rootKind: string;
 }
 
 /**
@@ -188,6 +192,10 @@ export interface GoalFileCopy {
   readonly sha256: string;
   /** How many `tasks_goal_file` rows hold it; 0 for an empty file. */
   readonly parts: number;
+  /** Target of a link. The link is kept, never what it points to. */
+  readonly symlink?: string;
+  /** Set when the file was too large to copy: the store knows its size and hash, not its bytes. */
+  readonly omitted?: true;
 }
 
 /**

@@ -482,10 +482,73 @@ function runGoalJson<T>(
   cwd: string,
   env: Env,
   timeout: number,
+  maxBuffer?: number,
 ): EngineResult<T> {
   // shortcut: no shell, so a Windows `.cmd` shim fails here; add shell resolution when Windows is supported.
-  const r = spawnSync(bin, args, { cwd, encoding: 'utf-8', timeout, env: { ...env } });
+  const r = spawnSync(bin, args, {
+    cwd,
+    encoding: 'utf-8',
+    timeout,
+    env: { ...env },
+    ...(maxBuffer && { maxBuffer }),
+  });
   return readGoalReply<T>(r, bin, args, cwd, timeout);
+}
+
+/** Longest one goal's export or import may take. */
+const GOAL_TRANSFER_MS = 30_000;
+
+/** Largest export CLEO reads: every file of one goal in base64. */
+const GOAL_EXPORT_BYTES = 256 * 1024 * 1024;
+
+/**
+ * One goal as the runtime exports it, unparsed (T16589).
+ *
+ * @param projectRoot - Project root.
+ * @param slug - The goal.
+ * @param env - Environment for the bin lookup and spawn.
+ * @returns The bundle, or why there is none.
+ */
+export function exportGoal(
+  projectRoot: string,
+  slug: string,
+  env: Env = process.env,
+): EngineResult<object> {
+  const bin = resolveGoalBin(env);
+  if (bin === null) return goalRuntimeMissing();
+  const args = ['export', '--json', '--slug', slug];
+  return runGoalJson<object>(bin, args, projectRoot, env, GOAL_TRANSFER_MS, GOAL_EXPORT_BYTES);
+}
+
+/**
+ * Hand a bundle back to the runtime, which writes the goal's files itself and
+ * refuses to replace a newer run (T16589). Its refusal is passed on as it is.
+ *
+ * @param projectRoot - Project root.
+ * @param file - The bundle file.
+ * @param env - Environment for the bin lookup and spawn.
+ * @returns Success, or the runtime's own refusal.
+ */
+export function importGoal(
+  projectRoot: string,
+  file: string,
+  env: Env = process.env,
+): EngineResult<null> {
+  const bin = resolveGoalBin(env);
+  if (bin === null) return goalRuntimeMissing();
+  const r = spawnSync(bin, ['import', file], {
+    cwd: projectRoot,
+    encoding: 'utf-8',
+    timeout: GOAL_TRANSFER_MS,
+    env: { ...env },
+  });
+  if (r.status === 0) return engineSuccess(null);
+  const said = (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
+  // @sync-invariant none:local-only the runtime refused to write goal files; no cleo.db write
+  return engineError('E_GOAL_IMPORT_REFUSED', said, {
+    exitCode: ExitCode.GENERAL_ERROR,
+    fix: `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`,
+  });
 }
 
 /**

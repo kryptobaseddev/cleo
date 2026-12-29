@@ -2,6 +2,9 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isWithin } from '../nexus/stored-roots.js';
 
+/** CLEO Goal ids: a kebab-case slug that equals the goal directory name. */
+export const GOAL_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
 /** The project's own goal and archive folders, when `.cleo/goal-store.json` pins them. */
 async function pinnedStore(root: string): Promise<{ goalsDir?: string; archiveDir?: string }> {
   const config = join(root, '.cleo', 'goal-store.json');

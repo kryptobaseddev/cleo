@@ -31,4 +31,7 @@ export async function emitGoalStatus(task?: string, onStoreRead?: () => void): P
     return;
   }
   cliOutput(result.data, { command: 'goal status', operation: 'goal.status' });
+  // T16589: a copy that died is made up here; it runs in its own process.
+  const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');
+  await copyChangedGoalsInBackground(getProjectRoot());
 }

@@ -27,21 +27,14 @@ ALTER TABLE `tasks_goal` ADD COLUMN `files` blob;
 --> statement-breakpoint
 ALTER TABLE `tasks_goal` ADD COLUMN `revision` integer DEFAULT 0 NOT NULL;
 --> statement-breakpoint
-ALTER TABLE `tasks_goal` ADD COLUMN `uid` text;
---> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS `uq_tasks_goal_uid` ON `tasks_goal` (`uid`);
---> statement-breakpoint
 CREATE TABLE IF NOT EXISTS `tasks_goal_file` (
   `id` text PRIMARY KEY NOT NULL,
   `goal_id` text NOT NULL,
   `path` text NOT NULL,
   `part` integer NOT NULL,
   `body` blob NOT NULL,
-  `sha256` text NOT NULL,
-  `uid` text
+  `sha256` text NOT NULL
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `idx_tasks_goal_file_goal`
   ON `tasks_goal_file` (`goal_id`, `path`, `part`);
---> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS `uq_tasks_goal_file_uid` ON `tasks_goal_file` (`uid`);

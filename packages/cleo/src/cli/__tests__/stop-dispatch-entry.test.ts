@@ -124,6 +124,25 @@ function deps(
   };
 }
 
+describe('goal copy after the tick (T16589)', () => {
+  it('starts after the tick, and a copy that fails changes no answer', async () => {
+    const tick: TickRun = { started: true, status: 0, stdout: '' };
+    const { deps: base, runTick } = deps(tick);
+    const without = await stopDispatch(STOP, {}, base);
+    const order: string[] = [];
+    runTick.mockImplementation(async () => {
+      order.push('tick');
+      return tick;
+    });
+    const copyGoals = async () => {
+      order.push('copy');
+      throw new Error('no store');
+    };
+    expect(await stopDispatch(STOP, {}, { ...base, copyGoals })).toEqual(without);
+    expect(order).toEqual(['tick', 'copy']);
+  });
+});
+
 describe('long goal continuations (T15711)', () => {
   const header = '<goal_status turn="23" run="2a63e611a001">';
   const tail =

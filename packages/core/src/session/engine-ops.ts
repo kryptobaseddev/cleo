@@ -1533,6 +1533,12 @@ async function afterSessionEnd(
       ...(memory && { memory }),
     }),
   );
+  // T16589: in the foreground and before the snapshot, so the snapshot holds the goals.
+  await attempt('goals not stored in full', async () => {
+    const { copyGoalsNow } = await import('../goal/copy-stamp.js');
+    const missing = await copyGoalsNow(projectRoot);
+    if (missing) warnings.push(`goals not stored in full: ${missing}`);
+  });
   // T12508: request the snapshot LAST, so it holds the ended row and the
   // journal entry. A detached worker takes it; the end does not wait for it.
   await attempt('snapshot not requested', async () => {

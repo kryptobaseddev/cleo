@@ -1,30 +1,23 @@
 /**
  * The store's full copy of every goal (T16589).
  *
- * The goal runtime works on files: `<store>/<slug>/{goal.yaml,run.json,ledger.jsonl,evidence/}`.
- * {@link copyGoals} puts them into `tasks_goal` and `tasks_goal_file`, so that a
- * deleted folder loses nothing and a backup of `cleo.db` carries the goal.
- * {@link restoreGoal} writes missing files back. The files stay the working copy:
- * CLEO never changes one that exists.
+ * The goal runtime works on files. {@link copyGoals} takes each goal through the
+ * runtime's own export into `tasks_goal` and `tasks_goal_file`, so that a deleted
+ * folder loses nothing and a backup of `cleo.db` carries the goal.
+ * {@link restoreGoal} hands the stored bytes back to the runtime's import. CLEO
+ * writes no goal file itself.
+ *
+ * The runtime always writes its file first and the store follows, one goal in one
+ * transaction: a copy that dies leaves the store one state behind, never half
+ * written, and the goal still counts as changed (`copy-stamp.ts`).
  *
  * @module @cleocode/core/goal/copy
  * @task T16589
  */
 
 import { createHash } from 'node:crypto';
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   GoalContract,
   GoalFileCopy,
@@ -32,28 +25,67 @@ import type {
   GoalRunCopy,
   GoalStatus,
 } from '@cleocode/contracts';
+import {
+  type EngineResult,
+  engineError,
+  engineSuccess,
+} from '@cleocode/contracts/engine-result.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, asc, eq, gte, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { z } from 'zod';
-import { isWithin } from '../nexus/stored-roots.js';
-import { getProjectRoot } from '../paths.js';
+import { getLogger } from '../logger.js';
+import { allocateScratch, getProjectRoot, releaseScratch } from '../paths.js';
+import { type AbandonableLock, acquireAbandonableLock } from '../store/lock.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
 import { parseContract } from './contract/parse.js';
-import { GOAL_ID } from './draft.js';
-import { archiveDirectories, draftDirectories } from './draft-paths.js';
+import {
+  copiedStamps,
+  GOAL_COPY_LOCK_STALE_MS,
+  goalCopyLock,
+  goalFolders,
+  saveCopiedStamps,
+} from './copy-stamp.js';
+import { exportGoal, importGoal } from './runtime.js';
 
 /** Bytes per stored part: a growing ledger rewrites at most this much per change. */
 const PART_BYTES = 64 * 1024;
 
-/** shortcut: one file is read whole; a larger one is reported as not stored. Raise it when evidence needs it. */
+/** shortcut: a larger file is named as not copied, with its size. Raise it when evidence needs it. */
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 
-/** Caches of this checkout that the runtime itself never archives, and its unfinished writes. */
-const NOT_STATE = /^probe(\.\w+)?\.json(\..*)?$|\.tmp$/;
+/** The files an export lists apart from the others. */
+const PRIMARY_FILES: readonly string[] = [
+  'decisions.jsonl',
+  'goal.yaml',
+  'ledger.jsonl',
+  'run.json',
+];
 
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+
+const rawFile = z.object({ base64: z.string(), bytes: z.number(), sha256: z.string() });
+/** `cleo-goal-export` v1. Fields a newer runtime adds are ignored: run.json has the same facts. */
+const goalBundle = z.object({
+  format: z.literal('cleo-goal-export'),
+  goals: z.array(
+    z.object({
+      slug: z.string(),
+      rootKind: z.string(),
+      dir: z.string(),
+      primary: z.record(z.string(), rawFile.nullable()),
+      files: z.array(
+        z.union([
+          z.object({ path: z.string(), symlink: z.string() }),
+          rawFile.extend({ path: z.string() }),
+        ]),
+      ),
+    }),
+  ),
+});
+type ExportedGoal = z.infer<typeof goalBundle>['goals'][number];
 
 const runFile = z.object({
   runId: z.string().min(1),
@@ -70,66 +102,78 @@ const runFile = z.object({
 });
 type RunFile = z.infer<typeof runFile>;
 
-/** What one goal folder's copy did. */
+/** What the copy of one goal did. */
 export interface GoalCopyResult {
   /** The goal. */
   readonly slug: string;
-  /** The stored row, or `null` when the folder could not be read. */
+  /** The stored row, or `null` when the goal could not be read. */
   readonly id: string | null;
-  /** `older`: the store holds a later state of this run, so the folder was not copied. */
+  /** `older`: the store holds a later state of this run, so nothing was copied. */
   readonly state: 'stored' | 'unchanged' | 'older' | 'failed';
-  /** Files that are not in the copy, and why. */
-  readonly notStored: readonly { readonly path: string; readonly reason: string }[];
+  /** Files that are not in the copy, each with its size. */
+  readonly notStored: readonly { readonly path: string; readonly bytes: number }[];
   /** Why the copy failed. */
   readonly problem?: string;
 }
 
-/** What {@link restoreGoal} did, by path inside the goal folder. */
-export interface GoalRestoreResult {
-  /** The folder, absolute. */
-  readonly dir: string;
-  /** Files written back. */
-  readonly restored: readonly string[];
-  /** Files on disk that differ from the copy; left as they are. */
-  readonly differs: readonly string[];
-}
-
-/** CLEO's own state for a runtime state. A spent budget is not live: it needs a person. */
+/** CLEO's own state for a runtime state. A run that stopped short of the goal leaves it open. */
 function goalStatusOf(run: string): GoalStatus {
   if (run === 'complete') return 'satisfied';
-  if (run === 'failed' || run === 'aborted' || run === 'superseded') return 'abandoned';
+  if (run === 'aborted' || run === 'superseded') return 'abandoned';
   return run === 'running' || run === 'waiting' || run === 'verifying' ? 'active' : 'paused';
 }
 
-/** Every file of a folder by its path inside it. Links are not followed. */
-function readFolder(dir: string): {
-  files: Map<string, Buffer>;
-  notStored: { path: string; reason: string }[];
-} {
-  const files = new Map<string, Buffer>();
-  const notStored: { path: string; reason: string }[] = [];
-  const walk = (rel: string): void => {
-    for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
-      const path = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) walk(path);
-      else if (NOT_STATE.test(entry.name)) continue;
-      else if (!entry.isFile()) notStored.push({ path, reason: 'not a regular file' });
-      else if (statSync(join(dir, path)).size > MAX_FILE_BYTES)
-        notStored.push({ path, reason: `larger than ${MAX_FILE_BYTES} bytes` });
-      else files.set(path, readFileSync(join(dir, path)));
-    }
-  };
-  walk('');
-  return { files, notStored };
+/** One file of an export, checked against its own hash. */
+interface ReadFile {
+  readonly listed: GoalFileCopy;
+  readonly bytes: Buffer;
 }
 
-/** One moment of a folder: read again when the runtime wrote the run meanwhile. */
-function readSettledFolder(dir: string): ReturnType<typeof readFolder> {
+/** Every file of an exported goal by its path. */
+function readExported(goal: ExportedGoal): Map<string, ReadFile> {
+  const files = new Map<string, ReadFile>();
+  const primary = Object.entries(goal.primary).flatMap(([path, raw]) =>
+    raw ? [{ path, ...raw }] : [],
+  );
+  for (const file of [...primary, ...goal.files]) {
+    const { path } = file;
+    if ('symlink' in file) {
+      const bytes = Buffer.alloc(0);
+      const listed = { path, bytes: 0, sha256: sha256(bytes), parts: 0, symlink: file.symlink };
+      files.set(path, { listed, bytes });
+      continue;
+    }
+    const bytes = Buffer.from(file.base64, 'base64');
+    if (bytes.length !== file.bytes || sha256(bytes) !== file.sha256) {
+      // @sync-invariant none:local-only a damaged export; the goal stays marked as changed
+      throw new Error(`The export of ${goal.slug} is damaged at ${path}`);
+    }
+    const listed = { path, bytes: bytes.length, sha256: file.sha256 };
+    files.set(
+      path,
+      bytes.length > MAX_FILE_BYTES
+        ? { listed: { ...listed, parts: 0, omitted: true }, bytes: Buffer.alloc(0) }
+        : { listed: { ...listed, parts: Math.ceil(bytes.length / PART_BYTES) }, bytes },
+    );
+  }
+  return files;
+}
+
+/** The exports of one name at one moment: read again when the runtime wrote a run meanwhile. */
+function readSettled(root: string, slug: string): ExportedGoal[] {
   for (let attempt = 0; ; attempt++) {
-    const read = readFolder(dir);
-    const run = read.files.get('run.json');
-    const now = existsSync(join(dir, 'run.json')) ? readFileSync(join(dir, 'run.json')) : undefined;
-    if (run === undefined ? now === undefined : now?.equals(run)) return read;
+    const reply = exportGoal(root, slug);
+    if (!reply.success) {
+      // @sync-invariant none:local-only the runtime gave no export; the goal stays marked as changed
+      throw new Error(reply.error.message);
+    }
+    const { goals } = goalBundle.parse(reply.data);
+    const settled = goals.every(({ dir, primary }) => {
+      const path = join(root, dir, 'run.json');
+      const now = existsSync(path) ? sha256(readFileSync(path)) : undefined;
+      return now === primary['run.json']?.sha256;
+    });
+    if (settled) return goals;
     if (attempt === 2) {
       // @sync-invariant none:local-only the next turn end copies the goal again; nothing is written
       throw new Error('The goal changed while CLEO read it');
@@ -164,38 +208,44 @@ function runCopy(run: RunFile | null, contract: GoalContract | undefined): GoalR
   };
 }
 
-/** Copy one goal folder in one transaction. */
-async function copyFolder(root: string, dir: string, slug: string): Promise<GoalCopyResult> {
-  const { files, notStored } = readSettledFolder(dir);
-  const runBytes = files.get('run.json');
-  const run = runBytes ? runFile.parse(JSON.parse(runBytes.toString('utf8'))) : null;
+/** Copy one exported goal in one transaction. */
+async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyResult> {
+  const { slug, dir, rootKind } = goal;
+  const files = readExported(goal);
+  const text = (path: string): string | undefined => files.get(path)?.bytes.toString('utf8');
+  const runText = text('run.json');
+  const run = runText === undefined ? null : runFile.parse(JSON.parse(runText));
   // The run is judged by the contract it locked, not by a later edit of goal.yaml.
-  const locked = run && files.get(`evidence/${run.runId}/contract.yaml`);
-  const text = (locked || files.get('goal.yaml'))?.toString('utf8') ?? '';
-  const { contract } = parseContract(text, { slug, projectRoot: root });
+  const locked = run ? text(`evidence/${run.runId}/contract.yaml`) : undefined;
+  const { contract } = parseContract(locked ?? text('goal.yaml') ?? '', {
+    slug,
+    projectRoot: root,
+  });
   const id = `${slug}:${run?.runId ?? 'draft'}`;
   const goalKind: GoalKind = {
     kind: 'contract',
     slug,
     runId: run?.runId ?? null,
     tasks: contract ? tasksOf(contract) : [],
+    dir,
+    rootKind,
   };
   const copy = runCopy(run, contract);
   const status = goalStatusOf(copy.status);
-  const listed: GoalFileCopy[] = [...files]
-    .map(([path, bytes]) => ({
-      path,
-      bytes: bytes.length,
-      sha256: sha256(bytes),
-      parts: Math.ceil(bytes.length / PART_BYTES),
-    }))
+  const listed = [...files.values()]
+    .map((file) => file.listed)
     .sort((a, b) => (a.path < b.path ? -1 : 1));
+  const notStored = listed
+    .filter((file) => file.omitted)
+    .map(({ path, bytes }) => ({ path, bytes }));
 
   const db = (await getDb(root)) as NodeSQLiteDatabase;
   const state = db.transaction(
+    // @sync-invariant none:local-only a goal's rows stay on this device; parts of a file that shrank go with it
     (tx): GoalCopyResult['state'] => {
       const stored = tx
         .select({
+          goalKind: jsonbText<GoalKind>(sql`${tasksGoal.goalKind}`),
           run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
           files: jsonbText<GoalFileCopy[] | null>(sql`${tasksGoal.files}`),
           revision: tasksGoal.revision,
@@ -205,12 +255,16 @@ async function copyFolder(root: string, dir: string, slug: string): Promise<Goal
         .get();
       if (stored?.run && stored.run.engineRevision > copy.engineRevision) return 'older';
       const before = new Map((stored?.files ?? []).map((file) => [file.path, file]));
-      const changed = listed.filter((file) => before.get(file.path)?.sha256 !== file.sha256);
+      const changed = listed.filter((file) => {
+        const held = before.get(file.path);
+        return held?.sha256 !== file.sha256 || held.symlink !== file.symlink;
+      });
       // A file that is gone from the folder stays in the copy.
       const kept = (stored?.files ?? []).filter((file) => !files.has(file.path));
-      if (stored && changed.length === 0) return 'unchanged';
+      const moved = stored?.goalKind.kind === 'contract' && stored.goalKind.dir !== dir;
+      if (stored && changed.length === 0 && !moved) return 'unchanged';
       for (const file of changed) {
-        const bytes = files.get(file.path) ?? Buffer.alloc(0);
+        const bytes = files.get(file.path)?.bytes ?? Buffer.alloc(0);
         const held = new Map(
           tx
             .select({ part: tasksGoalFile.part, sha256: tasksGoalFile.sha256 })
@@ -275,46 +329,120 @@ async function copyFolder(root: string, dir: string, slug: string): Promise<Goal
   return { slug, id, state, notStored };
 }
 
-/**
- * Copy every goal of a project into the store. A goal that did not change writes
- * nothing, and one that cannot be read never stops the others.
- *
- * @param projectRoot - Project root (default: resolved).
- * @returns One result per goal folder, live stores before archives.
- */
-export async function copyGoals(projectRoot?: string): Promise<GoalCopyResult[]> {
-  const root = realpathSync(projectRoot ?? getProjectRoot());
-  const results: GoalCopyResult[] = [];
-  const stores = [...(await draftDirectories(root)), ...(await archiveDirectories(root))];
-  for (const store of new Set(stores)) {
-    if (!existsSync(store) || !isWithin(root, realpathSync(store))) continue;
-    for (const entry of readdirSync(store, { withFileTypes: true })) {
-      const dir = join(store, entry.name);
-      if (!entry.isDirectory() || !GOAL_ID.test(entry.name)) continue;
-      if (!existsSync(join(dir, 'goal.yaml')) && !existsSync(join(dir, 'run.json'))) continue;
-      try {
-        results.push(await copyFolder(root, dir, entry.name));
-      } catch (error) {
-        const problem = error instanceof Error ? error.message : String(error);
-        results.push({ slug: entry.name, id: null, state: 'failed', notStored: [], problem });
-      }
-    }
+/** Take the project's copy lock; `null` while another process copies. */
+async function lockCopy(root: string, retries: number): Promise<AbandonableLock | null> {
+  try {
+    return await acquireAbandonableLock(goalCopyLock(root), {
+      stale: GOAL_COPY_LOCK_STALE_MS,
+      update: 10_000,
+      retries,
+      // The transaction and the revision check protect the rows without the lock.
+      onCompromised: () => {},
+    });
+  } catch {
+    return null;
   }
-  return results;
+}
+
+/** How {@link copyGoals} chooses and waits. */
+export interface CopyGoalsOptions {
+  /** Copy this goal even when its files look unchanged. */
+  readonly slug?: string;
+  /** Wait for a copy that already runs, instead of leaving the work to it. */
+  readonly wait?: boolean;
 }
 
 /**
- * Write a stored goal's missing files back into its folder. Every file must hash
- * to what the copy recorded, or nothing is written.
+ * Copy every goal that changed since the last copy into the store. One goal that
+ * cannot be read never stops the others, and stays marked as changed.
+ *
+ * @param projectRoot - Project root (default: resolved).
+ * @param options - One goal only, and whether to wait for a running copy.
+ * @returns One result per goal looked at, or `null` when another process holds the copy.
+ */
+export async function copyGoals(
+  projectRoot?: string,
+  options: CopyGoalsOptions = {},
+): Promise<GoalCopyResult[] | null> {
+  const root = realpathSync(projectRoot ?? getProjectRoot());
+  const changedFolders = async (copied: ReadonlyMap<string, string>) =>
+    (await goalFolders(root)).filter(({ slug, dir, stamp }) =>
+      options.slug === undefined ? copied.get(dir) !== stamp : slug === options.slug,
+    );
+  if ((await changedFolders(copiedStamps(root))).length === 0) return [];
+  const lock = await lockCopy(root, options.wait ? 10 : 0);
+  if (!lock) return null;
+  try {
+    const copied = new Map(copiedStamps(root));
+    const results: GoalCopyResult[] = [];
+    const folders = await changedFolders(copied);
+    for (const slug of new Set(folders.map((folder) => folder.slug))) {
+      try {
+        const exported = readSettled(root, slug);
+        for (const goal of exported) results.push(await copyExported(root, goal));
+        for (const { dir, stamp } of folders.filter((folder) => folder.slug === slug))
+          if (exported.some((goal) => goal.dir === dir)) copied.set(dir, stamp);
+        // After the commit, and per goal: a copy that dies keeps what it finished.
+        saveCopiedStamps(root, copied);
+      } catch (error) {
+        const problem = error instanceof Error ? error.message : String(error);
+        results.push({ slug, id: null, state: 'failed', notStored: [], problem });
+        getLogger('goal').warn({ slug, problem }, 'goal not copied into the store');
+      }
+      // An export blocks this thread: let the lock refresh before the next one.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return results;
+  } finally {
+    await lock.release().catch(() => lock.abandon());
+  }
+}
+
+/**
+ * Whether the store already holds this state of a run or a later one.
+ *
+ * @param projectRoot - Project root.
+ * @param slug - The goal.
+ * @param runId - The run.
+ * @param revision - The engine's revision of it.
+ * @returns `true` when a copy would add nothing.
+ */
+export async function isGoalStored(
+  projectRoot: string,
+  slug: string,
+  runId: string,
+  revision: number,
+): Promise<boolean> {
+  const db = (await getDb(projectRoot)) as NodeSQLiteDatabase;
+  const row = db
+    .select({ run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`) })
+    .from(tasksGoal)
+    .where(eq(tasksGoal.idempotencyKey, `${slug}:${runId}`))
+    .get();
+  return row?.run != null && row.run.engineRevision >= revision;
+}
+
+/** What {@link restoreGoal} gave back. */
+export interface GoalRestoreResult {
+  /** The goal's folder. */
+  readonly dir: string;
+  /** Files that were too large to copy, so they are not restored. */
+  readonly notStored: readonly { readonly path: string; readonly bytes: number }[];
+}
+
+/**
+ * Give a stored goal back to the runtime, which writes its files and refuses to
+ * replace a newer run. Every stored file must match the hash the copy recorded,
+ * or nothing is handed over.
  *
  * @param id - The stored goal's id.
  * @param projectRoot - Project root (default: resolved).
- * @returns What was written and what differs, or `null` when no such copy exists.
+ * @returns The goal's folder and what the copy never held, or why nothing was restored.
  */
 export async function restoreGoal(
   id: string,
   projectRoot?: string,
-): Promise<GoalRestoreResult | null> {
+): Promise<EngineResult<GoalRestoreResult>> {
   const root = realpathSync(projectRoot ?? getProjectRoot());
   const db = (await getDb(root)) as NodeSQLiteDatabase;
   const read = db.transaction((tx) => {
@@ -334,48 +462,61 @@ export async function restoreGoal(
       .all();
     return { goal, parts };
   });
-  if (read.goal?.goalKind.kind !== 'contract' || !read.goal.files) return null;
-  const { slug } = read.goal.goalKind;
-  const [current, legacy] = await draftDirectories(root);
-  const stores = [current, legacy, ...(await archiveDirectories(root))];
-  if (!GOAL_ID.test(slug)) {
-    // @sync-invariant none:input-shape the name comes from a row another device may have written
-    throw new Error(`The stored copy of ${id} names no goal folder; nothing was written`);
+  if (read.goal?.goalKind.kind !== 'contract' || !read.goal.files) {
+    // @sync-invariant none:input-shape no such stored goal; nothing is written
+    return engineError('E_NOT_FOUND', `The store holds no copy of ${id}`, {
+      exitCode: ExitCode.NOT_FOUND,
+      fix: 'cleo goal status',
+    });
   }
-  const store = stores.find((dir) => existsSync(join(dir, slug))) ?? current;
-  const dir = join(store, slug);
-
-  const missing: { path: string; bytes: Buffer }[] = [];
-  const differs: string[] = [];
-  for (const file of read.goal.files) {
-    const bytes = Buffer.concat(read.parts.filter((p) => p.path === file.path).map((p) => p.body));
-    // The path comes from a row another device may have written.
-    const inside = isWithin(dir, join(dir, file.path)) && !file.path.split('/').includes('..');
-    if (!inside || sha256(bytes) !== file.sha256) {
-      // @sync-invariant none:input-shape a damaged copy is never written over a goal folder
-      throw new Error(`The stored copy of ${id} is damaged at ${file.path}; nothing was written`);
+  const { slug, dir, rootKind } = read.goal.goalKind;
+  const primary: Record<string, z.infer<typeof rawFile> | null> = Object.fromEntries(
+    PRIMARY_FILES.map((name) => [name, null]),
+  );
+  const files: ExportedGoal['files'] = [];
+  const notStored: { path: string; bytes: number }[] = [];
+  for (const { path, bytes, sha256: hash, symlink, omitted } of read.goal.files) {
+    if (omitted) {
+      notStored.push({ path, bytes });
+      continue;
     }
-    const target = join(dir, file.path);
-    if (!lstatSync(target, { throwIfNoEntry: false })) missing.push({ path: file.path, bytes });
-    else if (!lstatSync(target).isFile() || sha256(readFileSync(target)) !== file.sha256)
-      differs.push(file.path);
+    if (symlink !== undefined) {
+      files.push({ path, symlink });
+      continue;
+    }
+    const body = Buffer.concat(read.parts.filter((p) => p.path === path).map((p) => p.body));
+    if (sha256(body) !== hash) {
+      // @sync-invariant none:input-shape a damaged or partial copy never reaches the runtime
+      return engineError(
+        'E_GOAL_COPY_DAMAGED',
+        `The stored copy of ${id} is damaged or incomplete at ${path}; nothing was written`,
+        {
+          exitCode: ExitCode.VALIDATION_ERROR,
+          fix: 'Restore a backup of this store that holds the goal: cleo restore backup --help',
+        },
+      );
+    }
+    const raw = { base64: body.toString('base64'), bytes, sha256: hash };
+    if (PRIMARY_FILES.includes(path)) primary[path] = raw;
+    else files.push({ path, ...raw });
   }
-  // The run last: the runtime must never see a run without its ledger and evidence.
-  missing.sort((a, b) => Number(a.path === 'run.json') - Number(b.path === 'run.json'));
-  for (const { path, bytes } of missing) {
-    const target = join(dir, path);
-    mkdirSync(dirname(target), { recursive: true });
-    if (!isWithin(root, realpathSync(dirname(target)))) {
-      // @sync-invariant none:input-shape a linked folder must not lead a restore out of the project
-      throw new Error(`${path} would be written outside this project`);
-    }
-    const partial = `${target}.${process.pid}.tmp`;
-    try {
-      writeFileSync(partial, bytes, { flag: 'wx' });
-      renameSync(partial, target);
-    } finally {
-      rmSync(partial, { force: true });
-    }
+  const scratch = allocateScratch({ owner: 'goal/restore', purpose: 'bundle' });
+  try {
+    const bundle = join(scratch, 'goal.json');
+    writeFileSync(
+      bundle,
+      JSON.stringify({
+        schemaVersion: 1,
+        format: 'cleo-goal-export',
+        scope: { slug },
+        roots: [],
+        goals: [{ slug, rootKind, dir, primary, files }],
+      }),
+      { mode: 0o600 },
+    );
+    const imported = importGoal(root, bundle);
+    return imported.success ? engineSuccess({ dir: join(root, dir), notStored }) : imported;
+  } finally {
+    releaseScratch(scratch);
   }
-  return { dir, restored: missing.map((file) => file.path), differs };
 }
