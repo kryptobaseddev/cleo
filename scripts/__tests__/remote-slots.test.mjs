@@ -217,6 +217,13 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
     expect(readFileSync(log, 'utf8')).toBe('bad\nbad\nbad\ngood\n');
   });
 
+  it('does not count a stop for CI as a failure of the machine', { timeout: 60_000 }, async () => {
+    const log = join(root, 'log');
+    const fourTimes = `echo x >> ${log}; [ $(wc -l < ${log}) -gt 4 ] || exit 77`;
+    expect(await run('one', 0, { SCRIPT: fourTimes }).exit).toBe(0);
+    expect(readFileSync(log, 'utf8')).toBe('x\n'.repeat(5));
+  });
+
   it('starts nothing while the host is kept free', { timeout: 60_000 }, async () => {
     mkdirSync(join(root, 'slots'));
     writeFileSync(join(root, 'slots', 'hold'), '');

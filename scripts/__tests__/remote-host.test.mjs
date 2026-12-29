@@ -140,6 +140,17 @@ exit 0
       expect(existsSync(at('vms', ID))).toBe(false);
     });
 
+    it('says so when the machine had to make room before a step', () => {
+      appendFileSync(at('host.env'), 'WATCHDOG_MIN_AVAIL_GIB=999999\n');
+      writeFileSync(at('dead'), 'nothing');
+      writeFileSync(
+        at('bin', 'incus'),
+        readFileSync(at('bin', 'incus'), 'utf8').replace('exit 0', 'case "$*" in *"vm.sh prepare"*) sleep 3 ;; esac'),
+      );
+      expect(host('__run', ID, VM, '1').status).toBe(77);
+      expect(existsSync(join(job, 'manifest.json'))).toBe(false);
+    });
+
     it('keeps the failure of a step', () => {
       writeFileSync(at('dead'), 'vm.sh steps');
       expect(host('__run', ID, VM, '1').status).toBe(255);

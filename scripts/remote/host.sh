@@ -21,7 +21,8 @@ CACHE=$ROOT/cache
 VMS=$ROOT/vms
 RAM=${CLEO_REMOTE_RAM:-/run/cleo-remote}
 PRIVATE_LOG_MINUTES=120 PRIVATE_START_MINUTES=15
-NOT_STARTED=76 # exit code inside this host: the machine failed or had to stop before a test or command of the job ran
+# Exit codes inside this host: before a test or command of the job ran, the machine failed or had to make room.
+NOT_STARTED=76 MADE_ROOM=77
 READY_SECONDS=180
 ADMIT_MIN_AVAIL_GIB=0 ADMIT_MAX_CI_VMS=-1 WATCHDOG_MIN_AVAIL_GIB=0 QEMU_OOM_SCORE_ADJ=0 MAX_AGENT_VMS=1
 set -a # slots.py reads the limits from the environment
@@ -163,6 +164,7 @@ cmd_queued() {
   fi
   rc=$?
   # slots.py has tried again already.
+  [ "$rc" != "$MADE_ROOM" ] || rc=75 # cancelled at that moment, or a host without slots.py
   if [ "$rc" = "$NOT_STARTED" ]; then echo "NOT_STARTED: no test or command of this job ran"; rc=5; manifest "$vm" true "$rc" "$t0"; fi
   [ -f "$DIR/manifest.json" ] || manifest "$vm" unknown "$rc" "$t0"
   rm -rf "$DIR/private.git"
@@ -223,6 +225,7 @@ cmd_run() {
     if [ "$steps" = 0 ] && [ "$deleted" = true ] && [[ "$result" =~ ^(4|75|255)$ ]]; then
       echo "HOST_END $(stamp) exit=$result vmDeleted=true: not started"
       rm -rf "$DIR/running" "$DIR/results"
+      [ "$evicted" = 0 ] || exit "$MADE_ROOM"
       exit "$NOT_STARTED"
     fi
     rm -rf "$DIR/private.git"

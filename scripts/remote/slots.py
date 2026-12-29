@@ -23,8 +23,9 @@ import subprocess
 import sys
 import time
 
-NOT_STARTED = 76  # host.sh: the VM failed, or had to make room, before a test or command of the job ran
-ATTEMPTS = 3
+# host.sh: before a test or command of the job ran, the VM failed (76) or had to make room (77).
+NOT_STARTED, MADE_ROOM = 76, 77
+ATTEMPTS = 3  # for a VM that fails; making room for others is no fault and does not count
 SHORT_JOB_HEAD_START = 7200  # seconds: a short job may pass a long one, but not for ever
 
 
@@ -219,7 +220,8 @@ class Slots:
 
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, stop)
-        for attempt in range(1, ATTEMPTS + 1):
+        attempt = 1
+        while True:
             slot = last = None
             while not stopped and not slot:
                 slot, why = self.take(path, vm, mem, minutes)
@@ -239,7 +241,7 @@ class Slots:
                 child.terminate()
             code = child.wait()
             child = None
-            again = code == NOT_STARTED and not stopped and attempt < ATTEMPTS
+            again = not stopped and (code == MADE_ROOM or (code == NOT_STARTED and attempt < ATTEMPTS))
             with self.guard():
                 if again:
                     ticket = queue(True)  # before the slot is free, so that nobody passes
@@ -247,7 +249,8 @@ class Slots:
                 self.last_end()  # notes it
             if not again:
                 return code
-            print(f"AGAIN attempt {attempt + 1} of {ATTEMPTS}", flush=True)
+            attempt += code == NOT_STARTED
+            print(f"AGAIN attempt {attempt} of {ATTEMPTS}", flush=True)
 
 
 def main(argv):
