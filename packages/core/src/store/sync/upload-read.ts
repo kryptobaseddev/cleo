@@ -38,7 +38,7 @@ import { createApplyWriteApi } from './apply/write-api.js';
 import { captureTableDef } from './capture.js';
 import { type ConflictRecord, conflictIncomingOp, listConflicts } from './conflicts.js';
 import { parseHlc } from './hlc.js';
-import { SYNC_CATALOG, type SyncRowsTable } from './merge/sync-catalog.js';
+import { SYNC_CATALOG, type SyncRowsTable, syncRowClass } from './merge/sync-catalog.js';
 import type { RowState } from './merge/types.js';
 import { readRowAuthors } from './row-author.js';
 import { hasTable, UID_ALIAS_JOURNAL_TABLE } from './schema.js';
@@ -380,18 +380,17 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
   const catalog = Object.entries(SYNC_CATALOG[scope]).filter(
     (entry): entry is [string, SyncRowsTable] => entry[1].sync === 'rows' && hasTable(db, entry[0]),
   );
-  const classOf = (table: SyncRowsTable, routed: unknown): TableClass => {
-    if (typeof routed !== 'string' || !table.rowRouting) return table.class;
-    const { routes, otherwise } = table.rowRouting;
-    const own = Object.hasOwn(routes, routed) ? routes[routed] : otherwise;
-    return own ?? table.class;
-  };
+  // A deleted row has no values left, so none that routes it.
+  const classOf = (table: SyncRowsTable, values: Readonly<Record<string, unknown>>): TableClass =>
+    syncRowClass(table, values) ?? table.class;
   const authorOf = readRowAuthors(
     db,
     new Set(
       catalog
         .filter(([, { class: cls, rowRouting }]) =>
-          [cls, ...Object.values(rowRouting?.routes ?? {})].includes('portable-personal'),
+          [cls, rowRouting?.otherwise, ...Object.values(rowRouting?.routes ?? {})].includes(
+            'portable-personal',
+          ),
         )
         .map(([name]) => name),
     ),
@@ -434,7 +433,7 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
     const inTable = new Map<string, TakenRow>();
     taken.set(name, inTable);
     const take = (uid: string, row: SyncRow): void => {
-      const cls = classOf(table, row.data[table.rowRouting?.column ?? '']);
+      const cls = classOf(table, row.data);
       const pages = pagesOf(cls);
       if (!pages) return;
       const reason = cls === 'portable-personal' ? notMine(authorOf(name, uid, row.birthFp)) : null;
@@ -541,7 +540,7 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
     const values = conflictValues(db, c, columns, strip);
     const routing = table?.rowRouting?.column ?? '';
     const routed = values.present[routing] ?? values.incoming[routing];
-    const cls = row?.cls ?? (table && classOf(table, routed));
+    const cls = row?.cls ?? (table && classOf(table, { [routing]: routed }));
     const pages = pagesOf(cls);
     if (table && !pages) continue;
     const sent = pages && before?.conflict(pages.stream, conflictId);

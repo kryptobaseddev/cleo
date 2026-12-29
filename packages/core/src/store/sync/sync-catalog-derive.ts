@@ -11,7 +11,12 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { RowIdentitySpec, TableRegistryEntry, TableScope } from '@cleocode/contracts';
+import type {
+  RowIdentitySpec,
+  RowRouting,
+  TableRegistryEntry,
+  TableScope,
+} from '@cleocode/contracts';
 import {
   DISPLAY_KEYS,
   ROW_IDENTITY_EXEMPT,
@@ -352,6 +357,29 @@ function uniqueKeysOf(
   return out;
 }
 
+const ROUTING_KEYS = ['column', 'routes', 'otherwise', 'reason'];
+
+/**
+ * The routing of a table's rows as the catalog says it. An entry this function
+ * does not know is a problem: left out here, no server would hear of it.
+ *
+ * @param routing - The registry's routing.
+ * @param report - Takes each problem.
+ * @task T16087
+ */
+export function rowRoutingOf(
+  routing: RowRouting,
+  report: Report,
+): NonNullable<SyncRowsTable['rowRouting']> {
+  for (const key of Object.keys(routing)) {
+    if (!ROUTING_KEYS.includes(key)) {
+      report(`its rowRouting has the entry "${key}", which the catalog cannot say`);
+    }
+  }
+  const { column, routes, otherwise } = routing;
+  return { column, routes, ...(otherwise ? { otherwise } : {}) };
+}
+
 function rowsTable(
   db: DatabaseSync,
   scope: TableScope,
@@ -400,15 +428,7 @@ function rowsTable(
     sync: 'rows',
     class: cls.class,
     ...provisionalOf(cls.entry),
-    ...(rowRouting
-      ? {
-          rowRouting: {
-            column: rowRouting.column,
-            routes: rowRouting.routes,
-            ...(rowRouting.otherwise ? { otherwise: rowRouting.otherwise } : {}),
-          },
-        }
-      : {}),
+    ...(rowRouting ? { rowRouting: rowRoutingOf(rowRouting, report) } : {}),
     identity: identityOf(spec),
     ...(def.appendOnly ? { appendOnly: true } : {}),
     columns: columnsOf(scope, def, spec, info, report),

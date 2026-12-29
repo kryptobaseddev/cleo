@@ -244,3 +244,31 @@ export function syncCatalogTable(scope: TableScope, table: string): SyncCatalogT
   const tables = SYNC_CATALOG[scope];
   return Object.hasOwn(tables, table) ? tables[table] : undefined;
 }
+
+/**
+ * The class of one row, for a device and a server alike.
+ *
+ * A routing value of null is the table's class. One the routes do not list is
+ * `otherwise`, or the table's class when the table has none. A change that does
+ * not carry the routing column says nothing: the stored row decides.
+ *
+ * @param table - The row's table.
+ * @param change - The values at hand: a whole row, or a part of one.
+ * @param stored - The row as it is stored, when `change` is a part.
+ * @returns The class, or `undefined` when neither carries the routing column.
+ * @task T16087
+ */
+export function syncRowClass(
+  table: Pick<SyncRowsTable, 'class' | 'rowRouting'>,
+  change: Readonly<Record<string, unknown>>,
+  stored?: Readonly<Record<string, unknown>> | null,
+): TableClass | undefined {
+  const { rowRouting } = table;
+  if (!rowRouting) return table.class;
+  const { column, routes, otherwise } = rowRouting;
+  const value = change[column] === undefined ? stored?.[column] : change[column];
+  if (value === undefined) return undefined;
+  if (value === null) return table.class;
+  const own = typeof value === 'string' && Object.hasOwn(routes, value) ? routes[value] : otherwise;
+  return own ?? table.class;
+}

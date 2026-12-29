@@ -29,6 +29,8 @@ import {
   rowDigestText,
   SYNC_MERGE_RULES,
   type SyncRow,
+  syncCatalogTable,
+  syncRowClass,
   syncRowMergeText,
   syncRowOf,
   syncRowValuesText,
@@ -74,6 +76,14 @@ const golden = JSON.parse(readFileSync(VECTORS, 'utf8')) as {
     readonly count: number;
     readonly values: GoldenText;
     readonly merge: GoldenText;
+  }>;
+  readonly routing: ReadonlyArray<{
+    readonly name: string;
+    readonly scope: 'project' | 'global';
+    readonly table: string;
+    readonly change: Readonly<Record<string, unknown>>;
+    readonly stored: Readonly<Record<string, unknown>> | null;
+    readonly class: string | null;
   }>;
   readonly checksums: ReadonlyArray<
     GoldenText & {
@@ -205,6 +215,12 @@ describe('@cleocode/core/sync/merge', () => {
     expect(row).toEqual(c.row);
     expect(hashed(syncRowValuesText(row.data))).toEqual(c.values);
     expect(hashed(syncRowMergeText(row))).toEqual(c.merge);
+  });
+
+  it.each(golden.routing.map((c) => [c.name, c] as const))('class of a row: %s', (_name, c) => {
+    const table = syncCatalogTable(c.scope, c.table);
+    if (table?.sync !== 'rows') throw new Error(`${c.table} sends no rows`);
+    expect(syncRowClass(table, c.change, c.stored) ?? null).toBe(c.class);
   });
 
   it.each(golden.checksums.map((c) => [c.name, c] as const))('checksum: %s', (_name, c) => {

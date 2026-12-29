@@ -12,5 +12,8 @@ summary: "the sync catalog names the class of an audit row by the domain of its 
   without a domain are task history and stay `portable-project`.
 - A new command domain fails the table gate until it has a class. Audit rows of a
   removed domain, such as `conduit`, and of an unknown one are `portable-personal`.
+- `@cleocode/core/sync/merge` exports `syncRowClass`, which a device and a server both
+  ask for the class of a row, with shared cases in `vectors.json`: no domain, an
+  unknown one, and a change that leaves the domain out.
 - A session that is resumed after a crash or in a new conversation is recorded
   with the domain `session`.

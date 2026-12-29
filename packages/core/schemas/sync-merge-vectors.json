@@ -3725,5 +3725,164 @@
         "sha256": "7a9c13d5496769fe669d097f5751f35fcae1b3b41f0687612f31f2080a0dd8c7"
       }
     }
+  ],
+  "routing": [
+    {
+      "name": "a row without a domain has the class of its table",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "domain": null,
+        "action": "x"
+      },
+      "stored": null,
+      "class": "portable-project"
+    },
+    {
+      "name": "a listed shared domain",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "domain": "tasks"
+      },
+      "stored": null,
+      "class": "portable-project"
+    },
+    {
+      "name": "a listed personal domain",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "domain": "session"
+      },
+      "stored": null,
+      "class": "portable-personal"
+    },
+    {
+      "name": "a removed domain is listed as personal",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "domain": "conduit"
+      },
+      "stored": null,
+      "class": "portable-personal"
+    },
+    {
+      "name": "a domain nobody lists is personal",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "domain": "a-domain-nobody-lists"
+      },
+      "stored": null,
+      "class": "portable-personal"
+    },
+    {
+      "name": "a name every object has is not a listed domain",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "domain": "constructor"
+      },
+      "stored": null,
+      "class": "portable-personal"
+    },
+    {
+      "name": "a change without the domain: the stored domain nobody lists decides",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "action": "x"
+      },
+      "stored": {
+        "domain": "a-domain-nobody-lists"
+      },
+      "class": "portable-personal"
+    },
+    {
+      "name": "a change without the domain: the stored shared domain decides",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "action": "x"
+      },
+      "stored": {
+        "domain": "tasks"
+      },
+      "class": "portable-project"
+    },
+    {
+      "name": "a change without the domain: the stored row has none",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "action": "x"
+      },
+      "stored": {
+        "domain": null
+      },
+      "class": "portable-project"
+    },
+    {
+      "name": "a change that carries the domain goes before the stored row",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "domain": null
+      },
+      "stored": {
+        "domain": "session"
+      },
+      "class": "portable-project"
+    },
+    {
+      "name": "neither the change nor a stored row says it",
+      "scope": "project",
+      "table": "tasks_audit_log",
+      "change": {
+        "action": "x"
+      },
+      "stored": null,
+      "class": null
+    },
+    {
+      "name": "peer_scope of a shared table lists nothing and has no other class",
+      "scope": "project",
+      "table": "brain_decisions",
+      "change": {
+        "peer_scope": "project"
+      },
+      "stored": null,
+      "class": "portable-project"
+    },
+    {
+      "name": "peer_scope of a personal table lists nothing and has no other class",
+      "scope": "project",
+      "table": "brain_observations",
+      "change": {
+        "peer_scope": "team"
+      },
+      "stored": null,
+      "class": "portable-personal"
+    },
+    {
+      "name": "peer_scope in the global store",
+      "scope": "global",
+      "table": "brain_decisions",
+      "change": {
+        "peer_scope": "project"
+      },
+      "stored": null,
+      "class": "portable-personal"
+    },
+    {
+      "name": "a table whose rows are not routed",
+      "scope": "project",
+      "table": "tasks_tasks",
+      "change": {},
+      "stored": null,
+      "class": "portable-project"
+    }
   ]
 }

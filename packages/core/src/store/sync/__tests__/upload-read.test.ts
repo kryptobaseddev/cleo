@@ -494,6 +494,40 @@ describe('conflicts', () => {
     expect(read().pages.flatMap((p) => p.items.conflicts)).toEqual([]);
   });
 
+  it('without the domain of an audit row go where the stored row goes, or stay (T16087)', () => {
+    const audit = (id: string, domain: string): string =>
+      `INSERT INTO tasks_audit_log (id, timestamp, action, task_id, domain, details_json)
+       VALUES ('${id}', '${NOW}', 'send', 'system', ${domain}, '{}');`;
+    write(audit('none', 'NULL') + audit('unlisted', "'a-domain-nobody-lists'"));
+    seal();
+    // The uid of an audit row comes from its id.
+    const uidOf = (id: string): string =>
+      String(db.prepare('SELECT uid FROM tasks_audit_log WHERE id = ?').get(id)?.uid);
+    for (const [i, uid] of [uidOf('none'), uidOf('unlisted'), 'uid-not-here'].entries()) {
+      const about = { ...conflict(['details_json']), table: 'tasks_audit_log', uid };
+      recordConflicts(
+        db,
+        { ...site, opIdx: i },
+        [about],
+        replica,
+        NOW,
+        { details_json: 'mine' },
+        { details_json: 'theirs' },
+      );
+    }
+    const { pages, rows, leftOut } = read();
+    const want = [
+      [SHARED, uidOf('none')],
+      [PERSONAL, uidOf('unlisted')],
+    ].sort();
+    const audits = rows.filter((r) => r.tbl === 'tasks_audit_log');
+    expect(audits.map((r) => [r.stream, r.uid]).sort()).toEqual(want);
+    expect(pages.flatMap((p) => p.items.conflicts.map((c) => [p.stream, c.uid])).sort()).toEqual(
+      want,
+    );
+    expect(leftOut).toEqual({ tasks_audit_log: { conflict: 1 } });
+  });
+
   it('about a column that stays here are counted instead', () => {
     write(task('T001', 'u1'));
     seal();

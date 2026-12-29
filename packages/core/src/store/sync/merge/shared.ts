@@ -13,6 +13,8 @@
  * To check an op against its table's schema, look the table up with
  * {@link syncCatalogTable} (T16180).
  *
+ * To find the stream of a row, ask {@link syncRowClass} for its class (T16087).
+ *
  * To send or compare rows, build them with {@link syncRowOf} and hash the texts
  * of {@link syncRowValuesText}, {@link syncRowMergeText} and
  * {@link checksumText}. The golden cases a consumer can run ship beside this as
@@ -62,4 +64,5 @@ export {
   type SyncUniqueKey,
   type SyncUnsentTable,
   syncCatalogTable,
+  syncRowClass,
 } from './sync-catalog.js';

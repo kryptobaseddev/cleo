@@ -28,7 +28,7 @@ import { openSkillsDb } from '../skills-db.js';
 import { getDb } from '../sqlite.js';
 import { SYNC_CATALOG, syncCatalogTable } from '../sync/merge/sync-catalog.js';
 import { stripRulesOf } from '../sync/strip-values.js';
-import { deriveSyncCatalog, renderSyncCatalog } from '../sync/sync-catalog-derive.js';
+import { deriveSyncCatalog, renderSyncCatalog, rowRoutingOf } from '../sync/sync-catalog-derive.js';
 import { DOCS_UNIQUE_INDEXES } from '../twin-collapse.js';
 
 const GENERATED = join(import.meta.dirname, '../sync/merge/sync-catalog.generated.ts');
@@ -106,6 +106,19 @@ describe('sync catalog', () => {
     } finally {
       stores.project.exec('ROLLBACK TO t16180; RELEASE t16180');
     }
+  });
+
+  it('refuses an entry of a row routing it cannot say (T16087)', () => {
+    const routing = { column: 'domain', routes: {}, reason: 'a test' };
+    const problems: string[] = [];
+    const report = (problem: string): void => {
+      problems.push(problem);
+    };
+    expect(rowRoutingOf(routing, report)).toEqual({ column: 'domain', routes: {} });
+    expect(problems).toEqual([]);
+    const later = { ...routing, unless: 'portable-secret' };
+    rowRoutingOf(later, report);
+    expect(problems).toEqual([expect.stringContaining('"unless"')]);
   });
 
   it('says of every value the device leaves out that it does not travel (T16407)', () => {
