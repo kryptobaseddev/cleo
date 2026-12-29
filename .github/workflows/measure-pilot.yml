@@ -11,7 +11,7 @@ defaults:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
         with:
@@ -136,6 +136,46 @@ jobs:
         timeout-minutes: 10
         run: node scripts/bench/akb-read.mjs 100 10000 2>&1 | tee "$OUT/akb-read.md"
 
+      # A second tree, so that these two changes cannot alter the pilot's figures.
+      - name: The frozen questions on today's find
+        id: evidence
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 6
+        run: node scripts/bench/memory-evidence.mjs 2>&1 | tee "$OUT/memory-evidence.jsonl"
+      - name: Worktree of T16285 and T16262
+        id: tree
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          tree="$RUNNER_TEMP/second"
+          git config user.name measure
+          git config user.email measure@example.invalid
+          git worktree add --detach "$tree" 4d7ddd48cc0655734bce0c49c4bc7b01f65ef3cc
+          git -C "$tree" merge --no-edit 47d38663669bd9d8dc887ef2db1ebaedb2e6c14d
+          cp crates/worktree-napi/*.node "$tree/crates/worktree-napi/"
+          cp -R packages/cant/napi "$tree/packages/cant/"
+          cd "$tree"
+          pnpm install --frozen-lockfile
+      - name: Tests of T16285 and T16262
+        id: second
+        if: ${{ !cancelled() && steps.tree.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: ${{ runner.temp }}/second
+        run: |
+          cd packages/core/src/memory/__tests__ && ls learning-baseline.test.ts recall-ranking.test.ts brain-search*.test.ts brain-rrf.test.ts hybrid-search-tables.test.ts brain-retrieval*.test.ts retrieve-budget-vector-gate.test.ts engine-compat.test.ts global-brain.test.ts lessons.test.ts memory-find-*.test.ts memory-supersede.test.ts | sed 's|^|packages/core/src/memory/__tests__/|' > "$RUNNER_TEMP/files"
+          cd - > /dev/null
+          printf '%s\n' packages/core/src/store/__tests__/memory-peer-isolation.test.ts packages/core/src/docs/__tests__/docs-version-projection.test.ts packages/core/src/store/__tests__/attachment-store.test.ts packages/core/src/store/__tests__/twin-collapse-attachments.test.ts packages/cleo/src/cli/commands/__tests__/docs-version-projection-reply.test.ts packages/cleo/src/cli/commands/__tests__/docs-canonical-surface.test.ts >> "$RUNNER_TEMP/files"
+          pnpm exec vitest run --project @cleocode/core --project @cleocode/cleo $(cat "$RUNNER_TEMP/files") --reporter=default --reporter=json --outputFile.json="$OUT/second.json" 2>&1 | tee "$OUT/second.log"
+      - name: Build, startup budget and find's timing
+        id: find
+        if: ${{ !cancelled() && steps.tree.outcome == 'success' }}
+        timeout-minutes: 14
+        working-directory: ${{ runner.temp }}/second
+        run: |
+          pnpm run build
+          node scripts/check-cli-startup-graph.mjs 2>&1 | tee "$OUT/startup.log" || echo "startup budget: over" | tee -a "$OUT/startup.log"
+          node scripts/bench/memory-find-quality.mjs 2>&1 | tee "$OUT/find.md"
+
       - name: Summary
         if: always()
         env:
@@ -156,6 +196,7 @@ jobs:
             console.log('| ' + id + ' | ' + outcome + ' | ' + result + ' |');
           }
           console.log('\n' + text('akb-read.md'));
+          console.log('\n' + text('find.md'));
           for (const size of [100, 1000, 10000]) console.log('\n' + text('akb-export-' + size + '.md'));
           JS
       - uses: actions/upload-artifact@v4
