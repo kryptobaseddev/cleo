@@ -21,6 +21,7 @@ import {
   statSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { compareSemver } from './migration/index.js';
 import { getCleoSchemasDir } from './paths.js';
 import { getPackageRoot } from './scaffold.js';
 
@@ -51,7 +52,10 @@ export interface CheckResult {
   installed: number;
   bundled: number;
   missing: string[];
+  /** Installed files older than the bundled ones, or without a readable version. */
   stale: string[];
+  /** Installed files a newer CLEO wrote. Never overwritten, so they do not clear `ok`. */
+  newer: string[];
 }
 
 // ============================================================================
@@ -156,12 +160,26 @@ function readVersionFromPath(schemaPath: string): string | null {
   }
 }
 
+/** How an installed schema file compares with the bundled one. */
+function compareInstalledSchema(
+  source: string,
+  target: string,
+): 'missing' | 'stale' | 'newer' | 'current' {
+  if (!existsSync(target)) return 'missing';
+  const bundled = readVersionFromPath(source);
+  const installed = readVersionFromPath(target);
+  // An unversioned bundled file proves nothing stale.
+  if (bundled === null || bundled === installed) return 'current';
+  return installed !== null && compareSemver(installed, bundled) > 0 ? 'newer' : 'stale';
+}
+
 /**
  * Copy ALL bundled schemas from package schemas/ to ~/.cleo/schemas/.
  *
  * - Creates the global schemas directory if it doesn't exist.
  * - Skips files that are already up-to-date (same version).
- * - Overwrites stale files (version mismatch).
+ * - Overwrites stale files (older, or without a readable version).
+ * - Keeps files a newer CLEO wrote.
  *
  * @param opts - Optional settings (currently unused, reserved for future options)
  * @returns Summary of installed, updated, and total schemas
@@ -188,21 +206,11 @@ export function ensureGlobalSchemas(_opts?: Record<string, unknown>): SchemaInst
     const source = join(bundledDir, file);
     const target = join(globalDir, file);
 
-    if (!existsSync(target)) {
-      // New file — install
-      copyFileSync(source, target);
-      installed++;
-    } else {
-      // Existing file — check if stale
-      const sourceVersion = readVersionFromPath(source);
-      const targetVersion = readVersionFromPath(target);
-
-      // The same rule as checkGlobalSchemas: an unversioned bundled file proves nothing stale.
-      if (sourceVersion !== null && sourceVersion !== targetVersion) {
-        copyFileSync(source, target);
-        updated++;
-      }
-    }
+    const state = compareInstalledSchema(source, target);
+    if (state !== 'missing' && state !== 'stale') continue;
+    copyFileSync(source, target);
+    if (state === 'missing') installed++;
+    else updated++;
   }
 
   return {
@@ -227,26 +235,22 @@ export function checkGlobalSchemas(): CheckResult {
 
   const missing: string[] = [];
   const stale: string[] = [];
+  const newer: string[] = [];
   let installedCount = 0;
 
   const packageRoot = getPackageRoot();
   const bundledDir = join(packageRoot, 'schemas');
 
   for (const file of bundledFiles) {
-    const globalPath = join(globalDir, file);
-    if (!existsSync(globalPath)) {
+    const state = compareInstalledSchema(join(bundledDir, file), join(globalDir, file));
+    if (state === 'missing') {
       missing.push(file);
       continue;
     }
 
     installedCount++;
-
-    const bundledVersion = readVersionFromPath(join(bundledDir, file));
-    const globalVersion = readVersionFromPath(globalPath);
-
-    if (bundledVersion !== null && bundledVersion !== globalVersion) {
-      stale.push(file);
-    }
+    if (state === 'stale') stale.push(file);
+    if (state === 'newer') newer.push(file);
   }
 
   return {
@@ -255,6 +259,7 @@ export function checkGlobalSchemas(): CheckResult {
     bundled: bundledFiles.length,
     missing,
     stale,
+    newer,
   };
 }
 

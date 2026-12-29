@@ -202,6 +202,24 @@ describe('schema-management', () => {
       expect(readFileSync(installed, 'utf-8')).toBe(makeSchema('9.0.0'));
     });
 
+    it('keeps a schema a newer CLEO wrote, and replaces an unreadable one (T15925)', () => {
+      const bundled = join(mockPackageRoot, 'schemas');
+      mkdirSync(mockGlobalSchemasDir, { recursive: true });
+      for (const name of ['newer', 'older', 'broken'])
+        writeFileSync(join(bundled, `${name}.schema.json`), makeSchema('2.9.0'));
+      const installed = (name: string) => join(mockGlobalSchemasDir, `${name}.schema.json`);
+      writeFileSync(installed('newer'), makeSchema('2.10.0'));
+      writeFileSync(installed('older'), makeSchema('2.8.0'));
+      writeFileSync(installed('broken'), '{ not json');
+
+      const before = checkGlobalSchemas();
+      expect(before.stale.sort()).toEqual(['broken.schema.json', 'older.schema.json']);
+      expect(before.newer).toEqual(['newer.schema.json']);
+      expect(ensureGlobalSchemas()).toMatchObject({ installed: 0, updated: 2 });
+      expect(readFileSync(installed('newer'), 'utf-8')).toBe(makeSchema('2.10.0'));
+      expect(checkGlobalSchemas()).toMatchObject({ ok: true, stale: [] });
+    });
+
     it('returns zeros when no bundled schemas exist', () => {
       // Empty schemas dir (no .schema.json files)
       const result = ensureGlobalSchemas();

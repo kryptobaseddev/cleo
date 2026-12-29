@@ -332,6 +332,8 @@ export const STORE_CHECK_PREFIX = 'store_integrity:';
 export interface StewardBackup {
   /** Directory of the copies. */
   dir: string;
+  /** CLEO version that took it; another version's files are never put back over newer ones. */
+  cleoVersion: string;
   /** Each file and its copy's name; null when the file did not exist. */
   files: Array<{ path: string; copy: string | null }>;
 }

@@ -17,6 +17,7 @@
 
 import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { getCleoVersion } from '../scaffold/ensure-config.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
 import {
@@ -145,6 +146,21 @@ function shellQuote(path: string): string {
   return `'${path.replaceAll("'", "'\\''")}'`;
 }
 
+/** Paths in the project registry, read-only: the ordinary open creates or migrates the store. */
+async function registeredProjectPaths(globalDbPath: string): Promise<string[]> {
+  if (!existsSync(globalDbPath)) return [];
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const snapshot = openCleoDbSnapshot(globalDbPath, { readOnly: true, applyPragmas: false });
+  try {
+    return snapshot.db
+      .prepare('SELECT project_path AS path FROM nexus_project_registry')
+      .all()
+      .map((row) => String(row.path));
+  } finally {
+    snapshot.close();
+  }
+}
+
 /**
  * The checks of a scheduled pass: CLEO's own machine-wide files first, then
  * the integrity of the global store and of every registered project's store.
@@ -175,6 +191,19 @@ export async function defaultStewardChecks(): Promise<StewardCheck[]> {
       },
       apply: async () => {
         ensureGlobalSchemas();
+      },
+    },
+    {
+      // Apart from global_schemas, whose repair would otherwise look failed: these files stay.
+      id: 'global_schemas_newer',
+      repair: 'report',
+      detect: async () => {
+        const { newer } = checkGlobalSchemas();
+        if (newer.length === 0) return null;
+        return {
+          message: `this CLEO is older than the installed schema files: ${newer.join(', ')}`,
+          fix: 'cleo self-update',
+        };
       },
     },
     {
@@ -220,12 +249,11 @@ export async function defaultStewardChecks(): Promise<StewardCheck[]> {
     ),
   ];
   try {
-    const { nexusList } = await import('../nexus/registry.js');
-    for (const project of await nexusList()) {
-      if (project.remote || !existsSync(project.path)) continue;
-      const fix = `cd ${shellQuote(project.path)} && cleo doctor repair-store`;
+    for (const project of await registeredProjectPaths(resolveDualScopeDbPath('global'))) {
+      if (!existsSync(project)) continue;
+      const fix = `cd ${shellQuote(project)} && cleo doctor repair-store`;
       try {
-        const dbPath = join(resolveCleoDir(project.path), 'cleo.db');
+        const dbPath = join(resolveCleoDir(project), 'cleo.db');
         checks.push(storeCheck(`${STORE_CHECK_PREFIX}${dbPath}`, dbPath, fix));
       } catch {
         // No CLEO project there any more: `cleo doctor projects` reports it.
@@ -236,10 +264,14 @@ export async function defaultStewardChecks(): Promise<StewardCheck[]> {
     checks.push({
       id: 'project_registry',
       repair: 'report',
-      detect: async () => ({
-        message: `the project registry cannot be read: ${message}`,
-        fix: 'cleo doctor repair-store --global',
-      }),
+      detect: async () => {
+        // @sync-invariant none:local-only a read-only probe that could not tell; no row is written
+        if (!DAMAGE.test(message)) throw new Error(message);
+        return {
+          message: `the project registry cannot be read: ${message}`,
+          fix: 'cleo doctor repair-store --global',
+        };
+      },
     });
   }
   return checks;
@@ -252,6 +284,7 @@ function takeBackup(stateDir: string, id: string, files: readonly string[]): Ste
   mkdirSync(dir, { recursive: true });
   return {
     dir,
+    cleoVersion: getCleoVersion(),
     files: files.map((path, index) => {
       if (!existsSync(path)) return { path, copy: null };
       copyFileSync(path, join(dir, String(index)));
@@ -304,11 +337,12 @@ async function runCheck(
   try {
     finding = await check.detect();
     // A pass was killed in this repair. Keep the files when they are good now
-    // (the repair finished, or something newer replaced them), else undo it.
+    // (the repair finished, or something newer replaced them), else undo it,
+    // unless CLEO changed since: its files may be newer than the backup.
     // Undoing writes machine files, so it needs the same permission as a repair.
     const mayUndo = finding === null || context.repairRefusal() === null;
     if (state.pending && !context.dryRun && mayUndo) {
-      if (finding !== null) {
+      if (finding !== null && state.pending.cleoVersion === getCleoVersion()) {
         restoreBackup(state.pending);
         state.repairError = 'the pass was killed during the repair';
         finding = await check.detect();

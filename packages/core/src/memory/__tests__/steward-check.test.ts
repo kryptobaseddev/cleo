@@ -19,6 +19,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getCleoVersion } from '../../scaffold/ensure-config.js';
 import { readStewardChecks, stewardCheckLines } from '../maintain-health.js';
 import {
   defaultStewardChecks,
@@ -177,7 +178,11 @@ describe('repairs', () => {
     const backups = join(stateDir, 'backups', 'shipped');
     mkdirSync(backups, { recursive: true });
     writeFileSync(join(backups, '0'), 'damaged');
-    const pending = { dir: backups, files: [{ path: target, copy: '0' }] };
+    const pending = {
+      dir: backups,
+      cleoVersion: getCleoVersion(),
+      files: [{ path: target, copy: '0' }],
+    };
     writeFileSync(
       join(stateDir, 'self-check.json'),
       JSON.stringify({
@@ -189,6 +194,21 @@ describe('repairs', () => {
     expect(readStewardChecks(stateDir).shipped?.pending).toEqual(pending);
     await run([fileCheck()]);
     expect(readFileSync(target, 'utf8')).toBe('damaged');
+    expect(readStewardChecks(stateDir).shipped?.pending).toBeUndefined();
+  });
+
+  it('never puts a backup of another CLEO version back over the files', async () => {
+    writeFileSync(target, 'upgraded');
+    const backups = join(stateDir, 'backups', 'shipped');
+    mkdirSync(backups, { recursive: true });
+    writeFileSync(join(backups, '0'), 'old');
+    const files = [{ path: target, copy: '0' }];
+    writeFileSync(
+      join(stateDir, 'self-check.json'),
+      JSON.stringify({ shipped: { pending: { dir: backups, cleoVersion: '0.0.1', files } } }),
+    );
+    await run([fileCheck('', { repair: 'report' })]);
+    expect(readFileSync(target, 'utf8')).toBe('upgraded');
     expect(readStewardChecks(stateDir).shipped?.pending).toBeUndefined();
   });
 
@@ -282,14 +302,23 @@ it('the default checks repair a missing schema and report a damaged store', asyn
     'global_templates',
   ]);
 
-  const schemas = all.filter((c) => c.id === 'global_schemas');
-  expect((await run(schemas)).checks[0]?.status).toBe('repaired');
-  expect((await run(schemas)).checks[0]?.status).toBe('healthy');
+  // Listing the checks is part of a dry run, so it creates no store.
+  expect(readdirSync(home)).toEqual([]);
+
+  const schemas = all.filter((c) => c.id.startsWith('global_schemas'));
+  const statuses = async () => (await run(schemas)).checks.map((c) => c.status);
+  expect(await statuses()).toEqual(['repaired', 'healthy']);
+  expect(await statuses()).toEqual(['healthy', 'healthy']);
+
+  const newer = join(home, 'schemas', 'config.schema.json');
+  writeFileSync(newer, JSON.stringify({ schemaVersion: '999.0.0' }));
+  expect((await run(schemas)).checks).toMatchObject([
+    { id: 'global_schemas', status: 'healthy' },
+    { id: 'global_schemas_newer', status: 'found', fix: 'cleo self-update' },
+  ]);
+  expect(readFileSync(newer, 'utf8')).toContain('999.0.0');
 
   const store = all.filter((c) => c.id === 'global_store');
-  const { _resetDualScopeDbCache } = await import('../../store/dual-scope-db.js');
-  _resetDualScopeDbCache();
-  for (const sidecar of ['-wal', '-shm']) rmSync(join(home, `cleo.db${sidecar}`), { force: true });
   for (const damaged of ['not a database '.repeat(1000), 'cut']) {
     writeFileSync(join(home, 'cleo.db'), damaged);
     expect((await run(store)).checks[0]).toMatchObject({
@@ -307,11 +336,37 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     vi.stubEnv('CLEO_HOME', home);
     vi.stubEnv('NEXUS_HOME', join(home, 'nexus'));
     const store = (await defaultStewardChecks()).filter((c) => c.id === 'global_store');
+    writeFileSync(join(home, 'cleo.db'), 'x'.repeat(4096));
     chmodSync(join(home, 'cleo.db'), 0o000);
     expect((await run(store)).checks[0]?.status).toBe('inconclusive');
     expect(stewardCheckLines(stateDir, clock)).toEqual([]);
   },
 );
+
+it('reads the project registry without opening the store for writing', async () => {
+  const home = join(root, 'home');
+  mkdirSync(home);
+  vi.stubEnv('CLEO_HOME', home);
+  vi.stubEnv('NEXUS_HOME', join(home, 'nexus'));
+  // The test setup pins every project to its own; here the registry decides.
+  vi.stubEnv('CLEO_DIR', undefined);
+  vi.stubEnv('CLEO_ROOT', undefined);
+  const project = join(root, 'project');
+  mkdirSync(join(project, '.cleo'), { recursive: true });
+  const { DatabaseSync } = await import('node:sqlite');
+  const dbPath = join(home, 'cleo.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE nexus_project_registry (project_path TEXT)');
+  const insert = db.prepare('INSERT INTO nexus_project_registry VALUES (?)');
+  for (const path of [project, join(root, 'gone')]) insert.run(path);
+  db.close();
+  const before = readFileSync(dbPath);
+  const ids = (await defaultStewardChecks()).map((c) => c.id);
+  expect(ids.filter((id) => id.startsWith('store_integrity:'))).toEqual([
+    `store_integrity:${join(project, '.cleo', 'cleo.db')}`,
+  ]);
+  expect(readFileSync(dbPath).equals(before)).toBe(true);
+});
 
 it('a briefing names only its own project store', async () => {
   const damaged = (id: string): StewardCheck => ({
