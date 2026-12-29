@@ -76,6 +76,8 @@ wait_job() { # <id> <out>
   done
   # The caller runs this under ||, where set -e does nothing: every step names its own failure, and the
   # copy on the host is removed only once the one here is complete and readable.
+  # The default folder ignores itself: a branch without our .gitignore line must not pick up results.
+  case "$2" in */.cleo-remote/*) mkdir -p "$2" && echo '*' > "${2%/.cleo-remote/*}/.cleo-remote/.gitignore" ;; esac
   mkdir -p "$2" && rsync -a -e "ssh ${OPTS[*]}" --include=/manifest.json --include=/host.log --include='/results/***' --exclude='*' \
     "$ADDR:/srv/cleo/jobs/$1/" "$2/" || { unfetched "$1" "copying the results failed"; return; }
   s=$(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(int(m["exitCode"]) if m["job"] == sys.argv[2] else "")' \
