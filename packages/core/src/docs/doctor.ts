@@ -129,7 +129,7 @@ import { getCleoWorktreesRoot } from '@cleocode/paths';
 import { eq } from 'drizzle-orm';
 import { gitDefaultBranchRefs, gitRefHasPath, gitToplevel } from '../git/work-tree.js';
 import { pushWarning } from '../output.js';
-import { resolveCleoDir } from '../paths.js';
+import { DOCS_PRUNE_LOG, DOCS_REPAIR_LOG, resolveCleoDir } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import {
   backfillBlobStoreBytes,
@@ -196,7 +196,7 @@ export const DOCS_DOCTOR_MAX_DETAIL_ITEMS = 50;
  *
  * @task T14117
  */
-export const DOCS_DOCTOR_LEDGER_PRUNE_AUDIT_FILE = '.cleo/audit/docs-publications-prune.jsonl';
+export const DOCS_DOCTOR_LEDGER_PRUNE_AUDIT_FILE = `.cleo/${DOCS_PRUNE_LOG}`;
 
 /**
  * `conduit_attachment_versions.origin` of a version the `archive-publication`
@@ -214,7 +214,7 @@ export const DOCS_DOCTOR_ARCHIVE_ORIGIN = 'archived-publication';
  *
  * @task T14278
  */
-export const DOCS_DOCTOR_REPAIR_AUDIT_FILE = '.cleo/audit/docs-doctor-repairs.jsonl';
+export const DOCS_DOCTOR_REPAIR_AUDIT_FILE = `.cleo/${DOCS_REPAIR_LOG}`;
 
 /**
  * The ten diagnostic classes {@link runDocsDoctor} checks for.

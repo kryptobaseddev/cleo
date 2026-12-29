@@ -36,7 +36,7 @@ import { DOCS_LIFECYCLE_STATUSES } from '@cleocode/contracts/operations/docs.js'
 import { and, eq } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
-import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
+import { DOCS_REVISION_LOG, getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
 import {
   encodeDocUpload,
   fileBytesMatchSha256,
@@ -93,7 +93,7 @@ export const DOCS_UPDATE_SQUASH_WINDOW_MS = 5 * 60 * 1000;
  *
  * @task T10161
  */
-export const DOCS_VERSIONING_AUDIT_FILE = '.cleo/audit/docs-versioning.jsonl';
+export const DOCS_VERSIONING_AUDIT_FILE = `.cleo/${DOCS_REVISION_LOG}`;
 
 /** Allowed lifecycle statuses from the docs.update operation contract SSoT. */
 const ALLOWED_STATUSES: readonly DocsLifecycleStatus[] = DOCS_LIFECYCLE_STATUSES;

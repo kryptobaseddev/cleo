@@ -35,11 +35,12 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { pushWarning } from '../output.js';
+import { DOCS_MUTATION_LOG } from '../paths.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /** Project-root-relative path to the unified docs audit log. */
-export const DOCS_AUDIT_FILE = '.cleo/audit/docs-audit.jsonl';
+export const DOCS_AUDIT_FILE = `.cleo/${DOCS_MUTATION_LOG}`;
 
 /** Secret seed for HMAC checkpoints (rotated per project-init). */
 const CHECKPOINT_SECRET_BYTES = 32;

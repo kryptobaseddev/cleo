@@ -48,6 +48,12 @@ export interface StoreRestoreDocsBytes {
   readonly dbsRestored: readonly string[];
   /** Byte files verified (sha256) and placed. */
   readonly filesRestored: number;
+  /** Byte integrity does not establish the authenticity of device-local audit checkpoints. */
+  readonly auditNotice?: string;
+  /** Local history path to adjacent backup copy when the local file differed. */
+  readonly historyCopies?: Readonly<Record<string, string>>;
+  /** History logs absent at capture. Older backups did not record this. */
+  readonly absentHistoryLogs?: readonly string[];
   /** What was not placed, each `<path>: <why>` (missing, sha256 mismatch, integrity_check, busy). */
   readonly failed: readonly string[];
 }

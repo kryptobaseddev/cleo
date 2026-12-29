@@ -23,6 +23,7 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { DOCS_DUPLICATE_LOG } from '../paths.js';
 import { MAX_DOC_TEXT_BYTES } from '../store/blob-keep.js';
 import { similarityScore } from './slug-similarity.js';
 
@@ -402,7 +403,7 @@ export async function recordNewBecause(
   const dir = join(projectRoot, '.cleo', 'audit');
   await mkdir(dir, { recursive: true });
   await appendFile(
-    join(dir, 'docs-new-because.jsonl'),
+    join(projectRoot, '.cleo', DOCS_DUPLICATE_LOG),
     `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`,
     'utf-8',
   );
