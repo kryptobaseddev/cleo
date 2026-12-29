@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -102,6 +103,7 @@ describe.skipIf(process.platform !== 'linux')('the VM of a finished private job'
     const calls = () => readFileSync(at('calls'), 'utf8');
     beforeEach(() => {
       rmSync(join(job, 'manifest.json'));
+      copyFileSync(join(HOST, '..', 'manifest.py'), join(job, 'manifest.py'));
       appendFileSync(at('host.env'), 'VM_IMAGE=image\n');
       writeFileSync(join(job, 'cmd.sh'), 'true\n');
       // The VM boots for two answers, then is ready. The file "dead" names the first call that fails.
