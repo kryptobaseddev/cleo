@@ -450,6 +450,8 @@ async function orchestrateStartOp(params: OrchestrateStartParams) {
 }
 
 async function orchestrateSpawnOp(params: OrchestrateSpawnParams) {
+  const { OrcaExecutionBackend } = await import('@cleocode/adapters/orca-execution');
+  const adapters = new OrcaExecutionBackend();
   return orchestrateSpawn(
     params.taskId,
     params.protocolType,
@@ -466,6 +468,7 @@ async function orchestrateSpawnOp(params: OrchestrateSpawnParams) {
     params.override === true ? { reason: params.overrideReason ?? '' } : undefined,
     params.localOnly,
     params.localOnlyReason,
+    adapters.prepareWorkerMcp.bind(adapters),
   );
 }
 

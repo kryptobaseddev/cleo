@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
 /**
- * Copy the self-improvement scenario fixtures into `packages/core/dist` (T11974).
+ * Copy the self-improvement scenario fixtures into `packages/core/dist` (T11974),
+ * and the model tables beside `dist/llm` (T16481).
  *
  * The self-improvement loop (`cleo selfimprove run --scenario <name>`) loads its
  * scenario + golden fixtures from disk at runtime via
@@ -53,3 +54,8 @@ async function copySelfImproveFixtures() {
 }
 
 await copySelfImproveFixtures();
+
+// The model tables read beside `dist/llm/*.js` (T16481); root build.mjs copies them too.
+for (const name of ['curated-catalog.json', 'curated-models.json']) {
+  await cp(resolve(packageRoot, 'src/llm', name), resolve(packageRoot, 'dist/llm', name));
+}

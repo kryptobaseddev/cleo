@@ -1390,6 +1390,38 @@ describe('living-brain SDK', () => {
       expect(impact.coverage?.reasons.length).toBeGreaterThan(0);
     });
 
+    it('leaves a replaced observation out of the task footprint (T14732)', async () => {
+      mkdirSync(join(projectRoot, 'src'), { recursive: true });
+      writeFileSync(join(projectRoot, FILE_PATH), 'export function testFunction() {}');
+      const db = await getDb(projectRoot);
+      db.insert(tasks)
+        .values({ id: 'T450', title: 'Two notes', filesJson: JSON.stringify([FILE_PATH]) })
+        .run();
+      const brain = getBrainNativeDb(projectRoot)!;
+      for (const [id, supersededBy] of [
+        ['O-new', null],
+        ['O-old', 'O-new'],
+      ] as const) {
+        brain
+          .prepare(
+            "INSERT INTO main.brain_observations (id, type, title, superseded_by) VALUES (?, 'discovery', ?, ?)",
+          )
+          .run(id, id, supersededBy);
+        brain
+          .prepare(
+            "INSERT INTO main.brain_page_nodes (id, node_type, label) VALUES (?, 'observation', ?)",
+          )
+          .run(`observation:${id}`, id);
+        brain
+          .prepare(
+            'INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight) VALUES (?, ?, ?, 1.0)',
+          )
+          .run(SYMBOL_ID, `observation:${id}`, EDGE_TYPES.AFFECTS);
+      }
+      const impact = await getTaskCodeImpact('T450', projectRoot);
+      expect(impact.brainObservations.map((entry) => entry.nodeId)).toEqual(['observation:O-new']);
+    });
+
     it('returns empty decisions array gracefully when no brain_memory_links exist', async () => {
       const impact = await getTaskCodeImpact(TASK_ID, projectRoot);
       // brain_memory_links is empty in test seed — should return []

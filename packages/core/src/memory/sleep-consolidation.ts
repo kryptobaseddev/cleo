@@ -63,6 +63,7 @@ import { executeForRole } from '../llm/role-executor.js';
 import { getBrainNativeDb } from '../store/memory-sqlite.js';
 import { brainPageEdges } from '../store/schema/memory-schema.js';
 import { typedAll } from '../store/typed-query.js';
+import { memoryEligibilityClause } from './eligibility.js';
 import { storeLearning } from './learnings.js';
 import { storePattern } from './patterns.js';
 
@@ -537,8 +538,7 @@ async function stepMergeDuplicates(
              o.created_at, e.embedding
       FROM brain_observations o
       JOIN brain_embeddings e ON e.id = o.id AND e.model = ?
-      WHERE o.invalid_at IS NULL
-        AND o.memory_tier = 'short'
+      WHERE o.memory_tier = 'short'${memoryEligibilityClause('observations', 'o')}
       ORDER BY o.quality_score DESC
       LIMIT 200
     `,
@@ -1021,8 +1021,7 @@ async function stepGenerateInsights(
         SELECT id,
                COALESCE(title, '') || ' ' || COALESCE(narrative, '') AS text
         FROM brain_observations
-        WHERE created_at >= ?
-          AND invalid_at IS NULL
+        WHERE created_at >= ?${memoryEligibilityClause('observations')}
           AND (source_type IS NULL OR source_type NOT IN (?, 'observer-compressed'))
         ORDER BY quality_score DESC
         LIMIT 60
@@ -1368,8 +1367,7 @@ async function runDreamerUpgrade(projectRoot: string): Promise<DreamerUpgradeRes
               o.source_session_id, e.embedding, o.created_at
        FROM brain_observations o
        LEFT JOIN brain_embeddings e ON e.id = o.id AND e.model = ?
-       WHERE (o.level IS NULL OR o.level = 'explicit')
-         AND o.invalid_at IS NULL
+       WHERE (o.level IS NULL OR o.level = 'explicit')${memoryEligibilityClause('observations', 'o')}
        ORDER BY o.created_at DESC
        LIMIT 100`,
     )

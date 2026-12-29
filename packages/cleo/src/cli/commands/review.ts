@@ -164,7 +164,8 @@ async function refreshPr(root: string, pr: number) {
     command: 'review',
     prNumber: pr,
   });
-  if (!started.started) await reportMergeCloseNotRefreshed(root, pr, started.reason);
+  if (!started.started && !started.scheduled)
+    await reportMergeCloseNotRefreshed(root, pr, started.reason);
   return { mergeClose: reviewRefreshReceipt(pr, started) };
 }
 
