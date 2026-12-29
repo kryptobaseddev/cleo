@@ -1334,6 +1334,45 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
 }
 
 /**
+ * The mailboxes of a project that a provider session holds now (T16276). The session ids are for a
+ * comparison only: never print or store them.
+ *
+ * @param projectRoot - The project directory.
+ * @param runner - Process runner (default {@link runAgentMbx}).
+ * @returns Name, harness CLI, provider session and process of each holder; none when AgentMBX is
+ *   absent or disabled. A warning when it is there and its answer failed or is incomplete: a holder
+ *   may be missing from it.
+ */
+export async function listMailboxHolders(
+  projectRoot: string,
+  runner?: MbxRunner,
+): Promise<MbxOutcome<Array<Required<MbxSession> & { name: string; pid?: number }>>> {
+  const args = ['identity', 'list', '--project', resolve(projectRoot), '--json'];
+  const r = await runnerOf(runner)(args);
+  if (r.missing) return { ok: true, value: [] };
+  if (r.exitCode !== 0)
+    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+  const incomplete = { ok: false, warning: 'agentmbx identity list: incomplete answer' } as const;
+  const rows = asRecord(parseJson(r.stdout))?.['identities'];
+  if (!Array.isArray(rows)) return incomplete;
+  const value: Array<Required<MbxSession> & { name: string; pid?: number }> = [];
+  for (const row of rows.map(asRecord)) {
+    const holder = asRecord(row?.['holder']);
+    const [name, cli, session, pid] = [
+      str(row, 'name'),
+      str(holder, 'cli'),
+      str(holder, 'session_id'),
+      holder?.['pid'],
+    ];
+    if (row?.['registered'] === false || row?.['retired'] === true) continue;
+    if (name && row?.['state'] === 'available') continue;
+    if (!name || !str(row, 'state') || !cli || !session) return incomplete;
+    value.push({ name, cli, session, ...(typeof pid === 'number' && pid > 0 && { pid }) });
+  }
+  return { ok: true, value };
+}
+
+/**
  * Minutes without activity after which a live agent that still has unacked
  * mail counts as stuck (T14924).
  */

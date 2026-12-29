@@ -15,6 +15,7 @@ import {
   createAgentMbxClient,
   harnessOfMbxCli,
   listLiveMailboxes,
+  listMailboxHolders,
   type MbxRunner,
 } from '../agentmbx.js';
 
@@ -46,6 +47,45 @@ const LIST = JSON.stringify({
     identity({ name: 'legacy-x', state: 'held', registered: false, holder: { cli: 'claude' } }),
     identity({ name: 'no-holder', state: 'held' }),
   ],
+});
+
+describe('listMailboxHolders (T16276)', () => {
+  const read = (over: Partial<Awaited<ReturnType<MbxRunner>>>) =>
+    listMailboxHolders('/p', async () => ({
+      missing: false,
+      exitCode: 0,
+      stdout: '{"identities":[]}',
+      stderr: '',
+      ...over,
+    }));
+  const list = (...identities: unknown[]) => ({ stdout: JSON.stringify({ identities }) });
+
+  it('names each holder, and none when AgentMBX is absent', async () => {
+    const holder = { cli: 'claude', session_id: 's1', pid: 1 };
+    const rows = [
+      identity({ name: 'a', state: 'held', holder }),
+      identity({ name: 'b', state: 'available', holder }),
+      identity({ name: 'c', state: 'held', registered: false }),
+      identity({ name: 'd', state: 'held', retired: true }),
+    ];
+    expect(await read(list(...rows))).toEqual({
+      ok: true,
+      value: [{ name: 'a', cli: 'claude', session: 's1', pid: 1 }],
+    });
+    expect(await read({ missing: true, exitCode: null })).toEqual({ ok: true, value: [] });
+  });
+
+  it.each([
+    ['a temporary failure', { exitCode: 75 }],
+    ['a timeout', { exitCode: null }],
+    ['no JSON', { stdout: 'busy' }],
+    ['no list', { stdout: '{}' }],
+    ['a row that is no object', list(null)],
+    ['a held mailbox without its holder', list(identity({ name: 'a', state: 'held' }))],
+    ['a mailbox without a state', list(identity({ name: 'a' }))],
+  ])('does not take %s for no holder', async (_, over) => {
+    expect((await read(over)).ok).toBe(false);
+  });
 });
 
 describe('listLiveMailboxes', () => {
