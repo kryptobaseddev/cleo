@@ -18,8 +18,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getTasksDbPath, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
 import * as registry from '$lib/server/project-context.js';
-import { renderPage } from '../../docs/render.js';
-import { GET, POST } from './+server.js';
+import { linked, noteHref, noteParts, urlFor } from '../../docs/links.js';
+import { hasSymbol, noteBlocks, queryText, renderPage, sameWidgets } from '../../docs/render.js';
+import { DELETE, GET, POST } from './+server.js';
 
 let root: string;
 let projects: ReturnType<typeof registry.listRegisteredProjects>;
@@ -170,6 +171,107 @@ it('keeps identical slugs distinct, reads live heads and rejects stale or wrong-
   await expect(GET(event(url, { headers: { host: 'other.example' } }))).rejects.toMatchObject({
     status: 403,
   });
+});
+
+it('keeps inline Markdown edits lossless outside the selected block and isolates agent widgets', () => {
+  const widget = '```cleo-html\r\n<button>Run</button>\r\n```';
+  const source = '# Orchard 🍐\r\n\r\nWeigh each bin.\r\n\r\n' + widget + '\r\n';
+  const blocks = noteBlocks(source);
+  expect(blocks.map((b) => source.slice(b.start, b.end))).toEqual([
+    '# Orchard 🍐',
+    'Weigh each bin.',
+    widget,
+  ]);
+  const { start, end } = blocks[1];
+  const next = source.slice(0, start) + 'Check the scale.' + source.slice(end);
+  expect(next).toEqual(source.replace('Weigh each bin.', 'Check the scale.'));
+  expect(sameWidgets(source, next)).toBe(true);
+  expect(sameWidgets(source, source.replace('Run', 'Change'))).toBe(false);
+  expect(sameWidgets('', source)).toBe(false);
+  expect(renderPage('    <CleoQuery q="example" />', false, false).query).toBe('');
+  expect(queryText('<CleoQuery q="orchard" />')).toBe('orchard');
+  expect(queryText('```\n<CleoQuery q="orchard" />\n```')).toBe('');
+});
+
+it('resolves inline references in their own project and avoids email and URL fragments', () => {
+  expect(noteHref('alpha', 'beta/guide#First steps')).toBe(
+    '/docs?project=beta&source=doc&id=guide#First%20steps',
+  );
+  expect(noteHref('alpha', '#Harvest')).toBe('#Harvest');
+  const header = '---\r\nexample: "#orchard @picker"\r\n---\r\n';
+  const source = header + '\r\n# Title\r\n\r\n\\#orchard `@picker`\r\n';
+  expect(hasSymbol(source, '#orchard')).toBe(false);
+  expect(hasSymbol(source, '@picker')).toBe(false);
+  expect(noteBlocks(source).map((b) => source.slice(b.start, b.end))).toEqual([
+    header.trimEnd(),
+    '# Title',
+    '\\#orchard `@picker`',
+  ]);
+  const text = 'a@example.com https://example.com/#skip #orchard @picker [[beta/guide]]';
+  expect(noteParts(text).filter((_, i) => i % 2)).toEqual([
+    '#orchard',
+    '@picker',
+    '[[beta/guide]]',
+  ]);
+  expect(urlFor(linked('alpha', 'beta/guide'))).toBe('/docs?project=beta&source=doc&id=guide');
+  expect(linked('alpha', 'memory:O-8')).toMatchObject({
+    project: 'alpha',
+    source: 'memory',
+    id: 'O-8',
+  });
+});
+
+it('matches Markdown tags and mentions only in prose, not repeated words or fenced examples', async () => {
+  const { projectPath } = projects[0];
+  await withStudioProjectScope(projectPath, async () => {
+    for (const [slug, content] of [
+      ['prose', 'A **#orchard** note for @picker.'],
+      ['example', 'Orchard picker.\n\n```md\n#orchard @picker\n```'],
+    ]) {
+      const bytes = Buffer.from(content);
+      await createAttachmentStore().put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
+        slug,
+        type: 'note',
+      });
+    }
+  });
+  for (const q of ['#orchard', '@picker']) {
+    const result: KnowledgeSearch = await (
+      await GET(event('project=alpha&source=doc&q=' + encodeURIComponent(q)))
+    ).json();
+    expect(result.issues).toEqual([]);
+    expect(result.hits.map((h) => h.id)).toEqual(['prose']);
+  }
+});
+
+it('refuses a stale removal, another project, a different task or a shared note', async () => {
+  const { projectPath } = projects[0];
+  const store = createAttachmentStore();
+  const bytes = Buffer.from('# Packing note');
+  await withStudioProjectScope(projectPath, async () => {
+    await store.put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
+      slug: 'packing',
+      type: 'note',
+    });
+  });
+  const url = 'project=alpha&id=packing';
+  const read = await GET(event(url));
+  expect((await read.json()).taskOwner).toBe('T100');
+  const options = { method: 'DELETE', headers: { 'if-match': read.headers.get('etag')! } };
+  await expect(DELETE(event(url + '&owner=T100', { method: 'DELETE' }))).rejects.toMatchObject({
+    status: 412,
+  });
+  await expect(DELETE(event(url.replace('alpha', 'beta'), options))).rejects.toMatchObject({
+    status: 403,
+  });
+  await expect(DELETE(event(url + '&owner=T777', options))).rejects.toMatchObject({ status: 409 });
+  await withStudioProjectScope(projectPath, async () => {
+    const note = await store.findBySlug('packing', projectPath);
+    await store.ref(note!.metadata.id, 'task', 'T777', 'test', projectPath);
+  });
+  const shared = await GET(event(url));
+  expect((await shared.json()).taskOwner).toBeUndefined();
+  await expect(DELETE(event(url + '&owner=T100', options))).rejects.toMatchObject({ status: 412 });
 });
 
 it('finds identical heads across projects and refuses a reassigned project path', async () => {

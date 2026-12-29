@@ -10,7 +10,7 @@
    */
 
   import { onMount } from 'svelte';
-  import { getProjectNavigation, switchDocsHref } from '$lib/navigation.js';
+  import { activateProject, getProjectNavigation, switchDocsHref } from '$lib/navigation.js';
 
   /** Shape returned by listRegisteredProjects(). */
   export interface ProjectSummary {
@@ -141,12 +141,7 @@
     if (projectId === activeProjectId || navigation.switching || navigation.editing) return;
     navigation.switching = true;
     try {
-      const res = await fetch('/api/project/switch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId }),
-      });
-      if (res.ok) {
+      if (await activateProject(projectId)) {
         close();
         const href = switchDocsHref(new URL(window.location.href), projectId);
         if (href) window.location.assign(href);
