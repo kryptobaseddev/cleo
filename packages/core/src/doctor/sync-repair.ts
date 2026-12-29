@@ -86,7 +86,13 @@ export async function runSyncRepair(
   const scope = options.scope ?? 'project';
   const dbPath = resolveDualScopeDbPath(scope, projectRoot);
   const dryRun = options.repair !== true;
-  const none: RepairReport = { refused: null, dryRun, tables: [], sealed: { txns: 0, ops: 0 } };
+  const none: RepairReport = {
+    refused: null,
+    dryRun,
+    tables: [],
+    sealed: { txns: 0, ops: 0 },
+    staleHolds: 0,
+  };
   if (!existsSync(dbPath)) {
     return {
       dbPath,

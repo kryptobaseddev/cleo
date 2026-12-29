@@ -29,6 +29,9 @@
  *   - **rule 3**, the local HLC is at or above the merged one (a value the
  *     original replica sent but the stream never saw): it is emitted in
  *     the `rebind` frame with that HLC pinned (op `fh`, or `h` for a delete).
+ * - A held op the store sent before is no longer held (T16338): the comparison
+ *   takes what the merged state made of it. An insert the merged state does not
+ *   know stays held, with its reason.
  * - The store takes the merged state's pull position, and the due record is
  *   cleared, which lets push resume.
  *
@@ -62,7 +65,7 @@ import type { TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
 import { UID_COLUMN } from '../row-identity-registry.js';
 import { transformColumnValue } from '../schema/schema-utils.js';
-import { type RewoundUnsent, rewindUnsent } from './apply/applier.js';
+import { liftHolds, type RewoundUnsent, restoreLifted, rewindUnsent } from './apply/applier.js';
 import { withApplyFrame } from './apply/frame.js';
 import { resolveRef, uidOfKey } from './apply/refs.js';
 import { type ApplyWriteApi, createApplyWriteApi } from './apply/write-api.js';
@@ -74,6 +77,7 @@ import {
   setFieldFrontiers,
 } from './field-leave.js';
 import { readSyncFlags, syncSetTables } from './flags.js';
+import { type KeptRow, listHeldOps } from './held.js';
 import { encodeHlc } from './hlc.js';
 import { adoptUnsentTxns, inheritRetiredTxns, releaseInheritedCaptures } from './inherit.js';
 import { type StreamCursor, writeStreamCursor } from './pull.js';
@@ -239,9 +243,23 @@ export function reconcileCopy(
     // written. The rows are compared as they stood before them.
     let resent = 0;
     let unsent: RewoundUnsent | null = null;
+    const lifted = new Map<string, KeptRow>();
     if (!merge && replica !== undefined) {
       inheritRetiredTxns(db, o.scope, replica);
       resent = adoptUnsentTxns(db, merged, { scope: o.scope, stream: o.stream, replica });
+      // T16338: what is still held was sent before, and the merged state decided it.
+      // An insert the merged state does not know stays held, with its reason.
+      const sent = db.prepare("SELECT 1 FROM _sync_txn WHERE txn = ? AND state = 'inherited'");
+      for (const txn of new Set(listHeldOps(db).map((x) => x.txn))) {
+        if (sent.get(txn) === undefined) continue;
+        const kept = liftHolds(
+          db,
+          api,
+          txn,
+          (op) => op.o !== 'I' || readRowMetaFull(merged, op.t, op.u) !== undefined,
+        );
+        for (const [key, row] of kept ?? []) lifted.set(key, row);
+      }
       unsent = rewindUnsent(db, api, {
         scope: o.scope,
         stream: o.stream,
@@ -533,6 +551,7 @@ export function reconcileCopy(
       adoptedDeletes += 1;
     }
 
+    restoreLifted(db, api, lifted);
     unsent?.replay(wrote);
     const frame = emitRebindFrame(
       db,

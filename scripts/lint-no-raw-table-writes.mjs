@@ -343,9 +343,9 @@ export const EXEMPT = {
         "sync ledger (local-only): a rebase's uncaptured row-count changes and a held op's effect, so live = count(*) + held holds (§3.5 Rule 5, T13193)",
     },
     _sync_row_undo: {
-      count: 2,
+      count: 3,
       reason:
-        'row undo (local-only): the hold on an op a rebase replay refused, set and lifted with its row undo (§3.5 Rule 5, T13193)',
+        'row undo (local-only): the hold on an op a rebase replay refused, set and lifted with its row undo (§3.5 Rule 5, T13193), and recorded again where an older CLEO deleted it (T16338)',
     },
   },
   'packages/core/src/store/sync/inbox.ts': {

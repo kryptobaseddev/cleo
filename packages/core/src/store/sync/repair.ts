@@ -22,7 +22,8 @@
  *   conflict.
  *
  * Rows held by a rebase (`held = 1`, §3.5 Rule 5) are skipped, so a held
- * insert never produces a spurious D. The ops are written as captures of one
+ * insert never produces a spurious D. A row marked held with no hold on record
+ * is settled first and its table compared (T16338). The ops are written as captures of one
  * `repair` frame per table and sealed by the sealer (`via: 'repair'`), so row
  * meta, the ledger and `chash` have one writer.
  *
@@ -52,6 +53,7 @@ import type { TableScope } from '@cleocode/contracts';
 import { rowIdentitySpec, syncedRowsWhere, UID_COLUMN } from '../row-identity-registry.js';
 import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
+import { countStaleHolds, settleStaleHolds } from './held.js';
 import { encodeHlc, MAX_PHYS, parseHlc, tick } from './hlc.js';
 import { activeReplica } from './replica.js';
 import { fieldHlcsOf, readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
@@ -64,7 +66,7 @@ import {
   sealPreconditions,
 } from './sealer.js';
 import { canonicalJson, decodeEnc, type WireValue } from './sealer-values.js';
-import { suspectTables } from './structural.js';
+import { markSuspect, suspectTables } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
 import { CAPTURE_TRIGGER_PREFIX } from './trigger-classes.js';
 
@@ -181,6 +183,8 @@ export interface RepairReport {
   readonly tables: readonly RepairTableResult[];
   /** Transactions and ops the sealer wrote while sealing pending and repair captures. */
   readonly sealed: { readonly txns: number; readonly ops: number };
+  /** Rows marked held with no hold on record: found by a dry run, settled by a repair (T16338). */
+  readonly staleHolds: number;
 }
 
 /** Options of {@link repairSuspectTables}. */
@@ -219,6 +223,7 @@ const empty = (refused: string | null, dryRun: boolean): RepairReport => ({
   dryRun,
   tables: [],
   sealed: { txns: 0, ops: 0 },
+  staleHolds: 0,
 });
 
 /** The live captures of `table` still waiting to seal. */
@@ -791,17 +796,19 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
     return empty('sync schema not installed', dryRun);
   }
   const wanted = opts.tables ? new Set(opts.tables) : null;
-  const suspect = suspectTables(db).filter((t) => wanted === null || wanted.has(t));
+  const staleHolds = countStaleHolds(db);
+  const suspectNow = () => suspectTables(db).filter((t) => wanted === null || wanted.has(t));
   if (dryRun) {
     const view = sealerRowView(db, opts.scope);
     return {
       refused: null,
       dryRun,
-      tables: suspect.map((t) => {
+      tables: suspectNow().map((t) => {
         const plan = planRepair(db, opts.scope, t, view);
         return resultOf(plan, null, { reason: plan.skipped ?? 'dry run' });
       }),
       sealed: { txns: 0, ops: 0 },
+      staleHolds,
     };
   }
   const refused = sealPreconditions(db, env, opts.allowUnreleased === true);
@@ -827,7 +834,13 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
   // §4.4 prerequisite: sealing idle. Captured writes seal first (NEW-8),
   // whether or not any table is suspect.
   sealAll();
-  if (suspect.length === 0) return { refused: null, dryRun, tables: [], sealed };
+  if (staleHolds > 0) {
+    withImmediateTransaction(db, () => {
+      markSuspect(db, opts.scope, settleStaleHolds(db, new Date(now()).toISOString()));
+    });
+  }
+  const suspect = suspectNow();
+  if (suspect.length === 0) return { refused: null, dryRun, tables: [], sealed, staleHolds };
 
   const results: RepairTableResult[] = [];
   const written: Array<{ plan: RepairPlan; frame: string | null; mark: string }> = [];
@@ -855,5 +868,5 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
     const verdict = verifyAndClear(db, opts.scope, w.plan.table, w.mark, replica, now());
     results.push(resultOf(w.plan, w.frame, verdict));
   }
-  return { refused: null, dryRun, tables: results, sealed };
+  return { refused: null, dryRun, tables: results, sealed, staleHolds };
 }

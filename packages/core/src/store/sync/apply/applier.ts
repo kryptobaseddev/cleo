@@ -2136,6 +2136,65 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
   return heldTxns;
 }
 
+/**
+ * Lift the holds of a transaction no rewind of this store reaches, because it
+ * was sent under a replica this store no longer is (T16338). As in a rewind,
+ * the row's merge state goes back to what it was before the held op, unless
+ * something wrote the row since.
+ *
+ * @param db - The store, inside the apply frame.
+ * @param api - The frame's API.
+ * @param txn - The transaction.
+ * @param lift - Which of its held ops to lift.
+ * @returns What its held inserts kept, by row key; null when nothing was lifted.
+ * @task T16338
+ */
+export function liftHolds(
+  db: DatabaseSync,
+  api: ApplyApi,
+  txn: string,
+  lift: (op: LedgerOp) => boolean = () => true,
+): Map<string, KeptRow> | null {
+  if (!txnHasHold(db, txn)) return null;
+  const kept = new Map<string, KeptRow>();
+  const ops = db
+    .prepare('SELECT idx, body FROM _sync_op WHERE txn = ? ORDER BY idx DESC')
+    .all(txn) as Array<{ idx: number; body: string }>;
+  for (const { idx, body } of ops) {
+    const held = heldOp(db, txn, idx);
+    if (!held) continue;
+    const op = JSON.parse(body) as LedgerOp;
+    if (!lift(op)) continue;
+    const undo = readRowUndo(db, txn, idx);
+    unholdOp(db, txn, idx);
+    if (held.kept) kept.set(rowKey(op.t, op.u), held.kept);
+    const untouched =
+      op.o === 'I'
+        ? api.readRow(op.t, op.u) === null
+        : readRowMetaFull(db, op.t, op.u)?.hlc === op.h;
+    if (!undo || !untouched) continue;
+    restoreRowMeta(db, op.t, op.u, undo.meta);
+    restoreFieldState(db, op.t, op.u, undo.state);
+  }
+  return kept;
+}
+
+/** Put back what lifted inserts kept, on each row that is here now ({@link liftHolds}). */
+export function restoreLifted(
+  db: DatabaseSync,
+  api: ApplyApi,
+  kept: ReadonlyMap<string, KeptRow>,
+): void {
+  withTriggersSuspended(db, ['capture', 'side-effect'], 'forward', () => {
+    for (const [key, k] of kept) {
+      const [table = '', uid = ''] = key.split('\u0000');
+      if (api.readRow(table, uid) === null) continue;
+      if (k.local) api.writeLocalOnly(table, uid, k.local);
+      api.writeLocalDescendants(k.descendants);
+    }
+  });
+}
+
 /** This replica's unsent transactions, rewound ({@link rewindUnsent}). */
 export interface RewoundUnsent {
   /**
@@ -2702,6 +2761,9 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     nowIso,
     history: isInheritedHistory(db, opts.stream, st.replicaId, st.key.seq),
   };
+  // History of a replica this store was: the stream decides what is held of it (T16338).
+  const lifted =
+    x.sequencingOn && st.replicaId !== opts.replica ? liftHolds(db, api, st.txn.txn) : null;
   let n = 0;
   // Gate C (§3.6): the whole transaction is one savepoint, so a broken
   // multi-row invariant rolls all of it back (the page's rewind stays).
@@ -2764,6 +2826,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     };
   }
   db.exec('RELEASE apply_txn');
+  if (lifted) restoreLifted(db, api, lifted);
   const status = txnStatus(results, n);
   if (x.sequencingOn) {
     if (st.replicaId !== opts.replica) {
