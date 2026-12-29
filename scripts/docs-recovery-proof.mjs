@@ -38,7 +38,16 @@ function summarize(rows) {
   return { count: hashes.length, sha256: digest(JSON.stringify(hashes)) };
 }
 
+function compareEvidence(actual, source) {
+  for (const name of Object.keys(source)) {
+    progress = 'compare restored ' + name;
+    assert.deepEqual(actual[name], source[name]);
+  }
+  assert.deepEqual(Object.keys(actual).sort(), Object.keys(source).sort());
+}
+let progress = 'initialize private workspace';
 function invoke(env, ...args) {
+  progress = 'run ' + args.slice(0, 2).join(' ');
   const reply = JSON.parse(
     execFileSync(process.execPath, [cli, ...args, '--json'], {
       env,
@@ -54,6 +63,7 @@ function invoke(env, ...args) {
 
 // Every worker opens a distinct home and an SDK read snapshot. No raw store paths or SQL.
 async function evidence(env) {
+  progress = 'open evidence snapshot';
   const { getDbPath } = await load('store/sqlite');
   const { openCleoDbSnapshot } = await load('store/open-cleo-db');
   const { loadNodeSqliteDrizzle } = await load('store/drizzle-node-sqlite');
@@ -80,6 +90,11 @@ async function evidence(env) {
     const identities = new Set();
     const heads = new Set();
     const parents = [];
+    const missingBodies = new Set();
+    const names = new Set();
+    const registrySlugs = new Set();
+    let invalidHeads = 0;
+    let brokenReferences = 0;
     for (const name of [
       'docsAttachments',
       'docsAttachmentRefs',
@@ -98,10 +113,12 @@ async function evidence(env) {
       'brainDecisions',
       'tasksArchitectureDecisions',
       'tasksAdrTaskLinks',
+      'tasksAdrRelations',
       'decisionAdrLinks',
       'brainMemoryLinks',
       'brainPageEdges',
     ]) {
+      progress = 'compare ' + name;
       check(tables[name], 'Missing SDK table ' + name);
       const hashes = [];
       for (let offset = 0; ; offset += 128) {
@@ -114,40 +131,57 @@ async function evidence(env) {
               : name === 'conduitAttachmentVersions'
                 ? row.contentHash
                 : null;
-          if (sha !== null && !verified.has(sha)) {
-            check(/^[a-f0-9]{64}$/.test(sha), 'Invalid body digest');
-            const bytes = readVerifiedBlobBytes(env.CLEO_DIR, sha);
-            check(bytes && digest(bytes) === sha, 'Missing or unverifiable body');
-            verified.set(sha, bytes.length);
+          if (name === 'docsAttachments' && row.slug) registrySlugs.add(row.slug);
+          if (sha !== null && !verified.has(sha) && !missingBodies.has(sha)) {
+            const bytes = /^[a-f0-9]{64}$/.test(sha) && readVerifiedBlobBytes(env.CLEO_DIR, sha);
+            if (!bytes || digest(bytes) !== sha) missingBodies.add(sha);
+            else verified.set(sha, bytes.length);
           }
           if (name === 'conduitAttachments') {
-            check(row.uid && !identities.has(row.uid), 'Invalid document UID');
-            identities.add(row.uid);
+            names.add(row.slug);
+            if (!row.uid || identities.has(row.uid)) invalidHeads++;
+            else identities.add(row.uid);
           }
           if (name === 'conduitAttachmentVersions') {
-            check(
-              row.uid && !versions.has(row.uid) && identities.has(row.attachmentUid),
-              'Unbound revision',
-            );
+            if (!row.uid || versions.has(row.uid) || !identities.has(row.attachmentUid))
+              brokenReferences++;
             versions.set(row.uid, row.attachmentUid);
             if (row.parentVersionUid) parents.push([row.parentVersionUid, row.attachmentUid]);
           }
           if (name === 'conduitDocHeads') {
-            check(versions.get(row.headVersionUid) === row.attachmentUid, 'Unbound head');
-            heads.add(row.attachmentUid);
+            if (
+              !identities.has(row.attachmentUid) ||
+              versions.get(row.headVersionUid) !== row.attachmentUid
+            )
+              brokenReferences++;
+            else heads.add(row.attachmentUid);
           }
-          if (name === 'conduitDocSlugAliases') check(identities.has(row.docUid), 'Unbound alias');
-          if (name === 'conduitAttachmentApprovals')
-            check(versions.get(row.versionUid) === row.attachmentUid, 'Unbound review');
+          if (name === 'conduitDocSlugAliases') {
+            names.add(row.slug);
+            if (!identities.has(row.docUid)) brokenReferences++;
+          }
+          if (
+            name === 'conduitAttachmentApprovals' &&
+            versions.get(row.versionUid) !== row.attachmentUid
+          )
+            brokenReferences++;
         }
         if (page.length < 128) break;
       }
       result[name] = { count: hashes.length, sha256: digest(JSON.stringify(hashes.sort())) };
     }
-    for (const [version, doc] of parents)
-      check(versions.get(version) === doc, 'Unbound parent revision');
+    progress = 'verify all document heads, references and bodies';
+    for (const [version, doc] of parents) if (versions.get(version) !== doc) brokenReferences++;
+    const missingHeads =
+      invalidHeads +
+      identities.size -
+      heads.size +
+      [...registrySlugs].filter((slug) => !names.has(slug)).length;
+    process.stderr.write(
+      JSON.stringify({ missingBodies: missingBodies.size, missingHeads, brokenReferences }) + '\n',
+    );
     check(
-      verified.size && versions.size && heads.size === identities.size,
+      verified.size && versions.size && !missingBodies.size && !missingHeads && !brokenReferences,
       'Empty or incomplete history',
     );
     result.bodies = summarize([...verified]);
@@ -274,6 +308,7 @@ async function run(action, root, media, receipt) {
       assert(source.conduitDocSlugAliases.count > 0);
       assert(source.docsWikilinks.count > 0);
     }
+    progress = 'bind project identity';
     const project = digest(readFileSync(projectFile));
     mkdirSync(media);
     // The pooled bodies are a sibling of sqlite, so keep the entire media directory.
@@ -286,7 +321,9 @@ async function run(action, root, media, receipt) {
       'Incomplete project backup',
     );
     manifest = { version, backupId: backup.backupId, project, source };
-    assert.deepEqual(await evidence(env), source);
+    const after = await evidence(env);
+    progress = 'verify source did not change';
+    assert.deepEqual(after, source);
     assert.equal(digest(readFileSync(projectFile)), project);
     writeFileSync(receipt, JSON.stringify(manifest), { flag: 'wx', mode: 0o600 });
   } else {
@@ -297,22 +334,37 @@ async function run(action, root, media, receipt) {
       'Wrong CLI or invalid backup identity',
     );
     rejectLinks(media);
+    progress = 'stage the private offline snapshot';
     const backupDir = join(env.CLEO_DIR, 'backups', 'sqlite');
     cpSync(media, dirname(backupDir), { recursive: true, force: false, errorOnExist: true });
     const identity = readFileSync(join(backupDir, 'project-info.json.' + backupId));
     assert.equal(digest(identity), project);
     writeFileSync(projectFile, identity, { flag: 'wx' });
     const args = ['restore', 'backup', '--id', backupId];
-    if (synthetic && action === 'negative') {
+    if (synthetic && (action === 'negative' || action === 'bad-body')) {
       const sidecar = join(backupDir, 'docs-bytes.json.' + backupId);
-      renameSync(sidecar, sidecar + '.held');
-      const refused = spawnSync(process.execPath, [cli, ...args, '--dry-run', '--json'], {
+      if (action === 'negative') {
+        renameSync(sidecar, sidecar + '.held');
+        args.push('--dry-run');
+      } else {
+        const file = JSON.parse(readFileSync(sidecar, 'utf8')).files.find((entry) =>
+          entry.path.startsWith('blobs/blobs/'),
+        );
+        assert.match(file.sha256, /^[a-f0-9]{64}$/);
+        const path = join(dirname(backupDir), 'blobs', file.sha256);
+        const bytes = readFileSync(path);
+        assert(bytes.length);
+        bytes[0] ^= 1;
+        writeFileSync(path, bytes);
+      }
+      const refused = spawnSync(process.execPath, [cli, ...args, '--json'], {
         cwd: env.CLEO_ROOT,
         env,
         encoding: 'utf8',
       });
       assert.notEqual(refused.status, 0);
       assert.match(refused.stdout + refused.stderr, /E_RESTORE_PARTIAL/);
+      if (action === 'bad-body') assert.match(refused.stdout + refused.stderr, /sha256 mismatch/);
       return;
     }
     const plan = invoke(env, ...args, '--dry-run');
@@ -322,9 +374,31 @@ async function run(action, root, media, receipt) {
       restored.restored && !restored.partial && restored.docsBytes?.complete,
       'Partial restore',
     );
+    if (synthetic && action === 'bad-row') {
+      const { recordPublication } = await load('docs/docs-ops');
+      const { closeDb } = await load('store/sqlite');
+      try {
+        await recordPublication({
+          ownerId: 'T100',
+          blobName: 'bin-counter',
+          publishedPath: 'example.html',
+          lastBlobSha: digest('wrong revision'),
+          projectRoot: env.CLEO_ROOT,
+        });
+      } finally {
+        closeDb();
+      }
+    }
     const actual = await evidence(env);
+    progress = 'compare restored identity and table digests';
+    if (synthetic && action === 'bad-row') {
+      assert.equal(actual.docsPublications.count, source.docsPublications.count);
+      assert.notEqual(actual.docsPublications.sha256, source.docsPublications.sha256);
+      assert.throws(() => compareEvidence(actual, source), { code: 'ERR_ASSERTION' });
+      return;
+    }
     assert.equal(digest(readFileSync(projectFile)), project);
-    assert.deepEqual(actual, source);
+    compareEvidence(actual, source);
     if (synthetic) {
       const content = invoke(env, 'docs', 'fetch', 'field-guide').content;
       assert.match(content, /Humidity stays below 86%/);
@@ -355,7 +429,7 @@ if (mode === '--fixture') {
   const media = join(dir, 'media');
   const receipt = join(dir, 'receipt.json');
   try {
-    for (const step of ['capture', 'first', 'offline', 'negative']) {
+    for (const step of ['capture', 'first', 'offline', 'negative', 'bad-body', 'bad-row']) {
       const root = join(dir, step);
       const test = spawnSync(
         process.execPath,
@@ -390,7 +464,9 @@ if (mode === '--fixture') {
   try {
     await run(mode, ...paths);
   } catch {
-    process.stderr.write('Recovery verification failed. Keep both copies private and stop.\n');
+    process.stderr.write(
+      'Recovery verification failed at ' + progress + '. Keep both copies private and stop.\n',
+    );
     process.exitCode = 1;
   }
 }
