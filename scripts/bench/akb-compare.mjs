@@ -158,7 +158,14 @@ function fill(path, count) {
       source_confidence: SOURCES[bytes[22] % SOURCES.length],
       ...(standing === 0 ? { peer_id: 'synthetic-peer' } : {}),
       ...(standing === 1 ? { invalid_at: new Date(born + 3_600_000).toISOString() } : {}),
-      ...(replaced ? { superseded_by: idOf(i + TYPES.length) } : {}),
+      // Every writer of CLEO sets both. With the successor alone CLEO's search still finds an
+      // observation (T14732), and the plan says that it was replaced.
+      ...(replaced
+        ? {
+            superseded_by: idOf(i + TYPES.length),
+            invalid_at: new Date(born + TYPES.length * 21_600_000).toISOString(),
+          }
+        : {}),
     });
     put('brain_page_nodes', {
       id: nameOf(i),
@@ -448,6 +455,51 @@ async function explain(scope, storePath, file, found) {
   }
 }
 
+/** Everything that keeps a comparison from being ok, each with how many and the first few. */
+function reasonsOf({ ok, proof, unproven, disclosed, find, index, ...answers }) {
+  const found = [
+    ...['missing', 'changed', 'extra'].map((fault) => [`proof: ${fault}`, proof[fault]]),
+    ['not proven', unproven],
+    ['in the file and not in the plan', disclosed],
+    ['search: closed to the reader', find.flatMap((one) => one.disclosed)],
+    ['search: does not apply now', find.flatMap((one) => one.outdated)],
+    ['search: another answer with the saved index, by question', index.differing],
+  ];
+  for (const question of ['fetch', 'fetchThroughPlan', 'neighbours', 'trace']) {
+    for (const [kind, tally] of Object.entries(answers[question])) {
+      for (const fault of ['missing', 'extra', 'changed', 'misplaced']) {
+        found.push([`${question}, ${kind} rows: ${fault}`, tally[fault]]);
+      }
+    }
+  }
+  const reasons = found
+    .filter(([, rows]) => rows.length > 0)
+    .map(([what, rows]) => {
+      const some = rows
+        .slice(0, 5)
+        .map((row) => (typeof row === 'object' ? JSON.stringify(row) : row));
+      return `${what}: ${rows.length} (${some.join(', ')}${rows.length > 5 ? ', ...' : ''})`;
+    });
+  assert.equal(
+    reasons.length === 0,
+    ok,
+    `the reasons do not fit the verdict: ${reasons.join('; ')}`,
+  );
+  return reasons;
+}
+
+/** How the saved index served each search, by the names that the comparison gives. */
+function countersOf(index) {
+  const counters = Object.entries(index).filter(([, value]) => typeof value === 'number');
+  const sum = counters.reduce((all, [, value]) => all + value, 0);
+  assert.equal(
+    sum,
+    QUESTIONS.length,
+    `a counter of the index is missing: ${JSON.stringify(index)}`,
+  );
+  return counters.map(([name, value]) => `${name} ${value}`).join(', ');
+}
+
 /** One scope, from an empty store to its explained comparison. */
 async function compareScope(name, storePath, count) {
   const scope = SCOPES[name];
@@ -471,11 +523,11 @@ async function compareScope(name, storePath, count) {
       find: QUESTIONS,
     },
   });
-  const { ok, unproven, index, timing, find } = found;
+  const { ok, index, timing, find } = found;
   return {
     ok,
-    unproven,
-    index: { ...index, saved },
+    reasons: reasonsOf(found),
+    index: { ...index, saved, counters: countersOf(index) },
     timing,
     disclosed: find.reduce((sum, one) => sum + one.disclosed.length, 0),
     outdated: find.reduce((sum, one) => sum + one.outdated.length, 0),
@@ -489,7 +541,9 @@ function print(name, found) {
   console.log(`
 ### ${name} store
 
-Comparison: ${state}${found.unproven.map((one) => `; ${one}`).join('')}. Hits that a reader may not see: ${found.disclosed}. Hits that do not apply now: ${found.outdated}.
+Comparison: ${state}.${found.reasons.map((one) => `\n- ${one}`).join('')}
+
+Hits that a reader may not see: ${found.disclosed}. Hits that do not apply now: ${found.outdated}.
 
 | question | CLEO | AKB | both | places CLEO/AKB | pairs turned round | misses (closed on purpose) | extras | held back |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |`);
@@ -509,7 +563,7 @@ Comparison: ${state}${found.unproven.map((one) => `; ${one}`).join('')}. Hits th
   }
   const ms = (value) => `${value.toFixed(1)} ms`;
   console.log(`
-Saved index: ${index.saved ? 'there' : 'MISSING'}. Searches that used it: ${index.hits}, refused it: ${index.refusals}, never looked into it: ${index.bypassed}. Other answers than without it: ${index.differing.length}, same answers with other scores: ${index.rescored.length}.
+Saved index: ${index.saved ? 'there' : 'MISSING'}. Searches by how it served: ${index.counters}. Other answers than without it: ${index.differing.length}, same answers with other scores: ${index.rescored.length}.
 
 Times, one run each, all questions together, no measure of quality: find CLEO ${ms(timing.find.sqlite)}, AKB ${ms(timing.find.akb)}, AKB with the index ${ms(timing.find.indexed)}; fetch CLEO ${ms(timing.fetch.sqlite)}, AKB ${ms(timing.fetch.akb)}; graph CLEO ${ms(timing.graph.sqlite)}, AKB ${ms(timing.graph.akb)}.`);
 }
@@ -523,7 +577,10 @@ function main(count) {
     const stores = join(root, 'stores');
     mkdirSync(stores);
     // An unreleased build may migrate these stores too (T16107).
-    env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS += `${delimiter}${stores}`;
+    // It covers what lies in a named folder itself, and nothing deeper.
+    for (const name of Object.keys(SCOPES)) {
+      env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS += `${delimiter}${join(stores, name)}`;
+    }
     console.log(`## AKB memory search against CLEO
 
 Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthetic memories in each store, the first ${FIRST} answers of each side. A difference with several causes counts for each.`);
