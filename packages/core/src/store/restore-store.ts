@@ -17,7 +17,8 @@
  * 3. Refuse while anything else uses the live store: this process's handles
  *    are closed first, then any live writer lease of another process, or any
  *    other connection holding the file open, refuses (re-checked under the
- *    first-open lock that a store's first open also takes).
+ *    first-open lock that a store's first open also takes). A store too
+ *    damaged for SQLite to answer is checked through the operating system alone.
  * 4. Under that lock, keep the replaced store: copy it (with its `-wal`),
  *    fold the WAL into the copy, and list it as a `pre-restore-*` backup, so
  *    `--id` undoes the restore.
@@ -73,6 +74,7 @@ import {
   backupDocsBytes,
   DOCS_BYTES_SIDECAR_LABEL,
   docsBytesMetaWarnings,
+  docsDbPaths,
   docsDbsOpenElsewhere,
   hasDocsBytes,
   liveDocsDbLabels,
@@ -88,7 +90,10 @@ import {
   repairFileHash,
 } from './open-cleo-db.js';
 import { writeRestoreMarker, writeStoreRestoreIntentMarker } from './restore-marker.js';
-import { assertRestoreTargetConfirmed } from './worktree-isolation-guard.js';
+import {
+  assertRestoreTargetConfirmed,
+  ownerStoreRewriteRefusal,
+} from './worktree-isolation-guard.js';
 import { foreignWriterLeases, storeOpenElsewhere } from './writer-lease.js';
 
 /** Options of {@link restoreStoreSnapshot}. Exactly one of `snapshot` and `backupId`. */
@@ -114,10 +119,10 @@ export interface StoreRestoreOptions {
   /** The invocation directory (the worktree guard; core never falls back to `process.cwd()`). */
   readonly cwd: string;
   /**
-   * When the live store cannot even be read (a damaged file), whether another
-   * process uses it cannot be checked: proceed only with this, the operator's
-   * statement that every cleo process is stopped (`--force`). It never
-   * overrides a live writer that WAS detected.
+   * When neither SQLite (a damaged file) nor the operating system can say
+   * whether another process uses the live store: proceed only with this, the
+   * operator's statement that every cleo process is stopped (`cleo backup
+   * recover --force`). It never overrides a holder that WAS detected.
    */
   readonly assumeStoppedIfUnverifiable?: boolean;
   /** Clock (tests). */
@@ -306,6 +311,95 @@ function verifySnapshot(
 }
 
 /**
+ * Nearly every cleo process opens the global store, so a global restore
+ * usually waits for all of them (T13245).
+ */
+function globalHintOf(scope: 'project' | 'global'): string {
+  return scope === 'global'
+    ? ' The global store is open in nearly every cleo process: stop ALL of them (agent sessions, daemons, Studio), then retry.'
+    : '';
+}
+
+/** Close this process's own handles, so that they never count as another user of the store. */
+async function closeOwnHandles(): Promise<void> {
+  const { closeAllDatabases } = await import('./sqlite.js');
+  await closeAllDatabases();
+  const { _resetDualScopeDbCache } = await import('./dual-scope-db.js');
+  _resetDualScopeDbCache();
+}
+
+/**
+ * Refuse while the operating system shows `target` open in another process. The
+ * file is never opened with SQLite, so this works on a damaged store and writes
+ * nothing (T16479).
+ */
+async function assertClosedByOs(
+  target: string,
+  assumeStoppedIfUnverifiable: boolean,
+  scope: 'project' | 'global',
+  holderWaitMs?: number,
+): Promise<void> {
+  if (!existsSync(target)) return;
+  const { assertRepairQuiescent, StoreHolder } = await import('./repair-store-files.js');
+  try {
+    await assertRepairQuiescent(target, [], holderWaitMs);
+  } catch (err) {
+    const why = (err instanceof Error ? err.message : String(err)).replace(/^E_STORE_IN_USE: /, '');
+    if (err instanceof CleoError && err.cause instanceof StoreHolder) {
+      // @sync-invariant none:local-only a proven holder of the local store; nothing is written
+      throw restoreError(
+        ExitCode.LOCK_TIMEOUT,
+        'E_RESTORE_STORE_BUSY',
+        `another process uses ${target}: ${why}`,
+        `${err.fix ?? 'Stop it.'} Then run it again.${globalHintOf(scope)}`,
+      );
+    }
+    // Nothing could be proven; the operator vouched that every cleo process is stopped.
+    if (assumeStoppedIfUnverifiable) return;
+    // @sync-invariant none:local-only the liveness of the store cannot be checked; nothing is written
+    throw restoreError(
+      ExitCode.LOCK_TIMEOUT,
+      'E_RESTORE_STORE_BUSY',
+      `cannot check whether another process uses ${target}: ${why}`,
+      `stop every cleo process (sessions, daemons, agents), then run it again.${
+        scope === 'project'
+          ? ' If it still cannot be checked, `cleo backup recover tasks --no-delta --from-snapshot <absolute path of the backup file> --force` restores on your word that all of them are stopped.'
+          : globalHintOf(scope)
+      }`,
+    );
+  }
+}
+
+/**
+ * Why the real run would be refused now, for a dry run (T16479). Checks through
+ * the operating system alone, so no live file is opened or written.
+ */
+async function dryRunRefusal(
+  opts: StoreRestoreOptions,
+  scope: 'project' | 'global',
+  files: readonly string[],
+): Promise<Pick<StoreRestoreResult, 'blocked'>> {
+  try {
+    if (scope === 'project') {
+      // The rule of assertRestoreTargetConfirmed, without its audit row.
+      const refusal = ownerStoreRewriteRefusal('restore', join(opts.projectRoot, '.cleo'), {
+        cwd: opts.cwd,
+        confirmOwnerStore: opts.confirmOwnerStore,
+      });
+      if (refusal !== null) throw refusal;
+    }
+    await closeOwnHandles();
+    for (const file of files) {
+      await assertClosedByOs(file, opts.assumeStoppedIfUnverifiable === true, scope, 0);
+    }
+    return {};
+  } catch (err) {
+    if (!(err instanceof CleoError)) throw err;
+    return { blocked: { reason: err.message, ...(err.fix ? { fix: err.fix } : {}) } };
+  }
+}
+
+/**
  * Refuse while another process uses the live store. This process's own
  * handles are closed first.
  */
@@ -314,33 +408,18 @@ async function assertQuiescent(
   assumeStoppedIfUnverifiable = false,
   scope: 'project' | 'global' = 'project',
 ): Promise<void> {
-  // Nearly every cleo process opens the global store, so a global restore
-  // usually waits for all of them (T13245).
-  const globalHint =
-    scope === 'global'
-      ? ' The global store is open in nearly every cleo process: stop ALL of them (agent sessions, daemons, Studio), then retry.'
-      : '';
-  const { closeAllDatabases } = await import('./sqlite.js');
-  await closeAllDatabases();
-  const { _resetDualScopeDbCache } = await import('./dual-scope-db.js');
-  _resetDualScopeDbCache();
+  const globalHint = globalHintOf(scope);
+  await closeOwnHandles();
   if (!existsSync(target)) return;
   let held: ReturnType<typeof foreignWriterLeases>;
   let open: boolean;
   try {
     held = foreignWriterLeases(target);
     open = storeOpenElsewhere(target);
-  } catch (err) {
-    // A damaged live store cannot be probed; the operator vouched that
-    // every cleo process is stopped.
-    if (assumeStoppedIfUnverifiable) return;
-    // @sync-invariant none:local-only the liveness of the store cannot be checked; nothing is written
-    throw restoreError(
-      ExitCode.LOCK_TIMEOUT,
-      'E_RESTORE_STORE_BUSY',
-      `cannot check whether another process uses ${target}: ${err instanceof Error ? err.message : String(err)}`,
-      'stop every cleo process (sessions, daemons, agents), then run it again with --force',
-    );
+  } catch {
+    // SQLite cannot read a damaged live store; the operating system still
+    // knows who has the file open (T16479).
+    return assertClosedByOs(target, assumeStoppedIfUnverifiable, scope);
   }
   if (held.length > 0) {
     // @sync-invariant none:local-only another process holds a writer lease; nothing is written
@@ -360,6 +439,9 @@ async function assertQuiescent(
       `close it (end the session, \`cleo daemon stop\`), then run it again.${globalHint}`,
     );
   }
+  // SQLite does not see a handle that holds no lock; the operating system does.
+  // SQLite did answer here, so an inconclusive check does not refuse (T16479).
+  await assertClosedByOs(target, true, scope);
 }
 
 /** Copy `from` to `to` and flush it to disk. */
@@ -630,7 +712,12 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
         undo: null,
       };
     }
-    if (undo) return restoreDocsOnly(opts, source, target, id, captureWarnings);
+    if (undo) {
+      const result = restoreDocsOnly(opts, source, target, id, captureWarnings);
+      return opts.dryRun === true
+        ? { ...result, ...(await dryRunRefusal(opts, scope, docsDbPaths(cleoDir))) }
+        : result;
+    }
   }
   const live = existsSync(target) ? realpathSync(target) : target;
   if ([live, ...SIDECARS.map((x) => live + x)].includes(source.path)) {
@@ -639,13 +726,19 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   }
   assertSelfContained(source.path);
   if (opts.dryRun === true) {
+    const verification = verifySnapshot(source.path, scope);
+    const docs =
+      scope === 'project' &&
+      source.backupId !== null &&
+      hasDocsBytes(dirname(source.path), source.backupId);
     return {
       dryRun: true,
       scope,
       restored: false,
       target,
       source,
-      verification: verifySnapshot(source.path, scope),
+      verification,
+      ...(await dryRunRefusal(opts, scope, [target, ...(docs ? docsDbPaths(cleoDir) : [])])),
       ...(captureWarnings.length > 0 ? { partial: true, warnings: captureWarnings } : {}),
       kept: null,
       removedSidecars: [],

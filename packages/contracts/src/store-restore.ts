@@ -80,6 +80,11 @@ export interface StoreRestoreResult {
   readonly partial?: boolean;
   /** What the partial restore left out, one line each. */
   readonly warnings?: readonly string[];
+  /**
+   * Dry run only: what stands in the way of the real run now, and what to do
+   * (T16479). Also set when it cannot be checked who uses the store.
+   */
+  readonly blocked?: { readonly reason: string; readonly fix?: string };
 }
 
 /**

@@ -223,7 +223,11 @@ const backupSubCommand = defineCommand({
         cliOutput(result, {
           command: 'restore',
           operation: 'admin.backup.restore-store',
-          ...(result.dryRun ? { message: 'Dry run - no changes made' } : {}),
+          ...(result.dryRun
+            ? {
+                message: `Dry run - no changes made${result.blocked ? `. The real run would be refused now: ${result.blocked.reason}` : ''}`,
+              }
+            : {}),
         });
         return;
       }

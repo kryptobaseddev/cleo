@@ -11,6 +11,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   copyFileSync,
   existsSync,
@@ -21,10 +22,11 @@ import {
   truncateSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listSystemBackups, restoreBackup } from '../../system/backup.js';
+import * as repairFiles from '../repair-store-files.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
@@ -62,6 +64,7 @@ const restore = (o: {
   backupId?: string;
   dryRun?: boolean;
   allowExternal?: boolean;
+  assumeStoppedIfUnverifiable?: boolean;
 }) => restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, ...o });
 
 beforeEach(async () => {
@@ -143,6 +146,185 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(staged()).toEqual([]);
       expect(readdirSync(backups).filter((f) => f.startsWith('pre-restore'))).toEqual([]);
     });
+  });
+
+  describe.each([
+    'header destroyed',
+    'pages destroyed in the middle',
+    'truncated file',
+    'leftover WAL',
+  ] as const)('a damaged live store: %s (T16479)', (part) => {
+    let writer: ChildProcess | undefined;
+    let snap: string;
+    let damaged: Buffer;
+
+    beforeEach(async () => {
+      snap = snapshot('snap.db');
+      await seedTasks(env.accessor, [{ id: 'T002', title: 'live', type: 'task' }]);
+      resetDbState();
+    });
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await stopWriter();
+    });
+
+    /** Commits that stay in the WAL. */
+    const WAL_COMMITS =
+      'PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE left_over (x); INSERT INTO left_over VALUES (1);';
+
+    /** Another process inside a write transaction on the still sound store. */
+    async function startWriter(): Promise<void> {
+      writer = spawn(
+        process.execPath,
+        [
+          '-e',
+          `const { DatabaseSync } = require('node:sqlite');
+           const db = new DatabaseSync(process.argv[1]);
+           db.exec(process.argv[2]);
+           db.exec('BEGIN IMMEDIATE; INSERT INTO left_over VALUES (2)');
+           process.stdout.write('ready\\n');
+           setInterval(() => {}, 1000);`,
+          live,
+          WAL_COMMITS,
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      await new Promise<void>((ok, fail) => {
+        writer?.stdout?.once('data', () => ok());
+        writer?.once('exit', (code) => fail(new Error(`writer exited ${code}`)));
+      });
+    }
+
+    async function stopWriter(): Promise<void> {
+      const child = writer;
+      writer = undefined;
+      if (!child) return;
+      const exited = once(child, 'exit');
+      child.kill('SIGKILL');
+      await exited;
+    }
+
+    /** Damage the live file in place, as a running writer would see it. */
+    function damage(): void {
+      let bytes = readFileSync(live);
+      if (part === 'header destroyed') bytes.fill(0x42, 0, 100);
+      else if (part === 'pages destroyed in the middle')
+        bytes.fill(
+          0xa5,
+          4096 * Math.floor(bytes.length / 4096 / 4),
+          4096 * Math.floor((bytes.length / 4096 / 4) * 3),
+        );
+      else if (part === 'truncated file') bytes = bytes.subarray(0, Math.floor(bytes.length / 2));
+      else {
+        // The WAL of the live store beside the main file of an older one.
+        if (!writer) {
+          const db = new DatabaseSync(live);
+          db.exec(WAL_COMMITS);
+          const wal = readFileSync(`${live}-wal`);
+          db.close();
+          writeFileSync(`${live}-wal`, wal);
+        }
+        bytes = readFileSync(snap);
+        expect(statSync(`${live}-wal`).size).toBeGreaterThan(0);
+      }
+      writeFileSync(live, bytes);
+      damaged = bytes;
+    }
+
+    const untouched = () => {
+      expect(readFileSync(live).equals(damaged)).toBe(true);
+      expect(readdirSync(backups).filter((f) => f.startsWith('cleo.db.pre-restore'))).toEqual([]);
+      expect(staged()).toEqual([]);
+    };
+
+    async function expectRestored(vouched = false): Promise<void> {
+      const result = await restore({ snapshot: snap, assumeStoppedIfUnverifiable: vouched });
+      expect(result.restored).toBe(true);
+      expect(taskIds(live)).toEqual(['T001']);
+      // The replaced store is kept aside and named in the answer.
+      const kept = String(result.kept?.path);
+      expect(readdirSync(backups)).toContain(basename(kept));
+      expect(statSync(kept).size).toBeGreaterThan(0);
+      expect(result.undo).toBe(`cleo restore backup --id ${result.kept?.backupId}`);
+    }
+
+    it('nobody holds it: restored, and the damaged store is kept and named', async () => {
+      damage();
+      const plan = await restore({ snapshot: snap, dryRun: true });
+      expect(plan.blocked).toBeUndefined();
+      untouched();
+      await expectRestored();
+      // Without a WAL to fold in, the kept file is the damaged one byte for byte.
+      if (part !== 'leftover WAL') {
+        const kept = readdirSync(backups).filter((f) => /^cleo\.db\.pre-restore-[\d-]+$/.test(f));
+        expect(kept).toHaveLength(1);
+        expect(readFileSync(join(backups, String(kept[0]))).equals(damaged)).toBe(true);
+      }
+    });
+
+    it('a live writer: refused, whatever the operator says, and the dry run says so; restored once it is gone', async () => {
+      await startWriter();
+      damage();
+      const plan = await restore({ snapshot: snap, dryRun: true });
+      expect(plan).toMatchObject({ dryRun: true, restored: false });
+      expect(plan.blocked?.reason).toContain('E_RESTORE_STORE_BUSY');
+      for (const assumeStoppedIfUnverifiable of [false, true]) {
+        await expect(restore({ snapshot: snap, assumeStoppedIfUnverifiable })).rejects.toThrow(
+          /E_RESTORE_STORE_BUSY/,
+        );
+      }
+      untouched();
+      await stopWriter();
+      await expectRestored();
+    });
+
+    it('a backup that does not verify replaces nothing', async () => {
+      damage();
+      truncateSync(snap, Math.floor(statSync(snap).size / 2));
+      await expect(restore({ snapshot: snap })).rejects.toThrow(/E_RESTORE_SNAPSHOT_CORRUPT/);
+      untouched();
+    });
+
+    it.runIf(part === 'header destroyed')(
+      'nothing can say who holds it: refused, unless the operator vouches',
+      async () => {
+        damage();
+        vi.spyOn(repairFiles, 'assertRepairQuiescent').mockRejectedValue(new Error('no lsof'));
+        const fix = expect.stringContaining('cleo backup recover tasks --no-delta --from-snapshot');
+        await expect(restore({ snapshot: snap })).rejects.toMatchObject({
+          message: expect.stringMatching(/cannot check whether another process uses/),
+          fix,
+        });
+        const plan = await restore({ snapshot: snap, dryRun: true });
+        expect(plan.blocked).toMatchObject({ fix });
+        untouched();
+        await expectRestored(true);
+      },
+    );
+  });
+
+  it('a sound store that another process holds without a lock is refused too (T16479)', async () => {
+    const snap = snapshot('snap.db');
+    resetDbState();
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `require('node:fs').openSync(process.argv[1], 'r');
+         process.stdout.write('ready\\n');
+         setInterval(() => {}, 1000);`,
+        live,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    try {
+      await new Promise<void>((ok) => child.stdout?.once('data', () => ok()));
+      const plan = await restore({ snapshot: snap, dryRun: true });
+      expect(plan.blocked?.reason).toContain('E_RESTORE_STORE_BUSY');
+      await expect(restore({ snapshot: snap })).rejects.toThrow(/E_RESTORE_STORE_BUSY/);
+    } finally {
+      child.kill();
+    }
   });
 
   describe('a bad snapshot is refused before anything is touched', () => {

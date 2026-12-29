@@ -97,8 +97,8 @@ function skipInaccessibleProcess(pid: string, error: Error, diagnostics: string[
   return true;
 }
 
-/** A proven holder, kept separate from failures to inspect handles. */
-class StoreHolder extends Error {
+/** A proven holder, kept separate from failures to inspect handles; the cause of its refusal. */
+export class StoreHolder extends Error {
   constructor(
     readonly pids: readonly number[],
     message: string,
