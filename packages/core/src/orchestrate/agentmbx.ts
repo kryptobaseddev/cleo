@@ -32,7 +32,6 @@ import type {
   WorkerMailReport,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { TASK_ID_REGEX } from '@cleocode/contracts/task-id.js';
 import type { TaskV1Meta } from '@cleocode/contracts/task-v1.js';
 import { loadConfig, setConfigValue } from '../config.js';
 import { CleoError } from '../errors.js';
@@ -1843,6 +1842,8 @@ export async function workerMailReport(
   let refusal = 'No live lead mailbox is known, so no start message was sent.';
   if (leadMailbox) {
     try {
+      // Loaded here: briefing and session end load this file and have no module to spare (gate 39).
+      const { TASK_ID_REGEX } = await import('@cleocode/contracts/task-id.js');
       const { outcome } = await sendWithRetry(
         await createProjectAgentMbxClient(start.projectRoot, client),
         {
