@@ -1,0 +1,65 @@
+name: Targeted check T16452
+on:
+  push:
+    branches: [verify/t16452]
+permissions:
+  contents: read
+concurrency:
+  group: verify-t16452
+  cancel-in-progress: true
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.16.0' }
+      - uses: pnpm/action-setup@v4
+        with: { version: '10.30.0', run_install: false }
+      - run: |
+          cargo build --release -p worktree-napi
+          cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @cleocode/cant run build:napi
+      - run: pnpm run build
+      - name: check
+        working-directory: packages/core
+        run: pnpm vitest run src/store/sync/__tests__/two-device-e2e.test.ts src/store/sync/apply/__tests__/page-node-clash.test.ts -t T16452
+      - name: red without the fix
+        if: always()
+        working-directory: packages/core
+        run: |
+          cp src/store/sync/apply/applier.ts /tmp/applier.ts
+          git show origin/main:packages/core/src/store/sync/apply/applier.ts > src/store/sync/apply/applier.ts
+          pnpm vitest run src/store/sync/__tests__/two-device-e2e.test.ts -t T16452 || echo "RED AS EXPECTED"
+          cp /tmp/applier.ts src/store/sync/apply/applier.ts
+      - name: neighbours
+        if: always()
+        working-directory: packages/core
+        run: pnpm vitest run src/store/sync src/cloud/__tests__/nexus-vault.test.ts
+      - name: types
+        if: always()
+        run: pnpm exec tsc -b packages/core packages/cleo
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.16.0' }
+      - uses: pnpm/action-setup@v4
+        with: { version: '10.30.0', run_install: false }
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: format
+        run: |
+          git diff --name-only --diff-filter=AMR origin/main...HEAD -- '*.ts' '*.mjs' | xargs pnpm exec biome check --write || true
+          git diff
+      - name: gates
+        if: always()
+        run: |
+          node scripts/lint-sync-write-invariants.mjs --base origin/main || echo "FAILED invariants --base"
+          node scripts/lint-skill-coverage.mjs --base origin/main || echo "FAILED skills --base"
+          for g in lint-sync-write-invariants lint-no-raw-table-writes lint-dual-scope-unqualified-reads lint-contracts-fan-out lint-no-contracts-barrel-value-imports lint-no-domain-db-singleton lint-refusal-fixes lint-contracts-subpath-resolution lint-skill-coverage lint-test-files-run lint-cli-startup-barrel-imports lint-no-runtime-in-contracts; do echo "== $g"; node scripts/$g.mjs || echo "FAILED $g"; done
