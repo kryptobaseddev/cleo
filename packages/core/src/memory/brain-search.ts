@@ -1006,7 +1006,7 @@ function likeSearchObservations(
  *
  * Strategy:
  *   1. Split on whitespace.
- *   2. Keep only tokens that contain at least one word character (\w), which
+ *   2. Keep only tokens that contain a letter or digit of any script, which
  *      ensures punctuation-only tokens (em dashes, colons standalone, etc.)
  *      are dropped before they zero-out the entire result set.
  *   3. Deduplicate case-insensitively.
@@ -1074,6 +1074,10 @@ export function isMemoryQuestion(query: string): boolean {
  * (T553: non-word tokens like em dashes zeroing out an implicit-AND query)
  * without letting it dominate the common case.
  *
+ * A script without spaces (Chinese, Japanese) is one word to the index up to the
+ * next punctuation mark, so a search finds what such a run starts with and nothing
+ * further inside (T16337).
+ *
  * @param query - the raw user query.
  * @param options - Allow regular plurals and omit question framing from the disjunctive retry.
  * @returns AND/OR MATCH expressions and the usable term count.
@@ -1100,10 +1104,10 @@ export function buildFts5Queries(
   const question = options?.questionFallback && isMemoryQuestion(query);
 
   for (const t of rawTokens) {
-    // Strip leading/trailing non-word characters (e.g. "EPIC:" → "EPIC", "—" → "")
-    const stripped = t.replace(/^\W+|\W+$/g, '');
+    // Strip what surrounds a word (e.g. "EPIC:" → "EPIC", "—" → ""), in any script.
+    // The index's tokenizer decides about the rest.
+    const stripped = t.replace(/^[^\p{L}\p{N}_]+|[^\p{L}\p{M}\p{N}_]+$/gu, '');
     if (stripped.length < 2) continue; // skip very short or empty tokens
-    if (!/\w/.test(stripped)) continue; // skip tokens with no word chars
     const lower = stripped.toLowerCase();
     if (seen.has(lower)) continue; // deduplicate
     seen.add(lower);
