@@ -27,7 +27,7 @@
 
 import { z } from 'zod';
 import type { LedgerValue, LedgerWireValue } from './ledger/index.js';
-import type { CloudWarning } from './nexus-cloud.js';
+import type { CloudSyncDisabled, CloudWarning } from './nexus-cloud.js';
 
 const isoTime = z.iso.datetime({ offset: true });
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
@@ -263,6 +263,24 @@ export interface CloudSyncPushEnableResult {
   warnings: CloudWarning[];
 }
 
+/** Rows whose number two devices both gave out (T16060). */
+export interface CloudNumberReport {
+  /** Rows that took a new number: what they were called, and are called now. */
+  renumbered: Array<{ from: string; to: string; title: string | null }>;
+  /**
+   * Rows not listed until they get one: `own` ones are held here, others wait to
+   * arrive. `device` is the Nexus device whose row must give up the number, or
+   * null when that is this device or unknown (T16168).
+   */
+  waiting: Array<{
+    id: string;
+    title: string | null;
+    own: boolean;
+    reason: string;
+    device: string | null;
+  }>;
+}
+
 /** One stream of `cleo cloud sync` (T12996). */
 export interface CloudSyncStreamResult {
   scope: CloudVaultScope;
@@ -297,9 +315,13 @@ export interface CloudSyncStreamResult {
   rebased: number;
   held: number;
   conflicts: number;
+  /** Conflicts of this stream still open in this store, from this and earlier syncs (T16336). */
+  openConflicts?: number;
   /** The stream position this store has staged up to, and the server's head (null when not pulled). */
   after: number | null;
   head: number | null;
+  /** New numbers this sync gave or received, and rows that wait for one; absent when none (T16060). */
+  numbers?: CloudNumberReport;
 }
 
 /** `cleo cloud sync` (T12996): seal, push, pull and apply each attached stream. */
@@ -343,6 +365,12 @@ export interface CloudRestoreResult {
     current: string;
     reason: 'vault-restore' | 'file-identity' | 'foreign-device' | null;
   } | null;
+  /**
+   * Changes newer than the snapshot that the restore read from the change journal and applied
+   * (T16325). Absent when there were none, or when sync is off here. A
+   * `W_NEXUS_VAULT_JOURNAL_UNREAD` warning says the copy is still behind.
+   */
+  newerChanges?: number;
   warnings: CloudWarning[];
   /**
    * The step that makes a project restored into another directory usable: the
@@ -395,6 +423,8 @@ export interface CloudVerifyResult {
   verdict: 'match' | 'ahead' | 'behind' | 'diverged' | 'empty' | 'untrusted';
   /** What to do about a verdict other than `match` (or a failed integrity check); `null` when nothing. */
   remedy: string | null;
+  /** Sync was turned off here on purpose (T16333); `null` when it was not. */
+  syncDisabled?: CloudSyncDisabled | null;
   /** Local store passed SQLite integrity_check. */
   localIntegrity: boolean;
   head: CloudVaultSnapshot | null;

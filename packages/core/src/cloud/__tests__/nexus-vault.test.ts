@@ -33,6 +33,7 @@ import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { gunzipSync } from 'node:zlib';
 import {
+  type CloudVaultScope,
   type CloudWarning,
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
   NEXUS_FEATURE_PROJECT_INITIAL_KEY,
@@ -44,6 +45,7 @@ import {
   AppendSegmentRequest,
   type Checkpoint,
   type DeviceCertificateRecord,
+  type DeviceRevocation,
   Manifest,
   type ReplicaHeads,
   type Segment,
@@ -73,6 +75,7 @@ import {
   ROW_IDENTITY_RECIPE,
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../store/row-identity.js';
+import type { ApplyReport } from '../../store/sync/apply/applier.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
 import {
   BARE_ACCOUNTS_TABLE,
@@ -92,7 +95,7 @@ import {
   readGenesisCut,
 } from '../../store/sync/genesis.js';
 import * as journalPull from '../../store/sync/pull.js';
-import { readStreamCursor } from '../../store/sync/pull.js';
+import { type PullStreamReport, readStreamCursor } from '../../store/sync/pull.js';
 import {
   activeReplica,
   ensureProjectReplica,
@@ -110,6 +113,7 @@ import {
   VAULT_MANIFEST_FORMAT_VERSION,
   vaultFormatEntry,
 } from '../../store/vault-manifest.js';
+import { buildAcRowId } from '../../tasks/ac-identity.js';
 import {
   deriveKey,
   generateEd25519,
@@ -118,6 +122,7 @@ import {
   open as openAead,
   sealTo,
   sha256Hex,
+  signEd25519,
   uuidv7,
   verifyEd25519,
 } from '../crypto.js';
@@ -129,7 +134,13 @@ import {
   replicasHash,
   segmentMetaHash,
 } from '../journal.js';
-import { isSendableWrap, masterKeyVerifier, unwrapProjectKey, wrapProjectKey } from '../keys.js';
+import {
+  createDeviceGrant,
+  isSendableWrap,
+  masterKeyVerifier,
+  unwrapProjectKey,
+  wrapProjectKey,
+} from '../keys.js';
 import {
   checkManifestV3,
   type DeclaredTxn,
@@ -164,12 +175,14 @@ import {
   journalStreamRemedy,
   nexusVaultStatus,
   pullSyncStream,
+  pullToHead,
   pushNexusVault,
   pushSyncStream,
   releaseNexusVaultLease,
   restoreNexusVault,
   serverRetirementsFor,
   syncDisabledRemedy,
+  unsettledWarnings,
   verifyNexusVault,
 } from '../nexus-vault.js';
 import {
@@ -180,9 +193,12 @@ import {
 } from '../nexus-vault-keys.js';
 import { NexusVaultState } from '../nexus-vault-state.js';
 import { registerProject } from '../projects.js';
+import { acceptSignedOutDevices, type SignedOutHistory } from '../revoked-history.js';
 import {
   checkpointSigningMessage,
+  deviceRevocationMessage,
   replicasCanonical,
+  revocationPinsCanonical,
   segmentSigningMessage,
   segmentSigningVersion,
 } from '../signing.js';
@@ -296,6 +312,8 @@ interface FakeDevice {
   signingPublicKey: string;
   /** The credential's profile; default `device` (T13101). */
   profile?: 'device' | 'read-only';
+  /** The only projects its policy leaves it; default all (T16325). */
+  projectIds?: string[];
   /** The credential's scopes; default every scope (T13101). */
   scopes?: string[];
 }
@@ -372,6 +390,8 @@ function json(status: number, body: object): Response {
 class FakeNexus {
   devices = new Map<string, FakeDevice>();
   certificates: DeviceCertificateRecord[] = [];
+  /** Signed revocation records, every one kept (T16325). */
+  revocations: DeviceRevocation[] = [];
   escrow: { mk: Buffer; keyVersion: number; verifier: string; updatedAt: string } | null = null;
   /** `false` plays a server older than account key escrow (cleo-nexus T082): no escrow routes (T13049). */
   escrowRoutes = true;
@@ -611,6 +631,20 @@ class FakeNexus {
       case '/api/auth/sign-out':
         this.sessions.delete(auth);
         return json(200, { success: true });
+      case '/v1/account/me': {
+        const home = this.streams.get(HOME_STREAM);
+        return this.ok({
+          user: { id: USER, email: 'dev@example.test', name: 'Dev' },
+          organizations: [],
+          homeStream: home
+            ? {
+                streamId: HOME_STREAM,
+                headSeq: home.headSeq,
+                headCheckpointId: home.headCheckpointId,
+              }
+            : null,
+        });
+      }
       case '/v1/whoami': {
         const device = [...this.devices.values()].find((d) => d.token === auth);
         if (!this.sessions.has(auth) && !device) return null;
@@ -621,7 +655,13 @@ class FakeNexus {
             ? { kind: 'device', credentialId: null, profile: 'device', scopes: [] }
             : { kind: 'session', credentialId: null, profile: null, scopes: [] },
           device: device
-            ? { deviceId: device.deviceId, name: device.name, state: 'active', profile: 'device' }
+            ? {
+                deviceId: device.deviceId,
+                name: device.name,
+                state: 'active',
+                profile: 'device',
+                policy: { projectIds: device.projectIds ?? null },
+              }
             : null,
         });
       }
@@ -839,7 +879,37 @@ class FakeNexus {
       });
     }
     if (route === 'GET /v1/devices/trust') {
-      return this.ok({ certificates: this.certificates, revocations: [] });
+      return this.ok({ certificates: this.certificates, revocations: this.revocations });
+    }
+    m = route.match(/^POST \/v1\/devices\/([^/]+)\/revocations$/);
+    if (m) {
+      const deviceId = decodeURIComponent(m[1] ?? '');
+      const r = body as Omit<DeviceRevocation, 'deviceId'>;
+      if (r.signerDeviceId !== dev.deviceId) throw new ApiFail(403, 'E_FORBIDDEN');
+      const known = this.certificates.some(
+        (c) => c.deviceId === deviceId && c.signingPublicKey === r.signingPublicKey,
+      );
+      if (!known) throw new ApiFail(404, 'E_NOT_FOUND');
+      const message = deviceRevocationMessage({
+        userId: USER,
+        revokedDeviceId: deviceId,
+        revokedSigningPublicKeyHex: Buffer.from(r.signingPublicKey, 'base64').toString('hex'),
+        pinsHash: sha256Hex(Buffer.from(revocationPinsCanonical(r.pins), 'utf8')),
+        signerDeviceId: dev.deviceId,
+      });
+      if (
+        !verifyEd25519(
+          Buffer.from(dev.signingPublicKey, 'base64'),
+          message,
+          Buffer.from(r.signature, 'base64'),
+        )
+      ) {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      }
+      if (!this.revocations.some((x) => x.signature === r.signature)) {
+        this.revocations.push({ deviceId, ...r });
+      }
+      return this.ok({ deviceId, signingPublicKey: r.signingPublicKey });
     }
     m = route.match(/^PUT \/v1\/devices\/([^/]+)\/key$/);
     if (m) {
@@ -1651,7 +1721,7 @@ function seedProject(m: Machine, tasks: number): void {
 }
 
 /** This project's link to the fake server, attached from `m`'s device. */
-function link(m: Machine): void {
+function link(m: Machine, remoteProjectId = REMOTE_PROJECT, localProjectId = LOCAL_PROJECT): void {
   fs.mkdirSync(path.join(m.root, '.cleo'), { recursive: true });
   fs.writeFileSync(
     path.join(m.root, '.cleo', 'nexus-link.json'),
@@ -1660,11 +1730,11 @@ function link(m: Machine): void {
       links: {
         [API]: {
           apiUrl: API,
-          localProjectId: LOCAL_PROJECT,
-          remoteProjectId: REMOTE_PROJECT,
+          localProjectId,
+          remoteProjectId,
           organizationId: ORG,
           label: 'demo',
-          streamId: STREAM,
+          streamId: `project:${remoteProjectId}`,
           linkedAt: NOW,
           replicaId: m.replicaId,
           nexusDeviceId: m.deviceId,
@@ -1714,6 +1784,41 @@ async function twoMachines(): Promise<{ a: Machine; b: Machine }> {
   link(a);
   return { a, b };
 }
+
+/** The account signs the device out: its key stays certified, but is no longer live. */
+function signOut(m: Machine): void {
+  fake.certificates = fake.certificates.map((c) =>
+    c.deviceId === m.deviceId ? { ...c, live: false } : c,
+  );
+}
+
+/** Append one segment signed by `m`; its content is no transaction. */
+async function tail(m: Machine, replicaSeq: number, projectId = REMOTE_PROJECT): Promise<void> {
+  const hlc = `${String(Date.now()).padStart(13, '0')}-000000-${m.replicaId}`;
+  const escrow = fake.escrow;
+  const wrap = fake.projectKeys.get(projectId)?.[0];
+  if (!escrow || !wrap) throw new Error('fixture: no keys');
+  await new Journal({
+    http: new Http({ baseUrl: API, token: m.token, deviceId: m.deviceId, fetch: fake.fetch }),
+    streamId: `project:${projectId}`,
+    replicaId: m.replicaId,
+    deviceId: m.deviceId,
+    signing: m.keys.signing,
+    key: unwrapProjectKey(escrow.mk, wrap.wrappedProjectKey, projectId, wrap.keyVersion),
+    fetch: fake.fetch,
+  }).push(replicaSeq, Buffer.from('{"tail":true}'), {
+    opCount: 1,
+    hlcMin: hlc,
+    hlcMax: hlc,
+    deltas: { tasks_tasks: { created: 1, deleted: 0 } },
+    schemaVersion: SYNC_SCHEMA_VERSION,
+  });
+}
+const lastSeq = (m: Machine) =>
+  fake
+    .stream(STREAM)
+    .segments.filter((x) => x.replicaId === m.replicaId)
+    .at(-1)?.replicaSeq ?? -1;
 
 /** B restores the project onto its machine and attaches its own replica. */
 async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
@@ -5925,19 +6030,23 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
    * Device A by default; device B attaches to the project A registered.
    */
   async function journalMachine(
-    device: 'a' | 'b' = 'a',
+    device: 'a' | 'b' | Machine = 'a',
     { bare = false }: { bare?: boolean } = {},
   ): Promise<{ m: Machine; dbPath: string }> {
-    const m =
-      device === 'a'
+    // An existing device gets a second linked project on the same CLEO home.
+    const other = typeof device !== 'string';
+    const projectId = other ? OTHER_PROJECT : LOCAL_PROJECT;
+    const m = other
+      ? { ...device, root: path.join(base, 'other') }
+      : device === 'a'
         ? await machine('a', DEVICE_A, REPLICA_A)
         : await machine('b', DEVICE_B, REPLICA_B);
     const cleo = path.join(m.root, '.cleo');
     fs.mkdirSync(cleo, { recursive: true });
-    fs.writeFileSync(path.join(cleo, 'project-id'), `${LOCAL_PROJECT}\n`);
+    fs.writeFileSync(path.join(cleo, 'project-id'), `${projectId}\n`);
     fs.writeFileSync(
       path.join(cleo, 'project-info.json'),
-      JSON.stringify({ projectId: LOCAL_PROJECT, name: 'demo' }),
+      JSON.stringify({ projectId, name: 'demo' }),
     );
     const dbPath = path.join(cleo, 'cleo.db');
     const replicaId = await on(m, async () => {
@@ -5957,14 +6066,194 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return ensureProjectReplica(db, { dbPath, mode: 'live' }).replicaId;
     });
     m.replicaId = replicaId;
-    if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
+    if (other) fake.addProject(OTHER_PROJECT, { [replicaId]: m.deviceId });
+    else if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
     else fake.replicas.get(REMOTE_PROJECT)?.set(replicaId, DEVICE_B);
-    link(m);
+    link(m, other ? OTHER_PROJECT : REMOTE_PROJECT, projectId);
     return { m, dbPath };
   }
 
   const storeOf = async (dbPath: string) =>
     getDualScopeNativeDb(await openDualScopeDbAtPath('project', dbPath));
+
+  async function enableAutoSync(m: Machine) {
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    await on(m, async () => {
+      const db = getDualScopeNativeDb(
+        await openDualScopeDbAtPath('global', path.join(m.home, 'cleo.db')),
+      );
+      setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_JOURNAL });
+      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL });
+      await enableSyncPush(vopts(m, { scope: 'global' }));
+    });
+  }
+
+  async function automatic(m: Machine, now: Date) {
+    const { autoCloudSync } = await import('../auto-sync.js');
+    const streams: string[] = [];
+    const outcome = await on(m, () =>
+      autoCloudSync(m.root, 'command', {
+        env: {},
+        now,
+        admit: async () => ({ release: async () => {} }),
+        sync: async (_root: string, scope?: CloudVaultScope) => {
+          const result = await cloudSync(vopts(m, { scope }));
+          streams.push(...result.streams.map((s) => `${s.scope}:${s.status}`));
+          return result;
+        },
+      }),
+    );
+    return { outcome, streams };
+  }
+
+  it('T15945 records a project replica mismatch even when the global stream succeeds', async () => {
+    const { readAutoSyncState, AUTO_SYNC_INTERVAL_MS } = await import('../auto-sync.js');
+    const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+    const { m } = await journalMachine();
+    await enableAutoSync(m);
+    const start = new Date();
+    expect((await automatic(m, start)).outcome).toBe('synced');
+    const good = readAutoSyncState(m.home, STREAM).lastOkAt;
+    expect(good).toBeDefined();
+    fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_A, DEVICE_A);
+    link({ ...m, replicaId: REPLICA_A });
+    const next = new Date(start.getTime() + AUTO_SYNC_INTERVAL_MS);
+    const result = await automatic(m, next);
+    expect(result.streams).toEqual(['project:failed', 'global:synced']);
+    expect(result.outcome).toBe('failed');
+    expect(readAutoSyncState(m.home, STREAM)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: good,
+      lastError: {
+        streamId: STREAM,
+        code: 'E_NEXUS_SYNC_REFUSED',
+        message: expect.stringContaining(m.replicaId),
+      },
+    });
+    expect(readAutoSyncState(m.home)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: expect.any(String),
+      lastError: null,
+    });
+    const warnings = async (project: Machine) =>
+      on(project, async () =>
+        (await getNexusCloudStatus(vopts(project))).warnings.filter(
+          (w) => w.code === 'W_AUTO_SYNC_FAILED',
+        ),
+      );
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    expect((await automatic(m, next)).outcome).toBe('throttled');
+    const { m: other } = await journalMachine(m);
+    expect(await warnings(other)).toEqual([]);
+    await on(other, () => enableSyncPush(vopts(other)));
+    expect(await automatic(other, next)).toEqual({
+      outcome: 'synced',
+      streams: ['project:synced'],
+    });
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    await on(m, async () => {
+      const db = await storeOf(path.join(m.root, '.cleo', 'cleo.db'));
+      setSyncFlag(db, 'sync.push', false);
+      setSyncFlag(db, 'sync.pull', false);
+    });
+    expect(await warnings(m)).toEqual([]);
+    expect(await automatic(m, new Date(next.getTime() + AUTO_SYNC_INTERVAL_MS))).toEqual({
+      outcome: 'synced',
+      streams: ['global:synced'],
+    });
+  });
+
+  it('T15945 skips a disconnected host before sync but keeps ambiguous failures visible', async () => {
+    const { AUTO_SYNC_INTERVAL_MS, readAutoSyncState } = await import('../auto-sync.js');
+    const { getNexusCloudStatus, NexusCloudOfflineError } = await import(
+      '../nexus-cloud-status.js'
+    );
+    const { m } = await journalMachine();
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    const start = Date.now();
+    const at = (slot: number) => new Date(start + slot * AUTO_SYNC_INTERVAL_MS);
+    const run = (slot: number) => automatic(m, at(slot));
+    expect(await run(0)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    const before = readAutoSyncState(m.home, STREAM);
+    expect(before.lastOkAt).toBeDefined();
+    const route = (code: string) => Object.assign(new Error('connect'), { code });
+    const network = (code: string) => new TypeError('fetch failed', { cause: route(code) });
+    const transport = vi.spyOn(fake, 'fetch').mockRejectedValue(network('ENETUNREACH'));
+    expect(await run(1)).toEqual({ outcome: 'skipped', streams: [] });
+    expect(transport).toHaveBeenCalled();
+    // The skipped run used its slot; nothing else about the stream changed.
+    expect(readAutoSyncState(m.home, STREAM)).toEqual({
+      ...before,
+      lastAttemptAt: at(1).toISOString(),
+    });
+    expect(readAutoSyncState(m.home)).toEqual({});
+    const status = await failure(on(m, () => getNexusCloudStatus(vopts(m))));
+    if (!(status instanceof NexusCloudOfflineError)) throw status;
+    expect(status.publicDetails.warnings.some((w) => w.code === 'W_AUTO_SYNC_FAILED')).toBe(false);
+
+    // Node may surface the first address's code even when another refused the connection.
+    const mixed = new AggregateError([route('ENETUNREACH'), route('ECONNREFUSED')]);
+    const cause = Object.assign(mixed, { code: 'ENETUNREACH' });
+    transport.mockRejectedValue(new TypeError('fetch failed', { cause }));
+    expect(await run(2)).toEqual({ outcome: 'failed', streams: [] });
+    expect(readAutoSyncState(m.home, STREAM).lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+
+    // A final unreachable retry cannot disprove an earlier timeout or server response.
+    transport.mockRejectedValue(network('ENETUNREACH'));
+    transport.mockRejectedValueOnce(network('ETIMEDOUT'));
+    expect((await run(3)).outcome).toBe('failed');
+    transport.mockResolvedValueOnce(json(503, { success: false }));
+    expect((await run(4)).outcome).toBe('failed');
+    transport.mockRejectedValue(network('CERT_HAS_EXPIRED'));
+    expect((await run(5)).outcome).toBe('failed');
+    const failed = readAutoSyncState(m.home, STREAM);
+    expect(failed.lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+    expect(failed.lastOkAt).toBe(before.lastOkAt);
+    // Without a network the name lookup usually fails before any connection.
+    for (const [i, code] of ['ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN'].entries()) {
+      transport.mockRejectedValue(network(code));
+      expect((await run(6 + i)).outcome, code).toBe('skipped');
+      expect(readAutoSyncState(m.home, STREAM)).toEqual({
+        ...failed,
+        lastAttemptAt: at(6 + i).toISOString(),
+      });
+    }
+  });
+
+  it('T15950 pushes both linked projects on one home within one interval despite repeated commands in A', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const { m: b, dbPath: bDb } = await journalMachine(a);
+    await enableAutoSync(a);
+    await on(b, () => enableSyncPush(vopts(b)));
+    for (const [m, dbPath] of [
+      [a, aDb],
+      [b, bDb],
+    ] as const) {
+      await on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('C1', 'title C1', 'task', 'pending', 'medium', 'uid-C1', 'fp-C1')",
+        );
+      });
+    }
+    const now = new Date();
+    expect
+      .soft(await automatic(a, now))
+      .toEqual({ outcome: 'synced', streams: ['project:synced', 'global:synced'] });
+    expect((await automatic(a, now)).outcome).toBe('throttled');
+    // Even an admitted worker can find the manual sync lock held. Retry B
+    // immediately after it is released, without revisiting the global store.
+    const release = await acquireLock(path.join(a.home, 'cloud-sync.lock'), { retries: 0 });
+    try {
+      expect.soft((await automatic(b, now)).outcome).toBe('busy');
+    } finally {
+      await release();
+    }
+    expect(await automatic(b, now)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    for (const id of [STREAM, `project:${OTHER_PROJECT}`])
+      expect(fake.stream(id).segments).toHaveLength(1);
+  });
 
   /**
    * Device B with A's journal checkpoint restored, attached under its own bound
@@ -6588,6 +6877,32 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     }
   });
 
+  it('C-1: a synced stream with held changes or open conflicts carries a warning, also when an earlier sync left them (T16336)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const unsettled = (r: { warnings: { code: string; message: string }[] }) =>
+      r.warnings.filter((w) => w.code === 'W_NEXUS_SYNC_UNSETTLED').map((w) => w.message);
+    const clean = await sync();
+    expect(clean.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    expect(unsettled(clean)).toEqual([]);
+    await on(m, async () => {
+      (await storeOf(dbPath))
+        .prepare(
+          `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, resolution, op_hlc, origin, created_at)
+             VALUES (?, 1, 0, 0, 'divergent', 'tasks_tasks', 'uid-C1', '["title"]', 'local', 'h', 'r', '2026-12-28T00:00:00.000Z')`,
+        )
+        .run(STREAM);
+    });
+    const left = await sync();
+    expect(left.streams[0]).toMatchObject({ status: 'synced', conflicts: 0, openConflicts: 1 });
+    expect(unsettled(left)).toEqual([expect.stringContaining('1 open conflict(s)')]);
+    const stream = { ...left.streams[0]!, held: 2, openConflicts: 0 };
+    expect(unsettledWarnings([stream])[0]?.message).toContain('2 received transaction(s)');
+    expect(unsettledWarnings([{ ...stream, status: 'refused' }])).toEqual([]);
+  });
+
   it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {
     const { m } = await journalMachine();
     await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -6647,6 +6962,58 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           .n,
       ).toBe(1);
     });
+  });
+
+  it.each([
+    'plan-required',
+    'plan-lapsed',
+  ])('C-1: a push refused with %s still pulls, and the change goes out later (T16225)', async (reason) => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const add = (id: string) =>
+      on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('${id}', 'title ${id}', 'task', 'pending', 'medium', 'uid-${id}', 'fp-${id}')`,
+        );
+      });
+    // One segment waits on the stream: it was pushed while pull was off.
+    await add('P1');
+    await on(m, () => pushSyncStream(vopts(m, { allowUnreleased: true })));
+    await on(m, async () =>
+      setSyncFlag(await storeOf(dbPath), 'sync.pull', true, { allowUnreleased: true }),
+    );
+    await add('P2');
+    const before = fake.stream(STREAM).segments.length;
+    fake.beforeSegment = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(
+          403,
+          'E_FORBIDDEN',
+          { reason, fix: { text: 'Open Settings, Billing.', command: 'cleo cloud sync' } },
+          'No running plan.',
+        );
+      },
+    };
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const refused = await sync();
+    expect(refused.streams[0]).toMatchObject({
+      status: 'refused',
+      refused: 'No running plan. Open Settings, Billing.',
+      sent: 0,
+      received: 1,
+      staged: 1,
+      applied: 1,
+    });
+    expect(fake.stream(STREAM).segments).toHaveLength(before);
+    expect((await sync()).streams[0]).toMatchObject({
+      status: 'synced',
+      built: 0,
+      sent: 1,
+      received: 1,
+    });
+    expect(fake.stream(STREAM).segments).toHaveLength(before + 1);
   });
 
   it('C-1: with the journal flags off, cloud sync refuses with E_SYNC_DISABLED naming the remedy', async () => {
@@ -6823,6 +7190,26 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return { a, aDb, genesis, b, bDb };
     }
 
+    it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const waiting = await on(b, async () =>
+        (await storeOf(bDb))
+          .prepare(
+            "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live' AND kind = 'apply'",
+          )
+          .get(),
+      );
+      expect(Number(waiting?.['n'])).toBeGreaterThan(0);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T4', 'from A')));
+      await sync(a);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('behind');
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('diverged');
+    });
+
     it('T13867: a store that reads snapshots only is behind once the journal moves past the head: pull refuses, verify says behind, never up-to-date or match', async () => {
       fake.streamReaderRequired = true;
       const { a, aDb } = await journalDevices(false);
@@ -6867,6 +7254,46 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       });
       expect(old.status).toBe(409);
       expect(JSON.stringify(await old.json())).toContain('E_STREAM_VERSION');
+    });
+
+    it('T16333: a store whose sync was turned off on purpose is told so by verify, sync and pull, never to turn it on', async () => {
+      const { a, aDb } = await journalDevices(false);
+      const { b, bDb } = await restoredJoiner();
+      vi.stubEnv('CLEO_AGENT_ID', 'agent-b');
+      await on(b, async () => {
+        const { disableSyncStore } = await import('../nexus-sync-switch.js');
+        const opts = { scope: 'project', projectRoot: b.root } as const;
+        await disableSyncStore({ ...opts, reason: 'backlog under repair' });
+        // A repeat without a reason keeps the record.
+        const again = await disableSyncStore(opts);
+        expect(again.disabled).toMatchObject({ by: 'agent-b', reason: 'backlog under repair' });
+        (await storeOf(bDb))
+          .prepare(
+            `INSERT INTO _sync_inbox (stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, hlc, status, staged_at)
+             VALUES (?, 1, 0, 'r', 1, 'd', 1, '{}', 'h', 'staged', 'x')`,
+          )
+          .run(STREAM);
+      });
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T3', 'from A')));
+      await sync(a);
+      const verified = await on(b, () => verifyNexusVault(vopts(b)));
+      expect(verified.verdict).toBe('behind');
+      expect(verified.syncDisabled).toMatchObject({
+        by: 'agent-b',
+        reason: 'backlog under repair',
+      });
+      const pulled = await failure(on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' }))));
+      expect(pulled.code).toBe('E_NEXUS_VAULT_BEHIND');
+      const synced = await failure(
+        on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(synced.code).toBe('E_SYNC_DISABLED');
+      for (const advice of [verified.remedy, pulled.fix, synced.fix]) {
+        expect(advice).toContain('turned off on purpose by agent-b');
+        expect(advice).toContain('a dry run without --apply');
+        expect(advice).toContain('1 received change(s) wait');
+        expect(advice).not.toContain('sync enable');
+      }
     });
 
     it('T13867: on a journal head, a table only snapshots carry is listed but does not decide the verdict', async () => {
@@ -7642,6 +8069,36 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     ).toEqual({ title: 'from A' });
   });
 
+  it('a freshly restored device pulls an edited criterion and one added with its old text: all applied, same ids (T16294)', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const criterion = (uid: string, ordinal: number, text: string): string =>
+      `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp, created_at)
+         VALUES ('${buildAcRowId('T1', text)}', 'T1', ${ordinal}, '${text}', 'text', 'text:${ordinal}:${text}', '${uid}', 'fp-${uid}', '2026-12-28T00:00:00.000Z');`;
+    const onA = (sql: string) => on(a, async () => (await storeOf(aDb)).exec(sql));
+    await onA(criterion('one', 1, 'old'));
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    // The edit as the store writes it: the row leaves and returns with a new id.
+    await onA(
+      `BEGIN; DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'one'; ${criterion('one', 1, 'new')} COMMIT;`,
+    );
+    await onA(criterion('two', 2, 'old'));
+    await on(a, () => pushSyncStream(vopts(a, { allowUnreleased: true })));
+    await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })));
+    const r = await on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })));
+    expect(r.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    const rows = (dbPath: string) => async () =>
+      (await storeOf(dbPath))
+        .prepare('SELECT uid, id, text FROM tasks_task_acceptance_criteria ORDER BY uid')
+        .all();
+    const want = [
+      { uid: 'one', id: buildAcRowId('T1', 'new'), text: 'new' },
+      { uid: 'two', id: buildAcRowId('T1', 'old'), text: 'old' },
+    ];
+    expect(await on(a, rows(aDb))).toEqual(want);
+    expect(await on(b, rows(bDb))).toEqual(want);
+  });
+
   it('a join is refused, never folded, when the store changed since its restore (T13312)', async () => {
     const { m: a } = await journalMachine();
     await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
@@ -7928,7 +8385,9 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     async function restoreJoin(
       before?: (b: Machine) => void,
       bind = true,
-    ): Promise<{ b: Machine; bDb: string; warnings: CloudWarning[] }> {
+      confirmSignedOut?: () => Promise<boolean>,
+      fetch: FetchLike = fake.fetch,
+    ): Promise<{ b: Machine; bDb: string; warnings: CloudWarning[]; newerChanges?: number }> {
       const b = await machine('b', DEVICE_B, REPLICA_B);
       before?.(b);
       fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_B, DEVICE_B);
@@ -7940,6 +8399,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
             projectId: REMOTE_PROJECT,
             into: b.root,
             allowUnreleased: true,
+            confirmSignedOut,
+            fetch,
             relink: async () => {
               if (!bind) {
                 // The link names a replica the store is not bound to: enable refuses.
@@ -7957,11 +8418,17 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           }),
         ),
       );
-      return { b, bDb, warnings: result.warnings };
+      return { b, bDb, warnings: result.warnings, newerChanges: result.newerChanges };
     }
 
+    const titleOnB = (b: Machine, bDb: string) =>
+      on(b, async () =>
+        (await storeOf(bDb)).prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get(),
+      );
+    const UNREAD = 'W_NEXUS_VAULT_JOURNAL_UNREAD';
+
     /** Device A with sync on and one edit B has not seen. */
-    async function syncingA(): Promise<void> {
+    async function syncingA(): Promise<Machine> {
       const { m: a, dbPath: aDb } = await journalMachine();
       await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
       await on(a, async () => {
@@ -7971,6 +8438,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         (await storeOf(aDb)).exec("UPDATE tasks_tasks SET title = 'from A' WHERE id = 'T1'");
       });
       await on(a, () => pushSyncStream(vopts(a, { allowUnreleased: true })));
+      return a;
     }
 
     beforeEach(() => {
@@ -7995,6 +8463,157 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           (await storeOf(bDb)).prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get(),
         ),
       ).toEqual({ title: 'from A' });
+    });
+
+    it('the restore itself reads what is newer than the snapshot, without a sync (T16325)', async () => {
+      await syncingA();
+      const sent = fake.stream(STREAM).segments.length;
+      const { b, bDb, warnings, newerChanges } = await restoreJoin();
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
+      expect(newerChanges).toBeGreaterThan(0);
+      expect(warnings.map((w) => w.code)).not.toContain(UNREAD);
+      // It only reads: nothing of B's is sent by the restore.
+      expect(fake.stream(STREAM).segments).toHaveLength(sent);
+    });
+
+    it('the only device is signed out: after a yes the restore holds its last change too (T16325)', async () => {
+      await syncingA();
+      fake.certificates = fake.certificates.map((c) =>
+        c.deviceId === DEVICE_A ? { ...c, live: false } : c,
+      );
+      const { b, bDb, warnings } = await restoreJoin(undefined, true, async () => true);
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
+      expect(warnings.map((w) => w.code)).not.toContain(UNREAD);
+    });
+
+    /** C once wrote here and is signed out now, with no record of it. */
+    async function signedOutC(): Promise<Machine> {
+      const c = await machine('c', DEVICE_C, REPLICA_C);
+      fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_C, DEVICE_C);
+      await on(c, async () => unlockNexusAccountKey(await connectNexusVault(vopts(c))));
+      signOut(c);
+      return c;
+    }
+    const neverAsk = () => Promise.reject(new Error('asked'));
+
+    it('a change of a signed-out device that shows up only after the check is refused, not applied (T16325)', async () => {
+      await syncingA();
+      const c = await signedOutC();
+      let shown = false;
+      const later: FetchLike = async (input, init) => {
+        const real = await fake.fetch(input, init);
+        const isRead = (init?.method ?? 'GET') === 'GET';
+        if (!shown && isRead && new URL(input).pathname.endsWith('/segments')) {
+          shown = true;
+          await tail(c, 0);
+        }
+        return real;
+      };
+      const { warnings } = await restoreJoin(undefined, true, neverAsk, later);
+      expect(shown).toBe(true);
+      expect(warnings.find((w) => w.code === UNREAD)?.message).toContain(
+        '--accept-signed-out-devices',
+      );
+      expect(fake.revocations).toEqual([]);
+    });
+
+    it('a change that names a signed-in device but is signed by a signed-out one is refused (T16325)', async () => {
+      const a = await syncingA();
+      const c = await signedOutC();
+      await tail(c, 0);
+      const forged = fake.stream(STREAM).segments.at(-1);
+      if (!forged) throw new Error('fixture: no segment');
+      forged.deviceId = a.deviceId;
+      forged.signature = b64(
+        signEd25519(
+          c.keys.signing,
+          segmentSigningMessage({
+            streamId: STREAM,
+            replicaId: forged.replicaId,
+            deviceId: a.deviceId,
+            replicaSeq: forged.replicaSeq,
+            segmentHash: forged.segmentHash,
+            metaHash: segmentMetaHash(forged),
+            version: segmentSigningVersion(forged),
+          }),
+        ),
+      );
+      const { warnings } = await restoreJoin(undefined, true, neverAsk);
+      expect(warnings.find((w) => w.code === UNREAD)?.message).toContain('invalid signature');
+      expect(fake.revocations).toEqual([]);
+    });
+
+    it('a server that shows a lower head while reading does not make the copy current (T16325)', async () => {
+      await syncingA();
+      const older: FetchLike = async (input, init) => {
+        const real = await fake.fetch(input, init);
+        const url = new URL(input);
+        if ((init?.method ?? 'GET') !== 'GET' || !url.pathname.endsWith('/segments')) return real;
+        const body = (await real.json()) as { data: Record<string, unknown> };
+        const after = Number(url.searchParams.get('after'));
+        return Response.json({
+          ...body,
+          data: { ...body.data, segments: [], head: after, nextAfter: after },
+        });
+      };
+      const { warnings } = await restoreJoin(undefined, true, neverAsk, older);
+      expect(warnings.find((w) => w.code === UNREAD)?.message).toContain('not read');
+    });
+
+    it('after a plain sign-out of the only device a new one restores the current state and is asked nothing (T16325)', async () => {
+      const a = await syncingA();
+      // `cleo logout` ends the credential; the account keeps the device and its live certificate.
+      const signedOut = fake.devices.get(a.deviceId);
+      if (!signedOut) throw new Error('fixture: no device A');
+      signedOut.token = 'signed-out';
+      const { b, bDb, warnings } = await restoreJoin(undefined, true, () =>
+        Promise.reject(new Error('asked')),
+      );
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
+      expect(warnings.map((w) => w.code)).not.toContain(UNREAD);
+      expect(fake.revocations).toEqual([]);
+    });
+
+    it('a pull stops when another command changed the stored trust while it read, and goes on after it (T16325)', async () => {
+      await syncingA();
+      vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
+      const { b, bDb } = await restoreJoin();
+      await on(b, () =>
+        enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true, keepDisabled: false })),
+      );
+      const trust = b.state.trust(API, USER);
+      const between: FetchLike = async (input, init) => {
+        const page = await fake.fetch(input, init);
+        if (init?.method !== 'POST' && new URL(input).pathname.endsWith('/segments')) {
+          b.state.saveTrust(API, USER, { ...trust, keyVersion: trust.keyVersion + 1 });
+        }
+        return page;
+      };
+      const cursor = () => on(b, async () => readStreamCursor(await storeOf(bDb), STREAM));
+      const before = await cursor();
+      const err = await failure(
+        on(b, () => pullSyncStream(vopts(b, { scope: 'project', fetch: between }))),
+      );
+      expect(err.code).toBe('E_NEXUS_BUSY');
+      expect(await cursor()).toEqual(before);
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'title T1' });
+      b.state.saveTrust(API, USER, trust);
+      await on(b, () => pullSyncStream(vopts(b, { scope: 'project' })));
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
+    });
+
+    it('a restore that cannot read what is newer says that the copy is behind and what to do (T16325)', async () => {
+      await syncingA();
+      vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
+      const { b, bDb, warnings, newerChanges } = await restoreJoin();
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'title T1' });
+      expect(newerChanges).toBeUndefined();
+      expect(warnings).toContainEqual(
+        expect.objectContaining({
+          code: UNREAD,
+          message: expect.stringContaining('cleo sync enable push'),
+        }),
+      );
     });
 
     it('an enable that fails warns W_NEXUS_FIRST_RUN_SYNC; the restore still succeeds', async () => {
@@ -8938,5 +9557,372 @@ describe('the server retirements a receiver confirms a retire by (T13366)', () =
       warnings: [],
     };
     expect(await confirmableRetirements(project, 'project')).toBeUndefined();
+  });
+});
+
+describe('history of a signed-out device (T16325)', () => {
+  const yes = async () => true;
+  const restoreB = (b: Machine, extra: Record<string, unknown> = {}) =>
+    on(b, () =>
+      restoreNexusVault(
+        vopts(b, {
+          mode: 'restore',
+          projectId: REMOTE_PROJECT,
+          into: b.root,
+          relink: async () => {
+            link(b);
+            return [];
+          },
+          ...extra,
+        }),
+      ),
+    );
+  /** A second project of the account, with a key of its own and nothing in it. */
+  function addOtherProject(): void {
+    fake.addProject(OTHER_PROJECT, { [REPLICA_C]: DEVICE_A });
+    const escrow = fake.escrow;
+    if (!escrow) throw new Error('fixture: no escrow');
+    const pdk = randomBytes(32);
+    const wrappedProjectKey = wrapProjectKey(escrow.mk, pdk, OTHER_PROJECT, escrow.keyVersion);
+    fake.projectKeys.set(OTHER_PROJECT, [
+      { userId: USER, wrappedProjectKey, keyVersion: escrow.keyVersion },
+    ]);
+  }
+  /** What B could have changed on the account. */
+  const account = () => structuredClone({ c: fake.certificates, r: fake.revocations });
+  it('the only device is signed out: after a yes a new device restores everything and writes the pins it verified', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await tail(a, lastSeq(a) + 1);
+    signOut(a);
+    const asked: SignedOutHistory[][] = [];
+    const result = await restoreB(b, {
+      confirmSignedOut: async (found: SignedOutHistory[]) => {
+        asked.push(found);
+        // Asked before anything is written.
+        expect(account().r).toEqual([]);
+        expect(fake.certificates.map((c) => c.deviceId)).toEqual([DEVICE_A]);
+        return true;
+      },
+    });
+    expect(result.status).toBe('restored');
+    expect(taskCount(b)).toBe(taskCount(a));
+    expect(asked).toEqual([
+      [expect.objectContaining({ deviceId: DEVICE_A, name: 'a-laptop', streams: [STREAM] })],
+    ]);
+    expect(fake.revocations.map((r) => [r.deviceId, r.signerDeviceId, r.pins])).toEqual([
+      [
+        DEVICE_A,
+        DEVICE_B,
+        {
+          replicas: { [REPLICA_A]: lastSeq(a) },
+          checkpoints: { [STREAM]: fake.stream(STREAM).checkpoints.at(-1)?.coversSeq },
+        },
+      ],
+    ]);
+    // Asked once: the record answers from now on.
+    await restoreB(b, { force: true, confirmSignedOut: () => Promise.reject(new Error('asked')) });
+  });
+
+  it.each([
+    ['alone', false],
+    ['next to a project that does not verify', true],
+  ] as const)('a snapshot of a device that is still signed in needs no question and no record, %s', async (_, broken) => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await restoreOntoB(b);
+    exec(b, "INSERT INTO tasks_tasks (id, title) VALUES ('B1', 'from b')");
+    await on(b, () => pushNexusVault(vopts(b)));
+    signOut(a);
+    if (broken) {
+      addOtherProject();
+      // The listing names changes that the stream does not show.
+      fake.stream(`project:${OTHER_PROJECT}`).headSeq = 3;
+    }
+    const c = await machine('c', DEVICE_C, REPLICA_C);
+    const result = await restoreB(c, {
+      confirmSignedOut: () => Promise.reject(new Error('asked')),
+    });
+    expect(result.status).toBe('restored');
+    expect(taskCount(c)).toBe(taskCount(b));
+    expect(fake.revocations).toEqual([]);
+  });
+
+  it('the record of one restore covers the other projects the device wrote to', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    addOtherProject();
+    await tail({ ...a, replicaId: REPLICA_C }, 0, OTHER_PROJECT);
+    signOut(a);
+    await restoreB(b, { confirmSignedOut: yes });
+    expect(fake.revocations.map((r) => r.pins.replicas[REPLICA_C])).toEqual([0]);
+    const trusted = await on(b, async () =>
+      unlockNexusAccountKey(await connectNexusVault(vopts(b)), { readOnly: true }),
+    );
+    const wrap = fake.projectKeys.get(OTHER_PROJECT)?.[0];
+    const page = await new Journal({
+      http: new Http({ baseUrl: API, token: b.token, deviceId: b.deviceId, fetch: fake.fetch }),
+      streamId: `project:${OTHER_PROJECT}`,
+      replicaId: b.replicaId,
+      deviceId: b.deviceId,
+      signing: b.keys.signing,
+      key: unwrapProjectKey(trusted.masterKey, wrap?.wrappedProjectKey ?? '', OTHER_PROJECT, 1),
+      fetch: fake.fetch,
+    }).pull({ after: 0, knowsAllReplicas: true, replicas: {} }, trusted.signers);
+    expect(page.segments).toHaveLength(1);
+  });
+
+  it('a newest snapshot the server leaves out of its list is never replaced by an older one', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('A1', 'from a')");
+    await on(a, () => pushNexusVault(vopts(a)));
+    const older: FetchLike = async (input, init) => {
+      const real = await fake.fetch(input, init);
+      const isRead = (init?.method ?? 'GET') === 'GET';
+      if (!isRead || !new URL(input).pathname.endsWith('/checkpoints')) return real;
+      const body = (await real.json()) as { data: { checkpoints: Checkpoint[] } };
+      const newest = fake.stream(STREAM).headCheckpointId;
+      const checkpoints = body.data.checkpoints.filter((cp) => cp.checkpointId !== newest);
+      return Response.json({ ...body, data: { ...body.data, checkpoints } });
+    };
+    await expect(restoreB(b, { fetch: older })).rejects.toThrow();
+    expect(fs.existsSync(path.join(b.root, '.cleo', 'cleo.db'))).toBe(false);
+  });
+
+  it('a restore counts the conflicts of every turn, not only of the last', async () => {
+    const turn = (over: Partial<ApplyReport>, after: number): PullStreamReport => ({
+      stream: STREAM,
+      refused: null,
+      refusedKind: null,
+      segments: 1,
+      vaultDeltas: 0,
+      staged: 1,
+      redelivered: 0,
+      after,
+      head: 2,
+      rebind: null,
+      apply: {
+        applied: 1,
+        conflict: 0,
+        void: 0,
+        pending: 0,
+        heldSkew: 0,
+        refusedSchema: 0,
+        conflicts: 0,
+        passes: 1,
+        rebased: 0,
+        proven: 0,
+        held: [],
+        undoBudget: null,
+        deferred: 0,
+        ...over,
+      },
+    });
+    const turns = [turn({ conflict: 1, deferred: 1 }, 2), turn({}, 2)];
+    const next = async () => turns.shift() ?? turn({}, 2);
+    expect(await pullToHead(next, 2)).toEqual({
+      applied: 2,
+      problem: '1 change(s) in conflict',
+    });
+    expect(await pullToHead(async () => turn({}, 2), 2)).toEqual({ applied: 1, problem: null });
+    expect((await pullToHead(async () => turn({}, 2), 5)).problem).toBe('3 segment(s) not read');
+  });
+
+  it('a no, and nobody to ask, leave the account and the target as they were', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    const before = account();
+    const no = await failure(restoreB(b, { confirmSignedOut: async () => false }));
+    expect(no.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    const nobody = await failure(restoreB(b));
+    expect(nobody.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(nobody.message).toContain('a-laptop');
+    expect(nobody.fix).toContain('--accept-signed-out-devices');
+    expect(account()).toEqual(before);
+    expect(fs.existsSync(path.join(b.root, '.cleo', 'cleo.db'))).toBe(false);
+  });
+
+  it('what the key signs past its pins stays refused, and a withheld record does not widen them', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    await restoreB(b, { confirmSignedOut: yes });
+    const pinned = lastSeq(a);
+    await tail(a, pinned + 1);
+    const key = async () =>
+      on(b, async () =>
+        unlockNexusAccountKey(await connectNexusVault(vopts(b)), { readOnly: true }),
+      );
+    const pull = async () => {
+      const k = await key();
+      const wrap = fake.projectKeys.get(REMOTE_PROJECT)?.[0];
+      return new Journal({
+        http: new Http({ baseUrl: API, token: b.token, deviceId: b.deviceId, fetch: fake.fetch }),
+        streamId: STREAM,
+        replicaId: b.replicaId,
+        deviceId: b.deviceId,
+        signing: b.keys.signing,
+        key: unwrapProjectKey(k.masterKey, wrap?.wrappedProjectKey ?? '', REMOTE_PROJECT, 1),
+        fetch: fake.fetch,
+      }).pull({ after: 0, knowsAllReplicas: true, replicas: {} }, k.signers);
+    };
+    await expect(pull()).rejects.toThrow(/past its pin/);
+    fake.revocations = [];
+    fake.certificates = fake.certificates.map((c) => ({ ...c, live: true }));
+    await expect(pull()).rejects.toThrow(/past its pin/);
+  });
+
+  it('several signed-out devices, and a replaced key of a device that is still signed in, are accepted together', async () => {
+    const { a, b } = await twoMachines();
+    const c = await machine('c', DEVICE_C, REPLICA_C);
+    fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_C, DEVICE_C);
+    await on(a, () => pushNexusVault(vopts(a)));
+    await on(c, async () => unlockNexusAccountKey(await connectNexusVault(vopts(c))));
+    await tail(c, 0);
+    signOut(a);
+    signOut(c);
+    // C signed in again with new keys: the old certificate stays, a new live one joins it.
+    const signing = generateEd25519();
+    const encryption = generateX25519();
+    const escrow = fake.escrow;
+    if (!escrow) throw new Error('fixture: no escrow');
+    const grant = createDeviceGrant({
+      masterKey: escrow.mk,
+      userId: USER,
+      keyVersion: escrow.keyVersion,
+      recipient: {
+        deviceId: DEVICE_C,
+        encryptionPublicKey: encryption.publicKey,
+        signingPublicKey: signing.publicKey,
+      },
+      signer: { deviceId: DEVICE_C, signing },
+    });
+    fake.certificates.push({
+      deviceId: DEVICE_C,
+      encryptionPublicKey: b64(encryption.publicKey),
+      signingPublicKey: b64(signing.publicKey),
+      keyVersion: escrow.keyVersion,
+      certificate: grant.certificate,
+      live: true,
+    });
+    const result = await restoreB(b, { confirmSignedOut: yes });
+    expect(result.status).toBe('restored');
+    expect(fake.revocations.map((r) => r.deviceId).sort()).toEqual([DEVICE_A, DEVICE_C]);
+    expect(fake.revocations.find((r) => r.deviceId === DEVICE_C)?.signingPublicKey).toBe(
+      b64(c.keys.signing.publicKey),
+    );
+  });
+
+  it('a stream that does not verify to its end stops everything before the question', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await tail(a, lastSeq(a) + 1);
+    signOut(a);
+    const last = fake.stream(STREAM).segments.at(-1);
+    if (!last) throw new Error('fixture: no segment');
+    last.signature = b64(Buffer.alloc(64, 1));
+    const before = account();
+    const err = await failure(
+      restoreB(b, { confirmSignedOut: () => Promise.reject(new Error('asked')) }),
+    );
+    expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(err.message).toContain('invalid signature');
+    expect(account()).toEqual(before);
+  });
+
+  it.each([
+    ['its key', /\/projects\/[^/]+\/keys$/, 404, 'could not be read'],
+    ['its snapshot list', /\/checkpoints$/, 404, 'did not find it'],
+    ['its newest snapshot', /\/checkpoints$/, { checkpoints: [] }, 'newest snapshot'],
+    ['its newest changes', /\/segments$/, { segments: [] }, 'newest changes'],
+  ] as const)('a server that leaves out %s gets no record: pins only narrow', async (_, route, answer, says) => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await tail(a, lastSeq(a) + 1);
+    signOut(a);
+    const hiding: FetchLike = async (input, init) => {
+      const url = new URL(input);
+      const real = await fake.fetch(input, init);
+      if ((init?.method ?? 'GET') !== 'GET' || !route.test(url.pathname)) return real;
+      if (!decodeURIComponent(url.pathname).includes(REMOTE_PROJECT)) return real;
+      if (answer === 404) {
+        const error = { code: 'E_NOT_FOUND', message: 'not found', requestId: 'r' };
+        return Response.json({ success: false, error }, { status: 404 });
+      }
+      const body = (await real.json()) as { data: Record<string, unknown> };
+      const nextAfter = Number(url.searchParams.get('after'));
+      return Response.json({ ...body, data: { ...body.data, nextAfter, ...answer } });
+    };
+    const before = account();
+    const confirm = () => Promise.reject(new Error('asked'));
+    const err = await failure(
+      on(b, () => acceptSignedOutDevices({ ...vopts(b), fetch: hiding, confirm })),
+    );
+    expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(err.message).toContain(says);
+    expect(err.message).toContain('nothing was changed');
+    expect(account()).toEqual(before);
+  });
+
+  it('a device held to some projects cannot accept: it would lock out what it does not see', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    const device = fake.devices.get(DEVICE_B);
+    if (!device) throw new Error('fixture: no device B');
+    device.projectIds = [REMOTE_PROJECT];
+    const before = account();
+    const err = await failure(restoreB(b, { confirmSignedOut: yes }));
+    expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(err.message).toContain('only some of your projects');
+    expect(account()).toEqual(before);
+  });
+
+  it('a certificate the account key did not make is never pinned', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    fake.certificates = fake.certificates.map((c) => ({
+      ...c,
+      live: false,
+      certificate: b64(Buffer.alloc(32, 7)),
+    }));
+    const err = await restoreB(b, { confirmSignedOut: yes }).then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err?.message).toContain('unknown device');
+    expect(fake.revocations).toEqual([]);
+  });
+
+  it('a record that could not be written is written on the next run', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    let broken = true;
+    const flaky: FetchLike = async (input, init) => {
+      if (broken && new URL(input).pathname.endsWith('/revocations')) {
+        throw new TypeError('network down');
+      }
+      return fake.fetch(input, init);
+    };
+    await expect(restoreB(b, { confirmSignedOut: yes, fetch: flaky })).rejects.toThrow();
+    expect(fake.revocations).toEqual([]);
+    broken = false;
+    const again = await restoreB(b, { confirmSignedOut: yes, fetch: flaky });
+    expect(again.status).toBe('restored');
+    expect(fake.revocations).toHaveLength(1);
+  });
+
+  it('a machine that already holds the data accepts the device without a restore', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await restoreOntoB(b);
+    signOut(a);
+    const accepted = await on(b, () => acceptSignedOutDevices({ ...vopts(b), confirm: yes }));
+    expect(accepted.map((d) => d.deviceId)).toEqual([DEVICE_A]);
+    expect(await on(b, () => acceptSignedOutDevices({ ...vopts(b), confirm: yes }))).toEqual([]);
+    expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
   });
 });

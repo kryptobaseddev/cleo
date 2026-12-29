@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.52.0
+version: 3.54.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,13 +16,13 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.52.0
+  version: 3.54.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/docs.ts
     - packages/contracts/src/docs-taxonomy.ts
-  lastReviewed: 2026-12-25
+  lastReviewed: 2026-12-28
   stability: stable
 ---
 
@@ -118,20 +118,19 @@ an alias resolves to its live slug, and a superseded or unknown doc is refused.
 `W_DOCS_MODERNIZE_PUBLICATION_KEPT` prints that command for each kept row, with
 `SLUG` standing in when no doc holds the content.
 
-`cleo docs migrate` (T13360) imports legacy docs + history into the re-keyed
-conduit store inside the migration safety harness (pre-step backup, verified
-rollback, COMMIT only on full verification). It is additive and idempotent:
-every imported history row is labeled `origin: migrated`, authors come from
-the legacy audit log (or the honest `system:migration` attribution — never
-invented), docs whose content pointers dangle are content-captured or
-recorded dangling in `conduit_doc_migration_ledger`, and a re-run is a
-verified no-op. Legacy slugs that already exist natively are counted as
-native-conflict skips, never clobbered. Run it once per project before the
-T13361/T13362 retirement lands; it needs no `--force`.
+If fetching a legacy HTML page warns that it has no history, keep its slug
+and SHA-256. Run `cleo docs migrate` in the owning project. Fetch the same slug
+again and compare the content hash using the procedure below. The migration
+covers the whole project. It backs up the store, verifies the import and
+preserves existing native versions. It records missing bytes as dangling
+and labels imported history as migrated. Repeating it leaves imported heads
+unchanged. T13360 tracks the migration.
 
-For discovery (`find`, `search`, `schema`, `list-types`), prefer `cleo docs list`
-first — it returns slug + owner + type without forcing a filesystem walk. Use
-legacy discovery verbs only when `list` is insufficient.
+Use `cleo docs list` for names and owners. For a word, phrase or slug, use
+`cleo docs query "fruit harvest" --owner T100 --project orchard`. Both filters
+are optional. The local CLI reads the named registered project without
+upgrading it. Use its unique ID if the name is ambiguous. The owner filter
+applies before ranking. A missing project fails the query.
 
 ---
 

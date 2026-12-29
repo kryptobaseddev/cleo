@@ -2,3 +2,5 @@
 # are parsed line by line; a CRLF checkout (Windows autocrlf) must not
 # change what they read (T12649).
 *.md text eol=lf
+# Vendored AKB files are pinned by SHA-256, so git must not convert them (T16048).
+packages/core/vendor/akb/** -text

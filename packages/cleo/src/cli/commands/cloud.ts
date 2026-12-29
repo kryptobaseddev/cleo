@@ -108,6 +108,11 @@ const devicesSubCommand = defineCommand({
       type: 'string',
       description: `Filter: ${NEXUS_DEVICE_LIST_STATES.join(', ')} (default: active).`,
     },
+    'accept-signed-out-devices': {
+      type: 'boolean',
+      description:
+        'Accept the changes and backups your signed-out devices wrote before they were signed out, so this machine can read them. Names each device and asks first; without a terminal the flag is the answer.',
+    },
     'api-url': NEXUS_API_URL_ARG,
     json: JSON_ARG,
   },
@@ -256,6 +261,11 @@ const restoreSubCommand = defineCommand({
       description: 'Directory for --project (default: the current directory).',
     },
     force: { type: 'boolean', description: 'Overwrite local changes (after a safety backup).' },
+    'accept-signed-out-devices': {
+      type: 'boolean',
+      description:
+        'Accept a backup written by a device of yours that is signed out by now, without being asked. In a terminal the restore asks instead.',
+    },
     'api-url': NEXUS_API_URL_ARG,
     json: JSON_ARG,
   },

@@ -12,6 +12,7 @@
  * @epic T523
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import type {
   BrainEdgeType,
@@ -147,6 +148,7 @@ function mapEdge(raw: RawEdge): BrainPageEdgeRow {
  * @param projectRoot - Absolute path to the project root (locates brain.db)
  * @param nodeId      - Starting node ID (format: '<type>:<source-id>')
  * @param maxDepth    - Maximum traversal depth (default 3)
+ * @param snapshot    - Read this open store instead of the project's
  * @returns Array of nodes annotated with their discovery depth
  *
  * @example
@@ -159,9 +161,10 @@ export async function traceBrainGraph(
   projectRoot: string,
   nodeId: string,
   maxDepth = 3,
+  snapshot?: DatabaseSync,
 ): Promise<TraceNode[]> {
-  await getBrainDb(projectRoot);
-  const nativeDb = getBrainNativeDb(projectRoot);
+  if (!snapshot) await getBrainDb(projectRoot);
+  const nativeDb = snapshot ?? getBrainNativeDb(projectRoot);
 
   if (!nativeDb) return [];
 

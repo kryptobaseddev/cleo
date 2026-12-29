@@ -32,6 +32,8 @@
  */
 
 import { createCleoClient } from '@cleocode/core/gateway-client';
+import { type GatewayReply, gatewayResult } from '@cleocode/core/gateway-client/result';
+import { cockpitHeaders } from './gateway-headers.js';
 
 /** Spawn tier — the `--tier` knob on `orchestrate.spawn` (0=minimal,1=default,2=full). */
 export type SpawnTier = 0 | 1 | 2;
@@ -49,10 +51,7 @@ interface SpawnBody {
 }
 
 /** The bound spawn method, re-typed to accept the runtime body params. */
-type SpawnInvoker = (opts: { body: SpawnBody }) => Promise<{
-  data?: { success?: boolean; data?: Record<string, unknown>; error?: { message?: string } };
-  response?: unknown;
-}>;
+type SpawnInvoker = (opts: { body: SpawnBody }) => Promise<GatewayReply<Record<string, unknown>>>;
 
 /** Outcome of a {@link dispatchWorker} call. */
 export type DispatchResult =
@@ -88,10 +87,8 @@ export function clampTier(raw: number): SpawnTier {
  * spawn, unexpected error) resolves to a typed {@link DispatchResult} the
  * cockpit renders inline.
  *
- * The hey-api client does NOT throw on a failed connection; it yields a result
- * with NO `response` object (the request never reached an HTTP server) — the
- * same daemon-down signal the cockpit's unary read path keys on. We map that to
- * `E_GATEWAY_UNREACHABLE`.
+ * The client does NOT throw on a refusal or a failed connection;
+ * {@link gatewayResult} tells the two apart (T16144).
  *
  * @param baseUrl - The gateway base URL (the cockpit's configured target).
  * @param taskId - The Backlog/Ready task to spawn a worker for.
@@ -105,34 +102,23 @@ export async function dispatchWorker(
   tier: SpawnTier = 1,
 ): Promise<DispatchResult> {
   try {
-    const client = createCleoClient({ baseUrl });
+    const client = createCleoClient({ baseUrl, headers: cockpitHeaders(baseUrl) });
     // The wrapper forwards the options bag verbatim (injecting the client), so a
     // body reaches the gateway as the operation params despite the `never` type.
     const spawn = client.orchestrate.spawn as unknown as SpawnInvoker;
-    const res = await spawn({ body: { taskId, tier } });
-
-    // No `response` object ⇒ the request never reached an HTTP server (daemon
-    // not serving) — distinct from a reachable daemon that rejected the spawn.
-    if (res.response == null) {
+    const res = await gatewayResult(spawn({ body: { taskId, tier } }));
+    if (res.kind === 'unreachable') {
       return {
         ok: false,
         taskId,
         code: 'E_GATEWAY_UNREACHABLE',
-        message: 'daemon gateway not reachable — start it with `cleo daemon serve`',
+        message: res.reason ?? 'daemon gateway not reachable — start it with `cleo daemon serve`',
       };
     }
 
-    const envelope = res.data;
-    if (envelope && envelope.success === false) {
-      return {
-        ok: false,
-        taskId,
-        code: 'E_SPAWN_REJECTED',
-        message: envelope.error?.message ?? 'spawn rejected',
-      };
-    }
-
-    return { ok: true, taskId, tier, data: envelope?.data ?? {} };
+    if (res.kind === 'failed')
+      return { ok: false, taskId, code: 'E_SPAWN_REJECTED', message: res.message };
+    return { ok: true, taskId, tier, data: res.data ?? {} };
   } catch (e) {
     // Defensive: a thrown transport error is also "could not dispatch".
     const message = e instanceof Error ? e.message : 'spawn failed';

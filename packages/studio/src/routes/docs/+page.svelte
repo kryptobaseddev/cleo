@@ -6,6 +6,7 @@
   } from '@cleocode/contracts/docs-library.js';
   import { beforeNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { getProjectNavigation, switchDocsHref } from '$lib/navigation.js';
   import type { PageData } from './$types';
   import Editor from './Editor.svelte';
   import Preview from './Preview.svelte';
@@ -15,9 +16,10 @@
   const names = $derived(new Map(data.projects.map((p) => [p.projectId, p.name])));
   const selected = $derived(page.url.searchParams.get('id'));
   const standalone = $derived(page.url.searchParams.get('view') === 'page');
-  let scope = $state('');
+  const navigation = getProjectNavigation();
+  let scope = $state(page.url.searchParams.get('project') ?? '');
   let source = $state('');
-  let query = $state('');
+  let query = $state(page.url.searchParams.get('q')?.slice(0, 256) ?? '');
   let offset = $state(0);
   let result = $state<KnowledgeSearch>();
   let tag = '';
@@ -61,6 +63,25 @@
   });
 
   $effect(() => {
+    navigation.editing = editing || saving;
+    return () => {
+      navigation.editing = false;
+    };
+  });
+
+  function changeScope(next: string) {
+    scope = next;
+    offset = 0;
+    result = undefined;
+    if (!next) return;
+    const href = switchDocsHref(page.url, next, query);
+    if (href) {
+      record = undefined;
+      void goto(href, { replaceState: true, keepFocus: true });
+    }
+  }
+
+  $effect(() => {
     const params = new URLSearchParams({
       project: scope,
       q: query,
@@ -71,16 +92,20 @@
     refresh;
     pending = true;
     const timer = setTimeout(async () => {
+      let issue = 'Search unavailable. Try refreshing.';
       try {
         const response = await fetch('/api/docs?' + params, { signal: controller.signal });
-        if (!response.ok) throw new Error();
+        if (!response.ok) {
+          issue = await signInAdvice(response, issue);
+          throw new Error();
+        }
         const next: KnowledgeSearch = await response.json();
         if (!controller.signal.aborted) result = next;
       } catch {
         if (!controller.signal.aborted)
           result = {
             hits: [],
-            issues: ['Search unavailable. Try refreshing.'],
+            issues: [issue],
             unconfigured: [],
             more: false,
           };
@@ -114,7 +139,12 @@
         });
         if (response.status === 304) return;
         if (!response.ok)
-          throw new Error('Could not open this record. Check its source and project.');
+          throw new Error(
+            await signInAdvice(
+              response,
+              'Could not open this record. Check its source and project.',
+            ),
+          );
         const next: KnowledgeRecord = await response.json();
         if (controller.signal.aborted || saving || record !== prior) return;
         if (editing) {
@@ -124,6 +154,7 @@
         error = '';
         tag = response.headers.get('etag') ?? '';
         record = next;
+        if (scope && scope !== next.project) scope = next.project;
       } catch (cause) {
         if (!controller.signal.aborted && prior?.source === 'akb' && record === prior) {
           record = undefined;
@@ -185,6 +216,13 @@
     };
   });
 
+  /** The Studio hook answers a browser whose sign-in ended with 401 and says how to go on (T16144). */
+  async function signInAdvice(response: Response, otherwise: string): Promise<string> {
+    if (response.status !== 401) return otherwise;
+    const body = await response.json().catch(() => null);
+    return body?.error?.message || otherwise;
+  }
+
   function download() {
     const file = URL.createObjectURL(new Blob([draft], { type: 'text/plain;charset=utf-8' }));
     const link = document.createElement('a');
@@ -230,7 +268,9 @@
       });
       if (!response.ok) {
         const failure = await response.json();
-        throw new Error(failure.message || 'Save failed. Check the current version.');
+        throw new Error(
+          failure.message || failure.error?.message || 'Save failed. Check the current version.',
+        );
       }
       const saved: KnowledgeRecord = await response.json();
       editing = creating = changed = saving = false;
@@ -287,7 +327,12 @@
         oninput={() => (offset = 0)}
       />
       <div class="filters">
-        <select aria-label="Project" bind:value={scope} onchange={() => (offset = 0)}>
+        <select
+          aria-label="Project"
+          value={scope}
+          disabled={editing || navigation.switching}
+          onchange={(event) => changeScope(event.currentTarget.value)}
+        >
           <option value="">All projects</option>
           {#each data.projects as p}<option value={p.projectId}>{p.name}</option>{/each}
         </select>
@@ -299,8 +344,8 @@
         </select>
       </div>
       <div class="filters">
-        <button disabled={editing || !data.activeProjectId} onclick={() => begin()}>+ Doc</button>
-        <button disabled={editing || !data.activeProjectId} onclick={() => begin(true)}
+        <button disabled={editing || navigation.switching || !data.activeProjectId} onclick={() => begin()}>+ Doc</button>
+        <button disabled={editing || navigation.switching || !data.activeProjectId} onclick={() => begin(true)}
           >+ Page</button
         >
       </div>
@@ -362,7 +407,7 @@
             {#if editable}
               <button
                 class="primary"
-                disabled={data.activeProjectId !== project}
+                disabled={navigation.switching || data.activeProjectId !== project}
                 onclick={() => {
                   draft = record?.content ?? '';
                   editing = true;
@@ -608,7 +653,7 @@
   }
   button.primary {
     background: var(--accent);
-    color: var(--bg);
+    color: var(--on-accent);
     font-weight: 600;
   }
   .filters > * {
@@ -626,7 +671,7 @@
   }
   a,
   b {
-    color: var(--accent);
+    color: var(--link);
   }
   a.hit {
     border: 1px solid transparent;

@@ -20,6 +20,7 @@ import type {
   CloudDeviceOverviewResult,
   CloudJournalActivityResult,
   CloudLeaseReleaseResult,
+  CloudNumberReport,
   CloudPushResult,
   CloudRestoreNext,
   CloudRestoreResult,
@@ -32,8 +33,10 @@ import type {
 } from '@cleocode/contracts';
 import type { SyncDisableResult } from '@cleocode/core/cloud/nexus-sync-switch.js';
 import { shellQuote } from '@cleocode/core/lib/shell-quote';
+import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { runCloudRead, stringArg } from './nexus-cloud-cli.js';
+import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
 /** Parsed citty args. */
@@ -135,6 +138,7 @@ export async function runSyncDisable(args: Args): Promise<void> {
       return disableSyncStore({
         scope: scopeArg(args, 'sync.disable'),
         flags: parseDisableFlags(stringArg(args, 'flag')),
+        reason: stringArg(args, 'reason'),
       });
     },
     (r) => {
@@ -156,6 +160,7 @@ export async function runSyncDisable(args: Args): Promise<void> {
  */
 export async function runCloudSync(args: Args): Promise<void> {
   const scope = stringArg(args, 'scope') === undefined ? undefined : scopeArg(args, 'cloud.sync');
+  let numberLines: (report: CloudNumberReport) => string[] = () => [];
   await runCloudRead<CloudSyncResult>(
     'cloud.sync',
     async () => {
@@ -177,15 +182,21 @@ export async function runCloudSync(args: Args): Promise<void> {
           },
         );
       }
+      if (result.streams.some((st) => st.numbers)) {
+        ({ numberReportLines: numberLines } = await import(
+          /* webpackIgnore: true */ '@cleocode/core/store/sync/number-collisions.js'
+        ));
+      }
       return result;
     },
     (r) =>
       r.streams
-        .map((st) =>
+        .flatMap((st) => [
           st.status === 'synced'
             ? `${st.streamId}: sent ${st.sent} segment(s), received ${st.received}, applied ${st.applied}${st.held > 0 ? `, ${st.held} held` : ''}${st.conflicts > 0 ? `, ${st.conflicts} in conflict` : ''} (at ${st.after} of ${st.head}).`
             : `${st.streamId ?? st.scope}: ${st.status}${st.refused ? ` (${st.refused})` : ''}.`,
-        )
+          ...(st.numbers ? numberLines(st.numbers).map(terminalSafe) : []),
+        ])
         .join('\n'),
   );
 }
@@ -266,6 +277,8 @@ async function runCloudRestoreLike(
         ...common(args, operation),
         mode,
         force: args['force'] === true,
+        confirmSignedOut: confirmSignedOut(args['accept-signed-out-devices'] === true),
+        onSignedOutCheck: tellSignedOutCheck,
         ...(mode === 'restore' && checkpointId !== undefined ? { checkpointId } : {}),
         ...(mode === 'restore' && projectId !== undefined ? { projectId } : {}),
         ...(mode === 'restore' && into !== undefined ? { into } : {}),
@@ -315,8 +328,12 @@ export function cloudRestoreSummary(r: CloudRestoreResult): string {
     : carried
       ? `; this copy now has its own replica ${r.replica.current} (${r.replica.reason}: it carried ${r.replica.retired} ${carried})`
       : `; replica ${r.replica.retired} retired → ${r.replica.current}`;
+  const newer = r.newerChanges ? `; ${r.newerChanges} newer change(s) applied` : '';
+  const behind = r.warnings.some((w) => w.code === 'W_NEXUS_VAULT_JOURNAL_UNREAD')
+    ? ' This copy is NOT current yet: see the warning above.'
+    : '';
   const next = r.next ? ` Next: ${r.next.command}` : '';
-  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}.${next}`;
+  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}${newer}.${behind}${next}`;
 }
 
 /**
@@ -368,7 +385,7 @@ export function cloudVerifySummary(r: CloudVerifyResult): string {
       (d) => `${who(d.deviceName, d.deviceId)} ${d.matchesHead ? 'matches' : 'differs from'} head`,
     )
     .join('; ');
-  return `Verify ${r.scope}: ${r.verdict}${bad.length ? ` (${bad.length} table(s) differ: ${bad.slice(0, 8).join(', ')}${bad.length > 8 ? ', …' : ''})` : ''}; local integrity ${r.localIntegrity ? 'ok' : 'FAILED'}${devices ? `; ${devices}` : ''}${deepVerifyClause(r.deep)}. Local backups: \`cleo backup verify\`.`;
+  return `Verify ${r.scope}: ${r.verdict}${bad.length ? ` (${bad.length} table(s) differ: ${bad.slice(0, 8).join(', ')}${bad.length > 8 ? ', …' : ''})` : ''}; local integrity ${r.localIntegrity ? 'ok' : 'FAILED'}${devices ? `; ${devices}` : ''}${deepVerifyClause(r.deep)}.${r.syncDisabled ? ` ${terminalSafe(describeSyncDisabled(r.syncDisabled))}.` : ''} Local backups: \`cleo backup verify\`.`;
 }
 
 /**

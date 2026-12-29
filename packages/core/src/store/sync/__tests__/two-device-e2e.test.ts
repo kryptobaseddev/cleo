@@ -35,6 +35,7 @@ import { deriveKey, generateEd25519, hmacSha256, randomKey } from '../../../clou
 import { pullDocBytes, pushDocBytes } from '../../../cloud/doc-bytes.js';
 import { Http } from '../../../cloud/http.js';
 import { Journal } from '../../../cloud/journal.js';
+import { readStoreSyncStream, withServerFacts } from '../../../cloud/nexus-cloud-status.js';
 import {
   prepareSecretOpens,
   prepareSecretSeals,
@@ -43,6 +44,7 @@ import {
 import { DocsReadModel } from '../../../docs/docs-read-model.js';
 import { updateDocBySlug } from '../../../docs/docs-update.js';
 import { supersedeDoc } from '../../../docs/supersede.js';
+import { createMigratedStore } from '../../__tests__/migrated-store.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -56,6 +58,7 @@ import {
   ROW_IDENTITY_RECIPE,
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
+import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
@@ -127,8 +130,8 @@ const START: StreamCursor = { after: 0, knowsAllReplicas: true, replicas: {} };
 
 /** A store with capture, seal, push and pull on, bound to its own replica. */
 async function open(name: string, device: Device): Promise<Replica> {
-  mkdirSync(join(dir, name, '.cleo'), { recursive: true });
   const path = join(dir, name, '.cleo', 'cleo.db');
+  if (!existsSync(path)) await createMigratedStore(path);
   const db = getDualScopeNativeDb(await openDualScopeDbAtPath('project', path));
   db.prepare(
     `INSERT INTO ${ROW_IDENTITY_META_TABLE} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
@@ -176,12 +179,12 @@ async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
 }
 
 /** One local write, in its own capture frame, as a command would make it. */
-function write(db: DatabaseSync, sql: string): void {
+function write(db: DatabaseSync, sql: string, actor: string | null = null): void {
   db.exec('BEGIN IMMEDIATE');
   const beforeSeq = (
     db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM _sync_capture').get() as { m: number }
   ).m;
-  const frame = openCaptureFrame(db, 'write', null);
+  const frame = openCaptureFrame(db, 'write', actor);
   db.exec(sql);
   finishCaptureFrame(db, frame);
   db.prepare('UPDATE _sync_capture SET at_ms = ? WHERE seq > ?').run(nextClock(), beforeSeq);
@@ -409,6 +412,49 @@ describe('two devices editing one task converge (T13371)', () => {
     expect(columns.has('priority')).toBe(false);
   });
 
+  it('a pull that stages its segments and then fails on the apply does not report zero lag (T16195)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'never applied', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    await push(a, stream);
+    const status = async () => {
+      const st = await readStoreSyncStream(b.db, 'project', STREAM, 'cleo.db');
+      const facts = { streamId: STREAM, headSeq: stream.segments.length };
+      return withServerFacts({ streams: [st], partial: true }, facts).streams[0];
+    };
+    // Staging inserts; the apply is what moves a transaction to another status.
+    b.db.exec(
+      `CREATE TEMP TRIGGER break_apply BEFORE UPDATE OF status ON main._sync_inbox
+       BEGIN SELECT RAISE(ABORT, 'the apply broke'); END`,
+    );
+    await expect(pull(b, stream)).rejects.toThrow('the apply broke');
+    b.db.exec('DROP TRIGGER temp.break_apply');
+    const failed = await status();
+    // The cursor stands at the head and nothing is unsent, yet nothing was applied.
+    expect(failed?.lastPulledSeq).toEqual(failed?.serverHeadSeq);
+    expect(failed?.unsentOps).toEqual({ known: true, value: 0 });
+    expect(task(b.db, 'T1')).toBeUndefined();
+    expect(failed?.incoming).toMatchObject({ waiting: 1, staged: 1 });
+    expect(failed?.applyError?.message).toContain('the apply broke');
+    expect(failed?.lag).toMatchObject({
+      known: false,
+      reason: expect.stringContaining('the apply broke'),
+    });
+    // The next pull applies it and clears the failure.
+    await pull(b, stream);
+    // Whatever B still had to send moves the head past its pull: pull that too.
+    await push(b, stream);
+    await pull(b, stream);
+    const healed = await status();
+    expect(healed?.incoming?.waiting).toBe(0);
+    expect(healed?.applyError).toBeNull();
+    expect(healed?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
+  });
+
   it("both replicas' per-table content checksums match after convergence", async () => {
     const { a, b, stream } = await concurrentEdits();
     // Converged replicas have nothing left to send: no echo ping-pong.
@@ -445,6 +491,79 @@ describe('two devices editing one task converge (T13371)', () => {
     // A is untouched.
     const atA = planRepair(a.db, 'project', 'tasks_tasks');
     expect(atA.updates.length).toBe(0);
+  });
+});
+
+describe('evidence dropped with a refused reopen can be brought back (T16357)', () => {
+  const row = (r: Replica): unknown =>
+    r.db
+      .prepare("SELECT status, verification_json AS evidence FROM tasks_tasks WHERE id = 'T1'")
+      .get();
+  const record = (r: Replica, v: string): void =>
+    write(r.db, `UPDATE tasks_tasks SET verification_json = '{"v":"${v}"}' WHERE id = 'T1'`);
+  const complete = (r: Replica): void =>
+    write(
+      r.db,
+      `UPDATE tasks_tasks SET status = 'done', completed_at = '${new Date(nextClock()).toISOString()}',
+         pipeline_stage = 'contribution' WHERE id = 'T1'`,
+    );
+  const reopen = (r: Replica, op: string): void =>
+    write(
+      r.db,
+      "UPDATE tasks_tasks SET status = 'pending', completed_at = NULL WHERE id = 'T1'",
+      JSON.stringify({ op }),
+    );
+
+  it.each([
+    ['the value the conflict kept, the inbox row gone', 'DELETE FROM _sync_inbox'],
+    [
+      'the inbox row, for a conflict of an older release',
+      'UPDATE _sync_conflict SET incoming_json = NULL',
+    ],
+  ])('restore, --keep theirs, complete: from %s', async (_from, lose) => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'shared task', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    record(a, 'first');
+    complete(a);
+    // An older release names this reopen tasks.update, which every device refuses.
+    reopen(a, 'tasks.update');
+    record(a, 'second');
+    record(a, 'third');
+    complete(a);
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    for (const r of [a, b]) expect(row(r)).toEqual({ status: 'done', evidence: '{"v":"first"}' });
+    const dropped = listConflicts(a.db, { stream: STREAM }).filter(
+      (c) => c.rule === 'task.verification.frozen-on-done',
+    );
+    expect(dropped.map((c) => c.incoming)).toEqual([
+      { verification_json: '{"v":"second"}' },
+      { verification_json: '{"v":"third"}' },
+    ]);
+    a.db.exec(lose);
+    const keepLast = () =>
+      resolveConflictKeeping(
+        a.db,
+        'project',
+        dropped.at(-1)?.id ?? 0,
+        'theirs',
+        new Date(nextClock()).toISOString(),
+      );
+    expect(keepLast, 'a done task keeps its evidence').toThrow(/frozen-on-done/);
+
+    reopen(a, 'tasks.reopen');
+    expect(keepLast().written).toEqual(['verification_json']);
+    complete(a);
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    for (const r of [a, b]) expect(row(r)).toEqual({ status: 'done', evidence: '{"v":"third"}' });
   });
 });
 

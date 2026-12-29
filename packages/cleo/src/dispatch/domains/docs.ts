@@ -94,7 +94,7 @@ import {
   revokeDecisionAdrLink,
 } from '@cleocode/core/store/decision-adr-links.js';
 import { defineTypedHandler, lafsError, lafsSuccess, typedDispatch } from '../adapters/typed.js';
-import type { DispatchResponse, DomainHandler } from '../types.js';
+import type { DispatchResponse, DomainHandler, GatewaySource } from '../types.js';
 import { handleErrorResult, unsupportedOp } from './_base.js';
 import { dispatchMeta } from './_meta.js';
 import { lazyOperation } from './lazy.js';
@@ -156,9 +156,6 @@ const createSystemBackup = lazyOperation(
 );
 const searchAllProjectDocs = lazyOperation(
   async () => (await import('@cleocode/core/docs/docs-ops')).searchAllProjectDocs,
-);
-const searchDocs = lazyOperation(
-  async () => (await import('@cleocode/core/docs/docs-ops')).searchDocs,
 );
 const triageDocs = lazyOperation(
   async () => (await import('@cleocode/core/docs/triage')).triageDocs,
@@ -2075,20 +2072,32 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     // Resolve attachment ID if SHA-256 was given
     let attachmentId = ref;
     if (/^[0-9a-f]{64}$/i.test(ref)) {
-      const result = await store.get(ref);
-      if (!result) {
-        return lafsError('E_NOT_FOUND', `No attachment found with SHA-256: ${ref}`, 'remove');
-      }
-      attachmentId = result.metadata.id;
+      // T16080: with no row left, `deref` still clears links an earlier removal of it left.
+      attachmentId = (await store.getMetadata(ref))?.id ?? ref;
     }
 
     const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);
 
-    if (derefResult.status === 'not-found') {
+    if (derefResult.status === 'not-found' || derefResult.status === 'not-attached') {
+      const holders = (await store.listRefs(attachmentId)).map(
+        (r) => `${r.ownerType} ${r.ownerId}`,
+      );
       return lafsError(
         'E_NOT_FOUND',
-        `Attachment ref not found: ${attachmentId} on owner ${fromOwner}`,
+        (derefResult.status === 'not-found'
+          ? `Attachment ref not found: ${attachmentId} on owner ${fromOwner}`
+          : `Nothing removed: ${attachmentId} is not attached to ${ownerType} ${fromOwner}; ` +
+            `it is attached to ${holders.join(', ') || 'no owner'}`) +
+          (derefResult.linksCleared
+            ? `; graph links an earlier removal of it had left to ${fromOwner} are now cleared`
+            : ''),
         'remove',
+        // The stored file holds the exact bytes, so the add finds this row again and only
+        // gives it an owner; two devices that each removed a different last owner leave none.
+        derefResult.status === 'not-attached' && holders.length === 0
+          ? `cleo docs add ${shellQuote(fromOwner)} "$(cleo docs fetch ${shellQuote(attachmentId)} --field /data/path)" && ` +
+              `cleo docs remove ${shellQuote(attachmentId)} --from ${shellQuote(fromOwner)}`
+          : undefined,
       );
     }
 
@@ -2583,6 +2592,7 @@ const MUTATE_OPS = new Set<string>([
 async function dispatchDocsLegacyQuery(
   operation: string,
   params: Record<string, unknown>,
+  source?: GatewaySource,
 ): Promise<unknown> {
   const projectRoot = getProjectRoot();
   switch (operation) {
@@ -2595,14 +2605,28 @@ async function dispatchDocsLegacyQuery(
       });
     case 'search': {
       const limit = typeof params['limit'] === 'number' ? params['limit'] : 10;
-      if (typeof params['ownerId'] === 'string' && params['ownerId'].length > 0) {
-        return searchDocs(String(params['query']), {
-          ownerId: params['ownerId'],
-          limit,
-          projectRoot,
+      const project = params['project'];
+      const ownerId = params['ownerId'];
+      if (
+        project !== undefined &&
+        (source !== 'cli' || typeof project !== 'string' || !project.trim())
+      ) {
+        // @sync-invariant none:input-shape a remote caller cannot select a local checkout
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          'A registered project can be selected only in a local CLI query.',
+          { fix: 'Use cleo docs query "<text>" --project <name> locally.' },
+        );
+      }
+      if (ownerId !== undefined && (typeof ownerId !== 'string' || !ownerId.trim())) {
+        // @sync-invariant none:input-shape never widen an invalid owner scope to all owners
+        throw new CleoError(ExitCode.VALIDATION_ERROR, 'Expected a nonempty document owner ID.', {
+          fix: 'Pass the owning task or session ID.',
         });
       }
       return searchAllProjectDocs(String(params['query']), {
+        project: project?.trim(),
+        ownerId: ownerId?.trim(),
         limit,
         type: typeof params['type'] === 'string' ? params['type'] : undefined,
         projectRoot,
@@ -2830,7 +2854,11 @@ export class DocsHandler implements DomainHandler {
    * @param operation - The docs query op name (e.g. 'list', 'fetch', 'generate').
    * @param params - Raw params from the dispatcher (narrowed internally).
    */
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     if (!QUERY_OPS.has(operation)) {
@@ -2858,7 +2886,7 @@ export class DocsHandler implements DomainHandler {
           return {
             meta: dispatchMeta('query', 'docs', operation, startTime),
             success: true,
-            data: await dispatchDocsLegacyQuery(operation, params ?? {}),
+            data: await dispatchDocsLegacyQuery(operation, params ?? {}, source),
           };
         },
       );

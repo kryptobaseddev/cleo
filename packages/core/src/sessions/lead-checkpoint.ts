@@ -16,8 +16,9 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { SessionJobInspection } from '@cleocode/contracts/operations/session.js';
 import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import type { Warning } from '@cleocode/lafs';
 import { getCleoHome, readDeclaredProjectIdentity } from '@cleocode/paths';
-import { and, desc, inArray, isNotNull, notInArray } from 'drizzle-orm';
+import { and, desc, inArray, isNotNull, ne, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { pushWarning } from '../output.js';
@@ -458,6 +459,7 @@ export async function readLeadCheckpointItems(projectRoot: string, section: 'tas
 /** Most checkouts one lead read inspects, and the longest it waits for them. */
 const UNSAVED_CHECKOUTS = 8;
 const UNSAVED_WAIT_MS = 3000;
+const MCP_UNSAVED_WAIT_MS = 1000;
 /** Checkouts the warning names. The command in it lists every one. */
 const UNSAVED_NAMED = 5;
 
@@ -470,31 +472,53 @@ const UNSAVED_NAMED = 5;
  * a fixed count and wait, and says how many it left unchecked.
  *
  * @param projectRoot - Project root.
+ * @param reply - Deliver a path-free notice to this request. Only the local CLI queues paths.
  */
-export async function warnUnsavedWork(projectRoot: string): Promise<void> {
+export async function warnUnsavedWork(
+  projectRoot: string,
+  reply?: (warning: Warning) => void,
+): Promise<void> {
   const command = 'Run cleo doctor worktrees.';
   const warn = (message: string) =>
     // @sync-invariant none:local-only This read-only notice changes no task, claim or file.
-    pushWarning({ code: 'W_UNSAVED_WORK', message: `${message} ${command}` });
+    (reply ?? pushWarning)({ code: 'W_UNSAVED_WORK', message: `${message} ${command}` });
   let root = projectRoot;
   try {
     const { isGitLinkedCheckout, resolveStoreOwnerRoot } = await import('../project-scope.js');
     const { auditWorktrees } = await import('../doctor/worktrees.js');
     root = resolveStoreOwnerRoot(projectRoot);
     const accessor = await getTaskAccessor(projectRoot);
-    const known = new Set((await claimedTasks(projectRoot, '')).map((task) => task.id));
+    // Checkout priority needs only IDs. Leave note histories to the recovery read.
+    const db = await getDb(projectRoot);
+    const claims = await db
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(ne(tasks.claimedBySession, ''))
+      .all();
+    const known = new Set(claims.map((task) => task.id));
     for (const key of [LEAD_CHECKPOINT_KEY, LEAD_CHECKPOINT_PREVIOUS_KEY]) {
       const saved = parseCheckpoint(await accessor.getMetaValue<unknown>(key));
       for (const task of saved?.tasks ?? []) known.add(task.id);
       for (const worker of saved?.workers ?? []) known.add(worker.taskId).add(worker.worktree);
     }
-    const isMain = (path: string) => !isGitLinkedCheckout(path);
+    const main = new Set<string>();
     const { worktrees, registered, hasRemote } = await auditWorktrees(root, {
-      waitMs: UNSAVED_WAIT_MS,
+      waitMs: reply ? MCP_UNSAVED_WAIT_MS : UNSAVED_WAIT_MS,
       select: (checkouts) => {
-        const rank = ({ path, taskId }: (typeof checkouts)[number]) =>
-          isMain(path) ? 0 : known.has(path) || (taskId && known.has(taskId)) ? 1 : 2;
-        return [...checkouts].sort((a, b) => rank(a) - rank(b)).slice(0, UNSAVED_CHECKOUTS);
+        const primary: typeof checkouts = [];
+        const related: typeof checkouts = [];
+        const other: typeof checkouts = [];
+        for (const tree of checkouts) {
+          if (!isGitLinkedCheckout(tree.path)) {
+            main.add(tree.path);
+            primary.push(tree);
+          } else if (known.has(tree.path) || (tree.taskId && known.has(tree.taskId))) {
+            related.push(tree);
+          } else {
+            other.push(tree);
+          }
+        }
+        return [...primary, ...related, ...other].slice(0, UNSAVED_CHECKOUTS);
       },
     });
     const rows = worktrees.flatMap((tree) => {
@@ -505,29 +529,33 @@ export async function warnUnsavedWork(projectRoot: string): Promise<void> {
         [hasRemote ? tree.localOnlyCommits?.length : 0, 'unpushed commits'],
       ].flatMap(([count, label]) => (count ? [`${count} ${label}`] : []));
       if (!counts.length) return [];
-      if (isMain(tree.path)) counts.push('author unknown');
+      if (main.has(tree.path)) counts.push('author unknown');
       return [`${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}: ${counts.join(', ')}`];
     });
-    const unchecked =
-      registered - worktrees.filter((tree) => tree.dirtyTracked && tree.localOnlyCommits).length;
+    const unchecked = registered - worktrees.filter((tree) => !tree.unassessed.length).length;
     // An unreadable checkout of known work matters more than one nobody claimed.
     const unread = worktrees.filter(
       (tree) =>
-        !(tree.dirtyTracked && tree.localOnlyCommits) &&
-        (isMain(tree.path) || known.has(tree.path) || (tree.taskId && known.has(tree.taskId))),
+        tree.unassessed.length > 0 &&
+        (main.has(tree.path) || known.has(tree.path) || (tree.taskId && known.has(tree.taskId))),
     );
-    const named = unread
-      .slice(0, UNSAVED_NAMED)
-      .map((tree) => `${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}`)
-      .join(', ');
+    const named = reply
+      ? ''
+      : unread
+          .slice(0, UNSAVED_NAMED)
+          .map((tree) => `${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}`)
+          .join(', ');
     const gap = unchecked
       ? ` ${unchecked} of ${registered} checkouts were not fully checked${named && `, among them ${named}`}.`
       : '';
-    if (rows.length)
+    if (rows.length) {
+      const details = reply
+        ? ''
+        : ` ${rows.slice(0, UNSAVED_NAMED).join('; ')}${rows.length > UNSAVED_NAMED ? `; and ${rows.length - UNSAVED_NAMED} more` : ''}.`;
       warn(
-        `Work in ${rows.length} of ${registered} checkouts exists only on this machine. ${rows.slice(0, UNSAVED_NAMED).join('; ')}${rows.length > UNSAVED_NAMED ? `; and ${rows.length - UNSAVED_NAMED} more` : ''}.${gap}`,
+        `Work in ${rows.length} of ${registered} checkouts exists only on this machine.${details}${gap}`,
       );
-    else if (gap) warn(`No unsaved work found so far.${gap}`);
+    } else if (gap) warn(`No unsaved work found so far.${gap}`);
   } catch {
     if (existsSync(join(root, '.git'))) warn('Unsaved work could not be checked.');
   }
@@ -1614,7 +1642,8 @@ async function remindLead(
  * @param projectRoot - Project root.
  * @param sessionId - Session doing the work.
  * @param options - `external`: a turn end, which also probes PRs and mail; `force`: ignore throttles.
- * @returns What happened. `not-lead` and `seat-held` leave the checkpoint untouched.
+ * @returns What happened. `not-lead` and `seat-held` leave the checkpoint untouched, as does
+ *   `unanswered`: a `command` whose AgentMBX check timed out.
  */
 export async function refreshLeadCrashCheckpoint(
   projectRoot: string,
@@ -1629,7 +1658,9 @@ export async function refreshLeadCrashCheckpoint(
     nowMs?: number;
     reader?: LeadCheckpointExternalReader;
   } = {},
-): Promise<'not-lead' | 'seat-held' | 'throttled' | 'refreshed' | 'superseded' | 'locked'> {
+): Promise<
+  'not-lead' | 'seat-held' | 'unanswered' | 'throttled' | 'refreshed' | 'superseded' | 'locked'
+> {
   const nowMs = options.nowMs ?? Date.now();
   const accessor = await getTaskAccessor(projectRoot);
   // The compare-and-set needs the raw value: parsing may reorder its keys.
@@ -1699,7 +1730,7 @@ export async function refreshLeadCrashCheckpoint(
           await bindingNotice(projectRoot, session, seat),
         );
     }
-    return seat.reason;
+    return options.command && seat.timedOut ? 'unanswered' : seat.reason;
   }
 
   if (options.command)

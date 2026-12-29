@@ -98,15 +98,15 @@
 </script>
 
 <svelte:head>
-  <title>BRAIN Tier Stats — CLEO Studio</title>
+  <title>Memory retention — CLEO Studio</title>
 </svelte:head>
 
 <section class="tier-page">
   <header class="page-head">
     <div class="head-left">
       <a class="back" href="/brain/overview">← Overview</a>
-      <h1 class="title">Tier Stats</h1>
-      <span class="subtitle">Short · Medium · Long retention split across memory tables</span>
+      <h1 class="title">Memory retention</h1>
+      <span class="subtitle">See how long each type of memory is kept.</span>
     </div>
     <div class="head-right">
       <span class="updated">Updated {formatTime(loadedAt)}</span>

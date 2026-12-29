@@ -8,10 +8,11 @@
  * isolation:worktree bridge (T9804 / Saga T9800).
  *
  * Commands:
- *   cleo worktree list [--status <category>] [--json] [--days <n>] [--bindings]
+ *   cleo worktree list [--status <category>] [--json] [--days <n>] [--bindings] [--unexplained]
  *     — list every worktree attached to the current project with status
  *       classification. Includes adopted sentinel-index entries (T9804).
  *       `--bindings`: path, branch and task only, no classification (T15084).
+ *       `--unexplained`: only worktrees and branches with no known maker or task (T16296).
  *
  *   cleo worktree adopt <path> [--source <source>] [--task-id <id>] [--json]
  *     — register an externally-created worktree (e.g. Claude Code Agent
@@ -82,6 +83,7 @@ const VALID_STATUS_VALUES = ['active', 'redundant', 'keep', 'unknown'] as const;
  * cleo worktree list --json
  * cleo worktree list --days 14 --status redundant
  * cleo worktree list --bindings --json
+ * cleo worktree list --unexplained
  * ```
  */
 const listCommand = defineCommand({
@@ -108,11 +110,20 @@ const listCommand = defineCommand({
         'Only path, branch and task of each worktree: no classification, no task store (T15084).',
       default: false,
     },
+    unexplained: {
+      type: 'boolean',
+      description:
+        'Only worktrees and branches with no known maker or task, each with what is missing (T16296).',
+      default: false,
+    },
   },
   async run({ args }) {
-    if (args['bindings'] === true) {
-      const { emitWorktreeBindings } = await import('../lib/worktree-bindings.js');
-      await emitWorktreeBindings([
+    if (args['bindings'] === true || args['unexplained'] === true) {
+      const { emitUnexplainedWorktrees, emitWorktreeBindings } = await import(
+        '../lib/worktree-bindings.js'
+      );
+      const emit = args['unexplained'] === true ? emitUnexplainedWorktrees : emitWorktreeBindings;
+      await emit([
         ...(args['status'] !== undefined ? ['--status'] : []),
         ...(args['days'] !== undefined ? ['--days'] : []),
       ]);

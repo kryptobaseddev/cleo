@@ -23,6 +23,7 @@ import {
   resolveBoundSessionId,
   resolveSessionForRead,
   sessionUnboundFix,
+  withSessionTaskCounts,
 } from '../store/session-store.js';
 
 /**
@@ -96,15 +97,23 @@ export async function sessionStatus(
       overrideCount = readSessionOverrideCount(projectRoot, active.id);
     }
 
+    // T16269: what the end of this session stored, from its journal entry.
+    let memory: SessionStatusResult['memory'];
+    if (active?.status === 'ended' && active.endedAt) {
+      const { readSessionEndMemory } = await import('../sessions/session-journal.js');
+      memory = await readSessionEndMemory(projectRoot, active.id, active.endedAt);
+    }
+
     return engineSuccess({
       hasActiveSession: !!active && active.status === 'active',
-      session: active ?? null,
+      session: active ? await withSessionTaskCounts(projectRoot, active) : null,
       ...('bindingSource' in read && read.bindingSource
         ? { bindingSource: read.bindingSource }
         : {}),
       taskWork: focusState,
       ...(liveFocus.staleFocus ? { staleFocus: liveFocus.staleFocus } : {}),
       overrideCount,
+      ...(memory && { memory }),
       ...(explicit
         ? {
             callerSessionId: await resolveBoundSessionId(projectRoot, undefined, {

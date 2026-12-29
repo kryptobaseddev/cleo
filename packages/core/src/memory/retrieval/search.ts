@@ -28,7 +28,14 @@ import {
   isCurrentMemoryEntry,
   memoryEligibilityClause,
 } from '../eligibility.js';
-import { rankFtsAcrossTables } from '../recall-ranking.js';
+import {
+  MATCH_WEIGHTS,
+  rankFtsAcrossTables,
+  recentSince,
+  TEXT_MATCH,
+  UNSCORED_QUALITY,
+  weighMatch,
+} from '../recall-ranking.js';
 import { scheduleRetrievalTelemetry } from './telemetry.js';
 
 // Re-export budget types so callers that import from brain-retrieval.ts keep working.
@@ -168,7 +175,7 @@ async function searchBrainCompactScoped(
   for (const match of historical.decisions) {
     // FTS and LIKE already read the native row. Only a linked decision can
     // lead to a successor. Keep the full lookup if the column is absent.
-    if ('superseded_by' in match && match.superseded_by === null) continue;
+    if (match.supersededBy === null) continue;
     let decision = await accessor.getDecision(match.id);
     const seen = new Set<string>();
     while (decision?.supersededBy && !seen.has(decision.id) && seen.size < 32) {
@@ -556,89 +563,71 @@ async function retrieveWithBudgetScoped(
 
   const candidateMap = new Map<string, ScoredEntry>();
 
-  // FTS results (normalized score 0.5 starting point — BM25 doesn't give 0..1)
-  const FTS_BASE = 0.5;
   for (const d of ftsResult.decisions) {
-    const raw = d as Record<string, unknown>;
     const id = d.id;
-    const tier = (d.memoryTier ?? (raw['memory_tier'] as string | undefined)) || undefined;
-    const mtype = (d.memoryType ?? (raw['memory_type'] as string | undefined)) || undefined;
-    const updatedAt = (d.updatedAt ?? (raw['updated_at'] as string | undefined)) || undefined;
     candidateMap.set(id, {
       id,
       type: 'decision',
       title: d.decision.slice(0, 120),
       text: `${d.decision} — ${d.rationale}`,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: d.qualityScore ?? 0.5,
-      memoryTier: tier,
-      memoryType: mtype,
-      updatedAt,
+      qualityScore: d.qualityScore ?? UNSCORED_QUALITY,
+      memoryTier: d.memoryTier ?? undefined,
+      memoryType: d.memoryType ?? undefined,
+      updatedAt: d.updatedAt ?? undefined,
     });
   }
 
   for (const p of ftsResult.patterns) {
-    const raw = p as Record<string, unknown>;
     const id = p.id;
-    const tier = (p.memoryTier ?? (raw['memory_tier'] as string | undefined)) || undefined;
-    const mtype = (p.memoryType ?? (raw['memory_type'] as string | undefined)) || undefined;
-    const updatedAt = (p.updatedAt ?? (raw['updated_at'] as string | undefined)) || undefined;
     candidateMap.set(id, {
       id,
       type: 'pattern',
       title: p.pattern.slice(0, 120),
       text: `${p.pattern} — ${p.context}`,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: p.qualityScore ?? 0.5,
-      memoryTier: tier,
-      memoryType: mtype,
-      updatedAt,
+      qualityScore: p.qualityScore ?? UNSCORED_QUALITY,
+      memoryTier: p.memoryTier ?? undefined,
+      memoryType: p.memoryType ?? undefined,
+      updatedAt: p.updatedAt ?? undefined,
     });
   }
 
   for (const l of ftsResult.learnings) {
-    const raw = l as Record<string, unknown>;
     const id = l.id;
-    const tier = (l.memoryTier ?? (raw['memory_tier'] as string | undefined)) || undefined;
-    const mtype = (l.memoryType ?? (raw['memory_type'] as string | undefined)) || undefined;
-    const updatedAt = (l.updatedAt ?? (raw['updated_at'] as string | undefined)) || undefined;
     candidateMap.set(id, {
       id,
       type: 'learning',
       title: l.insight.slice(0, 120),
       text: `${l.insight} (source: ${l.source})`,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: l.qualityScore ?? 0.5,
-      memoryTier: tier,
-      memoryType: mtype,
-      updatedAt,
+      qualityScore: l.qualityScore ?? UNSCORED_QUALITY,
+      memoryTier: l.memoryTier ?? undefined,
+      memoryType: l.memoryType ?? undefined,
+      updatedAt: l.updatedAt ?? undefined,
     });
   }
 
   for (const o of ftsResult.observations) {
-    const raw = o as Record<string, unknown>;
     const id = o.id;
-    const tier = (o.memoryTier ?? (raw['memory_tier'] as string | undefined)) || undefined;
-    const mtype = (o.memoryType ?? (raw['memory_type'] as string | undefined)) || undefined;
-    const updatedAt = (o.updatedAt ?? (raw['updated_at'] as string | undefined)) || undefined;
     candidateMap.set(id, {
       id,
       type: 'observation',
       title: o.title.slice(0, 120),
       text: o.narrative ?? o.title,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: o.qualityScore ?? 0.5,
-      memoryTier: tier,
-      memoryType: mtype,
-      updatedAt,
+      qualityScore: o.qualityScore ?? UNSCORED_QUALITY,
+      memoryTier: o.memoryTier ?? undefined,
+      memoryType: o.memoryType ?? undefined,
+      updatedAt: o.updatedAt ?? undefined,
     });
   }
 
@@ -660,7 +649,7 @@ async function retrieveWithBudgetScoped(
         ftsScore: 0,
         vecScore: simScore,
         graphScore: 0,
-        qualityScore: 0.5,
+        qualityScore: UNSCORED_QUALITY,
         memoryTier: undefined,
         memoryType: undefined,
       });
@@ -678,22 +667,14 @@ async function retrieveWithBudgetScoped(
   // -------------------------------------------------------------------------
   // Score fusion + ranking
   // -------------------------------------------------------------------------
-  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
+  const since = recentSince();
 
   const candidates = Array.from(candidateMap.values()).map((c) => {
-    // Fused score
-    let score = c.ftsScore * 0.5 + c.vecScore * 0.4 + c.graphScore * 0.1;
-
-    // Quality multiplier
-    score *= c.qualityScore;
-
-    // Recency boost for recently-updated entries
-    if (c.updatedAt && c.updatedAt >= sevenDaysAgo) {
-      score += 0.05;
-    }
+    const match =
+      c.ftsScore * MATCH_WEIGHTS.text +
+      c.vecScore * MATCH_WEIGHTS.vector +
+      c.graphScore * MATCH_WEIGHTS.graph;
+    let score = weighMatch(match, c, since);
 
     // Type priority boost for procedural entries (always-useful rules)
     if (c.memoryType === 'procedural' || c.type === 'pattern') {

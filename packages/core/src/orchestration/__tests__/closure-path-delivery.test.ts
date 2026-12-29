@@ -63,4 +63,18 @@ describe('closure-path delivery (T14303)', () => {
       expect(p.indexOf('cleo done T9100 --plan')).toBeGreaterThan(closes);
     }
   });
+
+  it('T15353 AC5: a local-only worker is told the local review, never to push or open a PR', () => {
+    const p = buildSpawnPrompt({
+      task: TASK,
+      protocol: 'implementation',
+      tier: 0,
+      projectRoot: '/tmp/closure-path-delivery',
+      localOnly: { reason: 'this repository has no git remote' },
+    }).prompt;
+    expect(p).not.toMatch(/push it, and open a PR|before you open the PR|PR body|Closes: T9100/);
+    expect(p).toContain('cleo review packet local --task T9100');
+    expect(p).toContain('cleo review verdict local');
+    expect(p).toContain('cleo done T9100 --plan');
+  });
 });

@@ -50,6 +50,7 @@ import type {
   SpawnWorkerSession,
 } from '@cleocode/contracts/spawn-types.js';
 import { resolveOrCwd } from '../paths.js';
+import { localOnlyFor } from '../spawn/publish-instruction.js';
 import { resolveAgent } from '../store/agent-resolver.js';
 import { type AtomicityResult, checkAtomicity } from './atomicity.js';
 import {
@@ -254,6 +255,10 @@ export interface ComposeSpawnPayloadOptions {
   explicitLeadMailbox?: boolean;
   /** Mailbox the worker claims, named in its prompt (T14884). Passed through to {@link buildSpawnPrompt}. */
   workerMailbox?: string;
+  /** Persistent role the agent was started as (T16374). Passed through to {@link buildSpawnPrompt}. */
+  persistentRole?: string;
+  /** CLEO records this worker (T16372). Passed through to {@link buildSpawnPrompt}. */
+  workerRecorded?: boolean;
   /**
    * Glob patterns excluded from the worktree via spawn-clone-exclude filter
    * (T9226). Passed through verbatim to {@link buildSpawnPrompt}.
@@ -897,6 +902,10 @@ export async function composeSpawnPayload(
     projectRoot,
     sessionId,
   });
+  // The verdict-only pre-check asks git nothing (T14552); its prompt is not for dispatch.
+  const localOnly = options.verdictOnly
+    ? options.localOnly
+    : localOnlyFor(options.localOnly, options.worktreePath ?? projectRoot);
   const promptResult = buildSpawnPrompt({
     task,
     protocol,
@@ -919,6 +928,8 @@ export async function composeSpawnPayload(
     ...(options.leadMailbox ? { leadMailbox: options.leadMailbox } : {}),
     explicitLeadMailbox: options.explicitLeadMailbox,
     ...(options.workerMailbox ? { workerMailbox: options.workerMailbox } : {}),
+    ...(options.persistentRole ? { persistentRole: options.persistentRole } : {}),
+    ...(options.workerRecorded ? { workerRecorded: true } : {}),
     ...(leadWorkerV1 ? { leadWorkerV1 } : {}),
     dashboardSummary,
     retrievalBundle,
@@ -926,7 +937,7 @@ export async function composeSpawnPayload(
     docAttachments,
     ...(docBudgetChars !== undefined ? { docBudgetChars } : {}),
     spawnCloneExclude: options.spawnCloneExclude,
-    ...(options.localOnly ? { localOnly: options.localOnly } : {}),
+    ...(localOnly ? { localOnly } : {}),
   });
 
   // 8. Assemble the traceability envelope. `dedupSavedChars` only counts

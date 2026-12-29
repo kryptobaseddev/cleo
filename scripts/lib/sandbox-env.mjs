@@ -16,7 +16,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 /**
  * Environment variables that point at a directory, mapped to that directory's
@@ -53,6 +53,20 @@ export const SANDBOX_ROOTS = Object.freeze({
 });
 
 /**
+ * Let an unreleased build migrate the stores of a sandbox, and no others: its value names the
+ * folders of `env` that hold stores (T16107). A sandbox moves `TMPDIR` beside its stores, so the
+ * general opt-in `1`, which covers temp folders only, does not reach them.
+ *
+ * @param {NodeJS.ProcessEnv} env - A sandbox environment. Call this again after changing
+ *   `CLEO_DIR`, `CLEO_HOME` or `NEXUS_HOME` in a copy of it.
+ * @returns {{CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: string}} The opt-in to merge into `env`.
+ */
+export function allowSandboxStores(env) {
+  const folders = [env.CLEO_DIR, env.CLEO_HOME, env.NEXUS_HOME].filter(Boolean);
+  return { CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: folders.join(delimiter) };
+}
+
+/**
  * Create the isolated runtime roots and return the child environment.
  *
  * @param {string} root - Owned temporary directory; every root is created under it.
@@ -79,7 +93,7 @@ export function sandboxEnvironment(root, extraRoots = {}) {
     env[key] = join(root, path);
     mkdirSync(env[key], { recursive: true });
   }
-  return env;
+  return Object.assign(env, allowSandboxStores(env));
 }
 
 /**
@@ -89,24 +103,32 @@ export function sandboxEnvironment(root, extraRoots = {}) {
  * sandboxed cleo starts.
  *
  * @param {string} root - Sandbox directory.
- * @param {{naming?: string, timeoutMs?: number}} [opts] - `naming`: count only
- *   processes whose line also contains this text.
+ * @param {{naming?: string, timeoutMs?: number, requirePs?: boolean}} [opts] - `naming`: count only
+ *   processes whose line also contains this text. Set `requirePs` to fail closed on inspection errors.
  * @returns {boolean} False when one is still running at the timeout. True when
- *   none is, or when `ps` is unavailable.
+ *   none is, or when `ps` is unavailable and optional.
  */
-export function waitForSandboxProcesses(root, { naming = '', timeoutMs = 120_000 } = {}) {
+export function waitForSandboxProcesses(
+  root,
+  { naming = '', timeoutMs = 120_000, requirePs = false } = {},
+) {
   const args =
     process.platform === 'darwin'
       ? ['-axEww', '-o', 'pid=,command=']
       : ['axeww', '-o', 'pid=,args='];
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const ps = spawnSync('ps', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-    if (ps.error || ps.status !== 0) return true;
+    const ps = spawnSync('ps', args, {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      ...(requirePs ? { timeout: Math.max(1, deadline - Date.now()) } : {}),
+    });
+    if (ps.error || ps.status !== 0 || !ps.stdout.trim()) return !requirePs;
     if (!ps.stdout.split('\n').some((line) => line.includes(root) && line.includes(naming))) {
       return true;
     }
-    if (Date.now() >= deadline) return false;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(100, remaining));
   }
 }

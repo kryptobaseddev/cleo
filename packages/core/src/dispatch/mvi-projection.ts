@@ -887,6 +887,8 @@ function reserveResume(
   // previews eligible for reduction even when nested inside a briefing.
   const prefix = nested ? '/resume' : '';
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // A partial proof, run id or next criterion is misleading after a restart.
+  if (isRecord(summary['goal'])) paths.push(prefix + '/goal');
   // T15942: a missing action is a warning in its own right. The preview lists can shrink.
   const checkpoint = summary['leadCheckpoint'];
   if (
@@ -972,6 +974,9 @@ function unmetCriteria(pr: Record<string, unknown>): unknown[] {
   return all.length > 8 ? [...all.slice(0, 8), `(+${all.length - 8} more)`] : all;
 }
 
+/** Read current directives and standing task holds without the retired history. */
+export const HOLD_CHECK_BRIEF = 'cleo session board --cursor rules';
+
 /**
  * The one warning resume, briefing and board put beside a saved action (T15916).
  *
@@ -1013,7 +1018,6 @@ function fitResumeCore(
       rows.splice(oldest, 1);
       dropped++;
       const left = Number(holds) + dropped;
-      const list = 'cleo session directive list';
       anchors['directives'] = {
         ...directives,
         current: rows,
@@ -1021,8 +1025,8 @@ function fitResumeCore(
           holds: left,
           others,
           foreign: Number(foreign) + dropped,
-          read: list,
-          warning: holdsWarning(left, list, Number(foreign) + dropped),
+          read: HOLD_CHECK_BRIEF,
+          warning: holdsWarning(left, HOLD_CHECK_BRIEF, Number(foreign) + dropped),
         },
       };
     }
@@ -1121,6 +1125,38 @@ function fitRootRecords(anchors: Record<string, unknown>, read: string, over: ()
     roots[i] = reference;
     anchors['rootsWithheld'] = { count: ++count, read };
   }
+}
+
+/** Put later note reads back only in spare space. Never trade a hold or a claim for a lookup. */
+function restoreNewerRootReads(
+  anchors: Record<string, unknown>,
+  original: Record<string, unknown>,
+  over: () => boolean,
+) {
+  const reads = original['rootNotes'];
+  const before = original['continuation'];
+  const after = anchors['continuation'];
+  if (anchors['rootNotes'] || !isRecord(reads) || !Array.isArray(reads['items'])) return;
+  const note = isRecord(before) && before['latestNote'];
+  const latest = isRecord(after) && after['latestNote'];
+  if (!isRecord(note) || !isRecord(latest)) return;
+  const ids = note['newerRootTaskIds'];
+  if (!Array.isArray(ids) || !ids.length) return;
+  if (!latest['newerRootTaskIds']) {
+    latest['newerRootTaskIds'] = ids;
+    if (over()) {
+      Reflect.deleteProperty(latest, 'newerRootTaskIds');
+      return;
+    }
+  }
+  const newer = new Set(ids);
+  const items = reads['items'].filter(
+    (item) => isRecord(item) && isRecord(item['params']) && newer.has(item['params']['taskId']),
+  );
+  if (items.length !== newer.size) return;
+  const omitted = reads['items'].length - items.length;
+  anchors['rootNotes'] = omitted ? { ...reads, items, omitted } : reads;
+  if (over()) Reflect.deleteProperty(anchors, 'rootNotes');
 }
 
 function handoffPreview(handoff: Record<string, unknown>) {
@@ -1357,6 +1393,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       '/bindingSource',
       '/unbound',
       '/overrideCount',
+      '/memory',
       '/session/id',
       '/session/status',
       '/session/taskWork',
@@ -1479,8 +1516,9 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       }
       if (jsonBytes({ ...minimal, ...links }) <= capBytes) Object.assign(minimal, links);
     }
-    if ('lastSession' in essential && isRecord(anchors))
-      fitRootRecords(anchors, options.fullView, () => jsonBytes(minimal) > capBytes);
+    const over = () => jsonBytes(minimal) > capBytes;
+    const original = 'lastSession' in essential && isRecord(anchors) ? { ...anchors } : null;
+    if (original && isRecord(anchors)) fitRootRecords(anchors, options.fullView, over);
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
       Object.assign(minimal, links);
@@ -1507,8 +1545,10 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       const group = summary[key];
       if (isRecord(group) && jsonBytes(minimal) > capBytes) group[rows] = [];
     }
-    if ('lastSession' in essential && isRecord(anchors))
-      fitResumeCore(minimal, anchors, options.fullView, () => jsonBytes(minimal) > capBytes);
+    if (original && isRecord(anchors)) {
+      fitResumeCore(minimal, anchors, options.fullView, over);
+      restoreNewerRootReads(anchors, original, over);
+    }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };

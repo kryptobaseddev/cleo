@@ -14,6 +14,9 @@ pnpm run test           # run the full vitest suite
 pnpm biome check .      # lint + format check
 ```
 
+Tests, the type check and builds of a commit can also run on a remote host instead of your machine:
+see [Remote test runs](docs/guide/remote-test-runs.md).
+
 ## Commit conventions
 
 Commits MUST follow the conventional-commits format that the existing

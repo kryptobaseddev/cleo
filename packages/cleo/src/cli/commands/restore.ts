@@ -209,14 +209,13 @@ const backupSubCommand = defineCommand({
           cwd: process.cwd(),
         });
         if (result.partial === true) {
-          // T13709: the store was placed but docs bytes were not: never a clean success.
           cliError(
-            `E_RESTORE_PARTIAL: restored only in part: ${(result.warnings ?? []).join('; ')}`,
+            `E_RESTORE_PARTIAL: ${result.dryRun ? 'dry run found an incomplete backup' : result.restored ? 'restored only in part' : 'nothing restored'}: ${(result.warnings ?? []).join('; ')}`,
             ExitCode.CHECKSUM_MISMATCH,
             {
               name: 'E_RESTORE_PARTIAL',
               details: result,
-              fix: `cleo docs doctor --repair can backfill missing bytes${result.undo ? `; undo with ${result.undo}` : ''}`,
+              fix: `Choose a complete backup with cleo backup list${result.undo ? `; undo with ${result.undo}` : ''}`,
             },
           );
           process.exit(ExitCode.CHECKSUM_MISMATCH);

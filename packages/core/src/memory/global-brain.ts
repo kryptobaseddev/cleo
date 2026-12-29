@@ -15,7 +15,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import type {
   BrainCompactHit,
   FetchedBrainEntry,
@@ -26,6 +26,7 @@ import type {
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { addGlobalDecision, addGlobalObservation } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
+import { camelRow } from '../store/typed-query.js';
 import { ISO_UTC_SQL_FORMAT, toIsoUtc } from './brain-dates.js';
 import { resolveDecisionRecorder } from './decision-recorder.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
@@ -227,12 +228,14 @@ export async function getGlobalDecision(id: string): Promise<DecisionGetRow | nu
  *
  * @param query - Whitespace-separated terms, including literal LIKE wildcards.
  * @param opts - Result limit, table filter and whether to include retired entries.
+ * @param snapshot - Read this open store instead of the main brain.
  * @returns Compact hits tagged `scope: 'global'`, newest first within each rank.
  * @task T15268
  */
 export async function findGlobalBrain(
   query: string,
   opts: { limit?: number; tables?: readonly string[]; includeHistory?: boolean } = {},
+  snapshot?: DatabaseSync,
 ): Promise<BrainCompactHit[]> {
   const want = (table: string) => !opts.tables || opts.tables.includes(table);
   const sources: string[] = [];
@@ -251,7 +254,8 @@ export async function findGlobalBrain(
       }`);
   }
   if (!sources.length) return [];
-  return matchEntries(await globalNativeDb(), sources, query, opts.limit).map((entry) => ({
+  const db = snapshot ?? (await globalNativeDb());
+  return matchEntries(db, sources, query, opts.limit).map((entry) => ({
     ...entry,
     scope: 'global',
   }));
@@ -393,11 +397,15 @@ export function globalEntryType(id: string): 'observation' | 'decision' | null {
  * Fetch full main-brain rows by id (observations and decisions).
  *
  * @param ids - Entry ids; ids that are neither `O-…` nor `D…` are skipped.
+ * @param snapshot - Read this open store instead of the main brain.
  * @returns The rows found, tagged `scope: 'global'`.
  */
-export async function fetchGlobalBrain(ids: readonly string[]): Promise<FetchedBrainEntry[]> {
+export async function fetchGlobalBrain(
+  ids: readonly string[],
+  snapshot?: DatabaseSync,
+): Promise<FetchedBrainEntry[]> {
   if (!ids.some(globalEntryType)) return [];
-  const db = await globalNativeDb();
+  const db = snapshot ?? (await globalNativeDb());
   const out: FetchedBrainEntry[] = [];
   for (const id of ids) {
     const type = globalEntryType(id);
@@ -405,19 +413,6 @@ export async function fetchGlobalBrain(ids: readonly string[]): Promise<FetchedB
     const table = type === 'observation' ? 'brain_observations' : 'brain_decisions';
     const row = db.prepare(`SELECT * FROM main.${table} WHERE id = ?`).get(id);
     if (row) out.push({ id, type, data: camelRow(row), scope: 'global' });
-  }
-  return out;
-}
-
-/**
- * A raw row in the shape project fetch returns (the drizzle row): camelCase
- * keys, `verified` as a boolean.
- */
-function camelRow(row: Record<string, SQLOutputValue>): Record<string, SQLOutputValue | boolean> {
-  const out: Record<string, SQLOutputValue | boolean> = {};
-  for (const [key, value] of Object.entries(row)) {
-    out[key.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase())] =
-      key === 'verified' ? value === 1 : value;
   }
   return out;
 }

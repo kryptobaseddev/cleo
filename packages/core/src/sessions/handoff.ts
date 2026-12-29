@@ -22,6 +22,7 @@ import type {
   ScoreTaskContext,
   Session,
   SessionContinuation,
+  SessionEndInputs,
   SessionEndResult,
   SessionHandoffShowParams,
   Task,
@@ -569,7 +570,11 @@ const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
 const sentenceEnd = /[.!?](?=\s|$)|[\r\n\u2028\u2029]/u;
 const releaseCondition = /\b(?:until|pending|awaiting|unless)\b/iu;
 
-function isHoldSentence(sentence: string): boolean {
+/** What {@link markRecoveredEnd} writes before a text, or its short form in a cut line. @internal */
+export const recoveredMark = /^\s*\[recovered(?: from \S+, end interrupted \S+)?\]/u;
+
+function isHoldSentence(marked: string): boolean {
+  const sentence = marked.replace(recoveredMark, '');
   const match = directive.exec(sentence);
   if (!match) return false;
   const prefix = match[1]!;
@@ -648,7 +653,7 @@ export function holdExcerpts(text: string): string[] {
     const kept = [first];
     let last = first;
     for (const line of rest) {
-      const open = bareMarker.test(last) || /:[*_]*\s*$/u.test(last);
+      const open = bareMarker.test(last.replace(recoveredMark, '')) || /:[*_]*\s*$/u.test(last);
       if (!line.trim()) {
         if (!open) break;
         continue;
@@ -659,6 +664,54 @@ export function holdExcerpts(text: string): string[] {
     }
     return kept.join('\n').trimEnd();
   });
+}
+
+/**
+ * Say in the instructions of an interrupted end which session gave them and when, so that
+ * nobody takes them for a newer order (T16277). The note starts with it, and each STOP or
+ * HOLD carries it, so a directive or an excerpt taken from the text keeps it. A text that
+ * already has a mark keeps that one: a resumed session may end again with a recovered note.
+ *
+ * @param inputs - The instructions as given.
+ * @param sessionId - The session that gave them.
+ * @param savedAt - When, ISO-8601.
+ * @returns The marked instructions, always with a note.
+ * @task T16277
+ */
+export function markRecoveredEnd(
+  inputs: SessionEndInputs,
+  sessionId: string,
+  savedAt: string,
+): SessionEndInputs {
+  // To the minute: short lead reads cut each hold.
+  const mark = `[recovered from ${sessionId}, end interrupted ${savedAt.slice(0, 16)}Z]`;
+  const markHolds = (text: string): string => {
+    let out = '';
+    let from = 0;
+    for (const sentence of text.split(sentenceEnd)) {
+      out +=
+        isHoldSentence(sentence) && !recoveredMark.test(sentence)
+          ? sentence.replace(/^\s*/u, (space) => `${space}${mark} `)
+          : sentence;
+      // Every separator is one code unit.
+      out += text.charAt(from + sentence.length);
+      from += sentence.length + 1;
+    }
+    return out;
+  };
+  const note = markHolds((inputs.note ?? '').trim());
+  const { nextAction, continuation } = inputs;
+  return {
+    note: recoveredMark.test(note) ? note : `${mark} ${note}`.trim(),
+    ...(nextAction && { nextAction: markHolds(nextAction) }),
+    ...(continuation && {
+      continuation: {
+        ...continuation,
+        ...(continuation.nextActions && { nextActions: continuation.nextActions.map(markHolds) }),
+        ...(continuation.blockers && { blockers: continuation.blockers.map(markHolds) }),
+      },
+    }),
+  };
 }
 
 function evidenceClass(row: HandoffEvidence) {
@@ -940,13 +993,14 @@ export async function readSessionHoldPage(
     ];
   };
   const size = PROJECT_HANDOFF_SESSION_WINDOW;
-  // Keep explicit history pages independent of retirement. On the passive
-  // board apply the limit after classification so harmless hits cannot hide
-  // a real instruction or make the board permanently partial.
+  // Bound pages by evidence. Only the passive board filters recorded holds.
+  const candidates = readSessionHoldCandidates(projectRoot, size + 1, inspect, before);
+  // If the index is unavailable, leave the board incomplete and keep its
+  // explicit recovery command working via the original raw session window.
+  const matches = recorded ? await candidates : await candidates.catch(() => null);
   let holds: ReturnType<typeof inspect>;
   let last: { id: string; endedAt: string } | undefined;
-  if (recorded && !before) {
-    const matches = await readSessionHoldCandidates(projectRoot, size + 1, inspect);
+  if (matches) {
     holds = matches.slice(0, size);
     const boundary = holds.at(-1);
     if (matches.length > size && boundary)

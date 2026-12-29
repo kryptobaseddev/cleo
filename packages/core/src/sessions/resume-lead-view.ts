@@ -13,8 +13,8 @@ import type {
 } from '@cleocode/contracts/resume.js';
 import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { cutChanges } from '../tasks/owner-ask.js';
-import { DIRECTIVE_BUDGET_BYTES, holdExcerpts } from './handoff.js';
-import { unshownHolds } from './task-holds.js';
+import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, recoveredMark } from './handoff.js';
+import { HOLD_CHECK_BRIEF, unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -129,9 +129,14 @@ export function firstLine(text: string, bytes: number): string {
   return kept === line && line !== whole ? `${line}…` : kept;
 }
 
-/** Every STOP or HOLD of a text, each from its own marker and cut to `bytes`. */
+/**
+ * Every STOP or HOLD of a text, each from its own marker and cut to `bytes`. One that does not
+ * fit shortens its recovery mark first, so the order itself is seen (T16277).
+ */
 export function holdLines(text: string, bytes: number): string[] {
-  return holdExcerpts(text).map((hold) => cut(hold, bytes));
+  return holdExcerpts(text).map((hold) =>
+    cut(size(hold) - 2 <= bytes ? hold : hold.replace(recoveredMark, '[recovered]'), bytes),
+  );
 }
 
 /** The first hold of a text on one page, with a count of the others. */
@@ -212,7 +217,7 @@ export function compactNoteRead(item: ResumeLeadOmission): ResumeLeadOmission {
 
 /** One entry per root (or for all sessions), so every hold left out stays reachable. */
 function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
-  const read = 'cleo session directive list';
+  const read = HOLD_CHECK_BRIEF;
   const rules = holds.filter((hold) => hold.rule).length;
   const standing = holds.filter((hold) => hold.directiveId || hold.below).length - rules;
   const groups = new Map<string | undefined, number[]>();
@@ -417,6 +422,7 @@ function build(
         ? { ...prs, heads: heads.slice(0, kept.heads) }
         : prs,
     incumbent: source.incumbent,
+    goal: source.goal,
     transferAuthorized: false,
     ...(recovery && {
       recovery: {
@@ -432,13 +438,13 @@ function build(
       omitted: kept.compactReads || kept.compactOmissions ? omitted.map(compactNoteRead) : omitted,
     }),
     cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
-    // Without a cursor the recheck link is one more board read. Its bytes go to the holds check.
-    more:
-      source.holdsCheck &&
-      source.holdsCheck === source.brief?.holdsCheck &&
-      (kept.compactReads || unseen > 0 || !source.cursor)
-        ? { board: source.more.board }
-        : source.more,
+    // When there is no recheck link to trade for a child-report warning, reserve
+    // that warning here. Adding it after fitting can exceed the byte ceiling.
+    ...(source.holdsCheck &&
+    source.holdsCheck === source.brief?.holdsCheck &&
+    (kept.compactReads || unseen > 0 || !source.cursor)
+      ? { more: { board: source.more.board }, reviewChildTasks: source.reviewChildTasks }
+      : { more: source.more }),
   };
 }
 
@@ -596,7 +602,7 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     source.status !== 'unconfirmed'
       ? guarded.reason
       : source.checkpoint.pr?.state === 'merged'
-        ? 'Checkpoint PR merged.'
+        ? 'PR merged.'
         : source.prs.savedQueue === 'differs'
           ? 'PR queue changed.'
           : guarded.reason;
@@ -754,7 +760,7 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     : [];
   const named = said
     .map((line) => ({ ...source, newCheckpoint: line }))
-    .find((item) => size(build(item, kept)) + 48 <= limit);
+    .find((item) => size(build(item, kept)) + budgetBytes <= limit);
   if (named) source = named;
   addHolds(true);
   return withJobs(kept, limit);
@@ -775,6 +781,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
+  if (view.goal?.status === 'unknown' || view.goal?.status === 'withheld') gaps.add('goal');
   if (view.decisions?.count === null) gaps.add('decisions');
   if (view.unmetVerdicts?.count === null) gaps.add('review verdicts');
   if (view.changedSinceSave?.count === null) gaps.add('decision changes');

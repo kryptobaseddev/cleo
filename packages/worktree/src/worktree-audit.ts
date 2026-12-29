@@ -111,6 +111,7 @@ export function appendWorktreeAuditLog(
     mkdirSync(dirname(filePath), { recursive: true });
     const ts = payload.timestamp ?? new Date().toISOString();
     const agentId = payload.agentId ?? process.env['CLEO_AGENT_ID'] ?? 'cleo';
+    const sessionId = process.env['CLEO_SESSION_ID'];
     // T10861: `timestamp`, `actor` and `target` are the contract's
     // WorktreeLifecycleAuditEntry fields, which core's writer emits; they sit
     // beside this writer's legacy `ts`, `agentId` and `xdgPath`, so every row
@@ -125,6 +126,7 @@ export function appendWorktreeAuditLog(
       ...(payload.taskId !== undefined ? { taskId: payload.taskId } : {}),
       ...(payload.branch !== undefined ? { branch: payload.branch } : {}),
       agentId,
+      ...(sessionId ? { sessionId } : {}),
       ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
       ...(payload.baseRef !== undefined ? { baseRef: payload.baseRef } : {}),
       ...(payload.baseSha !== undefined ? { baseSha: payload.baseSha } : {}),

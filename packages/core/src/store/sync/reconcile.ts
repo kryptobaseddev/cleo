@@ -44,6 +44,7 @@ import { BIRTH_FP_COLUMN, UID_COLUMN } from '../row-identity-registry.js';
 import { type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { parseHlc } from './hlc.js';
 import { forgetUnjournaledOrphan, keyValues, keyWhere } from './repair.js';
+import { readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { undoEnabled } from './sequencing.js';
@@ -80,6 +81,8 @@ export interface TouchedRow {
   uid: string;
   /** The stream never saw the row: an inherited change inserted it. */
   inserted: boolean;
+  /** A sealed transaction inserted it, whose segment may still land on the stream (T15709). */
+  sealedInsert: boolean;
   /** An inherited change deleted it. */
   deleted: boolean;
   /** Columns an inherited U changed. */
@@ -207,6 +210,7 @@ export function gatherInherited(
         tbl,
         uid: current(tbl, uid),
         inserted: false,
+        sealedInsert: false,
         deleted: false,
         cols: new Set(),
         atMs,
@@ -285,6 +289,7 @@ export function gatherInherited(
         const r = touch(op.t, op.u, at);
         if (op.o === 'I') {
           r.inserted = true;
+          r.sealedInsert = true;
           r.deleted = false;
           ledger.set(op.t, (ledger.get(op.t) ?? 0) + 1);
         } else if (op.o === 'D') {
@@ -396,10 +401,10 @@ export function emitRebindFrame(
   }
 
   // 3. The ledger forgets the inherited sealed row counts (the frame recounts).
-  if (hasTable(db, '_sync_ledger')) {
-    const move = db.prepare('UPDATE _sync_ledger SET live = live - ? WHERE tbl = ?');
-    for (const [tbl, delta] of ledger) if (delta !== 0) move.run(delta, tbl);
-  }
+  const forget = hasTable(db, '_sync_ledger')
+    ? db.prepare('UPDATE _sync_ledger SET live = live - ? WHERE tbl = ?')
+    : null;
+  for (const [tbl, delta] of ledger) if (delta !== 0) forget?.run(delta, tbl);
 
   if (rows.size === 0 && rekeys.length === 0 && pinned.length === 0) {
     return { frame: null, inserts: 0, updates: 0, deletes: 0, rekeys: 0, captures, txns };
@@ -439,8 +444,13 @@ export function emitRebindFrame(
     if (!def) continue;
     const rk = liveRk(db, def, r.uid);
     if (rk === null) {
-      // Gone here. A row the stream never saw needs nothing; else it is a D.
-      if (r.inserted) continue;
+      // Gone here. An insert never sealed left no trace. A sealed one may still
+      // land in a late segment, so its D travels and tombstones its meta (T15709).
+      if (r.inserted && !r.sealedInsert) continue;
+      // A held insert is gone because a rebase could not replay it, not because it was deleted.
+      if (r.sealedInsert && !r.deleted && readRowMetaFull(db, r.tbl, r.uid)?.held) continue;
+      // Step 3 forgot that insert already; the D's seal takes one off again.
+      if (r.sealedInsert) forget?.run(-1, r.tbl);
       // A D with its real before-image (T15089): the inherited delete's own
       // capture, else (sealed) the sealer reads it from the journal. A row the
       // journal never held is forgotten here, never sent with an empty image.

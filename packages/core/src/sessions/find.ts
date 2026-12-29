@@ -3,7 +3,7 @@
  *
  * Unlike listSessions() which returns full Session objects, findSessions()
  * returns only the fields agents need for discovery: id, name, status,
- * startedAt, endedAt (once ended), and scope.
+ * timestamps, scope and any recorded agent and parent links.
  *
  * @task T5119
  * @task T1450 — normalized (projectRoot, params) signature
@@ -18,6 +18,9 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 export interface MinimalSessionRecord {
   id: string;
   name: string;
+  parentSessionId?: string;
+  agentHandle?: string;
+  agentIdentifier?: string;
   status: string;
   startedAt: string;
   /** When the session ended; absent while it has not (T15479). */
@@ -79,11 +82,15 @@ export async function findSessions(
     });
   }
 
-  // Filter by query (fuzzy match on name or id)
+  // Keep legacy name matches alongside exact agent matches. A newer row may be a child.
   if (params?.query) {
     const q = params.query.toLowerCase();
     sessions = sessions.filter(
-      (s) => s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q),
+      (s) =>
+        s.id.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        s.agentHandle === params.query ||
+        s.agentIdentifier === params.query,
     );
   }
 
@@ -110,6 +117,10 @@ function toMinimal(s: Session): MinimalSessionRecord {
   return {
     id: s.id,
     name: s.name,
+    ...(s.parentSessionId && { parentSessionId: s.parentSessionId }),
+    ...(s.agentHandle && { agentHandle: s.agentHandle }),
+    ...(s.agentIdentifier &&
+      s.agentIdentifier !== s.agentHandle && { agentIdentifier: s.agentIdentifier }),
     status: s.status,
     startedAt: s.startedAt,
     ...(s.endedAt ? { endedAt: s.endedAt } : {}),

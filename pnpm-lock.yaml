@@ -825,8 +825,8 @@ importers:
         specifier: '*'
         version: 4.0.23(zod@4.3.6)
       '@cleocode/akb-core':
-        specifier: 0.11.0
-        version: 0.11.0
+        specifier: 0.14.0
+        version: 0.14.0
       '@cleocode/brain':
         specifier: workspace:*
         version: link:../brain
@@ -1443,8 +1443,8 @@ packages:
   '@clack/prompts@1.2.0':
     resolution: {integrity: sha512-4jmztR9fMqPMjz6H/UZXj0zEmE43ha1euENwkckKKel4XpSfokExPo5AiVStdHSAlHekz4d0CA/r45Ok1E4D3w==}
 
-  '@cleocode/akb-core@0.11.0':
-    resolution: {integrity: sha512-FVQH7rEFBmlW3Otjr9xkZpXxgWdeBhrzf5HkPRQLcnFF0GbTONVUmrEwvawroABqbHD2vUS5nq06o5tVkZe3oQ==}
+  '@cleocode/akb-core@0.14.0':
+    resolution: {integrity: sha512-gYT788nPt9uf5vGKbR7dfMhvNP/aKJI+wUUsjrtRmcMuxZ322RQtbOpcfOY2BNKrjgRAzi9aZYhS1LBYxIMm+A==}
     engines: {node: '>=22.18'}
     hasBin: true
     peerDependencies:
@@ -7174,7 +7174,7 @@ snapshots:
       fast-wrap-ansi: 0.1.6
       sisteransi: 1.0.5
 
-  '@cleocode/akb-core@0.11.0':
+  '@cleocode/akb-core@0.14.0':
     dependencies:
       '@modelcontextprotocol/server': 2.6.0
       ajv: 8.21.0

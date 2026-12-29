@@ -84,7 +84,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'agent',
-    description: 'Agent lifecycle, credentials, and messaging',
+    description: 'Agent lifecycle and credentials',
     dispatches: [],
     load: async () => (await import('../commands/agent.js')).agentCommand as CommandDef,
   },
@@ -462,7 +462,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'agentmbx',
     description:
-      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
+      "Only checks the host's AgentMBX installation against CLEO's tested range (read-only, agentmbx doctor --json embedded). Mail is read and sent with the mbx tools of your harness; a shell can send with agentmbx send.",
     dispatches: [],
     load: async () =>
       (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
@@ -1806,7 +1806,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'workgraph',
     description: 'PM-Core V2 WorkGraph operations — validate, apply, plan, structure, status',
-    dispatches: [],
+    dispatches: ['tasks.completion.evaluate', 'tasks.frontier', 'tasks.rollup'],
     load: async () => (await import('../commands/workgraph.js')).workgraphCommand as CommandDef,
   },
   {

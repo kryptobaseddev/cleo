@@ -16,6 +16,13 @@
  * - **sourceWeight** ranks provenance: owner > task outcome > agent >
  *   speculative ({@link SOURCE_WEIGHTS}).
  *
+ * Hits that match the words equally are ordered by {@link weighMatch}, the rule
+ * of the budgeted retrieval, and by date and source only when it ties (T16285).
+ * Equal are hits of one table with the same BM25 score, and hits of two tables
+ * that hold the same place in theirs. Quality thus never lifts a weaker word
+ * match above a better one, while the budgeted retrieval counts all text matches
+ * as equal.
+ *
  * The result is the FTS source list for RRF fusion with the vector and graph
  * sources.
  *
@@ -38,6 +45,19 @@ export const SOURCE_WEIGHTS: Readonly<Record<string, number>> = {
   speculative: 0.4,
 };
 
+/** Share of each match signal in a budgeted retrieval score, before quality multiplies it. */
+export const MATCH_WEIGHTS = { text: 0.5, vector: 0.4, graph: 0.1 } as const;
+
+/** The quality a memory without a stored score counts as, in every ranking. */
+export const UNSCORED_QUALITY = 0.5;
+
+/** What any text match counts before its weight: BM25 gives no value from 0 to 1. */
+export const TEXT_MATCH = 0.5;
+
+/** Added for a memory updated in the last {@link RECENT_DAYS} days: as much as 0.2 of quality. */
+const RECENT_BONUS = 0.05;
+const RECENT_DAYS = 7;
+
 const MS_PER_DAY = 86_400_000;
 
 /**
@@ -53,6 +73,61 @@ export interface RankableRow {
   extractedAt?: string | null;
   sourceConfidence?: string | null;
   decidedBy?: string | null;
+  qualityScore?: number | null;
+  updatedAt?: string | null;
+}
+
+/**
+ * The oldest `updated_at` that still earns the bonus for a recent update.
+ *
+ * @param nowMs - Clock, injectable for tests.
+ * @returns A date in the form SQLite stores.
+ */
+export function recentSince(nowMs: number = Date.now()): string {
+  return new Date(nowMs - RECENT_DAYS * MS_PER_DAY).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+/**
+ * Weigh a match by stored quality and a recent update. The one rule for this,
+ * in `cleo context pull` and `cleo memory find`.
+ *
+ * @param match - How well the query matched, after {@link MATCH_WEIGHTS}.
+ * @param row - The stored quality and last update.
+ * @param since - From {@link recentSince}.
+ * @returns The weighted score.
+ */
+export function weighMatch(
+  match: number,
+  row: Pick<RankableRow, 'qualityScore' | 'updatedAt'>,
+  since: string,
+): number {
+  const recent = row.updatedAt && row.updatedAt >= since;
+  return match * (row.qualityScore ?? UNSCORED_QUALITY) + (recent ? RECENT_BONUS : 0);
+}
+
+/**
+ * {@link weighMatch} of a text match as SQL, for an ORDER BY before a LIMIT.
+ *
+ * @param tableAlias - Alias of the memory table.
+ * @param since - From {@link recentSince}.
+ * @returns A SQL expression.
+ */
+export function weighMatchSql(tableAlias: string, since: string): string {
+  return `(COALESCE(${tableAlias}.quality_score, ${UNSCORED_QUALITY}) * ${TEXT_MATCH * MATCH_WEIGHTS.text} + CASE WHEN ${tableAlias}.updated_at >= '${since}' THEN ${RECENT_BONUS} ELSE 0 END)`;
+}
+
+/** Kept beside the rows, so that no search result shows it. */
+const matchRanks = new WeakMap<object, number>();
+
+/**
+ * Record a searched row's place by word match alone: equal matches share the
+ * place of the first of them.
+ *
+ * @param row - The row as the search returns it.
+ * @param rank - 0-based place in its table.
+ */
+export function setMatchRank(row: object, rank: number): void {
+  matchRanks.set(row, rank);
 }
 
 /** An FTS hit with its cross-table score. */
@@ -104,7 +179,8 @@ function rowDate(row: RankableRow): string {
 }
 
 /**
- * Merge per-table FTS results into one list ranked by recency and source.
+ * Merge per-table FTS results into one list ranked by recency and source;
+ * equal word matches are ordered by {@link weighMatch}.
  *
  * @param fts - Per-table rows, each already BM25-ordered.
  * @param nowMs - Clock, injectable for tests.
@@ -146,16 +222,92 @@ export function rankFtsAcrossTables(
       hit: { id: o.id, type: 'observation', title: o.title, text: o.narrative ?? o.title },
     })),
   ];
-  const ranked: RankedFtsHit[] = [];
-  for (const list of lists) {
-    for (const [rank, { row, hit }] of list.entries()) {
+  const since = recentSince(nowMs);
+  const queues = lists.map((list) => {
+    // Equal word matches, best first; `lead` is the best score among them.
+    const groups = new Map<number, { lead: number; members: WeighedHit[] }>();
+    for (const [index, { row, hit }] of list.entries()) {
+      const rank = matchRanks.get(row) ?? index;
       const date = rowDate(row);
-      ranked.push({
-        ...hit,
-        date,
-        score: (1 / (1 + rank)) * recencyWeight(date, nowMs) * sourceWeight(row),
-      });
+      const score = (1 / (1 + rank)) * recencyWeight(date, nowMs) * sourceWeight(row);
+      const weight = weighMatch(TEXT_MATCH * MATCH_WEIGHTS.text, row, since);
+      const group = groups.get(rank) ?? { lead: 0, members: [] };
+      group.lead = Math.max(group.lead, score);
+      group.members.push({ hit: { ...hit, date, score }, rank, weight });
+      groups.set(rank, group);
     }
+    return [...groups.values()]
+      .sort((a, b) => b.lead - a.lead)
+      .flatMap(({ lead, members }) =>
+        members.sort(byWeight).map((member) => ({ ...member, lead })),
+      );
+  });
+
+  // Merge the tables from their heads: the best score names the place that is
+  // next, and the heads that hold the same place are equal word matches.
+  const next = queues.map(() => 0);
+  const ranked: RankedFtsHit[] = [];
+  for (;;) {
+    const heads = queues.flatMap((queue, table) => {
+      const head = queue[next[table] ?? 0];
+      return head ? [{ ...head, table }] : [];
+    });
+    const [first] = heads.sort((a, b) => b.lead - a.lead);
+    if (!first) return ranked;
+    const [best = first] = heads.filter(({ rank }) => rank === first.rank).sort(byWeight);
+    ranked.push(best.hit);
+    next[best.table] = (next[best.table] ?? 0) + 1;
   }
-  return ranked.sort((a, b) => b.score - a.score);
+}
+
+/** A hit with its place by word match and its {@link weighMatch} score. */
+interface WeighedHit {
+  hit: RankedFtsHit;
+  rank: number;
+  weight: number;
+}
+
+function byWeight(a: WeighedHit, b: WeighedHit): number {
+  return b.weight - a.weight || b.hit.score - a.hit.score;
+}
+
+/** Exclude common question framing from partial suggestions only. */
+export function isQuestionFiller(word: string): boolean {
+  return /^(?:a|an|and|are|can|could|did|do|does|for|from|had|has|have|how|i|in|into|is|it|its|my|of|on|or|our|should|the|their|this|that|to|use|using|was|we|were|what|when|where|which|who|why|will|with|without|would|you|your)$/.test(
+    word,
+  );
+}
+
+const wordsOf = (text: string) =>
+  text.toLowerCase().match(/(?:[\p{L}\p{N}]|[\u0300-\u036f])+/gu) ?? [];
+
+/**
+ * A word as SQLite's unicode61 tokenizer indexes it by default: a Latin letter loses its
+ * one accent (é is e). Two accents (ế) stay, and so do й, ё and Greek accents.
+ */
+const foldWord = (word: string) =>
+  word.replace(/[\u0300-\u036f]/g, '').replace(/\P{ASCII}/gu, (letter) => {
+    const [base = '', ...marks] = letter.normalize('NFD');
+    return marks.length === 1 && /[a-z]/.test(base) ? base : letter;
+  });
+
+/**
+ * The words of a query that a text can be compared by (T16268): framing, words
+ * under three letters and the type name "lesson" say nothing about the subject.
+ * A regular plural loses its s, as a full-text search also accepts the singular.
+ * The accents stay, because an index folds the words that it is asked for itself.
+ */
+export function questionWords(query: string): string[] {
+  const words = wordsOf(query)
+    .filter((word) => word.length >= 3 && !/^lessons?$/.test(word) && !isQuestionFiller(word))
+    .map((word) =>
+      /^[a-z]{4,}s$/.test(word) && !/(ss|us|is|ies)$/.test(word) ? word.slice(0, -1) : word,
+    );
+  return [...new Set(words)];
+}
+
+/** How many of {@link questionWords} a text holds. As in the search, a word may go on. */
+export function countWordsHeld(words: readonly string[], text: string): number {
+  const held = wordsOf(text).map(foldWord);
+  return words.map(foldWord).filter((word) => held.some((other) => other.startsWith(word))).length;
 }

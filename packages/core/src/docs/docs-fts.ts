@@ -233,11 +233,22 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
   const { listDocRefsFromDb } = await import('./slug-rename.js');
   const store = catalogOf(await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native })));
 
-  const indexedRows = native
-    .prepare(`SELECT rowid, slug, sha256 FROM ${DOCS_FTS_ROWS_TABLE}`)
-    .all() as Array<{ rowid: number; slug: string; sha256: string }>;
+  // FTS5 can leave a 64-bit last_insert_rowid on this connection. Node also
+  // returns that value from DELETE.run(), even when we ignore the result.
+  function prepare(sql: string) {
+    const statement = native.prepare(sql);
+    statement.setReadBigInts(true);
+    return statement;
+  }
+  const indexedRows = prepare(
+    `SELECT rowid, slug, sha256 FROM ${DOCS_FTS_ROWS_TABLE}`,
+  ).all() as Array<{
+    rowid: bigint;
+    slug: string;
+    sha256: string;
+  }>;
   const current = new Set<string>();
-  const stale: number[] = [];
+  const stale: bigint[] = [];
   for (const row of indexedRows) {
     if (store.get(row.slug)?.sha256 === row.sha256 && !current.has(row.slug)) current.add(row.slug);
     else stale.push(row.rowid);
@@ -261,16 +272,14 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
 
   native.exec('SAVEPOINT docs_fts_sync');
   try {
-    const removeText = native.prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
-    const removeRow = native.prepare(`DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = ?`);
+    const removeText = prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
+    const removeRow = prepare(`DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = ?`);
     for (const rowid of stale) {
       removeText.run(rowid);
       removeRow.run(rowid);
     }
-    const insertRow = native.prepare(
-      `INSERT INTO ${DOCS_FTS_ROWS_TABLE}(slug, sha256) VALUES (?, ?)`,
-    );
-    const insertText = native.prepare(
+    const insertRow = prepare(`INSERT INTO ${DOCS_FTS_ROWS_TABLE}(slug, sha256) VALUES (?, ?)`);
+    const insertText = prepare(
       `INSERT INTO ${DOCS_FTS_TABLE}(rowid, title, body) VALUES (?, ?, ?)`,
     );
     for (const { doc, body } of bodies) {
@@ -393,6 +402,34 @@ function queryIndex(native: DatabaseSync, query: string, limit: number, onPartia
   const some = search(match);
   if (some.length) onPartial();
   return some;
+}
+
+/**
+ * The most of `words` that one of these docs holds, from the index: it keeps no
+ * body to read (T16268). Call it after a search, which brings the index up to date.
+ *
+ * @param projectRoot - Project root.
+ * @param slugs - The docs to look at.
+ * @param words - Words of letters and digits only, with their accents: the index
+ *   folds them as it folded the doc. A word in the doc may go on.
+ * @returns The count of the best doc. Throws when there is no index.
+ */
+export async function bestDocWordCount(
+  projectRoot: string,
+  slugs: readonly string[],
+  words: readonly string[],
+): Promise<number> {
+  const { native } = await bindTasksDomain(projectRoot);
+  const holding = native.prepare(
+    `SELECT DISTINCT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
+      `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
+      'AND r.slug IN (SELECT value FROM json_each(?))',
+  );
+  const counts = new Map<unknown, number>();
+  for (const word of words)
+    for (const { slug } of holding.all(`"${word}"*`, JSON.stringify(slugs)))
+      counts.set(slug, (counts.get(slug) ?? 0) + 1);
+  return Math.max(0, ...counts.values());
 }
 
 /** Browse live text heads or resolve a ranked full-text query, with no body copies. */

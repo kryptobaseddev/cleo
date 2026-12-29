@@ -25,7 +25,9 @@ permissions:
 jobs:
   receipt:
     name: Merge-close receipt
-    if: ${{ github.event.pull_request.merged == true }}
+    # A draft that merged is a member of a joint pull request, which posts the
+    # receipt for all of them (T16244): eleven members took eleven machines from main.
+    if: ${{ github.event.pull_request.merged == true && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

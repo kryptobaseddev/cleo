@@ -10,6 +10,7 @@
  */
 
 import type { BrainSourceConfidence } from './brain.js';
+import type { GoalRuntimeCriterion, GoalRuntimeRunStatus } from './goal-runtime.js';
 import type {
   SessionBackgroundJobStatus,
   SessionEndResult,
@@ -580,7 +581,7 @@ export interface ResumeOrphanSession {
   closedAt: string;
   /** Open tasks it held that no session has claimed since: adopt them with {@link adopt}. */
   claims: string[];
-  /** What it was doing, derived from audit, claims, commits and PRs. */
+  /** What it was doing, derived from audit, claims, commits and PRs, or the steps its own end gave. */
   continuation: SessionContinuation | null;
   /** The one command that claims every task in {@link claims} for the caller. */
   adopt: string;
@@ -1073,6 +1074,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
   cloud?: string;
+  /** Project evidence only. A running goal does not authorize action. */
+  goal?: ResumeGoal;
   /**
    * First when another session holds the seat or the lead mailbox is unbound.
    * The view is read-only: every command in it is a read, except those under
@@ -1098,14 +1101,14 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   /** Open decisions across sessions. A failed read has a null count. */
   pendingQuestions?: { count: number | null; read: string };
   /**
-   * Accepted decisions of the lead's roots that are in force, newest first, at most three (T16207).
+   * Up to three current accepted decisions, checkpoint citations and replacements before roots.
    * They use spare bytes only. A failed read has a null count.
    */
   decisions?: {
     count: number | null;
     /** `read` prints a shortened text whole. */
     items: { id: string; text: string; read?: string }[];
-    /** Lists them all, when some are not in `items`. */
+    /** Pages all sources, including cited pending, withdrawn and replaced decisions. */
     read?: string;
   };
   /**
@@ -1130,6 +1133,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
+  /** Latest project rule. A null rule needs a fetch. A null preview means the read failed. */
+  projectLesson?: ResumeBoard['projectLesson'] | null;
   /**
    * Unanswered unmet verdicts on the live heads of open PRs, one row per PR and task (T16207).
    * Verdicts on an older head do not count. A failed read has a null count.
@@ -1257,7 +1262,14 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
     heads?: { number: number; headRefOid: string }[];
   };
   /** The recorded lead. An observation, never the reader's authority. */
-  incumbent: { state: string; agent?: string; host?: string };
+  incumbent: {
+    state: string;
+    agent?: string;
+    host?: string;
+    /** Only when `unverified`: AgentMBX lost sight of the holder, who may still run (T16196). */
+    reason?: string;
+    lastConfirmed?: string | null;
+  };
   /** This read never transfers the role. */
   transferAuthorized: false;
   /** Session recovery this call performed, when it changed, kept or failed anything (CLI `cleo resume` only). */
@@ -1492,7 +1504,7 @@ export interface ResumeDirectives {
     others: number;
     /** How many of `holds` other sessions left at their end. Absent when none. */
     foreign?: number;
-    read: 'cleo session directive list';
+    read: 'cleo session board --cursor rules' | 'cleo session directive list';
     /** With holds left out: how many, how many of them other sessions left, and the command. */
     warning?: string;
   };
@@ -1550,6 +1562,8 @@ export interface ResumeProjectAnchors {
   rootNotes?: {
     /** Pass each params object directly to this tool. The continuation has its own fetch. */
     mcp: 'cleo_tasks_show';
+    /** Older or undated reads left out of a capped briefing. The full view lists them all. */
+    omitted?: number;
     items: {
       /** Compare to notePage.total and refresh the board after a concurrent append. */
       total: number;
@@ -1693,11 +1707,34 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
+/** Latest project goal across harnesses. Proof counts cover goal criteria, not linked tasks. */
+export type ResumeGoal =
+  | { status: 'none' }
+  | { status: 'unknown' | 'withheld'; read: 'cleo goal status' }
+  | {
+      status: Exclude<GoalRuntimeRunStatus, 'none'>;
+      /** The runtime selects one run. Other project goals can still be active. */
+      selection?: 'latest-live' | 'latest-finished';
+      goal: string;
+      runId: string;
+      proven: number;
+      total: number;
+      counts: Record<string, number>;
+      /** All criterion IDs and their states, or omitted as a unit. Match runId on the full read. */
+      byCriterion?: Record<string, string>;
+      updatedAt: number;
+      /** First unproven criterion to inspect. Read the full status for long statements and holds. */
+      next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
+      read: 'cleo goal status';
+    };
+
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts, the work to pick up and checkpoint drift when available.
  */
 export interface ResumeSummary {
+  /** Project evidence only, even when another harness started the run. */
+  goal?: ResumeGoal;
   /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
