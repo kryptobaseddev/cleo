@@ -5553,6 +5553,52 @@ describe('project anchors beyond recent sessions', () => {
       expect(await notice()).toBeUndefined();
     });
 
+    it('T16196 says unverified with reason and time, neither live nor free', async () => {
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const { observeLeadSeat } = await import('../resume-lead.js');
+      const reply = liveMailbox(12, true, 'fixture-lead');
+      const base = JSON.parse(reply.stdout);
+      const mode = { mode: 'balanced', source: 'global', authorized: true };
+      const unverified = { reason: 'reconnecting', last_confirmed: PAST };
+      const liveness = { ...base.liveness, state: 'unknown' };
+      let seat: object = {};
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+        ...reply,
+        stdout: JSON.stringify({ ...base, mode, state: 'stale', ...seat }),
+      }));
+      // The caller is the conversation that held the seat. That is no proof either.
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+      const said = { state: 'unverified', reason: 'reconnecting', lastConfirmed: PAST };
+      for (const evidence of ['unknown', 'unverified']) {
+        seat = { evidence, liveness: { ...liveness, unverified } };
+        const board = await readResumeLead(root);
+        expect(board.incumbent).toMatchObject({ ...said, head: { agent: 'lead' } });
+        expect(JSON.stringify(board)).not.toContain('fixture-lead');
+        expect(board.recheckCursor).toBeNull();
+        expect(board.leadTransfer.authorized).toBe(false);
+        expect(board.leadTransfer.notice ?? '').not.toMatch(/seat is free|reclaim/);
+        const view = await computeLeadContinuity(root, { prs: false });
+        expect(view?.incumbent).toEqual({ ...said, agent: 'lead', host: 'local' });
+        expect(view?.notice).toBeUndefined();
+        expect(view?.transferAuthorized).toBe(false);
+        expect(await observeLeadSeat(root, ANCHOR_PROJECT)).toMatchObject({
+          held: false,
+          waitSeat: null,
+        });
+      }
+      // Without the mark, or with a lease proven lost, a stale seat still reads stale.
+      for (const stale of [
+        { evidence: 'unknown', liveness },
+        { evidence: 'lease-lost', liveness: { ...liveness, state: 'dead' } },
+        { evidence: 'lease-lost', liveness: { ...liveness, state: 'dead', unverified } },
+      ]) {
+        seat = stale;
+        expect((await readResumeLead(root)).incumbent.state).toBe('stale');
+        expect((await computeLeadContinuity(root, { prs: false }))?.incumbent.state).toBe('stale');
+      }
+    });
+
     it('T16193 says how to take a free lead seat, and never when it is held, unknown or on hold', async () => {
       const mbx = await import('../../orchestrate/agentmbx.js');
       const { computeLeadContinuity } = await import('../resume-board.js');

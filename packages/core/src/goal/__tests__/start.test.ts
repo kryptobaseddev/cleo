@@ -19,9 +19,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { claimOffice, designateOffice, openOfficeStore } from '../../agents/office.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
+import { startImplicitSession } from '../../sessions/orphan-recovery.js';
 import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { bindTerminalToSession, setSessionSpawnedBy } from '../../store/session-store.js';
+import {
+  bindTerminalToSession,
+  ensureAgentSession,
+  getSession,
+  IMPLICIT_SESSION_NOTE,
+  setSessionSpawnedBy,
+} from '../../store/session-store.js';
 import { getDb } from '../../store/sqlite.js';
 import { sessions } from '../../store/tasks-schema.js';
 import { startGoal } from '../start.js';
@@ -148,7 +155,10 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_HOME', join(root, '.cleo-home'));
   for (const key of ['CLEO_AGENT_ROLE', 'CLEO_AGENT_ID', 'CLEO_SESSION', 'CLEO_HOOK_PROVIDER'])
     vi.stubEnv(key, undefined);
-  for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+  for (const { envVar, rootEnvVar } of TERMINAL_KEY_SOURCES) {
+    vi.stubEnv(envVar, undefined);
+    if (rootEnvVar) vi.stubEnv(rootEnvVar, undefined);
+  }
   // The one provider key set, with no ancestry: the harness that runs this
   // suite must not decide whose id it is (T15661).
   vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
@@ -760,8 +770,123 @@ describe('who may start a goal (D001)', () => {
     ]);
   }
 
-  it('refuses a worker and names how to request the goal', async () => {
-    await expectRefused(WORKER, "cleo ask T901 --request '<question JSON>'");
+  it('refuses a worker and names the goal, a real task, the lead and one runnable request', async () => {
+    await expectRefused(WORKER, 'cleo ask T901 --request ');
+    const refused = await startAs(WORKER);
+    if (refused.success) throw new Error('Unexpected admission');
+    expect(refused.error.message).toContain(`request goal ${slug}`);
+    expect(refused.error.message).toContain(`agent-t900, session ${LEAD} can start`);
+    const [, request = ''] = refused.error.fix?.match(/--request '([^']+)'$/) ?? [];
+    expect(JSON.parse(request)).toMatchObject({
+      question: `Start goal ${slug}?`,
+      options: [{ label: 'Start' }, { label: 'Not now' }],
+      recommended: 'Start',
+    });
+  });
+
+  it('a worker without a task of its own asks on the one the goal links, never on a placeholder', async () => {
+    await seed('ses_idle', undefined, undefined, { parentSessionId: ROOT });
+    const none = await startAs('ses_idle');
+    expect(none).toMatchObject({ error: { fix: expect.stringContaining('cleo focus') } });
+    expect(JSON.stringify(none)).not.toMatch(/<taskId>|cleo ask/);
+    expect(none).toMatchObject({ error: { message: expect.stringContaining(ROOT) } });
+    // T999 is not in this project's store.
+    writeFileSync(path, `${draft}\ncleo: {tasks: [{id: T999}, {id: T901}]}\n`);
+    expect(await startAs('ses_idle')).toMatchObject({
+      error: { fix: expect.stringContaining('cleo ask T901 ') },
+    });
+  });
+
+  describe("a conversation's own agent (T16228)", () => {
+    const declare = `CLEO_AGENT_ROLE=lead cleo goal start ${slug}`;
+    const codexKey = (id: string, suffix = '') => ({
+      key: `env:CODEX_THREAD_ID=${id}${suffix}`,
+      kind: suffix ? ('agent' as const) : ('provider' as const),
+      source: 'CODEX_THREAD_ID',
+    });
+    /** The implicit session of this Codex thread, and the named one CLEO opened under it. */
+    async function conversation() {
+      vi.stubEnv('CODEX_SESSION_ID', HARNESS);
+      const implicit = (await startImplicitSession(root))?.sessionId ?? '';
+      vi.stubEnv('CLEO_AGENT_ID', 'the-primary');
+      const named = (await ensureAgentSession(root)) ?? '';
+      vi.stubEnv('CLEO_AGENT_ID', undefined);
+      expect(await getSession(implicit, root)).toMatchObject({
+        notes: [IMPLICIT_SESSION_NOTE],
+        parentSessionId: null,
+      });
+      expect(await getSession(named, root)).toMatchObject({
+        agentHandle: 'the-primary',
+        parentSessionId: implicit,
+        spawnedBySessionId: null,
+      });
+      return { implicit, named };
+    }
+
+    it.each([
+      'implicit',
+      'named',
+    ] as const)('the %s session starts once its agent says it leads, and nothing is ended', async (which) => {
+      const ids = await conversation();
+      await expectRefused(ids[which], declare, 'undeclared');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      // Naming its own harness session changes nothing.
+      expect(await startAs(ids[which], slug, HARNESS)).toMatchObject({
+        success: true,
+        data: {
+          actor: { sessionId: ids[which], role: 'lead' },
+          delegation: { kind: 'agent-role' },
+        },
+      });
+      for (const id of Object.values(ids))
+        expect((await getSession(id, root))?.status).toBe('active');
+    });
+
+    it('an implicit session that spawned workers needs no declaration', async () => {
+      const { implicit } = await conversation();
+      await seed('ses_spawned', implicit, 'T901');
+      expect(await startAs(implicit)).toMatchObject({
+        success: true,
+        data: { delegation: { kind: 'spawned-sessions' } },
+      });
+    });
+
+    it('gives neither session a goal in another harness session', async () => {
+      const { implicit, named } = await conversation();
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      for (const id of [implicit, named])
+        expect(await startAs(id, slug, 'thread-9')).toMatchObject({
+          error: { code: 'E_GOAL_NOT_DELEGATED' },
+        });
+      expect(existsSync(trace)).toBe(false);
+    });
+
+    it('a recorded spawner makes it a worker, also through a later session of its conversation', async () => {
+      const { implicit, named } = await conversation();
+      expect(await setSessionSpawnedBy(named, ORCHESTRATOR, root)).toBe(true);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      await expectRefused(named, 'cleo');
+      await expectRefused(implicit, 'cleo session start', 'implicit');
+    });
+
+    it.each([
+      ['a native subagent of the thread', 'another-root'],
+      ['a harness that does not name its root conversation', undefined],
+    ])('refuses %s, whatever role it inherits', async (_who, rootId) => {
+      const { implicit, named } = await conversation();
+      vi.stubEnv('CODEX_SESSION_ID', rootId);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      await expectRefused(implicit, 'cleo session start', 'implicit');
+      await expectRefused(named, 'cleo');
+    });
+
+    it("refuses a child that is not bound to the caller's conversation", async () => {
+      const { implicit } = await conversation();
+      await seed('ses_elsewhere', undefined, undefined, { parentSessionId: implicit });
+      await bindTerminalToSession('ses_elsewhere', root, [codexKey('thread-9', '|agent:helper')]);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      await expectRefused('ses_elsewhere', 'cleo');
+    });
   });
 
   it('does not let a worker promote itself by role, by spawning, or by its current task', async () => {

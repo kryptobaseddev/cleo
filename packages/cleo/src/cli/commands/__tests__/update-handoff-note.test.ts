@@ -76,6 +76,26 @@ function livePr(number: number, headRefOid: string) {
   return JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } });
 }
 
+function writeManifest(...extraRoots: string[]) {
+  const projectId = 'handoff-note-project';
+  writeFileSync(
+    join(env.cleoDir, 'project.json'),
+    formatProjectManifest({
+      schemaVersion: 1,
+      id: projectId,
+      name: 'Handoff fixture',
+      resumeAnchors: {
+        schemaVersion: 1,
+        projectId,
+        rootTaskIds: ['T001', 'T002', ...extraRoots],
+        continuation: { kind: 'task', id: 'T001' },
+        source: { kind: 'task', id: 'T002' },
+      },
+    }),
+  );
+  writeFileSync(join(env.cleoDir, 'project-info.json'), JSON.stringify({ projectId }));
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   env = await createTestDb();
@@ -90,23 +110,7 @@ beforeEach(async () => {
   vi.spyOn(process, 'exit').mockImplementation((code) => {
     throw new Error(`process.exit(${code})`);
   });
-  const projectId = 'handoff-note-project';
-  writeFileSync(
-    join(env.cleoDir, 'project.json'),
-    formatProjectManifest({
-      schemaVersion: 1,
-      id: projectId,
-      name: 'Handoff fixture',
-      resumeAnchors: {
-        schemaVersion: 1,
-        projectId,
-        rootTaskIds: ['T001', 'T002'],
-        continuation: { kind: 'task', id: 'T001' },
-        source: { kind: 'task', id: 'T002' },
-      },
-    }),
-  );
-  writeFileSync(join(env.cleoDir, 'project-info.json'), JSON.stringify({ projectId }));
+  writeManifest();
   await seedTasks(env.accessor, [
     { id: 'T001', title: 'Continuation' },
     { id: 'T002', title: 'Queue root' },
@@ -349,6 +353,7 @@ it.each([
     text: withQueue.padEnd(788, ' '),
   },
   { index: 135, boundPr: 3372, namedPrs: [3372], text: immediate },
+  { index: 204, boundPr: 3366, namedPrs: [3373], text: 'Review PR #3373 next.' },
 ])('T15816 restores /$index through the CLI, MCP and the receipt reader', async ({
   index,
   boundPr,
@@ -370,6 +375,11 @@ it.each([
       readPr: async () => ({ headSha: head, state: 'OPEN', ciState: 'success' }),
     },
   );
+  const later = '2026-12-20 10:00:00 UTC: Verify PR #3373 first. ' + 'x'.repeat(8600);
+  if (index === 204) {
+    writeManifest('T003');
+    await seedTasks(env.accessor, [{ id: 'T003', title: 'Project', notes: ['Earlier', later] }]);
+  }
   const manifest = readProjectResumeAnchors(env.tempDir, 'handoff-note-project').sha256!;
   const sourceTaskIds = ['T001', 'T002'];
   const leadHandoff = {
@@ -469,6 +479,24 @@ it.each([
       recheckCursor: null,
     });
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+  }
+  if (index === 204) {
+    // T16283: both PRs remain open. The newer note is evidence, never an automatic action.
+    const next = 'cleo show T003 --recent-notes 1 --before-note 2 --field /data/task/notePage';
+    for (const result of [current, resumed, ...boards]) {
+      expect(result).toMatchObject({
+        status: 'unconfirmed',
+        ambiguousDirection: { text, boundPr },
+      });
+      expect(result).not.toHaveProperty('ambiguousDirection.confirmCommand');
+      expect(result).not.toHaveProperty('savedNextAction');
+      expect(JSON.stringify(result)).not.toContain('Name only PR #3366');
+      expect(JSON.stringify(result)).toContain(next);
+    }
+    expect(
+      await taskShowOperation(env.tempDir, { taskId: 'T003', recentNotes: 1, beforeNote: 2 }),
+    ).toMatchObject({ data: { task: { notePage: { items: [later] } } } });
+    return;
   }
   for (const result of [current, resumed, ...boards]) {
     expect(result).toMatchObject({ status: 'unconfirmed', ambiguousDirection });
