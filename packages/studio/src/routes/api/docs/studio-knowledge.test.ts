@@ -25,7 +25,14 @@ import { getTasksDbPath, withStudioProjectScope } from '$lib/server/cleo-home.js
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
 import * as registry from '$lib/server/project-context.js';
 import { linked, noteHref, noteParts, urlFor } from '../../docs/links.js';
-import { hasSymbol, noteBlocks, queryText, refreshDocsList, renderPage, sameWidgets } from '../../docs/render.js';
+import {
+  hasSymbol,
+  noteBlocks,
+  queryText,
+  refreshDocsList,
+  renderPage,
+  sameWidgets,
+} from '../../docs/render.js';
 import { DELETE, GET, POST } from './+server.js';
 
 let root: string;

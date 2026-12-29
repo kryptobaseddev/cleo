@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,6 +67,10 @@ try {
   for (const [file, body] of [
     ['harvest-page.html', table],
     ['untrusted-page.html', hostile],
+    [
+      'navigation-page.html',
+      '<output>Idle</output><script>location.replace("https://escape.invalid/page-probe")</script>',
+    ],
     ['private-note.md', '# Private note\n\n[example](javascript:bad)\n'],
   ]) {
     writeFileSync(join(cwd, file), body);
@@ -77,6 +81,46 @@ try {
     assert.equal(read.data.content, body);
     assert.equal(read.data.metadata.headVersionUid, stored.data.headVersionUid);
   }
+  // Measure the complete on-disk pack and one cold, end-to-end CLI search outside the project.
+  const pack = ['docs', 'llm-output', '--for', 'T100', '--mode', 'pack'];
+  const path = join(root, 'notes.zst');
+  const { data: savedPack } = call(...pack, '--out', path);
+  assert.equal(savedPack.documents, 4);
+  assert.equal(savedPack.packedBytes, statSync(path).size);
+  assert(savedPack.indexBytes > 0);
+  const offlineEnv = { ...env };
+  for (const key of ['CLEO_ROOT', 'CLEO_PROJECT_ROOT', 'CLEO_DIR']) delete offlineEnv[key];
+  const offline = (...args) =>
+    JSON.parse(
+      execFileSync(process.execPath, [cli, ...pack, '--in', 'notes.zst', ...args, '--json'], {
+        cwd: root,
+        env: offlineEnv,
+        encoding: 'utf8',
+        timeout: 30000,
+      }),
+    ).data;
+  const start = performance.now();
+  const result = offline('--query', 'Sample count');
+  const queryMs = performance.now() - start;
+  assert.deepEqual(
+    result.hits.map((hit) => hit.slug),
+    ['harvest-page'],
+  );
+  assert(result.decoded < savedPack.frames);
+  assert.equal(offline('--slug', 'harvest-page').hits[0].content, table);
+  const { sourceBytes, indexBytes, packedBytes, frames } = savedPack;
+  process.stdout.write(
+    'Synthetic Docs pack ' +
+      JSON.stringify({
+        sourceBytes,
+        indexBytes,
+        packedBytes,
+        frames,
+        decoded: result.decoded,
+        coldCliQueryMs: queryMs,
+      }) +
+      '\n',
+  );
   viewer = spawn(
     process.execPath,
     [cli, 'docs', 'viewer', 'start', '--port', '7801', '--end-port', '7899', '--json'],
@@ -136,6 +180,22 @@ try {
   await expect(output).toHaveText('Idle');
   await btn('Run page').click();
   await expect(output).toHaveText('blocked,blocked,blocked,blocked,blocked');
+  // A Page must not move its own frame off site, including after opting into scripts.
+  let outbound = 0;
+  await page.route('https://escape.invalid/**', (route) => {
+    outbound++;
+    return route.abort();
+  });
+  await page.goto(origin + '/docs/navigation-page');
+  await expect(output).toHaveText('Idle');
+  await page.evaluate(() => {
+    document.addEventListener('securitypolicyviolation', (event) => {
+      if (event.effectiveDirective === 'frame-src') document.body.dataset.navigationBlocked = 'yes';
+    });
+  });
+  await btn('Run page').click();
+  await expect(page.locator('body')).toHaveAttribute('data-navigation-blocked', 'yes');
+  assert.equal(outbound, 0);
   await page.goto(origin + '/docs/private-note');
   await expect(page.locator('#doc-render h1')).toHaveText('Private note');
   await expect(page.locator('#doc-render a,iframe')).toHaveCount(0);
