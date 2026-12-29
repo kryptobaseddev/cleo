@@ -29,6 +29,7 @@ import type { LedgerActor } from '@cleocode/contracts/ledger';
 import { canonicalJson } from './sealer-values.js';
 
 const actorScope = new AsyncLocalStorage<LedgerActor>();
+const importScope = new AsyncLocalStorage<true>();
 
 /**
  * Run `fn` with `actor` as the actor of every local write frame it opens.
@@ -85,6 +86,30 @@ export function runAsReopen<T>(from: readonly TaskStatus[], fn: () => T): T {
   if (from.includes('cancelled')) return runWithWriteActorOp('tasks.restore', fn);
   if (from.includes('archived')) return runWithWriteActorOp('tasks.unarchive', fn);
   return fn();
+}
+
+/**
+ * Run `fn`, a write of many rows from outside this store, as an import. A server
+ * decides an import row by row: one row it refuses stays back alone, where an
+ * ordinary transaction is refused as a whole (T16541).
+ *
+ * Call it around the outermost transaction only, as {@link runAsReopen}.
+ *
+ * @param fn - The write.
+ * @returns What `fn` returned.
+ *
+ * @example
+ * ```ts
+ * await runAsImport(() => accessor.transaction(writeAll));
+ * ```
+ */
+export function runAsImport<T>(fn: () => T): T {
+  return importScope.run(true, fn);
+}
+
+/** The kind of a frame that opens now: `import` inside {@link runAsImport}, else `write`. */
+export function currentWriteFrameKind(): 'write' | 'import' {
+  return importScope.getStore() ? 'import' : 'write';
 }
 
 /**

@@ -22,6 +22,7 @@ import {
   remapTaskReferences,
   resolveDuplicateTitle,
 } from '../store/import-remap.js';
+import { runAsImport } from '../store/sync/write-actor.js';
 
 type OnConflict = 'duplicate' | 'rename' | 'skip' | 'fail';
 type OnMissingDep = 'strip' | 'placeholder' | 'fail';
@@ -214,13 +215,15 @@ export async function importFromPackage(
 
   // Every transformed task has a remapped, new id: insert, never overwrite, and
   // all in ONE transaction, so a collision leaves nothing half-imported (T12724).
-  await accessor.transaction(async (tx) => {
-    // Imported rows existed before: their uid comes from the deterministic
-    // recipe (their own key and birth), never an import-time v7 (T12806).
-    for (const task of transformed) {
-      await tx.insertNewTask(task, { origin: 'imported' });
-    }
-  });
+  await runAsImport(() =>
+    accessor.transaction(async (tx) => {
+      // Imported rows existed before: their uid comes from the deterministic
+      // recipe (their own key and birth), never an import-time v7 (T12806).
+      for (const task of transformed) {
+        await tx.insertNewTask(task, { origin: 'imported' });
+      }
+    }),
+  );
 
   return {
     imported: transformed.length,

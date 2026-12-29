@@ -21,7 +21,7 @@ import { SameRowPresentError } from '../store/db-helpers.js';
 import { markProjectIdentityShared } from '../store/identity-share.js';
 import { queryTasksIncludingArchived } from '../store/import-remap.js';
 import { rowUidFillEnabled } from '../store/row-identity-flag.js';
-import { runAsReopen } from '../store/sync/write-actor.js';
+import { runAsImport, runAsReopen } from '../store/sync/write-actor.js';
 
 /** Snapshot format version. */
 /** 1.1.0 (T12806): tasks may carry `uid` / `birthFp` (row uids on). */
@@ -349,7 +349,7 @@ export async function importSnapshot(snapshot: Snapshot, cwd?: string): Promise<
     const newer = (s.updatedAt ?? s.createdAt) > (local.updatedAt ?? local.createdAt);
     return newer ? [local.status] : [];
   });
-  await runAsReopen(reopened, () => accessor.transaction(writeAll));
+  await runAsReopen(reopened, () => runAsImport(() => accessor.transaction(writeAll)));
   if (receivedUids > 0) await markProjectIdentityShared(cwd, 'receive');
 
   return result;

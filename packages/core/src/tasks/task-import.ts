@@ -9,6 +9,7 @@ import { TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { allocateNextTaskId } from '../sequence/index.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { queryTasksIncludingArchived } from '../store/import-remap.js';
+import { runAsImport } from '../store/sync/write-actor.js';
 
 /** Task record shape expected from the data layer. */
 type TaskRecord = Task;
@@ -572,17 +573,19 @@ export async function coreTaskImport(
   }
 
   // One transaction: a collision on any task leaves nothing half-imported (T12724).
-  await accessor.transaction(async (tx) => {
-    for (const { task, replace } of writes) {
-      // An overwrite keeps the identity of the same task (same birth) and
-      // re-keys a different one, or is refused once shared; a new task's uid
-      // is derived from its row, never stamped at import time (T12806).
-      if (replace) {
-        await tx.upsertSingleTask(task);
-        await tx.clearTaskIdentity?.(task.id);
-      } else await tx.insertNewTask(task, { origin: 'imported' });
-    }
-  });
+  await runAsImport(() =>
+    accessor.transaction(async (tx) => {
+      for (const { task, replace } of writes) {
+        // An overwrite keeps the identity of the same task (same birth) and
+        // re-keys a different one, or is refused once shared; a new task's uid
+        // is derived from its row, never stamped at import time (T12806).
+        if (replace) {
+          await tx.upsertSingleTask(task);
+          await tx.clearTaskIdentity?.(task.id);
+        } else await tx.insertNewTask(task, { origin: 'imported' });
+      }
+    }),
+  );
 
   return {
     imported,
