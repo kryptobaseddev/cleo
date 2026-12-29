@@ -41,7 +41,11 @@ import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js
 import { execQuerySync } from '@cleocode/paths';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectInfoAtDirectorySync, worktreeScope } from '../../project-scope.js';
-import { CURRENT_HEAD_STAND_IN_OPEN, defaultFlakeFixProof } from '../../release/ci-evidence.js';
+import {
+  CURRENT_HEAD_STAND_IN_OPEN,
+  defaultFlakeFixProof,
+  evaluateMergeCommitChecks,
+} from '../../release/ci-evidence.js';
 import { getActiveSessionInfo } from '../../sessions/session-enforcement.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createOperationExecutionContext } from '../../store/background-ops.js';
@@ -3471,6 +3475,30 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     } finally {
       vi.mocked(execFileSync).mockImplementation(actual.execFileSync);
     }
+  });
+
+  it('a run that fails just after its check was read as pending refuses no task for good (T16533)', async () => {
+    const ids = [await seedTask(['one']), await seedTask(['one'])];
+    const merged = pr(85, ids.map((id) => `Closes: ${id} AC1`).join('\n'));
+    const { deps, world } = fakeDeps([merged]);
+    const sha = merged.mergeCommitSha ?? '';
+    const read = (status: string, conclusion: string | null) => {
+      const judged = evaluateMergeCommitChecks(
+        ['CI'],
+        [{ id: 1, name: 'CI', source: 'check-run', headSha: sha, status, conclusion }],
+        sha,
+      );
+      return judged.ok ? null : judged.reasons.join('; ');
+    };
+    world.recordRefusal = read('in_progress', null);
+    world.mergeRun = { runId: 79, status: 'completed', conclusion: 'failure' };
+    const first = await sweepMergedClosures(root, { force: true }, deps);
+    expect([first.waiting, first.refused]).toEqual([2, []]);
+    const later = { ...deps, listMergedPrs: async () => [] };
+    world.recordRefusal = read('completed', 'failure');
+    world.now += HOUR * 7;
+    const second = await sweepMergedClosures(root, { force: true }, later);
+    expect(second.refused.map((r) => r.taskId)).toEqual(ids);
   });
 
   it('a PR with many tasks goes on where the time ran out, before older waiting PRs (T16543)', async () => {

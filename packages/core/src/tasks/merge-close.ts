@@ -1641,14 +1641,19 @@ async function mergeCiWait(
     ? await deps.requiredCheckWorkflow(storeRoot, check)
     : check;
   let run = await deps.mergeCiRun(root, sha, workflow);
-  const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
+  const { CURRENT_HEAD_STAND_IN_OPEN, PENDING_ON_MERGE_COMMIT } = await import(
+    '../release/ci-evidence.js'
+  );
   // T14434: the ci: refusal says so while only a green head run is missing.
   const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
+  // T16533: the run failed after the evidence was read; only new evidence knows of a stand-in.
+  const outdated = PENDING_ON_MERGE_COMMIT.test(refusal);
   const failed = (r: typeof run): boolean =>
     r !== null && 'conclusion' in r && (r.conclusion === 'failure' || r.conclusion === 'timed_out');
   // T16533: a failed run refuses for good, so it is asked anew: a used-up limit may be all that
   // kept the evidence from finding a later green run, and here it ends the sweep instead.
-  if (failed(run) && !standInOpen) run = await deps.mergeCiRun(root, sha, workflow, true);
+  if (failed(run) && !standInOpen && !outdated)
+    run = await deps.mergeCiRun(root, sha, workflow, true);
   const short = sha.slice(0, 12);
   if (run !== null && 'error' in run) {
     const missing =
@@ -1684,6 +1689,11 @@ async function mergeCiWait(
     if (standInOpen)
       return {
         reason: `${workflow} failed on merge commit ${short}${seen}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
+        reran: false,
+      };
+    if (outdated)
+      return {
+        reason: `${workflow} on merge commit ${short} failed${seen} just after its checks were read as pending; judged anew next sweep`,
         reran: false,
       };
     // T14299, T14434: a failed run is never rerun. Name the commands that
