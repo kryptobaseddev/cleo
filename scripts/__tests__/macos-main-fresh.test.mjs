@@ -158,16 +158,17 @@ describe('find', () => {
     const stopped = { ...at('cancelled', 'newer', 2), updatedAt: new Date().toISOString() };
     const answer = (...args) => JSON.stringify(args.includes('--branch') ? [running] : [stopped]);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const look = (gh) =>
+      find(tag, 'release', gh, (sha) => sha === 'release', undefined, Date.now() - 60_000);
     try {
-      await find(
-        tag,
-        'release',
-        answer,
-        (sha) => sha === 'release',
-        undefined,
-        Date.now() - 60_000,
-      );
+      expect(await look(answer)).toBe(0);
       expect(log.mock.calls.flat().join('\n')).toContain('gh run rerun 2 --failed');
+      // Only a hint: a failed read does not fail the release.
+      const offline = (...args) => {
+        if (!args.includes('--branch')) throw new Error('HTTP 502');
+        return answer(...args);
+      };
+      expect(await look(offline)).toBe(0);
     } finally {
       log.mockRestore();
     }

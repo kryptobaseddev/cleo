@@ -176,18 +176,24 @@ export async function find(
     }
   }
   console.log(`::notice::Full macOS suite: ${state}, ${runUrl(found?.databaseId)}`);
-  // After a green one release.yml waits for nothing and continues it (--resume).
-  if (since !== undefined && state !== 'green')
-    for (const r of allMacRuns(run))
-      if (stoppedSince(r, since) && r.databaseId !== found?.databaseId)
-        console.log(
-          `::warning::${runUrl(r.databaseId)} was stopped for this release and stays stopped, because it does not count for it. To continue it: gh run rerun ${r.databaseId} --failed`,
-        );
   if (process.env.GITHUB_OUTPUT)
     appendFileSync(
       process.env.GITHUB_OUTPUT,
       `run=${state === 'green' ? '' : found?.databaseId}\n`,
     );
+  // After a green one release.yml waits for nothing and continues it (--resume).
+  if (since !== undefined && state !== 'green') {
+    try {
+      for (const r of allMacRuns(run))
+        if (stoppedSince(r, since) && r.databaseId !== found?.databaseId)
+          console.log(
+            `::warning::${runUrl(r.databaseId)} was stopped for this release and stays stopped, because it does not count for it. To continue it: gh run rerun ${r.databaseId} --failed`,
+          );
+    } catch (err) {
+      // Only a hint: it must not fail a release.
+      console.log(`Could not look for stopped runs: ${String(err).slice(0, 200)}`);
+    }
+  }
   return 0;
 }
 
@@ -408,10 +414,16 @@ if (isMain(import.meta.url)) {
   const tag = process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : undefined;
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const release = process.env.GITHUB_RUN_ID;
-  const started = () =>
-    release
-      ? Date.parse(gh('run', 'view', release, '--json', 'startedAt', '--jq', '.startedAt'))
-      : undefined;
+  const started = () => {
+    if (!release) return undefined;
+    try {
+      return Date.parse(gh('run', 'view', release, '--json', 'startedAt', '--jq', '.startedAt'));
+    } catch (err) {
+      // Without it a stopped run is not continued; that must not fail a release.
+      console.log(`Could not read the start of this run: ${String(err).slice(0, 200)}`);
+      return undefined;
+    }
+  };
   if (flag === '--wait') process.exitCode = await wait(id);
   else if (flag === '--give-way') process.exitCode = await giveWay(release ?? id);
   else if (flag === '--after-release') process.exitCode = await afterRelease();
