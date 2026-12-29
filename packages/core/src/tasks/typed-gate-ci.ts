@@ -11,14 +11,15 @@
  * merge commit and that shard's own artifact records the file as `passed` with no
  * failed test and at least the gate's `minCount` passing tests. No artifact,
  * no record of the file, or a command that is not a plain vitest run of its
- * files proves nothing, and the gate keeps needing a run on the merged tree.
+ * files proves nothing, and the gate keeps needing a run on the merged tree;
+ * the waiting reason then says what was missing (T16394).
  *
  * @task T14484
  */
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, normalize } from 'node:path';
+import { isAbsolute, join, normalize } from 'node:path';
 import type { AcceptanceGate, Task } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import { isGitWorkTree } from '../git/work-tree.js';
@@ -44,6 +45,16 @@ export const TEST_RESULTS_ARTIFACT_PREFIX = 'test-timings-';
  */
 const NEUTRAL_FLAG = /^--(?:run|silent|color|no-color|reporter=\S+|outputFile(?:\.\w+)?=\S+)$/;
 
+/** The command form merged CI can prove. */
+const PROVABLE_FORM = '"pnpm [--filter <package> | --dir <dir>] exec vitest run <test files>"';
+
+/** Where a project's CI setup for typed gates is written down. */
+const CI_RESULTS_GUIDE =
+  'https://github.com/kryptobaseddev/cleo/blob/main/docs/guide/merge-runbook.md#let-ci-prove-typed-test-gates';
+
+/** What `gh run download` prints when the run holds no artifact of that name (never uploaded, or expired). */
+const NO_ARTIFACT = /no artifact matches|no valid artifacts found/i;
+
 /** The repo-relative test files a typed test gate runs, and the pnpm filter it names. */
 export interface TypedGateTestTarget {
   /** Test files, relative to the repository root (or the filtered package). */
@@ -54,7 +65,7 @@ export interface TypedGateTestTarget {
 
 /**
  * The test files of a typed `test` gate that is a plain vitest run of them:
- * `[pnpm [--filter <pkg>] [exec] | npx] vitest [run] <files…> [reporting flags]`.
+ * `[pnpm [--filter <pkg> | --dir <dir>] [exec] | npx] vitest [run] <files…> [reporting flags]`.
  *
  * @param gate - The typed gate.
  * @returns The files and filter, or null for any other command: not vitest, no
@@ -66,10 +77,32 @@ export interface TypedGateTestTarget {
  * ```
  */
 export function typedGateTestTarget(gate: AcceptanceGate): TypedGateTestTarget | null {
-  if (gate.kind !== 'test') return null;
+  const parsed = parseTestGate(gate);
+  return typeof parsed === 'string' ? null : parsed;
+}
+
+/**
+ * Why merged CI can never prove a hard typed `test` gate, whatever CI ran:
+ * the argument that prevents it and the form that works.
+ *
+ * @param gate - The typed gate.
+ * @returns The reason, or null when CI can prove the gate or never judges it
+ *   (another kind, an advisory gate, or one of another repository).
+ * @task T16394
+ */
+export function typedGateCiObstacle(gate: AcceptanceGate): string | null {
+  if (gate.kind !== 'test' || gate.advisory || gate.repo !== undefined) return null;
+  const parsed = gate.env === undefined ? parseTestGate(gate) : 'it sets "env"';
+  return typeof parsed === 'string' ? `${parsed}; CI can prove ${PROVABLE_FORM}` : null;
+}
+
+/** The files a typed test gate runs, or what in its command keeps CI from proving it. */
+function parseTestGate(gate: AcceptanceGate): TypedGateTestTarget | string {
+  if (gate.kind !== 'test') return 'it is not a test gate';
   const argv = [...gate.command.split(/\s+/), ...(gate.args ?? [])].filter(Boolean);
   let i = 0;
   let filter: string | undefined;
+  let dir: string | undefined;
   if (argv[i] === 'pnpm') {
     i++;
     for (;;) {
@@ -79,21 +112,31 @@ export function typedGateTestTarget(gate: AcceptanceGate): TypedGateTestTarget |
       } else if (argv[i]?.startsWith('--filter=')) {
         filter = argv[i]!.slice('--filter='.length);
         i++;
+      } else if ((argv[i] === '--dir' || argv[i] === '-C') && argv[i + 1]) {
+        dir = argv[i + 1];
+        i += 2;
+      } else if (argv[i]?.startsWith('--dir=')) {
+        dir = argv[i]!.slice('--dir='.length);
+        i++;
       } else break;
     }
     if (argv[i] === 'exec') i++;
   } else if (argv[i] === 'npx') i++;
-  if (argv[i] !== 'vitest') return null;
+  if (argv[i] !== 'vitest') return 'its command is not a vitest run of named test files';
+  if (dir !== undefined && (filter !== undefined || isAbsolute(dir)))
+    return filter === undefined ? 'its --dir is absolute' : 'it uses --dir with --filter';
   i++;
   if (argv[i] === 'run') i++;
   const rest = argv.slice(i);
-  if (rest.some((a) => (a.startsWith('-') ? !NEUTRAL_FLAG.test(a) : !TEST_FILE.test(a))))
-    return null;
-  const cwd = gate.cwd ?? '.';
+  const narrowing = rest.find((a) =>
+    a.startsWith('-') ? !NEUTRAL_FLAG.test(a) : !TEST_FILE.test(a),
+  );
+  if (narrowing !== undefined) return `its argument "${narrowing}" may narrow or change the run`;
+  const cwd = join(gate.cwd ?? '.', dir ?? '.');
   const files = rest
     .filter((a) => !a.startsWith('-'))
     .map((a) => normalize(join(cwd, a)).replace(/^\.\//, ''));
-  if (files.length === 0) return null;
+  if (files.length === 0) return 'it names no test file';
   return { files, ...(filter ? { filter } : {}) };
 }
 
@@ -220,7 +263,7 @@ export interface TypedGateCiDeps {
 export interface TypedGateCiResult {
   /** Proof text by {@link typedGateProofKey} (task and requirement). */
   proven: Map<string, string>;
-  /** Why CI could not be read (a failed check query or artifact download); empty when it was. */
+  /** Why a hard typed gate was not proven: its command, the CI setup, or a failed read. */
   problems: string[];
 }
 
@@ -239,7 +282,7 @@ export interface TypedGateCiResult {
  * @param repoRoot - Repository work tree for `gh` and package names.
  * @param mergeSha - The merge commit the sweep judges.
  * @param deps - Injected GitHub readers.
- * @returns The proofs, empty when nothing is proven, and any read failure.
+ * @returns The proofs, empty when nothing is proven, and why each other gate was not.
  * @example
  * ```ts
  * const { proven } = await proveTypedGatesByCi(task, storeRoot, root, pr.mergeCommitSha);
@@ -254,39 +297,61 @@ export async function proveTypedGatesByCi(
 ): Promise<TypedGateCiResult> {
   const proven = new Map<string, string>();
   const problems: string[] = [];
+  const unproven = (why: string): number => problems.push(`typed gates not proven by CI: ${why}`);
   const open = (task.acceptance ?? []).flatMap((item, index) => {
     if (typeof item === 'string' || item.advisory) return [];
+    const obstacle = typedGateCiObstacle(item);
+    if (obstacle) unproven(`"${item.req ?? item.description}": ${obstacle}`);
     // Another evidence repository's checkout, or other env, is not what this repo's CI ran.
     if (item.repo !== undefined || (item.kind === 'test' && item.env !== undefined)) return [];
     const target = typedGateTestTarget(item);
     if (!target) return [];
     const base = target.filter ? packageDir(repoRoot, target.filter) : '';
-    if (base === null) return [];
+    if (base === null) {
+      unproven(`no package "${target.filter}" under packages/, crates/ or apps/`);
+      return [];
+    }
     const files = target.files.map((f) => (base ? `${base}/${f}` : f));
     return [{ index, gate: item, files }];
   });
   if (open.length === 0) return { proven, problems };
   const jobs = readCiChecks(storeRoot).jobs?.tests;
   const globs = jobs === undefined ? [] : Array.isArray(jobs) ? jobs : jobs.push;
-  if (globs.length === 0) return { proven, problems };
+  if (globs.length === 0) {
+    unproven(
+      `evidence.ciChecks.jobs.tests in .cleo/project-context.json names no test job (${CI_RESULTS_GUIDE})`,
+    );
+    return { proven, problems };
+  }
   const fetched = await (deps.fetchChecks ?? defaultFetchChecks)(mergeSha, repoRoot);
   if (!fetched.ok) {
-    problems.push(`typed gates not proven by CI: ${fetched.reason}`);
+    unproven(fetched.reason);
     return { proven, problems };
   }
   const green: CommitCheck[] = globs
     .flatMap((glob) => matchingJobRuns(glob, fetched.checks))
     .filter((c) => c.headSha === mergeSha && c.conclusion === 'success' && c.runId !== undefined);
+  if (green.length === 0)
+    unproven(`no green job matches ${globs.join(', ')} on ${mergeSha.slice(0, 12)}`);
   const results: { job: string; files: CiTestResults }[] = [];
   for (const runId of [...new Set(green.map((c) => c.runId!))]) {
     const got = await (deps.fetchTestResults ?? defaultFetchTestResults)(runId, repoRoot);
-    if (!got.ok) {
-      problems.push(
-        `typed gates not proven by CI: downloading run ${runId}'s test results failed (${got.reason})`,
-      );
+    if (!got.ok && !NO_ARTIFACT.test(got.reason)) {
+      unproven(`downloading run ${runId}'s test results failed (${got.reason})`);
       continue;
     }
-    for (const artifact of got.artifacts) {
+    const artifacts = got.ok ? got.artifacts : [];
+    if (artifacts.length === 0)
+      unproven(
+        `run ${runId} has no per-file test results; add the CI step that uploads test-timings.json ` +
+          `as artifact test-timings-<os>-<node>-<shard> (${CI_RESULTS_GUIDE})`,
+      );
+    else if (!artifacts.some((a) => green.some((c) => c.runId === runId && uploadedBy(a.name, c))))
+      unproven(
+        `no green test job of run ${runId} is named for artifact ${artifacts[0]!.name}; the job name ` +
+          `must end in "(<os>, shard <n>)" (${CI_RESULTS_GUIDE})`,
+      );
+    for (const artifact of artifacts) {
       // Only the artifact of a shard whose own job succeeded counts.
       const job = green.find((c) => c.runId === runId && uploadedBy(artifact.name, c));
       if (job) results.push({ job: job.name, files: artifact.results });
@@ -304,6 +369,11 @@ export async function proveTypedGatesByCi(
     });
     if (hits.every((h) => h !== null))
       proven.set(typedGateProofKey(task.id, gate, index), hits.join('; '));
+    else if (results.length > 0)
+      unproven(
+        `no green test job recorded ${files.filter((_, i) => hits[i] === null).join(', ')} as passed ` +
+          `with at least ${min} passing test${min === 1 ? '' : 's'}`,
+      );
   }
   return { proven, problems };
 }

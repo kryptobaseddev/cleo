@@ -133,6 +133,63 @@ larger plan or larger runners (both paid) help.
   no task lines, malformed lines or missing verdicts closes nothing, and its
   receipt says why.
 
+### Let CI prove typed test gates
+
+With `evidence.ciSatisfies` on, the sweep accepts a typed `test` gate when the
+merge commit's own CI recorded its test files as passed, so nobody runs them
+again. This works in any project whose CI uploads per-file results. In this
+repository `ci.yml` does it. Elsewhere add three things:
+
+1. In the test job, write vitest's JSON report, convert it and upload it. The
+   artifact is named `test-timings-<os>-<node>-<shard>` and holds
+   `test-timings.json`: `{"results": {"<path from the repository root>":
+   {"status": "passed", "passed": 3, "failed": 0}}}`.
+
+   ```yaml
+   - run: pnpm -r exec vitest run --reporter=default --reporter=json --outputFile.json=vitest-results.json
+   - name: Per-file test results
+     shell: node {0}
+     run: |
+       const fs = require('node:fs'), path = require('node:path'), results = {};
+       for (const f of fs.globSync('{apps,packages}/*/vitest-results.json'))
+         for (const t of JSON.parse(fs.readFileSync(f, 'utf8')).testResults) {
+           const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+           results[path.relative('', t.name)] = { status: t.status, passed: n('passed'), failed: n('failed') };
+         }
+       fs.writeFileSync('test-timings.json', JSON.stringify({ results }));
+   - uses: actions/upload-artifact@v4
+     with:
+       name: test-timings-ubuntu-latest-24-1
+       path: test-timings.json
+       retention-days: 30
+   ```
+
+   The workflow must run on every push to `main`, because only the run on the
+   merge commit counts.
+2. End the job's name in `(<os>, shard <n>)`, for example
+   `Tests (ubuntu-latest, shard 1)`: that is how the sweep knows which job
+   uploaded the artifact, and that it was green. If the test job is a required
+   check whose name must stay, add a job that only passes after it:
+
+   ```yaml
+   test-results:
+     name: "Tests: results (ubuntu-latest, shard 1)"
+     needs: test
+     runs-on: ubuntu-latest
+     steps:
+       - run: echo "tests passed"
+   ```
+3. Name the jobs in `.cleo/project-context.json`. A pattern such as `Tests*`
+   covers both jobs and still matches commits from before the change:
+   `{"evidence": {"ciSatisfies": true, "ciChecks": {"jobs": {"tests": ["Tests*"]}}}}`.
+
+The gate must run whole files: `pnpm [--filter <package> | --dir <dir>] exec
+vitest run <test files>`. CI cannot prove a gate with `-t`, `--config`,
+`--project`, a line filter (`a.test.ts:12`) or `env`; `cleo req add` and
+`cleo req replace` warn about one. A commit merged before the step existed has
+no results, so its gates need one run with the command the sweep prints. When a
+gate is not proven, the waiting reason names what is missing.
+
 ---
 
 ## The bump-PR opens with zero checks (T12094 — fixed)

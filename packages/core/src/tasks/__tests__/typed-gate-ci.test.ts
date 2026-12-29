@@ -10,6 +10,7 @@ import {
   type CiTestResultsArtifact,
   proveTypedGatesByCi,
   readTestResultsArtifacts,
+  typedGateCiObstacle,
   typedGateTestTarget,
 } from '../typed-gate-ci.js';
 
@@ -69,6 +70,33 @@ describe('typed test gate proven by merged CI (T14484)', () => {
     ).toEqual({
       files: ['a.test.ts'],
     });
+    for (const dir of [['--dir', 'apps/api'], ['-C', 'apps/api'], ['--dir=apps/api']])
+      expect(
+        typedGateTestTarget(
+          gate('x', { args: [...dir, 'exec', 'vitest', 'run', 'test/a.test.ts'] }),
+        ),
+      ).toEqual({ files: ['apps/api/test/a.test.ts'] });
+  });
+
+  it('names the argument that keeps CI from proving a gate, and the form that works (T16394)', () => {
+    const run = (...args: string[]) => typedGateCiObstacle(gate('x', { args }));
+    const vitest = ['exec', 'vitest', 'run'];
+    expect(run(...vitest, 'a.test.ts')).toBeNull();
+    expect(run(...vitest, 'a.test.ts', '-t', 'one')).toBe(
+      'its argument "-t" may narrow or change the run; CI can prove ' +
+        '"pnpm [--filter <package> | --dir <dir>] exec vitest run <test files>"',
+    );
+    expect(run(...vitest, 'a.test.ts:12')).toContain('its argument "a.test.ts:12"');
+    expect(run(...vitest)).toContain('it names no test file');
+    expect(run('test')).toContain('not a vitest run of named test files');
+    expect(run('--dir', '/abs', ...vitest, 'a.test.ts')).toContain('its --dir is absolute');
+    expect(run('--dir', 'x', '--filter', 'y', ...vitest, 'a.test.ts')).toContain(
+      '--dir with --filter',
+    );
+    expect(typedGateCiObstacle(gate('a.test.ts', { env: { FOO: 'bar' } }))).toContain('"env"');
+    // Never judged by this repository's CI, so nothing to report.
+    expect(typedGateCiObstacle(gate('a.test.ts:1', { advisory: true }))).toBeNull();
+    expect(typedGateCiObstacle(gate('a.test.ts:1', { repo: 'other' }))).toBeNull();
   });
 
   it('refuses a command that is not a plain vitest run of its files', () => {
@@ -156,14 +184,22 @@ describe('typed test gate proven by merged CI (T14484)', () => {
     // b has no record from a real job, c is advisory, d has too few passing tests,
     // e failed, g passed only in a failed shard. Keyed by task and requirement.
     expect(asked).toEqual([1]);
-    expect(problems).toEqual([]);
+    const missing = (file: string, min = '1 passing test') =>
+      `typed gates not proven by CI: no green test job recorded packages/cleo/src/${file}.test.ts as passed with at least ${min}`;
+    expect(problems).toEqual([
+      expect.stringContaining('"ENV-1": it sets "env"; CI can prove'),
+      missing('b'),
+      missing('d', '10 passing tests'),
+      missing('e'),
+      missing('g'),
+    ]);
     expect([...proven.keys()]).toEqual(['T1#A-1', 'T1#F-1']);
     expect(proven.get('T1#A-1')).toBe(
       'packages/cleo/src/a.test.ts: 6 passing in "Unit Tests (ubuntu-latest, shard 1)" on aaaaaaaaaaaa',
     );
   });
 
-  it('proves nothing when the run has no results artifact, and reports a failed download', async () => {
+  it('proves nothing when the run has no results artifact, names the CI step, and reports a failed download', async () => {
     const checks = async () => ({
       ok: true as const,
       checks: [job(1, 'Unit Tests (ubuntu-latest, shard 1)')],
@@ -175,7 +211,47 @@ describe('typed test gate proven by merged CI (T14484)', () => {
       SHA,
       { fetchChecks: checks, fetchTestResults: async () => ({ ok: true, artifacts: [] }) },
     );
-    expect(none).toEqual({ proven: new Map(), problems: [] });
+    expect(none.proven.size).toBe(0);
+    expect(none.problems).toEqual([
+      expect.stringMatching(
+        /run 1 has no per-file test results; add the CI step .* artifact test-timings-<os>-<node>-<shard> \(https:.*merge-runbook\.md#let-ci-prove-typed-test-gates\)$/,
+      ),
+    ]);
+    // gh fails the download when nothing matches; that is the same missing step, not a read failure.
+    const unmatched = await proveTypedGatesByCi(
+      { id: 'T1', acceptance: [gate('a.test.ts')] },
+      store,
+      root,
+      SHA,
+      {
+        fetchChecks: checks,
+        fetchTestResults: async () => ({
+          ok: false,
+          reason: 'no artifact matches any of the names or patterns provided',
+        }),
+      },
+    );
+    expect(unmatched).toEqual(none);
+    // A job without the "(<os>, shard <n>)" ending owns no artifact.
+    const misnamed = await proveTypedGatesByCi(
+      { id: 'T1', acceptance: [gate('a.test.ts')] },
+      store,
+      root,
+      SHA,
+      {
+        fetchChecks: async () => ({ ok: true, checks: [job(1, 'Unit Tests')] }),
+        fetchTestResults: async () => ({
+          ok: true,
+          artifacts: [
+            { name: 'test-timings-ubuntu-latest-24-1', results: { 'a.test.ts': pass(1) } },
+          ],
+        }),
+      },
+    );
+    expect(misnamed.proven.size).toBe(0);
+    expect(misnamed.problems).toEqual([
+      expect.stringContaining('the job name must end in "(<os>, shard <n>)"'),
+    ]);
     const failed = await proveTypedGatesByCi(
       { id: 'T1', acceptance: [gate('a.test.ts')] },
       store,
@@ -223,6 +299,11 @@ describe('typed test gate proven by merged CI (T14484)', () => {
       },
     );
     expect(proven.proven.size).toBe(0);
+    expect(proven.problems).toEqual([
+      expect.stringContaining(
+        'evidence.ciChecks.jobs.tests in .cleo/project-context.json names no',
+      ),
+    ]);
   });
 
   it('a closed sweep outcome reports advisory gates left without a pass', () => {
