@@ -3598,7 +3598,10 @@ async function warnUndoBudget(
   const { undo } = await readStoreSyncStream(db, t.scope, t.streamId, t.dbPath);
   const message = undoText.describeUndoBudget(
     refused !== null && undo.waiting
-      ? { ...undo, waiting: { ...undo.waiting, reason: `this sync did not go through: ${refused}` } }
+      ? {
+          ...undo,
+          waiting: { ...undo.waiting, reason: `this sync did not go through: ${refused}` },
+        }
       : undo,
   );
   if (message !== null) {
