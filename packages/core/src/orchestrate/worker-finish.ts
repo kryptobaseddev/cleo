@@ -8,12 +8,15 @@
  *
  * Safe to run twice: the second call finds nothing left. A process is signalled only
  * when it is the worker this task spawned (it started within a minute of the time
- * recorded for it, so a reused pid is left alone; a group whose leader is gone has no
- * such time and is only reported), is not the caller, one of its ancestors, the caller's
- * own process group or its CLEO session (a worker that completes its own task ends by
- * itself, after it has stored its report), and is not recorded by another task's lease (another lane's or
- * another task's session is never touched). Only the worker's own group is signalled:
- * a group is recorded only when the worker leads it.
+ * recorded for it, so a reused pid is left alone), is not the caller, one of its ancestors,
+ * the caller's own process group or its CLEO session (a worker that completes its own task ends
+ * by itself, after it has stored its report), and is not recorded by another task's lease
+ * (another lane's or another task's session is never touched). Only the worker's own group is
+ * signalled: a group is recorded only when the worker leads it.
+ *
+ * What a worker that is gone left in its group is ended too. The system gives the number of a
+ * group to no new process while the group has members, so only a group that died out can have been
+ * replaced by another: every member must have started between the worker's start and its end.
  *
  * Two ends are put off, with the record and the leases left as they are: when `ps` cannot say
  * what a process is, and when a live worker has not stored its final report yet. The second
@@ -25,6 +28,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { boundedExecOptions } from '@cleocode/paths';
 import { getLogger } from '../logger.js';
 import { liveAgentLeases, releaseAgentLease } from '../resources/agent-lease.js';
 import { isSafeSignalTarget, killProcessGroup, ownProcessGroup } from '../resources/safe-signal.js';
@@ -55,7 +59,7 @@ function inScope(
 
 /** What the cleanup touches; tests inject fakes. */
 export interface EndWorkerDeps {
-  /** Worker records of the project that have not stopped. */
+  /** The task's worker records; one with `stoppedAt` has ended and may have left processes. */
   readonly runningWorkers: (
     projectRoot: string,
     taskId: string,
@@ -65,6 +69,7 @@ export interface EndWorkerDeps {
       pid: number | null;
       pgid: number | null;
       startedAt: string;
+      stoppedAt?: string | null;
       sessionId?: string | null;
       /** The stored record; without one the end is never put off. */
       recordId?: string;
@@ -95,6 +100,13 @@ export interface EndWorkerDeps {
   readonly otherTaskProcesses: (projectRoot: string, scope: LeaseScope) => ReadonlySet<number>;
   /** Whether any process is still in the group (a group outlives its exited leader). */
   readonly groupAlive: (pgid: number) => boolean;
+  /**
+   * Every process in the group and when it started (epoch ms, null when `ps` gave no time), or
+   * `unknown` when `ps` fails.
+   */
+  readonly groupMembers: (
+    pgid: number,
+  ) => ReadonlyArray<{ pid: number; startedMs: number | null }> | 'unknown';
   /** The caller's own process group. */
   readonly callerPgid: () => number | null;
   /** The CLEO session the caller runs as. */
@@ -133,7 +145,7 @@ export interface EndWorkerResult {
   readonly signalled: number[];
   /**
    * Worker processes left running: the caller itself or an ancestor, or a group whose recorded
-   * leader is gone, so nothing proves that it is still the worker's.
+   * leader is gone and whose members are not all proven to be the worker's.
    */
   readonly leftRunning: number[];
   /**
@@ -186,16 +198,17 @@ const realDeps = (): EndWorkerDeps => ({
   runningWorkers: async (projectRoot, taskId) => {
     const { listWorkerRecords } = await import('./worker-records.js');
     return (await listWorkerRecords(projectRoot))
-      .filter((r) => r.taskId === taskId && r.stoppedAt === null)
-      .map(({ recordId, instanceId, pid, pgid, startedAt, sessionId, result, endDueAt }) => ({
-        instanceId,
-        pid,
-        pgid,
-        startedAt,
-        sessionId,
-        recordId,
-        reported: result?.source === 'report',
-        ...(endDueAt ? { endDueAt } : {}),
+      .filter((r) => r.taskId === taskId)
+      .map((r) => ({
+        instanceId: r.instanceId,
+        pid: r.pid,
+        pgid: r.pgid,
+        startedAt: r.startedAt,
+        stoppedAt: r.stoppedAt,
+        sessionId: r.sessionId,
+        recordId: r.recordId,
+        reported: r.result?.source === 'report',
+        ...(r.endDueAt ? { endDueAt: r.endDueAt } : {}),
       }));
   },
   putOffEnd: async (projectRoot, taskId, recordId, dueAt) => {
@@ -244,6 +257,23 @@ const realDeps = (): EndWorkerDeps => ({
       return true;
     } catch (err) {
       return (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  },
+  groupMembers: (pgid) => {
+    try {
+      const table = execFileSync(
+        'ps',
+        ['-A', '-o', 'pid=,pgid=,etime='],
+        boundedExecOptions({ encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }),
+      );
+      return table.split('\n').flatMap((line) => {
+        const [pid, group, etime] = line.trim().split(/\s+/);
+        if (Number(group) !== pgid) return [];
+        const ms = elapsedMs(etime ?? '');
+        return [{ pid: Number(pid), startedMs: ms === null ? null : Date.now() - ms }];
+      });
+    } catch {
+      return 'unknown';
     }
   },
   releaseLeases: (projectRoot, scope) => {
@@ -347,6 +377,32 @@ async function endWorker(
   /** Sessions of the workers whose end is put off. */
   const waiting = new Set<string>();
 
+  /** Whether every process in a group without its leader is what the worker left there. */
+  const provenLeftovers = (
+    pgid: number,
+    startedMs: number,
+    endedMs: number,
+  ): 'yes' | 'no' | 'unknown' => {
+    const leader = deps.processStartMs(pgid);
+    const members = deps.groupMembers(pgid);
+    if (leader === 'unknown' || members === 'unknown' || callerPgid === null) return 'unknown';
+    if (leader !== null || pgid === callerPgid || others.has(pgid) || members.length === 0)
+      return 'no';
+    const callers = members.map(({ pid }) => deps.isCallerOrAncestor(pid));
+    if (callers.includes(true)) return 'no';
+    if (callers.includes('unknown')) return 'unknown';
+    return members.every(
+      (m) =>
+        !others.has(m.pid) &&
+        m.startedMs !== null &&
+        m.startedMs >= startedMs - WORKER_START_TOLERANCE_MS &&
+        // `ps` counts whole seconds, so a start can read up to one second late.
+        m.startedMs <= endedMs + 1000,
+    )
+      ? 'yes'
+      : 'no';
+  };
+
   /**
    * Signal one recorded worker process when every ownership check holds.
    * Returns true when its record stays open: that worker is the caller, which still has its report
@@ -358,6 +414,7 @@ async function endWorker(
     recordedMs: number,
     sessionId: string | null | undefined,
     waitForReport = false,
+    endedMs = deps.now(),
   ): boolean => {
     // Its harness may run commands outside its process tree; the session still names it.
     const own = Boolean(sessionId) && sessionId === callerSession;
@@ -368,6 +425,10 @@ async function endWorker(
     const ancestry = [pid ?? target, ...(pgid !== null ? [pgid] : [])].map((id) =>
       started === null || started === 'unknown' ? false : deps.isCallerOrAncestor(id),
     );
+    if (own && started === 'unknown') {
+      leftRunning.push(target);
+      return true;
+    }
     const unsure = !own && !ancestry.includes(true) && ancestry.includes('unknown');
     if (started === 'unknown' || unsure) {
       // No answer is no proof that it ended, nor whose it is.
@@ -379,8 +440,14 @@ async function endWorker(
       Number.isFinite(recordedMs) &&
       Math.abs(started - recordedMs) <= WORKER_START_TOLERANCE_MS;
     if (!ours) {
-      // A later process may have led a group of the same number: without a start time, no proof.
-      if (started === null && pgid !== null && deps.groupAlive(pgid)) leftRunning.push(target);
+      if (started !== null || pgid === null || !deps.groupAlive(pgid)) return own;
+      const proof = own ? 'no' : provenLeftovers(pgid, recordedMs, endedMs);
+      if (proof === 'unknown') {
+        putOff.push({ target, reason: 'unknown' });
+        return true;
+      }
+      if (proof === 'yes' && (dryRun || deps.signal(-pgid, 'SIGTERM'))) signalled.push(target);
+      else leftRunning.push(target);
       return own;
     }
     if (others.has(target) || (pid !== null && others.has(pid))) return own;
@@ -402,6 +469,14 @@ async function endWorker(
 
   if (recordsOfTask !== null) {
     for (const w of await deps.runningWorkers(root, recordsOfTask)) {
+      if (w.stoppedAt) {
+        // Its process is gone; what it left in its group is not, until the task is finished.
+        if (w.pgid !== null && deps.processStartMs(w.pid ?? w.pgid) === null) {
+          const end = Date.parse(w.stoppedAt);
+          endProcess(w.pid, w.pgid, Date.parse(w.startedAt), w.sessionId, false, end);
+        }
+        continue;
+      }
       // A worker that closes its own task still runs. Its record stays open for its report, and
       // its exit closes it.
       const due = w.endDueAt;
