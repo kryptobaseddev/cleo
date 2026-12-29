@@ -11,7 +11,7 @@ import type { SearchBrainCompactResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { respellQuery } from '../brain-search.js';
-import { memoryFind } from '../engine-compat.js';
+import { memoryFind, memoryObserve } from '../engine-compat.js';
 
 vi.mock('../brain-search.js', async (original) => {
   const actual = await original<typeof import('../brain-search.js')>();
@@ -44,11 +44,17 @@ async function brain() {
   return getBrainAccessor(env.tempDir);
 }
 
-/** Save a project observation; `hidden` holds what keeps it out of recall. */
+/** Save a project observation; `hidden` holds what can keep it out of a search. */
 async function observe(
   id: string,
   title: string,
-  hidden: { invalidAt?: string; qualityScore?: number } = {},
+  hidden: {
+    invalidAt?: string;
+    qualityScore?: number;
+    agent?: string;
+    createdAt?: string;
+    peerId?: string;
+  } = {},
 ) {
   await (await brain()).addObservation({
     id,
@@ -77,13 +83,83 @@ describe('memory find with a misspelled word (T16467)', () => {
     const cases = [
       ['ledgr', 'O-books', [{ word: 'ledgr', used: 'ledger' }]],
       ['Legder', 'O-books', [{ word: 'legder', used: 'ledger' }]],
-      ['checkpont flush', 'O-disk', [{ word: 'checkpont', used: 'checkpoint' }]],
+      [
+        'checkpont flsh',
+        'O-disk',
+        [
+          { word: 'checkpont', used: 'checkpoint' },
+          { word: 'flsh', used: 'flush' },
+        ],
+      ],
     ] as const;
     for (const [query, id, searchedInstead] of cases) {
       const data = await find(query);
       expect(data.results, query).toMatchObject([{ id }]);
       expect(data.searchedInstead, query).toEqual(searchedInstead);
+      // The entry holds none of the words that were asked for.
+      expect(data.wordsCovered, query).toEqual({ best: 0, of: searchedInstead.length });
     }
+  });
+
+  it('takes words from the main brain, but not from its retired entries', async () => {
+    await observe('O-books', 'The ledger closes at noon');
+    const saved = await memoryObserve(
+      { title: 'Operations', text: 'The vestibule is sealed.', scope: 'global' },
+      env.tempDir,
+    );
+    expect(saved.success).toBe(true);
+    const data = await find('vestibuel');
+    expect(data.results).toMatchObject([{ title: 'Operations', scope: 'global' }]);
+    expect(data.searchedInstead).toEqual([{ word: 'vestibuel', used: 'vestibule' }]);
+
+    const { globalNativeDb } = await import('../global-brain.js');
+    (await globalNativeDb()).exec(
+      "UPDATE main.brain_observations SET invalid_at = '2026-01-02 00:00:00'",
+    );
+    expect(await respellQuery(env.tempDir, 'vestibuel', {})).toBeNull();
+    expect((await find('vestibuel')).results).toEqual([]);
+  });
+
+  it('uses no word that stands only outside the filters of the search', async () => {
+    await observe('O-books', 'The ledger closes at noon', {
+      agent: 'alpha',
+      createdAt: '2026-03-05 10:00:00',
+      peerId: 'north',
+    });
+    const inside = [
+      {},
+      { agent: 'alpha' },
+      { dateStart: '2026-03-05', dateEnd: '2026-03-06' },
+      { tables: ['observations'] },
+    ];
+    for (const filter of inside)
+      expect((await find('ledgr', filter)).searchedInstead, JSON.stringify(filter)).toEqual([
+        { word: 'ledgr', used: 'ledger' },
+      ]);
+    const outside = [
+      { agent: 'beta' },
+      { dateStart: '2026-03-06' },
+      { dateEnd: '2026-03-05 09:00:00' },
+      { tables: ['decisions'] },
+      { tables: ['docs'] },
+      { lessons: true },
+    ];
+    for (const filter of outside) {
+      expect(await respellQuery(env.tempDir, 'ledgr', filter), JSON.stringify(filter)).toBeNull();
+      expect(JSON.stringify(await find('ledgr', filter))).not.toContain('ledger');
+    }
+    expect(await respellQuery(env.tempDir, 'ledgr', { peerId: 'north' })).not.toBeNull();
+    expect(await respellQuery(env.tempDir, 'ledgr', { peerId: 'south' })).toBeNull();
+  });
+
+  it('leaves long questions and long words alone', async () => {
+    const long = 'abcdefghijklmnopqrstuvwxyzabcdefg';
+    await observe('O-books', `The ledger ${long}`);
+    const others = 'aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii';
+    await find('ledger');
+    expect(await respellQuery(env.tempDir, `ledgr ${others}`, {})).not.toBeNull();
+    expect(await respellQuery(env.tempDir, `ledgr ${others} jjjj`, {})).toBeNull();
+    expect(await respellQuery(env.tempDir, `${long.slice(0, -1)}x`, {})).toBeNull();
   });
 
   it('replaces nothing when only exact words are asked for', async () => {
@@ -119,48 +195,77 @@ describe('memory find with a misspelled word (T16467)', () => {
     }
   });
 
-  it('leaves the frozen questions that find something as they were', async () => {
-    const set = new URL('../../../../../scripts/bench/memory-evidence.json', import.meta.url);
+  it('gives the frozen questions the hits they had before, in the same order', async () => {
+    const read = (path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
     const {
       entries,
       questions,
     }: {
-      entries: { id: string; type: string; title: string; text: string }[];
-      questions: { query: string }[];
-    } = JSON.parse(readFileSync(set, 'utf8'));
+      entries: {
+        id: string;
+        type: string;
+        title: string;
+        text: string;
+        days_old: number;
+        peer?: string;
+      }[];
+      questions: { id: string; query: string }[];
+    } = read('../../../../../scripts/bench/memory-evidence.json');
+    // Recorded with this store and these options on ba14cd5829, the code before T16467.
+    const before: Record<string, string[]> = read('./fixtures/memory-find-frozen-hits.json');
     const accessor = await brain();
-    for (const { id, type, title, text } of entries) {
+    const now = Date.now();
+    for (const { id, type, title, text, days_old, peer = 'global' } of entries) {
+      const at = new Date(now - days_old * 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
+      const row = { id, peerId: peer, qualityScore: 0.7 };
       if (type === 'decision')
         await accessor.addDecision({
-          id,
+          ...row,
           type: 'technical',
           confidence: 'high',
           confirmationState: 'accepted',
           decision: title,
           rationale: text,
+          createdAt: at,
         });
       else if (type === 'pattern')
-        await accessor.addPattern({ id, type: 'workflow', pattern: title, context: text });
+        await accessor.addPattern({
+          ...row,
+          type: 'workflow',
+          pattern: title,
+          context: text,
+          extractedAt: at,
+        });
       else if (type === 'learning')
-        await accessor.addLearning({ id, insight: title, source: text, confidence: 0.8 });
+        await accessor.addLearning({
+          ...row,
+          insight: title,
+          source: text,
+          confidence: 0.8,
+          createdAt: at,
+        });
       else
         await accessor.addObservation({
-          id,
-          type: 'discovery',
+          ...row,
+          type: type === 'lesson' || type === 'bugfix' ? type : 'discovery',
           title,
           narrative: text,
           sourceType: 'manual',
+          createdAt: at,
         });
     }
-    let found = 0;
-    for (const { query } of questions) {
+    for (const { id, query } of questions) {
       vi.mocked(respellQuery).mockClear();
-      const data = await find(query);
-      if (data.searchedInstead || !data.results.length) continue;
-      found++;
-      // Its hits are those of the one search it had before: no second try is prepared.
-      expect(respellQuery, query).not.toHaveBeenCalled();
+      const data = await find(query, {
+        allowIncomplete: true,
+        tables: ['decisions', 'patterns', 'learnings', 'observations', 'docs'],
+      });
+      expect(
+        data.results.map((hit) => hit.id),
+        query,
+      ).toEqual(before[id]);
+      // A question that finds something pays nothing for the second try.
+      if (data.results.length) expect(respellQuery, query).not.toHaveBeenCalled();
     }
-    expect(found).toBeGreaterThan(30);
   });
 });

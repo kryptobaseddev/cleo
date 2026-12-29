@@ -1124,15 +1124,16 @@ export async function memoryFind(
   // The empty answer stands when the words cannot be read.
   const other = await respellQuery(root, params.query, params).catch(() => null);
   if (!other) return first;
-  const second = await findOnce({ ...params, query: other.query }, root);
+  const second = await findOnce({ ...params, query: other.query }, root, params.query);
   if (!second.success || !second.data.results.length) return first;
   return { success: true, data: { searchedInstead: other.replaced, ...second.data } };
 }
 
-/** One search of {@link memoryFind}, for the words as they are given. */
+/** One search of {@link memoryFind}. `wordsCovered` counts the words of `asked`, the user's own. */
 async function findOnce(
   params: Parameters<typeof memoryFind>[0],
   projectRoot?: string,
+  asked = params.query,
 ): Promise<EngineResult<SearchBrainCompactResult>> {
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
@@ -1188,7 +1189,7 @@ async function findOnce(
       return {
         success: true,
         data: {
-          ...(await wordEvidence(root, params.query, result.results)),
+          ...(await wordEvidence(root, asked, result.results)),
           ...result,
           results: params.compact ? compactFindHits(result.results) : result.results,
           ...(unavailable.size
@@ -1333,7 +1334,7 @@ async function findOnce(
         projectHits.length * 50,
       );
     }
-    const evidence = await wordEvidence(root, params.query, result.results);
+    const evidence = await wordEvidence(root, asked, result.results);
     // Compact hits retain ranked docs but never carry attachments. Resolving
     // discarded attachments also emits a warning for every legacy document.
     if (params.compact) {

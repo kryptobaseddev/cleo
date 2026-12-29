@@ -9,6 +9,7 @@
  */
 
 import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
+import type { SearchBrainCompactParams } from '@cleocode/contracts';
 import type { LearningDetail, PatternDetail } from '@cleocode/contracts/memory';
 import { pushWarning } from '@cleocode/lafs';
 import { getBrainAccessor } from '../store/memory-accessor.js';
@@ -20,6 +21,7 @@ import type {
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
 import { camelRow, typedAll } from '../store/typed-query.js';
+import { ISO_UTC_SQL_FORMAT, isoBound } from './brain-dates.js';
 import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
@@ -588,26 +590,36 @@ function learningTags(tags: string | null): string[] {
 /** How alike a stored word must be to stand in for a misspelled one: one wrong letter in five. */
 const RESPELL_MIN_SCORE = 0.8;
 
-/** With more unknown words than this a question is about something else, and slow to respell. */
-const RESPELL_MAX_WORDS = 5;
+/**
+ * What one second try may cost: a longer question or word is left as it is, and only
+ * this many stored words of each index are looked at, in alphabetical order.
+ */
+const RESPELL_LIMITS = { words: 10, letters: 32, storedWords: 100_000 } as const;
+
+/** The filters of the search that found nothing. */
+type RespellOptions = Pick<
+  SearchBrainCompactParams,
+  'includeHistory' | 'agent' | 'dateStart' | 'dateEnd' | 'peerId' | 'includeGlobal'
+> & { tables?: readonly string[]; lessons?: boolean };
 
 /**
  * Replace each word of a query that no memory holds by the nearest word that one does
- * (T16467). For a search that found nothing: it reads the word lists of the full-text
- * indexes. Those also list the words of retired and hidden rows, so a word counts only
- * when a row that recall may show holds it. Words under four letters, question framing
- * and anything written with a digit, such as a task id, stay as they are.
+ * (T16467). For a search that found nothing. The words come from the full-text indexes
+ * of the project and from the main brain's entries. An index also lists the words of
+ * hidden rows, so a word counts only when a row that this very search may show holds
+ * it. Words under four letters, question framing and anything written with a digit, such as a
+ * task id, stay as they are.
  *
  * @param projectRoot - Project root, after a search has opened its brain.
  * @param query - The query that found nothing.
- * @param options - The tables and history setting of that search.
+ * @param options - The filters of that search.
  * @returns The query to ask instead and what it replaces, or null when nothing is near.
  * @task T16467
  */
 export async function respellQuery(
   projectRoot: string,
   query: string,
-  options: { tables?: readonly string[]; includeHistory?: boolean },
+  options: RespellOptions,
 ): Promise<{ query: string; replaced: Array<{ word: string; used: string }> } | null> {
   const letters = /[\p{L}\p{M}]+/gu;
   const asked = new Set(
@@ -615,44 +627,88 @@ export async function respellQuery(
       .split(/\s+/)
       .filter((part) => !/\p{N}/u.test(part))
       .flatMap((part) => part.toLowerCase().match(letters) ?? [])
-      .filter((word) => word.length >= 4 && !isQuestionFiller(word)),
+      .filter(
+        (word) =>
+          word.length >= 4 && word.length <= RESPELL_LIMITS.letters && !isQuestionFiller(word),
+      ),
   );
+  if (!asked.size || asked.size > RESPELL_LIMITS.words) return null;
   const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
   const db = getBrainNativeDb(projectRoot);
-  if (!db || !asked.size) return null;
+  if (!db) return null;
+  const { agent, lessons, includeHistory } = options;
+  const dateStart = isoBound(options.dateStart);
+  const dateEnd = isoBound(options.dateEnd);
   const tables = (['decisions', 'patterns', 'learnings', 'observations'] as const).filter(
-    (table) => options.tables?.includes(table) ?? true,
+    (table) =>
+      (options.tables?.includes(table) ?? true) &&
+      (table === 'observations' || (agent === undefined && !lessons)),
   );
-  /** How many rows that recall may show match the expression. */
+  /** How many project rows that the search may show match the expression. */
   const shown = (match: string) =>
     tables.reduce((sum, table) => {
+      const peer = buildPeerClause('t', options.peerId, options.includeGlobal ?? true);
+      const column = table === 'patterns' ? 't.extracted_at' : 't.created_at';
+      const date = `COALESCE(strftime('${ISO_UTC_SQL_FORMAT}', ${column}), ${column})`;
+      const filters: Array<[clause: string, value: string | undefined]> = [
+        [' AND t.agent = ?', agent],
+        [` AND ${date} >= ?`, dateStart || undefined],
+        [` AND ${date} <= ?`, dateEnd || undefined],
+      ];
+      const set = filters.flatMap(([clause, value]) =>
+        value === undefined ? [] : [{ clause, value }],
+      );
       const row = db
         .prepare(
           `SELECT count(*) AS n FROM main.brain_${table}_fts fts
            JOIN main.brain_${table} t ON t.rowid = fts.rowid
            WHERE brain_${table}_fts MATCH ? AND (t.quality_score IS NULL OR t.quality_score >= ?)
-           ${memoryEligibilityClause(table, 't', options.includeHistory)}${autoRowExclusionClause(table, 't')}`,
+           ${memoryEligibilityClause(table, 't', includeHistory)}${autoRowExclusionClause(table, 't')}
+           ${lessons ? "AND t.type = 'lesson'" : ''}${peer.clause}${set.map(({ clause }) => clause).join('')}`,
         )
-        .get(match, QUALITY_SCORE_THRESHOLD);
+        .get(match, QUALITY_SCORE_THRESHOLD, ...peer.params, ...set.map(({ value }) => value));
       return sum + Number(row?.n);
     }, 0);
-  const unknown = [...asked].filter((word) => !shown(`"${word}"*`));
-  if (!unknown.length || unknown.length > RESPELL_MAX_WORDS) return null;
+  // A search with one of these filters, or for documents only, does not read the main brain.
+  const projectOnly =
+    !tables.length || agent !== undefined || dateStart || dateEnd || options.peerId;
+  const global = projectOnly
+    ? new Map<string, number>()
+    : await import('./global-brain.js')
+        .then(({ readGlobalWords }) => readGlobalWords({ ...options, tables }))
+        .catch(() => new Map<string, number>());
+  const globalWords = [...global.keys()];
+  const unknown = [...asked].filter(
+    (word) => !shown(`"${word}"*`) && !globalWords.some((held) => held.includes(word)),
+  );
+  if (!unknown.length) return null;
 
-  const stored = new Set<string>();
+  // Words whose lengths differ by more than this cannot be alike enough.
+  const lengths = unknown.map((word) => word.length);
+  const shortest = Math.max(4, Math.ceil(Math.min(...lengths) * RESPELL_MIN_SCORE));
+  const longest = Math.floor(Math.max(...lengths) / RESPELL_MIN_SCORE);
+  const stored = new Set(globalWords);
   for (const table of tables) {
     // A temporary view of the index: it writes nothing to the store.
     db.exec(
       `CREATE VIRTUAL TABLE temp.brain_words USING fts5vocab(main, brain_${table}_fts, 'row')`,
     );
     try {
-      for (const { term } of db.prepare('SELECT term FROM temp.brain_words').all())
-        if (typeof term === 'string' && /^[\p{L}\p{M}]{4,}$/u.test(term)) stored.add(term);
+      const terms = db
+        .prepare(
+          `SELECT term FROM (SELECT term FROM temp.brain_words LIMIT ?)
+           WHERE length(term) BETWEEN ? AND ?`,
+        )
+        .all(RESPELL_LIMITS.storedWords, shortest, longest);
+      for (const { term } of terms) if (typeof term === 'string') stored.add(term);
     } finally {
       db.exec('DROP TABLE temp.brain_words');
     }
   }
-  if (!stored.size) return null;
+  const candidates = [...stored].filter(
+    (term) => term.length >= shortest && term.length <= longest && /^[\p{L}\p{M}]{4,}$/u.test(term),
+  );
+  if (!candidates.length) return null;
 
   const { similarityScore } = await import('../docs/slug-similarity.js');
   const used = new Map<string, string>();
@@ -664,16 +720,24 @@ export async function respellQuery(
         (_, i) => word.slice(0, i) + word.charAt(i + 1) + word.charAt(i) + word.slice(i + 2),
       ),
     );
-    const near = [...stored]
+    const [near] = candidates
+      .filter(
+        ({ length }) =>
+          Math.min(length, word.length) >= Math.max(length, word.length) * RESPELL_MIN_SCORE,
+      )
       .map((term) => ({
         term,
         score: swapped.has(term) ? RESPELL_MIN_SCORE : similarityScore(word, term),
       }))
       .filter(({ score }) => score >= RESPELL_MIN_SCORE)
-      .map((candidate) => ({ ...candidate, rows: shown(`"${candidate.term}"`) }))
+      .map(({ term, score }) => ({
+        term,
+        score,
+        rows: shown(`"${term}"`) + (global.get(term) ?? 0),
+      }))
       .filter(({ rows }) => rows > 0)
       .sort((a, b) => b.score - a.score || b.rows - a.rows);
-    if (near[0]) used.set(word, near[0].term);
+    if (near) used.set(word, near.term);
   }
   if (!used.size) return null;
   return {

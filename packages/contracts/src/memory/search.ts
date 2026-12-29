@@ -193,6 +193,9 @@ export interface SearchBrainCompactResult {
   /**
    * `memory find` only: the question found nothing as it was written, so these words
    * were replaced by the nearest stored ones and the hits answer that (T16467).
+   * `wordsCovered` still counts the words as they were asked. Looked at are the first
+   * 100,000 words of each project index and the start (4,000 characters) of the 2,000
+   * newest main-brain entries; questions of more than ten such words are left alone.
    */
   searchedInstead?: Array<{ word: string; used: string }>;
   /** Ordered compact hits (best match first). */
