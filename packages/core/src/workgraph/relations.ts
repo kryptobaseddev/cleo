@@ -147,6 +147,7 @@ function directionWhere(
     case 'both':
       return { clause: `(${sourceColumn} = ? OR ${targetColumn} = ?)`, params: [0, 0] };
     default:
+      // @sync-invariant none:input-shape reject an invalid query direction before reading any edges
       throw new Error(`Unsupported WorkGraph edge direction: ${String(direction)}`);
   }
 }
