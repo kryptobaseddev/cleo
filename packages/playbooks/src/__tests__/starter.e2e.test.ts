@@ -22,6 +22,7 @@ import { dirname, resolve } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { PlaybookDefinition } from '@cleocode/contracts';
+import { storedApprovalToken } from '@cleocode/core/store/schema/schema-utils.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { approveGate } from '../approval.js';
 import { parsePlaybook } from '../parser.js';
@@ -457,7 +458,7 @@ describe('T934: starter playbooks — E2E against stubbed dispatcher', () => {
       expect(approvals).toHaveLength(1);
       expect(approvals[0]?.status).toBe('pending');
       expect(approvals[0]?.nodeId).toBe('approval');
-      expect(approvals[0]?.token).toBe(result.approvalToken);
+      expect(approvals[0]?.token).toBe(storedApprovalToken(result.approvalToken ?? ''));
 
       const run = getPlaybookRun(db, result.runId);
       expect(run?.status).toBe('paused');
@@ -482,7 +483,7 @@ describe('T934: starter playbooks — E2E against stubbed dispatcher', () => {
       }
 
       // HITL approves.
-      approveGate(db, first.approvalToken, 'keaton@cleo', 'ship it');
+      approveGate(db, first.approvalToken, 'keaton@cleo', 'ship it', 't934-test-secret');
 
       const second = await resumePlaybook({
         db,

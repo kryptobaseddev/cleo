@@ -33,12 +33,15 @@ export {
   E_APPROVAL_ALREADY_CONSUMED,
   E_APPROVAL_ALREADY_DECIDED,
   E_APPROVAL_NOT_FOUND,
+  E_APPROVAL_NOT_LOCAL,
   E_APPROVAL_RESUME_TRACE,
   E_APPROVAL_TOKEN_LEGACY,
   generateResumeToken,
   getPendingApprovals,
   getPlaybookSecret,
+  isApprovedHere,
   rejectGate,
+  revealApprovalToken,
 } from './approval.js';
 // PSYCHE E4 migration tool (T1261) — STRICT cutover validator + migrator
 export {

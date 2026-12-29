@@ -2638,7 +2638,7 @@ export interface FileStateKeyRule {
  * - `tasks_row_identity_meta`: the uid recipe the rows were derived with, the
  *   "uids have left the device" marker and the canonical-timestamp rewrite
  *   marker describe the rows, and so does the audit-secret scrub marker
- *   (`audit_secret_scrub_v1`, T13864: the rows it vouches for are the file's);
+ *   (`audit_secret_scrub_v2`, T13864: the rows it vouches for are the file's);
  *   the local rename records (`renamed_from:*`) are this store's history.
  * - `_sync_meta`: the sync-schema ledger (`schema:<folder>`) describes which
  *   sync tables the file has, and the suspect marks (`suspect:<table>`) name
@@ -2665,19 +2665,19 @@ export const FILE_STATE_KEYS: Readonly<
     tasks_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
     brain_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
     tasks_row_identity_meta: {
-      exact: ['row_identity_recipe', 'row_identity_synced', 'audit_secret_scrub_v1'],
+      exact: ['row_identity_recipe', 'row_identity_synced', 'audit_secret_scrub_v2'],
       prefixes: ['timestamp_canon_'],
       createIfAbsent: false,
     },
     _sync_meta: {
-      exact: ['audit_secret_scrub_v1'],
+      exact: ['audit_secret_scrub_v2'],
       prefixes: ['schema:', 'suspect:'],
       createIfAbsent: true,
     },
   },
   global: {
     _sync_meta: {
-      exact: ['audit_secret_scrub_v1'],
+      exact: ['audit_secret_scrub_v2'],
       prefixes: ['schema:', 'suspect:'],
       createIfAbsent: true,
     },

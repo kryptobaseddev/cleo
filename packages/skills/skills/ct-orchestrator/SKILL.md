@@ -31,7 +31,7 @@ The owner can reject a pending legacy gate to clear it. An approval is consumed
 atomically by one resume; a replay, including after a crash, refuses with
 `E_APPROVAL_ALREADY_CONSUMED`. An omitted caller source never grants owner authority.
 An old pending `resume:...` audit trace can be cleared by the owner using
-`cleo orchestrate reject <resumeToken> --reason "clear resume trace"`;
+`cleo orchestrate reject <approvalId> --reason "clear resume trace"`;
 it cannot approve or resume execution. New traces are already resolved.
 
 When a signing broker is active (`CLEO_SIGNING_BROKER_SOCKET`, in-process

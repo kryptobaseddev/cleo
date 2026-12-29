@@ -7,6 +7,9 @@
  * device, with the same per-column transforms the column and the sync apply
  * path use ({@link COLUMN_TRANSFORMS}).
  *
+ * It also replaces each playbook approval token by its hash (T16404), in the
+ * rows and in the undo images a rewind would write back.
+ *
  * - Local only: runs with the capture and side-effect triggers suspended, so
  *   no change is captured and peers never receive an op the `audit.immutable`
  *   merge rule would refuse (design note `t13857-audit-secret-scrub-design`).
@@ -25,7 +28,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { COLUMN_TRANSFORMS } from '../schema/schema-utils.js';
+import { COLUMN_TRANSFORMS, storedApprovalToken } from '../schema/schema-utils.js';
 import { withImmediateTransaction } from './clock-store.js';
 import {
   AUDIT_SCRUB_MARKER,
@@ -46,6 +49,49 @@ const q = (id: string): string => `"${id.replaceAll('"', '""')}"`;
 function columnsOf(db: DatabaseSync, table: string): Set<string> {
   const info = db.prepare(`PRAGMA main.table_info(${q(table)})`).all() as Array<{ name: string }>;
   return new Set(info.map((c) => c.name));
+}
+
+/** Replace every approval token by its stored form; how many rows of the table changed. */
+function hashApprovalTokens(db: DatabaseSync): number {
+  const table = 'tasks_playbook_approvals';
+  if (!hasTable(db, table)) return 0;
+  const update = db.prepare(`UPDATE ${table} SET token = ? WHERE rowid = ?`);
+  let changed = 0;
+  for (const { rid, token } of db
+    .prepare(`SELECT rowid AS rid, token FROM ${table}`)
+    .all() as Array<{ rid: number; token: string }>) {
+    const stored = storedApprovalToken(token);
+    if (stored === token) continue;
+    update.run(stored, rid);
+    changed++;
+  }
+  for (const [journal, column] of [
+    ['_sync_undo', 'before_full'],
+    ['_sync_undo', 'after_full'],
+    ['_sync_row_undo', 'values_json'],
+  ] as const) {
+    if (!hasTable(db, journal) || !columnsOf(db, journal).has(column)) continue;
+    const images = db
+      .prepare(
+        `SELECT DISTINCT ${column} AS img FROM ${journal}
+         WHERE tbl = ? AND json_valid(${column}) AND json_type(${column}, '$.token') = 'text'`,
+      )
+      .all(table) as Array<{ img: string }>;
+    const rewrite = db.prepare(
+      `UPDATE ${journal} SET ${column} = ? WHERE tbl = ? AND ${column} = ?`,
+    );
+    for (const { img } of images) {
+      const values = JSON.parse(img) as { token: string };
+      // `_sync_undo` holds the SQL literal, `_sync_row_undo` the value.
+      const literal = /^'(.*)'$/s.exec(values.token)?.[1];
+      const token =
+        literal === undefined
+          ? storedApprovalToken(values.token)
+          : `'${storedApprovalToken(literal.replaceAll("''", "'"))}'`;
+      if (token !== values.token) rewrite.run(JSON.stringify({ ...values, token }), table, img);
+    }
+  }
+  return changed;
 }
 
 /**
@@ -89,6 +135,8 @@ export function scrubAuditSecrets(db: DatabaseSync): AuditScrubReport {
           }
         }
       }
+      const tokens = hashApprovalTokens(db);
+      if (tokens > 0) rewritten['tasks_playbook_approvals.token'] = tokens;
     });
     if (markerTable === '_sync_meta') {
       db.prepare('INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?)').run(

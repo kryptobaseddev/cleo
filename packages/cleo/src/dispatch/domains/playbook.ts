@@ -70,6 +70,7 @@ import {
   PlaybookParseError,
   parsePlaybook,
   resumePlaybook,
+  revealApprovalToken,
 } from '@cleocode/playbooks';
 import {
   defineTypedHandler,
@@ -785,10 +786,7 @@ const _playbookTypedHandler = defineTypedHandler<PlaybookOps>('playbook', {
       return lafsError('E_NOT_FOUND', `playbook run ${runId} not found`, 'resume');
     }
 
-    // The approval token lookup doubles as the "gate still pending?" guard.
-    // Locate the most recent approval row for this run via the token stored
-    // on the run's most recent approval; fall back to re-loading by runId
-    // when no approval has been issued yet.
+    // The run's gates, without the receipts of earlier resumes.
     const approvals = loadApprovalsForRun(db, runId).filter(
       (approval) => !approval.token.startsWith('resume:'),
     );
@@ -854,7 +852,7 @@ const _playbookTypedHandler = defineTypedHandler<PlaybookOps>('playbook', {
       const opts: Parameters<typeof resumePlaybook>[0] = {
         db,
         playbook: parsed.definition,
-        approvalToken: latest.token,
+        approvalId: latest.approvalId,
         dispatcher,
       };
       if (deterministicRunner !== undefined) opts.deterministicRunner = deterministicRunner;
@@ -1041,6 +1039,26 @@ export async function acquirePlaybookDb(): Promise<_DatabaseSyncType> {
 export async function listPendingApprovalsForDispatch(): Promise<PlaybookApproval[]> {
   const db = await acquireDb();
   return getPendingApprovals(db);
+}
+
+/**
+ * Pending gates as the owner sees them: each with its token where this computer
+ * asked for it, and without one otherwise (T16404).
+ *
+ * @internal
+ */
+export async function withApprovalTokensForDispatch(
+  pending: readonly PlaybookApproval[],
+): Promise<Array<Omit<PlaybookApproval, 'token'> & { token?: string }>> {
+  const db = await acquireDb();
+  return pending.map(({ token: stored, ...approval }) => {
+    const token = revealApprovalToken(
+      db,
+      { ...approval, token: stored },
+      __playbookRuntimeOverrides.approvalSecret,
+    );
+    return token === null ? approval : { ...approval, token };
+  });
 }
 
 /**

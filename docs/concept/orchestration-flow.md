@@ -179,7 +179,7 @@ is removed (T14311).
 | `agent_registry_skills`, `agent_registry_capabilities` | global `cleo.db` | The skill and capability catalogs |
 | `agent_registry_agent_skills`, `agent_registry_agent_capabilities` | global `cleo.db` | Junction tables linking each agent to its skills and capabilities |
 | `tasks_playbook_runs` | project `cleo.db` | One row per playbook run: current node, bindings, iteration counts, status |
-| `tasks_playbook_approvals` | project `cleo.db` | One row per approval gate: HMAC token, status, approver, reason |
+| `tasks_playbook_approvals` | project `cleo.db` | One row per approval gate: hash of the HMAC token, status, approver, reason |
 
 Schemas: `packages/core/src/store/schema/cleo-global/agent-registry.ts` and
 `packages/core/src/store/schema/cleo-project/runtime.ts`.

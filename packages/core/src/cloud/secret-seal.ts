@@ -25,6 +25,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CloudWarning, TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
 import { decryptGlobal, encryptGlobal } from '../crypto/credentials.js';
+import { storedApprovalToken } from '../store/schema/schema-utils.js';
 import { openedSecretKey } from '../store/sync/apply/applier.js';
 import { captureTableDef } from '../store/sync/capture.js';
 import { stagedWindows } from '../store/sync/inbox.js';
@@ -195,10 +196,14 @@ export async function prepareSecretOpens(
           }
           const key = { ...op.a, ...(op.k ?? {}) };
           const id = CREDENTIAL_IDS[op.t]?.[col]?.(key);
-          const local: LedgerWireValue =
+          let local: LedgerWireValue =
             id !== undefined
               ? await encryptGlobal(plaintext, id, { cleoHome: opts.cleoHome })
               : (JSON.parse(plaintext) as LedgerWireValue);
+          // An older build still sends the token itself (T16404).
+          if (op.t === 'tasks_playbook_approvals' && typeof local === 'string') {
+            local = storedApprovalToken(local);
+          }
           out.set(openedSecretKey(op.t, op.u, col, v), local);
         }
       }

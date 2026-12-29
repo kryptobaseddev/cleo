@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { storedApprovalToken } from '../schema/schema-utils.js';
 import { bindTasksDomain, closeDb } from '../sqlite.js';
 import { legacyStrands, syncSetTables } from '../sync/flags.js';
 import {
@@ -113,7 +114,7 @@ describe('playbook twin collapse (T12535)', () => {
       db
         .prepare("SELECT token FROM tasks_playbook_approvals WHERE approval_id = 'appr-carry'")
         .get(),
-    ).toEqual({ token: 'tok-carry' });
+    ).toEqual({ token: storedApprovalToken('tok-carry') });
     const archive = db
       .prepare('SELECT value FROM tasks_schema_meta WHERE key = ?')
       .get(PLAYBOOKS_ARCHIVE_KEY) as { value: string };

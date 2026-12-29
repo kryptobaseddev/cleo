@@ -22,7 +22,13 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '@cleocode/core/errors';
-import { assertCurrentApprovalToken, E_APPROVAL_ALREADY_CONSUMED } from './approval.js';
+import { storedApprovalToken } from '@cleocode/core/store/schema/schema-utils.js';
+import {
+  assertCurrentApprovalToken,
+  E_APPROVAL_ALREADY_CONSUMED,
+  findApprovalRow,
+  gateTokenHash,
+} from './approval.js';
 
 // ---------------------------------------------------------------------------
 // Row shapes (snake_case — mirror of SQLite PRAGMA table_info output)
@@ -349,7 +355,7 @@ export function deletePlaybookRun(db: DatabaseSync, runId: string): boolean {
 
 /**
  * Inserts a new approval record with a freshly generated UUID, pending unless auto-passed,
- * and the caller-supplied opaque token. Returns the hydrated
+ * and the hash of the caller-supplied opaque token (T16404). Returns the hydrated
  * {@link PlaybookApproval} so callers see the server-defaulted `requested_at`.
  */
 export function createPlaybookApproval(
@@ -367,7 +373,7 @@ export function createPlaybookApproval(
     approvalId,
     input.runId,
     input.nodeId,
-    input.token,
+    storedApprovalToken(input.token),
     autoPassed ? 'approved' : 'pending',
     autoPassed,
   );
@@ -381,17 +387,23 @@ export function createPlaybookApproval(
   return rowToPlaybookApproval(row);
 }
 
+/** Fetches an approval by its id. Returns `null` if no row matches. */
+export function getPlaybookApproval(db: DatabaseSync, approvalId: string): PlaybookApproval | null {
+  const row = db
+    .prepare('SELECT * FROM tasks_playbook_approvals WHERE approval_id = ?')
+    .get(approvalId) as PlaybookApprovalRow | undefined;
+  return row ? rowToPlaybookApproval(row) : null;
+}
+
 /**
- * Fetches an approval by its opaque token. Returns `null` if no row matches.
- * The token column carries a UNIQUE constraint so at most one row is returned.
+ * Fetches an approval by its opaque token, never by the stored hash. Returns
+ * `null` if no row matches. An old gate or a receipt also answers to its id.
  */
 export function getPlaybookApprovalByToken(
   db: DatabaseSync,
   token: string,
 ): PlaybookApproval | null {
-  const row = db.prepare('SELECT * FROM tasks_playbook_approvals WHERE token = ?').get(token) as
-    | PlaybookApprovalRow
-    | undefined;
+  const row = findApprovalRow(db, token) as unknown as PlaybookApprovalRow | undefined;
   return row ? rowToPlaybookApproval(row) : null;
 }
 
@@ -400,21 +412,21 @@ export function getPlaybookApprovalByToken(
  * A durable receipt also refuses retries after a crash or an older timestamped trace.
  *
  * @param db - Open playbook store, outside another transaction.
- * @param token - Current-version token of the approved, currently paused gate.
+ * @param approvalId - The approved, currently paused gate.
  * @throws A {@link CleoError} when the gate is consumed or is no longer resumable.
  * @remarks A committed receipt is retained even if later execution fails.
  * @example
  * ```typescript
- * consumePlaybookApproval(db, approval.token);
+ * consumePlaybookApproval(db, approval.approvalId);
  * ```
  * @internal
  */
-export function consumePlaybookApproval(db: DatabaseSync, token: string): void {
+export function consumePlaybookApproval(db: DatabaseSync, approvalId: string): void {
   db.exec('BEGIN IMMEDIATE');
   try {
-    const approval = getPlaybookApprovalByToken(db, token);
+    const approval = getPlaybookApproval(db, approvalId);
     const run = approval ? getPlaybookRun(db, approval.runId) : null;
-    const receiptToken = `resume:${token}`;
+    const receiptToken = approval ? `resume:${gateTokenHash(approval)}` : '';
     if (
       approval?.status !== 'approved' ||
       run?.status !== 'paused' ||
@@ -470,7 +482,7 @@ export function updatePlaybookApproval(
   }
   if ('token' in patch && patch.token !== undefined) {
     sets.push('token = ?');
-    values.push(patch.token);
+    values.push(storedApprovalToken(patch.token));
   }
   if ('approvedAt' in patch) {
     sets.push('approved_at = ?');

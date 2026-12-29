@@ -35,9 +35,11 @@ import { dispatchMeta } from './_meta.js';
 import { routeByParam } from './_routing.js';
 import { lazyOperation } from './lazy.js';
 import {
+  __playbookRuntimeOverrides,
   acquirePlaybookDb,
   listPendingApprovalsForDispatch,
   lookupApprovalByTokenForDispatch,
+  withApprovalTokensForDispatch,
 } from './playbook.js';
 
 // CORE operations load on first call (T13126): a command loads its own
@@ -1730,10 +1732,12 @@ async function handlePendingApprovals(
 ): Promise<DispatchResponse> {
   try {
     const pending = await listPendingApprovalsForDispatch();
-    let approvals = pending.map(({ token: _token, ...approval }) => approval);
+    let approvals: Awaited<ReturnType<typeof withApprovalTokensForDispatch>> = pending.map(
+      ({ token: _token, ...approval }) => approval,
+    );
     try {
       await requireOwnerAuthority(getProjectRoot(), undefined, source);
-      approvals = pending;
+      approvals = await withApprovalTokensForDispatch(pending);
     } catch (error) {
       if (
         !(error instanceof CleoError) ||
@@ -1790,9 +1794,12 @@ async function handleApproveGate(
         startTime,
       );
 
-    const { approveGate, assertCurrentApprovalToken } = await import('@cleocode/playbooks');
+    const { approveGate, assertCurrentApprovalToken, isApprovedHere } = await import(
+      '@cleocode/playbooks'
+    );
+    const secret = __playbookRuntimeOverrides.approvalSecret;
     assertCurrentApprovalToken(existing.token);
-    if (existing.status === 'approved') {
+    if (isApprovedHere(existing, secret)) {
       return {
         meta: dispatchMeta('mutate', 'orchestrate', 'approve', startTime),
         success: true,
@@ -1810,7 +1817,7 @@ async function handleApproveGate(
       );
 
     const db = await acquirePlaybookDb();
-    const updated = approveGate(db, resumeToken, approver, reason);
+    const updated = approveGate(db, resumeToken, approver, reason, secret);
     return {
       meta: dispatchMeta('mutate', 'orchestrate', 'approve', startTime),
       success: true,

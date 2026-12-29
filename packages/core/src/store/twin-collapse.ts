@@ -228,7 +228,7 @@ import {
 import { blobFileForRow, pinBlob, restoreBlob } from './blob-keep.js';
 import { planMigrationSnapshot, writeMigrationSnapshot } from './pre-repair-snapshot.js';
 import { DRAINED_TWINS } from './row-identity-registry.js';
-import { transformColumnValue } from './schema/schema-utils.js';
+import { storedApprovalToken, transformColumnValue } from './schema/schema-utils.js';
 import { schemaObjectExists, schemaObjectSql } from './sqlite-native.js';
 import { withSuspectAccounting } from './sync/structural.js';
 
@@ -2424,11 +2424,18 @@ function playbookSides(
 ): { cols: string[]; bare: Map<string, CarriedRow>; twin: Map<string, CarriedRow> } | null {
   const cols = sharedColumns(db, t.bare, t.twin);
   if (!cols.includes(t.key)) return null;
-  return {
-    cols,
-    bare: carriedRowsOf(db, 'main', t.bare, cols, [t.key]),
-    twin: carriedRowsOf(db, 'main', t.twin, cols, [t.key]),
+  const rowsOf = (table: string): Map<string, CarriedRow> => {
+    const rows = carriedRowsOf(db, 'main', table, cols, [t.key]);
+    // The twin holds a token's hash, never the token (T16404).
+    if (cols.includes('token')) {
+      for (const [id, { values }] of rows) {
+        const hashed = { ...values, token: storedApprovalToken(String(values['token'])) };
+        rows.set(id, { json: rowJson(hashed, cols), values: hashed });
+      }
+    }
+    return rows;
   };
+  return { cols, bare: rowsOf(t.bare), twin: rowsOf(t.twin) };
 }
 
 function playbookHashes(db: DatabaseSync): Record<string, string> {

@@ -58,7 +58,9 @@ import {
   ROW_IDENTITY_RECIPE,
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
+import { storedApprovalToken } from '../../schema/schema-utils.js';
 import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
+import { scrubAuditSecrets } from '../audit-scrub.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
@@ -83,6 +85,7 @@ import { reconcileCopy } from '../reconcile-copy.js';
 import { planRepair } from '../repair.js';
 import { activeReplica, ensureProjectReplica } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
+import { AUDIT_SCRUB_MARKER } from '../schema.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 
@@ -636,15 +639,15 @@ describe('project stickies and playbook approvals reach a second device (T12535)
        INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash, started_at)
          VALUES ('run-1', 'rcasd', 'hash-1', '2026-10-14 17:42:00');
        INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
-         VALUES ('appr-1', 'run-1', 'gate', 'tok-1', '2026-10-14 17:42:01');`,
+         VALUES ('appr-1', 'run-1', 'gate', '${storedApprovalToken('tok-1')}', '2026-10-14 17:42:01');`,
     );
-    // The resume token travels sealed (phase A, as `cloud sync` runs it).
+    // The hash of the resume token travels sealed (phase A, as `cloud sync` runs it).
     const secretKey = secretValuesKey(randomBytes(32));
     await push(a, stream, await prepareSecretSeals(a.db, 'project', secretKey));
     await pull(b, stream, () => prepareSecretOpens(b.db, 'project', STREAM, secretKey));
     expect(
       b.db.prepare("SELECT token FROM tasks_playbook_approvals WHERE approval_id = 'appr-1'").get(),
-    ).toEqual({ token: 'tok-1' });
+    ).toEqual({ token: storedApprovalToken('tok-1') });
     for (const t of TABLES)
       expect(b.db.prepare(`SELECT count(*) AS n FROM "${t}"`).get(), t).toEqual({ n: 1 });
     expect(pick(contentChecksums(b.db))).toEqual(pick(contentChecksums(a.db)));
@@ -672,6 +675,40 @@ describe('project stickies and playbook approvals reach a second device (T12535)
   });
 });
 
+describe('a playbook token an older build still holds or sends (T16404)', () => {
+  it('arrives as its hash and is in no row of either store', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const token = `v2:${'0a'.repeat(16)}`;
+    write(
+      a.db,
+      `INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash, started_at)
+         VALUES ('run-1', 'rcasd', 'hash-1', '2026-10-14 17:42:00');
+       INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
+         VALUES ('ap1', 'run-1', 'gate', '${token}', '2026-10-14 17:42:01');`,
+    );
+    const undo = (db: DatabaseSync) =>
+      JSON.stringify(db.prepare('SELECT before_full, after_full FROM _sync_undo').all());
+    const secretKey = secretValuesKey(randomBytes(32));
+    await push(a, stream, await prepareSecretSeals(a.db, 'project', secretKey));
+    await pull(b, stream, () => prepareSecretOpens(b.db, 'project', STREAM, secretKey));
+    const held = (db: DatabaseSync) =>
+      db.prepare("SELECT token FROM tasks_playbook_approvals WHERE approval_id = 'ap1'").get();
+    expect(held(b.db)).toEqual({ token: storedApprovalToken(token) });
+    expect(undo(b.db)).not.toContain(token);
+    expect(undo(a.db)).toContain(token);
+    // The upgrade of A hashes its row, and the undo image a rewind would write back.
+    a.db.prepare('DELETE FROM tasks_row_identity_meta WHERE key = ?').run(AUDIT_SCRUB_MARKER);
+    expect(scrubAuditSecrets(a.db)).toMatchObject({
+      status: 'done',
+      rewritten: { 'tasks_playbook_approvals.token': 1 },
+    });
+    expect(held(a.db)).toEqual(held(b.db));
+    expect(undo(a.db)).not.toContain(token);
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+});
+
 describe('a rewound delete of a sealed NOT NULL secret restores it (T12535)', () => {
   it('a run deleted on A while B adds an approval under it rebases on A without losing the token', async () => {
     const { a, b } = await twoDevices();
@@ -686,7 +723,7 @@ describe('a rewound delete of a sealed NOT NULL secret restores it (T12535)', ()
       `INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash, started_at)
          VALUES ('run-1', 'rcasd', 'hash-1', '2026-10-14 17:42:00');
        INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
-         VALUES ('ap1', 'run-1', 'gate', 'tok-1', '2026-10-14 17:42:01');`,
+         VALUES ('ap1', 'run-1', 'gate', '${storedApprovalToken('tok-1')}', '2026-10-14 17:42:01');`,
     );
     await pushSealed(a);
     await pullOpened(b);
@@ -699,7 +736,7 @@ describe('a rewound delete of a sealed NOT NULL secret restores it (T12535)', ()
     write(
       b.db,
       `INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
-         VALUES ('ap2', 'run-1', 'gate-2', 'tok-2', '2026-10-14 17:43:00');`,
+         VALUES ('ap2', 'run-1', 'gate-2', '${storedApprovalToken('tok-2')}', '2026-10-14 17:43:00');`,
     );
     await pushSealed(a);
     await pushSealed(b);
@@ -735,7 +772,7 @@ describe('a store moved through an unencrypted bundle keeps its unsent edits (T1
          INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash, started_at)
            VALUES ('run-1', 'rcasd', 'hash-1', '2026-10-14 17:42:00');
          INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
-           VALUES ('ap1', 'run-1', 'gate', 'tok-1', '2026-10-14 17:42:01');`,
+           VALUES ('ap1', 'run-1', 'gate', '${storedApprovalToken('tok-1')}', '2026-10-14 17:42:01');`,
       );
       await pushSealed(a);
       await pullOpened(b);
@@ -747,7 +784,7 @@ describe('a store moved through an unencrypted bundle keeps its unsent edits (T1
         `UPDATE brain_sticky_notes SET content = 'A-offline-edit' WHERE id = 'SN-100';
          INSERT INTO brain_sticky_notes (id, content, tags_json, created_at, updated_at)
            VALUES ('SN-200', 'A-offline-new', '[]', '2026-10-14 18:00:00', '2026-10-14 18:00:00');
-         UPDATE tasks_playbook_approvals SET status = 'approved', token = 'tok-1b' WHERE approval_id = 'ap1';`,
+         UPDATE tasks_playbook_approvals SET status = 'approved', token = '${storedApprovalToken('tok-1b')}' WHERE approval_id = 'ap1';`,
       );
       if (concurrent) {
         write(b.db, `UPDATE brain_sticky_notes SET content = 'B-edit-101' WHERE id = 'SN-101';`);
@@ -813,7 +850,7 @@ describe('a store moved through an unencrypted bundle keeps its unsent edits (T1
         b.db
           .prepare("SELECT status, token FROM tasks_playbook_approvals WHERE approval_id = 'ap1'")
           .get(),
-      ).toEqual({ status: 'approved', token: 'tok-1' });
+      ).toEqual({ status: 'approved', token: storedApprovalToken('tok-1') });
     });
 });
 

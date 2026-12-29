@@ -12,7 +12,8 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { storedApprovalToken } from '@cleocode/core/store/schema/schema-utils.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   approveGate,
   createApprovalGate,
@@ -21,9 +22,15 @@ import {
   generateResumeToken,
   getPendingApprovals,
   getPlaybookSecret,
+  isApprovedHere,
   rejectGate,
+  revealApprovalToken,
 } from '../approval.js';
-import { createPlaybookApproval } from '../state.js';
+import {
+  createPlaybookApproval,
+  getPlaybookApproval,
+  getPlaybookApprovalByToken,
+} from '../state.js';
 import { applyPlaybookTwinSchema } from './twin-schema.js';
 
 const _require = createRequire(import.meta.url);
@@ -104,13 +111,17 @@ describe('W4-16: Approval DB operations', () => {
   let db: DatabaseSync;
 
   beforeEach(() => {
+    vi.stubEnv('CLEO_PLAYBOOK_SECRET', 'test-secret');
     db = new DatabaseSync(':memory:');
     db.exec('PRAGMA foreign_keys=ON');
     applyPlaybookTwinSchema(db);
     seedRun(db, 'run-1');
   });
 
-  afterEach(() => db.close());
+  afterEach(() => {
+    db.close();
+    vi.unstubAllEnvs();
+  });
 
   it('createApprovalGate writes row with generated token and status=pending', () => {
     const approval = createApprovalGate(db, {
@@ -155,7 +166,7 @@ describe('W4-16: Approval DB operations', () => {
     const gate = createApprovalGate(db, {
       runId: 'run-1',
       nodeId: 'node-b',
-      bindings: { y: 'hello' },
+      bindings: {},
       secret: 'test-secret',
     });
     const updated = approveGate(db, gate.token, 'keaton@cleo', 'reviewed RCASD plan');
@@ -209,7 +220,7 @@ describe('W4-16: Approval DB operations', () => {
     });
     const legacyToken = 'a'.repeat(32);
     db.prepare('UPDATE tasks_playbook_approvals SET token = ? WHERE approval_id = ?').run(
-      legacyToken,
+      storedApprovalToken(legacyToken),
       gate.approvalId,
     );
     expect(() => approveGate(db, legacyToken, 'owner', 'reviewed')).toThrowError(
@@ -221,11 +232,12 @@ describe('W4-16: Approval DB operations', () => {
     expect(getPendingApprovals(db)).toEqual([
       expect.objectContaining({
         approvalId: gate.approvalId,
-        token: legacyToken,
+        token: storedApprovalToken(legacyToken),
         status: 'pending',
       }),
     ]);
-    expect(rejectGate(db, legacyToken, 'owner', 'clear legacy gate')).toMatchObject({
+    // Its token is shown nowhere any more: the approval id names it (T16404).
+    expect(rejectGate(db, gate.approvalId, 'owner', 'clear legacy gate')).toMatchObject({
       status: 'rejected',
     });
     expect(getPendingApprovals(db)).toEqual([]);
@@ -237,14 +249,14 @@ describe('W4-16: Approval DB operations', () => {
       nodeId: 'gate',
       token: 'resume:legacy-token:1234',
     });
-    expect(() => approveGate(db, trace.token, 'owner')).toThrowError(
+    expect(() => approveGate(db, 'resume:legacy-token:1234', 'owner')).toThrowError(
       expect.objectContaining({
         codeName: 'E_APPROVAL_RESUME_TRACE',
-        fix: expect.stringContaining('cleo orchestrate reject <resumeToken>'),
+        fix: expect.stringContaining('cleo orchestrate reject <approvalId>'),
       }),
     );
     expect(getPendingApprovals(db)).toHaveLength(1);
-    expect(rejectGate(db, trace.token, 'owner', 'clear resume trace')).toMatchObject({
+    expect(rejectGate(db, trace.approvalId, 'owner', 'clear resume trace')).toMatchObject({
       status: 'rejected',
       reason: 'clear resume trace',
     });
@@ -307,7 +319,7 @@ describe('W4-16: Approval DB operations', () => {
     const a = createApprovalGate(db, {
       runId: 'run-1',
       nodeId: 'node-x',
-      bindings: { a: 1 },
+      bindings: {},
       secret: 'test-secret',
     });
     const b = createApprovalGate(db, {
@@ -321,7 +333,7 @@ describe('W4-16: Approval DB operations', () => {
     // Query by token round-trips the same approvalId
     const lookup = db
       .prepare('SELECT approval_id FROM tasks_playbook_approvals WHERE token = ?')
-      .get(a.token) as { approval_id: string };
+      .get(storedApprovalToken(a.token)) as { approval_id: string };
     expect(lookup.approval_id).toBe(a.approvalId);
 
     approveGate(db, a.token, 'reviewer');
@@ -345,5 +357,36 @@ describe('W4-16: Approval DB operations', () => {
     expect('approver' in gate).toBe(false);
     expect('reason' in gate).toBe(false);
     expect('approvedAt' in gate).toBe(false);
+  });
+
+  it('the store holds the hash only, and the hash is no token (T16404)', () => {
+    const gate = createApprovalGate(db, { runId: 'run-1', nodeId: 'gate', bindings: {} });
+    const row = getPlaybookApproval(db, gate.approvalId);
+    expect(row?.token).toBe(storedApprovalToken(gate.token));
+    expect(row?.token).toMatch(/^v2-sha256:[0-9a-f]{64}$/);
+    for (const stored of [row?.token ?? '', gate.approvalId]) {
+      expect(getPlaybookApprovalByToken(db, stored)).toBeNull();
+      expect(() => approveGate(db, stored, 'x')).toThrowError(new RegExp(E_APPROVAL_NOT_FOUND));
+      expect(() => rejectGate(db, stored, 'x')).toThrowError(new RegExp(E_APPROVAL_NOT_FOUND));
+    }
+    approveGate(db, gate.token, 'owner');
+    const all = JSON.stringify(db.prepare('SELECT * FROM tasks_playbook_approvals').all());
+    expect(all).not.toContain(gate.token);
+    expect(all).not.toContain(gate.token.slice(3));
+  });
+
+  it('only the computer that asked can show the token or approve with it (T16404)', () => {
+    const gate = createApprovalGate(db, { runId: 'run-1', nodeId: 'gate', bindings: {} });
+    const stored = getPlaybookApproval(db, gate.approvalId);
+    if (stored === null) throw new Error('expected the gate');
+    expect(revealApprovalToken(db, stored)).toBe(gate.token);
+    expect(revealApprovalToken(db, stored, 'other-computer')).toBeNull();
+    expect(() => approveGate(db, gate.token, 'owner', undefined, 'other-computer')).toThrowError(
+      expect.objectContaining({ codeName: 'E_APPROVAL_NOT_LOCAL' }),
+    );
+    expect(getPendingApprovals(db)).toHaveLength(1);
+    const approved = approveGate(db, gate.token, 'owner');
+    expect(isApprovedHere(approved)).toBe(true);
+    expect(isApprovedHere(approved, 'other-computer')).toBe(false);
   });
 });

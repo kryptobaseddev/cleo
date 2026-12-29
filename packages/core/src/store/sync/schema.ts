@@ -79,8 +79,11 @@ export function hasTable(db: DatabaseSync, table: string): boolean {
 // pass checks it on every open, and the scrub module loads only when it is
 // absent (T13857).
 
-/** Marker key recording that the one-time audit secret scrub ran (T13857). */
-export const AUDIT_SCRUB_MARKER = 'audit_secret_scrub_v1';
+/**
+ * Marker key recording that the one-time secret scrub ran (T13857). `v2` also
+ * covers playbook approval tokens, so a store scrubbed by `v1` runs it again (T16404).
+ */
+export const AUDIT_SCRUB_MARKER = 'audit_secret_scrub_v2';
 
 /**
  * The local-only table holding {@link AUDIT_SCRUB_MARKER}:

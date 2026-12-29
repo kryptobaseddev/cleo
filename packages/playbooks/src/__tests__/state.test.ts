@@ -161,10 +161,10 @@ describe('W4-8: playbook state CRUD', () => {
           bindings: {},
           secret: 'unit-test-secret',
         });
-        approveGate(first, approval.token, 'owner');
-        consumePlaybookApproval(first, approval.token);
+        approveGate(first, approval.token, 'owner', undefined, 'unit-test-secret');
+        consumePlaybookApproval(first, approval.approvalId);
         expect(getPlaybookRun(second, run.runId)?.status).toBe('paused');
-        expect(() => consumePlaybookApproval(second, approval.token)).toThrowError(
+        expect(() => consumePlaybookApproval(second, approval.approvalId)).toThrowError(
           expect.objectContaining({ codeName: 'E_APPROVAL_ALREADY_CONSUMED' }),
         );
         expect(
@@ -205,7 +205,7 @@ describe('W4-8: playbook state CRUD', () => {
         autoPassed: true,
       });
       expect(trace).toMatchObject({ status: 'approved', autoPassed: true });
-      expect(getPlaybookApprovalByToken(db, trace.token)?.status).toBe('approved');
+      expect(getPlaybookApprovalByToken(db, 'resume:v2:token:1234')?.status).toBe('approved');
     });
 
     it('getPlaybookApprovalByToken finds approval by exact token', () => {
