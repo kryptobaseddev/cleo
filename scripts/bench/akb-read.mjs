@@ -43,8 +43,8 @@ const SIZES = [100, 1_000, 10_000];
 /** Fresh processes for each median. Odd, so that one of them is the median. */
 const SAMPLES = 5;
 const CALLS = 10;
-/** All of it, with some seconds left to clean up. */
-const MOST_MS = 530_000;
+/** All of it. Calls with commits at 10,000 memories need most of this, as each takes a digest. */
+const MOST_MS = 1_200_000;
 const ARMS = ['raw', 'ordinary', 'pinned'];
 const WORDS = 'queue cache index retry batch token parser writer reader ledger branch'.split(' ');
 const scope = { scope: 'project', projectId: 'synthetic-one' };
