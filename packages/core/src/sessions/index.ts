@@ -813,16 +813,16 @@ export async function gcSessions(
     return { orphaned: stale.map((s) => s.id), removed, locksReleased: [], dryRun: true };
   }
 
-  const { closed: orphaned, locksReleased } = await orphanSessionsAndReleaseLocks(
-    projectRoot,
-    stale,
-    now,
-  );
+  const {
+    closed: orphaned,
+    locksReleased,
+    unrecovered,
+  } = await orphanSessionsAndReleaseLocks(projectRoot, stale, now);
   for (const id of removed) {
     await accessor.removeSingleSession(id);
   }
 
-  return { orphaned, removed, locksReleased };
+  return { orphaned, removed, locksReleased, ...(unrecovered.length > 0 && { unrecovered }) };
 }
 
 /** Test seams and caller identity for {@link endStaleSessions}. */
@@ -854,7 +854,8 @@ export interface EndStaleSessionsOptions extends GcSessionsOptions {
  * A write that fails stops the batch: `failed` names that session, `ended`
  * lists the ones ended before it, and the backup is still requested. The note of
  * an end that was killed is recovered (`closeWithSavedNote`, T16281); one saved
- * moments ago keeps its session (`liveness-unknown`).
+ * moments ago keeps its session (`liveness-unknown`), and one that cannot be read or
+ * stored leaves it open and named in `unrecovered` while the batch goes on.
  *
  * @param projectRoot - Project root.
  * @param params - The age as given (`stale`), its length in ms, and `apply`.
@@ -931,6 +932,11 @@ export async function endStaleSessions(
       const recovery = await closeWithSavedNote(projectRoot, s, { now });
       if (recovery === 'kept') {
         excluded.push({ sessionId: s.id, reason: 'liveness-unknown' });
+        continue;
+      }
+      if (typeof recovery === 'object') {
+        const failure = { sessionId: s.id, message: recovery.failed };
+        result.unrecovered = [...(result.unrecovered ?? []), failure];
         continue;
       }
       if (recovery === 'none') await writeSession({ ...s, status: 'ended', endedAt });

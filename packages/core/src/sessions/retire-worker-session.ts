@@ -18,7 +18,7 @@
  * @task T14690
  */
 
-import type { Session } from '@cleocode/contracts';
+import type { Session, SessionGcResult } from '@cleocode/contracts';
 import type { WorkerRecord } from '../orchestrate/worker-records.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession } from '../store/session-store.js';
@@ -127,16 +127,22 @@ export function orcaCustodySettled(sessionId: string, records: readonly WorkerRe
  * @param sessions - Active sessions to orphan.
  * @param now - Clock of a sweep: a session whose end may still run is kept. Omit it when
  *   the process of each session is known to be gone.
- * @returns The sessions closed and the task ids whose worktree locks were released.
+ * @returns The sessions closed, the task ids whose worktree locks were released, and the
+ *   sessions left open because the note of their killed end could not be read or stored.
  */
 export async function orphanSessionsAndReleaseLocks(
   projectRoot: string,
   sessions: readonly Session[],
   now?: number,
-): Promise<{ closed: string[]; locksReleased: string[] }> {
+): Promise<{
+  closed: string[];
+  locksReleased: string[];
+  unrecovered: NonNullable<SessionGcResult['unrecovered']>;
+}> {
+  const unrecovered: NonNullable<SessionGcResult['unrecovered']> = [];
   const closed: string[] = [];
   const locksReleased: string[] = [];
-  if (sessions.length === 0) return { closed, locksReleased };
+  if (sessions.length === 0) return { closed, locksReleased, unrecovered };
   const accessor = await getTaskAccessor(projectRoot);
   const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
   // T14776 AC3: a lease that expired must not free a worktree that holds unsaved work.
@@ -147,13 +153,17 @@ export async function orphanSessionsAndReleaseLocks(
   for (const session of sessions) {
     const recovery = await closeWithSavedNote(projectRoot, session, { now });
     if (recovery === 'kept') continue;
+    if (typeof recovery === 'object') {
+      unrecovered.push({ sessionId: session.id, message: recovery.failed });
+      continue;
+    }
     if (recovery === 'none') {
       await accessor.upsertSingleSession({ ...session, status: 'orphaned', endedAt });
     }
     closed.push(session.id);
     locksReleased.push(...releaseSessionWorktreeLocks(projectRoot, session.id, { keepUnsaved }));
   }
-  return { closed, locksReleased };
+  return { closed, locksReleased, unrecovered };
 }
 
 /**

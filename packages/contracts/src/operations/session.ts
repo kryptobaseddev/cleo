@@ -745,6 +745,11 @@ export interface SessionEndStaleResult {
    * ended before it, and the backup is still requested.
    */
   failed?: { sessionId: string; message: string };
+  /**
+   * Sessions with the note of a killed end that could not be read or stored, with why
+   * (T16281). Each stays open with its note; the sweep went on to the next session.
+   */
+  unrecovered?: Array<{ sessionId: string; message: string }>;
 }
 /**
  * What a session end did with the harness's AgentMBX mailbox (T15648).
@@ -1051,6 +1056,11 @@ export interface SessionGcResult {
   removed: string[];
   /** Tasks whose worktree locks the orphaned sessions released (T14690). */
   locksReleased?: string[];
+  /**
+   * Sessions with the note of a killed end that could not be read or stored, with why
+   * (T16281). Each stays open with its note; the sweep went on to the next session.
+   */
+  unrecovered?: Array<{ sessionId: string; message: string }>;
   /** True when nothing was written. */
   dryRun?: boolean;
 }

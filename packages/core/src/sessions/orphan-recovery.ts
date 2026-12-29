@@ -843,21 +843,35 @@ async function withStoreLocked<T>(projectRoot: string, work: () => Promise<T>): 
  * given (T16281). For the sweeps that otherwise only set a session's status: a session
  * without such a note is left to them. It ends when the note was given, so it never
  * stands before a newer session's note, and as `ended`: no reader shows the handoff of
- * an `orphaned` session. The write lock covers this one session. A write that fails
- * throws and leaves the session open with its note saved.
+ * an `orphaned` session. `interruptedEnd` in the handoff keeps it an unclean stop for
+ * `cleo doctor workers`. The write lock covers this one session.
  *
  * @param projectRoot - Project root.
  * @param session - The session, as judged by the sweep.
  * @param opts - `now`: a note younger than the grace window may belong to an end that still
  *   runs, so the session is kept; omit it when the process is known to be gone.
  *   `closeNote`: a line for the session's own notes.
- * @returns `none` when it saved no note, `closed`, or `kept` when it may still be in use.
+ * @returns `none` when it saved no note, `closed`, `kept` when it may still be in use, or
+ *   why the note could not be read or stored: the session is then open with its note saved.
  * @task T16281
  */
 export async function closeWithSavedNote(
   projectRoot: string,
   session: Session,
   opts: { now?: number; closeNote?: string } = {},
+): Promise<'none' | 'closed' | 'kept' | { failed: string }> {
+  try {
+    return await commitSavedNote(projectRoot, session, opts);
+  } catch (err) {
+    return { failed: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** {@link closeWithSavedNote}, throwing when the note cannot be read or stored. */
+async function commitSavedNote(
+  projectRoot: string,
+  session: Session,
+  opts: { now?: number; closeNote?: string },
 ): Promise<'none' | 'closed' | 'kept'> {
   const uncommitted = await readUncommittedEnd(session, projectRoot);
   if (!uncommitted) return 'none';
@@ -880,6 +894,7 @@ export async function closeWithSavedNote(
     const claimedTaskIdsAtEnd = (await heldTasks(projectRoot, session.id)).map((t) => t.id);
     const handoffJson = JSON.stringify({
       ...handoff,
+      interruptedEnd: { closedAt: new Date(opts.now ?? Date.now()).toISOString() },
       ...(claimedTaskIdsAtEnd.length && { claimedTaskIdsAtEnd }),
     });
     await commitUncommittedEnd(session.id, given, handoffJson, projectRoot);

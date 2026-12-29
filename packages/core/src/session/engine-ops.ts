@@ -1838,7 +1838,7 @@ export async function sessionHistory(
  */
 export async function sessionCleanup(
   projectRoot: string,
-): Promise<EngineResult<{ removed: string[]; autoEnded: string[]; cleaned: boolean }>> {
+): Promise<EngineResult<Awaited<ReturnType<typeof cleanupSessions>>>> {
   try {
     const result = await cleanupSessions(projectRoot);
     return engineSuccess(result);
