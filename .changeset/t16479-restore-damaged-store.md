@@ -22,7 +22,9 @@ open, that probe folded the WAL into the live file, even when it then refused.
   is too damaged to be probed and that other users may write (for example mode
   0666 below folders that everyone may pass) does the restore refuse and say why.
   The new `--force` of `cleo restore backup` vouches that nothing has the store
-  open; a holder that is seen is refused all the same, also with
-  `cleo backup recover --force`. The usual mode 0644 never needs the flag.
+  open; a holder that is seen, or a check that fails, is refused all the same,
+  also with `cleo backup recover --force`. The usual mode 0644 never needs the flag.
+- Each kept store has a backup id of its own, also when two restores run in the
+  same second, and a failed copy removes only the files it made itself.
 - The dry run reports what would stop the real run in `blocked` (`reason`,
   `fix`) and in its message, and still writes nothing to the store.

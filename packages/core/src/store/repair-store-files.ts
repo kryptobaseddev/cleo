@@ -194,10 +194,18 @@ export async function assertRepairQuiescent(
   }
 }
 
-/** Who has a store open: a process that was seen, nobody, or no answer (T16479). */
+/**
+ * Who has a store open (T16479). `free`: nobody. `held`: a process that was
+ * seen. `unseen`: nobody was seen, but others may write the store and their
+ * processes do not show. `unknown`: the check itself did not succeed.
+ */
 export type StoreHolderAnswer =
   | { readonly state: 'free' }
-  | { readonly state: 'held' | 'unknown'; readonly reason: string; readonly fix?: string };
+  | {
+      readonly state: 'held' | 'unseen' | 'unknown';
+      readonly reason: string;
+      readonly fix?: string;
+    };
 
 /**
  * Whether a group may have members besides this user. Linux gives most users a
@@ -229,6 +237,10 @@ function groupIsShared(gid: number): boolean {
  * only for files that this user alone can write: they are ours, and group and
  * others may not write them or cannot pass a folder above them. A process that
  * can only read keeps the old file open and loses nothing (0644 is enough).
+ *
+ * Limits: writers that an ACL lets in, root, and on Linux processes of the same
+ * user in another container are not seen and not reported here. The restore
+ * keeps raw copies of the replaced files in every case.
  *
  * @param files - The store file and its existing sidecars.
  */
@@ -282,15 +294,15 @@ export async function probeStoreHolders(
   try {
     await assertRepairQuiescent(target, [], holderWaitMs);
     const unseen = unseenHolderReason(REPAIR_SIDECARS.map((s) => target + s).filter(existsSync));
-    return unseen === null ? { state: 'free' } : { state: 'unknown', reason: unseen };
+    return unseen === null ? { state: 'free' } : { state: 'unseen', reason: unseen };
   } catch (error) {
     const reason = (error instanceof Error ? error.message : String(error)).replace(
       /^E_STORE_IN_USE: /,
       '',
     );
-    return error instanceof CleoError && error.cause instanceof StoreHolder
-      ? { state: 'held', reason, ...(error.fix ? { fix: error.fix } : {}) }
-      : { state: 'unknown', reason };
+    const held = error instanceof CleoError && error.cause instanceof StoreHolder;
+    const fix = error instanceof CleoError ? error.fix : undefined;
+    return { state: held ? 'held' : 'unknown', reason, ...(fix ? { fix } : {}) };
   }
 }
 

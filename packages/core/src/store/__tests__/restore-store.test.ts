@@ -29,6 +29,7 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listSystemBackups, restoreBackup } from '../../system/backup.js';
+import * as lock from '../lock.js';
 import * as openDb from '../open-cleo-db.js';
 import * as repairFiles from '../repair-store-files.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
@@ -77,6 +78,7 @@ const restore = (o: {
   dryRun?: boolean;
   allowExternal?: boolean;
   assumeStoppedIfUnverifiable?: boolean;
+  now?: Date;
 }) => restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, ...o });
 
 async function setUp(): Promise<void> {
@@ -306,7 +308,7 @@ describe('restoreStoreSnapshot (T13240)', () => {
       async () => {
         damage();
         vi.spyOn(repairFiles, 'probeStoreHolders').mockResolvedValue({
-          state: 'unknown',
+          state: 'unseen',
           reason: 'other users can write to it',
         });
         const fix = expect.stringMatching(/--id <backupId> --force.*With --force you vouch/);
@@ -585,7 +587,64 @@ describe('restoreStoreSnapshot (T13240)', () => {
     });
     afterEach(() => vi.restoreAllMocks());
 
-    it('a copy that fails (a full disk) replaces nothing and leaves no partial copy', async () => {
+    it('two restores in the same second keep a store each, and both survive', async () => {
+      const now = new Date();
+      const first = liveBytes();
+      const withLock = lock.withLock;
+      let inner: Awaited<ReturnType<typeof restore>> | undefined;
+      // The second restore runs after the first one chose its backup id and before it has the lock.
+      const spy = vi.spyOn(lock, 'withLock').mockImplementation(async (path, fn, options) => {
+        if (path.startsWith(live) && !inner) {
+          spy.mockRestore();
+          inner = await restore({ snapshot: snap, now });
+        }
+        return withLock(path, fn, options);
+      });
+      const outer = await restore({ snapshot: snap, now });
+      expect(inner?.kept?.backupId).toBeDefined();
+      expect(outer.kept?.backupId).not.toBe(inner?.kept?.backupId);
+      expect(keptBytes(inner?.kept?.backupId)).toEqual(first);
+      expect(taskIds(String(outer.kept?.path))).toEqual(['T001']);
+      expect(taskIds(live)).toEqual(['T001']);
+    });
+
+    it.each([
+      ['a failed exclusive open', 'Cannot exclusively open the store: access denied'],
+      ['a holder that cannot be inspected', 'Cannot inspect possible store holder pid 4242 (node)'],
+    ])('%s refuses, also with the flag', async (_name, reason) => {
+      vi.spyOn(repairFiles, 'probeStoreHolders').mockResolvedValue({ state: 'unknown', reason });
+      await expectCheckFailed(reason);
+    });
+
+    it('a store that changes while it is copied for the check refuses, also with the flag', async () => {
+      vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from) => {
+        throw new Error(`Store changed while copying ${from}; repair refused`);
+      });
+      await expectCheckFailed('Store changed while copying');
+    });
+
+    /** Refused with and without the operator's word, on a sound and on a damaged store. */
+    async function expectCheckFailed(reason: string): Promise<void> {
+      for (const damaged of [false, true]) {
+        if (damaged) writeFileSync(live, readFileSync(live).fill(0x42, 0, 100));
+        const before = liveBytes();
+        for (const assumeStoppedIfUnverifiable of [false, true]) {
+          const options = { snapshot: snap, assumeStoppedIfUnverifiable };
+          await expect(restore(options)).rejects.toMatchObject({
+            message: expect.stringMatching(/E_RESTORE_STORE_BUSY: cannot check/),
+            fix: expect.stringContaining('--force does not lift this'),
+          });
+          await expect(restore(options)).rejects.toThrow(reason);
+          expect((await restore({ ...options, dryRun: true })).blocked?.reason).toContain(reason);
+        }
+        expect(liveBytes()).toEqual(before);
+      }
+    }
+
+    it('a copy that fails (a full disk) replaces nothing and removes only its own partial copy', async () => {
+      const now = new Date();
+      const earlier = (await restore({ snapshot: snap, now })).kept?.backupId;
+      const earlierBytes = keptBytes(earlier);
       const before = liveBytes();
       const copyOriginals = openDb.copyRepairOriginals;
       vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
@@ -593,9 +652,16 @@ describe('restoreStoreSnapshot (T13240)', () => {
         writeFileSync(to, 'half');
         throw new Error('ENOSPC: no space left on device');
       });
-      await expect(restore({ snapshot: snap })).rejects.toThrow(/E_RESTORE_KEEP_FAILED.*ENOSPC/);
+      await expect(restore({ snapshot: snap, now })).rejects.toThrow(
+        /E_RESTORE_KEEP_FAILED.*ENOSPC/,
+      );
       expect(liveBytes()).toEqual(before);
-      expect(readdirSync(backups).filter((f) => f.includes('pre-restore'))).toEqual([]);
+      expect(keptBytes(earlier)).toEqual(earlierBytes);
+      expect(
+        readdirSync(backups).filter(
+          (f) => f.includes('pre-restore') && !f.includes(String(earlier)),
+        ),
+      ).toEqual([]);
       expect(staged()).toEqual([]);
     });
 
