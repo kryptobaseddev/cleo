@@ -2711,6 +2711,7 @@ async function leadInputs(
         .all(),
     ),
     taskHolds: found.holds,
+    workNoteCheck: bindings.checkpoint?.workNoteCheck,
     newerRootRead: found.newerRootRead,
     labels: found.labels,
     provisional: found.provisional,
@@ -2840,6 +2841,7 @@ async function projectLeadSnapshot(
     // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
     ...(taskHolds && holdFields(taskHolds, HOLD_CHECK_BRIEF)),
+    ...(input.workNoteCheck && { workNoteCheck: input.workNoteCheck }),
     // The saved action still shows when its evidence changed. Verify it before acting.
     // `partial`: a STOP or HOLD is out of sight, so the action cannot be current.
     handoffState: (holds ? 'held' : unseen || taskHolds?.unreadable ? 'partial' : undefined) as
@@ -3160,7 +3162,14 @@ async function projectLeadSnapshot(
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
   }
-  const outdated = input.changes?.outdated;
+  const outdated =
+    input.changes?.outdated ??
+    (input.workNoteCheck && {
+      message: input.workNoteCheck.newer
+        ? 'A work note is newer than the saved action.'
+        : 'Work note coverage is incomplete.',
+      fix: 'Review workNoteCheck and verify the saved action before acting.',
+    });
   if (outdated && typed.success && !holds) {
     result.handoffState = 'drifted';
     refuse({
@@ -4277,6 +4286,7 @@ async function leadResumeView(
               : saved.savedNextAction,
         }),
     ...read.labels,
+    ...(board.workNoteCheck && { workNoteCheck: board.workNoteCheck }),
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(read.reviewChildTasks && { reviewChildTasks: 'incomplete' as const }),

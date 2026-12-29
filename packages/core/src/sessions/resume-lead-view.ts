@@ -390,6 +390,7 @@ function build(
     ...(source.unverified && { unverified: source.unverified }),
     ...(kept.action && { savedNextAction: kept.action }),
     ...(source.changedSinceSave && { changedSinceSave: source.changedSinceSave }),
+    ...(source.workNoteCheck && { workNoteCheck: source.workNoteCheck }),
     ...(source.lastVerified && { lastVerified: source.lastVerified }),
     ...(source.unverifiedSave && { unverifiedSave: source.unverifiedSave }),
     ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),

@@ -1070,6 +1070,8 @@ export interface ResumeHandoffLabels {
  * the lead role.
  */
 export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLabels {
+  /** Newer notes on the lead focus or tasks cited by the action. Null means coverage is unknown. */
+  workNoteCheck?: { newer: number; readFirst?: string; unchecked?: number | null };
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
