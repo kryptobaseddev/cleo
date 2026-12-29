@@ -251,8 +251,11 @@ function sameStart(a: string, b: string): boolean {
  * process group, the processes already known as part of its tree (also when
  * their parent has ended), and every descendant of these.
  *
- * The group counts only while no other process holds the child's pid: a group
- * id is not given out again while the group has a member.
+ * The group counts only while a member proves that it is still the run's: the
+ * child, a known process, or one that started before the last heartbeat, when
+ * the child was alive. An id is not given out again while the group has a
+ * member, but it is once the group has ended (after a restart of the machine,
+ * for one), and a stranger's group can outlive its own leader too.
  *
  * @param table - The process table now.
  * @param job - The run. A `childStart` of `null` means the caller knows that
@@ -263,20 +266,23 @@ function sameStart(a: string, b: string): boolean {
  */
 export function runSurvivors(
   table: readonly ProcessRow[],
-  job: Pick<RunJob, 'childPid' | 'childStart' | 'leadsGroup' | 'parentJob'>,
+  job: Pick<RunJob, 'childPid' | 'childStart' | 'heartbeatAtMs' | 'leadsGroup' | 'parentJob'>,
   known: readonly ProcessIdentity[] = [],
 ): ProcessRow[] {
   const isChild = (r: ProcessRow): boolean =>
     r.pid === job.childPid && (job.childStart === null || sameStart(r.start, job.childStart));
+  const isKnown = (r: ProcessRow): boolean =>
+    known.some((k) => k.pid === r.pid && sameStart(k.start, r.start));
   const groupIsOurs =
-    leadsOwnGroup(job) && !table.some((r) => r.pid === job.childPid && !isChild(r));
-  const found = new Set(
-    table.filter(
+    leadsOwnGroup(job) &&
+    !table.some((r) => r.pid === job.childPid && !isChild(r)) &&
+    table.some(
       (r) =>
-        isChild(r) ||
-        (groupIsOurs && r.pgid === job.childPid) ||
-        known.some((k) => k.pid === r.pid && sameStart(k.start, r.start)),
-    ),
+        r.pgid === job.childPid &&
+        (isChild(r) || isKnown(r) || Date.parse(`${r.start} UTC`) <= job.heartbeatAtMs),
+    );
+  const found = new Set(
+    table.filter((r) => isChild(r) || (groupIsOurs && r.pgid === job.childPid) || isKnown(r)),
   );
   // A Set also visits what is added while it is walked: the whole subtree.
   for (const parent of found) {
@@ -478,7 +484,7 @@ export function runnerState(job: RunJob, probes: RegistryProbes): RunnerState {
   if (!heartbeatStale(job.heartbeatAtMs, probes.now())) return 'live';
   const start = probes.start(job.pid);
   if (start === null) return 'unknown';
-  if (job.runnerStart !== null && start !== job.runnerStart) return 'dead';
+  if (job.runnerStart !== null && !sameStart(start, job.runnerStart)) return 'dead';
   return 'live';
 }
 
@@ -494,9 +500,8 @@ function heartbeatStale(at: number, now: number): boolean {
  * - The child pid is held by a process: signal only when its start time
  *   matches the record (never a reused pid); when `ps` fails, `retry` later.
  * - No process holds the pid: the leader is gone, but its workers may still
- *   be stopped in the group. Nothing else can lead a group with that id while
- *   the pid is free, so the group signal reaches only what is left of ours
- *   (or fails with ESRCH).
+ *   be stopped in the group. It is signalled only when a member proves that the
+ *   group is still ours ({@link runSurvivors}, T16534).
  *
  * What still runs after the SIGTERM keeps the record, and a reap after
  * {@link STOP_GRACE_MS} sends it SIGKILL (T16534): a busy worker never handles
@@ -518,15 +523,20 @@ function recoverOrphan(job: RunJob, probes: RegistryProbes): RunJob | null {
   // A nested or foreground job's child leads no group: signal the process
   // itself, and only while it is provably the same process (T13001).
   const byPid = !leadsOwnGroup(job);
-  if (probes.alive(job.childPid)) {
+  const childAlive = probes.alive(job.childPid);
+  if (childAlive) {
     const start = probes.start(job.childPid);
     if (start === null) return job;
-    if (start !== job.childStart) return null;
+    if (!sameStart(start, job.childStart)) return null;
   } else if (byPid) {
     return null;
   }
   const table = probes.table();
   const processes = table === null ? [] : runSurvivors(table, job);
+  if (!childAlive) {
+    if (table === null) return job;
+    if (processes.length === 0) return null;
+  }
   const signal = byPid ? probes.signalPid : probes.signal;
   signal(job.childPid, 'SIGCONT');
   signal(job.childPid, 'SIGTERM');

@@ -1106,6 +1106,8 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     const known = job.stopping?.processes ?? [];
     job = {
       ...job,
+      // The child has not been reaped yet, so its group id is ours up to now.
+      heartbeatAtMs: d.now(),
       stopping: {
         atMs: job.stopping?.atMs ?? d.now(),
         processes: table === null ? known : runSurvivors(table, job, known),

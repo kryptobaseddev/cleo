@@ -1100,6 +1100,12 @@ describe('runGoverned', () => {
         ? { ...out, grant: { ...out.grant, recordChild: (c) => recorded.push(c) } }
         : out;
     };
+    // A worker of that run, from before its last heartbeat, until it is signalled:
+    // without one the group is not provably that run's (T16534).
+    h.deps.processTable = () =>
+      h.signals.length === 0
+        ? [{ pid: 4_000_003, ppid: 1, pgid: 4_000_002, start: 'Thu Jan 1 00:10:00 1970' }]
+        : [];
     const groupsAtStart: number[][] = [];
     h.deps.start = (pid) => {
       if (pid === 500) groupsAtStart.push(activeToolGroups());

@@ -198,7 +198,13 @@ describe('runSurvivors (T16534)', () => {
     pgid,
     start,
   });
-  const run = { childPid: 77, childStart: START, leadsGroup: true };
+  const LATER = 'Tue Dec 29 15:40:00 2026';
+  const run = {
+    childPid: 77,
+    childStart: START,
+    heartbeatAtMs: Date.parse('2026-12-29T15:36:00Z'),
+    leadsGroup: true,
+  };
   const pids = (rows: readonly ProcessRow[]) => rows.map((r) => r.pid).sort((a, b) => a - b);
 
   it('reads the table without zombies', () => {
@@ -229,6 +235,16 @@ describe('runSurvivors (T16534)', () => {
   it('leaves the group alone once another process holds the child pid', () => {
     const other = 'Tue Dec 29 16:00:00 2026';
     expect(runSurvivors([row(77, 1, 77, other), row(80, 77, 77, other)], run)).toEqual([]);
+  });
+
+  it('takes a group without its leader only when a member proves that it is ours', () => {
+    const stranger = row(80, 1, 77, LATER);
+    expect(runSurvivors([stranger], run)).toEqual([]);
+    expect(pids(runSurvivors([stranger, row(81, 1, 77)], run))).toEqual([80, 81]);
+    expect(pids(runSurvivors([stranger], run, [{ pid: 80, start: LATER }]))).toEqual([80]);
+    // A known process in another group proves nothing about this one.
+    const known = [{ pid: 82, start: START }];
+    expect(pids(runSurvivors([stranger, row(82, 1, 82)], run, known))).toEqual([82]);
   });
 
   it('never takes the shared group of a child that leads none', () => {
@@ -360,11 +376,50 @@ describe('job registry', () => {
   it('a paused group whose leader died is still resumed and stopped (#1777 R2)', () => {
     deadRunner({ childPid: 78 });
     const r = recorder();
-    reapOrphans(dir, { ...base, alive: () => false, start: () => null, signal: r.signal });
+    reapOrphans(dir, {
+      ...base,
+      alive: () => false,
+      start: () => null,
+      signal: r.signal,
+      // A worker from before the last heartbeat proves the group is ours (T16534).
+      table: () => [{ pid: 80, ppid: 1, pgid: 78, start: 'Thu Jan 1 02:00:00 1970' }],
+    });
     expect(r.signals).toEqual([
       [78, 'SIGCONT'],
       [78, 'SIGTERM'],
     ]);
+  });
+
+  it.each([
+    ['first', {}],
+    ['second', { stopping: { atMs: NOW - STOP_GRACE_MS, processes: [] } }],
+  ])("on the %s pass a stranger's group under the freed pid gets no signal (T16534)", (_pass, over) => {
+    deadRunner({ childPid: 78, ...over });
+    const r = recorder();
+    const n = reapOrphans(dir, {
+      ...base,
+      alive: () => false,
+      signal: r.signal,
+      signalPid: r.signalPid,
+      table: () => [{ pid: 80, ppid: 1, pgid: 78, start: 'Tue Dec 29 15:35:06 2026' }],
+    });
+    expect(n).toBe(1);
+    expect(r.signals).toEqual([]);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('with the child pid free and ps unreadable nothing is signalled and the record stays (T16534)', () => {
+    deadRunner({ childPid: 78 });
+    const r = recorder();
+    const n = reapOrphans(dir, {
+      ...base,
+      alive: () => false,
+      signal: r.signal,
+      table: () => null,
+    });
+    expect(n).toBe(0);
+    expect(r.signals).toEqual([]);
+    expect(readdirSync(dir)).toHaveLength(1);
   });
 
   it("a dead runner's NESTED child is signalled by pid, never by group (T13001)", () => {
