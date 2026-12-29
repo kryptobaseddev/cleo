@@ -28,8 +28,14 @@
  * @epic T14106
  */
 
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CatalogDoc, CatalogFilter } from '@cleocode/contracts/docs-library.js';
+import type {
+  CatalogDoc,
+  CatalogFilter,
+  DocChange,
+  DocChanges,
+} from '@cleocode/contracts/docs-library.js';
 import { resolveCleoDir } from '../paths.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
 import { loadNodeSqliteDrizzle } from '../store/drizzle-node-sqlite.js';
@@ -77,6 +83,8 @@ function catalogOf(refs: DocRef[]) {
 
 function describe(ref: DocRef, mime: string): CatalogDoc {
   return {
+    docUid: ref.docUid,
+    versionUid: ref.headVersionUid,
     slug: ref.slug,
     sha256: ref.sha256,
     summary: ref.meta.summary,
@@ -404,6 +412,98 @@ function queryIndex(native: DatabaseSync, query: string, limit: number, onPartia
   return some;
 }
 
+/** Retain bounded, process-local cursors. They grant no authority to open a store. */
+const checkpoints = new Map<
+  string,
+  {
+    root: string;
+    project: string;
+    heads: Map<string, CatalogDoc>;
+  }
+>();
+
+function remember(cursor: string, root: string, project: string, heads: Map<string, CatalogDoc>) {
+  checkpoints.delete(cursor);
+  checkpoints.set(cursor, { root, project, heads });
+  let rows = 0;
+  for (const entry of checkpoints.values()) rows += entry.heads.size;
+  for (const [key, entry] of checkpoints) {
+    if (checkpoints.size === 1 || (checkpoints.size <= 32 && rows <= 50_000)) break;
+    rows -= entry.heads.size;
+    checkpoints.delete(key);
+  }
+}
+
+async function readCatalog(root: string, native: DatabaseSync, committedOnly: boolean) {
+  const cached = currentCatalog(root, native);
+  if (cached) return cached.docs;
+  const before = native.isTransaction ? null : stamp(native);
+  if (before === null && committedOnly) return null;
+  const { listDocRefsFromDb } = await import('./slug-rename.js');
+  const docs = catalogOf(await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native })));
+  if (before !== null && !native.isTransaction && before === stamp(native)) {
+    catalogs.set(native, { root, stamp: before, docs, indexed: false });
+  } else if (committedOnly) return null;
+  return docs;
+}
+
+/**
+ * Resume an authorized project reader at the current committed set of visible text heads.
+ * Changes since a cursor are coalesced to the final head. No bytes, paths or historical
+ * titles are returned. An expired, foreign or restarted cursor requires a fresh baseline.
+ * A supplied snapshot must be a read-only transaction opened for this project.
+ */
+export async function readDocChanges(
+  root: string,
+  project: string,
+  cursor?: string,
+  snapshot?: DatabaseSync,
+): Promise<DocChanges> {
+  const previous = cursor !== undefined ? checkpoints.get(cursor) : undefined;
+  if (cursor !== undefined && (!previous || previous.project !== project || previous.root !== root))
+    return { state: 'reset' };
+  const native = snapshot ?? (await bindTasksDomain(root)).native;
+  const heads = await readCatalog(root, native, !snapshot);
+  if (!heads) return { state: 'busy' };
+  const changes: DocChange[] = [];
+  if (previous && previous.heads !== heads) {
+    const prior = new Map<string, CatalogDoc>();
+    for (const doc of previous.heads.values()) {
+      if (doc.status !== 'superseded') prior.set(doc.docUid ?? 'legacy:' + doc.slug, doc);
+    }
+    for (const doc of heads.values()) {
+      if (doc.status === 'superseded') continue;
+      const key = doc.docUid ?? 'legacy:' + doc.slug;
+      const old = prior.get(key);
+      prior.delete(key);
+      if (
+        old &&
+        doc.slug === old.slug &&
+        doc.sha256 === old.sha256 &&
+        doc.versionUid === old.versionUid &&
+        doc.kind === old.kind &&
+        doc.summary === old.summary &&
+        doc.status === old.status &&
+        doc.page === old.page
+      )
+        continue;
+      changes.push({
+        kind: !old ? 'added' : old.slug === doc.slug ? 'updated' : 'renamed',
+        slug: doc.slug,
+        ...(old && old.slug !== doc.slug ? { previousSlug: old.slug } : {}),
+        docUid: doc.docUid,
+        versionUid: doc.versionUid,
+        sha256: doc.sha256,
+      });
+    }
+    for (const old of prior.values())
+      changes.push({ kind: 'removed', slug: old.slug, docUid: old.docUid });
+  }
+  const next = cursor && !changes.length ? cursor : randomUUID();
+  remember(next, root, project, heads);
+  return { state: previous ? 'delta' : 'baseline', cursor: next, changes };
+}
+
 /** Browse live text heads or resolve a ranked full-text query, with no body copies. */
 export async function browseDocs(
   projectRoot: string,
@@ -425,16 +525,9 @@ export async function browseDocs(
   }
   let slugs = term ? await ranked() : null;
   const native = snapshot ?? (await bindTasksDomain(projectRoot)).native;
-  let docs = currentCatalog(projectRoot, native)?.docs;
-  if (!docs) {
-    // Listing projects and checking hashes need no body reads or FTS writes.
-    const before = native.isTransaction ? null : stamp(native);
-    const { listDocRefsFromDb } = await import('./slug-rename.js');
-    docs = catalogOf(await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native })));
-    if (before !== null && !native.isTransaction && before === stamp(native)) {
-      catalogs.set(native, { root: projectRoot, stamp: before, docs, indexed: false });
-    }
-  }
+  const docs = await readCatalog(projectRoot, native, false);
+  // @sync-invariant none:local-only an unavailable snapshot cannot be presented as empty
+  if (!docs) throw new Error('Document catalog unavailable');
   for (;;) {
     const matches: CatalogDoc[] = [];
     let skip = offset;

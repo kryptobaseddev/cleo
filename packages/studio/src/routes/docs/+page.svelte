@@ -1,5 +1,6 @@
 <script lang="ts">
   import type {
+    DocChanges,
     KnowledgeRecord,
     KnowledgeRef,
     KnowledgeSearch,
@@ -122,22 +123,72 @@
     tag = '';
     editing = creating = changed = false;
     error = '';
-    if (!selected) return;
+    const selection = selected;
+    const target = selection ? page.url.searchParams.get('project') : scope;
+    if (!selection && !target) return;
+    const watch =
+      target && (!selection || !['memory', 'akb'].includes(page.url.searchParams.get('source') || ''));
+    let cursor = '';
+    let firstRead = true;
+    let recheck = 0;
     let loading = false;
     async function load() {
       if (loading || saving || creating || document.hidden) return;
       loading = true;
       const prior = record;
       try {
+        const now = Date.now();
+        if (watch && target && (!selection || !firstRead)) {
+          const params = new URLSearchParams({ project: target, changes: '1' });
+          if (cursor) params.set('cursor', cursor);
+          const check = await fetch('/api/docs?' + params, { signal: controller.signal });
+          if (controller.signal.aborted || saving || creating) return;
+          if (check.status === 503) return;
+          if (check.status === 410) {
+            cursor = '';
+            refresh++;
+          } else if (check.ok) {
+            const batch: DocChanges = await check.json();
+            if (controller.signal.aborted || saving || creating) return;
+            if (batch.state === 'delta' || batch.state === 'baseline') {
+              cursor = batch.cursor;
+              if (batch.changes.length || (!firstRead && batch.state === 'baseline')) refresh++;
+              // Revalidate links and file availability even if the text heads stayed identical.
+              else if (batch.state === 'delta' && now < recheck) return;
+            }
+          } else if ([403, 404, 409].includes(check.status)) {
+            cursor = '';
+            result = undefined;
+            if (editing) changed = true;
+            else record = undefined;
+            throw new Error('Project access is no longer available.');
+          }
+        }
+        firstRead = false;
+        if (!selection) return;
         const response = await fetch('/api/docs' + search, {
           headers: tag ? { 'if-none-match': tag } : {},
           signal: controller.signal,
         });
-        if (response.status === 304) return;
+        if (controller.signal.aborted || saving || creating || record !== prior) return;
+        if (response.status === 304) {
+          if (!editing) error = '';
+          recheck = now + 60000;
+          return;
+        }
+        if ([403, 404, 409, 410].includes(response.status)) {
+          if (editing) changed = true;
+          else {
+            record = undefined;
+            tag = '';
+          }
+          if (prior) refresh++;
+        }
         if (!response.ok)
           throw new Error('Could not open this record. Check its source and project.');
         const next: KnowledgeRecord = await response.json();
         if (controller.signal.aborted || saving || record !== prior) return;
+        recheck = now + 60000;
         if (editing) {
           changed = true;
           return;
@@ -147,6 +198,7 @@
         record = next;
         if (scope && scope !== next.project) scope = next.project;
       } catch (cause) {
+        recheck = 0;
         if (!controller.signal.aborted && prior?.source === 'akb' && record === prior) {
           record = undefined;
           tag = '';
@@ -160,6 +212,8 @@
     }
     void Promise.resolve().then(load);
     const timer = setInterval(load, 8000);
+    window.addEventListener('online', load, { signal: controller.signal });
+    document.addEventListener('visibilitychange', load, { signal: controller.signal });
     return () => {
       controller.abort();
       clearInterval(timer);

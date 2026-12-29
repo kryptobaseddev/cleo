@@ -8,7 +8,7 @@ import type {
 } from '@cleocode/contracts/docs-library.js';
 import { extractWikilinkTargets } from '@cleocode/core/docs/derive-links';
 import { docNameViolation } from '@cleocode/core/docs/doc-name-rule';
-import { browseDocs, textAttachmentMime } from '@cleocode/core/docs/docs-fts';
+import { browseDocs, readDocChanges, textAttachmentMime } from '@cleocode/core/docs/docs-fts';
 import { updateDocBySlug } from '@cleocode/core/docs/docs-update';
 import { namedTextDoc } from '@cleocode/core/docs/lineage';
 import { getDocsWikilinks } from '@cleocode/core/docs/wikilinks';
@@ -305,6 +305,26 @@ export const GET = async ({ url, request, locals, getClientAddress }: DocsEvent)
     error(400, 'Invalid lookup');
   const projects = listRegisteredProjects().filter((p) => !project || project === p.projectId);
   if (project && !projects.length) error(404, 'Unknown project');
+  if (params.has('changes') || params.has('cursor')) {
+    if (
+      !project ||
+      params.get('changes') !== '1' ||
+      [...params.keys()].some((key) => !['changes', 'cursor', 'project'].includes(key))
+    ) {
+      error(400, 'Use a registered project with changes=1 and an optional cursor.');
+    }
+    const p = projects[0];
+    const cursor = params.get('cursor') ?? undefined;
+    const result = await scoped(p, () =>
+      readStore(p, locals, (snapshot) =>
+        readDocChanges(p.projectPath, p.projectId, cursor, snapshot),
+      ),
+    );
+    return json(result, {
+      headers,
+      status: result.state === 'reset' ? 410 : result.state === 'busy' ? 503 : 200,
+    });
+  }
   if (id) {
     const p = projects[0];
     const lookup = (snapshot?: DatabaseSync) =>

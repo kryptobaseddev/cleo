@@ -1,5 +1,7 @@
 /** A canonical, current text head. No stored body or absolute path. */
 export interface CatalogDoc {
+  readonly docUid: string | null;
+  readonly versionUid: string | null;
   readonly slug: string;
   readonly sha256: string;
   readonly summary: string | null;
@@ -7,6 +9,24 @@ export interface CatalogDoc {
   readonly page: boolean;
   readonly status: string | null;
 }
+
+/** A text-head change since an authorized project reader's cursor. */
+export type DocChange =
+  | {
+      kind: 'added' | 'updated' | 'renamed';
+      slug: string;
+      previousSlug?: string;
+      docUid: string | null;
+      versionUid: string | null;
+      sha256: string;
+    }
+  | { kind: 'removed'; slug: string; docUid: string | null };
+
+/** Resume outcome. A baseline contains no bodies. Reset requires a fresh authorized read. */
+export type DocChanges =
+  | { state: 'baseline' | 'delta'; cursor: string; changes: DocChange[] }
+  | { state: 'reset' }
+  | { state: 'busy' };
 
 /** Project-local filters applied before pagination. */
 export interface CatalogFilter {
