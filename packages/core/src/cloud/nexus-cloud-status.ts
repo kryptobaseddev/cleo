@@ -495,6 +495,8 @@ export async function readStoreSyncStream(
     { conflictCounts },
     { readSyncDisabled },
     { readReadableStreams },
+    { undoWaiting },
+    { readAutoSyncState },
   ] = await Promise.all([
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
@@ -507,6 +509,8 @@ export async function readStoreSyncStream(
     import('../store/sync/conflicts.js'),
     import('../store/sync/disable.js'),
     import('../store/sync/readable-stream.js'),
+    import('../store/sync/undo-waiting.js'),
+    import('./auto-sync.js'),
   ]);
   const readable = readReadableStreams(db).map(({ stream: name, state, blocked, comparison }) => ({
     stream: name,
@@ -543,12 +547,15 @@ export async function readStoreSyncStream(
       quarantined[r.tbl] = r.n;
     }
   }
+  const reconcilePending = reconcileDue(db) !== null;
+  const disabled = readSyncDisabled(db);
+  const undo = undoBudget(db);
   return {
     scope,
     stream: journal.stream,
     dbPath,
     localReplicaId: replica,
-    reconcilePending: reconcileDue(db) !== null,
+    reconcilePending,
     suppressed: REPLICATION_FLAGS.filter(
       (key) => process.env[killSwitchVar(`sync.${key}`)] === '0',
     ),
@@ -560,7 +567,7 @@ export async function readStoreSyncStream(
       pull: flags['sync.pull'],
       strict: flags['sync.strict'],
     },
-    disabled: readSyncDisabled(db),
+    disabled,
     unsealedOps: backlog.live,
     oldestUnsealedAtMs: backlog.oldestAtMs,
     lastSealedSeq,
@@ -580,7 +587,20 @@ export async function readStoreSyncStream(
       })),
       warnDays: holds.warnDays,
     },
-    undo: undoBudget(db),
+    undo:
+      undo.state === 'ok'
+        ? undo
+        : {
+            ...undo,
+            waiting: undoWaiting({
+              changes: journal.unsentOps.known ? journal.unsentOps.value : null,
+              pushOn: flags['sync.push'],
+              disabled,
+              reconcilePending,
+              applyError: journal.applyError?.message ?? null,
+              lastFailure: readAutoSyncState().lastError ?? null,
+            }),
+          },
     seenTxns: seenTxnReport(db),
     unsentOps: journal.unsentOps,
     lastPushedSeq: journal.lastPushedSeq,

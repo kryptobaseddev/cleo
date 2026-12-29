@@ -11,9 +11,15 @@
  *
  * For each suspect table it compares the live rows with `_sync_row_meta`:
  * - a live row whose meta `chash` differs: U, carrying the full after-image
- *   (the before-image is unknown; only its hash was kept);
- * - a live row with no meta, or with a tombstone: I;
- * - a live meta row with no live row (an orphan): D.
+ *   (the before-image is unknown; only its hash was kept). Nobody knows when
+ *   the write was made, so each field is dated just above its last journaled
+ *   one (T16418): it still reaches every device nobody else wrote it on, and
+ *   loses, as a recorded conflict, to any later edit or reopen;
+ * - a live row with no meta, or with a tombstone: I, dated as genesis dates an
+ *   existing row, or just above the tombstone, so it loses to a newer value;
+ * - a live meta row with no live row (an orphan): D, dated just above the last
+ *   journaled change, so a later edit or reopen it removes is recorded as a
+ *   conflict.
  *
  * Rows held by a rebase (`held = 1`, §3.5 Rule 5) are skipped, so a held
  * insert never produces a spurious D. The ops are written as captures of one
@@ -46,9 +52,9 @@ import type { TableScope } from '@cleocode/contracts';
 import { rowIdentitySpec, syncedRowsWhere, UID_COLUMN } from '../row-identity-registry.js';
 import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
-import { encodeHlc, MAX_PHYS } from './hlc.js';
+import { encodeHlc, MAX_PHYS, parseHlc, tick } from './hlc.js';
 import { activeReplica } from './replica.js';
-import { readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
+import { fieldHlcsOf, readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
 import { hasTable, streamStarted } from './schema.js';
 import {
   journaledRowImage,
@@ -57,7 +63,7 @@ import {
   sealPending,
   sealPreconditions,
 } from './sealer.js';
-import { decodeEnc, type WireValue } from './sealer-values.js';
+import { canonicalJson, decodeEnc, type WireValue } from './sealer-values.js';
 import { suspectTables } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
 import { CAPTURE_TRIGGER_PREFIX } from './trigger-classes.js';
@@ -351,12 +357,40 @@ export function keyValues(rk: string): Array<string | number | bigint | Uint8Arr
 }
 
 /**
+ * The clocks of a repair of a row the journal knows (T16418): each field the
+ * least one above what the journal last had for it, issued by `replica`. Null
+ * when the row has no meta.
+ */
+function repairPin(
+  db: DatabaseSync,
+  def: CaptureTableDef,
+  uid: string,
+  replica: string,
+): string | null {
+  const meta = readRowMetaFull(db, def.table, uid);
+  if (!meta) return null;
+  const above = (hlc: string): string => {
+    const last = parseHlc(hlc);
+    return encodeHlc(tick({ ...last, replica }, last.phys));
+  };
+  const fh = Object.entries(fieldHlcsOf(def, meta)).map(([col, hlc]) => [col, above(hlc)]);
+  return canonicalJson({ h: above(meta.hlc), fh: Object.fromEntries(fh) });
+}
+
+/**
  * Write a plan's ops as the captures of one `repair` frame. Runs in the
  * caller's transaction.
  *
  * @returns The frame, or null when the plan emits nothing.
  */
-function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPlan): string | null {
+function writeRepairFrame(
+  db: DatabaseSync,
+  scope: TableScope,
+  def: CaptureTableDef,
+  plan: RepairPlan,
+  replica: string,
+  now: number,
+): string | null {
   const deletes = plan.deletes.filter((uid) => !forgetUnjournaledOrphan(db, def.table, uid));
   if (plan.inserts.length + plan.updates.length + deletes.length === 0) return null;
   const frame = randomUUID();
@@ -389,14 +423,21 @@ function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPl
   );
   // Undo only for a capture actually inserted: `last_insert_rowid` names it.
   const undo = repairUndo(db, def, frame);
+  const pin = db.prepare('UPDATE _sync_capture SET pin_json = ? WHERE seq = last_insert_rowid()');
   for (const r of plan.updates) {
-    if (upd.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes === 1) undo('U');
+    if (upd.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes !== 1) continue;
+    pin.run(repairPin(db, def, r.uid, replica));
+    undo('U');
   }
+  const genesis = genesisHlcReader(db, scope, def, replica, now);
   for (const r of plan.inserts) {
-    if (ins.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes === 1) undo('I');
+    if (ins.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes !== 1) continue;
+    pin.run(repairPin(db, def, r.uid, replica) ?? canonicalJson({ h: genesis(r.rk) }));
+    undo('I');
   }
   for (const uid of deletes) {
     del.run(def.table, JSON.stringify(['<orphan>', uid]), uid, frame);
+    pin.run(repairPin(db, def, uid, replica));
     undo('D');
   }
   return frame;
@@ -496,10 +537,28 @@ export function genesisPhys(at: unknown, now: number): number {
 }
 
 /**
- * Baseline live rows that have no meta (§1.2 "genesis of an existing row"):
- * the row's modification column, else its birth column, clamped to
- * `[0, now]`, counter 0, this replica. No op is emitted.
+ * Reads the HLC of a live row the journal does not know (§1.2 "genesis of an
+ * existing row"): its modification column, else its birth column, clamped to
+ * `[0, now]`, counter 0, this replica. Null when the row is gone.
  */
+function genesisHlcReader(
+  db: DatabaseSync,
+  scope: TableScope,
+  def: CaptureTableDef,
+  replica: string,
+  now: number,
+): (rk: string) => string | null {
+  const col = genesisColumn(scope, def.table);
+  const read = db.prepare(
+    `SELECT ${col ? `x.${q(col)}` : 'NULL'} AS at FROM ${q(def.table)} x WHERE ${keyWhere(def)}`,
+  );
+  return (rk) => {
+    const row = read.get(...keyValues(rk)) as { at: string | number | null } | undefined;
+    return row ? encodeHlc({ phys: genesisPhys(row.at, now), ctr: 0, replica }) : null;
+  };
+}
+
+/** Baseline live rows that have no meta, dated by {@link genesisHlcReader}. No op is emitted. */
 function baselineRows(
   db: DatabaseSync,
   scope: TableScope,
@@ -509,20 +568,16 @@ function baselineRows(
   view: SealerRowView,
   now: number,
 ): void {
-  const col = genesisColumn(scope, def.table);
   const natural = rowIdentitySpec(scope, def.table)?.kind !== 'minted';
-  const read = db.prepare(
-    `SELECT ${col ? `x.${q(col)}` : 'NULL'} AS at FROM ${q(def.table)} x WHERE ${keyWhere(def)}`,
-  );
+  const genesis = genesisHlcReader(db, scope, def, replica, now);
   for (const r of rows) {
-    const row = read.get(...keyValues(r.rk)) as { at: string | number | null } | undefined;
-    if (!row) continue;
-    const phys = genesisPhys(row.at, now);
+    const hlc = genesis(r.rk);
+    if (hlc === null) continue;
     const uid = r.uid;
     upsertRowMeta(db, {
       tbl: def.table,
       uid,
-      hlc: encodeHlc({ phys, ctr: 0, replica }),
+      hlc,
       fhlc: null,
       origin: replica,
       actor: null,
@@ -782,7 +837,11 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
       const plan = planRepair(db, opts.scope, table);
       if (mark === undefined || plan.skipped !== null) return { plan, frame: null, mark };
       const def = captureTableDef(db, opts.scope, table);
-      return { plan, frame: def ? writeRepairFrame(db, def, plan) : null, mark };
+      return {
+        plan,
+        frame: def ? writeRepairFrame(db, opts.scope, def, plan, replica, now()) : null,
+        mark,
+      };
     });
     if (out.mark === undefined) continue; // cleared by someone else meanwhile
     if (out.plan.skipped !== null) {

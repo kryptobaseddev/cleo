@@ -762,16 +762,28 @@ export interface CloudStatusHeld {
   readonly warnDays: number;
 }
 
+/** What waits while undo is near or over its budget, and what to do (T16418). */
+export interface CloudStatusUndoWaiting {
+  /** Local changes not sent yet, or `null` when unknown. */
+  readonly changes: number | null;
+  /** Why they wait: push off or held, offline, refused. */
+  readonly reason: string;
+  /** The one command that helps, or `null` while sync is off on purpose. */
+  readonly command: string | null;
+}
+
 /** `CloudStatusSyncStream.undo`: the store's undo against its budget (journal spec §3.5 Rule 2, D5). */
 export interface CloudStatusUndoBudget {
   /** Undo payload bytes held for unsequenced local transactions. */
   readonly bytes: number;
   /** The budget in bytes (256 MiB by default). */
   readonly budget: number;
-  /** `warn` from 80% (pull to drain it); `exceeded` at 100%, which persists until a rebind. */
+  /** `warn` from 80%; `exceeded` at 100%, until a pull finds it below 80% again. Undo is kept either way. */
   readonly state: 'ok' | 'warn' | 'exceeded';
-  /** When undo first reached the budget (a rebind is scheduled for the next pull), or `null`. */
+  /** When undo first reached the budget, or `null`. */
   readonly exceededAt: string | null;
+  /** What waits and why, from `warn` on (T16418); absent from older results. */
+  readonly waiting?: CloudStatusUndoWaiting;
 }
 
 /**

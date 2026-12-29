@@ -391,42 +391,32 @@ export const EXEMPT = {
   'packages/core/src/store/sync/inherit.ts': {
     _sync_capture: { count: 1, reason: SEALER },
     _sync_txn: {
-      count: 3,
-      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), and the apply inherits a retired replica's unsequenced transactions (T15148)`,
+      count: 4,
+      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), the apply inherits a retired replica's unsequenced transactions (T15148), and the copy reconcile takes the unsent ones over (T16418)`,
     },
     _sync_segment: {
       count: 1,
       reason:
         'segment outbox (local-only): a rebind marks the segments the old replica never pushed inherited (§1.5 H3, T13278)',
     },
+    _sync_segment_txn: {
+      count: 1,
+      reason:
+        'segment membership (local-only): an unsent transaction the copy reconcile takes over leaves its old segment (T16418)',
+    },
+    _sync_authored: {
+      count: 1,
+      reason: `${SEALER}; an unsent transaction the copy reconcile takes over is authored under its new id (T16418)`,
+    },
+    _sync_meta: {
+      count: 1,
+      reason: `${SYNC_BOOKKEEPING}; the copy reconcile marks up to where unsent transactions were taken over (T16418)`,
+    },
   },
   'packages/core/src/store/sync/rebind.ts': {
     _sync_meta: {
-      count: 5,
-      reason: `${SYNC_BOOKKEEPING}; the rebind at head clears sync.undo_budget_exceeded, records and clears its pending server half, and resets the foreign-touch keys (§3.5 D5, T13278); settleRetireDue consumes the open pass's sync.retire_due (§1.5, T13337)`,
-    },
-    _sync_segment: {
-      count: 1,
-      reason:
-        'segment outbox (local-only): segments the server holds (per the pull cursor) are marked pushed before a rebind, never inherited (T13278)',
-    },
-    _sync_txn: {
-      count: 1,
-      reason: `${SEALER}; a rebind inherits every transaction of the old replica the stream has not sequenced (T13278)`,
-    },
-    _sync_undo: {
-      count: 1,
-      reason:
-        'capture undo (local-only): the rebind at head empties the undo log (§3.5 D5, T13278)',
-    },
-    _sync_row_undo: {
-      count: 1,
-      reason: 'row undo (local-only): the rebind at head empties the undo log (§3.5 D5, T13278)',
-    },
-    _sync_foreign_touch: {
-      count: 1,
-      reason:
-        'foreign-touch index (local-only): reset once the rebind left nothing to rewind (§3.5 Rule 3, T13278)',
+      count: 3,
+      reason: `${SYNC_BOOKKEEPING}; a rebind records and clears its pending server half (T13278); settleRetireDue consumes the open pass's sync.retire_due (§1.5, T13337)`,
     },
   },
   'packages/core/src/store/sync/reconcile.ts': {
@@ -514,9 +504,9 @@ export const EXEMPT = {
   'packages/core/src/store/sync/schema.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
   'packages/core/src/store/sync/repair.ts': {
     _sync_capture: {
-      count: 2,
+      count: 3,
       reason:
-        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) for the sealer to seal (§4.4, T12987)",
+        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) and their clocks (T16418) for the sealer to seal (§4.4, T12987)",
     },
     _sync_frame: {
       count: 1,
@@ -635,7 +625,7 @@ export const EXEMPT = {
       reason:
         'foreign-touch index (local-only): rows applied foreign txns touched, for the own-echo fast path; pruned past the oldest unsequenced local txn (T13193)',
     },
-    _sync_meta: { count: 4, reason: SYNC_BOOKKEEPING },
+    _sync_meta: { count: 5, reason: SYNC_BOOKKEEPING },
     _sync_row_undo: {
       count: 3,
       reason:

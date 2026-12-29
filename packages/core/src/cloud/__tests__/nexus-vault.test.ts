@@ -9701,7 +9701,6 @@ describe('history of a signed-out device (T16325)', () => {
       redelivered: 0,
       after,
       head: 2,
-      rebind: null,
       apply: {
         applied: 1,
         conflict: 0,

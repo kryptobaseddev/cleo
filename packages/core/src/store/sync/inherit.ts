@@ -1,34 +1,40 @@
 /**
- * Inherited rows on rebind (journal spec §1.5 H3; T12753).
+ * What a rebind does with the old replica's outbox (journal spec §1.5 H3;
+ * T12753, T16418).
  *
  * A rebind means this store file is no longer the replica that wrote its
- * outbox: it is a copy, a restore or a rolled-back file. Everything the old
- * replica captured or sealed and never sent belongs to that replica, not to
- * the new one. So, in the rebind transaction, every live capture and every
- * sealed transaction is marked `inherited`. The sealer reads only live
- * captures, and only non-inherited transactions are ever built or sent, so a
- * new replica never re-emits the original's rows.
+ * outbox: it is a copy, a restore or a rolled-back file. Every sealed
+ * transaction the old replica never sent is marked `inherited` in the rebind
+ * transaction, and only non-inherited transactions are ever built or sent.
  *
  * Segments the old replica built and never pushed are inherited too, with
  * the transactions they carry (S4, T13278): push only ever sends the active
- * replica's segments, and the state says why these never will be. A segment
- * the server already stored must be marked pushed before the rebind (the
- * rebind at head does, from the pull cursor), or it reads as inherited.
+ * replica's segments, and the state says why these never will be. What the
+ * server stored of them all the same is in the merged state, so it is not
+ * sent again.
  *
- * What a copy changed and never sent is not lost: the reconcile re-emits
- * those fields under the new replica (§1.5 three-way rule, `reconcile.ts`).
+ * Captures not sealed yet stay `live` (T16418). They name no replica, and the
+ * new one seals them in order, each in its own frame with its kind and actor,
+ * at the time of its write on the clock it took over. Push stays paused until
+ * the reconcile either way.
+ *
+ * What a copy changed and never sent is not lost: the copy reconcile takes the
+ * inherited transactions over ({@link adoptUnsentTxns}) and they are sent as
+ * they were written (`reconcile-copy.ts`).
  *
  * @task T12753
+ * @task T16418
  * @module store/sync/inherit
  */
 
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
-import { hasTable } from './schema.js';
+import type { LedgerOp } from '@cleocode/contracts/ledger';
+import { hasTable, UID_ALIAS_JOURNAL_TABLE } from './schema.js';
 
-/** The rows a rebind marked `inherited`. */
+/** What of the old replica's work a rebind found unsent. */
 export interface InheritedRows {
-  /** Captures that were still live (unsealed). */
+  /** Captures still live (unsealed): the new replica seals them. */
   readonly captures: number;
   /** Sealed transactions not yet carried by a pushed segment. */
   readonly txns: number;
@@ -37,18 +43,16 @@ export interface InheritedRows {
 }
 
 /**
- * Mark every live capture, every sealed transaction, and every unpushed
- * segment with the transactions it carries `inherited`. Runs in the caller's
- * (rebind) transaction; a store without the outbox tables has nothing to
- * mark.
+ * Mark every sealed transaction, and every unpushed segment with the
+ * transactions it carries, `inherited`. Runs in the caller's (rebind)
+ * transaction; a store without the outbox tables has nothing to mark.
  *
- * @returns How many rows were marked.
+ * @returns How many rows were marked, and how many captures wait to be sealed.
  */
 export function markInheritedRows(db: DatabaseSync): InheritedRows {
   const captures = hasTable(db, '_sync_capture')
     ? Number(
-        db.prepare("UPDATE _sync_capture SET state = 'inherited' WHERE state = 'live'").run()
-          .changes,
+        db.prepare("SELECT count(*) AS n FROM _sync_capture WHERE state = 'live'").get()?.n ?? 0,
       )
     : 0;
   let txns = 0;
@@ -85,8 +89,7 @@ export function markInheritedRows(db: DatabaseSync): InheritedRows {
  * store's own, and every rebase rewound it from under the inherited
  * transactions between it and the rebind (a doc slug it freed was claimed
  * back while an inherited row still held it). Inherited, it lands as history
- * like the rest of the old replica's work (the undo-budget rebind does the
- * same, `dropUndo`). Idempotent; runs before each apply, so a store that
+ * like the rest of the old replica's work. Idempotent; runs before each apply, so a store that
  * rebound before this rule is healed on its next sync.
  *
  * @param db - The store.
@@ -105,4 +108,102 @@ export function inheritRetiredTxns(db: DatabaseSync, scope: TableScope, replica:
       )
       .run(scope, replica).changes,
   );
+}
+
+/** `_sync_meta` key: inherited transactions below this `local_seq` were sent again by an older CLEO. */
+const RESENT_BELOW_KEY = 'sync.resent_below';
+
+/**
+ * Turn captures an older CLEO's rebind marked `inherited` back to `live`, so
+ * the sealer takes them (T16418). They carry no clock of their own, and their
+ * kind and actor are gone when something was sealed since that rebind.
+ *
+ * @param db - The store.
+ */
+export function releaseInheritedCaptures(db: DatabaseSync): void {
+  if (!hasTable(db, '_sync_capture')) return;
+  db.prepare("UPDATE _sync_capture SET state = 'live' WHERE state = 'inherited'").run();
+}
+
+/**
+ * Take over the unsent transactions of the replicas this store was before
+ * (T16418): each becomes `replica`'s own, sealed, under the id
+ * `${replica}:${local_seq}`. Its place in the commit order, kind, actor, ops,
+ * before-images, clocks and undo stay as they were written, so a device that
+ * already got the same change from the original store sees no second one.
+ *
+ * Left `inherited`: a transaction a pushed segment carries or the merged state
+ * already holds, a retirement, and what an older CLEO's reconcile sent again
+ * in its `rebind` transaction. The merged state knows only the transactions it
+ * pulled after its checkpoint: one the checkpoint already covers counts as
+ * unsent and is sent again with its old clocks (T16444).
+ *
+ * @param db - The store, inside a transaction.
+ * @param merged - The merged state, whose seen transactions are on the stream.
+ * @param o - Scope, stream and the replica that takes over.
+ * @returns How many transactions were taken over.
+ */
+export function adoptUnsentTxns(
+  db: DatabaseSync,
+  merged: DatabaseSync,
+  o: { readonly scope: TableScope; readonly stream: string; readonly replica: string },
+): number {
+  if (!hasTable(db, '_sync_txn')) return 0;
+  // Fixed the first time: a later `rebind` transaction pins lost values and sends no other again.
+  db.prepare(
+    `INSERT INTO _sync_meta (key, value, updated_at)
+     SELECT ?, coalesce(max(local_seq), 0), datetime('now') FROM _sync_txn
+      WHERE via = 'rebind' AND kind <> 'retire'
+     ON CONFLICT (key) DO NOTHING`,
+  ).run(RESENT_BELOW_KEY);
+  const segments = hasTable(db, '_sync_segment_txn') && hasTable(db, '_sync_segment');
+  const unpushed = segments
+    ? ` AND NOT EXISTS (SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s
+          ON s.stream = m.stream AND s.replica_id = m.replica_id AND s.replica_seq = m.replica_seq
+         WHERE m.txn = t.txn AND s.state = 'pushed')`
+    : '';
+  const unsent = db
+    .prepare(
+      `SELECT t.txn, t.local_seq AS seq, t.replica FROM _sync_txn t
+        WHERE t.state = 'inherited' AND t.scope = ? AND t.kind <> 'retire'
+          AND t.local_seq >= (SELECT CAST(value AS INTEGER) FROM _sync_meta WHERE key = ?)${unpushed}
+        ORDER BY t.local_seq`,
+    )
+    .all(o.scope, RESENT_BELOW_KEY) as Array<{ txn: string; seq: number; replica: string }>;
+  const seen = hasTable(merged, '_sync_seen_txn')
+    ? merged.prepare('SELECT 1 FROM _sync_seen_txn WHERE stream = ? AND txn = ?')
+    : null;
+  const own = db.prepare(
+    "UPDATE _sync_txn SET txn = ?, replica = ?, state = 'sealed' WHERE txn = ?",
+  );
+  const keyed = ['_sync_op', '_sync_row_undo']
+    .filter((t) => hasTable(db, t))
+    .map((t) => db.prepare(`UPDATE ${t} SET txn = ? WHERE txn = ?`));
+  const packed = segments ? db.prepare('DELETE FROM _sync_segment_txn WHERE txn = ?') : null;
+  const authored = hasTable(db, '_sync_authored')
+    ? db.prepare(
+        'UPDATE _sync_authored SET replica = ? WHERE tbl = ? AND uid = ? AND bfp = ? AND replica = ?',
+      )
+    : null;
+  const alias = hasTable(db, UID_ALIAS_JOURNAL_TABLE)
+    ? db.prepare(
+        `UPDATE ${UID_ALIAS_JOURNAL_TABLE} SET origin = ? WHERE tbl = ? AND old_uid = ? AND origin = ?`,
+      )
+    : null;
+  const ops = db.prepare("SELECT body FROM _sync_op WHERE txn = ? AND o IN ('I', 'K')");
+  let adopted = 0;
+  for (const t of unsent) {
+    if (seen?.get(o.stream, t.txn) !== undefined) continue;
+    for (const { body } of ops.all(t.txn) as Array<{ body: string }>) {
+      const op = JSON.parse(body) as LedgerOp;
+      if (op.o === 'K') alias?.run(o.replica, op.t, op.u, t.replica);
+      else if (op.bfp) authored?.run(o.replica, op.t, op.u, op.bfp, t.replica);
+    }
+    const id = `${o.replica}:${t.seq}`;
+    own.run(id, o.replica, t.txn);
+    for (const s of keyed) s.run(id, t.txn);
+    packed?.run(t.txn);
+    adopted += 1;
+  }
+  return adopted;
 }

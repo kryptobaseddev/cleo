@@ -9,22 +9,31 @@
  * there with the merge engine (`cloud/nexus-vault.ts` builds it). Here, in
  * one apply frame on the store:
  *
- * - **Rule 1** (`reconcile.ts`): a field an inherited capture or an
- *   inherited sealed-but-unpushed op changed is re-emitted from the live row
- *   at `tick(at_ms)` of that change.
- * - Every other field is compared per (table, uid, column) with the merged
- *   state; a differing field is decided by {@link decideReconcileField}:
+ * - **Rule 1** (T16418): what the store changed and the stream never saw is
+ *   sent again transaction by transaction, as it was written. The unsent
+ *   transactions become the new replica's own (`adoptUnsentTxns`): only the
+ *   transaction id, the replica and its number change, never the ops, the
+ *   before-images, the kind, the actor or the clocks. They are rewound first
+ *   and replayed after the rows below took the merged state (`rewindUnsent`),
+ *   so an older edit loses here as it does on every other device, a reopen
+ *   stays a reopen, and two different edits still record a conflict.
+ * - Every field is compared per (table, uid, column) with the merged state, as
+ *   it stood before those transactions; a differing field is decided by
+ *   {@link decideReconcileField}:
  *   - **rule 2**, the local field HLC is below the merged one (a row with
  *     no row meta, as a never-synced store merging in holds, is dated by its
  *     genesis HLC, §1.2; a local value it loses is reported in `overwritten`):
  *     the merged value is written locally in the apply frame, its intents
- *     recorded so the sealer never sends it, and the merged field HLC stored
- *     in the row meta. Nothing is emitted;
+ *     recorded so the sealer never sends it, and the merged field HLC and
+ *     typed-rule state are stored. Nothing is emitted;
  *   - **rule 3**, the local HLC is at or above the merged one (a value the
- *     original replica sealed but the stream never saw): it is emitted in
+ *     original replica sent but the stream never saw): it is emitted in
  *     the `rebind` frame with that HLC pinned (op `fh`, or `h` for a delete).
  * - The store takes the merged state's pull position, and the due record is
  *   cleared, which lets push resume.
+ *
+ * A store an older CLEO rebound has captures with no clock of their own: they
+ * are sealed at the reconcile, never earlier than what was sealed since.
  *
  * Rows: a row only the merged state has is adopted (inserted) unless the
  * store holds a newer tombstone for it (rule 3: a pinned delete); a row the
@@ -32,7 +41,7 @@
  * (rule 3: the whole live row re-inserted as an I whose op HLC is above the
  * tombstone, its field HLCs pinned; the merge engine voids a U on a
  * tombstoned row but re-creates the row from a newer I, T13392). A live row the merged state never knew, with
- * no inherited change, is emitted: with its row meta's HLCs pinned when it
+ * no unsent change, is emitted: with its row meta's HLCs pinned when it
  * has meta, else as a plain insert (nothing local is ever deleted that the
  * stream cannot account for).
  *
@@ -44,6 +53,7 @@
  * ({@link MergeKeyCollisionError}, T13504).
  *
  * @task T13335
+ * @task T16418
  * @module store/sync/reconcile-copy
  */
 
@@ -52,12 +62,20 @@ import type { TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
 import { UID_COLUMN } from '../row-identity-registry.js';
 import { transformColumnValue } from '../schema/schema-utils.js';
+import { type RewoundUnsent, rewindUnsent } from './apply/applier.js';
 import { withApplyFrame } from './apply/frame.js';
 import { resolveRef, uidOfKey } from './apply/refs.js';
 import { type ApplyWriteApi, createApplyWriteApi } from './apply/write-api.js';
 import { type CaptureTableDef, captureTableDef, hasCaptureStamp } from './capture.js';
+import {
+  readFieldFrontiers,
+  readFieldLeaves,
+  recordFieldLeaves,
+  setFieldFrontiers,
+} from './field-leave.js';
 import { readSyncFlags, syncSetTables } from './flags.js';
 import { encodeHlc } from './hlc.js';
+import { adoptUnsentTxns, inheritRetiredTxns, releaseInheritedCaptures } from './inherit.js';
 import { type StreamCursor, writeStreamCursor } from './pull.js';
 import {
   decideReconcileField,
@@ -65,13 +83,14 @@ import {
   gatherInherited,
   type PinnedEmit,
   type ReconcileReport,
-  type TouchedRow,
   touchedRowKey,
+  waitingFields,
 } from './reconcile.js';
 import { genesisColumn, genesisPhys } from './repair.js';
 import { activeReplica, RECONCILE_DUE_KEY, reconcileDue } from './replica.js';
 import { fieldHlcsOf, type RowMetaFull, type RowMetaRow, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
+import { type SealOptions, sealPending } from './sealer.js';
 import { canonicalJson } from './sealer-values.js';
 
 /** Options for {@link reconcileCopy}. */
@@ -98,6 +117,12 @@ export interface ReconcileCopyOptions {
    * own secrets either way. @defaultValue false
    */
   readonly adoptSecrets?: boolean;
+  /** Values {@link sealPending} may seal secret columns with; without them such a change waits. */
+  readonly secrets?: SealOptions['secrets'];
+  /** Environment for the sealer's kill switch. @defaultValue process.env */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Seal although `sync.seal` is unreleased (tests only). */
+  readonly allowUnreleased?: boolean;
 }
 
 /** What {@link reconcileCopy} did. */
@@ -126,7 +151,9 @@ export interface ReconcileCopyReport {
    * safety backup holds them.
    */
   readonly deleted: ReadonlyArray<{ table: string; uid: string }>;
-  /** The `rebind` frame (rule 1 and rule 3). */
+  /** Unsent transactions the new replica took over, to be sent as they were written (rule 1, T16418). */
+  readonly resent: number;
+  /** The `rebind` frame (rule 3). */
   readonly frame: ReconcileReport;
 }
 
@@ -186,16 +213,82 @@ export function reconcileCopy(
     );
   }
   const now = o.now ?? Date.now;
+  if (!merge) {
+    releaseInheritedCaptures(db);
+    // Each write gets its own transaction first; one that cannot seal yet stays as it is.
+    for (;;) {
+      const r = sealPending(db, {
+        scope: o.scope,
+        now,
+        ...(o.secrets ? { secrets: o.secrets } : {}),
+        ...(o.env ? { env: o.env } : {}),
+        ...(o.allowUnreleased ? { allowUnreleased: true } : {}),
+      });
+      if (r.refused !== null || r.captures === 0 || r.pending.length > 0) break;
+    }
+  }
   const mergedApi = createApplyWriteApi(merged, o.scope, null, () => undefined);
   return withApplyFrame(db, o.scope, null, (api) => {
     // Raced by another reconcile while the frame waited for the lock.
     if (reconcileDue(db) === null) return null;
-    const gathered = gatherInherited(db, o.scope, null);
-    const touchedOf = (tbl: string, uid: string): TouchedRow | undefined =>
-      gathered.rows.get(touchedRowKey(tbl, uid));
     const pinned: PinnedEmit[] = [];
     const atMs = now();
+    const nowIso = new Date(atMs).toISOString();
     const replica = activeReplica(db, o.scope)?.replicaId;
+    // T16418: the unsent changes become this replica's and are sent as they were
+    // written. The rows are compared as they stood before them.
+    let resent = 0;
+    let unsent: RewoundUnsent | null = null;
+    if (!merge && replica !== undefined) {
+      inheritRetiredTxns(db, o.scope, replica);
+      resent = adoptUnsentTxns(db, merged, { scope: o.scope, stream: o.stream, replica });
+      unsent = rewindUnsent(db, api, {
+        scope: o.scope,
+        stream: o.stream,
+        replica,
+        nowIso,
+        // A row edited here after the stream deleted it is inserted again below, as it stands (T13392).
+        stays: (table, uid) => {
+          const theirs = readRowMetaFull(merged, table, uid);
+          if (!theirs?.deleted) return false;
+          const mine = api.rowMeta(table, uid);
+          return mine !== undefined && !mine.deleted && (rowHlc(mine) ?? '') >= theirs.hlc;
+        },
+      });
+    }
+    // A merge join keeps its replica: what an earlier rebind inherited goes out in its frame.
+    const gathered = merge ? gatherInherited(db, o.scope, null) : null;
+    const waiting = gathered ? null : waitingFields(db, o.scope);
+    /** Columns the reconcile leaves to a change that is sent anyway: null for the whole row. */
+    const heldFields = (table: string, uid: string): ReadonlySet<string> | null | undefined => {
+      const key = touchedRowKey(table, uid);
+      if (waiting) return waiting.get(key);
+      const touched = gathered?.rows.get(key);
+      return touched?.inserted || touched?.deleted ? null : touched?.cols;
+    };
+    const wrote: Array<{ table: string; uid: string }> = [];
+    /** The typed-rule state of adopted columns comes with them: a reopen must stay one here too. */
+    const adoptState = (
+      table: string,
+      uid: string,
+      from: string,
+      cols: readonly string[],
+    ): void => {
+      const adopted = new Set(cols);
+      const own = <V>(all: Readonly<Record<string, V>>): Array<[string, V]> =>
+        Object.entries(all).filter(([c]) => adopted.has(c));
+      recordFieldLeaves(
+        db,
+        table,
+        uid,
+        Object.fromEntries(own(readFieldLeaves(merged, table, from))),
+      );
+      setFieldFrontiers(db, table, uid, {
+        ...Object.fromEntries(own(readFieldFrontiers(db, table, uid)).map(([c]) => [c, null])),
+        ...Object.fromEntries(own(readFieldFrontiers(merged, table, from))),
+      });
+      wrote.push({ table, uid });
+    };
     let adoptedFields = 0;
     let adoptedInserts = 0;
     let adoptedDeletes = 0;
@@ -247,14 +340,25 @@ export function reconcileCopy(
         const gcol = genesisColumn(o.scope, def.table);
         return encodeHlc({ phys: genesisPhys(gcol ? local[gcol] : null, atMs), ctr: 0, replica });
       };
-      for (const uid of uidsOf(db, merged, def.table)) {
-        const touched = touchedOf(def.table, uid);
-        // Rule 1 owns a row an inherited change inserted or deleted.
-        if (touched?.inserted || touched?.deleted) continue;
+      const uids = uidsOf(db, merged, def.table);
+      // A row re-keyed here and not yet sent has its old uid on the stream.
+      const rekeyed = new Set(
+        unsent
+          ? uids.map((u) => unsent.streamUid(def.table, u)).filter((u, i) => u !== uids[i])
+          : [],
+      );
+      for (const uid of uids) {
+        if (rekeyed.has(uid)) continue;
+        const held = heldFields(def.table, uid);
+        // Such a change owns a row it inserted, deleted or re-keyed.
+        if (held === null) continue;
+        // An unsent transaction that was not rewound sends these itself.
+        const kept = unsent?.keptFields(def.table, uid);
+        const from = unsent?.streamUid(def.table, uid) ?? uid;
         const local = api.readRow(def.table, uid);
-        const theirs = mergedApi.readRow(def.table, uid);
+        const theirs = mergedApi.readRow(def.table, from);
         const lMeta = api.rowMeta(def.table, uid);
-        const mMeta = readRowMetaFull(merged, def.table, uid);
+        const mMeta = readRowMetaFull(merged, def.table, from);
 
         if (local !== null && theirs !== null) {
           const lH = lMeta && !lMeta.deleted ? fieldHlcsOf(def, lMeta) : {};
@@ -274,11 +378,15 @@ export function reconcileCopy(
           const pinCols = new Set<string>();
           const pinH: Record<string, string> = {};
           for (const col of fields) {
-            if (touched?.cols.has(col)) continue;
+            if (held?.has(col)) continue;
             const a = local[col] ?? null;
             const b = theirs[col] ?? null;
-            if (sameValue(col, a, b)) continue;
             const mergedHlc = mH[col] ?? UNKNOWN_HLC;
+            if (sameValue(col, a, b)) {
+              // Written again since, with the same value: an older unsent edit must lose to it.
+              if (unsent && lH[col] !== undefined && lH[col] < mergedHlc) adoptH[col] = mergedHlc;
+              continue;
+            }
             // One HLC names one write (it carries the replica): the values
             // differ only in how each store holds them (a timestamp's form).
             if (lH[col] !== undefined && lH[col] === mergedHlc) continue;
@@ -308,8 +416,9 @@ export function reconcileCopy(
           }
           // A row with no local meta (a never-synced store merging in, T13466)
           // takes the merged meta even when its values already match.
-          if (Object.keys(adopt).length > 0 || (lMeta === undefined && mMeta && !mMeta.deleted)) {
+          if (Object.keys(adoptH).length > 0 || (lMeta === undefined && mMeta && !mMeta.deleted)) {
             if (Object.keys(adopt).length > 0) api.writeFields(def.table, uid, adopt);
+            adoptState(def.table, uid, from, Object.keys(adoptH));
             if (mMeta) {
               api.setMergedRowMeta(def.table, uid, {
                 fieldHlc: lMeta && !lMeta.deleted ? adoptH : { ...mH, ...adoptH, ...pinH },
@@ -324,6 +433,7 @@ export function reconcileCopy(
             }
             adoptedFields += Object.keys(adopt).length;
           }
+          for (const col of kept === null ? [...pinCols] : (kept ?? [])) pinCols.delete(col);
           if (pinCols.size > 0) {
             pinned.push({ tbl: def.table, uid, op: 'U', cols: pinCols, pin: { fh: pinH }, atMs });
           }
@@ -356,7 +466,8 @@ export function reconcileCopy(
             }
             continue;
           }
-          // The stream never knew the row and no inherited change explains it.
+          // The stream never knew the row and no unsent change explains it.
+          if (kept === null) continue;
           pinned.push({
             tbl: def.table,
             uid,
@@ -370,6 +481,7 @@ export function reconcileCopy(
         if (theirs !== null) {
           // Only the merged state has the row.
           if (lMeta?.deleted && mMeta && lMeta.hlc >= mMeta.hlc) {
+            if (kept === null) continue;
             pinned.push({ tbl: def.table, uid, op: 'D', pin: { h: lMeta.hlc }, atMs });
             continue;
           }
@@ -384,7 +496,8 @@ export function reconcileCopy(
             }
             values[col] = v;
           }
-          if (!resolvable) {
+          // An unsent row here has its number: as before, the stream's row is left out.
+          if (!resolvable || unsent?.keyTaken(def.table, uid, theirs)) {
             unresolved += 1;
             continue;
           }
@@ -398,6 +511,7 @@ export function reconcileCopy(
             unresolved += 1;
             continue;
           }
+          adoptState(def.table, uid, from, def.columns);
           adoptedInserts += 1;
         }
       }
@@ -415,11 +529,18 @@ export function reconcileCopy(
         origin: d.meta.origin,
         actor: d.meta.actor,
       });
+      wrote.push({ table: d.def.table, uid: d.uid });
       adoptedDeletes += 1;
     }
 
-    const frame = emitRebindFrame(db, o.scope, gathered, pinned);
-    writeStreamCursor(db, o.stream, o.mergedCursor, new Date(atMs).toISOString());
+    unsent?.replay(wrote);
+    const frame = emitRebindFrame(
+      db,
+      o.scope,
+      gathered ?? { rows: new Map(), rekeys: [], ledger: new Map(), captures: 0, txns: 0 },
+      unsent ? pinned.flatMap((p) => pinAfterReplay(db, tables, p)) : pinned,
+    );
+    writeStreamCursor(db, o.stream, o.mergedCursor, nowIso);
     db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(RECONCILE_DUE_KEY);
     return {
       adoptedFields,
@@ -430,9 +551,30 @@ export function reconcileCopy(
       overwritten,
       replaced,
       deleted,
+      resent,
       frame,
     };
   });
+}
+
+/**
+ * A rule-3 emit once the unsent transactions are back on its row (T16418):
+ * their own fields travel with them, so the emit carries only what they left.
+ */
+function pinAfterReplay(
+  db: DatabaseSync,
+  tables: readonly CaptureTableDef[],
+  p: PinnedEmit,
+): PinnedEmit[] {
+  const def = tables.find((d) => d.table === p.tbl);
+  const meta = readRowMetaFull(db, p.tbl, p.uid);
+  if (!def || !meta) return [p];
+  if (p.op === 'D') return meta.deleted ? [p] : [];
+  if (meta.deleted) return [];
+  const now = fieldHlcsOf(def, meta);
+  if (p.op === 'I') return [{ ...p, pin: { ...p.pin, fh: now } }];
+  const cols = [...(p.cols ?? [])].filter((c) => now[c] === p.pin.fh?.[c]);
+  return cols.length > 0 ? [{ ...p, cols: new Set(cols) }] : [];
 }
 
 const qid = (id: string): string => `"${id.replaceAll('"', '""')}"`;
