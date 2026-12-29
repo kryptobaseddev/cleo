@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  beginsInVain,
   countersOf,
   QUESTIONS,
   relevantTo,
@@ -76,6 +77,23 @@ describe('timeIndexAlone', () => {
     const { times, readers } = await timeWith(status);
     expect(times).toEqual({ why: `no time: ${why}` });
     expect(readers.every(({ closed }) => closed)).toBe(true);
+  });
+});
+
+describe('beginsInVain', () => {
+  const ask = (found) => beginsInVain(['tok'], ['tokenizer', '7'], async () => found);
+
+  it('is true while AKB lists nothing for a word that begins a longer one', async () => {
+    expect(await ask([])).toBe(true);
+    expect(await ask([['tok', 'token']])).toBe(true);
+  });
+
+  it('is false once AKB lists another memory by such a beginning', async () => {
+    expect(await ask([['token', '3']])).toBe(false);
+  });
+
+  it('is false where no asked word begins one', async () => {
+    expect(await beginsInVain(['tok'], ['ledger'], async () => [])).toBe(false);
   });
 });
 

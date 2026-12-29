@@ -385,6 +385,26 @@ export function summaryOf(rows) {
 
 const wordsOf = (text) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 
+/**
+ * Whether an asked word that only begins a longer one in a memory counts for nothing in AKB.
+ *
+ * AKB 0.16 tries beginnings when a question finds nothing else, and every AKB takes some longer
+ * forms, such as a plural. So its own answers decide, and not its version.
+ *
+ * @param {string[]} terms - The asked words.
+ * @param {string[]} said - The words of the memory, which holds no asked word whole.
+ * @param {(term: string) => Promise<string[][]>} found - The words of each memory that AKB lists for one word alone.
+ * @returns {Promise<boolean>} True if AKB lists no memory for such a word because of a longer one.
+ */
+export async function beginsInVain(terms, said, found) {
+  const begins = (term, words) =>
+    !words.includes(term) && words.some((word) => word.startsWith(term));
+  for (const term of terms.filter((one) => begins(one, said))) {
+    if (!(await found(term)).some((words) => begins(term, words))) return true;
+  }
+  return false;
+}
+
 /** Look for the causes of every difference that a comparison reports. */
 async function explain(scope, storePath, file, found, sets, made) {
   const { openCleoDbSnapshot } = await load('store/open-cleo-db');
@@ -449,8 +469,9 @@ async function explain(scope, storePath, file, found, sets, made) {
         },
       );
 
+    const textOf = (name) => wordsOf(String(entries.get(name).data.text));
     /** Why AKB does not list a memory at all. */
-    const absentInAkb = (name, terms) => {
+    const absentInAkb = async (name, terms) => {
       const entry = entries.get(name);
       if (!entry) return ['the plan holds it back'];
       const causes = [];
@@ -458,11 +479,14 @@ async function explain(scope, storePath, file, found, sets, made) {
       if (entry.to !== null && entry.to <= moment) {
         causes.push('the plan has it as replaced or ended, and CLEO still finds it');
       }
-      const said = wordsOf(String(entry.data.text));
+      const said = textOf(name);
       if (!terms.some((term) => said.includes(term))) {
         const other = wordsOf(sources.get(name).texts.join(' '));
         if (terms.some((term) => said.some((word) => word.startsWith(term)))) {
-          causes.push('the asked word only begins a longer one, which counts for CLEO alone');
+          const found = async (term) => (await searchAkb(term)).map((hit) => textOf(hit.name));
+          if (await beginsInVain(terms, said, found)) {
+            causes.push('the asked word only begins a longer one, which counts for CLEO alone');
+          }
         } else if (terms.some((term) => said.some((word) => word.includes(term)))) {
           causes.push(
             'the asked word only stands inside a longer one, which counts for CLEO alone',
@@ -583,7 +607,7 @@ async function explain(scope, storePath, file, found, sets, made) {
       );
       const lastExtra = extras.at(-1);
       for (const { name } of misses) {
-        if (!akb.has(name)) count('misses', absentInAkb(name, terms), `"${query}" ${name}`);
+        if (!akb.has(name)) count('misses', await absentInAkb(name, terms), `"${query}" ${name}`);
         else {
           // AKB has it after its first ten, so one that CLEO lacks there stands in its place.
           const why = !lastExtra
@@ -612,7 +636,7 @@ async function explain(scope, storePath, file, found, sets, made) {
           why = ['CLEO takes only the first ten of each table'];
         } else if (lastAlone && akb.has(lastAlone)) why = whyAhead(lastAlone, name);
         else if (lastAlone) {
-          why = absentInAkb(lastAlone, terms).map(
+          why = (await absentInAkb(lastAlone, terms)).map(
             (cause) => `one that AKB leaves out has its place: ${cause}`,
           );
         }
