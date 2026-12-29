@@ -1162,6 +1162,7 @@ export async function resolveReviewer(
     env,
     undefined,
     'record a verdict without the reviewer’s own CLEO session',
+    true,
   );
   const bound = await resolveBoundSession(projectRoot, env);
   if (bound === null) {

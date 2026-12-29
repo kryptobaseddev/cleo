@@ -393,6 +393,7 @@ function waitingOnGroups(rows: SqlRow[]): ResumeWaitingOnGroups {
 }
 
 interface AnchorEvidence {
+  newerRootRead?: string;
   holds?: LeadTaskHolds;
   handoff?: ResumeLeadCheckpoint;
   savedAt?: string | null;
@@ -527,11 +528,7 @@ async function readProjectAnchors(
               const at = checkpoint
                 ? isoOf(/^(\S+ \S+) UTC: /.exec(checkpoint)?.[1])
                 : note.entry.at;
-              if (
-                !leadPages &&
-                at &&
-                source.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: ')
-              )
+              if (at && source.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: '))
                 noteTimes.set(taskId, at);
               // Reuse the row that produced the selector. A preview must never
               // join a clipped note to another root or requery a newer note.
@@ -696,6 +693,12 @@ async function readProjectAnchors(
         const newerRootTaskIds = at
           ? items.map(({ params }) => params.taskId).filter((id) => (noteTimes.get(id) ?? '') > at)
           : [];
+        if (leadPages && found && newerRootTaskIds.length) {
+          const latest = newerRootTaskIds.reduce((a, b) =>
+            (noteTimes.get(a) ?? '') >= (noteTimes.get(b) ?? '') ? a : b,
+          );
+          found.newerRootRead = reads.get(latest)?.cli;
+        }
         let structured = false;
         const page = pages.get(taskId);
         if (!leadPages && (page?.checkpoint || preview.text.startsWith('{'))) {
@@ -1107,7 +1110,12 @@ export async function readResumeLead(
   const { HOLD_CHECK } = await import('./task-holds.js');
   // A refused board can still show the saved action, so it counts what it left out too (T15916).
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const page = await finishHolds(source);
+    const held = await finishHolds(source);
+    // Expand a recorded goal only after holds and their read cursors have taken their space.
+    const page =
+      read.goal.status === 'none'
+        ? held
+        : fitLeadAddition(held, limit - (cloud.ageReserve ?? 0), { ...held, goal: read.goal });
     if (page.newCheckpoint || page.handoffState === 'current') return page;
     // Without --prs nobody asked whether the saved PR ended. Every hold comes first.
     const way = await read.unlessOpen();
@@ -1125,7 +1133,7 @@ export async function readResumeLead(
     const terse = {
       ...warned,
       guidance: undefined,
-      leadTransfer: { ...leadTransfer, reason: 'No takeover.', next: warning },
+      leadTransfer: { ...leadTransfer, reason: briefReason(leadTransfer), next: warning },
       roots: page.roots.map((row) => ({ ...row, title: undefined })),
     };
     return fitLeadAddition(page, pageLimit, warned, { ...warned, guidance: undefined }, terse);
@@ -1169,12 +1177,7 @@ export async function readResumeLead(
     );
   };
   const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const checked = await withChecks(
-      read.goal.status === 'none'
-        ? fitLeadAddition(page, pageLimit, { ...page, goal: read.goal })
-        : page,
-    );
-    const result = fitLeadAddition(checked, limit, { ...checked, goal: read.goal });
+    const result = await withChecks(page);
     const expanded = { ...result, cloud: cloud.text };
     const projected =
       Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
@@ -1528,6 +1531,21 @@ async function readLeadBoard(
       registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
       readGovernedRuns(projectRoot, registry),
     ]);
+  const rules = all.filter((d) => d.state === 'current').map((d) => d.text);
+  const endHolds = holds?.holds.flatMap((row) => [row.note ?? '', ...(row.blockers ?? [])]) ?? [];
+  // Any standing STOP or HOLD, whatever it is about, and any other instruction that may name the seat.
+  const seatBarred =
+    !holds ||
+    !!holds.nextCursor ||
+    holds.holds.some((row) => row.unreadable) ||
+    !input.taskHolds ||
+    input.taskHolds.barsSeat ||
+    [
+      ...rules,
+      ...endHolds,
+      ...(input.saved ? [input.saved.savedNextAction, ...input.saved.blockers] : []),
+    ].some((said) => isSessionHold(said) || seatWords.test(said));
+  input.seatFree = freeSeatNotice(input.observation, input.claimable, seatBarred);
   const attachHolds = (source: LeadSnapshot): ResumeLeadBoard => {
     const board = withSessionHolds(source, holds);
     if (!input.live || board.prCheck.state !== 'live' || !board.prCheck.headsOmitted) return board;
@@ -1549,7 +1567,7 @@ async function readLeadBoard(
       withheldRead: undefined,
       // prCheck.headsOmitted already names the gap.
       omittedFields: undefined,
-      leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
+      leadTransfer: { ...board.leadTransfer, reason: briefReason(board.leadTransfer) },
     };
     if (Buffer.byteLength(JSON.stringify(pinned)) <= limit) return pinned;
     // Fit directives against the same job lookup allowance with or without jobs.
@@ -1685,7 +1703,7 @@ async function readLeadBoard(
           next: undefined,
           mcp: undefined,
           omittedFields: undefined,
-          leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
+          leadTransfer: { ...board.leadTransfer, reason: briefReason(board.leadTransfer) },
         };
         if (fits(concise)) return concise;
       }
@@ -1714,7 +1732,7 @@ async function readLeadBoard(
       mcp: undefined,
       recheckCursor,
       changedSinceSave: { count: changed.count, items: [] },
-      leadTransfer: { ...page.leadTransfer, reason: 'No takeover.' },
+      leadTransfer: { ...page.leadTransfer, reason: briefReason(page.leadTransfer) },
     };
     if (Buffer.byteLength(JSON.stringify(last)) <= limit) return last;
     // Without the count the page is incomplete, so it gives no cursor to confirm.
@@ -1816,7 +1834,7 @@ async function readLeadBoard(
     const gap = { ...linked, reviewChildTasks: 'incomplete' as const, recheckCursor: null };
     if (fits(gap)) return gap;
     // Keep the refusal and the incumbent record. The shorter reason pays for the gap.
-    return { ...gap, leadTransfer: { ...gap.leadTransfer, reason: 'No takeover.' } };
+    return { ...gap, leadTransfer: { ...gap.leadTransfer, reason: briefReason(gap.leadTransfer) } };
   }
   return {
     board: withChildReports(),
@@ -1832,6 +1850,7 @@ async function readLeadBoard(
     plain,
     pages: input.pages,
     taskHolds: input.taskHolds,
+    seatBarred,
     labels: input.labels,
     provisional: input.provisional,
     unlessOpen: input.unlessOpen,
@@ -2069,12 +2088,63 @@ const resolveLeadHolds =
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
+/** Words that may speak of who leads. They match too much on purpose: a doubt keeps the sentence away. */
+const seatWords =
+  /\blead(?:s|ers?|ership|ing)?\b|\bseats?\b|take[\s-]?over|tak(?:e|es|en|ing) over|hand[\s-]?over|transfer|claim|incumbent|succe(?:ssor|ssion)/iu;
+
+/** What only a free seat's notice starts with. */
+const SEAT_FREE = 'The lead seat is free';
+
+/**
+ * Say that the lead seat is free and how to take it (T16193). Only for a lease AgentMBX
+ * proves lost by a released or dead program. A lead that gave its mailbox back and still
+ * runs is not proof, and neither is any other state. A worker is never told.
+ *
+ * @param seat - The lead as AgentMBX reports it.
+ * @param claimable - The lead mode lets another agent claim it. AgentMBX refuses any other claim.
+ * @param barred - A hold stands or an instruction may forbid a new lead, or some are unread.
+ * @returns The sentence with its one command, or undefined.
+ */
+function freeSeatNotice(
+  seat: ObservedSeat,
+  claimable: boolean | undefined,
+  barred: boolean,
+): string | undefined {
+  const { CLEO_AGENT_ROLE: role } = process.env;
+  if (!claimable || barred || role === 'worker' || role === 'subagent') return;
+  if (seat.state !== 'stale' || seat.evidence !== 'lease-lost') return;
+  if (!unboundLeadNotice(seat) || !seat.head || !claimableSeat(seat.head.agent, seat.epoch)) return;
+  const claim = { action: 'claim', name: seat.head.agent, expected_epoch: seat.epoch };
+  return `${SEAT_FREE}: no running program holds it. To take it, call mbx_identity ${JSON.stringify(claim)}`;
+}
+
+/**
+ * The sentence that says the lead seat is free, or undefined for any other notice (T16193).
+ * @internal
+ */
+export const freeSeatOf = (notice: unknown): string | undefined =>
+  typeof notice === 'string' && notice.startsWith(SEAT_FREE) ? notice : undefined;
+
+/** The short reason of a board that must save bytes. It never contradicts a free seat's notice. */
+const briefReason = ({ notice }: { notice?: string }) =>
+  freeSeatOf(notice) ? 'Read-only.' : 'No takeover.';
+
+type ObservedSeat =
+  | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
+  | { state: 'skipped' };
+
+/** Why a seat is unverified, and when its holder was last seen (T16196). */
+const lastSeen = (seat: ObservedSeat) =>
+  seat.state === 'unverified'
+    ? ` (${seat.reason}, last confirmed ${seat.lastConfirmed ?? 'unknown'})`
+    : '';
+
+/** Whether `mbx_identity` accepts the name and the epoch. */
+const claimableSeat = (agent: string, epoch: number) =>
+  epoch <= 2 ** 31 && /^[a-z0-9][a-z0-9-]{1,39}$/.test(agent);
+
 /** A released mailbox does not prove that its conversation ended or authorize succession. */
-function unboundLeadNotice(
-  seat:
-    | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
-    | { state: 'skipped' },
-) {
+function unboundLeadNotice(seat: ObservedSeat) {
   if (seat.state !== 'stale') return;
   const { head, liveness, evidence, epoch } = seat;
   if (
@@ -2090,7 +2160,7 @@ function unboundLeadNotice(
     evidence === 'lease-lost' && (liveness.state === 'dead' || liveness.state === 'pid-reused');
   if (liveness.state !== 'released' && !gone) return;
   const notice = 'Lead mailbox unbound. Unread unknown. Read-only. Check mbx_whoami.';
-  if (epoch > 2 ** 31 || !/^[a-z0-9][a-z0-9-]{1,39}$/.test(head.agent)) return notice;
+  if (!claimableSeat(head.agent, epoch)) return notice;
   return (
     notice +
     ` Only the authorized lead, if unbound and holds clear, may reclaim via mbx_identity with name "${head.agent}" and expected_epoch ${epoch}.`
@@ -2469,10 +2539,15 @@ async function leadInputs(
       : undefined;
   const seat = mbx
     ? await observeLeadSeat(projectRoot, projectId)
-    : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
+    : {
+        incumbent: { state: 'skipped' as const },
+        held: false,
+        waitSeat: null,
+        claimable: undefined,
+      };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   // A dead seat can no longer attest a native wait. Pending decisions survive it.
-  const questions = openOwnerQuestionIds(db);
+  const questions = await openOwnerQuestionIds(db, projectRoot);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
   const [live, cloud, goal] = await Promise.all([
     prs
@@ -2502,7 +2577,7 @@ async function leadInputs(
           saved,
           note,
           handoffRead,
-          !!notice || (seat.incumbent.state === 'live' && !seat.held),
+          !!found.newerRootRead || !!notice || (seat.incumbent.state === 'live' && !seat.held),
           (seat.incumbent.state === 'live' && seat.incumbent.head) || undefined,
         )
       : undefined;
@@ -2531,6 +2606,9 @@ async function leadInputs(
     target,
     observation: seat.incumbent,
     notice,
+    claimable: seat.claimable,
+    /** Replaces `notice` once every hold is read (T16193). */
+    seatFree: undefined as string | undefined,
     copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
     waitSeat,
     live,
@@ -2544,6 +2622,7 @@ async function leadInputs(
         .all(),
     ),
     taskHolds: found.holds,
+    newerRootRead: found.newerRootRead,
     labels: found.labels,
     provisional: found.provisional,
     ...(ambiguous &&
@@ -2663,7 +2742,7 @@ async function projectLeadSnapshot(
     (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record') ||
     verifiedLive
       ? undefined
-      : `the AgentMBX lead seat is ${incumbent.state}. Check it with mbx_whoami.`;
+      : `the AgentMBX lead seat is ${incumbent.state}${lastSeen(incumbent)}. Check it with mbx_whoami.`;
   const gap =
     live === null
       ? 'GitHub could not be read. Check gh auth status, then retry.'
@@ -2692,12 +2771,14 @@ async function projectLeadSnapshot(
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
       authorized: false as const,
-      ...(input.notice && { notice: input.notice }),
-      reason: verifiedLive
-        ? 'You cannot assume the role. The live incumbent continues.'
-        : unchecked
-          ? 'You cannot assume the lead role. AgentMBX was unchecked.'
-          : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
+      ...((input.seatFree || input.notice) && { notice: input.seatFree ?? input.notice }),
+      reason: input.seatFree
+        ? 'This read does not take the seat. See notice.'
+        : verifiedLive
+          ? 'You cannot assume the role. The live incumbent continues.'
+          : unchecked
+            ? 'You cannot assume the lead role. AgentMBX was unchecked.'
+            : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
       next: holds
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
         : unseen
@@ -2861,6 +2942,12 @@ async function projectLeadSnapshot(
   /** Say why the read is refused. Without room for that, the size stays the reason. */
   const refuse = (error: EngineErrorPayload) => {
     const before = result.handoff;
+    if (error.details === 'context-only' && input.newerRootRead) {
+      error = {
+        ...error,
+        fix: `Verify the current target against the root notes. Start with ${input.newerRootRead}`,
+      };
+    }
     // @sync-invariant none:local-only A passive read says why it refuses.
     result.handoff = { success: false, error };
     if (!fitNotes()) result.handoff = before;
@@ -2976,7 +3063,8 @@ async function projectLeadSnapshot(
     );
     return incomplete();
   }
-  if (!holds && !typed.success) refuse(typed.error);
+  if (!typed.success && (!holds || (input.newerRootRead && typed.error.details === 'context-only')))
+    refuse(typed.error);
   if (!holds && (typed.success || drifted))
     result.handoffState = typed.success ? 'current' : 'drifted';
   if (live && prCheck.state === 'live') {
@@ -3457,6 +3545,8 @@ interface LeadTaskHolds {
   since?: ResumeRetiredHolds;
   /** Tasks whose notes could not all be read, and the sentence that says so. */
   unreadable?: { tasks: string[]; text: string };
+  /** A STOP or HOLD stands on any task of the project, or some notes are unreadable. */
+  barsSeat: boolean;
 }
 
 /**
@@ -3611,6 +3701,7 @@ async function leadTaskHolds(
   return {
     standing,
     retired,
+    barsSeat: [...all, ...outside].some((row) => row.unreadable || row.standing.length > 0),
     ...(held.length && { held: quote(held) }),
     ...(unresolved.length && { unresolvedHolds: { check: HOLD_CHECK, ...quote(unresolved) } }),
     ...(outsideLine && { outside: outsideLine }),
@@ -4068,7 +4159,7 @@ async function leadResumeView(
     saved,
     handoffNote,
     handoffRead,
-    !!notice,
+    !!notice || !!read.anchors.continuation?.latestNote?.newerRootTaskIds?.length,
     (incumbent.state === 'live' && head) || undefined,
   );
   // Drift or a newer hold can refuse the checkpoint before the target check.
@@ -4191,6 +4282,10 @@ async function leadResumeView(
     },
     incumbent: {
       state: incumbent.state,
+      ...(incumbent.state === 'unverified' && {
+        reason: incumbent.reason,
+        lastConfirmed: incumbent.lastConfirmed,
+      }),
       ...(head && { agent: head.agent, host: head.host }),
     },
     transferAuthorized: false,
@@ -4699,6 +4794,7 @@ async function readLeadContinuity(
         incumbent: { check: 'AgentMBX' as const, state: 'skipped' as const },
         held: false,
         waitSeat: null,
+        claimable: undefined,
       };
   // A live incumbent elsewhere or a lost lead mailbox makes this read-only. The seat selects
   // the view, never whether there is one: that lead decides who adopts crashed work.
@@ -4723,7 +4819,15 @@ async function readLeadContinuity(
   const { readHeldWork } = await import('./orphan-recovery.js');
   let held: Promise<HeldWork> | undefined;
   const readHeld = () => (held ??= readHeldWork(projectRoot));
-  const bare = await leadResumeView(projectRoot, read, prs, incumbent, readHeld, notice, recovery);
+  const bare = await leadResumeView(
+    projectRoot,
+    read,
+    prs,
+    incumbent,
+    readHeld,
+    freeSeatNotice(incumbent, seat.claimable, read.seatBarred) ?? notice,
+    recovery,
+  );
   if (!bare) return bare;
   const view = expandLeadView(withRetiredHolds(bare, read.taskHolds?.since), read);
   const lead = liveLeadName(incumbent, !!notice);

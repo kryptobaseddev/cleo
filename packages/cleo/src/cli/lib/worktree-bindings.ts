@@ -40,25 +40,53 @@ export function bindingsConflicts(argv: readonly string[]): string[] {
  * @task T15084
  */
 export async function emitWorktreeBindings(conflicts: readonly string[] = []): Promise<void> {
-  const [{ CleoError }, { getProjectRoot }, { listWorktreeBindings }, { cliError, cliOutput }] =
-    await Promise.all([
-      import('@cleocode/core/errors'),
-      import('@cleocode/core/project-scope'),
-      import('@cleocode/core/worktree/sentinel-index'),
-      import('../renderers/index.js'),
-    ]);
+  await emitStorelessRead('--bindings', conflicts, async (projectRoot) => {
+    const { listWorktreeBindings } = await import('@cleocode/core/worktree/sentinel-index');
+    return { worktrees: listWorktreeBindings(projectRoot) };
+  });
+}
+
+/**
+ * Emit `cleo worktree list --unexplained` (T16296): the worktrees and branches
+ * whose maker or task no record names, as `UnexplainedWorktreesResult`. Same
+ * failures as {@link emitWorktreeBindings}.
+ *
+ * @param conflicts - Classification flags the caller was given (see {@link bindingsConflicts}).
+ * @returns Resolves once the envelope is written (exit code set on failure).
+ * @task T16296
+ */
+export async function emitUnexplainedWorktrees(conflicts: readonly string[] = []): Promise<void> {
+  await emitStorelessRead('--unexplained', conflicts, async (projectRoot) => {
+    const { listUnexplainedWorktrees } = await import('@cleocode/core/worktree/unexplained');
+    return listUnexplainedWorktrees(projectRoot);
+  });
+}
+
+/** Write one `worktree list` read that opens no task store, or its error envelope. */
+async function emitStorelessRead(
+  flag: string,
+  conflicts: readonly string[],
+  read: (projectRoot: string) => Promise<object>,
+): Promise<void> {
+  const [{ CleoError }, { getProjectRoot }, { cliError, cliOutput }] = await Promise.all([
+    import('@cleocode/core/errors'),
+    import('@cleocode/core/project-scope'),
+    import('../renderers/index.js'),
+  ]);
   if (conflicts.length > 0) {
     // ExitCode.VALIDATION_ERROR; a literal keeps the contracts module off this path.
     process.exitCode = 6;
-    cliError(`--bindings classifies nothing, so it cannot apply ${conflicts.join(' or ')}`, 6, {
+    cliError(`${flag} classifies nothing, so it cannot apply ${conflicts.join(' or ')}`, 6, {
       name: 'E_VALIDATION',
-      fix: 'Drop --bindings to filter or classify: cleo worktree list --status redundant --days 14',
+      fix: `Drop ${flag} to filter or classify: cleo worktree list --status redundant --days 14`,
     });
     return;
   }
   try {
-    const worktrees = listWorktreeBindings(getProjectRoot());
-    cliOutput({ worktrees }, { command: 'worktree-list', operation: 'worktree.list' });
+    cliOutput(await read(getProjectRoot()), {
+      command: 'worktree-list',
+      operation: 'worktree.list',
+    });
   } catch (err) {
     process.exitCode = err instanceof CleoError ? err.code : 1;
     cliError(

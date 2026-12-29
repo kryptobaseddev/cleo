@@ -243,6 +243,45 @@ describe('durable worker records (T14359)', () => {
     await expect(listWorkerRecords(env.tempDir)).rejects.toThrow(/corrupt Orca/);
   });
 
+  it('a silent agent-registry row does not block cleanup reads; a recent or damaged one does (T16237)', async () => {
+    const { listWorkerRecords } = await import('../worker-records.js');
+    const { registerAgent } = await import('../../agents/registry.js');
+    const { getDb } = await import('../../store/sqlite.js');
+    const { tasksAgentInstances } = await import('../../store/schema/cleo-project/runtime.js');
+    const { eq } = await import('drizzle-orm');
+    const row = await registerAgent({ agentType: 'executor' }, env.tempDir);
+    const set = async (values: Partial<typeof tasksAgentInstances.$inferInsert>) =>
+      (await getDb(env.tempDir))
+        .update(tasksAgentInstances)
+        .set(values)
+        .where(eq(tasksAgentInstances.id, row.id))
+        .run();
+    // Heard from a moment ago: it may be a live agent, so cleanup still refuses.
+    await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+    await set({ lastHeartbeat: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+    expect(await listWorkerRecords(env.tempDir, true)).toEqual([]);
+    for (const metadataJson of [
+      '{"kind":',
+      '[]',
+      'null',
+      '{"worktree":"x"}',
+      '{"kind":"worker"}',
+    ]) {
+      await set({ metadataJson });
+      await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+      // Without a task it could belong to any checkout, whatever the caller cleans up.
+      await expect(listWorkerRecords(env.tempDir, true, () => false)).rejects.toThrow(row.id);
+    }
+    // Naming a task, it blocks that task's cleanup only, however damaged it is.
+    const corruptReport = '{"kind":"worker","instanceId":"i","report":{}}';
+    for (const metadataJson of ['{}', '{"kind":', corruptReport]) {
+      await set({ taskId: 'T001', metadataJson });
+      await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+      await expect(listWorkerRecords(env.tempDir, true, () => true)).rejects.toThrow(row.id);
+      expect(await listWorkerRecords(env.tempDir, true, () => false)).toEqual([]);
+    }
+  });
+
   it('refuses incomplete open worker ownership in cleanup reads while preserving legacy listing', async () => {
     const { listWorkerRecords, recordWorker } = await import('../worker-records.js');
     await recordWorker(

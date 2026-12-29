@@ -37,6 +37,7 @@ const { _resetDualScopeDbCache, getDualScopeNativeDb, openDualScopeDbAtPath } = 
 const { setCaptureEnabled } = await import('../../capture.js');
 const { setSyncFlag } = await import('../../flags.js');
 const { stageTxns } = await import('../../inbox.js');
+const { lastApplyFailure, pullStream } = await import('../../pull.js');
 const { applyStagedTxns } = await import('../applier.js');
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../../migrations/sync-journal');
@@ -52,7 +53,8 @@ afterEach(() => {
 });
 
 describe('PAC-15 apply preconditions', () => {
-  it('a store whose twin collapse failed applies nothing; the txn stays staged', async () => {
+  /** A store with one received transaction staged. */
+  async function stagedStore() {
     dir = mkdtempSync(join(tmpdir(), 'cleo-pac15-'));
     mkdirSync(join(dir, 'cleo'), { recursive: true });
     mkdirSync(join(dir, 'project', '.cleo'), { recursive: true });
@@ -106,6 +108,38 @@ describe('PAC-15 apply preconditions', () => {
       },
       '2026-10-05T00:00:00.000Z',
     );
+    return db;
+  }
+
+  it('a pull keeps the reason of a blocked apply until one goes through (T16195)', async () => {
+    const db = await stagedStore();
+    setSyncFlag(db, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
+    const cursor = { after: 1, knowsAllReplicas: true, replicas: {} };
+    const pull = () =>
+      pullStream(db, {
+        scope: 'project',
+        stream: 'project:pac15',
+        replica: '0192aaaa-7f00-7000-8000-00000000000a',
+        pull: async () => ({ segments: [], cursor, head: 1 }),
+        verify: () => null,
+        initialCursor: cursor,
+        now: () => T0 + 60_000,
+        env: {},
+        seal: () => {},
+      });
+    failed.on = true;
+    expect((await pull()).apply?.applied).toBe(0);
+    expect(lastApplyFailure(db, 'project:pac15')?.message).toMatch(/twin collapse failed/);
+    // A second blocked pull does not clear it.
+    await pull();
+    expect(lastApplyFailure(db, 'project:pac15')).not.toBeNull();
+    failed.on = false;
+    expect((await pull()).apply?.applied).toBe(1);
+    expect(lastApplyFailure(db, 'project:pac15')).toBeNull();
+  });
+
+  it('a store whose twin collapse failed applies nothing; the txn stays staged', async () => {
+    const db = await stagedStore();
     failed.on = true;
     const r = applyStagedTxns(db, {
       scope: 'project',

@@ -156,6 +156,8 @@ describe('cloud status sync block (T12998)', () => {
     expect(project?.journalInstalled).toBe(true);
     expect(project?.flags.capture).toBe(true);
     expect(project?.unsealedOps).toBeGreaterThan(0);
+    // They are part of what is not sent (T16195).
+    expect(project?.unsentOps).toEqual({ known: true, value: project?.unsealedOps });
     expect(project?.oldestUnsealedAtMs).not.toBeNull();
     expect(project?.lastSealedSeq).toBeNull();
   });
@@ -309,6 +311,29 @@ describe('cloud status sync block: live facts, no stale slice text (T13717)', ()
     expect(out?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
     const behind = withServerFacts(sync, { streamId: 'project:p1', headSeq: 9 }).streams[0];
     expect(behind?.lag.known).toBe(false);
+  });
+});
+
+describe('withServerFacts: at the head is not exchanged while something waits (T16195)', () => {
+  const incoming = { waiting: 0, staged: 0, pending: 0, heldSkew: 0, refusedSchema: 0 };
+  const applyError = { at: '2026-12-28T00:00:00.000Z', message: 'boom' };
+  it.each<[string, Partial<CloudStatusSyncStream>, string]>([
+    ['staged', { incoming: { ...incoming, waiting: 2, staged: 2 } }, '2 received transaction(s)'],
+    ['a failed apply', { applyError }, 'the last apply failed: boom'],
+    ['unsent changes', { unsentOps: { known: true, value: 3 } }, '3 local change(s) not sent'],
+    ['held writes', { held: { count: 1, oldestAt: null, long: [], warnDays: 7 } }, '1 local write'],
+    ['quarantined captures', { quarantined: { tasks_tasks: 1 } }, '1 capture(s) quarantined'],
+  ])('%s', (_name, over, reason) => {
+    const s = { ...streamFixture('project:p1', 'project', 5), incoming, applyError: null };
+    const lag = (x: CloudStatusSyncStream) =>
+      withServerFacts({ streams: [x], partial: true }, { streamId: 'project:p1', headSeq: 5 })
+        .streams[0]?.lag;
+    expect(lag(s)).toEqual({ known: true, value: { ops: 0, ms: 0 } });
+    expect(lag({ ...s, ...over })).toMatchObject({
+      known: false,
+      needs: 'sync',
+      reason: expect.stringContaining(reason),
+    });
   });
 });
 

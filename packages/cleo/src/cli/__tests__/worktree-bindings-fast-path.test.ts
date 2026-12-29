@@ -94,6 +94,13 @@ describe('cleo worktree list --bindings (T15084)', () => {
     expect(readdirSync(join(repo, '.cleo'))).toEqual([]);
   });
 
+  it.skipIf(!CLI_DIST_AVAILABLE)('--unexplained refuses a classification flag (T16296)', () => {
+    const { status, envelope } = cli('worktree', 'list', '--unexplained', '--days=3', '--json');
+    expect(status).toBe(6);
+    expect((envelope['error'] as Record<string, unknown>)['message']).toContain('--unexplained');
+    expect(readdirSync(join(repo, '.cleo'))).toEqual([]);
+  });
+
   it.skipIf(!CLI_DIST_AVAILABLE)('refuses --status and --days alongside --bindings', () => {
     for (const extra of [['--status', 'keep'], ['--days=3']]) {
       const { status, envelope } = cli('worktree', 'list', '--bindings', ...extra, '--json');

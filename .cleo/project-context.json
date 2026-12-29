@@ -11,6 +11,7 @@
     "framework": "vitest",
     "command": "pnpm run test",
     "affectedCommand": "pnpm exec vitest run {projects}",
+    "remoteCommand": "scripts/remote/run",
     "testFilePatterns": [
       "**/*.test.ts",
       "**/*.test.tsx",

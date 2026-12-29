@@ -411,7 +411,7 @@ export function ambiguousDirection(
     }),
     ...(readOnly &&
       lead && {
-        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead, which gives it the exact confirmation command.`,
+        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead to review the evidence.`,
       }),
   };
 }
@@ -747,9 +747,9 @@ export async function readLeadHandoff(
     const refused = engineError<ResumeLeadCheckpoint>('E_VALIDATION', conflict, {
       details: 'context-only',
       fix:
-        (checked.success && checked.older
-          ? 'Read the root notes, then save a new checkpoint. '
-          : '') + targetFix('kind' in saved ? undefined : saved.prNumber),
+        checked.success && checked.older
+          ? 'Read the root notes and verify the current target before saving a new checkpoint.'
+          : targetFix('kind' in saved ? undefined : saved.prNumber),
     });
     if (!ambiguous) return { ...refused, older: checked.success && checked.older };
     return {
@@ -1637,6 +1637,19 @@ const observation = z.object({
     .nullable(),
 });
 
+/** AgentMBX's mark on a seat whose holder it lost sight of, while the lease stands (T16196). */
+const unverifiedSeat = z.object({
+  state: z.literal('stale'),
+  evidence: z.enum(['unknown', 'unverified']),
+  liveness: z.object({
+    state: z.literal('unknown'),
+    unverified: z.object({
+      reason: z.string().regex(/^[a-z-]{1,40}$/),
+      last_confirmed: z.string().datetime().nullable().catch(null),
+    }),
+  }),
+});
+
 /** A lease-bound wait and a private correlation key for an uncertain start. */
 export type WaitSeat = { lease: string; native: string };
 
@@ -1659,6 +1672,11 @@ export async function callerWaitIdentity(
   return own.size === 1 && id ? nativeWaitIdentity(project, id) : null;
 }
 
+/** AgentMBX lets another agent take a lost seat only in these modes, and only with a signed mode (T16193). */
+const claimMode = z.object({
+  mode: z.object({ mode: z.enum(['balanced', 'yolo']), authorized: z.literal(true) }),
+});
+
 /** The harness session behind a live lead. Compared here only: the id never leaves this module. */
 const seatHolder = z.object({
   liveness: z.object({ session: z.object({ session_id: z.string().min(1) }) }),
@@ -1674,7 +1692,8 @@ const seatHolder = z.object({
  * @param expected - The declared project id.
  * @param runner - Replaces the AgentMBX CLI (tests).
  * @returns The observation, `held`, false whenever it cannot be proven, and `missing` when
- *   AgentMBX is not installed or disabled, which is no failed read.
+ *   AgentMBX is not installed or disabled, which is no failed read. `claimable` when the lead
+ *   mode lets another agent claim a seat that is lost.
  */
 export async function observeLeadSeat(root: string, expected: string | null, runner?: MbxRunner) {
   let raw: unknown;
@@ -1694,6 +1713,7 @@ export async function observeLeadSeat(root: string, expected: string | null, run
       held: false,
       waitSeat: null,
       ...(raw === NOT_INSTALLED && { missing: true as const }),
+      ...(claimMode.safeParse(raw).success && { claimable: true as const }),
     };
   // Wait evidence follows one native lease, even when the same named lead
   // restarts. Never persist the provider's raw session identifier.
@@ -1712,9 +1732,9 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     native: nativeWaitIdentity(expected, holder.data.liveness.session.session_id),
   };
   if (role === 'worker' || role === 'subagent' || (agent && agent !== incumbent.head?.agent))
-    return { incumbent, held: false, waitSeat };
+    return { incumbent, held: false, waitSeat, claimable: undefined };
   const held = (await callerWaitIdentity(expected)) === waitSeat.native;
-  return { incumbent, held, waitSeat };
+  return { incumbent, held, waitSeat, claimable: undefined };
 }
 
 /** What {@link observeLead} hands on when there is no AgentMBX to ask. */
@@ -1746,6 +1766,12 @@ export async function observeLead(
     if (!parsed.success) return unknown('invalid');
     const { key, epoch, state, evidence, head, liveness } = parsed.data;
     if (key !== expected) return unknown('project-mismatch');
+    // Neither proof of life nor a free seat. A lead that is truly stale has no such mark.
+    const lost = unverifiedSeat.safeParse(raw);
+    if (head && lost.success) {
+      const { reason, last_confirmed: lastConfirmed } = lost.data.liveness.unverified;
+      return { state: 'unverified' as const, reason, lastConfirmed, epoch, head };
+    }
     if (evidence === 'unverified' || (state === 'none') !== (head === null))
       return unknown('unverified');
     // A new mailbox after a restore can be empty while the same project

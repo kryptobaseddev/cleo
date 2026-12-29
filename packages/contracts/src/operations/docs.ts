@@ -909,7 +909,8 @@ export interface DocsUpdateParams {
    * an earlier fetch. Inline content and UTF-8 text `file` bodies both
    * project through the section CRDT and honour the base (T13688); a
    * declared base with a non-text `file` is refused with
-   * `E_DOC_BASE_UNSUPPORTED` before any write, never ignored.
+   * `E_DOC_BASE_UNSUPPORTED` before any write, never ignored. So is a base
+   * behind the head when either of the two is not text (T16080).
    *
    * @task T13674
    */
