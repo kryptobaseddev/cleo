@@ -105,16 +105,18 @@ describe('the chokepoint actually reaches the guard (T12139)', () => {
 });
 
 it('refuses stray words and flags on every argument-free command before dispatch (T16614)', async () => {
-  const { COMMAND_MANIFEST } = await import('../../generated/command-manifest.js');
+  const { COMMAND_TOOL_INDEX } = await import('../../generated/command-dispatches.js');
   const { buildToolTree } = await import('../tool-tree.js');
   const { lazyCommand, preflightCommand } = await import('../../lazy-command.js');
   const renderers = await import('../../renderers/index.js');
-  const commands: Record<string, CommandDef> = { version: {} };
-  for (const entry of COMMAND_MANIFEST) commands[entry.name] = lazyCommand(entry, entry.load);
+  const commands: Record<string, CommandDef> = {};
+  for (const entry of COMMAND_TOOL_INDEX) {
+    commands[entry.name] =
+      entry.name === 'version' ? await entry.load() : lazyCommand(entry, entry.load);
+  }
   const { cli } = await buildToolTree();
   const paths = cli.filter((c) => !c.subcommands.length && c.args?.length === 0).map((c) => c.path);
-  expect(paths).toContain('plan');
-  expect(paths.some((path) => path.includes(' '))).toBe(true);
+  expect(paths).toEqual(expect.arrayContaining(['plan', 'pipeline list', 'version']));
 
   const error = vi.spyOn(renderers, 'cliError').mockReturnValue(undefined);
   const refused = new Error('validation stopped dispatch');
@@ -122,8 +124,7 @@ it('refuses stray words and flags on every argument-free command before dispatch
     throw refused;
   });
   try {
-    const missed: string[] = [];
-    for (const path of [...paths, 'version']) {
+    for (const path of paths) {
       const argv = path.split(' ');
       await preflightCommand(commands, argv);
       await preflightCommand(commands, [...argv, '--field', '/data']);
@@ -132,13 +133,10 @@ it('refuses stray words and flags on every argument-free command before dispatch
         ['--bogus', 'E_UNKNOWN_FLAG'],
       ] as const) {
         error.mockClear();
-        try {
-          await preflightCommand(commands, [...argv, token]);
-          missed.push(`${path} ${token}`);
-          continue;
-        } catch (cause) {
-          if (cause !== refused) throw cause;
-        }
+        const result = await preflightCommand(commands, [...argv, token]).catch(
+          (cause: unknown) => cause,
+        );
+        expect(result, `${path} ${token}`).toBe(refused);
         expect(exit).toHaveBeenLastCalledWith(6);
         expect(error.mock.lastCall?.[2], path).toMatchObject({
           name,
@@ -146,7 +144,6 @@ it('refuses stray words and flags on every argument-free command before dispatch
         });
       }
     }
-    expect(missed).toEqual([]);
     for (const args of [['show', 'T4873'], ['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
       await expect(preflightCommand(commands, ['plan', ...args])).rejects.toBe(refused);
       expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
