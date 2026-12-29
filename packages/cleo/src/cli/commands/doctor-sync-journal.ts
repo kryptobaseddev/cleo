@@ -12,7 +12,6 @@
  * @task T12987
  */
 
-import { runSyncRepair } from '@cleocode/core/doctor/sync-repair.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -57,6 +56,8 @@ export const doctorSyncJournalCommand = defineCommand({
     }
     // The global store needs no project: never resolve one for it (T15146).
     const root = scope === 'global' ? undefined : getProjectRoot();
+    // Loaded here: plain `cleo doctor` registers this command and must not load the sealer.
+    const { runSyncRepair } = await import('@cleocode/core/doctor/sync-repair.js');
     const result = await runSyncRepair(root, { repair: args.repair === true, scope });
     cliOutput(result, { command: 'doctor', operation: 'doctor.sync-journal.run' });
     if (args.repair === true && (result.report.refused !== null || result.suspect.length > 0)) {

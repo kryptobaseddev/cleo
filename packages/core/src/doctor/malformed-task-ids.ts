@@ -35,7 +35,7 @@
 import { isStorableTaskId } from '@cleocode/contracts/task-id.js';
 import { sql } from 'drizzle-orm';
 import { getDualScopeNativeDb, openDualScopeDb } from '../store/dual-scope-db.js';
-import { rekeyMalformedTaskRows, type TaskIdRekeyReport } from './malformed-id-rekey.js';
+import type { TaskIdRekeyReport } from './malformed-id-rekey.js';
 
 /**
  * Columns that hold a task id, by convention across the prefixed schema.
@@ -149,6 +149,7 @@ export async function scanMalformedTaskIds(
 
   // T14324: re-key the rows that are tasks first, so the scan below never
   // deletes or refuses them.
+  const { rekeyMalformedTaskRows } = await import('./malformed-id-rekey.js');
   const rekeys = await rekeyMalformedTaskRows(getDualScopeNativeDb(handle), cwd, { apply: fix });
   const rekeyed = new Set(rekeys.rows.map((r) => r.oldId));
 

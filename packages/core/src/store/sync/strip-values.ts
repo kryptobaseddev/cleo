@@ -10,74 +10,11 @@
  * @task T16407
  */
 
-import type { ColumnOverride, TableScope } from '@cleocode/contracts';
-import { classifyTable } from '../table-classification.js';
+import type { StripRule, StripRules } from '../table-classification.js';
 import { withoutHomePaths } from './home-paths.js';
 import { canonicalJson } from './sealer-values.js';
 
-/** One JSON part a copy leaves out, or carries without its directory. */
-export interface StripRule {
-  /** Keys to follow; `*` is every key, `[*]` every array element. */
-  readonly steps: readonly string[];
-  /** Only an absolute path is changed, to its last segment. */
-  readonly absoluteOnly: boolean;
-  /** Every home directory in the text is changed to `~` (T16413). */
-  readonly homePaths?: true;
-}
-
-/** A table's stripped columns: the JSON parts of each, or null for the whole column. */
-export type StripRules = ReadonlyMap<string, readonly StripRule[] | null>;
-
-/**
- * The steps of a registry JSONPath: `$` followed by `.name`, `.*` and `[*]`.
- * `$` alone is the whole text, which need not be JSON.
- *
- * @throws {Error} On any other syntax, or a removed part that is not a named key.
- */
-function stripRule(o: ColumnOverride, jsonPath: string): StripRule {
-  const steps = [...jsonPath.matchAll(/\.([A-Za-z_][A-Za-z0-9_]*|\*)|(\[\*\])/g)];
-  const last = steps.at(-1)?.[1] ?? '';
-  const absoluteOnly = o.absoluteOnly === true;
-  if (jsonPath === '$' && (absoluteOnly || o.homePaths)) {
-    return { steps: [], absoluteOnly, ...(o.homePaths ? { homePaths: true } : {}) };
-  }
-  if (
-    o.homePaths ||
-    `$${steps.map((s) => s[0]).join('')}` !== jsonPath ||
-    steps.length === 0 ||
-    (!absoluteOnly && (last === '' || last === '*'))
-  ) {
-    // @sync-invariant none:input-shape a registry path this build cannot follow is refused before any row is read
-    throw new Error(`table registry: unsupported strip path ${o.column} ${jsonPath}`);
-  }
-  return { steps: steps.map((s) => s[1] ?? '[*]'), absoluteOnly };
-}
-
-const stripRuleCache = new Map<string, StripRules | undefined>();
-
-/**
- * The columns and JSON parts of `table` that never leave the device.
- *
- * @param scope - The store's scope.
- * @param table - Physical table name.
- * @returns The rules, or undefined when every value of the table may travel.
- */
-export function stripRulesOf(scope: TableScope, table: string): StripRules | undefined {
-  const key = `${scope}\u0000${table}`;
-  if (stripRuleCache.has(key)) return stripRuleCache.get(key);
-  const known = classifyTable(scope, table);
-  const rules = new Map<string, StripRule[] | null>();
-  for (const o of known.kind === 'entry' ? (known.entry.columns ?? []) : []) {
-    if (o.class !== 'strip') continue;
-    const parts = rules.get(o.column);
-    if (o.jsonPath === undefined) rules.set(o.column, null);
-    else if (parts) parts.push(stripRule(o, o.jsonPath));
-    else if (parts === undefined) rules.set(o.column, [stripRule(o, o.jsonPath)]);
-  }
-  const out = rules.size > 0 ? rules : undefined;
-  stripRuleCache.set(key, out);
-  return out;
-}
+export { type StripRule, type StripRules, stripRulesOf } from '../table-classification.js';
 
 /** An absolute path without its directory: its last segment, or `~` for a home directory or a root. */
 function withoutDirectory(value: string): string {

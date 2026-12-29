@@ -49,13 +49,16 @@ import {
   identityFillAdvice,
   planRepair,
   syncJournalRepairCommand,
-  syncTriggersRepairCommand,
 } from './repair.js';
 import { activeReplica, persistStoreSeq, RECONCILE_DUE_KEY, type ReconcileDue } from './replica.js';
 import { hasTable } from './schema.js';
 import { sealerRowView, sealPending, sealPreconditions } from './sealer.js';
 import { capturePosition } from './sequencing.js';
-import { hasTriggerSuspendTable, verifyOwnedTriggers } from './trigger-classes.js';
+import {
+  hasTriggerSuspendTable,
+  syncTriggersRepairCommand,
+  verifyOwnedTriggers,
+} from './trigger-classes.js';
 import { raiseMinWriterVersion } from './writer-version.js';
 
 /** `_sync_meta` key prefix of a stream's genesis cut (read by `streamStarted`, T13217). */
