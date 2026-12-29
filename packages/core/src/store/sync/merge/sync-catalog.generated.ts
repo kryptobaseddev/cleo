@@ -319,7 +319,7 @@ export const SYNC_CATALOG: SyncCatalog = {
         "source_ids": {"type":"TEXT"},
         "times_derived": {"type":"INTEGER","default":"1"},
         "level": {"type":"TEXT","default":"'explicit'"},
-        "tree_id": {"type":"INTEGER","class":"strip"},
+        "tree_id": {"type":"INTEGER","class":"strip","onWire":false},
         "origin": {"type":"TEXT"},
         "validated_at": {"type":"TEXT","timestamp":true},
         "provenance_chain": {"type":"TEXT"},
@@ -802,6 +802,9 @@ export const SYNC_CATALOG: SyncCatalog = {
         {"columns":["attachment_uid"],"table":"conduit_attachments","targetColumns":["uid"],"onDelete":"NO ACTION"}
       ],
       "onParentDelete": "conflict",
+      "file": {
+        "sha256": "content_hash"
+      },
       "uniqueKeys": [
         {"columns":["id"],"onClash":"refuse"}
       ]
@@ -1054,6 +1057,9 @@ export const SYNC_CATALOG: SyncCatalog = {
         {"columns":["supersedes"],"table":"docs_attachments","targetColumns":["id"],"onDelete":"NO ACTION"}
       ],
       "onParentDelete": "conflict",
+      "file": {
+        "sha256": "sha256"
+      },
       "uniqueKeys": [
         {"columns":["sha256"],"onClash":"same-row"},
         {"columns":["slug"],"where":"slug IS NOT NULL","onClash":"suffix-uid"}
@@ -2265,7 +2271,7 @@ export const SYNC_CATALOG: SyncCatalog = {
         "archived_at": {"type":"TEXT","timestamp":true},
         "archive_reason": {"type":"TEXT"},
         "cycle_time_days": {"type":"INTEGER"},
-        "verification_json": {"type":"TEXT","class":"strip","jsonPath":"$.evidence.*.atoms[*].resolvedPath"},
+        "verification_json": {"type":"TEXT","strip":[{"path":"$.evidence.*.atoms[*].resolvedPath"},{"path":"$.evidence.*.atoms[*].files[*].resolvedPath"},{"path":"$.evidence.*.atoms[*].path","absoluteOnly":true},{"path":"$.evidence.*.atoms[*].files[*].path","absoluteOnly":true},{"path":"$.evidence.*.atoms[*].testFiles[*]","absoluteOnly":true},{"path":"$.gateResults[*].binding.identity.projectRoot","absoluteOnly":true},{"path":"$.gateResults[*].binding.invocation.cwd","absoluteOnly":true},{"path":"$.gateResults[*].binding.invocation.executable","absoluteOnly":true},{"path":"$.gateResults[*].binding.artifacts[*].path","absoluteOnly":true}]},
         "created_by": {"type":"TEXT"},
         "modified_by": {"type":"TEXT"},
         "session_id": {"type":"TEXT"},
@@ -2739,7 +2745,7 @@ export const SYNC_CATALOG: SyncCatalog = {
         "source_ids": {"type":"TEXT"},
         "times_derived": {"type":"INTEGER","default":"1"},
         "level": {"type":"TEXT","default":"'explicit'"},
-        "tree_id": {"type":"INTEGER","class":"strip"},
+        "tree_id": {"type":"INTEGER","class":"strip","onWire":false},
         "origin": {"type":"TEXT"},
         "validated_at": {"type":"TEXT","timestamp":true},
         "provenance_chain": {"type":"TEXT"},

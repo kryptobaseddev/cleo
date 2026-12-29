@@ -311,7 +311,7 @@ export function planRepair(
     if (!m) (journalMissing ? inserts : unbaselined).push(row);
     else if (m.held === 1) held += 1;
     else if (m.deleted === 1) inserts.push(row);
-    else if (view.chash(def, uid) !== m.chash) updates.push(row);
+    else if (!view.holds(def, uid, m.chash)) updates.push(row);
   }
   const deletes: string[] = [];
   for (const [uid, m] of meta) {

@@ -999,7 +999,7 @@ const JOURNAL_SNAPSHOT_CARRIED: ReadonlySet<string> = new Set([
   '_sync_inbox',
 ]);
 
-const VAULT_CLEARED_JOURNAL_TABLES = [
+export const VAULT_CLEARED_JOURNAL_TABLES: readonly string[] = [
   '_sync_capture',
   '_sync_undo',
   // The undo's row values (T12535): a rewound delete's secret columns.
@@ -1014,6 +1014,15 @@ const VAULT_CLEARED_JOURNAL_TABLES = [
   // Its floor goes with it: a floor without its seen rows would refuse
   // every transaction below it (T13318).
   '_sync_seen_floor',
+  // Readable sync (T15185): this device's own position and unsent texts.
+  '_sync_readable_store',
+  '_sync_readable_stream',
+  '_sync_readable_outbox',
+  '_sync_readable_page',
+  '_sync_readable_aside',
+  '_sync_readable_upload',
+  '_sync_readable_upload_item',
+  '_sync_readable_numbers',
 ];
 
 /** The account key a global snapshot seals its credential cells under (T13530). */
@@ -1026,7 +1035,7 @@ interface VaultCredentialSeal {
 
 /**
  * Export the store the way the vault snapshots it: no plaintext secrets, no
- * `strip` columns (T13007), no local change journal (T13042), and for the
+ * `strip` columns (T13007) or JSON parts (T16407), no local change journal (T13042), and for the
  * global store without machine-local state or the config home (T12968). A
  * global snapshot carries its credential cells sealed under the account key
  * when `seal` is given, so a device that restores it can use them (T13530).
@@ -1040,7 +1049,11 @@ async function exportVaultBundle(
   inspect?: (snapshotPath: string) => Promise<void>,
 ): Promise<void> {
   await exportPortableBundle({
-    ...(inspect ? { inspectSnapshot: inspect } : {}),
+    inspectSnapshot: async (snapshotPath) => {
+      await inspect?.(snapshotPath);
+      const { stripSnapshot } = await import('../store/sync/strip-snapshot.js');
+      stripSnapshot(snapshotPath, tableScopeOf(t));
+    },
     // Only the unresolved receive rows travel: a journal checkpoint's pending
     // transactions, never the whole history (T12999).
     keepRows: { _sync_inbox: { column: 'status', values: UNRESOLVED_INBOX_STATUSES } },
@@ -1275,6 +1288,7 @@ async function localManifest(
     scope: tableScopeOf(t),
     hashKey,
     root,
+    liveAgainst: like ?? null,
     countLocalRows: like !== undefined && vaultManifestFormat(like, hashKey) === 2,
   }).manifest;
   for (const rel of scan.sqlite) {

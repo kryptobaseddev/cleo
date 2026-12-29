@@ -24,6 +24,17 @@ import { SYNC_CATALOG } from './sync-catalog.generated.js';
 
 export { SYNC_CATALOG };
 
+/** A part of a JSON column that leaves the device changed or not at all (T16407). */
+export interface SyncStripPart {
+  /** `$` followed by `.name`, `.*` (every key) and `[*]` (every element). */
+  readonly path: string;
+  /**
+   * Present when the part must stay: only an absolute path is changed there, to
+   * its last segment. Otherwise the part never travels.
+   */
+  readonly absoluteOnly?: true;
+}
+
 /** One column of a synced table. */
 export interface SyncColumn {
   /** Declared SQLite type (may be empty). */
@@ -34,13 +45,13 @@ export interface SyncColumn {
   readonly default?: string;
   /** The column's own class, when it differs from the table's. */
   readonly class?: ColumnClass;
-  /** The part of a JSON column that {@link class} covers; absent when it covers the whole value. */
-  readonly jsonPath?: string;
+  /** The parts of a JSON column the device leaves out; the rest of the value travels. */
+  readonly strip?: readonly SyncStripPart[];
   /** A TEXT timestamp that travels in the canonical form. */
   readonly timestamp?: boolean;
   /**
-   * `false` when an op's images never carry the column: a local-only column, a
-   * device's own row number, a secret the seal drops, or the local key behind
+   * `false` when an op's images never carry the column: a local-only or
+   * `strip` column, a device's own row number, a secret the seal drops, or the local key behind
    * a stored uid. `uid` and `birth_fp` travel as the op's `u` and `bfp`.
    *
    * A `portable-secret` column never travels on a readable stream either,
@@ -176,6 +187,11 @@ export interface SyncRowsTable extends SyncTableClass {
    * Present when a synced table has a foreign key to this one.
    */
   readonly onParentDelete?: ParentDeletePolicy;
+  /**
+   * Present when a row names a file: the column with the sha256 of its bytes,
+   * which a server must hold before it can serve the row to another device (T16535).
+   */
+  readonly file?: { readonly sha256: string };
   /** Without `uid`, which every table has, and without a device's own row number. */
   readonly uniqueKeys: readonly SyncUniqueKey[];
 }

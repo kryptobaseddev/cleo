@@ -1661,9 +1661,10 @@ async function revalidateTypedResult(
   const matches = results.filter((result) => result.index === index);
   if (matches.length !== 1)
     throw new Error(`Typed requirement ${gate.req ?? index} has no unique verified result`);
-  const result = acceptanceGateResultSchema.parse(matches[0]);
+  // Judged before its shape: a result synced from another device names no
+  // absolute path (T16407), and belongs to another owner, not to a broken store.
   const stale = typedResultStaleReason(
-    result,
+    matches[0]!,
     task,
     gate,
     rows[index]!,
@@ -1671,6 +1672,7 @@ async function revalidateTypedResult(
     requirePassing,
   );
   if (stale) throw new Error(`Typed requirement ${gate.req ?? index} ${stale}`);
+  const result = acceptanceGateResultSchema.parse(matches[0]);
   const binding = result.binding!;
   // T14078: revalidated in the tree it runs in, its declared repository when it names one.
   const tree = gateTreeFor(gate, scope.tree, root);
