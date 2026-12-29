@@ -20,14 +20,27 @@ const failed = (code: string, message: string) => ({
 describe('undoWaiting', () => {
   it.each<[string, Partial<UndoWaitingFacts>, string, string | null]>([
     ['push off', { pushOn: false }, 'push is off', 'cleo sync enable push'],
-    ['offline', { lastFailure: failed('E_NEXUS_UNREACHABLE', 'x') }, 'not be reached', 'cleo cloud sync'],
-    ['refused', { lastFailure: failed('E_X', 'sync is held') }, 'E_X: sync is held', 'cleo cloud sync'],
+    [
+      'offline',
+      { lastFailure: failed('E_NEXUS_UNREACHABLE', 'x') },
+      'not be reached',
+      'cleo cloud sync',
+    ],
+    [
+      'refused',
+      { lastFailure: failed('E_X', 'sync is held') },
+      'E_X: sync is held',
+      'cleo cloud sync',
+    ],
     ['an apply that fails', { applyError: 'no such column' }, 'no such column', 'cleo cloud sync'],
     ['not compared yet', { reconcilePending: true }, 'not compared', 'cleo cloud sync'],
     ['sent, not confirmed', { changes: 0 }, 'not confirmed yet', 'cleo cloud sync'],
     [
       'off on purpose',
-      { disabled: { at: '2026-12-28', by: 'a', sessionId: null, reason: 'incident' }, pushOn: false },
+      {
+        disabled: { at: '2026-12-28', by: 'a', sessionId: null, reason: 'incident' },
+        pushOn: false,
+      },
       'incident; leave it off',
       null,
     ],

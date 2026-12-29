@@ -566,7 +566,6 @@ export async function pullStream(
       after: readStreamCursor(db, o.stream)?.after ?? o.initialCursor.after,
       head: 0,
       apply: null,
-      rebind: null,
     };
   }
   // T13719: every staged op is planned against this build's schema.

@@ -23,8 +23,12 @@ export interface UndoWaitingFacts {
   readonly reconcilePending: boolean;
   /** Why the last apply of received changes failed, or null. */
   readonly applyError: string | null;
-  /** The last automatic sync's failure, or null when it did not fail. */
-  readonly lastFailure: { readonly at: string; readonly code: string; readonly message: string } | null;
+  /** The failure of this device's last automatic sync (of any project), or null. */
+  readonly lastFailure: {
+    readonly at: string;
+    readonly code: string;
+    readonly message: string;
+  } | null;
 }
 
 /**
@@ -55,12 +59,10 @@ export function undoWaiting(f: UndoWaitingFacts): CloudStatusUndoWaiting {
     return say(
       code === 'E_NEXUS_UNREACHABLE'
         ? `Nexus could not be reached at ${at}`
-        : `the automatic sync at ${at} failed (${code}: ${message})`,
+        : `the last automatic sync on this device failed at ${at} (${code}: ${message})`,
     );
   }
-  return say(
-    f.changes === 0 ? 'they were sent and not confirmed yet' : 'they were not sent yet',
-  );
+  return say(f.changes === 0 ? 'they were sent and not confirmed yet' : 'they were not sent yet');
 }
 
 const mib = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -74,7 +76,9 @@ const mib = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MiB`
 export function describeUndoBudget(u: CloudStatusUndoBudget): string | null {
   if (u.state === 'ok') return null;
   const { changes = null, reason = null, command = null } = u.waiting ?? {};
-  const who = changes ? `${changes} local change(s) wait to be sent` : 'local changes wait for sync';
+  const who = changes
+    ? `${changes} local change(s) wait to be sent`
+    : 'local changes wait for sync';
   const since = u.exceededAt === null ? '' : `, full since ${u.exceededAt}`;
   return (
     `${who} and their undo takes ${mib(u.bytes)} of ${mib(u.budget)} (${Math.round((u.bytes / u.budget) * 100)}%${since})` +

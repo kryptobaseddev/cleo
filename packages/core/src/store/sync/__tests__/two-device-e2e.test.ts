@@ -86,8 +86,8 @@ import { activeReplica, ensureProjectReplica, rebindReplica } from '../replica.j
 import { ReplicaRegistry } from '../replica-registry.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
 import { markSuspect } from '../structural.js';
-import { describeUndoBudget } from '../undo-waiting.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
+import { describeUndoBudget } from '../undo-waiting.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
 const STREAM = 'project:0192ffff-7f00-7000-8000-0000000013a1';

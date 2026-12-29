@@ -3503,6 +3503,8 @@ async function syncOneStream(
   try {
     push = await pushWithSession(session, opts);
   } catch (err) {
+    // What blocks the push is the reason the changes wait; the push error stays the result.
+    await warnUndoBudget(shared.conn, session.t, failureText(err)).catch(() => undefined);
     return syncStreamResult(scope, { streamId, status: 'failed', refused: failureText(err) });
   }
   let pull: PullStreamReport;
@@ -3596,7 +3598,7 @@ async function warnUndoBudget(
   const { undo } = await readStoreSyncStream(db, t.scope, t.streamId, t.dbPath);
   const message = undoText.describeUndoBudget(
     refused !== null && undo.waiting
-      ? { ...undo, waiting: { ...undo.waiting, reason: `this sync was refused: ${refused}` } }
+      ? { ...undo, waiting: { ...undo.waiting, reason: `this sync did not go through: ${refused}` } }
       : undo,
   );
   if (message !== null) {

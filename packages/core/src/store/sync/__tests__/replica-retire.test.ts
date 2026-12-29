@@ -358,7 +358,8 @@ describe('a store that moved sends its work under the new id and retires the old
     ).toBe(2);
     expect(n(a.db, "SELECT count(*) AS n FROM _sync_capture WHERE state = 'inherited'")).toBe(0);
     expect(undo()).toBe(undoBefore);
-    expect(report).toMatchObject({ resent: 4, pinned: 0, frame: { frame: null } });
+    // The capture was never sealed: the next seal dates and sends it under the new id.
+    expect(report).toMatchObject({ resent: 3, pinned: 0, frame: { frame: null } });
 
     // Push under the successor: the old changes as they were written, and the retire.
     const before = stream.segments.length;
@@ -374,7 +375,9 @@ describe('a store that moved sends its work under the new id and retires the old
       retire: { replica: old, successor, lastReplicaSeq },
     });
     const work = txns.filter((t) => t.kind !== 'retire');
-    expect(work.map((t) => [t.kind, ...t.ops.map((o) => [o.o, o.u, Object.keys(o.a ?? {}).sort()])])).toEqual([
+    expect(
+      work.map((t) => [t.kind, ...t.ops.map((o) => [o.o, o.u, Object.keys(o.a ?? {}).sort()])]),
+    ).toEqual([
       ['write', ['U', 'uid-T1', ['priority', 'title']]],
       ['write', ['I', 'uid-T2', expect.arrayContaining(['title', 'status'])]],
       ['write', ['U', 'uid-T1', ['title']]],
@@ -416,10 +419,7 @@ describe('a store that moved sends its work under the new id and retires the old
     };
     const serverRetirements = await serverRetirementsFor(listing, 'project', PROJECT_ID);
     expect(serverRetirements).toEqual([{ replicaId: old, successor, retiredAt: RETIRED_AT }]);
-    const atB = await pullStream(
-      b.db,
-      pullOpts(b, stream, { serverRetirements }),
-    );
+    const atB = await pullStream(b.db, pullOpts(b, stream, { serverRetirements }));
     expect(atB.refused).toBeNull();
     expect(retiredReplicas(b.db, STREAM).get(old)).toMatchObject({
       successor,
