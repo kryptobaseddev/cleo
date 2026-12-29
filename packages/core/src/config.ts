@@ -11,7 +11,10 @@
 import { existsSync, lstatSync } from 'node:fs';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import type { MemoryBackendSetting } from '@cleocode/contracts/memory/backend.js';
+import type {
+  MemoryBackendName,
+  MemoryBackendSetting,
+} from '@cleocode/contracts/memory/backend.js';
 import { DEFAULT_ORCA_AGENTS } from '@cleocode/contracts/orca-execution.js';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './config/legacy-keys.js';
@@ -419,6 +422,17 @@ function isPathTaken(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
+/** The backend a value names, if any, and every name there is. Loaded only when the setting is used. */
+async function memoryBackendOf(
+  value: unknown,
+): Promise<{ backend: MemoryBackendName | undefined; names: string }> {
+  const { MEMORY_BACKEND_NAMES } = await import('@cleocode/contracts/memory/backend.js');
+  return {
+    backend: MEMORY_BACKEND_NAMES.find((name) => name === value),
+    names: MEMORY_BACKEND_NAMES.map((name) => `"${name}"`).join(', '),
+  };
+}
+
 /**
  * Read `brain.backend`, the switch for the AKB memory pilot (T16115): the
  * project config first, then the global one, else `sqlite`.
@@ -468,10 +482,11 @@ export async function readMemoryBackendSetting(projectRoot: string): Promise<Mem
           : null;
     }
     if (value === undefined) continue;
-    if (value === 'sqlite' || value === 'akb') return { backend: value };
+    const { backend, names } = await memoryBackendOf(value);
+    if (backend) return { backend };
     return {
       backend: 'sqlite',
-      problem: `brain.backend in the ${scope} config is neither "sqlite" nor "akb", so it counts as "sqlite".`,
+      problem: `brain.backend in the ${scope} config is none of ${names}, so it counts as "sqlite".`,
     };
   }
   return { backend: 'sqlite' };
@@ -626,6 +641,16 @@ export async function setConfigValue(
       ExitCode.VALIDATION_ERROR,
       await refuseReviewWorkersCountedWrite(cwd ?? getProjectRoot(), parseConfigValue(value)),
     );
+  }
+  if (key === 'brain.backend') {
+    const { backend, names } = await memoryBackendOf(parseConfigValue(value));
+    if (!backend)
+      // @sync-invariant none:input-shape an unknown backend is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `brain.backend must be one of ${names}. Nothing was changed.`,
+        { fix: 'cleo config set brain.backend sqlite' },
+      );
   }
   if (opts?.global) ensureGlobalConfigMigrated();
   const configPath = opts?.global ? getGlobalConfigPath() : getConfigPath(cwd);
