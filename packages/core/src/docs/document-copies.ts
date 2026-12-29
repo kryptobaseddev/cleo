@@ -18,16 +18,21 @@ import {
   type DerefResult,
 } from '../store/attachment-store.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
-import { listConduitVersionDocs } from '../store/conduit-doc-history.js';
+import { listConduitDocAliases, listConduitVersionDocs } from '../store/conduit-doc-history.js';
+import { extractBlobName } from './docs-read-model.js';
 
-/** The copies the documents of the asked owners account for. */
+/** The copies the registry's documents account for. */
 export interface DocumentCopies {
-  /** Whether a registry document of this owner has these bytes, now or in its history. */
-  holds(ownerId: string, sha256: string): boolean;
+  /**
+   * Whether this mirror entry is a copy of a registry document of its owner: the bytes of one
+   * of its versions, under a name the store gives the document. Any other entry is a text of
+   * its own, also when its bytes are the same.
+   */
+  isCopy(ownerId: string, name: string, sha256: string): boolean;
+  /** Whether a mirror entry is a copy of the document at this registry row. */
+  isCopyOf(attachmentId: string, name: string, sha256: string): boolean;
   /** Whether this owner's slugless row is a version of a document the owner also has. */
   isVersionRow(ownerId: string, attachmentId: string): boolean;
-  /** Every content hash of the document at this registry row, the current one first. */
-  hashesOf(attachmentId: string): string[];
   /** The owner's rows that are versions of the document at this row, and of no other it has. */
   versionRowsOf(ownerId: string, attachmentId: string): string[];
   /** Whether some document's version history records these bytes. */
@@ -38,37 +43,50 @@ export interface DocumentCopies {
  * Read which copies belong to the registry's documents. Read-only.
  *
  * @param projectRoot - Absolute project root.
- * @param ownerId - Read the rows of this owner only.
  * @returns The lookup.
  * @task T16544
  */
-export async function readDocumentCopies(
-  projectRoot: string,
-  ownerId?: string,
-): Promise<DocumentCopies> {
+export async function readDocumentCopies(projectRoot: string): Promise<DocumentCopies> {
   const { listDocRefs } = await import('./slug-rename.js');
-  const [rows, refs, docsByHash] = await Promise.all([
-    createAttachmentStore().listAllInProject(projectRoot, ownerId ? { ownerId } : undefined),
+  const [rows, refs, docsByHash, aliases] = await Promise.all([
+    createAttachmentStore().listAllInProject(projectRoot),
     listDocRefs(projectRoot),
     listConduitVersionDocs(projectRoot),
+    listConduitDocAliases(projectRoot),
   ]);
   const hashesByDoc = new Map<string, string[]>();
   for (const [hash, docs] of docsByHash) {
     for (const doc of docs) hashesByDoc.set(doc, [...(hashesByDoc.get(doc) ?? []), hash]);
   }
   const refByRow = new Map(refs.map((ref) => [ref.ownRow.id, ref]));
-  const hashesOf = (attachmentId: string): string[] => {
-    const ref = refByRow.get(attachmentId);
-    if (!ref) return [];
-    const history = ref.docUid ? (hashesByDoc.get(ref.docUid) ?? []) : [];
-    return [...new Set([ref.sha256, ref.ownRow.sha256, ...history])];
-  };
+  const metaById = new Map(rows.map((row) => [row.metadata.id, row.metadata]));
+  const fileNames = new Map(
+    rows.map((row) => [row.metadata.sha256, extractBlobName(row.metadata)]),
+  );
+  const key = (...parts: string[]): string => parts.join('\0');
 
-  const key = (owner: string, value: string): string => `${owner}\0${value}`;
+  // Every (bytes, name) the writers of the mirror give the document at a row: `docs add` the
+  // file name, the slug or the start of the hash, `docs update` the slug, the consolidation
+  // the slug or the row id with `.md`.
+  const copiesByRow = new Map<string, Set<string>>();
+  for (const [id, { sha256 }] of metaById) {
+    const ref = refByRow.get(id);
+    const slugs = ref ? [ref.slug, ...((ref.docUid && aliases.get(ref.docUid)) || [])] : [];
+    const names = [...slugs, ...[...slugs, id].map((name) => `${name}.md`)];
+    const history = (ref?.docUid && hashesByDoc.get(ref.docUid)) || [];
+    const copies = new Set<string>();
+    for (const hash of [sha256, ...(ref ? [ref.sha256] : []), ...history]) {
+      for (const name of [...names, hash.slice(0, 12), fileNames.get(hash)]) {
+        if (name) copies.add(key(hash, name));
+      }
+    }
+    copiesByRow.set(id, copies);
+  }
+
   const held = new Set<string>();
   const documentsHeld = new Map<string, Set<string>>();
   for (const { metadata, ownerId: owner } of rows) {
-    for (const hash of [metadata.sha256, ...hashesOf(metadata.id)]) held.add(key(owner, hash));
+    for (const copy of copiesByRow.get(metadata.id) ?? []) held.add(key(owner, copy));
     const docUid = refByRow.get(metadata.id)?.docUid;
     if (docUid)
       documentsHeld.set(owner, (documentsHeld.get(owner) ?? new Set<string>()).add(docUid));
@@ -85,9 +103,10 @@ export async function readDocumentCopies(
   }
 
   return {
-    holds: (owner, sha256) => held.has(key(owner, sha256)),
+    isCopy: (owner, name, sha256) => held.has(key(owner, sha256, name)),
+    isCopyOf: (attachmentId, name, sha256) =>
+      copiesByRow.get(attachmentId)?.has(key(sha256, name)) ?? false,
     isVersionRow: (owner, attachmentId) => versionRows.has(key(owner, attachmentId)),
-    hashesOf,
     versionRowsOf: (owner, attachmentId) => {
       const docUid = refByRow.get(attachmentId)?.docUid;
       return [...versionRows.values()]
@@ -110,8 +129,9 @@ export interface RemoveDocumentResult {
 
 /**
  * Take a document from an owner, with the owner's copies of it: the rows of its earlier
- * versions and its mirror entries. An entry stays when another document of that owner has the
- * same bytes. Entries of other owners stay, and no file is deleted.
+ * versions and its mirror entries. While the document has another owner, the row of a version
+ * only this one had goes to that owner. A mirror entry stays when it is also a copy of another
+ * document of this owner, or carries a name of its own. No file is deleted.
  *
  * @param projectRoot - Absolute project root.
  * @param attachmentId - The registry row to remove.
@@ -136,18 +156,22 @@ export async function removeDocument(
     return { deref, versionsRemoved: [], bytes: null };
   }
 
-  const before = await readDocumentCopies(projectRoot, ownerId);
-  const hashes = [...new Set([...before.hashesOf(attachmentId), row.sha256])];
-  // Versions first: repeating a removal that stopped half way still finds the document.
+  const { listDocRefs } = await import('./slug-rename.js');
+  const doc = (await listDocRefs(projectRoot)).find((ref) => ref.ownRow.id === attachmentId);
+  const before = await readDocumentCopies(projectRoot);
   const versionsRemoved = before.versionRowsOf(ownerId, attachmentId);
-  for (const id of versionsRemoved) await store.deref(id, ownerType, ownerId, projectRoot);
-  const deref = await store.deref(attachmentId, ownerType, ownerId, projectRoot);
+  // The document first: only then does each version's own transaction see who still has it.
+  // Stopping half way leaves rows too many, never too few.
+  const keep = { keepVersions: true };
+  const deref = await store.deref(attachmentId, ownerType, ownerId, projectRoot, keep);
+  for (const id of versionsRemoved) await store.deref(id, ownerType, ownerId, projectRoot, keep);
 
-  const after = await readDocumentCopies(projectRoot, ownerId);
+  const after = await readDocumentCopies(projectRoot);
   try {
     const mirror = createAttachmentBlobStore(projectRoot);
     for (const entry of await mirror.list(ownerId)) {
-      if (hashes.includes(entry.sha256) && !after.holds(ownerId, entry.sha256)) {
+      const { name, sha256 } = entry;
+      if (before.isCopyOf(attachmentId, name, sha256) && !after.isCopy(ownerId, name, sha256)) {
         await mirror.remove(entry.attachmentId);
       }
     }
@@ -161,7 +185,7 @@ export async function removeDocument(
   return {
     deref,
     versionsRemoved,
-    bytes: await bytesLeft(projectRoot, hashes[0] ?? row.sha256, after),
+    bytes: await bytesLeft(projectRoot, doc?.sha256 ?? row.sha256, after),
   };
 }
 

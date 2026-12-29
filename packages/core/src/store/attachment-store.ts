@@ -400,6 +400,9 @@ export interface AttachmentStore {
    * @param ownerType    - Entity type of the ref to remove
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
+   * @param opts         - `keepVersions`: a slugless row that is a version of a document
+   *   which still has an owner goes to that owner, in the same transaction, instead of
+   *   being deleted with its last ref (T16544)
    * @returns Discriminated union:
    *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
    *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
@@ -414,6 +417,7 @@ export interface AttachmentStore {
     ownerType: string,
     ownerId: string,
     cwd?: string,
+    opts?: { keepVersions?: boolean },
   ): Promise<DerefResult>;
 }
 
@@ -1154,7 +1158,7 @@ export function createAttachmentStore(): AttachmentStore {
       });
     },
 
-    async deref(attachmentId, ownerType, ownerId, cwd): Promise<DerefResult> {
+    async deref(attachmentId, ownerType, ownerId, cwd, opts): Promise<DerefResult> {
       let contents: string[] = [];
       const result = await withWriteLock(async (): Promise<DerefResult> => {
         const db = await getDb(cwd);
@@ -1206,7 +1210,7 @@ export function createAttachmentStore(): AttachmentStore {
 
           // T12535: count the refs that remain instead of trusting the stored
           // `ref_count` (a merge or an older build may have added refs).
-          const newCount =
+          let newCount =
             (
               await db
                 .select({ n: sql<number>`count(*)` })
@@ -1214,6 +1218,18 @@ export function createAttachmentStore(): AttachmentStore {
                 .where(eq(attachmentRefs.attachmentId, attachmentId))
                 .get()
             )?.n ?? 0;
+
+          if (newCount === 0 && opts?.keepVersions && existing.slug === null) {
+            const { findOwnerOfVersion } = await import('./conduit-doc-history.js');
+            const heir = await findOwnerOfVersion(db, existing.sha256);
+            if (heir) {
+              await db
+                .insert(attachmentRefs)
+                .values({ ...heir, attachmentId, attachedAt: new Date().toISOString() })
+                .run();
+              newCount = 1;
+            }
+          }
 
           if (newCount === 0) {
             // T16409: other docs' supersession pointers reference this row (a foreign key).

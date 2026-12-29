@@ -33,7 +33,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { DocsMigrateRekeySkip } from '@cleocode/contracts/operations/docs.js';
-import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, or, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/sqlite-core';
 import { CleoError } from '../errors.js';
 import {
   birthFingerprint,
@@ -52,7 +53,11 @@ import {
   sectionCrdtStates,
 } from './schema/cleo-project/conduit.js';
 import type { ConduitDocMigrationLedgerRow } from './schema/cleo-project/docs.js';
-import { conduitDocMigrationLedger, docsAttachments } from './schema/cleo-project/docs.js';
+import {
+  conduitDocMigrationLedger,
+  docsAttachmentRefs,
+  docsAttachments,
+} from './schema/cleo-project/docs.js';
 import { getDb, getNativeDb, type NodeSQLiteDatabase } from './sqlite.js';
 
 /**
@@ -847,6 +852,60 @@ export async function listConduitVersionDocs(
     if (doc) docs.set(hash, (docs.get(hash) ?? new Set<string>()).add(doc));
   }
   return docs;
+}
+
+/**
+ * The earlier slugs of each doc.
+ *
+ * @param projectRoot - Project root.
+ * @returns Doc uid to its old slugs.
+ * @task T16544
+ */
+export async function listConduitDocAliases(projectRoot: string): Promise<Map<string, string[]>> {
+  const db = await getDb(projectRoot);
+  const aliases = new Map<string, string[]>();
+  for (const { slug, docUid } of await db.select().from(conduitDocSlugAliases).all()) {
+    aliases.set(docUid, [...(aliases.get(docUid) ?? []), slug]);
+  }
+  return aliases;
+}
+
+/**
+ * An owner of a doc whose version history records these bytes, for a version row that is about
+ * to lose its last owner. Call inside the caller's transaction.
+ *
+ * @param db - The caller's transaction handle.
+ * @param sha256 - Content hash of the version.
+ * @returns The owner, or undefined when no such doc has one.
+ * @task T16544
+ */
+export async function findOwnerOfVersion(
+  db: NodeSQLiteDatabase,
+  sha256: string,
+): Promise<Pick<typeof docsAttachmentRefs.$inferSelect, 'ownerType' | 'ownerId'> | undefined> {
+  const head = alias(conduitAttachmentVersions, 'head');
+  return (
+    db
+      .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
+      .from(conduitAttachmentVersions)
+      .innerJoin(
+        conduitAttachments,
+        eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+      )
+      .leftJoin(conduitDocHeads, eq(conduitDocHeads.attachmentUid, conduitAttachments.uid))
+      .leftJoin(head, eq(head.uid, conduitDocHeads.headVersionUid))
+      // The doc's row: the one with its slug, or a slugless one with its current bytes.
+      .innerJoin(
+        docsAttachments,
+        or(
+          eq(docsAttachments.slug, conduitAttachments.slug),
+          and(isNull(docsAttachments.slug), eq(docsAttachments.sha256, head.contentHash)),
+        ),
+      )
+      .innerJoin(docsAttachmentRefs, eq(docsAttachmentRefs.attachmentId, docsAttachments.id))
+      .where(eq(conduitAttachmentVersions.contentHash, sha256))
+      .get()
+  );
 }
 
 /**

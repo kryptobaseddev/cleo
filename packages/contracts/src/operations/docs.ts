@@ -874,7 +874,8 @@ export interface DocsRemoveResult {
   refCountAfter: number;
   /** Always false: removing a document deletes no stored bytes. See `bytes`. */
   blobPurged: boolean;
-  /** Attachment IDs of the document's earlier versions taken from the owner with it. */
+  /** Attachment IDs of the document's earlier versions taken from the owner with it; one no
+   *  other owner had goes to a remaining owner of the document. */
   versionsRemoved?: string[];
   /** What is left of the bytes. */
   bytes?: DocsRemovedBytes;

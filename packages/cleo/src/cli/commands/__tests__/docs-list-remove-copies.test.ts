@@ -130,6 +130,46 @@ it('remove takes the earlier versions of the document along', async () => {
   expect(bytesOnDisk(first.sha256)).toBe(true);
 });
 
+it('remove hands the earlier versions to an owner who joined later (T16544)', async () => {
+  const first = await add('T100', 'courier', COURIER);
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  const store = createAttachmentStore();
+  await store.ref(current, 'task', 'T200', 'test', env.tempDir);
+
+  await remove(current, 'T100');
+  expect(await store.listRefs(first.attachmentId, env.tempDir)).toEqual([
+    { ownerType: 'task', ownerId: 'T200' },
+  ]);
+  await docs('fetch', first.sha256);
+  expect(await listed('--project')).toEqual(['courier']);
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await listed('--task', 'T200')).toEqual(['courier']);
+  // Nor does naming the version itself take its row while the document has an owner.
+  await remove(first.attachmentId, 'T200');
+  await docs('fetch', first.sha256);
+
+  await remove(current, 'T200');
+  expect(await listed('--project')).toEqual([]);
+  expect(await store.getMetadata(first.attachmentId, env.tempDir)).toBeNull();
+});
+
+it('an entry of the blob store with a name of its own is no copy, whatever its bytes', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  const own = 'SPEC-COURIER-notes-of-its-own';
+  await mirrorOnly('T100', `${own}.md`, COURIER);
+  expect(await listed('--task', 'T100')).toEqual([own, 'courier']);
+  expect(await listed('--project')).toEqual([own, 'courier']);
+
+  const { attachments } = await docs<DocsListResult>('list', '--task', 'T100');
+  await remove(attachments.find((doc) => doc.slug === 'courier')?.id ?? '', 'T100');
+  expect(await listed('--task', 'T100')).toEqual([own]);
+  expect(await listed('--project')).toEqual([own]);
+  await docs('fetch', own);
+  await docs('fetch', courier.sha256);
+});
+
 it('remove keeps what another task still uses, and says so', async () => {
   const courier = await add('T100', 'courier', COURIER);
   await createAttachmentStore().ref(courier.attachmentId, 'task', 'T200', 'test', env.tempDir);

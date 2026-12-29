@@ -271,8 +271,8 @@ export class DocsReadModel {
    * Resolve all documents owned by a given entity.
    *
    * Merges results from both tasks.db (via `listByOwner`) and manifest.db
-   * (via `blobList`). A manifest entry is listed only when no document of this
-   * owner has its bytes, and an earlier version only through its document (T16544).
+   * (via `blobList`). A manifest entry that is a copy of a document of this owner, by
+   * bytes and name, is not listed again, nor is a row of an earlier version (T16544).
    *
    * @param ownerId - Task, session, or observation ID (e.g. "T11049").
    * @param opts.ownerType - Owner type. Defaults to 'task'.
@@ -290,12 +290,12 @@ export class DocsReadModel {
     const [attachmentDocs, blobDocs, copies] = await Promise.all([
       this.resolveFromTasksDbByOwner(ownerId, ownerType),
       this.resolveFromManifestByOwner(ownerId),
-      readDocumentCopies(this.projectRoot, ownerId),
+      readDocumentCopies(this.projectRoot),
     ]);
 
     let results = [
       ...attachmentDocs.filter((doc) => !copies.isVersionRow(ownerId, doc.id)),
-      ...blobDocs.filter((doc) => !copies.holds(ownerId, doc.sha256)),
+      ...blobDocs.filter((doc) => !copies.isCopy(ownerId, doc.blobName, doc.sha256)),
     ];
     if (kindFilter) results = results.filter((d) => d.kind === kindFilter);
     return results;
@@ -380,8 +380,8 @@ export class DocsReadModel {
    * List all documents in the project, merged from all backing stores.
    *
    * Each registry document is listed once, whatever its owners and versions. A
-   * blob store entry is listed only when no document of its owner has its
-   * bytes: a doc from before the registry (T16544).
+   * blob store entry is listed unless it is a copy, by bytes and name, of a
+   * document of its owner (T16544).
    *
    * @param opts - Optional filters and pagination.
    * @returns Array of resolved docs sorted by creation date (newest first).
@@ -408,7 +408,7 @@ export class DocsReadModel {
     }
 
     for (const doc of blobDocs) {
-      if (!copies.holds(doc.ownerId, doc.sha256)) {
+      if (!copies.isCopy(doc.ownerId, doc.blobName, doc.sha256)) {
         merged.set(`${doc.ownerId}:${doc.blobName}`, doc);
       }
     }
@@ -883,7 +883,7 @@ interface MutableResolvedDoc {
  *
  * @task T11262
  */
-function extractBlobName(meta: AttachmentMetadata): string | null {
+export function extractBlobName(meta: AttachmentMetadata): string | null {
   const att = meta.attachment;
   // Legacy/malformed shape fallback (T11262). Some historic blob rows pre-date
   // the writer-chokepoint enforcement and carry `name`/`blobId` instead of
