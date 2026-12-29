@@ -1,13 +1,15 @@
 /**
  * Every text column of the project store that travels has a decision about home
- * directories (T16413): rewritten (`HOME_PATH_TEXT` in the table registry), or
- * named here with the reason why it travels as it is. A new column fails here.
+ * directories (T16413): rewritten (`HOME_PATH_TEXT` in the table registry),
+ * marked as kept (`HOME_PATH_KEPT`), or named here with the reason why it
+ * travels as it is. A new column fails here.
  *
  * @task T16413
  */
 
 import { describe, expect, it } from 'vitest';
 import { SYNC_CATALOG } from '../sync/merge/sync-catalog.js';
+import { stripRulesOf } from '../sync/strip-values.js';
 
 /**
  * Why a column that is not rewritten travels as it is. A key or a reference
@@ -15,16 +17,6 @@ import { SYNC_CATALOG } from '../sync/merge/sync-catalog.js';
  * page nodes can hold a path; they are their owner's alone (T16087).
  */
 const KEPT: Readonly<Record<string, readonly string[]>> = {
-  // A stored hash covers the exact text. Rewritten, another device would read
-  // the criterion as changed and its evidence as void, and a patch would not
-  // build the document. These have to be free of home directories before a
-  // project moves to the readable stream (T16413 AC4).
-  'bound to a hash': [
-    'conduit_attachment_versions.patch_text',
-    'tasks_task_acceptance_criteria.text',
-    'tasks_tasks.acceptance_json',
-    'tasks_tasks.title',
-  ],
   'other rows point at it': [
     'brain_weight_history.edge_from_id',
     'brain_weight_history.edge_to_id',
@@ -49,6 +41,7 @@ describe('home directories in synced text (T16413)', () => {
     const kept = new Set(Object.values(KEPT).flat());
     const undecided: string[] = [];
     const rewritten: string[] = [];
+    const marked: string[] = [];
     for (const [table, entry] of Object.entries(SYNC_CATALOG.project)) {
       if (entry.sync !== 'rows') continue;
       const keys = new Set([
@@ -58,12 +51,17 @@ describe('home directories in synced text (T16413)', () => {
       ]);
       for (const [column, fact] of Object.entries(entry.columns)) {
         const name = `${table}.${column}`;
-        const homes = fact.strip?.some((p) => p.homePaths) === true;
+        const homes = fact.strip?.some((p) => p.homePaths === true) === true;
         if (homes) {
           rewritten.push(name);
           // A key has to be the same text on every device.
           expect(keys.has(column), `${name} is part of a key`).toBe(false);
           expect(kept.has(name), `${name} has two decisions`).toBe(false);
+          continue;
+        }
+        if (fact.strip?.some((p) => p.homePaths === 'kept')) {
+          marked.push(name);
+          expect(stripRulesOf('project', table)?.has(column) ?? false, name).toBe(false);
           continue;
         }
         const plain =
@@ -74,6 +72,13 @@ describe('home directories in synced text (T16413)', () => {
     }
     expect(undecided).toEqual([]);
     expect([...kept], 'no such column').toEqual([]);
+    // The catalog marks them; the device sends them as written.
+    expect(marked.sort()).toEqual([
+      'conduit_attachment_versions.patch_text',
+      'tasks_task_acceptance_criteria.text',
+      'tasks_tasks.acceptance_json',
+      'tasks_tasks.title',
+    ]);
     expect(rewritten).toEqual(
       expect.arrayContaining([
         'tasks_audit_log.details_json',

@@ -1644,6 +1644,19 @@ const HOME_PATH_TEXT: Readonly<Record<string, readonly string[]>> = {
   tasks_token_usage: ['metadata_json'],
 };
 
+/**
+ * The project store's text that travels with its home directories as written
+ * (T16413): a stored hash covers the exact text. Rewritten, another device
+ * would read the criterion as changed and its evidence as void, and a patch
+ * would not build the document. The sync catalog marks these columns, so that a
+ * readable stream can refuse them until the person has edited the text.
+ */
+export const HOME_PATH_KEPT: Readonly<Record<string, readonly string[]>> = {
+  conduit_attachment_versions: ['patch_text'],
+  tasks_task_acceptance_criteria: ['text'],
+  tasks_tasks: ['acceptance_json', 'title'],
+};
+
 /** Parts that hold one whole path of the device (T16413), kept as its last segment. */
 const PATH_PARTS: Readonly<Record<string, ReadonlyArray<readonly [column: string, path: string]>>> =
   {
