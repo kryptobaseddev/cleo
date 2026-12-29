@@ -248,6 +248,28 @@ export function normalizeGlobalValueFlags(argv: readonly string[]): string[] {
 }
 
 /**
+ * Bind a `cleo save` text that starts with a dash (`"- next: x"`, a `---` block) to
+ * `--text`, so that it is stored and not read as flags (T16577). Only a token with
+ * whitespace in its name part is a text: no flag name has any.
+ *
+ * @param argv - Argv after {@link normalizeGlobalValueFlags}.
+ * @returns The same tokens, for any other command unchanged.
+ *
+ * @task T16577
+ */
+export function bindDashedSaveText(argv: string[]): string[] {
+  if (argv.find((token) => !token.startsWith('-')) !== 'save') return argv;
+  const end = argv.indexOf('--');
+  return argv.map((token, i) =>
+    (end < 0 || i < end) &&
+    /^-[^=]*\s/.test(token) &&
+    !['--text', '--task', '--agent', '--show'].includes(argv[i - 1] ?? '')
+      ? `--text=${token}`
+      : token,
+  );
+}
+
+/**
  * Structured error thrown by {@link assertKnownFlags} when an unknown flag
  * is encountered in `rawArgs`. Carries the offending token, the command
  * context, and an array of Levenshtein-ranked suggestions so the calling

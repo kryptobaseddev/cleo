@@ -782,7 +782,25 @@ export function getProjectRoot(cwd?: string): string {
   // This is the bottom of the resolution chain: the line lives INSIDE
   // getProjectRoot, and resolveOrCwd() delegates to getProjectRoot(), so using
   // the sanctioned helper here would recurse forever.
-  const start = resolve(cwd ?? process.cwd()); // CWD-OK: base case of getProjectRoot itself
+  return projectRootAbove(cwd ?? process.cwd()); // CWD-OK: base case of getProjectRoot itself
+}
+
+/**
+ * The project a directory lies in, by its place on disk alone: no worktree scope and no
+ * `CLEO_ROOT`, `CLEO_PROJECT_ROOT` or `CLEO_DIR` pin. It is the last step of
+ * {@link getProjectRoot}; call it directly only to check what a pin made of a named directory.
+ *
+ * @param dir - Any directory.
+ * @returns The project root. A linked worktree gives its main checkout.
+ * @throws {CleoError} as {@link getProjectRoot} does when no project is found.
+ * @example
+ * ```ts
+ * projectRootAbove('/repo/packages/core'); // '/repo'
+ * ```
+ * @task T16577
+ */
+export function projectRootAbove(dir: string): string {
+  const start = resolve(dir);
   assertLiveProjectRoot(start);
   let current = start;
 

@@ -84,6 +84,48 @@ describe.skipIf(!existsSync(CLI))('cleo save', () => {
       });
   }, 120_000);
 
+  it('reads stdin for -, takes a text that starts with a dash, and drops no word', () => {
+    const textOf = (run: ReturnType<typeof cleo>) =>
+      cleo(['save', '--show', run.json.data.id]).json.data.text;
+    expect(textOf(cleo(['save', '-'], { input: 'from the pipe' }))).toBe('from the pipe');
+    for (const text of ['- next: merge', '---\nnext: merge\n---', '--field is the flag'])
+      expect(textOf(cleo(['save', text]))).toBe(text);
+    const before = cleo(['save', '--list', '--history']).json.data.count;
+    const loose = cleo(['save', 'next:', 'merge', '#12']);
+    expect(loose.status).toBe(6);
+    expect(loose.json.success).toBe(false);
+    expect(cleo(['save', '--list', '--history']).json.data.count).toBe(before);
+  }, 180_000);
+
+  it('keeps both saves of one agent that come at once, one after the other', async () => {
+    const save = (text: string) =>
+      new Promise<{ id: string; replaced?: string }>((done, fail) => {
+        const child = spawn(process.execPath, [CLI, 'save', text], {
+          cwd: project,
+          env: { ...env, CLEO_AGENT_ID: 'twice' },
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        let answer = '';
+        child.stdout.on('data', (chunk) => {
+          answer += chunk;
+        });
+        child.on('error', fail);
+        child.on('close', () => {
+          try {
+            done(JSON.parse(answer).data);
+          } catch {
+            fail(new Error(`no answer: ${answer}`));
+          }
+        });
+      });
+    const [one, two] = await Promise.all([save('one'), save('two')]);
+    const [first, second] = one.replaced ? [two, one] : [one, two];
+    expect(first.replaced).toBeUndefined();
+    expect(second.replaced).toBe(first.id);
+    const kept = cleo(['save', '--list', '--history', '--agent', 'twice']).json.data;
+    expect(kept.count).toBe(2);
+  }, 120_000);
+
   it('is there after a hard stop right behind the answer', async () => {
     const child = spawn(process.execPath, [CLI, 'save', 'before the stop'], {
       cwd: project,
