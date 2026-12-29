@@ -413,7 +413,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'doctorAgentMbxCommand',
     name: 'agentmbx',
     description:
-      "Only checks the host's AgentMBX installation against CLEO's tested range (read-only, agentmbx doctor --json embedded). Mail is sent and read with the mbx tools of your harness or the agentmbx command.",
+      "Only checks the host's AgentMBX installation against CLEO's tested range (read-only, agentmbx doctor --json embedded). Mail is read and sent with the mbx tools of your harness; a shell can send with agentmbx send.",
     load: async () =>
       (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
   },
