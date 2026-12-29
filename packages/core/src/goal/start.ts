@@ -34,7 +34,7 @@ import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
 async function linkedTasks(root: string, slug: string): Promise<string[]> {
   try {
     const { contract } = await import('./api.js');
-    const parsed = contract.parseContract(readDraft(root, slug), { slug, projectRoot: root });
+    const parsed = contract.parseContract(await readDraft(root, slug), { slug, projectRoot: root });
     return parsed.contract?.cleo?.tasks.map((t) => t.id) ?? [];
   } catch {
     return [];
