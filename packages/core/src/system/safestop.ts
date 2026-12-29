@@ -26,6 +26,7 @@ export interface UncancelResult {
 /**
  * Safe stop: signal clean shutdown for agents. It ends the caller's bound
  * session (T12500) as `cleo session end --note` does, with `handoff` as the note (T16277).
+ * When that end fails, a note given is refused with the reason and the fix, never dropped (T16408).
  * `-` is no note: it asks for the handoff document of the ended session in the output.
  */
 export async function safestop(
@@ -53,8 +54,17 @@ export async function safestop(
     // Loaded on use, so the barrels that export this module do not load the session engine.
     const { sessionEnd } = await import('../session/engine-ops.js');
     const ended = await sessionEnd(projectRoot, note);
+    if (!ended.success && note) {
+      const { code: codeName, message, exitCode, fix, alternatives } = ended.error;
+      // @sync-invariant none:local-only passes the refusal of the session end through
+      throw new CleoError(
+        exitCode ?? ExitCode.GENERAL_ERROR,
+        `The handoff note was not stored: ${message}`,
+        { codeName, fix, alternatives },
+      );
+    }
     sessionEnded = ended.success;
-    // Non-fatal: a stop goes on without the end, but says what became of the note.
+    // Non-fatal without a note: a stop goes on without the end, but says why.
     warnings = ended.success
       ? (ended.data.warnings ?? [])
       : [[ended.error.message, ended.error.fix].filter(Boolean).join(' Fix: ')];

@@ -25,7 +25,7 @@ export const safestopCommand = defineCommand({
   args: {
     reason: {
       type: 'string',
-      description: 'Reason for stopping',
+      description: 'Reason for stopping, repeated in the reply (default: Manual safestop)',
       required: false,
     },
     commit: {
@@ -50,7 +50,15 @@ export const safestopCommand = defineCommand({
     },
   },
   async run({ args, cmd }) {
-    if (!args.reason) {
+    const noSessionEnd = negatedFlag(args, 'session-end');
+    // Only a call that asks for nothing shows help; it must not end the session (T863, T16408).
+    if (
+      args.reason === undefined &&
+      args.handoff === undefined &&
+      !args.commit &&
+      !args['dry-run'] &&
+      !noSessionEnd
+    ) {
       await showUsage(cmd);
       return;
     }
@@ -62,7 +70,7 @@ export const safestopCommand = defineCommand({
         reason: args.reason,
         commit: args.commit,
         handoff: args.handoff as string | undefined,
-        noSessionEnd: negatedFlag(args, 'session-end'),
+        noSessionEnd,
         dryRun: args['dry-run'],
       },
       { command: 'safestop', operation: 'admin.safestop' },

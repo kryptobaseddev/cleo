@@ -259,6 +259,44 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     });
   }, 60_000);
 
+  // Every form of the call that the help, the hook templates and their READMEs show.
+  it.each([
+    ['the note alone', ['--handoff', 'SAFESTOP NOTE'], 'SAFESTOP NOTE'],
+    [
+      'the call of the precompact hook',
+      ['--reason', 'precompact-emergency', '--commit', '--handoff', 'SAFESTOP NOTE'],
+      'SAFESTOP NOTE',
+    ],
+    ['the handoff document', ['--handoff', '-'], null],
+  ])(
+    'T16408: safestop with %s ends the session',
+    (_, args, note) => {
+      const id = startSession('safestop');
+      const stopped = cli(['safestop', ...args], {
+        CLEO_SESSION_ID: id,
+        CLEO_SESSION_END_SNAPSHOT: 'inline',
+      });
+      expect(stopped.status).toBe(0);
+      expect(stopped.json).toMatchObject({ success: true, data: { sessionEnded: true } });
+      expect(cli(['session', 'handoff']).json.data).toMatchObject({
+        handoff: { sessionId: id, note },
+      });
+    },
+    60_000,
+  );
+
+  it('T16408: safestop refuses a note it cannot store', () => {
+    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE']);
+    expect(refused.status).not.toBe(0);
+    expect(refused.json).toMatchObject({
+      success: false,
+      error: {
+        message: expect.stringContaining('note was not stored'),
+        fix: expect.stringContaining('cleo session start'),
+      },
+    });
+  }, 60_000);
+
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');
     // Someone else holds the snapshot lock: an in-process snapshot would
