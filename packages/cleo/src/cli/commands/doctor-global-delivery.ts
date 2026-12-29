@@ -13,18 +13,41 @@
  * `~/.cleo`-routed skill entry to the physical skills dir, as a verified
  * symlink or, where links are unsupported, a copy. One receipt per run is
  * appended to `<cleoHome>/audit/global-delivery.jsonl`. `--dry-run` shows the
- * receipt without writing.
+ * receipt without writing. `--undo` puts the instruction files of one receipt
+ * back; `--keep-current` records or withdraws the consent that lets an install
+ * and `cleo upgrade` refresh CLEO's own block, global and in the registered
+ * projects (T16507).
  *
  * @task T12596
  * @task T12598
  */
 
+import type { ProjectInstructionReport } from '@cleocode/contracts/caamp-markers';
+import { readInstructionConsent, setInstructionConsent } from '@cleocode/core/injection';
 import {
   auditGlobalDelivery,
   repairGlobalDelivery,
 } from '@cleocode/core/system/global-delivery.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
+
+/**
+ * The registered projects, repaired after the global files when `--repair` ran.
+ * A dry run assumes the global repair it just planned.
+ */
+async function projectReport(
+  result: Awaited<ReturnType<typeof repairGlobalDelivery>> | null,
+  dryRun: boolean,
+): Promise<ProjectInstructionReport> {
+  const { checkProjectInstructions, repairProjectInstructions } = await import(
+    '@cleocode/core/system/project-instructions.js'
+  );
+  if (result === null) return checkProjectInstructions();
+  return repairProjectInstructions({
+    dryRun,
+    planned: dryRun ? result.receipt.instructions : null,
+  });
+}
 
 /**
  * `cleo doctor global-delivery` subcommand. Exits non-zero while unhealthy.
@@ -38,7 +61,7 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       'Check that ~/.cleo, the global hub reference and every harness CLEO skill install ' +
       'resolve, and that every managed instruction block hashes to the current template. ' +
       'Read-only; --repair relinks them and refreshes only stale managed blocks, with a receipt ' +
-      '(--dry-run to preview).',
+      '(--dry-run to preview). --projects also covers every registered project.',
   },
   args: {
     repair: {
@@ -52,16 +75,81 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       type: 'boolean',
       description: 'With --repair: report the receipt without touching disk',
     },
+    projects: {
+      type: 'boolean',
+      description:
+        'Also list the instruction files of every registered project: linked, embedded copy, old ' +
+        'copy, and CLEO text written by hand (file and line, never changed). With --repair: give ' +
+        'every harness its global block, then turn the copies in the projects into links (or refresh ' +
+        'an old copy where a harness needs one), with backups and one receipt',
+    },
+    undo: {
+      type: 'string',
+      description:
+        'Put the instruction files of one refresh back as they were: its receipt id, or "last". ' +
+        'A file changed since then is kept',
+    },
+    'keep-current': {
+      type: 'string',
+      description:
+        'on: every install and cleo upgrade refreshes the block CLEO owns in your global ' +
+        'instruction files (for OpenCode its entries in the config list) and in the files of every ' +
+        'registered project (links, or a copy where a harness needs one), with a backup and a ' +
+        'receipt; it creates no file and never touches text outside the block. off: stop that',
+    },
     json: { type: 'boolean', description: 'Output as JSON' },
     human: { type: 'boolean', description: 'Force human-readable output' },
     quiet: { type: 'boolean', description: 'Suppress non-essential output' },
   },
   async run({ args }) {
     const dryRun = args['dry-run'] === true;
+    const keepCurrent = args['keep-current'];
+    if (keepCurrent !== undefined && keepCurrent !== 'on' && keepCurrent !== 'off') {
+      cliError(
+        `--keep-current takes on or off, not "${keepCurrent}"`,
+        6,
+        {
+          name: 'E_VALIDATION',
+          fix: 'cleo doctor global-delivery --keep-current on',
+        },
+        { operation: 'doctor.global-delivery.run' },
+      );
+      process.exitCode = 6;
+      return;
+    }
+    if (typeof args.undo === 'string') {
+      try {
+        const { undoGlobalInstructions } = await import('@cleocode/caamp');
+        const undone = await undoGlobalInstructions(args.undo);
+        const keepCurrentSince = readInstructionConsent();
+        const note =
+          keepCurrentSince === null
+            ? {}
+            : {
+                note:
+                  'The next install refreshes these files again. To stop that: ' +
+                  'cleo doctor global-delivery --keep-current off',
+              };
+        cliOutput(
+          { ...undone, keepCurrentSince, ...note },
+          { command: 'doctor', operation: 'doctor.global-delivery.run' },
+        );
+      } catch (err) {
+        cliError(
+          err instanceof Error ? err.message : String(err),
+          4,
+          { name: 'E_NOT_FOUND', fix: 'cleo doctor global-delivery --undo last' },
+          { operation: 'doctor.global-delivery.run' },
+        );
+        process.exitCode = 4;
+      }
+      return;
+    }
+    if (keepCurrent !== undefined && !dryRun) await setInstructionConsent(keepCurrent === 'on');
     let result: Awaited<ReturnType<typeof repairGlobalDelivery>> | null = null;
     if (args.repair === true) {
       try {
-        result = await repairGlobalDelivery({ dryRun });
+        result = await repairGlobalDelivery({ dryRun, everyHarness: args.projects === true });
       } catch (err) {
         // A symlink/junction failure (e.g. Windows without Developer Mode or
         // admin). The repair rolled the previous entry back before throwing.
@@ -84,14 +172,21 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       }
     }
     const audit = result?.audit ?? (await auditGlobalDelivery());
+    const projects = args.projects === true ? await projectReport(result, dryRun) : null;
 
     cliOutput(
-      { ...audit, receipt: result?.receipt ?? null },
+      {
+        ...audit,
+        receipt: result?.receipt ?? null,
+        keepCurrentSince: readInstructionConsent(),
+        ...(projects ? { projects } : {}),
+      },
       { command: 'doctor', operation: 'doctor.global-delivery.run' },
     );
 
     const refused = result?.receipt.link.action === 'refused';
-    if ((refused || (!audit.healthy && !dryRun)) && (process.exitCode ?? 0) === 0) {
+    const oldCopies = (projects?.needsRepair.length ?? 0) > 0;
+    if ((refused || ((!audit.healthy || oldCopies) && !dryRun)) && (process.exitCode ?? 0) === 0) {
       process.exitCode = 1;
     }
   },

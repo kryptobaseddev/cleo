@@ -3,7 +3,10 @@
  * Core type definitions
  */
 
-import type { InstructionDeliveryFinding } from '@cleocode/contracts/caamp-markers';
+import type {
+  InstructionDeliveryFinding,
+  InstructionDeliveryForm,
+} from '@cleocode/contracts/caamp-markers';
 
 // ── SkillLibrary Types (primary) ─────────────────────────────────────
 
@@ -414,6 +417,13 @@ export interface Provider {
    * resolved at install time (e.g. `"@~/.cleo/templates/CLEO-INJECTION.md"`).
    */
   instructionReferences: string[];
+
+  /** How the harness gets the global CLEO instructions. @defaultValue `"embed"` */
+  instructionDelivery?: InstructionDeliveryForm;
+  /** The harness reads `~/.agents/AGENTS.md` on its own. @defaultValue false */
+  readsGlobalHub?: boolean;
+  /** Proven: links in project files suffice, no embedded copy needed. @defaultValue false */
+  projectLinksSuffice?: boolean;
 
   /** Resolved global skills directory path. */
   pathSkills: string;

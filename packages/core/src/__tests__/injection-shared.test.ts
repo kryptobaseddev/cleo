@@ -276,6 +276,7 @@ describe('ensureInjection', () => {
     vi.doMock('@cleocode/caamp', () => ({
       // T13257: ensureInjection checks for a $HOME project first.
       isHomeProject: vi.fn(() => false),
+      getAllProviders: vi.fn(() => []),
       resolveInstructionDelivery: vi.fn(async (content: string) => ({
         content,
         sources: [],
@@ -312,6 +313,7 @@ describe('ensureInjection', () => {
     vi.doMock('@cleocode/caamp', () => ({
       // T13257: ensureInjection checks for a $HOME project first.
       isHomeProject: vi.fn(() => false),
+      getAllProviders: vi.fn(() => []),
       resolveInstructionDelivery: vi.fn(async (content: string) => ({
         content,
         sources: [],

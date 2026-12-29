@@ -1,3 +1,4 @@
+import type { InstructionDeliveryForm } from '@cleocode/contracts/caamp-markers';
 import type { HostManifest } from '@cleocode/contracts/host-plugin.js';
 
 /**
@@ -129,6 +130,32 @@ export interface RegistryProvider {
    * @defaultValue undefined
    */
   instructionReferences?: string[];
+
+  /**
+   * How the harness gets the global CLEO instructions (T16507). Set `link` only
+   * with proof that the harness expands `@` references.
+   *
+   * @defaultValue `"embed"`
+   */
+  instructionDelivery?: InstructionDeliveryForm;
+
+  /**
+   * The harness itself reads `~/.agents/AGENTS.md`, so its own file carries only
+   * the protocol template and the hub's text is not loaded twice (T16507).
+   *
+   * @defaultValue false
+   */
+  readsGlobalHub?: boolean;
+
+  /**
+   * Links in a project's files are enough for this harness (T16507). Set it only
+   * with proof: the harness follows `@` links, its maker documents the global
+   * file at `pathGlobal`, or it never reads project files (Claude Desktop).
+   * Without it a project keeps an embedded copy wherever the harness is installed.
+   *
+   * @defaultValue false
+   */
+  projectLinksSuffice?: boolean;
 
   /** Priority tier identifier. Exactly zero or one provider should be `"primary"`. */
   priority: ProviderPriority;

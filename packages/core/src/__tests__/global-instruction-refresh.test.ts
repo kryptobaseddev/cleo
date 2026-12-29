@@ -12,7 +12,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { checkCaampBinary, refreshStaleGlobalInstructions } from '../injection.js';
+import {
+  checkCaampBinary,
+  loadedInstructionVersions,
+  refreshStaleGlobalInstructions,
+} from '../injection.js';
 
 let home: string;
 let originalHome: string | undefined;
@@ -20,7 +24,7 @@ let originalHome: string | undefined;
 async function targets(): Promise<Provider[]> {
   const { getProvider, resetRegistry } = await import('@cleocode/caamp');
   resetRegistry();
-  return ['claude-code', 'pi'].map((id) => {
+  return ['codex', 'pi'].map((id) => {
     const provider = getProvider(id);
     if (!provider) throw new Error(`unknown provider ${id}`);
     return provider;
@@ -40,7 +44,7 @@ beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'cleo-global-refresh-'));
   originalHome = process.env['HOME'];
   process.env['HOME'] = home;
-  await mkdir(join(home, '.claude'), { recursive: true });
+  await mkdir(join(home, '.codex'), { recursive: true });
   await mkdir(join(home, '.pi', 'agent'), { recursive: true });
 });
 
@@ -68,15 +72,16 @@ describe('refreshStaleGlobalInstructions', () => {
     const { syncGlobalInstructions } = await import('@cleocode/caamp');
     // Seed the delivery the way the owner would: an explicit user command.
     await syncGlobalInstructions({ providers, userRequested: true });
-    const delivered = await readFile(join(home, '.claude', 'CLAUDE.md'), 'utf8');
+    const delivered = await readFile(join(home, '.codex', 'AGENTS.md'), 'utf8');
 
     await writeHub('\n- A new owner rule that every provider must receive at once.\n');
     const report = await refreshStaleGlobalInstructions({ force: true, providers });
-    expect(report.status).toBe('skipped');
+    expect(report.status).toBe('stale');
+    expect(report.line).toContain('2 global instruction file(s) are old. Run: cleo doctor');
     expect(report.stale).toHaveLength(2);
     expect(report.updated).toEqual([]);
-    expect(report.remedy).toBe('caamp instructions update --global');
-    expect(await readFile(join(home, '.claude', 'CLAUDE.md'), 'utf8')).toBe(delivered);
+    expect(report.remedy).toBe('cleo doctor global-delivery --repair');
+    expect(await readFile(join(home, '.codex', 'AGENTS.md'), 'utf8')).toBe(delivered);
   });
 
   it('reports current when nothing is stale', async () => {
@@ -92,11 +97,48 @@ describe('refreshStaleGlobalInstructions', () => {
   it('leaves an unresolvable delivery untouched and names the owner command', async () => {
     const providers = await targets();
     const stale = `<!-- CAAMP:START -->\n<!-- CAAMP:SOURCE ${encodeURIComponent(join(home, 'gone.md'))} ${'0'.repeat(64)} -->\nold\n<!-- CAAMP:END -->\n`;
-    await writeFile(join(home, '.claude', 'CLAUDE.md'), stale);
+    await writeFile(join(home, '.codex', 'AGENTS.md'), stale);
     const report = await refreshStaleGlobalInstructions({ force: true, providers });
-    expect(report.status).toBe('skipped');
-    expect(report.remedy).toBe('caamp instructions update --global');
-    expect(await readFile(join(home, '.claude', 'CLAUDE.md'), 'utf8')).toBe(stale);
+    expect(report.status).toBe('stale');
+    expect(report.remedy).toBe('cleo doctor global-delivery --repair');
+    expect(await readFile(join(home, '.codex', 'AGENTS.md'), 'utf8')).toBe(stale);
+  });
+});
+
+describe('loadedInstructionVersions (T16507)', () => {
+  const protocol = (version: string): string =>
+    `# CLEO Protocol\n\nVersion: ${version} | CLI-only dispatch\n`;
+  let project: string;
+  let configDir: string | undefined;
+
+  beforeEach(async () => {
+    configDir = process.env['CLAUDE_CONFIG_DIR'];
+    delete process.env['CLAUDE_CONFIG_DIR'];
+    project = join(home, 'project');
+    await mkdir(join(home, '.claude'), { recursive: true });
+    await mkdir(project, { recursive: true });
+    await writeFile(join(home, 'template.md'), protocol('2.75.0'));
+    await writeFile(join(project, 'CLAUDE.md'), `@${join(home, 'template.md')}\n`);
+  });
+
+  afterEach(() => {
+    if (configDir !== undefined) process.env['CLAUDE_CONFIG_DIR'] = configDir;
+  });
+
+  it('names both versions when an old copy sits beside the current link', async () => {
+    await writeFile(join(home, '.claude', 'CLAUDE.md'), protocol('2.46.0'));
+    expect(await loadedInstructionVersions(project, 'claude-code')).toEqual(['2.46.0', '2.75.0']);
+  });
+
+  it('counts a file linked from the global and the project file once', async () => {
+    await writeFile(join(home, '.claude', 'CLAUDE.md'), `@${join(home, 'template.md')}\n`);
+    expect(await loadedInstructionVersions(project, 'claude-code')).toEqual(['2.75.0']);
+  });
+
+  it('does not follow links for a harness that does not, and knows no unknown harness', async () => {
+    await writeFile(join(project, 'AGENTS.md'), `@${join(home, 'template.md')}\n`);
+    expect(await loadedInstructionVersions(project, 'pi')).toEqual([]);
+    expect(await loadedInstructionVersions(project, 'no-such-harness')).toBeNull();
   });
 });
 

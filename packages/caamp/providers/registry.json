@@ -141,6 +141,8 @@
       "pathGlobal": "$HOME/.claude",
       "pathProject": ".claude",
       "instructFile": "CLAUDE.md",
+      "projectLinksSuffice": true,
+      "instructionDelivery": "link",
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -232,9 +234,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "cursor",
+        "appBundle": "Cursor.app",
         "directories": [
           "$HOME/.cursor"
         ]
@@ -304,9 +308,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "windsurf",
+        "appBundle": "Windsurf.app",
         "directories": [
           "$HOME/.codeium/windsurf"
         ]
@@ -340,6 +346,7 @@
       "pathGlobal": "$HOME/.codex",
       "pathProject": ".codex",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -406,6 +413,7 @@
       "pathGlobal": "$HOME/.gemini",
       "pathProject": ".gemini",
       "instructFile": "GEMINI.md",
+      "projectLinksSuffice": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -522,6 +530,8 @@
       "pathGlobal": "$CONFIG/opencode",
       "pathProject": ".opencode",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
+      "instructionDelivery": "config-list",
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -632,15 +642,17 @@
       "aliases": [
         "kimi-coding"
       ],
-      "pathGlobal": "$HOME/.kimi",
+      "pathGlobal": "$HOME/.kimi-code",
       "pathProject": ".kimi",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
+      "readsGlobalHub": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
       ],
-      "pathSkills": "$HOME/.kimi/skills",
-      "pathProjectSkills": ".kimi/skills",
+      "pathSkills": "$HOME/.kimi-code/skills",
+      "pathProjectSkills": ".kimi-code/skills",
       "detection": {
         "methods": [
           "binary",
@@ -648,6 +660,7 @@
         ],
         "binary": "kimi",
         "directories": [
+          "$HOME/.kimi-code",
           "$HOME/.kimi"
         ]
       },
@@ -697,9 +710,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "code",
+        "appBundle": "Visual Studio Code.app",
         "directories": [
           "$HOME/.vscode"
         ]
@@ -731,6 +746,7 @@
       "pathGlobal": "$ZED_CONFIG",
       "pathProject": ".zed",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "pathSkills": "$ZED_CONFIG/skills",
       "pathProjectSkills": ".zed/skills",
       "detection": {
@@ -772,6 +788,7 @@
       "pathGlobal": "$CLAUDE_DESKTOP_CONFIG",
       "pathProject": "",
       "instructFile": "CLAUDE.md",
+      "projectLinksSuffice": true,
       "pathSkills": "",
       "pathProjectSkills": "",
       "detection": {
@@ -968,9 +985,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "kiro",
+        "appBundle": "Kiro.app",
         "directories": [
           "$HOME/.kiro"
         ]
@@ -1042,9 +1061,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "trae",
+        "appBundle": "Trae.app",
         "directories": [
           "$HOME/.trae"
         ]
@@ -2004,6 +2025,7 @@
       "pathGlobal": "$HOME/.pi/agent",
       "pathProject": ".pi",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"

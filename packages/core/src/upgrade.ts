@@ -1528,6 +1528,29 @@ export async function runUpgrade(
       });
     }
 
+    // Refresh CLEO's own block in the user-global instruction files and in
+    // every registered project, only with the consent given at setup (T13409, D11314).
+    try {
+      const { keepInstructionsCurrent } = await import('./injection.js');
+      const refreshed = await keepInstructionsCurrent();
+      if (refreshed !== null) {
+        const { changed, attention } = refreshed;
+        actions.push({
+          action: 'global_instructions',
+          status: changed.length > 0 ? 'applied' : 'skipped',
+          details: [...changed, ...attention].join('; ') || 'already current',
+          ...(attention.length > 0 ? { fix: 'cleo doctor global-delivery --repair' } : {}),
+        });
+      }
+    } catch (err) {
+      actions.push({
+        action: 'global_instructions',
+        status: 'error',
+        details: `Instruction refresh failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo doctor global-delivery --repair',
+      });
+    }
+
     // Register with NEXUS
     try {
       const nexusCreated: string[] = [];
