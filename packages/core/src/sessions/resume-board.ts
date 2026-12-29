@@ -2505,7 +2505,7 @@ async function leadInputs(
       };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   // A dead seat can no longer attest a native wait. Pending decisions survive it.
-  const questions = openOwnerQuestionIds(db);
+  const questions = await openOwnerQuestionIds(db, projectRoot);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
   const [live, cloud] = await Promise.all([
     prs
