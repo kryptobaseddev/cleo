@@ -979,7 +979,7 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     );
     expect(changed.blockers[0]?.next).toMatchObject({
       command: 'cleo review verdict 42',
-      reason: expect.stringContaining('a reviewer who is not an author'),
+      why: expect.stringContaining('a reviewer who is not an author'),
     });
     const proven = await worktreeScope.run(
       scope(new Map([[`${id}#CI-RAN`, 'src/a.test.ts: 3 passing']])),
