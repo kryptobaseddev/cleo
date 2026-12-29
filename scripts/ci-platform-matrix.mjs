@@ -261,12 +261,15 @@ const isMacosFile = (/** @type {string} */ file, /** @type {string} */ text) =>
  * @param {readonly string[]} tracked - Every tracked repo-relative path.
  * @param {readonly string[]} changed - The changed paths that still exist.
  * @param {(file: string) => string} read - A file's text.
+ * @param {(file: string) => string} readBase - Its text before the change, so that removing a
+ *   module's last Mac check still runs that module's tests; empty for a new file.
  * @returns {string[]} Sorted.
  */
-export function macosTestFiles(tracked, changed, read) {
+export function macosTestFiles(tracked, changed, read, readBase) {
   const isChanged = new Set(changed);
   const modules = changed
-    .filter((f) => /\.(ts|tsx|mjs|js)$/.test(f) && !TEST_FILE.test(f) && isMacosFile(f, read(f)))
+    .filter((f) => /\.(ts|tsx|mjs|js)$/.test(f) && !TEST_FILE.test(f))
+    .filter((f) => isMacosFile(f, read(f)) || isMacosFile(f, readBase(f)))
     .map((f) => `/${path.posix.basename(f).replace(/\.[^.]+$/, '')}.`);
   return tracked
     .filter((f) => TEST_FILE.test(f))
@@ -311,10 +314,14 @@ function git(/** @type {string[]} */ args) {
 function writeMacosTests(/** @type {string} */ base, /** @type {string} */ head) {
   const lines = (/** @type {string} */ text) => text.split('\n').filter(Boolean);
   const changed = lines(git(['diff', '--name-only', '--no-renames', base, head]));
+  const added = new Set(
+    lines(git(['diff', '--name-only', '--no-renames', '--diff-filter=A', base, head])),
+  );
   const files = macosTestFiles(
     lines(git(['ls-files'])),
     changed.filter((f) => existsSync(f)),
     (f) => readFileSync(f, 'utf8'),
+    (f) => (added.has(f) ? '' : git(['show', `${base}:${f}`])),
   );
   console.log(`${files.length} Mac-specific or changed test files (T16445):\n${files.join('\n')}`);
   if (process.env.GITHUB_OUTPUT)

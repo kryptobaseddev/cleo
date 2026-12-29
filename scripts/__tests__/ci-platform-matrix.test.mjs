@@ -82,8 +82,15 @@ describe('macosTestFiles (T16445)', () => {
     'src/__tests__/plain.test.ts': "import { a } from '../plain.js';\n",
     'src/__tests__/win.test.ts': "if (process.platform === 'win32') a();\n",
   };
-  const select = (...changed) =>
-    macosTestFiles(Object.keys(files), changed, (f) => files[f]).map((f) => path.basename(f));
+  const base = { ...files, 'src/plain.ts': "export const a = process.platform === 'darwin';\n" };
+  const selectFrom = (before, ...changed) =>
+    macosTestFiles(
+      Object.keys(files),
+      changed,
+      (f) => files[f],
+      (f) => before[f],
+    ).map((f) => path.basename(f));
+  const select = (...changed) => selectFrom(files, ...changed);
 
   it('always takes the tests with Mac-specific code, not those that only split off Windows', () => {
     expect(select()).toEqual(['mac.test.ts']);
@@ -94,6 +101,10 @@ describe('macosTestFiles (T16445)', () => {
     expect(select('src/lock.ts')).toEqual(['lock.test.ts', 'mac.test.ts']);
     expect(select('src/darwin-backend.ts')).toEqual(['backend.test.ts', 'mac.test.ts']);
     expect(select('src/plain.ts')).toEqual(['mac.test.ts']);
+  });
+
+  it('adds the tests of a module whose last Mac check is removed', () => {
+    expect(selectFrom(base, 'src/plain.ts')).toEqual(['mac.test.ts', 'plain.test.ts']);
   });
 });
 
@@ -299,7 +310,7 @@ describe('the script on a real diff', () => {
     expect(out.add_macos_label).toBe('true');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
     expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS);
-    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_SHARDS);
+    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_PR_SHARDS);
     expect(JSON.parse(out.node_versions)).toEqual([NODE_FLOOR]);
     expect(out.stdout).toContain(`CI adds the '${MACOS_LABEL}' label`);
     // Already labelled: macOS runs, nothing is added.
@@ -325,7 +336,7 @@ describe('the script on a real diff', () => {
     expect(out.darwin).toBe('false');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
     expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS);
-    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_SHARDS);
+    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_PR_SHARDS);
     expect(out.add_macos_label).toBe('false');
     expect(out.stdout).not.toContain('::notice');
     // A label on a push event means nothing.
