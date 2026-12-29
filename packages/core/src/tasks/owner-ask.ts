@@ -34,6 +34,7 @@ import { memoryEligibilityClause } from '../memory/eligibility.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
+import { subtreeWithClause } from './hierarchy.js';
 
 /** Label that parks a task on an open owner question. */
 export const OWNER_DECISION_LABEL = 'owner-decision';
@@ -1059,57 +1060,106 @@ export async function openOwnerQuestionIds(
   }
 }
 
-/** Decisions in force on the lead's roots (T16207). */
-export interface RootDecisions {
-  /** All of them, or null when the store cannot be read. */
-  count: number | null;
-  /** The newest three, uncut. */
-  newest: { id: string; text: string }[];
-  /** Lists every one of them. */
-  read: string;
+/** Read only project decisions on the roots or named by the handoff, following replacements. */
+export function leadDecisionRows(
+  db: DatabaseSync,
+  roots: readonly string[],
+  citations: readonly string[],
+  subtree = false,
+) {
+  // A store that has never opened the memory domain has no expiry column.
+  const expires = db
+    .prepare("SELECT 1 FROM pragma_table_info('brain_decisions', 'main') WHERE name = 'expired_at'")
+    .get();
+  const current = `AND d.confirmation_state = 'accepted' ${memoryEligibilityClause('decisions', 'd')}
+    ${expires ? 'AND d.expired_at IS NULL' : ''}`;
+  const scope = subtree
+    ? subtreeWithClause()
+    : 'WITH RECURSIVE tree(id) AS (SELECT value FROM json_each(?))';
+  // UNION terminates cycles in replacement chains.
+  const rows = db
+    .prepare(`${scope},
+      cited(id) AS (SELECT value FROM json_each(?)
+        UNION SELECT d.superseded_by FROM main.brain_decisions d JOIN cited ON d.id = cited.id
+          WHERE d.superseded_by IS NOT NULL AND d.decision_category != 'agent_dispatch'),
+      selected(id) AS (
+        SELECT id FROM cited UNION
+        SELECT id FROM main.brain_decisions d WHERE d.decision_category != 'agent_dispatch'
+          AND (d.context_task_id IN tree ${subtree ? 'OR d.context_epic_id IN tree' : ''})
+          ${subtree ? '' : current}),
+      active AS NOT MATERIALIZED (
+        SELECT id, supersedes FROM main.brain_decisions d
+        WHERE d.decision_category != 'agent_dispatch' ${current}),
+      -- A one-sided replacement can itself be retired. Follow its successors
+      -- to the live endpoint before deciding whether two instructions conflict.
+      replacements(old, first, id) AS (
+        SELECT a.id, b.id, b.id FROM active a JOIN main.brain_decisions b ON b.supersedes = a.id
+        WHERE a.id != b.id AND b.decision_category != 'agent_dispatch'
+        UNION SELECT r.old, r.first, d.superseded_by
+        FROM replacements r JOIN main.brain_decisions d ON d.id = r.id
+        WHERE d.superseded_by IS NOT NULL AND d.decision_category != 'agent_dispatch'),
+      conflicts(old, first, newer) AS (
+        SELECT r.old, r.first, r.id FROM replacements r JOIN active a ON a.id = r.id
+        WHERE r.old != r.id AND (r.old IN selected OR r.id IN selected OR r.first IN selected)),
+      evidence(id) AS (SELECT id FROM selected UNION SELECT old FROM conflicts
+        UNION SELECT r.id FROM replacements r JOIN conflicts c ON c.old = r.old AND c.first = r.first)
+      SELECT s.id, d.context_task_id, d.context_epic_id, d.decision, d.superseded_by, d.supersedes,
+        CASE WHEN d.id IS NULL THEN 'unavailable'
+          WHEN s.id IN (SELECT old FROM conflicts) OR s.id IN (SELECT newer FROM conflicts)
+            THEN 'conflict'
+          WHEN d.superseded_by IS NOT NULL OR d.confirmation_state = 'superseded' THEN 'superseded'
+          WHEN d.invalid_at IS NOT NULL THEN 'withdrawn'
+          ${expires ? "WHEN d.expired_at IS NOT NULL THEN 'expired'" : ''}
+          ELSE d.confirmation_state END AS status
+      FROM evidence s LEFT JOIN main.brain_decisions d
+        ON s.id = d.id AND d.decision_category != 'agent_dispatch'
+      ORDER BY s.id IN cited DESC, julianday(d.created_at) DESC, d.rowid DESC, s.id`)
+    .all(JSON.stringify(roots), JSON.stringify(citations));
+  return rows.map((row) => ({
+    id: String(row.id),
+    taskId: row.context_task_id == null ? null : String(row.context_task_id),
+    epicId: row.context_epic_id == null ? null : String(row.context_epic_id),
+    status: String(row.status),
+    ...(row.supersedes != null && { supersedes: String(row.supersedes) }),
+    ...(row.superseded_by != null && { supersededBy: String(row.superseded_by) }),
+    text: String(row.decision ?? ''),
+  }));
 }
 
-/**
- * The accepted decisions of these tasks that nothing replaced or withdrew, newest first (T16207).
- * @param db - The existing project connection.
- * @param taskIds - The lead's root tasks.
- * @returns The newest and the count, null-counted when unreadable, undefined for none.
- * @example
- * ```ts
- * const decisions = decisionsInForce(db, ['T003']);
- * ```
- */
+/** Decisions in force on the lead's roots or cited in its checkpoint. */
+export interface RootDecisions {
+  count: number | null;
+  newest: { id: string; text: string }[];
+  read: string;
+  cited: boolean;
+  conflict?: string;
+  /** Bind rechecks to changes even outside the three previews. */
+  digest?: string;
+}
+
+/** Keep cited guidance ahead of unrelated root decisions, including on a cold start. */
 export function decisionsInForce(
   db: DatabaseSync,
   taskIds: readonly string[],
+  citations: readonly string[] = [],
 ): RootDecisions | undefined {
+  const read = 'cleo session board --lead --cursor decisions.focus';
+  const cited = citations.length > 0;
   try {
-    // The memory store adds this column when it first opens. Before that nothing has expired.
-    const expires = db
-      .prepare(
-        "SELECT 1 FROM pragma_table_info('brain_decisions', 'main') WHERE name = 'expired_at'",
-      )
-      .get();
-    // `place` is the position in `decision-find`, so that one command reaches the oldest too.
-    const rows = db
-      .prepare(`SELECT id, decision, place FROM (
-        SELECT id, decision, context_task_id, confirmation_state, created_at,
-          ${expires ? 'expired_at' : 'NULL'} AS expired_at,
-          ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS place
-        FROM main.brain_decisions WHERE decision_category != 'agent_dispatch'
-          ${memoryEligibilityClause('decisions')})
-        WHERE confirmation_state = 'accepted' AND expired_at IS NULL
-          AND context_task_id IN (SELECT value FROM json_each(?))
-        ORDER BY julianday(created_at) DESC, place`)
-      .all(JSON.stringify(taskIds));
+    const rows = leadDecisionRows(db, taskIds, citations);
     if (!rows.length) return undefined;
+    const current = rows.filter((row) => row.status === 'accepted');
+    const conflict = rows.find((row) => row.status === 'conflict');
     return {
-      count: rows.length,
-      newest: rows.slice(0, 3).map((row) => ({ id: String(row.id), text: String(row.decision) })),
-      read: `cleo memory decision-find --limit ${Math.max(...rows.map((row) => Number(row.place)))}`,
+      count: current.length,
+      newest: current.slice(0, 3).map(({ id, text }) => ({ id, text })),
+      read,
+      cited: cited || !!conflict,
+      ...(conflict && { conflict: conflict.id }),
+      digest: hash('sha256', JSON.stringify(rows), 'base64url'),
     };
   } catch {
-    return { count: null, newest: [], read: 'cleo memory decision-find --limit 20' };
+    return { count: null, newest: [], read, cited };
   }
 }
 
@@ -1161,7 +1211,7 @@ export function decisionsChangedSince(
   savedAt: string | null,
   saved: string,
 ): DecisionChanges | undefined {
-  const named = new Set<string>(saved.toUpperCase().match(/\bD\d+\b/g) ?? []);
+  const named = new Set<string>(saved.toUpperCase().match(/\bD\d{3,}\b/g) ?? []);
   const columns = `d.id, d.decision, d.context_phase AS phase, d.superseded_by AS next,
     datetime(COALESCE(d.invalid_at, s.created_at)) >= datetime(?) AS since
     FROM main.brain_decisions d LEFT JOIN main.brain_decisions s ON s.id = d.superseded_by`;
