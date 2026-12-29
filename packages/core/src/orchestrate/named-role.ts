@@ -2,7 +2,7 @@
  * Who may start a persistent agent, and under which name (T16374).
  *
  * A worker is ephemeral and named after its task. A lead or an orchestrator can start it as a
- * persistent role instead (`cleo orchestrate spawn-execute <taskId> --role <name>`). The kind is a
+ * persistent role instead (`cleo orchestrate spawn-execute <taskId> --role <name>`). The lifetime is a
  * label for lists and mail: the agent keeps a worker's session, environment and rights.
  *
  * @task T16374
@@ -62,7 +62,7 @@ export async function refuseNamedRole(
   // shortcut: two starts at the same moment both pass; the mailbox claim then lets one hold the name.
   // Upgrade when roles run without AgentMBX.
   const running = (await listWorkerRecords(projectRoot)).find(
-    (worker) => worker.kind === 'persistent' && worker.role === role && worker.stoppedAt === null,
+    (worker) => worker.lifetime === 'persistent' && worker.role === role && worker.stoppedAt === null,
   );
   if (running)
     // @sync-invariant none:local-only a role is one agent at a time

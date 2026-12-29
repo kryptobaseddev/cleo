@@ -14,6 +14,7 @@ import {
   endTaskWorker,
   isSafeSignalTarget,
   ownProcessGroup,
+  WORKER_REPORT_WAIT_MS,
 } from '../worker-finish.js';
 import { findSessionHarnessRoot, type ProcessTable } from '../worker-process.js';
 
@@ -132,6 +133,104 @@ describe('endTaskWorker (T14805)', () => {
     await endTaskWorker('T1', '/proj', deps);
     expect(signals).toEqual([]);
     expect(exited).toEqual(['i1']);
+  });
+
+  it('signals nothing and keeps record and lease when ps fails (T16366)', async () => {
+    const { deps, signals, exited } = fakes({
+      processStartMs: () => 'unknown',
+      groupAlive: () => true,
+      stopServers: vi.fn(async () => []),
+    });
+    const res = await endTaskWorker('T1', '/proj', deps);
+    expect(signals).toEqual([]);
+    expect(exited).toEqual([]);
+    expect(deps.releaseLeases).not.toHaveBeenCalled();
+    expect(deps.stopServers).not.toHaveBeenCalled();
+    expect(res).toMatchObject({
+      signalled: [],
+      workersEnded: [],
+      putOff: [{ target: 4001, reason: 'unknown' }],
+    });
+    // The next call, with ps back, ends it.
+    await endTaskWorker('T1', '/proj', { ...deps, processStartMs: () => STARTED_MS });
+    expect(signals).toEqual([[-4001, 'SIGTERM']]);
+    expect(exited).toEqual(['i1']);
+  });
+
+  it('signals nothing when ps cannot say whether the process is the caller (T16366)', async () => {
+    const { deps, signals, exited } = fakes({ isCallerOrAncestor: () => 'unknown' });
+    const res = await endTaskWorker('T1', '/proj', deps);
+    expect(signals).toEqual([]);
+    expect(exited).toEqual([]);
+    expect(res.putOff).toEqual([{ target: 4001, reason: 'unknown' }]);
+  });
+
+  it('tells a gone process from a ps that may not run (T16366)', async () => {
+    if (process.platform === 'win32') return;
+    const child = spawn('sleep', ['30'], { stdio: 'ignore', detached: true });
+    const pid = child.pid as number;
+    const gone = new Promise((done) => child.once('exit', done));
+    const { deps, exited } = fakes({
+      runningWorkers: async () => [
+        { instanceId: 'i1', pid, pgid: pid, startedAt: new Date().toISOString() },
+      ],
+    });
+    const { processStartMs: _start, isCallerOrAncestor: _caller, ...real } = deps;
+    const path = process.env['PATH'];
+    try {
+      process.env['PATH'] = '/nonexistent';
+      expect((await endTaskWorker('T1', '/proj', real)).putOff).toEqual([
+        { target: pid, reason: 'unknown' },
+      ]);
+      expect(exited).toEqual([]);
+      child.kill('SIGKILL');
+      await gone;
+      expect((await endTaskWorker('T1', '/proj', real)).workersEnded).toEqual(['i1']);
+    } finally {
+      process.env['PATH'] = path;
+      child.kill('SIGKILL');
+    }
+  });
+
+  describe('a worker that still writes its report when someone else closes its task (T16366)', () => {
+    const worker = {
+      recordId: 'r1',
+      instanceId: 'i1',
+      pid: 4001,
+      pgid: 4001,
+      startedAt: STARTED,
+      sessionId: 'ses_worker',
+    };
+    const lease = { pid: 4002, pgid: 4002, procStartedAtMs: STARTED_MS, sessionId: 'ses_worker' };
+
+    it('gets 60 seconds: nothing is signalled, its record and leases stay', async () => {
+      const putOffEnd = vi.fn(async () => undefined);
+      const { deps, signals, exited } = fakes({
+        runningWorkers: async () => [worker],
+        leaseProcesses: () => [lease],
+        putOffEnd,
+      });
+      const res = await endTaskWorker('T1', '/proj', deps);
+      expect(signals).toEqual([]);
+      expect(exited).toEqual([]);
+      expect(deps.releaseLeases).not.toHaveBeenCalled();
+      expect(res.putOff).toEqual([{ target: 4001, reason: 'report' }]);
+      const due = new Date(STARTED_MS + 60_000 + WORKER_REPORT_WAIT_MS).toISOString();
+      expect(putOffEnd).toHaveBeenCalledExactlyOnceWith('/proj', 'T1', 'r1', due);
+    });
+
+    it.each([
+      ['its report is stored', { ...worker, reported: true }],
+      ['its time is up', { ...worker, endDueAt: STARTED }],
+    ])('is ended once %s', async (_why, record) => {
+      const putOffEnd = vi.fn(async () => undefined);
+      const { deps, signals, exited } = fakes({ runningWorkers: async () => [record], putOffEnd });
+      const res = await endTaskWorker('T1', '/proj', deps);
+      expect(signals).toEqual([[-4001, 'SIGTERM']]);
+      expect(exited).toEqual(['i1']);
+      expect(res.putOff).toEqual([]);
+      expect(putOffEnd).not.toHaveBeenCalled();
+    });
   });
 
   it('falls back to the pid when the record has no process group', async () => {

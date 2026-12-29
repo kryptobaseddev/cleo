@@ -160,7 +160,9 @@ import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
 import { openAgentRegistryDbForComposer } from './plan.js';
 import {
   abandonWorkerRecord,
+  endedWorkerMailboxes,
   findOrcaWorker,
+  listWorkerRecords,
   newWorkerInstanceId,
   recordWorker,
   settleWorkerAtSpawn,
@@ -1213,12 +1215,16 @@ export async function orchestrateSpawnExecute(
 
     // T16360 — a worker gets a mailbox name of its own: its prompt says to claim it, and
     // the lead's start message opens it once the worker runs.
+    // Without the records a follow-up only gets the next number.
+    const records =
+      opts.lead === undefined ? await listWorkerRecords(cwd, () => undefined).catch(() => []) : [];
     const plannedMailbox =
       opts.lead === undefined
         ? await planWorkerMailbox(taskId, {
             root: cwd,
             id: readDeclaredProjectIdentity(cwd)?.projectId,
             ...(opts.role ? { role: opts.role } : {}),
+            ended: endedWorkerMailboxes(records, taskId),
           })
         : null;
     if (plannedMailbox?.taken) {
@@ -1234,11 +1240,13 @@ export async function orchestrateSpawnExecute(
       );
     }
     const workerMailbox = plannedMailbox?.name;
+    const earlierUses = records.filter((r) => workerMailbox && r.mailbox === workerMailbox).length;
     const mailStart = {
       projectRoot: cwd,
       mailbox: plannedMailbox,
-      // The name is part of the key: a second worker can reuse the task's session.
-      key: `cleo-worker-start:${activeSessionId}:${workerMailbox}`,
+      // Name and use are part of the key: a second worker can reuse the task's session, and a
+      // follow-up the name.
+      key: `cleo-worker-start:${activeSessionId}:${workerMailbox}${earlierUses ? `:${earlierUses + 1}` : ''}`,
       ...(opts.role ? { role: opts.role } : {}),
     };
     let payload = await composeTaskPrompt(
@@ -1832,7 +1840,7 @@ export async function orchestrateSpawnExecute(
             worktree: agentWorkingDirectory,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
             mailbox: workerMailbox,
-            ...(opts.role ? { kind: 'persistent' as const, role: opts.role } : {}),
+            ...(opts.role ? { lifetime: 'persistent' as const, role: opts.role } : {}),
             sessionId: activeSessionId,
           },
           cwd,
@@ -1886,6 +1894,9 @@ export async function orchestrateSpawnExecute(
         name: workerMailbox,
         harness: harnessOfMbxCli(adapter.providerId),
         status: 'online',
+        lifetime: opts.role ? 'persistent' : 'ephemeral',
+        role: opts.role ?? 'worker',
+        task: taskId,
       }).catch(() => ({ posted: false as const, reason: 'error' }));
       if (!presence.posted) {
         getLogger('engine:orchestrate').warn(

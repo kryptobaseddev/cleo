@@ -24,7 +24,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import type {
-  AgentKind,
+  AgentLifetime,
   CloudFleetAgent,
   CloudFleetHost,
   CloudFleetResult,
@@ -99,7 +99,7 @@ export interface MbxSendInput {
   /** Create the recipient's mailbox when it does not exist yet (`--new-mailbox`, CLI only). */
   newMailbox?: boolean;
   /** What the created mailbox is; only for an AgentMBX that says it stores it (T16374). */
-  mailbox?: { kind: AgentKind; role: string; task: string };
+  mailbox?: { lifetime: AgentLifetime; role: string; task: string };
   /** Signed task/v1 metadata; supported only by the in-process signed-node transport. */
   metadata?: { task: TaskV1Meta };
   /**
@@ -833,11 +833,11 @@ export function createAgentMbxClient(
           ...(input.newMailbox ? ['--new-mailbox'] : []),
           ...(input.mailbox
             ? [
-                '--mailbox-kind',
-                input.mailbox.kind,
-                '--mailbox-role',
+                MAILBOX_LIFETIME.lifetimeFlag,
+                input.mailbox.lifetime,
+                MAILBOX_LIFETIME.roleFlag,
                 input.mailbox.role,
-                '--mailbox-task',
+                MAILBOX_LIFETIME.taskFlag,
                 input.mailbox.task,
               ]
             : []),
@@ -1309,6 +1309,10 @@ export interface MbxLiveMailbox {
   harness: string;
   /** `online` while held by a live session, `idle` while its session is idle. */
   status: 'online' | 'idle';
+  /** Set when AgentMBX stores the lifetime of the mailbox, with its role and task (T16374). */
+  lifetime?: AgentLifetime;
+  role?: string;
+  task?: string;
 }
 
 /** Provider CLI names agentmbx reports that differ from the Nexus harness name. */
@@ -1329,7 +1333,8 @@ export function harnessOfMbxCli(cli: string): string {
 /**
  * Every registered, non-retired local mailbox a provider session holds
  * (`agentmbx identity list --all --json`, read-only): state `held` → online,
- * `idle` → idle. Only name, harness and status are returned; session ids,
+ * `idle` → idle. Only name, harness, status and what AgentMBX stores as its
+ * lifetime, role and task (T16374) are returned; session ids,
  * paths and descriptions are dropped. A spawned worker that claims a mailbox
  * shows here with its harness, so host presence lists it (T14884).
  *
@@ -1357,6 +1362,7 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
       name,
       harness: harnessOfMbxCli(cli),
       status: state === 'held' ? 'online' : 'idle',
+      ...listedLifetime(row),
     });
   }
   return { ok: true, value };
@@ -1601,16 +1607,41 @@ export async function readMailboxState(
 /** The mailbox a worker is started with (T16360). */
 export interface WorkerMailbox {
   /**
-   * Mailbox name; no mailbox of that name existed on this machine when it was planned. A
-   * persistent role keeps its name, so its mailbox may exist (T16374).
+   * Mailbox name. No mailbox of that name existed on this machine when it was planned, except for a
+   * persistent role and for a task whose earlier worker has ended (T16374).
    */
   name: string;
   /** This machine's AgentMBX name, or `null` when AgentMBX does not say. */
   host: string | null;
-  /** This AgentMBX stores the kind, role and task of a mailbox. */
-  storesKind?: true;
+  /** This AgentMBX stores the lifetime, role and task of a mailbox. */
+  storesLifetime?: true;
   /** Why a persistent role cannot use its mailbox now. */
   taken?: string;
+}
+
+/**
+ * How AgentMBX spells the lifetime, role and task of a mailbox (T16374). The only place that does:
+ * the flags of `send`, the list of lifetimes it supports, and the fields of a listed mailbox.
+ */
+const MAILBOX_LIFETIME = {
+  lifetimeFlag: '--mailbox-lifetime',
+  roleFlag: '--mailbox-role',
+  taskFlag: '--mailbox-task',
+  supported: 'mailbox_lifetimes',
+  lifetime: 'lifetime',
+  role: 'role',
+  task: 'task',
+} as const;
+
+/** The lifetime, role and task of a listed mailbox; empty when AgentMBX stores no lifetime for it. */
+function listedLifetime(
+  row: Record<string, unknown> | null,
+): { lifetime: AgentLifetime; role?: string; task?: string } | undefined {
+  const lifetime = str(row, MAILBOX_LIFETIME.lifetime);
+  if (lifetime !== 'persistent' && lifetime !== 'ephemeral') return undefined;
+  const role = str(row, MAILBOX_LIFETIME.role);
+  const task = str(row, MAILBOX_LIFETIME.task);
+  return { lifetime, ...(role ? { role } : {}), ...(task ? { task } : {}) };
 }
 
 /** A name as the part of a mailbox name, without a leading or trailing hyphen. */
@@ -1624,22 +1655,23 @@ function mailboxPart(text: string): string {
 /**
  * Name the mailbox of the worker a spawn starts for a task: `<project alias>-t123`, and
  * `<project alias>-t123-2` for the next worker of that task. The alias is the project folder's
- * name, as AgentMBX shows it. A name that ever existed here is never given again, so a worker
- * cannot get an earlier worker's mail. Only when another project owns the name do six characters
- * of the project id follow the alias.
+ * name, as AgentMBX shows it. The number counts up while another worker still has the name; the
+ * follow-up of a worker that ended gets the same name again (T16374). Only when another project
+ * owns the name do six characters of the project id follow the alias.
  *
  * A persistent role is named `<project alias>-<role>` and keeps that mailbox and the mail in it
  * from one start to the next; `taken` says when it cannot (T16374).
  *
  * @param taskId - Task id.
- * @param project - Project root, its portable id when it has one, and the persistent role to name.
+ * @param project - Project root, its portable id when it has one, the persistent role to name, and
+ *   the mailboxes CLEO saw given back by this task's ended workers.
  * @param runner - Process runner (default {@link runAgentMbx}).
  * @returns The mailbox, or `null` when AgentMBX gives no complete list of names.
  * @task T16360
  */
 export async function planWorkerMailbox(
   taskId: string,
-  project: { root: string; id?: string; role?: string },
+  project: { root: string; id?: string; role?: string; ended?: ReadonlySet<string> },
   runner?: MbxRunner,
 ): Promise<WorkerMailbox | null> {
   const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
@@ -1652,11 +1684,13 @@ export async function planWorkerMailbox(
   const id = mailboxPart(
     project.id ?? createHash('sha256').update(project.root).digest('hex'),
   ).slice(0, 6);
-  const kinds = inventory?.['mailbox_kinds'];
+  const lifetimes = inventory?.[MAILBOX_LIFETIME.supported];
   const found = {
     host: str(inventory, 'host') || null,
-    ...(Array.isArray(kinds) && kinds.includes('persistent') && kinds.includes('ephemeral')
-      ? { storesKind: true as const }
+    ...(Array.isArray(lifetimes) &&
+    lifetimes.includes('persistent') &&
+    lifetimes.includes('ephemeral')
+      ? { storesLifetime: true as const }
       : {}),
   };
   let mark = '';
@@ -1679,6 +1713,8 @@ export async function planWorkerMailbox(
       return row?.['claimable'] === true
         ? { name, ...found }
         : { name, ...found, taken: 'another session holds it' };
+    } else if (project.ended?.has(name) && row?.['claimable'] === true && row['retired'] !== true) {
+      return { name, ...found };
     }
   }
 }
@@ -1768,11 +1804,11 @@ export async function workerMailReport(
           reach: `No mail reaches the worker; ${note}`,
         };
   }
-  const kindNote = mailbox.storesKind
+  const lifetimeNote = mailbox.storesLifetime
     ? {}
     : {
-        kindNote:
-          'This AgentMBX does not store the kind, role and task of a mailbox yet; CLEO keeps them on the worker record.',
+        lifetimeNote:
+          'This AgentMBX does not store the lifetime, role and task of a mailbox yet; CLEO keeps them on the worker record.',
       };
   const owner = start.role ? `belongs to the role ${start.role}; you hold it` : 'is yours';
   let refusal = 'No live lead mailbox is known, so no start message was sent.';
@@ -1786,10 +1822,10 @@ export async function workerMailReport(
           subject: `${taskId}: your mailbox`,
           body: `This mailbox ${owner} while you work on ${taskId}. Your task is in your start text. Send questions and blockers to ${leadMailbox}.`,
           newMailbox: true,
-          ...(mailbox.storesKind
+          ...(mailbox.storesLifetime
             ? {
                 mailbox: {
-                  kind: start.role ? ('persistent' as const) : ('ephemeral' as const),
+                  lifetime: start.role ? ('persistent' as const) : ('ephemeral' as const),
                   role: start.role ?? 'worker',
                   task: taskId,
                 },
@@ -1806,7 +1842,7 @@ export async function workerMailReport(
           state: 'registered_unclaimed',
           reason: 'Registered, not claimed yet: the worker claims this mailbox when it starts.',
           reach: `Send to ${address}. The worker reads it once it has claimed the mailbox.`,
-          ...kindNote,
+          ...lifetimeNote,
         };
       }
       refusal = `AgentMBX did not confirm the start message: ${outcome.warning}`;
@@ -1819,7 +1855,7 @@ export async function workerMailReport(
     state: 'not_registered',
     reason: refusal,
     reach: `The worker is told to claim ${mailbox.name}, which takes mail once it has. Until then ${note}`,
-    ...kindNote,
+    ...lifetimeNote,
   };
 }
 

@@ -212,7 +212,7 @@ describe('durable worker records (T14359)', () => {
     expect(agentRole).toBe('worker');
     const { listWorkerRecords } = await import('../worker-records.js');
     expect(await listWorkerRecords(env.tempDir)).toMatchObject([
-      { taskId: 'T001', kind: 'persistent', role: 'docs', mailbox: 'fixture-app-docs' },
+      { taskId: 'T001', lifetime: 'persistent', role: 'docs', mailbox: 'fixture-app-docs' },
     ]);
   });
 
@@ -523,6 +523,44 @@ describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {
     expect(await mod.reconcileWorkerExits(env.tempDir, dead)).toMatchObject([
       { exitStatus: 'complete', result: { source: 'report', report } },
     ]);
+    expect(stopCalls(spy)).toHaveLength(1);
+  });
+
+  it('a task closed by the lead ends its worker after the wait, or never once it is reopened (T16366)', async () => {
+    const { spy, mod } = await setup();
+    const { endDueWorkers, endTaskWorker } = await import('../worker-finish.js');
+    const started = Date.now();
+    const signals: number[] = [];
+    let clock = started;
+    const deps = {
+      leaseProcesses: () => [],
+      processStartMs: () => started,
+      isCallerOrAncestor: () => false,
+      callerSession: () => 'ses_lead',
+      signal: (target: number) => signals.push(target) > 0,
+      now: () => clock,
+    };
+    const due = async () => (await mod.listWorkerRecords(env.tempDir))[0]?.endDueAt;
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(signals).toEqual([]);
+    expect(stopCalls(spy)).toHaveLength(0);
+    expect(await due()).toBeDefined();
+
+    await env.accessor.updateTaskFields('T001', {
+      status: 'active',
+      pipelineStage: 'implementation',
+    });
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(await due()).toBeUndefined();
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(1);
+    clock += 61_000;
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(signals).toEqual([-999_999]);
     expect(stopCalls(spy)).toHaveLength(1);
   });
 
