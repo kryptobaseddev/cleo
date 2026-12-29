@@ -56,6 +56,8 @@ export interface RenameDocSlugInput {
   readonly oldSlug: string;
   /** The slug it should carry. */
   readonly newSlug: string;
+  /** If supplied by a reviewed plan, only move the row that was inspected. */
+  readonly expectedAttachmentId?: string;
   /** Why (kept on the alias row), e.g. `modernize`, `adr-renumber`. */
   readonly reason: string;
   /** Agent recorded when the doc is adopted into the conduit family. */
@@ -143,6 +145,13 @@ export async function renameDocSlug(
     // @sync-invariant none:input-shape a rename onto a live slug is refused before any write; slugs stay unique
     throw new CleoError(ExitCode.VALIDATION_ERROR, `the slug '${input.newSlug}' is already taken`);
   }
+  if (input.expectedAttachmentId !== undefined && input.expectedAttachmentId !== check.id) {
+    // @sync-invariant none:input-shape the reviewed source changed before the rename
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      'The document changed since the rename was planned.',
+    );
+  }
   // D11279: a doc served read-only (its migration failed) is never adopted here.
   const served = await resolveDocRef(projectRoot, input.oldSlug, { quiet: true });
   // @sync-invariant none:input-shape a doc whose migration failed is refused before any write; nothing was written
@@ -169,14 +178,22 @@ export async function renameDocSlug(
   db.transaction(
     // @sync-side-effect docs.slug.rename-keeps-alias the live slug moves on the registry and conduit identity rows together; the old slug becomes an append-only alias (T14118)
     (tx) => {
-      tx.update(attachments)
+      const moved = tx
+        .update(attachments)
         .set({ slug: input.newSlug })
-        .where(eq(attachments.id, row.metadata.id))
-        .run();
-      tx.update(conduitAttachments)
+        .where(and(eq(attachments.id, row.metadata.id), eq(attachments.slug, input.oldSlug)))
+        .returning({ id: attachments.id })
+        .get();
+      const identity = tx
+        .update(conduitAttachments)
         .set({ slug: input.newSlug })
         .where(and(eq(conduitAttachments.uid, uid), eq(conduitAttachments.slug, input.oldSlug)))
-        .run();
+        .returning({ uid: conduitAttachments.uid })
+        .get();
+      if (!moved || !identity) {
+        // @sync-invariant docs.slug.rename-keeps-alias a concurrent rename rolls both rows back
+        throw new CleoError(ExitCode.VALIDATION_ERROR, 'The document changed during the rename.');
+      }
       tx.update(docsWikilinks)
         .set({ fromSlug: input.newSlug })
         .where(
