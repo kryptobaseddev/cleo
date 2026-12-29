@@ -2334,7 +2334,7 @@ async function needsHandover(
     // A lead with a session of its own here also goes on in its second one, by the id alone. A
     // helper's own session is a child of the one whose id it inherited.
     const own = await ownBesideNamed(session, root, keys);
-    if (own) return own.parentSessionId === session.id || own.spawnedBySessionId === session.id;
+    if (own) return descendsFrom(own, session.id, root);
     return !(await isDetachedScript(session.id, root, keys));
   }
   if (conversations.length === 0 || !process) return false;
@@ -2349,24 +2349,67 @@ async function needsHandover(
   );
 }
 
+/** Whether a session was started below another one, at any depth: a helper's helper too (T16315). */
+async function descendsFrom(session: Session, ancestor: string, root: string): Promise<boolean> {
+  const seen = new Set([session.id]);
+  const above = [session.parentSessionId, session.spawnedBySessionId];
+  for (const id of above) {
+    if (id === ancestor) return true;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const next = await getSession(id, root);
+    above.push(next?.parentSessionId, next?.spawnedBySessionId);
+  }
+  return false;
+}
+
 /**
- * Whether the caller is the live lead of the project and the session is the lead's: AgentMBX names
- * the caller's own conversation as the holder of the seat, which an inherited id cannot give a
- * worker. The write then records it, as a resume does (T16276).
- *
- * Releases that stored the lead without a name left other ties: its checkpoint, or the child session
- * that its own name started from it. No answer from AgentMBX proves nothing.
+ * Whether AgentMBX names the caller's own conversation as the live holder of the mailbox of
+ * `agent`. False when it is absent, fails, or the holder's process is gone (T16276).
  */
-async function continuesAsLead(
+async function holdsMailbox(root: string, agent: string, provider: string): Promise<boolean> {
+  if (process.env['CLEO_AGENTMBX_DISABLE'] === '1') return false;
+  const { listMailboxHolders } = await import('../orchestrate/agentmbx.js');
+  const holders = await listMailboxHolders(root);
+  return (
+    holders.ok &&
+    holders.value.some(
+      (holder) =>
+        holder.name === agent &&
+        mailboxConversation(holder) === provider &&
+        (holder.pid === undefined || probePidLiveness(holder.pid) !== 'gone'),
+    )
+  );
+}
+
+/** The conversation key of a mailbox holder. */
+function mailboxConversation(holder: { cli: string; session: string }): string {
+  const source = TERMINAL_KEY_SOURCES.find((s) => s.mailboxCli === holder.cli)?.envVar;
+  return `env:${source}=${holder.session}`;
+}
+
+/**
+ * Whether the caller is the live agent the session belongs to: AgentMBX names the caller's own
+ * conversation as the holder of the lead seat, or of the mailbox with the session's agent name. An
+ * inherited id gives a worker neither. The write then records it, as a resume does (T16276).
+ *
+ * The mailbox counts only for a session with a name. Releases that stored the lead without a name
+ * left other ties: its checkpoint, or the child session that its own name started from it. No answer
+ * from AgentMBX proves nothing.
+ */
+async function continuesAsSeatHolder(
   session: Session,
   root: string,
   keys: readonly TerminalKey[],
   options: SessionResolveOptions,
 ): Promise<boolean> {
-  const agent = process.env['CLEO_AGENT_ID']?.trim();
+  const { CLEO_AGENT_ID, CLEO_AGENT_ROLE: role } = process.env;
+  const agent = CLEO_AGENT_ID?.trim();
   if (!agent || !options.writeOperation || options.readOnly || options.skipRestart) return false;
+  if (role === 'worker' || role === 'subagent') return false;
   if (session.status !== 'active' || isChildSession(session)) return false;
-  if (!keys.some((k) => k.kind === 'provider')) return false;
+  const conversation = keys.find((k) => k.kind === 'provider')?.key;
+  if (!conversation) return false;
   if (!(await hasNoProcess(session.id, root)) && !(await isLeftBehind(session.id, root, keys)))
     return false;
   const name = session.agentIdentifier || session.agentHandle;
@@ -2381,26 +2424,31 @@ async function continuesAsLead(
   }
   const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
-  if (!projectId) return false;
   const { observeLeadSeat } = await import('../sessions/resume-lead.js');
-  const { held, incumbent } = await observeLeadSeat(root, projectId);
-  if (!held || !('head' in incumbent) || !incumbent.head) return false;
-  const { epoch, head } = incumbent;
+  // Both at once: a slow AgentMBX delays the refusal by one time limit, not two.
+  const [lead, mailbox] = await Promise.all([
+    projectId ? observeLeadSeat(root, projectId) : null,
+    name ? holdsMailbox(root, agent, conversation) : false,
+  ]);
+  const incumbent = lead?.held && 'head' in lead.incumbent ? lead.incumbent : null;
+  const seat = incumbent?.head
+    ? { seat: `${incumbent.head.agent}@${incumbent.head.host}`, epoch: incumbent.epoch }
+    : mailbox && { mailbox: agent };
+  if (!seat) return false;
   const tasks = await (await import('./data-accessor.js')).getTaskAccessor(root);
   const { resumeAsHolder } = await import('../sessions/role-guard.js');
   // In the transaction that records the caller: a refusal there leaves no row behind.
   const audit = async () =>
     tasks.appendLog({
-      action: 'session_lead_seat_resumed',
+      action: 'seat' in seat ? 'session_lead_seat_resumed' : 'session_mailbox_resumed',
       taskId: 'system',
       actor: session.id,
       sessionId: session.id,
       timestamp: new Date().toISOString(),
       details: {
-        seat: `${head.agent}@${head.host}`,
-        epoch,
+        ...seat,
         previousConversations: await boundConversations(session.id, root),
-        conversation: keys.find((k) => k.kind === 'provider')?.key,
+        conversation,
       },
     });
   await resumeAsHolder(root, tasks, session.id, audit, true);
@@ -3088,8 +3136,7 @@ async function mailboxObjection(
       fix: "Repeat this command. If it keeps failing, run 'agentmbx doctor'. Reopening the conversation that ran the session needs no answer from AgentMBX.",
     };
   for (const holder of holders.value) {
-    const source = TERMINAL_KEY_SOURCES.find((s) => s.mailboxCli === holder.cli)?.envVar;
-    const conversation = `env:${source}=${holder.session}`;
+    const conversation = mailboxConversation(holder);
     if (!names.includes(holder.name) && conversation !== started) continue;
     if (conversation === provider) continue;
     if (holder.pid !== undefined) {
@@ -4506,7 +4553,7 @@ export async function resolveBoundSession(
         }
         if (
           (env ?? process.env) === process.env &&
-          (await continuesAsLead(byEnv, scope.worktreeRoot, keys, options))
+          (await continuesAsSeatHolder(byEnv, scope.worktreeRoot, keys, options))
         )
           return { session: byEnv, via: 'env' as const };
         if (
