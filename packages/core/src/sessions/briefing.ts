@@ -585,16 +585,15 @@ async function composeBriefing(
   try {
     const { getBrainAccessor } = await import('../store/memory-accessor.js');
     const brain = await getBrainAccessor(projectRoot);
-    currentGuidance = (await brain.findDecisions())
-      .filter((decision) => decision.confirmationState === 'accepted')
-      .slice(0, 5)
-      .map((decision) => ({
+    currentGuidance = (await brain.findDecisions({ confirmationState: 'accepted', limit: 5 })).map(
+      (decision) => ({
         id: decision.id,
         type: 'decision',
         title: params.memoryDetail ? decision.decision : truncateString(decision.decision, 240),
         date: decision.createdAt,
         _next: { fetch: `cleo memory fetch ${decision.id}` },
-      }));
+      }),
+    );
   } catch (error) {
     knowledgeWarnings.push(
       `Current guidance unavailable: ${error instanceof Error ? error.message : String(error)}`,

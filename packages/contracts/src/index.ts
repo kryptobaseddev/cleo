@@ -3505,6 +3505,7 @@ export type {
   CloudStatusSync,
   CloudStatusSyncStream,
   CloudStatusVerdict,
+  CloudSyncDisabled,
   CloudSyncFact,
   CloudSyncFlags,
   CloudSyncKnown,

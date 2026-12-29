@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest';
 import { allocateNextTaskId } from '../../../../sequence/index.js';
 import { addTask } from '../../../../tasks/add.js';
+import { reqAdd } from '../../../../tasks/req.js';
 import { listConflicts } from '../../conflicts.js';
 import { listHeldOps, renumberedTask } from '../../held.js';
 import { numberReport, numberReportLines } from '../../number-collisions.js';
@@ -284,4 +285,37 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       }
     });
   }
+});
+
+it('the acceptance text names every criterion after a sync, and req add keeps them (T16188)', async () => {
+  const [a, b] = (await shared('a', 'b')) as [Device, Device];
+  await addChild(a, 'alpha');
+  await addChild(b, 'beta');
+  quiet([a, b]);
+  const text = (d: Device): unknown[] =>
+    JSON.parse(
+      String(all(d, "SELECT acceptance_json AS t FROM tasks_tasks WHERE id = 'T001'")[0]?.t),
+    );
+  const rows = (d: Device): unknown[] =>
+    all(
+      d,
+      "SELECT text FROM tasks_task_acceptance_criteria WHERE task_id = 'T001' ORDER BY ordinal",
+    ).map((r) => r.text);
+  for (const d of [a, b]) {
+    expect(rows(d)).toHaveLength(2);
+    expect(text(d)).toEqual(rows(d));
+  }
+  const gate = {
+    kind: 'manual',
+    prompt: 'Look at it',
+    description: 'looked at',
+    req: 'LOOK-1',
+  } as const;
+  await reqAdd(a.root, 'T001', gate);
+  quiet([a, b]);
+  for (const d of [a, b]) {
+    expect(rows(d)).toHaveLength(3);
+    expect(text(d)).toEqual([...rows(d).slice(0, 2), gate]);
+  }
+  expect(state(a).places).toHaveLength(2);
 });

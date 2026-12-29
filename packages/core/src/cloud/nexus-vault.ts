@@ -62,6 +62,7 @@ import type {
   CloudLeaseReleaseResult,
   CloudPushResult,
   CloudRestoreResult,
+  CloudSyncDisabled,
   CloudSyncPushEnableResult,
   CloudSyncResult,
   CloudSyncStreamResult,
@@ -122,11 +123,14 @@ import {
 import { writeRestoreMarker } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
+import { localBacklog } from '../store/sync/apply-intent.js';
 import { setCaptureEnabled } from '../store/sync/capture.js';
 import {
   clearSyncDisabled,
   isSyncDisabledByOperator,
+  readSyncDisabled,
   reenableSyncFlags,
+  syncOffAdvice,
 } from '../store/sync/disable.js';
 import { isSyncFlagOn, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
 import {
@@ -139,7 +143,7 @@ import {
   joinStream,
   readGenesisCut,
 } from '../store/sync/genesis.js';
-import { UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
+import { inboxCounts, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
 import {
   type PullStreamReport,
   pullStream,
@@ -665,6 +669,36 @@ async function journalUnread(
     }
   }
   return headSeq - headCp.coversSeq;
+}
+
+/**
+ * The advice for a store whose sync was turned off on purpose (T16333), which takes the place of
+ * every remedy that would turn it on.
+ *
+ * @returns The record and the advice, or null when nobody turned it off.
+ */
+async function syncOff(
+  t: Pick<VaultTarget, 'scope' | 'dbPath' | 'streamId'>,
+): Promise<{ disabled: CloudSyncDisabled; advice: string } | null> {
+  if (!fs.existsSync(t.dbPath)) return null;
+  const [{ openNativeDatabase }, { conflictCounts }] = await Promise.all([
+    import('../store/sqlite-native.js'),
+    import('../store/sync/conflicts.js'),
+  ]);
+  const db = openNativeDatabase(t.dbPath, { readonly: true, enableWal: false });
+  try {
+    const disabled = readSyncDisabled(db);
+    if (disabled === null) return null;
+    const inbox = hasTable(db, '_sync_inbox') ? inboxCounts(db, t.streamId) : {};
+    const waiting = UNRESOLVED_INBOX_STATUSES.reduce((sum, s) => sum + (inbox[s] ?? 0), 0);
+    const openConflicts = hasTable(db, '_sync_conflict') ? conflictCounts(db, t.streamId).open : 0;
+    return {
+      disabled,
+      advice: syncOffAdvice({ disabled, scope: t.scope, waiting, openConflicts }),
+    };
+  } finally {
+    db.close();
+  }
 }
 
 /** Whether a snapshot is checkpoint/v3: the change journal writes its stream (T13034). */
@@ -3350,6 +3384,25 @@ const syncStreamResult = (
   ...fields,
 });
 
+/**
+ * What a stream that synced still leaves to do here (T16336): `synced` says the
+ * transfer reached the head, not that every received change is in the store.
+ *
+ * @param streams - The stream results of one sync.
+ * @returns One warning per stream with held changes or open conflicts.
+ */
+export function unsettledWarnings(streams: readonly CloudSyncStreamResult[]): CloudWarning[] {
+  return streams.flatMap((st) => {
+    const open = st.openConflicts ?? 0;
+    if (st.status !== 'synced' || (st.held === 0 && open === 0)) return [];
+    const scope = st.scope === 'global' ? ' --scope global' : '';
+    return {
+      code: 'W_NEXUS_SYNC_UNSETTLED',
+      message: `${st.streamId ?? st.scope} is not settled: ${st.held} received transaction(s) not applied, ${open} open conflict(s) in this store; see \`cleo cloud status\` and \`cleo cloud conflicts${scope}\``,
+    };
+  });
+}
+
 /** Codes meaning this machine has no store on the stream of a scope. */
 const NOT_ATTACHED_CODES: ReadonlySet<string> = new Set([
   'E_NEXUS_VAULT_NOT_LINKED',
@@ -3510,6 +3563,7 @@ async function syncOneStream(
       (apply?.refusedSchema ?? 0) +
       (apply?.deferred ?? 0),
     conflicts: apply?.conflict ?? 0,
+    openConflicts: await openConflictsOf(session.t),
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
     ...(apply?.numbers ? { numbers: apply.numbers } : {}),
@@ -3526,6 +3580,18 @@ async function syncOneStream(
   return result;
 }
 
+/** Open conflicts of the target's stream in this store. */
+async function openConflictsOf(t: VaultTarget): Promise<number> {
+  const { openDualScopeDbAtPath, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
+  const { conflictCounts } = await import('../store/sync/conflicts.js');
+  const db = getDualScopeNativeDb(
+    t.scope === 'global'
+      ? await openDualScopeDbAtPath('global', t.dbPath)
+      : await openDualScopeDbAtPath('project', t.dbPath),
+  );
+  return hasTable(db, '_sync_conflict') ? conflictCounts(db, t.streamId).open : 0;
+}
+
 async function cloudSyncImpl(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
 ): Promise<CloudSyncResult> {
@@ -3537,13 +3603,23 @@ async function cloudSyncImpl(
   for (const scope of scopes) streams.push(await syncOneStream({ conn, key }, opts, scope));
   const worked = streams.filter((r) => r.status !== 'disabled' && r.status !== 'not-attached');
   if (worked.length === 0 && streams.some((r) => r.status === 'disabled')) {
+    const advice: string[] = [];
+    for (const { scope } of streams.filter((r) => r.status === 'disabled')) {
+      const t = await resolveTarget(conn, key.masterKey, { ...opts, scope }, 'read');
+      const off = await syncOff(t);
+      if (off !== null) advice.push(`${scope}: ${off.advice}`);
+    }
     throw vaultError(
       'E_SYNC_DISABLED',
       'no attached stream has sync.push or sync.pull on',
-      syncDisabledRemedy(),
+      advice.length > 0 ? advice.join(' ') : syncDisabledRemedy(),
     );
   }
-  return { apiUrl: conn.apiUrl, streams, warnings: [...conn.warnings] };
+  return {
+    apiUrl: conn.apiUrl,
+    streams,
+    warnings: [...conn.warnings, ...unsettledWarnings(streams)],
+  };
 }
 
 /** The keyed hash of an empty table (a table the parent lists that this store no longer has). */
@@ -4052,7 +4128,7 @@ async function restoreNexusVaultImpl(
       throw vaultError(
         'E_NEXUS_VAULT_BEHIND',
         `${t.streamId}: the change journal holds ${unread} segment(s) past snapshot ${target}, and this store reads snapshots only, so it is not up to date`,
-        JOURNAL_UNREAD_REMEDY,
+        (await syncOff(t))?.advice ?? JOURNAL_UNREAD_REMEDY,
       );
     }
     warnings.push(...conn.state.drainWarnings());
@@ -4382,7 +4458,7 @@ async function restoreNexusVaultImpl(
     if (unread > 0) {
       warnings.push({
         code: W_JOURNAL_UNREAD,
-        message: `the change journal holds ${unread} segment(s) past snapshot ${restored.checkpoint.checkpointId}, which this store does not have: ${JOURNAL_UNREAD_REMEDY}`,
+        message: `the change journal holds ${unread} segment(s) past snapshot ${restored.checkpoint.checkpointId}, which this store does not have: ${(await syncOff(t))?.advice ?? JOURNAL_UNREAD_REMEDY}`,
       });
     }
     warnings.push(...conn.state.drainWarnings());
@@ -4440,7 +4516,7 @@ async function nexusVaultStatusImpl(
   if (headCp && isJournalSnapshot(headCp) && pendingChanges.length > 0) {
     warnings.push({
       code: 'W_NEXUS_VAULT_JOURNAL_STREAM',
-      message: `${pendingChanges.length} table(s) changed since the last sync, and the newest snapshot ${headCp.checkpointId} is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}`,
+      message: `${pendingChanges.length} table(s) changed since the last sync, and the newest snapshot ${headCp.checkpointId} is checkpoint/v3 (the change journal writes this stream): ${(await syncOff(t))?.advice ?? journalStreamRemedy()}`,
     });
   }
   return {
@@ -4585,7 +4661,7 @@ async function journalVerifySide(
     return {
       rows,
       cloudAdvanced: after < window.head,
-      localChanged: unpushed > 0 || sealBacklog(db).live > 0,
+      localChanged: unpushed > 0 || localBacklog(db).live > 0,
       authoritative: new Set(Object.keys(ROW_IDENTITY_EXEMPT[tableScopeOf(t)])),
     };
   } finally {
@@ -4659,11 +4735,12 @@ async function verifyNexusVaultImpl(
   if (headUntrusted) verdict = 'untrusted';
   else if (!headCp) verdict = 'empty';
   else if (unread > 0) verdict = 'behind';
-  else if (tables.filter(decides).every((x) => x.match)) verdict = 'match';
-  else if (journalSide !== null) {
-    const { localChanged, cloudAdvanced } = journalSide;
-    verdict = localChanged && cloudAdvanced ? 'diverged' : cloudAdvanced ? 'behind' : 'ahead';
-  } else {
+  else if (journalSide?.localChanged && journalSide.cloudAdvanced) {
+    // The journal compares row counts: one row added on each side counts equal (T16346).
+    verdict = 'diverged';
+  } else if (tables.filter(decides).every((x) => x.match)) verdict = 'match';
+  else if (journalSide !== null) verdict = journalSide.cloudAdvanced ? 'behind' : 'ahead';
+  else {
     const localChanged = last
       ? compareWithSynced(local, last.manifest, git, fileChanges).some(
           (d) => !d.match && decides(d),
@@ -4726,6 +4803,7 @@ async function verifyNexusVaultImpl(
   // journal writes takes no push (T13034).
   const headFormat = formatWarning(t, headCp);
   if (headFormat) warnings.push(headFormat);
+  const off = await syncOff(t);
   const remedy =
     deepFailure !== null
       ? `the cloud copy failed the deep check (${deepFailure}): do not pull it; see which device pushed the newest snapshot with \`cleo cloud vault\` and \`cleo cloud activity\`, then push a fresh snapshot from a machine whose store passes \`cleo cloud verify\``
@@ -4733,29 +4811,32 @@ async function verifyNexusVaultImpl(
         ? `the newest snapshot ${head.headCheckpointId} is not signed by a device this account trusts: do not pull it; see which device pushed it with \`cleo cloud vault\` and \`cleo cloud activity\`, and revoke that device if you do not recognise it`
         : headCp && vaultManifestFormat(headCp.manifest, hashKeyOf(t.dataKey)) === 'unknown'
           ? `the newest snapshot records a vault manifest format this CLEO does not recognise (this CLEO hashes format ${VAULT_MANIFEST_FORMAT_VERSION}): if a newer CLEO pushed it, upgrade CLEO on this machine, then verify again`
-          : verdict === 'behind'
-            ? unread > 0
-              ? `the change journal holds ${unread} segment(s) past the newest snapshot, which this store reads snapshots only and does not have: ${JOURNAL_UNREAD_REMEDY}`
-              : 'run `cleo cloud pull` to bring this machine to the newest snapshot'
-            : verdict === 'ahead'
-              ? journalHead
-                ? `this machine changed since the newest snapshot, which is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}`
-                : 'run `cleo cloud push` to back up the local changes'
-              : verdict === 'diverged'
+          : off !== null && journalHead && ['behind', 'ahead', 'diverged'].includes(verdict)
+            ? off.advice
+            : verdict === 'behind'
+              ? unread > 0
+                ? `the change journal holds ${unread} segment(s) past the newest snapshot, which this store reads snapshots only and does not have: ${JOURNAL_UNREAD_REMEDY}`
+                : 'run `cleo cloud pull` to bring this machine to the newest snapshot'
+              : verdict === 'ahead'
                 ? journalHead
-                  ? `both sides changed, and the newest snapshot is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}; or \`cleo cloud pull --force\` to take the cloud (a safety backup is taken first)`
-                  : 'both sides changed: run `cleo cloud push --force` to keep this machine (a labelled fork), or `cleo cloud pull --force` to take the cloud (a safety backup is taken first)'
-                : verdict === 'empty'
-                  ? 'run `cleo cloud push` to make the first snapshot'
-                  : !localIntegrity
-                    ? 'the local store failed its integrity check: run `cleo doctor` and `cleo cloud restore`'
-                    : null;
+                  ? `this machine changed since the newest snapshot, which is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}`
+                  : 'run `cleo cloud push` to back up the local changes'
+                : verdict === 'diverged'
+                  ? journalHead
+                    ? `both sides changed, and the newest snapshot is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}; or \`cleo cloud pull --force\` to take the cloud (a safety backup is taken first)`
+                    : 'both sides changed: run `cleo cloud push --force` to keep this machine (a labelled fork), or `cleo cloud pull --force` to take the cloud (a safety backup is taken first)'
+                  : verdict === 'empty'
+                    ? 'run `cleo cloud push` to make the first snapshot'
+                    : !localIntegrity
+                      ? 'the local store failed its integrity check: run `cleo doctor` and `cleo cloud restore`'
+                      : null;
   return {
     apiUrl: conn.apiUrl,
     scope: t.scope,
     streamId: t.streamId,
     verdict,
     remedy,
+    syncDisabled: off?.disabled ?? null,
     localIntegrity,
     head: headCp ? snapshotOf(headCp, names) : null,
     lastSynced: synced?.lastCheckpointId ?? null,
