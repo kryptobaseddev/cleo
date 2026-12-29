@@ -153,6 +153,26 @@ describe('find', () => {
     }
   });
 
+  it('names a run that was stopped for the release and stays stopped', async () => {
+    const green = at('success', 'release', 1, 1);
+    const stopped = { ...at('cancelled', 'newer', 2), updatedAt: new Date().toISOString() };
+    const answer = (...args) => JSON.stringify(args.includes('--branch') ? [green] : [stopped]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await find(
+        tag,
+        'release',
+        answer,
+        (sha) => sha === 'release',
+        undefined,
+        Date.now() - 60_000,
+      );
+      expect(log.mock.calls.flat().join('\n')).toContain('gh run rerun 2 --failed');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('stops when the run it started tests another source', async () => {
     expect(await found('main', {}, at(null, 'newer', 2))).toEqual({ code: 1, starts: ['main'] });
   });

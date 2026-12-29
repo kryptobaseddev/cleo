@@ -176,6 +176,12 @@ export async function find(
     }
   }
   console.log(`::notice::Full macOS suite: ${state}, ${runUrl(found?.databaseId)}`);
+  if (since !== undefined)
+    for (const r of allMacRuns(run))
+      if (stoppedSince(r, since) && r.databaseId !== found?.databaseId)
+        console.log(
+          `::warning::${runUrl(r.databaseId)} was stopped for this release and stays stopped, because it does not count for it. To continue it: gh run rerun ${r.databaseId} --failed`,
+        );
   if (process.env.GITHUB_OUTPUT)
     appendFileSync(
       process.env.GITHUB_OUTPUT,
@@ -334,7 +340,7 @@ export async function giveWay(release, run = gh, pause = () => sleep(60_000)) {
           if (!jobsOf(run, databaseId).some((j) => j.status === 'in_progress' && onMac(j)))
             continue;
           console.log(
-            `::notice::${blocked.join(', ')} waits for a Mac; stopping ${runUrl(databaseId)}. It goes on after the builds.`,
+            `::notice::${blocked.join(', ')} waits for a Mac; stopping ${runUrl(databaseId)}`,
           );
           run('run', 'cancel', String(databaseId));
           stopped.add(databaseId);
