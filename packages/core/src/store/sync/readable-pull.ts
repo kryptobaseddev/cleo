@@ -152,8 +152,9 @@ interface StoredOutcome {
 }
 
 /**
- * Store what the server decided on an own transaction, for every part of it.
- * It settles nothing yet: the pull that has reached its `seq` does.
+ * Store what the server decided on an own transaction, for this part and those
+ * before it. A refused early part leaves the later ones open: the server still
+ * waits for their numbers. It settles nothing yet: the pull that has reached its `seq` does.
  *
  * @param db - The store.
  * @param at - The stream and the replica id the transaction was sent under.
@@ -180,8 +181,9 @@ export function recordOutcome(
   const stored: StoredOutcome = { seq: o.seq, outcome: o.outcome };
   db.prepare(
     `UPDATE _sync_readable_outbox SET outcome = ?
-      WHERE stream = ? AND replica_id = ? AND txn_id = ? AND outcome IS NULL`,
-  ).run(JSON.stringify(stored), at.stream, at.replicaId, sent.txn);
+      WHERE stream = ? AND replica_id = ? AND txn_id = ? AND replica_seq <= ?
+        AND outcome IS NULL`,
+  ).run(JSON.stringify(stored), at.stream, at.replicaId, sent.txn, o.replicaSeq);
   return 'stored';
 }
 
