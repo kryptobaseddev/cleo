@@ -383,6 +383,12 @@ export const MAX_DOC_UPLOAD_BYTES = 256 * 1024 * 1024;
 /** Bound work per body for near-duplicate detection and editable section state. */
 export const MAX_DOC_TEXT_BYTES = 1024 * 1024;
 
+/** Apply the file limit before allocating an encoded copy of an inline body. */
+export function encodeDocUpload(content: string): Buffer | number {
+  const size = Buffer.byteLength(content);
+  return size > MAX_DOC_UPLOAD_BYTES ? size : Buffer.from(content);
+}
+
 /** Read a single, bounded file snapshot. Oversize inputs return their size without allocating it. */
 export async function readDocUpload(path: string): Promise<Buffer | number> {
   const file = await open(path, 'r');
