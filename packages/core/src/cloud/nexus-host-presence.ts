@@ -12,8 +12,9 @@
  * {@link startHostPresenceLoop} posts once at start and every
  * {@link HOST_PRESENCE_INTERVAL_MS} after, with `ttl_seconds` 180 so one
  * missed post does not flap an agent offline. A failed post backs off
- * (doubling up to {@link HOST_PRESENCE_MAX_BACKOFF_MS}) and never throws into
- * the caller: the listener keeps serving. 401 `host-revoked` stops posting
+ * (doubling up to {@link HOST_PRESENCE_MAX_BACKOFF_MS}); a failed read of the
+ * local mailboxes is retried after the normal interval (T16395). Neither throws
+ * into the caller: the listener keeps serving. 401 `host-revoked` stops posting
  * (the enrolment is gone; the listener itself is unaffected). Stopping posts
  * nothing: the ttl expires the rows.
  *
@@ -36,7 +37,7 @@ import { conduitFetch } from '../conduit/cloud-endpoint.js';
 /** Cadence of a presence post. */
 export const HOST_PRESENCE_INTERVAL_MS = 60_000;
 
-/** Longest wait after repeated failures. */
+/** Longest wait after repeated failed posts. */
 export const HOST_PRESENCE_MAX_BACKOFF_MS = 15 * 60_000;
 
 /** `ttl_seconds` posted: three missed posts before an agent reads offline. */
@@ -125,7 +126,10 @@ export interface HostPresenceLoopOptions {
   enrolmentId: string;
   /** Signs a UTF-8 message with the enrolled Ed25519 host key (base64 or base64url). */
   sign: (message: string) => string | Promise<string>;
-  /** The host's live local mailboxes, read fresh for every post. */
+  /**
+   * The host's live local mailboxes, read fresh for every post. Rejects when they cannot be read,
+   * with `Error.cause` `missing` or `timeout` when that is why.
+   */
   listAgents: () => Promise<readonly HostPresenceAgent[]>;
   /** Stops the loop. */
   signal: AbortSignal;
@@ -233,12 +237,23 @@ export function startHostPresenceLoop(o: HostPresenceLoopOptions): { done: Promi
   o.signal.addEventListener('abort', stop, { once: true });
 
   const tick = async (): Promise<void> => {
-    let result: HostPresencePostResult;
+    let agents: readonly HostPresenceAgent[];
     try {
-      result = await postHostPresence(o, buildHostPresenceBody(await o.listAgents()));
-    } catch {
-      result = { ok: false, status: 0, reason: 'list-agents', stop: false };
+      agents = await o.listAgents();
+    } catch (err) {
+      if (o.signal.aborted) return;
+      const cause = err instanceof Error ? err.cause : undefined;
+      log({
+        level: 'warn',
+        event: 'presence.failed',
+        status: 0,
+        reason: `list-agents-${cause === 'missing' || cause === 'timeout' ? cause : 'failed'}`,
+        retryInMs: interval,
+      });
+      timer = setTimer(() => void tick(), interval);
+      return;
     }
+    const result = await postHostPresence(o, buildHostPresenceBody(agents));
     if (o.signal.aborted) return;
     if (result.ok) {
       failures = 0;

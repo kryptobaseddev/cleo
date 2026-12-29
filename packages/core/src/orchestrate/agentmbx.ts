@@ -1322,16 +1322,29 @@ export function harnessOfMbxCli(cli: string): string {
  *
  * @param runner - Process runner (default {@link runAgentMbx}, absent when
  *   `CLEO_AGENTMBX_DISABLE=1`).
- * @returns The mailboxes, or a warning; never throws.
+ * @returns The mailboxes, or a warning with its cause; never throws.
  */
-export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<MbxLiveMailbox[]>> {
-  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
-  if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
+export async function listLiveMailboxes(
+  runner?: MbxRunner,
+): Promise<
+  | { ok: true; value: MbxLiveMailbox[] }
+  | { ok: false; warning: string; cause: 'missing' | 'timeout' | 'failed' }
+> {
+  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json'], {
+    timeoutMs: AGENTMBX_LOCAL_READ_TIMEOUT_MS,
+  });
+  if (r.missing)
+    return { ok: false, cause: 'missing', warning: 'agentmbx is not installed (not on PATH)' };
   if (r.exitCode !== 0) {
-    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+    return {
+      ok: false,
+      cause: r.exitCode === null ? 'timeout' : 'failed',
+      warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})`,
+    };
   }
   const rows = asRecord(parseJson(r.stdout))?.['identities'];
-  if (!Array.isArray(rows)) return { ok: false, warning: 'agentmbx identity list: no identities' };
+  if (!Array.isArray(rows))
+    return { ok: false, cause: 'failed', warning: 'agentmbx identity list: no identities' };
   const value: MbxLiveMailbox[] = [];
   for (const row of rows.map(asRecord)) {
     const state = row?.['state'];
@@ -2093,7 +2106,7 @@ export const MBX_CLEO_LOGIN_MIN_VERSION = '0.5.66';
 /** Timeout of `agentmbx login --from-cleo`: it calls agentmbx-cloud and enrols the host. */
 export const AGENTMBX_CLEO_LOGIN_TIMEOUT_MS = 30_000;
 
-/** Timeout of the local AgentMBX reads below (host key, fleet cache). */
+/** Timeout of the larger local AgentMBX reads (host key, fleet cache, mailbox list). */
 export const AGENTMBX_LOCAL_READ_TIMEOUT_MS = 10_000;
 
 /** `agentmbx login --from-cleo` exit codes. */

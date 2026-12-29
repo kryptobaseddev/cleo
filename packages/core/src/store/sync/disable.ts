@@ -13,6 +13,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import type { CloudSyncDisabled } from '@cleocode/contracts';
 import { readSyncFlags, type SyncFlag, type SyncFlagState, setSyncFlag } from './flags.js';
 import { ensureSyncSchema, putSyncMeta } from './schema.js';
 
@@ -76,6 +77,9 @@ export function reenableSyncFlags(db: DatabaseSync): SyncFlagChange {
  */
 export const SYNC_DISABLED_KEY = 'sync.disabled';
 
+/** Who turned sync off and why, as JSON beside {@link SYNC_DISABLED_KEY}, whose value older CLEOs compare (T16333). */
+const SYNC_DISABLED_BY_KEY = 'sync.disabled_by';
+
 function hasSyncMeta(db: DatabaseSync): boolean {
   return (
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sync_meta'").get() !==
@@ -88,27 +92,89 @@ function hasSyncMeta(db: DatabaseSync): boolean {
  * sync bookkeeping tables first (no flag is turned on), so the marker holds before a first cut too.
  *
  * @param db - The store.
- * @param options - `schemaRoot` (tests) and `now`.
+ * @param options - `schemaRoot` (tests), `now`, and who turned it off and why (T16333).
  */
 export function markSyncDisabled(
   db: DatabaseSync,
-  options: { schemaRoot?: string; now?: Date } = {},
+  options: { schemaRoot?: string; now?: Date } & Partial<Omit<CloudSyncDisabled, 'at'>> = {},
 ): void {
   if (!hasSyncMeta(db)) ensureSyncSchema(db, { root: options.schemaRoot, now: options.now });
-  putSyncMeta(db, SYNC_DISABLED_KEY, '1', (options.now ?? new Date()).toISOString());
+  const at = (options.now ?? new Date()).toISOString();
+  const { by = null, sessionId = null, reason = null } = options;
+  putSyncMeta(db, SYNC_DISABLED_BY_KEY, JSON.stringify({ by, sessionId, reason }), at);
+  putSyncMeta(db, SYNC_DISABLED_KEY, '1', at);
 }
 
 /** Forget the operator's disable (an explicit cleo sync enable push). */
 export function clearSyncDisabled(db: DatabaseSync): void {
   if (!hasSyncMeta(db)) return;
-  db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(SYNC_DISABLED_KEY);
+  db.prepare('DELETE FROM _sync_meta WHERE key IN (?, ?)').run(
+    SYNC_DISABLED_KEY,
+    SYNC_DISABLED_BY_KEY,
+  );
 }
 
 /** Whether the operator disabled sync on this store with cleo sync disable. */
 export function isSyncDisabledByOperator(db: DatabaseSync): boolean {
-  if (!hasSyncMeta(db)) return false;
-  const row = db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(SYNC_DISABLED_KEY) as
-    | { value: string }
-    | undefined;
-  return row?.value === '1';
+  return disableMark(db) !== null;
+}
+
+function disableMark(db: DatabaseSync): CloudSyncDisabled | null {
+  if (!hasSyncMeta(db)) return null;
+  const get = db.prepare('SELECT value, updated_at AS at FROM _sync_meta WHERE key = ?');
+  const mark = get.get(SYNC_DISABLED_KEY) as { value: string; at: string } | undefined;
+  if (mark?.value !== '1') return null;
+  const who = get.get(SYNC_DISABLED_BY_KEY) as { value: string; at: string } | undefined;
+  // An older CLEO renews only the mark: who and why then belong to an earlier disable.
+  if (who === undefined || who.at !== mark.at) {
+    return { at: mark.at, by: null, sessionId: null, reason: null };
+  }
+  const { by, sessionId, reason } = JSON.parse(who.value) as Omit<CloudSyncDisabled, 'at'>;
+  return { at: mark.at, by, sessionId, reason };
+}
+
+/**
+ * Who turned this store's sync off on purpose, when and why (T16333). Read-only.
+ *
+ * @param db - The store.
+ * @returns The record while push or pull is off, or null when sync was not turned off on purpose.
+ */
+export function readSyncDisabled(db: DatabaseSync): CloudSyncDisabled | null {
+  const flags = readSyncFlags(db);
+  return flags['sync.push'] && flags['sync.pull'] ? null : disableMark(db);
+}
+
+/**
+ * What to do about a store whose sync was turned off on purpose (T16333): never a command that turns
+ * it on, and with received changes or conflicts waiting, the look and the dry run first.
+ *
+ * @param o - The record, the scope, the received transactions not applied and the open conflicts.
+ * @returns The advice.
+ */
+export function syncOffAdvice(o: {
+  readonly disabled: CloudSyncDisabled;
+  readonly scope: 'project' | 'global';
+  readonly waiting: number;
+  readonly openConflicts: number;
+}): string {
+  const g = o.scope === 'global' ? ' --scope global' : '';
+  const retry =
+    o.scope === 'project' ? ' and `cleo cloud conflicts retry` (a dry run without --apply)' : '';
+  const first =
+    o.waiting + o.openConflicts === 0
+      ? ''
+      : ` First look without changing anything: \`cleo cloud conflicts${g}\`${retry}. ${o.waiting} received change(s) wait and ${o.openConflicts} conflict(s) are open; with sync on, the next sync applies what waits.`;
+  return `${describeSyncDisabled(o.disabled)}. Leave it off until whoever turned it off agrees.${first}`;
+}
+
+/**
+ * One clause naming who turned sync off, when and why (T16333).
+ *
+ * @param d - The record.
+ * @returns e.g. `sync was turned off on purpose by a (session s) at <time>: <reason>`.
+ */
+export function describeSyncDisabled(d: CloudSyncDisabled): string {
+  const by = d.by === null ? '' : ` by ${d.by}`;
+  const session = d.sessionId === null ? '' : ` (session ${d.sessionId})`;
+  return `sync was turned off on purpose${by}${session} at ${d.at}${d.reason === null ? ', no reason recorded' : `: ${d.reason}`}`;
 }

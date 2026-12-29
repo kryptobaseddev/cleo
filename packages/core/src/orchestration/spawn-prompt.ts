@@ -1183,19 +1183,30 @@ function buildStageGuidance(protocol: string, outputDir: string): string {
  * Build the closure block (T14303): PR work closes through the PR's
  * `Closes:`/`Refs:` line, a non-author verdict per criterion and the merge
  * sweep (ADR-099); only no-PR work records gates by hand, following
- * `cleo done <id> --plan` (ADR-051).
+ * `cleo done <id> --plan` (ADR-051). A local-only worker (no remote, or
+ * `--local-only`) is shown no PR path (T15353 AC5).
  */
-function buildEvidenceGateBlock(taskId: string): string {
+function buildEvidenceGateBlock(taskId: string, localOnly: boolean): string {
+  const path = localOnly
+    ? [
+        '### Local-only work (no push, no PR)',
+        '',
+        '1. Commit on your branch only. Your lead integrates it.',
+        `2. Record the evidence as below. Before \`cleo complete\`, a reviewer who is not an author checks \`cleo review packet local --task ${taskId}\` and records \`cleo review verdict local\` per criterion. Never review your own work.`,
+      ]
+    : [
+        '### PR work (the normal path)',
+        '',
+        `1. Commit on your branch, push it, and open a PR whose body has \`Closes: ${taskId} AC1,AC2\` naming every criterion it delivers (\`Refs: ${taskId} AC…\` for a partial delivery).`,
+        `2. A reviewer who is not an author records a verdict per criterion on the PR head (\`cleo review packet <pr> --task ${taskId}\`, then \`cleo review verdict\`). Never review your own work.`,
+        '3. When the PR merges on green CI, the merge sweep records the evidence and closes the task. No step follows the merge.',
+        '',
+        '### No-PR work',
+      ];
   return [
     '## Closing the Task (ADR-099 · evidence ADR-051)',
     '',
-    '### PR work (the normal path)',
-    '',
-    `1. Commit on your branch, push it, and open a PR whose body has \`Closes: ${taskId} AC1,AC2\` naming every criterion it delivers (\`Refs: ${taskId} AC…\` for a partial delivery).`,
-    `2. A reviewer who is not an author records a verdict per criterion on the PR head (\`cleo review packet <pr> --task ${taskId}\`, then \`cleo review verdict\`). Never review your own work.`,
-    '3. When the PR merges on green CI, the merge sweep records the evidence and closes the task. No step follows the merge.',
-    '',
-    '### No-PR work',
+    ...path,
     '',
     '```bash',
     `cleo done ${taskId} --plan   # names the evidence each gate needs`,
@@ -1289,14 +1300,17 @@ export function readProjectCommands(projectRoot: string): ProjectCommands {
 function buildQualityGateBlock(
   taskId: string,
   commands: ProjectCommands,
-  policy?: ProjectWorkerPolicy,
+  policy: ProjectWorkerPolicy | undefined,
+  localOnly: boolean,
 ): string {
   const ciOnly = policy?.verification?.full === 'ci';
   const testLine = commands.test
     ? `This project's test command is \`${commands.test}\`${commands.affectedTest ? ` and its affected-only command is \`${commands.affectedTest}\`` : ''} (\`.cleo/project-context.json\`).`
     : `This project declares no \`testing.command\` in \`.cleo/project-context.json\`; \`cleo done ${taskId} --plan\` names what to run.`;
   return [
-    '## Quality Gates (before you open the PR, or before `cleo complete` for no-PR work)',
+    localOnly
+      ? '## Quality Gates (before `cleo complete`)'
+      : '## Quality Gates (before you open the PR, or before `cleo complete` for no-PR work)',
     '',
     '```bash',
     ...(!ciOnly && commands.build
@@ -1414,12 +1428,16 @@ export function resolveSpawnReturnContract(protocol: string): SpawnReturnContrac
  * `<Type> <status>. Manifest appended to pipeline_manifest.` (see
  * `parseReturnMessage` in `validation/protocol-common.ts`).
  */
-function buildReturnFormatBlock(protocol: string, askProviderId?: string): string {
+function buildReturnFormatBlock(
+  protocol: string,
+  askProviderId: string | undefined,
+  localOnly: boolean,
+): string {
   const { type } = resolveSpawnReturnContract(protocol);
   return [
     '## Return Format Contract (MANDATORY)',
     '',
-    'Only this block, ≤100 words; no findings or diffs (detail → PR body).',
+    `Only this block, ≤100 words; no findings or diffs (detail → ${localOnly ? 'commit message' : 'PR body'}).`,
     '',
     '```',
     `${type} <complete|partial|blocked>. manifest:<entryId>`,
@@ -1905,7 +1923,9 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   authoredSections.push(buildTaskIdentity(input.task));
   const askProviderId =
     input.askProviderId ?? (input.harnessHint === 'claude-code' ? 'claude-code' : undefined);
-  authoredSections.push(buildReturnFormatBlock(protocol, askProviderId));
+  authoredSections.push(
+    buildReturnFormatBlock(protocol, askProviderId, input.localOnly !== undefined),
+  );
   authoredSections.push(buildManifestProtocolBlock(taskId, protocol));
   authoredSections.push(
     buildSessionBlock(
@@ -2002,9 +2022,15 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   const isLead = input.role === 'lead';
   if (!isLead) {
     authoredSections.push(buildStageGuidance(protocol, outputDir));
-    authoredSections.push(buildEvidenceGateBlock(taskId));
+    const localOnly = input.localOnly !== undefined;
+    authoredSections.push(buildEvidenceGateBlock(taskId, localOnly));
     authoredSections.push(
-      buildQualityGateBlock(taskId, readProjectCommands(input.projectRoot), input.workerPolicy),
+      buildQualityGateBlock(
+        taskId,
+        readProjectCommands(input.projectRoot),
+        input.workerPolicy,
+        localOnly,
+      ),
     );
     const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
     if (leanBlock !== null) authoredSections.push(leanBlock);
