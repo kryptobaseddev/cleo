@@ -26,7 +26,10 @@
  *
  * What is refused or not told apart:
  * - The store holds no id of its project. `project-info.json` beside it does, so a
- *   store without that file gives no answer, nor does the global store.
+ *   store without that file gives no answer.
+ * - Nor does the global store hold one. `globalStoreId` names it by its CLEO home and
+ *   machine, so it answers only there, and only from a file that names it (T16562).
+ *   A home that was copied or moved to another disk or machine needs a new export.
  * - Two stores with the same memory rows have one digest. Their answers are alike.
  * - The device label is an assertion of the caller.
  * - A write that lands after the last check, while the answer is on its way.
@@ -46,6 +49,7 @@
  *
  * @task T16300
  * @task T16557
+ * @task T16562
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
  * @module memory/pilot/akb-read
@@ -62,12 +66,11 @@ import type {
   MemoryRefusalCounts,
   MemoryRefusalReason,
 } from '@cleocode/contracts/memory/akb-read.js';
-import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import { CleoError } from '../../errors.js';
 import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
 import { restoreMarkerBlocks } from '../../store/restore-marker.js';
 import { hasUnreadLog, loadAkbEngine } from './akb-engine.js';
-import { type MemoryAkbExportOptions, refuseRealStore } from './akb-export.js';
+import { globalStoreId, type MemoryAkbExportOptions, refuseRealStore } from './akb-export.js';
 import { memorySpace } from './akb-plan.js';
 import { memoryFileAnswers, memoryReader, readHoldings, readMemoryOrigin } from './akb-proof.js';
 import { exportMemoryTables } from './export.js';
@@ -79,8 +82,6 @@ const DIGESTS = 3;
 
 /** What a checked reader needs. */
 export interface CurrentMemoryExportOptions extends MemoryAkbExportOptions {
-  /** A project. The global store holds nothing that says which one it is. */
-  readonly scope: Extract<MemoryStoreScope, { scope: 'project' }>;
   /** The host's answer to who is asking. None, or a throw, is a refusal. */
   readonly caller: () => MemoryCaller | undefined;
   /** Where to count why no answer was given. What the caller is told stays the same. */
@@ -138,7 +139,7 @@ function projectOf(storePath: string): unknown {
 }
 
 /**
- * Open an export of a project's memory to answer from it while it is current.
+ * Open an export of a store's memory to answer from it while it is current.
  *
  * @param options - The store, its export, the device label, and who is asking.
  * @returns The reader. Close it.
@@ -264,8 +265,14 @@ export async function openCurrentMemoryExport({
         throw new Refusal('caller not known');
       }
       requires(opened.length > 0, 'reader closed');
-      const elsewhere = 'store of another project';
-      requires(orRefuse(elsewhere, () => projectOf(storePath)) === scope.projectId, elsewhere);
+      if (scope.scope === 'project') {
+        const elsewhere = 'store of another project';
+        requires(orRefuse(elsewhere, () => projectOf(storePath)) === scope.projectId, elsewhere);
+      } else {
+        const here = orRefuse('store not named', () => globalStoreId(storePath));
+        requires(here !== null && origin.store !== null, 'store not named');
+        requires(here === origin.store, 'store of another home');
+      }
       requires(identityOf(file, true) === exported && !hasUnreadLog(file), 'unusable file');
       requireCurrent();
       return caller;

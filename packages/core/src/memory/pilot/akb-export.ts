@@ -24,12 +24,13 @@
  *
  * @task T16181
  * @task T16246
+ * @task T16562
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
  * @module memory/pilot/akb-export
  */
 
-import { randomBytes } from 'node:crypto';
+import { hash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   fsyncSync,
@@ -39,6 +40,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
@@ -68,10 +70,18 @@ import type {
   MemoryStoreScope,
 } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
-import { canonicalizePath, getDefaultCleoHome } from '@cleocode/paths';
+import {
+  canonicalizePath,
+  getCleoHome,
+  getDefaultCleoHome,
+  resolveStableDeviceIdPath,
+} from '@cleocode/paths';
 import { CleoError } from '../../errors.js';
+import { getStableDeviceId } from '../../llm/stable-device-id.js';
+import { localMachineId } from '../../sessions/background-jobs.js';
 import { readVerifiedBlobBytes } from '../../store/blob-keep.js';
 import { probePidLiveness } from '../../store/pid-alive.js';
+import { readDeviceId } from '../../store/restore-marker.js';
 import { liesIn, loadAkbEngine } from './akb-engine.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries, textOf } from './akb-plan.js';
 import {
@@ -116,6 +126,29 @@ export function refuseRealStore(storePath: string): void {
       'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
     );
   }
+}
+
+/** Whether a store is the global one of the CLEO home in use. */
+const isGlobalStore = (storePath: string): boolean =>
+  canonicalizePath(storePath) === canonicalizePath(join(getCleoHome(), 'cleo.db'));
+
+/**
+ * Say which global store this is, from what CLEO keeps beside it: the random `device-id` of
+ * the CLEO home, which no sync carries. A copy of the home has the same one, so the machine and
+ * the places of the home and of that file on its disk count too. It only reads.
+ *
+ * @param storePath - The `cleo.db`.
+ * @returns A hash that tells nothing of these, or `null` when the store is not the global one
+ *   of the CLEO home in use, or the home has no id, or the machine has none.
+ * @task T16562
+ */
+export function globalStoreId(storePath: string): string | null {
+  const [device, machine] = [readDeviceId(), localMachineId()];
+  if (!isGlobalStore(storePath) || device === null || machine === undefined) return null;
+  const places = [getCleoHome(), resolveStableDeviceIdPath()].map((path) =>
+    String(statSync(path, { bigint: true }).ino),
+  );
+  return hash('sha256', JSON.stringify(['cleo:global-store', device, machine, ...places]));
 }
 
 /** What an export asks for. */
@@ -321,6 +354,7 @@ async function judgeEarlier(
   target: string,
   scope: MemoryStoreScope,
   device: string,
+  store: string | null,
 ): Promise<Earlier> {
   const seen = identityOf(target);
   if (!lstatSync(target, { throwIfNoEntry: false })) return { seen };
@@ -332,7 +366,11 @@ async function judgeEarlier(
   } finally {
     await reader.close();
   }
-  if (origin?.scope === memorySpace(scope) && origin.device === device) return { seen, origin };
+  // One from before stores were named is replaced, as this device has made it.
+  const same = origin?.store === null || origin?.store === store;
+  if (origin?.scope === memorySpace(scope) && origin.device === device && same) {
+    return { seen, origin };
+  }
   let why = 'its changes do not all name one origin';
   if (origin) {
     why = `it is from another ${origin.device === device ? 'project or store' : 'device'}`;
@@ -419,8 +457,14 @@ export async function exportMemoryToAkb({
     );
   }
   const target = resolve(file);
+  let store: string | null = null;
+  if (scope.scope === 'global' && isGlobalStore(storePath)) {
+    // Makes the id of a CLEO home that has none yet. No read does.
+    getStableDeviceId();
+    store = globalStoreId(storePath);
+  }
   // Before the snapshot, so that no newer export can pass for the one looked at here.
-  const earlier = await judgeEarlier(engine, target, scope, device);
+  const earlier = await judgeEarlier(engine, target, scope, device, store);
 
   const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const partial = `${partialPrefix(target)}${unique}.partial`;
@@ -442,7 +486,7 @@ export async function exportMemoryToAkb({
             'Export a store that holds a memory. The earlier file was kept.',
           );
         }
-        const origin = memoryOrigin(scope, device, report, earlier.origin?.source);
+        const origin = memoryOrigin(scope, device, report, earlier.origin?.source, store);
         return { report, plan, origin, damaged: damagedDocuments(plan, dirname(storePath)) };
       },
     );

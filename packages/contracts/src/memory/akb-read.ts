@@ -40,6 +40,10 @@ export type MemoryRefusalReason =
   | 'unusable store'
   /** The project record beside the store is missing, damaged or of another project. */
   | 'store of another project'
+  /** The file, or the CLEO home beside the store, does not say which global store it is. */
+  | 'store not named'
+  /** The file is of the global store of another CLEO home or machine. */
+  | 'store of another home'
   /** The store has changed since the export, or other rules made the file. */
   | 'not current'
   /** The store changed again during every digest. */
