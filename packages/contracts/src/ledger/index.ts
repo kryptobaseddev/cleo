@@ -119,6 +119,23 @@ export const LedgerTxnRetire = z
   .strict();
 export type LedgerTxnRetire = z.infer<typeof LedgerTxnRetire>;
 
+/** A `txn` id: the replica and its number for the transaction. */
+const TXN_ID = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(0|[1-9]\d{0,14})$/;
+
+/**
+ * Whether `shared` may stand in a transaction. The replica id can be an earlier
+ * one of the store; only under the sender's own is the number known to be lower.
+ */
+function mayName(
+  shared: string,
+  { v, txn }: { readonly v: number; readonly txn: string },
+): boolean {
+  const named = TXN_ID.exec(shared);
+  if (named === null || v < 2) return false;
+  const own = TXN_ID.exec(txn);
+  return own === null || named[1] !== own[1] || Number(named[2]) < Number(own[2]);
+}
+
 /**
  * One sealed transaction (§2.6). `v` is checked by the receiver, not by this
  * schema, so a newer format is refused with an explicit error rather than a
@@ -140,8 +157,19 @@ export const LedgerTxn = z
     actor: LedgerActor.nullable(),
     ops: z.array(LedgerOp),
     retire: LedgerTxnRetire.optional(),
+    /**
+     * From format 2, only in the personal stream of a project: the `txn` of the
+     * shared half of the same local write. For information only: each half is
+     * decided and applied alone, and one that cannot be found is shown as
+     * unavailable, never as taken.
+     */
+    shared: z.string().optional(),
     /** Ed25519 over the transaction signing message (§2.8). */
     sig: z.string(),
   })
-  .strict();
+  .strict()
+  .refine((txn) => txn.shared === undefined || mayName(txn.shared, txn), {
+    message: 'shared needs format 2 and has to be the id of an earlier transaction',
+    path: ['shared'],
+  });
 export type LedgerTxn = z.infer<typeof LedgerTxn>;
