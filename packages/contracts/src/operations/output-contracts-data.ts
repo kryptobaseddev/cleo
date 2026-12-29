@@ -39,6 +39,11 @@ import {
   providerListOutputContract,
   providerShowOutputContract,
 } from './entities.js';
+import {
+  goalDraftShowOutputContract,
+  goalProgressOutputContract,
+  goalStatusOutputContract,
+} from './goal.js';
 import type {
   OperationOutputContract,
   OperationOutputContractRegistry,
@@ -852,4 +857,8 @@ export const OUTPUT_CONTRACTS: OperationOutputContractRegistry = {
   'profile.list': profileListOutputContract,
   'profile.pin': profilePinOutputContract,
   'profile.use': profileUseOutputContract,
+  // goal.* — read a project's goals (T16332)
+  'goal.status': goalStatusOutputContract,
+  'goal.progress': goalProgressOutputContract,
+  'goal.draft.show': goalDraftShowOutputContract,
 };

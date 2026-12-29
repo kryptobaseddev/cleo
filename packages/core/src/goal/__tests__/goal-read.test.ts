@@ -1,0 +1,167 @@
+/**
+ * Goal reads a host serves (T16332): the run's progress and one drafted
+ * contract, both read-only.
+ *
+ * @task T16332
+ */
+
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { goalDraftShow, goalProgress } from '../read.js';
+
+let base: string;
+let root: string;
+let bin: string;
+
+const YAML = [
+  'schema: goal/v1',
+  'id: ship-a',
+  'title: Ship A',
+  'cleo: {tasks: [T1]}',
+  'criteria:',
+  '  - {id: C1, statement: s, essential: true, check: {kind: verifier, ask: q}, proves: ["T3#AC1"]}',
+  '',
+].join('\n');
+
+const criterion = (id: string, status: string, essential = true) => ({
+  id,
+  statement: `${id} holds`,
+  status,
+  essential,
+  invariant: false,
+  by: 'host',
+  detail: 'secret detail',
+});
+
+const LIVE = {
+  schemaVersion: 1,
+  goal: 'ship-a',
+  runId: 'r1',
+  title: 'Ship A',
+  status: 'running',
+  turn: 4,
+  reason: null,
+  criteria: [
+    criterion('C1', 'pass'),
+    criterion('C2', 'unknown', false),
+    criterion('C3', 'fail'),
+    criterion('C4', 'unknown'),
+  ],
+  proven: 1,
+  total: 4,
+  budget: { ratio: 0.2, parts: [] },
+  verdict: { passed: false, lines: ['secret verdict'], turn: 3 },
+  blocker: null,
+  updatedAt: 1700000000000,
+};
+
+/** A fake `cleo-goal` bin answering `status --json` with `body`. */
+function fakeBin(body: object): void {
+  const path = join(bin, 'cleo-goal');
+  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(body)}'\n`);
+  chmodSync(path, 0o755);
+}
+
+async function progress(taskId?: string) {
+  const r = await goalProgress({ projectRoot: root, taskId, env: { PATH: bin } });
+  if (!r.success) throw new Error(r.error.message);
+  return r.data;
+}
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'cleo-goal-read-'));
+  root = join(base, 'project');
+  bin = join(base, 'bin');
+  mkdirSync(join(root, '.opencode', 'goals', 'ship-a'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(root, '.opencode', 'goals', 'ship-a', 'goal.yaml'), YAML);
+});
+
+afterEach(() => {
+  rmSync(base, { recursive: true, force: true });
+});
+
+describe('goalProgress (T16332)', () => {
+  it('names the tasks served, every criterion state and the first essential one open', async () => {
+    fakeBin(LIVE);
+    const { runtime, run } = await progress();
+    expect(runtime).toBe('installed');
+    expect(run).toMatchObject({
+      goal: 'ship-a',
+      runId: 'r1',
+      tasks: ['T1', 'T3'],
+      proven: 1,
+      total: 4,
+      next: 'C3',
+      budgetRatio: 0.2,
+    });
+    expect(run?.criteria.map((c) => [c.id, c.status])).toEqual([
+      ['C1', 'pass'],
+      ['C2', 'unknown'],
+      ['C3', 'fail'],
+      ['C4', 'unknown'],
+    ]);
+    expect(JSON.stringify(run)).not.toContain('secret');
+  });
+
+  it('gives an ended run no next step', async () => {
+    fakeBin({ ...LIVE, status: 'aborted' });
+    expect((await progress()).run).toMatchObject({ status: 'aborted', next: null });
+  });
+
+  it('is null for a task the run does not serve, for no goal, and without a runtime', async () => {
+    expect(await progress()).toEqual({ runtime: 'not-installed', run: null });
+    fakeBin(LIVE);
+    expect((await progress('T9')).run).toBeNull();
+    expect((await progress('T3')).run?.goal).toBe('ship-a');
+    fakeBin({ ...LIVE, goal: null, runId: null, status: 'none' });
+    expect((await progress()).run).toBeNull();
+  });
+
+  it('passes on the refusal of an unknown status schema', async () => {
+    fakeBin({ ...LIVE, schemaVersion: 99 });
+    const r = await goalProgress({ projectRoot: root, env: { PATH: bin } });
+    expect(r).toMatchObject({ success: false, error: { code: 'E_GOAL_RUNTIME_SCHEMA' } });
+  });
+});
+
+describe('goalDraftShow (T16332)', () => {
+  it('returns the lock, tasks and issues of a draft and writes nothing', async () => {
+    const dir = join(root, '.opencode', 'goals', 'ship-a');
+    const r = await goalDraftShow({ projectRoot: root, slug: 'ship-a' });
+    if (!r.success) throw new Error(r.error.message);
+    expect(r.data).toMatchObject({ slug: 'ship-a', tasks: ['T1', 'T3'], contract: null });
+    expect(r.data.lock).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.data.issues.some((i) => i.level === 'error')).toBe(true);
+    expect(readdirSync(dir)).toEqual(['goal.yaml']);
+  });
+
+  it('refuses an unknown slug and one that is a path', async () => {
+    writeFileSync(join(root, 'goal.yaml'), YAML);
+    for (const slug of ['nope', '../..', '../goals/ship-a', '']) {
+      const r = await goalDraftShow({ projectRoot: root, slug });
+      expect(r, slug).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+    }
+  });
+
+  it('does not read a goal.yaml linked from outside the project', async () => {
+    writeFileSync(join(base, 'outside.yaml'), YAML);
+    mkdirSync(join(root, '.opencode', 'goals', 'linked'));
+    symlinkSync(
+      join(base, 'outside.yaml'),
+      join(root, '.opencode', 'goals', 'linked', 'goal.yaml'),
+    );
+    const r = await goalDraftShow({ projectRoot: root, slug: 'linked' });
+    expect(r).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+  });
+});

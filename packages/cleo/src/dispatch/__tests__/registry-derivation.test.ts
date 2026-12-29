@@ -132,7 +132,8 @@ describe('getGatewayDomains', () => {
     const domains = getGatewayDomains('mutate');
     // intelligence is query-only — it has no mutate operations.
     // model (T11700) is query-only too — it only reads the models.dev catalog.
-    const queryOnlyDomains = ['intelligence', 'model'];
+    // goal (T16332) is query-only: a host reads goals, it does not start them.
+    const queryOnlyDomains = ['intelligence', 'model', 'goal'];
     const expectedMutateDomains = CANONICAL_DOMAINS.filter((d) => !queryOnlyDomains.includes(d));
     expect(domains).toHaveLength(expectedMutateDomains.length);
     for (const d of expectedMutateDomains) {
