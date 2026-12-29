@@ -7,11 +7,14 @@
  *
  * Rules (T9148):
  *   - at most 50 non-blank lines;
+ *   - at most 8,000 bytes (T16547), about 2,000 tokens, in every mode: long
+ *     lines passed the line count alone. The exact token cap is asserted in
+ *     packages/core/src/__tests__/injection-mvi-tiers.test.ts;
  *   - the `<!-- thin-pointer: ... -->` marker is present;
  *   - `## ` headings only from the allowed set (Quick Reference,
  *     Skill-Specific Extensions).
  *
- * ct-cleo is far past that budget today, so the gate ratchets (T12124):
+ * ct-cleo is past the line budget today, so the gate ratchets (T12124):
  * `--check` (what `cleo check arch` runs) fails when the line count rises
  * above the baseline, the marker disappears, or a `## ` section not in the
  * baseline appears; a baselined section that is gone must leave the
@@ -24,6 +27,7 @@
  *
  * @task T9148
  * @task T12124
+ * @task T16547
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -39,6 +43,9 @@ export const BASELINE_REL = 'scripts/.check-ct-cleo-thin-baseline.json';
 /** T9148 non-blank line budget. */
 export const MAX_LOC = 50;
 
+/** Size cap in UTF-8 bytes (T16547); this gate runs without node_modules, so no tokenizer. */
+export const MAX_BYTES = 8000;
+
 const THIN_POINTER_MARKER = '<!-- thin-pointer:';
 const ALLOWED_HEADINGS = new Set(['Quick Reference', 'Skill-Specific Extensions']);
 
@@ -46,12 +53,13 @@ const ALLOWED_HEADINGS = new Set(['Quick Reference', 'Skill-Specific Extensions'
  * Measure the skill.
  *
  * @param {string} content - SKILL.md text.
- * @returns {{ loc: number, extraHeadings: string[], hasMarker: boolean }}
+ * @returns {{ loc: number, bytes: number, extraHeadings: string[], hasMarker: boolean }}
  */
 export function measure(content) {
   const lines = content.split('\n');
   return {
     loc: lines.filter((l) => l.trim().length > 0).length,
+    bytes: Buffer.byteLength(content),
     extraHeadings: lines
       .map((l) => l.match(/^## (.+)$/)?.[1].trim())
       .filter((h) => h && !ALLOWED_HEADINGS.has(h)),
@@ -69,6 +77,10 @@ export function measure(content) {
  */
 export function findViolations(m, baseline) {
   const violations = [];
+  if (m.bytes > MAX_BYTES)
+    violations.push(
+      `${SKILL_REL}: ${m.bytes} bytes exceeds max ${MAX_BYTES}. Move detail to CLEO-REFERENCE.md or a references/ file.`,
+    );
   if (baseline) {
     const allowed = new Set(baseline.extraHeadings);
     if (m.loc > baseline.maxNonBlankLines) {

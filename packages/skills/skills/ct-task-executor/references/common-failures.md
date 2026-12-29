@@ -180,8 +180,7 @@ re-discovers a fact that should have been retained.
 nothing, even though the worker learned something non-trivial.
 
 **Root cause.** Worker skipped the post-complete `cleo memory observe`
-step (CLEO-INJECTION.md trigger row 2: "after non-trivial task
-completion").
+step (CLEO-INJECTION.md, "Record it in CLEO": a lesson).
 
 **Fix.** After every non-trivial `cleo complete`, run:
 

@@ -146,7 +146,7 @@ async function startIn(
 describe('MVI error handling shares the delivered protocol (T14531)', () => {
   it('renders the canonical error-handling section, including the exact exit table', async () => {
     const template = readFileSync(
-      new URL('../../../templates/CLEO-INJECTION.md', import.meta.url),
+      new URL('../../../templates/CLEO-REFERENCE.md', import.meta.url),
       'utf8',
     );
     const errorHandling = injectionProtocol.extractInjectionSection(template, 'error-handling');

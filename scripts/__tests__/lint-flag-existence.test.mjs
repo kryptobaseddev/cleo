@@ -163,6 +163,34 @@ describe('args the checker could not read before T14667', () => {
   });
 });
 
+describe('args bound to a shared constant (T16530)', () => {
+  const bad = (text) => checker().check(extractInvocationsWithFlags(text)[0]);
+
+  it('`cleo review verdict` and `packet` accept --task and reject an unknown flag', () => {
+    expect(bad('cleo review verdict local --task T1 --ac AC1 --met')).toBeNull();
+    expect(bad('cleo review verdict local --task T1 --bogus')?.bad).toEqual(['--bogus']);
+    expect(bad('cleo review packet local --task T1')).toBeNull();
+    expect(bad('cleo review packet local --bogus')?.bad).toEqual(['--bogus']);
+  });
+
+  it("reads the constant's alias and type, an imported one by key, and no nested value", () => {
+    const source = [
+      "const quietArg = { type: 'boolean', alias: 'q' } as const;",
+      'const c = defineCommand({',
+      "  meta: { name: 'demo' },",
+      '  args: {',
+      '    quiet: quietArg,',
+      "    limit: { type: 'string', default: LIMIT },",
+      '    scope: importedArg,',
+      '  },',
+      '});',
+    ].join('\n');
+    expect([...extractAcceptedFlags(source, 'demo')].sort()).toEqual(
+      ['--limit', '--no-quiet', '--quiet', '--scope', '-q'].sort(),
+    );
+  });
+});
+
 describe('commands resolve by their path, not the first meta.name match (T14673)', () => {
   // deps.ts defines `cleo deps tree` (depsTreeCommand) BEFORE the top-level
   // `cleo tree` (treeCommand); both carry `meta.name: 'tree'`.

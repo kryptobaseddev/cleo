@@ -102,18 +102,17 @@ describe('T16047 public reference scoring', () => {
       readFileSync(new URL('../../packages/core/templates/' + file, import.meta.url), 'utf8');
     const text = template('CLEO-REFERENCE.md');
     const bodies = referenceBodies(text);
-    const injection = template('CLEO-INJECTION.md');
-    const probes = routingProbes(injection, bodies);
-    expect(bodies.size).toBe(15);
-    expect(probes).toHaveLength(10);
-    expect(probes.filter((p) => p.expected.length > 1)).toHaveLength(4);
+    const probes = routingProbes(text, bodies);
+    expect(bodies.size).toBe(22);
+    expect(probes).toHaveLength(13);
+    expect(probes.filter((p) => p.expected.length > 1)).toHaveLength(6);
     expect(probes.flatMap((p) => p.expected).sort()).toEqual([...bodies.keys()].sort());
     expect(probes).toContainEqual({
       query: 'search/fetch BRAIN, look up decisions',
       expected: ['memory', 'memory-jit'],
     });
     expect(() =>
-      routingProbes(injection.replace('search/fetch BRAIN', 'search memory'), bodies),
+      routingProbes(text.replace('search/fetch BRAIN', 'search memory'), bodies),
     ).toThrow();
     expect(() => referenceBodies(text + text)).toThrow();
     expect(() => referenceBodies(text.replace('section=memory -->', 'section=bad -->'))).toThrow();

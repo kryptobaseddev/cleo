@@ -17,13 +17,14 @@
 import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { boundedExecOptions, findOnPath } from '@cleocode/paths';
 import { loadEsmSync } from './lib/load-esm-sync.js';
+import { readGlobalConfigSync } from './llm/global-config-migration.js';
 import { getAgentsHome, getCleoHome } from './paths.js';
 import {
   CLEO_REFERENCE_TEMPLATE,
@@ -35,6 +36,7 @@ import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
 import { resolveBridgeMode } from './system/bridge-mode.js';
 import { resolveGlobalHubContent } from './system/cleo-link.js';
 import type * as InjectionSections from './templates/injection-sections.js';
+import { readInstalledInjectionVersion } from './templates/registry.js';
 
 // ── Types ────────────────────────────────────────────────────────────
 //
@@ -54,6 +56,7 @@ import {
   GLOBAL_INSTRUCTION_REFRESH_COMMAND,
   type GlobalInstructionRefreshReport,
   type GlobalInstructionStalenessReport,
+  type GlobalInstructionSyncResult,
 } from '@cleocode/contracts/caamp-markers';
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
 
@@ -102,6 +105,9 @@ export const PROJECT_REFERENCE_FILE = 'AGENTS-REFERENCE.md';
  * @internal
  */
 export const BUNDLED_REFERENCE_IDS = Object.freeze([
+  'card-worker',
+  'card-reviewer',
+  'card-lead',
   'knowledge-repair',
   'projection',
   'task-creation',
@@ -116,6 +122,10 @@ export const BUNDLED_REFERENCE_IDS = Object.freeze([
   'documents',
   'human-render',
   'spawn-tiers',
+  'session-commands',
+  'output-contract',
+  'error-handling',
+  'pre-complete-gate',
   'evidence',
 ]);
 
@@ -1114,8 +1124,8 @@ function checkProjectInjection(projectRoot: string): InjectionCheckResult {
 // ── Global provider instruction freshness (T12378) ───────────────────
 
 /**
- * Exact command that regenerates every global provider instruction file. It is
- * the owner's to run: CLEO never writes those files itself (T13409).
+ * Exact command that refreshes every global provider instruction file. Without
+ * the consent of {@link readInstructionConsent} it is the owner's to run (T13409).
  */
 export const GLOBAL_INSTRUCTION_REMEDY = GLOBAL_INSTRUCTION_REFRESH_COMMAND;
 
@@ -1135,11 +1145,180 @@ export interface RefreshStaleGlobalInstructionsOptions {
   providers?: Provider[];
   /** Run even under Vitest (tests pass a temp HOME and explicit providers). @defaultValue false */
   force?: boolean;
+  /** Project the session works in, to see what its harness loads there. @defaultValue not checked */
+  projectRoot?: string;
 }
 
 /** Remedy text for hand-appended copies of managed content. */
 function duplicateRemedy(files: string[]): string {
   return `Remove the hand-appended copy of managed content below <!-- CAAMP:END --> in: ${files.join(', ')}`;
+}
+
+/**
+ * Global config key holding when the user agreed that CLEO keeps its own
+ * instruction blocks current (D11314).
+ */
+export const INSTRUCTION_CONSENT_KEY = 'instructions.keepCurrentSince';
+
+/**
+ * When the user agreed that installs and `cleo upgrade` refresh CLEO's own
+ * block in user-global instruction files, or null without a consent.
+ *
+ * Reads the global config only: a project's config cannot consent for the
+ * user's own files.
+ *
+ * @returns ISO timestamp of the consent, or null.
+ * @task T16507
+ */
+export function readInstructionConsent(): string | null {
+  const instructions = readGlobalConfigSync()?.['instructions'];
+  if (typeof instructions !== 'object' || instructions === null) return null;
+  const since = 'keepCurrentSince' in instructions ? instructions.keepCurrentSince : null;
+  return typeof since === 'string' && since !== '' ? since : null;
+}
+
+/**
+ * Record or withdraw the consent of {@link readInstructionConsent}.
+ *
+ * @param keep - True to let CLEO keep its blocks current, false to stop it.
+ * @task T16507
+ */
+export async function setInstructionConsent(keep: boolean): Promise<void> {
+  const { setConfigValue } = await import('./config.js');
+  await setConfigValue(INSTRUCTION_CONSENT_KEY, keep ? new Date().toISOString() : '', undefined, {
+    global: true,
+  });
+}
+
+/**
+ * Refresh CLEO's own instruction blocks after an install or upgrade, when the
+ * user consented to it. Without a consent nothing is written.
+ *
+ * @param providers - Targets. @defaultValue every installed provider
+ * @returns The sync result, or null without a consent.
+ * @task T16507
+ */
+export async function refreshInstructionsWithConsent(
+  providers?: Provider[],
+): Promise<GlobalInstructionSyncResult | null> {
+  const consentAt = readInstructionConsent();
+  if (consentAt === null) return null;
+  const { syncGlobalInstructions } = await import('@cleocode/caamp');
+  return syncGlobalInstructions({ providers, consentAt, keepLegacyBlocks: true });
+}
+
+/**
+ * What a consented refresh did, one line per file that changed or needs a look.
+ *
+ * @param result - Result of {@link refreshInstructionsWithConsent}.
+ * @returns Changed files, and the ones left for the user with the reason.
+ * @task T16507
+ */
+export function describeInstructionRefresh(result: GlobalInstructionSyncResult): {
+  changed: string[];
+  attention: string[];
+} {
+  const short = (path: string): string => path.replace(homedir(), '~');
+  const changed: string[] = [];
+  const attention = result.findings.map((finding) => `${short(finding.path)}: ${finding.reason}`);
+  for (const file of result.files) {
+    if (file.action === 'failed' || file.action === 'needs-review') {
+      attention.push(`${short(file.path)}: ${file.error ?? file.reason ?? file.action}`);
+    } else if (file.action !== 'intact') {
+      const moved = file.movedOut ? ', text of yours moved below the block' : '';
+      changed.push(`${short(file.path)} (${file.action}${moved})`);
+    }
+  }
+  if (result.receiptId) {
+    changed.push(`undo: cleo doctor global-delivery --undo ${result.receiptId}`);
+  }
+  return { changed, attention };
+}
+
+/** Where a harness is told to keep its global files, when not in the registry's place. */
+const HARNESS_HOME_ENV: Readonly<Record<string, string>> = {
+  'claude-code': 'CLAUDE_CONFIG_DIR',
+  codex: 'CODEX_HOME',
+  kimi: 'KIMI_CODE_HOME',
+};
+
+/** Every copy of the protocol: its heading and the version line below it. */
+const PROTOCOL_COPY = /^# CLEO Protocol\s*\n\s*Version:\s*([^\s|]+)/gm;
+
+/**
+ * The protocol versions the calling harness loads, one entry per copy.
+ *
+ * @remarks
+ * Reads the harness's own global file and the project's, as they are now, plus
+ * every file they reference when the harness follows references. A file reached
+ * twice counts once, so two entries mean two copies.
+ *
+ * @param projectRoot - Project whose instruction file is loaded too.
+ * @param providerId - Provider id. @defaultValue the harness this process runs in
+ * @returns The versions, or null when no harness can be named.
+ * @task T16507
+ */
+export async function loadedInstructionVersions(
+  projectRoot: string,
+  providerId?: string,
+): Promise<string[] | null> {
+  let id = providerId;
+  if (id === undefined) {
+    const { resolveTerminalKeys, TERMINAL_KEY_SOURCES } = await import(
+      './sessions/terminal-identity.js'
+    );
+    const key = resolveTerminalKeys().find((candidate) => candidate.kind === 'provider');
+    id = TERMINAL_KEY_SOURCES.find((source) => source.envVar === key?.source)?.origin;
+  }
+  if (id === undefined) return null;
+  const { getProvider, resolveGlobalInstructionPath, resolveInstructionDelivery } = await import(
+    '@cleocode/caamp'
+  );
+  const provider = getProvider(id);
+  const registered = provider ? resolveGlobalInstructionPath(provider) : null;
+  if (!provider || registered === null) return null;
+
+  const override = process.env[HARNESS_HOME_ENV[id] ?? ''];
+  const global = override ? join(override, provider.instructFile) : registered;
+  const entries = [global, join(projectRoot, provider.instructFile)];
+  if (provider.readsGlobalHub) entries.push(join(getAgentsHome(), 'AGENTS.md'));
+  if (provider.instructionDelivery === 'config-list') {
+    const { listedInstructionFiles } = await import('@cleocode/caamp');
+    entries.push(...(await listedInstructionFiles(provider)));
+  }
+  const files = new Set<string>();
+  for (const entry of entries.filter((path) => existsSync(path))) {
+    files.add(realpathSync(entry));
+    if (provider.instructionDelivery !== 'link') continue;
+    const text = await readFile(entry, 'utf-8');
+    for (const source of (await resolveInstructionDelivery(text, dirname(entry))).sources) {
+      files.add(realpathSync(source));
+    }
+  }
+  const texts = await Promise.all([...files].map((path) => readFile(path, 'utf-8')));
+  return texts.flatMap((text) => [...text.matchAll(PROTOCOL_COPY)].map((copy) => copy[1] ?? ''));
+}
+
+/**
+ * One line that says what is wrong with the loaded instructions and names the
+ * command, or null when nothing is.
+ */
+function instructionLine(loaded: string[] | null, stale: string[]): string | null {
+  const installed = readInstalledInjectionVersion();
+  const problems: string[] = [];
+  if (loaded !== null && loaded.length === 0) {
+    problems.push('this harness loads no CLEO instructions');
+  } else if (loaded !== null && loaded.length > 1) {
+    problems.push(`this harness loads CLEO instructions twice (${loaded.join(' and ')})`);
+  } else if (loaded !== null && installed !== null && loaded[0] !== installed) {
+    problems.push(`this harness loads CLEO instructions ${loaded[0]}, installed is ${installed}`);
+  }
+  if (stale.length > 0) {
+    problems.push(`${stale.length} global instruction file(s) are old`);
+  }
+  if (problems.length === 0) return null;
+  const keep = readInstructionConsent() === null ? ' (--keep-current on: also after installs)' : '';
+  return `${problems.join('; ')}. Run: ${GLOBAL_INSTRUCTION_REMEDY}${keep}`;
 }
 
 /** A failed refresh report carrying the regeneration remedy. */
@@ -1155,25 +1334,29 @@ function failedRefresh(reason: string): GlobalInstructionRefreshReport {
 }
 
 /**
- * Scan the global provider instruction files and report the stale ones.
- *
- * Never writes (T13409): those files are the owner's, so a stale one is
- * reported as `skipped` with the command that refreshes it.
+ * Scan the global provider instruction files and say in one line what is old
+ * or loaded twice. Never writes: only an install, `cleo upgrade` (both with a
+ * consent) or the named command does.
  */
-async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructionRefreshReport> {
+async function runGlobalRefresh(
+  projectRoot: string | undefined,
+  providers?: Provider[],
+): Promise<GlobalInstructionRefreshReport> {
   const { checkGlobalInstructionStaleness } = await import('@cleocode/caamp');
   const scan = await checkGlobalInstructionStaleness({ providers });
+  const loaded = projectRoot === undefined ? null : await loadedInstructionVersions(projectRoot);
   const report: GlobalInstructionRefreshReport = {
     status: 'current',
     stale: scan.needsSync,
     duplicates: scan.duplicates,
     updated: [],
+    ...(loaded === null ? {} : { loadedVersions: loaded }),
     ...(scan.duplicates.length > 0 ? { remedy: duplicateRemedy(scan.duplicates) } : {}),
   };
-  if (scan.needsSync.length === 0) return report;
-  report.status = 'skipped';
-  report.reason =
-    'CLEO does not write user-global instruction files; refresh the stale ones yourself';
+  const line = instructionLine(loaded, scan.needsSync);
+  if (line === null) return report;
+  report.status = 'stale';
+  report.line = line;
   report.remedy = GLOBAL_INSTRUCTION_REMEDY;
   return report;
 }
@@ -1186,8 +1369,8 @@ async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructi
  * This runs the cheap scan (`checkGlobalInstructionStaleness` — one read per
  * provider file, one hash per stamped source, no reference expansion). Until
  * T13409 it then regenerated the stale files, which rewrote the owner's
- * `~/.claude/CLAUDE.md`; CLEO never writes user-global instruction files, so a
- * stale file is now reported as `skipped` with {@link GLOBAL_INSTRUCTION_REMEDY}.
+ * `~/.claude/CLAUDE.md`; a stale file is now reported as `stale` with one line
+ * that names {@link GLOBAL_INSTRUCTION_REMEDY} (T16507).
  *
  * It is bounded (`timeoutMs`), never throws, and writes nothing to stdout: the
  * outcome is returned for the caller to place in its envelope. Set
@@ -1232,7 +1415,9 @@ export async function refreshStaleGlobalInstructions(
   });
   try {
     return await Promise.race([
-      runGlobalRefresh(options.providers).catch((err: Error) => failedRefresh(err.message)),
+      runGlobalRefresh(options.projectRoot, options.providers).catch((err: Error) =>
+        failedRefresh(err.message),
+      ),
       timeout,
     ]);
   } finally {

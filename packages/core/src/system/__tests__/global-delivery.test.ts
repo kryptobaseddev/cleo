@@ -9,6 +9,7 @@
  * @task T12598
  */
 
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -241,13 +242,12 @@ describe('managed instruction blocks are hashed against the current template (T1
     const claudeMd = join(home, '.claude', 'CLAUDE.md');
     const before = '# My own notes\nKeep me exactly.\n\n';
     const after = '\n## Trailing user rule\nAlso mine.\n';
-    // An inlined copy of an older template: stamps and body both from 2.24.8.
+    // An inlined copy of an older template: stamp and body both from 2.24.8.
+    const old = '# CLEO Protocol\n\nVersion: 2.24.8 | CLI-only dispatch';
     const stale = [
       '<!-- CAAMP:START -->',
-      `<!-- CAAMP:SOURCE ${encodeURIComponent(join(cleoHome, 'templates', 'CLEO-INJECTION.md'))} ${'0'.repeat(64)} -->`,
-      '# CLEO Protocol',
-      '',
-      'Version: 2.24.8 | CLI-only dispatch',
+      `<!-- CAAMP:SOURCE ${encodeURIComponent(join(cleoHome, 'templates', 'CLEO-INJECTION.md'))} ${createHash('sha256').update(old).digest('hex')} -->`,
+      old,
       '<!-- CAAMP:END -->',
     ].join('\n');
     writeFileSync(claudeMd, `${before}${stale}${after}`);
@@ -267,7 +267,8 @@ describe('managed instruction blocks are hashed against the current template (T1
     expect(fixed?.state).toBe('current');
     expect(fixed?.blockSha256).toBe(fixed?.expectedSha256);
     const content = readFileSync(claudeMd, 'utf8');
-    expect(content).toContain('Version: 2.25.5');
+    // Claude Code follows references, so it gets the link, not another copy (T16507).
+    expect(content).toContain('@~/.agents/AGENTS.md');
     expect(content).not.toContain('Version: 2.24.8');
     // Every byte outside the managed block is unchanged.
     expect(content.startsWith(before)).toBe(true);

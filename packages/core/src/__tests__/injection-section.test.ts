@@ -31,7 +31,6 @@ import {
   BUNDLED_REFERENCE_IDS,
   CLEO_REFERENCE_TEMPLATE,
   extractInjectionSection,
-  getInjectionTemplateContent,
   listInjectionSections,
   PROJECT_REFERENCE_FILE,
   readInjectionSection,
@@ -85,24 +84,25 @@ describe('readInjectionSection (T12580)', () => {
     expect(readInjectionSection('rules', dir).content).toBe('core');
   });
 
-  it('every section the shipped core points at resolves from the shipped templates', () => {
+  it('sections of the shipped reference resolve, role cards included', () => {
     const shipped = readInjectionSection('task-creation');
     expect(shipped.content).toContain('## Task Creation');
-    for (const name of ['nexus', 'evidence', 'knowledge-repair', 'spawn-tiers', 'work-loop']) {
+    for (const name of ['nexus', 'evidence', 'card-worker', 'card-reviewer', 'card-lead']) {
       expect(readInjectionSection(name).content, name).not.toBeNull();
     }
   });
 
   it('T15422 routes a returning lead to bounded project reads before taking over', () => {
-    const start = readInjectionSection('session-start').content;
-    expect(start).toContain('cleo briefing');
-    expect(start).toContain('verify the incumbent');
-    expect(start).toContain('resume.projectAnchors');
-    expect(start).toContain('continuation');
-    expect(start).toContain('rootNotes');
-    expect(start).toContain('projection');
+    // T16506: the lead card carries the entry steps, `projection` the detail.
+    const card = readInjectionSection('card-lead').content;
+    expect(card).toContain('cleo resume');
+    expect(card).toContain('Another live lead: read only');
+    expect(card).toContain('cleo session board --lead');
     const detail = readInjectionSection('projection').content;
     for (const field of [
+      'cleo briefing',
+      'verify who holds the lead role',
+      'resume.projectAnchors',
       'continuation.latestNote.fetch',
       'rootNotes.items',
       'PR queue',
@@ -113,10 +113,9 @@ describe('readInjectionSection (T12580)', () => {
     ]) {
       expect(detail, field).toContain(field);
     }
-    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_850);
   });
 
-  it('delivers task-creation error recovery within the core size cap (T14537)', () => {
+  it('delivers task-creation error recovery from the reference (T14537)', () => {
     const shipped = readInjectionSection('task-creation');
     expect(shipped.source).toMatch(/CLEO-REFERENCE\.md$/);
     expect(shipped.content).toContain('| 11 | `E_DEPTH_EXCEEDED` |');
@@ -130,7 +129,6 @@ describe('readInjectionSection (T12580)', () => {
     expect(shipped.content).toContain('cleo upgrade --migrate-hierarchy-defaults --dry-run');
     expect(shipped.content).toContain('Ordinary upgrades preserve existing caps');
     expect(shipped.content).toContain('escape `$` as `\\$`');
-    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_850);
   });
 });
 
@@ -390,11 +388,10 @@ describe('bundled public reference (T15831)', () => {
     }
   });
 
-  it('never tries the reader for core, project, custom or missing sections', () => {
+  it('never tries the reader for project, custom or missing sections', () => {
     const dir = templatesDir('', section('nexus', 'custom'));
     writeFileSync(join(dir, PROJECT_REFERENCE_FILE), section('house-rules', 'project'));
     vi.stubEnv('CLEO_AKB_REFERENCE', '1');
-    expect(readInjectionSection('work-loop')).not.toHaveProperty('reference');
     expect(readInjectionSection('nexus', dir)).toMatchObject({ content: 'custom' });
     expect(readInjectionSection('nexus', dir)).not.toHaveProperty('reference');
     expect(readInjectionSection('house-rules', undefined, dir)).not.toHaveProperty('reference');

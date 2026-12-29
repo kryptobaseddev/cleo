@@ -2,6 +2,35 @@
 
 Sessions track work context across agent interactions.
 
+## Returning as lead
+
+Returning leads run `cleo resume` first: next action, every STOP and HOLD, blockers, PR and tasks in a few KB. Run each `omitted[].read`. A `notice` means read only: another live session leads, or the seat is free and the notice gives the one command that takes it. No such command: do not take the seat. `handoffState=held`: obey `holds.notes`, never the saved action. Check `standingHolds` first; only the lead's checkpoint on that task or `cleo session directive retire` ends a hold. No transfer. After a crash, `cleo session board --lead` adds `checkpointAge`, and `--crash-checkpoint` reads every saved item with its expansion commands. It grants no authority.
+
+`cleo session status` → `cleo briefing`. `cleo session status --session <id>` inspects even an ended session without rebinding. Add `--full` for the complete debrief. `cleo session start --briefing` embeds the briefing in the new session record. Returning leads use `cleo session board --lead` for incumbent evidence and current anchored notes. Add `--no-mbx` offline. Unknown or skipped evidence never grants authority. Use `cleo session board --no-prs --no-mbx --no-git-page --limit 10` for passive inspection. Bare `cleo resume` is read-only and leads with the typed handoff when one exists. `cleo resume --board` prints the full board, runs project recovery and may release claims. Get the bare view with `cleo session board --resume` (MCP `cleo_session_board` with `resume=true`).
+
+Read omitted holds on `partial`. Paging never clears `unconfirmed` or `superseded`. Save decisions and actions before `cleo session end --session <id>`. Check PR heads with `cleo session board --lead --prs` and local Orca dispatches separately with `cleo session board --workers` (MCP `cleo_session_board` with `workers=true`). Check coverage, binding and liveness. Ready does not prove completion. Reuse only on `unchanged=true`. Repeat the same project and flags with `--cursor <recheckCursor>` to reject changes. With `--prs`, prefer `--cursor <refreshCursor>` if offered. Replace the whole board on change and discard it on error. Use `cleo briefing --prs` to check saved actions. Verify authority separately.
+
+## Which session a call belongs to (T12500)
+
+`cleo session start` binds the calling agent process (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, …), pane (`TMUX_PANE`, …), tab (`TERM_SESSION_ID`, …), CI job (`GITHUB_RUN_ID`+`GITHUB_RUN_ATTEMPT`+`GITHUB_JOB`, `CI_JOB_ID`) or ssh login tty (`SSH_TTY`+`SSH_CONNECTION`).
+With no provider key it also walks the process tree (T12864): a known single-agent harness (Kimi, aider, amp, cursor-agent, … — past its per-call `bash -c` shells) or an interactive / script shell becomes the identity, so `session start` then `cleo start` in separate `bash -c` calls share one session; a harness below a human's tab / pane, an ssh login or a CI job gets its own, more specific key, so it must run `cleo session start` itself.
+Any other host (a node / python orchestrator, an IDE extension host, a daemon, anything under pid 1) identifies nobody, even after it ran `cleo session start`: multi-agent hosts and multi-step scripts must set `CLEO_SESSION_ID` (or `CLEO_AGENT_ID`, only in a long-lived host process: under a short-lived one such as `make` the key changes per call) per agent. A caller with no conversation id cannot resume a session another live conversation holds. An idle conversation retains its own binding when its provider id still matches.
+On `E_SESSION_UNBOUND`, find your session with `cleo session find --status active --query <handle>` or `cleo_session_find`. Results include title matches. Check `parentSessionId` and `cleo session status --session <id>`. Leads check `cleo session board --lead` first. Use `cleo session start`, `cleo session resume <id>`, `CLEO_SESSION_ID=<id>` or `--session <id>`. After a crash the id alone does not hand a named session to a new conversation or to an agent program without a conversation id: run `cleo session resume <id>` once (a conversation that AgentMBX shows as the live holder of the lead seat, or of the mailbox named like the session's agent, needs none with its `CLEO_AGENT_ID` set). Export `CLEO_SESSION_ID` for separate one-shot `ssh host 'cleo …'` calls.
+Check `bindingSource` in `cleo session status` after a restart. A conflicting agent or conversation leaves the caller unbound and blocks writes. Start your own session with `cleo session start --agent <handle>`. When `CLEO_AGENT_ID` differs from the handle, the session still resolves for that caller; if that name already has a live session, the start is refused and prints the command to use. In another live session's conversation, a start leaves the conversation there: run its `exportCommand` before every later `cleo` command. `W_SESSION_DISPUTED`, `W_SESSION_ACTING` and a refused write name both sessions; to act as the other one, run `cleo session resume <id>`. After a crash, a new conversation's first write is refused with that resume command, or `W_SESSION_ACTING` names the crashed session once you started your own; the resume moves it only when its harness is proven dead, or after `/clear` in the same Claude Code process. A session started by name only gets `W_SESSION_ACTING` on every write until the caller sets `CLEO_SESSION_ID` or `CLEO_AGENT_ID`. With no session of your own there, run `cleo session start --agent <name>` and put `export CLEO_AGENT_ID=<name>` before every later command.
+
+- A session a human started in a tab is adopted by Claude Code in that tab
+  (also after a Claude restart). An adopter works in it but cannot end it without
+  `--session <id>`, and starting its own session never takes over the tab. A
+  session Claude started can be ended from the tab.
+- Two Claude instances that each start a session stay isolated; a sibling tmux
+  pane never sees another pane's session.
+- Agent-tool subagents inherit the parent's `CLAUDE_CODE_SESSION_ID`; each sets
+  `CLEO_AGENT_ID` for its own session and claims (else `E_SESSION_AMBIGUOUS`).
+
+## Ending a session
+
+Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save ordered steps. Check `nextActionTruncation` for cuts over 500 characters. Read `continuation.nextActions` and `continuation.blockers` in `cleo session handoff` for the latest end or `cleo session show <id> --include debrief --full` for a specific writer. The `nextAction` hint may show only one step. Use up to 50 distinct items per list. Other fields over 500 characters fail before end. Keep `--stale` separate. For task notes, repeat `--note` on `cleo update` or pass a JSON `notes` array to append a batch in order. A linked checkpoint takes one action. On `E_EXPORT_FAILED`, the end already succeeded. Read the recorded session instead of repeating the end. The end saves the handoff and debrief, releases the harness's mailbox and your claims, commits, and reads the result back. Only `ended: true` means it ended: on an error, follow `fix` for the `failedStep` it names (usually rerun the same command; the saved note is kept). The mailbox comes from the session's own record (lead record, bound harness, agent name) and counts as released only on a verified AgentMBX receipt; one that cannot be placed, fails with a fix. One gone without a receipt is `unresolved`: rerun the end later, which looks the receipt up itself; never claim or release it by hand. On `mailbox.state: open` the session ended but this conversation still holds the mailbox, which AgentMBX could not verify from here: release it with `mbx_identity` after your last mail. On `mailbox.state: unchecked` nothing was released: read `reason`. Restart the jobs in `rearm` in the next session.
+
 ## Multi-Session Requirements
 
 **Multi-session is scoped per agent handle (`--agent <handle>`).** `--scope` and `--name` are optional (T14864): `--scope` defaults to `global`, `--name` to the `--agent` handle (or `CLEO_AGENT_ID`), and `--note "<text>"` records a note on the session. Explicit values win.
@@ -60,6 +89,8 @@ job there shows its hold and `releaseCommand` instead of its command, and
 `cleo session job remove` leaves the command out too. So does the lead crash
 checkpoint, which checks the hold when it is read; `hold unknown, check the job`
 means the registry no longer has that job or cannot be read.
+
+Before stopping a watcher, run `cleo session job hold <id> --reason "<condition>"`. Check ownership, liveness and the hold with `cleo session job list --id <id>`: a held job shows its reason and `releaseCommand`, never its command or restart hint. Once the condition is met, `cleo session job release <id> --hold-id <restartHold.id>` restores restart suggestions. Neither command controls a process.
 
 ### Standing directives
 

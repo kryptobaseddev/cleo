@@ -32,6 +32,15 @@ describe('check-ct-cleo-thin', () => {
     ]);
   });
 
+  it('fails on long lines that keep the line count (T16547)', () => {
+    const m = measure(skill(['## Quick Reference', 'é'.repeat(4000)]));
+    for (const baseline of [{ maxNonBlankLines: 100, extraHeadings: [] }, null]) {
+      const [first, ...rest] = findViolations(m, baseline);
+      expect(first).toContain(`${m.bytes} bytes exceeds max 8000`);
+      expect(rest).toEqual([]);
+    }
+  });
+
   it('strict: applies the full T9148 rules', () => {
     const m = measure(skill(['## Quick Reference', '## Extra']));
     expect(findViolations(m, null)).toEqual([
