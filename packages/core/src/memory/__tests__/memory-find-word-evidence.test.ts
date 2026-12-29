@@ -194,6 +194,22 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
     expect(countWordsHeld(questionWords('café menu'), 'The cafe menu')).toBe(2);
   });
 
+  it('counts й, ё and Greek accents in a document as its index does', async () => {
+    const body = 'Йога, ёлка, λόγος, café.';
+    await saveDoc('words', body);
+    const data = await find('йога ёлка λόγος café parking', { tables: ['docs'] });
+    expect(data.results).toMatchObject([{ id: 'words', partial: true }]);
+    expect(data.wordsCovered).toEqual({ best: 4, of: 5 });
+    expect(data).not.toHaveProperty('weakMatch');
+
+    const { bestDocWordCount } = await import('../../docs/docs-fts.js');
+    const held = { йога: 1, ёлка: 1, λόγος: 1, café: 1, cafe: 1, иога: 0, елка: 0, λογος: 0 };
+    for (const [word, count] of Object.entries(held)) {
+      expect(await bestDocWordCount(env.tempDir, ['words'], [word]), word).toBe(count);
+      expect(countWordsHeld([word], body), word).toBe(count);
+    }
+  });
+
   it('does not mark the decision that replaced the one found', async () => {
     const { getBrainAccessor } = await import('../../store/memory-accessor.js');
     const accessor = await getBrainAccessor(env.tempDir);

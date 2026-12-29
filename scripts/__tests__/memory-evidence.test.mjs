@@ -88,7 +88,7 @@ describe('T16268 AC2: what a run reports', () => {
   it('counts lost answers and hits without an answer apart', () => {
     const lines = [
       { ...ask(['a'], [], [{ id: 'a' }]), weak_match: true },
-      ask(['a'], [], [{ id: 'b' }]),
+      { ...ask(['a'], [], [{ id: 'b' }]), weak_match: true },
       { ...ask([], ['b'], [{ id: 'b' }]), weak_match: true },
       ask([], [], []),
     ];
@@ -98,13 +98,14 @@ describe('T16268 AC2: what a run reports', () => {
         part: 'tuning',
         kind: 'citations',
         with_answer: 2,
+        with_answer_weak_match: 2,
         found: 1,
         found_but_weak_match: 1,
         found_first: 1,
         places: [1, null],
         without_answer: 2,
         without_answer_but_hits: 1,
-        weak_match: 2,
+        without_answer_weak_match: 1,
         with_trap: 1,
         trap_shown: 1,
         first_rrf: [null, null, null, null],

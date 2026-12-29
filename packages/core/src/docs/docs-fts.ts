@@ -410,7 +410,8 @@ function queryIndex(native: DatabaseSync, query: string, limit: number, onPartia
  *
  * @param projectRoot - Project root.
  * @param slugs - The docs to look at.
- * @param words - Words of letters and digits only. A word in the doc may go on.
+ * @param words - Words of letters and digits only, with their accents: the index
+ *   folds them as it folded the doc. A word in the doc may go on.
  * @returns The count of the best doc. Throws when there is no index.
  */
 export async function bestDocWordCount(

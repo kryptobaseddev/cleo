@@ -78,6 +78,7 @@ export function summarize(lines) {
       part,
       kind,
       with_answer: answered.length,
+      with_answer_weak_match: answered.filter(({ weak_match }) => weak_match).length,
       found: answered.filter(({ place }) => place !== null).length,
       found_but_weak_match: answered.filter(({ place, weak_match }) => place !== null && weak_match)
         .length,
@@ -85,7 +86,7 @@ export function summarize(lines) {
       places: answered.map(({ place }) => place),
       without_answer: empty.length,
       without_answer_but_hits: empty.filter(({ hits }) => hits > 0).length,
-      weak_match: group.filter(({ weak_match }) => weak_match).length,
+      without_answer_weak_match: empty.filter(({ weak_match }) => weak_match).length,
       with_trap: group.filter(({ trap }) => trap.length > 0).length,
       trap_shown: group.filter(({ trap_place }) => trap_place !== null).length,
       first_rrf: group.map(({ first }) => first?.rrf ?? null),

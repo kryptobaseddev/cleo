@@ -40,8 +40,9 @@ Use CLI (`cleo`) for all memory operations.
   confidence and actionable filters keep their existing strict searches. If a
   brain cannot be read, the default returns the other one's hits with
   `unavailableScopes` and a `fix`; an explicit `--include-partial` refuses.
-- `weakMatch: true` means that no hit holds enough of the question's words: ask
-  again in other words, or treat the hits as unproven.
+- `weakMatch: true` means that every hit is a partial match and none holds
+  enough of the question's words: ask again in other words, or treat the hits
+  as unproven.
 - `cleo memory find "{current-topic}"` also searches the docs store, ranked
   with the BRAIN hits (a full-text index, so it is fast); `--no-docs` leaves
   docs out, `--type doc` searches docs alone, and `--type <brain-type> --docs`

@@ -7,7 +7,7 @@ summary: cleo memory find says how many words of your question its best hit hold
 
 A list of hits read like an answer even when the hits were about something else. The reply of `cleo memory find` now carries `wordsCovered`, such as `{"best":1,"of":4}`: how many of the question's words the best returned hit holds in its stored text. Common words and words of one or two letters, such as CI, DB and UI, are not counted.
 
-When every hit is a partial match and none holds two thirds of the words, the reply also carries `weakMatch: true`. Then ask again in other words, or treat the hits as unproven. A question of one counted word gets no mark, and neither does a reply with a hit that matched whole, matched parts of words, came by a link or replaced the entry that was found. This holds for project memory, lessons, the main brain and documents. No hit is hidden or moved. It adds 33 bytes to a reply, or 50 with the mark. The ct-cleo skill says so too and moves to 2.72.0, with the template headers and the manifest.
+When every hit is a partial match and none holds two thirds of the words, the reply also carries `weakMatch: true`. Then ask again in other words, or treat the hits as unproven. A question of one counted word gets no mark, and neither does a reply with a hit that matched whole, matched parts of words, came by a link or replaced the entry that was found. This holds for project memory, lessons, the main brain and documents. No hit is hidden or moved. It adds 33 bytes to a reply, or 50 with the mark. The ct-cleo skill says so too, and this change moves it from 2.72.0 to 2.73.0, with the template headers and the manifest.
 
 It compares words and nothing else, so it cannot tell three things:
 
