@@ -940,6 +940,10 @@ export interface CliErrorOptions {
  * In human format: prints a plain error line to stderr and, when a fix is
  * known, a `Fix: <hint>` line carrying exactly the envelope's `error.fix`.
  *
+ * Also sets `process.exitCode` when no failure is set yet: `code` when it is an
+ * exit code, else 1. A command that prints an error and returns therefore never
+ * exits 0 (T16410); one that needs another code sets it itself, before or after.
+ *
  * @param message - Human-readable error message.
  * @param code    - Numeric exit code or string error code.
  * @param details - Optional structured details (codeName, fix, alternatives, …).
@@ -971,6 +975,10 @@ export function cliError(
     const given = details?.fix;
     const fix = typeof given === 'string' && given.includes(repair) ? given : repair;
     details = { ...details, name: 'E_DB_CORRUPT', fix };
+  }
+  if (!process.exitCode) {
+    process.exitCode =
+      typeof code === 'number' && Number.isInteger(code) && code > 0 && code < 256 ? code : 1;
   }
   const printed = typeof code === 'number' ? code : undefined;
   const ctx = getFormatContext();
