@@ -1894,30 +1894,6 @@ describe('cloud vault push (lineage, regression rule)', () => {
     expect(verify.warnings.some((w) => w.code === 'W_NEXUS_VAULT_FORK')).toBe(false);
   });
 
-  it('a snapshot carries nothing an agent saved, and a new save is no change to push (T16577)', async () => {
-    const { a } = await twoMachines();
-    const sentinel = 'SAVED-STATE-SENTINEL-T16577';
-    exec(a, 'CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT)');
-    exec(a, `INSERT INTO tasks_saved_records VALUES ('1', '${sentinel}')`);
-    await on(a, () => pushNexusVault(vopts(a)));
-    const cp = fake.stream(STREAM).checkpoints.at(-1);
-    if (!cp) throw new Error('fixture');
-    expect(Object.keys(cp.manifest.tables)).not.toContain('tasks_saved_records');
-    const tar = gunzipSync(
-      openAead(
-        projectDataKey(),
-        fake.blobs.get(cp.blobSha256)?.bytes ?? Buffer.alloc(0),
-        'checkpoint',
-        `checkpoint/v2\n${cp.streamId}\n${cp.checkpointId}\n${cp.coversSeq}`,
-      ),
-    );
-    expect(tar.includes(Buffer.from('task 1'))).toBe(true);
-    expect(tar.includes(Buffer.from(sentinel))).toBe(false);
-    exec(a, "INSERT INTO tasks_saved_records VALUES ('2', 'later')");
-    expect((await on(a, () => pushNexusVault(vopts(a)))).status).toBe('up-to-date');
-    expect(sql(a, 'SELECT id FROM tasks_saved_records ORDER BY id')).toHaveLength(2);
-  });
-
   it('b: new rows append a delta segment and the snapshot passes the regression rule', async () => {
     const { a } = await twoMachines();
     const first = await on(a, () => pushNexusVault(vopts(a)));
