@@ -343,10 +343,12 @@ it('fails when both searches find what was replaced, or old words under a curren
   expect(words.length).toBeLessThan(240);
 
   const [first, second] = questionsFor('project').find;
+  // Its own kind, title and words, so that only its time is wrong.
+  const { key, kind, title } = replaced;
   during.search = async (ask, actor, query, opts) => {
     const hits = await ask(actor, query, opts);
     const [hit] = hits;
-    if (query === first && hit) return [...hits, { ...hit, key: replaced.key, snippet: words }];
+    if (query === first && hit) return [...hits, { ...hit, key, kind, title, snippet: words }];
     if (query !== second) return hits;
     return hits.map((one) => (one.key === current.key ? { ...one, snippet: words } : one));
   };
