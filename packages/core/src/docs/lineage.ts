@@ -114,7 +114,8 @@ async function predecessorsOf(
   return [...out].sort();
 }
 
-async function resolveCurrentDoc(projectRoot: string | NodeSQLiteDatabase, slug: string) {
+/** Resolve a doc, its two neighbours, and where its `superseded_by` chain ends. */
+export async function resolveCurrentDoc(projectRoot: string | NodeSQLiteDatabase, slug: string) {
   // T14288: slug (live or an alias) → the doc's identity → its head and metadata.
   const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
   const ref = await resolveDocRef(projectRoot, slug);
@@ -124,16 +125,20 @@ async function resolveCurrentDoc(projectRoot: string | NodeSQLiteDatabase, slug:
   // Walk superseded_by to the doc that is current now.
   let current = ref;
   let next = links.supersededBy;
+  let successorRemoved: string | undefined;
   const seen = new Set<string>([ref.slug]);
   for (let hop = 0; next && !seen.has(next) && hop < DOC_LINEAGE_MAX_HOPS; hop += 1) {
     seen.add(next);
     const hit = await resolveDocRef(projectRoot, next);
-    if (!hit) break;
+    if (!hit) {
+      successorRemoved = next;
+      break;
+    }
     current = hit;
     next = (await supersessionSlugs(projectRoot, hit)).supersededBy;
   }
 
-  return { ref, links, current };
+  return { ref, links, current, successorRemoved };
 }
 
 /**
@@ -150,7 +155,7 @@ export async function readDocLineage(
   const db = await getDb(projectRoot);
   const resolved = await resolveCurrentDoc(db, slug);
   if (!resolved) return null;
-  const { ref, links, current } = resolved;
+  const { ref, links, current, successorRemoved } = resolved;
   const row = ref.ownRow;
   const owners = await db
     .select({ ownerType: attachmentRefs.ownerType, ownerId: attachmentRefs.ownerId })
@@ -168,6 +173,7 @@ export async function readDocLineage(
     supersededBy: links.supersededBy,
     predecessors: await predecessorsOf(projectRoot, ref, links.supersedes),
     currentSlug: current.slug,
+    ...(successorRemoved !== undefined ? { successorRemoved } : {}),
     servesTasks: [...servesTasks].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))),
   };
 }
@@ -187,7 +193,9 @@ export async function currentDocsForTask(projectRoot: string, taskId: string): P
   for (const meta of await store.listByOwner('task', taskId, projectRoot)) {
     const slug = (await store.getExtras(meta.id, projectRoot))?.slug;
     if (!slug) continue;
-    const current = (await readDocLineage(projectRoot, slug))?.currentSlug ?? slug;
+    const lineage = await readDocLineage(projectRoot, slug);
+    if (lineage?.successorRemoved) continue;
+    const current = lineage?.currentSlug ?? slug;
     if (!out.includes(current)) out.push(current);
   }
   return out;
@@ -208,7 +216,9 @@ export async function currentDocsForDecision(
   const { listAdrLinksForDecision } = await import('../store/decision-adr-links.js');
   const out: string[] = [];
   for (const link of await listAdrLinksForDecision(projectRoot, decisionId)) {
-    const current = (await readDocLineage(projectRoot, link.adrSlug))?.currentSlug ?? link.adrSlug;
+    const lineage = await readDocLineage(projectRoot, link.adrSlug);
+    if (lineage?.successorRemoved) continue;
+    const current = lineage?.currentSlug ?? link.adrSlug;
     if (!out.includes(current)) out.push(current);
   }
   return out;
