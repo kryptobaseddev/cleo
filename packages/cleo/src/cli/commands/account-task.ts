@@ -7,7 +7,7 @@
  * @task T16053
  */
 
-import type { AccountTask } from '@cleocode/contracts';
+import type { AccountTask } from '@cleocode/contracts/account-tasks.js';
 import { createPage } from '@cleocode/core/pagination';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { defineCommand } from '../lib/define-cli-command.js';
