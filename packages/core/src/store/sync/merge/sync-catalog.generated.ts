@@ -1424,6 +1424,10 @@ export const SYNC_CATALOG: SyncCatalog = {
     "tasks_lead_records": {
       "sync": "rows",
       "class": "portable-project",
+      "rowRouting": {
+        "column": "kind",
+        "routes": {"state":"portable-personal"}
+      },
       "identity": {
         "kind": "natural",
         "key": ["id"]

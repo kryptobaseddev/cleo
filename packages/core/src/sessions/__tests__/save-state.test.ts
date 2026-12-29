@@ -1,0 +1,194 @@
+/**
+ * One command keeps the whole state of any agent (T16577).
+ *
+ * @task T16577
+ */
+
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Task } from '@cleocode/contracts';
+import { formatProjectManifest } from '@cleocode/paths';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getTaskAccessor } from '../../store/data-accessor.js';
+import { listLeadDirectives } from '../../store/lead-directives.js';
+import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
+import { listSavedStates, readSavedState, savedStateLinks, saveState } from '../save-state.js';
+
+const AT = '2026-01-01T00:00:00.000Z';
+let base: string;
+let root: string;
+let other: string;
+
+async function project(name: string, taskId: string): Promise<string> {
+  const dir = join(base, name);
+  await mkdir(join(dir, '.cleo'), { recursive: true });
+  await writeFile(join(dir, 'package.json'), '{}');
+  await writeFile(
+    join(dir, '.cleo', 'config.json'),
+    JSON.stringify({ lifecycle: { mode: 'off' }, verification: { enabled: false } }),
+  );
+  await writeFile(
+    join(dir, '.cleo', 'project.json'),
+    formatProjectManifest({ schemaVersion: 1, id: name, name }),
+  );
+  await writeFile(join(dir, '.cleo', 'project-info.json'), JSON.stringify({ projectId: name }));
+  await (await getTaskAccessor(dir)).upsertSingleTask({
+    id: taskId,
+    title: `Work ${taskId}`,
+    description: `Notes for ${taskId}`,
+    status: 'pending',
+    priority: 'medium',
+    type: 'task',
+    parentId: null,
+    position: 1,
+    positionVersion: 0,
+    size: 'medium',
+    createdAt: AT,
+    updatedAt: AT,
+  } as Task);
+  return dir;
+}
+
+beforeEach(async () => {
+  for (const key of [
+    'CLEO_ROOT',
+    'CLEO_PROJECT_ROOT',
+    'CLEO_DIR',
+    'CLEO_SESSION_ID',
+    'CLEO_AGENT_ID',
+  ])
+    vi.stubEnv(key, undefined);
+  base = await realpath(await mkdtemp(join(tmpdir(), 'cleo-t16577-')));
+  root = await project('one', 'T1');
+  other = await project('two', 'T7');
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await closeAllDatabases();
+  await rm(base, { recursive: true, force: true });
+});
+
+describe('saveState', () => {
+  it('keeps any text whole without a session, and names what it cannot sort', async () => {
+    const text = 'Next: merge #12, then T1 and T999.\n{ not json\nHOLD: nobody restarts the runner';
+    const saved = await saveState({ project: root, agent: 'helper', task: 'T1', text });
+    expect(saved.agent).toBe('helper');
+    expect(saved.read).toContain(saved.id);
+    expect(saved.notes).toEqual(['Not tasks of this project: T999.']);
+    expect(await readSavedState(root, saved.id)).toMatchObject({
+      text,
+      taskId: 'T1',
+      links: { tasks: ['T1'], prs: [12], runs: [] },
+      current: true,
+    });
+    // It is not a directive: a HOLD in it binds nobody else.
+    expect(await listLeadDirectives(root)).toEqual([]);
+  });
+
+  it('replaces the last state of the same agent and source only, and keeps the history', async () => {
+    const save = (agent: string, text: string, source?: string) =>
+      saveState({ project: root, agent, text, source });
+    const first = await save('a', 'first');
+    const file = await save('a', 'a file', 'file:/x/state.md');
+    await save('b', 'of another agent');
+    const second = await save('a', 'second');
+    expect(second.replaced).toBe(first.id);
+    expect(file.replaced).toBeUndefined();
+    const texts = async (options: object) =>
+      (await listSavedStates(root, options)).map((state) => state.text);
+    expect(await texts({ agent: 'a' })).toEqual(['second', 'a file']);
+    expect(await texts({ agent: 'a', history: true })).toEqual(['second', 'a file', 'first']);
+    expect(await texts({})).toEqual(['second', 'of another agent', 'a file']);
+  });
+
+  it('never lets two callers without a name replace each other', async () => {
+    const one = await saveState({ project: root, text: 'one' });
+    const two = await saveState({ project: root, text: 'two' });
+    expect(one.notes[0]).toContain('CLEO_AGENT_ID');
+    expect(two.replaced).toBeUndefined();
+    expect(await listSavedStates(root)).toHaveLength(2);
+  });
+
+  it('puts each part into its own project and keeps what cannot go there', async () => {
+    const saved = await saveState({
+      project: root,
+      agent: 'lead',
+      text: 'whole',
+      parts: [
+        { project: other, task: 'T7', text: 'for two' },
+        { project: join(base, 'gone'), text: 'for nobody' },
+      ],
+    });
+    const [there, kept] = saved.parts ?? [];
+    expect(await readSavedState(other, there?.id ?? '')).toMatchObject({
+      agent: 'lead',
+      taskId: 'T7',
+      text: 'for two',
+    });
+    expect(kept).toMatchObject({ text: 'for nobody', error: expect.any(String) });
+    expect((await readSavedState(root, saved.id))?.parts).toEqual(saved.parts);
+    // The part does not take the place of what the agent saves there itself.
+    const own = await saveState({ project: other, agent: 'lead', text: 'own' });
+    expect(own.replaced).toBeUndefined();
+  });
+
+  it('writes no part into the pinned project when the environment names one', async () => {
+    vi.stubEnv('CLEO_ROOT', root);
+    const saved = await saveState({
+      project: root,
+      agent: 'lead',
+      text: 'whole',
+      parts: [{ project: other, text: 'for two' }],
+    });
+    expect(saved.parts?.[0]).toMatchObject({ text: 'for two', error: expect.any(String) });
+    expect(await listSavedStates(root)).toHaveLength(1);
+  });
+
+  it('masks a credential and says so', async () => {
+    const token = `ghp_${'a'.repeat(36)}`;
+    const saved = await saveState({ project: root, agent: 'a', text: `token ${token} in .env` });
+    expect(saved.notes).toEqual(['A credential in the text was masked.']);
+    expect((await readSavedState(root, saved.id))?.text).toBe('token [REDACTED] in .env');
+  });
+
+  it('refuses an empty text and a directory without a project', async () => {
+    await expect(saveState({ project: root, text: ' \n' })).rejects.toThrow('no text');
+    await expect(saveState({ project: base, text: 'x' })).rejects.toThrow();
+  });
+
+  it('is on disk when it answers, and leaves the store settings as they were', async () => {
+    const { native } = await bindTasksDomain(root);
+    const settings = () => [
+      native.prepare('PRAGMA synchronous').get(),
+      native.prepare('PRAGMA fullfsync').get(),
+    ];
+    const before = settings();
+    const saved = await saveState({ project: root, agent: 'a', text: 'kept' });
+    expect(settings()).toEqual(before);
+    // Another process sees it while this one never closed its store.
+    const script =
+      "const { DatabaseSync } = require('node:sqlite');" +
+      'const db = new DatabaseSync(process.argv[1], { readOnly: true });' +
+      "console.log(db.prepare('SELECT count(*) n FROM tasks_lead_records WHERE id = ?').get(process.argv[2]).n);";
+    const read = spawnSync(process.execPath, [
+      '-e',
+      script,
+      join(root, '.cleo', 'cleo.db'),
+      saved.id,
+    ]);
+    expect(read.stdout.toString().trim()).toBe('1');
+  });
+});
+
+describe('savedStateLinks', () => {
+  it('finds tasks, pull requests and runs, but no task of another project', () => {
+    expect(
+      savedStateLinks(
+        'T1 and two:T7, PR 5, (#6), https://github.com/a/b/pull/8, https://github.com/a/b/actions/runs/99 T1',
+      ),
+    ).toEqual({ tasks: ['T1'], prs: [5, 6, 8], runs: ['99'] });
+  });
+});
