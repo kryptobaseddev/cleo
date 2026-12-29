@@ -130,13 +130,13 @@ export interface SavedStateLine {
   read: string;
 }
 
-/** Saved states as `cleo resume` shows them, ahead of everything older. */
+/** Saved states as `cleo resume`, `cleo briefing` and a session start show them. */
 export interface ResumeSavedStates {
-  /** The newest state of the asking agent. `clipped` when only its start is shown. */
-  own?: Omit<SavedStateLine, 'source'> & { clipped?: true };
-  /** Newest first: other states of this agent, then those of every other agent. */
+  /** What the asking agent saved last, whole in `cleo resume`. `clipped`: only its start. */
+  own?: SavedStateLine & { clipped?: true };
+  /** Newest first: other texts of this agent, then, for the lead, those of every other agent. */
   others?: SavedStateLine[];
-  /** How many more there are, and the command that lists them. */
+  /** How many are not shown, and the command that lists them. */
   more?: { count: number; read: string };
 }
 

@@ -40,13 +40,17 @@ const STATES: readonly ResumeStateClass[] = [
   'proposed',
 ];
 
-/** The board or lead view with the saved states ahead of it (T16577). A read-only notice stays first. */
+/** What stays above the saved states: a read-only notice, and the goal (in the board's summary). */
+const ABOVE_SAVED_STATES = ['notice', 'goal', 'summary'];
+
+/** The board or lead view with the saved states ahead of it (T16577). */
 async function withSavedStates(projectRoot: string, view: object): Promise<object> {
   try {
     const { savedStatesForResume } = await import('@cleocode/core/sessions/save-state.js');
     const savedStates = await savedStatesForResume(projectRoot);
     if (!savedStates) return view;
-    return { ...('notice' in view && { notice: view.notice }), savedStates, ...view };
+    const above = Object.entries(view).filter(([key]) => ABOVE_SAVED_STATES.includes(key));
+    return { ...Object.fromEntries(above), savedStates, ...view };
   } catch (error) {
     // The rest of the board must still come, and it must not look as if nothing was saved.
     const { pushWarning } = await import('@cleocode/lafs/envelope');

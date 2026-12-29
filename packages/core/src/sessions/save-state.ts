@@ -36,6 +36,8 @@ import * as schema from '../store/tasks-schema.js';
 
 /** Kind of a record saved with `cleo save` or caught by a hook. */
 export const SAVED_STATE_KIND = 'state';
+/** Kind of a plan or memory file a harness keeps itself. It is a copy, never an agent's state. */
+export const MIRRORED_FILE_KIND = 'harness';
 /** Source of a state saved with the command. */
 export const SAVE_COMMAND_SOURCE = 'save';
 /** Name of an agent that could not be told. Its saves never replace each other. */
@@ -333,27 +335,46 @@ const RESUME_OWN_CHARS = 6000;
 /** Other states that `cleo resume` lists. */
 const RESUME_OTHERS = 12;
 
+/** Whether the caller holds the lead's seat. A helper in the lead's session has another name. */
+async function holdsLeadSeat(root: string, sessionId: string | null, name: string | undefined) {
+  if (!sessionId) return false;
+  const { leadSeatAgent, leadSeatSession } = await import('./role-guard.js');
+  if ((await leadSeatSession(root)) !== sessionId) return false;
+  const lead = await leadSeatAgent(root, sessionId);
+  return !lead || !name || lead === name;
+}
+
 /**
- * The saved states `cleo resume` starts with: the asking agent's newest whole or by its start,
- * then one line for every other one, so a lead also sees its helpers. A caller without a name or
- * a state of its own gets the lines alone.
+ * The saved states a new session starts with: the asking agent's own whole or by its start. The
+ * lead also gets one line for every other one, its helpers' included; any other caller gets lines
+ * for its own files only, and the count of the rest. Files a harness keeps itself are left out.
  *
  * @param project - Any directory of the project.
+ * @param options - `brief`: one line of the own state and the count of the rest. `agent`: who
+ *   asks, when it is not the caller of the command.
  * @returns The states, or undefined when nothing was ever saved.
  */
 export async function savedStatesForResume(
   project: string,
+  options: { brief?: boolean; agent?: string; sessionId?: string } = {},
 ): Promise<ResumeSavedStates | undefined> {
-  const all = await listSavedStates(project);
+  const root = getProjectRoot(project);
+  if (!existsSync(resolveDualScopeDbPath('project', root))) return undefined;
+  const all = (await listSavedStates(root)).filter((state) => state.kind !== MIRRORED_FILE_KIND);
   if (!all.length) return undefined;
-  const { agent, sessionId } = await author(getProjectRoot(project), {});
+  const { agent, sessionId } = await author(root, options);
   const mine = all.filter(
     (state) => state.agent !== UNNAMED_AGENT && [agent, sessionId].includes(state.agent),
   );
-  const own = mine.find((state) => state.source === SAVE_COMMAND_SOURCE);
-  const others = [...mine, ...all.filter((state) => !mine.includes(state))].filter(
-    (state) => state !== own,
-  );
+  const own = mine.find((state) => state.source === SAVE_COMMAND_SOURCE) ?? mine[0];
+  const name = agent === sessionId ? undefined : agent;
+  const seen = options.brief
+    ? []
+    : (await holdsLeadSeat(root, sessionId, name))
+      ? [...mine, ...all.filter((state) => !mine.includes(state))]
+      : mine;
+  const others = seen.filter((state) => state !== own).slice(0, RESUME_OTHERS);
+  const rest = all.length - others.length - (own ? 1 : 0);
   const line = (state: SavedState): SavedStateLine => ({
     agent: state.agent,
     ...(state.source !== SAVE_COMMAND_SOURCE && { source: state.source }),
@@ -366,17 +387,15 @@ export async function savedStatesForResume(
   return {
     ...(own && {
       own: {
-        agent: own.agent,
-        createdAt: own.createdAt,
-        text: clipped ? `${chars.slice(0, RESUME_OWN_CHARS).join('')}…` : own.text,
-        ...(clipped && { clipped }),
-        read: savedStateRead(own.id),
+        ...line(own),
+        ...(!options.brief && {
+          text: clipped ? `${chars.slice(0, RESUME_OWN_CHARS).join('')}…` : own.text,
+          ...(clipped && { clipped }),
+        }),
       },
     }),
-    ...(others.length && { others: others.slice(0, RESUME_OTHERS).map(line) }),
-    ...(others.length > RESUME_OTHERS && {
-      more: { count: others.length - RESUME_OTHERS, read: 'cleo save --list' },
-    }),
+    ...(others.length && { others: others.map(line) }),
+    ...(rest && { more: { count: rest, read: 'cleo save --list' } }),
   };
 }
 

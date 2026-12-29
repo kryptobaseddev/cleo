@@ -70,12 +70,18 @@ describe.skipIf(!existsSync(CLI))('cleo save', () => {
     expect(cleo(['save', '--list', '--history', '--agent', 'helper']).json.data.count).toBe(2);
   }, 120_000);
 
-  it('comes first in cleo resume', () => {
+  it('comes first in cleo resume, below the goal, and is named in briefing and session start', () => {
     const { id } = cleo(['save', 'next: release'], { agent: 'resumer' }).json.data;
     const { data } = cleo(['resume', '--no-prs', '--no-mbx'], { agent: 'resumer' }).json;
-    expect(Object.keys(data)[0]).toBe('savedStates');
+    const above = ['notice', 'goal', 'summary'];
+    expect(Object.keys(data).filter((key) => !above.includes(key))[0]).toBe('savedStates');
     expect(data.savedStates.own).toMatchObject({ text: 'next: release' });
     expect(data.savedStates.own.read).toContain(id);
+    for (const command of [['briefing'], ['session', 'start']])
+      expect(cleo(command, { agent: 'resumer' }).json.data.savedStates.own).toMatchObject({
+        text: 'next: release',
+        read: `cleo save --show ${id}`,
+      });
   }, 120_000);
 
   it('is there after a hard stop right behind the answer', async () => {

@@ -25,6 +25,13 @@ import {
   saveState,
 } from '../save-state.js';
 
+const seat = vi.hoisted<{ session?: string; agent: string | null }>(() => ({ agent: null }));
+vi.mock('../role-guard.js', async (original) => ({
+  ...(await original<typeof import('../role-guard.js')>()),
+  leadSeatSession: async () => seat.session,
+  leadSeatAgent: async () => seat.agent,
+}));
+
 const AT = '2026-01-01T00:00:00.000Z';
 let base: string;
 let root: string;
@@ -61,6 +68,8 @@ async function project(name: string, taskId: string): Promise<string> {
 }
 
 beforeEach(async () => {
+  seat.session = undefined;
+  seat.agent = null;
   for (const key of [
     'CLEO_ROOT',
     'CLEO_PROJECT_ROOT',
@@ -261,16 +270,21 @@ describe('saveState', () => {
 });
 
 describe('savedStatesForResume', () => {
-  it('starts with the newest state of the asking agent and lists all others by line', async () => {
+  const save = (agent: string, text: string, source?: string, kind?: string) =>
+    saveState({ project: root, agent, text, source, kind });
+
+  it('gives the lead its own state whole and one line for every other agent', async () => {
     expect(await savedStatesForResume(root)).toBeUndefined();
-    const save = (agent: string, text: string, source?: string) =>
-      saveState({ project: root, agent, text, source });
     await save('lead', 'old');
     const own = await save('lead', 'merge #12\nthen release');
     await save('helper', 'waits for CI\nand more');
-    await save('lead', 'from a file', 'file:/x/state.md');
+    await save('lead', 'from a file', 'file:/x/RESUME.md', 'resume');
+    // A memory file a harness keeps is newer, and still not the state.
+    await save('lead', 'remember', 'file:/x/MEMORY.md', 'harness');
     vi.stubEnv('CLEO_AGENT_ID', 'lead');
-    expect(await savedStatesForResume(root)).toEqual({
+    seat.session = 'ses_lead';
+    seat.agent = 'lead';
+    expect(await savedStatesForResume(root, { sessionId: 'ses_lead' })).toEqual({
       own: {
         agent: 'lead',
         createdAt: expect.any(String),
@@ -278,22 +292,39 @@ describe('savedStatesForResume', () => {
         read: own.read,
       },
       others: [
-        expect.objectContaining({ agent: 'lead', source: 'file:/x/state.md', text: 'from a file' }),
+        expect.objectContaining({ source: 'file:/x/RESUME.md', text: 'from a file' }),
         expect.objectContaining({ agent: 'helper', text: 'waits for CI…' }),
       ],
     });
-    vi.stubEnv('CLEO_AGENT_ID', 'somebody new');
-    const seen = await savedStatesForResume(root);
-    expect(seen?.own).toBeUndefined();
-    expect(seen?.others).toHaveLength(3);
+  });
+
+  it('gives any other caller its own state and only the count of the rest', async () => {
+    await save('lead', 'private to the lead');
+    await save('helper', 'waits for CI\nand more');
+    vi.stubEnv('CLEO_AGENT_ID', 'helper');
+    seat.session = 'ses_lead';
+    seat.agent = 'lead';
+    const more = { count: 1, read: 'cleo save --list' };
+    // Also in the session of the lead, which helpers of one program share.
+    for (const sessionId of ['ses_other', 'ses_lead'])
+      expect(await savedStatesForResume(root, { sessionId })).toEqual({
+        own: expect.objectContaining({ text: 'waits for CI\nand more' }),
+        more,
+      });
+    expect(await savedStatesForResume(root, { brief: true })).toEqual({
+      own: expect.objectContaining({ text: 'waits for CI…' }),
+      more,
+    });
+    expect(await savedStatesForResume(root, { agent: 'somebody new' })).toEqual({
+      more: { ...more, count: 2 },
+    });
   });
 
   it('names the command for what it does not show', async () => {
-    vi.stubEnv('CLEO_AGENT_ID', 'lead');
-    const long = await saveState({ project: root, text: 'x'.repeat(7000) });
-    for (let i = 0; i < 14; i++)
-      await saveState({ project: root, agent: `helper-${i}`, text: `state ${i}` });
-    const seen = await savedStatesForResume(root);
+    const long = await save('lead', 'x'.repeat(7000));
+    for (let i = 0; i < 14; i++) await save(`helper-${i}`, `state ${i}`);
+    seat.session = 'ses_lead';
+    const seen = await savedStatesForResume(root, { agent: 'lead', sessionId: 'ses_lead' });
     expect(seen?.own).toMatchObject({ clipped: true, read: long.read });
     expect(seen?.others).toHaveLength(12);
     expect(seen?.more).toEqual({ count: 2, read: 'cleo save --list' });
