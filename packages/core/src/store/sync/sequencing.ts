@@ -428,6 +428,8 @@ export interface UnsequencedTxn extends LocalTxn {
    * `via: 'repair'` too, and its actor tells it apart.
    */
   readonly journalOnly: boolean;
+  /** This replica gave a row that lost its uid another one; a rewind leaves that standing (T16251). */
+  readonly rekey: boolean;
   /** The frame's actor (`LedgerActor`), when it was JSON. */
   readonly actor: LedgerActor | null;
   readonly actorOp: string | null;
@@ -466,11 +468,17 @@ export function unsequencedLocalTxns(
 ): UnsequencedTxn[] {
   const txns = db
     .prepare(
-      `SELECT t.txn, t.frame, t.via, t.actor FROM _sync_txn t
+      `SELECT t.txn, t.frame, t.via, t.kind, t.actor FROM _sync_txn t
         WHERE t.state IN ('sealed', 'segmented') AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
         ORDER BY t.local_seq`,
     )
-    .all() as Array<{ txn: string; frame: string | null; via: string; actor: string | null }>;
+    .all() as Array<{
+    txn: string;
+    frame: string | null;
+    via: string;
+    kind: string;
+    actor: string | null;
+  }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
   // Every frame's undo position in one pass (T15148): `_sync_undo` has no
   // `txn_local` index, and a lookup per transaction scanned it each time.
@@ -501,6 +509,7 @@ export function unsequencedLocalTxns(
     return {
       ...local,
       journalOnly: isJournalVia(t.via) && t.actor !== FK_ORPHANS_ACTOR,
+      rekey: t.kind === 'rekey',
       actor,
       actorOp: actorOpOf(t.actor),
       ops: (ops.all(t.txn) as Array<{ body: string }>).map(({ body }) => {

@@ -234,10 +234,17 @@ export async function shared(...names: Array<keyof typeof IDS>): Promise<Device[
 /**
  * The device creates a child offline; returns its birth fingerprint. Each child
  * is born in its own second: the uid of a task's page node is made from its
- * number and that second, and a clash of both is not the case under test.
+ * number and that second. Give `at` to choose the instant, for a clash of both.
  */
-export async function addChild(d: Device, title: string, id = 'T002'): Promise<string> {
-  await new Promise((next) => setTimeout(next, 1005 - (Date.now() % 1000)));
+export async function addChild(
+  d: Device,
+  title: string,
+  id = 'T002',
+  at?: number,
+): Promise<string> {
+  if (at === undefined) {
+    await new Promise((next) => setTimeout(next, 1005 - (Date.now() % 1000)));
+  } else vi.useFakeTimers({ toFake: ['Date'], now: at });
   const made = await addTask(
     {
       title,
@@ -246,7 +253,7 @@ export async function addChild(d: Device, title: string, id = 'T002'): Promise<s
       acceptance: ['tests pass', `only ${title}`],
     },
     d.root,
-  );
+  ).finally(() => vi.useRealTimers());
   expect(made.task.id, 'the counters gave different numbers').toBe(id);
   return (
     d.db.prepare('SELECT birth_fp AS fp FROM tasks_tasks WHERE id = ?').get(id) as {
@@ -317,7 +324,11 @@ export function settled(
       [...titles].sort().flatMap((t) => [`${t}: tests pass`, `${t}: only ${t}`]),
     );
     expect(got.places.map((p) => p.title)).toEqual([...titles].sort());
-    expect(got.places.map((p) => p.ordinal).sort()).toEqual(titles.map((_, i) => i + 1));
+    // Each its own place. A place may stay empty: a criterion that lost its place
+    // twice goes above every place taken then (see criterion-place.test.ts).
+    const places = got.places.map((p) => Number(p.ordinal));
+    expect(new Set(places).size).toBe(titles.length);
+    expect(Math.min(...places)).toBe(1);
   }
 }
 

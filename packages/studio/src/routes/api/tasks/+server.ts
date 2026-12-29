@@ -100,6 +100,8 @@ export interface TaskRow {
   completed_at: string | null;
   verification_json: string | null;
   acceptance_json: string | null;
+  blocked_by?: Task['blockedBy'];
+  depends?: Task['depends'];
 }
 
 /** Envelope returned by GET /api/tasks. */
@@ -165,6 +167,8 @@ export function _toLegacyRow(task: Task): TaskRow {
     priority: task.priority,
     type: task.type ?? 'task',
     parent_id: task.parentId ?? null,
+    blocked_by: task.blockedBy,
+    depends: task.depends,
     pipeline_stage: task.pipelineStage ?? null,
     size: task.size ?? null,
     created_at: task.createdAt,
