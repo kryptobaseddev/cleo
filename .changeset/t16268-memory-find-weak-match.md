@@ -17,12 +17,15 @@ It compares words and nothing else, so it cannot tell three things:
 
 A reply without the mark is therefore no proof of an answer. A briefing is never told the question, so it does not change.
 
-`node scripts/bench/memory-evidence.mjs` measures this with sixty frozen questions about invented memories, half to tune on and half held out. Before the change, on the tuning half:
+`node scripts/bench/memory-evidence.mjs` measures this with sixty frozen questions about invented memories, half to tune on and half held out. The answers are the same before and after the change: no entry was lost or moved.
 
-| | `memory find` | briefing |
-| --- | --- | --- |
-| 14 questions with an answer: right entry shown | 9 | 7 |
-| of these, shown first | 8 | 1 |
-| 16 questions without an answer: hits shown all the same | 13 | 16 |
+| | `memory find`, tuning | `memory find`, held out | briefing, tuning | briefing, held out |
+| --- | --- | --- | --- | --- |
+| 14 questions with an answer: right entry shown | 9 | 9 | 7 | 6 |
+| of these, shown first | 8 | 8 | 1 | 1 |
+| 16 questions without an answer: hits shown all the same | 13 | 13 | 16 | 16 |
+| of these, marked as a weak match | 4 | 4 | never | never |
 
-The figures for each kind of question are in `scripts/bench/memory-evidence-baseline.json`. The limit of two thirds was chosen on the tuning half only, and the held-out half is not reported yet.
+The mark catches less than a third of the lists that support no answer, mostly for questions in the store's own vocabulary. Missing details, missing sources and lists with one linked hit are not marked. No list that held the right entry was marked. In the held-out half, two lists were marked where the store had the answer in other words and the list did not show it.
+
+The limit of two thirds was chosen on the tuning half. The held-out half was read once, after the rule was fixed, and the rule is not to be tuned further on these questions. The figures for each kind of question are in `scripts/bench/memory-evidence-baseline.json`.

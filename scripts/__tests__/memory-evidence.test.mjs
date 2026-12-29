@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { countWordsHeld, questionWords } from '../../packages/core/src/memory/brain-search.ts';
+import { countWordsHeld, questionWords } from '../../packages/core/src/memory/recall-ranking.ts';
 import { lineOf, readSet, summarize } from '../bench/memory-evidence.mjs';
 
 const coverage = (query, text) => {

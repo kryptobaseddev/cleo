@@ -270,3 +270,44 @@ interface WeighedHit {
 function byWeight(a: WeighedHit, b: WeighedHit): number {
   return b.weight - a.weight || b.hit.score - a.hit.score;
 }
+
+/** Exclude common question framing from partial suggestions only. */
+export function isQuestionFiller(word: string): boolean {
+  return /^(?:a|an|and|are|can|could|did|do|does|for|from|had|has|have|how|i|in|into|is|it|its|my|of|on|or|our|should|the|their|this|that|to|use|using|was|we|were|what|when|where|which|who|why|will|with|without|would|you|your)$/.test(
+    word,
+  );
+}
+
+const wordsOf = (text: string) =>
+  text.toLowerCase().match(/(?:[\p{L}\p{N}]|[\u0300-\u036f])+/gu) ?? [];
+
+/**
+ * A word as SQLite's unicode61 tokenizer indexes it by default: a Latin letter loses its
+ * one accent (é is e). Two accents (ế) stay, and so do й, ё and Greek accents.
+ */
+const foldWord = (word: string) =>
+  word.replace(/[\u0300-\u036f]/g, '').replace(/\P{ASCII}/gu, (letter) => {
+    const [base = '', ...marks] = letter.normalize('NFD');
+    return marks.length === 1 && /[a-z]/.test(base) ? base : letter;
+  });
+
+/**
+ * The words of a query that a text can be compared by (T16268): framing, words
+ * under three letters and the type name "lesson" say nothing about the subject.
+ * A regular plural loses its s, as a full-text search also accepts the singular.
+ * The accents stay, because an index folds the words that it is asked for itself.
+ */
+export function questionWords(query: string): string[] {
+  const words = wordsOf(query)
+    .filter((word) => word.length >= 3 && !/^lessons?$/.test(word) && !isQuestionFiller(word))
+    .map((word) =>
+      /^[a-z]{4,}s$/.test(word) && !/(ss|us|is|ies)$/.test(word) ? word.slice(0, -1) : word,
+    );
+  return [...new Set(words)];
+}
+
+/** How many of {@link questionWords} a text holds. As in the search, a word may go on. */
+export function countWordsHeld(words: readonly string[], text: string): number {
+  const held = wordsOf(text).map(foldWord);
+  return words.map(foldWord).filter((word) => held.some((other) => other.startsWith(word))).length;
+}

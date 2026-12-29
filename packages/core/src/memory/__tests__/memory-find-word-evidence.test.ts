@@ -10,8 +10,8 @@ import { join } from 'node:path';
 import type { SearchBrainCompactResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { countWordsHeld, questionWords } from '../brain-search.js';
 import { memoryFind, memoryObserve } from '../engine-compat.js';
+import { countWordsHeld, questionWords } from '../recall-ranking.js';
 
 let env: TestDbEnv;
 

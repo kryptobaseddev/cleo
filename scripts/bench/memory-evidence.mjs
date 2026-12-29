@@ -192,7 +192,7 @@ async function measure(project) {
   };
 
   const { memoryFind } = await load('memory/engine-compat');
-  const { countWordsHeld, questionWords } = await load('memory/brain-search');
+  const { countWordsHeld, questionWords } = await load('memory/recall-ranking');
   const { computeBriefingRecoverySection } = await load('sessions/briefing');
   const texts = new Map(set.entries.map((entry) => [entry.id, `${entry.title} ${bodyOf(entry)}`]));
   const coverageOf = (query, id) => {

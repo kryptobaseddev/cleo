@@ -56,12 +56,7 @@ import {
   searchBrainCompact,
   timelineBrain,
 } from './brain-retrieval.js';
-import {
-  countWordsHeld,
-  isMemoryQuestion,
-  isQuestionFiller,
-  questionWords,
-} from './brain-search.js';
+import { isMemoryQuestion } from './brain-search.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -92,6 +87,7 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
+import { countWordsHeld, isQuestionFiller, questionWords } from './recall-ranking.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
 import { applyPartialMatchPolicy } from './retrieval/search.js';
 import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
@@ -915,7 +911,8 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
  * its partial hits a weak match (T16268). On the tuning half of
  * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
  * more and the best of the unrelated ones 3/5. This lies between, so a question
- * of three words may miss one. Tune it on that half only.
+ * of three words may miss one. The held-out half has been read since: do not tune on
+ * these questions again.
  */
 const ANSWER_WORD_SHARE = 2 / 3;
 
