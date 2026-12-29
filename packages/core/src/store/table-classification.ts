@@ -2805,7 +2805,7 @@ export interface FileStateKeyRule {
  *   them a restore refuses its own intact guards, and a reopened store merges
  *   the frozen history over the current rows again (T16056).
  * - What the file remembers of rows that are gone (`gone-rows.ts`, T16505):
- *   `highest_deleted:<table>` in `brain_schema_meta` and `prune_cutoff:<table>`
+ *   `highest_deleted:<table>` in `brain_schema_meta` and `prune_cutoff:<table>:<replica>`
  *   in `_sync_meta`. Without them a restored store gives a deleted number out
  *   again and takes its pruned rows for rows it never had.
  *

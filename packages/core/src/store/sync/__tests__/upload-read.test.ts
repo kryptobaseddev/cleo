@@ -362,7 +362,7 @@ describe('what a row carries', () => {
     });
     expect(read().rows.map((r) => r.uid)).toEqual(expect.arrayContaining(['w-kept', 'w-3']));
 
-    // When the newest pruned row is not the uploader's, neither is the cutoff.
+    // When no pruned row is the uploader's, neither is the cutoff.
     for (const mine of [false, null]) {
       const theirs = read({ isMine: () => mine });
       expect(theirs.pages.flatMap((p) => p.items.cutoffs)).toEqual([]);
@@ -394,6 +394,22 @@ describe('what a row carries', () => {
     expect((await prune(30)).weightHistoryDeleted).toBe(1);
     seal();
     expect(cutoffs()).toEqual([cutoff]);
+
+    // Rows of two people pruned at once: each has their own cutoff (T16590).
+    write(event('w-5', 'ltp', daysAgo(45)) + event('w-6', 'ltp', daysAgo(45)));
+    seal();
+    const mine = clockOf('w-5');
+    writtenBy(cutoff.tbl, 'w-6', OTHER);
+    const theirs = encodeHlc({ phys: Date.now() + 1000, ctr: 0, replica: OTHER });
+    db.prepare('UPDATE _sync_row_meta SET hlc = ? WHERE uid = ?').run(theirs, 'w-6');
+    expect(mine > newest && theirs > mine).toBe(true);
+    expect((await prune(30)).weightHistoryDeleted).toBe(2);
+    seal();
+    expect(cutoffs()).toEqual([{ ...cutoff, cutoffHlc: mine }]);
+    expect(JSON.stringify(read().pages)).not.toContain(OTHER);
+    expect(read().leftOut.brain_weight_history).toEqual({ 'other-person': 1 });
+    const other = read({ isMine: (r) => r === OTHER });
+    expect(other.pages.flatMap((p) => p.items.cutoffs)).toEqual([{ ...cutoff, cutoffHlc: theirs }]);
   });
 
   it('gives the highest number, also of a task that is gone', () => {
