@@ -25,7 +25,7 @@ import {
   NEXUS_PRESENCE_FRESH_SECONDS,
 } from '@cleocode/contracts/nexus-cloud.js';
 import { emitNexusResult, failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
-import { confirmSignedOut } from './signed-out-cli.js';
+import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
 /** Parsed citty args. */
@@ -390,6 +390,7 @@ export async function runCloudDevices(args: Args): Promise<void> {
         const accepted = await acceptSignedOutDevices({
           apiUrl: nexusApiUrlArg(args),
           confirm: confirmSignedOut(false) ?? confirmSignedOut(true),
+          onCheck: tellSignedOutCheck,
         });
         process.stderr.write(
           accepted.length === 0

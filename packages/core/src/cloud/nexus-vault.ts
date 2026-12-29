@@ -3564,6 +3564,8 @@ export interface NexusVaultRestoreOptions extends NexusVaultCommandOptions {
   into?: string;
   /** Asks whether to accept history written by a signed-out device; without it such a restore is refused (T16325). */
   confirmSignedOut?: ConfirmSignedOutHistory;
+  /** Hears how many streams are checked before that question. */
+  onSignedOutCheck?: (streams: number) => void;
   /** Called after a project restore to attach this store (defaults to `linkProjectToNexus`). */
   relink?: (projectRoot: string) => Promise<string[]>;
 }
@@ -3994,6 +3996,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
     await acceptSignedOutHistory(conn, key, {
       ...opts,
       confirm: opts.confirmSignedOut,
+      onCheck: opts.onSignedOutCheck,
       streamId: t.streamId,
     });
     // From here on only recorded trust counts: a pending key is never used to restore.
@@ -4961,7 +4964,17 @@ export async function restoreNexusVault(
 ): Promise<CloudRestoreResult> {
   const result = await mapped(() => restoreNexusVaultImpl(opts));
   if (opts.mode !== 'restore' || result.status !== 'restored') return result;
-  const { mode, checkpointId, force, projectId, into, relink, confirmSignedOut, ...vault } = opts;
+  const {
+    mode,
+    checkpointId,
+    force,
+    projectId,
+    into,
+    relink,
+    confirmSignedOut,
+    onSignedOutCheck,
+    ...vault
+  } = opts;
   const sync = await turnSyncOnAfterJoin(vault, result);
   const joined = { ...result, warnings: [...result.warnings, ...sync.warnings] };
   const behind = result.warnings.some((w) => w.code === W_JOURNAL_UNREAD);

@@ -625,6 +625,20 @@ class FakeNexus {
       case '/api/auth/sign-out':
         this.sessions.delete(auth);
         return json(200, { success: true });
+      case '/v1/account/me': {
+        const home = this.streams.get(HOME_STREAM);
+        return this.ok({
+          user: { id: USER, email: 'dev@example.test', name: 'Dev' },
+          organizations: [],
+          homeStream: home
+            ? {
+                streamId: HOME_STREAM,
+                headSeq: home.headSeq,
+                headCheckpointId: home.headCheckpointId,
+              }
+            : null,
+        });
+      }
       case '/v1/whoami': {
         const device = [...this.devices.values()].find((d) => d.token === auth);
         if (!this.sessions.has(auth) && !device) return null;
@@ -9315,6 +9329,40 @@ describe('history of a signed-out device (T16325)', () => {
     );
     expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
     expect(err.message).toContain('invalid signature');
+    expect(account()).toEqual(before);
+  });
+
+  it.each([
+    ['its key', /\/projects\/[^/]+\/keys$/, 404, 'could not be read'],
+    ['its snapshot list', /\/checkpoints$/, 404, 'did not find it'],
+    ['its newest snapshot', /\/checkpoints$/, { checkpoints: [] }, 'newest snapshot'],
+    ['its newest changes', /\/segments$/, { segments: [] }, 'newest changes'],
+  ] as const)('a server that leaves out %s gets no record: pins only narrow', async (_, route, answer, says) => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await tail(a, lastSeq(a) + 1);
+    signOut(a);
+    const hiding: FetchLike = async (input, init) => {
+      const url = new URL(input);
+      const real = await fake.fetch(input, init);
+      if ((init?.method ?? 'GET') !== 'GET' || !route.test(url.pathname)) return real;
+      if (!decodeURIComponent(url.pathname).includes(REMOTE_PROJECT)) return real;
+      if (answer === 404) {
+        const error = { code: 'E_NOT_FOUND', message: 'not found', requestId: 'r' };
+        return Response.json({ success: false, error }, { status: 404 });
+      }
+      const body = (await real.json()) as { data: Record<string, unknown> };
+      const nextAfter = Number(url.searchParams.get('after'));
+      return Response.json({ ...body, data: { ...body.data, nextAfter, ...answer } });
+    };
+    const before = account();
+    const confirm = () => Promise.reject(new Error('asked'));
+    const err = await failure(
+      on(b, () => acceptSignedOutDevices({ ...vopts(b), fetch: hiding, confirm })),
+    );
+    expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(err.message).toContain(says);
+    expect(err.message).toContain('nothing was changed');
     expect(account()).toEqual(before);
   });
 

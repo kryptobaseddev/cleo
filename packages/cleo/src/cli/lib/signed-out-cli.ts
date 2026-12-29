@@ -14,7 +14,17 @@ import { ReadlineWizardIO } from './readline-wizard-io.js';
 import { terminalSafe } from './terminal-safe.js';
 
 const line = (d: SignedOutHistory) =>
-  `  ${terminalSafe(d.name ?? 'a device without a name')} (${d.deviceId}), last seen ${d.lastSeenAt ?? 'unknown'}, wrote to ${d.streams.length} store(s)`;
+  `  ${terminalSafe(d.name ?? 'a device without a name')} (${d.deviceId}), last seen ${d.lastSeenAt ?? 'unknown'}, wrote to ${d.streams.length} store(s)` +
+  (d.refusedSnapshots > 0
+    ? `; ${d.refusedSnapshots} snapshot(s) in its name do not verify and stay refused`
+    : '');
+
+/** Reading every store to its end can take a while, so say what is going on. */
+export function tellSignedOutCheck(streams: number): void {
+  process.stderr.write(
+    `Checking what signed-out devices wrote, in ${streams} store(s). This can take a while.\n`,
+  );
+}
 
 /** What the person reads before the yes. */
 export function signedOutQuestion(found: readonly SignedOutHistory[]): string {

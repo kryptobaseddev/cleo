@@ -15,6 +15,7 @@
 
 import type { Checkpoint, RevocationPins } from '@cleocode/contracts/cloud';
 import { ListCheckpointsResult } from '@cleocode/contracts/cloud';
+import { nexusProjectKeysSchema } from '@cleocode/contracts/nexus-vault.js';
 import { z } from 'zod';
 import { cursorFromCheckpoint, initialPullCursor, Journal, revocationPins } from './journal.js';
 import { createDeviceRevocation, signerKeys, type TrustedSigners } from './keys.js';
@@ -43,15 +44,25 @@ export interface SignedOutHistory {
   readonly lastSeenAt: string | null;
   /** Streams (the home store and projects) it wrote to. */
   readonly streams: readonly string[];
+  /** Snapshots in its name that do not verify; they stay refused, also after a yes. */
+  readonly refusedSnapshots: number;
 }
 
 /** Asks the person whether to accept the history; resolves `true` only on a yes. */
 export type ConfirmSignedOutHistory = (found: readonly SignedOutHistory[]) => Promise<boolean>;
 
+/** What the server's own listing says a stream holds. */
+interface StreamHead {
+  readonly headSeq: number;
+  readonly headCheckpointId: string | null;
+}
+
 interface VerifiedStream {
   readonly streamId: string;
   readonly cursor: ReturnType<typeof initialPullCursor>;
   readonly checkpoints: readonly Checkpoint[];
+  /** Listed checkpoints that do not verify. */
+  readonly refused: readonly Checkpoint[];
 }
 
 /** The certified keys without a record: revoked, or replaced by a newer key of the same device. */
@@ -66,12 +77,16 @@ function pendingKeys(signers: TrustedSigners): { deviceId: string; publicKey: Ui
 /** Whether `signers`, read with `includePending`, holds a key whose history nobody accepted yet. */
 export const hasPendingKeys = (signers: TrustedSigners): boolean => pendingKeys(signers).length > 0;
 
-/** Verify a stream from its newest trusted checkpoint to its head. Throws when any part does not verify. */
+/**
+ * Verify a stream from its newest trusted checkpoint to its head. Throws when any part does not verify, or
+ * when the server shows less than `head`: a 404 or a cut answer is not an empty stream.
+ */
 async function verifyStream(
   conn: NexusVaultConnection,
   streamId: string,
   key: Buffer,
   signers: TrustedSigners,
+  head: StreamHead,
 ): Promise<VerifiedStream> {
   const journal = new Journal({
     http: conn.http,
@@ -87,27 +102,38 @@ async function verifyStream(
     `/v1/streams/${encodeURIComponent(streamId)}/checkpoints`,
     ListCheckpointsResult,
   );
+  if (listed === null && (head.headSeq > 0 || head.headCheckpointId !== null))
+    throw new Error('Cleo Nexus did not find it, although it lists data there');
+  const all = listed?.checkpoints ?? [];
+  if (
+    head.headCheckpointId !== null &&
+    !all.some((cp) => cp.checkpointId === head.headCheckpointId)
+  )
+    throw new Error('Cleo Nexus left out its newest snapshot');
   // A checkpoint that does not verify is worth nothing to anyone; the walk to the head below decides.
-  const checkpoints = (listed?.checkpoints ?? []).filter((cp) => {
+  const verifies = (cp: Checkpoint) => {
     try {
       journal.verifyCheckpoint(cp, signers);
       return true;
     } catch {
       return false;
     }
-  });
+  };
+  const checkpoints = all.filter(verifies);
+  const refused = all.filter((cp) => !checkpoints.includes(cp));
   const newest = checkpoints.reduce<Checkpoint | null>(
     (best, cp) => (best === null || cp.coversSeq > best.coversSeq ? cp : best),
     null,
   );
   let cursor = newest ? cursorFromCheckpoint(newest) : initialPullCursor();
-  // A stream nobody wrote to yet has no checkpoint and no segments; the first page says so.
-  if (listed === null) return { streamId, cursor, checkpoints };
+  // The listing says nobody wrote here yet.
+  if (listed === null) return { streamId, cursor, checkpoints, refused };
   for (;;) {
     const page = await journal.pull(cursor, signers);
     cursor = page.cursor;
-    if (page.segments.length === 0 || cursor.after >= page.head)
-      return { streamId, cursor, checkpoints };
+    if (cursor.after >= Math.max(page.head, head.headSeq))
+      return { streamId, cursor, checkpoints, refused };
+    if (page.segments.length === 0) throw new Error('Cleo Nexus left out its newest changes');
   }
 }
 
@@ -120,6 +146,15 @@ const whoamiPolicySchema = z.looseObject({
     .nullish(),
 });
 
+/** The part of `GET /v1/account/me` that says what the home stream holds; null while there is none. */
+const homeHeadSchema = z.looseObject({
+  homeStream: z
+    .looseObject({ headSeq: z.number(), headCheckpointId: z.string().nullable() })
+    .nullable(),
+});
+
+const NOTHING_YET: StreamHead = { headSeq: 0, headCheckpointId: null };
+
 const refusal = (message: string, fix: string) =>
   new NexusAccountError('E_NEXUS_SIGNED_OUT_HISTORY', message, fix);
 
@@ -128,7 +163,7 @@ async function accountStreams(
   conn: NexusVaultConnection,
   masterKey: Buffer,
   opts: NexusVaultOptions,
-): Promise<{ streamId: string; key: Buffer }[]> {
+): Promise<{ streamId: string; key: Buffer; head: StreamHead }[]> {
   // A device held to some projects does not see the others, and its pins would lock them out.
   const { device } = await conn.call('GET', '/v1/whoami', whoamiPolicySchema);
   if (device?.policy?.projectIds) {
@@ -145,11 +180,37 @@ async function accountStreams(
       'run the command again; if it stays like this, report it',
     );
   }
-  const streams = [{ streamId: homeStream(conn.userId), key: nexusHomeDataKey(masterKey) }];
-  for (const { projectId } of listed.projects) {
+  const home = await conn.call('GET', '/v1/account/me', homeHeadSchema);
+  const streams = [
+    {
+      streamId: homeStream(conn.userId),
+      key: nexusHomeDataKey(masterKey),
+      head: home.homeStream ?? NOTHING_YET,
+    },
+  ];
+  for (const { projectId, headSeq, headCheckpointId } of listed.projects) {
     const key = await nexusProjectDataKey(conn, masterKey, projectId, false);
-    // Without a key of this account no device of this account ever wrote there.
-    if (key !== null) streams.push({ streamId: projectStream(projectId), key });
+    if (key !== null) {
+      if (headSeq === undefined || headCheckpointId === undefined) {
+        throw refusal(
+          `Cleo Nexus does not say what project ${projectId} holds, so its history cannot be checked to the end; nothing was changed`,
+          'run the command again; if it stays like this, report it',
+        );
+      }
+      const head = { headSeq: headSeq ?? 0, headCheckpointId };
+      streams.push({ streamId: projectStream(projectId), key, head });
+      continue;
+    }
+    // Without a key of this account no device of this account ever wrote there. The server must say so
+    // itself: a 404 is no answer, and a key that shows up now was missed before.
+    const path = `/v1/projects/${encodeURIComponent(projectId)}/keys`;
+    const said = await conn.call('GET', path, nexusProjectKeysSchema).catch(() => null);
+    if (said?.keys.length !== 0) {
+      throw refusal(
+        `the key of project ${projectId} could not be read; nothing was changed`,
+        'run the command again; if it stays like this, report it',
+      );
+    }
   }
   return streams;
 }
@@ -163,7 +224,8 @@ async function accountStreams(
  *
  * @param conn - A vault connection.
  * @param account - The account key, read with `includePending`. Its signers never leave this function's checks.
- * @param opts - `confirm` asks the person; without it nothing is accepted. `streamId` limits the question
+ * @param opts - `confirm` asks the person; without it nothing is accepted. `onCheck` hears how many streams
+ *   are read before that, which can take a while. `streamId` limits the question
  *   to devices that wrote to that stream (the pins still cover every stream).
  * @returns The devices whose history was accepted; empty when there was nothing to accept.
  * @throws {NexusAccountError} `E_NEXUS_SIGNED_OUT_HISTORY` when nobody could be asked, the answer was no,
@@ -172,17 +234,22 @@ async function accountStreams(
 export async function acceptSignedOutHistory(
   conn: NexusVaultConnection,
   account: NexusAccountKey,
-  opts: NexusVaultOptions & { confirm?: ConfirmSignedOutHistory; streamId?: string } = {},
+  opts: NexusVaultOptions & {
+    confirm?: ConfirmSignedOutHistory;
+    onCheck?: (streams: number) => void;
+    streamId?: string;
+  } = {},
 ): Promise<readonly SignedOutHistory[]> {
-  const { confirm, streamId: only, ...cloud } = opts;
+  const { confirm, onCheck, streamId: only, ...cloud } = opts;
   const pending = pendingKeys(account.signers);
   if (pending.length === 0) return [];
 
   const streams = await accountStreams(conn, account.masterKey, cloud);
+  onCheck?.(streams.length);
   const verified: VerifiedStream[] = [];
-  for (const { streamId, key } of streams) {
+  for (const { streamId, key, head } of streams) {
     try {
-      verified.push(await verifyStream(conn, streamId, key, account.signers));
+      verified.push(await verifyStream(conn, streamId, key, account.signers, head));
     } catch (err) {
       throw refusal(
         `the history of a signed-out device could not be checked in ${streamId}: ${err instanceof Error ? err.message : String(err)}; nothing was changed`,
@@ -217,6 +284,8 @@ export async function acceptSignedOutHistory(
     name: devices.get(deviceId)?.name ?? null,
     lastSeenAt: devices.get(deviceId)?.lastSeenAt ?? null,
     streams: streamsOf(deviceId),
+    refusedSnapshots: verified.flatMap((s) => s.refused).filter((cp) => cp.deviceId === deviceId)
+      .length,
   }));
   const names = found.map((d) => d.name ?? d.deviceId).join(', ');
   if (confirm === undefined) {
@@ -247,7 +316,10 @@ export async function acceptSignedOutHistory(
  * @returns The devices whose history was accepted.
  */
 export async function acceptSignedOutDevices(
-  opts: NexusVaultOptions & { confirm?: ConfirmSignedOutHistory } = {},
+  opts: NexusVaultOptions & {
+    confirm?: ConfirmSignedOutHistory;
+    onCheck?: (streams: number) => void;
+  } = {},
 ): Promise<readonly SignedOutHistory[]> {
   const conn = await connectNexusVault(opts);
   const account = await unlockNexusAccountKey(conn, { readOnly: true, includePending: true });
