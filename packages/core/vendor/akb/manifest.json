@@ -10,10 +10,10 @@
     "commit": "138fe9de8adb9c5d5a82d7adba87e3d97681e63f"
   },
   "engine-file.mjs": {
-    "version": "0.14.0",
-    "tarball": "https://registry.npmjs.org/@cleocode/akb-core/-/akb-core-0.14.0.tgz",
-    "sha256": "d1cb4e4a03d5cca8407bd0277fa74e6cc5128096a04823e27dec4d8faeeadb40",
-    "commit": "07144707c6516627f2ae08195bbad41c74893dee",
+    "version": "0.15.1",
+    "tarball": "https://registry.npmjs.org/@cleocode/akb-core/-/akb-core-0.15.1.tgz",
+    "sha256": "3ce108c469058d5ea4ff07d1b38ce8f5ef6a1fefba981d52d7a4b20ba8ff64a9",
+    "commit": "06b6b5661dccbf1a20fa4f3f43e93a113d38c898",
     "pin": "packages/core/src/memory/pilot/akb-engine.ts"
   }
 }
