@@ -1305,7 +1305,7 @@ async function updateWorkerSpawn(
 
 /** Line of a worker's start text that names the command. Only a worker with a record gets it. */
 export const WORKER_RESULT_LINE =
-  '**Store your result:** last, before you end, run `cleo orchestrate worker-exit --report "<Return Format Contract block>"` once, also when partial or blocked.';
+  '**Store your result:** as your very last step, when you will do no more work, run `cleo orchestrate worker-exit --report "<Return Format Contract block>"` once, also when partial or blocked. The first report is final: nothing you do after it is recorded.';
 
 /** What {@link saveWorkerResult} did. */
 export type SaveWorkerResultOutcome =
