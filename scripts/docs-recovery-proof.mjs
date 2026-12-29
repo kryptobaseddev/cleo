@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { hash } from 'node:crypto';
 import {
   cpSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,6 +12,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -61,7 +63,86 @@ function invoke(env, ...args) {
   return reply.data;
 }
 
-// Every worker opens a distinct home and an SDK read snapshot. No raw store paths or SQL.
+// Independent list: a backup that omits a source must not also remove it from this check.
+const logs = [
+  'docs-versioning.jsonl',
+  'docs-audit.jsonl',
+  'docs-publications-prune.jsonl',
+  'docs-doctor-repairs.jsonl',
+  'docs-new-because.jsonl',
+];
+
+function historyEvidence(dir, verifyBody) {
+  const history = {};
+  for (const name of logs) {
+    const path = join(dir, 'audit', name);
+    if (!lstatSync(path, { throwIfNoEntry: false })) {
+      history[name] = null;
+      continue;
+    }
+    const bytes = readFileSync(path);
+    const lines = bytes.toString('utf8').split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    history[name] = { lines: lines.length, sha256: digest(bytes) };
+    if (name === logs[0] || name === logs[1]) {
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const entry = JSON.parse(line);
+        for (const event of [entry, ...(entry.revisions ?? [])]) {
+          for (const sha of [event.sha256, event.previousSha256]) {
+            if (sha != null) verifyBody(sha);
+          }
+        }
+      }
+    }
+  }
+  const files = [];
+  const walk = (path, prefix) => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      const label = prefix + entry.name;
+      if (entry.isDirectory()) walk(child, label + '/');
+      else {
+        check(entry.isFile(), 'Unexpected history entry');
+        const bytes = readFileSync(child);
+        const sha = digest(bytes);
+        if (/^[a-f0-9]{64}$/.test(entry.name)) check(sha === entry.name, 'Damaged undo body');
+        files.push([label, bytes.length, sha]);
+      }
+    }
+  };
+  const undo = join(dir, 'modernize');
+  if (lstatSync(undo, { throwIfNoEntry: false })) walk(undo, '');
+  history.modernize = summarize(files);
+  return history;
+}
+
+async function manifestEvidence(dir, verifyBody) {
+  const path = join(dir, 'blobs', 'manifest.db');
+  if (!lstatSync(path, { throwIfNoEntry: false })) return null;
+  const { openCleoDbSnapshot } = await load('store/open-cleo-db');
+  const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+  try {
+    const rows = snapshot.db.prepare('SELECT * FROM blob_attachments').all();
+    for (const row of rows) verifyBody(row.hash, row.size);
+    return summarize(rows);
+  } finally {
+    snapshot.close();
+  }
+}
+
+async function fixtureBlobs(env, callback) {
+  const { CleoBlobStore } = await load('store/llmtxt-blob-adapter');
+  const store = new CleoBlobStore({ projectRoot: env.CLEO_ROOT });
+  await store.open();
+  try {
+    await callback(store);
+  } finally {
+    await store.close();
+  }
+}
+
+// Each worker opens an independent SDK read snapshot in its own home.
 async function evidence(env) {
   progress = 'open evidence snapshot';
   const { getDbPath } = await load('store/sqlite');
@@ -91,6 +172,17 @@ async function evidence(env) {
     const heads = new Set();
     const parents = [];
     const missingBodies = new Set();
+    const verifyBody = (sha, size) => {
+      if (!verified.has(sha) && !missingBodies.has(sha)) {
+        const bytes =
+          typeof sha === 'string' &&
+          /^[a-f0-9]{64}$/.test(sha) &&
+          readVerifiedBlobBytes(env.CLEO_DIR, sha);
+        if (!bytes || digest(bytes) !== sha) missingBodies.add(sha);
+        else verified.set(sha, bytes.length);
+      }
+      if (size !== undefined && verified.get(sha) !== size) missingBodies.add(sha);
+    };
     const names = new Set();
     const registrySlugs = new Set();
     let invalidHeads = 0;
@@ -132,11 +224,7 @@ async function evidence(env) {
                 ? row.contentHash
                 : null;
           if (name === 'docsAttachments' && row.slug) registrySlugs.add(row.slug);
-          if (sha !== null && !verified.has(sha) && !missingBodies.has(sha)) {
-            const bytes = /^[a-f0-9]{64}$/.test(sha) && readVerifiedBlobBytes(env.CLEO_DIR, sha);
-            if (!bytes || digest(bytes) !== sha) missingBodies.add(sha);
-            else verified.set(sha, bytes.length);
-          }
+          if (sha !== null) verifyBody(sha);
           if (name === 'conduitAttachments') {
             names.add(row.slug);
             if (!row.uid || identities.has(row.uid)) invalidHeads++;
@@ -170,6 +258,10 @@ async function evidence(env) {
       }
       result[name] = { count: hashes.length, sha256: digest(JSON.stringify(hashes.sort())) };
     }
+    progress = 'verify external blob manifest and bodies';
+    result.blobManifest = await manifestEvidence(env.CLEO_DIR, verifyBody);
+    progress = 'verify pre-adoption histories and undo files';
+    result.history = historyEvidence(env.CLEO_DIR, verifyBody);
     progress = 'verify all document heads, references and bodies';
     for (const [version, doc] of parents) if (versions.get(version) !== doc) brokenReferences++;
     const missingHeads =
@@ -257,7 +349,25 @@ async function seed(env) {
   } finally {
     closeDb();
   }
-  return [guide, revision, page, previous].map((body) => [digest(body), Buffer.byteLength(body)]);
+  const extra = 'Only in the external blob manifest.\n';
+  await fixtureBlobs(env, async (store) => {
+    const entry = await store.attach('T100', 'orphaned-guide', Buffer.from(extra), 'text/markdown');
+    assert.equal(entry.sha256, digest(extra));
+  });
+  const original = 'Earlier text kept only for undo.\r\n';
+  const undo = join(env.CLEO_DIR, 'modernize');
+  mkdirSync(join(undo, 'run'), { recursive: true });
+  writeFileSync(join(undo, 'run', digest(original)), original, { flag: 'wx' });
+  writeFileSync(join(undo, 'run.ops.jsonl'), JSON.stringify({ body: digest(original) }) + '\n', {
+    flag: 'wx',
+  });
+  writeFileSync(join(undo, 'run.json'), '{}', { flag: 'wx' });
+  for (const name of logs.slice(2))
+    writeFileSync(join(env.CLEO_DIR, 'audit', name), '{}\n', { flag: 'wx' });
+  return [guide, revision, page, previous, extra].map((body) => [
+    digest(body),
+    Buffer.byteLength(body),
+  ]);
 }
 
 // Do not follow links from a restored tree into the machine's other projects.
@@ -267,6 +377,57 @@ function rejectLinks(dir) {
     check(entry.isDirectory() || entry.isFile(), 'Unexpected link or special file');
     if (entry.isDirectory()) rejectLinks(join(dir, entry.name));
   }
+}
+
+// Synthetic only. Pair two destination pools on the same project, keeping its database fixed.
+function backupCost(env, root) {
+  const undo = join(env.CLEO_DIR, 'modernize');
+  for (let i = 0; i < 586; i++) {
+    const body = ('Previous document ' + i + '\n').padEnd(4096, '.');
+    writeFileSync(join(undo, 'run', digest(body)), body, { flag: 'wx' });
+  }
+  const history = [undo, ...logs.map((name) => join(env.CLEO_DIR, 'audit', name))];
+  const size = (path) => {
+    const info = statSync(path, { throwIfNoEntry: false });
+    if (!info) return 0;
+    return info.isDirectory()
+      ? readdirSync(path).reduce((n, name) => n + size(join(path, name)), 0)
+      : info.size;
+  };
+  const measure = (label) => {
+    const dest = join(root, label);
+    const before = size(dest);
+    const start = performance.now();
+    const backup = invoke(env, 'backup', 'add', '--destination', join(dest, 'sqlite'));
+    const elapsedMs = Math.round(performance.now() - start);
+    assert(backup.files.includes('cleo.db') && !backup.captureErrors?.length);
+    const sidecar = JSON.parse(
+      readFileSync(join(dest, 'sqlite', 'docs-bytes.json.' + backup.backupId), 'utf8'),
+    );
+    const n = sidecar.files.filter(
+      (file) => file.path.startsWith('modernize/') || file.path.startsWith('audit/'),
+    ).length;
+    assert.equal(n, label === 'with-history' ? 594 : 0);
+    return { elapsedMs, addedBytes: size(dest) - before };
+  };
+  const without = () => {
+    for (const path of history) renameSync(path, join(root, path.split('/').at(-1)));
+    try {
+      return measure('baseline');
+    } finally {
+      for (const path of history) renameSync(join(root, path.split('/').at(-1)), path);
+    }
+  };
+  const withHistory = () => measure('with-history');
+  const cold = { baseline: without(), history: withHistory() };
+  const warm = [
+    { history: withHistory(), baseline: without() },
+    { baseline: without(), history: withHistory() },
+  ];
+  const sourceBytes = history.reduce((sum, path) => sum + size(path), 0);
+  process.stdout.write(
+    'Synthetic Docs backup cost ' + JSON.stringify({ sourceBytes, cold, warm }) + '\n',
+  );
 }
 
 async function run(action, root, media, receipt) {
@@ -294,6 +455,10 @@ async function run(action, root, media, receipt) {
         version.localeCompare('2026.12.25', 'en', { numeric: true }) >= 0,
       'Unreleased or old CLI',
     );
+  if (synthetic && action === 'cost') {
+    await seed(env);
+    return backupCost(env, root);
+  }
   const projectFile = join(env.CLEO_DIR, 'project-info.json');
   let manifest;
   if (action === 'capture') {
@@ -301,6 +466,9 @@ async function run(action, root, media, receipt) {
     const source = await evidence(env);
     if (expected) {
       assert.deepEqual(source.bodies, summarize(expected));
+      assert(source.blobManifest.count > 0);
+      assert.equal(source.history.modernize.count, 3);
+      for (const name of logs) assert(source.history[name].lines > 0);
       assert.equal(source.conduitAttachmentVersions.count, 4);
       assert.equal(source.conduitDocHeads.count, 3);
       assert.equal(source.conduitAttachmentApprovals.count, 1);
@@ -374,6 +542,11 @@ async function run(action, root, media, receipt) {
       restored.restored && !restored.partial && restored.docsBytes?.complete,
       'Partial restore',
     );
+    if (source.history[logs[1]])
+      check(
+        restored.docsBytes.auditNotice?.includes('not been verified'),
+        'Missing audit signature notice',
+      );
     if (synthetic && action === 'bad-row') {
       const { recordPublication } = await load('docs/docs-ops');
       const { closeDb } = await load('store/sqlite');
@@ -399,6 +572,26 @@ async function run(action, root, media, receipt) {
     }
     assert.equal(digest(readFileSync(projectFile)), project);
     compareEvidence(actual, source);
+    if (synthetic && action === 'first') {
+      for (const name of logs.slice(0, 2)) {
+        const file = join(env.CLEO_DIR, 'audit', name);
+        renameSync(file, file + '.held');
+        const missing = historyEvidence(env.CLEO_DIR, () => {});
+        assert.equal(missing[name], null);
+        assert.throws(() => compareEvidence({ ...actual, history: missing }, source), {
+          code: 'ERR_ASSERTION',
+        });
+        renameSync(file + '.held', file);
+      }
+      await fixtureBlobs(env, async (store) => {
+        assert(await store.get('T100', 'orphaned-guide'));
+        await store.detach('T100', 'orphaned-guide');
+      });
+      const changed = await manifestEvidence(env.CLEO_DIR, () => {});
+      assert.throws(() => compareEvidence({ ...actual, blobManifest: changed }, source), {
+        code: 'ERR_ASSERTION',
+      });
+    }
     if (synthetic) {
       const content = invoke(env, 'docs', 'fetch', 'field-guide').content;
       assert.match(content, /Humidity stays below 86%/);
@@ -429,7 +622,7 @@ if (mode === '--fixture') {
   const media = join(dir, 'media');
   const receipt = join(dir, 'receipt.json');
   try {
-    for (const step of ['capture', 'first', 'offline', 'negative', 'bad-body', 'bad-row']) {
+    for (const step of ['capture', 'first', 'offline', 'negative', 'bad-body', 'bad-row', 'cost']) {
       const root = join(dir, step);
       const test = spawnSync(
         process.execPath,
