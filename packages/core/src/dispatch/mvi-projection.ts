@@ -1032,7 +1032,7 @@ function fitResumeCore(
     for (const key of ['roots', 'index', 'source', 'projectRoot', 'file', 'sha256'])
       Reflect.deleteProperty(anchors, key);
   }
-  for (const key of ['knowledgeCoverage', 'worktreeRecovery', 'unownedClaims'])
+  for (const key of ['knowledgeCoverage', 'sessionNotes', 'worktreeRecovery', 'unownedClaims'])
     if (over()) Reflect.deleteProperty(data, key);
   // The lastSession section command in _withheldFetch reads the rest.
   const last = data['lastSession'];
@@ -1225,6 +1225,8 @@ function projectHandoffRead(root: Record<string, unknown>) {
 /** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
 function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
   if (isRecord(root['worktreeRecovery'])) paths.push('/worktreeRecovery');
+  // Bounded where the briefing reads them (T16411).
+  if (isRecord(root['sessionNotes'])) paths.push('/sessionNotes');
   const resume = root['resume'];
   if (isRecord(resume) && Array.isArray(resume['ready'])) {
     // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.

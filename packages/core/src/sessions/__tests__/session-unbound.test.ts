@@ -56,6 +56,7 @@ import {
   resolveBoundSessionId,
   resolveSessionForRead,
   SESSION_LIVE_TTL_MS,
+  updateSession,
 } from '../../store/session-store.js';
 import { safestop } from '../../system/safestop.js';
 import { computeBriefing } from '../briefing.js';
@@ -435,19 +436,37 @@ describe('unbound callers (T12500)', () => {
   });
 
   it('T16411: a briefing shows the newest notes of the own open session, and of no other', async () => {
-    await startIn(TERMINAL_A, 'agent-a');
+    const noted = (handoff: string) =>
+      inTerminal(TERMINAL_A, () => safestop(tempDir, { handoff, noSessionEnd: true }));
+    const briefed = async (terminal: Record<string, string>) =>
+      (await inTerminal(terminal, () => computeBriefing(tempDir))).sessionNotes;
+    const id = await startIn(TERMINAL_A, 'agent-a');
     await startIn(TERMINAL_B, 'agent-b');
-    for (const handoff of ['one', 'two', 'three', 'four'])
-      await inTerminal(TERMINAL_A, () => safestop(tempDir, { handoff, noSessionEnd: true }));
+    expect(await briefed(TERMINAL_A)).toBeUndefined();
 
-    const own = await inTerminal(TERMINAL_A, () => computeBriefing(tempDir));
-    expect(own.sessionNotes).toEqual(
-      ['two', 'three', 'four'].map((text) => expect.stringMatching(new RegExp(`\\] ${text}$`))),
-    );
-    for (const other of [TERMINAL_B, TERMINAL_C]) {
-      const briefing = await inTerminal(other, () => computeBriefing(tempDir));
-      expect(briefing.sessionNotes).toBeUndefined();
+    await noted('one');
+    // CLEO's own entries are no notes.
+    const [first] = (await getSession(id, tempDir))?.notes ?? [];
+    const own = ['Resumed at 2026-12-29T00:00:00.000Z', '[implicit-start]', first ?? ''];
+    await updateSession(id, { notes: own }, tempDir);
+    expect(await briefed(TERMINAL_A)).toEqual({
+      authority: 'historical',
+      writtenBy: 'agent',
+      notes: [expect.stringMatching(/\] one$/)],
+    });
+
+    // Quotes, line breaks and wide characters take more bytes than they have letters.
+    for (const text of ['"\n'.repeat(500), '\u0001'.repeat(500), '💾é'.repeat(500)])
+      await noted(text);
+    const notes = await briefed(TERMINAL_A);
+    expect(notes).toMatchObject({ read: `cleo session show ${id} --full` });
+    expect(notes?.notes).toHaveLength(3);
+    for (const note of notes?.notes ?? []) {
+      expect(note).toMatch(/^\[\d{4}-.*…$/s);
+      expect(Buffer.byteLength(JSON.stringify(note))).toBeLessThanOrEqual(200);
     }
+
+    for (const other of [TERMINAL_B, TERMINAL_C]) expect(await briefed(other)).toBeUndefined();
   });
 
   it('safestop and switch from an unbound terminal end or suspend nobody', async () => {

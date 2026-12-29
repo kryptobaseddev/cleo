@@ -17,18 +17,9 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withheldRecoveryCommands } from '@cleocode/core/sessions/briefing-recovery';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -317,54 +308,31 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     });
   }, 60_000);
 
-  // The harness names the conversation in the environment, as Claude Code does; no CLEO id is set.
-  it('T16411: the pre-compact hook leaves a note that the next briefing of that session shows', () => {
-    const own = { CLAUDE_CODE_SESSION_ID: 'claude-precompact-own' };
-    const started = cli(['session', 'start', '--scope', 'global', '--name', 'precompact'], own);
-    const id = started.json.data?.id;
-    if (!id) throw new Error(JSON.stringify(started.json));
-    const bin = join(sandbox, 'home', 'bin');
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, 'cleo'), `#!/bin/sh\nexec '${process.execPath}' '${CLI_DIST}' "$@"\n`, {
-      mode: 0o755,
-    });
-    const hooks = join(sandbox, 'hooks');
-    mkdirSync(hooks);
-    const templates = resolve(PKG_ROOT, '../adapters/src/providers');
-    for (const file of [
-      'shared/templates/hooks/cleo-precompact-core.sh',
-      'claude-code/templates/hooks/precompact-safestop.sh',
-    ])
-      copyFileSync(join(templates, file), join(hooks, basename(file)));
-    const runHook = (caller: { CLAUDE_CODE_SESSION_ID: string }) =>
-      spawnSync('bash', [join(hooks, 'precompact-safestop.sh')], {
-        cwd: project,
-        env: { ...env, ...caller },
-        input: JSON.stringify({ session_id: caller.CLAUDE_CODE_SESSION_ID, trigger: 'auto' }),
-        encoding: 'utf-8',
-        timeout: 60_000,
-      });
-    const show = () => cli(['session', 'show', id, '--full']).json.data;
+  // The default view, not --full: a real project's briefing is always cut to the cap.
+  it('T16411: the default briefing keeps the notes of the own session on a store over the cap', () => {
+    const earlier = {
+      CLEO_SESSION_ID: startSession('earlier'),
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    };
+    const long = 'A long handoff. '.repeat(2_000);
+    expect(cli(['session', 'end', '--note', long], earlier).status).toBe(0);
+    const id = startSession('noted');
+    const own = { CLEO_SESSION_ID: id };
+    const briefing = () => {
+      const { data } = cli(['briefing'], own).json;
+      expect(data).toHaveProperty('_capped');
+      expect(Buffer.byteLength(JSON.stringify(data))).toBeLessThanOrEqual(8192);
+      return data;
+    };
+    expect(briefing()).not.toHaveProperty('sessionNotes');
 
-    // Another conversation has no session here: silence, and nothing on this one.
-    expect(runHook({ CLAUDE_CODE_SESSION_ID: 'claude-precompact-other' })).toMatchObject({
-      status: 0,
-      stdout: '',
-      stderr: '',
-    });
-    expect(JSON.stringify(show())).not.toContain('context was compacted');
-
-    const ran = runHook(own);
-    expect(ran.status, ran.stderr).toBe(0);
-    expect(ran.stdout, ran.stderr).toContain('stays open');
-    expect(show()).toMatchObject({ status: 'active' });
-    const note = 'SYNTHETIC NOTE';
-    expect(cli(['safestop', '--no-session-end', '--handoff', note], own).status).toBe(0);
-    expect(cli(['briefing', '--full'], own).json.data).toMatchObject({
-      sessionNotes: [
-        expect.stringContaining('The context was compacted here'),
-        expect.stringContaining(note),
-      ],
+    for (const note of ['HOLD THE MERGE', `LONG ${'x'.repeat(5_000)}`])
+      expect(cli(['safestop', '--no-session-end', '--handoff', note], own).status).toBe(0);
+    expect(briefing()).toHaveProperty('sessionNotes', {
+      authority: 'historical',
+      writtenBy: 'agent',
+      notes: [expect.stringMatching(/\] HOLD THE MERGE$/), expect.stringMatching(/\] LONG x+…$/)],
+      read: `cleo session show ${id} --full`,
     });
   }, 90_000);
 

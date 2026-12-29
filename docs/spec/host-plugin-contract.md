@@ -96,7 +96,7 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 | 32 | Process census | Y | N | n/a | N | N | Y | Y | Y | N |
 | 33 | Provider smoke check | Y | N | n/a | N | Y | Y | Y | Y | N |
 | 34 | Credential seeding for CLEO's own model calls | N | n/a | n/a | N | N | Y | Y | N | N |
-| 35 | Pre-compact hook templates | Y | n/a | n/a | N | N | Y | N | N | N |
+| 35 | Pre-compact hook templates (removed) | N | n/a | n/a | N | N | N | N | N | N |
 
 ### Sources and gaps
 
@@ -107,8 +107,7 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 5. `caamp/src/core/instructions/injector.ts:1114`, `caamp/src/core/registry/types.ts:165`. Only Claude Code and OpenCode have a project-level definition format. P hosts have a folder path only.
 6. `caamp/src/core/skills/installer.ts:543`, with `pathSkills` and `pathProjectSkills` in the registry.
 7. `caamp/src/core/mcp/installer.ts:108`. Orca gets servers from its plugin manifest instead (`adapters/orca-plugin/orca-plugin.json`). Pi declares none.
-8. `adapters/src/providers/shared/heavy-command-hook-delivery.ts:77`, `cleo/src/cli/hook-entry.ts:99`. Codex needs a user-global file that init and upgrade never write. Kimi needs a manual entry in its global config. The separate pre-compact installer is row 35.
-9. `cleo/src/cli/stop-dispatch-entry.ts:51`. T15415 adds Kimi. The OCG cell is the goal tick the dispatcher runs.
+8. `adapters/src/providers/shared/heavy-command-hook-delivery.ts:77`, `cleo/src/cli/hook-entry.ts:99`. Codex needs a user-global file that init and upgrade never write. Kimi needs a manual entry in its global config.9. `cleo/src/cli/stop-dispatch-entry.ts:51`. T15415 adds Kimi. The OCG cell is the goal tick the dispatcher runs.
 10. `cleo/src/cli/ask-enforce-entry.ts:44`. OpenCode and Kimi have an answer format but no installed hook. The generated OpenCode plugin (`heavy-command-hook-install.ts:1414` onward) handles tool events only, not `session.idle`.
 11. `cleo/src/cli/stop-dispatch-entry.ts:61`, `cleo/src/cli/subagent-start-entry.ts:21`.
 12. Install: `adapters/src/project-hook-delivery.ts`. Run: `cleo/src/cli/project-hook-entry.ts`, the `cleo hook run` entry an installed hook calls, and the `cleo hook check` entry (`cleo/src/cli/commands/hook.ts:136` and `:157`). Translation: `adapters/src/project-hook-native.ts:41`. Types: `contracts/src/project-hook-delivery.ts`.
@@ -134,7 +133,7 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 32. `core/src/doctor/system-health.ts:388`.
 33. `cleo/src/dispatch/domains/admin/smoke-provider.ts:42`.
 34. `core/src/llm/credential-seeders/claude-code-seeder.ts`, `codex-cli-seeder.ts`. This serves CLEO's own model calls and is not a host capability.
-35. `adapters/src/providers/shared/hook-template-installer.ts:215`, called at `claude-code/install.ts:347` and `opencode/install.ts:177`. It copies a shell shim and the shared core script; each installer then registers the shim, in `.claude/settings.local.json` or in a generated `.opencode/plugins/cleo-precompact.js`. It also serves Cursor and Gemini CLI. Pi has a README and no shim.
+35. Removed (T16411). It was the installer of a pre-compact shell hook that had nothing left to do; `cleo resume` and the briefing carry the state after a compaction.
 36. `adapters/src/providers/shared/signing-env.ts:36`, `:73` and `:138`. CC, Cx and Orca use it directly; OC, Cx, frozen Pi and the out-of-scope Gemini adapter reach it through `adapters/src/providers/shared/cli-spawn.ts:16`. It strips signing secrets and holds a POSIX child before exec until broker registration. This supports the spawn security boundary, not a claim of native host trust.
 37. `adapters/src/providers/claude-code/lead-session.ts:111`, `:156` and `:214`. CC only. It builds the lead's session-cleanup hooks and tool-restricted argv and runs the interactive lead lifecycle, supporting rows 14, 15 and 18.
 38. `adapters/src/providers/claude-code/suite-reaper.ts:52`. CC only. It reaps the recorded process suite through systemd or a guarded process group. This is containment cleanup, not proof of portable `exact-stop`.
