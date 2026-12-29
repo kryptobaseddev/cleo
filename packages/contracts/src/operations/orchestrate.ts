@@ -1006,8 +1006,8 @@ export interface WorkerMailReport {
   readonly reason: string;
   /** How to reach the worker now. */
   readonly reach: string;
-  /** Set when this machine's AgentMBX is too old to keep the kind, role and task (T16374). */
-  readonly kindNote?: string;
+  /** Set when this machine's AgentMBX is too old to keep the lifetime, role and task (T16374). */
+  readonly lifetimeNote?: string;
 }
 
 /**
@@ -1017,7 +1017,7 @@ export interface WorkerMailReport {
  *
  * @task T16374
  */
-export type AgentKind = 'persistent' | 'ephemeral';
+export type AgentLifetime = 'persistent' | 'ephemeral';
 
 /**
  * Tool policy applied to a lead spawn under the lead/worker split.

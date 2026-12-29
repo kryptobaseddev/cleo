@@ -9,9 +9,22 @@ import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/t
 import { setSessionSpawnedBy } from '../../store/session-store.js';
 import { refuseNamedRole } from '../named-role.js';
 import { orchestrateStatus } from '../query-ops.js';
-import { listWorkerRecords, markWorkerExited, recordWorker } from '../worker-records.js';
+import {
+  endedWorkerMailboxes,
+  listWorkerRecords,
+  markWorkerExited,
+  recordWorker,
+} from '../worker-records.js';
 
 const LEAD = 'ses_20261229000001_aaaaaa';
+
+const { present } = vi.hoisted(() => ({ present: vi.fn() }));
+vi.mock('../worker-mailbox.js', () => ({ endWorkerMailbox: async () => ({ state: 'free' }) }));
+vi.mock('../../cloud/nexus-host-presence.js', async (original) => ({
+  ...(await original<typeof import('../../cloud/nexus-host-presence.js')>()),
+  hostPresenceEnrolled: () => true,
+  registerWorkerPresence: present,
+}));
 
 describe('persistent and ephemeral agents (T16374)', () => {
   let env: TestDbEnv;
@@ -44,7 +57,7 @@ describe('persistent and ephemeral agents (T16374)', () => {
     vi.unstubAllEnvs();
   });
 
-  const start = (instanceId: string, taskId: string, role?: string) =>
+  const start = (instanceId: string, taskId: string, role?: string, mailbox?: string) =>
     recordWorker(
       {
         taskId,
@@ -56,7 +69,8 @@ describe('persistent and ephemeral agents (T16374)', () => {
         worktree: env.tempDir,
         leadMailbox: null,
         sessionId: null,
-        ...(role ? { kind: 'persistent' as const, role } : {}),
+        ...(mailbox ? { mailbox } : {}),
+        ...(role ? { lifetime: 'persistent' as const, role } : {}),
       },
       env.tempDir,
     );
@@ -110,11 +124,49 @@ describe('persistent and ephemeral agents (T16374)', () => {
   it('records a worker as ephemeral unless a role was named', async () => {
     await start('one', 'T002');
     await start('docs-1', 'T003', 'docs');
-    const kinds = (await listWorkerRecords(env.tempDir)).map((w) => [w.instanceId, w.kind, w.role]);
-    expect(kinds.sort()).toEqual([
+    const rows = await listWorkerRecords(env.tempDir);
+    expect(rows.map((w) => [w.instanceId, w.lifetime, w.role]).sort()).toEqual([
       ['docs-1', 'persistent', 'docs'],
       ['one', 'ephemeral', 'worker'],
     ]);
+  });
+
+  it('frees the name of an ended worker for a follow-up on the same task only', async () => {
+    await start('one', 'T002');
+    const [record] = await listWorkerRecords(env.tempDir);
+    if (!record) throw new Error('no record');
+    const check = { checks: 1, checkedAt: record.startedAt };
+    const running = { ...record, mailbox: 'proj-t002' };
+    const ended = {
+      ...running,
+      stoppedAt: record.startedAt,
+      mailboxEnd: { state: 'free' as const, ...check },
+    };
+    expect([...endedWorkerMailboxes([ended], 'T002')]).toEqual(['proj-t002']);
+    expect(endedWorkerMailboxes([ended], 'T003').size).toBe(0);
+    expect(endedWorkerMailboxes([ended, running], 'T002').size).toBe(0);
+    const held = { ...ended, mailboxEnd: { state: 'held' as const, ...check } };
+    expect(endedWorkerMailboxes([held], 'T002').size).toBe(0);
+  });
+
+  it('tells Nexus at once that an ephemeral worker ended, and not for a role', async () => {
+    present.mockClear();
+    await start('docs-1', 'T003', 'docs', 'proj-docs');
+    await end('docs-1');
+    expect(present).not.toHaveBeenCalled();
+    await start('one', 'T002', undefined, 'proj-t002');
+    await end('one');
+    expect(present).toHaveBeenCalledExactlyOnceWith(
+      {
+        name: 'proj-t002',
+        harness: 'claude-code',
+        status: 'away',
+        lifetime: 'ephemeral',
+        role: 'worker',
+        task: 'T002',
+      },
+      { ttlSeconds: 30 },
+    );
   });
 
   it('drops a finished worker from the lists and finds it by its task, with its result', async () => {

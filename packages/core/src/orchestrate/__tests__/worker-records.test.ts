@@ -212,7 +212,7 @@ describe('durable worker records (T14359)', () => {
     expect(agentRole).toBe('worker');
     const { listWorkerRecords } = await import('../worker-records.js');
     expect(await listWorkerRecords(env.tempDir)).toMatchObject([
-      { taskId: 'T001', kind: 'persistent', role: 'docs', mailbox: 'fixture-app-docs' },
+      { taskId: 'T001', lifetime: 'persistent', role: 'docs', mailbox: 'fixture-app-docs' },
     ]);
   });
 

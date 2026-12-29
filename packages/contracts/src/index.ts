@@ -1939,7 +1939,7 @@ export type {
 export { USER_PROFILE_SCOPES } from './operations/nexus-user-profile.js';
 // Commonly used ops types re-exported at top level for convenience
 export type {
-  AgentKind,
+  AgentLifetime,
   BrainState,
   LeadCommandBinary,
   LeadCommandRule,
