@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.36.0
+version: 3.37.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.36.0
+  version: 3.37.0
   tier: core
   install: harness
   covers:
@@ -756,7 +756,9 @@ allows 250 ms for cleanup before SIGKILL. Two consecutive interruptions can bloc
 The third warns and falls through to ask-enforce, as do missing and failed ticks.
 `cleo goal start <slug>` installs this Stop hook itself and reports it under `data.wiring`;
 `cleo goal install --harness <h>` only repairs it. Follow `wiring.nextStep` when present: Codex
-skips a new hook until a person trusts it in `/hooks`.
+skips a new hook until a person trusts it in `/hooks`. For an unfinished run, `cleo goal status`
+says under `data.driver` whether a host drives it, when its last turn ended and the next step
+(T16503); follow `driver.fix`. `cleo doctor hooks` lists the same Stop hook under `goalStop`.
 For Kimi, the first start prepares the launch home and refuses with the launch command.
 It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
 one continuation. Check `cleo goal status` for goals that need another prompt.

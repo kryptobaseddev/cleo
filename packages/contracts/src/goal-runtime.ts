@@ -92,6 +92,8 @@ export interface GoalStartRecord extends GoalStartProvenance {
   readonly harness: string | null;
   /** The harness session the goal is bound to (`--session`), not the CLEO session. */
   readonly harnessSessionId: string;
+  /** Hook file wired for that session; absent when CLEO cannot tell which file it reads. */
+  readonly hookFile?: string;
   /** Set when the installed runtime did not record who started the goal. */
   readonly note?: 'provenance not forwarded';
 }
@@ -175,6 +177,8 @@ export interface GoalRuntimeStatus {
   /** The harness session the run is bound to; omitted by runtimes that do not report Stops (T16352). */
   readonly bound?: {
     readonly harness: string;
+    /** When it was bound, epoch milliseconds. */
+    readonly at?: number;
     /** Stop events that have arrived from that session. */
     readonly stops?: number;
     /** Whether any Stop has arrived. */

@@ -48,6 +48,16 @@ import { treePids } from '../resources/process-footprint.js';
 import { isSafeSignalTarget } from '../resources/safe-signal.js';
 import { safeParseJson } from '../store/parsers.js';
 import { joinCommandLine } from '../tasks/command-line.js';
+import {
+  CODEX_TRUST_STEP,
+  codexCopyWarning,
+  type GoalTurns,
+  goalStalledSince,
+  inspectStopHook,
+  isGoalMoving,
+  knownGoalTurns,
+  NO_TURNS,
+} from './driver.js';
 
 // shortcut: @cleocode/cleo does not list this as an optionalDependency yet, since an unpublished one 404s on every install; add it as ">=0.8.0 <1.0.0" once the package is on npm (T13819 note).
 /** The npm package that ships the CLEO Goal runtime. */
@@ -782,6 +792,59 @@ export async function readGoalStatus(
   return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
 }
 
+/** One run's recorded turns, through the runtime's per-goal status. */
+async function turnsOf(
+  api: typeof import('@cleocode/goal/status'),
+  root: string,
+  slug: string,
+  runId: string | null,
+  env: Env,
+): Promise<GoalTurns> {
+  try {
+    const state = await api.readStatus(root, { slug, env });
+    if (state.runId !== runId) return NO_TURNS;
+    const wait = state.holds.find((hold) => hold.kind === 'wait');
+    return {
+      lastTurnAt: state.lastTick?.at ?? null,
+      boundAt: state.bound?.at ?? null,
+      sessionId: state.bound?.sessionID ?? null,
+      waitUntil: wait?.until ?? null,
+    };
+  } catch {
+    return NO_TURNS;
+  }
+}
+
+/**
+ * When a run last took a turn (T16503). Read-only and in-process: a runtime
+ * without the per-goal export, or a run it cannot read, answers {@link NO_TURNS}.
+ *
+ * @param projectRoot - Project root.
+ * @param slug - The goal.
+ * @param runId - The run whose turns count; another run of the goal answers none.
+ * @param env - Environment for the bin lookup and the read.
+ * @param timeoutMs - Deadline for the read.
+ * @returns The recorded turns.
+ */
+export async function readGoalTurns(
+  projectRoot: string,
+  slug: string,
+  runId: string | null,
+  env: Env = process.env,
+  timeoutMs = 2_000,
+): Promise<GoalTurns> {
+  const deadline = Date.now() + timeoutMs;
+  const bin = resolveGoalBin(env);
+  if (bin === null) return NO_TURNS;
+  const api = await within(
+    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
+    deadline,
+  );
+  if (!api) return NO_TURNS;
+  const read = turnsOf(api, realpathSync(projectRoot), slug, runId, env);
+  return (await within(read, deadline)) ?? NO_TURNS;
+}
+
 /**
  * Project evidence for briefing and resume (T15374). Use the installed runtime's
  * read-only selector, including runs bound to a different harness. Never tick,
@@ -844,6 +907,12 @@ export async function readResumeGoal(
     }
     const finished = ['complete', 'failed', 'aborted', 'superseded'].includes(status);
     const first = !finished && criteria.find((row) => row.status !== 'pass');
+    const turns = isGoalMoving(status)
+      ? await within(turnsOf(api, realpathSync(projectRoot), goal, runId, env), deadline)
+      : undefined;
+    const stalledSince = turns
+      ? goalStalledSince(status, knownGoalTurns(turns, run.bound?.seen === true))
+      : null;
     const summary: ResumeGoal = {
       status,
       selection: finished ? 'latest-finished' : 'latest-live',
@@ -853,12 +922,14 @@ export async function readResumeGoal(
       total,
       counts,
       updatedAt,
+      ...(stalledSince !== null && { stalledSince }),
       read,
       ...(first && { next: { id: first.id, status: first.status } }),
     };
     // Drop an oversized statement whole. Never cut an identifier or an instruction.
     const fits = () => Buffer.byteLength(JSON.stringify(summary)) <= RESUME_GOAL_BYTES;
     if (!fits()) delete summary.selection;
+    if (!fits()) delete summary.stalledSince;
     if (!fits()) return unavailable;
     if (first && summary.next && first.statement.length <= RESUME_GOAL_BYTES) {
       summary.next.statement = first.statement;
@@ -885,6 +956,8 @@ export interface GoalInstallResult {
   readonly goal?: GoalRuntimeInstall;
   /** Stop dispatcher outcome for Claude Code, Codex, Kimi or Antigravity. */
   readonly delivery?: HeavyHookDeliveryOutcome | HeavyHookDeliveryOutcome<'antigravity'>;
+  /** What must still happen before the harness runs, or keeps, the hook. */
+  readonly notice?: string;
   /** Launch Kimi with the project's isolated config and session history. */
   readonly launch?: string;
 }
@@ -1002,5 +1075,22 @@ export async function installGoalForHarness(
     h === 'kimi'
       ? { launch: joinCommandLine(['env', `KIMI_CODE_HOME=${dirname(delivery.target)}`, 'kimi']) }
       : {};
-  return engineSuccess({ harness: h, bin, delivery, ...launch });
+  const notice =
+    h === 'codex'
+      ? [
+          ...(delivery.status !== 'unchanged' || inspectStopHook(delivery.target, h) === 'untrusted'
+            ? [CODEX_TRUST_STEP]
+            : []),
+          codexCopyWarning(delivery.target) ?? '',
+        ]
+          .join(' ')
+          .trim()
+      : '';
+  return engineSuccess({
+    harness: h,
+    bin,
+    delivery,
+    ...(notice ? { notice } : {}),
+    ...launch,
+  });
 }

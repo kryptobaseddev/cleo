@@ -195,6 +195,39 @@ describe('cleo goal wait', () => {
     });
   });
 
+  it('numbers a wait by itself and names the exact command after a stale generation (T16503)', async () => {
+    const { generation: _generation, ...unnumbered } = WAIT;
+    const descriptor = JSON.stringify(unnumbered);
+    await runWait('record', { descriptor });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { wait: { generation: 1 }, nextGeneration: 2 },
+    });
+    await runWait('outcome', { outcome: JSON.stringify({ ...OUTCOME, generation: 1 }) });
+    await runWait('resume', { wait: WAIT.waitId, generation: '1' });
+    expect(envelope()).toMatchObject({ data: { generation: 2, nextGeneration: 3 } });
+    await runWait('show', { wait: WAIT.waitId });
+    expect(envelope()).toMatchObject({ data: { wait: { generation: 2 }, nextGeneration: 3 } });
+
+    await runWait('record', { descriptor, wait: 'wait-next', generation: '2' });
+    expect(process.exitCode).toBe(1);
+    const refused = envelope();
+    expect(refused).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_WAIT_STALE_GENERATION',
+        fix: `cleo goal wait record --descriptor '${descriptor}' --wait wait-next --generation 3`,
+        details: { nextGeneration: 3 },
+      },
+    });
+    process.exitCode = undefined;
+    await runWait('record', { descriptor, wait: 'wait-next', generation: '3' });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { wait: { waitId: 'wait-next', generation: 3 }, nextGeneration: 4 },
+    });
+  });
+
   it('returns a typed error for an unreadable @file', async () => {
     await runWait('record', { descriptor: '@missing-goal-wait.json' });
     expect(envelope()).toMatchObject({
