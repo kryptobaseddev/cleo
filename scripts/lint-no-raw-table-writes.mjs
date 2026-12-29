@@ -276,6 +276,12 @@ export const EXEMPT = {
       reason: 'exodus recovery identity (local-only): names this store file during a migration',
     },
   },
+  'packages/core/src/store/gone-rows.ts': {
+    brain_schema_meta: {
+      count: 1,
+      reason: 'highest deleted number of a table with counted ids (local-only); never synced',
+    },
+  },
   'packages/core/src/store/legacy-tasks-lineage.ts': {
     __drizzle_migrations: { count: 2, reason: MIGRATION_JOURNAL },
   },
@@ -457,6 +463,43 @@ export const EXEMPT = {
     _sync_meta: {
       count: 1,
       reason: `${SYNC_BOOKKEEPING}; the copy reconcile clears sync.reconcile_due once it commits, which lets push resume (§1.5 N7, T13335)`,
+    },
+  },
+  'packages/core/src/store/sync/readable-stream.ts': {
+    _sync_readable_store: {
+      count: 1,
+      reason: 'readable sync state (local-only): the one writer of the store record (T15185)',
+    },
+    _sync_readable_stream: {
+      count: 1,
+      reason: "readable sync state (local-only): the one writer of a stream's state (T15185)",
+    },
+    _sync_readable_page: {
+      count: 1,
+      reason: 'staged pages (local-only): those of an earlier server epoch go (T15185)',
+    },
+    _sync_readable_upload: {
+      count: 1,
+      reason: 'upload progress (local-only): that of a finished handshake goes (T15185)',
+    },
+    _sync_readable_upload_item: {
+      count: 1,
+      reason: 'upload progress (local-only): that of a finished handshake goes (T15185)',
+    },
+    _sync_readable_numbers: {
+      count: 1,
+      reason: 'number blocks (local-only): those of an earlier replica id go (T15185)',
+    },
+  },
+  'packages/core/src/store/sync/upload-progress.ts': {
+    _sync_readable_upload: {
+      count: 2,
+      reason: 'upload progress (local-only): a page before it is sent, and its answer (T16504)',
+    },
+    _sync_readable_upload_item: {
+      count: 5,
+      reason:
+        'upload progress (local-only): the digest last sent of each row, conflict and file, and what has to go up again (T16504)',
     },
   },
   'packages/core/src/store/sync/retire.ts': {

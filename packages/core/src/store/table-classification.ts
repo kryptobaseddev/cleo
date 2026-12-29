@@ -248,6 +248,54 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'journal spec t12342-t12343-journal-design §1.5 Retirement, §3.5 D5 (T13278)',
     note: "replicas a stream's retire transactions retired: successor, last replicaSeq, and the stream seq of the retire, so a late segment applies as history and the fold horizon and remint authority leave them out. Rebuilt from the stream by every receiver. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T13278)",
   },
+  _sync_readable_store: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'the replica id readable sync knows this store by, and a change of it under way. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_stream: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'per stream where this device stands in readable sync: state, epochs, handshake, pull cursor and last comparison. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_outbox: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'signed readable transactions, their exact text stored before the first send, and the outcome the server gave. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_page: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'pulled pages, kept until all of them are here and are applied in one step. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_aside: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'pulled rows this version cannot write, whole, with the reason; the only copy this device gets. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_upload: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'the pages of a running handshake and whether the server stored them. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_upload_item: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'per row, conflict, cutoff and file the digest a running handshake last sent, so only what changed goes up again. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_numbers: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: "number blocks the server lent this store's replica, and the next free number of each. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)",
+  },
   _sync_row_meta: {
     class: 'local-only',
     status: 'optional-transient',
@@ -1163,6 +1211,41 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     class: 'portable-project',
     status: 'resolved',
     source: 'cleo-dev §F.8',
+    rowRouting: {
+      column: 'domain',
+      routes: {
+        tasks: 'portable-project',
+        session: 'portable-personal',
+        memory: 'portable-personal',
+        check: 'portable-project',
+        pipeline: 'portable-project',
+        orchestrate: 'portable-personal',
+        tools: 'portable-personal',
+        admin: 'portable-personal',
+        nexus: 'portable-personal',
+        sticky: 'portable-personal',
+        intelligence: 'portable-personal',
+        diagnostics: 'portable-personal',
+        docs: 'portable-project',
+        playbook: 'portable-project',
+        sentient: 'portable-project',
+        release: 'portable-project',
+        llm: 'portable-personal',
+        provenance: 'portable-project',
+        upgrade: 'portable-project',
+        worktree: 'portable-personal',
+        focus: 'portable-personal',
+        attention: 'portable-personal',
+        selfimprove: 'portable-personal',
+        service: 'portable-personal',
+        account: 'portable-personal',
+        provider: 'portable-personal',
+        model: 'portable-personal',
+        profile: 'portable-personal',
+      },
+      reason:
+        'cloud-source-of-truth §6.5: an audit row repeats the parameters of its command, so it has the class of what the command writes. A domain is shared only when all its commands write shared rows. Rows without a domain are task history (T16087)',
+    },
   },
   tasks_background_jobs: {
     class: 'local-only',
@@ -1452,13 +1535,35 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'draft',
     source: 'table-classification-draft.md',
     columns: [
-      {
+      ...(
+        [
+          '$.evidence.*.atoms[*].resolvedPath',
+          '$.evidence.*.atoms[*].files[*].resolvedPath',
+        ] as const
+      ).map((jsonPath) => ({
         column: 'verification_json',
-        class: 'strip',
-        jsonPath: '$.evidence.*.atoms[*].resolvedPath',
+        class: 'strip' as const,
+        jsonPath,
         reason:
           '§F.14 / PR #1570: evidence resolvedPath is an absolute path on the verifying device (ADR-094)',
-      },
+      })),
+      ...(
+        [
+          '$.evidence.*.atoms[*].path',
+          '$.evidence.*.atoms[*].files[*].path',
+          '$.evidence.*.atoms[*].testFiles[*]',
+          '$.gateResults[*].binding.identity.projectRoot',
+          '$.gateResults[*].binding.invocation.cwd',
+          '$.gateResults[*].binding.invocation.executable',
+          '$.gateResults[*].binding.artifacts[*].path',
+        ] as const
+      ).map((jsonPath) => ({
+        column: 'verification_json',
+        class: 'strip' as const,
+        jsonPath,
+        absoluteOnly: true as const,
+        reason: 'T16407: an absolute path here names a directory of the verifying device',
+      })),
       ...(
         [
           'claimed_by_session',
@@ -1667,6 +1772,54 @@ const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'optional-transient',
     source: 'journal spec t12342-t12343-journal-design §1.5 Retirement, §3.5 D5 (T13278)',
     note: "replicas a stream's retire transactions retired: successor, last replicaSeq, and the stream seq of the retire, so a late segment applies as history and the fold horizon and remint authority leave them out. Rebuilt from the stream by every receiver. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T13278)",
+  },
+  _sync_readable_store: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'the replica id readable sync knows this store by, and a change of it under way. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_stream: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'per stream where this device stands in readable sync: state, epochs, handshake, pull cursor and last comparison. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_outbox: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'signed readable transactions, their exact text stored before the first send, and the outcome the server gave. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_page: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'pulled pages, kept until all of them are here and are applied in one step. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_aside: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'pulled rows this version cannot write, whole, with the reason; the only copy this device gets. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_upload: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'the pages of a running handshake and whether the server stored them. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_upload_item: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'per row, conflict, cutoff and file the digest a running handshake last sent, so only what changed goes up again. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
+  _sync_readable_numbers: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: "number blocks the server lent this store's replica, and the next free number of each. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)",
   },
   _sync_row_meta: {
     class: 'local-only',
@@ -2651,6 +2804,10 @@ export interface FileStateKeyRule {
  *   which release froze them, and the freeze guards carry that release. Without
  *   them a restore refuses its own intact guards, and a reopened store merges
  *   the frozen history over the current rows again (T16056).
+ * - What the file remembers of rows that are gone (`gone-rows.ts`, T16505):
+ *   `highest_deleted:<table>` in `brain_schema_meta` and `prune_cutoff:<table>:<replica>`
+ *   in `_sync_meta`. Without them a restored store gives a deleted number out
+ *   again and takes its pruned rows for rows it never had.
  *
  * Every table here is classified `local-only` (asserted by the classification
  * tests), so none of it syncs or is hashed by the manifest.
@@ -2663,7 +2820,11 @@ export const FILE_STATE_KEYS: Readonly<
 > = {
   project: {
     tasks_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
-    brain_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
+    brain_schema_meta: {
+      exact: [],
+      prefixes: ['twin_collapse', 'highest_deleted:'],
+      createIfAbsent: false,
+    },
     tasks_row_identity_meta: {
       exact: ['row_identity_recipe', 'row_identity_synced', 'audit_secret_scrub_v1'],
       prefixes: ['timestamp_canon_'],
@@ -2671,14 +2832,15 @@ export const FILE_STATE_KEYS: Readonly<
     },
     _sync_meta: {
       exact: ['audit_secret_scrub_v1'],
-      prefixes: ['schema:', 'suspect:'],
+      prefixes: ['schema:', 'suspect:', 'prune_cutoff:'],
       createIfAbsent: true,
     },
   },
   global: {
+    brain_schema_meta: { exact: [], prefixes: ['highest_deleted:'], createIfAbsent: false },
     _sync_meta: {
       exact: ['audit_secret_scrub_v1'],
-      prefixes: ['schema:', 'suspect:'],
+      prefixes: ['schema:', 'suspect:', 'prune_cutoff:'],
       createIfAbsent: true,
     },
   },

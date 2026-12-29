@@ -73,6 +73,21 @@ describe('purgeSticky', () => {
     expect(afterPurge).toBeNull();
   });
 
+  it('never gives the number of a purged note to another one (T16505)', async () => {
+    const add = async (content: string) => {
+      const { id } = await addSticky({ content }, tempDir);
+      return { id, number: Number(id.slice('SN-'.length)) };
+    };
+    const one = await add('one');
+    const two = await add('two');
+    expect(two.number).toBe(one.number + 1);
+    await purgeSticky(two.id, tempDir);
+    expect((await add('three')).number).toBe(two.number + 1);
+    // A lower one does not move it.
+    await purgeSticky(one.id, tempDir);
+    expect((await add('four')).number).toBe(two.number + 2);
+  });
+
   it('should return null for non-existent sticky note', async () => {
     const result = await purgeSticky('SN-NONEXISTENT', tempDir);
     expect(result).toBeNull();

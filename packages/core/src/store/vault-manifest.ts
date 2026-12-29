@@ -49,6 +49,7 @@ import { ROW_IDENTITY, syncedRowsWhere, UID_COLUMN } from './row-identity-regist
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { readBareAccounts, settleRestoredBareAccounts } from './sync/flags.js';
 import { digestCell, rowDigestText } from './sync/row-digest.js';
+import { localizedValue, sharedValue, stripRulesOf } from './sync/strip-values.js';
 import {
   hasTriggerSuspendTable,
   TRIGGER_SUSPEND_TABLE,
@@ -220,6 +221,13 @@ export interface BuildVaultManifestOptions {
   hashKey: Uint8Array;
   /** The store's root as written in its rows; relocatable cells are re-rooted from it. `null`: none (a store a restore does not relocate). */
   root: string | null;
+  /**
+   * This is a live store, so values that never leave the device are hashed as a
+   * snapshot carries them (T16407). `null`: compared with no checkpoint. A
+   * checkpoint from before T16407 still carries them: a table that equals it as
+   * stored keeps that hash.
+   */
+  liveAgainst?: Pick<VaultManifest, 'tables'> | null;
   /** Count and hash rows local by row-identity spec too: format 2, to check a snapshot hashed under it (T13808). */
   countLocalRows?: boolean;
 }
@@ -342,12 +350,23 @@ export function buildVaultManifest(
         select.setReadBigInts(true);
         const readSide = new Set(READ_SIDE_COLUMNS[name] ?? []);
         const authoredDigests: Buffer[] = [];
+        const strip = opts.liveAgainst === undefined ? undefined : stripRulesOf(opts.scope, name);
+        const parts = new Map([...(strip ?? [])].filter(([, rules]) => rules !== null));
+        const sharedDigests: Buffer[] = [];
         for (const row of select.iterate()) {
           const cells = Object.entries(row as Record<string, unknown>);
           const values = cells.map(([col, v]) =>
             cleared.has(col) ? null : digestCell(v, relocatorOf(col)),
           );
           digests.push(crypto.createHash('sha256').update(rowDigestText(values)).digest());
+          if (parts.size > 0) {
+            const shared = cells.map(([col, v], i) =>
+              parts.has(col) && !cleared.has(col)
+                ? digestCell(sharedValue(parts.get(col), v), relocatorOf(col))
+                : (values[i] ?? null),
+            );
+            sharedDigests.push(crypto.createHash('sha256').update(rowDigestText(shared)).digest());
+          }
           if (readSide.size > 0) {
             const kept = values.map((v, i) => (readSide.has(cells[i]![0]) ? null : v));
             authoredDigests.push(crypto.createHash('sha256').update(rowDigestText(kept)).digest());
@@ -360,7 +379,12 @@ export function buildVaultManifest(
           for (const d of ds) mac.update(d);
           return mac.digest('hex');
         };
-        tables[name] = { rows: digests.length, hash: tableMac(digests) };
+        const stored = tableMac(digests);
+        const asStored = parts.size === 0 || opts.liveAgainst?.tables[name]?.hash === stored;
+        tables[name] = {
+          rows: digests.length,
+          hash: asStored ? stored : tableMac(sharedDigests),
+        };
         if (!READ_SIDE_TABLES.has(name)) {
           authored.push(
             `${name}\n${readSide.size > 0 ? tableMac(authoredDigests) : tables[name].hash}`,
@@ -806,6 +830,36 @@ function stableKey(
 }
 
 /**
+ * Put this machine's own JSON parts (the registry's `strip` paths, T16407) back
+ * into the staged rows that lack them, matched by uid. A snapshot from before
+ * T16407 carries its own; such a value stays as it is.
+ */
+function carryJsonParts(
+  staged: DatabaseSync,
+  live: DatabaseSync,
+  scope: TableScope,
+  table: string,
+  common: ReadonlySet<string>,
+): void {
+  const t = quoteIdent(table);
+  for (const [column, rules] of stripRulesOf(scope, table) ?? []) {
+    if (rules === null || !common.has(column)) continue;
+    const c = quoteIdent(column);
+    const mine = live.prepare(
+      `SELECT uid, ${c} AS v FROM ${t} WHERE uid IS NOT NULL AND ${c} IS NOT NULL`,
+    );
+    const theirs = staged.prepare(`SELECT ${c} AS v FROM ${t} WHERE uid = ?`);
+    const put = staged.prepare(`UPDATE ${t} SET ${c} = ? WHERE uid = ?`);
+    for (const { uid, v } of mine.iterate() as Iterable<{ uid: string; v: Cell }>) {
+      const now = (theirs.get(uid) as { v: Cell } | undefined)?.v;
+      if (typeof now !== 'string' || sharedValue(rules, now) !== now) continue;
+      const next = localizedValue(rules, now, v);
+      if (next !== now) put.run(next, uid);
+    }
+  }
+}
+
+/**
  * Before a vault restore activates a snapshot, carry this machine's own state
  * into the staged copy, so a pull never replaces it with another device's
  * (or with the empty cells an unencrypted bundle carries):
@@ -1027,6 +1081,7 @@ export function carryMachineState(
           }
 
           const common = new Set(stagedCols.filter((n) => liveCols.includes(n)));
+          if (common.has(UID_COLUMN)) carryJsonParts(staged, live, scope, t, common);
           const local = vaultLocalColumns(scope, t).filter((n) => stagedCols.includes(n));
           if (c.class !== 'portable-secret' && local.length === 0) continue;
           // This machine's rows: a secret table's whole (kept whole or inserted);
