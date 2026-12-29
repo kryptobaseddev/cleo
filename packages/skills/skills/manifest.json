@@ -1256,7 +1256,7 @@
     },
     {
       "name": "ct-skill-author",
-      "version": "2.0.1",
+      "version": "2.1.0",
       "description": "Create, improve and validate CLEO skills. Use when writing a new skill or updating an existing one (structure, frontmatter, progressive disclosure, trigger descriptions, evals), and when auditing a skill folder against the CLEO standard before it ships (structural, ecosystem-fit and quality validation with an HTML report). Internal to CLEO development — not installed to harnesses.",
       "path": "skills/ct-skill-author",
       "tier": 3,

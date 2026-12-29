@@ -932,7 +932,7 @@ export async function sessionStart(
     let previousDebrief: DebriefData | null = null;
     // T12378: the global provider-instruction refresh runs beside the briefing
     // (bounded, non-fatal) and reports in the envelope.
-    const deliveryPromise = refreshGlobalInstructionDelivery();
+    const deliveryPromise = refreshGlobalInstructionDelivery(projectRoot);
     if (params.briefing) {
       try {
         briefing = await computeBriefing(projectRoot, {
@@ -2118,17 +2118,29 @@ export async function sessionComputeHandoff(
 }
 
 /**
- * Report stale global provider instruction files (T12378); never writes them (T13409).
+ * Report old or doubly loaded instructions (T12378, T16507); never writes them (T13409).
  *
  * Bounded and non-fatal: a failure — including failing to load the module —
  * becomes a `failed` report in the envelope instead of failing the command.
  *
+ * @param projectRoot - Project whose instruction file the harness loads too.
  * @returns The refresh report for the envelope.
  */
-async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefreshReport> {
+async function refreshGlobalInstructionDelivery(
+  projectRoot: string,
+): Promise<GlobalInstructionRefreshReport> {
   try {
     const { refreshStaleGlobalInstructions } = await import('../injection.js');
-    return await refreshStaleGlobalInstructions();
+    const report = await refreshStaleGlobalInstructions({ projectRoot });
+    if (report.line) {
+      pushWarning({
+        // @sync-invariant none:local-only advisory; reads instruction files, writes nothing
+        code: 'W_INSTRUCTIONS_STALE',
+        severity: 'warn',
+        message: report.line,
+      });
+    }
+    return report;
   } catch (err) {
     // Loaded lazily: this module is on the startup path of `cleo show` (gate 39).
     const { GLOBAL_INSTRUCTION_REFRESH_COMMAND } = await import(
@@ -2146,8 +2158,9 @@ async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefr
 }
 
 /**
- * Record on `sessionId` the installed CLEO-INJECTION version (T14327).
- * Best-effort: no template, or a failed write, records nothing.
+ * Record on `sessionId` the CLEO-INJECTION version its harness loads (T14327),
+ * every copy joined by `+`. The installed template says nothing about what a
+ * session read (T16507), so an unknown harness records nothing. Best-effort.
  *
  * @param projectRoot - Project root.
  * @param sessionId - The bound session that ran the briefing.
@@ -2155,11 +2168,11 @@ async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefr
 async function recordInjectionVersion(projectRoot: string, sessionId: string): Promise<void> {
   try {
     // Loaded lazily: this module is on the startup path of `cleo show` (gate 39).
-    const { readInstalledInjectionVersion } = await import('../templates/registry.js');
-    const version = readInstalledInjectionVersion();
-    if (version === null) return;
+    const { loadedInstructionVersions } = await import('../injection.js');
+    const versions = await loadedInstructionVersions(projectRoot);
+    if (versions === null || versions.length === 0) return;
     const { setSessionInjectionVersion } = await import('../store/session-store.js');
-    await setSessionInjectionVersion(sessionId, version, projectRoot);
+    await setSessionInjectionVersion(sessionId, versions.join('+'), projectRoot);
   } catch {
     // Best-effort — the briefing never fails on this record.
   }
@@ -2208,7 +2221,7 @@ export async function sessionBriefing(
         ...options,
         ...(resolvedSessionId ? { activeSessionId: resolvedSessionId } : {}),
       }),
-      refreshGlobalInstructionDelivery(),
+      refreshGlobalInstructionDelivery(projectRoot),
     ]);
     // T12684: a stale focus pointer is a coded warning on the envelope too.
     if (briefing.staleFocus) {
@@ -2222,8 +2235,8 @@ export async function sessionBriefing(
         ),
       });
     }
-    // T14327: a bound session records the protocol version its briefing
-    // delivered (best-effort; a failed write never fails the briefing).
+    // T14327: a bound session records the protocol version its harness loads
+    // (best-effort; a failed write never fails the briefing).
     if (resolvedSessionId) await recordInjectionVersion(projectRoot, resolvedSessionId);
     return engineSuccess({
       ...briefing,

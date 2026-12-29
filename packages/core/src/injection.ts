@@ -17,13 +17,14 @@
 import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { boundedExecOptions, findOnPath } from '@cleocode/paths';
 import { loadEsmSync } from './lib/load-esm-sync.js';
+import { readGlobalConfigSync } from './llm/global-config-migration.js';
 import { getAgentsHome, getCleoHome } from './paths.js';
 import {
   CLEO_REFERENCE_TEMPLATE,
@@ -35,6 +36,7 @@ import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
 import { resolveBridgeMode } from './system/bridge-mode.js';
 import { resolveGlobalHubContent } from './system/cleo-link.js';
 import type * as InjectionSections from './templates/injection-sections.js';
+import { readInstalledInjectionVersion } from './templates/registry.js';
 
 // ── Types ────────────────────────────────────────────────────────────
 //
@@ -50,10 +52,12 @@ import type * as InjectionSections from './templates/injection-sections.js';
 import {
   CAAMP_DAMAGED_END_PATTERN_SOURCE,
   CAAMP_DAMAGED_START_PATTERN_SOURCE,
+  CAAMP_MARKER_START,
   CAAMP_SOURCE_STAMP_PATTERN_SOURCE,
   GLOBAL_INSTRUCTION_REFRESH_COMMAND,
   type GlobalInstructionRefreshReport,
   type GlobalInstructionStalenessReport,
+  type GlobalInstructionSyncResult,
 } from '@cleocode/contracts/caamp-markers';
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
 
@@ -305,6 +309,61 @@ export async function stripGitNexusBlocks(filePath: string): Promise<boolean> {
 // ── Ensure injection ─────────────────────────────────────────────────
 
 /**
+ * The block body of a project's AGENTS.md in link form: the global hub, the
+ * project context, the memory bridge and, in the CLEO source repository, the
+ * contributor note.
+ *
+ * @param projectRoot - Absolute project root.
+ * @returns The `@path` lines, joined by newlines.
+ */
+export async function projectInstructionReference(projectRoot: string): Promise<string> {
+  const lines = ['@~/.agents/AGENTS.md'];
+
+  const projectContextPath = join(projectRoot, '.cleo', 'project-context.json');
+  if (existsSync(projectContextPath)) {
+    lines.push('@.cleo/project-context.json');
+  }
+
+  // Memory bridge + nexus bridge: gated by brain.memoryBridge.mode (T999 · T9425)
+  // mode='cli' (default): inject a CLI directive so agents query brain.db live
+  // mode='file': legacy @-inject of auto-generated markdown files (backcompat)
+  // mode='disabled': suppress BRAIN-driven AGENTS.md augmentation entirely
+  const bridgeMode = await resolveBridgeMode(projectRoot);
+  if (bridgeMode === 'file') {
+    const memoryBridgePath = join(projectRoot, '.cleo', 'memory-bridge.md');
+    if (existsSync(memoryBridgePath)) {
+      lines.push('@.cleo/memory-bridge.md');
+    }
+
+    const nexusBridgePath = join(projectRoot, '.cleo', 'nexus-bridge.md');
+    if (existsSync(nexusBridgePath)) {
+      lines.push('@.cleo/nexus-bridge.md');
+    }
+  } else if (bridgeMode === 'cli') {
+    // cli mode: inject a directive instructing agents to query live context.
+    //
+    // gh#1373: the directive used to read `cleo memory digest --brief`.
+    // `digest` declares no `--brief` — its flags are `--hygiene`, `--limit`,
+    // `--json` — and citty parses non-strictly, so the flag was absorbed and
+    // discarded. The command still produced a digest because a digest is what
+    // it does by default, which is precisely why nothing ever reported it:
+    // this line wrote a nonexistent flag into the AGENTS.md of every project
+    // using cli bridge mode, and the output looked correct every time.
+    lines.push('# Run: cleo memory digest');
+  }
+  // 'disabled' mode: no bridge injection at all (T9425).
+
+  // Contributor project warning (ADR-029): inject dev-channel guidance when
+  // this project IS the CLEO source repo, so agents use cleo-dev not @latest.
+  const contributorBlock = buildContributorInjectionBlock(projectRoot);
+  if (contributorBlock) {
+    lines.push(contributorBlock);
+  }
+
+  return lines.join('\n');
+}
+
+/**
  * Full injection refresh: strip legacy blocks, inject CAAMP content,
  * install global template, create hub.
  *
@@ -315,9 +374,8 @@ export async function stripGitNexusBlocks(filePath: string): Promise<boolean> {
  *   AGENTS.md -> @~/.agents/AGENTS.md + @.cleo/project-context.json + @.cleo/memory-bridge.md + @.cleo/nexus-bridge.md
  *
  * In `upgrade` mode (T13409) the files the project owns are refreshed only
- * inside an existing CAAMP block (references in a git-tracked file, embedded
- * otherwise; `injection.delivery` overrides), a file without markers is left alone, an
- * absent provider file is not created, the existing `~/.agents/AGENTS.md` hub is
+ * inside an existing CAAMP block ({@link projectLinkPolicy} picks the form), a
+ * file without markers is left alone, an absent provider file is not created, the existing `~/.agents/AGENTS.md` hub is
  * never rewritten, and every changed file is backed up through `options.journal`.
  *
  * @param projectRoot - Absolute project root.
@@ -360,7 +418,21 @@ export async function ensureInjection(
   }
   const { getInstalledProviders, inject, injectAll, resolveInstructionDelivery } = caamp;
 
-  const providers = getInstalledProviders();
+  // T16507: a project may BE a harness's home, or the dotfiles repo behind it.
+  // Its global file has its own form and its own command.
+  const globals = globalInstructionFiles(caamp);
+  if (globals.has(realFile(join(projectRoot, 'AGENTS.md')))) {
+    return {
+      action: 'skipped',
+      path: join(projectRoot, 'AGENTS.md'),
+      details:
+        "injection skipped: this AGENTS.md is a harness's global instruction file or the CLEO hub; " +
+        'cleo doctor global-delivery --repair looks after it.',
+    };
+  }
+  const providers = getInstalledProviders().filter(
+    (provider) => !globals.has(realFile(join(projectRoot, provider.instructFile))),
+  );
   const actions: string[] = [];
 
   if (providers.length === 0) {
@@ -389,50 +461,7 @@ export async function ensureInjection(
   // Step 2: Inject CLEO protocol content into AGENTS.md itself
   // Project AGENTS.md references the global hub, which loads CLEO-INJECTION.md
   const agentsMdPath = join(projectRoot, 'AGENTS.md');
-  const agentsMdLines = ['@~/.agents/AGENTS.md'];
-
-  const projectContextPath = join(projectRoot, '.cleo', 'project-context.json');
-  if (existsSync(projectContextPath)) {
-    agentsMdLines.push('@.cleo/project-context.json');
-  }
-
-  // Memory bridge + nexus bridge: gated by brain.memoryBridge.mode (T999 · T9425)
-  // mode='cli' (default): inject a CLI directive so agents query brain.db live
-  // mode='file': legacy @-inject of auto-generated markdown files (backcompat)
-  // mode='disabled': suppress BRAIN-driven AGENTS.md augmentation entirely
-  const bridgeMode = await resolveBridgeMode(projectRoot);
-  if (bridgeMode === 'file') {
-    const memoryBridgePath = join(projectRoot, '.cleo', 'memory-bridge.md');
-    if (existsSync(memoryBridgePath)) {
-      agentsMdLines.push('@.cleo/memory-bridge.md');
-    }
-
-    const nexusBridgePath = join(projectRoot, '.cleo', 'nexus-bridge.md');
-    if (existsSync(nexusBridgePath)) {
-      agentsMdLines.push('@.cleo/nexus-bridge.md');
-    }
-  } else if (bridgeMode === 'cli') {
-    // cli mode: inject a directive instructing agents to query live context.
-    //
-    // gh#1373: the directive used to read `cleo memory digest --brief`.
-    // `digest` declares no `--brief` — its flags are `--hygiene`, `--limit`,
-    // `--json` — and citty parses non-strictly, so the flag was absorbed and
-    // discarded. The command still produced a digest because a digest is what
-    // it does by default, which is precisely why nothing ever reported it:
-    // this line wrote a nonexistent flag into the AGENTS.md of every project
-    // using cli bridge mode, and the output looked correct every time.
-    agentsMdLines.push('# Run: cleo memory digest');
-  }
-  // 'disabled' mode: no bridge injection at all (T9425).
-
-  // Contributor project warning (ADR-029): inject dev-channel guidance when
-  // this project IS the CLEO source repo, so agents use cleo-dev not @latest.
-  const contributorBlock = buildContributorInjectionBlock(projectRoot);
-  if (contributorBlock) {
-    agentsMdLines.push(contributorBlock);
-  }
-
-  const agentsMdContent = agentsMdLines.join('\n');
+  const agentsMdContent = await projectInstructionReference(projectRoot);
 
   // Step 3: Install CLEO-INJECTION.md to global templates dir
   const content = getInjectionTemplateContent();
@@ -657,6 +686,101 @@ async function injectReferences(
   return { action: 'repaired', path: input.agentsMdPath, details: actions.join('; ') };
 }
 
+/** The file behind a path, symlinks resolved, also when it does not exist yet. */
+function realFile(path: string): string {
+  if (existsSync(path)) return realpathSync(path);
+  const dir = dirname(path);
+  return existsSync(dir) ? join(realpathSync(dir), basename(path)) : path;
+}
+
+/**
+ * The real files behind the CLEO hub and every harness's global instruction
+ * file. A project that holds one of them must not have it treated as its own.
+ *
+ * @param caamp - The loaded CAAMP module.
+ * @returns Absolute paths, symlinks resolved.
+ */
+export function globalInstructionFiles(caamp: typeof import('@cleocode/caamp')): Set<string> {
+  const files = new Set([realFile(join(getAgentsHome(), 'AGENTS.md'))]);
+  for (const provider of caamp.getAllProviders()) {
+    const registered = caamp.resolveGlobalInstructionPath(provider);
+    const moved = process.env[HARNESS_HOME_ENV[provider.id] ?? ''];
+    if (registered !== null) files.add(realFile(registered));
+    if (moved) files.add(realFile(join(moved, provider.instructFile)));
+  }
+  return files;
+}
+
+/**
+ * Links for a project file other than AGENTS.md. It relies on AGENTS.md only
+ * when that file brings CLEO itself; else it holds CLEO's own links too.
+ *
+ * @param agentsMd - Text of the project's AGENTS.md, empty when there is none.
+ * @param reference - {@link projectInstructionReference} of the project.
+ * @returns The block body in link form.
+ */
+export function providerFileReference(agentsMd: string, reference: string): string {
+  if (agentsMd === '') return reference;
+  const delivers =
+    agentsMd.includes(CAAMP_MARKER_START) || /^\s*@~\/\.agents\/AGENTS\.md\s*$/m.test(agentsMd);
+  return delivers ? '@AGENTS.md' : `@AGENTS.md\n${reference}`;
+}
+
+/**
+ * Whether no installed harness needs a copy of its own in a project (T16507):
+ * each is proven to need links only, and each that cannot follow `@path` links
+ * holds the current protocol in its global file. False when that cannot be
+ * checked.
+ *
+ * @param planned - A dry run of the global refresh, to answer for the state after it.
+ */
+export async function globalFilesDeliver(
+  planned: GlobalInstructionSyncResult | null = null,
+): Promise<boolean> {
+  try {
+    const { checkGlobalInstructionStaleness, getInstalledProviders } = await import(
+      '@cleocode/caamp'
+    );
+    const installed = getInstalledProviders();
+    if (
+      installed.length === 0 ||
+      installed.some((provider) => provider.projectLinksSuffice !== true)
+    ) {
+      return false;
+    }
+    if (planned !== null) {
+      return (
+        planned.findings.length === 0 &&
+        planned.files.every((file) => file.action === 'planned' || file.action === 'intact')
+      );
+    }
+    const providers = installed.filter((provider) => provider.instructionDelivery !== 'link');
+    const { files } = await checkGlobalInstructionStaleness({ providers });
+    return files.every((file) => file.state === 'current');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Which block form a project's files take: links when `injection.delivery`
+ * says so, for a git-tracked file (no machine path in the repository, T13489),
+ * and wherever the global files already deliver the protocol; else a copy.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param delivered - {@link globalFilesDeliver}, when the caller already knows it.
+ * @returns A predicate over the project's instruction files.
+ */
+export async function projectLinkPolicy(
+  projectRoot: string,
+  delivered?: boolean,
+): Promise<(path: string) => boolean> {
+  const optIn = readDeliveryOptIn(projectRoot);
+  if (optIn !== null) return () => optIn === 'reference';
+  const everywhere = delivered ?? (await globalFilesDeliver());
+  return (path) => everywhere || isGitTracked(projectRoot, path);
+}
+
 /** Inputs to {@link refreshManagedProjectFiles}. */
 interface ManagedRefreshInput {
   agentsMdPath: string;
@@ -672,9 +796,8 @@ interface ManagedRefreshInput {
  * Upgrade-mode refresh of the project's instruction files (T13409).
  *
  * Each existing file is rewritten only inside its CAAMP block: `@path`
- * references for a git-tracked file (no machine paths in the repository), the
- * self-contained (embedded) delivery for an untracked one, unless
- * `.cleo/config.json` sets `injection.delivery`. Legacy `CLEO:START` blocks (CLEO-managed)
+ * references or the self-contained (embedded) delivery, as
+ * {@link projectLinkPolicy} decides. Legacy `CLEO:START` blocks (CLEO-managed)
  * are dropped. User text outside the markers, including the user's own `@path`
  * lines, is byte-identical; a file without markers is skipped, an absent
  * provider file is not created, and a changed file is backed up first.
@@ -688,7 +811,7 @@ async function refreshManagedProjectFiles(
   const { parseCaampBlocks, reconcile, resolveInstructionDelivery } = caamp;
   // Loaded lazily: injection.ts is on the startup path of read commands (gate 39).
   const { writeIfChanged } = await import('./scaffold/upgrade-file-journal.js');
-  const optIn = readDeliveryOptIn(projectRoot);
+  const linked = await projectLinkPolicy(projectRoot);
   const { actions, journal } = input;
 
   /** Block body for an existing file, or null when the file is left alone. */
@@ -699,7 +822,7 @@ async function refreshManagedProjectFiles(
     createWhenAbsent: boolean,
   ): Promise<string | null> => {
     const name = basename(path);
-    const useReference = optIn !== null ? optIn === 'reference' : isGitTracked(projectRoot, path);
+    const useReference = linked(path);
     if (!existsSync(path)) {
       if (!createWhenAbsent) return null;
       const body = useReference ? reference : await embedded();
@@ -715,9 +838,6 @@ async function refreshManagedProjectFiles(
       actions.push(`${name} (no CAAMP markers; left unchanged)`);
       return null;
     }
-    // T13489: a git-tracked file keeps `@path` references — an embedded block
-    // writes this machine's absolute paths into the repository. An untracked
-    // file gets the self-contained delivery. `injection.delivery` overrides both.
     const body = useReference ? reference : await embedded();
     if (body === null) {
       actions.push(`${name} (embedded delivery unresolved; left unchanged)`);
@@ -747,11 +867,13 @@ async function refreshManagedProjectFiles(
     true,
   );
 
+  const agentsMd = existsSync(input.agentsMdPath) ? readFileSync(input.agentsMdPath, 'utf-8') : '';
+  const reference = providerFileReference(agentsMd, input.agentsReference);
   // Each provider file gets its own block embedding AGENTS.md, resolved once.
   let providerEmbedded: string | null | undefined;
   const embedProjectRules = async (): Promise<string | null> => {
     if (providerEmbedded !== undefined) return providerEmbedded;
-    const rules = existsSync(input.agentsMdPath) ? readFileSync(input.agentsMdPath, 'utf-8') : '';
+    const rules = reference === '@AGENTS.md' ? agentsMd : `${agentsMd}\n${input.agentsReference}`;
     const delivery = await resolveInstructionDelivery(rules, projectRoot);
     const failures = delivery.findings.filter((finding) => finding.kind !== 'duplicate');
     providerEmbedded = failures.length > 0 ? null : delivery.content;
@@ -763,7 +885,7 @@ async function refreshManagedProjectFiles(
     const path = join(projectRoot, provider.instructFile);
     if (seen.has(path)) continue;
     seen.add(path);
-    await refreshed(path, '@AGENTS.md', embedProjectRules, false);
+    await refreshed(path, reference, embedProjectRules, false);
   }
 
   return {
@@ -865,7 +987,7 @@ const STALE_BLOCK_FIX = 'cleo doctor --fix';
  * protocol; once its source moves on, the copy is a second, older protocol
  * version loaded beside the current one. Empty for a reference-only block.
  */
-function staleEmbeddedSources(content: string): string[] {
+export function staleEmbeddedSources(content: string): string[] {
   const stale: string[] = [];
   const blocks = content.match(/<!-- CAAMP:START -->[\s\S]*?<!-- CAAMP:END -->/g) ?? [];
   for (const block of blocks) {
@@ -1114,8 +1236,8 @@ function checkProjectInjection(projectRoot: string): InjectionCheckResult {
 // ── Global provider instruction freshness (T12378) ───────────────────
 
 /**
- * Exact command that regenerates every global provider instruction file. It is
- * the owner's to run: CLEO never writes those files itself (T13409).
+ * Exact command that refreshes every global provider instruction file. Without
+ * the consent of {@link readInstructionConsent} it is the owner's to run (T13409).
  */
 export const GLOBAL_INSTRUCTION_REMEDY = GLOBAL_INSTRUCTION_REFRESH_COMMAND;
 
@@ -1135,11 +1257,198 @@ export interface RefreshStaleGlobalInstructionsOptions {
   providers?: Provider[];
   /** Run even under Vitest (tests pass a temp HOME and explicit providers). @defaultValue false */
   force?: boolean;
+  /** Project the session works in, to see what its harness loads there. @defaultValue not checked */
+  projectRoot?: string;
 }
 
 /** Remedy text for hand-appended copies of managed content. */
 function duplicateRemedy(files: string[]): string {
   return `Remove the hand-appended copy of managed content below <!-- CAAMP:END --> in: ${files.join(', ')}`;
+}
+
+/**
+ * Global config key holding when the user agreed that CLEO keeps its own
+ * instruction blocks current (D11314).
+ */
+export const INSTRUCTION_CONSENT_KEY = 'instructions.keepCurrentSince';
+
+/**
+ * When the user agreed that installs and `cleo upgrade` refresh CLEO's own
+ * block in user-global instruction files, or null without a consent.
+ *
+ * Reads the global config only: a project's config cannot consent for the
+ * user's own files.
+ *
+ * @returns ISO timestamp of the consent, or null.
+ * @task T16507
+ */
+export function readInstructionConsent(): string | null {
+  const instructions = readGlobalConfigSync()?.['instructions'];
+  if (typeof instructions !== 'object' || instructions === null) return null;
+  const since = 'keepCurrentSince' in instructions ? instructions.keepCurrentSince : null;
+  return typeof since === 'string' && since !== '' ? since : null;
+}
+
+/**
+ * Record or withdraw the consent of {@link readInstructionConsent}.
+ *
+ * @param keep - True to let CLEO keep its blocks current, false to stop it.
+ * @task T16507
+ */
+export async function setInstructionConsent(keep: boolean): Promise<void> {
+  const { setConfigValue } = await import('./config.js');
+  await setConfigValue(INSTRUCTION_CONSENT_KEY, keep ? new Date().toISOString() : '', undefined, {
+    global: true,
+  });
+}
+
+/**
+ * Refresh CLEO's own instruction blocks after an install or upgrade, when the
+ * user consented to it. Without a consent nothing is written.
+ *
+ * @param providers - Targets. @defaultValue every installed provider
+ * @returns The sync result, or null without a consent.
+ * @task T16507
+ */
+export async function refreshInstructionsWithConsent(
+  providers?: Provider[],
+): Promise<GlobalInstructionSyncResult | null> {
+  const consentAt = readInstructionConsent();
+  if (consentAt === null) return null;
+  const { syncGlobalInstructions } = await import('@cleocode/caamp');
+  return syncGlobalInstructions({ providers, consentAt, keepLegacyBlocks: true });
+}
+
+/**
+ * What a consented refresh did, one line per file that changed or needs a look.
+ *
+ * @param result - Result of {@link refreshInstructionsWithConsent}.
+ * @returns Changed files, and the ones left for the user with the reason.
+ * @task T16507
+ */
+export function describeInstructionRefresh(result: GlobalInstructionSyncResult): {
+  changed: string[];
+  attention: string[];
+} {
+  const short = (path: string): string => path.replace(homedir(), '~');
+  const changed: string[] = [];
+  const attention = result.findings.map((finding) => `${short(finding.path)}: ${finding.reason}`);
+  for (const file of result.files) {
+    if (file.action === 'failed' || file.action === 'needs-review') {
+      attention.push(`${short(file.path)}: ${file.error ?? file.reason ?? file.action}`);
+    } else if (file.action !== 'intact') {
+      const moved = file.movedOut ? ', text of yours moved below the block' : '';
+      changed.push(`${short(file.path)} (${file.action}${moved})`);
+    }
+  }
+  if (result.receiptId) {
+    changed.push(`undo: cleo doctor global-delivery --undo ${result.receiptId}`);
+  }
+  return { changed, attention };
+}
+
+/**
+ * Give every harness found on this computer CLEO's instructions and skills, for
+ * the setup step the user just agreed to. A harness without an instruction file
+ * gets one; text of the user's own stays as it is.
+ *
+ * @returns Changed files, and the ones left for the user with the reason.
+ * @task T16507
+ */
+export async function setUpEveryHarness(): Promise<{ changed: string[]; attention: string[] }> {
+  const { syncGlobalInstructions } = await import('@cleocode/caamp');
+  const { changed, attention } = describeInstructionRefresh(
+    await syncGlobalInstructions({ userRequested: true, keepLegacyBlocks: true }),
+  );
+  const { initCoreSkills } = await import('./init.js');
+  await initCoreSkills(changed, attention);
+  return { changed, attention };
+}
+
+/** Where a harness is told to keep its global files, when not in the registry's place. */
+const HARNESS_HOME_ENV: Readonly<Record<string, string>> = {
+  'claude-code': 'CLAUDE_CONFIG_DIR',
+  codex: 'CODEX_HOME',
+  kimi: 'KIMI_CODE_HOME',
+};
+
+/** Every copy of the protocol: its heading and the version line below it. */
+const PROTOCOL_COPY = /^# CLEO Protocol\s*\n\s*Version:\s*([^\s|]+)/gm;
+
+/**
+ * The protocol versions the calling harness loads, one entry per copy.
+ *
+ * @remarks
+ * Reads the harness's own global file and the project's, as they are now, plus
+ * every file they reference when the harness follows references. A file reached
+ * twice counts once, so two entries mean two copies.
+ *
+ * @param projectRoot - Project whose instruction file is loaded too.
+ * @param providerId - Provider id. @defaultValue the harness this process runs in
+ * @returns The versions, or null when no harness can be named.
+ * @task T16507
+ */
+export async function loadedInstructionVersions(
+  projectRoot: string,
+  providerId?: string,
+): Promise<string[] | null> {
+  let id = providerId;
+  if (id === undefined) {
+    const { resolveTerminalKeys, TERMINAL_KEY_SOURCES } = await import(
+      './sessions/terminal-identity.js'
+    );
+    const key = resolveTerminalKeys().find((candidate) => candidate.kind === 'provider');
+    id = TERMINAL_KEY_SOURCES.find((source) => source.envVar === key?.source)?.origin;
+  }
+  if (id === undefined) return null;
+  const { getProvider, resolveGlobalInstructionPath, resolveInstructionDelivery } = await import(
+    '@cleocode/caamp'
+  );
+  const provider = getProvider(id);
+  const registered = provider ? resolveGlobalInstructionPath(provider) : null;
+  if (!provider || registered === null) return null;
+
+  const override = process.env[HARNESS_HOME_ENV[id] ?? ''];
+  const global = override ? join(override, provider.instructFile) : registered;
+  const entries = [global, join(projectRoot, provider.instructFile)];
+  if (provider.readsGlobalHub) entries.push(join(getAgentsHome(), 'AGENTS.md'));
+  if (provider.instructionDelivery === 'config-list') {
+    const { listedInstructionFiles } = await import('@cleocode/caamp');
+    entries.push(...(await listedInstructionFiles(provider)));
+  }
+  const files = new Set<string>();
+  for (const entry of entries.filter((path) => existsSync(path))) {
+    files.add(realpathSync(entry));
+    if (provider.instructionDelivery !== 'link') continue;
+    const text = await readFile(entry, 'utf-8');
+    for (const source of (await resolveInstructionDelivery(text, dirname(entry))).sources) {
+      files.add(realpathSync(source));
+    }
+  }
+  const texts = await Promise.all([...files].map((path) => readFile(path, 'utf-8')));
+  return texts.flatMap((text) => [...text.matchAll(PROTOCOL_COPY)].map((copy) => copy[1] ?? ''));
+}
+
+/**
+ * One line that says what is wrong with the loaded instructions and names the
+ * command, or null when nothing is.
+ */
+function instructionLine(loaded: string[] | null, stale: string[]): string | null {
+  const installed = readInstalledInjectionVersion();
+  const problems: string[] = [];
+  if (loaded !== null && loaded.length === 0) {
+    problems.push('this harness loads no CLEO instructions');
+  } else if (loaded !== null && loaded.length > 1) {
+    problems.push(`this harness loads CLEO instructions twice (${loaded.join(' and ')})`);
+  } else if (loaded !== null && installed !== null && loaded[0] !== installed) {
+    problems.push(`this harness loads CLEO instructions ${loaded[0]}, installed is ${installed}`);
+  }
+  if (stale.length > 0) {
+    problems.push(`${stale.length} global instruction file(s) are old`);
+  }
+  if (problems.length === 0) return null;
+  const keep = readInstructionConsent() === null ? ' (--keep-current on: also after installs)' : '';
+  return `${problems.join('; ')}. Run: ${GLOBAL_INSTRUCTION_REMEDY}${keep}`;
 }
 
 /** A failed refresh report carrying the regeneration remedy. */
@@ -1155,25 +1464,29 @@ function failedRefresh(reason: string): GlobalInstructionRefreshReport {
 }
 
 /**
- * Scan the global provider instruction files and report the stale ones.
- *
- * Never writes (T13409): those files are the owner's, so a stale one is
- * reported as `skipped` with the command that refreshes it.
+ * Scan the global provider instruction files and say in one line what is old
+ * or loaded twice. Never writes: only an install, `cleo upgrade` (both with a
+ * consent) or the named command does.
  */
-async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructionRefreshReport> {
+async function runGlobalRefresh(
+  projectRoot: string | undefined,
+  providers?: Provider[],
+): Promise<GlobalInstructionRefreshReport> {
   const { checkGlobalInstructionStaleness } = await import('@cleocode/caamp');
   const scan = await checkGlobalInstructionStaleness({ providers });
+  const loaded = projectRoot === undefined ? null : await loadedInstructionVersions(projectRoot);
   const report: GlobalInstructionRefreshReport = {
     status: 'current',
     stale: scan.needsSync,
     duplicates: scan.duplicates,
     updated: [],
+    ...(loaded === null ? {} : { loadedVersions: loaded }),
     ...(scan.duplicates.length > 0 ? { remedy: duplicateRemedy(scan.duplicates) } : {}),
   };
-  if (scan.needsSync.length === 0) return report;
-  report.status = 'skipped';
-  report.reason =
-    'CLEO does not write user-global instruction files; refresh the stale ones yourself';
+  const line = instructionLine(loaded, scan.needsSync);
+  if (line === null) return report;
+  report.status = 'stale';
+  report.line = line;
   report.remedy = GLOBAL_INSTRUCTION_REMEDY;
   return report;
 }
@@ -1186,8 +1499,8 @@ async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructi
  * This runs the cheap scan (`checkGlobalInstructionStaleness` — one read per
  * provider file, one hash per stamped source, no reference expansion). Until
  * T13409 it then regenerated the stale files, which rewrote the owner's
- * `~/.claude/CLAUDE.md`; CLEO never writes user-global instruction files, so a
- * stale file is now reported as `skipped` with {@link GLOBAL_INSTRUCTION_REMEDY}.
+ * `~/.claude/CLAUDE.md`; a stale file is now reported as `stale` with one line
+ * that names {@link GLOBAL_INSTRUCTION_REMEDY} (T16507).
  *
  * It is bounded (`timeoutMs`), never throws, and writes nothing to stdout: the
  * outcome is returned for the caller to place in its envelope. Set
@@ -1232,7 +1545,9 @@ export async function refreshStaleGlobalInstructions(
   });
   try {
     return await Promise.race([
-      runGlobalRefresh(options.providers).catch((err: Error) => failedRefresh(err.message)),
+      runGlobalRefresh(options.projectRoot, options.providers).catch((err: Error) =>
+        failedRefresh(err.message),
+      ),
       timeout,
     ]);
   } finally {

@@ -164,6 +164,9 @@ function resolveProvider(raw: RegistryProvider): Provider {
     pathProject: raw.pathProject,
     instructFile: raw.instructFile,
     instructionReferences: raw.instructionReferences ? [...raw.instructionReferences] : [],
+    ...(raw.instructionDelivery ? { instructionDelivery: raw.instructionDelivery } : {}),
+    ...(raw.readsGlobalHub ? { readsGlobalHub: true } : {}),
+    ...(raw.projectLinksSuffice ? { projectLinksSuffice: true } : {}),
     pathSkills: resolveRegistryTemplatePath(raw.pathSkills),
     pathProjectSkills: raw.pathProjectSkills,
     detection: {

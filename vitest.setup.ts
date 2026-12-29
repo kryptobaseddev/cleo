@@ -138,6 +138,7 @@ function realHarnessRoots(home: string): string[] {
     join(home, '.agents', 'skills'),
     join(home, '.gemini'),
     join(home, '.kimi'),
+    join(home, '.kimi-code'),
     join(config, 'opencode'),
     join(home, '.pi', 'agent'),
   ];

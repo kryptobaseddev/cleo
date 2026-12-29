@@ -183,6 +183,27 @@ export interface InstructionDelivery {
 export const CAAMP_SOURCE_STAMP_PATTERN_SOURCE = '^<!-- CAAMP:SOURCE (\\S+) ([a-f0-9]{64}) -->$';
 
 /**
+ * Pattern source for the first line of a managed block CLEO wrote (T16507):
+ * `<!-- CAAMP:BODY <sha256 hex of the rest of the body> -->`. While the hash
+ * matches, nobody else has written inside the block and it may be replaced.
+ *
+ * @task T16507
+ */
+export const CAAMP_BODY_STAMP_PATTERN_SOURCE = '^<!-- CAAMP:BODY ([a-f0-9]{64}) -->$';
+
+/**
+ * How a harness gets the CLEO instructions (T16507).
+ *
+ * - `link` — the block holds one `@` reference; only for a harness proven to follow it.
+ * - `config-list` — the harness config lists the files; no block at all.
+ * - `embed` — the block holds the resolved text, stamped with its sources. The default:
+ *   a harness that does not expand references would otherwise load nothing.
+ *
+ * @task T16507
+ */
+export type InstructionDeliveryForm = 'link' | 'config-list' | 'embed';
+
+/**
  * The managed reference every global provider instruction file is generated
  * from. It is resolved into an embedded delivery before it is written.
  *
@@ -191,14 +212,14 @@ export const CAAMP_SOURCE_STAMP_PATTERN_SOURCE = '^<!-- CAAMP:SOURCE (\\S+) ([a-
 export const GLOBAL_INSTRUCTION_HUB_REFERENCE = '@~/.agents/AGENTS.md';
 
 /**
- * The command an owner runs to regenerate their user-global provider
- * instruction files. CLEO itself never writes those files (T13409): its
- * bootstrap, upgrade and session-start refresh only report them as stale and
- * name this command.
+ * The command that refreshes the user-global provider instruction files. CLEO
+ * writes them itself only with the consent recorded at setup (D11314, which
+ * narrows T13409); otherwise it reports them as stale and names this command.
  *
  * @task T13409
+ * @task T16507
  */
-export const GLOBAL_INSTRUCTION_REFRESH_COMMAND = 'caamp instructions update --global';
+export const GLOBAL_INSTRUCTION_REFRESH_COMMAND = 'cleo doctor global-delivery --repair';
 
 /**
  * Delivery state of one global provider instruction file.
@@ -267,7 +288,7 @@ export interface GlobalInstructionStalenessReport {
  * - `unresolved` — the hub could not be resolved into a complete delivery; nothing was written.
  * - `no-providers` — no provider installation was detected.
  * - `dry-run` — the planned targets were computed without writing.
- * - `refused` — the caller is not a user-run command; nothing was written (T13409).
+ * - `refused` — neither a user-run command nor a recorded consent; nothing was written (T13409).
  *
  * @task T12377
  * @task T13409
@@ -289,10 +310,69 @@ export interface GlobalInstructionSyncFile {
   path: string;
   /** Provider ids sharing this file. */
   providers: string[];
-  /** Action taken, `planned` in a dry run, or `failed` when the write threw. */
-  action: CaampInjectionAction | 'planned' | 'failed';
+  /**
+   * Action taken, `planned` in a dry run, `removed` when the block gave way to a
+   * config entry, `needs-review` when the block holds text that may not be
+   * CLEO's (nothing written), or `failed` when the write threw.
+   */
+  action: CaampInjectionAction | 'planned' | 'removed' | 'needs-review' | 'failed';
   /** Error message when `action` is `failed`. */
   error?: string;
+  /** Why the file was left as it is. */
+  reason?: string;
+  /** Text found inside the block that is not CLEO's, moved below it unchanged. */
+  movedOut?: string[];
+}
+
+/**
+ * One file of a {@link GlobalInstructionReceipt}.
+ *
+ * @task T16507
+ */
+export interface GlobalInstructionReceiptFile {
+  /** Absolute path, symlinks resolved. */
+  path: string;
+  /** Copy of the file as it was, or null when it did not exist. */
+  backup: string | null;
+  /** sha256 before the write, or null when the file did not exist. */
+  beforeSha256: string | null;
+  /** sha256 after the write, or null when the file was removed. */
+  afterSha256: string | null;
+  /** Text moved out of the managed block. */
+  movedOut: string[];
+}
+
+/**
+ * Receipt of one write to user-global instruction files. It is on disk, with
+ * every backup, before the first file changes.
+ *
+ * @task T16507
+ */
+export interface GlobalInstructionReceipt {
+  /** Receipt id, also the name of its directory. */
+  id: string;
+  /** ISO timestamp. */
+  at: string;
+  /** What allowed the write. */
+  authority: 'user-command' | 'setup-consent';
+  /** When the consent was given, for `setup-consent`. */
+  consentAt: string | null;
+  /** `intent` until every write finished. */
+  phase: 'intent' | 'completed';
+  /** Every file the run changes. */
+  files: GlobalInstructionReceiptFile[];
+}
+
+/**
+ * Outcome of undoing one receipt, per file.
+ *
+ * @task T16507
+ */
+export interface GlobalInstructionUndoFile {
+  /** Absolute path. */
+  path: string;
+  /** `kept`: the file changed after the refresh, so it was left alone. */
+  action: 'restored' | 'removed' | 'intact' | 'kept';
 }
 
 /**
@@ -311,6 +391,67 @@ export interface GlobalInstructionSyncResult {
   legacyStripped: string[];
   /** Providers skipped because their global instruction path is not absolute. */
   skippedProviders: string[];
+  /** Receipt that undoes this run, when it wrote anything. */
+  receiptId?: string;
+}
+
+/**
+ * CLEO text someone wrote or pasted outside CLEO's own block. It is reported,
+ * never changed.
+ *
+ * @task T16507
+ */
+export interface HandwrittenInstruction {
+  /** First line of it, 1-based. */
+  line: number;
+  /** The heading it stands under, or its first line. */
+  text: string;
+  /**
+   * `copy`: lines of the current protocol; `legacy-block`: a pre-CAAMP
+   * `CLEO:START` block; `reference`: a second link to the hub or the template;
+   * `commands`: own rules that name `cleo` commands.
+   */
+  kind: 'copy' | 'legacy-block' | 'reference' | 'commands';
+}
+
+/**
+ * How one instruction file delivers CLEO.
+ *
+ * @task T16507
+ */
+export interface InstructionFileReport {
+  /** Absolute path. */
+  path: string;
+  /**
+   * `linked`: `@path` lines; `copy`: an embedded copy that is current; `old`: an
+   * embedded copy whose sources moved on; `damaged`: broken, unbalanced or
+   * several blocks; `none`: no CLEO block; `unreadable`.
+   */
+  state: 'linked' | 'copy' | 'old' | 'damaged' | 'none' | 'unreadable';
+  /** Protocol versions of the embedded copies. */
+  versions: string[];
+  /** CLEO text outside the block. */
+  handwritten: HandwrittenInstruction[];
+}
+
+/**
+ * The instruction files of every registered project, and what a repair did.
+ *
+ * @task T16507
+ */
+export interface ProjectInstructionReport {
+  /** Projects found on this machine. */
+  projects: Array<{ name: string; path: string; files: InstructionFileReport[] }>;
+  /** Registered projects whose folder is not here; nothing is known about them. */
+  unreachable: number;
+  /** Global instruction files that hold CLEO text outside the block. */
+  global: InstructionFileReport[];
+  /** Files a repair would look at: every `old` and `damaged` one, and a `copy` where links suffice. */
+  needsRepair: string[];
+  /** The one command that repairs them, or null. */
+  remedy: string | null;
+  /** Outcome of the repair or its dry run; null for a plain check. */
+  repair: GlobalInstructionSyncResult | null;
 }
 
 /**
@@ -320,10 +461,14 @@ export interface GlobalInstructionSyncResult {
  */
 export interface GlobalInstructionRefreshReport {
   /**
-   * `current` when nothing needed a refresh, `refreshed` when a sync ran, `skipped`
-   * when the refresh did not run, `failed` when it ran and could not complete.
+   * `current` when nothing needed a refresh, `stale` when files are old,
+   * `skipped` when the check did not run, `failed` when it could not complete.
    */
-  status: 'current' | 'refreshed' | 'skipped' | 'failed';
+  status: 'current' | 'stale' | 'refreshed' | 'skipped' | 'failed';
+  /** One line for the reader: what is old or loaded twice, and the command. */
+  line?: string;
+  /** Protocol versions the calling harness loads, one per copy; absent when unknown. */
+  loadedVersions?: string[];
   /** Files that were stale or unembedded before the refresh. */
   stale: string[];
   /** Files holding a hand-appended copy of managed content outside the block. */

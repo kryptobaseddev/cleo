@@ -1654,6 +1654,9 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   for (const result of await checkGlobalInstructionDelivery()) {
     checks.push(mapCheckResult(result));
   }
+  // T16507: the instruction files of every registered project.
+  const { projectInstructionCheck } = await import('./project-instructions.js');
+  checks.push(mapCheckResult(await projectInstructionCheck()));
   checks.push(mapCheckResult(checkCaampBinary()));
 
   // T13124: is the heavy-command hook in place for every agent harness in use?
