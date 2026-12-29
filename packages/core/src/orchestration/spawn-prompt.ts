@@ -54,7 +54,7 @@ import { provisionIsolatedShell } from '../sdk/isolation.js';
 import { resolveSkillLocation, resolveSkillPath } from '../skills/skill-paths.js';
 import { bundledSkillFallbackEnabled, resolveBundledSkillDir } from '../skills/skill-root.js';
 import { publishInstructionLines } from '../spawn/publish-instruction.js';
-import { buildLeanChangeBlock } from './lean-change.js';
+import { AGENT_SCRATCH_RULE, buildLeanChangeBlock } from './lean-change.js';
 import {
   buildBudgetedPsycheMemoryBlock,
   relevanceContextFromTask,
@@ -2008,6 +2008,7 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     );
     const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
     if (leanBlock !== null) authoredSections.push(leanBlock);
+    authoredSections.push(AGENT_SCRATCH_RULE);
   }
 
   // Tier-specific content — tier 0 pointer is authored; tier 1/2 embeds
