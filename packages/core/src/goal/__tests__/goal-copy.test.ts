@@ -1118,6 +1118,7 @@ describe('a goal set in Claude Code itself (T16589)', () => {
   it('is ended by an agent with cleo goal end, until the session sets it again', async () => {
     vi.stubEnv('CLEO_AGENT_ID', 'agent-one');
     set(OWNER_TEXT);
+    await getDb(root);
     expect(await endGoal(root, { slug: 'claude:11111111', reason: 'done' })).toMatchObject({
       success: true,
       data: { by: 'agent-one', reason: 'done' },
