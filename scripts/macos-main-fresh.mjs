@@ -176,7 +176,8 @@ export async function find(
     }
   }
   console.log(`::notice::Full macOS suite: ${state}, ${runUrl(found?.databaseId)}`);
-  if (since !== undefined)
+  // After a green one release.yml waits for nothing and continues it (--resume).
+  if (since !== undefined && state !== 'green')
     for (const r of allMacRuns(run))
       if (stoppedSince(r, since) && r.databaseId !== found?.databaseId)
         console.log(
@@ -257,7 +258,10 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
     if (status === 'completed' && attempt > left) {
       if (conclusion === 'success') return 0;
       if (conclusion === 'cancelled' && !resumed) {
-        console.log('::notice::It gave way to the builds of a release; continuing it.');
+        const red = failed.filter((/** @type {any} */ j) => j.conclusion !== 'cancelled');
+        console.log(
+          `::notice::It gave way to the builds of a release; continuing it.${red.length > 0 ? ` Already red before that: ${red.map((/** @type {any} */ j) => j.name).join(', ')}` : ''}`,
+        );
         run('run', 'rerun', id, '--failed');
         resumed = true;
         left = attempt;

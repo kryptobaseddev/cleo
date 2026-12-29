@@ -808,7 +808,7 @@ jobs:
         run: node scripts/macos-main-fresh.mjs --wait "$RUN"
       # A release that waits for no suite still puts back the one it stopped.
       - name: Continue the suite that gave way
-        if: steps.macos.outcome == 'skipped'
+        if: steps.macos.outputs.run == ''
         continue-on-error: true
         run: node scripts/macos-main-fresh.mjs --resume
 

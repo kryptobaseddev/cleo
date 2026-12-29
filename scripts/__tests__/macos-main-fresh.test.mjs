@@ -154,9 +154,9 @@ describe('find', () => {
   });
 
   it('names a run that was stopped for the release and stays stopped', async () => {
-    const green = at('success', 'release', 1, 1);
+    const running = at(null, 'release', 1);
     const stopped = { ...at('cancelled', 'newer', 2), updatedAt: new Date().toISOString() };
-    const answer = (...args) => JSON.stringify(args.includes('--branch') ? [green] : [stopped]);
+    const answer = (...args) => JSON.stringify(args.includes('--branch') ? [running] : [stopped]);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       await find(
@@ -350,7 +350,7 @@ describe('the workflows', () => {
     const wait = job.steps.find((s) => s.run?.includes('--wait'));
     expect(wait.if).toBe(`steps.${first.id}.outputs.run != ''`);
     for (const step of [first, wait]) expect(step['continue-on-error']).toBeUndefined();
-    expect(job.steps.at(-1).if).toBe(`steps.${first.id}.outcome == 'skipped'`);
+    expect(job.steps.at(-1).if).toBe(`steps.${first.id}.outputs.run == ''`);
   });
 
   it('a release comes before the full suite', () => {
