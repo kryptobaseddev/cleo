@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CLEO PreCompact Hook — Cursor emergency safestop shim
+# CLEO PreCompact Hook — Cursor compaction note shim
 #
 # Cursor is a config-based hook provider (.cursor/hooks.json) whose canonical
 # event `PreCompact` maps to the native event `preCompact`. Handler types
@@ -19,7 +19,7 @@
 #     }
 #   }
 #
-# The universal flush + safestop sequence is implemented in the shared helper
+# The universal note + flush sequence is implemented in the shared helper
 # cleo-precompact-core.sh. This shim only adds a Cursor-flavoured banner.
 #
 # @task T1013
@@ -33,15 +33,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/cleo-precompact-core.sh"
 
-# Run the universal flush + safestop sequence.
+# Run the universal note + flush sequence.
 cleo_core_run_precompact "precompact-emergency"
 
-# Cursor-specific status banner (only when a session was actually saved).
-if [[ -n "${CLEO_PRECOMPACT_HANDOFF:-}" ]]; then
+# Cursor-specific status banner (only when the note was stored).
+if [[ -n "${CLEO_PRECOMPACT_NOTED:-}" ]]; then
     echo ""
-    echo "[CLEO] Emergency Safestop executed at Cursor preCompact event."
-    echo "       Session ended. Handoff saved to: ${CLEO_PRECOMPACT_HANDOFF}"
-    if [[ -n "${CLEO_PRECOMPACT_SESSION_ID:-}" ]]; then
-        echo "       Resume with: cleo session resume ${CLEO_PRECOMPACT_SESSION_ID}"
-    fi
+    echo "[CLEO] Compaction noted at Cursor preCompact."
+    echo "       The CLEO session stays open. Read the note: cleo briefing --field /data/sessionNotes"
 fi

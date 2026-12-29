@@ -126,6 +126,15 @@ export const RETIRED_FLAG_GUIDANCE: ReadonlyMap<string, ReadonlyMap<string, stri
       ],
     ]),
   ],
+  [
+    'safestop',
+    new Map([
+      [
+        '--commit',
+        '--commit was removed: it did nothing. Commit the files you changed with git first, then run `cleo safestop` without it.',
+      ],
+    ]),
+  ],
 ]);
 
 /**

@@ -67,7 +67,6 @@ export async function safestop(
   projectRoot: string,
   opts?: {
     reason?: string;
-    commit?: boolean;
     handoff?: string;
     noSessionEnd?: boolean;
     dryRun?: boolean;

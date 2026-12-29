@@ -24,12 +24,11 @@ TypeScript module, not a shell script.
 
 The Pi PreCompact handler is implemented in TypeScript inside CLEO core and is
 loaded into the Pi extension runtime via `packages/core/src/hooks/handlers/precompact.ts`.
-That handler invokes the same universal sequence as the bash helpers:
+That handler drains in-flight observations and checkpoints the WAL, as
+`cleo memory precompact-flush` does (T1004). Unlike the bash helpers it leaves
+no note on the session.
 
-1. `cleo memory precompact-flush` — drain in-flight observations + WAL checkpoint (T1004)
-2. `cleo safestop --reason precompact-emergency --commit --handoff -`
-
-Both execution paths terminate in the same CLI, so the universal CLEO
+The bash helpers go through the `cleo` CLI, so the universal CLEO
 surface remains the single source of truth. Provider adapters never reach
 into core internals.
 

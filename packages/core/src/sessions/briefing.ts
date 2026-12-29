@@ -317,6 +317,11 @@ export interface SessionBriefing {
    */
   projectHandoff?: ProjectHandoff;
   currentTask: CurrentTaskInfo | null;
+  /**
+   * The newest notes left on the caller's own open session by `cleo safestop
+   * --no-session-end --handoff` or the pre-compact hook (T16411), oldest first.
+   */
+  sessionNotes?: string[];
   nextTasks: BriefingTask[];
   openBugs: BriefingBug[];
   blockedTasks: BriefingBlockedTask[];
@@ -851,6 +856,7 @@ async function composeBriefing(
   //   - cold.userProfile: only included when params.withProfile is true
   //   - hot.sessionNarrative: dropped when empty string (avoids `"sessionNarrative": ""` noise)
   let bundle: RetrievalBundle | undefined;
+  let sessionNotes: string[] = [];
   try {
     const { buildRetrievalBundle } = await import('../memory/brain-retrieval.js');
 
@@ -867,6 +873,10 @@ async function composeBriefing(
         | undefined) ?? 'global';
 
     if (activeSessionId) {
+      // A note left on the session starts with its time; CLEO's own markers do not.
+      sessionNotes = (activeSessionObj?.notes ?? [])
+        .filter((note) => /^\[\d{4}-\d\d-\d\dT/.test(note))
+        .slice(-MAX_SESSION_NOTES);
       const rawBundle = await buildRetrievalBundle(
         {
           peerId: activePeerId,
@@ -1146,6 +1156,7 @@ async function composeBriefing(
     ...(unownedClaims && { unownedClaims }),
     lastSession: cleanedLastSession,
     currentTask: currentTaskInfo,
+    ...(sessionNotes.length > 0 && { sessionNotes }),
     knowledgeCoverage: compactKnowledgeCoverage(knowledgeCoverage),
     currentGuidance,
     ...(lessons.length > 0 && { lessons }),
@@ -1795,6 +1806,8 @@ const MAX_PEER_LEARNINGS_DIET = 3;
 const MAX_DECISIONS_DIET = 3;
 /** Maximum blockedTasks entries in the default (diet) briefing output. */
 const MAX_BLOCKED_TASKS_DIET = 3;
+/** Newest notes of the caller's open session shown in a briefing (T16411). */
+const MAX_SESSION_NOTES = 3;
 /** Maximum activeEpics entries in the default (diet) briefing output. */
 const MAX_ACTIVE_EPICS_DIET = 3;
 /**

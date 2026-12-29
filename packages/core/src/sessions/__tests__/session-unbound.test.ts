@@ -58,6 +58,7 @@ import {
   SESSION_LIVE_TTL_MS,
 } from '../../store/session-store.js';
 import { safestop } from '../../system/safestop.js';
+import { computeBriefing } from '../briefing.js';
 import { getLastHandoff } from '../handoff.js';
 import { endSession, startSession } from '../index.js';
 import { SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
@@ -431,6 +432,22 @@ describe('unbound callers (T12500)', () => {
     expect(stopped.sessionEnded).toBe(true);
     expect(stopped.handoff).toContain(id);
     expect((await getLastHandoff(tempDir))?.handoff.note).toBeNull();
+  });
+
+  it('T16411: a briefing shows the newest notes of the own open session, and of no other', async () => {
+    await startIn(TERMINAL_A, 'agent-a');
+    await startIn(TERMINAL_B, 'agent-b');
+    for (const handoff of ['one', 'two', 'three', 'four'])
+      await inTerminal(TERMINAL_A, () => safestop(tempDir, { handoff, noSessionEnd: true }));
+
+    const own = await inTerminal(TERMINAL_A, () => computeBriefing(tempDir));
+    expect(own.sessionNotes).toEqual(
+      ['two', 'three', 'four'].map((text) => expect.stringMatching(new RegExp(`\\] ${text}$`))),
+    );
+    for (const other of [TERMINAL_B, TERMINAL_C]) {
+      const briefing = await inTerminal(other, () => computeBriefing(tempDir));
+      expect(briefing.sessionNotes).toBeUndefined();
+    }
   });
 
   it('safestop and switch from an unbound terminal end or suspend nobody', async () => {

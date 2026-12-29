@@ -4,10 +4,14 @@
 # This helper performs the provider-agnostic work for a pre-compact hook:
 #   1. Locate the CLEO project directory (walks up from $PWD looking for .cleo/)
 #   2. Resolve the `cleo` CLI binary
-#   3. Invoke `cleo memory precompact-flush` to drain pending observations + checkpoint WAL
-#   4. Invoke `cleo safestop --reason precompact-emergency --commit --handoff -`,
-#      and save the handoff document it prints
-#   5. Emit a human-readable summary to stderr
+#   3. Invoke `cleo safestop --no-session-end --handoff "<note>"`: a note on the
+#      caller's open session, which `cleo briefing` shows. The session is not
+#      ended: the agent goes on in it after the compaction (T16411)
+#   4. Invoke `cleo memory precompact-flush` to drain pending observations + checkpoint WAL
+#
+# The `cleo` CLI finds the session itself, from the conversation id the harness
+# exports (CLAUDE_CODE_SESSION_ID, ...), and refuses a session of another caller.
+# Without a session of its own the hook does nothing and prints nothing.
 #
 # This script is intentionally INVOKED via the CLEO CLI only — it never
 # reaches into core internals. Provider-specific hook shims (Claude Code's
@@ -37,7 +41,8 @@ set -euo pipefail
 cleo_core_find_dir() {
     local dir="$PWD"
     while [[ "$dir" != "/" ]]; do
-        if [[ -d "$dir/.cleo" ]]; then
+        # ~/.cleo is CLEO's own home, not a project.
+        if [[ -d "$dir/.cleo" && "$dir" != "$HOME" ]]; then
             echo "$dir/.cleo"
             return 0
         fi
@@ -71,59 +76,49 @@ cleo_core_log() {
 }
 
 # ---------------------------------------------------------------------------
-# 4. Main entrypoint — runs the flush + safestop sequence
+# 4. Main entrypoint — notes the compaction, then flushes
 #
 # Usage: cleo_core_run_precompact "<reason>"
-#        Emits a `$CLEO_PRECOMPACT_HANDOFF` env var in the caller's shell
-#        pointing at the handoff JSON file (empty string if not produced).
+#        Sets `$CLEO_PRECOMPACT_NOTED` in the caller's shell to 1 when the note
+#        was stored, else to the empty string. Prints nothing to stdout, which
+#        some harnesses pass on to the compaction.
 # ---------------------------------------------------------------------------
 cleo_core_run_precompact() {
     local reason="${1:-precompact-emergency}"
     local cleo_dir="${CLEO_PROJECT_DIR:-$(cleo_core_find_dir)}"
-    local session_file="${cleo_dir:-.cleo}/.current-session"
-    local log_file="${cleo_dir:-.cleo}/safestop.log"
+    local log_file="${cleo_dir}/safestop.log"
+    local input="" cleo_cmd answer status=0
 
-    CLEO_PRECOMPACT_HANDOFF=""
-    CLEO_PRECOMPACT_SESSION_ID=""
+    CLEO_PRECOMPACT_NOTED=""
+    [[ -n "$cleo_dir" ]] || return 0
 
-    if [[ -z "$cleo_dir" ]] || [[ ! -f "$session_file" ]]; then
-        # No CLEO project here — silent no-op so we never interfere with the host.
-        if [[ -n "$cleo_dir" ]]; then
-            cleo_core_log "PreCompact triggered but no active CLEO session" "$log_file"
-        fi
+    # A subagent shares the environment of its parent, whose session is not being compacted.
+    [[ -t 0 ]] || IFS= read -r -d '' -t 2 input || true
+    if [[ "$input" =~ \"agent_id\":[[:space:]]*\"[^\"] ]]; then
         return 0
     fi
 
-    local session_id
-    session_id=$(cat "$session_file" 2>/dev/null || echo "")
-    if [[ -z "$session_id" ]]; then
-        cleo_core_log "PreCompact triggered but session file empty" "$log_file"
-        return 0
-    fi
-
-    CLEO_PRECOMPACT_SESSION_ID="$session_id"
-    cleo_core_log "PreCompact triggered — initiating emergency safestop (reason=$reason)" "$log_file"
-
-    local cleo_cmd
     cleo_cmd=$(cleo_core_find_cli)
     if [[ -z "$cleo_cmd" ]] || [[ ! -x "$cleo_cmd" ]]; then
-        cleo_core_log "ERROR: cleo command not found — cannot perform safestop" "$log_file"
+        cleo_core_log "ERROR: cleo command not found — the compaction was not noted" "$log_file"
         return 0
     fi
 
-    # Step 1 — flush in-flight observations + checkpoint WAL before the compaction boundary.
-    # Invokes: cleo memory precompact-flush (T1004).
-    "$cleo_cmd" memory precompact-flush 2>&1 | tee -a "$log_file" || true
+    answer=$("$cleo_cmd" safestop --reason "$reason" --no-session-end --handoff \
+        "The context was compacted here and the session stayed open. Details may be missing from the summary: check the task and git before going on." \
+        2>/dev/null) || status=$?
+    case "$status" in
+        0) CLEO_PRECOMPACT_NOTED=1 ;;
+        # E_SESSION_UNBOUND, E_SESSION_NOT_FOUND: this caller has no session.
+        24 | 31) return 0 ;;
+        *)
+            cleo_core_log "ERROR: the compaction was not noted (exit $status): $answer" "$log_file"
+            return 0
+            ;;
+    esac
+    cleo_core_log "PreCompact: noted on the open session (reason=$reason)" "$log_file"
 
-    # Step 2 — run safestop with the emergency reason.
-    local handoff_file="${cleo_dir}/handoff-emergency-$(date +%s).json"
-    # `-` prints the handoff document; a path here would be stored as the note itself (T16408).
-    if "$cleo_cmd" safestop --reason "$reason" --commit --handoff - \
-        >"$handoff_file" 2>>"$log_file"; then
-        cleo_core_log "Emergency safestop completed. Handoff: $handoff_file" "$log_file"
-        CLEO_PRECOMPACT_HANDOFF="$handoff_file"
-    else
-        cleo_core_log "ERROR: safestop failed, see $handoff_file" "$log_file"
-    fi
+    # Flush in-flight observations + checkpoint the WAL: cleo memory precompact-flush (T1004).
+    "$cleo_cmd" memory precompact-flush >>"$log_file" 2>&1 || true
     return 0
 }

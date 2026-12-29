@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CLEO PreCompact Hook — OpenCode emergency safestop shim
+# CLEO PreCompact Hook — OpenCode compaction note shim
 #
 # OpenCode is a plugin-based hook provider (.opencode/plugins/) whose canonical
 # event `PreCompact` maps to the native event `experimental.session.compacting`.
@@ -14,7 +14,7 @@
 #      generated wrapper that wires `experimental.session.compacting` to
 #      this script via `child_process.spawn`.
 #
-# The universal flush + safestop sequence lives in cleo-precompact-core.sh.
+# The universal note + flush sequence lives in cleo-precompact-core.sh.
 # This shim only adds an OpenCode-flavoured banner.
 #
 # @task T1013
@@ -28,15 +28,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/cleo-precompact-core.sh"
 
-# Run the universal flush + safestop sequence.
+# Run the universal note + flush sequence.
 cleo_core_run_precompact "precompact-emergency"
 
-# OpenCode-specific status banner (only when a session was actually saved).
-if [[ -n "${CLEO_PRECOMPACT_HANDOFF:-}" ]]; then
+# OpenCode-specific status banner (only when the note was stored).
+if [[ -n "${CLEO_PRECOMPACT_NOTED:-}" ]]; then
     echo ""
-    echo "[CLEO] Emergency Safestop executed at OpenCode experimental.session.compacting."
-    echo "       Session ended. Handoff saved to: ${CLEO_PRECOMPACT_HANDOFF}"
-    if [[ -n "${CLEO_PRECOMPACT_SESSION_ID:-}" ]]; then
-        echo "       Resume with: cleo session resume ${CLEO_PRECOMPACT_SESSION_ID}"
-    fi
+    echo "[CLEO] Compaction noted at OpenCode experimental.session.compacting."
+    echo "       The CLEO session stays open. Read the note: cleo briefing --field /data/sessionNotes"
 fi
