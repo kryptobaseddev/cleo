@@ -1,5 +1,49 @@
 # Changelog
 
+## [2026.12.23] (2026-12-29)
+
+### What is new
+
+- Sync keeps every acceptance criterion. If you edited a criterion and later added one with the old wording, a second computer could lose the new one and still say "synced". This could happen in small projects too. Checked with two devices on this build: 76 of 76 changes applied, nothing held back, no conflict.
+- Agents can start goals themselves: the main agent of a Codex session is no longer taken for a worker only because its session has a parent.
+- A cleanup question is checked again before you see it. Worktrees that are already gone are left out, and an old answer never covers a worktree made later at the same place.
+- `cleo session end` says what it stored in memory, what it merged, queued and refused. A stored learning is linked to its session and its task.
+- The document search finds exact words such as file names and ids, even when they appear only once in a long text.
+
+### Before you install
+
+- Run `cleo backup add` in each project. The backup is your way back.
+- Stop running agents on every computer.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project. Then start your agents again.
+- Upgrade every computer that syncs the same project.
+- Do not link a second computer to the same Cleo Nexus project yet, and do not sync a project with a very large backlog yet. The fix above is proven on small projects; the large case is still being checked.
+
+### Known issue
+
+- An agent session that began before 2026.12.21 can be refused once (exit 24, `E_SESSION_UNBOUND`, "another conversation had this session"). Nothing is lost. If no other window of that agent still works in the session, wait until it has been quiet for five minutes, then run once in the agent's own conversation: `cleo session resume <its own session id>`. The next release does this by itself.
+
+### Changed
+
+- The slowest test file is split into nine, so a run limited to the CLI no longer waits for one 14 minute file _(provenance: [T16073](https://github.com/kryptobaseddev/cleo/search?q=T16073&type=commits))_
+- brain.backend has a type and an off-by-default setting for the AKB memory pilot _(provenance: [T16115](https://github.com/kryptobaseddev/cleo/search?q=T16115&type=commits))_
+- memory tables are counted and digested from one read-only snapshot _(provenance: [T16117](https://github.com/kryptobaseddev/cleo/search?q=T16117&type=commits))_
+- the AKB 0.14.0 engine is vendored as one checked file for the memory pilot _(provenance: [T16148](https://github.com/kryptobaseddev/cleo/search?q=T16148&type=commits))_
+- The AKB memory pilot can export a synthetic store into a new AKB file and prove that it matches _(provenance: [T16181](https://github.com/kryptobaseddev/cleo/search?q=T16181&type=commits))_
+- A stable release uploads its candidate packages at once and notices sooner when npm shows them _(provenance: [T16287](https://github.com/kryptobaseddev/cleo/search?q=T16287&type=commits))_
+
+### Fixed
+
+- Avoid reading task histories to check for unsaved work. _(provenance: [T16200](https://github.com/kryptobaseddev/cleo/search?q=T16200&type=commits))_
+- When a lead and a worker share a host process, cleo resume asks AgentMBX for the current conversation’s project counts. Unresolved callers see an unknown backlog without retrying as another agent. _(provenance: [T14983](https://github.com/kryptobaseddev/cleo/search?q=T14983&type=commits))_
+- session end reports what it stored, merged, queued and refused in session memory, and never links a task to an entry that does not exist _(provenance: [T15626](https://github.com/kryptobaseddev/cleo/search?q=T15626&type=commits), [T14619](https://github.com/kryptobaseddev/cleo/search?q=T14619&type=commits), [T16269](https://github.com/kryptobaseddev/cleo/search?q=T16269&type=commits))_
+- a stored learning or pattern is linked to the calling session, its focused task and any task you name, and the reply says what was not linked _(provenance: [T16078](https://github.com/kryptobaseddev/cleo/search?q=T16078&type=commits))_
+- A project's own Codex agent can start a goal from an implicit or named session, and a refused worker gets a request it can run _(provenance: [T16228](https://github.com/kryptobaseddev/cleo/search?q=T16228&type=commits))_
+- sync keeps every acceptance criterion when an edited one frees its id for a new one _(provenance: [T16294](https://github.com/kryptobaseddev/cleo/search?q=T16294&type=commits))_
+- A cleanup question to the owner is checked again before it is shown: worktrees that are gone leave it, one with none left is withdrawn with a reason, the same question is not asked twice, and an answer never covers a worktree made later at the same path _(provenance: [T16299](https://github.com/kryptobaseddev/cleo/search?q=T16299&type=commits))_
+
 ## [2026.12.21] (2026-12-28)
 
 ### What is new
