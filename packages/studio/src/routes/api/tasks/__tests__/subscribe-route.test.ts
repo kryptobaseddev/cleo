@@ -5,7 +5,9 @@ const { open, close } = vi.hoisted(() => {
   const close = vi.fn();
   return { close, open: vi.fn(() => ({ changes: () => [], close })) };
 });
-vi.mock('../_dispatch.js', () => ({ resolveGatewayBaseUrl: () => 'http://gateway' }));
+const auth = vi.hoisted(() => vi.fn(() => ({ Authorization: 'Bearer test-token' })));
+vi.mock('@cleocode/core/gateway-client/token', () => ({ gatewayAuthHeaders: auth }));
+vi.mock('../_dispatch.js', () => ({ resolveGatewayBaseUrl: () => 'http://127.0.0.1:9000' }));
 vi.mock('@cleocode/core/store/project-events', () => ({
   createProjectEvents: () => ({
     projectId: 'local',
@@ -36,9 +38,12 @@ it('T15007 keeps project and root on fallback and closes the local cursor', asyn
   expect((await subscribe(request, 'unrelated')).status).toBe(409);
   expect(fetch).not.toHaveBeenCalled();
   const response = await subscribe(request, 'legacy');
+  expect(auth).toHaveBeenCalledWith('http://127.0.0.1:9000', '/fixture');
   expect(fetch).toHaveBeenCalledWith(
-    'http://gateway/v1/tasks/subscribe?projectId=local&root=SG-1',
-    expect.anything(),
+    'http://127.0.0.1:9000/v1/tasks/subscribe?projectId=local&root=SG-1',
+    expect.objectContaining({
+      headers: { accept: 'text/event-stream', Authorization: 'Bearer test-token' },
+    }),
   );
   expect(open).toHaveBeenCalledWith('tasks', 'SG-1', undefined);
   await response.body?.cancel();

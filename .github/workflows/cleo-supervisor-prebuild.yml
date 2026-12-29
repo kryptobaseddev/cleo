@@ -28,6 +28,7 @@ on:
       - 'rust-toolchain.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/native-source-hash.mjs'
       - 'packages/core/scripts/install-supervisor-binary.mjs'
       - 'packages/core/scripts/gen-supervisor-manifest.mjs'
       - '.github/workflows/cleo-supervisor-prebuild.yml'
@@ -37,6 +38,7 @@ on:
       - 'rust-toolchain.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/native-source-hash.mjs'
       - 'packages/core/scripts/install-supervisor-binary.mjs'
       - 'packages/core/scripts/gen-supervisor-manifest.mjs'
       - '.github/workflows/cleo-supervisor-prebuild.yml'
@@ -49,8 +51,34 @@ permissions:
   contents: read
 
 jobs:
+  # T16450: a build of unchanged source is taken from the Actions cache, so a
+  # release does not wait for a Mac. Same contract as worktree-napi-prebuild.yml:
+  # only a run that is not a pull request saves, after all five builds passed.
+  source:
+    name: source hash
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.hash.outputs.key }}
+      hit: ${{ steps.probe.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: hash
+        run: |
+          set -euo pipefail
+          hash="$(node scripts/native-source-hash.mjs supervisor)"
+          echo "key=supervisor-bundle-v1-$hash" >> "$GITHUB_OUTPUT"
+      - id: probe
+        uses: actions/cache/restore@v4
+        with:
+          path: supervisor-bin
+          key: ${{ steps.hash.outputs.key }}
+          lookup-only: true
+
   build:
     name: ${{ matrix.triple }}
+    needs: source
+    if: needs.source.outputs.hit != 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -124,39 +152,67 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  reuse:
+    name: unchanged source
+    needs: source
+    if: needs.source.outputs.hit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: supervisor-bin
+          key: ${{ needs.source.outputs.key }}
+          fail-on-cache-miss: true
+      # Callers download `cleo-supervisor-*` with merge-multiple, so one artifact does.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cleo-supervisor-bundle
+          path: supervisor-bin/cleo-supervisor.*
+          if-no-files-found: error
+          retention-days: 3
+
   # Aggregate all 5 platform builds into a single pass/fail signal CI consumes.
   publish:
     name: gate
-    needs: build
+    needs: [source, build, reuse]
     runs-on: ubuntu-latest
     if: always()
+    env:
+      REUSED: ${{ needs.reuse.result }}
     steps:
       - name: Verify all 5 platform builds passed
         shell: bash
         run: |
           if [[ "${{ needs.build.result }}" == "success" ]]; then
             echo "✓ cleo-supervisor prebuild passed on all 5 platform targets"
-          elif [[ "${{ needs.build.result }}" == "skipped" ]]; then
-            echo "○ No matching paths — gate is not applicable"
-            exit 0
+          elif [[ "${REUSED:-}" == "success" ]]; then
+            echo "✓ cleo-supervisor source unchanged — verified builds taken from the cache"
           else
             echo "✗ cleo-supervisor prebuild failed (result: ${{ needs.build.result }})"
             exit 1
           fi
 
       - uses: actions/checkout@v4
-        if: needs.build.result == 'success'
+        if: needs.build.result == 'success' || needs.reuse.result == 'success'
 
       - name: Download all prebuilt binaries
-        if: needs.build.result == 'success'
+        if: needs.build.result == 'success' || needs.reuse.result == 'success'
         uses: actions/download-artifact@v4
         with:
           path: supervisor-bin
           pattern: cleo-supervisor-*
           merge-multiple: true
 
+      - name: Keep the verified builds under their source hash
+        if: needs.build.result == 'success' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: supervisor-bin
+          key: ${{ needs.source.outputs.key }}
+
       - name: Generate sha256 manifest
-        if: needs.build.result == 'success'
+        if: needs.build.result == 'success' || needs.reuse.result == 'success'
         shell: bash
         run: |
           set -euo pipefail

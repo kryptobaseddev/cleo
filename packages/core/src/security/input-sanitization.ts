@@ -12,6 +12,8 @@
  * @epic T3125
  */
 
+import { lstatSync, realpathSync } from 'node:fs';
+import type { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
 import { DOCS_LIFECYCLE_STATUSES } from '@cleocode/contracts/operations/docs-lifecycle.js';
 import {
   LIFECYCLE_STAGE_STATUSES,
@@ -19,7 +21,7 @@ import {
   SESSION_STATUSES,
   TASK_STATUSES,
 } from '@cleocode/contracts/status-registry.js';
-import { isAbsolute, normalize, relative, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from 'path';
 import { TASK_PRIORITIES } from '../store/tasks-schema.js';
 import { normalizeTaskId } from '../tasks/id-generator.js';
 
@@ -127,6 +129,136 @@ export function sanitizePath(path: string, projectRoot: string): string {
   }
 
   return resolvedPath;
+}
+
+/** `path` with every link in it resolved; the part that does not exist yet stays as written. */
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    const parent = dirname(path);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === path) throw error;
+    // The name exists after all: a link to nowhere, and a write would follow it.
+    if (lstatSync(path, { throwIfNoEntry: false })) throw error;
+    return join(realPath(parent), basename(path));
+  }
+}
+
+/**
+ * Like {@link sanitizePath}, but for a caller that is not the person at the
+ * terminal: links are resolved first, so a link inside the project cannot lead
+ * out of it. Returns the resolved path, which is the one that was checked.
+ *
+ * @param path - Absolute path, or one relative to the project root.
+ * @param projectRoot - The project the path has to stay in.
+ * @returns The resolved path inside the project.
+ * @throws {SecurityError} When it leads outside or cannot be resolved.
+ * @task T16144
+ */
+export function containPath(path: string, projectRoot: string): string {
+  try {
+    // The project itself may be named through a link, so real paths are compared.
+    const root = realpathSync(projectRoot);
+    if (path.trim() !== '') return sanitizePath(realPath(resolve(root, path.trim())), root);
+  } catch {
+    // Refused below, with one text for every reason.
+  }
+  // @sync-invariant none:input-shape a path that leaves the project; refused before any write
+  throw new SecurityError(
+    `Path traversal detected: "${path}" resolves outside project root`,
+    'E_PATH_TRAVERSAL',
+    'path',
+  );
+}
+
+/** A param that names files, by its name: `path`, `outputDir`, `scanRoot`, `manifest_file`. */
+const PATH_PARAM =
+  /^(?:paths?|files?|dir|directory|roots?|output|out|destination)$|(?:[a-z\d](?:Paths?|Files?|Dir|Directory|Roots?)|_(?:paths?|files?|dir|roots?))$/;
+
+/** Params that name files under another kind of name, as `domain.operation.param`. */
+const OTHER_PATH_PARAMS = new Set([
+  'docs.modernize.overrides',
+  'release.cut.lead',
+  'session.lint.transcript',
+  'tools.skill.import.hermes.hermesHome',
+]);
+
+/** A name that is one part of a path at most: no separator, no traversal, no leading dash. */
+export const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Params that a handler builds a path or an argument of a program from, as `domain.operation.param`. A remote
+ * caller may give a plain name only.
+ *
+ * @task T16144
+ */
+export const REMOTE_NAME_PARAMS: ReadonlySet<string> = new Set([
+  'admin.backup.backupId',
+  'admin.backup.type',
+  'admin.context.session',
+  'admin.context.inject.protocolType',
+  'orchestrate.handoff.protocolType',
+  'playbook.run.name',
+  'playbook.validate.name',
+  'provenance.verify.version',
+  'release.open.version',
+  'release.open.workflow',
+  'release.plan.version',
+  'release.reconcile.version',
+  'tools.skill.install.name',
+  'tools.skill.show.name',
+  'tools.skill.uninstall.name',
+  'tools.skill.verify.name',
+]);
+
+/** A skill source on this machine, or one that climbs out of its repository. */
+const LOCAL_SOURCE = /^\s*(?:[./~\\]|[A-Za-z]:[\\/])|(?:^|[\\/])\.\.(?:[\\/]|$)/;
+
+/**
+ * Params named like a path that a remote caller may still set freely, as
+ * `domain.operation.param`, each with the reason.
+ *
+ * @task T16144
+ */
+export const REMOTE_PATH_EXEMPTIONS: Readonly<Record<string, string>> = {
+  'tasks.add.files':
+    'scope text; the one reader that opens it (gate-runner) refuses a path outside the project',
+  'tasks.update.files': 'as tasks.add.files',
+  'tasks.update.addFiles': 'as tasks.add.files',
+  'tasks.update.removeFiles': 'as tasks.add.files',
+  'tasks.subscribe.root': 'a task ID',
+  'check.canon.docs.candidateFiles': 'names compared with the docs rules; nothing opens them',
+  'memory.decision.store.adrPath': 'stored as text; nothing opens it',
+  'docs.publish.toPath':
+    'publishDocs compares real paths itself and also allows a CLEO worktree of the project',
+};
+
+/**
+ * The value of a path param of a remote caller, resolved inside the project. A
+ * plural param may also be one comma-separated string.
+ */
+function containParam(key: string, value: unknown, projectRoot: string | undefined): unknown {
+  const items = Array.isArray(value)
+    ? value
+    : typeof value !== 'string'
+      ? []
+      : /s$/.test(key)
+        ? value.split(',').filter((item) => item.trim() !== '')
+        : [value];
+  if (items.length === 0) return value;
+  // @sync-invariant none:input-shape no project to resolve the path in; refused before any write
+  if (!projectRoot) throw new SecurityError('A path needs a project', 'E_PATH_TRAVERSAL', key);
+  const inside = items.map((item) => {
+    if (typeof item === 'string') return containPath(item, projectRoot);
+    // @sync-invariant none:input-shape not a path; refused before any write
+    throw new SecurityError(`${key} must hold paths`, 'E_INVALID_PATH', key);
+  });
+  if (Array.isArray(value)) return inside;
+  // A project whose own path has a comma cannot go into a comma-separated list.
+  if (inside.length > 1 && inside.some((item) => item.includes(',')))
+    // @sync-invariant none:input-shape the list could not be read back; refused before any write
+    throw new SecurityError(`Pass ${key} as an array`, 'E_INVALID_PATH', key);
+  return inside.join(',');
 }
 
 /**
@@ -362,12 +494,49 @@ export function ensureArray(value: unknown, separator = ','): unknown[] | undefi
 }
 
 /**
- * Sanitize all params in a request before routing
+ * Refuses evidence of a remote caller that names a file outside the project.
+ * The text itself stays as written: a record keeps the paths relative.
+ */
+function containEvidence(
+  value: unknown,
+  projectRoot: string | undefined,
+  parse: typeof parseEvidenceString | undefined,
+): void {
+  if (typeof value !== 'string')
+    // @sync-invariant none:input-shape not evidence text; refused before any write
+    throw new SecurityError('evidence must be text', 'E_INVALID_INPUT', 'evidence');
+  // @sync-invariant none:input-shape nothing to read the evidence with; refused before any write
+  if (!parse) throw new SecurityError('evidence cannot be checked', 'E_INVALID_INPUT', 'evidence');
+  let atoms: ReturnType<typeof parseEvidenceString>;
+  try {
+    atoms = parse(value);
+  } catch {
+    return; // The handler reads it with the same parser and says what is wrong.
+  }
+  for (const atom of atoms) {
+    if (atom.kind === 'files') containParam('files', atom.paths, projectRoot);
+    else if (atom.kind === 'test-run' || atom.kind === 'qa-run')
+      containParam('path', atom.path, projectRoot);
+    else if (atom.kind === 'callsite-coverage')
+      containParam('path', atom.relativeSourcePath, projectRoot);
+  }
+}
+
+/**
+ * Sanitize all params in a request before routing.
+ *
+ * `parseEvidence` is needed for a remote caller with `evidence`, which is refused without it. It is passed in
+ * because its module loads zod, and this one is loaded by every command.
  */
 export function sanitizeParams(
   params: Record<string, unknown> | undefined,
   projectRoot?: string,
-  context?: { domain?: string; operation?: string },
+  context?: {
+    domain?: string;
+    operation?: string;
+    remote?: boolean;
+    parseEvidence?: typeof parseEvidenceString;
+  },
 ): Record<string, unknown> | undefined {
   if (!params) {
     return params;
@@ -407,6 +576,38 @@ export function sanitizeParams(
         }
         return v;
       });
+      continue;
+    }
+
+    // T16144: a daemon, gateway or MCP caller names files inside the project only.
+    const paramId = `${context?.domain}.${context?.operation}.${key}`;
+    if (context?.remote === true && REMOTE_NAME_PARAMS.has(paramId)) {
+      if (typeof value === 'string' && PLAIN_NAME.test(value)) continue;
+      // @sync-invariant none:input-shape not a plain name; refused before any write
+      throw new SecurityError(`${key} must be a plain name`, 'E_INVALID_PATH', key);
+    }
+    if (context?.remote === true && paramId === 'orchestrate.fanout.items') {
+      // Each id becomes a branch name and a folder, like the taskId of a single spawn.
+      if (Array.isArray(value))
+        sanitized[key] = value.map((item) => ({ ...item, taskId: sanitizeTaskId(item?.taskId) }));
+      continue;
+    }
+    if (context?.remote === true && paramId === 'tools.skill.install.source') {
+      if (typeof value === 'string' && !LOCAL_SOURCE.test(value)) continue;
+      const message = 'A skill from a local path can be installed at the command line only';
+      // @sync-invariant none:input-shape a local source; refused before any write
+      throw new SecurityError(message, 'E_INVALID_PATH', key);
+    }
+    if (context?.remote === true && key === 'evidence') {
+      containEvidence(value, projectRoot, context.parseEvidence);
+      continue;
+    }
+    if (
+      context?.remote === true &&
+      (PATH_PARAM.test(key) || OTHER_PATH_PARAMS.has(paramId)) &&
+      !Object.hasOwn(REMOTE_PATH_EXEMPTIONS, paramId)
+    ) {
+      sanitized[key] = containParam(key, value, projectRoot);
       continue;
     }
 

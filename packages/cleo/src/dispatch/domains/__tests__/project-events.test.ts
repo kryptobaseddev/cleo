@@ -5,8 +5,12 @@ import { serveGateway } from '@cleocode/runtime/gateway';
 import { expect, it, vi } from 'vitest';
 import { withContainmentFixture } from './helpers/containment-fixture.js';
 
+const TOKEN = 'test-token';
+
 async function subscribe(port: number, route: string) {
-  const res = await fetch(`http://127.0.0.1:${port}/v1/${route}`);
+  const res = await fetch(`http://127.0.0.1:${port}/v1/${route}`, {
+    headers: { Authorization: `Bearer ${TOKEN}` },
+  });
   expect(res.ok).toBe(true);
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
@@ -57,7 +61,12 @@ it('T15007 streams only committed changes in the selected subtree from a separat
         root,
       );
     const projectEvents = createProjectEvents(root);
-    const server = await serveGateway({ handler: { handle: vi.fn() }, projectEvents, port: 0 });
+    const server = await serveGateway({
+      handler: { handle: vi.fn() },
+      projectEvents,
+      port: 0,
+      token: TOKEN,
+    });
     try {
       const tasks = await subscribe(server.port, 'tasks/subscribe?root=T100');
       const events = await subscribe(server.port, 'orchestrate/events?taskId=T101');

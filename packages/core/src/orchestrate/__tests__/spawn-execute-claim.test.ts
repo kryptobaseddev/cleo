@@ -248,5 +248,8 @@ describe('orchestrateSpawnExecute — claim rollback on a reported failure (T125
     expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(SES_A);
     const children = (await env.accessor.loadSessions()).filter((s) => s.id !== SES_A);
     expect(children.map((s) => s.status)).toEqual(['ended']);
+    // Noted on the record, so a later check never ends a session the spawn kept (T16371).
+    const { listWorkerRecords } = await import('../worker-records.js');
+    expect((await listWorkerRecords(env.tempDir)).map((r) => r.sessionHandled)).toEqual([true]);
   });
 });

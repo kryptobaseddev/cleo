@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.34.0
+version: 3.36.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.34.0
+  version: 3.36.0
   tier: core
   install: harness
   covers:
@@ -495,8 +495,8 @@ cleo release cut v2026.MM.N             # tags; release.yml builds and publishes
 
 The full macOS unit suite checks main once a night and on demand in
 `macos-main.yml`; a pull request runs only its Mac-specific tests on macOS.
-Release preparation starts that suite when its last finished run is red or
-older than 24 hours, and dispatches the native prebuild on the release branch.
+A stable release publishes only after such a run of the last 24 hours, with no
+Mac-relevant change after it, is green; `release.yml` starts one when there is none.
 
 ---
 
@@ -545,6 +545,17 @@ task to PR to release (spec: `cleo docs fetch pr-cadence`):
   do not. The `PR Task Lines` workflow flags a PR with a `Ledger:` or
   `Durability:` line whose ledger is missing, malformed or unpaired
   (`scripts/lint-pr-ledger.mjs`).
+- **CLEO's own repository: draft plus entry check (T16451).** Open the PR as a
+  draft and keep it one; a draft runs lint only. Then run its entry check, which
+  runs the nearest tests, the module budgets and the type check on one machine:
+  `gh workflow run repeat-run.yml -f commit=<head sha> -f base=main`. The result
+  is the status `Member tests` on that commit; every new head needs a new check.
+  With more than 300 test files near the change it runs only the changed ones, and
+  the group's full run is the proof.
+  Only a joint branch (`train/…`), which the lead's builder makes from green
+  members, and a PR the lead names as an exception leave draft and get the full
+  run. Never mark another PR ready yourself. At most three entry checks run at
+  once; the others wait.
 - **Batch at release time, not in PRs.** PRs merge one at a time on green
   `CI`; `cleo release cut` ships everything merged since the last tag.
 

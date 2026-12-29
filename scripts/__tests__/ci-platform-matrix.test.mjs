@@ -404,8 +404,15 @@ describe('ci.yml wiring (T13143)', () => {
     expect(build.strategy.matrix.os).toEqual(['ubuntu-latest']);
     expect(macosBuild.strategy.matrix.os).toEqual(['macos-latest']);
     expect(macosBuild.steps).toEqual(build.steps);
+    // T16428: a draft that changes session reads builds on Linux only.
+    const draftGate = "needs.changes.outputs.draft != 'true'";
+    const linuxIf = build.if.replace(
+      `(${draftGate} || needs.changes.outputs.session_draft == 'true')`,
+      draftGate,
+    );
+    expect(linuxIf).not.toBe(build.if);
     expect(macosBuild.if).toBe(
-      `${build.if} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
+      `${linuxIf} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
     );
     const waiting = Object.entries(ci.jobs).filter(([, job]) => job.needs?.includes('build-macos'));
     // T16270: stop-failed-main-late waits for every late job so that it can stop a failed main run.

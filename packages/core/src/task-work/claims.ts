@@ -341,6 +341,27 @@ export async function heartbeatProjectSession(
 
 /** How often a named session in a shell without a provider id asks who leads. */
 const SHELL_CHECK_MS = 10 * 60_000;
+const SHELL_CHECK_KEY = 'lead_shell_check';
+
+/** The answered shell checks, and those of them that are still recent. */
+async function shellChecks(projectRoot: string, nowMs: number) {
+  const accessor = await getTaskAccessor(projectRoot);
+  const previous = await accessor.getMetaValue<Record<string, number>>(SHELL_CHECK_KEY);
+  const recent = Object.entries(previous ?? {}).filter(([, at]) => nowMs - at < SHELL_CHECK_MS);
+  return { previous, recent };
+}
+
+/** Remember an answered check. An unanswered one must not silence the next commands (T16398). */
+async function recordShellCheck(
+  projectRoot: string,
+  sessionId: string,
+  nowMs: number,
+): Promise<void> {
+  const { tryCompareAndSetMetaValue } = await import('../store/sqlite-data-accessor.js');
+  const { previous, recent } = await shellChecks(projectRoot, nowMs);
+  const next = { ...Object.fromEntries(recent), [sessionId]: nowMs };
+  await tryCompareAndSetMetaValue(projectRoot, SHELL_CHECK_KEY, previous, next);
+}
 
 /**
  * Whether to ask AgentMBX about a shell without a provider id (T15942). A declared lead is told
@@ -362,19 +383,11 @@ async function checksShell(
   }
   const session = await getSession(sessionId, projectRoot);
   if (!session?.agentHandle && !session?.agentIdentifier) return false;
-  const key = 'lead_shell_check';
-  const previous = await (await getTaskAccessor(projectRoot)).getMetaValue<Record<string, number>>(
-    key,
-  );
-  const recent = Object.entries(previous ?? {}).filter(([, at]) => nowMs - at < SHELL_CHECK_MS);
-  if (recent.some(([id]) => id === sessionId)) {
-    // The answer may have come after the last response.
-    await showNotice(projectRoot, caller, nowMs, output);
-    return false;
-  }
-  const { tryCompareAndSetMetaValue } = await import('../store/sqlite-data-accessor.js');
-  const next = { ...Object.fromEntries(recent), [sessionId]: nowMs };
-  return (await tryCompareAndSetMetaValue(projectRoot, key, previous, next)) === 'written';
+  const { recent } = await shellChecks(projectRoot, nowMs);
+  if (!recent.some(([id]) => id === sessionId)) return true;
+  // The answer may have come after the last response.
+  await showNotice(projectRoot, caller, nowMs, output);
+  return false;
 }
 
 /**
@@ -398,7 +411,8 @@ export async function heartbeatLeadCheckpoint(
       ({ kind, envVar }) => kind === 'provider' && process.env[envVar],
     );
     if (!active && readPortableProjectId(projectRoot).status !== 'valid') return;
-    if (!active && !provider && !(await checksShell(projectRoot, sessionId, nowMs, output))) return;
+    const shell = !active && !provider;
+    if (shell && !(await checksShell(projectRoot, sessionId, nowMs, output))) return;
     const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
     const { trackBackgroundOp } = await import('../store/background-ops.js');
     // AgentMBX can answer after the response. Teardown then waits for the save (T15942).
@@ -408,7 +422,12 @@ export async function heartbeatLeadCheckpoint(
           nowMs,
           command: true,
           output,
-        }).catch(() => undefined),
+        })
+          .then(async (outcome) => {
+            if (shell && outcome !== 'unanswered')
+              await recordShellCheck(projectRoot, sessionId, nowMs);
+          })
+          .catch(() => undefined),
       );
   } catch {
     // The next command retries. Transactional intent remains durable.

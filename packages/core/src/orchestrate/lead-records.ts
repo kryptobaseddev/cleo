@@ -36,7 +36,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import type { LeadMode } from '@cleocode/contracts';
+import type { AgentLifetime, LeadMode } from '@cleocode/contracts';
 import {
   type OrcaLeadTerminal,
   orcaLeadTerminalSchema,
@@ -100,6 +100,10 @@ export function parseAttempt(value: unknown): MailboxAttempt | null {
 export interface LeadRecord {
   /** Epic the lead runs. */
   readonly epicId: string;
+  /** A lead is always `persistent` (T16374); a record written before has neither field. */
+  readonly lifetime?: AgentLifetime;
+  /** Its role. */
+  readonly role?: 'lead';
   /** Processes that keep the lead alive: the CLI and the lead, with start times. */
   readonly processes: readonly LeadProcess[];
   /** Verified Orca owner terminal, recorded with its supervisor before release. */
@@ -173,6 +177,8 @@ function parseRecord(text: string): LeadRecord | null {
     }
     return {
       epicId,
+      lifetime: 'persistent',
+      role: 'lead',
       processes,
       ...(terminal.success ? { terminal: terminal.data } : {}),
       mode: get('mode') === 'detached' ? 'detached' : 'interactive',

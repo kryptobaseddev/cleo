@@ -13,6 +13,8 @@ import { execFileSync } from 'node:child_process';
 import { isMain } from './lib/is-main.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
+/** Joint pull requests hold a canary back until the last one is this old (T16450). */
+const MAX_HOLD_MS = 6 * HOUR_MS;
 /** Commits looked at per run, newest first. */
 const MAX_CANDIDATES = 10;
 
@@ -100,6 +102,25 @@ export function main(dryRun, run = exec) {
     console.log(`No canary: release run ${databaseId} (${headBranch}) is ${status}`);
     return;
   }
+  // T16450: a canary takes the machines, all Macs included, that a joint pull request waits for.
+  const joint = JSON.parse(
+    run('gh', [
+      ...['run', 'list', '--workflow', 'ci.yml', '--event', 'pull_request', '--limit', '100'],
+      ...['--json', 'databaseId,status,headBranch'],
+    ]),
+  ).find((r) => r.status !== 'completed' && r.headBranch.startsWith('train/'));
+  const lastCanary = Number(
+    run('git', [
+      ...['for-each-ref', '--sort=-creatordate', '--count=1'],
+      ...['--format=%(creatordate:unix)', 'refs/tags/v*-canary.*'],
+    ]),
+  );
+  if (joint && Date.now() - lastCanary * 1000 < MAX_HOLD_MS) {
+    console.log(
+      `No canary: joint pull request run ${joint.databaseId} (${joint.headBranch}) goes first`,
+    );
+    return;
+  }
 
   const version = nextCanaryVersion(run('git', ['tag', '--list', 'v*']).split('\n'), new Date());
   // A dispatch that failed leaves a tag that hides its commit from the search below.
@@ -115,12 +136,6 @@ export function main(dryRun, run = exec) {
     return;
   }
 
-  const lastCanary = Number(
-    run('git', [
-      ...['for-each-ref', '--sort=-creatordate', '--count=1'],
-      ...['--format=%(creatordate:unix)', 'refs/tags/v*-canary.*'],
-    ]),
-  );
   if (Date.now() - lastCanary * 1000 < HOUR_MS) {
     console.log('No canary: the last one was tagged less than an hour ago');
     return;
@@ -128,7 +143,8 @@ export function main(dryRun, run = exec) {
 
   const unreleased = run('git', [
     ...['rev-list', '--first-parent', `--max-count=${MAX_CANDIDATES}`],
-    ...['origin/main', '--not', '--tags=v[0-9]*'],
+    // A candidate (T16253) is no release: its commit still gets a canary.
+    ...['origin/main', '--not', '--exclude=v*-rc.candidate.*', '--tags=v[0-9]*'],
   ])
     .split('\n')
     .filter(Boolean);
@@ -150,6 +166,13 @@ export function main(dryRun, run = exec) {
     if (!push) reason = 'no CI push run';
     else if (push.status !== 'completed') reason = `CI ${push.status}`;
     else if (push.conclusion === 'cancelled') reason = 'CI cancelled';
+    // T16450: the version pull request of the release before brings nothing to try.
+    else if (
+      run('node', ['scripts/ci-detect-version-only.mjs', `${candidate}^1`, candidate]).startsWith(
+        'version_only=true',
+      )
+    )
+      reason = 'only version and release files';
     else {
       const jobs = run('gh', [
         ...['api', '--paginate', `repos/{owner}/{repo}/actions/runs/${push.id}/jobs?per_page=100`],

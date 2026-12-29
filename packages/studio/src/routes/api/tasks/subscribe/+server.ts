@@ -27,6 +27,7 @@
  * @saga T11555
  */
 
+import { gatewayAuthHeaders } from '@cleocode/core/gateway-client/token';
 import { createProjectEvents } from '@cleocode/core/store/project-events';
 import { createSseStream, resolveStreamSource, SSE_HEADERS } from '@cleocode/runtime/gateway/http';
 import { withStudioProjectScope } from '$lib/server/cleo-home.js';
@@ -34,16 +35,22 @@ import { resolveGatewayBaseUrl } from '../_dispatch.js';
 import type { RequestHandler } from './$types';
 
 /** Only proxy a known project. A listener serving another one refuses the request. */
-async function tryProxyGatewayStream(projectId: string, root: string | null, signal: AbortSignal) {
+async function tryProxyGatewayStream(
+  projectId: string,
+  projectRoot: string,
+  root: string | null,
+  signal: AbortSignal,
+) {
   if (!projectId) return null;
   const params = new URLSearchParams({ projectId });
   if (root) params.set('root', root);
   const connect = new AbortController();
   const timeout = setTimeout(() => connect.abort(), 1500);
   try {
-    const url = `${resolveGatewayBaseUrl()}/v1/tasks/subscribe?${params}`;
+    const baseUrl = resolveGatewayBaseUrl();
+    const url = `${baseUrl}/v1/tasks/subscribe?${params}`;
     const res = await fetch(url, {
-      headers: { accept: 'text/event-stream' },
+      headers: { accept: 'text/event-stream', ...gatewayAuthHeaders(baseUrl, projectRoot) },
       signal: AbortSignal.any([signal, connect.signal]),
     });
     if (res.ok && res.headers.get('content-type')?.startsWith('text/event-stream')) return res.body;
@@ -66,7 +73,12 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
   if (projectEvents.projectId && projectId && !projectEvents.matchesProject(projectId)) {
     return new Response('Project mismatch', { status: 409 });
   }
-  const upstream = await tryProxyGatewayStream(projectEvents.projectId ?? '', root, request.signal);
+  const upstream = await tryProxyGatewayStream(
+    projectEvents.projectId ?? '',
+    projectPath,
+    root,
+    request.signal,
+  );
   if (upstream) return new Response(upstream, { headers: SSE_HEADERS });
   const source = resolveStreamSource('tasks', 'subscribe');
   if (!source) return new Response('Subscription unavailable', { status: 503 });

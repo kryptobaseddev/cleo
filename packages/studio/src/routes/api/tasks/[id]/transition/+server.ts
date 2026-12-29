@@ -28,6 +28,7 @@
  */
 
 import type { TaskStatus } from '@cleocode/contracts';
+import { gatewayResult } from '@cleocode/core/gateway-client/result';
 import { updateTask } from '@cleocode/core/tasks';
 import { json } from '@sveltejs/kit';
 import {
@@ -35,10 +36,10 @@ import {
   type AgentLifecycleLane,
 } from '$lib/components/tasks/agent-lifecycle-lane.js';
 import { planLaneTransition } from '$lib/components/tasks/lane-transition.js';
+import { withStudioProjectScope } from '$lib/server/cleo-home.js';
 import {
   err,
   gatewayClient,
-  isGatewayUnreachable,
   isParseError,
   ok,
   parseJsonBody,
@@ -103,28 +104,18 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
   const { status, summary } = planned.plan;
 
   // 1) Gateway-first.
-  try {
-    const cleo = gatewayClient();
-    const res = await cleo.tasks.update({ body: { taskId, status } });
-    const envelope = res.data as { success?: boolean; error?: { message?: string } } | undefined;
-    if (envelope && envelope.success === false) {
-      return json(
-        err('E_GATEWAY_REJECTED', envelope.error?.message ?? 'Gateway rejected the update'),
-        { status: 409 },
-      );
-    }
+  const res = await gatewayResult(
+    gatewayClient(ctx.projectPath).tasks.update({ body: { taskId, status } }),
+  );
+  if (res.kind === 'failed') return json(err('E_GATEWAY_REJECTED', res.message), { status: 409 });
+  if (res.kind === 'ok')
     return json(ok<TransitionData>({ taskId, status, fromLane, toLane, via: 'gateway', summary }));
-  } catch (gatewayErr) {
-    if (!isGatewayUnreachable(gatewayErr)) {
-      const msg = gatewayErr instanceof Error ? gatewayErr.message : 'Gateway update failed';
-      return json(err('E_GATEWAY_ERROR', msg), { status: 502 });
-    }
-    // Gateway down → fall through to the in-process core engine.
-  }
 
   // 2) Core fallback — same engine the gateway dispatches into.
   try {
-    await updateTask({ taskId, status }, ctx.projectPath);
+    await withStudioProjectScope(ctx.projectPath, () =>
+      updateTask({ taskId, status }, ctx.projectPath),
+    );
     return json(ok<TransitionData>({ taskId, status, fromLane, toLane, via: 'core', summary }));
   } catch (coreErr) {
     const e = coreErr as { code?: number; message?: string };

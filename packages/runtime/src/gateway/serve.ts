@@ -52,6 +52,10 @@ export interface ServeGatewayOptions {
   port: number;
   /** Host/interface to bind. Defaults to `127.0.0.1` (loopback only). */
   host?: string;
+  /** The token every request must carry; see `HttpServerOptions.token` (T16144). */
+  token: string;
+  /** Reads the stored token again after a mismatch; see `HttpServerOptions.rereadToken`. */
+  rereadToken?: () => string | undefined;
   /** The scope this gateway process serves. Defaults to `'global'`. */
   scope?: GatewayScope;
   /**
@@ -109,6 +113,7 @@ export interface ServeGatewayHandle {
  * const handle = await serveGateway({
  *   handler: createCliGatewayHandler(),
  *   port: 0, // ephemeral
+ *   token: renewGatewayToken(),
  * });
  * // POST http://127.0.0.1:${handle.port}/v1/tasks/show
  * await handle.close();
@@ -124,6 +129,8 @@ export async function serveGateway(opts: ServeGatewayOptions): Promise<ServeGate
     http: {
       port: opts.port,
       host,
+      token: opts.token,
+      rereadToken: opts.rereadToken,
       studioStaticDir: opts.studioStaticDir,
       projectEvents: opts.projectEvents,
     },
