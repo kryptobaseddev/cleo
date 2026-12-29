@@ -18,6 +18,7 @@ import {
   type PushTxn,
   READABLE_SYNC_LIMITS,
 } from '@cleocode/contracts/readable-sync';
+import { withImmediateTransaction } from '../store/sync/clock-store.js';
 import { recordOutcome } from '../store/sync/readable-pull.js';
 import {
   checkReadableStore,
@@ -41,7 +42,7 @@ export interface PushOptions {
 /** Why a push ended. Except after `sent`, texts without an outcome may be left. */
 export type PushEnd =
   | { readonly status: 'sent' }
-  /** The stream may not push now. Nothing was sent since that was so. */
+  /** The stream may not push now, or its epoch changed during a call: that answer was not stored. */
   | { readonly status: 'not-open' }
   /** The server gave up the transaction this part belongs to. It has to be sent as a new one. */
   | { readonly status: 'abandoned'; readonly replicaSeq: number }
@@ -118,14 +119,22 @@ export async function pushReadableStream(opts: PushOptions): Promise<PushEnd> {
 
     const at = { epoch: now.epoch, replicaId };
     const { results, stopped } = await calls.push(at, txns, now.confirmedSeq ?? undefined);
-    for (const [i, { replicaSeq, seq, outcome }] of results.entries()) {
-      if (outcome.status === 'abandoned') return { status: 'abandoned', replicaSeq };
-      after = replicaSeq;
-      const bodyHash = sha256Hex(Buffer.from((txns[i] as PushTxn).body, 'utf8'));
-      const kept = recordOutcome(db, { stream, replicaId }, { replicaSeq, seq, bodyHash, outcome });
-      if (kept === 'other-text' || kept === 'unknown-number')
-        return { status: 'copied', replicaSeq };
-    }
+    // Checked and stored in one step: the answer counts only under the epoch it was asked for.
+    const end = withImmediateTransaction(db, (): PushEnd | null => {
+      const then = readReadableStreams(db).find((s) => s.stream === stream);
+      if (then?.epoch !== at.epoch || then.serverEpoch !== at.epoch) return { status: 'not-open' };
+      for (const [i, { replicaSeq, seq, outcome }] of results.entries()) {
+        if (outcome.status === 'abandoned') return { status: 'abandoned', replicaSeq };
+        after = replicaSeq;
+        const bodyHash = sha256Hex(Buffer.from((txns[i] as PushTxn).body, 'utf8'));
+        const answer = { replicaSeq, seq, bodyHash, outcome };
+        const kept = recordOutcome(db, { stream, replicaId }, answer);
+        if (kept === 'other-text' || kept === 'unknown-number')
+          return { status: 'copied', replicaSeq };
+      }
+      return null;
+    });
+    if (end !== null) return end;
     if (stopped !== null) return stopped;
   }
 }

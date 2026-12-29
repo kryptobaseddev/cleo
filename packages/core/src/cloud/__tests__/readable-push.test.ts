@@ -51,6 +51,8 @@ class StandIn {
   /** Lose this call, counted from 1, before or after the server did its part. */
   loseRequest = 0;
   loseAnswer = 0;
+  /** Runs here while a call is on its way. */
+  meanwhile: () => void = () => {};
   /** End the call at this number, with this. */
   stopAt: { replicaSeq: number; stop: object } | null = null;
   /** The group of the next part is gone. */
@@ -65,6 +67,7 @@ class StandIn {
     this.calls.push(body);
     if (this.calls.length === this.loseRequest) throw new TypeError('the request got lost');
     const data = this.take(body.txns);
+    this.meanwhile();
     if (this.calls.length === this.loseAnswer) throw new TypeError('the answer got lost');
     return new Response(JSON.stringify({ success: true, data: { epoch: EPOCH, ...data } }));
   };
@@ -329,5 +332,16 @@ describe('when nothing may be sent', () => {
     expect(await push()).toEqual({ status: 'not-open' });
     expect(server.calls).toEqual([]);
     expect(outcomes()).toEqual([null]);
+  });
+
+  it.each([
+    ['the server', "server_epoch = 'other'"],
+    ['the stream', "epoch = 'other', server_epoch = 'other'"],
+  ])('stores no answer when the epoch of %s changed during the call', async (_name, change) => {
+    outbox([{ txn: 1 }, { txn: 2 }]);
+    server.meanwhile = set(change);
+    expect(await push()).toEqual({ status: 'not-open' });
+    expect(server.calls).toHaveLength(1);
+    expect(outcomes()).toEqual([null, null]);
   });
 });
