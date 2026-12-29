@@ -97,7 +97,7 @@ export async function storeWorkerResult(
     case 'unknown':
       // @sync-invariant none:local-only only a recorded worker can store its result
       return engineError('E_WORKER_RECORD_MISSING', 'This session has no worker record.', {
-        fix: 'Run it from the worker that CLEO started. With orchestrate.leadWorker.v1 off only Orca workers have a record; return the report to your lead instead.',
+        fix: 'Run it from the worker that CLEO started, with its own CLEO_SESSION_ID. Otherwise return the report to your lead instead.',
         exitCode: ExitCode.NOT_FOUND,
       });
   }

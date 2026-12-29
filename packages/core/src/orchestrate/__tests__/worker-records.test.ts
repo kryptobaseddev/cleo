@@ -1,7 +1,7 @@
 /**
  * Durable worker records and the exit-time SubagentStop (T14359).
  *
- * Behind `orchestrate.leadWorker.v1`, a detached spawn must NOT emit
+ * With and without `orchestrate.leadWorker.v1` (T16366), a detached spawn must NOT emit
  * SubagentStop (the worker is still running); it stores a worker record,
  * written before the adapter spawns, instead. The record survives a fresh module graph
  * (a new CLI process), `orchestrateStatus` lists it, and SubagentStop fires
@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import type { CLEOSpawnAdapter, CLEOSpawnContext, SpawnResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { checkedEnvSessionId, setSessionSpawnedBy } from '../../store/session-store.js';
 
 vi.mock('../agentmbx.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../agentmbx.js')>();
@@ -161,7 +162,7 @@ describe('durable worker records (T14359)', () => {
     vi.restoreAllMocks();
   });
 
-  it('flag off: no record, SubagentStop at spawn as before', async () => {
+  it('flag off: a worker is recorded and stops at its end, not at spawn (T16366)', async () => {
     const { hooks } = await import('../../hooks/registry.js');
     const spy = vi.spyOn(hooks, 'dispatch');
     let prompt = '';
@@ -173,10 +174,14 @@ describe('durable worker records (T14359)', () => {
       autoComplete: false,
     });
     expect(result).toMatchObject({ success: true });
-    expect(prompt).toBe('do the work');
+    expect(prompt).toContain('cleo orchestrate worker-exit --report');
+    expect(stopCalls(spy)).toHaveLength(0);
+    const { listWorkerRecords, reconcileWorkerExits } = await import('../worker-records.js');
+    expect(await listWorkerRecords(env.tempDir)).toMatchObject([
+      { taskId: 'T001', stoppedAt: null, pid: worker.child?.pid },
+    ]);
+    expect(await reconcileWorkerExits(env.tempDir, () => false)).toHaveLength(1);
     expect(stopCalls(spy)).toHaveLength(1);
-    const { listWorkerRecords } = await import('../worker-records.js');
-    expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
   });
 
   it('a worker spawn carries the MCP profile from its task labels (T15065)', async () => {
@@ -453,6 +458,79 @@ describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {
     );
     return { spy, mod, dead: () => false };
   }
+
+  it('a worker that closes its own task can still store its report, and its exit keeps it (T16366)', async () => {
+    const { spy, mod, dead } = await setup();
+    const session = 'ses_20261109000002_bbbbbb';
+    await env.accessor.upsertSingleSession({
+      id: session,
+      name: 'worker',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    expect(await setSessionSpawnedBy(session, SES_A, env.tempDir)).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', session);
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    const { endTaskWorker } = await import('../worker-finish.js');
+    await endTaskWorker('T001', env.tempDir, { leaseProcesses: () => [] });
+    expect(stopCalls(spy)).toHaveLength(0);
+    expect(await checkedEnvSessionId(env.tempDir)).toBe(session);
+
+    const report = { conclusion: 'done', blocker: null, proof: [{ artifact: 'abc1234' }] };
+    const recordedAt = new Date().toISOString();
+    expect(
+      await mod.saveWorkerResult(
+        session,
+        { status: 'complete', source: 'report', recordedAt, report },
+        env.tempDir,
+        ['T001'],
+      ),
+    ).toMatchObject({ kind: 'saved', stored: true });
+    expect(await mod.reconcileWorkerExits(env.tempDir, dead)).toMatchObject([
+      { exitStatus: 'complete', result: { source: 'report', report } },
+    ]);
+    expect(stopCalls(spy)).toHaveLength(1);
+  });
+
+  it('a task closed by the lead ends its worker after the wait, or never once it is reopened (T16366)', async () => {
+    const { spy, mod } = await setup();
+    const { endDueWorkers, endTaskWorker } = await import('../worker-finish.js');
+    const started = Date.now();
+    const signals: number[] = [];
+    let clock = started;
+    const deps = {
+      leaseProcesses: () => [],
+      processStartMs: () => started,
+      isCallerOrAncestor: () => false,
+      callerSession: () => 'ses_lead',
+      signal: (target: number) => signals.push(target) > 0,
+      now: () => clock,
+    };
+    const due = async () => (await mod.listWorkerRecords(env.tempDir))[0]?.endDueAt;
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(signals).toEqual([]);
+    expect(stopCalls(spy)).toHaveLength(0);
+    expect(await due()).toBeDefined();
+
+    await env.accessor.updateTaskFields('T001', {
+      status: 'active',
+      pipelineStage: 'implementation',
+    });
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(await due()).toBeUndefined();
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(1);
+    clock += 61_000;
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(signals).toEqual([-999_999]);
+    expect(stopCalls(spy)).toHaveLength(1);
+  });
 
   it('hook then sweep: the worker-exit hook emits, the sweep emits nothing', async () => {
     const { spy, mod, dead } = await setup();

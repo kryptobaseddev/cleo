@@ -1090,7 +1090,7 @@ export async function orchestrateSpawnExecute(
   /** T12502 — the task claim + session this spawn took; undone unless dispatched. */
   let execClaim: SpawnSessionClaimed | undefined;
   let dispatched = false;
-  /** T14359 — worker record written before spawn (only with `orchestrate.leadWorker.v1`). */
+  /** T14359 — worker record written before spawn; a lead has none. */
   let pendingWorker: WorkerRecord | null = null;
   /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
   let execReservation: string | null = null;
@@ -1528,7 +1528,7 @@ export async function orchestrateSpawnExecute(
     // A lead's mode-specific instructions follow the final bound prompt.
     const rawPrompt = opts.lead?.promptAppendix
       ? `${composedPrompt}\n\n${opts.lead.promptAppendix}`
-      : opts.lead === undefined && (orca || leadWorkerV1)
+      : opts.lead === undefined
         ? `${composedPrompt}\n\n${WORKER_RESULT_LINE}`
         : composedPrompt;
     if (orca && opts.orca) {
@@ -1785,11 +1785,10 @@ export async function orchestrateSpawnExecute(
       /* Hook registry unavailable — non-fatal */
     }
 
-    // T14359 — with `orchestrate.leadWorker.v1`, record the worker BEFORE
-    // spawning, under a pre-assigned instance id the adapter may adopt for
+    // T14359, T16366 — record every worker BEFORE spawning, under a pre-assigned instance id the adapter may adopt for
     // its exit hook, so a worker that dies at once still finds its record.
     const hookAgentId = cleoSpawnContext.options?.preferredAgent ?? `worker-${taskId}`;
-    if (opts.lead === undefined && leadWorkerV1) {
+    if (opts.lead === undefined) {
       const workerInstanceId = newWorkerInstanceId(adapter.providerId);
       try {
         pendingWorker = await recordWorker(
