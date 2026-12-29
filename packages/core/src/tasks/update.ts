@@ -30,8 +30,9 @@ import type { OwnerCaller } from '../security/override-cap-setting.js';
 import { type HandoffSeat, newestLeadHandoff } from '../sessions/handoff-note.js';
 import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
-import type { DataAccessor } from '../store/data-accessor.js';
+import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 import { assertTaskVersion, nextTaskVersion } from '../store/task-version.js';
 import { enforceAcceptanceImmutability } from './ac-immutability.js';
 import { applyAcPlan, planAcUpdate, rebuildChildProjectionAc } from './ac-table.js';
@@ -582,7 +583,7 @@ export async function updateTask(
     | 'task_cancelled'
     | 'task_uncancelled'
     | null = null;
-  let lifecycleBeforeStatus: string | null = null;
+  let lifecycleBeforeStatus: TaskStatus | null = null;
   let lifecycleAfterStatus: string | null = null;
 
   const isStatusOnlyDoneTransition =
@@ -996,7 +997,7 @@ export async function updateTask(
   let rankingRecorded = false;
 
   // Wrap writes in a transaction for TOCTOU safety (T023)
-  await acc.transaction(async (tx) => {
+  const persist = async (tx: TransactionAccessor): Promise<void> => {
     // T12503 — optimistic concurrency. BEGIN IMMEDIATE holds the write lock
     // from here to COMMIT, so this read is the row no other process can
     // change before our write. Reject a stale expected version, then rebase
@@ -1239,7 +1240,11 @@ export async function updateTask(
       before: null,
       after: { changes, title: written.title },
     });
-  });
+  };
+  // T16357: sync keeps a reopen only under its own name.
+  const reopenedFrom =
+    options.status === 'pending' && lifecycleBeforeStatus ? [lifecycleBeforeStatus] : [];
+  await runAsReopen(reopenedFrom, () => acc.transaction(persist));
 
   if (lifecycleEvent === 'task_cancelled') {
     const { releaseTaskWorktrees } = await import('../worktree/prune.js');

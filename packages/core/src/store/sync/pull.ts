@@ -41,7 +41,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import { inflateRawSync } from 'node:zlib';
-import type { CloudEvidenceReport, TableScope } from '@cleocode/contracts';
+import type { TableScope } from '@cleocode/contracts';
 import { LedgerTxn } from '@cleocode/contracts/ledger';
 import { type ApplyReport, type ApplyStagedOptions, applyStagedTxns } from './apply/applier.js';
 import { establishLazySchemas } from './capture.js';
@@ -226,8 +226,6 @@ export interface PullStreamReport {
   readonly head: number;
   /** What the applier did, or null when the pull was refused. */
   readonly apply: ApplyReport | null;
-  /** Done tasks whose dropped evidence this pull put right, or cannot (T16357). */
-  readonly evidence?: CloudEvidenceReport;
   /** The rebind this pull ran at head (T13278), or null. */
   readonly rebind: RebindAtHeadReport | null;
 }
@@ -678,7 +676,6 @@ export async function pullStream(
   }
   if (o.pruneSeen === true) pruneSeenTxns(db, o.stream);
   if (o.serverRetirements !== undefined) confirmRetirements(db, o.stream, o.serverRetirements);
-  const since = new Date(now()).toISOString();
   const apply = await recordingFailure(db, o.stream, now, async () => {
     const secrets = o.openSecrets ? await o.openSecrets() : undefined;
     const { numberReport } = await import('./number-collisions.js');
@@ -693,8 +690,6 @@ export async function pullStream(
       ...(secrets ? { secrets } : {}),
     });
   });
-  const { evidenceReport } = await import('./number-collisions.js');
-  const evidence = o.scope === 'project' ? evidenceReport(db, since) : null;
   // D5: the rebind the undo budget scheduled runs only once the stream's
   // head is reached and nothing was refused (T13278), and every staged
   // transaction up to it applied: a rebind drops the undo they rebase on (T15192).
@@ -722,7 +717,6 @@ export async function pullStream(
     after: cursor.after,
     head,
     apply,
-    ...(evidence ? { evidence } : {}),
     rebind,
   };
 }

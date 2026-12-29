@@ -3583,7 +3583,6 @@ export {
   type CloudConflictsRetryResult,
   type CloudDeviceOverviewResult,
   type CloudDeviceOverviewRow,
-  type CloudEvidenceReport,
   type CloudJournalActivityDevice,
   type CloudJournalActivityItem,
   type CloudJournalActivityResult,

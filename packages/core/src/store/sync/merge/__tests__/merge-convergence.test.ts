@@ -22,8 +22,7 @@
  *   racing a delete is order-sensitive by design; the generator emits no I.)
  * - P4 typed-rule invariants hold at every step of every interleaving:
  *   terminal status left only by an explicit op, pipeline_stage never down
- *   without restore, verification changed while done only by a write made on
- *   the value it replaces (T16357).
+ *   without restore, verification never changed while done.
  * - P5 no silent drop: every concurrent divergent edit, applied or not, is a
  *   recorded conflict (counters and rank-max excepted, which merge by rule;
  *   rank-max records its rule overrides instead).
@@ -421,8 +420,7 @@ describe.each([
             }
             if (
               prevStatus === 'done' &&
-              after.verification_json?.value !== before.verification_json?.value &&
-              s.entry.op.b?.verification_json !== before.verification_json?.value
+              after.verification_json?.value !== before.verification_json?.value
             ) {
               expect(
                 TASK_STATUS_LEAVE_OPS,

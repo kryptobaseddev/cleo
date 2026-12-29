@@ -478,7 +478,7 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
       'tasks_tasks',
       ['verification_json'],
       ['C01', 'C02', 'C03', 'C17'],
-      'verification is frozen once done, except for a write made on the value it replaces; otherwise merged per gate',
+      'verification is frozen once done; otherwise merged per gate',
     ),
   ),
   implemented(

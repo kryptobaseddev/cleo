@@ -101,7 +101,6 @@ import {
   heldRefusals,
   recordConflictOnce,
   recordConflicts,
-  redoDroppedEvidence,
   reopenIndexRefusals,
   resolveHeldConflicts,
 } from '../conflicts.js';
@@ -1782,9 +1781,7 @@ function planPageRebase(
   parsed: Map<string, LedgerOp>,
 ): { readonly plan: RebasePlan | null; readonly inPlace: ReadonlySet<string> } {
   const inPlace = new Set<string>();
-  // An own transaction staged again for some ops (`opIdx`) was sequenced long ago:
-  // own changes made since stand on what it did then, so they rebase as on a peer's.
-  if (page.every((st) => st.replicaId === localReplica && st.opIdx === undefined)) {
+  if (page.every((st) => st.replicaId === localReplica)) {
     const pending = db.prepare(
       `SELECT 1 FROM _sync_txn t WHERE txn = ? AND state IN ('sealed','segmented')
        AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)`,
@@ -1805,10 +1802,10 @@ function planPageRebase(
   const scope = new Set<string>();
   for (const st of page) {
     const fp = footprintOf(db, st.txn.ops, defs);
-    const i = st.replicaId === localReplica ? locals.findIndex((l) => l.txn === st.txn.txn) : -1;
-    const own = locals[i];
-    if (st.replicaId === localReplica && !own && st.opIdx === undefined) continue;
-    if (own) {
+    if (st.replicaId === localReplica) {
+      const i = locals.findIndex((l) => l.txn === st.txn.txn);
+      const own = locals[i];
+      if (!own) continue;
       if (
         echoInPlace(db, fp, own, i, latest) &&
         !mergeWouldDiffer(db, { api, defs }, localReplica, st)
@@ -2615,7 +2612,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   db.exec('RELEASE apply_txn');
   const status = txnStatus(results, n);
   if (x.sequencingOn) {
-    if (st.replicaId !== opts.replica || (st.opIdx !== undefined && !local)) {
+    if (st.replicaId !== opts.replica) {
       // The rows it wrote: an echo widens its own footprint by what its
       // guards read, so a write to any of those rows meets it (R7-6).
       recordForeignTouches(db, touchedRows(st.txn.ops), touchPos);
@@ -2641,30 +2638,6 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   // A collision it was held on has settled: it went through (T13397).
   resolveHeldConflicts(db, st.key, nowIso);
   return { status, holds: [], n, applied: true, decided: rewoundEcho && local ? local.txn : null };
-}
-
-/** The HLC of the evidence the stream left on a task: under own changes not back from it yet. */
-function streamEvidenceHlc(
-  db: DatabaseSync,
-  defs: (table: string) => CaptureTableDef | null,
-  uid: string,
-): string | null {
-  const def = defs('tasks_tasks');
-  if (!def) return null;
-  const own = db
-    .prepare(
-      `SELECT u.meta_json AS meta FROM _sync_row_undo u JOIN _sync_txn t ON t.txn = u.txn
-        WHERE u.tbl = 'tasks_tasks' AND u.uid = ? AND t.state IN ('sealed', 'segmented')
-          AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
-        ORDER BY t.local_seq, u.idx LIMIT 1`,
-    )
-    .get(uid) as { meta: string | null } | undefined;
-  const meta = own
-    ? own.meta === null
-      ? null
-      : (JSON.parse(own.meta) as RowMetaFull)
-    : readRowMetaFull(db, 'tasks_tasks', uid);
-  return meta && !meta.deleted ? (fieldHlcsOf(def, meta).verification_json ?? null) : null;
 }
 
 /**
@@ -2712,6 +2685,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   reopenIndexRefusals(db, opts.stream, (parts) =>
     markTxns(db, parts, 'staged', { nowIso: new Date(now()).toISOString() }),
   );
+  const refused = heldRefusals(db, opts.stream);
   /** The rest of a transaction with a refused op was applied then: only that op has a turn. */
   const onlyRefused = (st: StagedTxn): StagedTxn => {
     const only = refused.get(`${st.key.seq}:${st.key.txnIdx}`);
@@ -2727,18 +2701,6 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     if (!defCache.has(table)) defCache.set(table, captureTableDef(db, opts.scope, table) ?? null);
     return defCache.get(table) ?? null;
   };
-  if (sequencingOn && opts.scope === 'project') {
-    // After the seal: an own change still waiting stands on the evidence to redo (T16357).
-    const nowIso = new Date(now()).toISOString();
-    redoDroppedEvidence(
-      db,
-      opts.stream,
-      (uid) => streamEvidenceHlc(db, defs, uid),
-      (parts) => markTxns(db, parts, 'staged', { nowIso }),
-      nowIso,
-    );
-  }
-  const refused = heldRefusals(db, opts.stream);
   const parsed = new Map<string, LedgerOp>();
   const last = new Map<string, InboxStatus>();
   let conflicts = 0;

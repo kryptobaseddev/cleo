@@ -23,7 +23,7 @@ import {
 import { type CaptureTableDef, captureTableDef, enc } from './capture.js';
 import type { InboxKey } from './inbox.js';
 import type { MergeConflict } from './merge/types.js';
-import { hasTable, putSyncMeta } from './schema.js';
+import { hasTable } from './schema.js';
 import { canonicalJson, decodeEnc, type WireValue } from './sealer-values.js';
 
 /** Where a conflict arose: the inbox transaction and the op in it. */
@@ -232,8 +232,7 @@ export function resolveConflict(db: DatabaseSync, id: number, nowIso: string): b
 /**
  * Mark the held-collision conflicts of one inbox transaction resolved, once
  * it has gone through (T13397): the uid collision settled by the loser's
- * re-key, or the local key freed. Other conflicts stay open. The record of a
- * drop decided again ({@link redoDroppedEvidence}) goes: nothing was dropped.
+ * re-key, or the local key freed. Other conflicts stay open.
  *
  * @param db - The store, inside the apply frame's transaction.
  * @param key - The inbox transaction.
@@ -248,18 +247,8 @@ export function resolveHeldConflicts(db: DatabaseSync, key: InboxKey, nowIso: st
           AND kind IN ('uid-collision', 'key-collision', 'guard') AND resolved_at IS NULL`,
     )
     .run(nowIso, key.stream, key.seq, key.txnIdx);
-  const redone = db
-    .prepare(
-      `DELETE FROM _sync_conflict WHERE stream = ? AND seq = ? AND txn_idx = ?
-          AND kind = 'typed-rule' AND resolution = 'op-held'`,
-    )
-    .run(key.stream, key.seq, key.txnIdx);
-  return Number(r.changes) + Number(redone.changes);
+  return Number(r.changes);
 }
-
-/** Every inbox position of one split transaction: its parts apply together. */
-const PARTS_SQL = `SELECT stream, seq, txn_idx AS txnIdx FROM _sync_inbox
-  WHERE stream = ? AND json_valid(txn_json) AND json_extract(txn_json, '$.txn') = ?`;
 
 /**
  * Give the ops a UNIQUE index refused another turn (T16168). A release before
@@ -301,7 +290,11 @@ export function reopenIndexRefusals(
   if (sites.length === 0) return 0;
   // Only these: a NOT NULL or trigger refusal of the same transaction stays open.
   const hold = db.prepare("UPDATE _sync_conflict SET resolution = 'op-held' WHERE id = ?");
-  const parts = db.prepare(PARTS_SQL);
+  // Every part of a split transaction: they apply together.
+  const parts = db.prepare(
+    `SELECT stream, seq, txn_idx AS txnIdx FROM _sync_inbox WHERE stream = ? AND json_valid(txn_json)
+        AND json_extract(txn_json, '$.txn') = ?`,
+  );
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const s of sites) {
@@ -320,133 +313,8 @@ export function reopenIndexRefusals(
   return sites.length;
 }
 
-/** The typed rule whose old form dropped a device's own later evidence (T16357). */
-const EVIDENCE_RULE = 'task.verification.frozen-on-done';
-const EVIDENCE_COLUMN = 'verification_json';
-/** `_sync_meta` key prefix: the uids of the tasks a stream's last redo gave newer evidence. */
-export const EVIDENCE_REDONE_KEY_PREFIX = 'evidence_redone:';
-
 /**
- * Decide again, by today's rule, the evidence an earlier release dropped
- * (T16357). That release dropped every change of a done task's evidence and
- * kept no copy in the conflict, which is how its records are known; a record
- * decided here gets one, so each is looked at once.
- *
- * In stream order, a dropped change made on the value the stream held then is
- * held on its record and staged again ({@link heldRefusals}); the apply drops
- * the record ({@link resolveHeldConflicts}). Any other stays dropped, against
- * the value that now stands. Where the stream has changed the evidence since,
- * the row is left alone. A change no longer in the inbox cannot be decided:
- * its record stays as it is, for `evidenceReport` to name.
- *
- * @param db - The store, outside a transaction.
- * @param stream - The stream id.
- * @param standing - The HLC of the evidence the stream left on a task, or
- *   null when the task is gone.
- * @param stage - Marks a transaction's inbox rows staged.
- * @param nowIso - The time.
- */
-export function redoDroppedEvidence(
-  db: DatabaseSync,
-  stream: string,
-  standing: (uid: string) => string | null,
-  stage: (parts: readonly InboxKey[]) => void,
-  nowIso: string,
-): void {
-  const old = new Set(
-    (
-      db
-        .prepare(
-          `SELECT id FROM _sync_conflict WHERE stream = ? AND rule = ?
-             AND resolution = 'incoming-dropped' AND incoming_json IS NULL`,
-        )
-        .all(stream, EVIDENCE_RULE) as Array<{ id: number }>
-    ).map((r) => r.id),
-  );
-  if (old.size === 0) return;
-  const byTask = new Map<string, ConflictRecord[]>();
-  for (const c of listConflicts(db, { stream })) {
-    if (old.has(c.id)) byTask.set(c.uid, [...(byTask.get(c.uid) ?? []), c]);
-  }
-  const hold = db.prepare(
-    "UPDATE _sync_conflict SET resolution = 'op-held', resolved_at = NULL WHERE id = ?",
-  );
-  const decide = db.prepare(
-    'UPDATE _sync_conflict SET local_json = ?, local_hlc = ?, incoming_json = ? WHERE id = ?',
-  );
-  const parts = db.prepare(PARTS_SQL);
-  const redone: string[] = [];
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    for (const [uid, records] of byTask) {
-      const at = standing(uid);
-      /** The evidence that stands, once a change was taken. */
-      let taken: { readonly value: LedgerValue; readonly hlc: string } | null = null;
-      records.sort((x, y) => x.seq - y.seq || x.txnIdx - y.txnIdx || x.opIdx - y.opIdx);
-      for (const c of records) {
-        const { op, txn } = conflictIncomingOp(db, c);
-        const value = op?.a?.[EVIDENCE_COLUMN];
-        if (!op || !txn || value === undefined) continue;
-        const now = taken?.value ?? c.local?.[EVIDENCE_COLUMN];
-        const seen = op.b?.[EVIDENCE_COLUMN];
-        if (
-          at !== null &&
-          c.localHlc === at &&
-          now !== undefined &&
-          seen !== undefined &&
-          canonicalJson(seen) === canonicalJson(now)
-        ) {
-          hold.run(c.id);
-          stage(
-            txn.part
-              ? (parts.all(stream, txn.txn) as unknown as InboxKey[])
-              : [{ stream, seq: c.seq, txnIdx: c.txnIdx }],
-          );
-          taken = { value, hlc: op.fh?.[EVIDENCE_COLUMN] ?? op.h };
-          continue;
-        }
-        const against = taken && c.localHlc === at ? taken : null;
-        decide.run(
-          against
-            ? canonicalJson({ [EVIDENCE_COLUMN]: against.value })
-            : c.local && canonicalJson(c.local),
-          against?.hlc ?? c.localHlc,
-          canonicalJson({ [EVIDENCE_COLUMN]: value }),
-          c.id,
-        );
-      }
-      if (taken) redone.push(uid);
-    }
-    if (redone.length > 0) {
-      putSyncMeta(db, EVIDENCE_REDONE_KEY_PREFIX + stream, JSON.stringify(redone), nowIso);
-    }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-/**
- * The open records of dropped evidence whose value this store holds nowhere
- * any more (T16357): recorded by an earlier release, the inbox row gone since.
- *
- * @param db - The store.
- * @returns The records.
- */
-export function lostEvidence(db: DatabaseSync): ConflictRecord[] {
-  return listConflicts(db, { open: true }).filter(
-    (c) =>
-      c.rule === EVIDENCE_RULE &&
-      c.resolution === 'incoming-dropped' &&
-      c.incoming === null &&
-      conflictIncomingOp(db, c).op === undefined,
-  );
-}
-
-/**
- * The refused ops that have another turn ({@link reopenIndexRefusals},
- * {@link redoDroppedEvidence}), by
+ * The refused ops that have another turn ({@link reopenIndexRefusals}), by
  * inbox position `seq:txnIdx`: of these transactions only these ops still apply.
  *
  * @param db - The store.
@@ -458,8 +326,7 @@ export function heldRefusals(db: DatabaseSync, stream: string): Map<string, Set<
   const rows = db
     .prepare(
       `SELECT seq, txn_idx AS txnIdx, op_idx AS opIdx FROM _sync_conflict
-        WHERE stream = ? AND kind IN ('guard', 'typed-rule') AND resolution = 'op-held'
-          AND resolved_at IS NULL`,
+        WHERE stream = ? AND kind = 'guard' AND resolution = 'op-held' AND resolved_at IS NULL`,
     )
     .all(stream) as Array<{ seq: number; txnIdx: number; opIdx: number }>;
   for (const r of rows) {

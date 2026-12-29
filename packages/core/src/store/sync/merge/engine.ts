@@ -463,10 +463,6 @@ function ruleVerdict(
       const guard = asString(base.fields[rule.column]?.value);
       if (guard !== null && rule.values.includes(guard) && !rule.unfreezeOps.includes(actorOp)) {
         if (cur !== undefined && same(cur.value, inc)) return {};
-        // Written on the very value the stream holds here (T16357): it follows
-        // that value, it does not race it, so it merges like any later write.
-        const seen = op.b?.[col];
-        if (seen !== undefined && same(seen, cur?.value)) return {};
         return { refuse: rule.id };
       }
       return {};

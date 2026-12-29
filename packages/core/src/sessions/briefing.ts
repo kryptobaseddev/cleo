@@ -1003,16 +1003,13 @@ async function composeBriefing(
     // The file name inline: its module would load for every project, linked or not (gate 39).
     const { resolveStoreCleoDir } = await import('../paths.js');
     if (existsSync(join(resolveStoreCleoDir(projectRoot), 'nexus-link.json'))) {
-      const [sync, store] = await Promise.all([
+      const [{ numberReport, numberReportLines, RENUMBERED_DAYS }, store] = await Promise.all([
         import('../store/sync/number-collisions.js'),
         import('../store/dual-scope-db.js'),
       ]);
       const db = store.getDualScopeNativeDb(await store.openDualScopeDb('project', projectRoot));
-      const since = new Date(Date.now() - sync.RENUMBERED_DAYS * 86_400_000).toISOString();
-      for (const line of sync.evidenceReportLines(sync.evidenceReport(db, since))) {
-        warnings.push(`W_SYNC_EVIDENCE: ${line}`);
-      }
-      const lines = sync.numberReportLines(sync.numberReport(db, since));
+      const since = new Date(Date.now() - RENUMBERED_DAYS * 86_400_000).toISOString();
+      const lines = numberReportLines(numberReport(db, since));
       for (const line of lines.slice(0, 5)) warnings.push(`W_SYNC_NUMBERS: ${line}`);
       if (lines.length > 5) {
         warnings.push(`W_SYNC_NUMBERS: ${lines.length - 5} more. Run cleo cloud conflicts --all`);

@@ -236,8 +236,6 @@ function resolveInTxn(
     o: 'U',
     h: encodeHlc(tick(last, Date.now())),
     a: wire,
-    // What the write replaces, as its capture will carry it: a frozen column takes it (T16357).
-    b: Object.fromEntries(Object.keys(wire).map((col) => [col, before.fields[col]?.value ?? null])),
   };
   const spec = mergeSpecFor(c.table, def.columns);
   const out = applyOp(before, probe, { table: spec, actorOp: CONFLICT_RESOLVE_OP });
