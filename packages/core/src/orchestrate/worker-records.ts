@@ -10,17 +10,16 @@
  * device) and is written only through this module, on the `getDb` chokepoint
  * handle.
  *
- * Gated by `orchestrate.leadWorker.v1` (`isLeadWorkerV1Enabled`); with
- * the flag off, spawn keeps its old behaviour (SubagentStop at spawn) and a
- * CLEO-started worker has no record, so no stored result either. Orca workers
- * always have one.
+ * Every worker CLEO or Orca starts gets a record, whatever
+ * `orchestrate.leadWorker.v1` says (T16366). A lead gets none.
  *
  * The record is written BEFORE the adapter spawns, under a pre-assigned
  * instance id, so a worker that dies at once still finds its record when its
  * exit hook runs. Completion is an event, never emitted at spawn. Primary
  * path: the worker runs `cleo orchestrate worker-exit` as its session ends
  * ({@link markWorkerExited}; the claude-code adapter installs it as a
- * `SessionEnd` hook).
+ * `SessionEnd` hook, the other detached adapters run it from the shell around
+ * the CLI).
  * Fallback for a worker that crashed before its hook ran:
  * {@link reconcileWorkerExits} probes each open record's pid (`cleo
  * orchestrate status` runs it). Both close the record with a compare-and-set

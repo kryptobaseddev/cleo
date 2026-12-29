@@ -1,7 +1,7 @@
 /**
  * Durable worker records and the exit-time SubagentStop (T14359).
  *
- * Behind `orchestrate.leadWorker.v1`, a detached spawn must NOT emit
+ * With and without `orchestrate.leadWorker.v1` (T16366), a detached spawn must NOT emit
  * SubagentStop (the worker is still running); it stores a worker record,
  * written before the adapter spawns, instead. The record survives a fresh module graph
  * (a new CLI process), `orchestrateStatus` lists it, and SubagentStop fires
@@ -161,7 +161,7 @@ describe('durable worker records (T14359)', () => {
     vi.restoreAllMocks();
   });
 
-  it('flag off: no record, SubagentStop at spawn as before', async () => {
+  it('flag off: a worker is recorded and stops at its end, not at spawn (T16366)', async () => {
     const { hooks } = await import('../../hooks/registry.js');
     const spy = vi.spyOn(hooks, 'dispatch');
     let prompt = '';
@@ -173,10 +173,14 @@ describe('durable worker records (T14359)', () => {
       autoComplete: false,
     });
     expect(result).toMatchObject({ success: true });
-    expect(prompt).toBe('do the work');
+    expect(prompt).toContain('cleo orchestrate worker-exit --report');
+    expect(stopCalls(spy)).toHaveLength(0);
+    const { listWorkerRecords, reconcileWorkerExits } = await import('../worker-records.js');
+    expect(await listWorkerRecords(env.tempDir)).toMatchObject([
+      { taskId: 'T001', stoppedAt: null, pid: worker.child?.pid },
+    ]);
+    expect(await reconcileWorkerExits(env.tempDir, () => false)).toHaveLength(1);
     expect(stopCalls(spy)).toHaveLength(1);
-    const { listWorkerRecords } = await import('../worker-records.js');
-    expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
   });
 
   it('a worker spawn carries the MCP profile from its task labels (T15065)', async () => {
