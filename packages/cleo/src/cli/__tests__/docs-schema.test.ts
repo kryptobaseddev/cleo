@@ -16,14 +16,24 @@
  * @task T9788, T11142
  */
 
+import { BUILTIN_DOC_KINDS } from '@cleocode/contracts/docs-taxonomy.js';
 import { describe, expect, it } from 'vitest';
-import { docsCommand } from '../commands/docs.js';
+import { docsCommand, toWireKind } from '../commands/docs.js';
 
 describe('docsCommand — T11142 unified taxonomy discovery surface', () => {
   it('exposes `schema` as the canonical taxonomy subcommand', () => {
     const subs = docsCommand.subCommands as Record<string, unknown> | undefined;
     expect(subs).toBeDefined();
     expect(subs?.['schema']).toBeDefined();
+  });
+
+  it('lists the required headings of every kind (T16529)', () => {
+    const sections = new Map(
+      BUILTIN_DOC_KINDS.map((meta) => [meta.kind, toWireKind(meta).requiredSections]),
+    );
+    expect(sections.get('research')).toEqual(['Question', 'Findings', 'Sources']);
+    expect(sections.get('guide')).toEqual([]);
+    expect([...sections.values()].every(Array.isArray)).toBe(true);
   });
 
   it('exposes `list-types` as a migration alias subcommand', () => {

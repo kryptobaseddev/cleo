@@ -254,6 +254,29 @@ describe('addTask (integration)', () => {
     await env.cleanup();
   });
 
+  it('says on creation what closing a research task will need, and nothing for a work task (T16529)', async () => {
+    const add = (title: string, kind: 'research' | 'spike' | 'work') =>
+      addTask(
+        {
+          title,
+          description: `${title} in full`,
+          acceptance: ['Report the findings'],
+          kind,
+          skipContainmentInvariant: true,
+        },
+        env.tempDir,
+        accessor,
+      );
+    for (const kind of ['research', 'spike'] as const) {
+      const { task, warnings } = await add(`Compare two ${kind} stores`, kind);
+      const note = warnings?.find((line) => line.startsWith(`To close ${task.id} without code`));
+      expect(note).toContain(`--linked-task ${task.id}`);
+      expect(note).toContain('## Question, ## Findings, ## Sources');
+    }
+    const work = await add('Build the export button', 'work');
+    expect(work.warnings?.join(' ') ?? '').not.toContain('To close');
+  });
+
   it.each([
     '["valid", 1]',
     '["valid", null]',

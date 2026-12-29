@@ -64,6 +64,26 @@ const loadRetryCommand = () => import('./add-retry-command.js');
 /** T14921: the waitingOn and agent-name title checks, loaded inside addTask so the briefing/doctor startup graph stays within its module budget (arch gate 39). */
 const loadLaneTitle = () => import('./lane-title.js');
 
+/** What closing a new research or spike task will need, said before the work (T16529). */
+async function researchClosureNote(taskId: string, projectRoot: string): Promise<string> {
+  const { BUILTIN_DOC_KINDS, DocKindRegistry } = await import(
+    '@cleocode/contracts/docs-taxonomy.js'
+  );
+  const builtin = BUILTIN_DOC_KINDS.find((meta) => meta.kind === 'research');
+  let research = builtin;
+  try {
+    research = DocKindRegistry.load(projectRoot).get('research') ?? builtin;
+  } catch {
+    // An unreadable docs config is reported by `cleo check canon docs`.
+  }
+  const headings = (research?.requiredSections ?? []).map((name) => `## ${name}`).join(', ');
+  return (
+    `To close ${taskId} without code: link its decision (cleo memory decision-store --decision "<what>" ` +
+    `--rationale "<why>" --linked-task ${taskId}) and attach the document (cleo docs add ${taskId} <file> ` +
+    `--type research --slug <kebab>)${headings ? ` with the headings ${headings}` : ''}.`
+  );
+}
+
 export { normalizeAcceptance } from './acceptance-input.js';
 
 /**
@@ -2543,6 +2563,8 @@ export async function addTask(
         `Re-complete the ancestor(s) once ${taskId} is done.`,
     );
   }
+  if (task.type !== 'epic' && (task.kind === 'research' || task.kind === 'spike'))
+    warnings.push(await researchClosureNote(taskId, resolveOrCwd(cwd)));
 
   return {
     task,

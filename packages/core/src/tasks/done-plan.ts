@@ -67,7 +67,12 @@ import {
   standalonePackage,
 } from './affected-packages.js';
 import { type TaskMergeInfo, taskChangeMergeState } from './affected-scope.js';
-import { type ChangeSetDeps, deriveTaskChangeSet, dirtyTreeBlocker } from './change-set.js';
+import {
+  type ChangeSetDeps,
+  deriveTaskChangeSet,
+  describeTaskRecords,
+  dirtyTreeBlocker,
+} from './change-set.js';
 import {
   blockerCodesClearedBy,
   closureWaiversOf,
@@ -99,6 +104,7 @@ import { captureEnvFingerprint, captureResourceEnv } from './tool-cache-env.js';
 import { type ResolvedToolCommand, resolveToolCommand } from './tool-resolver.js';
 import {
   gateProfileOf,
+  ignoredProfileReason,
   loadVerificationGatePolicy,
   requiredGatesFor,
 } from './verification-policy.js';
@@ -941,40 +947,63 @@ function standaloneChangedTests(root: string, files: readonly string[]): string[
  * (research, documentation) is closed by its document or decision, never by
  * a new branch; a code task may still be record-only, so both routes are
  * named. A code task that already has attached documents or linked decisions
- * is told why they do not count and which gate profile makes them count
- * (T14180), never to attach them again.
+ * is told why they do not count yet, which declaration makes them count
+ * (T14180), and which criteria they can then prove (T16549), never to attach
+ * them again. A bug, or a task whose files or criteria name code, is only told to
+ * commit its work: no declaration may lead it round the code gates.
  */
 function noChangeSetBlocker(
   task: Task,
   kind: ReturnType<typeof classifyEvidenceTask>,
-  records: Pick<TaskChangeSet, 'docs' | 'decisions'>,
+  changeSet: Pick<TaskChangeSet, 'docs' | 'decisions'>,
+  acMapping: readonly DonePlanAcMapping[],
+  typedGates: readonly DonePlanTypedGate[],
   context: TaskCommandContext,
 ): DonePlanBlocker {
   const id = task.id;
-  const profileWhy =
-    'A gate profile (profile:ops, profile:decision, profile:census or profile:audit) marks a task ' +
-    'that changed no code: it owes the non-code gates, implemented binds as decision:<id> with a note ' +
-    `or its document, and no test, lint or typecheck applies. If ${id} did change code, commit it on task/${id} (or pass --pr <n>).`;
-  if (kind === 'code' && (records.docs.length > 0 || records.decisions.length > 0)) {
-    const found = [
-      ...(records.docs.length > 0
-        ? [
-            `attached document${records.docs.length === 1 ? '' : 's'} ${records.docs.map((d) => d.slug ?? d.id.slice(0, 12)).join(', ')}`,
-          ]
-        : []),
-      ...(records.decisions.length > 0
-        ? [
-            `linked decision${records.decisions.length === 1 ? '' : 's'} ${records.decisions.join(', ')}`,
-          ]
-        : []),
-    ].join(' and ');
+  const profileCommand = context.cleo(`cleo update ${id} --add-labels profile:ops`);
+  // T16529: every way to declare a task without code, and what proves it then.
+  const routes =
+    `${profileCommand} (or profile:census, profile:audit): the attached document with a note proves it, ` +
+    `or a linked decision. ${context.cleo(`cleo update ${id} --kind research`)} (or profile:decision): ` +
+    'a linked decision proves it, with the document that records it. No test, lint or typecheck applies to either.';
+  const records = describeTaskRecords(changeSet);
+  const overruled =
+    kind === 'code' ? ignoredProfileReason({ ...task, labels: ['profile:ops'] }) : null;
+  if (overruled !== null)
     return {
       code: 'no-change-set',
       message:
-        `No merged PR, task branch or commit references ${id}. It has ${found}, but ${id} is ` +
+        `No merged PR, task branch or commit references ${id}, and it is a code task by its own record` +
+        `${records ? `, so ${records} do not prove it` : ''}. ${overruled}`,
+      next: step(
+        context.tool(`git switch -c task/${id}`),
+        `Commit the work on task/${id}, or pass --pr <n>.`,
+      ),
+    };
+  if (kind === 'code' && records) {
+    const found = `No merged PR, task branch or commit references ${id}. It has ${records}, but `;
+    const typed = [...new Set(typedGates.map((g) => g.alias))];
+    const provable = acMapping.map((m) => m.alias).filter((alias) => !typed.includes(alias));
+    const bind = context.cleo(`cleo done ${id} --satisfies ${provable.join(',')}`);
+    return {
+      code: 'no-change-set',
+      message:
+        `${found}${id} is ` +
         `classed as code (kind ${task.kind ?? 'work'}, no gate profile), and a code task is implemented by a ` +
-        'commit or PR, so those records do not prove it.',
-      next: step(context.cleo(`cleo update ${id} --add-labels profile:ops`), profileWhy),
+        `commit or PR, so those records do not prove it. Missing: the declaration that ${id} changed no code.` +
+        (provable.length > 0 ? ` With it, they can prove ${provable.join(', ')}.` : '') +
+        (typed.length > 0
+          ? ` ${typed.join(', ')} also needs its typed gate to pass (cleo verify ${id} --run).`
+          : ''),
+      next: step(
+        profileCommand,
+        `If ${id} changed no code, declare it: ${routes}` +
+          (provable.length > 0
+            ? ` Then name the criteria the records really prove: ${bind}.`
+            : '') +
+          ` If ${id} did change code, commit it on task/${id} (or pass --pr <n>).`,
+      ),
     };
   }
   const record =
@@ -991,7 +1020,7 @@ function noChangeSetBlocker(
       next: step(
         record,
         kind === 'research'
-          ? 'implemented then binds as files:<doc> or decision:<id>, the only gate a research task needs (verification.requiredGatesByKind).'
+          ? `implemented, the only gate a research task needs (verification.requiredGatesByKind), then binds as decision:<id> with the document; ${gateProfileOf(task) === null ? 'a document alone does not prove it' : 'under a gate profile other than decision the document alone is enough'}.`
           : 'implemented and documented then bind as files:<doc>, the gates a documentation task needs (verification.requiredGatesByKind).',
       ),
     };
@@ -1001,11 +1030,11 @@ function noChangeSetBlocker(
     message:
       `No merged PR, task branch or attached document references ${id}. If ${id} changed code, ` +
       `commit it on task/${id} (or pass --pr <n>); if it changed none, attach its record or link a ` +
-      `decision and declare a gate profile (cleo update ${id} --add-labels profile:ops).`,
+      `decision and declare it a task without code (a gate profile or --kind research).`,
     next: step(
       context.tool(`git switch -c task/${id}`),
-      `Or, for a task with no code change: ${record}, then cleo update ${id} --add-labels profile:ops ` +
-        '(or profile:decision, profile:census, profile:audit); a documentation task declares its documents ' +
+      `Or, for a task with no code change: ${record}, then declare it: ${routes} ` +
+        'A documentation task declares its documents ' +
         `(cleo update ${id} --files <doc paths>). cleo done never plans tests or lint from the working tree.`,
     ),
   };
@@ -1730,7 +1759,7 @@ export async function deriveTaskEvidence(
       ? []
       : changeSet.blockers.map((b) =>
           b.code === 'no-change-set'
-            ? noChangeSetBlocker(task, kind, changeSet, context)
+            ? noChangeSetBlocker(task, kind, changeSet, acMapping, typedGates, context)
             : bindChangeSetBlocker(b, context),
         )),
     ...toolAndTypedGateBlockers(
