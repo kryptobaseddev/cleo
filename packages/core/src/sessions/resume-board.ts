@@ -4018,13 +4018,15 @@ async function fitHeldWork(
   if (liveLead) markLiveLead(all, leadDecidesLine(liveLead));
   const { crashedSessions, unknownHolders } = all;
   const fit = (source: LeadViewSource) => ({ source, floor: fitLeadView(source) });
-  const crashed = (rows: number) =>
-    fit({ ...uncut, ...previewHeldWork({ crashedSessions }, rows) });
+  const crashed = (rows: number, noteChars?: number) =>
+    fit({ ...uncut, ...previewHeldWork({ crashedSessions }, rows, noteChars) });
   let best = crashed(0);
   if (crashedSessions) {
     const bare = best.floor;
-    for (const rows of [5, 3, 1]) {
-      const page = crashed(rows);
+    // A long note gives way before the row that names its session (T16480).
+    const sizes: [rows: number, noteChars?: number][] = [[5], [3], [1], [1, 120], [1, 0]];
+    for (const [rows, noteChars] of sizes) {
+      const page = crashed(rows, noteChars);
       if (
         page.floor.savedNextAction === bare.savedNextAction &&
         page.floor.holds.length === bare.holds.length &&
@@ -5459,8 +5461,9 @@ function checkpointEvidence(
 }
 
 /**
- * Whether any session could have left work behind: a claim is held, or
- * one was closed as an orphan. When neither exists, recovery is never loaded (T15912).
+ * Whether any session could have left work behind: a claim is held, one was closed as
+ * an orphan, or an open one saved a note in an end it never finished (T16480). When none
+ * exists, recovery is never loaded (T15912).
  */
 function mayHoldWork(db: DatabaseSync): boolean {
   try {
@@ -5468,7 +5471,9 @@ function mayHoldWork(db: DatabaseSync): boolean {
       .prepare(
         `SELECT EXISTS (SELECT 1 FROM tasks_tasks WHERE claimed_by_session IS NOT NULL)
          OR EXISTS (SELECT 1 FROM tasks_sessions
-           WHERE status = 'ended' AND handoff_json GLOB '*"[oO][rR][pP][hH][aA][nN]":{*') AS found`,
+           WHERE status = 'ended' AND handoff_json GLOB '*"[oO][rR][pP][hH][aA][nN]":{*')
+         OR EXISTS (SELECT 1 FROM tasks_sessions s JOIN tasks_schema_meta m
+           ON m.key = 'session_end:' || s.id WHERE s.status = 'active') AS found`,
       )
       .get();
     return row?.['found'] !== 0;
