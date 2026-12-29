@@ -17,6 +17,7 @@
  * What a worker that is gone left in its group is ended too. The system gives the number of a
  * group to no new process while the group has members, so only a group that died out can have been
  * replaced by another: every member must have started between the worker's start and its end.
+ * Without a recorded end, the time of the look counts as the end of the worker.
  *
  * Two ends are put off, with the record and the leases left as they are: when `ps` cannot say
  * what a process is, and when a live worker has not stored its final report yet. The second
