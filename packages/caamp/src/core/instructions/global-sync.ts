@@ -23,7 +23,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import {
@@ -87,11 +87,6 @@ export interface SyncGlobalInstructionsOptions extends GlobalInstructionOptions 
    * @defaultValue false
    */
   keepLegacyBlocks?: boolean;
-  /**
-   * Write only the files that do not exist; an existing file is not a target
-   * (`cleo init`, T16622). @defaultValue false
-   */
-  onlyMissing?: boolean;
 }
 
 /**
@@ -116,11 +111,6 @@ function groupGlobalTargets(providers: Provider[]): {
   return { targets, skipped };
 }
 
-/** Whether anything is at `path`, a dangling link included. */
-function isPresent(path: string): boolean {
-  return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
-}
-
 /** Remove a legacy `CLEO:START` block, under the same lock and atomic write as `inject()`. */
 async function stripLegacyCleoBlock(path: string): Promise<boolean> {
   if (!existsSync(path)) return false;
@@ -138,11 +128,9 @@ async function stripLegacyCleoBlock(path: string): Promise<boolean> {
  *
  * @remarks
  * The single global regenerator (T12377). It writes only for a user-run
- * command that passes `userRequested: true`: `caamp instructions update --global`,
- * `cleo doctor global-delivery --repair`, and `cleo init` for files that do not
- * exist yet (`onlyMissing`, T16622). Every other caller gets `refused` with the
- * planned targets: CLEO's install, upgrade and session paths never write
- * user-global files (T13409).
+ * command that passes `userRequested: true` — today `caamp instructions update
+ * --global`. Every other caller gets `refused` with the planned targets: CLEO's
+ * install, upgrade and session paths never write user-global files (T13409).
  *
  * 1. Resolves {@link GLOBAL_INSTRUCTION_HUB_REFERENCE} into a self-contained,
  *    source-stamped delivery. Any defect other than a benign duplicate stops
@@ -183,10 +171,6 @@ export async function syncGlobalInstructions(
   if (targets.size === 0) {
     result.status = 'no-providers';
     return result;
-  }
-  if (options.onlyMissing) {
-    for (const path of [...targets.keys()]) if (isPresent(path)) targets.delete(path);
-    if (targets.size === 0) return result;
   }
 
   if (options.dryRun || options.userRequested !== true) {
@@ -391,7 +375,6 @@ export async function checkGlobalInstructionStaleness(
     needsSync: files
       .filter((file) => file.state === 'stale' || file.state === 'unembedded')
       .map((file) => file.path),
-    missing: files.filter((file) => file.state === 'absent').map((file) => file.path),
     duplicates: files.filter((file) => file.duplicateLines > 0).map((file) => file.path),
   };
 }

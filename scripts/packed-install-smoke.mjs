@@ -16,7 +16,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -972,29 +971,20 @@ export function assertPackedInit(output) {
 }
 
 /**
- * Run the installed `cleo init` in a project and home of its own, where Codex is
- * installed and has no instructions. npm skips install scripts by default, so init
- * alone must write them, with the protocol itself: Codex expands no `@` line (T16622).
- * @param {string} app - npm installation of the CLI made with install scripts off.
+ * Run the installed `cleo init` in a project and home of its own.
+ * @param {string} app - Fresh npm installation containing the CLI.
  * @param {string} root - Owned evidence directory.
  * @param {object} [options] - Bounded process capture options.
  * @returns {Promise<{created: number, warnings: string[]}>} What init reported.
  */
 export async function verifyPackedInit(app, root, options = {}) {
   const env = packedEnvironment(join(root, 'init'));
-  // The hub is referenced as ~/.agents, so it must live in this home.
-  delete env.AGENTS_HOME;
-  const codex = join(env.HOME, '.codex');
-  mkdirSync(codex);
   const output = await runPackedCommand(
     process.execPath,
     [join(app, 'node_modules', '.bin', 'cleo'), 'init', '--name', 'packed-init'],
     { cwd: env.CLEO_ROOT, env, timeout: 120_000, ...options },
   );
   writeFileSync(join(root, 'init.json'), output);
-  const instructions = join(codex, 'AGENTS.md');
-  if (!existsSync(instructions) || !readFileSync(instructions, 'utf8').includes('# CLEO Protocol'))
-    throw new Error('Installed cleo init gave Codex no CLEO instructions.');
   return assertPackedInit(output);
 }
 
@@ -1960,22 +1950,8 @@ async function main({
       manifest.git = await verifyPackedGit(app, root, env, { systemdControl });
       manifest.coverage.git = 'verified-installed-version-and-initialization';
       save();
-      const plain = join(root, 'app-without-scripts');
-      mkdirSync(plain);
-      for (const file of ['package.json', 'package-lock.json'])
-        copyFileSync(join(app, file), join(plain, file));
-      await installPackedWithRetry(
-        () =>
-          runInstalled('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund'], {
-            cwd: plain,
-            env,
-            systemdControl,
-            timeout: 300_000,
-          }),
-        new Set(Object.keys(overrides)),
-      );
-      manifest.init = await verifyPackedInit(plain, root, { systemdControl });
-      manifest.coverage.init = 'verified-without-install-scripts';
+      manifest.init = await verifyPackedInit(app, root, { systemdControl });
+      manifest.coverage.init = 'verified-packaged-files-read';
       save();
     }
     const binary = join(app, 'node_modules', '.bin', 'cleo');

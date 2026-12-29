@@ -92,7 +92,6 @@ describe('repairGlobalDelivery mid-loop failure', () => {
         skillsRoot: join(cleoHome, 'skills'),
         skillDirs: [dir],
         hubPath: join(home, '.agents', 'AGENTS.md'),
-        instructionTargets: { providers: [] },
         auditDir,
       }),
     ).rejects.toThrow(/EROFS/);
@@ -133,7 +132,6 @@ describe('repairGlobalDelivery mid-loop failure', () => {
       skillsRoot: join(cleoHome, 'skills'),
       skillDirs: [dir],
       hubPath: join(home, '.agents', 'AGENTS.md'),
-      instructionTargets: { providers: [] },
       auditDir: join(base, 'audit'),
     });
     expect(receipt.skills.find((s) => s.path === join(dir, 'ct-a'))?.action).toBe('copy');

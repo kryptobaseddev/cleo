@@ -71,8 +71,6 @@ function layout(opts: { linkState: 'dangling' | 'canonical' }) {
     skillsRoot,
     skillDirs: harness,
     hubPath: join(home, '.agents', 'AGENTS.md'),
-    // Link and skill cases: no harness of this machine is scanned or written.
-    instructionTargets: { providers: [], baseDir: home },
   };
 }
 
@@ -228,34 +226,6 @@ describe('Linux layout: healthy ~/.cleo, skills routed through it', () => {
     expect(readlinkSync(join(home, '.agents', 'skills', 'ct-orchestrator'))).toBe(
       join(opts.skillsRoot, 'ct-orchestrator'),
     );
-  });
-});
-
-describe('a harness without instructions (T16622)', () => {
-  it('is unhealthy, and --repair writes its file and no existing one', async () => {
-    const { getProvider, resetRegistry } = await import('@cleocode/caamp');
-    resetRegistry();
-    const paths = layout({ linkState: 'canonical' });
-    await repairGlobalDelivery(paths);
-    const claudeMd = join(home, '.claude', 'CLAUDE.md');
-    writeFileSync(claudeMd, '# My own notes\n');
-    const providers = ['claude-code', 'codex'].map((id) => {
-      const provider = getProvider(id);
-      if (!provider) throw new Error(`${id} provider missing`);
-      return provider;
-    });
-    const opts = { ...paths, instructionTargets: { providers, baseDir: home } };
-
-    const codexMd = join(home, '.codex', 'AGENTS.md');
-    const before = await auditGlobalDelivery(opts);
-    expect(before.instructions?.missing).toEqual([codexMd]);
-    expect(before.healthy).toBe(false);
-
-    const { audit } = await repairGlobalDelivery(opts);
-    expect(audit.healthy).toBe(true);
-    expect(readFileSync(codexMd, 'utf8')).toContain('# CLEO Protocol');
-    expect(readFileSync(claudeMd, 'utf8')).toBe('# My own notes\n');
-    resetRegistry();
   });
 });
 

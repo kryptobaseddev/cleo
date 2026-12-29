@@ -2137,7 +2137,6 @@ async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefr
     return {
       status: 'failed',
       stale: [],
-      missing: [],
       duplicates: [],
       updated: [],
       reason: err instanceof Error ? err.message : String(err),
