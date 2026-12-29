@@ -39,6 +39,9 @@ export interface ReviewedInclusion {
   readonly content: ReviewedDecision | ReviewedSections;
 }
 
+/** Standing must cover the requested item and any decision represented by its text. */
+export type InclusionStanding = 'current' | 'replaced' | 'pending' | 'withdrawn';
+
 /** Ledger fields are read again independently of the reviewed copy. */
 export interface ReviewedDecision {
   readonly kind: 'decision';
@@ -46,13 +49,14 @@ export interface ReviewedDecision {
   readonly fields: Readonly<Record<string, string>>;
   readonly ledgerDecision: string;
   readonly ledgerRationale?: string;
-  readonly standing: 'current' | 'replaced' | 'pending' | 'withdrawn';
+  readonly standing: InclusionStanding;
   readonly discloseStanding: boolean;
 }
 
 /** The section index and full artifact must both match, even on a cache hit. */
 export interface ReviewedSections {
   readonly kind: 'sections';
+  readonly standing: InclusionStanding;
   readonly sections: readonly ReviewedSection[];
   readonly artifactSha256: string;
   readonly sectionId: string;
@@ -70,12 +74,18 @@ export interface InclusionRequest {
 /**
  * Read only from a consistent host view. A missing approval, current grant,
  * field or history right, authority, link or version must yield null.
+ * For history, verify access to each dependency at its approved version.
+ * Replaced items may be historical, pending or withdrawn ones never qualify.
+ * Section standing is certified by the authority, never inferred from the index.
  * Successors are the complete set of effective targets certified by the ledger.
  */
 export interface InclusionSnapshot {
   readonly read: (request: InclusionRequest) => ReviewedInclusion | null;
   readonly successors: (pin: InclusionPin) => readonly InclusionPin[] | null;
 }
+
+/** Host-only capacity signal. Null must render as ordinary unavailability. */
+export type InclusionLimitHandler = (readerMessage: 'limit reached' | null) => void;
 
 /** The only reader-facing fields. Internal grant, digest and refusal details stay private. */
 export interface IncludedText {
