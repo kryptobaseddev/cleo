@@ -44,15 +44,20 @@ import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.j
 import { getDefaultCleoHome } from '@cleocode/paths';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
+import { mintedRowUid } from '../../../store/row-identity.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
-import { AKB_RULES, MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
+import { AKB_RULES, MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from '../akb-plan.js';
 import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
 import { alterRows, readAll, type Tables } from './altered-reader.js';
 import { bundleChild } from './bundle-child.js';
-import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
+import {
+  buildSyntheticStores,
+  SYNTHETIC_EPOCH_MS,
+  type SyntheticStores,
+} from './synthetic-store.js';
 
 /** What a test does while a file is written, and when it is read back, just before it is put in place. */
 const during = vi.hoisted(() => ({
@@ -95,6 +100,7 @@ vi.mock('../akb-proof.js', async (importOriginal) => {
 
 const SCOPES = ['project', 'global'] as const;
 const DEVICE = '3f1c2b4a-5d6e-4f70-8a91-b2c3d4e5f607';
+const OTHER_DEVICE = '9b8a7c6d-1e2f-4a3b-9c4d-5e6f708192a3';
 const scopeOf = (scope: TableScope): MemoryStoreScope =>
   scope === 'global' ? { scope } : { scope, projectId: 'synthetic-one' };
 
@@ -104,10 +110,10 @@ let stores: SyntheticStores;
 let pilot: string;
 
 /** A copy of a synthetic store that a test may change. */
-function copyOf(scope: TableScope, sql = ''): string {
+function copyOf(scope: TableScope, sql = '', original = stores.paths[scope]): string {
   const path = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
   for (const suffix of ['', '-wal']) {
-    const from = `${stores.paths[scope]}${suffix}`;
+    const from = `${original}${suffix}`;
     if (existsSync(from)) copyFileSync(from, `${path}${suffix}`);
   }
   const db = new DatabaseSync(path);
@@ -122,22 +128,28 @@ function copyOf(scope: TableScope, sql = ''): string {
 const idOf = (scope: TableScope, name: string): string =>
   String(stores.named[scope].get(name)?.key['id']);
 
-const exportTo = (file: string, scope: TableScope, storePath: string): Promise<MemoryAkbReport> =>
-  exportMemoryToAkb({ backend: 'akb', storePath, scope: scopeOf(scope), file, device: DEVICE });
+const exportTo = (
+  file: string,
+  scope: TableScope,
+  storePath: string,
+  device = DEVICE,
+): Promise<MemoryAkbReport> =>
+  exportMemoryToAkb({ backend: 'akb', storePath, scope: scopeOf(scope), file, device });
 
 interface Source {
+  readonly origin?: MemoryAkbReport['origin'];
   readonly report: MemoryExportReport;
   readonly rows: readonly MemoryCarriedRow[];
   readonly plan: MemoryAkbPlan;
 }
 
-function sourceOf(store: string): Source {
+function sourceOf(store: string, scope: TableScope = 'project'): Source {
   const rows: MemoryCarriedRow[] = [];
-  const report = exportMemoryTables(store, 'project', (row) => rows.push(row));
-  return { report, rows, plan: planAkbEntries(rows, scopeOf('project')) };
+  const report = exportMemoryTables(store, scope, (row) => rows.push(row));
+  return { report, rows, plan: planAkbEntries(rows, scopeOf(scope)) };
 }
 
-/** Compare a project file with its true source. */
+/** Compare a file with the supplied snapshot in that snapshot's scope. */
 async function proveFile(
   file: string,
   source: Source,
@@ -146,7 +158,7 @@ async function proveFile(
   const reader = await loadAkbEngine('akb').openStore(file);
   try {
     await meddle(reader);
-    return await proveMemoryAkb(reader, scopeOf('project'), source);
+    return await proveMemoryAkb(reader, scopeOf(source.report.scope), source);
   } finally {
     await reader.close();
   }
@@ -242,6 +254,125 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     });
     expect(readdirSync(pilot).sort()).toEqual([`${scope}.akb`, `${scope}.akb.index.json`]);
     expect(statSync(file).mode & 0o777).toBe(0o600);
+  }, 120_000);
+
+  it('detects swapped exports of two offline copies without choosing a winner (T16247)', async () => {
+    const table = 'brain_decisions';
+    const shared = idOf(scope, 'brain_decisions:current');
+    const uid = mintedRowUid(scope, table, [shared], SYNTHETIC_EPOCH_MS);
+    const base = copyOf(scope, `UPDATE brain_decisions SET uid = '${uid}' WHERE id = '${shared}'`);
+    const link = ['decision', shared, 'T1', 'applies_to'];
+    const digest = (path: string) => hash('sha256', readFileSync(path));
+
+    // Both edit the same decision and independently allocate D003 after D001 and D002.
+    const device = async (name: string, confidence: string, revision: string, sql = '') => {
+      const born = mintedRowUid(scope, table, ['D003'], revision);
+      const path = copyOf(
+        scope,
+        `
+        UPDATE brain_decisions SET confidence = '${confidence}', updated_at = '${revision}'
+          WHERE id = '${shared}' AND uid = '${uid}';
+        INSERT INTO brain_decisions (id, uid, type, decision, rationale, confidence, created_at, valid_at)
+          VALUES ('D003', '${born}', 'technical', 'synthetic', 'synthetic', 'high', '${revision}', '${revision}');
+        ${sql}`,
+        base,
+      );
+      const file = join(pilot, `${name}.akb`);
+      const before = digest(path);
+      const snapshot = sourceOf(path, scope);
+      const origin = memoryOrigin(scopeOf(scope), name, snapshot.report);
+      const source = { ...snapshot, origin };
+      const report = await exportTo(file, scope, path, name);
+      expect(report).toMatchObject({ scope, origin, indexed: true, proof: { ok: true } });
+      return { path, source, before, file, exported: digest(file) };
+    };
+    const a = await device(DEVICE, 'low', '2026-01-02T00:00:00Z');
+    const b = await device(
+      OTHER_DEVICE,
+      'medium',
+      '2026-01-03T00:00:00Z',
+      `
+      DELETE FROM brain_memory_links WHERE memory_type = 'decision' AND memory_id = '${shared}'
+        AND task_id = 'T1' AND link_type = 'applies_to';
+      UPDATE brain_decisions SET peer_scope = 'team' WHERE id = 'D002';`,
+    );
+
+    // Identical cells pass even at a different path. A newer edit makes the old file stale.
+    const equal = copyOf(scope, '', a.path);
+    expect((await proveFile(a.file, sourceOf(equal, scope))).ok).toBe(true);
+    const newer = copyOf(
+      scope,
+      `UPDATE brain_decisions SET updated_at = '2026-01-04T00:00:00Z'
+      WHERE id = '${shared}'`,
+      equal,
+    );
+    expect(await proveFile(a.file, sourceOf(newer, scope))).toMatchObject({
+      ok: false,
+      changed: [
+        {
+          table: 'akb_changeset',
+          key: [],
+          reason: expect.stringContaining('do not name the origin'),
+        },
+        { table, key: [shared], reason: 'updated_at was changed' },
+      ],
+    });
+
+    const swapped = await proveFile(b.file, a.source);
+    const reverse = await proveFile(a.file, b.source);
+    for (const [proof, access] of [
+      [swapped, 'cannot be read by internal readers'],
+      [reverse, 'can be read by personal readers'],
+    ] as const) {
+      expect(proof.ok).toBe(false);
+      expect(proof.tables[table]?.copyDigest).not.toBe(proof.tables[table]?.sourceDigest);
+      expect(proof.changed).toEqual(
+        expect.arrayContaining([
+          { table, key: [shared], reason: expect.stringContaining('confidence was changed') },
+          { table, key: ['D003'], reason: expect.stringContaining('uid was changed') },
+          { table, key: ['D002'], reason: expect.stringContaining(access) },
+        ]),
+      );
+    }
+    const ties = 'brain_memory_links';
+    expect(swapped.missing).toMatchObject([{ table: ties, key: link }]);
+    const tie = a.source.plan.entries.find(
+      (entry) => entry.row.table === ties && entry.id[1] === shared,
+    );
+    expect(reverse.extra).toMatchObject([
+      { table: ties, key: [`${memorySpace(scopeOf(scope))}/${tie?.key}`] },
+    ]);
+    for (const { path, before, file, exported, source } of [a, b]) {
+      const reopened = sourceOf(path, scope);
+      expect(reopened.report).toEqual(source.report);
+      expect((await proveFile(file, { ...reopened, origin: source.origin })).ok).toBe(true);
+      expect([digest(path), digest(file)]).toEqual([before, exported]);
+    }
+
+    // The same B revision may replace B's pair, never A's, even with the same scope.
+    const next = copyOf(
+      scope,
+      `UPDATE brain_decisions SET confidence = 'high' WHERE uid = '${uid}'`,
+      b.path,
+    );
+    const index = `${a.file}.index.json`;
+    const saved = digest(index);
+    const updated = await exportTo(b.file, scope, next, OTHER_DEVICE);
+    expect(updated.origin).toEqual(
+      memoryOrigin(
+        scopeOf(scope),
+        OTHER_DEVICE,
+        exportMemoryTables(next, scope),
+        b.source.origin.source,
+      ),
+    );
+    expect(updated.origin.source).not.toBe(b.source.origin.source);
+    expect(updated.proof.ok).toBe(true);
+    await expect(exportTo(a.file, scope, next, OTHER_DEVICE)).rejects.toMatchObject({
+      code: 6,
+      message: `${a.file} is not replaced: it is from another device`,
+    });
+    expect([digest(a.file), digest(index)]).toEqual([a.exported, saved]);
   }, 120_000);
 
   it('gives back every carried cell, so the tables can be rebuilt', async () => {
