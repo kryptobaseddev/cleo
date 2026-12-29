@@ -50,6 +50,12 @@ export interface BackupConfig {
    * unset or 0: five times the live store's size.
    */
   maxBytes?: number;
+  /**
+   * An automatic copy (session end, after a write) is skipped while a verified
+   * copy younger than this many minutes exists (T16331). Default 60; 0 turns
+   * the rule off. Copies before a risky step or by hand are always made.
+   */
+  autoMinAgeMinutes?: number;
 }
 
 /** Hierarchy enforcement profile preset. */
@@ -1200,8 +1206,9 @@ export interface CleoConfig {
   worktree?: {
     /**
      * Keep every worktree and branch until someone runs `cleo worktree destroy`: the daily
-     * census, the cleanup after a merge, task completion and the daemon only report. Set in
-     * the project or the global config; either one holds.
+     * census, the cleanup after a merge, task completion and the daemon only report. A spawn
+     * that fails or times out still removes the worktree it was making, and archives unsaved
+     * work first. Set in the project or the global config; either one holds.
      *
      * @defaultValue false
      */

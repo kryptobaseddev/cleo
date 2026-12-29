@@ -49,7 +49,14 @@ import {
   pathEnvKey,
   prependPathEntry,
 } from '@cleocode/paths';
-import { countUnmergedCommits, getGitRoot, gitSilent, gitSync, resolveHeadRef } from './git.js';
+import {
+  countUnmergedCommits,
+  getGitRoot,
+  gitSilent,
+  gitSync,
+  resolveHeadRef,
+  unregisterMissingWorktree,
+} from './git.js';
 import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
 import {
   addWorktreeToSentinelIndex,
@@ -583,7 +590,7 @@ function removeFailedProvision(
     result.error = `Worktree kept: ${owned.reason}`;
   } else {
     result.worktreeRemoved = true;
-    gitSilent(['worktree', 'prune'], gitRoot);
+    unregisterMissingWorktree(gitRoot, worktreePath);
     try {
       const exists = gitSync(['branch', '--list', branch], gitRoot).trim() !== '';
       const unmerged = exists ? countUnmergedCommits(gitRoot, branch, ['HEAD']) : 0;

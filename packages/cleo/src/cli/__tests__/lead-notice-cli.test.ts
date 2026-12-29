@@ -205,19 +205,29 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
     }, 60_000);
 
     it.each([
-      ['--field', '/data/task/id'],
-      ['--field', 'title'],
-      ['--output', 'id'],
-      ['--output', 'table'],
-      ['--output', 'silent'],
-      ['--summary'],
-    ])('shows the notice once beside the answer of %s %s', async (...flags) => {
-      seat('elsewhere');
-      const { stdout, stderr } = await run(LEAD, 'here', {}, ['show', 'T1', ...flags]);
-      expect(stdout).not.toContain('not recorded as the lead');
-      expect(stderr.split('not recorded as the lead')).toHaveLength(2);
-      expect((await cleo(LEAD, 'here')).codes).toEqual([]);
-    }, 60_000);
+      [0, '--field', '/data/task/id'],
+      [0, '--field', 'title'],
+      [0, '--output', 'id'],
+      [0, '--output', 'table'],
+      [0.3, '--output', 'table'],
+      [0, '--output', 'silent'],
+      [0, '--summary'],
+    ])(
+      'with AgentMBX answering after %s s, shows the notice once beside the answer of %s %s',
+      async (delay, ...flags) => {
+        seat('elsewhere', delay);
+        let told = '';
+        // A check slower than the response, as on a busy runner, leaves the notice to a later command.
+        for (let i = 0; i < 5 && !told.includes('not recorded as the lead'); i++) {
+          const { stdout, stderr } = await run(LEAD, 'here', {}, ['show', 'T1', ...flags]);
+          expect(stdout).not.toContain('not recorded as the lead');
+          told += stderr;
+        }
+        expect(told.split('not recorded as the lead')).toHaveLength(2);
+        expect((await cleo(LEAD, 'here')).codes).toEqual([]);
+      },
+      60_000,
+    );
 
     it.each([
       ['--field', 'title', '--quiet'],

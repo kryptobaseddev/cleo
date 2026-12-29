@@ -33,6 +33,7 @@ import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { gunzipSync } from 'node:zlib';
 import {
+  type CloudVaultScope,
   type CloudWarning,
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
   NEXUS_FEATURE_PROJECT_INITIAL_KEY,
@@ -112,6 +113,7 @@ import {
   VAULT_MANIFEST_FORMAT_VERSION,
   vaultFormatEntry,
 } from '../../store/vault-manifest.js';
+import { buildAcRowId } from '../../tasks/ac-identity.js';
 import {
   deriveKey,
   generateEd25519,
@@ -180,6 +182,7 @@ import {
   restoreNexusVault,
   serverRetirementsFor,
   syncDisabledRemedy,
+  unsettledWarnings,
   verifyNexusVault,
 } from '../nexus-vault.js';
 import {
@@ -1718,7 +1721,7 @@ function seedProject(m: Machine, tasks: number): void {
 }
 
 /** This project's link to the fake server, attached from `m`'s device. */
-function link(m: Machine): void {
+function link(m: Machine, remoteProjectId = REMOTE_PROJECT, localProjectId = LOCAL_PROJECT): void {
   fs.mkdirSync(path.join(m.root, '.cleo'), { recursive: true });
   fs.writeFileSync(
     path.join(m.root, '.cleo', 'nexus-link.json'),
@@ -1727,11 +1730,11 @@ function link(m: Machine): void {
       links: {
         [API]: {
           apiUrl: API,
-          localProjectId: LOCAL_PROJECT,
-          remoteProjectId: REMOTE_PROJECT,
+          localProjectId,
+          remoteProjectId,
           organizationId: ORG,
           label: 'demo',
-          streamId: STREAM,
+          streamId: `project:${remoteProjectId}`,
           linkedAt: NOW,
           replicaId: m.replicaId,
           nexusDeviceId: m.deviceId,
@@ -6027,19 +6030,23 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
    * Device A by default; device B attaches to the project A registered.
    */
   async function journalMachine(
-    device: 'a' | 'b' = 'a',
+    device: 'a' | 'b' | Machine = 'a',
     { bare = false }: { bare?: boolean } = {},
   ): Promise<{ m: Machine; dbPath: string }> {
-    const m =
-      device === 'a'
+    // An existing device gets a second linked project on the same CLEO home.
+    const other = typeof device !== 'string';
+    const projectId = other ? OTHER_PROJECT : LOCAL_PROJECT;
+    const m = other
+      ? { ...device, root: path.join(base, 'other') }
+      : device === 'a'
         ? await machine('a', DEVICE_A, REPLICA_A)
         : await machine('b', DEVICE_B, REPLICA_B);
     const cleo = path.join(m.root, '.cleo');
     fs.mkdirSync(cleo, { recursive: true });
-    fs.writeFileSync(path.join(cleo, 'project-id'), `${LOCAL_PROJECT}\n`);
+    fs.writeFileSync(path.join(cleo, 'project-id'), `${projectId}\n`);
     fs.writeFileSync(
       path.join(cleo, 'project-info.json'),
-      JSON.stringify({ projectId: LOCAL_PROJECT, name: 'demo' }),
+      JSON.stringify({ projectId, name: 'demo' }),
     );
     const dbPath = path.join(cleo, 'cleo.db');
     const replicaId = await on(m, async () => {
@@ -6059,14 +6066,194 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return ensureProjectReplica(db, { dbPath, mode: 'live' }).replicaId;
     });
     m.replicaId = replicaId;
-    if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
+    if (other) fake.addProject(OTHER_PROJECT, { [replicaId]: m.deviceId });
+    else if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
     else fake.replicas.get(REMOTE_PROJECT)?.set(replicaId, DEVICE_B);
-    link(m);
+    link(m, other ? OTHER_PROJECT : REMOTE_PROJECT, projectId);
     return { m, dbPath };
   }
 
   const storeOf = async (dbPath: string) =>
     getDualScopeNativeDb(await openDualScopeDbAtPath('project', dbPath));
+
+  async function enableAutoSync(m: Machine) {
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    await on(m, async () => {
+      const db = getDualScopeNativeDb(
+        await openDualScopeDbAtPath('global', path.join(m.home, 'cleo.db')),
+      );
+      setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_JOURNAL });
+      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL });
+      await enableSyncPush(vopts(m, { scope: 'global' }));
+    });
+  }
+
+  async function automatic(m: Machine, now: Date) {
+    const { autoCloudSync } = await import('../auto-sync.js');
+    const streams: string[] = [];
+    const outcome = await on(m, () =>
+      autoCloudSync(m.root, 'command', {
+        env: {},
+        now,
+        admit: async () => ({ release: async () => {} }),
+        sync: async (_root: string, scope?: CloudVaultScope) => {
+          const result = await cloudSync(vopts(m, { scope }));
+          streams.push(...result.streams.map((s) => `${s.scope}:${s.status}`));
+          return result;
+        },
+      }),
+    );
+    return { outcome, streams };
+  }
+
+  it('T15945 records a project replica mismatch even when the global stream succeeds', async () => {
+    const { readAutoSyncState, AUTO_SYNC_INTERVAL_MS } = await import('../auto-sync.js');
+    const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+    const { m } = await journalMachine();
+    await enableAutoSync(m);
+    const start = new Date();
+    expect((await automatic(m, start)).outcome).toBe('synced');
+    const good = readAutoSyncState(m.home, STREAM).lastOkAt;
+    expect(good).toBeDefined();
+    fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_A, DEVICE_A);
+    link({ ...m, replicaId: REPLICA_A });
+    const next = new Date(start.getTime() + AUTO_SYNC_INTERVAL_MS);
+    const result = await automatic(m, next);
+    expect(result.streams).toEqual(['project:failed', 'global:synced']);
+    expect(result.outcome).toBe('failed');
+    expect(readAutoSyncState(m.home, STREAM)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: good,
+      lastError: {
+        streamId: STREAM,
+        code: 'E_NEXUS_SYNC_REFUSED',
+        message: expect.stringContaining(m.replicaId),
+      },
+    });
+    expect(readAutoSyncState(m.home)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: expect.any(String),
+      lastError: null,
+    });
+    const warnings = async (project: Machine) =>
+      on(project, async () =>
+        (await getNexusCloudStatus(vopts(project))).warnings.filter(
+          (w) => w.code === 'W_AUTO_SYNC_FAILED',
+        ),
+      );
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    expect((await automatic(m, next)).outcome).toBe('throttled');
+    const { m: other } = await journalMachine(m);
+    expect(await warnings(other)).toEqual([]);
+    await on(other, () => enableSyncPush(vopts(other)));
+    expect(await automatic(other, next)).toEqual({
+      outcome: 'synced',
+      streams: ['project:synced'],
+    });
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    await on(m, async () => {
+      const db = await storeOf(path.join(m.root, '.cleo', 'cleo.db'));
+      setSyncFlag(db, 'sync.push', false);
+      setSyncFlag(db, 'sync.pull', false);
+    });
+    expect(await warnings(m)).toEqual([]);
+    expect(await automatic(m, new Date(next.getTime() + AUTO_SYNC_INTERVAL_MS))).toEqual({
+      outcome: 'synced',
+      streams: ['global:synced'],
+    });
+  });
+
+  it('T15945 skips a disconnected host before sync but keeps ambiguous failures visible', async () => {
+    const { AUTO_SYNC_INTERVAL_MS, readAutoSyncState } = await import('../auto-sync.js');
+    const { getNexusCloudStatus, NexusCloudOfflineError } = await import(
+      '../nexus-cloud-status.js'
+    );
+    const { m } = await journalMachine();
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    const start = Date.now();
+    const at = (slot: number) => new Date(start + slot * AUTO_SYNC_INTERVAL_MS);
+    const run = (slot: number) => automatic(m, at(slot));
+    expect(await run(0)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    const before = readAutoSyncState(m.home, STREAM);
+    expect(before.lastOkAt).toBeDefined();
+    const route = (code: string) => Object.assign(new Error('connect'), { code });
+    const network = (code: string) => new TypeError('fetch failed', { cause: route(code) });
+    const transport = vi.spyOn(fake, 'fetch').mockRejectedValue(network('ENETUNREACH'));
+    expect(await run(1)).toEqual({ outcome: 'skipped', streams: [] });
+    expect(transport).toHaveBeenCalled();
+    // The skipped run used its slot; nothing else about the stream changed.
+    expect(readAutoSyncState(m.home, STREAM)).toEqual({
+      ...before,
+      lastAttemptAt: at(1).toISOString(),
+    });
+    expect(readAutoSyncState(m.home)).toEqual({});
+    const status = await failure(on(m, () => getNexusCloudStatus(vopts(m))));
+    if (!(status instanceof NexusCloudOfflineError)) throw status;
+    expect(status.publicDetails.warnings.some((w) => w.code === 'W_AUTO_SYNC_FAILED')).toBe(false);
+
+    // Node may surface the first address's code even when another refused the connection.
+    const mixed = new AggregateError([route('ENETUNREACH'), route('ECONNREFUSED')]);
+    const cause = Object.assign(mixed, { code: 'ENETUNREACH' });
+    transport.mockRejectedValue(new TypeError('fetch failed', { cause }));
+    expect(await run(2)).toEqual({ outcome: 'failed', streams: [] });
+    expect(readAutoSyncState(m.home, STREAM).lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+
+    // A final unreachable retry cannot disprove an earlier timeout or server response.
+    transport.mockRejectedValue(network('ENETUNREACH'));
+    transport.mockRejectedValueOnce(network('ETIMEDOUT'));
+    expect((await run(3)).outcome).toBe('failed');
+    transport.mockResolvedValueOnce(json(503, { success: false }));
+    expect((await run(4)).outcome).toBe('failed');
+    transport.mockRejectedValue(network('CERT_HAS_EXPIRED'));
+    expect((await run(5)).outcome).toBe('failed');
+    const failed = readAutoSyncState(m.home, STREAM);
+    expect(failed.lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+    expect(failed.lastOkAt).toBe(before.lastOkAt);
+    // Without a network the name lookup usually fails before any connection.
+    for (const [i, code] of ['ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN'].entries()) {
+      transport.mockRejectedValue(network(code));
+      expect((await run(6 + i)).outcome, code).toBe('skipped');
+      expect(readAutoSyncState(m.home, STREAM)).toEqual({
+        ...failed,
+        lastAttemptAt: at(6 + i).toISOString(),
+      });
+    }
+  });
+
+  it('T15950 pushes both linked projects on one home within one interval despite repeated commands in A', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const { m: b, dbPath: bDb } = await journalMachine(a);
+    await enableAutoSync(a);
+    await on(b, () => enableSyncPush(vopts(b)));
+    for (const [m, dbPath] of [
+      [a, aDb],
+      [b, bDb],
+    ] as const) {
+      await on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('C1', 'title C1', 'task', 'pending', 'medium', 'uid-C1', 'fp-C1')",
+        );
+      });
+    }
+    const now = new Date();
+    expect
+      .soft(await automatic(a, now))
+      .toEqual({ outcome: 'synced', streams: ['project:synced', 'global:synced'] });
+    expect((await automatic(a, now)).outcome).toBe('throttled');
+    // Even an admitted worker can find the manual sync lock held. Retry B
+    // immediately after it is released, without revisiting the global store.
+    const release = await acquireLock(path.join(a.home, 'cloud-sync.lock'), { retries: 0 });
+    try {
+      expect.soft((await automatic(b, now)).outcome).toBe('busy');
+    } finally {
+      await release();
+    }
+    expect(await automatic(b, now)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    for (const id of [STREAM, `project:${OTHER_PROJECT}`])
+      expect(fake.stream(id).segments).toHaveLength(1);
+  });
 
   /**
    * Device B with A's journal checkpoint restored, attached under its own bound
@@ -6690,6 +6877,32 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     }
   });
 
+  it('C-1: a synced stream with held changes or open conflicts carries a warning, also when an earlier sync left them (T16336)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const unsettled = (r: { warnings: { code: string; message: string }[] }) =>
+      r.warnings.filter((w) => w.code === 'W_NEXUS_SYNC_UNSETTLED').map((w) => w.message);
+    const clean = await sync();
+    expect(clean.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    expect(unsettled(clean)).toEqual([]);
+    await on(m, async () => {
+      (await storeOf(dbPath))
+        .prepare(
+          `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, resolution, op_hlc, origin, created_at)
+             VALUES (?, 1, 0, 0, 'divergent', 'tasks_tasks', 'uid-C1', '["title"]', 'local', 'h', 'r', '2026-12-28T00:00:00.000Z')`,
+        )
+        .run(STREAM);
+    });
+    const left = await sync();
+    expect(left.streams[0]).toMatchObject({ status: 'synced', conflicts: 0, openConflicts: 1 });
+    expect(unsettled(left)).toEqual([expect.stringContaining('1 open conflict(s)')]);
+    const stream = { ...left.streams[0]!, held: 2, openConflicts: 0 };
+    expect(unsettledWarnings([stream])[0]?.message).toContain('2 received transaction(s)');
+    expect(unsettledWarnings([{ ...stream, status: 'refused' }])).toEqual([]);
+  });
+
   it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {
     const { m } = await journalMachine();
     await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -6977,6 +7190,26 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return { a, aDb, genesis, b, bDb };
     }
 
+    it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const waiting = await on(b, async () =>
+        (await storeOf(bDb))
+          .prepare(
+            "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live' AND kind = 'apply'",
+          )
+          .get(),
+      );
+      expect(Number(waiting?.['n'])).toBeGreaterThan(0);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T4', 'from A')));
+      await sync(a);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('behind');
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('diverged');
+    });
+
     it('T13867: a store that reads snapshots only is behind once the journal moves past the head: pull refuses, verify says behind, never up-to-date or match', async () => {
       fake.streamReaderRequired = true;
       const { a, aDb } = await journalDevices(false);
@@ -7021,6 +7254,46 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       });
       expect(old.status).toBe(409);
       expect(JSON.stringify(await old.json())).toContain('E_STREAM_VERSION');
+    });
+
+    it('T16333: a store whose sync was turned off on purpose is told so by verify, sync and pull, never to turn it on', async () => {
+      const { a, aDb } = await journalDevices(false);
+      const { b, bDb } = await restoredJoiner();
+      vi.stubEnv('CLEO_AGENT_ID', 'agent-b');
+      await on(b, async () => {
+        const { disableSyncStore } = await import('../nexus-sync-switch.js');
+        const opts = { scope: 'project', projectRoot: b.root } as const;
+        await disableSyncStore({ ...opts, reason: 'backlog under repair' });
+        // A repeat without a reason keeps the record.
+        const again = await disableSyncStore(opts);
+        expect(again.disabled).toMatchObject({ by: 'agent-b', reason: 'backlog under repair' });
+        (await storeOf(bDb))
+          .prepare(
+            `INSERT INTO _sync_inbox (stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, hlc, status, staged_at)
+             VALUES (?, 1, 0, 'r', 1, 'd', 1, '{}', 'h', 'staged', 'x')`,
+          )
+          .run(STREAM);
+      });
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T3', 'from A')));
+      await sync(a);
+      const verified = await on(b, () => verifyNexusVault(vopts(b)));
+      expect(verified.verdict).toBe('behind');
+      expect(verified.syncDisabled).toMatchObject({
+        by: 'agent-b',
+        reason: 'backlog under repair',
+      });
+      const pulled = await failure(on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' }))));
+      expect(pulled.code).toBe('E_NEXUS_VAULT_BEHIND');
+      const synced = await failure(
+        on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(synced.code).toBe('E_SYNC_DISABLED');
+      for (const advice of [verified.remedy, pulled.fix, synced.fix]) {
+        expect(advice).toContain('turned off on purpose by agent-b');
+        expect(advice).toContain('a dry run without --apply');
+        expect(advice).toContain('1 received change(s) wait');
+        expect(advice).not.toContain('sync enable');
+      }
     });
 
     it('T13867: on a journal head, a table only snapshots carry is listed but does not decide the verdict', async () => {
@@ -7794,6 +8067,36 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         (await storeOf(bDb)).prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get(),
       ),
     ).toEqual({ title: 'from A' });
+  });
+
+  it('a freshly restored device pulls an edited criterion and one added with its old text: all applied, same ids (T16294)', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const criterion = (uid: string, ordinal: number, text: string): string =>
+      `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp, created_at)
+         VALUES ('${buildAcRowId('T1', text)}', 'T1', ${ordinal}, '${text}', 'text', 'text:${ordinal}:${text}', '${uid}', 'fp-${uid}', '2026-12-28T00:00:00.000Z');`;
+    const onA = (sql: string) => on(a, async () => (await storeOf(aDb)).exec(sql));
+    await onA(criterion('one', 1, 'old'));
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    // The edit as the store writes it: the row leaves and returns with a new id.
+    await onA(
+      `BEGIN; DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'one'; ${criterion('one', 1, 'new')} COMMIT;`,
+    );
+    await onA(criterion('two', 2, 'old'));
+    await on(a, () => pushSyncStream(vopts(a, { allowUnreleased: true })));
+    await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })));
+    const r = await on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })));
+    expect(r.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    const rows = (dbPath: string) => async () =>
+      (await storeOf(dbPath))
+        .prepare('SELECT uid, id, text FROM tasks_task_acceptance_criteria ORDER BY uid')
+        .all();
+    const want = [
+      { uid: 'one', id: buildAcRowId('T1', 'new'), text: 'new' },
+      { uid: 'two', id: buildAcRowId('T1', 'old'), text: 'old' },
+    ];
+    expect(await on(a, rows(aDb))).toEqual(want);
+    expect(await on(b, rows(bDb))).toEqual(want);
   });
 
   it('a join is refused, never folded, when the store changed since its restore (T13312)', async () => {

@@ -1168,7 +1168,7 @@ const queryCommand = defineCommand({
       '  cleo docs query --similar <slug>  Find similar to a slug\n' +
       '  cleo docs query --for <id>     Rank for an entity\n\n' +
       'Common flags: --limit <n>, --type <kind>, --json\n' +
-      'Free-text search flags: --owner <id>\n' +
+      'Free-text search flags: --owner <id>, --project <registered name or ID>\n' +
       'Similar-to-slug flags: --threshold <0..1>, --all-kinds\n' +
       'Entity-ranking flags: --text "<query>"\n\n' +
       docsOutputFlagHelp,
@@ -1194,6 +1194,10 @@ const queryCommand = defineCommand({
     type: {
       type: 'string',
       description: 'Filter by taxonomy type: spec|adr|research|handoff|note|llm-readme',
+    },
+    project: {
+      type: 'string',
+      description: 'Read only from a registered local project by name or ID (free-text search)',
     },
     owner: {
       type: 'string',
@@ -1235,7 +1239,16 @@ const queryCommand = defineCommand({
     const textQuery = typeof args.query === 'string' ? String(args.query) : '';
     const customQuery = typeof args.text === 'string' ? String(args.text) : undefined;
     const typeFilter = typeof args.type === 'string' ? String(args.type) : undefined;
-    const ownerScope = typeof args.owner === 'string' ? String(args.owner) : undefined;
+    const ownerScope = typeof args.owner === 'string' ? args.owner.trim() : undefined;
+    const project = typeof args.project === 'string' ? args.project.trim() : undefined;
+    if (ownerScope === '' || project === '' || (project !== undefined && !textQuery)) {
+      cliError(
+        'Use a nonempty --owner or --project with a free-text query',
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+    }
 
     const modes = [];
     if (similarSlug.length > 0) modes.push('--similar');
@@ -1314,6 +1327,7 @@ const queryCommand = defineCommand({
       } else {
         const result = await dispatchDocsRaw('query', 'search', {
           query: textQuery,
+          ...(project ? { project } : {}),
           ...(ownerScope ? { ownerId: ownerScope } : {}),
           ...(limit !== undefined ? { limit } : {}),
           ...(typeFilter ? { type: typeFilter } : {}),

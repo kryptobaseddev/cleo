@@ -1108,14 +1108,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
           // T12680: the invocation directory; core never falls back to it.
           cwd: process.cwd(),
         });
-        // T13709: a restore that left docs bytes out is not a success.
+        // T13709, T13755: report incomplete capture and partial placement separately.
         if (data.store?.partial === true) {
           return lafsError(
             // @sync-invariant none:local-only a partial restore of local backup files; this report writes no synced row
             'E_RESTORE_PARTIAL',
-            `backup ${backupId} restored only in part: ${(data.store.warnings ?? []).join('; ')}`,
+            `backup ${backupId} ${data.restored ? 'restored only in part' : 'not restored'}: ${(data.store.warnings ?? []).join('; ')}`,
             'backup.mutate',
-            'cleo docs doctor --repair can backfill missing bytes; or restore another backup',
+            `Choose a complete backup with cleo backup list${data.store.undo ? `; undo with ${data.store.undo}` : ''}`,
             { result: data },
           );
         }
@@ -1269,18 +1269,15 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
 
   safestop: async (params) => {
     const projectRoot = getProjectRoot();
-    try {
-      const data = await safestop(projectRoot, {
-        reason: params.reason,
-        commit: params.commit,
-        handoff: params.handoff,
-        noSessionEnd: params.noSessionEnd,
-        dryRun: params.dryRun,
-      });
-      return lafsSuccess(data, 'safestop');
-    } catch (err) {
-      return lafsError('E_GENERAL', err instanceof Error ? err.message : String(err), 'safestop');
-    }
+    // No catch here: mutate() keeps the code and fix of a typed refusal (T16408).
+    const data = await safestop(projectRoot, {
+      reason: params.reason,
+      commit: params.commit,
+      handoff: params.handoff,
+      noSessionEnd: params.noSessionEnd,
+      dryRun: params.dryRun,
+    });
+    return lafsSuccess(data, 'safestop');
   },
 
   'inject.generate': async (_params) => {

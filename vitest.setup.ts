@@ -32,6 +32,8 @@ import {
   constants as fsConstants,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -228,13 +230,36 @@ const sandboxParent = (() => {
   }
   return platformTemp;
 })();
+/** Names the process that owns a sandbox. */
+const OWNER_FILE = '.cleo-test-sandbox-owner';
+/** Remove the sandboxes of forks that were killed (T16384). One without an owner file is GC's. */
+function sweepDeadSandboxes(): void {
+  for (const name of readdirSync(sandboxParent)) {
+    if (!name.startsWith('cleo-vitest-fork-')) continue;
+    const dir = join(sandboxParent, name);
+    try {
+      const owner = Number(readFileSync(join(dir, OWNER_FILE), 'utf8'));
+      if (!Number.isInteger(owner) || owner <= 0) continue;
+      try {
+        process.kill(owner, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH')
+          rmSync(dir, { recursive: true, force: true });
+      }
+    } catch {
+      // No owner file, or another fork removes it.
+    }
+  }
+}
+sweepDeadSandboxes();
 const sandbox = mkdtempSync(join(sandboxParent, 'cleo-vitest-fork-'));
+writeFileSync(join(sandbox, OWNER_FILE), String(process.pid));
 /**
  * Remove this fork's sandbox (T15062: 8,824 were left behind). Vitest stops a
  * fork with SIGTERM, so `exit` never fires there: the runner removes it in the
  * last afterAll below, which runs after the file's own hooks, pass or fail. The
  * `exit` hook covers a plain `node` import with no runner. A fork killed
- * mid-file still leaks one; `cleo gc temp` prunes those by age
+ * mid-file still leaks one; the next fork removes it, or `cleo gc temp` by age
  * (VITEST_FORK_SANDBOX_PREFIX in packages/core/src/gc/cleanup.ts).
  */
 function removeSandbox(): void {

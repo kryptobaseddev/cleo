@@ -991,7 +991,9 @@ export async function inspectCrashWorkers(
       }
     }
     const hasReported = Boolean(
-      record.report || (record.stoppedAt !== null && record.exitStatus === 'complete'),
+      record.report ||
+        record.result?.source === 'report' ||
+        (record.stoppedAt !== null && record.exitStatus === 'complete'),
     );
     const pushedWithoutReport = Boolean(
       remoteSha !== null &&
@@ -1106,7 +1108,7 @@ export async function inspectCrashWorkers(
         if (execution && dispatchId && orcaCompleteScan && !orcaRow) {
           return 'lost terminal (absent from active Orca roster without report)';
         }
-        if (record.resourceRelease && !record.report) {
+        if (record.resourceRelease && !hasReported) {
           return 'released without report';
         }
         if (predatesBoot && record.stoppedAt === null && liveTerminal !== true) {

@@ -15,6 +15,7 @@ import type {
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  OrchestrateSessionWorker,
   Task,
   TaskStatus,
 } from '@cleocode/contracts';
@@ -41,7 +42,6 @@ import {
   loadReadinessDependencyLookup,
 } from '../tasks/dependency-check.js';
 import { loadRankingContext } from '../tasks/task-next.js';
-import { computeAgentAdmission } from './admission.js';
 import type { ReapedLead } from './lead-records.js';
 import { hasLeadRecords } from './lead-records-dir.js';
 import { listWorkerRecords, reconcileWorkerExits, type WorkerRecord } from './worker-records.js';
@@ -56,6 +56,11 @@ import { listWorkerRecords, reconcileWorkerExits, type WorkerRecord } from './wo
  * @task T1858
  */
 export const ORCHESTRATE_DEPS_BYPASS_AUDIT_FILE = '.cleo/audit/orchestrate-deps-bypass.jsonl';
+
+/** Loaded only by the verbs that size a fan-out, so status stays inside its gate-39 budget. */
+const computeAgentAdmission: typeof import('./admission.js').computeAgentAdmission = async (
+  ...args
+) => (await import('./admission.js')).computeAgentAdmission(...args);
 
 // ---------------------------------------------------------------------------
 // Audit entry type
@@ -182,9 +187,10 @@ export async function loadTasks(projectRoot?: string): Promise<Task[]> {
  * @returns The worker records, and every dead lead record the reap found,
  *   removed or kept (T14513), so a cleanup is never silent.
  */
-async function loadWorkerRecords(
-  root: string,
-): Promise<{ workers: WorkerRecord[]; reapedLeads: ReapedLead[] }> {
+async function loadWorkerRecords(root: string): Promise<{
+  workers: Array<WorkerRecord | OrchestrateSessionWorker>;
+  reapedLeads: ReapedLead[];
+}> {
   let reapedLeads: ReapedLead[] = [];
   try {
     await reconcileWorkerExits(root);
@@ -198,10 +204,26 @@ async function loadWorkerRecords(
         return [];
       });
     }
-    return { workers: await listWorkerRecords(root), reapedLeads };
+    const records = await listWorkerRecords(root);
+    return { workers: [...records, ...(await loadSessionWorkers(root, records))], reapedLeads };
   } catch (err) {
     getLogger('engine:orchestrate').warn({ err: String(err) }, 'worker records unavailable');
     return { workers: [], reapedLeads };
+  }
+}
+
+/** Live workers without a record (T15823); none, with a warning, when they cannot be read. */
+async function loadSessionWorkers(
+  root: string,
+  records: readonly WorkerRecord[],
+): Promise<OrchestrateSessionWorker[]> {
+  try {
+    const { listSessionWorkers } = await import('./session-workers.js');
+    const recorded = records.flatMap((r) => (r.sessionId ? [r.sessionId] : []));
+    return await listSessionWorkers(root, new Set(recorded));
+  } catch (err) {
+    getLogger('engine:orchestrate').warn({ err: String(err) }, 'session workers unavailable');
+    return [];
   }
 }
 
@@ -216,7 +238,8 @@ function reapReport(reapedLeads: ReapedLead[]): { reapedLeads?: ReapedLead[] } {
  * @param epicId - Optional epic id to scope status to a single epic.
  * @param projectRoot - Optional project root path.
  * @returns Engine result with status data, plus `workers`: the durable worker
- *   records (T14359), after emitting SubagentStop for any that have exited, and
+ *   records (T14359), after emitting SubagentStop for any that have exited, then the live
+ *   workers known only by their session (T15823), and
  *   `reapedLeads` when a dead lead record was found, removed or kept (T14513).
  * @task T4478
  */
