@@ -422,11 +422,12 @@ export type QueryTasksTraverseData = {
 
 export type QueryTasksTraverseResponses = {
     /**
-     * Workgraph result — top-level keys: rootId, direction, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
+     * Workgraph result — top-level keys: truncated, rootId, direction, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
      */
     200: {
         success: true;
         data: {
+            truncated?: true;
             rootId: string;
             direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
             nodes: Array<{
@@ -728,6 +729,7 @@ export type QueryTasksWorkgraphAuditResponses = {
         data: {
             rootId: string;
             hierarchy: {
+                truncated?: true;
                 valid: boolean;
                 violations: Array<{
                     code: 'E_WORKGRAPH_PARENT_TYPE_MATRIX';
@@ -739,6 +741,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                 }>;
             };
             traversal: {
+                truncated?: true;
                 rootId: string;
                 direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
                 nodes: Array<{
@@ -853,6 +856,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                 }>;
             };
             relationEdges?: {
+                truncated?: true;
                 rootId: string;
                 direction: 'out' | 'in' | 'both';
                 edges: Array<{
