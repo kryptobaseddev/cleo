@@ -179,6 +179,10 @@ jobs:
       # Before the type check: `tsc -b` overwrites the built CLI.
       - name: Module budgets of the built CLI (gate 39)
         run: node scripts/check-cli-startup-graph.mjs
+      # As ci.yml: a changed contract can leave the generated client types stale (T13686).
+      - name: Generated SDK client drift
+        if: ${{ !cancelled() }}
+        run: pnpm --filter @cleocode/core run gen:sdk:check
       # As ci.yml: a changed file can leave the page that covers it stale (T15169).
       - name: Docs rot
         if: ${{ !cancelled() }}
