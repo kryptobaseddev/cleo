@@ -53,6 +53,11 @@ on:
         type: string
         required: false
         default: 'main'
+      joined:
+        description: 'With commit: a joined tree. Budgets, docs rot and types only; its tests are left to the CI of the group'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -134,12 +139,15 @@ jobs:
         id: select
         env:
           BASE: ${{ inputs.base }}
+          JOINED: ${{ inputs.joined }}
         run: |
           mv .selection "$RUNNER_TEMP/selection"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git fetch --quiet origin "$BASE"
           echo "base=$(git merge-base FETCH_HEAD HEAD)" >> "$GITHUB_OUTPUT"
-          node "$RUNNER_TEMP/selection/scripts/ci-changed-tests.mjs" FETCH_HEAD HEAD
+          if [ "$JOINED" != true ]; then
+            node "$RUNNER_TEMP/selection/scripts/ci-changed-tests.mjs" FETCH_HEAD HEAD
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: '24.16.0'
@@ -200,8 +208,15 @@ jobs:
           NOT_RUN: ${{ needs.changed-tests.outputs.not_run }}
           STATE: ${{ needs.changed-tests.result == 'success' && 'success' || 'failure' }}
           BASE: ${{ needs.changed-tests.outputs.base }}
+          JOINED: ${{ inputs.joined }}
         # scripts/train-join.mjs reads the base at the end. At most 140 characters.
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$STATE" -f context='Member tests' \
-            -f description="$COUNT test files ($NOT_RUN never run in CI), module budgets, docs rot, types, base $BASE" \
+          context='Member tests'
+          description="$COUNT test files ($NOT_RUN never run in CI), module budgets, docs rot, types, base $BASE"
+          if [ "$JOINED" = true ]; then
+            context='Joined tree'
+            description='Module budgets, docs rot and types of a joined tree; no tests ran'
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$STATE" -f context="$context" \
+            -f description="$description" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

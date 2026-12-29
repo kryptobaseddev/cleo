@@ -12,8 +12,9 @@
  * that member and is left in the worktree to resolve.
  *
  * Afterwards the joined commit goes to a `check/` branch, which starts no CI, and
- * its own check starts there, module budgets included. Push the `train/` branch
- * only when that is green.
+ * its own check starts there: build, module budgets, docs rot and types. It runs no
+ * tests, because the tests of all members do not fit on one machine; the group's CI
+ * runs them. Push the `train/` branch only when that check is green.
  *
  * @task T16451
  */
@@ -38,22 +39,41 @@ export const MEMBER_TESTS = 'Member tests';
  * @returns {string[]} One line per refused member; empty when all may join.
  */
 export function refusals(members, trunks, contains) {
-  return members.flatMap(({ name, sha, statuses }) => {
+  /** @type {Map<string, string>} */
+  const why = new Map();
+  /** @type {Map<string, { sha: string, base: string }>} */
+  const waiting = new Map();
+  for (const { name, sha, statuses } of members) {
     const own = statuses.find((s) => s.context === MEMBER_TESTS);
     const base = own?.description?.match(/ base ([0-9a-f]{40})$/)?.[1];
-    // A member stacked on this one contains its commits too, so it proves nothing.
-    const others = members.map((m) => m.sha).filter((other) => !contains(sha, other));
-    let why = 'its own tests did not run';
-    if (own && own.state !== 'success') why = `its own tests are red (${own.target_url})`;
-    else if (own && !base) why = 'its own tests do not say from which commit they measured';
-    else if (own && base) {
-      if ([...trunks, ...others].some((commit) => contains(base, commit))) return [];
-      why = `its own tests measured only the change since ${base}, which is not in main or this group`;
+    if (!own) why.set(name, 'its own tests did not run');
+    else if (own.state !== 'success') why.set(name, `its own tests are red (${own.target_url})`);
+    else if (!base) why.set(name, 'its own tests do not say from which commit they measured');
+    else waiting.set(name, { sha, base });
+  }
+  // Outwards from main and the joint branch, so that two members built on the same
+  // unknown commit do not vouch for each other. Nor does a member stacked on this one.
+  const accepted = [...trunks];
+  for (let before = -1; before !== waiting.size; ) {
+    before = waiting.size;
+    for (const [name, { sha, base }] of waiting) {
+      if (!accepted.some((commit) => contains(base, commit) && !contains(sha, commit))) continue;
+      accepted.push(sha);
+      waiting.delete(name);
     }
-    return [
-      `${name}: ${why} at ${sha}. Run: gh workflow run repeat-run.yml -f commit=${sha} -f base=main`,
-    ];
-  });
+  }
+  for (const [name, { base }] of waiting)
+    why.set(
+      name,
+      `its own tests measured only the change since ${base}, which is not in main or this group`,
+    );
+  return members.flatMap(({ name, sha }) =>
+    why.has(name)
+      ? [
+          `${name}: ${why.get(name)} at ${sha}. Run: gh workflow run repeat-run.yml -f commit=${sha} -f base=main`,
+        ]
+      : [],
+  );
 }
 
 function main() {
@@ -87,7 +107,7 @@ function main() {
   const joined = run('git', 'rev-parse', 'HEAD');
   const check = branch.replace(/^train\//, 'check/');
   run('git', 'push', '--quiet', 'origin', `HEAD:refs/heads/${check}`);
-  run('gh', 'workflow', 'run', 'repeat-run.yml', '-f', `commit=${joined}`, '-f', 'base=main');
+  run('gh', 'workflow', 'run', 'repeat-run.yml', '-f', `commit=${joined}`, '-f', 'joined=true');
   console.log(`Checking ${joined} on ${check}. Push ${branch} only when that is green.`);
   return 0;
 }
