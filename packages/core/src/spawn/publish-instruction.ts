@@ -12,6 +12,7 @@
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { isLocalOnlyGitRepo } from '../git/work-tree.js';
 
 /** The shortest reason `--local-only` accepts. */
 export const LOCAL_ONLY_MIN_REASON = 10;
@@ -20,6 +21,24 @@ export const LOCAL_ONLY_MIN_REASON = 10;
 export interface LocalOnlySpawn {
   /** Why this worker's commits stay local. */
   readonly reason: string;
+}
+
+/**
+ * The opt-out that applies to a worker: the approved one, else an automatic one in a
+ * repository without a remote, where there is nothing to publish to (T15353 AC5).
+ *
+ * @param approved - The approved opt-out, when the spawn was `--local-only`.
+ * @param workPath - The worker's worktree, or the project root without one.
+ * @returns The opt-out, or undefined when the worker must publish.
+ * @example
+ * localOnlyFor(undefined, '/repo-without-remote/wt'); // { reason: 'this repository has no git remote' }
+ */
+export function localOnlyFor(
+  approved: LocalOnlySpawn | undefined,
+  workPath: string,
+): LocalOnlySpawn | undefined {
+  if (approved) return approved;
+  return isLocalOnlyGitRepo(workPath) ? { reason: 'this repository has no git remote' } : undefined;
 }
 
 /**

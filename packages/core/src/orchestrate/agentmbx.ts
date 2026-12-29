@@ -71,10 +71,18 @@ export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promi
 /**
  * Outcome of an adapter call: a value, or a warning when it failed closed.
  * `receiptId` names the AgentMBX request behind an unproven release (T15648).
+ * `unverifiedHolder` is who a release read named while AgentMBX could not verify
+ * that process (`unknown`) or saw it `idle`: never proof of a holder, and never a
+ * lease to release (T16186).
  */
 export type MbxOutcome<T> =
   | { ok: true; value: T }
-  | { ok: false; warning: string; receiptId?: string };
+  | {
+      ok: false;
+      warning: string;
+      receiptId?: string;
+      unverifiedHolder?: Required<MbxSession> & { state: 'unknown' | 'idle' };
+    };
 
 /** Message kinds `agentmbx send --kind` accepts. */
 export type MbxKind = 'message' | 'request' | 'reply' | 'status' | 'decision' | 'alert' | 'task';
@@ -393,6 +401,7 @@ export function resolveAgentMbxBin(
  */
 export const runAgentMbx: MbxRunner = (args, opts) =>
   new Promise((resolve) => {
+    const seatRead = args[0] === 'lead' && args[1] === 'state';
     const child = execFile(
       resolveAgentMbxBin(),
       [...args],
@@ -403,20 +412,21 @@ export const runAgentMbx: MbxRunner = (args, opts) =>
           args[0] === 'search' ||
           args[0] === 'status' ||
           (args[0] === 'inbox' && args[1] === '--backlog') ||
-          (args[0] === 'lead' && args[1] === 'state')
+          seatRead
             ? 'SIGKILL'
             : 'SIGTERM',
         maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, MBX_BUSY_DEADLINE_MS: String(MBX_BUSY_DEADLINE_MS) },
       },
       (err, stdout, stderr) => {
-        const code = err ? err.code : 0;
+        // A deadline can close stdout just as the child exits zero. Keep the seat retry eligible.
+        const code = err ? err.code : seatRead && child.killed ? null : 0;
         // A spawn error other than a missing binary (EACCES, ENOEXEC...) is an answer, not a
         // timeout: report 126 (cannot execute) so a send is never retried as if it timed out.
         const cannotRun = typeof code === 'string' && code !== 'ENOENT';
         resolve({
           missing: code === 'ENOENT',
-          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : err ? null : 0,
+          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : null,
           stdout: String(stdout),
           stderr: cannotRun && err ? String(stderr) || err.message : String(stderr),
         });
@@ -1264,14 +1274,28 @@ export function createAgentMbxClient(
       const holder = asRecord(row['holder']);
       const cli = str(holder, 'cli');
       const session = str(holder, 'session_id');
-      if (
-        row['state'] !== 'held' ||
-        !cli ||
-        !session ||
-        cli !== cli.trim() ||
-        session !== session.trim()
-      )
-        return invalid;
+      if (!cli || !session || cli !== cli.trim() || session !== session.trim()) return invalid;
+      const inProject = (): boolean => {
+        try {
+          return (
+            inventory?.['project'] === project || inventory?.['project'] === realpathSync(project)
+          );
+        } catch {
+          return false;
+        }
+      };
+      if (row['state'] !== 'held') {
+        // A sandbox hides the holder's process (`unknown`), or its shared process was quiet (`idle`).
+        const { state, claimable } = row;
+        return release &&
+          ((state === 'unknown' && claimable === false) ||
+            (state === 'idle' && claimable === true)) &&
+          rows.length === 1 &&
+          inventory?.['release_proof'] === null &&
+          inProject()
+          ? { ...invalid, unverifiedHolder: { cli, session, state } }
+          : invalid;
+      }
       if (release) {
         const issued = asRecord(inventory?.['release_proof']);
         const proof = {
@@ -1285,15 +1309,7 @@ export function createAgentMbxClient(
             warning:
               'AgentMBX could not prove the original mailbox generation and seat epoch. Keep the holder.',
           };
-        try {
-          if (
-            inventory?.['project'] !== project &&
-            inventory?.['project'] !== realpathSync(project)
-          )
-            return invalid;
-        } catch {
-          return invalid;
-        }
+        if (!inProject()) return invalid;
         return { ok: true, value: { cli, session, releaseProof: proof } };
       }
       return { ok: true, value: { cli, session } };

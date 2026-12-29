@@ -17,7 +17,7 @@
 
 import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import type { TableScope } from '@cleocode/contracts';
+import type { CloudSyncDisabled, TableScope } from '@cleocode/contracts';
 import {
   getDualScopeNativeDb,
   openDualScopeDb,
@@ -39,6 +39,8 @@ export interface SyncRepairResult {
   readonly holds: HoldsReport;
   /** Undo against its budget: warns from 80%, `exceeded` from 100% until a rebind (§3.5 Rule 2, D5). */
   readonly undo: UndoBudget;
+  /** Who turned sync off on purpose, when and why (T16333); `null` when nobody did. */
+  readonly syncDisabled: CloudSyncDisabled | null;
 }
 
 /**
@@ -77,17 +79,21 @@ export async function runSyncRepair(
         state: 'ok',
         exceededAt: null,
       },
+      syncDisabled: null,
     };
   }
+  const { readSyncDisabled } = await import('../store/sync/disable.js');
   let report: RepairReport;
   let holds: HoldsReport;
   let undo: UndoBudget;
+  let syncDisabled: CloudSyncDisabled | null;
   if (dryRun) {
     const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
     try {
       report = repairSuspectTables(snap.db, { scope, dryRun: true });
       holds = holdsReport(snap.db, nowMs);
       undo = undoBudget(snap.db, options.undoBudgetBytes);
+      syncDisabled = readSyncDisabled(snap.db);
     } finally {
       snap.close();
     }
@@ -96,6 +102,7 @@ export async function runSyncRepair(
     report = repairSuspectTables(db, { scope });
     holds = holdsReport(db, nowMs);
     undo = undoBudget(db, options.undoBudgetBytes);
+    syncDisabled = readSyncDisabled(db);
   }
   return {
     dbPath,
@@ -104,6 +111,7 @@ export async function runSyncRepair(
     suspect: report.tables.filter((t) => !t.cleared).map((t) => t.table),
     holds,
     undo,
+    syncDisabled,
   };
 }
 
