@@ -1501,7 +1501,7 @@ export interface ResumeDirectives {
     others: number;
     /** How many of `holds` other sessions left at their end. Absent when none. */
     foreign?: number;
-    read: 'cleo session directive list';
+    read: 'cleo session board --cursor rules' | 'cleo session directive list';
     /** With holds left out: how many, how many of them other sessions left, and the command. */
     warning?: string;
   };

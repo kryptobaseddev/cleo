@@ -972,6 +972,9 @@ function unmetCriteria(pr: Record<string, unknown>): unknown[] {
   return all.length > 8 ? [...all.slice(0, 8), `(+${all.length - 8} more)`] : all;
 }
 
+/** Read current directives and standing task holds without the retired history. */
+export const HOLD_CHECK_BRIEF = 'cleo session board --cursor rules';
+
 /**
  * The one warning resume, briefing and board put beside a saved action (T15916).
  *
@@ -1013,7 +1016,6 @@ function fitResumeCore(
       rows.splice(oldest, 1);
       dropped++;
       const left = Number(holds) + dropped;
-      const list = 'cleo session directive list';
       anchors['directives'] = {
         ...directives,
         current: rows,
@@ -1021,8 +1023,8 @@ function fitResumeCore(
           holds: left,
           others,
           foreign: Number(foreign) + dropped,
-          read: list,
-          warning: holdsWarning(left, list, Number(foreign) + dropped),
+          read: HOLD_CHECK_BRIEF,
+          warning: holdsWarning(left, HOLD_CHECK_BRIEF, Number(foreign) + dropped),
         },
       };
     }

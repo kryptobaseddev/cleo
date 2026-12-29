@@ -757,7 +757,7 @@ async function readProjectAnchors(
     }
     if (leadPages || !holds) return result;
     // The briefing shows a saved action and no root's note, so say what it leaves out (T15916).
-    const { unshownHolds } = await import('./task-holds.js');
+    const { unshownHolds, HOLD_CHECK_BRIEF } = await import('./task-holds.js');
     const latest = result.continuation?.latestNote;
     const count = unshownHolds(holds.standing, [
       { text: latest?.text },
@@ -778,7 +778,7 @@ async function readProjectAnchors(
       };
     }
     return {
-      ...(count && { holdsWarning: holdsWarning(count, 'cleo session directive list') }),
+      ...(count && { holdsWarning: holdsWarning(count, HOLD_CHECK_BRIEF) }),
       ...holdFields(holds),
       ...result,
     };
@@ -2423,7 +2423,7 @@ const handoffTooLarge = 'The saved handoff does not fit this read.';
  * (T15916). The check returns the warning, with their count and the command that prints them.
  */
 async function holdsCheck(holds: readonly TaskHold[]) {
-  const { unshownHolds } = await import('./task-holds.js');
+  const { unshownHolds, HOLD_CHECK_BRIEF } = await import('./task-holds.js');
   return (board: {
     handoff: EngineResult<ResumeLeadCheckpoint>;
     holds?: ResumeLeadHolds;
@@ -2448,7 +2448,7 @@ async function holdsCheck(holds: readonly TaskHold[]) {
         })),
       ),
     ]);
-    return count ? holdsWarning(count, 'cleo session directive list') : undefined;
+    return count ? holdsWarning(count, HOLD_CHECK_BRIEF) : undefined;
   };
 }
 
@@ -2859,7 +2859,7 @@ async function projectLeadSnapshot(
         fix: holds
           ? resolveLeadHolds
           : unseen
-            ? 'cleo session directive list'
+            ? HOLD_CHECK_BRIEF
             : history
               ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
               : refreshLeadSources,
@@ -4242,6 +4242,7 @@ async function leadResumeView(
     ...read.labels,
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
+    ...(read.reviewChildTasks && { reviewChildTasks: 'incomplete' as const }),
     ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
@@ -4356,9 +4357,7 @@ async function leadResumeView(
     harnessJobs: jobs,
     omitted: [
       ...unshown,
-      ...(unlisted
-        ? [{ section: 'holds' as const, count: unlisted, read: 'cleo session directive list' }]
-        : []),
+      ...(unlisted ? [{ section: 'holds' as const, count: unlisted, read: HOLD_CHECK_BRIEF }] : []),
       ...fromSessions.omitted,
     ],
     cursor: ambiguous ? null : read.board.recheckCursor,
