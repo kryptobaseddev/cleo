@@ -19,13 +19,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import type {
-  GoalContract,
-  GoalFileCopy,
-  GoalKind,
-  GoalRunCopy,
-  GoalStatus,
-} from '@cleocode/contracts';
+import type { GoalContract, GoalFileCopy, GoalKind, GoalRunCopy } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -51,11 +45,14 @@ import {
   goalCopyLock,
   goalFolders,
   saveCopiedStamps,
+  storeMark,
 } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
+import { storeHarnessGoals } from './harness-copy.js';
+import { unreadGoals } from './harness-goal.js';
 import {
   contractOf,
-  endsGoal,
+  goalStatusOf,
   holdsGoal,
   parseRun,
   type RunFile,
@@ -120,12 +117,6 @@ export interface GoalCopyResult {
   readonly kept: readonly string[];
   /** Why the copy is behind the folder, or failed. */
   readonly problem?: string;
-}
-
-/** CLEO's own state for a runtime state. A run that stopped short of the goal leaves it open. */
-function goalStatusOf(run: GoalRunCopy): GoalStatus {
-  if (endsGoal(run)) return run.status === 'complete' ? 'satisfied' : 'abandoned';
-  return ['running', 'waiting', 'verifying'].includes(run.status) ? 'active' : 'paused';
 }
 
 /** Every file of an exported goal by its path. */
@@ -471,7 +462,8 @@ export interface CopyGoalsOptions {
 }
 
 /**
- * Copy every goal that changed since the last copy into the store. One goal that
+ * Copy every goal that changed since the last copy into the store, those set in a
+ * harness itself too. One goal that
  * cannot be read never stops the others, and stays marked as changed.
  *
  * @param projectRoot - Project root (default: resolved).
@@ -487,7 +479,8 @@ export async function copyGoals(
     (await goalFolders(root)).filter(({ slug, dir, stamp }) =>
       options.slug === undefined ? copied.get(dir)?.stamp !== stamp : slug === options.slug,
     );
-  if ((await changedFolders(copiedStamps(root))).length === 0) return [];
+  const unread = options.slug === undefined && unreadGoals(root, storeMark(root)).length > 0;
+  if (!unread && (await changedFolders(copiedStamps(root))).length === 0) return [];
   const lock = await lockCopy(root, options.wait ? 10 : 0);
   if (!lock) return null;
   try {
@@ -527,6 +520,9 @@ export async function copyGoals(
       // An export blocks this thread: let the lock refresh before the next one.
       await new Promise((resolve) => setImmediate(resolve));
     }
+    if (unread)
+      for (const id of await storeHarnessGoals(root))
+        results.push({ slug: id, id, state: 'stored', notStored: [], kept: [] });
     return results;
   } finally {
     await lock.release().catch(() => lock.abandon());

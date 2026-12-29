@@ -18,7 +18,7 @@
  */
 
 import { createHash, hash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
@@ -2594,7 +2594,8 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
   try {
     const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
     const kept = locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false }));
-    if (!kept && !hasStoredGoal(root)) return { status: 'none' };
+    if (!kept && !hasStoredGoal(root) && !(await hasUnstoredHarnessGoal(root)))
+      return { status: 'none' };
     const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
     await copyChangedGoalsInBackground(root);
     const { readResumeGoal } = await import('../goal/runtime.js');
@@ -2604,11 +2605,20 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
   }
 }
 
-/** Whether the store holds a goal, whose folder may be gone or in another checkout (T16589). */
+/** Whether a harness session of the project recorded a goal the store has not seen (T16589). */
+async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
+  const { claudeSessionFolder } = await import('../paths.js');
+  if (!existsSync(claudeSessionFolder(root))) return false;
+  const { storeMark } = await import('../goal/copy-stamp.js');
+  const { unreadGoals } = await import('../goal/harness-goal.js');
+  return unreadGoals(root, storeMark(root)).length > 0;
+}
+
+/** Whether the store holds a goal without a folder here: gone, in another checkout or set in a harness (T16589). */
 function hasStoredGoal(root: string): boolean {
   try {
-    const contract = "json_extract(goal_kind, '$.kind') = 'contract'";
-    return !!nativeDb(root).prepare(`SELECT 1 FROM tasks_goal WHERE ${contract} LIMIT 1`).get();
+    const copied = "json_extract(goal_kind, '$.kind') IN ('contract', 'harness')";
+    return !!nativeDb(root).prepare(`SELECT 1 FROM tasks_goal WHERE ${copied} LIMIT 1`).get();
   } catch {
     return false;
   }

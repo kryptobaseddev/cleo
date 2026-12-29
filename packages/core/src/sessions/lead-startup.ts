@@ -79,7 +79,7 @@ const harnessJobs = z.object({
 // Accept counts only. A malformed local observation is a coverage gap, never
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
-const goalRead = z.literal('cleo goal status');
+const goalRead = z.enum(['cleo goal status', 'cleo goal status --open']);
 const goal: z.ZodType<ResumeGoal> = z
   .discriminatedUnion('status', [
     z.object({ status: z.literal('none') }),

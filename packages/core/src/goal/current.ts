@@ -24,6 +24,7 @@ import { getDb } from '../store/sqlite.js';
 import { goalFolders } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
 import { goalStalledSince, isGoalMoving } from './driver.js';
+import { harnessGoals } from './harness-copy.js';
 import { contractOf, endsGoal, readRun, runCopy } from './run-file.js';
 import { GOAL_RUNTIME_ABSENT, readGoalTurns, resolveGoalBin } from './runtime.js';
 
@@ -51,6 +52,8 @@ export interface OpenGoal {
   readonly diskRevision?: number;
   /** Engine revision of the stored copy, `null` without one. */
   readonly storedRevision: number | null;
+  /** Set for a goal of the harness itself, which has no files and no run of the runtime. */
+  readonly inHarness?: true;
 }
 
 interface StoredRun {
@@ -101,6 +104,27 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
   return runs;
 }
 
+/** The goals set in a harness itself, as open goals. Without a store that can be read: none. */
+async function openInHarness(root: string): Promise<(OpenGoal & { readonly over: boolean })[]> {
+  try {
+    if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return [];
+    return (await harnessGoals(root)).map(({ id, sessionId, text, run, stored }) => ({
+      slug: `${run.harness}:${sessionId.slice(0, 8)}`,
+      runId: id.slice(id.lastIndexOf(':') + 1),
+      title: text,
+      run,
+      root,
+      dir: '',
+      storedRevision: stored ? 0 : null,
+      inHarness: true as const,
+      over: endsGoal(run),
+    }));
+  } catch (error) {
+    getLogger('goal').warn({ err: error }, 'goals set in a harness not read');
+    return [];
+  }
+}
+
 /** Whether a killed import left its traces: the old folder set aside, or the new one half written. */
 function restoreInterrupted(
   root: string,
@@ -128,7 +152,7 @@ function restoreInterrupted(
 export async function openGoals(root: string): Promise<OpenGoal[]> {
   const archives = await archiveDirectories(root);
   const stored = await storedRuns(root);
-  const found: (OpenGoal & { readonly over: boolean })[] = [];
+  const found = await openInHarness(root);
   const onDisk = (at: string, slug: string, dir: string, archived: boolean) => {
     const run = readRun(join(at, dir));
     if (!run) return null;
@@ -194,6 +218,10 @@ const OPEN_STATES = ['running', 'waiting', 'verifying', 'paused', 'blocked', 'ne
 /** Why nobody drives a goal, or `undefined` when its run may still be driven. */
 function undriven(goal: OpenGoal): string | undefined {
   const { files, run } = goal;
+  if (goal.inHarness) {
+    const unstored = goal.storedRevision === null ? '; not stored: cleo goal store' : '';
+    return `judged by ${run.harness} itself${unstored}`;
+  }
   if (files === 'behind')
     return `its files are behind: revision ${goal.diskRevision}, stored ${run.engineRevision}`;
   if (files === 'not-here') return 'readable here, its files are on another device or in a backup';
@@ -207,7 +235,8 @@ function undriven(goal: OpenGoal): string | undefined {
 }
 
 /** The command that continues a goal nobody drives; for an aborted one also the command that ends it. */
-function continueWith({ slug, files, run }: OpenGoal): string | undefined {
+function continueWith({ slug, files, run, inHarness }: OpenGoal): string | undefined {
+  if (inHarness) return `claude --resume ${run.harnessSessionId}`;
   const finished = run.status === 'aborted' || run.status === 'failed';
   if (files === 'missing' || files === 'interrupted')
     return finished ? undefined : `cleo goal resume ${slug}`;
@@ -306,7 +335,8 @@ export async function currentGoal(
 ): Promise<ResumeGoal | null> {
   const [goal, ...rest] = await openGoals(root);
   if (!goal) return null;
-  const read = 'cleo goal status';
+  // Only the list has the full text of a goal the runtime does not know.
+  const read = goal.inHarness ? 'cleo goal status --open' : 'cleo goal status';
   const { slug, runId, title } = goal;
   const run = withStatements(goal);
   // A state this CLEO does not know leaves the goal open, and `state` names it.
@@ -319,7 +349,7 @@ export async function currentGoal(
   for (const { status: state } of run.criteria) counts.set(state, (counts.get(state) ?? 0) + 1);
   const stopped = undriven(goal);
   const go = stopped && continueWith(goal);
-  const present = resolveGoalBin(env) !== null;
+  const present = goal.inHarness || resolveGoalBin(env) !== null;
   const why = present
     ? stopped
     : stopped

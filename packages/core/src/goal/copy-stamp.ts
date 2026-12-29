@@ -24,6 +24,7 @@ import { isWithin } from '../nexus/stored-roots.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import { withoutWorktreeScope } from '../project-scope.js';
 import { archiveDirectories, draftDirectories, GOAL_ID } from './draft-paths.js';
+import { unreadGoals } from './harness-goal.js';
 
 /** A copy that has not refreshed its lock for this long is dead. Longer than one export may take. */
 export const GOAL_COPY_LOCK_STALE_MS = 90_000;
@@ -92,7 +93,7 @@ export async function goalFolders(root: string): Promise<GoalFolder[]> {
 }
 
 /** The store file itself: a restored backup is another file, so every goal counts as changed. */
-function storeMark(root: string): string {
+export function storeMark(root: string): string {
   const stat = statSync(join(resolveStoreCleoDir(root), 'cleo.db'), { throwIfNoEntry: false });
   return stat ? `${stat.ino}:${stat.birthtimeMs}` : '-';
 }
@@ -126,8 +127,9 @@ export function saveCopiedStamps(root: string, goals: ReadonlyMap<string, Copied
   renameSync(pending, path);
 }
 
-/** Whether a goal changed since its last finished copy. */
+/** Whether a goal changed since its last finished copy, or one was set in a harness itself. */
 async function hasChangedGoal(root: string): Promise<boolean> {
+  if (unreadGoals(root, storeMark(root)).length > 0) return true;
   const copied = copiedStamps(root);
   return (await goalFolders(root)).some(({ dir, stamp }) => copied.get(dir)?.stamp !== stamp);
 }
@@ -174,7 +176,22 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
 export async function copyChangedGoalsInBackground(projectRoot: string): Promise<boolean> {
   try {
     const root = realpathSync(projectRoot);
-    if (!(await hasChangedGoal(root))) return false;
+    return (await hasChangedGoal(root)) && startGoalCopy(root);
+  } catch {
+    // The copy is a safety net: it never fails the turn, read or resume that asked for it.
+    return false;
+  }
+}
+
+/**
+ * Copy the project's goals in a process of its own, unless another copy runs.
+ *
+ * @param projectRoot - Project root.
+ * @returns Whether a process was started. Never throws.
+ */
+export function startGoalCopy(projectRoot: string): boolean {
+  try {
+    const root = realpathSync(projectRoot);
     const lock = statSync(`${goalCopyLock(root)}.lock`, { throwIfNoEntry: false });
     if (lock && Date.now() - lock.mtimeMs < GOAL_COPY_LOCK_STALE_MS) return false;
     // Unit tests leave no process behind.
@@ -190,7 +207,6 @@ export async function copyChangedGoalsInBackground(projectRoot: string): Promise
     child.unref();
     return true;
   } catch {
-    // The copy is a safety net: it never fails the turn, read or resume that asked for it.
     return false;
   }
 }

@@ -534,8 +534,13 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
   }
 
   // T16589: before the snapshot, so it holds the goals. Never throws; what is missing is logged.
-  const { copyGoalsNow } = await import('../goal/copy-stamp.js');
-  await copyGoalsNow(projectRoot);
+  try {
+    const { mayHaveGoals } = await import('../paths.js');
+    if (mayHaveGoals(projectRoot))
+      await (await import('../goal/copy-stamp.js')).copyGoalsNow(projectRoot);
+  } catch {
+    // best-effort
+  }
 
   // T12508: request the snapshot LAST — after the session row is persisted as
   // ended and the memory bridge has written — so it holds the session's final
