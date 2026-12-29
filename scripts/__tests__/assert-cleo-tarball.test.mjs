@@ -62,6 +62,7 @@ import {
   verifyPackedGit,
   verifyPackedProviderProcess,
   verifyPackedRuntime,
+  verifyStudioUpdate,
 } from '../packed-install-smoke.mjs';
 
 const required = [
@@ -128,6 +129,30 @@ function linuxOwnedRunning(identity, readStat = (path) => readFileSync(path, 'ut
 }
 
 describe('installed Studio update guard (T16475)', () => {
+  it('isolates update connections and reports the failed endpoint and transport cause', async () => {
+    const bundle = mkdtempSync(join(tmpdir(), 'studio-connection-'));
+    const entry = join(bundle, 'client', '_app', 'immutable', 'entry');
+    const cause = Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' });
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('fetch failed', { cause }));
+    try {
+      mkdirSync(entry, { recursive: true });
+      writeFileSync(join(entry, 'app.js'), '');
+      await expect(
+        verifyStudioUpdate(bundle, 59139, () => assert.fail('unexpected restart')),
+      ).rejects.toThrow(
+        'Studio GET http://127.0.0.1:59139/_app/immutable/entry/app.js failed: fetch failed UND_ERR_SOCKET socket closed',
+      );
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(fetch.mock.calls[0][1].headers.Connection).toBe('close');
+      expect(existsSync(join(entry, 'app.js'))).toBe(true);
+    } finally {
+      fetch.mockRestore();
+      rmSync(bundle, { recursive: true, force: true });
+    }
+  });
+
   it('accepts the file URL string supplied by the packaged adapter', () => {
     const handle = guardStudio(() => 'loaded', import.meta.url);
     expect(handle()).toBe('loaded');
