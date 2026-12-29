@@ -434,6 +434,32 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     ).toBe(successor);
   });
 
+  it('a row whose unsent insert was sealed, removed before the rebind, is gone everywhere, also when that insert lands late (T15709)', async () => {
+    const { a, b, stream, old, late } = await offlineOverBudget();
+    write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T2'");
+    const r = await pullStream(a.db, pullOpts(a, stream));
+    expect(r.rebind?.reconcile).toMatchObject({ inserts: 0, deletes: 1 });
+    await push(a, stream);
+    stream.append(late.sealed, late.rs, old, DEV_A); // carries T2's insert
+    await pullStream(a.db, pullOpts(a, stream));
+    await pullStream(b.db, pullOpts(b, stream, { rebind: undefined }));
+    sealPending(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      now: () => ++clock,
+      env: {},
+      allowUnreleased: true,
+    });
+    for (const d of [a, b]) {
+      expect(title(d.db, 'T1')).toBe('late title');
+      expect(title(d.db, 'T2')).toBeUndefined();
+    }
+    const live =
+      "SELECT count(*) AS n FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND deleted = 0";
+    expect(n(a.db, live), 'a removed row keeps live bookkeeping').toBe(1);
+    expect(n(a.db, "SELECT live AS n FROM _sync_ledger WHERE tbl = 'tasks_tasks'")).toBe(1);
+  });
+
   it('an unconfirmed retire changes nothing: the late segment records its conflicts and the old id still counts (T13366)', async () => {
     const { a, b, stream, old, late } = await offlineOverBudget();
     await pullStream(a.db, pullOpts(a, stream));

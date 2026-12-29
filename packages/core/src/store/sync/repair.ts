@@ -30,10 +30,13 @@
  * and the table is then marked baselined (T13217): never absorbed silently.
  *
  * The suspect key is cleared only after verification: no live capture of the
- * table remains, a rescan finds nothing to repair, and the ledger equals
- * `count(*) + held`. A key re-marked while the repair ran is kept.
+ * table remains and a rescan finds nothing to repair. The ledger is only a
+ * counter of what that rescan just compared row by row, so one that drifted is
+ * set to `count(*) + held` and reported (T15709). A key re-marked while the
+ * repair ran is kept.
  *
  * @task T12987
+ * @task T15709
  * @module store/sync/repair
  */
 
@@ -156,6 +159,8 @@ export interface RepairTableResult {
   };
   /** The repair frame written, or null (dry run, nothing to emit, skipped). */
   readonly frame: string | null;
+  /** The table's counter before and after, when it had drifted from the verified rows (T15709). */
+  readonly ledger: { readonly from: number; readonly to: number } | null;
   /** The suspect key was cleared. */
   readonly cleared: boolean;
   /** Why the table stays suspect, or null. */
@@ -621,11 +626,16 @@ export function baselineRowMeta(
   });
 }
 
+/** Why a table stays suspect, or null, and its drifted counter when one was set. */
+interface Verdict {
+  readonly reason: string | null;
+  readonly ledger?: RepairTableResult['ledger'];
+}
+
 function resultOf(
   plan: RepairPlan,
   frame: string | null,
-  cleared: boolean,
-  reason: string | null,
+  { reason, ledger = null }: Verdict,
 ): RepairTableResult {
   return {
     table: plan.table,
@@ -644,7 +654,8 @@ function resultOf(
       deletes: plan.deletes.slice(0, REPAIR_SAMPLE_SIZE),
     },
     frame,
-    cleared,
+    ledger,
+    cleared: reason === null,
     reason,
   };
 }
@@ -653,7 +664,8 @@ function resultOf(
  * Verify a repaired table and clear its suspect key (§4.4 verification). Runs
  * in its own `BEGIN IMMEDIATE`.
  *
- * @returns Why the table stays suspect, or null when the key was cleared.
+ * @returns Why the table stays suspect (null when the key was cleared), and
+ *   the counter it corrected.
  */
 function verifyAndClear(
   db: DatabaseSync,
@@ -662,35 +674,42 @@ function verifyAndClear(
   mark: string,
   replica: string,
   now: number,
-): string | null {
+): Verdict {
   return withImmediateTransaction(db, () => {
     const def = captureTableDef(db, scope, table);
-    if (!def) return 'left the sync set during the repair';
-    if (waiting(db, table) > 0) return 'writes arrived during the repair: run it again';
+    if (!def) return { reason: 'left the sync set during the repair' };
+    if (waiting(db, table) > 0) return { reason: 'writes arrived during the repair: run it again' };
     const view = sealerRowView(db, scope);
     const plan = planRepair(db, scope, table, view);
-    if (plan.skipped) return plan.skipped;
+    if (plan.skipped) return { reason: plan.skipped };
     if (plan.unidentified > 0) {
-      return `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`;
+      return {
+        reason: `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`,
+      };
     }
     const left = plan.inserts.length + plan.updates.length + plan.deletes.length;
-    if (left > 0) return `the rescan still finds ${left} row(s) to repair`;
+    if (left > 0) return { reason: `the rescan still finds ${left} row(s) to repair` };
     const count = (db.prepare(`SELECT count(*) AS n FROM ${q(table)}`).get() as { n: number }).n;
     const ledger = db.prepare('SELECT live, held FROM _sync_ledger WHERE tbl = ?').get(table) as
       | { live: number; held: number }
       | undefined;
+    let drift: Verdict['ledger'] = null;
     if (!plan.baselined) {
       baselineTable(db, scope, def, plan.unbaselined, replica, view, now);
     } else if (!ledger) {
       setLedger(db, table, count);
     } else if (ledger.live !== count + ledger.held) {
-      return `ledger ${ledger.live} differs from count ${count} + held ${ledger.held}`;
+      drift = { from: ledger.live, to: count + ledger.held };
+      setLedger(db, table, drift.to);
     }
     // A key re-marked while the repair ran carries a newer value: keep it.
     const gone = db
       .prepare('DELETE FROM _sync_meta WHERE key = ? AND value = ?')
       .run(`suspect:${table}`, mark);
-    return gone.changes === 1 ? null : 'marked suspect again during the repair: run it again';
+    return {
+      reason: gone.changes === 1 ? null : 'marked suspect again during the repair: run it again',
+      ledger: drift,
+    };
   });
 }
 
@@ -725,7 +744,7 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
       dryRun,
       tables: suspect.map((t) => {
         const plan = planRepair(db, opts.scope, t, view);
-        return resultOf(plan, null, false, plan.skipped ?? 'dry run');
+        return resultOf(plan, null, { reason: plan.skipped ?? 'dry run' });
       }),
       sealed: { txns: 0, ops: 0 },
     };
@@ -767,15 +786,15 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
     });
     if (out.mark === undefined) continue; // cleared by someone else meanwhile
     if (out.plan.skipped !== null) {
-      results.push(resultOf(out.plan, null, false, out.plan.skipped));
+      results.push(resultOf(out.plan, null, { reason: out.plan.skipped }));
       continue;
     }
     written.push({ plan: out.plan, frame: out.frame, mark: out.mark });
   }
   sealAll();
   for (const w of written) {
-    const reason = verifyAndClear(db, opts.scope, w.plan.table, w.mark, replica, now());
-    results.push(resultOf(w.plan, w.frame, reason === null, reason));
+    const verdict = verifyAndClear(db, opts.scope, w.plan.table, w.mark, replica, now());
+    results.push(resultOf(w.plan, w.frame, verdict));
   }
   return { refused: null, dryRun, tables: results, sealed };
 }
