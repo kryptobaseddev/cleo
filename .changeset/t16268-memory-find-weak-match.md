@@ -17,7 +17,7 @@ It compares words and nothing else, so it cannot tell three things:
 
 A reply without the mark is therefore no proof of an answer. A briefing is never told the question, so it does not change.
 
-`node scripts/bench/memory-evidence.mjs` measures this with sixty frozen questions about invented memories, half to tune on and half held out. The answers are the same before and after the change: no entry was lost or moved.
+`node scripts/bench/memory-evidence.mjs` measures this with sixty frozen questions about invented memories, half to tune on and half held out. The runs record the number of hits, the first hit and the places of the right entry and of the misleading one. These are alike before and after the change in all 120 answers. The source ranks of the first hit changed in 27 of them.
 
 | | `memory find`, tuning | `memory find`, held out | briefing, tuning | briefing, held out |
 | --- | --- | --- | --- | --- |

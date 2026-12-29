@@ -865,7 +865,7 @@
   "after": {
     "commit": "23cc110152",
     "run": "https://github.com/kryptobaseddev/cleo/actions/runs/52437465269",
-    "same": "No entry was lost or moved in the 120 answers.",
+    "same": "The number of hits, the first hit and the places of the right and trap entries, in all 120 answers. The source ranks of the first hit changed in 27 of them.",
     "weak_match": [
       {
         "part": "tuning",
