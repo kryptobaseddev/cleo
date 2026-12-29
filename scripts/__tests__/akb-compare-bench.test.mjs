@@ -1,8 +1,9 @@
 /**
- * What the AKB comparison report counts and scores by itself (T16322, T16466). It needs no build.
+ * What the AKB comparison report counts, scores and times by itself (T16322, T16466, T16469). It needs no build.
  *
  * @task T16322
  * @task T16466
+ * @task T16469
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -11,6 +12,7 @@ import {
   relevantTo,
   scoreOf,
   summaryOf,
+  timeIndexAlone,
   withheldBy,
 } from '../bench/akb-compare.mjs';
 
@@ -36,6 +38,44 @@ describe('countersOf', () => {
 
   it('refuses a report that lacks a search', () => {
     expect(() => countersOf({ ...good, used: all - 1 }, all - 1)).toThrow('not every question');
+  });
+});
+
+describe('timeIndexAlone', () => {
+  /** Readers that report the index as used, but for one question of the last round. */
+  const timeWith = async (last) => {
+    const readers = [];
+    const open = async () => {
+      const reader = { asked: [], closed: false };
+      reader.close = async () => {
+        reader.closed = true;
+      };
+      readers.push(reader);
+      return reader;
+    };
+    const times = await timeIndexAlone(open, async (reader, query, onIndex) => {
+      reader.asked.push(query);
+      if (readers.length < 5 || query !== 'seg') onIndex('used');
+      else if (last) onIndex(last);
+    });
+    return { times, readers };
+  };
+
+  it('asks a new reader every question in each of five rounds', async () => {
+    const { times, readers } = await timeWith('used');
+    expect(readers.map(({ asked }) => asked)).toEqual(Array(5).fill(QUESTIONS));
+    expect(readers.every(({ closed }) => closed)).toBe(true);
+    expect([times.first.length, times.rest.length]).toEqual([5, 5]);
+  });
+
+  it.each([
+    ['rejected', 'index rejected for "seg", so the view was loaded'],
+    ['bypassed', 'index bypassed for "seg", so the view was loaded'],
+    [undefined, 'index not reported for "seg", so the view may be loaded'],
+  ])('gives the reason and no time when the index is %s', async (status, why) => {
+    const { times, readers } = await timeWith(status);
+    expect(times).toEqual({ why: `no time: ${why}` });
+    expect(readers.every(({ closed }) => closed)).toBe(true);
   });
 });
 
