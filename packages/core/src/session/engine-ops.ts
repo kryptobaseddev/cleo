@@ -85,7 +85,7 @@ import {
   suspendSession,
   switchSession,
 } from '../sessions/index.js';
-import type { SessionMailboxClaim } from '../sessions/session-end-release.js';
+import type { OpenMailbox, SessionMailboxClaim } from '../sessions/session-end-release.js';
 import { generateSessionId } from '../sessions/session-id.js';
 import { appendSessionJournalEntry } from '../sessions/session-journal.js';
 import { resolveTerminalKeys, type TerminalKeyKind } from '../sessions/terminal-identity.js';
@@ -1140,6 +1140,9 @@ export async function sessionEnd(
   return endResolvedSession(projectRoot, target, notes, params);
 }
 
+/** Mailboxes ended sessions left held (T16186): `tasks_schema_meta` key of an {@link OpenMailbox} list. */
+const OPEN_MAILBOXES_KEY = 'session_end_open_mailboxes';
+
 /** What {@link endResolvedSession} saves before it releases anything. */
 interface SavedSessionEnd extends SessionEndSaved {
   /** Absent when the end was interrupted before the debrief was computed. */
@@ -1277,6 +1280,14 @@ async function endResolvedSession(
     mailbox = await releaseSessionMailbox(projectRoot, session, {
       pending: mailboxes,
       save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
+      saveOpen: (open) =>
+        accessor.transaction(async (tx) => {
+          const earlier = (await accessor.getMetaValue<OpenMailbox[]>(OPEN_MAILBOXES_KEY)) ?? [];
+          await tx.setMetaValue(OPEN_MAILBOXES_KEY, [
+            ...earlier.filter((entry) => entry.sessionId !== sessionId),
+            ...open,
+          ]);
+        }),
     });
     if (mailbox.state === 'unresolved') {
       const lookup = mailbox.receiptId
@@ -1355,6 +1366,10 @@ async function endResolvedSession(
     );
   }
 
+  if (mailbox.state === 'open')
+    warnings.push(
+      `The session ended, but this conversation still holds mailbox ${mailbox.name}: ${mailbox.reason}. When your last mail is done, release it here with mbx_identity {"action":"release"}.`,
+    );
   if (committed.captureFailure)
     warnings.push(
       `A STOP or HOLD in this note is not a standing directive yet: ${endFailureCause(new Error(committed.captureFailure))}. The handoff has it; record it with 'cleo session directive add'.`,
@@ -1433,6 +1448,24 @@ async function afterSessionEnd(
   await attempt('override counter not reset', async () => {
     const { clearSessionOverrideCount } = await import('../security/override-cap.js');
     clearSessionOverrideCount(projectRoot, sessionId);
+  });
+  // T16186: forget a mailbox an earlier end left held once its holder gave it up.
+  await attempt('open mailboxes not checked', async () => {
+    const open = await accessor.getMetaValue<OpenMailbox[]>(OPEN_MAILBOXES_KEY);
+    const earlier = open?.filter((entry) => entry.sessionId !== sessionId) ?? [];
+    if (earlier.length === 0) return;
+    const { stillOpenMailboxes } = await import('../sessions/session-end-release.js');
+    const kept = await stillOpenMailboxes(projectRoot, earlier);
+    const settled = earlier.filter((entry) => !kept.includes(entry));
+    if (settled.length === 0) return;
+    const gone = new Set(settled.map((entry) => `${entry.sessionId} ${entry.name}`));
+    await accessor.transaction(async (tx) => {
+      const now = (await accessor.getMetaValue<OpenMailbox[]>(OPEN_MAILBOXES_KEY)) ?? [];
+      await tx.setMetaValue(
+        OPEN_MAILBOXES_KEY,
+        now.filter((entry) => !gone.has(`${entry.sessionId} ${entry.name}`)),
+      );
+    });
   });
   // T12499: an ended session is no terminal's identity any more.
   await attempt('terminal not unbound', () => unbindSessionTerminals(sessionId, projectRoot));

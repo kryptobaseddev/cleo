@@ -193,6 +193,37 @@ describe('main', () => {
     expect(exits).toEqual([1]);
   });
 
+  it('T16248 fails a slow repeat against the same project even when the first read passes', () => {
+    const version = PROBES.find((probe) => probe.name === 'version');
+    const exits = [];
+    const run = vi.fn((probe) => ({
+      name: probe.name,
+      exitCode: 0,
+      modules: 1,
+      maxRssMb: 60,
+      urls: [],
+      ms: 51,
+    }));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      main({
+        precondition: { action: 'measure' },
+        graph: { files: [], bytes: 0, externals: [] },
+        probes: [{ ...version, maxMs: 100, maxRepeatMs: 50 }],
+        probeRunner: run,
+        exit: (code) => exits.push(code),
+      });
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(run.mock.calls[1][1]).toBe(run.mock.calls[0][1]);
+      expect(error.mock.calls.flat().join(' ')).toContain('version-repeat: 51 ms');
+      expect(exits).toEqual([1]);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   it('keeps exit 0 when every probe passes and cleanup warns', () => {
     const version = PROBES.find((probe) => probe.name === 'version');
     const warnings = [];
@@ -304,6 +335,30 @@ describe('judgeProbe', () => {
         expect(reasons.some((reason) => reason.includes('forbidden'))).toBe(true);
       }
     });
+  });
+
+  it('T16248 bounds the first briefing, repeat resume and both lead board reads', () => {
+    const probe = (name) => PROBES.find((entry) => entry.name === name);
+    const briefing = probe('briefing-lead');
+    const resume = probe('resume-lead');
+    const board = probe('board-lead');
+    expect(briefing?.args[0]).toBe('briefing');
+    expect(resume?.args[0]).toBe('resume');
+    expect(board?.args.slice(0, 3)).toEqual(['session', 'board', '--lead']);
+    expect(briefing?.maxMs).toBeGreaterThan(0);
+    expect(resume?.maxRepeatMs).toBeGreaterThan(0);
+    expect(board?.maxMs).toBeGreaterThan(0);
+    expect(board?.maxRepeatMs).toBeGreaterThan(0);
+    for (const read of [briefing, resume, board]) {
+      expect(read.seedLeadHandoff).toBe(true);
+      expect(read.expectExit).toBe(0);
+      const result = { exitCode: 0, modules: 1, maxRssMb: 1, urls: [], ms: read.maxMs };
+      expect(judgeProbe(read, result)).toEqual([]);
+      expect(judgeProbe(read, { ...result, ms: read.maxMs + 1 })[0]).toContain('ms');
+      for (const ms of [NaN, undefined, -1]) {
+        expect(judgeProbe(read, { ...result, ms })[0]).toContain('ms');
+      }
+    }
   });
 
   it('keeps every probe budget positive and the startup probes under 120 MB', () => {
