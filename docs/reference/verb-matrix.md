@@ -177,8 +177,15 @@ stable `cut` requires it before tagging.
 |---|---|---|
 | `X.Y.Z-canary.N` | `canary` | A `-canary` suffix without a number is refused. |
 | `X.Y.Z-alpha…`, `X.Y.Z-dev…` | `dev` | |
-| `X.Y.Z-beta…`, `X.Y.Z-rc…` | `beta` | |
-| `X.Y.Z` (stable) | `latest` | First publishes `X.Y.Z-rc.ci.<run number>` to `candidate`, proves it installs from npm and runs the sandbox soak, then publishes `X.Y.Z` to `latest` from the same commit (T13181). Both go through OIDC; no npm token. |
+| `X.Y.Z-rc.candidate.N` | `candidate` | Proves a main commit before its stable tag, beside its CI; no GitHub Release (T16253). |
+| `X.Y.Z-beta…`, any other `X.Y.Z-rc…` | `beta` | |
+| any other suffix | none | Refused. |
+| `X.Y.Z` (stable) | `latest` | First publishes `X.Y.Z-rc.ci.<run number>` to `candidate`, proves it installs from npm and runs the sandbox soak, then publishes `X.Y.Z` to `latest` from the same commit (T13181). Skips the candidate when a canary or an `-rc.candidate.N` of exactly this commit passed (T16253). Both go through OIDC; no npm token. |
+
+To start `release.yml` again by hand for an existing tag, name the tag as the ref:
+`gh workflow run release.yml --ref v<ver> -f version=<ver>`. Without `--ref` the
+run checks out main's newest commit, and Publish refuses it because that is not
+the tagged commit.
 
 Before the GitHub Release is built, `release.yml` runs two CHANGELOG steps in
 order: `cleo release write-changelog <ver>` writes the version section from the
