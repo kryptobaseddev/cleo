@@ -9,9 +9,15 @@
  * @epic T5149
  */
 
+import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
-import { embedText, getEmbeddingProvider, isEmbeddingAvailable } from './brain-embedding.js';
+import {
+  type EmbeddingProvider,
+  embedText,
+  getEmbeddingProvider,
+  isEmbeddingAvailable,
+} from './brain-embedding.js';
 import type { BrainKnnRow } from './brain-row-types.js';
 import { isCurrentMemoryEntry } from './eligibility.js';
 
@@ -87,6 +93,7 @@ export async function searchSimilar(
  * @param query - Text to find similar entries for
  * @param projectRoot - Project root directory
  * @param limit - Maximum results to return (default 10)
+ * @param provider - Embed with this one instead of the registered one (T16150).
  * @returns The hits, plus `unavailable` when no provider, vector, extension or
  *   embedding for the active model exists, or the KNN query failed.
  * @example
@@ -98,6 +105,7 @@ export async function searchSimilarWithStatus(
   query: string,
   projectRoot: string,
   limit?: number,
+  provider?: EmbeddingProvider,
 ): Promise<SimilaritySearch> {
   if (!query?.trim()) return { results: [] };
   // T15378: the most basic missing piece comes first; no provider can fix it.
@@ -105,11 +113,12 @@ export async function searchSimilarWithStatus(
   if (sqliteExtensionLoadingUnsupported()) {
     return { results: [], unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON };
   }
-  if (!isEmbeddingAvailable()) return { results: [], unavailable: 'no embedding provider' };
+  if (!provider && !isEmbeddingAvailable())
+    return { results: [], unavailable: 'no embedding provider' };
 
   const maxResults = limit ?? 10;
 
-  const model = getEmbeddingProvider()?.model;
+  const model = (provider ?? getEmbeddingProvider())?.model;
 
   // Ensure brain.db is initialized
   const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
@@ -142,7 +151,7 @@ export async function searchSimilarWithStatus(
   }
 
   // Embed the query text; only vectors of the same model are comparable (T13740).
-  const queryVector = await embedText(query);
+  const queryVector = await (provider ? provider.embed(query) : embedText(query));
   if (!queryVector || !model) {
     return { results: [], unavailable: 'the embedding provider returned no vector' };
   }
@@ -240,4 +249,62 @@ export async function searchSimilarWithStatus(
   }
 
   return { results };
+}
+
+/**
+ * Search by meaning in a process that has not loaded the model (T16150).
+ *
+ * The model costs about 0.2 s and 290 MB, so everything that can rule the search
+ * out is checked first, the cheapest first. It is never downloaded, and it is not
+ * registered: later writes of the process stay as they were (T13126).
+ *
+ * @param query - Text to find similar entries for
+ * @param projectRoot - Project root directory
+ * @param limit - Maximum results to return
+ * @returns The hits and `used`, or why there are none. Never throws.
+ * @task T16150
+ */
+export async function searchSimilarOnDemand(
+  query: string,
+  projectRoot: string,
+  limit: number,
+): Promise<SimilaritySearch & { status: MeaningSearchStatus }> {
+  const without = (status: MeaningSearchStatus, unavailable: string) => ({
+    status,
+    results: [],
+    unavailable,
+  });
+  try {
+    const { loadConfig } = await import('../config.js');
+    if ((await loadConfig(projectRoot)).brain?.embedding?.enabled === false)
+      return without('disabled', 'brain.embedding.enabled is false');
+    const { sqliteExtensionLoadingUnsupported } = await import('../store/dual-scope-db.js');
+    if (sqliteExtensionLoadingUnsupported())
+      return without('no-extensions', SQLITE_WITHOUT_EXTENSIONS_REASON);
+    const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
+      '../store/memory-sqlite.js'
+    );
+    await getBrainDb(projectRoot);
+    if (!isBrainVecLoaded(projectRoot))
+      return without('no-extensions', 'sqlite-vec extension not loaded');
+    const db = getBrainNativeDb(projectRoot);
+    if (!db) return without('failed', 'BRAIN database unavailable');
+    // Most stores hold no vectors: find that out before a module is loaded for them.
+    if (!db.prepare('SELECT 1 FROM main.brain_embeddings LIMIT 1').get())
+      return without('no-vectors', 'no embeddings stored');
+    const { LocalEmbeddingProvider, loadCachedModel } = await import('./embedding-local.js');
+    const provider = new LocalEmbeddingProvider();
+    const stored = db.prepare('SELECT 1 FROM main.brain_embeddings WHERE model = ? LIMIT 1');
+    if (!stored.get(provider.model))
+      return without('no-vectors', `no embeddings stored for model ${provider.model}`);
+    if (!(await loadCachedModel()))
+      return without(
+        'model-not-cached',
+        'the embedding model is not on this machine, and a search never downloads it',
+      );
+    const found = await searchSimilarWithStatus(query, projectRoot, limit, provider);
+    return { status: found.unavailable ? 'failed' : 'used', ...found };
+  } catch (error) {
+    return without('failed', error instanceof Error ? error.message : String(error));
+  }
 }

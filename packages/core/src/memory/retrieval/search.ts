@@ -57,6 +57,7 @@ export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@c
  * @param telemetry - Defer logging when a caller will rank these hits with other sources.
  * @param decisionEvidence - Fill remaining slots with decision observations, pool
  * them for a caller's cross-source ranking, or omit them for formal-only lists.
+ * @param skipVectors - The caller searches the vectors itself (T16150).
  * @returns Compact search results with token estimate
  * @remarks Explicit project ownership and the inherited operation lifetime are
  * captured before asynchronous reads. The optional retrieval-log write is
@@ -86,10 +87,11 @@ export async function searchBrainCompact(
   params: SearchBrainCompactParams,
   telemetry: 'immediate' | 'defer' = 'immediate',
   decisionEvidence: 'fill' | 'pool' | 'omit' = 'fill',
+  skipVectors = false,
 ): Promise<SearchBrainCompactResult> {
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
-    const result = await searchBrainCompactScoped(scope.worktreeRoot, params);
+    const result = await searchBrainCompactScoped(scope.worktreeRoot, params, skipVectors);
     applyPartialMatchPolicy(result, params.includePartial);
     // T15461: never turn observations into formal decisions. A mixed search
     // already reads observations. Recency is a chronological table scan.
@@ -150,10 +152,11 @@ export function applyPartialMatchPolicy(
 async function searchBrainCompactScoped(
   projectRoot: string,
   params: SearchBrainCompactParams,
+  skipVectors: boolean,
 ): Promise<SearchBrainCompactResult> {
   if (params.agent && params.tables?.some((table) => table !== 'observations'))
     throw new Error('Agent provenance filtering only supports observations');
-  const result = await searchBrainCompactCurrent(projectRoot, params);
+  const result = await searchBrainCompactCurrent(projectRoot, params, skipVectors);
   if (
     params.includeHistory ||
     params.agent ||
@@ -228,6 +231,7 @@ async function searchBrainCompactScoped(
 async function searchBrainCompactCurrent(
   projectRoot: string,
   params: SearchBrainCompactParams,
+  skipVectors: boolean,
 ): Promise<SearchBrainCompactResult> {
   const {
     query,
@@ -359,6 +363,7 @@ async function searchBrainCompactCurrent(
       tables,
       peerId,
       includeGlobal,
+      skipVectors,
     });
 
     // Apply table filter when specified (map singular type names to plural table names)

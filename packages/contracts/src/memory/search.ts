@@ -40,6 +40,11 @@ export type MemoryScope = 'project' | 'global';
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface BrainCompactHit {
+  /**
+   * One of the stored entries nearest to the question by meaning (T16150). Something
+   * is always nearest, so this alone does not show that the entry answers it.
+   */
+  byMeaning?: true;
   /** Partial lexical evidence, including a disjunctive full-text hit or a suggested lesson. */
   partial?: true;
   /** Obsolete decision IDs matching the query whose explicit supersededBy chain resolves to this current hit. */
@@ -162,6 +167,18 @@ export interface SearchBrainCompactParams {
   since?: string;
 }
 
+/** What became of the search by meaning; see {@link SearchBrainCompactResult.meaningSearch}. */
+export type MeaningSearchStatus =
+  | 'used'
+  | 'not-needed'
+  | 'exact-only'
+  | 'unsupported'
+  | 'disabled'
+  | 'no-extensions'
+  | 'no-vectors'
+  | 'model-not-cached'
+  | 'failed';
+
 // ── SearchBrainCompactResult ────────────────────────────────────────
 
 /**
@@ -198,6 +215,22 @@ export interface SearchBrainCompactResult {
    * newest main-brain entries; questions of more than ten such words are left alone.
    */
   searchedInstead?: Array<{ word: string; used: string }>;
+  /**
+   * `memory find` only: whether stored vectors were searched after the words (T16150).
+   * - `used`: yes; hits that came of it carry `byMeaning`.
+   * - `not-needed`: the words found enough, so the model was not loaded.
+   * - `exact-only`: the caller did not allow partial matches.
+   * - `unsupported`: lessons, docs, history or one agent alone are searched by words only.
+   * - `disabled`: `brain.embedding.enabled` is false.
+   * - `no-extensions`: SQLite cannot load sqlite-vec here.
+   * - `no-vectors`: nothing is stored for the model.
+   * - `model-not-cached`: the model is not on this machine; a search never downloads it.
+   * - `failed`: the model or the query failed; a warning names the reason.
+   *
+   * Absent in a long-running host: there every search uses the vectors, and a
+   * warning says when one could not.
+   */
+  meaningSearch?: MeaningSearchStatus;
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */

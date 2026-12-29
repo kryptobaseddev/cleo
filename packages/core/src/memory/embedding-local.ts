@@ -18,7 +18,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pipeline as streamPipeline } from 'node:stream/promises';
 import { getLogger } from '../logger.js';
@@ -66,16 +66,18 @@ export const ENABLE_MODEL_DOWNLOAD_HINT =
  * `brain.embedding.allowModelDownload` before every load: one rule, one value,
  * so concurrent loads cannot disagree and nothing needs restoring.
  *
+ * @param cachedOnly - Refuse downloads for this load whatever the setting says (T16150).
  * @returns The transformers module and whether downloads are allowed.
  * @task T13716
  */
-export async function importGatedTransformers(): Promise<{
+export async function importGatedTransformers(cachedOnly = false): Promise<{
   transformers: typeof import('@huggingface/transformers');
   allowDownload: boolean;
 }> {
   const transformers = await import('@huggingface/transformers');
   const { loadConfig } = await import('../config.js');
-  const allowDownload = (await loadConfig()).brain?.embedding?.allowModelDownload === true;
+  const allowDownload =
+    !cachedOnly && (await loadConfig()).brain?.embedding?.allowModelDownload === true;
   transformers.env.allowRemoteModels = allowDownload;
   return { transformers, allowDownload };
 }
@@ -108,8 +110,10 @@ let _loadError: string | null = null;
  * loads from the local cache with no network, and an uncached model latches as
  * unavailable, so background callers (the session-end worker, the sentient
  * tick) skip quietly instead of reaching huggingface.co.
+ *
+ * @param cachedOnly - Never download, whatever the setting says (T16150).
  */
-async function loadPipeline(): Promise<void> {
+async function loadPipeline(cachedOnly = false): Promise<void> {
   if (_ready) return;
   if (_loadFailed) {
     throw new Error(`Local embedding pipeline is unavailable in this process: ${_loadError}`);
@@ -117,7 +121,7 @@ async function loadPipeline(): Promise<void> {
   let allowDownload = false;
   try {
     // Dynamic import — only resolves when embedding is explicitly enabled
-    const gated = await importGatedTransformers();
+    const gated = await importGatedTransformers(cachedOnly);
     allowDownload = gated.allowDownload;
     const pipeline = await gated.transformers.pipeline('feature-extraction', MODEL_NAME, {
       revision: MODEL_REVISION,
@@ -151,6 +155,25 @@ async function loadPipeline(): Promise<void> {
     }
     throw err;
   }
+}
+
+/** Every file of the model that a load reads. */
+const MODEL_FILES = ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'onnx/model.onnx'];
+
+/**
+ * Load the model when all of it is in the local cache; never download it (T16150).
+ *
+ * @returns `false` when a file of it is missing. Nothing is loaded then.
+ * @throws When the cached model cannot be loaded or is not the expected one.
+ * @task T16150
+ */
+export async function loadCachedModel(): Promise<boolean> {
+  if (_ready) return true;
+  const { env } = await import('@huggingface/transformers');
+  const folder = join(env.cacheDir ?? '', MODEL_NAME);
+  if (!MODEL_FILES.every((name) => existsSync(join(folder, name)))) return false;
+  await loadPipeline(true);
+  return true;
 }
 
 /**

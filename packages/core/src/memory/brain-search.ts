@@ -1518,6 +1518,8 @@ export interface HybridSearchOptions {
   peerId?: string;
   /** Include the `global` peer pool when `peerId` is set. Default true. */
   includeGlobal?: boolean;
+  /** Leave the vectors out without a warning: the caller searches them itself (T16150). */
+  skipVectors?: boolean;
 }
 
 /** Graph node types that are BRAIN memory rows, mapped to their table. */
@@ -1569,6 +1571,9 @@ export function recallEligibleDate(
   if (!row) return null;
   return typeof row.date === 'string' ? row.date : '';
 }
+
+/** The vector part of a search whose caller leaves it out. */
+const NO_VECTORS: SimilaritySearch = { results: [] };
 
 /** How many top FTS hits seed graph-neighbour expansion. */
 const GRAPH_SEED_HITS = 3;
@@ -1637,12 +1642,14 @@ export async function hybridSearch(
       peerId,
       includeGlobal,
     }),
-    searchSimilarWithStatus(query, projectRoot, maxResults * 3).catch(
-      (err): SimilaritySearch => ({
-        results: [],
-        unavailable: err instanceof Error ? err.message : String(err),
-      }),
-    ),
+    options?.skipVectors
+      ? NO_VECTORS
+      : searchSimilarWithStatus(query, projectRoot, maxResults * 3).catch(
+          (err): SimilaritySearch => ({
+            results: [],
+            unavailable: err instanceof Error ? err.message : String(err),
+          }),
+        ),
     codeSearch(),
   ]);
 
