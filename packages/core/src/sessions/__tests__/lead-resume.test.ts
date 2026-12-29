@@ -1073,7 +1073,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(view?.omitted).toContainEqual({
       section: 'directives',
       count: 47 - texts.length,
-      read: 'cleo session directive list',
+      read: 'cleo session board --cursor rules',
     });
   });
 
@@ -1145,7 +1145,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(view?.omitted).toContainEqual({
       section: 'holds',
       count: left,
-      read: 'cleo session directive list',
+      read: 'cleo session board --cursor rules',
     });
     expect(leadViewIncomplete(view!)).toEqual(expect.arrayContaining(['handoff', 'holds']));
   });

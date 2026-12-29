@@ -9,6 +9,7 @@
  * @epic T15641
  */
 
+import { hash } from 'node:crypto';
 import type { LeadDirective, LeadOutsideHolds, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, asc, eq, inArray, like } from 'drizzle-orm';
@@ -43,6 +44,8 @@ function body(row: Row): { text?: string; reason?: string; source?: string } {
   return {};
 }
 
+const unreadableText = (id: string) => `Unreadable directive ${id}. Ask its author before acting.`;
+
 function readAll(db: Reader): LeadDirective[] {
   const rows = db
     .select()
@@ -61,7 +64,7 @@ function readAll(db: Reader): LeadDirective[] {
       return {
         id: row.id,
         taskId: row.taskId,
-        text: text ?? `Unreadable directive ${row.id}. Ask its author before acting.`,
+        text: typeof text === 'string' && text.trim() ? text : unreadableText(row.id),
         state: replacedBy.length ? 'superseded' : retired ? 'retired' : 'current',
         ...(row.supersedes && { supersedes: row.supersedes }),
         ...(replacedBy.length && { supersededBy: replacedBy.map((next) => next.id) }),
@@ -374,6 +377,106 @@ export async function listStandingInstructions(
   };
 }
 
+// Keep an ordinary instruction whole. A fragment is never a standalone directive.
+function instructionParts(row: LeadDirective) {
+  if (Buffer.byteLength(JSON.stringify(row)) <= 7400) return [row];
+  const { text, ...source } = row;
+  const chars = Array.from(text);
+  // A code point costs at most six bytes in JSON, including escapes.
+  const width = Math.floor((7400 - Buffer.byteLength(JSON.stringify(source)) - 80) / 6);
+  if (width < 1) {
+    // @sync-invariant none:local-only Do not misrepresent an oversized source as complete.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'Directive source exceeds the page budget', {
+      fix: 'Run cleo session directive list for the complete records.',
+    });
+  }
+  const parts = Math.ceil(chars.length / width);
+  return Array.from({ length: parts }, (_, i) => ({
+    ...source,
+    part: i + 1,
+    parts,
+    fragment: chars.slice(i * width, (i + 1) * width).join(''),
+  }));
+}
+
+/**
+ * Page the current instructions only. Follow nextCursor through the final page before
+ * retaining its recheckCursor. An unchanged result covers this list, never the lead seat,
+ * outside tasks, old instructions or session history. A changed list invalidates every page.
+ * @returns Null for a malformed or stale cursor.
+ * @task T16361
+ */
+export async function readDirectivePage(projectRoot: string, cursor: string) {
+  const token = /^rules\.(check|[1-9]\d{0,8})\.([\w-]{43})$/.exec(cursor);
+  if (cursor !== 'rules' && !token) return null;
+  const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+  const project = readDeclaredProjectIdentity(projectRoot)?.projectId;
+  const { directives, unreadable, outside, incomplete } = await readInstructions(projectRoot);
+  const current = directives.filter((d) => d.state === 'current');
+  const outsideCount = outside.reduce((sum, row) => sum + row.standing.length, 0);
+  const unknown = [
+    ...unreadable,
+    ...outside.filter((row) => row.unreadable).map((row) => row.taskId),
+  ];
+  const coverageUnknown =
+    !project || incomplete || current.some((d) => d.text === unreadableText(d.id));
+  const scope = {
+    scope: 'current' as const,
+    total: current.length,
+    transferAuthorized: false as const,
+  };
+  const snapshot = hash(
+    'sha256',
+    // Bump the version if fragment boundaries change. Offsets count fragments.
+    JSON.stringify([
+      'rules-v1',
+      projectRoot,
+      project,
+      current,
+      unknown,
+      coverageUnknown,
+      outsideCount,
+    ]),
+    'base64url',
+  );
+  const at = (position: number | 'check') =>
+    `rules.${position}.${hash('sha256', snapshot + '.' + position, 'base64url')}`;
+  const offset = token?.[1] === 'check' ? 'check' : Number(token?.[1] ?? 0);
+  if (token && cursor !== at(offset)) return null;
+  if (offset === 'check')
+    return unknown.length || coverageUnknown ? null : { ...scope, unchanged: true as const };
+
+  const items: ReturnType<typeof instructionParts>[number][] = [];
+  let bytes = 0;
+  let index = 0;
+  let nextCursor: string | undefined;
+  rows: for (const row of current) {
+    for (const item of instructionParts(row)) {
+      if (index++ < offset) continue;
+      const cost = Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (bytes + cost > 7500) {
+        nextCursor = at(index - 1);
+        break rows;
+      }
+      items.push(item);
+      bytes += cost;
+    }
+  }
+  if (token && !items.length) return null;
+  const partial = !!nextCursor || !!unknown.length || coverageUnknown;
+  return {
+    ...scope,
+    partial,
+    items,
+    outside: outsideCount,
+    history: 'cleo session directive list',
+    ...(unknown.length && { unreadableTasks: unknown.length }),
+    ...(coverageUnknown && { coverageUnknown: true }),
+    ...(nextCursor && { nextCursor }),
+    ...(!partial && { recheckCursor: at('check') }),
+  };
+}
+
 /** The rows of {@link listStandingInstructions}, with the notes outside the lead's tasks replayed. */
 async function readInstructions(
   projectRoot: string,
@@ -381,13 +484,14 @@ async function readInstructions(
 ): Promise<{
   directives: LeadDirective[];
   unreadable: string[];
+  incomplete: boolean;
   outside: (TaskHoldHistory & { taskId: string; status: string })[];
 }> {
   const directives = await listLeadDirectives(projectRoot, taskId);
   const { ids, roots } =
     taskId === undefined ? await declaredTasks(projectRoot) : { ids: [taskId], roots: [] };
   const [lead] = ids;
-  if (!lead) return { directives, unreadable: [], outside: [] };
+  if (!lead) return { directives, unreadable: [], outside: [], incomplete: true };
   const db = await getDb(projectRoot);
   const histories = await noteHolds(db, ids);
   const outside: (TaskHoldHistory & { taskId: string; status: string })[] = [];
@@ -443,6 +547,7 @@ async function readInstructions(
         }),
     ],
     unreadable: [...histories].flatMap(([id, row]) => (row.unreadable ? [id] : [])),
+    incomplete: !native || ids.some((id) => !histories.has(id)),
     outside,
   };
 }
