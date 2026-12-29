@@ -11,7 +11,12 @@
 import { hash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
+import type {
+  DataAccessor,
+  Session,
+  SessionFindResult,
+  TransactionAccessor,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { SessionJobInspection } from '@cleocode/contracts/operations/session.js';
 import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
@@ -713,6 +718,31 @@ const workReads = {
 async function isDirty(accessor: DataAccessor, stored: LeadCrashCheckpoint): Promise<boolean> {
   const marked = iso.safeParse(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_DIRTY_KEY));
   return marked.success && Date.parse(marked.data) >= Date.parse(stored.at);
+}
+
+/** Resolve a named search against the local checkpoint without reading jobs, mail or session history. */
+export async function matchLeadCheckpoint(
+  projectRoot: string,
+  accessor: DataAccessor,
+  parents: ReadonlySet<string>,
+): Promise<NonNullable<SessionFindResult['sessions'][number]['leadCheckpoint']>> {
+  const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
+  if (!stored || !parents.has(stored.sessionId)) {
+    return { state: 'unconfirmed', transferAuthorized: false };
+  }
+  const { sessionId } = stored;
+  const ageMinutes = Math.floor((Date.now() - Date.parse(stored.at)) / 60_000);
+  if (
+    stored.phase === 'active' &&
+    ageMinutes >= 0 &&
+    ageMinutes <= CHECKPOINT_AGING_MINUTES &&
+    !(await isDirty(accessor, stored))
+  ) {
+    const held = await sessionsHeldByBindings([sessionId], projectRoot);
+    if (held.get(sessionId) === 'live-harness')
+      return { sessionId, state: 'recorded', transferAuthorized: false };
+  }
+  return { sessionId, state: 'unconfirmed', transferAuthorized: false };
 }
 
 /** Record that the checkpoint is behind, so the next turn end saves it despite the throttle. */
