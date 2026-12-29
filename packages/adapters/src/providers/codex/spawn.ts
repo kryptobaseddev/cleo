@@ -70,11 +70,12 @@ const CODEX_OFF_TRANSPORT = {
 } as const;
 
 /**
- * A server table CLEO wrote into a worktree config, with or without the
- * transport line. A table someone added a key to does not match.
+ * A run of server tables CLEO wrote into a worktree config, with or without the
+ * transport line, plus the blank line before each and the line break that ends
+ * the line above. A table someone added a key to does not match.
  */
-const CODEX_GENERATED_TABLE =
-  /\n\[mcp_servers\.[A-Za-z0-9_-]+\]\n(?:command = "false"\n|url = "http:\/\/127\.0\.0\.1:9\/"\n)?enabled = false\n(?=(?:[ \t]*(?:#.*)?\n)*[ \t]*(?:\[|$))/g;
+const CODEX_GENERATED_TABLES =
+  /\n(?:\n?\[mcp_servers\.[A-Za-z0-9_-]+\]\n(?:command = "false"\n|url = "http:\/\/127\.0\.0\.1:9\/"\n)?enabled = false\n)+(?=(?:[ \t]*(?:#.*)?\n)*[ \t]*(?:\[|$))/g;
 
 /** A worker's Codex MCP profile: the `-c` overrides and the report of what loads. */
 export interface CodexWorkerMcp {
@@ -192,7 +193,7 @@ export async function writeCodexWorktreeMcp(
       WORKER_MCP_CODEX_IGNORE,
     );
   }
-  const kept = (existing ?? `${WORKER_MCP_CODEX_MARKER}\n`).replace(CODEX_GENERATED_TABLE, '');
+  const kept = (existing ?? `${WORKER_MCP_CODEX_MARKER}\n`).replace(CODEX_GENERATED_TABLES, '\n');
   // TOML refuses a table defined twice: one the kept content defines stays as it is.
   const own = new Set([...kept.matchAll(CODEX_MCP_TABLE)].map((match) => match[1]));
   const tables = [...profile.disabled]
@@ -201,7 +202,8 @@ export async function writeCodexWorktreeMcp(
       ([name, transport]) =>
         `\n[mcp_servers.${name}]\n${CODEX_OFF_TRANSPORT[transport]}\nenabled = false\n`,
     );
-  await writeFile(file, [kept, ...tables].join(''));
+  const lineEnd = tables.length > 0 && !kept.endsWith('\n') ? '\n' : '';
+  await writeFile(file, [kept, lineEnd, ...tables].join(''));
   return profile.report;
 }
 
