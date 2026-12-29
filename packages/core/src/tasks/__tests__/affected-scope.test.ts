@@ -1339,6 +1339,7 @@ describe('T13623: a test-run on main after the merge stands in for red merged CI
           numPassedTests: files.length,
           numFailedTests: failed.length,
           numPendingTests: 0,
+          numTodoTests: 0,
           testResults: [...files.map(suite('passed')), ...failed.map(suite('failed'))],
         }),
       );
@@ -1360,8 +1361,8 @@ describe('T13623: a test-run on main after the merge stands in for red merged CI
       const { full, missing, failing } = reportAll();
       const onBranch = await verify(full);
       expect(onBranch.ok, JSON.stringify(onBranch)).toBe(true);
-      expect(await verify(missing)).toMatchObject({ ok: false });
-      expect(await verify(failing)).toMatchObject({ ok: false });
+      expect(await verify(missing)).toMatchObject({ codeName: 'E_EVIDENCE_INSUFFICIENT' });
+      expect(await verify(failing)).toMatchObject({ codeName: 'E_EVIDENCE_TESTS_FAILED' });
       // Complete, after the merge.
       git('update-ref', 'refs/remotes/origin/main', head);
       git('switch', '-q', 'main');
