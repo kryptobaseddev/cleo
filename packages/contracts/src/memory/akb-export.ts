@@ -111,8 +111,17 @@ export interface MemoryExportOrigin {
   readonly scope: string;
   /** The label of the device that the caller gave. An assertion, never a permission. */
   readonly device: string;
-  /** One digest over every memory and document table of the source, carried or not. */
+  /**
+   * One digest over every memory and document table of the source, carried or not. It alone
+   * says whether the file is a complete copy of what the plan carries from that source.
+   */
   readonly source: string;
+  /**
+   * The same without the logs of everyday work, which no answer depends on. It says only
+   * whether the file may still answer. `null` in a file from before there was one, which
+   * then gives no answer.
+   */
+  readonly answers: string | null;
   /** The mark of the rules that made entries of the rows, or `null` in a file from before there was one. */
   readonly rules: string | null;
   /** The `source` of the export that was in place when this one began, or `null`. */

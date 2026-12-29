@@ -311,6 +311,7 @@ describe('a file that is there', () => {
       scope: memorySpace(PROJECT),
       device,
       source: 'a'.repeat(64),
+      answers: 'a'.repeat(64),
       rules,
       replaces: null,
     });
