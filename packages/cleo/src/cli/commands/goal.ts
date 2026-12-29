@@ -14,6 +14,7 @@
  *     evidence and complete fully proven tasks via `cleo done` (T13794).
  *   - `cleo goal install --harness <h>` — repair the harness registration that
  *     `cleo goal start` makes by itself (T13820, T15908).
+ *   - `cleo goal list [--slug <id>]` — the project's live runs without a session
  *   - `cleo goal status [--task T123]` — the drafted goals and the live run
  *     from `cleo-goal status --json`, read-only (T13821).
  *   - `cleo goal wait record|show|due|outcome|resume|cancel` — durable external waits
@@ -268,6 +269,24 @@ const statusCommand = defineCommand({
   async run({ args }) {
     // bin/cleo.js answers the plain form through goal-status-entry.ts, without this CLI (T15623).
     await emitGoalStatus(typeof args.task === 'string' ? args.task : undefined);
+  },
+});
+
+const listCommand = defineCommand({
+  meta: { name: 'list', description: 'List live goals for this project without a host session' },
+  args: { slug: { type: 'string', description: 'Only this project goal' } },
+  async run({ args }) {
+    const { listProjectGoals } = await import('@cleocode/core/goal/read.js');
+    const result = await listProjectGoals({
+      projectRoot: getProjectRoot(),
+      slug: typeof args.slug === 'string' ? args.slug : undefined,
+    });
+    if (!result.success) {
+      cliError(result.error.message, result.error.code, { fix: result.error.fix });
+      process.exitCode = result.error.exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal list', operation: 'goal.list' });
   },
 });
 
@@ -538,7 +557,7 @@ const waitCommand = defineCommand({
 
 /**
  * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
- * `install`, `status` and `wait`; prints usage when invoked bare.
+ * `install`, `list`, `status` and `wait`. Prints usage when invoked bare.
  *
  * @task T13797
  */
@@ -553,6 +572,7 @@ export const goalCommand = defineCommand({
     start: startCommand,
     close: closeCommand,
     install: installCommand,
+    list: listCommand,
     status: statusCommand,
     wait: waitCommand,
   },

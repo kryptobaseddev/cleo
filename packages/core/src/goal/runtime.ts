@@ -224,6 +224,19 @@ async function importGoalExport<T>(bin: string, name: string, env: Env): Promise
   }
 }
 
+/** Load the installed runtime for project-only reads. Never spawn a host process. */
+export async function projectGoalReader(
+  env: Env = process.env,
+): Promise<typeof import('@cleocode/goal/status').readStatus | null> {
+  const bin = resolveGoalBin(env);
+  if (!bin) return null;
+  const goal = await within(
+    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
+    Date.now() + 15_000,
+  );
+  return goal?.readStatus ?? null;
+}
+
 /** The runtime's `cleo:` reads answered from core; see {@link coreCleoReads}. */
 interface CoreCleoReads {
   /** Absent when `OCGOAL_CLEO_BIN` names the `cleo` to read through, as the bin does. */

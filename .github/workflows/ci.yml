@@ -1877,6 +1877,11 @@ jobs:
       - name: "Verdict Exit Smoke (T14670): built review verdict exits and reaps"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         run: node scripts/smoke-review-verdict-exit.mjs
+      - name: "Goal list (T16416) - cold CLI and sessionless RPC agree"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_GOAL_CLI: ${{ github.workspace }}/packages/cleo/bin/cleo.js
+        run: pnpm exec vitest run packages/cleo/src/dispatch/domains/__tests__/goal-dispatch.test.ts -t T16416
       # T15691 AC4: the BUILT `cleo session status` first open after an upgrade
       # (9 pending project migrations + 20k sealed untouched synced rows +
       # pre-migration snapshot) must finish within budget and never re-hash
