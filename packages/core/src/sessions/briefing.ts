@@ -607,21 +607,22 @@ async function composeBriefing(
     const { getBrainAccessor } = await import('../store/memory-accessor.js');
     const brain = await getBrainAccessor(projectRoot);
     const { AGENT_DECISION_PHASE } = await import('../tasks/owner-ask.js');
-    const accepted = await brain.findDecisions({ confirmationState: 'accepted' });
-    const hits = (routine: boolean, limit: number): BrainCompactHit[] =>
-      accepted
-        .filter((decision) => (decision.contextPhase === AGENT_DECISION_PHASE) === routine)
-        .slice(0, limit)
-        .map((decision) => ({
+    const newest = async (
+      contextPhase: string | { not: string },
+      limit: number,
+    ): Promise<BrainCompactHit[]> =>
+      (await brain.findDecisions({ confirmationState: 'accepted', contextPhase, limit })).map(
+        (decision) => ({
           id: decision.id,
           type: 'decision',
           title: params.memoryDetail ? decision.decision : truncateString(decision.decision, 240),
           date: decision.createdAt,
           _next: { fetch: `cleo memory fetch ${decision.id}` },
-        }));
-    currentGuidance = hits(false, 5);
+        }),
+      );
+    currentGuidance = await newest({ not: AGENT_DECISION_PHASE }, 5);
     // T16550: apart, so that routine choices never push guidance out.
-    agentDecisions = hits(true, 3);
+    agentDecisions = await newest(AGENT_DECISION_PHASE, 3);
   } catch (error) {
     knowledgeWarnings.push(
       `Current guidance unavailable: ${error instanceof Error ? error.message : String(error)}`,

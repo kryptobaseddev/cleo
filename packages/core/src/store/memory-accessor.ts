@@ -973,6 +973,8 @@ export class BrainDataAccessor {
       outcome?: (typeof brainSchema.BRAIN_OUTCOME_TYPES)[number];
       confirmationState?: BrainDecisionRow['confirmationState'];
       contextTaskId?: string;
+      /** Only decisions of this phase, or (`not`) of any other or none (T16550). */
+      contextPhase?: string | { not: string };
       limit?: number;
       /** Include invalidated and superseded records for historical inspection. */
       includeHistory?: boolean;
@@ -1007,6 +1009,14 @@ export class BrainDataAccessor {
     }
     if (params.contextTaskId) {
       conditions.push(eq(brainSchema.brainDecisions.contextTaskId, params.contextTaskId));
+    }
+    if (params.contextPhase) {
+      const { contextPhase: column } = brainSchema.brainDecisions;
+      conditions.push(
+        typeof params.contextPhase === 'string'
+          ? eq(column, params.contextPhase)
+          : sql`${column} IS NOT ${params.contextPhase.not}`,
+      );
     }
     // T1830: exclude agent_dispatch rows unless explicitly opted-in
     if (!params.includeAgentDispatch) {
