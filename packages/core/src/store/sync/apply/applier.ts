@@ -814,15 +814,16 @@ function effect(
       // column it writes with the value the row already holds is not written
       // again: an UPDATE fires the table's guards even when nothing changes,
       // and a write-once table refuses it. Its field HLC still moves with the
-      // row meta below.
+      // row meta below. A merge group is written whole: its capture holds every
+      // member, and one without an intent would be sent as this device's own
+      // new edit (T16418).
+      const differs = (c: string): boolean =>
+        before.fields[c] === undefined ||
+        canonicalJson(before.fields[c].value) !== canonicalJson(out.next.fields[c]?.value ?? null);
+      const groups = mergeGroupsOf(op.t, out.written);
       const changed = !isJournalVia(st.txn.via)
         ? out.written
-        : out.written.filter(
-            (c) =>
-              before.fields[c] === undefined ||
-              canonicalJson(before.fields[c].value) !==
-                canonicalJson(out.next.fields[c]?.value ?? null),
-          );
+        : out.written.filter((c) => (groups.find((g) => g.includes(c)) ?? [c]).some(differs));
       api.writeFields(op.t, op.u, localValues(db, def, out.next, changed, d.refKeys));
       api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
       break;

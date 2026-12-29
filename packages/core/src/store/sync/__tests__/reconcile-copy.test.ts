@@ -339,9 +339,11 @@ describe('the copy reconcile (T13335, §1.5 N7)', () => {
       now: () => ++clock,
     });
     expect(report).toMatchObject({
-      adoptedFields: 1,
+      // T2's later title, and T7's: A sent its own copy of the unsealed edit since (T16418).
+      adoptedFields: 2,
       adoptedInserts: 1,
       adoptedDeletes: 1,
+      resent: 0,
       pinned: 2,
       unresolved: 0,
       frame: { updates: 1, deletes: 1, inserts: 0, captures: 0 },
