@@ -1343,17 +1343,6 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
 
-  it('fails with a fix when another active session has the same agent name', async () => {
-    exec('DELETE FROM session_terminal_bindings');
-    await setAgent('ses_20261224000001_abcdef', MAILBOX);
-    const box = agentmbx();
-    const failed = await sessionEnd(root, NOTE);
-    expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain(BY_HAND);
-    expect(failed.error?.fix).not.toMatch(BYPASS);
-    expect(box.released).toEqual([]);
-  });
-
   // T16349: a helper's end released the seat of the live lead whose conversation it ran in.
   it.each([
     ['without an agent name', null, 'provider'],
@@ -1385,6 +1374,51 @@ describe('session end mailbox (T15648)', () => {
     expect(box.held).toBe(true);
     // Without a name or a lead record nothing is even read.
     if (!agent) expect(calls).toEqual([]);
+  });
+
+  it.each<[who: string, lead: { name: string; status: string; seat?: true }, child: string | null]>(
+    [
+      ['a child of the live lead', { name: 'lead', status: 'active' }, 'parent_session_id'],
+      ['a helper the lead spawned', { name: 'lead', status: 'ended' }, 'spawned_by_session_id'],
+      ['a child of an ended lead', { name: 'lead', status: 'ended' }, 'parent_session_id'],
+      ['a session beside the live lead', { name: 'lead', status: 'active' }, null],
+      ['one beside a lead by its checkpoint', { name: 'x', status: 'active', seat: true }, null],
+    ],
+  )('T16349: ends %s that inherited its agent name, and leaves the mailbox held', async (_, {
+    name,
+    status: leadStatus,
+    seat,
+  }, child) => {
+    const lead = 'ses_20261224000001_abcdef';
+    await setAgent(lead, name);
+    exec(`UPDATE tasks_sessions SET status = '${leadStatus}' WHERE id = '${lead}'`);
+    if (child) exec(`UPDATE tasks_sessions SET ${child} = '${lead}' WHERE id = '${SID}'`);
+    if (seat) {
+      const none = { tasks: [], prs: [], workers: [], jobs: [], mail: [], openPrHeads: [] };
+      const omitted = { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 };
+      await (await getTaskAccessor(root)).setMetaValue('lead_checkpoint', {
+        ...{ version: 1, phase: 'active', at: new Date().toISOString(), externalAt: null },
+        ...{ sessionId: lead, agent: MAILBOX, officeEpoch: null, taskId: null, intent: null },
+        ...{ ...none, omitted, warnings: [] },
+      });
+    }
+    const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('stays held') } },
+    });
+    expect(await status()).toBe('ended');
+    expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
+  });
+
+  it('T16349: the only session of a lead still releases, after an earlier one of that name ended', async () => {
+    const earlier = 'ses_20261224000001_abcdef';
+    await setAgent(earlier, MAILBOX);
+    exec(`UPDATE tasks_sessions SET status = 'ended' WHERE id = '${earlier}'`);
+    const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
 
   it('leaves a mailbox alone when its harness session belongs to another active session', async () => {

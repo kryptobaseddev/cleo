@@ -84,6 +84,12 @@ export interface SessionMailboxOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+/** What an end reads of its session. */
+type ReleasingSession = Pick<
+  Session,
+  'id' | 'agentHandle' | 'agentIdentifier' | 'parentSessionId' | 'spawnedBySessionId'
+>;
+
 /** A provider session this CLEO session may hold a mailbox through. */
 interface Harness {
   cli: string;
@@ -112,13 +118,52 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
 }
 
 /**
+ * Why a session's agent name does not show that the mailbox of that name is its own (T16349): a
+ * helper often inherits the lead's `CLEO_AGENT_ID`. Null when nothing else here carries the name.
+ */
+async function nameContested(
+  projectRoot: string,
+  session: ReleasingSession,
+  names: ReadonlySet<string>,
+  otherLeads: readonly LeadRecord[],
+): Promise<string | null> {
+  if (names.size === 0) return null;
+  const same = (name: string | null | undefined): boolean =>
+    !!name && [...names].some((own) => own.toLowerCase() === name.toLowerCase());
+  const { leadSeatAgent, leadSeatSession } = await import('./role-guard.js');
+  const seat = await leadSeatSession(projectRoot);
+  const seatIsSame = !!seat && same(await leadSeatAgent(projectRoot, seat));
+  const carries = (other: Session): boolean =>
+    same(other.agentHandle) || same(other.agentIdentifier) || (seatIsSame && other.id === seat);
+  const why = (id: string): string =>
+    `session ${id} has the same agent name, so the mailbox of that name was left alone: if held, it stays held`;
+  const lead = otherLeads.find((one) => same(one.mailbox));
+  if (lead) return why(lead.cleoSessionId);
+  for (const other of await listSessions({ active: true }, projectRoot))
+    if (other.id !== session.id && carries(other)) return why(other.id);
+  // An ancestor counts after its end too: its conversation may still hold the mailbox.
+  const seen = new Set([session.id]);
+  const above = [session.parentSessionId, session.spawnedBySessionId];
+  for (const id of above) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const ancestor = await getSession(id, projectRoot);
+    if (!ancestor) continue;
+    if (carries(ancestor)) return why(id);
+    above.push(ancestor.parentSessionId, ancestor.spawnedBySessionId);
+  }
+  return null;
+}
+
+/**
  * Release every mailbox a session holds, and prove each is free.
  *
  * Only a mailbox on record for this session is ever released: the one in its
  * lead record, the one that carries its agent name, or one that an interrupted
  * end saved (T16349). Agents share a conversation, so holding a mailbox through
  * the same one proves nothing: any other mailbox there is left alone, and a
- * session with no such record ends without reading AgentMBX at all.
+ * session with no such record ends without reading AgentMBX at all. The agent
+ * name is no such record while another session here carries it too.
  * The harness sessions bound to it only lead to the holder. The caller's own
  * counts only when `CLEO_SESSION_ID` names this session. A recorded mailbox
  * nobody can place is refused, and so is a harness AgentMBX has no name for:
@@ -143,7 +188,7 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
  */
 export async function releaseSessionMailbox(
   projectRoot: string,
-  session: Pick<Session, 'id' | 'agentHandle' | 'agentIdentifier'>,
+  session: ReleasingSession,
   { pending = [], save, saveOpen, port, env = process.env }: SessionMailboxOptions,
 ): Promise<SessionEndMailbox> {
   const client = port ?? createAgentMbxClient();
@@ -187,17 +232,26 @@ export async function releaseSessionMailbox(
   );
   const harnesses: Harness[] = [];
   const leads: LeadRecord[] = [];
+  const otherLeads: LeadRecord[] = [];
   if (hasLeadRecords(projectRoot)) {
     const { listLeadRecords } = await import('../orchestrate/lead-records.js');
     for (const lead of listLeadRecords(projectRoot)) {
-      if (lead.cleoSessionId !== session.id) continue;
+      if (lead.cleoSessionId !== session.id) {
+        otherLeads.push(lead);
+        continue;
+      }
       leads.push(lead);
       harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
     }
   }
+  const contested = await nameContested(projectRoot, session, names, otherLeads);
+  if (contested) names.clear();
   const recorded = new Set([...names, ...leads.flatMap((lead) => lead.mailbox ?? [])]);
   if (recorded.size === 0 && claims.length === 0)
-    return { state: 'unchecked', reason: 'no mailbox is on record for this session' };
+    return {
+      state: 'unchecked',
+      reason: contested ?? 'no mailbox is on record for this session',
+    };
   for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
     const harness = harnessOf(key, kind === 'provider');
     if (harness) harnesses.push(harness);
@@ -220,12 +274,8 @@ export async function releaseSessionMailbox(
         return;
       }
     }
-    const namesake = (await listSessions({ active: true }, projectRoot)).some(
-      (other) =>
-        other.id !== session.id && (other.agentHandle === name || other.agentIdentifier === name),
-    );
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!names.has(name) || namesake) throw unresolved(name, holder);
+    if (!names.has(name)) throw unresolved(name, holder);
     claims.push({ name, cli: holder.cli, session: holder.session });
   };
 
