@@ -18,9 +18,21 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { goalDraftShow, goalProgress, hostedGoalStatus } from '../read.js';
 import { goalStatus } from '../status.js';
+
+// The local report with a field no host contract lists: a host must never get it.
+vi.mock('../status.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../status.js')>();
+  return {
+    ...actual,
+    goalStatus: async (...args: Parameters<typeof actual.goalStatus>) => {
+      const r = await actual.goalStatus(...args);
+      return r.success ? { ...r, data: { ...r.data, driver: { line: 'secret line' } } } : r;
+    },
+  };
+});
 
 let base: string;
 let root: string;
@@ -131,8 +143,10 @@ describe('hostedGoalStatus (T16332)', () => {
     });
     expect(hosted).toHaveProperty('data.live.bound', { harness: 'claude', stops: 2, seen: true });
     expect(JSON.stringify(hosted)).not.toMatch(/secret|"detail"|"lines"|sessionID/);
+    expect(hosted).not.toHaveProperty('data.driver');
     expect(await goalStatus(opts)).toMatchObject({
       data: {
+        driver: { line: 'secret line' },
         live: {
           criteria: [{ detail: 'secret detail' }, {}, {}, {}],
           verdict: { lines: ['secret verdict'] },
@@ -257,12 +271,18 @@ describe('goalDraftShow (T16332)', () => {
     }
   });
 
+  // Does not parse as YAML, so a parse error would quote it.
+  const ENV = 'TOKEN: "hunter2\n  - ]: {';
   it.each([
-    ['a file outside the project', () => join(base, 'outside.env')],
-    ['a file elsewhere in the project', () => join(root, 'inside.env')],
-  ])('neither read shows %s through a linked goal.yaml', async (_name, target) => {
-    // Does not parse as YAML, so a parse error would quote it.
-    writeFileSync(target(), 'TOKEN: "hunter2\n  - ]: {');
+    ['a file outside the project', () => join(base, 'outside.env'), ENV],
+    ['a file elsewhere in the project', () => join(root, 'inside.env'), ENV],
+    [
+      'a contract elsewhere in the project',
+      () => join(root, 'other.yaml'),
+      YAML.replace('Ship A', 'hunter2'),
+    ],
+  ])('neither read shows %s through a linked goal.yaml', async (_name, target, text) => {
+    writeFileSync(target(), text);
     mkdirSync(join(root, '.opencode', 'goals', 'linked'));
     symlinkSync(target(), join(root, '.opencode', 'goals', 'linked', 'goal.yaml'));
     const status = await hostedGoalStatus({ projectRoot: root, env: { PATH: bin } });

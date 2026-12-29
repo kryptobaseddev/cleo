@@ -64,9 +64,11 @@ export interface GoalStatusRun extends Omit<GoalRuntimeStatus, 'criteria' | 'ver
 
 /**
  * Result of `goal.status`: what `cleo goal status` reports, without the check
- * output that only the local command shows.
+ * output that only the local command shows. The fields are named, so that a new
+ * field of the local report reaches a host only when it is added here.
  */
-export interface GoalStatusResult extends Omit<GoalStatusReport, 'live'> {
+export interface GoalStatusResult
+  extends Pick<GoalStatusReport, 'runtime' | 'install' | 'goals' | 'continuationWarning'> {
   /** The live run, else the newest finished one; `null` when there is none. */
   live: GoalStatusRun | null;
 }
