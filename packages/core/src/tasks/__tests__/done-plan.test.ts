@@ -145,7 +145,7 @@ function initRepo(dir: string): void {
   );
 }
 
-async function seedTask(acceptance: string[], kind: 'work' | 'research' = 'work') {
+async function seedTask(acceptance: string[], kind: 'work' | 'research' | 'bug' = 'work') {
   const result = await addTask(
     {
       title: `plan fixture ${acceptance.length}`,
@@ -2877,10 +2877,30 @@ describe('research and no-change-set tasks', () => {
     );
     expect(plan.commands.some((c) => c.includes('cleo complete'))).toBe(false);
     expect(plan.ready).toBe(false);
+  });
+
+  it('T16529: with nothing attached, a task that names no code is offered every way to declare it', async () => {
+    const id = await seedTask(['The restore drill was run']);
+    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(plan.blockers[0]?.code).toBe('no-change-set');
     // T14065: the documentation route names declaring its documents.
     expect(plan.blockers[0]?.next.why).toContain(`cleo update ${id} --files <doc paths>`);
-    // T16529: with nothing attached, research is offered beside the profile.
     expect(plan.blockers[0]?.next.why).toContain(`cleo update ${id} --kind research`);
+    expect(plan.blockers[0]?.next.why).toContain('profile:ops');
+  });
+
+  it('T16529: a bug or a code-path task with nothing attached is only told to commit', async () => {
+    for (const id of [
+      await seedTask(['The restore drill was run'], 'bug'),
+      await seedTask(['Change src/a.ts']),
+    ]) {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+      const none = plan.blockers.find((b) => b.code === 'no-change-set');
+      expect(none?.message).toContain('it is a code task by its own record');
+      expect(none?.next.command).toContain(`git switch -c task/${id}`);
+      const why = none?.next.why ?? '';
+      expect(why).not.toMatch(/--kind research|profile:|--files|cleo docs add/);
+    }
   });
 
   it('T14065: a task whose criteria name only documents is planned as documentation', async () => {

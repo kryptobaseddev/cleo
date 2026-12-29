@@ -949,7 +949,8 @@ function standaloneChangedTests(root: string, files: readonly string[]): string[
  * named. A code task that already has attached documents or linked decisions
  * is told why they do not count yet, which declaration makes them count
  * (T14180), and which criteria they can then prove (T16549), never to attach
- * them again. A declaration the task's own record overrules is not offered.
+ * them again. A bug, or a task whose files or criteria name code, is only told to
+ * commit its work: no declaration may lead it round the code gates.
  */
 function noChangeSetBlocker(
   task: Task,
@@ -967,18 +968,21 @@ function noChangeSetBlocker(
     `or a linked decision. ${context.cleo(`cleo update ${id} --kind research`)} (or profile:decision): ` +
     'a linked decision proves it, with the document that records it. No test, lint or typecheck applies to either.';
   const records = describeTaskRecords(changeSet);
+  const overruled =
+    kind === 'code' ? ignoredProfileReason({ ...task, labels: ['profile:ops'] }) : null;
+  if (overruled !== null)
+    return {
+      code: 'no-change-set',
+      message:
+        `No merged PR, task branch or commit references ${id}, and it is a code task by its own record` +
+        `${records ? `, so ${records} do not prove it` : ''}. ${overruled}`,
+      next: step(
+        context.tool(`git switch -c task/${id}`),
+        `Commit the work on task/${id}, or pass --pr <n>.`,
+      ),
+    };
   if (kind === 'code' && records) {
     const found = `No merged PR, task branch or commit references ${id}. It has ${records}, but `;
-    const overruled = ignoredProfileReason({ ...task, labels: ['profile:ops'] });
-    if (overruled !== null)
-      return {
-        code: 'no-change-set',
-        message: `${found}${id} is a code task by its own record, so they do not prove it. ${overruled}`,
-        next: step(
-          context.tool(`git switch -c task/${id}`),
-          `Commit the work on task/${id}, or pass --pr <n>.`,
-        ),
-      };
     const typed = [...new Set(typedGates.map((g) => g.alias))];
     const provable = acMapping.map((m) => m.alias).filter((alias) => !typed.includes(alias));
     const bind = context.cleo(`cleo done ${id} --satisfies ${provable.join(',')}`);
