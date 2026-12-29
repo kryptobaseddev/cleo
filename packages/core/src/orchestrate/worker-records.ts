@@ -11,7 +11,9 @@
  * handle.
  *
  * Gated by `orchestrate.leadWorker.v1` (`isLeadWorkerV1Enabled`); with
- * the flag off, spawn keeps its old behaviour (SubagentStop at spawn).
+ * the flag off, spawn keeps its old behaviour (SubagentStop at spawn) and a
+ * CLEO-started worker has no record, so no stored result either. Orca workers
+ * always have one.
  *
  * The record is written BEFORE the adapter spawns, under a pre-assigned
  * instance id, so a worker that dies at once still finds its record when its
@@ -32,7 +34,7 @@
 
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import type { AgentSuiteOwnership, TaskClaim, TaskStatus } from '@cleocode/contracts';
+import type { AgentSuiteOwnership, TaskClaim, TaskStatus, WorkerReport } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   type OrcaAttempt,
@@ -44,7 +46,7 @@ import {
   orcaWorkerReportSchema,
   orcaWorkerSettlementSchema,
 } from '@cleocode/contracts/orca-execution.js';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { generateAgentId } from '../agents/registry.js';
 import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
@@ -97,6 +99,20 @@ export interface WorkerMailboxEnd {
   checkedAt: string;
 }
 
+/** The one final result of a worker (T16367); it stays on the record when the worker is gone. */
+export interface WorkerResult {
+  /** How the work ended. */
+  status: WorkerExitStatus;
+  /** `report`: the worker reported it itself. `derived`: it ended without a report. */
+  source: 'report' | 'derived';
+  /** ISO time it was stored. */
+  recordedAt: string;
+  /** What the worker reported; the text of an ingested Orca report is in {@link WorkerRecord.report}. */
+  report?: WorkerReport;
+  /** Manifest entry the report names. */
+  manifestId?: string;
+}
+
 /** A persisted record of one spawned worker process. */
 export interface WorkerRecord extends OrcaWorkerSettlement {
   /** `tasks_agent_instances.id` of the record. */
@@ -131,6 +147,8 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   stoppedAt: string | null;
   /** Recorded exit status when a local worker closed via `markWorkerExited` or sweep. */
   exitStatus?: WorkerExitStatus;
+  /** The worker's final result: stored before it exits, else derived at its observed end. */
+  result?: WorkerResult;
   /** External execution custody; a nullable PID never settles this attempt. */
   execution?: OrcaAttempt;
   /** Canonical report settlement, independent of acceptance and resource release. */
@@ -146,6 +164,7 @@ export type NewWorkerRecord = Omit<
   | 'stoppedAt'
   | 'report'
   | 'exitStatus'
+  | 'result'
   | 'mailboxEnd'
   | keyof OrcaWorkerSettlement
 >;
@@ -163,6 +182,7 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   mailbox?: string | null;
   mailboxEnd?: WorkerMailboxEnd;
   exitStatus?: WorkerExitStatus;
+  result?: WorkerResult;
   execution?: OrcaAttempt;
   /** Grant this exact dispatch may release. Absent on legacy records and leads. */
   dispatchClaimEpoch?: number;
@@ -274,6 +294,7 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     lastHeartbeat: row.lastHeartbeat,
     stoppedAt: row.stoppedAt,
     ...(meta.exitStatus !== undefined ? { exitStatus: meta.exitStatus } : {}),
+    ...(meta.result ? { result: meta.result } : {}),
     ...(meta.execution ? { execution: meta.execution } : {}),
     ...(meta.report ? { report: meta.report } : {}),
     ...orcaWorkerSettlementSchema.parse(meta),
@@ -819,6 +840,12 @@ export async function recordWorkerReport(
     const metadata: WorkerMetadata = {
       ...meta,
       report: canonical,
+      result: finalResult(
+        { ...meta, report: canonical },
+        undefined,
+        undefined,
+        canonical.ingestedAt,
+      ),
       reportDelivery: {
         key: `cleo-orca-report:${createHash('sha256')
           .update(JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]))
@@ -1062,6 +1089,16 @@ export async function settleOrcaWorkerResource(
     if (meta.resourceRelease) return null;
     const metadata = {
       ...meta,
+      result: finalResult(
+        meta,
+        undefined,
+        tx
+          .select({ status: tasksTasks.status })
+          .from(tasksTasks)
+          .where(eq(tasksTasks.id, row.taskId ?? ''))
+          .get()?.status,
+        releasedAt,
+      ),
       resourceRelease: {
         dispatchId,
         releasedAt,
@@ -1160,13 +1197,47 @@ export async function listWorkerRecords(
 }
 
 /**
+ * The final result of a worker whose end is observed: what it reported, else what its task says.
+ *
+ * @param meta - The record's stored metadata.
+ * @param explicitStatus - Status the caller names; it never overrides a report.
+ * @param taskStatus - Status of the worker's task.
+ * @param at - ISO time of the end.
+ */
+function finalResult(
+  meta: WorkerMetadata,
+  explicitStatus: WorkerExitStatus | undefined,
+  taskStatus: TaskStatus | undefined,
+  at: string,
+): WorkerResult {
+  if (meta.result?.source === 'report') return meta.result;
+  // Only a complete, manifest-backed Orca report is ever ingested.
+  if (meta.report)
+    return {
+      status: 'complete',
+      source: 'report',
+      recordedAt: meta.report.ingestedAt,
+      manifestId: meta.report.manifestId,
+    };
+  if (meta.result) return meta.result;
+  return {
+    status: explicitStatus ?? exitStatusForTask(taskStatus),
+    source: 'derived',
+    recordedAt: at,
+  };
+}
+
+/**
  * Take the writer lock before checking for an open record. Only the winner
- * reads task status and stores the exit alongside the stop in one update.
+ * reads task status and stores the exit and the final result alongside the
+ * stop in one update. A worker that still runs (`workerGone` false: it is
+ * closed only because nothing can watch it) gets no derived result.
  */
 async function claimWorkerStop(
   recordId: string,
   explicitStatus: WorkerExitStatus | undefined,
   cwd: string,
+  workerGone: boolean,
 ): Promise<WorkerRecord | null> {
   const db = await getDb(cwd);
   return db.transaction(
@@ -1176,23 +1247,28 @@ async function claimWorkerStop(
       const meta = row && parseWorkerMetadata(row);
       if (!row || !meta || meta.execution) return null;
 
-      const exitStatus =
-        explicitStatus ??
-        exitStatusForTask(
-          tx
-            .select({ status: tasksTasks.status })
-            .from(tasksTasks)
-            .where(eq(tasksTasks.id, row.taskId ?? ''))
-            .get()?.status,
-        );
-      const metadata = { ...meta, exitStatus };
       const stoppedAt = new Date().toISOString();
-      const result = tx
+      const result = finalResult(
+        meta,
+        explicitStatus,
+        tx
+          .select({ status: tasksTasks.status })
+          .from(tasksTasks)
+          .where(eq(tasksTasks.id, row.taskId ?? ''))
+          .get()?.status,
+        stoppedAt,
+      );
+      const metadata = {
+        ...meta,
+        exitStatus: result.status,
+        ...(workerGone || result.source === 'report' ? { result } : {}),
+      };
+      const updated = tx
         .update(tasksAgentInstances)
         .set({ status: 'stopped', stoppedAt, metadataJson: JSON.stringify(metadata) })
         .where(and(open, eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}')))
         .run();
-      return Number(result.changes) === 1 ? toWorkerRecord({ ...row, stoppedAt }, metadata) : null;
+      return Number(updated.changes) === 1 ? toWorkerRecord({ ...row, stoppedAt }, metadata) : null;
     },
     { behavior: 'immediate' },
   );
@@ -1207,25 +1283,97 @@ async function updateWorkerSpawn(
   spawned: { instanceId: string; pid: number | null; pgid: number | null },
   cwd: string,
 ): Promise<WorkerRecord> {
-  const metadata: WorkerMetadata = {
-    kind: 'worker',
-    instanceId: spawned.instanceId,
-    agentId: record.agentId,
-    provider: record.provider,
-    pid: spawned.pid,
-    pgid: spawned.pgid,
-    worktree: record.worktree,
-    leadMailbox: record.leadMailbox,
-    ...(record.mailbox ? { mailbox: record.mailbox } : {}),
-  };
   const db = await getDb(cwd);
-  await db
-    .update(tasksAgentInstances)
-    .set({ metadataJson: JSON.stringify(metadata) })
-    // A fast exit hook may have already recorded the final metadata.
-    .where(and(eq(tasksAgentInstances.id, record.recordId), isNull(tasksAgentInstances.stoppedAt)))
-    .run();
+  db.transaction(
+    (tx) => {
+      // A fast exit hook may have already recorded the final metadata.
+      const open = and(
+        eq(tasksAgentInstances.id, record.recordId),
+        isNull(tasksAgentInstances.stoppedAt),
+      );
+      const row = tx.select().from(tasksAgentInstances).where(open).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!meta) return;
+      // A fast worker may have stored its result already; keep it.
+      const metadataJson = JSON.stringify({ ...meta, ...spawned });
+      tx.update(tasksAgentInstances).set({ metadataJson }).where(open).run();
+    },
+    { behavior: 'immediate' },
+  );
   return { ...record, ...spawned };
+}
+
+/** Line of a worker's start text that names the command. Only a worker with a record gets it. */
+export const WORKER_RESULT_LINE =
+  '**Store your result:** as your very last step, when you will do no more work, run `cleo orchestrate worker-exit --report "<Return Format Contract block>"` once, also when partial or blocked. The first report is final: nothing you do after it is recorded.';
+
+/** What {@link saveWorkerResult} did. */
+export type SaveWorkerResultOutcome =
+  /** `stored` is false when the same report was already there. */
+  | { kind: 'saved'; record: WorkerRecord; stored: boolean }
+  /** A complete report whose manifest entry does not cover the worker's task. */
+  | { kind: 'unbacked'; taskId: string }
+  /** Another report is final; it stays. */
+  | { kind: 'conflict'; record: WorkerRecord }
+  /** The session has no worker record. */
+  | { kind: 'unknown' };
+
+/**
+ * Store a worker's own report as its final result (T16367): on its open record, or on the last one
+ * when the record closed before the report came. It replaces a derived result, never a report.
+ *
+ * @param sessionId - The worker's own CLEO session.
+ * @param result - The checked report.
+ * @param cwd - Project root.
+ * @param backedTasks - Tasks the report's manifest entry covers; `null` when it needs none.
+ * @returns What was stored.
+ * @task T16367
+ */
+export async function saveWorkerResult(
+  sessionId: string,
+  result: WorkerResult & { source: 'report' },
+  cwd: string,
+  backedTasks: readonly string[] | null,
+): Promise<SaveWorkerResultOutcome> {
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx): SaveWorkerResultOutcome => {
+      const own = tx
+        .select()
+        .from(tasksAgentInstances)
+        .where(eq(tasksAgentInstances.sessionId, sessionId))
+        .orderBy(desc(tasksAgentInstances.startedAt))
+        .all()
+        .flatMap((row) => {
+          const meta = parseWorkerMetadata(row);
+          return meta && !meta.retiredAt ? [{ row, meta }] : [];
+        });
+      const mine = own.find(({ row }) => row.stoppedAt === null) ?? own[0];
+      if (!mine) return { kind: 'unknown' };
+      const { row, meta } = mine;
+      if (backedTasks && !backedTasks.includes(row.taskId ?? ''))
+        return { kind: 'unbacked', taskId: row.taskId ?? '' };
+      if (meta.result?.source === 'report') {
+        const same =
+          meta.result.status === result.status &&
+          meta.result.manifestId === result.manifestId &&
+          JSON.stringify(meta.result.report) === JSON.stringify(result.report);
+        const record = toWorkerRecord(row, meta);
+        return same ? { kind: 'saved', record, stored: false } : { kind: 'conflict', record };
+      }
+      const metadata: WorkerMetadata = {
+        ...meta,
+        result,
+        ...(meta.exitStatus === undefined ? {} : { exitStatus: result.status }),
+      };
+      tx.update(tasksAgentInstances)
+        .set({ metadataJson: JSON.stringify(metadata) })
+        .where(eq(tasksAgentInstances.id, row.id))
+        .run();
+      return { kind: 'saved', record: toWorkerRecord(row, metadata), stored: true };
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /** What {@link settleWorkerAtSpawn} needs from the adapter's spawn result. */
@@ -1344,7 +1492,7 @@ async function closeWorker(
   cwd: string,
   workerGone: boolean,
 ): Promise<WorkerRecord | null> {
-  const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd);
+  const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd, workerGone);
   if (!closed?.stoppedAt) return null;
   await dispatchWorkerStop(closed, closed.stoppedAt, closed.exitStatus, cwd);
   if (workerGone) {

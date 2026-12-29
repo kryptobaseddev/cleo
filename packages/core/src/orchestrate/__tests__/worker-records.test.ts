@@ -164,11 +164,16 @@ describe('durable worker records (T14359)', () => {
   it('flag off: no record, SubagentStop at spawn as before', async () => {
     const { hooks } = await import('../../hooks/registry.js');
     const spy = vi.spyOn(hooks, 'dispatch');
+    let prompt = '';
+    worker.beforeReturn = async (ctx) => {
+      prompt = ctx.prompt;
+    };
     const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
     const result = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
       autoComplete: false,
     });
     expect(result).toMatchObject({ success: true });
+    expect(prompt).toBe('do the work');
     expect(stopCalls(spy)).toHaveLength(1);
     const { listWorkerRecords } = await import('../worker-records.js');
     expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
@@ -335,6 +340,7 @@ describe('durable worker records (T14359)', () => {
     worker.beforeReturn = async (ctx) => {
       const instanceId = ctx.options?.workerInstanceId;
       expect(typeof instanceId).toBe('string');
+      expect(ctx.prompt).toContain('cleo orchestrate worker-exit --report');
       exits.push(
         await markWorkerExited({ instanceId: String(instanceId) }, undefined, env.tempDir),
       );
@@ -489,5 +495,144 @@ describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {
     const stops = stopCalls(spy);
     expect(stops).toHaveLength(1);
     expect(stops[0]?.[2]).toMatchObject({ status: 'partial', taskId: 'T001' });
+  });
+
+  describe('final result (T16367)', () => {
+    const SESSION = 'ses_20261109000002_bbbbbb';
+    const report = (status: string, manifest: string, blocker = 'none') =>
+      `Implementation ${status}. manifest:${manifest}\nconclusion: Changed the parser.\nblocker: ${blocker}\nproof: src/parser.ts`;
+    const manifest = async (id: string, linked: string[]) => {
+      const { pipelineManifestAppend } = await import('../../memory/pipeline-manifest-sqlite.js');
+      const appended = await pipelineManifestAppend(
+        {
+          id,
+          file: `${id}.md`,
+          title: 'Worker entry',
+          date: '2026-11-09',
+          status: 'completed',
+          agent_type: 'implementation',
+          topics: [],
+          actionable: false,
+          linked_tasks: linked,
+        },
+        env.tempDir,
+      );
+      expect(appended.success).toBe(true);
+    };
+    const store = async (text: string, session: string | null = SESSION) =>
+      (await import('../worker-result.js')).storeWorkerResult(session, text, env.tempDir);
+    const stored = async () =>
+      (await (await import('../worker-records.js')).listWorkerRecords(env.tempDir))[0];
+
+    it('is stored while the worker runs and survives a crash before the stop', async () => {
+      const { spy, mod, dead } = await setup();
+      const blocked = report('blocked', 'none', 'No access to the registry.');
+      expect(await store(blocked)).toMatchObject({ success: true, data: { stored: true } });
+      expect(await stored()).toMatchObject({
+        stoppedAt: null,
+        result: {
+          status: 'blocked',
+          source: 'report',
+          report: { conclusion: 'Changed the parser.', blocker: 'No access to the registry.' },
+        },
+      });
+      expect(stopCalls(spy)).toHaveLength(0);
+
+      expect(await mod.reconcileWorkerExits(env.tempDir, dead)).toHaveLength(1);
+      expect(stopCalls(spy)[0]?.[2]).toMatchObject({ status: 'blocked' });
+      expect(await stored()).toMatchObject({
+        exitStatus: 'blocked',
+        result: { status: 'blocked', source: 'report' },
+      });
+    });
+
+    it('keeps the first report: the same one changes nothing, a different one is refused', async () => {
+      await setup();
+      await store(report('partial', 'none', 'Tests are red.'));
+      const first = await stored();
+      expect(await store(report('partial', 'none', 'Tests are red.'))).toMatchObject({
+        success: true,
+        data: { stored: false },
+      });
+      expect(await store(report('partial', 'none', 'Something else.'))).toMatchObject({
+        success: false,
+        error: { code: 'E_WORKER_RESULT_FINAL' },
+      });
+      expect(await stored()).toEqual(first);
+    });
+
+    it('refuses a complete report without its own completed manifest entry', async () => {
+      await setup();
+      await manifest('entry-other', ['T999']);
+      for (const id of ['entry-missing', 'entry-other']) {
+        expect(await store(report('complete', id))).toMatchObject({
+          success: false,
+          error: { code: 'E_WORKER_RESULT_MANIFEST' },
+        });
+      }
+      expect((await stored())?.result).toBeUndefined();
+
+      await manifest('entry-own', ['T001']);
+      expect(await store(report('complete', 'entry-own'))).toMatchObject({ success: true });
+      expect((await stored())?.result).toMatchObject({
+        status: 'complete',
+        manifestId: 'entry-own',
+      });
+    });
+
+    it('refuses a report without proof and a caller without a record', async () => {
+      await setup();
+      expect(
+        await store('Implementation partial. manifest:none\nconclusion: Half.\nblocker: Time.'),
+      ).toMatchObject({ success: false, error: { code: 'E_WORKER_REPORT_PROOF' } });
+      for (const session of [null, 'ses_20261109000003_cccccc']) {
+        expect(await store(report('partial', 'none', 'Time.'), session)).toMatchObject({
+          success: false,
+          error: { code: 'E_WORKER_RECORD_MISSING' },
+        });
+      }
+      expect((await stored())?.result).toBeUndefined();
+    });
+
+    it('derives a result at an end without a report; a late report replaces only that one', async () => {
+      const { mod } = await setup();
+      await mod.markWorkerExited({ instanceId: 'inst-9' }, undefined, env.tempDir);
+      expect((await stored())?.result).toMatchObject({ status: 'partial', source: 'derived' });
+      await store(report('blocked', 'none', 'No access.'));
+      expect(await stored()).toMatchObject({
+        exitStatus: 'blocked',
+        result: { status: 'blocked', source: 'report' },
+      });
+      expect(await store(report('partial', 'none', 'Other.'))).toMatchObject({ success: false });
+    });
+
+    it('is kept when the worker reports before the spawn call returns', async () => {
+      const { mod } = await setup();
+      const record = await stored();
+      if (!record) throw new Error('no record');
+      await store(report('partial', 'none', 'Time.'));
+      await mod.settleWorkerAtSpawn(
+        record,
+        { instanceId: 'inst-9', running: true, stopStatus: 'partial' },
+        env.tempDir,
+      );
+      expect((await stored())?.result).toMatchObject({ status: 'partial', source: 'report' });
+    });
+
+    it('is not derived for a worker that still runs and only cannot be watched', async () => {
+      const { mod } = await setup();
+      const record = await stored();
+      if (!record) throw new Error('no record');
+      await mod.settleWorkerAtSpawn(
+        record,
+        { instanceId: 'foreign-id', running: true, stopStatus: 'partial' },
+        env.tempDir,
+      );
+      const closed = await stored();
+      expect(closed?.stoppedAt).not.toBeNull();
+      expect(closed?.result).toBeUndefined();
+      expect(await store(report('blocked', 'none', 'No access.'))).toMatchObject({ success: true });
+      expect((await stored())?.result).toMatchObject({ status: 'blocked' });
+    });
   });
 });

@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.52.0
+  version: 4.53.0
   tier: core
   install: harness
   covers:
@@ -377,6 +377,17 @@ status` probes each open record's pid. A worker with neither a hook nor a pid ge
 `worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
 names another caller's session closes nothing. Flag off: the old
 behaviour (stop event at spawn).
+
+**Final result of a worker (T16367)**: `worker-exit` is the entry point for a worker's end. As its last
+step the worker runs `cleo orchestrate worker-exit --report "<Return Format Contract block>"`; its start
+text says so. That stores status, conclusion, blocker, proof and manifest id on its own record while it
+still runs, so a crash afterwards loses nothing. A report without proof, or a complete one without a
+completed manifest entry of the task, is refused with a fix. The first report is final. A worker that
+ends without one gets a result from its task, marked `source: "derived"`: nobody reported it, so check
+the work. Read it without mail in `cleo orchestrate status` under `workers[].result`. With
+`orchestrate.leadWorker.v1` off only Orca workers have a record and a result; a worker CLEO starts
+itself then has neither. A record closed at spawn (no hook, no pid) shows no `result` until the worker
+reports.
 
 **Mailbox of a finished worker (T16364)**: the record names the worker's own `mailbox`. After the
 stored exit (for an Orca worker, once its resources are released) CLEO gives the mailbox back with
