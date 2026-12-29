@@ -13,7 +13,7 @@ import { stripRulesOf } from '../sync/strip-values.js';
 
 /**
  * Why a column that is not rewritten travels as it is. A key or a reference
- * needs no entry: it has to be the same text on every device. The ids of memory
+ * needs no entry, unless it is a path: it has to be the same text on every device. The ids of memory
  * page nodes can hold a path; they are their owner's alone (T16087).
  */
 const KEPT: Readonly<Record<string, readonly string[]>> = {
@@ -23,7 +23,7 @@ const KEPT: Readonly<Record<string, readonly string[]>> = {
     'brain_plasticity_events.source_node',
     'brain_plasticity_events.target_node',
   ],
-  'a path inside the repository': ['tasks_commit_files.old_path'],
+  'a path inside the repository': ['tasks_commit_files.old_path', 'tasks_commit_files.path'],
 };
 
 /** Names of ids, hashes, people, versions, fixed words and lists of these. */
@@ -66,7 +66,8 @@ describe('home directories in synced text (T16413)', () => {
         }
         const plain =
           !/TEXT|CHAR|JSON|^$/i.test(fact.type) || fact.timestamp || fact.onWire === false;
-        if (plain || keys.has(column) || kept.delete(name) || NAMES_NO_PATH.test(column)) continue;
+        const isKey = keys.has(column) && !/(^|_)path$/.test(column);
+        if (plain || isKey || kept.delete(name) || NAMES_NO_PATH.test(column)) continue;
         if (!fact.strip) undecided.push(name);
       }
     }
@@ -75,6 +76,7 @@ describe('home directories in synced text (T16413)', () => {
     // The catalog marks them; the device sends them as written.
     expect(marked.sort()).toEqual([
       'conduit_attachment_versions.patch_text',
+      'docs_publications.published_path',
       'tasks_task_acceptance_criteria.text',
       'tasks_tasks.acceptance_json',
       'tasks_tasks.title',

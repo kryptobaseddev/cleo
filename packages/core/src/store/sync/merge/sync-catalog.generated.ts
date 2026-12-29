@@ -1083,7 +1083,7 @@ export const SYNC_CATALOG: SyncCatalog = {
       "columns": {
         "owner_id": {"type":"TEXT","notNull":true},
         "blob_name": {"type":"TEXT","notNull":true},
-        "published_path": {"type":"TEXT","notNull":true},
+        "published_path": {"type":"TEXT","notNull":true,"strip":[{"path":"$","homePaths":"kept"}]},
         "last_blob_sha": {"type":"TEXT","notNull":true},
         "published_at": {"type":"TEXT","notNull":true,"timestamp":true},
         "uid": {"type":"TEXT"}
