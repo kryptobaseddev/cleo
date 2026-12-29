@@ -889,6 +889,7 @@ function reserveResume(
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
   // A partial proof, run id or next criterion is misleading after a restart.
   if (isRecord(summary['goal'])) paths.push(prefix + '/goal');
+  if (isRecord(summary['plans'])) paths.push(prefix + '/plans');
   // T15942: a missing action is a warning in its own right. The preview lists can shrink.
   const checkpoint = summary['leadCheckpoint'];
   if (
@@ -1520,6 +1521,14 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     }
     const over = () => jsonBytes(minimal) > capBytes;
     const original = 'lastSession' in essential && isRecord(anchors) ? { ...anchors } : null;
+    // All plan lines but the first give way before a root record, that one before a hold or a
+    // rule, and the goal never does (T16615). What still fits comes back below.
+    const plans = summary['plans'];
+    const planLines = isRecord(plans) && Array.isArray(plans['lines']) ? plans['lines'] : [];
+    const showPlans = (lines: unknown[]) => {
+      if (isRecord(plans)) summary['plans'] = { ...plans, lines };
+    };
+    if (over()) showPlans(planLines.slice(0, 1));
     if (original && isRecord(anchors)) fitRootRecords(anchors, options.fullView, over);
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
@@ -1547,9 +1556,18 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       const group = summary[key];
       if (isRecord(group) && jsonBytes(minimal) > capBytes) group[rows] = [];
     }
+    if (over()) showPlans([]);
+    if (over()) Reflect.deleteProperty(summary, 'plans');
     if (original && isRecord(anchors)) {
       fitResumeCore(minimal, anchors, options.fullView, over);
       restoreNewerRootReads(anchors, original, over);
+    }
+    for (let shown = planLines.length; shown >= 0; shown--) {
+      const before = summary['plans'];
+      showPlans(planLines.slice(0, shown));
+      if (!over()) break;
+      if (before === undefined) Reflect.deleteProperty(summary, 'plans');
+      else summary['plans'] = before;
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }

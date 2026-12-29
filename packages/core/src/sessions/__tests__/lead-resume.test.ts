@@ -11,6 +11,7 @@ import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
+import { createAttachmentStore } from '../../store/attachment-store.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
@@ -1197,6 +1198,48 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     );
     expect(resumed?.goal).toEqual({ status: 'withheld', read: 'cleo goal status' });
     expect(bytes(resumed)).toBeLessThanOrEqual(8192);
+  });
+
+  const addPlans = async () => {
+    for (const n of [1, 2]) {
+      const body = Buffer.from(`# Plan number ${n}\n`);
+      await createAttachmentStore().put(
+        body,
+        { kind: 'blob', storageKey: '', mime: 'text/markdown', size: body.byteLength },
+        'task',
+        'T4009',
+        'test',
+        root,
+        { slug: `plan-${n}`, type: 'plan' },
+      );
+    }
+  };
+
+  it('names the open plans on resume and in the briefing beside the goal (T16615)', async () => {
+    await activeGoal();
+    await addPlans();
+    const lines = [1, 2].map((n) => `Plan number ${n} (T4009, draft): cleo docs fetch plan-${n}`);
+    const view = await read();
+    expect(view?.goal).toMatchObject({ runId: 'active-run' });
+    expect(view?.plans).toMatchObject({ count: 2, waitingOnOwner: 0 });
+    expect([...(view?.plans?.lines ?? [])].sort()).toEqual(lines);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const brief = await computeBriefing(root, { prs: false });
+    expect(brief.resume?.goal).toMatchObject({ runId: 'active-run' });
+    expect([...(brief.resume?.plans?.lines ?? [])].sort()).toEqual(lines);
+  });
+
+  it.each([
+    0, 20, 40, 60,
+  ])('plans take no goal, hold or action from resume with %i STOPs (T16615)', async (stops) => {
+    await activeGoal();
+    await addStops(0, stops, ' Record approval in the log.');
+    const before = await read();
+    await addPlans();
+    const after = await read();
+    for (const key of ['goal', 'holds', 'savedNextAction', 'blockers', 'status', 'prs'] as const)
+      expect(after?.[key], key).toEqual(before?.[key]);
+    expect(bytes(after)).toBeLessThanOrEqual(8192);
   });
 
   it('T15374 keeps a goal read on a full board without displacing STOPs', async () => {
