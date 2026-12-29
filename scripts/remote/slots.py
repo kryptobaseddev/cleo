@@ -16,6 +16,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -37,10 +38,21 @@ def committed(vms, ours):
     return sum(vm["limit"] for vm in vms) + sum(mem for name, mem in ours.items() if name not in listed)
 
 
+def busy_ci(vms, conf):
+    """How many CI machines count as busy: all but one that matches the idle machine of host.env in name and
+    size. Whatever does not match exactly, and every further one, counts."""
+    ci = [vm for vm in vms if vm["name"].startswith("ci-")]
+    try:
+        idle = any(re.fullmatch(conf["idle_name"], vm["name"]) and f"{vm['limit']:g}" == conf["idle_gib"] for vm in ci)
+    except re.error:
+        idle = False
+    return len(ci) - idle
+
+
 def refusal(vms, ours, mem, available, shared_held, conf):
     """Why a VM of mem GiB may not start now, or an empty string."""
     used = {vm["name"]: vm["used"] for vm in vms}
-    ci = sum(vm["name"].startswith("ci-") for vm in vms)
+    ci = busy_ci(vms, conf)
     others = [vm for vm in vms if not vm["name"].startswith("ci-") and vm["name"] not in ours]
     if shared_held and not others:
         return "a job of the shared agent slot goes first"
@@ -103,7 +115,9 @@ class Slots:
         self.block_start = self.root / "block"
         self.hold = self.root / "hold"
         self.conf = {"total": int(env["TOTAL_LIMIT_GIB"]), "start_free": int(env["START_FREE_GIB"]),
-                     "max_ci": int(env.get("ADMIT_MAX_CI_VMS", -1)), "min_available": int(env.get("WATCHDOG_MIN_AVAIL_GIB", 0))}
+                     "max_ci": int(env.get("ADMIT_MAX_CI_VMS", -1)),
+                     "idle_name": env.get("CI_IDLE_VM_NAME", ""), "idle_gib": env.get("CI_IDLE_VM_GIB", ""),
+                     "min_available": int(env.get("WATCHDOG_MIN_AVAIL_GIB", 0))}
 
     @contextlib.contextmanager
     def guard(self):

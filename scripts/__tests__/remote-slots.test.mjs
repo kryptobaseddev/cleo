@@ -8,7 +8,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const DIR = join(import.meta.dirname, '..', 'remote');
-const CONF = { total: 57, start_free: 20, max_ci: 3, min_available: 4 };
+const CONF = {
+  total: 57,
+  start_free: 20,
+  max_ci: 3,
+  min_available: 4,
+  idle_name: 'ci-[0-9]+',
+  idle_gib: '3',
+};
 const ci = (n, limit = 12) => ({ name: `ci-${n}`, limit, used: 1 });
 
 function call(name, ...args) {
@@ -41,7 +48,7 @@ describe('start of a VM', () => {
     expect(
       call(
         'refusal',
-        [1, 2, 3, 4].map((n) => ci(n, 3)),
+        [1, 2, 3, 4].map((n) => ci(n, 4)),
         {},
         12,
         58,
@@ -50,6 +57,30 @@ describe('start of a VM', () => {
       ),
     ).toContain('CI is busy');
     expect(call('refusal', [], {}, 12, 58, true, CONF)).toContain('shared agent slot');
+  });
+});
+
+describe('the idle CI machine', () => {
+  const full = [ci(1), ci(2), ci(3)];
+  const busy = (vms, conf = {}) => call('busy_ci', vms, { ...CONF, ...conf });
+
+  it('is left out of the count once, by name and size', () => {
+    expect(busy([...full, ci(4, 3)])).toBe(3);
+    expect(busy([...full, ci(4, 3), ci(5, 3)])).toBe(4);
+    expect(call('refusal', [...full, ci(4, 3)], {}, 6, 58, false, CONF)).toBe('');
+  });
+
+  it('counts when its size or name is another, or the setting is missing or broken', () => {
+    expect(busy([...full, ci(4, 4)])).toBe(4);
+    expect(busy([...full, ci('other', 3)])).toBe(4);
+    expect(busy([...full, ci(4, 3)], { idle_name: '', idle_gib: '' })).toBe(4);
+    expect(busy([...full, ci(4, 3)], { idle_name: '(' })).toBe(4);
+  });
+
+  it('still counts with its memory', () => {
+    expect(call('refusal', [...full, ci(4, 3)], { a: 12 }, 12, 58, false, CONF)).toContain(
+      '57 GiB',
+    );
   });
 });
 
