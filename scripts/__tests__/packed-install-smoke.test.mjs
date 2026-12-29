@@ -1,7 +1,8 @@
 /** T14062: the packed install resolves what the lockfile tested and parses fixtures as CI does. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The real capture path, without kernel memory/task limits on a CI host
@@ -20,7 +21,9 @@ vi.mock('../../packages/core/dist/resources/spawn-wrapper.js', async () => {
 });
 
 import {
+  assertInitSourcesInstalled,
   assertPackedInit,
+  INIT_SOURCE_FOLDERS,
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
@@ -144,6 +147,17 @@ describe('T16481 packed init', () => {
   it.each(installed)('rejects an init that does not report "%s"', (line) => {
     const created = installed.filter((other) => other !== line);
     expect(() => assertPackedInit(init([], created))).toThrow('did not install');
+  });
+
+  it('refuses an installed package that lacks one file init reads', () => {
+    const packages = fileURLToPath(new URL('../../packages/', import.meta.url));
+    const installedScope = join(root, 'node_modules', '@cleocode');
+    for (const folder of INIT_SOURCE_FOLDERS)
+      cpSync(join(packages, folder), join(installedScope, folder), { recursive: true });
+    expect(() => assertInitSourcesInstalled(root)).not.toThrow();
+    // Init has a fallback for this one, so its own output would not tell.
+    rmSync(join(installedScope, 'core/templates/cleo-gitignore'));
+    expect(() => assertInitSourcesInstalled(root)).toThrow(/reads: core.templates.cleo-gitignore$/);
   });
 });
 

@@ -993,6 +993,32 @@ export function assertPackedInit(output) {
   return { created: data.created.length, warnings };
 }
 
+/** Package folders, shipped as they are in the repository, that `cleo init` reads. */
+export const INIT_SOURCE_FOLDERS = [
+  'core/templates',
+  'core/schemas',
+  'core/migrations',
+  'agents/templates',
+  'agents/definitions',
+  'caamp/providers',
+];
+
+/**
+ * Require every repository file of {@link INIT_SOURCE_FOLDERS} in the installed
+ * packages, by name (T16481). Init has a fallback for some of them and stays silent.
+ * @param {string} app - Fresh npm installation containing the CLI.
+ */
+export function assertInitSourcesInstalled(app) {
+  const missing = INIT_SOURCE_FOLDERS.flatMap((folder) => {
+    const source = join(REPO_ROOT, 'packages', folder);
+    const files = fileHashes(source).map(({ path }) => join(folder, relative(source, path)));
+    if (files.length === 0) throw new Error(`No repository files in packages/${folder}`);
+    return files.filter((file) => !existsSync(join(app, 'node_modules', '@cleocode', file)));
+  });
+  if (missing.length > 0)
+    throw new Error(`Installed packages miss files cleo init reads: ${missing.join(', ')}`);
+}
+
 /**
  * Run the installed `cleo init` in a git repository and home of its own.
  * @param {string} app - Fresh npm installation containing the CLI.
@@ -1001,6 +1027,7 @@ export function assertPackedInit(output) {
  * @returns {Promise<{created: number, warnings: string[]}>} What init reported.
  */
 export async function verifyPackedInit(app, root, options = {}) {
+  assertInitSourcesInstalled(app);
   const env = packedEnvironment(join(root, 'init'));
   await runPackedCommand('git', ['init', '-q'], { cwd: env.CLEO_ROOT, env, ...options });
   const output = await runPackedCommand(
