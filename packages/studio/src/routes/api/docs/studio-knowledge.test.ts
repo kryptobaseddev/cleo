@@ -620,3 +620,34 @@ it('keeps script consent separate from Markdown and never evaluates query exampl
   expect(active.srcdoc).toContain("script-src 'unsafe-inline'");
   expect(renderPage('<button>Run</button>', true, false).interactive).toBe(true);
 });
+
+it('renders only declared relative assets and keeps script consent separate from the stored Page', () => {
+  const css = 'data:text/css;base64,Ym9keXtjb2xvcjpyZWR9';
+  const asset = 'data:application/json;base64,WzEyXQ==';
+  const html =
+    '<link rel="stylesheet" href="./style.css"><button>Read</button><script>fetch("./data/rows.json")</script>';
+  const source =
+    '<!--cleo-assets-v1 ' +
+    JSON.stringify({ 'style.css': css, 'data/rows.json': asset }) +
+    '-->' +
+    html;
+  const preview = renderPage(source, true, false);
+  expect(preview.srcdoc).toContain(css);
+  expect(preview.srcdoc).toContain("script-src 'none'");
+  expect(preview.srcdoc).not.toContain('window.fetch =');
+  const active = renderPage(source, true, true);
+  expect(active.srcdoc).toContain("connect-src 'none'");
+  expect(active.srcdoc).toContain("form-action 'none'");
+  expect(active.srcdoc).toContain('window.fetch =');
+  expect(active.srcdoc).toContain(asset);
+  expect(active.query).toBe('');
+  for (const unsafe of [
+    source.replace('data/rows', '../rows'),
+    source.replace(css, 'https://outside.invalid/asset'),
+    source.replace(asset, '</script><script>bad()'),
+  ]) {
+    const frame = renderPage(unsafe, true, true);
+    expect(frame.srcdoc).toContain('Invalid Cleo Page assets');
+    expect(frame.srcdoc).not.toContain('<button>');
+  }
+});
