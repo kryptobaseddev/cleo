@@ -200,7 +200,7 @@ async function conflicts(root: string, target?: string, quiet = false) {
   const script =
     target !== undefined &&
     unreadPid === null &&
-    ((holdingKey !== undefined && isScriptOf(holdingKey, keys)) ||
+    ((holdingKey !== undefined && isScriptOf(holdingKey, keys, target)) ||
       (await isDetachedScript(target, root, keys)));
   // The pid of the unread process is known. If the session is bound to it in this conversation,
   // this is the holder. Where no `ps` can run, the conversation alone has to do: a second copy is

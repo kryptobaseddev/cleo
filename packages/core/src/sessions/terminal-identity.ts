@@ -58,6 +58,7 @@ import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
 import { isPidAlive } from '../store/pid-alive.js';
 import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
+import { resolveSessionIdFromEnv } from './session-id.js';
 
 /**
  * Where a terminal key comes from. `agent` is a provider key qualified by
@@ -1551,16 +1552,23 @@ export function namesNoAgent(key: Pick<TerminalKey, 'key'>): boolean {
 
 /**
  * Whether the caller is a script that the holder of a session runs: the recorded process is above
- * it, with no other agent program between them (T16461). Such a script is no second copy.
+ * it, with no other agent program between them (T16461). Such a script is no second copy. With a
+ * conversation id it must name the session, as a command that the holder runs directly (T16468).
  *
  * @param holder - The recorded key of the process that holds the session.
  * @param keys - The caller's identity keys.
+ * @param sessionId - The session.
  * @returns `true` only when the holder was found above the caller.
  * @task T16461
  */
-export function isScriptOf(holder: string, keys: readonly TerminalKey[]): boolean {
+export function isScriptOf(
+  holder: string,
+  keys: readonly TerminalKey[],
+  sessionId: string,
+): boolean {
   const proc = bindingProcess(holder);
-  if (!proc || !keys.every(namesNoAgent)) return false;
+  if (!proc) return false;
+  if (!keys.every(namesNoAgent) && resolveSessionIdFromEnv() !== sessionId) return false;
   let pid = process.ppid;
   for (let depth = 0; depth < 64 && pid > 1; depth++) {
     const row = readLiveRow(pid);

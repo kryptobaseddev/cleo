@@ -119,4 +119,36 @@ describe('T16461: a named session that only scripts run', () => {
     expect(String(notes())).toContain('child');
     expect(String(notes())).not.toMatch(/apart|nested/);
   }, 180_000);
+
+  it.each([
+    ['its own conversation', ''],
+    ['a new one after /clear', 'export CLAUDE_CODE_SESSION_ID=race-cleared; '],
+  ])(
+    'T16468: writes from scripts, one and two levels down, of a program with %s',
+    async (_, change) => {
+      writeFileSync(join(root, 'one.sh'), 'cleo update T7000 --note "$1"\nexit $?\n');
+      writeFileSync(join(root, 'two.sh'), 'bash one.sh "$1"\nexit $?\n');
+      // The name is gone in the scripts, as in a tool call that sets only the session id.
+      const running = shell(
+        `CLEO_AGENT_ID=lead cleo session start --agent lead --field /data/id >lead.id && export CLEO_SESSION_ID=$(cat lead.id) && CLEO_AGENT_ID=lead cleo claim T7001 >&2 && touch up; ${until('go')}; ${change}bash one.sh first >&2 && bash two.sh second`,
+      );
+      try {
+        await seen('up');
+        const id = String(holder('T7001'));
+        const before = kept();
+        const copy = await shell('bash one.sh copy', { CLEO_SESSION_ID: id });
+        expect(copy.body.error?.codeName, copy.label).toBe('E_SESSION_AMBIGUOUS');
+        expect(kept()).toEqual(before);
+      } finally {
+        writeFileSync(join(root, 'go'), '');
+        await running;
+      }
+      const wrote = await running;
+      expect(wrote.code, wrote.label).toBe(0);
+      expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
+      expect(String(notes())).toMatch(/first[\s\S]*second/);
+      expect(String(notes())).not.toContain('copy');
+    },
+    180_000,
+  );
 });

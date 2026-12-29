@@ -63,6 +63,7 @@ import {
   harnessAbove,
   isBindingProcessLive,
   isResumableProviderKey,
+  isScriptOf,
   movedOn,
   namesNoAgent,
   parentTerminalKeys,
@@ -2270,6 +2271,7 @@ async function matchesCaller(
     const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
     const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
     if (process && stored.some((k) => sameProcess(k.key, process))) return true;
+    if (!process && stored.some((k) => isScriptOf(k.key, keys, session.id))) return true;
     if (!process || stored.some((k) => bindingProcess(k.key))) return false;
   }
   return isOneOfItsConversations(session.id, root, keys);
