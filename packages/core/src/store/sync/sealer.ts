@@ -1836,9 +1836,11 @@ function sealInTransaction(
     const sealedOps: Array<SealedOp & { readonly seq: number; readonly last: number }> = txnOps.map(
       (op) => {
         const { seq, last, ...rest } = op;
-        // §1.5 N7 rule 3 (T13335): a copy reconcile's pinned HLCs are
-        // published unchanged; this breaks per-replica HLC order on purpose.
-        const pin = g.kind === 'rebind' ? capturePin(at(op)?.pin_json, rest) : null;
+        // §1.5 N7 rule 3 (T13335) and a repair of a write nobody dated
+        // (T16418): pinned HLCs are published unchanged; this breaks
+        // per-replica HLC order on purpose.
+        const pin =
+          g.kind === 'rebind' || g.kind === 'repair' ? capturePin(at(op)?.pin_json, rest) : null;
         return {
           ...(rest as Omit<SealedOp, 'h'>),
           ...(pin?.fh ? { fh: pin.fh } : {}),

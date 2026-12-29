@@ -49,6 +49,58 @@ import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { undoEnabled } from './sequencing.js';
 
+/** A row an unsent `rebind` transaction of an older CLEO could change wrongly ({@link unsentRebindRows}). */
+export interface UnsentRebindRow {
+  readonly table: string;
+  readonly uid: string;
+  /** The fields dated at the rebind, or `*` for a delete. */
+  readonly columns: readonly string[];
+}
+
+/**
+ * The rows whose changes an older CLEO sent again in one `rebind` transaction
+ * that is sealed and not pushed yet (T16418). It dated each field at the
+ * rebind, without the old value, the kind or the actor, so on another device
+ * it can beat a newer edit, or lose a reopen. Values pinned to the clock they
+ * were written with, and inserts of rows nobody else has, are not listed.
+ * Read-only.
+ *
+ * @param db - The store.
+ * @returns The rows, in table and uid order.
+ * @task T16418
+ */
+export function unsentRebindRows(db: DatabaseSync): readonly UnsentRebindRow[] {
+  if (!hasTable(db, '_sync_txn')) return [];
+  const packed =
+    hasTable(db, '_sync_segment_txn') && hasTable(db, '_sync_segment')
+      ? ` OR EXISTS (SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s
+            ON s.stream = m.stream AND s.replica_id = m.replica_id AND s.replica_seq = m.replica_seq
+           WHERE m.txn = t.txn AND s.state = 'sealed')`
+      : '';
+  const rows = new Map<string, UnsentRebindRow>();
+  for (const { body, replica } of db
+    .prepare(
+      `SELECT o.body, t.replica FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        WHERE t.via = 'rebind' AND t.kind <> 'retire' AND o.o IN ('U', 'D') AND (t.state = 'sealed'${packed})
+        ORDER BY o.tbl, o.uid`,
+    )
+    .iterate() as Iterable<{ body: string; replica: string }>) {
+    const op = JSON.parse(body) as LedgerOp;
+    const here = (hlc: string): boolean => parseHlc(hlc).replica === replica;
+    const columns =
+      op.o === 'D'
+        ? here(op.h)
+          ? ['*']
+          : []
+        : Object.keys(op.a ?? {}).filter((c) => here(op.fh?.[c] ?? op.h));
+    if (columns.length === 0) continue;
+    const key = rowKey(op.t, op.u);
+    const known = rows.get(key)?.columns ?? [];
+    rows.set(key, { table: op.t, uid: op.u, columns: [...new Set([...known, ...columns])] });
+  }
+  return [...rows.values()];
+}
+
 /** What the three-way rule does with one differing field (§1.5 N7). */
 export type ReconcileRule = 'emit-tick' | 'adopt-merged' | 'emit-pinned';
 
@@ -353,6 +405,47 @@ export function gatherInherited(
     }
   }
   return { rows, rekeys, ledger, captures, txns };
+}
+
+/**
+ * The rows and fields captures still wait to be sealed for (T16418), such as a
+ * credential no key could seal yet: the sealer sends them later, so a
+ * reconcile leaves them as they are. Read-only.
+ *
+ * @param db - The store.
+ * @param scope - The store's scope.
+ * @returns Per {@link touchedRowKey}: the columns, or null for the whole row.
+ */
+export function waitingFields(
+  db: DatabaseSync,
+  scope: TableScope,
+): ReadonlyMap<string, ReadonlySet<string> | null> {
+  const out = new Map<string, Set<string> | null>();
+  if (!hasTable(db, '_sync_capture')) return out;
+  const rows = db
+    .prepare("SELECT tbl, op, rk, uid, img FROM _sync_capture WHERE state = 'live' ORDER BY seq")
+    .all() as Array<{ tbl: string; op: string; rk: string; uid: string | null; img: string }>;
+  for (const c of rows) {
+    const def = captureTableDef(db, scope, c.tbl);
+    if (!def?.identity.includes(UID_COLUMN)) continue;
+    const pair =
+      c.op === 'K' ? (JSON.parse(c.img) as Record<string, [string, string]>)[UID_COLUMN] : undefined;
+    const uid =
+      (pair ? decodeText(pair[1]) : c.uid) ??
+      (
+        db
+          .prepare(`SELECT x.${q(UID_COLUMN)} AS uid FROM ${q(def.table)} x WHERE ${keyWhere(def)}`)
+          .get(...keyValues(c.rk)) as { uid: string | null } | undefined
+      )?.uid;
+    if (!uid) continue;
+    const key = rowKey(c.tbl, uid);
+    const cols = out.get(key);
+    if (c.op !== 'U') out.set(key, null);
+    else if (cols !== null) {
+      out.set(key, new Set([...(cols ?? []), ...Object.keys(JSON.parse(c.img) as object)]));
+    }
+  }
+  return out;
 }
 
 /**

@@ -1014,7 +1014,7 @@ describe('a store moved through an unencrypted bundle keeps its unsent edits (T1
         cleoHome: join(dir, 'cleo'),
       });
       const c = await open('c', 'dev-a');
-      // The copy reconcile (rule 1 reads the inherited live captures).
+      // The copy reconcile (rule 1 seals the live captures one by one, T16418).
       mkdirSync(join(dir, 'scratch'), { recursive: true });
       const merged = getDualScopeNativeDb(
         await openDualScopeDbAtPath('project', join(dir, 'scratch', 'cleo.db'), undefined, {

@@ -25,6 +25,7 @@ import {
 } from '../store/dual-scope-db.js';
 import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { HELD_WARN_DAYS, type HoldsReport, holdsReport } from '../store/sync/held.js';
+import { type UnsentRebindRow, unsentRebindRows } from '../store/sync/reconcile.js';
 import { type RepairReport, repairSuspectTables } from '../store/sync/repair.js';
 import { UNDO_BUDGET_BYTES, type UndoBudget, undoBudget } from '../store/sync/sequencing.js';
 
@@ -41,6 +42,11 @@ export interface SyncRepairResult {
   readonly undo: UndoBudget;
   /** Who turned sync off on purpose, when and why (T16333); `null` when nobody did. */
   readonly syncDisabled: CloudSyncDisabled | null;
+  /**
+   * Rows an older CLEO's replica change would send again as if edited then, so
+   * they could beat a newer edit on another device (T16418). Not pushed yet.
+   */
+  readonly rebindAtRisk: readonly UnsentRebindRow[];
 }
 
 /**
@@ -80,6 +86,7 @@ export async function runSyncRepair(
         exceededAt: null,
       },
       syncDisabled: null,
+      rebindAtRisk: [],
     };
   }
   const { readSyncDisabled } = await import('../store/sync/disable.js');
@@ -87,6 +94,7 @@ export async function runSyncRepair(
   let holds: HoldsReport;
   let undo: UndoBudget;
   let syncDisabled: CloudSyncDisabled | null;
+  let rebindAtRisk: readonly UnsentRebindRow[];
   if (dryRun) {
     const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
     try {
@@ -94,6 +102,7 @@ export async function runSyncRepair(
       holds = holdsReport(snap.db, nowMs);
       undo = undoBudget(snap.db, options.undoBudgetBytes);
       syncDisabled = readSyncDisabled(snap.db);
+      rebindAtRisk = unsentRebindRows(snap.db);
     } finally {
       snap.close();
     }
@@ -103,6 +112,7 @@ export async function runSyncRepair(
     holds = holdsReport(db, nowMs);
     undo = undoBudget(db, options.undoBudgetBytes);
     syncDisabled = readSyncDisabled(db);
+    rebindAtRisk = unsentRebindRows(db);
   }
   return {
     dbPath,
@@ -112,6 +122,7 @@ export async function runSyncRepair(
     holds,
     undo,
     syncDisabled,
+    rebindAtRisk,
   };
 }
 

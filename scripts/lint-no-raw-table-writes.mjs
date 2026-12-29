@@ -391,8 +391,8 @@ export const EXEMPT = {
   'packages/core/src/store/sync/inherit.ts': {
     _sync_capture: { count: 1, reason: SEALER },
     _sync_txn: {
-      count: 3,
-      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), and the apply inherits a retired replica's unsequenced transactions (T15148)`,
+      count: 4,
+      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), the apply inherits a retired replica's unsequenced transactions (T15148), and the copy reconcile takes the unsent ones over (T16418)`,
     },
     _sync_segment: {
       count: 1,
@@ -488,9 +488,9 @@ export const EXEMPT = {
   'packages/core/src/store/sync/schema.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
   'packages/core/src/store/sync/repair.ts': {
     _sync_capture: {
-      count: 2,
+      count: 3,
       reason:
-        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) for the sealer to seal (§4.4, T12987)",
+        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) and their clocks (T16418) for the sealer to seal (§4.4, T12987)",
     },
     _sync_frame: {
       count: 1,

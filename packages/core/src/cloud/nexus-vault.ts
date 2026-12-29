@@ -2838,7 +2838,14 @@ async function reconcileOwedCopy(
   db: DatabaseSync,
 ): Promise<ReconcileCopyReport | null> {
   if (reconcileDue(db) === null) return null;
-  const { t } = session;
+  const { conn, key, t } = session;
+  // What waits to be sealed is sealed first, secret values included (T16418).
+  const { prepareSecretSeals, secretValuesKey } = await import('./secret-seal.js');
+  const secrets = await prepareSecretSeals(db, tableScopeOf(t), secretValuesKey(key.masterKey), {
+    warn: (w) => {
+      conn.warnings.push(w);
+    },
+  });
   return withMergedScratch(session, (scratch, mergedCursor, baseline) => {
     try {
       return reconcileCopy(db, scratch, {
@@ -2847,6 +2854,7 @@ async function reconcileOwedCopy(
         mergedCursor,
         baseline,
         adoptSecrets: t.scope === 'global',
+        secrets,
       });
     } catch (err) {
       if (!(err instanceof MergeKeyCollisionError)) throw err;

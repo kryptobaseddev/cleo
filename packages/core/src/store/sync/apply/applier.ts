@@ -65,6 +65,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CloudNumberReport, TableScope } from '@cleocode/contracts';
 import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { LEDGER_TXN_VERSION } from '@cleocode/contracts/ledger/version.js';
+import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { buildAcRowId } from '../../../tasks/ac-identity.js';
 import { yieldedDocSlug } from '../../row-identity.js';
 import {
@@ -2131,6 +2133,139 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
     }
   });
   return heldTxns;
+}
+
+/** This replica's unsent transactions, rewound ({@link rewindUnsent}). */
+export interface RewoundUnsent {
+  /**
+   * What the unsent transactions that were not rewound write of this row: the
+   * columns, null for the whole row (an insert or delete), undefined for none.
+   */
+  readonly keptFields: (table: string, uid: string) => ReadonlySet<string> | null | undefined;
+  /** Whether a rewound insert keeps its number: the row's key is taken, though no row holds it now. */
+  readonly keyTaken: (table: string, uid: string, row: Readonly<Record<string, unknown>>) => boolean;
+  /** The uid the stream still knows a locally re-keyed row by, else `uid` itself. */
+  readonly streamUid: (table: string, uid: string) => string;
+  /** Replay them, once the caller brought the rows to the merged state; `wrote` names the rows it changed. */
+  readonly replay: (wrote: readonly TouchedRow[]) => void;
+}
+
+/**
+ * Rewind this replica's unsent transactions, so the caller can bring the rows
+ * to the merged state under them (T16418). Each is then replayed as it was
+ * written, with its own clocks, actor and before-image: the store ends where
+ * every receiver will, and the echoes decide as after any pull.
+ *
+ * A transaction without row undo or on a row `o.stays` names is not rewound,
+ * and neither is any earlier one that meets its rows.
+ *
+ * @param db - The store, inside the apply frame.
+ * @param api - The frame's API.
+ * @param o - Scope, stream, this replica, the time, and the rows left as they are.
+ * @returns What the caller needs, and the replay it must run in the same frame.
+ * @task T16418
+ */
+export function rewindUnsent(
+  db: DatabaseSync,
+  api: ApplyApi,
+  o: {
+    readonly scope: TableScope;
+    readonly stream: string;
+    readonly replica: string;
+    readonly nowIso: string;
+    readonly stays: (table: string, uid: string) => boolean;
+  },
+): RewoundUnsent {
+  const defCache = new Map<string, CaptureTableDef | null>();
+  const defs = (table: string): CaptureTableDef | null => {
+    if (!defCache.has(table)) defCache.set(table, captureTableDef(db, o.scope, table) ?? null);
+    return defCache.get(table) ?? null;
+  };
+  const locals = hasTable(db, '_sync_sequenced')
+    ? followOwnRekeys(db, unsequencedLocalTxns(db))
+    : [];
+  const kept = new Set<string>();
+  const keptCols = new Map<string, Set<string> | null>();
+  const streamUids = new Map<string, string>();
+  const rewind: UnsequencedTxn[] = [];
+  for (const l of [...locals].reverse()) {
+    const rows = [...footprintOf(db, l.ops, defs).keys()];
+    const stays =
+      rows.some((k) => kept.has(k)) ||
+      l.ops.some((op, i) => o.stays(op.t, op.u) || !readRowUndo(db, l.txn, i));
+    if (stays) {
+      for (const k of rows) kept.add(k);
+      for (const op of l.ops) {
+        if (op.o === 'K') continue;
+        const k = rowKey(op.t, op.u);
+        const cols = keptCols.get(k);
+        if (op.o !== 'U') keptCols.set(k, null);
+        else if (cols !== null) {
+          keptCols.set(k, new Set([...(cols ?? []), ...Object.keys(op.a ?? {})]));
+        }
+      }
+    } else rewind.unshift(l);
+    // A re-key stands even when it is rewound.
+    if (stays || l.rekey) {
+      for (const op of l.ops) {
+        if (op.o !== 'K' || !op.nu || op.nu === op.u) continue;
+        const now = rowKey(op.t, op.nu);
+        streamUids.set(rowKey(op.t, op.u), streamUids.get(now) ?? op.nu);
+      }
+    }
+  }
+  const known = new Map(
+    [...streamUids].map(([was, now]) => {
+      const [table = '', uid = ''] = was.split('\u0000');
+      return [rowKey(table, now), uid] as const;
+    }),
+  );
+  const plan: RebasePlan = { rewind, replay: rewind, own: null, locals };
+  const c: OpContext = {
+    db,
+    api,
+    // A replay reads no more of the incoming transaction than the stream and the replica.
+    st: {
+      key: { stream: o.stream, seq: 0, txnIdx: 0 },
+      parts: [],
+      replicaId: o.replica,
+      replicaSeq: 0,
+      deviceId: '',
+      schemaVersion: SYNC_SCHEMA_VERSION,
+      status: 'staged',
+      txn: {
+        v: LEDGER_TXN_VERSION,
+        txn: `${o.replica}:0`,
+        hlc: encodeHlc(genesisHlc(o.replica)),
+        scope: o.scope,
+        project: null,
+        via: 'rebind',
+        kind: 'repair',
+        actor: null,
+        ops: [],
+        sig: '',
+      },
+    },
+    defs,
+    replica: o.replica,
+    nowIso: o.nowIso,
+  };
+  const rw = rewindTxns(c, plan);
+  return {
+    keptFields: (table, uid) => keptCols.get(rowKey(table, uid)),
+    keyTaken: (table, uid, row) => {
+      const col = foldKeyColumn(table);
+      const key = col ? row[col] : undefined;
+      const holder = typeof key === 'string' ? rw.claims.get(keyClaim(table, key)) : undefined;
+      return holder !== undefined && holder !== uid;
+    },
+    streamUid: (table, uid) => known.get(rowKey(table, uid)) ?? uid,
+    replay: (wrote) => {
+      // The echo of an unsent transaction on one of these rows is decided at its stream position.
+      recordForeignTouches(db, wrote, capturePosition(db));
+      replayTxns(c, plan, rw);
+    },
+  };
 }
 
 /** A page holds at most this many ops (§3.5 Rule 3), unless one transaction is larger. */
