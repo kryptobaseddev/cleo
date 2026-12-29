@@ -1535,6 +1535,8 @@ async function afterSessionEnd(
   );
   // T16589: in the foreground and before the snapshot, so the snapshot holds the goals.
   await attempt('goals not stored in full', async () => {
+    const { mayHaveGoals } = await import('../paths.js');
+    if (!mayHaveGoals(projectRoot)) return;
     const { copyGoalsNow } = await import('../goal/copy-stamp.js');
     const missing = await copyGoalsNow(projectRoot);
     if (missing) warnings.push(`goals not stored in full: ${missing}`);

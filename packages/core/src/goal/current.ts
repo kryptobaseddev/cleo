@@ -392,11 +392,11 @@ function goalLine(
 }
 
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
-function withStatements(goal: OpenGoal): GoalRunCopy {
+async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
   if (goal.files || goal.run.criteria.every(({ statement }) => statement)) return goal.run;
   const folder = join(goal.root, goal.dir);
   const run = readRun(folder);
-  const contract = contractOf(goal.root, goal.slug, run, (path) => {
+  const contract = await contractOf(goal.root, goal.slug, run, (path) => {
     const file = join(folder, path);
     return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
   });
@@ -487,7 +487,7 @@ export async function currentGoal(
   // Only the list has the full text of a goal the runtime does not know.
   const read = goal.inHarness ? 'cleo goal status --open' : 'cleo goal status';
   const { slug, runId } = goal;
-  const run = withStatements(goal);
+  const run = await withStatements(goal);
   // A state this CLEO does not know leaves the goal open, and the line names it.
   const status = isGone(goal)
     ? 'files-missing'

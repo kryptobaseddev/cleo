@@ -2603,8 +2603,7 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
 async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
   const { claudeSessionFolder } = await import('../paths.js');
   if (!existsSync(claudeSessionFolder(root))) return false;
-  const { storeMark } = await import('../goal/copy-stamp.js');
-  const { unreadGoals } = await import('../goal/harness-goal.js');
+  const { storeMark, unreadGoals } = await import('../goal/copy-stamp.js');
   return unreadGoals(root, storeMark(root)).length > 0;
 }
 
