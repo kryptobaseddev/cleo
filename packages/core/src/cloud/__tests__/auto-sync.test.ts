@@ -130,14 +130,42 @@ describe('autoCloudSync (T13468)', () => {
   });
 
   it('T15945 never counts a disabled, unattached or paused stream as successful or failed', async () => {
+    let now = new Date();
     for (const status of ['disabled', 'not-attached', 'paused'] as const) {
       const response = synced();
       for (const stream of response.streams) stream.status = status;
-      const { opts } = seams({ sync: async () => response });
+      const sync = vi.fn(async () => response);
+      const { opts } = seams({ now, sync });
       expect(await autoCloudSync(project, 'tick', opts)).toBe('skipped');
       expect(readAutoSyncState(home, streamId).lastOkAt).toBeUndefined();
       expect(autoSyncWarning(home, [streamId, 'global'])).toBeNull();
+      // The daemon ticks every minute: a skipped run waits for the interval too.
+      opts.now = new Date(now.getTime() + 60_000);
+      expect(await autoCloudSync(project, 'tick', opts)).toBe('throttled');
+      expect(sync).toHaveBeenCalledTimes(1);
+      now = new Date(now.getTime() + AUTO_SYNC_INTERVAL_MS);
     }
+  });
+
+  it('T15950 a skipped run uses its slot and keeps the last success and failure', async () => {
+    const start = new Date();
+    const response = synced();
+    response.streams[1]!.status = 'refused';
+    response.streams[1]!.refused = 'push refused';
+    const first = seams({ now: start, sync: async () => response }).opts;
+    expect(await autoCloudSync(project, 'tick', first)).toBe('failed');
+    const before = [readAutoSyncState(home, streamId), readAutoSyncState(home)];
+    const now = new Date(start.getTime() + AUTO_SYNC_INTERVAL_MS);
+    const signedOut = async () => {
+      throw Object.assign(new Error('sign in'), { code: 'E_NEXUS_NOT_SIGNED_IN' });
+    };
+    const { opts } = seams({ now, sync: signedOut });
+    expect(await autoCloudSync(project, 'tick', opts)).toBe('skipped');
+    const lastAttemptAt = now.toISOString();
+    expect([readAutoSyncState(home, streamId), readAutoSyncState(home)]).toEqual(
+      before.map((state) => ({ ...state, lastAttemptAt })),
+    );
+    expect(await autoCloudSync(project, 'tick', opts)).toBe('throttled');
   });
 
   it('T15950 never assigns legacy machine-wide evidence to a stream', async () => {

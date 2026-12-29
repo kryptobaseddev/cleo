@@ -11,8 +11,9 @@
  *     `cloud/auto-sync-command.ts`): a detached child, same interval.
  *
  * Best-effort and bounded: a store with no sync flag on, a signed-out
- * device or an unlinked project is a quiet skip; any other failure
- * (offline, refused) is recorded per stream in `<CLEO_HOME>/cache/auto-sync/`, which
+ * device, an unlinked project or a host without a network is a quiet skip,
+ * which waits for the next interval like any run; any other failure
+ * (refused, no answer from the server) is recorded per stream in `<CLEO_HOME>/cache/auto-sync/`, which
  * `cleo cloud status` reports as one {@link W_AUTO_SYNC_FAILED} warning.
  * Single-flight across processes under a lock, admitted by the governor as
  * `db-heavy` (skipped, not queued, under pressure). Never throws.
@@ -382,6 +383,13 @@ export async function autoCloudSync(
         });
         log.warn({ reason, scope, code }, 'automatic cloud sync failed');
       };
+      // A run that could not sync still uses its slot: the daemon polls every
+      // minute and this throttle is all that holds it back.
+      const skipped = (scope: CloudVaultScope): void =>
+        writeState(statePath(cleoHome, ids[scope], apiUrl), {
+          ...readAutoSyncState(cleoHome, ids[scope], apiUrl),
+          lastAttemptAt,
+        });
       // The sync itself, kept so the lock and admission outlive a timeout (T13500).
       let inFlight: Promise<CloudSyncResult> | undefined;
       try {
@@ -430,18 +438,19 @@ export async function autoCloudSync(
               lastError: null,
             });
             if (outcome !== 'failed') outcome = 'synced';
-          }
+          } else skipped(scope);
         }
         return outcome;
       } catch (err) {
         const code = errorCode(err);
-        if (
+        const offline =
           code === 'E_NEXUS_UNREACHABLE' &&
           err instanceof Error &&
-          err.cause === OFFLINE_BEFORE_SYNC
-        )
+          err.cause === OFFLINE_BEFORE_SYNC;
+        if (offline || QUIET_SKIP_CODES.has(code)) {
+          for (const scope of pending) skipped(scope);
           return 'skipped';
-        if (QUIET_SKIP_CODES.has(code)) return 'skipped';
+        }
         // T15192: a manual `cloud sync` holds the machine's sync lock.
         if (code === 'E_NEXUS_VAULT_STORE_BUSY') return 'busy';
         const message = err instanceof Error ? err.message : String(err);

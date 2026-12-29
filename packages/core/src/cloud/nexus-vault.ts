@@ -3592,11 +3592,15 @@ async function openConflictsOf(t: VaultTarget): Promise<number> {
   return hasTable(db, '_sync_conflict') ? conflictCounts(db, t.streamId).open : 0;
 }
 
+/** Transport codes of a host without a network: no route, or no name lookup. */
+const OFFLINE_CODES = new Set(['ENETUNREACH', 'ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN']);
+
 async function cloudSyncImpl(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
 ): Promise<CloudSyncResult> {
   // HTTP maps all transport failures to the same account error. Only mark
-  // offline when every preflight attempt was a GET with no network route.
+  // offline when every preflight attempt was a GET that found no network route
+  // or no address for the host, which is how a missing network usually shows.
   // A response, a possible write, or an ambiguous failure rules this out.
   const base = opts.fetch ?? globalThis.fetch;
   let offline: boolean | undefined;
@@ -3613,7 +3617,7 @@ async function cloudSyncImpl(
           cause instanceof Error &&
           !(cause instanceof AggregateError) &&
           'code' in cause &&
-          (cause.code === 'ENETUNREACH' || cause.code === 'ENETDOWN');
+          OFFLINE_CODES.has(String(cause.code));
       throw err;
     }
   };

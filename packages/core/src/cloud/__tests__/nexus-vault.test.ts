@@ -6173,7 +6173,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     process.env['CLEO_NEXUS_API_URL'] = API;
     await on(m, () => enableSyncPush(vopts(m)));
     const start = Date.now();
-    const run = (slot: number) => automatic(m, new Date(start + slot * AUTO_SYNC_INTERVAL_MS));
+    const at = (slot: number) => new Date(start + slot * AUTO_SYNC_INTERVAL_MS);
+    const run = (slot: number) => automatic(m, at(slot));
     expect(await run(0)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
     const before = readAutoSyncState(m.home, STREAM);
     expect(before.lastOkAt).toBeDefined();
@@ -6182,7 +6183,11 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const transport = vi.spyOn(fake, 'fetch').mockRejectedValue(network('ENETUNREACH'));
     expect(await run(1)).toEqual({ outcome: 'skipped', streams: [] });
     expect(transport).toHaveBeenCalled();
-    expect(readAutoSyncState(m.home, STREAM)).toEqual(before);
+    // The skipped run used its slot; nothing else about the stream changed.
+    expect(readAutoSyncState(m.home, STREAM)).toEqual({
+      ...before,
+      lastAttemptAt: at(1).toISOString(),
+    });
     expect(readAutoSyncState(m.home)).toEqual({});
     const status = await failure(on(m, () => getNexusCloudStatus(vopts(m))));
     if (!(status instanceof NexusCloudOfflineError)) throw status;
@@ -6206,9 +6211,15 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const failed = readAutoSyncState(m.home, STREAM);
     expect(failed.lastError?.code).toBe('E_NEXUS_UNREACHABLE');
     expect(failed.lastOkAt).toBe(before.lastOkAt);
-    transport.mockRejectedValue(network('ENETDOWN'));
-    expect((await run(6)).outcome).toBe('skipped');
-    expect(readAutoSyncState(m.home, STREAM)).toEqual(failed);
+    // Without a network the name lookup usually fails before any connection.
+    for (const [i, code] of ['ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN'].entries()) {
+      transport.mockRejectedValue(network(code));
+      expect((await run(6 + i)).outcome, code).toBe('skipped');
+      expect(readAutoSyncState(m.home, STREAM)).toEqual({
+        ...failed,
+        lastAttemptAt: at(6 + i).toISOString(),
+      });
+    }
   });
 
   it('T15950 pushes both linked projects on one home within one interval despite repeated commands in A', async () => {
