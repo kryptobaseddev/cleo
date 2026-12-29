@@ -1,0 +1,122 @@
+/** Typed lead evidence shared by the resume-lead suites (T16376). */
+import { expect, vi } from 'vitest';
+import { getNativeTasksDb } from '../../../store/sqlite.js';
+import { linkTaskPr } from '../../../tasks/pr-link.js';
+import { computeResumeBoard, readResumeLead } from '../../resume-board.js';
+import { ANCHOR_PROJECT, FUTURE, root } from './resume-board.js';
+
+export const head = '12ab'.repeat(10);
+export const saved = {
+  sourceTaskIds: ['T9001', 'T9002'],
+  prNumber: 430,
+  receiptId: 'Ref-0001',
+  revisionSha: head,
+  blockers: ['Review pending', 'Keep release on hold'],
+  savedNextAction: 'Check receipt  A.\nPreserve Δ.',
+};
+export const pr = { number: 430, head, receiptId: saved.receiptId };
+export const stamp = '2026-12-22 04:32:01 UTC: ';
+export const note = (id: string, ...entries: string[]) =>
+  getNativeTasksDb(root)!
+    .prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?')
+    .run(JSON.stringify(entries), id);
+export const continuation = (value: Partial<typeof saved> = {}) =>
+  note('T9001', stamp + JSON.stringify({ leadHandoff: { ...saved, ...value } }));
+export const queue = (...entries: object[]) =>
+  note('T9002', stamp + JSON.stringify({ openPRs: entries }));
+export const read = () => readResumeLead(root, false);
+export const refused = async () => {
+  const board = await read();
+  expect(board.handoff).toMatchObject({ success: false, error: { fix: expect.any(String) } });
+  expect(board.handoff).not.toHaveProperty('data');
+  expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  return board;
+};
+/** A verified handoff whose notes are partly withheld: shown, partial, never reusable (T15916). */
+export const shortened = async () => {
+  const board = await read();
+  expect(board).toMatchObject({
+    handoff: { success: true },
+    handoffState: 'partial',
+    recheckCursor: null,
+    leadTransfer: { authorized: false },
+  });
+  expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  return board;
+};
+
+export const liveMailbox = (age: number, authoritative = true, holder?: string) => ({
+  missing: false,
+  exitCode: 0,
+  stderr: '',
+  stdout: JSON.stringify({
+    key: ANCHOR_PROJECT,
+    state: 'live',
+    epoch: 3,
+    evidence: null,
+    head: { agent: 'lead', host: 'local', exp: FUTURE, kind: 'owner', authority: 'owner' },
+    liveness: {
+      state: 'active',
+      authoritative,
+      scope: 'native',
+      ...(holder ? { session: { session_id: holder } } : {}),
+      heartbeat_age_s: age,
+      stale_after_s: 600,
+    },
+  }),
+});
+
+export const previews = async (prs = false) => {
+  const { computeBriefing } = await import('../../briefing.js');
+  const board = await computeResumeBoard(root, {
+    mbx: false,
+    prs,
+    readMergeQueue: async () => ({ available: true, prs: [] }),
+  });
+  const briefing = await computeBriefing(root, { prs });
+  return [board.summary, briefing.resume].map(
+    (summary) => summary?.projectAnchors.continuation?.latestNote,
+  );
+};
+
+// Changed evidence labels the saved action. It never hides it (T15639).
+export const expectDrifted = async () => {
+  for (const latest of await previews()) {
+    expect(latest?.handoffState).toBe('drifted');
+    expect(latest?.text).toMatch(/^Drifted, verify before acting: (?:PR #430|task T9005)/);
+    expect(latest?.reportedBlockers).toEqual(saved.blockers);
+    expect(latest?.lead?.params).toEqual({ lead: true });
+    expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
+  }
+};
+export const link = (
+  taskId = 'T9002',
+  headSha: string | null = head,
+  ciState: 'success' | 'failure' = 'success',
+) =>
+  linkTaskPr(
+    root,
+    { taskId, prNumber: 430 },
+    { readPr: async () => ({ headSha, state: 'OPEN', ciState }) },
+  );
+export const save = async (checkpointPr = 430, notes = saved.savedNextAction) => {
+  const { updateTask } = await import('../../../tasks/update.js');
+  const result = await updateTask(
+    { taskId: 'T9001', notes, checkpointPr, checkpointBlockers: saved.blockers },
+    root,
+  );
+  // These saves are the verified lead's: drop the mark of a save without AgentMBX (T16164).
+  result.task.notes = result.task.notes?.map((text) =>
+    text.replace(/,"seat":"[a-z]+","unverified":true(?=\}$)/, ''),
+  );
+  note('T9001', ...(result.task.notes ?? []));
+  return result;
+};
+export const openHead = async (number: number) => {
+  const train = await import('../../../tasks/merge-train.js');
+  const nodes = [{ number, headRefOid: head }];
+  const pullRequests = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes };
+  vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+    JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } }),
+  );
+};
