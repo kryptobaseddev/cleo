@@ -43,11 +43,13 @@ async function main(secret, dir) {
       (name) => load(`cloud/${name}`),
     ),
   );
-  const [capture, flags, replicas, registries, sealer, synthetic] = await Promise.all(
-    ['capture', 'flags', 'replica', 'replica-registry', 'sealer', 'synthetic-store'].map((name) =>
-      load(`store/sync/${name}`),
-    ),
-  );
+  const [capture, conflicts, flags, clocks, replicas, registries, sealer, synthetic] =
+    await Promise.all(
+      [
+        ...['capture', 'conflicts', 'flags', 'hlc', 'replica', 'replica-registry', 'sealer'],
+        'synthetic-store',
+      ].map((name) => load(`store/sync/${name}`)),
+    );
   const stores = await load('store/dual-scope-db');
 
   // Lose the answer of the next page when asked to.
@@ -133,6 +135,20 @@ async function main(secret, dir) {
     ).run(ids.uuidv7());
   });
   write(() => db.exec("DELETE FROM tasks_tasks WHERE id IN ('T2', 'T3')"));
+  // An open conflict, as if a change of another device had lost.
+  const other = ids.uuidv7();
+  const { uid } = db.prepare("SELECT uid FROM tasks_tasks WHERE id = 'T6'").get();
+  const lost = { kind: 'concurrent-edit', table: 'tasks_tasks', uid, columns: ['title'] };
+  const opHlc = clocks.encodeHlc({ phys: Date.now(), ctr: 0, replica: other });
+  conflicts.recordConflicts(
+    db,
+    { stream: `project:${projectId}`, seq: 1, txnIdx: 0, opIdx: 0 },
+    [{ ...lost, resolution: 'incoming-dropped', opHlc }],
+    other,
+    new Date().toISOString(),
+    { title: 'made-up task 6' },
+    { title: 'made-up title that lost' },
+  );
   await api(4).request('POST', `/v1/projects/${projectId}/replicas`, any, { deviceId, replicaId });
 
   const run = (maxAttempts = 4) =>
@@ -155,13 +171,15 @@ async function main(secret, dir) {
   await matches('the first upload matches');
   write(() => db.exec("UPDATE tasks_tasks SET title = 'changed' WHERE id = 'T1'"));
   await matches('an upload of one change matches');
+  check(conflicts.resolveConflict(db, 1, new Date().toISOString()), 'the conflict is settled');
+  await matches('an upload of a settled conflict matches');
   write(() => db.exec("UPDATE tasks_tasks SET title = 'lost' WHERE id = 'T4'"));
   loseNextPage = true;
-  const lost = await run(1).then(
+  const failed = await run(1).then(
     () => false,
     () => true,
   );
-  check(lost && !loseNextPage, 'the answer to a page got lost');
+  check(failed && !loseNextPage, 'the answer to a page got lost');
   write(() => db.exec("UPDATE tasks_tasks SET title = 'after the loss' WHERE id = 'T5'"));
   await matches('the run after it matches');
   stores._resetDualScopeDbCache();

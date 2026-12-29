@@ -2713,7 +2713,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'session',
+        type: 'string',
+        required: false,
+        description: 'Session to read the context window of (default: the current one)',
+      },
+    ],
   },
   {
     // T549 Wave 5-A: JIT task context pull — bundles task + brain memories + handoff
@@ -2913,7 +2920,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the skill',
+      },
+    ],
   },
   {
     gateway: 'query',
@@ -2957,7 +2971,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the skill, or its folder at the command line',
+      },
+    ],
   },
   {
     gateway: 'query',
@@ -5095,6 +5116,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Verified AgentMBX mailbox for worker reports',
       },
       {
+        name: 'role',
+        type: 'string',
+        required: false,
+        description:
+          'T16374: start a persistent agent under this role name instead of a worker named after the task; leads and orchestrators only',
+      },
+      {
         name: 'baseRef',
         type: 'string',
         required: false,
@@ -6697,7 +6725,76 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'action',
+        type: 'string',
+        required: false,
+        description: 'Omit to create a backup; restore takes backupId, restore.file takes file',
+        enum: ['restore', 'restore.file'],
+      },
+      {
+        name: 'type',
+        type: 'string',
+        required: false,
+        description: 'Kind of the new backup, a plain name (default: snapshot)',
+      },
+      {
+        name: 'note',
+        type: 'string',
+        required: false,
+        description: 'Note to keep with the new backup',
+      },
+      {
+        name: 'backupId',
+        type: 'string',
+        required: false,
+        description: 'ID of the backup to restore',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Which backup to restore: of this project (default) or of the global store',
+        enum: ['project', 'global'],
+      },
+      {
+        name: 'force',
+        type: 'boolean',
+        required: false,
+        description: 'Restore over data that is already there',
+      },
+      {
+        name: 'confirmOwnerStore',
+        type: 'boolean',
+        required: false,
+        description: 'Allow a restore from a worktree to replace the store of the owning project',
+      },
+      {
+        name: 'file',
+        type: 'string',
+        required: false,
+        description: 'Backup file to restore (action restore.file)',
+      },
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Show what restore.file would do and write nothing',
+      },
+      {
+        name: 'destination',
+        type: 'string',
+        required: false,
+        description: 'Directory for the new backup, outside the rotation',
+      },
+      {
+        name: 'includeGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Also back up the global store',
+      },
+    ],
   },
   // admin.restore and admin.backup.restore removed — merged into admin.backup via action param (T5615)
   {
@@ -6767,7 +6864,27 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name to install the skill under',
+      },
+      {
+        name: 'source',
+        type: 'string',
+        required: false,
+        description:
+          'Where the skill comes from: library:NAME (default), owner/repo, a GitHub or GitLab URL, @author/name, or a local path at the command line',
+      },
+      {
+        name: 'isGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Install for every project (default) or for this one',
+      },
+    ],
   },
   {
     gateway: 'mutate',
@@ -6778,7 +6895,20 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the installed skill',
+      },
+      {
+        name: 'isGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Remove the global install (default) or that of this project',
+      },
+    ],
   },
   // skill.enable/disable removed — aliases for install/uninstall (T5615)
   // skill.configure removed — stub with no real behavior (T5615)

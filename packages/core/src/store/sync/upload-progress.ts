@@ -12,7 +12,9 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { SYNC_CATALOG } from './merge/sync-catalog.js';
 import { ReadableStepError, recordComparison } from './readable-stream.js';
+import { hasTable } from './schema.js';
 import type { SentBefore, UploadPage } from './upload-read.js';
 
 /** The handshake the progress belongs to. */
@@ -79,6 +81,11 @@ export function sentBefore(db: DatabaseSync, at: UploadAt): SentBefore {
   };
   return {
     pages: storedPages(db, at),
+    highest(stream, table) {
+      const sent = digest(stream, 'highest', table, '');
+      return sent ? Number(sent) : undefined;
+    },
+    cutoff: (stream, table) => digest(stream, 'cutoff', table, '') || undefined,
     row(stream, table, uid) {
       const sent = digest(stream, 'row', table, uid);
       if (sent === undefined) return undefined;
@@ -110,7 +117,7 @@ export function intendPage(
   sha256: string,
   page: UploadPage,
 ): void {
-  const { rows, conflicts } = page.items;
+  const { rows, conflicts, cutoffs, highest } = page.items;
   inOneStep(db, () => {
     recordComparison(db, streams, at.handshakeId, null);
     db.prepare(
@@ -124,6 +131,8 @@ export function intendPage(
     );
     const entry = (kind: string, tbl: string, key: string, digest: string) =>
       put.run(at.handshakeId, at.epoch, page.stream, kind, tbl, key, digest, n);
+    for (const [tbl, n] of Object.entries(highest)) entry('highest', tbl, '', String(n));
+    for (const { tbl, cutoffHlc } of cutoffs) entry('cutoff', tbl, '', cutoffHlc);
     rows.forEach((row, i) => {
       const digests = page.rowDigests[i];
       entry('row', row.tbl, row.uid, digests ? `${digests.rows}.${digests.merge}` : UNKNOWN);
@@ -182,27 +191,34 @@ export interface NamedFile {
 }
 
 /**
- * The files of uploaded rows that the server is not known to have.
+ * The files of uploaded rows that the server is not known to have, from every
+ * table whose rows name one. A file that two rows name goes up once.
  *
  * @param db - The store.
  * @param at - The handshake.
  * @returns The files, by hash.
  */
 export function filesToSend(db: DatabaseSync, at: UploadAt): NamedFile[] {
-  // The generated catalogue has no fact yet that says which column names a file.
-  return db
-    .prepare(
-      `SELECT DISTINCT i.stream, d.sha256
-         FROM _sync_readable_upload_item i JOIN docs_attachments d ON d.uid = i.key
-        WHERE i.handshake_id = ? AND i.epoch = ? AND i.kind = 'row' AND i.tbl = 'docs_attachments'
-          AND NOT EXISTS (
-            SELECT 1 FROM _sync_readable_upload_item f
-             WHERE f.handshake_id = i.handshake_id AND f.epoch = i.epoch AND f.stream = i.stream
-               AND f.kind = 'file' AND f.tbl = i.tbl AND f.key = d.sha256)
-        ORDER BY d.sha256`,
-    )
-    .all(at.handshakeId, at.epoch)
-    .map((f) => ({ stream: String(f.stream), sha256: String(f.sha256) }));
+  const files = new Map<string, NamedFile>();
+  for (const [table, facts] of Object.entries(SYNC_CATALOG.project)) {
+    if (facts.sync !== 'rows' || !facts.file || !hasTable(db, table)) continue;
+    const named = db
+      .prepare(
+        `SELECT DISTINCT i.stream, d."${facts.file.sha256}" AS sha256
+           FROM _sync_readable_upload_item i JOIN main."${table}" d ON d.uid = i.key
+          WHERE i.handshake_id = ? AND i.epoch = ? AND i.kind = 'row' AND i.tbl = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM _sync_readable_upload_item f
+               WHERE f.handshake_id = i.handshake_id AND f.epoch = i.epoch AND f.stream = i.stream
+                 AND f.kind = 'file' AND f.key = d."${facts.file.sha256}")`,
+      )
+      .all(at.handshakeId, at.epoch, table);
+    for (const f of named) {
+      const file = { stream: String(f.stream), sha256: String(f.sha256) };
+      files.set(`${file.stream} ${file.sha256}`, file);
+    }
+  }
+  return [...files.values()].sort((a, b) => (a.sha256 < b.sha256 ? -1 : 1));
 }
 
 /**
@@ -216,7 +232,7 @@ export function filesStored(db: DatabaseSync, at: UploadAt, files: readonly Name
   inOneStep(db, () => {
     const put = db.prepare(
       `INSERT INTO _sync_readable_upload_item (handshake_id, epoch, stream, kind, tbl, key, digest)
-       VALUES (?, ?, ?, 'file', 'docs_attachments', ?, ?) ON CONFLICT DO NOTHING`,
+       VALUES (?, ?, ?, 'file', '', ?, ?) ON CONFLICT DO NOTHING`,
     );
     for (const { stream, sha256 } of files)
       put.run(at.handshakeId, at.epoch, stream, sha256, sha256);

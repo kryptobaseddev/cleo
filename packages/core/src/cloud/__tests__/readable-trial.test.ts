@@ -20,6 +20,7 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../store/dual-scope-db.js';
+import { rememberPruneCutoff } from '../../store/gone-rows.js';
 import {
   ROW_IDENTITY_META_TABLE,
   ROW_IDENTITY_RECIPE,
@@ -30,7 +31,10 @@ import {
   openCaptureFrame,
   setCaptureEnabled,
 } from '../../store/sync/capture.js';
+import { recordConflicts, resolveConflict } from '../../store/sync/conflicts.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
+import { encodeHlc } from '../../store/sync/hlc.js';
+import { SYNC_CATALOG } from '../../store/sync/merge/sync-catalog.js';
 import { readReadableStreams } from '../../store/sync/readable-stream.js';
 import { ensureProjectReplica, type SyncOpenOptions } from '../../store/sync/replica.js';
 import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
@@ -52,8 +56,15 @@ const FILES = 'https://files.test/';
 
 const sha = (text: string | Uint8Array): string => createHash('sha256').update(text).digest('hex');
 const DOC = 'the text of a document';
+/** The column of a table that names a file, as the server reads it from the catalogue. */
+const fileColumns = new Map(
+  Object.entries(SYNC_CATALOG.project).flatMap(([table, facts]) =>
+    facts.sync === 'rows' && facts.file ? [[table, facts.file.sha256] as const] : [],
+  ),
+);
 
 type Row = UploadPageItems['rows'][number];
+type Conflict = UploadPageItems['conflicts'][number];
 type Body = {
   sha256: string;
   stream: string;
@@ -76,6 +87,10 @@ class StandIn {
   alwaysUsed = false;
   pages = new Map<number, string>();
   rows = new Map<string, Row & { stream: string }>();
+  /** The open ones. */
+  conflicts = new Map<string, Conflict & { stream: string }>();
+  /** By stream and table, the latest one. */
+  cutoffs = new Map<string, string>();
   files = new Map<string, Uint8Array>();
 
   readonly fetch: FetchLike = async (input, init) => {
@@ -102,6 +117,8 @@ class StandIn {
     this.running = null;
     this.pages.clear();
     this.rows.clear();
+    this.conflicts.clear();
+    this.cutoffs.clear();
     this.files.clear();
   }
 
@@ -139,6 +156,15 @@ class StandIn {
       this.pages.set(n, body.sha256);
       for (const row of had === undefined ? body.items.rows : [])
         this.rows.set(`${body.stream} ${row.tbl} ${row.uid}`, { stream: body.stream, ...row });
+      for (const { tbl, cutoffHlc } of body.items.cutoffs) {
+        const key = `${body.stream} ${tbl}`;
+        if (cutoffHlc > (this.cutoffs.get(key) ?? '')) this.cutoffs.set(key, cutoffHlc);
+      }
+      for (const c of had === undefined ? body.items.conflicts : []) {
+        const key = `${body.stream} ${c.conflictId}`;
+        if (c.resolved) this.conflicts.delete(key);
+        else this.conflicts.set(key, { stream: body.stream, ...c });
+      }
       return ok({ ...alive, duplicate: had !== undefined });
     }
     if (path === '/files') {
@@ -169,7 +195,23 @@ class StandIn {
     const missingFiles: object[] = [];
     const list = (rows: readonly Row[], text: (r: Row) => string) =>
       sha(checksumText(rows.map((r) => ({ key: r.uid, value: sha(text(r)) }))));
-    for (const [stream, { tables }] of Object.entries(report.streams)) {
+    for (const [stream, { tables, conflicts, cutoffs }] of Object.entries(report.streams)) {
+      const open = [...this.conflicts.values()]
+        .filter((c) => c.stream === stream)
+        .map(({ conflictId: key, type, tbl, uid, values }) => ({
+          key,
+          value: sha(canonicalJson({ type, tbl, uid, values })),
+        }));
+      const pruned = [...this.cutoffs]
+        .filter(([key]) => key.startsWith(`${stream} `))
+        .map(([key, value]) => ({ key: key.slice(stream.length + 1), value }));
+      if (cutoffs.count !== pruned.length || cutoffs.rows !== sha(checksumText(pruned)))
+        differences.push({ stream, table: 'cutoffs', what: ['rows'] });
+      const wrong = [
+        ...(conflicts.count === open.length ? [] : ['count']),
+        ...(conflicts.rows === sha(checksumText(open)) ? [] : ['rows']),
+      ];
+      if (wrong.length > 0) differences.push({ stream, table: 'conflicts', what: wrong });
       const here = [...this.rows.values()].filter((r) => r.stream === stream);
       for (const table of new Set([...Object.keys(tables), ...here.map((r) => r.tbl)])) {
         const all = here.filter((r) => r.tbl === table);
@@ -181,7 +223,10 @@ class StandIn {
         ];
         if (what.length > 0) differences.push({ stream, table, what });
         const lacks = live
-          .flatMap((r) => (table === 'docs_attachments' ? [String(r.data.sha256)] : []))
+          .flatMap((r) => {
+            const column = fileColumns.get(table);
+            return column ? [String(r.data[column])] : [];
+          })
           .filter((name) => !this.files.has(name));
         if (lacks.length > 0)
           missingFiles.push({ stream, table, count: lacks.length, sha256: lacks });
@@ -250,14 +295,14 @@ function write(sql: string): void {
 const task = (n: number): string =>
   `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
    VALUES ('T${n}', 'title ${n}', 'task', 'pending', 'medium', 'u${n}', 'fp-u${n}');`;
-const blob = (): string => join(dir, 'a', '.cleo', 'blobs', 'blobs', sha(DOC));
+const blob = (text = DOC): string => join(dir, 'a', '.cleo', 'blobs', 'blobs', sha(text));
 
-function putBlob(): void {
-  mkdirSync(join(blob(), '..'), { recursive: true });
-  writeFileSync(blob(), DOC);
+function putBlob(text = DOC): void {
+  mkdirSync(join(blob(text), '..'), { recursive: true });
+  writeFileSync(blob(text), text);
 }
 
-/** Two tasks, one of them deleted, a private note, and a document with its file. */
+/** Two tasks, one of them deleted, a private note, a document with its file, and an open conflict. */
 function fill(): void {
   write(
     `${task(1)}${task(2)}
@@ -267,6 +312,25 @@ function fill(): void {
      VALUES ('att_1', '${sha(DOC)}', '{"kind":"blob"}', 'uid-doc');`,
   );
   write("DELETE FROM tasks_tasks WHERE id = 'T2'");
+  const other = '0192ffff-7f00-7000-8000-0000000000bb';
+  recordConflicts(
+    db,
+    { stream: SHARED, seq: 1, txnIdx: 0, opIdx: 0 },
+    [
+      {
+        kind: 'concurrent-edit',
+        table: 'tasks_tasks',
+        uid: 'u1',
+        columns: ['title'],
+        resolution: 'incoming-dropped',
+        opHlc: encodeHlc({ phys: 1, ctr: 0, replica: other }),
+      },
+    ],
+    other,
+    '2026-12-29T12:00:00.000Z',
+    { title: 'title 1' },
+    { title: 'theirs' },
+  );
   putBlob();
 }
 
@@ -358,6 +422,9 @@ describe('a trial', () => {
     expect(Buffer.from(server.files.get(sha(DOC)) ?? []).toString()).toBe(DOC);
     expect(server.rows.get(`${SHARED} tasks_tasks u2`)?.deleted).toBe(true);
     expect(server.rows.has(`${PERSONAL} brain_attention uid-n1`)).toBe(true);
+    expect([...server.conflicts.values()]).toMatchObject([
+      { ...{ stream: SHARED, tbl: 'tasks_tasks', uid: 'u1' }, values: { columns: ['title'] } },
+    ]);
     expect(everythingElse()).toBe(before);
     for (const s of readReadableStreams(db))
       expect(s).toMatchObject({ state: 'trial', comparison: { status: 'verified' } });
@@ -381,12 +448,60 @@ describe('a trial', () => {
     expect(server.rows.size).toBe(rows.size);
   });
 
+  const pagesSent = (): number => server.calls.filter((call) => call.includes('/pages/')).length;
+
   it('stops at its limit of readings, and the next run goes on', async () => {
-    // One page at a time never gets past the first one, which every reading brings.
-    const limits = { pagesPerReading: 1, readingsPerRun: 3 };
+    const limits = { pagesPerReading: 1, readingsPerRun: 1 };
     await expect(trial({ limits })).rejects.toThrow(/this run sent its limit/);
-    expect(server.calls.filter((call) => call.startsWith('PUT'))).toHaveLength(3);
+    expect(pagesSent()).toBe(1);
+    // The first page, with its highest numbers, is not brought again.
+    expect((await trial({ limits })).comparison.status).toBe('verified');
+    expect(pagesSent()).toBe(2);
+  });
+
+  it('sends no page when nothing changed', async () => {
+    await trial();
+    server.calls = [];
     expect((await trial()).comparison.status).toBe('verified');
+    expect(pagesSent()).toBe(0);
+  });
+
+  it('sends a prune cutoff once (T16505)', async () => {
+    const cutoffHlc = encodeHlc({ phys: 1, ctr: 0, replica: PROJECT });
+    rememberPruneCutoff(db, { tbl: 'brain_weight_history', cutoffHlc });
+    expect((await trial()).comparison.status).toBe('verified');
+    expect([...server.cutoffs]).toEqual([[`${PERSONAL} brain_weight_history`, cutoffHlc]]);
+    server.calls = [];
+    expect((await trial()).comparison.status).toBe('verified');
+    expect(pagesSent()).toBe(0);
+  });
+
+  it('compares the open conflicts, and tells the server of a settled one', async () => {
+    await trial();
+    server.conflicts.clear();
+    expect((await trial()).comparison.differences).toEqual([
+      { stream: SHARED, table: 'conflicts', what: 'count, rows' },
+    ]);
+    expect((await trial()).comparison.status).toBe('verified');
+    expect(server.conflicts.size).toBe(1);
+    resolveConflict(db, 1, '2026-12-29T13:00:00.000Z');
+    expect((await trial()).comparison.status).toBe('verified');
+    expect(server.conflicts.size).toBe(0);
+  });
+
+  it('sends the file of a document version, and one that two rows name once', async () => {
+    const text = 'the text of an older version';
+    const version = (id: string, n: number, hash: string): string =>
+      `INSERT INTO conduit_attachment_versions (id, version_number, author_agent_id, storage_key,
+         content_hash, original_size, compressed_size, tokens, uid, birth_fp)
+       VALUES ('${id}', ${n}, 'agent-a', 'sha256:${hash}', '${hash}', 3, 3, 1, 'uid-${id}', 'fp-${id}');`;
+    write(version('v1', 1, sha(text)) + version('v2', 2, sha(DOC)));
+    putBlob(text);
+    const { comparison, files } = await trial();
+    expect(comparison).toMatchObject({ status: 'verified', missingFiles: [] });
+    expect(files).toEqual([]);
+    expect([...server.files.keys()].sort()).toEqual([sha(DOC), sha(text)].sort());
+    expect(server.calls.filter((call) => call.includes(FILES))).toHaveLength(2);
   });
 
   it('gives up when the server calls every page number used', async () => {

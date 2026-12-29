@@ -110,6 +110,8 @@ export const orcaLaunchSchema = z.object({
   leadMailbox: identifier.nullable(),
   /** The worker's own AgentMBX mailbox, when the spawn named one (T16364). */
   mailbox: identifier.optional(),
+  /** Persistent role the agent was started as; absent for a worker of one task (T16374). */
+  persistentRole: identifier.optional(),
   model: identifier.optional(),
   effort: identifier.optional(),
   accountId: identifier.optional(),

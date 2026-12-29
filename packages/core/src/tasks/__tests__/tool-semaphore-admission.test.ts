@@ -111,6 +111,8 @@ describe('one ledger for evidence runs and governor classes (T13133)', () => {
       if (!job.deferred) await job.release();
       if (!job2.deferred) await job2.release();
     }
+    // A release slower than its 250 ms bound finishes in a background retry, 1 s later or more.
+    await vi.waitFor(() => expect(readLedger()).toEqual([]), { timeout: 10_000, interval: 5 });
     const release = await acquireGlobalSlot('test', { ...MACHINE, timeoutMs: 1_000 });
     const release2 = await acquireGlobalSlot('build', { ...MACHINE, timeoutMs: 1_000 });
     const blocked = await governor.acquire('scoped-build', {

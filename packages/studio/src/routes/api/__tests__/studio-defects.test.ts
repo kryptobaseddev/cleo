@@ -60,6 +60,10 @@ import { GET as getCrossSearch } from '../search/+server.js';
 import { resolveGatewayBaseUrl } from '../tasks/_dispatch.js';
 import { GET as getTasksEvents } from '../tasks/events/+server.js';
 
+// Sign-in and Host check have their own tests (T16144, access.test.ts).
+vi.mock('$app/environment', () => ({ dev: false }));
+vi.mock('$lib/server/access.js', () => ({ guardAccess: () => undefined }));
+
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../..');
 
 interface FixtureEnv {
