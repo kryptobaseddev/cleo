@@ -9,8 +9,12 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readInjectionSection } from '@cleocode/core/injection';
+import { drainWarnings } from '@cleocode/core/output';
+import * as scaffold from '@cleocode/core/scaffold';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveFieldContext, setFieldContext } from '../../field-context.js';
 
 const outputs = vi.hoisted((): unknown[] => []);
 
@@ -34,10 +38,14 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
     root = mkdtempSync(join(tmpdir(), 'cleo-briefing-inject-'));
     mkdirSync(join(root, '.cleo'), { recursive: true });
     vi.stubEnv('CLEO_ROOT', root);
+    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    setFieldContext(resolveFieldContext({}));
+    process.exitCode = undefined;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -46,6 +54,7 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
       rawArgs: ['inject', '--section', 'lastSession', '--scope', 'global'],
     });
     expect(outputs).toHaveLength(1);
+    expect(outputs[0]).not.toHaveProperty('reference');
     expect(outputs[0]).toMatchObject({
       section: 'lastSession',
       truncated: false,
@@ -59,6 +68,7 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
       rawArgs: ['inject', '--section', 'projectHandoff', '--full'],
     });
     expect(outputs).toHaveLength(1);
+    expect(outputs[0]).not.toHaveProperty('reference');
     expect(outputs[0]).toMatchObject({
       section: 'projectHandoff',
       content: null,
@@ -77,6 +87,78 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
     await runCommand(briefingCommand, { rawArgs: ['inject', '--section', 'house-rules'] });
     expect(outputs).toEqual([
       { section: 'house-rules', source: reference, content: 'project body' },
+    ]);
+  });
+
+  it.each([
+    { format: 'markdown', field: undefined, reason: 'SOURCE_MISSING' },
+    { format: 'markdown', field: '/data/content', reason: 'SOURCE_UNREADABLE' },
+    { format: 'adapter:compact-json', field: undefined, reason: 'SECTION_EMPTY' },
+  ])('reports $reason without returning private instructions ($format, $field)', async ({
+    format,
+    field,
+    reason,
+  }) => {
+    vi.spyOn(scaffold, 'getPackageRoot').mockReturnValue(root);
+    vi.stubEnv('CLEO_HOME', join(root, 'home'));
+    const template = join(root, 'templates', 'CLEO-REFERENCE.md');
+    mkdirSync(join(root, 'templates'));
+    if (reason === 'SOURCE_UNREADABLE') mkdirSync(template);
+    if (reason === 'SECTION_EMPTY') {
+      writeFileSync(
+        template,
+        '<!-- CLEO-INJECTION:section=nexus -->\n \n<!-- /CLEO-INJECTION:section=nexus -->\n',
+      );
+    }
+    writeFileSync(
+      join(root, 'AGENTS-REFERENCE.md'),
+      '<!-- CLEO-INJECTION:section=nexus -->\nprivate body\n<!-- /CLEO-INJECTION:section=nexus -->\n',
+    );
+    setFieldContext(resolveFieldContext({ field }));
+    drainWarnings();
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await runCommand(briefingCommand, {
+      rawArgs: ['inject', '--section', 'nexus', '--format', format],
+    });
+    expect(process.exitCode).toBe(1);
+    expect(outputs).toEqual([]);
+    const text = stdout.mock.calls.map(([chunk]) => String(chunk)).join('');
+    expect(text).not.toContain('private body');
+    expect(JSON.parse(text)).toMatchObject({
+      success: false,
+      error: {
+        codeName: 'E_VALIDATION',
+        message: expect.stringContaining(reason),
+        fix: expect.stringContaining('CLEO-REFERENCE.md'),
+      },
+      meta: { operation: 'briefing.inject', warnings: [{ code: 'W_TEMPLATE_INJECT_FAILED' }] },
+    });
+  });
+
+  it('keeps the canonical adapter content and reports the actual reference route', async () => {
+    const section = 'task-creation';
+    vi.stubEnv('CLEO_AKB_REFERENCE', '0');
+    const { source, content } = readInjectionSection(section);
+    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
+    const { reference } = readInjectionSection(section);
+    expect(reference).toBeDefined();
+    drainWarnings();
+    await runCommand(briefingCommand, {
+      rawArgs: ['inject', '--section', section, '--format', 'adapter:compact-json'],
+    });
+    const warnings = drainWarnings();
+    if (reference?.via === 'canonical') {
+      expect(warnings).toContainEqual(
+        expect.objectContaining({
+          code: 'W_AKB_REFERENCE_FALLBACK',
+          context: { reason: reference.reason },
+        }),
+      );
+    } else {
+      expect(warnings).toBeUndefined();
+    }
+    expect(outputs).toEqual([
+      { section, source, content: JSON.stringify({ section, content }), reference },
     ]);
   });
 });

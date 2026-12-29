@@ -21,7 +21,11 @@
  *    (`queueRetireTxn`), naming the successor and the last replicaSeq the
  *    server holds of the old replica; a replica that never landed a segment
  *    pins nothing and retires with no journal transaction;
- * 6. `sync.undo_budget_exceeded` is cleared. Only this clears it.
+ * 6. `sync.undo_budget_exceeded` is cleared.
+ *
+ * A pull to head that drained the undo below the warning level needs none of
+ * this: the key is cleared and the store keeps its replica (T15958). Nothing
+ * else clears it.
  *
  * The server half (attach the new replica to this device, sign the E31
  * retirement, update the link) needs the network, so the transaction also
@@ -50,6 +54,8 @@ import {
   FOREIGN_TOUCH_COUNT_KEY,
   FOREIGN_TOUCH_INCOMPLETE_KEY,
   UNDO_BUDGET_EXCEEDED_KEY,
+  UNDO_BUDGET_WARN_RATIO,
+  undoBudget,
 } from './sequencing.js';
 
 /**
@@ -80,6 +86,8 @@ export interface RebindAtHeadOptions extends SyncOpenOptions {
   readonly stream: string;
   /** The pull cursor at head: the server's last replicaSeq per replica. */
   readonly cursor: StreamCursor;
+  /** The undo budget in bytes; defaults to `UNDO_BUDGET_BYTES`. */
+  readonly undoBudgetBytes?: number;
 }
 
 /** What {@link rebindAtHead} did. */
@@ -149,13 +157,19 @@ export function clearPendingRebind(db: DatabaseSync, to: string): void {
  *
  * @param db - The store.
  * @param o - The open options of the canonical store, the stream and the pull cursor.
- * @returns What was done, or null when no rebind is due.
+ * @returns What was done, or null when no rebind is due or the pull drained the undo.
  * @throws {Error} When the store has no active replica.
  */
 export function rebindAtHead(db: DatabaseSync, o: RebindAtHeadOptions): RebindAtHeadReport | null {
   if (!undoBudgetRebindDue(db)) return null;
   const now = o.now?.() ?? new Date();
   const nowIso = now.toISOString();
+
+  const undo = undoBudget(db, o.undoBudgetBytes);
+  if (undo.bytes < undo.budget * UNDO_BUDGET_WARN_RATIO) {
+    clearUndoBudgetExceeded(db);
+    return null;
+  }
 
   // 1. What the server holds of the old replica is pushed, whatever the
   //    local state says (an upload whose answer was lost): never inherited.
@@ -214,7 +228,7 @@ export function rebindAtHead(db: DatabaseSync, o: RebindAtHeadOptions): RebindAt
       retireTxn,
       at: nowIso,
     };
-    tx.prepare('DELETE FROM _sync_meta WHERE key = ?').run(UNDO_BUDGET_EXCEEDED_KEY);
+    clearUndoBudgetExceeded(tx);
     writePendingRebind(tx, pending);
     return { undoDropped, reconcile, pending };
   });
@@ -226,6 +240,10 @@ export function rebindAtHead(db: DatabaseSync, o: RebindAtHeadOptions): RebindAt
     undoDropped: out.result.undoDropped,
     reconcile: out.result.reconcile,
   };
+}
+
+function clearUndoBudgetExceeded(db: DatabaseSync): void {
+  db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(UNDO_BUDGET_EXCEEDED_KEY);
 }
 
 /** Record the server half of a committed rebind, in the caller's transaction. */

@@ -15,16 +15,21 @@
  */
 import { hash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { HOLD_CHECK_BRIEF } from '../dispatch/mvi-projection.js';
 import { subtreeWithClause } from '../tasks/hierarchy.js';
 import { holdExcerpts, isSessionHold, splitNote } from './handoff.js';
-import { isHandoffValue, noteValue, parseLeadCheckpointValue } from './handoff-note.js';
+import {
+  isHandoffValue,
+  isUnverifiedValue,
+  noteValue,
+  parseLeadCheckpointValue,
+} from './handoff-note.js';
 import { isoOf } from './resume-intent.js';
 
+export { HOLD_CHECK_BRIEF };
+
 /** The line that stands with every unretired hold the saved action does not name. */
-export const HOLD_CHECK =
-  'Not retired. Check that none covers this action. All: cleo session directive list';
-/** {@link HOLD_CHECK} where bytes are short, after the count. */
-export const HOLD_CHECK_BRIEF = 'open: cleo session directive list';
+export const HOLD_CHECK = `Not retired. Check all pages before acting. ${HOLD_CHECK_BRIEF}`;
 
 /** A STOP or HOLD in one stored task note. */
 export interface TaskHold {
@@ -44,6 +49,10 @@ export interface TaskHold {
   key?: string;
   /** The verified lead's last checkpoint that repeats it. The hold keeps its own note and author. */
   keptBy?: number;
+  /** An unverified save carries it, so a reader is told whose it is (T16164). */
+  unverified?: true;
+  /** Who saved an unverified one. Filled in by the reader that shows it. */
+  author?: string;
 }
 
 /** A text a view prints, and the task note it prints when it is one. */
@@ -87,11 +96,6 @@ export function unshownHolds(
   return count;
 }
 
-/** The one warning resume, briefing and board put beside a saved action (T15916). */
-export function holdsWarning(count: number, read: string): string {
-  return `${count} STOP or HOLD did not fit. Run ${read} before acting.`;
-}
-
 /** Who or what retired a hold, when and why. */
 export interface HoldRetirement {
   at: string | null;
@@ -115,7 +119,7 @@ export interface TaskHoldHistory {
   standing: TaskHold[];
   /** In the order they were retired. */
   retired: RetiredTaskHold[];
-  /** The last checkpoint a verified lead saved, or the last withdrawal, and the time of the one before. */
+  /** The last checkpoint a verified lead saved, or its last withdrawal, and the time of the one before. */
   leadAct?: { noteNumber: number; at: string | null; previousAt?: string | null };
   /** The list is not one, or some entries are not text, so what they said is unknown. */
   unreadable: boolean;
@@ -207,7 +211,7 @@ export function replayTaskHolds(
       settle((retirement) => retiredBefore(retirement, at));
       // Only the verified lead's own save retires (T15649 marks every other one). It keeps a hold
       // by giving the whole instruction as a hold, never by mentioning it.
-      if (!('unverified' in typed && typed.unverified === true)) {
+      if (!isUnverifiedValue(typed)) {
         leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
         const given = new Set(fields.flatMap(instructions));
         const before = standing;
@@ -227,7 +231,14 @@ export function replayTaskHolds(
         const added = instructions(text);
         if (added.every((hold) => stands.has(hold))) continue;
         for (const hold of added) stands.add(hold);
-        standing.push({ taskId, noteNumber, at, text, digest });
+        standing.push({
+          taskId,
+          noteNumber,
+          at,
+          text,
+          digest,
+          ...(isUnverifiedValue(typed) && { unverified: true as const }),
+        });
       }
       continue;
     }
@@ -235,7 +246,8 @@ export function replayTaskHolds(
     const digest = noteDigest(taskId, note);
     if (typed?.leadHandoff === null) {
       // `--retire-handoff` withdraws what the checkpoint itself said, never a plain note.
-      leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
+      if (!isUnverifiedValue(typed))
+        leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
       const withdrawn = standing.filter((hold) => !hold.key);
       standing = standing.filter((hold) => hold.key);
       const reason = 'Its checkpoint was withdrawn with --retire-handoff';

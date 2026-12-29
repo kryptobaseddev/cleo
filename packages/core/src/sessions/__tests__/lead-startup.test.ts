@@ -57,6 +57,43 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('keeps project goal progress and refuses inconsistent proof without losing the holds', async () => {
+    const goal = {
+      goal: 'release',
+      status: 'budget_limited',
+      runId: 'project-run',
+      proven: 1,
+      total: 2,
+      counts: { pass: 1, fail: 1 },
+      byCriterion: { C1: 'pass', C2: 'fail' },
+      updatedAt: 12,
+      next: { id: 'C2', status: 'fail' },
+      read: 'cleo goal status',
+    };
+    const read = (value: object) =>
+      createLeadStartup(async () => ok({ ...full, goal: value }))(project);
+    expect((await read(goal)).board?.goal).toEqual(goal);
+    const marker = { status: 'withheld', read: 'cleo goal status' };
+    const crowded = await read(marker);
+    expect(crowded.board?.goal).toEqual(marker);
+    expect(crowded.incomplete).toContain('goal');
+    expect(crowded.board?.roots).toEqual(full.roots);
+    expect((await read({ status: 'none' })).incomplete).not.toContain('goal');
+    for (const bad of [
+      { ...goal, total: 1 },
+      { ...goal, byCriterion: { C1: 'pass' } },
+      { ...goal, byCriterion: { C1: 'fail', C2: 'pass' } },
+      { ...goal, byCriterion: { C1: 'fail', C2: 'fail' } },
+      { ...goal, read: 'run' },
+      { ...goal, runId: 'x'.repeat(400) },
+    ]) {
+      const result = await read(bad);
+      expect(result.board?.goal).toEqual({ status: 'unknown', read: 'cleo goal status' });
+      expect(result.incomplete).toContain('goal');
+      expect(result.board?.roots).toEqual(full.roots);
+      expect(result.transferAuthorized).toBe(false);
+    }
+  });
   it('T15865 retains only an exact first-page command while flagging missing revisions', async () => {
     const command = 'cleo session board --lead --cursor heads.0.' + 'a'.repeat(43);
     for (const headsRead of [command, command + ' extra']) {
@@ -145,6 +182,37 @@ describe('lead startup host', () => {
     pendingQuestions.read = 'cleo ask show D123 && private';
     const refused = await read();
     expect(refused.incomplete).toContain('owner questions');
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
+
+  it('T16089 keeps what changed since the save but never an arbitrary command', async () => {
+    const row = { id: 'D2', supersededBy: 'D3', read: 'cleo memory decision-get D3' };
+    const changedSinceSave = { count: 1, items: [row] };
+    const read = () => createLeadStartup(async () => ok({ ...full, changedSinceSave }))(project);
+    expect((await read()).board).toMatchObject({ changedSinceSave });
+    row.read = 'cleo memory decision-get D3 && private';
+    const refused = await read();
+    expect(refused.incomplete).toContain('decision changes');
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
+
+  it('T16164 keeps the saves named beside the handoff but never an arbitrary command', async () => {
+    const named = (n: number) => ({
+      author: 'lead (ses_1)',
+      at: '2026-12-28T00:25:35.000Z',
+      text: 'Merge #81',
+      read: `cleo show T1 --recent-notes 1 --before-note ${n} --field /data/task/notePage`,
+    });
+    const labels = {
+      unverified: true,
+      lastVerified: { ...named(1), blockers: 15, firstBlockers: ['B01'] },
+      unverifiedSave: named(3),
+    };
+    const read = () => createLeadStartup(async () => ok({ ...full, ...labels }))(project);
+    expect((await read()).board).toMatchObject(labels);
+    labels.unverifiedSave.read += ' && private';
+    const refused = await read();
+    expect(refused.board).toMatchObject({ lastVerified: labels.lastVerified, roots: full.roots });
     expect(JSON.stringify(refused)).not.toContain('private');
   });
 

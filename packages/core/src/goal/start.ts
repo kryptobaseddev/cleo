@@ -7,11 +7,9 @@ import {
   existsSync,
   mkdirSync,
   openSync,
-  readFileSync,
   realpathSync,
-  statSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   EngineResult,
@@ -26,28 +24,64 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_SLUG_REGEX } from '@cleocode/contracts/goal-contract-schema.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { z } from 'zod';
-import { isWithin } from '../nexus/stored-roots.js';
 import { safeParseJson } from '../store/parsers.js';
+import { readDraft } from './draft-paths.js';
 import { resolveGoalStartBin } from './runtime.js';
-import type { GoalStartDecision } from './start-authority.js';
+import type { GoalRequestRoute, GoalStartDecision } from './start-authority.js';
 import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
+
+/** The tasks a goal links; none when its draft cannot be read. */
+async function linkedTasks(root: string, slug: string): Promise<string[]> {
+  try {
+    const { contract } = await import('./api.js');
+    const parsed = contract.parseContract(await readDraft(root, slug), { slug, projectRoot: root });
+    return parsed.contract?.cleo?.tasks.map((t) => t.id) ?? [];
+  } catch {
+    return [];
+  }
+}
 
 /** The typed refusal of a caller with no delegation, naming how to get one. */
 function refuseUndelegated(
   slug: string,
   refused: Extract<GoalStartDecision, { allowed: false }>,
+  route: GoalRequestRoute | null,
 ): EngineResult<never> {
   if (refused.reason === 'worker') {
+    const lead = route?.lead
+      ? `${route.lead.agent ? `${route.lead.agent}, ` : ''}session ${route.lead.sessionId}`
+      : 'the project lead (cleo session board --lead shows who that is)';
+    const start = `cleo goal start ${slug}`;
+    const request = JSON.stringify({
+      question: `Start goal ${slug}?`,
+      options: [
+        { label: 'Start', description: `The lead runs ${start}` },
+        { label: 'Not now', description: 'The goal stays a draft' },
+      ],
+      recommended: 'Start',
+    });
     // @sync-invariant none:local-only no runtime or synced state is touched
     return engineError(
       'E_GOAL_NOT_DELEGATED',
-      `Session ${refused.sessionId} is a worker: it may request a goal but not start one.`,
+      `Session ${refused.sessionId} is a worker: it may request goal ${slug} but not start it. ${lead} can start or delegate it.`,
       {
         exitCode: ExitCode.VALIDATION_ERROR,
-        fix: `Request it with cleo ask ${refused.taskId ?? '<taskId>'} --request '<question JSON>'; your lead or orchestrator then runs cleo goal start ${slug}`,
+        fix: route?.taskId
+          ? `Request it: cleo ask ${route.taskId} --request '${request}'`
+          : `Neither this session nor goal ${slug} names a task to ask on. Run cleo focus on the task this is for, then ${start} again for the exact request.`,
       },
     );
   }
+  if (refused.reason === 'undeclared')
+    // @sync-invariant none:local-only no runtime or synced state is touched
+    return engineError(
+      'E_GOAL_NOT_DELEGATED',
+      `Session ${refused.sessionId} belongs to this conversation's own agent, but nothing says that agent leads.`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `If you lead this work, run: CLEO_AGENT_ROLE=lead cleo goal start ${slug}`,
+      },
+    );
   if (refused.reason === 'implicit')
     // @sync-invariant none:local-only no runtime or synced state is touched
     return engineError(
@@ -55,7 +89,7 @@ function refuseUndelegated(
       `CLEO started session ${refused.sessionId} by itself for a command run outside any session, so it may not start a goal.`,
       {
         exitCode: ExitCode.VALIDATION_ERROR,
-        fix: `Run 'cleo session end', then 'cleo session start --agent <your agent name>', then 'cleo goal start ${slug}'`,
+        fix: `If you lead this work, run 'cleo session start' (it replaces that session and keeps its tasks), then 'CLEO_AGENT_ROLE=lead cleo goal start ${slug}'`,
       },
     );
   // @sync-invariant none:local-only no runtime or synced state is touched
@@ -120,26 +154,6 @@ function recordRefusal(
   } finally {
     if (journal !== undefined) closeSync(journal);
   }
-}
-
-function readDraft(root: string, slug: string): string {
-  const config = join(root, '.cleo', 'goal-store.json');
-  const goals = existsSync(config)
-    ? z
-        .object({ goalsDir: z.string().trim().min(1).optional() })
-        .parse(JSON.parse(readFileSync(config, 'utf8'))).goalsDir
-    : undefined;
-  if (goals && (isAbsolute(goals) || goals.split(/[\\/]/).includes('..'))) {
-    // @sync-invariant none:input-shape a goal store must stay inside its project
-    throw new Error('Invalid goalsDir in .cleo/goal-store.json');
-  }
-  const active = join(root, goals ?? '.cleo/goals', slug, 'goal.yaml');
-  const path = existsSync(active) ? active : join(root, '.opencode/goals', slug, 'goal.yaml');
-  if (!isWithin(realpathSync(root), realpathSync(path)) || !statSync(path).isFile()) {
-    // @sync-invariant none:input-shape refuse non-files and escapes before reading
-    throw new Error('Expected a goal.yaml file inside this project');
-  }
-  return readFileSync(path, 'utf8');
 }
 
 const receipt = z.object({
@@ -234,10 +248,13 @@ export async function startGoal(
 
   let journal: number | undefined;
   try {
-    const { resolveGoalStartAuthority, delegatedGoalProvider, recordHarnessCommand } = await import(
-      './start-authority.js'
-    );
-    const decision = await resolveGoalStartAuthority(projectRoot);
+    const {
+      resolveGoalStartAuthority,
+      goalRequestRoute,
+      delegatedGoalProvider,
+      recordHarnessCommand,
+    } = await import('./start-authority.js');
+    const decision = await resolveGoalStartAuthority(projectRoot, harnessSession);
     if (!decision.allowed) {
       recordRefusal(projectRoot, {
         slug,
@@ -249,7 +266,15 @@ export async function startGoal(
         code: 'E_GOAL_NOT_DELEGATED',
         reason: decision.reason,
       });
-      const refusal = refuseUndelegated(slug, decision);
+      const route =
+        decision.reason === 'worker' && decision.sessionId
+          ? await goalRequestRoute(
+              projectRoot,
+              decision.sessionId,
+              await linkedTasks(projectRoot, slug),
+            )
+          : null;
+      const refusal = refuseUndelegated(slug, decision, route);
       if (refusal.success || harnessSession === undefined) return refusal;
       // Two things can fail a --session start; say which one did, and check the other (T15825).
       const harness = await delegatedGoalProvider(projectRoot, harnessSession);
@@ -292,7 +317,7 @@ export async function startGoal(
     const {
       contract: { parseContract, formatIssues, isHostCheck },
     } = await import('./api.js');
-    const text = readDraft(projectRoot, slug);
+    const text = await readDraft(projectRoot, slug);
     const { contract, lock, issues } = parseContract(text, { slug, projectRoot });
     if (!contract) {
       // @sync-invariant none:input-shape invalid contracts never reach the runtime
@@ -383,7 +408,7 @@ export async function startGoal(
       formatIssues(issues),
     ];
     process.stderr.write(`${review.map((line) => line.replace(/\p{Cc}/gu, ' ')).join('\n')}\n`);
-    if (readDraft(projectRoot, slug) !== text) {
+    if ((await readDraft(projectRoot, slug)) !== text) {
       const reason = 'Goal changed during launch review.';
       refuse('E_LOCK', reason);
       // @sync-invariant none:local-only draft changed since validation

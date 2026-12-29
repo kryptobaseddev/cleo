@@ -1,7 +1,7 @@
 /**
  * Durable worker records and the exit-time SubagentStop (T14359).
  *
- * Behind `orchestrate.leadWorker.v1`, a detached spawn must NOT emit
+ * With and without `orchestrate.leadWorker.v1` (T16366), a detached spawn must NOT emit
  * SubagentStop (the worker is still running); it stores a worker record,
  * written before the adapter spawns, instead. The record survives a fresh module graph
  * (a new CLI process), `orchestrateStatus` lists it, and SubagentStop fires
@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import type { CLEOSpawnAdapter, CLEOSpawnContext, SpawnResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { checkedEnvSessionId, setSessionSpawnedBy } from '../../store/session-store.js';
 
 vi.mock('../agentmbx.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../agentmbx.js')>();
@@ -30,6 +31,8 @@ vi.mock('../agentmbx.js', async (importOriginal) => {
   return {
     ...actual,
     createAgentMbxClient: () => client,
+    planWorkerMailbox: (...[task, project]: Parameters<typeof actual.planWorkerMailbox>) =>
+      actual.planWorkerMailbox(task, { ...project, root: '/work/fixture-app' }, runMbxFixture),
     resolveLeadMailbox: (root: string, explicit?: string) =>
       actual.resolveLeadMailbox(root, explicit, client),
   };
@@ -159,17 +162,58 @@ describe('durable worker records (T14359)', () => {
     vi.restoreAllMocks();
   });
 
-  it('flag off: no record, SubagentStop at spawn as before', async () => {
+  it('flag off: a worker is recorded and stops at its end, not at spawn (T16366)', async () => {
     const { hooks } = await import('../../hooks/registry.js');
     const spy = vi.spyOn(hooks, 'dispatch');
+    let prompt = '';
+    worker.beforeReturn = async (ctx) => {
+      prompt = ctx.prompt;
+    };
     const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
     const result = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
       autoComplete: false,
     });
     expect(result).toMatchObject({ success: true });
+    expect(prompt).toContain('cleo orchestrate worker-exit --report');
+    expect(stopCalls(spy)).toHaveLength(0);
+    const { listWorkerRecords, reconcileWorkerExits } = await import('../worker-records.js');
+    expect(await listWorkerRecords(env.tempDir)).toMatchObject([
+      { taskId: 'T001', stoppedAt: null, pid: worker.child?.pid },
+    ]);
+    expect(await reconcileWorkerExits(env.tempDir, () => false)).toHaveLength(1);
     expect(stopCalls(spy)).toHaveLength(1);
+  });
+
+  it('a persistent role is a label: same session role and environment as a worker (T16374)', async () => {
+    await env.accessor.upsertSingleSession({
+      id: 'ses_20261109000002_bbbbbb',
+      name: 'earlier worker',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    const { setSessionSpawnedBy } = await import('../../store/session-store.js');
+    expect(await setSessionSpawnedBy('ses_20261109000002_bbbbbb', SES_A, env.tempDir)).toBe(true);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    let agentRole: string | undefined;
+    worker.beforeReturn = async (ctx) => {
+      agentRole = (ctx.options?.env as Record<string, string> | undefined)?.CLEO_AGENT_ROLE;
+    };
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    const result = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+      autoComplete: false,
+      role: 'docs',
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({
+      success: true,
+      data: { role: 'worker' },
+    });
+    expect(agentRole).toBe('worker');
     const { listWorkerRecords } = await import('../worker-records.js');
-    expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
+    expect(await listWorkerRecords(env.tempDir)).toMatchObject([
+      { taskId: 'T001', lifetime: 'persistent', role: 'docs', mailbox: 'fixture-app-docs' },
+    ]);
   });
 
   it('a worker spawn carries the MCP profile from its task labels (T15065)', async () => {
@@ -243,6 +287,45 @@ describe('durable worker records (T14359)', () => {
     await expect(listWorkerRecords(env.tempDir)).rejects.toThrow(/corrupt Orca/);
   });
 
+  it('a silent agent-registry row does not block cleanup reads; a recent or damaged one does (T16237)', async () => {
+    const { listWorkerRecords } = await import('../worker-records.js');
+    const { registerAgent } = await import('../../agents/registry.js');
+    const { getDb } = await import('../../store/sqlite.js');
+    const { tasksAgentInstances } = await import('../../store/schema/cleo-project/runtime.js');
+    const { eq } = await import('drizzle-orm');
+    const row = await registerAgent({ agentType: 'executor' }, env.tempDir);
+    const set = async (values: Partial<typeof tasksAgentInstances.$inferInsert>) =>
+      (await getDb(env.tempDir))
+        .update(tasksAgentInstances)
+        .set(values)
+        .where(eq(tasksAgentInstances.id, row.id))
+        .run();
+    // Heard from a moment ago: it may be a live agent, so cleanup still refuses.
+    await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+    await set({ lastHeartbeat: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+    expect(await listWorkerRecords(env.tempDir, true)).toEqual([]);
+    for (const metadataJson of [
+      '{"kind":',
+      '[]',
+      'null',
+      '{"worktree":"x"}',
+      '{"kind":"worker"}',
+    ]) {
+      await set({ metadataJson });
+      await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+      // Without a task it could belong to any checkout, whatever the caller cleans up.
+      await expect(listWorkerRecords(env.tempDir, true, () => false)).rejects.toThrow(row.id);
+    }
+    // Naming a task, it blocks that task's cleanup only, however damaged it is.
+    const corruptReport = '{"kind":"worker","instanceId":"i","report":{}}';
+    for (const metadataJson of ['{}', '{"kind":', corruptReport]) {
+      await set({ taskId: 'T001', metadataJson });
+      await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+      await expect(listWorkerRecords(env.tempDir, true, () => true)).rejects.toThrow(row.id);
+      expect(await listWorkerRecords(env.tempDir, true, () => false)).toEqual([]);
+    }
+  });
+
   it('refuses incomplete open worker ownership in cleanup reads while preserving legacy listing', async () => {
     const { listWorkerRecords, recordWorker } = await import('../worker-records.js');
     await recordWorker(
@@ -294,6 +377,7 @@ describe('durable worker records (T14359)', () => {
     worker.beforeReturn = async (ctx) => {
       const instanceId = ctx.options?.workerInstanceId;
       expect(typeof instanceId).toBe('string');
+      expect(ctx.prompt).toContain('cleo orchestrate worker-exit --report');
       exits.push(
         await markWorkerExited({ instanceId: String(instanceId) }, undefined, env.tempDir),
       );
@@ -342,6 +426,7 @@ describe('durable worker records (T14359)', () => {
       pgid: worker.child?.pid,
       worktree: worktreeDir.path,
       leadMailbox: 'fixture-lead',
+      mailbox: 'fixture-app-t001',
       stoppedAt: null,
     });
 
@@ -406,6 +491,79 @@ describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {
     return { spy, mod, dead: () => false };
   }
 
+  it('a worker that closes its own task can still store its report, and its exit keeps it (T16366)', async () => {
+    const { spy, mod, dead } = await setup();
+    const session = 'ses_20261109000002_bbbbbb';
+    await env.accessor.upsertSingleSession({
+      id: session,
+      name: 'worker',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    expect(await setSessionSpawnedBy(session, SES_A, env.tempDir)).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', session);
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    const { endTaskWorker } = await import('../worker-finish.js');
+    await endTaskWorker('T001', env.tempDir, { leaseProcesses: () => [] });
+    expect(stopCalls(spy)).toHaveLength(0);
+    expect(await checkedEnvSessionId(env.tempDir)).toBe(session);
+
+    const report = { conclusion: 'done', blocker: null, proof: [{ artifact: 'abc1234' }] };
+    const recordedAt = new Date().toISOString();
+    expect(
+      await mod.saveWorkerResult(
+        session,
+        { status: 'complete', source: 'report', recordedAt, report },
+        env.tempDir,
+        ['T001'],
+      ),
+    ).toMatchObject({ kind: 'saved', stored: true });
+    expect(await mod.reconcileWorkerExits(env.tempDir, dead)).toMatchObject([
+      { exitStatus: 'complete', result: { source: 'report', report } },
+    ]);
+    expect(stopCalls(spy)).toHaveLength(1);
+  });
+
+  it('a task closed by the lead ends its worker after the wait, or never once it is reopened (T16366)', async () => {
+    const { spy, mod } = await setup();
+    const { endDueWorkers, endTaskWorker } = await import('../worker-finish.js');
+    const started = Date.now();
+    const signals: number[] = [];
+    let clock = started;
+    const deps = {
+      leaseProcesses: () => [],
+      processStartMs: () => started,
+      isCallerOrAncestor: () => false,
+      callerSession: () => 'ses_lead',
+      signal: (target: number) => signals.push(target) > 0,
+      now: () => clock,
+    };
+    const due = async () => (await mod.listWorkerRecords(env.tempDir))[0]?.endDueAt;
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(signals).toEqual([]);
+    expect(stopCalls(spy)).toHaveLength(0);
+    expect(await due()).toBeDefined();
+
+    await env.accessor.updateTaskFields('T001', {
+      status: 'active',
+      pipelineStage: 'implementation',
+    });
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(await due()).toBeUndefined();
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(1);
+    clock += 61_000;
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(signals).toEqual([-999_999]);
+    expect(stopCalls(spy)).toHaveLength(1);
+  });
+
   it('hook then sweep: the worker-exit hook emits, the sweep emits nothing', async () => {
     const { spy, mod, dead } = await setup();
     const exit = await mod.markWorkerExited({ instanceId: 'inst-9' }, 'complete', env.tempDir);
@@ -447,5 +605,144 @@ describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {
     const stops = stopCalls(spy);
     expect(stops).toHaveLength(1);
     expect(stops[0]?.[2]).toMatchObject({ status: 'partial', taskId: 'T001' });
+  });
+
+  describe('final result (T16367)', () => {
+    const SESSION = 'ses_20261109000002_bbbbbb';
+    const report = (status: string, manifest: string, blocker = 'none') =>
+      `Implementation ${status}. manifest:${manifest}\nconclusion: Changed the parser.\nblocker: ${blocker}\nproof: src/parser.ts`;
+    const manifest = async (id: string, linked: string[]) => {
+      const { pipelineManifestAppend } = await import('../../memory/pipeline-manifest-sqlite.js');
+      const appended = await pipelineManifestAppend(
+        {
+          id,
+          file: `${id}.md`,
+          title: 'Worker entry',
+          date: '2026-11-09',
+          status: 'completed',
+          agent_type: 'implementation',
+          topics: [],
+          actionable: false,
+          linked_tasks: linked,
+        },
+        env.tempDir,
+      );
+      expect(appended.success).toBe(true);
+    };
+    const store = async (text: string, session: string | null = SESSION) =>
+      (await import('../worker-result.js')).storeWorkerResult(session, text, env.tempDir);
+    const stored = async () =>
+      (await (await import('../worker-records.js')).listWorkerRecords(env.tempDir))[0];
+
+    it('is stored while the worker runs and survives a crash before the stop', async () => {
+      const { spy, mod, dead } = await setup();
+      const blocked = report('blocked', 'none', 'No access to the registry.');
+      expect(await store(blocked)).toMatchObject({ success: true, data: { stored: true } });
+      expect(await stored()).toMatchObject({
+        stoppedAt: null,
+        result: {
+          status: 'blocked',
+          source: 'report',
+          report: { conclusion: 'Changed the parser.', blocker: 'No access to the registry.' },
+        },
+      });
+      expect(stopCalls(spy)).toHaveLength(0);
+
+      expect(await mod.reconcileWorkerExits(env.tempDir, dead)).toHaveLength(1);
+      expect(stopCalls(spy)[0]?.[2]).toMatchObject({ status: 'blocked' });
+      expect(await stored()).toMatchObject({
+        exitStatus: 'blocked',
+        result: { status: 'blocked', source: 'report' },
+      });
+    });
+
+    it('keeps the first report: the same one changes nothing, a different one is refused', async () => {
+      await setup();
+      await store(report('partial', 'none', 'Tests are red.'));
+      const first = await stored();
+      expect(await store(report('partial', 'none', 'Tests are red.'))).toMatchObject({
+        success: true,
+        data: { stored: false },
+      });
+      expect(await store(report('partial', 'none', 'Something else.'))).toMatchObject({
+        success: false,
+        error: { code: 'E_WORKER_RESULT_FINAL' },
+      });
+      expect(await stored()).toEqual(first);
+    });
+
+    it('refuses a complete report without its own completed manifest entry', async () => {
+      await setup();
+      await manifest('entry-other', ['T999']);
+      for (const id of ['entry-missing', 'entry-other']) {
+        expect(await store(report('complete', id))).toMatchObject({
+          success: false,
+          error: { code: 'E_WORKER_RESULT_MANIFEST' },
+        });
+      }
+      expect((await stored())?.result).toBeUndefined();
+
+      await manifest('entry-own', ['T001']);
+      expect(await store(report('complete', 'entry-own'))).toMatchObject({ success: true });
+      expect((await stored())?.result).toMatchObject({
+        status: 'complete',
+        manifestId: 'entry-own',
+      });
+    });
+
+    it('refuses a report without proof and a caller without a record', async () => {
+      await setup();
+      expect(
+        await store('Implementation partial. manifest:none\nconclusion: Half.\nblocker: Time.'),
+      ).toMatchObject({ success: false, error: { code: 'E_WORKER_REPORT_PROOF' } });
+      for (const session of [null, 'ses_20261109000003_cccccc']) {
+        expect(await store(report('partial', 'none', 'Time.'), session)).toMatchObject({
+          success: false,
+          error: { code: 'E_WORKER_RECORD_MISSING' },
+        });
+      }
+      expect((await stored())?.result).toBeUndefined();
+    });
+
+    it('derives a result at an end without a report; a late report replaces only that one', async () => {
+      const { mod } = await setup();
+      await mod.markWorkerExited({ instanceId: 'inst-9' }, undefined, env.tempDir);
+      expect((await stored())?.result).toMatchObject({ status: 'partial', source: 'derived' });
+      await store(report('blocked', 'none', 'No access.'));
+      expect(await stored()).toMatchObject({
+        exitStatus: 'blocked',
+        result: { status: 'blocked', source: 'report' },
+      });
+      expect(await store(report('partial', 'none', 'Other.'))).toMatchObject({ success: false });
+    });
+
+    it('is kept when the worker reports before the spawn call returns', async () => {
+      const { mod } = await setup();
+      const record = await stored();
+      if (!record) throw new Error('no record');
+      await store(report('partial', 'none', 'Time.'));
+      await mod.settleWorkerAtSpawn(
+        record,
+        { instanceId: 'inst-9', running: true, stopStatus: 'partial' },
+        env.tempDir,
+      );
+      expect((await stored())?.result).toMatchObject({ status: 'partial', source: 'report' });
+    });
+
+    it('is not derived for a worker that still runs and only cannot be watched', async () => {
+      const { mod } = await setup();
+      const record = await stored();
+      if (!record) throw new Error('no record');
+      await mod.settleWorkerAtSpawn(
+        record,
+        { instanceId: 'foreign-id', running: true, stopStatus: 'partial' },
+        env.tempDir,
+      );
+      const closed = await stored();
+      expect(closed?.stoppedAt).not.toBeNull();
+      expect(closed?.result).toBeUndefined();
+      expect(await store(report('blocked', 'none', 'No access.'))).toMatchObject({ success: true });
+      expect((await stored())?.result).toMatchObject({ status: 'blocked' });
+    });
   });
 });

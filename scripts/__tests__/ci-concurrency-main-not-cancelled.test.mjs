@@ -21,6 +21,7 @@
  * @task T12189
  * @task T14103
  * @task T14136
+ * @task T16270
  * @epic T12111 (E-EVIDENCE-PIPELINE)
  * @see https://github.com/kryptobaseddev/cleo/issues/1362
  */
@@ -83,6 +84,28 @@ describe('gh#1362 / T14103 — CI concurrency', () => {
     const group = concurrency().group;
     expect(group).toContain('github.workflow');
     expect(group).toContain('github.ref');
+  });
+
+  it('T16270: a failed required job ends a first-attempt main run, and only that', () => {
+    const { jobs } = parseYaml(readFileSync(CI, 'utf8'));
+    const main =
+      "github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'";
+    expect(jobs['unit-tests'].strategy['fail-fast']).toContain(main);
+    const stops = ['stop-failed-main', 'stop-failed-main-late'];
+    for (const id of stops) {
+      expect(jobs[id].if).toBe(`failure() && ${main}`);
+      expect(jobs[id].steps[0].run).toContain('/force-cancel');
+    }
+    // Every job the aggregate requires is watched by a stop job, the shards'
+    // own fail-fast or, for `changes`, by everything that needs it.
+    const advisory = ['forge-ts-check', 'flaky-quarantine-budget', 'core-bundle-budget'];
+    const watched = stops.flatMap((id) => jobs[id].needs);
+    // T16428: `stop-red-types` is a stop job of pull requests; it never runs on main.
+    const notWatched = [...stops, 'stop-red-types', ...advisory, 'changes', 'unit-tests'];
+    expect(jobs['stop-red-types'].if).toContain("github.event_name == 'pull_request'");
+    expect([...watched].sort()).toEqual(
+      jobs.ci.needs.filter((id) => !notWatched.includes(id)).sort(),
+    );
   });
 
   it('leaves the merge-bar aggregate expression untouched', () => {

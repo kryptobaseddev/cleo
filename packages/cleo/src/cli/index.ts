@@ -51,7 +51,7 @@ import { buildAliasMap, createCustomShowUsage } from './help-renderer.js';
 import { extractIdempotencyKeyArg, setIdempotencyKeyContext } from './idempotency-context.js';
 import { lazyCommand, preflightCommand } from './lazy-command.js';
 import { releaseCliThreadpoolEnv } from './lib/cli-threadpool-env.js';
-import { didYouMean, suggestCommands } from './lib/did-you-mean.js';
+import { didYouMean, unknownCommandText } from './lib/did-you-mean.js';
 import {
   type ExitPath,
   exitPath,
@@ -344,14 +344,18 @@ async function runCli(argv: string[]): Promise<void> {
 
   // T15084: the binding-only worktree read opens no store, so it skips startup
   // maintenance and the command tree (the Orca launch hook calls it per launch).
+  // T16296: so does the read of the unexplained ones.
   if (
     argv[0] === 'worktree' &&
     argv[1] === 'list' &&
-    argv.includes('--bindings') &&
+    (argv.includes('--bindings') || argv.includes('--unexplained')) &&
     !argv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe')
   ) {
-    const { bindingsConflicts, emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
-    await emitWorktreeBindings(bindingsConflicts(argv));
+    const { bindingsConflicts, emitUnexplainedWorktrees, emitWorktreeBindings } = await import(
+      './lib/worktree-bindings.js'
+    );
+    const emit = argv.includes('--unexplained') ? emitUnexplainedWorktrees : emitWorktreeBindings;
+    await emit(bindingsConflicts(argv));
     return;
   }
 
@@ -437,14 +441,7 @@ async function runCli(argv: string[]): Promise<void> {
     if (firstArg && !firstArg.startsWith('-')) {
       const availableCommands = Object.keys(subCommands);
       if (!availableCommands.includes(firstArg)) {
-        const suggestions = suggestCommands(firstArg, availableCommands);
-        process.stderr.write(`Unknown command ${firstArg}\n`);
-        if (suggestions.length > 0) {
-          process.stderr.write('\nDid you mean one of:\n');
-          for (const suggestion of suggestions) {
-            process.stderr.write(`  cleo ${suggestion}\n`);
-          }
-        }
+        process.stderr.write(unknownCommandText(firstArg, availableCommands));
         process.exit(127);
       }
     }

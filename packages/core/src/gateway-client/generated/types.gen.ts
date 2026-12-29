@@ -602,9 +602,17 @@ export type QueryTasksFrontierData = {
          */
         rootId: string;
         /**
-         * Optional assignee/role lane filter
+         * Optional task kind filter (stored role, e.g. work or bug)
          */
         role?: string;
+        /**
+         * Tasks per page (default 20, maximum 500)
+         */
+        limit?: number;
+        /**
+         * Use pageInfo.nextCursor with the same root and role
+         */
+        cursor?: string;
     };
     path?: never;
     query?: never;
@@ -613,13 +621,20 @@ export type QueryTasksFrontierData = {
 
 export type QueryTasksFrontierResponses = {
     /**
-     * Workgraph result — top-level keys: rootId, role, groups. Pointers are rooted at /data/<key>.
+     * Workgraph result — top-level keys: rootId, role, pageInfo, groups. Pointers are rooted at /data/<key>.
      */
     200: {
         success: true;
         data: {
             rootId: string;
             role?: string;
+            pageInfo: {
+                nextCursor?: string;
+                hasMore: boolean;
+                total: number;
+                ready: number;
+                blocked: number;
+            };
             groups: {
                 ready: Array<{
                     id: string;
@@ -631,7 +646,7 @@ export type QueryTasksFrontierResponses = {
                     role?: string;
                     dependencyBlockers: Array<{
                         taskId: string;
-                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                     }>;
                     gateBlockers: Array<{
                         gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -647,7 +662,7 @@ export type QueryTasksFrontierResponses = {
                     role?: string;
                     dependencyBlockers: Array<{
                         taskId: string;
-                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                     }>;
                     gateBlockers: Array<{
                         gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -747,6 +762,13 @@ export type QueryTasksWorkgraphAuditResponses = {
             frontier: {
                 rootId: string;
                 role?: string;
+                pageInfo: {
+                    nextCursor?: string;
+                    hasMore: boolean;
+                    total: number;
+                    ready: number;
+                    blocked: number;
+                };
                 groups: {
                     ready: Array<{
                         id: string;
@@ -758,7 +780,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                         role?: string;
                         dependencyBlockers: Array<{
                             taskId: string;
-                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                         }>;
                         gateBlockers: Array<{
                             gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -774,7 +796,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                         role?: string;
                         dependencyBlockers: Array<{
                             taskId: string;
-                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                         }>;
                         gateBlockers: Array<{
                             gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -2183,7 +2205,7 @@ export type QuerySessionFindData = {
          */
         scope?: string;
         /**
-         * Match against the session name
+         * Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.
          */
         query?: string;
         /**
@@ -4559,7 +4581,12 @@ export type QueryAdminStatsResponses = {
 export type QueryAdminStatsResponse = QueryAdminStatsResponses[keyof QueryAdminStatsResponses];
 
 export type QueryAdminContextData = {
-    body?: never;
+    body?: {
+        /**
+         * Session to read the context window of (default: the current one)
+         */
+        session?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/admin/context';
@@ -4935,7 +4962,12 @@ export type QueryToolsSkillListResponses = {
 export type QueryToolsSkillListResponse = QueryToolsSkillListResponses[keyof QueryToolsSkillListResponses];
 
 export type QueryToolsSkillShowData = {
-    body?: never;
+    body?: {
+        /**
+         * Name of the skill
+         */
+        name?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.show';
@@ -5047,7 +5079,12 @@ export type QueryToolsSkillDispatchResponses = {
 export type QueryToolsSkillDispatchResponse = QueryToolsSkillDispatchResponses[keyof QueryToolsSkillDispatchResponses];
 
 export type QueryToolsSkillVerifyData = {
-    body?: never;
+    body?: {
+        /**
+         * Name of the skill, or its folder at the command line
+         */
+        name?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.verify';
@@ -7890,6 +7927,10 @@ export type MutateOrchestrateSpawnExecuteData = {
          */
         leadMbx?: string;
         /**
+         * T16374: start a persistent agent under this role name instead of a worker named after the task; leads and orchestrators only
+         */
+        role?: string;
+        /**
          * T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn
          */
         baseRef?: string;
@@ -8183,6 +8224,10 @@ export type MutateMemoryPatternStoreData = {
          * context parameter
          */
         context: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;
@@ -8220,6 +8265,10 @@ export type MutateMemoryLearningStoreData = {
          * source parameter
          */
         source: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;
@@ -10453,7 +10502,52 @@ export type QueryAdminBackupResponses = {
 export type QueryAdminBackupResponse = QueryAdminBackupResponses[keyof QueryAdminBackupResponses];
 
 export type MutateAdminBackupData = {
-    body?: never;
+    body?: {
+        /**
+         * Omit to create a backup; restore takes backupId, restore.file takes file
+         */
+        action?: 'restore' | 'restore.file';
+        /**
+         * Kind of the new backup, a plain name (default: snapshot)
+         */
+        type?: string;
+        /**
+         * Note to keep with the new backup
+         */
+        note?: string;
+        /**
+         * ID of the backup to restore
+         */
+        backupId?: string;
+        /**
+         * Which backup to restore: of this project (default) or of the global store
+         */
+        scope?: 'project' | 'global';
+        /**
+         * Restore over data that is already there
+         */
+        force?: boolean;
+        /**
+         * Allow a restore from a worktree to replace the store of the owning project
+         */
+        confirmOwnerStore?: boolean;
+        /**
+         * Backup file to restore (action restore.file)
+         */
+        file?: string;
+        /**
+         * Show what restore.file would do and write nothing
+         */
+        dryRun?: boolean;
+        /**
+         * Directory for the new backup, outside the rotation
+         */
+        destination?: string;
+        /**
+         * Also back up the global store
+         */
+        includeGlobal?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/admin/backup/mutate';
@@ -10621,7 +10715,20 @@ export type MutateAdminInjectGenerateResponses = {
 export type MutateAdminInjectGenerateResponse = MutateAdminInjectGenerateResponses[keyof MutateAdminInjectGenerateResponses];
 
 export type MutateToolsSkillInstallData = {
-    body?: never;
+    body?: {
+        /**
+         * Name to install the skill under
+         */
+        name?: string;
+        /**
+         * Where the skill comes from: library:NAME (default), owner/repo, a GitHub or GitLab URL, @author/name, or a local path at the command line
+         */
+        source?: string;
+        /**
+         * Install for every project (default) or for this one
+         */
+        isGlobal?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.install';
@@ -10649,7 +10756,16 @@ export type MutateToolsSkillInstallResponses = {
 export type MutateToolsSkillInstallResponse = MutateToolsSkillInstallResponses[keyof MutateToolsSkillInstallResponses];
 
 export type MutateToolsSkillUninstallData = {
-    body?: never;
+    body?: {
+        /**
+         * Name of the installed skill
+         */
+        name?: string;
+        /**
+         * Remove the global install (default) or that of this project
+         */
+        isGlobal?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.uninstall';
@@ -14848,6 +14964,10 @@ export type QueryDocsSearchData = {
          * Optional owner scope
          */
         ownerId?: string;
+        /**
+         * Registered local project name or ID for read-only CLI search
+         */
+        project?: string;
         /**
          * Maximum matches
          */

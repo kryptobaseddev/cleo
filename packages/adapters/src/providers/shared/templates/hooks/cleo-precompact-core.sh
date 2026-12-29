@@ -5,7 +5,8 @@
 #   1. Locate the CLEO project directory (walks up from $PWD looking for .cleo/)
 #   2. Resolve the `cleo` CLI binary
 #   3. Invoke `cleo memory precompact-flush` to drain pending observations + checkpoint WAL
-#   4. Invoke `cleo safestop --reason precompact-emergency --commit --handoff <file>`
+#   4. Invoke `cleo safestop --reason precompact-emergency --commit --handoff -`,
+#      and save the handoff document it prints
 #   5. Emit a human-readable summary to stderr
 #
 # This script is intentionally INVOKED via the CLEO CLI only — it never
@@ -116,13 +117,13 @@ cleo_core_run_precompact() {
 
     # Step 2 — run safestop with the emergency reason.
     local handoff_file="${cleo_dir}/handoff-emergency-$(date +%s).json"
-    "$cleo_cmd" safestop \
-        --reason "$reason" \
-        --commit \
-        --handoff "$handoff_file" \
-        2>&1 | tee -a "$log_file" || true
-
-    cleo_core_log "Emergency safestop completed. Handoff: $handoff_file" "$log_file"
-    CLEO_PRECOMPACT_HANDOFF="$handoff_file"
+    # `-` prints the handoff document; a path here would be stored as the note itself (T16408).
+    if "$cleo_cmd" safestop --reason "$reason" --commit --handoff - \
+        >"$handoff_file" 2>>"$log_file"; then
+        cleo_core_log "Emergency safestop completed. Handoff: $handoff_file" "$log_file"
+        CLEO_PRECOMPACT_HANDOFF="$handoff_file"
+    else
+        cleo_core_log "ERROR: safestop failed, see $handoff_file" "$log_file"
+    fi
     return 0
 }

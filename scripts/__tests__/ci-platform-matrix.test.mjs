@@ -18,8 +18,10 @@ import {
   hasMacosLabel,
   LINUX_SHARDS,
   MACOS_LABEL,
+  MACOS_PR_SHARDS,
   MACOS_SHARDS,
   macosDecision,
+  macosTestFiles,
   NODE_FLOOR,
   NODE_VERSIONS,
   nodeVersions,
@@ -44,23 +46,65 @@ describe('platformMatrix', () => {
   });
 
   it(`shards Linux ${LINUX_SHARDS} ways and macOS ${MACOS_SHARDS} ways, each a complete 1..N set`, () => {
-    const m = platformMatrix('merge_group', false).testMatrix;
-    for (const [os, total] of [
-      ['ubuntu-latest', LINUX_SHARDS],
-      ['macos-latest', MACOS_SHARDS],
+    const { testMatrix, macosTestMatrix } = platformMatrix('merge_group', false);
+    for (const [os, total, m] of [
+      ['ubuntu-latest', LINUX_SHARDS, testMatrix],
+      ['macos-latest', MACOS_SHARDS, macosTestMatrix],
     ]) {
-      const jobs = m.filter((j) => j.os === os && j.node === NODE_FLOOR);
+      expect(m.every((j) => j.os === os)).toBe(true);
+      const jobs = m.filter((j) => j.node === NODE_FLOOR);
       expect(jobs.map((j) => j.shard)).toEqual(Array.from({ length: total }, (_, i) => i + 1));
       expect(jobs.every((j) => j.total === total)).toBe(true);
     }
   });
 
-  it('splits labelled PRs like main across two waves of five macOS runners (T12768)', () => {
-    const macos = (event) =>
-      platformMatrix(event, true).testMatrix.filter((j) => j.os === 'macos-latest');
+  it('gives a pull request two macOS shards, since it runs only a selection there (T16445)', () => {
+    const macos = (event) => platformMatrix(event, true).macosTestMatrix;
     expect(MACOS_SHARDS).toBe(10);
-    expect(macos('pull_request')).toEqual(macos('merge_group'));
+    expect(MACOS_PR_SHARDS).toBe(2);
+    expect(macos('pull_request').map((j) => [j.shard, j.total])).toEqual([
+      [1, 2],
+      [2, 2],
+    ]);
+    expect(macos('merge_group')).toHaveLength(MACOS_SHARDS);
     expect(macos('schedule')).toHaveLength(0);
+  });
+});
+
+describe('macosTestFiles (T16445)', () => {
+  const files = {
+    'src/lock.ts': "if (process.platform === 'darwin') a();\n",
+    'src/plain.ts': 'export const a = 1;\n',
+    'src/darwin-backend.ts': 'export const b = 1;\n',
+    'src/__tests__/mac.test.ts': "it.runIf(process.platform === 'darwin')('x', f);\n",
+    'src/__tests__/lock.test.ts': "import { a } from '../lock.js';\n",
+    'src/__tests__/backend.test.ts': "import { b } from '../darwin-backend.js';\n",
+    'src/__tests__/plain.test.ts': "import { a } from '../plain.js';\n",
+    'src/__tests__/win.test.ts': "if (process.platform === 'win32') a();\n",
+  };
+  const base = { ...files, 'src/plain.ts': "export const a = process.platform === 'darwin';\n" };
+  const selectFrom = (before, ...changed) =>
+    macosTestFiles(
+      Object.keys(files),
+      changed,
+      (f) => files[f],
+      (f) => before[f],
+    ).map((f) => path.basename(f));
+  const select = (...changed) => selectFrom(files, ...changed);
+
+  it('always takes the tests with Mac-specific code, not those that only split off Windows', () => {
+    expect(select()).toEqual(['mac.test.ts']);
+  });
+
+  it('adds changed tests and the tests that import a changed Mac-specific module', () => {
+    expect(select('src/__tests__/plain.test.ts')).toEqual(['mac.test.ts', 'plain.test.ts']);
+    expect(select('src/lock.ts')).toEqual(['lock.test.ts', 'mac.test.ts']);
+    expect(select('src/darwin-backend.ts')).toEqual(['backend.test.ts', 'mac.test.ts']);
+    expect(select('src/plain.ts')).toEqual(['mac.test.ts']);
+  });
+
+  it('adds the tests of a module whose last Mac check is removed', () => {
+    expect(selectFrom(base, 'src/plain.ts')).toEqual(['mac.test.ts', 'plain.test.ts']);
   });
 });
 
@@ -85,13 +129,13 @@ describe('Node versions (T14055, owner D11196; T14367)', () => {
     'merge_group',
     'workflow_dispatch',
   ])('%s: every Linux shard runs on each of its Node versions, macOS on the floor only', (event) => {
-    const m = platformMatrix(event, true).testMatrix;
+    const { testMatrix: m, macosTestMatrix } = platformMatrix(event, true);
     for (const node of NODE_VERSIONS) {
       const linux = m.filter((j) => j.os === 'ubuntu-latest' && j.node === node);
       const expected = nodeVersions(event).includes(node) ? LINUX_SHARDS : 0;
       expect(linux.map((j) => j.shard)).toEqual(Array.from({ length: expected }, (_, i) => i + 1));
     }
-    expect(m.filter((j) => j.os === 'macos-latest').every((j) => j.node === NODE_FLOOR)).toBe(true);
+    expect(macosTestMatrix.every((j) => j.node === NODE_FLOOR)).toBe(true);
   });
 });
 
@@ -135,6 +179,28 @@ describe('detectDarwin', () => {
     expect(detectDarwin(['.changeset/macos-suite-green.md'], '').darwin).toBe(false);
     expect(detectDarwin(['docs/macos-notes.md'], '').darwin).toBe(false);
     expect(detectDarwin(['packages/core/src/darwinism.ts'], '').darwin).toBe(false);
+  });
+
+  it('a benchmark or its test is not darwin-specific, any other script is (T16399)', () => {
+    const patch = (file) =>
+      `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n+const os = process.platform;\n`;
+    for (const file of [
+      'scripts/bench/akb-read.mjs',
+      'scripts/__tests__/agentmbx-ab.test.mjs',
+      'scripts/__tests__/akb-reference.test.mjs',
+      'scripts/__tests__/brain-recall-bench.test.mjs',
+      'scripts/__tests__/scorecard.test.mjs',
+    ]) {
+      expect(detectDarwin([file], patch(file)).darwin, file).toBe(false);
+      const both = patch(file) + patch('scripts/ci-duration-shards.mjs');
+      expect(detectDarwin([file], both).darwin, file).toBe(true);
+    }
+    for (const other of [
+      'scripts/__tests__/agentmbx-rpc-daemon.test.mjs',
+      'scripts/__tests__/ci-platform-matrix.test.mjs',
+    ]) {
+      expect(detectDarwin([other], patch(other)).darwin, other).toBe(true);
+    }
   });
 
   it('a changed line that adds or removes a platform check is darwin-specific', () => {
@@ -265,7 +331,8 @@ describe('the script on a real diff', () => {
     expect(out.darwin).toBe('true');
     expect(out.add_macos_label).toBe('true');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
-    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS + MACOS_SHARDS);
+    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS);
+    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_PR_SHARDS);
     expect(JSON.parse(out.node_versions)).toEqual([NODE_FLOOR]);
     expect(out.stdout).toContain(`CI adds the '${MACOS_LABEL}' label`);
     // Already labelled: macOS runs, nothing is added.
@@ -290,7 +357,8 @@ describe('the script on a real diff', () => {
     const out = run('pull_request', '["macos"]');
     expect(out.darwin).toBe('false');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
-    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS + MACOS_SHARDS);
+    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS);
+    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_PR_SHARDS);
     expect(out.add_macos_label).toBe('false');
     expect(out.stdout).not.toContain('::notice');
     // A label on a push event means nothing.
@@ -328,12 +396,27 @@ describe('ci.yml wiring (T13143)', () => {
     expect(add.run).toContain('labels[]=macos');
     expect(ci.jobs.changes.permissions['pull-requests']).toBe('write');
     expect(ci.jobs.changes.permissions.issues).toBe('write');
-    for (const key of ['darwin', 'build_os', 'test_matrix', 'node_versions']) {
+    for (const key of ['darwin', 'build_os', 'test_matrix', 'macos_test_matrix', 'node_versions']) {
       expect(ci.jobs.changes.outputs[key]).toContain(`steps.platform.outputs.${key}`);
     }
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
-    const buildOs = '${{ fromJson(needs.changes.outputs.build_os) }}';
-    expect(ci.jobs.build.strategy.matrix.os).toBe(buildOs);
+    // T16241: no Linux job waits for a macOS build.
+    const { build, 'build-macos': macosBuild } = ci.jobs;
+    expect(build.strategy.matrix.os).toEqual(['ubuntu-latest']);
+    expect(macosBuild.strategy.matrix.os).toEqual(['macos-latest']);
+    expect(macosBuild.steps).toEqual(build.steps);
+    // T16428: a draft that changes session reads builds on Linux only.
+    const draftGate = "needs.changes.outputs.draft != 'true'";
+    const linuxIf = build.if.replace(
+      `(${draftGate} || needs.changes.outputs.session_draft == 'true')`,
+      draftGate,
+    );
+    expect(linuxIf).not.toBe(build.if);
+    expect(macosBuild.if).toBe(
+      `${linuxIf} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
+    );
+    const waiting = Object.entries(ci.jobs).filter(([, job]) => job.needs?.includes('build-macos'));
+    // T16270: stop-failed-main-late waits for every late job so that it can stop a failed main run.
+    expect(waiting.map(([id]) => id)).toEqual(['unit-tests-macos', 'stop-failed-main-late', 'ci']);
     // T15793: Linux verifies the shared build. Only the selected macOS leg
     // still needs an independent cold build.
     const verify = ci.jobs['build-verify'];
@@ -345,6 +428,38 @@ describe('ci.yml wiring (T13143)', () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
     const testMatrix = '${{ fromJson(needs.changes.outputs.test_matrix) }}';
     expect(ci.jobs['unit-tests'].strategy.matrix.include).toBe(testMatrix);
+  });
+
+  it('at most three macOS shards run at once, Linux shards four at a time only on a PR of its own (T16231, T16399)', () => {
+    const linux = ci.jobs['unit-tests'];
+    const macos = ci.jobs['unit-tests-macos'];
+    const single =
+      "github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/')";
+    expect(linux.strategy['max-parallel']).toBe(`\${{ ${single} && 4 || 256 }}`);
+    // There the first failed shard stops the others; joint, release, nightly and rerun shards finish.
+    expect(linux.strategy['fail-fast']).toContain(`|| (${single} && github.run_attempt == '1')`);
+    expect(macos.strategy).toEqual({
+      'max-parallel': 3,
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
+      matrix: { include: '${{ fromJson(needs.changes.outputs.macos_test_matrix) }}' },
+      'fail-fast': false,
+    });
+    // An empty matrix fails the job, so it must skip when macOS is not selected.
+    expect(macos.if).toBe(
+      `${linux.if} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
+    );
+    for (const key of ['runs-on', 'timeout-minutes', 'steps'])
+      expect(macos[key], key).toEqual(linux[key]);
+    expect(linux.needs).toEqual(['biome', 'changes', 'build']);
+    expect(macos.needs).toEqual(['biome', 'changes', 'build-macos']);
+    expect(ci.jobs.ci.needs).toContain('unit-tests-macos');
+  });
+
+  it('a skipped macOS job never reads as an untested "Unit Tests" job (T16231)', () => {
+    // Release preflight, release-prepare.yml and `evidence.ciChecks.jobs.tests` pick jobs by
+    // this prefix and refuse a skipped one. macOS is skipped on every push and most PRs.
+    const named = Object.entries(ci.jobs).filter(([, job]) => /^Unit Tests/.test(job.name ?? ''));
+    expect(named.map(([id]) => id)).toEqual(['unit-tests']);
   });
 
   it('Type Check and the unit shards run on the matrix Node; the floor keeps its job names (T14055)', () => {
@@ -413,9 +528,9 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
   const wf = parseYaml(read('.github/workflows/macos-main.yml'));
   const ci = parseYaml(read('.github/workflows/ci.yml'));
 
-  it('runs only every six hours and on demand, preserving the 07:41 UTC run', () => {
+  it('runs only once a night and on demand (T16445)', () => {
     expect(wf.on).toEqual({
-      schedule: [{ cron: '41 1,7,13,19 * * *' }],
+      schedule: [{ cron: '41 7 * * *' }],
       workflow_dispatch: null,
     });
     expect(wf.concurrency).toEqual({ group: 'macos-main', 'cancel-in-progress': false });
@@ -441,6 +556,7 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
     );
     const run = tests.steps.find((s) => String(s.name).startsWith('Run unit tests'));
     expect(run.run).toContain(`/${MACOS_SHARDS} --retry=2`);
+    expect(tests.strategy['max-parallel']).toBe(3);
     const pin = (steps, action, key) => steps.find((s) => s.uses?.startsWith(action))?.with?.[key];
     // T14055: ci.yml's unit shards read the matrix Node; macOS runs the floor.
     expect(pin(tests.steps, 'actions/setup-node', 'node-version')).toBe(NODE_FLOOR);

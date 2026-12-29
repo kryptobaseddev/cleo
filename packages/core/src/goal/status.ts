@@ -12,11 +12,14 @@
  * @task T13821
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
-import { engineSuccess } from '@cleocode/contracts/engine-result.js';
+import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { isWithin } from '../nexus/stored-roots.js';
 import { getProjectRoot } from '../paths.js';
+import { draftDirectories, readDraftFile } from './draft-paths.js';
 import { GOAL_INSTALL_COMMAND, readGoalStatus } from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -42,7 +45,7 @@ function contractTasks(contract: { [key: string]: Json }): string[] {
 }
 
 /**
- * The drafted goals of a project, from each `.opencode/goals/<slug>/goal.yaml`.
+ * The project's drafts, in the same store precedence as goal start.
  *
  * The YAML library loads only when there is a `goal.yaml` to parse (T15623).
  *
@@ -50,26 +53,35 @@ function contractTasks(contract: { [key: string]: Json }): string[] {
  * @returns One entry per goal directory holding a `goal.yaml`, by slug.
  */
 export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[]> {
-  const dir = join(projectRoot, '.opencode', 'goals');
-  if (!existsSync(dir)) return [];
-  const entries: GoalDraftEntry[] = [];
-  for (const d of readdirSync(dir, { withFileTypes: true })) {
-    const contractPath = join(dir, d.name, 'goal.yaml');
-    if (!d.isDirectory() || !existsSync(contractPath)) continue;
-    const entry: GoalDraftEntry = { slug: d.name, title: null, tasks: [] };
-    const { parse: parseYaml } = await import('yaml');
-    try {
-      const contract = parseYaml(readFileSync(contractPath, 'utf8')) as Json;
-      if (record(contract)) {
-        entry.title = typeof contract.title === 'string' ? contract.title : null;
-        entry.tasks = contractTasks(contract);
-      }
-    } catch (err) {
-      entry.problem = `goal.yaml does not parse: ${(err as Error).message}`;
+  const entries = new Map<string, GoalDraftEntry>();
+  for (const dir of new Set(await draftDirectories(projectRoot))) {
+    if (!existsSync(dir)) continue;
+    if (!isWithin(realpathSync(projectRoot), realpathSync(dir))) {
+      throw new Error('Expected a goal store inside this project');
     }
-    entries.push(entry);
+    for (const d of readdirSync(dir, { withFileTypes: true })) {
+      const contractPath = join(dir, d.name, 'goal.yaml');
+      if (
+        entries.has(d.name) ||
+        (!d.isDirectory() && !d.isSymbolicLink()) ||
+        !existsSync(contractPath)
+      )
+        continue;
+      const entry: GoalDraftEntry = { slug: d.name, title: null, tasks: [] };
+      const { parse: parseYaml } = await import('yaml');
+      try {
+        const contract = parseYaml(readDraftFile(projectRoot, contractPath)) as Json;
+        if (record(contract)) {
+          entry.title = typeof contract.title === 'string' ? contract.title : null;
+          entry.tasks = contractTasks(contract);
+        }
+      } catch (err) {
+        entry.problem = `Cannot read goal.yaml: ${(err as Error).message}`;
+      }
+      entries.set(d.name, entry);
+    }
   }
-  return entries.sort((a, b) => a.slug.localeCompare(b.slug));
+  return [...entries.values()].sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
 /**
@@ -96,9 +108,15 @@ export async function goalStatus(
   } = {},
 ): Promise<EngineResult<GoalStatusReport>> {
   const root = opts.projectRoot ?? getProjectRoot();
-  const goals = (await draftedGoals(root)).filter(
-    (g) => !opts.taskId || g.tasks.includes(opts.taskId),
-  );
+  let goals: GoalDraftEntry[];
+  try {
+    goals = (await draftedGoals(root)).filter((g) => !opts.taskId || g.tasks.includes(opts.taskId));
+  } catch (err) {
+    return engineError('E_VALIDATION', (err as Error).message, {
+      exitCode: ExitCode.VALIDATION_ERROR,
+      fix: 'Check .cleo/goal-store.json and ensure the goal directories are readable inside this project.',
+    });
+  }
   const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead);
   if (!live.success) {
     if (live.error.code !== 'E_GOAL_RUNTIME_MISSING') return live;
@@ -115,7 +133,8 @@ export async function goalStatus(
   const run = relevant ? live.data : null;
   const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
   if (!run?.goal) return engineSuccess(report);
-  const { refusal, harness } = run;
+  const { refusal, harness, bound } = run;
+  const ended = ['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
   const refused = refusal?.harness === 'kimi' && refusal.goal === run.goal;
   // Older status replies advertise capabilities but omit the tick's refusal.
   const profileOnly =
@@ -123,7 +142,7 @@ export async function goalStatus(
     harness?.name === 'kimi' &&
     Array.isArray(harness.capabilities) &&
     !harness.capabilities.includes('continuation') &&
-    !['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
+    !ended;
   if (refused || profileOnly) {
     const limit = refusal ? refusal.limit : harness?.continuationLimit;
     const retries =
@@ -137,6 +156,13 @@ export async function goalStatus(
         ? refusal.remedy
         : 'Send another prompt or use a harness that supports continuation.';
     report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically.${retries} ${remedy}`;
+  } else if (!ended && bound?.stops === 0 && bound.seen !== true) {
+    // CLEO cannot see whether a harness runs its Stop hook; a Stop that arrived is the only proof (T16352).
+    const next =
+      bound.harness === 'codex'
+        ? 'Codex skips a new or changed hook until a person trusts it: open /hooks in Codex and trust the "cleo hook stop" entry.'
+        : 'This is normal until the first turn ends.';
+    report.continuationWarning = `Continuation of goal ${run.goal} is unproven: no Stop from ${bound.harness} has arrived yet. ${next}`;
   }
   return engineSuccess(report);
 }

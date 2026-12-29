@@ -247,6 +247,10 @@ export interface PullCursor {
   replicas: Record<string, { deviceId: string; replicaSeq: number }>;
 }
 
+/** What a person can do about an unknown signer: most often their own device, signed out since (T16325). */
+const SIGNED_OUT_HINT =
+  '; if it is a device of yours that was signed out, run `cleo cloud devices --accept-signed-out-devices`';
+
 export const initialPullCursor = (): PullCursor => ({
   after: 0,
   knowsAllReplicas: true,
@@ -540,7 +544,7 @@ export class Journal {
       throw refuse(
         'E_FORBIDDEN',
         'unknown-signer',
-        `segment ${s.seq} is signed by an unknown device ${s.deviceId}`,
+        `segment ${s.seq} is signed by an unknown device ${s.deviceId}${SIGNED_OUT_HINT}`,
       );
     }
     const metaHash = segmentMetaHash(s);
@@ -732,7 +736,7 @@ export class Journal {
       throw refuse(
         'E_FORBIDDEN',
         'unknown-signer',
-        `checkpoint ${cp.checkpointId} is signed by an unknown device ${cp.deviceId}`,
+        `checkpoint ${cp.checkpointId} is signed by an unknown device ${cp.deviceId}${SIGNED_OUT_HINT}`,
       );
     }
     if (!author) {

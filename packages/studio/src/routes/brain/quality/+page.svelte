@@ -118,14 +118,14 @@
 </script>
 
 <svelte:head>
-  <title>BRAIN Quality — CLEO Studio</title>
+  <title>Memory quality — CLEO Studio</title>
 </svelte:head>
 
 <section class="page">
   <header class="page-head">
     <div class="head-left">
       <a class="back" href="/brain/overview">← Overview</a>
-      <h1 class="title">Quality Distribution</h1>
+      <h1 class="title">Memory quality</h1>
     </div>
     <a class="canvas-pill" href="/brain">Open in Canvas →</a>
   </header>

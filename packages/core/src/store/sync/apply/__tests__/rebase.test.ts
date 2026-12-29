@@ -19,6 +19,7 @@ import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readStoreSyncStream } from '../../../../cloud/nexus-cloud-status.js';
 import { runSyncRepair } from '../../../../doctor/sync-repair.js';
+import { acTextHash } from '../../../../tasks/ac-identity.js';
 import { showTask } from '../../../../tasks/show.js';
 import {
   _resetDualScopeDbCache,
@@ -33,6 +34,7 @@ import {
   repairImageSql,
   setCaptureEnabled,
 } from '../../capture.js';
+import { listConflicts } from '../../conflicts.js';
 import {
   FK_ORPHAN_SENTINEL_ID,
   FK_ORPHAN_SENTINEL_UID,
@@ -45,14 +47,17 @@ import { planRepair, repairSuspectTables } from '../../repair.js';
 import { sealPending } from '../../sealer.js';
 import { buildSegment } from '../../segments.js';
 import {
+  capturePosition,
   FK_ORPHANS_ACTOR,
   FOREIGN_TOUCH_COUNT_KEY,
   FOREIGN_TOUCH_INCOMPLETE_KEY,
   FOREIGN_TOUCH_MAX,
+  recordForeignTouches,
   undoBudget,
   unsequencedLocalTxns,
 } from '../../sequencing.js';
 import { type ApplyReport, type ApplyStagedOptions, applyStagedTxns } from '../applier.js';
+import { retryRefusedInserts } from '../retry-refused.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../../migrations/sync-journal');
 const STREAM = 'project:t13193-rebase';
@@ -346,6 +351,7 @@ describe('own-echo fast path with later local txns (§3.5 Rule 3)', () => {
       a,
       "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE uid = 'x'",
     );
+    recordForeignTouches(a.db, [{ table: 'tasks_tasks', uid: 'x' }], capturePosition(a.db));
     publish(a, l1);
     // Applied in place, L1's 'active' would land on L2's 'done' and be refused.
     expect(sync(a)).toMatchObject({ rebased: 1, void: 0 });
@@ -926,7 +932,8 @@ describe('pages (§3.5 Rule 3)', () => {
     converged([a, b, c]);
     const fa = frames(a).slice(-3);
     expect(new Set(fa.map((x) => x.f)).size, 'one transaction per page').toBe(3);
-    const fb = frames(b).slice(-3);
+    // B's own echo comes first and is skipped on proof (T15958); the rest is one page.
+    const fb = frames(b).slice(-2);
     expect(new Set(fb.map((x) => x.f)).size, 'one page').toBe(1);
   });
 
@@ -980,6 +987,53 @@ describe('pages (§3.5 Rule 3)', () => {
     expect(new Set(last3.map((x) => x.f)).size, 'the rewind used up the page budget').toBe(1);
   });
 
+  it('without a set bound, a page applies for as long as its rewind took (T15193)', async () => {
+    const [a, b] = await threeReplicas();
+    write(a, "UPDATE tasks_tasks SET priority = 'high' WHERE uid = 'x'");
+    for (const t of ['t1', 't2', 't3', 't4']) {
+      publish(b, write(b, `UPDATE tasks_tasks SET title = '${t}' WHERE uid = 'x'`));
+    }
+    // Every look at the clock inside a page costs 40 ms: past 50 ms after two transactions.
+    let t = Date.now();
+    const clock = () => {
+      if (a.db.isTransaction) t += 40;
+      return t;
+    };
+    expect(sync(a, published.length, { now: clock })).toMatchObject({ applied: 4, rebased: 4 });
+    const page = () =>
+      new Set(
+        frames(a)
+          .slice(-4)
+          .map((x) => x.f),
+      ).size;
+    const shared = page();
+    write(a, "UPDATE tasks_tasks SET priority = 'low' WHERE uid = 'x'");
+    for (const u of ['u1', 'u2', 'u3', 'u4']) {
+      publish(b, write(b, `UPDATE tasks_tasks SET title = '${u}' WHERE uid = 'x'`));
+    }
+    expect(sync(a, published.length, { now: clock, pageMs: 50 })).toMatchObject({ applied: 4 });
+    expect(page(), 'the rewind bought the page no more time').toBeGreaterThan(shared);
+  });
+
+  it('a page of own echoes drops the undo of each, once the page is done (T15193)', async () => {
+    const [a] = await threeReplicas();
+    const own = ['one', 'two', 'three'].map((title) =>
+      write(a, `UPDATE tasks_tasks SET title = '${title}' WHERE uid = 'x'`),
+    );
+    const left = write(a, "UPDATE tasks_tasks SET title = 'mine' WHERE uid = 'y'");
+    // Without a foreign touch they would be skipped on proof (T15958).
+    recordForeignTouches(a.db, [{ table: 'tasks_tasks', uid: 'x' }], capturePosition(a.db));
+    publish(a, ...own);
+    expect(sync(a, published.length, { pageMs: Infinity })).toMatchObject({ applied: 3 });
+    const undo = a.db.prepare('SELECT count(DISTINCT txn_local) AS n FROM _sync_undo').get();
+    expect(undo, 'only the transaction still waiting keeps its undo').toEqual({ n: 1 });
+    publish(a, left);
+    sync(a);
+    expect(a.db.prepare('SELECT count(*) AS n FROM _sync_undo').get()).toEqual({ n: 0 });
+    expect(a.db.prepare('SELECT count(*) AS n FROM _sync_foreign_touch').get()).toEqual({ n: 0 });
+    expect(row(a, 'x')).toMatchObject({ title: 'three' });
+  });
+
   it('shares an own-echo rewind across actors and keeps distinct capture frames', async () => {
     const [a, b, c] = await threeReplicas();
     const first = write(
@@ -988,6 +1042,8 @@ describe('pages (§3.5 Rule 3)', () => {
       JSON.stringify({ op: 'tasks.update' }),
     );
     const second = write(a, "UPDATE tasks_tasks SET title = 'two' WHERE uid = 'x'");
+    // Without a foreign touch both would be skipped on proof (T15958).
+    recordForeignTouches(a.db, [{ table: 'tasks_tasks', uid: 'x' }], capturePosition(a.db));
     publish(a, first, second);
     expect(sync(a, published.length, { pageMs: Infinity })).toMatchObject({
       applied: 2,
@@ -1552,5 +1608,438 @@ describe('a rewind claims back the UNIQUE key it freed (T15148)', () => {
     for (const r of [a, b]) sync(r);
     expect(slugs(b)).toEqual(slugs(a));
     expect(outcome(a, take)).toBe('applied');
+  });
+});
+
+describe('own echoes skipped on proof (T15958)', () => {
+  const title = (r: Replica, t: string, uid = 'x') =>
+    write(r, `UPDATE tasks_tasks SET title = '${t}' WHERE uid = '${uid}'`);
+
+  it('a backlog on one row is sequenced without a rewind, and receivers agree', async () => {
+    const [a, b, c] = await threeReplicas();
+    const ids = [title(a, 'one'), title(a, 'two'), title(a, 'three')];
+    publish(a, ...ids);
+    expect(sync(a)).toMatchObject({ applied: 3, proven: 3, rebased: 0, conflicts: 0 });
+    for (const id of ids) expect(outcome(a, id)).toBe('applied');
+    expect(row(a, 'x')).toMatchObject({ title: 'three' });
+    expect(n(a.db, 'SELECT count(*) AS n FROM _sync_undo'), 'their undo is gone').toBe(0);
+    expect(n(a.db, 'SELECT count(*) AS n FROM _sync_row_undo')).toBe(0);
+    sync(b);
+    sync(c);
+    converged([a, b, c]);
+  });
+
+  it('rule-bound writes the merge takes whole are skipped too', async () => {
+    const [a, b, c] = await threeReplicas();
+    publish(
+      a,
+      write(a, "UPDATE tasks_tasks SET status = 'active' WHERE uid = 'x'"),
+      write(
+        a,
+        "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE uid = 'x'",
+      ),
+      write(a, "UPDATE tasks_tasks SET title = 'after' WHERE uid = 'x'"),
+      write(a, "DELETE FROM tasks_tasks WHERE uid = 'y'"),
+    );
+    expect(sync(a)).toMatchObject({ applied: 4, proven: 4, rebased: 0, conflicts: 0 });
+    sync(b);
+    sync(c);
+    expect(row(b, 'x')).toMatchObject({ status: 'done', title: 'after' });
+    converged([a, b, c]);
+  });
+
+  it('an echo with one op that differs takes the normal path', async () => {
+    const [a] = await threeReplicas();
+    publish(a, title(a, 'one'));
+    const last = published.pop() as (typeof published)[number];
+    published.push({
+      ...last,
+      txns: last.txns.map((t) => ({
+        ...t,
+        ops: t.ops.map((o) => ({ ...o, a: { ...o.a, title: 'changed on the way' } })),
+      })),
+    });
+    expect(sync(a)).toMatchObject({ applied: 0, conflict: 1, proven: 0 });
+  });
+
+  it('a foreign write since the commit sends it through the normal path', async () => {
+    const [a, b, c] = await threeReplicas();
+    const la = title(a, 'one');
+    publish(b, title(b, 'from B', 'y'));
+    sync(a);
+    publish(a, la);
+    expect(sync(a)).toMatchObject({ applied: 1, proven: 0 });
+    sync(b);
+    sync(c);
+    converged([a, b, c]);
+  });
+
+  it('a foreign write earlier in the same pull stops the proof', async () => {
+    const [a, b, c] = await threeReplicas();
+    const la = title(a, 'one');
+    publish(b, title(b, 'from B'));
+    publish(a, la);
+    expect(sync(a)).toMatchObject({ applied: 1, conflict: 1, proven: 0 });
+    sync(b);
+    sync(c);
+    converged([a, b, c]);
+  });
+
+  it('an echo that is not the next own transaction takes the normal path', async () => {
+    const [a] = await threeReplicas();
+    title(a, 'one');
+    publish(a, title(a, 'two'));
+    expect(sync(a)).toMatchObject({ proven: 0 });
+  });
+
+  it('a write a merge rule drops on receivers is dropped on its origin too', async () => {
+    const [a, b, c] = await threeReplicas();
+    const done = write(
+      a,
+      "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE uid = 'x'",
+    );
+    // No op names a reopen, so every receiver refuses to leave the terminal status.
+    const reopened = write(a, "UPDATE tasks_tasks SET status = 'active' WHERE uid = 'x'");
+    publish(a, done, reopened);
+    expect(sync(a), 'only the completion is proven').toMatchObject({ proven: 1 });
+    sync(b);
+    sync(c);
+    expect(row(b, 'x')).toMatchObject({ status: 'done' });
+    converged([a, b, c]);
+  });
+});
+
+describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
+  const crit = (i: number) =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, uid) VALUES ('c${i}', 'X', ${i}, 'criterion ${i}', 'c${i}')`;
+  /** Renumber as the criteria writer does: every row parked, then placed. */
+  const renumber = (to: Readonly<Record<string, number>>) =>
+    Object.entries(to)
+      .flatMap(([id, o], k) => [
+        [k, `UPDATE tasks_task_acceptance_criteria SET ordinal = ${-1 - k} WHERE id = '${id}'`],
+        [1000 + k, `UPDATE tasks_task_acceptance_criteria SET ordinal = ${o} WHERE id = '${id}'`],
+      ])
+      .sort((p, q) => Number(p[0]) - Number(q[0]))
+      .map((p) => p[1])
+      .join('; ');
+  const ordinals = (r: Replica) =>
+    Object.fromEntries(
+      (
+        r.db.prepare('SELECT uid, ordinal FROM tasks_task_acceptance_criteria').all() as Array<{
+          uid: string;
+          ordinal: number;
+        }>
+      ).map((x) => [x.uid, x.ordinal]),
+    );
+  const conflicts = (r: Replica) => n(r.db, 'SELECT count(*) AS n FROM _sync_conflict');
+
+  async function withCriteria(): Promise<[Replica, Replica, Replica]> {
+    const rs = await threeReplicas();
+    publish(rs[0], write(rs[0], [1, 2, 3].map(crit).join('; ')));
+    for (const r of rs) sync(r);
+    expect(ordinals(rs[1])).toEqual({ c1: 1, c2: 2, c3: 3 });
+    return rs;
+  }
+
+  for (const [name, to] of [
+    ['a shift up', { c1: 2, c2: 3, c3: 4 }],
+    ['a shift down', { c1: 0, c2: 1, c3: 2 }],
+    ['a cycle', { c1: 2, c2: 3, c3: 1 }],
+    ['a swap of two', { c1: 2, c2: 1, c3: 3 }],
+  ] as const) {
+    it(`${name} applies on a peer, and rewinds and replays on its origin`, async () => {
+      const [a, b, c] = await withCriteria();
+      const move = write(a, renumber(to));
+      publish(
+        b,
+        write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"),
+      );
+      expect(sync(a), 'the renumbering was rewound and replayed').toMatchObject({ rebased: 1 });
+      expect(ordinals(a)).toEqual(to);
+      publish(a, move);
+      for (const r of [a, b, c]) sync(r);
+      for (const r of [a, b, c]) {
+        expect(ordinals(r), r.id).toEqual(to);
+        expect(conflicts(r), r.id).toBe(0);
+      }
+      expect(outcome(a, move)).toBe('applied');
+    });
+  }
+
+  it('interleaved swaps never park two rows on one spare value', async () => {
+    const [a, b, c] = await withCriteria();
+    publish(a, write(a, [4, 5, 6].map(crit).join('; ')));
+    for (const r of [a, b, c]) sync(r);
+    // c2 leaves its spare while c4 still holds one, then c6 needs a third.
+    const to = { c1: 2, c3: 4, c2: 1, c5: 6, c4: 3, c6: 5 };
+    const move = write(a, renumber(to));
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"),
+    );
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, move);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(ordinals(r), r.id).toEqual(to);
+      expect(conflicts(r), r.id).toBe(0);
+    }
+  });
+
+  it('a delete that frees the ordinal its sibling takes applies and rewinds', async () => {
+    const [a, b, c] = await withCriteria();
+    const move = write(
+      a,
+      "DELETE FROM tasks_task_acceptance_criteria WHERE id = 'c1'; UPDATE tasks_task_acceptance_criteria SET ordinal = 1 WHERE id = 'c2'",
+    );
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"),
+    );
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, move);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) expect(ordinals(r), r.id).toEqual({ c2: 1, c3: 3 });
+  });
+
+  it('a delete in the middle with the rest renumbered applies and rewinds', async () => {
+    const [a, b, c] = await withCriteria();
+    const move = write(
+      a,
+      "DELETE FROM tasks_task_acceptance_criteria WHERE id = 'c1'; UPDATE tasks_task_acceptance_criteria SET ordinal = 1 WHERE id = 'c2'; UPDATE tasks_task_acceptance_criteria SET ordinal = 2 WHERE id = 'c3'",
+    );
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c3'"),
+    );
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, move);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(ordinals(r), r.id).toEqual({ c2: 1, c3: 2 });
+      expect(conflicts(r), r.id).toBe(0);
+    }
+  });
+
+  it('two devices renumbering the same list at once end with the same order', async () => {
+    const [a, b, c] = await withCriteria();
+    const ours = write(a, renumber({ c1: 2, c2: 3, c3: 4 }));
+    const theirs = write(b, renumber({ c1: 3, c2: 1, c3: 2 }));
+    publish(a, ours);
+    publish(b, theirs);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(ordinals(r), r.id).toEqual(ordinals(c));
+      expect(Object.keys(ordinals(r)).sort(), 'no row is lost').toEqual(['c1', 'c2', 'c3']);
+      expect(
+        Object.values(ordinals(r)).every((o) => o > 0),
+        r.id,
+      ).toBe(true);
+    }
+  });
+
+  const sha = (ch: string) => ch.repeat(64);
+  const doc = (id: string, s: string, slug: string) =>
+    `INSERT INTO docs_attachments (id, sha256, attachment_json, created_at, ref_count, slug, type, uid)
+       VALUES ('${id}', '${s}', '{}', '2026-12-18T00:00:00.000Z', 0, '${slug}', 'note', '${id}')`;
+  it.each([
+    {
+      table: 'tasks_tasks',
+      key: 'idempotency_key',
+      make: `${addTask('K1', 'k1')}; ${addTask('K2', 'k2')}; UPDATE tasks_tasks SET idempotency_key = 'one' WHERE id = 'K1'; UPDATE tasks_tasks SET idempotency_key = 'two' WHERE id = 'K2'`,
+    },
+    {
+      table: 'docs_attachments',
+      key: 'slug',
+      make: `${doc('k1', sha('a'), 'one')}; ${doc('k2', sha('b'), 'two')}`,
+    },
+  ])('$table: two rows trading their $key applies on a peer and rewinds', async ({
+    table,
+    key,
+    make,
+  }) => {
+    const rs = await threeReplicas();
+    const [a, b, c] = rs;
+    if (table === 'docs_attachments') {
+      for (const r of rs) {
+        r.db.exec(
+          'CREATE UNIQUE INDEX IF NOT EXISTS uniq_docs_attachments_slug ON docs_attachments (slug) WHERE slug IS NOT NULL',
+        );
+      }
+    }
+    publish(a, write(a, make));
+    for (const r of rs) sync(r);
+    const keys = (r: Replica) =>
+      (
+        r.db
+          .prepare(`SELECT uid, ${key} AS k FROM ${table} WHERE ${key} IS NOT NULL`)
+          .all() as Array<{
+          uid: string;
+          k: string;
+        }>
+      )
+        .map((x) => [x.k, x.uid])
+        .sort();
+    const [[, one], [, two]] = keys(b) as [[string, string], [string, string]];
+    const move = write(
+      a,
+      `UPDATE ${table} SET ${key} = 'spare' WHERE uid = '${one}'; UPDATE ${table} SET ${key} = 'one' WHERE uid = '${two}'; UPDATE ${table} SET ${key} = 'two' WHERE uid = '${one}'`,
+    );
+    publish(a, move);
+    for (const r of rs) sync(r);
+    for (const r of rs) {
+      expect(keys(r), r.id).toEqual([
+        ['one', two],
+        ['two', one],
+      ]);
+      expect(conflicts(r), r.id).toBe(0);
+    }
+    // A foreign touch of the row sends the echo of `first` through a rebase, with the later trade.
+    const first = write(a, `UPDATE ${table} SET ${key} = 'three' WHERE uid = '${one}'`);
+    const back = write(
+      a,
+      `UPDATE ${table} SET ${key} = 'spare' WHERE uid = '${one}'; UPDATE ${table} SET ${key} = 'three' WHERE uid = '${two}'; UPDATE ${table} SET ${key} = 'one' WHERE uid = '${one}'`,
+    );
+    recordForeignTouches(a.db, [{ table, uid: one }], capturePosition(a.db));
+    publish(a, first);
+    expect(sync(a)).toMatchObject({ rebased: 1, proven: 0 });
+    publish(a, back);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of rs) {
+      expect(keys(r), r.id).toEqual([
+        ['one', one],
+        ['three', two],
+      ]);
+    }
+  });
+
+  it('a row that keeps its ordinal after all leaves no spare value, and every replica agrees', async () => {
+    const [a, b, c] = await withCriteria();
+    const swap = write(a, renumber({ c1: 2, c2: 1 }));
+    // Newer, so c2's move in the swap loses to it.
+    const newer = write(b, "UPDATE tasks_task_acceptance_criteria SET ordinal = 9 WHERE id = 'c2'");
+    publish(b, newer);
+    publish(a, swap);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(
+        Object.values(ordinals(r)).every((o) => o >= 0),
+        r.id,
+      ).toBe(true);
+      expect(ordinals(r), r.id).toEqual(ordinals(c));
+    }
+  });
+});
+
+describe('an evidence binding names its criterion by uid (T15944)', () => {
+  const bindings = (r: Replica) =>
+    r.db
+      .prepare(
+        'SELECT uid, ac_id, ac_uid, binding_type FROM tasks_evidence_ac_bindings ORDER BY uid',
+      )
+      .all();
+  const bind = (uid: string, acId: string, acUid: string) =>
+    `INSERT INTO tasks_evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type, uid, ac_uid, ac_text_hash) VALUES ('${uid}', 'atom-${uid}', '${acId}', 'satisfies', '${uid}', '${acUid}', '${acTextHash('criterion')}')`;
+  const criterion = (id: string) =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, uid) VALUES ('${id}', 'X', 1, 'criterion', 'crit')`;
+
+  it('lands on a peer under the local id of the criterion, and survives its own rewind', async () => {
+    const [a, b, c] = await threeReplicas();
+    publish(a, write(a, criterion('ac-local')));
+    for (const r of [a, b, c]) sync(r);
+    const made = write(a, bind('bind', 'ac-local', 'crit'));
+    const sealed = a.db.prepare('SELECT body FROM _sync_op WHERE txn = ?').get(made) as {
+      body: string;
+    };
+    expect(JSON.parse(sealed.body).a, 'the local id never travels').not.toHaveProperty('ac_id');
+    // The foreign write meets a row of the binding's transaction footprint.
+    const again = write(
+      a,
+      "UPDATE tasks_task_acceptance_criteria SET text = 'mine' WHERE uid = 'crit'; UPDATE tasks_evidence_ac_bindings SET binding_type = 'direct' WHERE uid = 'bind'",
+    );
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET ordinal = 5 WHERE uid = 'crit'"),
+    );
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, made, again);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(bindings(r), r.id).toEqual([
+        { uid: 'bind', ac_id: 'ac-local', ac_uid: 'crit', binding_type: 'direct' },
+      ]);
+      expect(n(r.db, 'SELECT count(*) AS n FROM _sync_conflict'), r.id).toBe(0);
+    }
+  });
+
+  it('a binding recorded for an older text arrives and keeps the hash that shows it is stale', async () => {
+    const [a, b] = await threeReplicas();
+    publish(a, write(a, criterion('ac-local')));
+    for (const r of [a, b]) sync(r);
+    const old = acTextHash('criterion');
+    const made = write(
+      a,
+      `${bind('bind', 'ac-local', 'crit')}; UPDATE tasks_evidence_ac_bindings SET ac_text_hash = '${old}' WHERE uid = 'bind'`,
+    );
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'new text' WHERE uid = 'crit'"),
+    );
+    publish(a, made);
+    for (const r of [a, b]) sync(r);
+    for (const r of [a, b]) {
+      const got = r.db
+        .prepare(
+          'SELECT b.ac_text_hash AS hash, c.text FROM tasks_evidence_ac_bindings b JOIN tasks_task_acceptance_criteria c ON c.id = b.ac_id',
+        )
+        .get() as { hash: string; text: string };
+      expect(got, r.id).toEqual({ hash: old, text: 'new text' });
+      expect(acTextHash(got.text), 'readers mark it stale by this difference').not.toBe(got.hash);
+    }
+  });
+
+  it('a binding whose criterion is not here stays an open conflict', async () => {
+    const [a, b] = await threeReplicas();
+    publish(a, write(a, bind('lost', 'gone-local', 'gone')));
+    for (const r of [a, b]) sync(r);
+    expect(bindings(b)).toEqual([]);
+    expect(
+      n(b.db, "SELECT count(*) AS n FROM _sync_conflict WHERE tbl = 'tasks_evidence_ac_bindings'"),
+    ).toBe(1);
+  });
+
+  it('a refused binding is restored by a retry once its criterion is here, and only then', async () => {
+    const [a, b] = await threeReplicas();
+    publish(a, write(a, bind('lost', 'late-local', 'crit')));
+    for (const r of [a, b]) sync(r);
+    const retry = (dryRun: boolean) =>
+      retryRefusedInserts(b.db, {
+        scope: 'project',
+        replica: b.id,
+        nowIso: new Date().toISOString(),
+        dryRun,
+      });
+    const openCount = () => listConflicts(b.db, { open: true }).length;
+    expect(retry(false).items, 'the criterion is not here yet').toMatchObject([
+      { uid: 'lost', outcome: 'refused' },
+    ]);
+    expect(openCount(), 'still one open conflict, none added').toBe(1);
+
+    publish(a, write(a, criterion('late-local')));
+    for (const r of [a, b]) sync(r);
+    const table = 'tasks_evidence_ac_bindings';
+    const planned = retry(true);
+    expect(planned.items).toMatchObject([{ uid: 'lost', outcome: 'restored' }]);
+    expect(planned.rows).toEqual({ [table]: { before: 0, after: 1 } });
+    expect(bindings(b), 'a dry run changes nothing').toEqual([]);
+    expect(openCount()).toBe(1);
+
+    expect(retry(false)).toEqual(planned);
+    expect(bindings(b)).toEqual(bindings(a));
+    expect(openCount()).toBe(0);
+    expect(retry(false).items, 'a second run finds nothing').toEqual([]);
+    sync(b); // seals: the restored row is not a new local write
+    expect(n(b.db, `SELECT count(*) AS n FROM _sync_op WHERE tbl = '${table}'`)).toBe(0);
+    converged([a, b]);
   });
 });

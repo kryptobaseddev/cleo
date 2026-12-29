@@ -14,6 +14,7 @@
  * @task T4682
  */
 
+import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
@@ -22,11 +23,18 @@ import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { boundedExecOptions, findOnPath } from '@cleocode/paths';
+import { loadEsmSync } from './lib/load-esm-sync.js';
 import { getAgentsHome, getCleoHome } from './paths.js';
+import {
+  CLEO_REFERENCE_TEMPLATE,
+  extractInjectionSection,
+  listInjectionSections,
+} from './scaffold/init.js';
 import type { UpgradeFileJournal } from './scaffold/upgrade-file-journal.js';
 import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
 import { resolveBridgeMode } from './system/bridge-mode.js';
 import { resolveGlobalHubContent } from './system/cleo-link.js';
+import type * as InjectionSections from './templates/injection-sections.js';
 
 // ── Types ────────────────────────────────────────────────────────────
 //
@@ -50,6 +58,7 @@ import {
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
 
 export type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
+export { CLEO_REFERENCE_TEMPLATE, extractInjectionSection, listInjectionSections };
 
 /** Structural alias of {@link CheckResult} used by injection health checks. */
 export interface InjectionCheckResult {
@@ -77,52 +86,6 @@ export function getInjectionTemplateContent(): string | null {
 }
 
 /**
- * File name of the on-demand protocol reference shipped beside
- * `CLEO-INJECTION.md` in the package `templates/` directory.
- *
- * `CLEO-INJECTION.md` is the always-loaded core that every session and
- * tier-1 spawn prompt carries. Reference sections (task creation, sagas,
- * nexus, orchestration, docs, evidence detail, …) live in this file, which is
- * never `@`-referenced — agents print one section on demand with
- * `cleo briefing inject --section <name>`, and tier-2 spawn prompts embed it.
- *
- * @task T12580
- */
-export const CLEO_REFERENCE_TEMPLATE = 'CLEO-REFERENCE.md';
-
-/**
- * Extract a named section delimited by
- * `<!-- CLEO-INJECTION:section=NAME -->` … `<!-- /CLEO-INJECTION:section=NAME -->`.
- *
- * @param content - Template text (core or reference).
- * @param sectionName - Section anchor name.
- * @returns The trimmed content between the anchors, or null when absent.
- */
-export function extractInjectionSection(content: string, sectionName: string): string | null {
-  const openTag = `<!-- CLEO-INJECTION:section=${sectionName} -->`;
-  const closeTag = `<!-- /CLEO-INJECTION:section=${sectionName} -->`;
-  const start = content.indexOf(openTag);
-  if (start === -1) return null;
-  const contentStart = start + openTag.length;
-  const end = content.indexOf(closeTag, contentStart);
-  if (end === -1) return null;
-  return content.slice(contentStart, end).trim();
-}
-
-/**
- * List every section anchor name declared in a template, in document order.
- *
- * @param content - Template text (core or reference).
- * @returns Section names; duplicates are dropped.
- */
-export function listInjectionSections(content: string): string[] {
-  const names = [...content.matchAll(/<!-- CLEO-INJECTION:section=([a-z0-9-]+) -->/g)].map(
-    (m) => m[1] as string,
-  );
-  return [...new Set(names)];
-}
-
-/**
  * File name of a project's own on-demand reference, beside its `AGENTS.md`.
  *
  * It uses the same section anchors as {@link CLEO_REFERENCE_TEMPLATE} and is
@@ -132,6 +95,36 @@ export function listInjectionSections(content: string): string[] {
  * @task T15669
  */
 export const PROJECT_REFERENCE_FILE = 'AGENTS-REFERENCE.md';
+
+/**
+ * Public names reserved even if this release's template is missing (T16046).
+ * Valid new markers are discovered from the file. A parity test catches drift.
+ * @internal
+ */
+export const BUNDLED_REFERENCE_IDS = Object.freeze([
+  'knowledge-repair',
+  'projection',
+  'task-creation',
+  'task-discovery',
+  'task-relationships',
+  'memory',
+  'memory-jit',
+  'data-location',
+  'nexus',
+  'orchestration',
+  'playbooks',
+  'documents',
+  'human-render',
+  'spawn-tiers',
+  'evidence',
+]);
+
+type UnavailableReason =
+  | 'SOURCE_MISSING'
+  | 'SOURCE_UNREADABLE'
+  | 'SOURCE_INVALID'
+  | 'SECTION_MISSING'
+  | 'SECTION_EMPTY';
 
 /** Result of {@link readInjectionSection}. */
 export interface InjectionSectionLookup {
@@ -143,6 +136,45 @@ export interface InjectionSectionLookup {
   source: string | null;
   /** Every section name the searched sources declare (core first, project last). */
   available: string[];
+  /** Provenance only for opted-in reads of the bundled protocol reference. */
+  reference?:
+    | ReturnType<typeof InjectionSections.lookupReferenceSection>['reference']
+    | { via: 'unavailable'; reason: UnavailableReason };
+}
+
+/** Load the opt-in lookup on demand. An install without it keeps the canonical text. */
+function pilotReference(bytes: Buffer, id: string, text: string) {
+  try {
+    const leaf = loadEsmSync<typeof InjectionSections>(
+      '@cleocode/core/templates/injection-sections',
+    );
+    return leaf.lookupReferenceSection(bytes, id, text);
+  } catch {
+    return { content: text, reference: { via: 'canonical' as const, reason: 'READER_ERROR' } };
+  }
+}
+
+/** Validate the requested pair even when the optional reader is not installed. */
+function publicSectionIssue(
+  bytes: Buffer,
+  text: string,
+  name: string,
+  body: string | null,
+): UnavailableReason | null {
+  if (!isUtf8(bytes) || !/^[a-z0-9-]+$/.test(name)) return 'SOURCE_INVALID';
+  const tag = `CLEO-INJECTION:section=${name} `;
+  const markers = text.split(/\r?\n/).filter((line) => line.includes(tag));
+  if (markers.length === 0) return 'SECTION_MISSING';
+  if (
+    body === null ||
+    markers.length !== 2 ||
+    markers[0] !== `<!-- ${tag}-->` ||
+    markers[1] !== `<!-- /${tag}-->` ||
+    /<!--\s*\/?\s*CLEO-INJECTION/i.test(body)
+  ) {
+    return 'SOURCE_INVALID';
+  }
+  return body === '' ? 'SECTION_EMPTY' : null;
 }
 
 /**
@@ -165,34 +197,69 @@ export interface InjectionSectionLookup {
  */
 export function readInjectionSection(
   sectionName: string,
-  templatesDir: string = join(getPackageRoot(), 'templates'),
+  templatesDir?: string,
   checkoutRoot?: string,
 ): InjectionSectionLookup {
+  const dir = templatesDir ?? join(getPackageRoot(), 'templates');
+  const bundled = join(dir, CLEO_REFERENCE_TEMPLATE);
   const candidates = [
-    join(templatesDir, 'CLEO-INJECTION.md'),
-    join(templatesDir, CLEO_REFERENCE_TEMPLATE),
+    join(dir, 'CLEO-INJECTION.md'),
+    bundled,
     join(getCleoHome(), 'templates', 'CLEO-INJECTION.md'),
     ...(checkoutRoot === undefined ? [] : [join(checkoutRoot, PROJECT_REFERENCE_FILE)]),
   ];
   const available: string[] = [];
-  let found: { content: string; source: string } | null = null;
-  for (const path of candidates) {
-    if (!existsSync(path)) continue;
-    const text = readFileSync(path, 'utf-8');
-    for (const name of listInjectionSections(text)) {
-      if (!available.includes(name)) available.push(name);
-    }
-    if (found === null) {
-      const section = extractInjectionSection(text, sectionName);
-      if (section !== null) found = { content: section, source: path };
-    }
-  }
-  return {
+  const result: InjectionSectionLookup = {
     section: sectionName,
-    content: found?.content ?? null,
-    source: found?.source ?? null,
+    content: null,
+    source: null,
     available,
   };
+  const pilot = templatesDir === undefined && process.env['CLEO_AKB_REFERENCE'] === '1';
+  const reserved = pilot && BUNDLED_REFERENCE_IDS.includes(sectionName);
+  for (const path of candidates) {
+    const isPublic = pilot && path === bundled;
+    if (!isPublic && !existsSync(path)) continue;
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(path);
+    } catch (error) {
+      // @sync-invariant none:local-only preserve ordinary template read errors outside the pilot
+      if (!isPublic) throw error;
+      if (reserved && result.source === null) {
+        const missing =
+          typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+        result.reference = {
+          via: 'unavailable',
+          reason: missing ? 'SOURCE_MISSING' : 'SOURCE_UNREADABLE',
+        };
+      }
+      continue;
+    }
+    const text = bytes.toString('utf8');
+    const names = listInjectionSections(text);
+    for (const name of names) {
+      if (!available.includes(name)) available.push(name);
+    }
+    // A blocked protocol procedure still owns its name. Other project names remain discoverable.
+    if (result.source !== null || result.reference) continue;
+    const section = extractInjectionSection(text, sectionName);
+    if (isPublic && (reserved || section !== null || names.includes(sectionName))) {
+      const reason = publicSectionIssue(bytes, text, sectionName, section);
+      if (reason) {
+        result.reference = { via: 'unavailable', reason };
+        continue;
+      }
+    }
+    if (section === null) continue;
+    result.source = path;
+    result.content = section;
+    if (isPublic) Object.assign(result, pilotReference(bytes, sectionName, section));
+  }
+  if (result.reference?.via === 'unavailable') {
+    result.available = available.filter((name) => name !== sectionName);
+  }
+  return result;
 }
 
 // ── Legacy cleanup ───────────────────────────────────────────────────

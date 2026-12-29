@@ -29,10 +29,12 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import type { CatalogDoc, CatalogFilter } from '@cleocode/contracts/docs-library.js';
 import { resolveCleoDir } from '../paths.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
 import { loadNodeSqliteDrizzle } from '../store/drizzle-node-sqlite.js';
 import { bindTasksDomain } from '../store/sqlite.js';
+import type { DocRef } from './slug-rename.js';
 
 /** The FTS5 table (project `cleo.db`, class `derived`). */
 export const DOCS_FTS_TABLE = 'docs_fts';
@@ -64,35 +66,75 @@ export interface DocsFtsSync {
   readonly total: number;
 }
 
-/** A slugged doc as the store holds it now. */
-interface StoreDoc {
-  slug: string;
-  sha256: string;
-  title: string;
+function catalogOf(refs: DocRef[]) {
+  const docs = new Map<string, CatalogDoc>();
+  for (const ref of refs) {
+    const mime = textAttachmentMime(ref.row.attachmentJson);
+    if (mime) docs.set(ref.slug, describe(ref, mime));
+  }
+  return docs;
+}
+
+function describe(ref: DocRef, mime: string): CatalogDoc {
+  return {
+    slug: ref.slug,
+    sha256: ref.sha256,
+    summary: ref.meta.summary,
+    kind: ref.meta.docType ?? ref.ownRow.type,
+    status: ref.meta.lifecycleStatus ?? ref.ownRow.lifecycleStatus,
+    page: ref.slug.endsWith('-page') || mime.split(';')[0] === 'text/html',
+  };
+}
+
+// SQLite data_version covers peer commits, total_changes our own writes, and
+// schema_version local DDL. Never publish an in-flight or partial scan.
+const catalogs = new WeakMap<
+  DatabaseSync,
+  { root: string; stamp: string; docs: Map<string, CatalogDoc>; indexed: boolean }
+>();
+
+function stamp(db: DatabaseSync): string {
+  const row = db
+    .prepare(
+      "SELECT printf('%lld:%lld:%lld',total_changes(),data_version,schema_version) AS revision FROM pragma_data_version, pragma_schema_version",
+    )
+    .get();
+  return String(row?.revision);
+}
+
+function currentCatalog(root: string, db: DatabaseSync) {
+  const saved = catalogs.get(db);
+  if (!db.isTransaction && saved?.root === root && saved.stamp === stamp(db)) return saved;
+  return undefined;
 }
 
 /** Whether an attachment's JSON describes text the index should read. */
 export function isTextAttachment(attachmentJson: string): boolean {
+  return textAttachmentMime(attachmentJson) !== null;
+}
+
+/** Resolve the text media type without treating binary blobs or URLs as editor input. */
+export function textAttachmentMime(attachmentJson: string): string | null {
   let parsed: { kind?: unknown; mime?: unknown };
   try {
     parsed = JSON.parse(attachmentJson) as { kind?: unknown; mime?: unknown };
   } catch {
-    return false;
+    return null;
   }
   const mime =
-    parsed.kind === 'blob'
+    parsed?.kind === 'blob'
       ? parsed.mime
-      : parsed.kind === 'local-file'
+      : parsed?.kind === 'local-file'
         ? (parsed.mime ?? 'text/plain')
         : null;
-  if (typeof mime !== 'string') return false;
-  return (
-    mime.startsWith('text/') ||
+  if (typeof mime !== 'string') return null;
+  return mime.startsWith('text/') ||
     mime === 'application/json' ||
     mime === 'application/xml' ||
     mime === 'application/yaml' ||
     mime === 'application/x-yaml'
-  );
+    ? mime
+    : null;
 }
 
 /** Whether a table exists. */
@@ -160,10 +202,20 @@ export async function syncDocsFts(
   opts: { busyTimeoutMs?: number } = {},
 ): Promise<DocsFtsSync> {
   const { native } = await bindTasksDomain(projectRoot);
-  if (opts.busyTimeoutMs === undefined) return syncWith(projectRoot, native);
+  return syncBound(projectRoot, native, opts.busyTimeoutMs);
+}
+
+async function syncBound(
+  projectRoot: string,
+  native: DatabaseSync,
+  timeout?: number,
+): Promise<DocsFtsSync> {
+  const cached = currentCatalog(projectRoot, native);
+  if (cached?.indexed) return { available: true, indexed: 0, removed: 0, total: cached.docs.size };
+  if (timeout === undefined) return syncWith(projectRoot, native);
   const prior = (native.prepare('PRAGMA busy_timeout').get() as { timeout?: number } | undefined)
     ?.timeout;
-  native.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(opts.busyTimeoutMs))}`);
+  native.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(timeout))}`);
   try {
     return await syncWith(projectRoot, native);
   } finally {
@@ -175,33 +227,41 @@ export async function syncDocsFts(
 async function syncWith(projectRoot: string, native: DatabaseSync): Promise<DocsFtsSync> {
   if (!ensureIndex(native)) return { available: false, indexed: 0, removed: 0, total: 0 };
 
+  const before = native.isTransaction ? null : stamp(native);
   // T14288: every doc through its identity: the head's bytes, the identity's
   // summary (a legacy doc through its registry row).
   const { listDocRefsFromDb } = await import('./slug-rename.js');
-  const store = new Map<string, StoreDoc>();
-  for (const ref of await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native }))) {
-    if (!isTextAttachment(ref.row.attachmentJson)) continue;
-    store.set(ref.slug, {
-      slug: ref.slug,
-      sha256: ref.sha256,
-      title: [ref.meta.summary ?? '', ref.slug.replace(/[-_]+/g, ' ')].join(' ').trim(),
-    });
-  }
+  const store = catalogOf(await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native })));
 
-  const indexedRows = native
-    .prepare(`SELECT rowid, slug, sha256 FROM ${DOCS_FTS_ROWS_TABLE}`)
-    .all() as Array<{ rowid: number; slug: string; sha256: string }>;
+  // FTS5 can leave a 64-bit last_insert_rowid on this connection. Node also
+  // returns that value from DELETE.run(), even when we ignore the result.
+  function prepare(sql: string) {
+    const statement = native.prepare(sql);
+    statement.setReadBigInts(true);
+    return statement;
+  }
+  const indexedRows = prepare(
+    `SELECT rowid, slug, sha256 FROM ${DOCS_FTS_ROWS_TABLE}`,
+  ).all() as Array<{
+    rowid: bigint;
+    slug: string;
+    sha256: string;
+  }>;
   const current = new Set<string>();
-  const stale: number[] = [];
+  const stale: bigint[] = [];
   for (const row of indexedRows) {
     if (store.get(row.slug)?.sha256 === row.sha256 && !current.has(row.slug)) current.add(row.slug);
     else stale.push(row.rowid);
   }
   const missing = [...store.values()].filter((doc) => !current.has(doc.slug));
-  if (stale.length === 0 && missing.length === 0)
+  if (stale.length === 0 && missing.length === 0) {
+    if (before !== null && !native.isTransaction && before === stamp(native)) {
+      catalogs.set(native, { root: projectRoot, stamp: before, docs: store, indexed: true });
+    }
     return { available: true, indexed: 0, removed: 0, total: current.size };
+  }
 
-  const bodies: Array<{ doc: StoreDoc; body: string }> = [];
+  const bodies: Array<{ doc: CatalogDoc; body: string }> = [];
   if (missing.length > 0) {
     for (const doc of missing) {
       const fetched = readVerifiedBlobBytes(resolveCleoDir(projectRoot), doc.sha256);
@@ -212,21 +272,20 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
 
   native.exec('SAVEPOINT docs_fts_sync');
   try {
-    const removeText = native.prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
-    const removeRow = native.prepare(`DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = ?`);
+    const removeText = prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
+    const removeRow = prepare(`DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = ?`);
     for (const rowid of stale) {
       removeText.run(rowid);
       removeRow.run(rowid);
     }
-    const insertRow = native.prepare(
-      `INSERT INTO ${DOCS_FTS_ROWS_TABLE}(slug, sha256) VALUES (?, ?)`,
-    );
-    const insertText = native.prepare(
+    const insertRow = prepare(`INSERT INTO ${DOCS_FTS_ROWS_TABLE}(slug, sha256) VALUES (?, ?)`);
+    const insertText = prepare(
       `INSERT INTO ${DOCS_FTS_TABLE}(rowid, title, body) VALUES (?, ?, ?)`,
     );
     for (const { doc, body } of bodies) {
       const { lastInsertRowid } = insertRow.run(doc.slug, doc.sha256);
-      insertText.run(lastInsertRowid, doc.title, body);
+      const title = [doc.summary ?? '', doc.slug.replace(/[-_]+/g, ' ')].join(' ').trim();
+      insertText.run(lastInsertRowid, title, body);
     }
     native.exec('RELEASE docs_fts_sync');
   } catch (err) {
@@ -313,31 +372,114 @@ export async function searchDocsFts(
   onPartial?: () => void,
 ): Promise<string[] | null> {
   try {
-    const sync = await syncDocsFts(projectRoot, {
-      busyTimeoutMs: DOCS_FTS_READ_BUSY_TIMEOUT_MS,
-    }).catch(() => null);
-    if (sync !== null && !sync.available) return null;
     const { native } = await bindTasksDomain(projectRoot);
-    // The sync could not write: search the index as it stands, if there is one.
-    if (!indexExists(native)) return null;
-    const match = docsFtsMatch(query);
-    if (match === null || limit <= 0) return [];
-    const stmt = native.prepare(
-      `SELECT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
-        `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
-        `ORDER BY bm25(${DOCS_FTS_TABLE}, ${BM25_WEIGHTS}) LIMIT ?`,
+    const sync = await syncBound(projectRoot, native, DOCS_FTS_READ_BUSY_TIMEOUT_MS).catch(
+      () => null,
     );
-    const search = (expression: string) =>
-      (stmt.all(expression, limit) as Array<{ slug: string }>).map((row) => row.slug);
-    // Only the generated separators are unquoted. User terms are single
-    // alphanumeric words, so they cannot supply an operator here.
-    if (!onPartial || !match.includes(' OR ')) return search(match);
-    const all = search(match.replaceAll(' OR ', ' AND '));
-    if (all.length) return all;
-    const some = search(match);
-    if (some.length) onPartial();
-    return some;
+    // A failed write may still leave a readable index.
+    if (!(sync?.available ?? indexExists(native))) return null;
+    return queryIndex(native, query, limit, onPartial);
   } catch {
     return null;
+  }
+}
+
+function queryIndex(native: DatabaseSync, query: string, limit: number, onPartial?: () => void) {
+  const match = docsFtsMatch(query);
+  if (match === null || limit <= 0) return [];
+  const stmt = native.prepare(
+    `SELECT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
+      `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
+      `ORDER BY bm25(${DOCS_FTS_TABLE}, ${BM25_WEIGHTS}) LIMIT ?`,
+  );
+  const search = (expression: string) =>
+    (stmt.all(expression, limit) as Array<{ slug: string }>).map((row) => row.slug);
+  // Only the generated separators are unquoted. User terms are single
+  // alphanumeric words, so they cannot supply an operator here.
+  if (!onPartial || !match.includes(' OR ')) return search(match);
+  const all = search(match.replaceAll(' OR ', ' AND '));
+  if (all.length) return all;
+  const some = search(match);
+  if (some.length) onPartial();
+  return some;
+}
+
+/**
+ * The most of `words` that one of these docs holds, from the index: it keeps no
+ * body to read (T16268). Call it after a search, which brings the index up to date.
+ *
+ * @param projectRoot - Project root.
+ * @param slugs - The docs to look at.
+ * @param words - Words of letters and digits only, with their accents: the index
+ *   folds them as it folded the doc. A word in the doc may go on.
+ * @returns The count of the best doc. Throws when there is no index.
+ */
+export async function bestDocWordCount(
+  projectRoot: string,
+  slugs: readonly string[],
+  words: readonly string[],
+): Promise<number> {
+  const { native } = await bindTasksDomain(projectRoot);
+  const holding = native.prepare(
+    `SELECT DISTINCT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
+      `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
+      'AND r.slug IN (SELECT value FROM json_each(?))',
+  );
+  const counts = new Map<unknown, number>();
+  for (const word of words)
+    for (const { slug } of holding.all(`"${word}"*`, JSON.stringify(slugs)))
+      counts.set(slug, (counts.get(slug) ?? 0) + 1);
+  return Math.max(0, ...counts.values());
+}
+
+/** Browse live text heads or resolve a ranked full-text query, with no body copies. */
+export async function browseDocs(
+  projectRoot: string,
+  query = '',
+  filter: CatalogFilter = {},
+  snapshot?: DatabaseSync,
+): Promise<CatalogDoc[]> {
+  // @sync-invariant none:local-only an inactive project must build its own index
+  if (snapshot && !indexExists(snapshot)) throw new Error('Document index unavailable');
+  const term = query.trim();
+  const { limit = 100, offset = 0 } = filter;
+  let take = Math.max(32, limit + offset);
+  async function ranked() {
+    if (snapshot) return queryIndex(snapshot, term, take);
+    const hits = await searchDocsFts(projectRoot, term, take);
+    // @sync-invariant none:local-only unavailable derived FTS reads must not look like empty results
+    if (hits === null) throw new Error('Document index unavailable');
+    return hits;
+  }
+  let slugs = term ? await ranked() : null;
+  const native = snapshot ?? (await bindTasksDomain(projectRoot)).native;
+  let docs = currentCatalog(projectRoot, native)?.docs;
+  if (!docs) {
+    // Listing projects and checking hashes need no body reads or FTS writes.
+    const before = native.isTransaction ? null : stamp(native);
+    const { listDocRefsFromDb } = await import('./slug-rename.js');
+    docs = catalogOf(await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native })));
+    if (before !== null && !native.isTransaction && before === stamp(native)) {
+      catalogs.set(native, { root: projectRoot, stamp: before, docs, indexed: false });
+    }
+  }
+  for (;;) {
+    const matches: CatalogDoc[] = [];
+    let skip = offset;
+    for (const slug of slugs ? new Set([term, ...slugs]) : docs.keys()) {
+      const doc = docs.get(slug);
+      if (!doc || doc.status === 'superseded') continue;
+      if (filter.page !== undefined && doc.page !== filter.page) continue;
+      if (filter.sha256 && doc.sha256 !== filter.sha256) continue;
+      if (skip > 0) {
+        skip--;
+        continue;
+      }
+      if (matches.length >= limit) break;
+      matches.push({ ...doc });
+    }
+    if (!slugs || slugs.length < take || matches.length >= limit) return matches;
+    take *= 2;
+    slugs = await ranked();
   }
 }

@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.32.0
+version: 3.36.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.32.0
+  version: 3.36.0
   tier: core
   install: harness
   covers:
@@ -121,6 +121,9 @@ A branch is bound to its task when it is created (T14995): `createWorktree`,
 branch naming a task: the first word-bounded `T####` under any prefix, `docs/T1-x` too) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
 `CLEO_SESSION_ID`); a branch made by plain `git branch` is bound by commit-msg on its first
 commit. An existing binding is never overwritten and git carries it across `git branch -m`.
+`post-checkout` also records who made a new branch (`cleoAgent`, `cleoConversation`) and logs every
+hand-made `git worktree add` with its caller (T16296). What it missed is logged when CLEO next lists
+worktrees; `cleo worktree list --unexplained` shows each worktree and branch with no known maker or task.
 commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit git runs
 it for, merges, reverts and fixups included (a revert or fixup that already has one keeps it).
 Commits git makes without the hook (`git revert --no-edit`, `--no-verify`, some cherry-picks)
@@ -490,9 +493,10 @@ cleo release cut v2026.MM.N --dry-run   # green sha, notes, packages, task repor
 cleo release cut v2026.MM.N             # tags; release.yml builds and publishes
 ```
 
-The full macOS unit suite checks main every six hours and on demand in
-`macos-main.yml`. Release preparation dispatches the native prebuild on the
-release branch independently of that schedule.
+The full macOS unit suite checks main once a night and on demand in
+`macos-main.yml`; a pull request runs only its Mac-specific tests on macOS.
+A stable release publishes only after such a run of the last 24 hours, with no
+Mac-relevant change after it, is green; `release.yml` starts one when there is none.
 
 ---
 
@@ -541,6 +545,17 @@ task to PR to release (spec: `cleo docs fetch pr-cadence`):
   do not. The `PR Task Lines` workflow flags a PR with a `Ledger:` or
   `Durability:` line whose ledger is missing, malformed or unpaired
   (`scripts/lint-pr-ledger.mjs`).
+- **CLEO's own repository: draft plus entry check (T16451).** Open the PR as a
+  draft and keep it one; a draft runs lint only. Then run its entry check, which
+  runs the nearest tests, the module budgets and the type check on one machine:
+  `gh workflow run repeat-run.yml -f commit=<head sha> -f base=main`. The result
+  is the status `Member tests` on that commit; every new head needs a new check.
+  With more than 300 test files near the change it runs only the changed ones, and
+  the group's full run is the proof.
+  Only a joint branch (`train/…`), which the lead's builder makes from green
+  members, and a PR the lead names as an exception leave draft and get the full
+  run. Never mark another PR ready yourself. At most three entry checks run at
+  once; the others wait.
 - **Batch at release time, not in PRs.** PRs merge one at a time on green
   `CI`; `cleo release cut` ships everything merged since the last tag.
 

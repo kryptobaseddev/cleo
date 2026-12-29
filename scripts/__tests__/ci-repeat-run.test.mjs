@@ -33,7 +33,7 @@ describe('repeat-run.yml structure (T14149)', () => {
   it('runs only on branches, under a bounded timeout, and only on workflow_dispatch', () => {
     const d = doc();
     expect(Object.keys(d.on)).toEqual(['workflow_dispatch']);
-    expect(d.jobs.repeat.if).toBe("startsWith(github.ref, 'refs/heads/')");
+    expect(d.jobs.repeat.if).toBe("startsWith(github.ref, 'refs/heads/') && inputs.commit == ''");
     expect(d.jobs.repeat['timeout-minutes']).toBeLessThanOrEqual(90);
     expect(d.permissions).toEqual({ contents: 'read' });
   });
@@ -42,10 +42,27 @@ describe('repeat-run.yml structure (T14149)', () => {
     expect(doc().concurrency.group).toMatch(/^repeat-run-/);
   });
 
+  it('runs at most three changed-tests runs at once and drops none (T16451)', () => {
+    const { group, queue } = doc().concurrency;
+    const expression = /^repeat-run-\$\{\{(.*)\}\}$/.exec(group)[1];
+    const line = (runNumber, commit, test = '') =>
+      new Function('inputs', 'github', 'format', 'endsWith', `return ${expression}`)(
+        { commit, test },
+        { sha: 'sha', run_number: String(runNumber) },
+        (_, a, b) => `${a}-${b}`,
+        (text, end) => text.endsWith(end),
+      );
+    const lines = Array.from({ length: 30 }, (_, n) => line(n + 100, `commit${n}`));
+    expect([...new Set(lines)].sort()).toEqual(['commit-1', 'commit-2', 'commit-3']);
+    expect(queue).toBe('max');
+    // A repeated test keeps its own line.
+    expect(line(7, '', 'x.test.ts')).toBe('sha-x.test.ts');
+  });
+
   it('names the test and count in the run title, which cleo cross-checks with the report', () => {
-    // Regex, not a literal: `${{ … }}` in a plain string trips biome's noTemplateCurlyInString.
+    // A run of the changed tests has another title, so it never reads as a repeat (T16448).
     expect(doc()['run-name']).toMatch(
-      /^repeat-run \$\{\{ inputs\.test \}\} x\$\{\{ inputs\.runs \}\}$/,
+      /^\$\{\{ inputs\.commit && format\('changed-tests .*\) \|\| format\('repeat-run \{0\} x\{1\}', inputs\.test, inputs\.runs\) \}\}$/,
     );
   });
 });

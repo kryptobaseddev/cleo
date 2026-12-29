@@ -27,7 +27,7 @@ loaded into the Pi extension runtime via `packages/core/src/hooks/handlers/preco
 That handler invokes the same universal sequence as the bash helpers:
 
 1. `cleo memory precompact-flush` — drain in-flight observations + WAL checkpoint (T1004)
-2. `cleo safestop --reason precompact-emergency --commit --handoff <file>`
+2. `cleo safestop --reason precompact-emergency --commit --handoff -`
 
 Both execution paths terminate in the same CLI, so the universal CLEO
 surface remains the single source of truth. Provider adapters never reach

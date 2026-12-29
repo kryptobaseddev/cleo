@@ -18,6 +18,7 @@ import { leadRecordsDir } from '../../orchestrate/lead-records-dir.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
 import { drainWarnings, takeWarningReceipt } from '../../output.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
+import { reapOrphanedServers } from '../../resources/supervised-server.js';
 import { sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import {
   bindTestSession,
@@ -59,6 +60,7 @@ import {
   readLeadCrashCheckpoint,
   refreshLeadCrashCheckpoint,
   takeLeadActionReminder,
+  warnUnsavedWork,
 } from '../lead-checkpoint.js';
 import { startImplicitSession } from '../orphan-recovery.js';
 import {
@@ -176,14 +178,14 @@ describe('lead crash checkpoint (T15649)', () => {
   let env: TestDbEnv;
 
   /** A real AgentMBX process answering that harness session `holder` leads this project. */
-  const seat = (holder: string, delay = 0) => {
+  const seat = (holder: string, delay = 0, leadState = 'live') => {
     const { id } = JSON.parse(readFileSync(join(env.cleoDir, 'project.json'), 'utf8')) as {
       id: string;
     };
     const state = {
       key: id,
       epoch: 1,
-      state: 'live',
+      state: leadState,
       evidence: null,
       head: {
         agent: 'the-lead',
@@ -301,6 +303,41 @@ describe('lead crash checkpoint (T15649)', () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await env.cleanup();
+  });
+
+  it('T16200 prioritizes claimed checkouts without reading notes or probing paths twice', async () => {
+    const db = getNativeTasksDb(env.tempDir);
+    if (!db) throw new Error('fixture store is not open');
+    const sql = vi.spyOn(db, 'prepare');
+    // The claimed checkout and main both fall outside the first eight registrations.
+    const checkouts = Array.from({ length: 12 }, (_, i) => ({
+      path: join(env.tempDir, `T${14 - i}`),
+      taskId: `T${14 - i}`,
+      branch: null,
+      head: null,
+    }));
+    const main = { path: env.tempDir, taskId: null, branch: 'main', head: null };
+    vi.spyOn(await import('../resume-git.js'), 'readResumeCheckouts').mockResolvedValue({
+      checkouts: [...checkouts, main],
+      byTask: new Map(),
+    });
+    const probe = vi
+      .spyOn(await import('../../project-scope.js'), 'isGitLinkedCheckout')
+      .mockImplementation((path) => path !== env.tempDir);
+    drainWarnings();
+    await warnUnsavedWork(env.tempDir);
+    const warning = drainWarnings()?.find((w) => w.code === 'W_UNSAVED_WORK')?.message;
+    expect(warning).toContain('13 of 13 checkouts');
+    expect(warning).toContain(`${env.tempDir}, ${join(env.tempDir, 'T3')} (T3)`);
+    const reads = sql.mock.calls
+      .map(([query]) => query)
+      .filter((q) => q.includes('claimed_by_session'));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).not.toContain('notes_json');
+    // Root resolution has its own probes outside the checkout scan.
+    for (const { path } of checkouts) {
+      expect(probe.mock.calls.filter(([dir]) => dir === path)).toHaveLength(1);
+    }
   });
 
   it('T15778 names every changed PR and counts default-branch merges since the checkpoint', async () => {
@@ -986,6 +1023,64 @@ echo '${JSON.stringify({ data: { repository } })}'
     }
   });
 
+  it('T16040 the stop note of a held server names the job, never its command line', async () => {
+    const old = 'Supervised server stopped (ttl): node ./earlier-server: 1 min. Log: old.log';
+    await updateTask({ taskId: 'T1', notes: old }, env.tempDir, env.accessor);
+    // The derived task list holds claimed tasks only.
+    await env.accessor.updateTaskFields('T1', {
+      claimedBySession: LEAD,
+      claimedByAgent: 'lead',
+      claimedAt: '2026-12-24T00:00:00.000Z',
+      leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    await saveAction();
+    const logPath = join(env.cleoDir, 'server.log');
+    const { id } = await registerBackgroundJob(env.tempDir, {
+      command: 'node ./held-server --port 1',
+      purpose: 'preview',
+      restartHint: 'cleo run --class server -- node ./held-server --port 1',
+      sessionId: LEAD,
+      server: {
+        argv: ['node', './held-server', '--port', '1'],
+        cwd: env.tempDir,
+        logPath,
+        heapMb: 256,
+        ceilingBytes: 1024 ** 3,
+        idleMs: 60_000,
+        ttlMs: 60_000,
+        graceMs: 1,
+        taskId: 'T1',
+        ownerPid: null,
+        serverPid: null,
+        serverStartedAtMs: null,
+        supervisorStartedAtMs: 1,
+        stoppedAt: null,
+        stopReason: null,
+        peakFootprintBytes: 0,
+      },
+    });
+    await holdBackgroundJob(env.tempDir, id, 'Wait for the owner');
+
+    expect(await reapOrphanedServers(env.tempDir)).toEqual([id]);
+
+    const notes = (await env.accessor.loadSingleTask('T1'))?.notes ?? [];
+    expect(notes.at(-1)).toContain(`Supervised server ${id} stopped (supervisor-lost)`);
+    expect(notes.at(-1)).toContain(`Log: ${logPath}`);
+    expect(notes.some((note) => note.includes(old))).toBe(true);
+    const now = await readLeadCrashCheckpoint(env.tempDir);
+    const derived = await readDerivedLeadWork(env.tempDir, now);
+    expect(derived?.tasks.find((task) => task.id === 'T1')?.latestNote).toContain(id);
+    const reads = [
+      now,
+      derived,
+      await readLeadCheckpointRecovery(env.tempDir),
+      await readResumeLead(env.tempDir, false, true),
+      await computeResumeSummary(env.tempDir, true),
+      await computeBriefing(env.tempDir),
+    ];
+    for (const read of reads) expect(JSON.stringify(read)).not.toContain('held-server');
+  });
+
   it('T16039 long hold reasons keep the checkpoint read within its budget', async () => {
     for (let i = 0; i < 30; i++)
       await registerBackgroundJob(env.tempDir, {
@@ -1333,9 +1428,17 @@ echo '${JSON.stringify({ data: { repository } })}'
       drainWarnings();
       const from = performance.now();
       await heartbeatProjectSession(env.tempDir, LEAD, at + afterMs);
-      return [performance.now() - from > 1400, (await printed())?.map(({ code }) => code) ?? []];
+      return [performance.now() - from > 1400, (await printed()) ?? []];
     };
-    expect(await run(0)).toEqual([true, ['W_LEAD_SEAT_UNVERIFIED']]);
+    expect(await run(0)).toEqual([
+      true,
+      [
+        expect.objectContaining({
+          code: 'W_LEAD_SEAT_UNVERIFIED',
+          message: expect.stringContaining('cleo session board --lead --crash-checkpoint'),
+        }),
+      ],
+    ]);
     expect(await run(1000)).toEqual([false, []]);
   }, 30_000);
 
@@ -1441,7 +1544,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
     await bindTestSession(env, WORKER);
     vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
-    await expectUnverified('Worker replacement', 'AgentMBX does not name it');
+    await expectUnverified('Worker replacement', 'AgentMBX does not name it', 'Merge PR #430');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
       sessionId: LEAD,
       intent: { savedNextAction: 'Merge PR #430' },
@@ -1455,8 +1558,38 @@ echo '${JSON.stringify({ data: { repository } })}'
       env.tempDir,
       env.accessor,
     );
-  /** Save as a caller who may not hold the seat: the note is kept and marked, with a warning. */
-  const expectUnverified = async (notes: string, why: string) => {
+
+  it('T16442 the timeout notice recovers a newer explicit save beside the verified action', async () => {
+    await saveAction();
+    // A fresh conversation cannot reuse the prior conversation's verified seat.
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'replacement-harness');
+    seat(LEAD_HARNESS, 5);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD, Date.now() + 120_000);
+    const notice = (await printed())?.find((warning) => warning.code === 'W_LEAD_SEAT_UNVERIFIED');
+    const next = 'Wait for the release review before merging';
+    const { task } = await saveAction(next);
+    expect(task.notes?.at(-1)).toContain('"unverified":true');
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      intent: { savedNextAction: 'Merge PR #430' },
+      unverifiedSave: {
+        text: next,
+        author: expect.stringContaining(LEAD),
+        read: expect.stringContaining(
+          `cleo show T1 --recent-notes 1 --before-note ${task.notes?.length} `,
+        ),
+      },
+    });
+    expect(notice?.message).toContain('cleo session board --lead --crash-checkpoint.');
+    expect(notice?.message).toContain('unverifiedSave');
+    expect(notice?.message).not.toContain('--field');
+  }, 30_000);
+
+  /**
+   * Save as a caller who may not hold the seat: the note is kept and marked, with a warning.
+   * `inForce` is what every reader follows: this save, unless it stays beside the lead's (T16164).
+   */
+  const expectUnverified = async (notes: string, why: string, inForce = notes) => {
     drainWarnings();
     const { task } = await saveAction(notes);
     const saved = task.notes?.at(-1) ?? '';
@@ -1470,11 +1603,9 @@ echo '${JSON.stringify({ data: { repository } })}'
         message: expect.stringContaining(why),
       }),
     );
-    // Every reader still takes it as the typed handoff, as on main.
-    expect((await readResumeLead(env.tempDir, false)).handoff).toMatchObject({
-      success: true,
-      data: { savedNextAction: notes },
-    });
+    const board = await readResumeLead(env.tempDir, false);
+    expect(board.handoff).toMatchObject({ success: true, data: { savedNextAction: inForce } });
+    expect('unverifiedSave' in board).toBe(inForce !== notes);
   };
   const bindProcess = (sessionId: string, key: string) =>
     bindTerminalToSession(sessionId, env.tempDir, [{ key, source: 'process', kind: 'harness' }]);
@@ -1534,7 +1665,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     await actAsOther(kind);
     await heartbeatProjectSession(env.tempDir, WORKER);
     expect(await refreshLeadCrashCheckpoint(env.tempDir, WORKER, { force: true })).toBe('not-lead');
-    await expectUnverified('Other action', `Session ${WORKER} did not take`);
+    await expectUnverified('Other action', `Session ${WORKER} did not take`, 'Merge PR #430');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({ sessionId: LEAD });
 
     await bindTestSession(env, NEXT_LEAD);
@@ -1820,7 +1951,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     const first = await start();
     await saveAction();
     const second = await start('the-lead');
-    await expectUnverified('Too early', `it is a child of session ${first}`);
+    await expectUnverified('Too early', `it is a child of session ${first}`, 'Merge PR #430');
     await saveAction('Too early');
     expect(drainWarnings()).toContainEqual(
       expect.objectContaining({
@@ -1952,6 +2083,65 @@ echo '${JSON.stringify({ data: { repository } })}'
       sessionId: LEAD,
       intent: { savedNextAction: 'Merge PR #430' },
     });
+  });
+
+  it('keeps a save beside the handoff when another session takes the seat first (T16164)', async () => {
+    await saveAction();
+    const stored = await env.accessor.getMetaValue<{ sessionId: string }>('lead_checkpoint');
+    const run = env.accessor.transaction.bind(env.accessor);
+    vi.spyOn(env.accessor, 'transaction').mockImplementationOnce(async (work) => {
+      await env.accessor.setMetaValue('lead_checkpoint', { ...stored, sessionId: NEXT_LEAD });
+      return run(work);
+    });
+    drainWarnings();
+    const { task, handoff, retiredHolds } = await saveAction('Late action');
+    expect(drainWarnings()).toContainEqual(expect.objectContaining({ code: 'W_LEAD_SEAT_TAKEN' }));
+    expect(handoff).toBe('kept');
+    expect(retiredHolds).toBeUndefined();
+    expect(task.notes?.at(-1)).toMatch(/,"seat":"beside","unverified":true\}$/);
+    expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+      handoff: { data: { savedNextAction: 'Merge PR #430' } },
+      unverifiedSave: { author: expect.stringContaining(LEAD), text: 'Late action' },
+    });
+  });
+
+  it.each([
+    ['the stored holder is provably alive', 'beside'],
+    ['the stored holder answers signal 0 with EPERM', 'beside'],
+    ['it calls the lead stale', 'provisional'],
+    ['nobody can be checked', 'provisional'],
+    ['the caller is a worker', 'beside'],
+    ['the caller was spawned', 'beside'],
+    ['the caller is a child of a session that is not the holder', 'provisional'],
+    ['no lead was ever known', 'none'],
+  ] as const)('classes a save once when AgentMBX names no lead and %s: %s (T16164)', async (cause, seatClass) => {
+    if (cause !== 'no lead was ever known') await saveAction();
+    writeFileSync(join(env.tempDir, 'agentmbx'), '#!/bin/sh\nexit 3\n');
+    if (cause === 'no lead was ever known') vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    if (cause === 'it calls the lead stale') seat(LEAD_HARNESS, 0, 'stale');
+    if (cause.startsWith('the stored holder')) {
+      const { readProcessEntry } = await import('../terminal-identity.js');
+      const startedAt = readProcessEntry(process.pid)?.startedAt;
+      await bindProcess(LEAD, `harness:claude:${process.pid}@${startedAt}`);
+    }
+    // The sandbox of an agent refuses the signal, which proves that the process exists.
+    if (cause.endsWith('EPERM'))
+      vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      });
+    await bindTestSession(env, WORKER);
+    actAs(WORKER, 'harness-other');
+    vi.stubEnv('CLEO_AGENT_ROLE', cause === 'the caller is a worker' ? 'worker' : undefined);
+    if (cause === 'the caller was spawned') await setSessionSpawnedBy(WORKER, LEAD, env.tempDir);
+    if (cause.startsWith('the caller is a child')) {
+      await bindTestSession(env, NEXT_LEAD);
+      const session = await getSession(WORKER, env.tempDir);
+      if (!session) throw new Error('worker session was not seeded');
+      await env.accessor.upsertSingleSession({ ...session, parentSessionId: NEXT_LEAD });
+      actAs(WORKER, 'harness-other');
+    }
+    const { task } = await saveAction('Other action');
+    expect(task.notes?.at(-1)).toContain(`"seat":"${seatClass}","unverified":true}`);
   });
 
   it.each([

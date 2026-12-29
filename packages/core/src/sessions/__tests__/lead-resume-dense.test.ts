@@ -6,13 +6,18 @@ import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Session, Task } from '@cleocode/contracts';
+import type { ResumeLeadView, Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
-import { listStandingInstructions } from '../../store/lead-directives.js';
-import { bindTerminalToSession } from '../../store/session-store.js';
+import {
+  addLeadDirective,
+  listLeadDirectives,
+  listStandingInstructions,
+  retireLeadDirective,
+} from '../../store/lead-directives.js';
+import { bindTerminalToSession, resolveBoundSessionId } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { latestPrLinks, linkTaskPr } from '../../tasks/pr-link.js';
@@ -34,6 +39,11 @@ const BLOCKERS = Array.from(
 const PRS = [334, 335, 336];
 const HEADS = PRS.map((n) => String(n % 10).repeat(40));
 const MOVED = PRS.map((n) => 'abc'[n - 334]!.repeat(40));
+const CONFIG = {
+  enforcement: { session: { requiredForMutate: false } },
+  lifecycle: { mode: 'off' },
+  verification: { enabled: false },
+};
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 let root: string;
@@ -103,14 +113,7 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
   root = await mkdtemp(join(tmpdir(), 'cleo-t15916-'));
   await mkdir(join(root, '.cleo'), { recursive: true });
-  await writeFile(
-    join(root, '.cleo', 'config.json'),
-    JSON.stringify({
-      enforcement: { session: { requiredForMutate: false } },
-      lifecycle: { mode: 'off' },
-      verification: { enabled: false },
-    }),
-  );
+  await writeFile(join(root, '.cleo', 'config.json'), JSON.stringify(CONFIG));
   await anchors(ROOTS);
   await writeFile(join(root, '.cleo', 'project-info.json'), JSON.stringify({ projectId: PROJECT }));
   const accessor = await getTaskAccessor(root);
@@ -140,6 +143,109 @@ afterEach(async () => {
   const { closeAllDatabases } = await import('../../store/sqlite.js');
   await closeAllDatabases().catch(() => undefined);
   await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+});
+
+it.each([
+  'sqlite',
+  'akb',
+] as const)('T16233: lead resume preserves SQLite evidence and the bound session with brain.backend=%s', async (backend) => {
+  const { readMemoryBackendSetting } = await import('../../config.js');
+  const { readInjectionSection } = await import('../../injection.js');
+  const { storeDecision } = await import('../../memory/decisions.js');
+  await anchors(['T1', 'T2']);
+  const sessionId = 'ses_20261228100000_00000001';
+  const accessor = await getTaskAccessor(root);
+  await accessor.upsertSingleSession({
+    id: sessionId,
+    name: 'fixture',
+    status: 'active',
+    scope: { type: 'global' },
+    taskWork: { taskId: null, setAt: null },
+    startedAt: AT,
+    lastActivity: AT,
+  });
+  vi.stubEnv('CLEO_SESSION_ID', sessionId);
+  await accessor.updateTaskFields('T3', { status: 'blocked' });
+  await accessor.claimTask('T5', { sessionId, agentId: 'fixture-agent', mode: 'acquire' });
+  const blockers = ['T3 needs review.'];
+  await save(blockers);
+  const { directive } = await addLeadDirective(root, { text: STOP });
+  const decision = await storeDecision(root, {
+    type: 'technical',
+    decision: 'Run the release checks locally.',
+    rationale: 'Synthetic decision',
+    confidence: 'high',
+    contextTaskId: 'T1',
+    confirmationState: 'accepted',
+    _skipGate: true,
+  });
+
+  const db = getNativeTasksDb(root)!;
+  const authority = async () => ({
+    project: readProjectResumeAnchors(root, PROJECT),
+    session: await resolveBoundSessionId(root, undefined, { readOnly: true }),
+    directives: await listLeadDirectives(root),
+    claims: db
+      .prepare(`SELECT id, claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at
+        FROM main.tasks_tasks WHERE claimed_by_session IS NOT NULL ORDER BY id`)
+      .all(),
+    decisions: db.prepare('SELECT * FROM main.brain_decisions ORDER BY id').all(),
+    sessions: db.prepare('SELECT id, status FROM main.tasks_sessions ORDER BY id').all(),
+  });
+  const before = await authority();
+  expect(directive.id).toBeTruthy();
+  expect(decision.id).toBeTruthy();
+  expect(before).toMatchObject({
+    project: { projectId: PROJECT },
+    session: sessionId,
+    directives: [{ id: directive.id, text: STOP }],
+    claims: [{ id: 'T5', claimed_by_session: sessionId, claimed_by_agent: 'fixture-agent' }],
+    decisions: [{ id: decision.id, confirmation_state: 'accepted' }],
+    sessions: [{ id: sessionId, status: 'active' }],
+  });
+  const evidence = (view: ResumeLeadView) => ({
+    holds: view.holds.map(({ directiveId }) => directiveId),
+    blockers: view.blockers,
+    blocked: view.inFlight.filter(({ state }) => state === 'blocked').map(({ id }) => id),
+    decisions: view.decisions?.items.map(({ id }) => id),
+    claims: view.inFlight
+      .filter(({ state }) => state === 'active')
+      .map(({ id, agent }) => [id, agent]),
+  });
+  const expected = {
+    holds: [directive.id],
+    blockers,
+    blocked: ['T3'],
+    decisions: [decision.id],
+    claims: [['T5', 'fixture-agent']],
+  };
+  await writeFile(
+    join(root, '.cleo', 'config.json'),
+    JSON.stringify({ ...CONFIG, brain: { backend } }),
+  );
+  expect(await readMemoryBackendSetting(root)).toEqual({ backend });
+  for (const reference of ['0', '1']) {
+    vi.stubEnv('CLEO_AKB_REFERENCE', reference);
+    const section = readInjectionSection('memory');
+    expect(section.content).toBeTruthy();
+    if (reference === '1') expect(['canonical', 'akb']).toContain(section.reference?.via);
+    else expect(section.reference).toBeUndefined();
+    const view = (await resume())!;
+    expect(view).toMatchObject({
+      savedNextAction: ACTION,
+      decisions: { count: 1 },
+      incumbent: { state: 'skipped' },
+      transferAuthorized: false,
+    });
+    expect(evidence(view)).toEqual(expected);
+    expect(await authority()).toEqual(before);
+  }
+
+  // Retire a real hold in the fixture. Only that ID must disappear from the same comparison.
+  await retireLeadDirective(root, { id: directive.id, reason: 'Negative control' });
+  const missing = evidence((await resume())!);
+  expect(missing).not.toEqual(expected);
+  expect(missing).toEqual({ ...expected, holds: [] });
 });
 
 describe('long notes (T15916)', () => {
@@ -184,6 +290,101 @@ describe('long notes (T15916)', () => {
     expect(whole).toBeGreaterThan(0);
     expect(shortened).toBeGreaterThan(0);
   });
+
+  /** What no added row may change (T16207). */
+  const kept = (view: ResumeLeadView) => {
+    const { status, statusReason, savedNextAction, newCheckpoint, pendingQuestions } = view;
+    const { holds, holdsTotal, blockers, directives, checkpoint } = view;
+    const action = { status, statusReason, savedNextAction, newCheckpoint, pendingQuestions };
+    return { ...action, holds, holdsTotal, blockers, directives, savedAt: checkpoint.savedAt };
+  };
+
+  it.each([
+    'x',
+    'Δ',
+    '🐾',
+  ])('T16207: decisions give way before anything else (%s)', async (char) => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (let i = 0; i < 24; i++)
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Decision ${i} ${char.repeat(1500)}`,
+        rationale: 'Fixture',
+        confidence: 'high',
+        contextTaskId: ROOTS[i % 8],
+        confirmationState: 'accepted',
+        _skipGate: true,
+      });
+    const inForce = (yes: boolean) =>
+      getNativeTasksDb(root)!
+        .prepare('UPDATE brain_decisions SET invalid_at = ?')
+        .run(yes ? null : AT);
+    const shown = new Set<number | undefined>();
+    for (const size of [40, 200, 300, 380, 420, 500, 800, 2000, 12_000]) {
+      fill(size, char);
+      await save();
+      inForce(false);
+      const base = kept((await resume())!);
+      inForce(true);
+      const view = (await resume())!;
+      expect(kept(view), String(size)).toEqual(base);
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      expect(JSON.stringify(view)).not.toMatch(/\\ud[89ab]/i);
+      expect(view.decisions).toMatchObject({
+        count: 24,
+        read: 'cleo session board --lead --cursor decisions.focus',
+      });
+      shown.add(view.decisions?.items.length);
+    }
+    expect(shown).toContain(3);
+    expect(shown).toContain(0);
+    // A STOP that needs the room keeps it, whatever happens to the count.
+    for (const length of [5000, 5400, 5600, 5800, 6000, 6200]) {
+      const stop = `STOP: ${'x'.repeat(length)}`;
+      note('T5', stop);
+      for (const id of ROOTS.slice(5)) note(id, 'Short');
+      await save();
+      inForce(false);
+      const base = kept((await resume())!);
+      inForce(true);
+      const view = (await resume())!;
+      expect(kept(view), String(length)).toEqual(base);
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+    }
+  });
+
+  it('T16207: counts the decisions beside many long holds', async () => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (let i = 0; i < 30; i++)
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Decision ${i} ${'x'.repeat(600)}`,
+        rationale: 'Fixture',
+        confidence: 'high',
+        contextTaskId: ROOTS[i % 8],
+        confirmationState: 'accepted',
+        _skipGate: true,
+      });
+    const inForce = (yes: boolean) =>
+      getNativeTasksDb(root)!
+        .prepare('UPDATE brain_decisions SET invalid_at = ?')
+        .run(yes ? null : AT);
+    let counted = 0;
+    for (let size = 200; size < 1400; size += 50) {
+      note('T3', ...Array.from({ length: 11 }, (_, i) => `HOLD ${i}: ${'y'.repeat(size)}`));
+      await save();
+      inForce(false);
+      const base = kept((await resume())!);
+      inForce(true);
+      const view = (await resume())!;
+      expect(kept(view), String(size)).toEqual(base);
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      // Only a full answer may lack the count (T16215).
+      if (view.decisions?.count === 30) counted++;
+      else expect(bytes(view), String(size)).toBeGreaterThan(8192 - 48 - 120);
+    }
+    expect(counted).toBeGreaterThan(0);
+  }, 120_000);
 
   it('gives each of many long holds a line, and counts the cut ones with their read', async () => {
     const line = (i: number) => `HOLD ${i}: ` + '界'.repeat(500);
@@ -240,11 +441,11 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       expect(holds).toEqual([expect.stringMatching(/^STOP: ZEBRA-RULE never merge #334\..*…$/)]);
     expect(shown.board.warning).toMatch(
-      /^1 STOP or HOLD did not fit\. Run cleo session directive list before acting\./,
+      /^1 STOP or HOLD did not fit\. Run cleo session board --cursor rules before acting\./,
     );
     expect(shown.page).toMatchObject({ handoffState: 'partial', recheckCursor: null });
     expect(shown.resume.warning).toContain(`${cut(1)}omitted[].read before acting.`);
-    expect(shown.briefing).toBe(`${cut(1)}cleo session directive list before acting.`);
+    expect(shown.briefing).toBe(`${cut(1)}cleo session board --cursor rules before acting.`);
   });
 
   it('shows each of two STOPs in one note', async () => {
@@ -308,7 +509,7 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       for (const [i, id] of ROOTS.slice(2).entries())
         expect(holds.some((text) => text.startsWith(`STOP: rule ${i} for ${id}.`))).toBe(true);
-    expect(shown.board.warning).toContain(`${cut(6)}cleo session directive list before`);
+    expect(shown.board.warning).toContain(`${cut(6)}cleo session board --cursor rules before`);
     expect(shown.resume.warning).toContain(cut(6));
     expect(shown.briefing).toContain(cut(6));
   });
@@ -658,7 +859,7 @@ describe('a passive reader after a lead restart (T15916, T15901)', () => {
       if (!text.includes(stop))
         // The board names the one command that lists every hold; the row above has the note's own.
         expect(shown.leadTransfer.next).toContain(
-          '1 STOP or HOLD did not fit. Run cleo session directive list before acting.',
+          '1 STOP or HOLD did not fit. Run cleo session board --cursor rules before acting.',
         );
       expect(text).toContain(ACTION);
       for (const blocker of blockers) expect(text).toContain(blocker);

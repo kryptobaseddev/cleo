@@ -716,6 +716,11 @@ export interface DisposeWorktreeOptions {
    * dependents and evidence guard still keeps the worktree.
    */
   force?: boolean;
+  /**
+   * Someone asked for this one worktree (`cleo worktree destroy`, or a spawn undoing its own):
+   * the `worktree.holdRemoval` setting does not keep it (T16296).
+   */
+  requested?: boolean;
   /** Report what would happen; never write, archive or remove. */
   dryRun?: boolean;
   /**
@@ -887,7 +892,7 @@ export interface PruneWorktreesResult {
   quarantinedPaths: string[];
   /** Entries that failed to remove (with reasons). */
   errors: Array<{ path: string; reason: string }>;
-  /** Whether `git worktree prune` was run. */
+  /** Whether `git worktree prune` was run; never while `worktree.holdRemoval` is on (T16400). */
   gitPruneRan: boolean;
   /**
    * True when pruning was skipped entirely because the preserve set was empty
@@ -937,6 +942,70 @@ export type WorktreeStatusCategory = 'active' | 'redundant' | 'keep' | 'unknown'
  * @task T9804
  */
 export type WorktreeSource = 'cleo-spawn' | 'claude-agent' | 'manual' | 'adopted';
+
+/**
+ * Who made a worktree, from the newest lifecycle-log row about its path (T16296).
+ *
+ * @task T16296
+ */
+export interface WorktreeRecord {
+  /** `create`: CLEO made it. `adopt`: registered later. `discover`: made with plain git, noticed by CLEO. */
+  via: 'create' | 'adopt' | 'discover';
+  /** ISO-8601 time of that row: when CLEO first knew of the worktree this way. */
+  at: string;
+  /** Agent that made or adopted it, or null when unknown. */
+  actor: string | null;
+  /** CLEO session that made it, when known. */
+  sessionId?: string;
+  /** Harness conversation that made it, `<harness>:<id>`, when known. */
+  conversation?: string;
+}
+
+/**
+ * What nobody can say about a worktree or branch (T16296).
+ *
+ * @task T16296
+ */
+export type WorktreeUnexplainedReason = 'maker-unknown' | 'no-task';
+
+/** Who made a branch, from its own binding (T16296). Not proof of who made a worktree on it. */
+export interface BranchMaker {
+  /** The agent, when recorded. */
+  agent?: string;
+  /** The CLEO session, when recorded. */
+  sessionId?: string;
+  /** The harness conversation, `<harness>:<id>`, when recorded. */
+  conversation?: string;
+}
+
+/** One local branch without a worktree that has no known maker or task (T16296). */
+export interface UnexplainedBranch {
+  /** Branch name. */
+  branch: string;
+  /** Bound task, else the one its name gives, or null. */
+  taskId: string | null;
+  /** ISO-8601 time of its newest commit. */
+  lastCommit: string;
+  /** What is unknown. */
+  unexplained: WorktreeUnexplainedReason[];
+}
+
+/**
+ * Result of `cleo worktree list --unexplained`: every linked worktree and
+ * local branch whose maker or task no record names.
+ *
+ * @task T16296
+ */
+export interface UnexplainedWorktreesResult {
+  /** Unexplained linked worktrees, with the maker of the branch when that is recorded. */
+  worktrees: Array<
+    WorktreeBinding & Pick<WorktreeInfo, 'record' | 'unexplained'> & { branchMaker?: BranchMaker }
+  >;
+  /** Unexplained local branches that no worktree has checked out. */
+  branches: UnexplainedBranch[];
+  /** Everything looked at, explained or not. */
+  checked: { worktrees: number; branches: number };
+}
 
 /**
  * A single structured worktree entry with full status classification.
@@ -1010,14 +1079,17 @@ export interface WorktreeInfo {
    * - `manual`       — Created via direct `git worktree add`.
    * - `adopted`      — Registered via `cleo worktree adopt`.
    *
-   * For backward-compatibility this field defaults to `cleo-spawn` for entries
-   * that originated from `git worktree list --porcelain` and are NOT present in
-   * the sentinel index.
+   * An entry not in the sentinel index is `cleo-spawn` only when the lifecycle
+   * log records that CLEO created it, else `manual` (T16296).
    *
    * @task T9804
-   * @default 'cleo-spawn'
+   * @default 'manual'
    */
   source: WorktreeSource;
+  /** Who made it, absent when nothing records it (T16296). */
+  record?: WorktreeRecord;
+  /** Present when its maker or task is unknown (T16296). Never set on the primary checkout. */
+  unexplained?: WorktreeUnexplainedReason[];
   /** Present when a disposal kept this worktree: what still needed it (T13701). */
   kept?: WorktreeKeepMarker;
 }
@@ -1028,6 +1100,11 @@ export interface WorktreeInfo {
  * @task T9546
  */
 export interface ListWorktreesOpts {
+  /**
+   * Record each worktree the lifecycle log does not know (T16296). Only `cleo worktree list`
+   * asks for it: a preview, a prune or the census reads without writing.
+   */
+  recordUnseen?: boolean;
   /** Limit enrichment and disposal proofs to this task (terminal lifecycle cleanup). */
   taskId?: string;
   /**
@@ -1091,6 +1168,8 @@ export interface ListWorktreesResult {
  */
 export type WorktreeLifecycleAction =
   | 'create'
+  /** T16296: a worktree CLEO did not make was seen (post-checkout hook, or the first listing after it). Grants no provisioning. */
+  | 'discover'
   | 'destroy'
   | 'adopt'
   | 'prune'
@@ -1133,6 +1212,10 @@ export interface WorktreeLifecycleAuditEntry {
   branch?: string;
   /** Task ID parsed from the branch name when known. */
   taskId?: string;
+  /** CLEO session of the caller, when known (T16296). */
+  sessionId?: string;
+  /** The caller's harness conversation, `<harness>:<id>`, when known (T16296). */
+  conversation?: string;
   /** Free-form reason — e.g. `orphaned-merged`, `dirty-skip`, `index-lock`. */
   reason?: string;
   /** Whether the action completed without error. */

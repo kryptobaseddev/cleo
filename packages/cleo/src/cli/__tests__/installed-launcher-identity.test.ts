@@ -210,6 +210,8 @@ describe.runIf(runnable)('session identity through the installed launcher', () =
       CLEO_DAEMON_DISABLE: '1',
       CLEO_DISABLE_AUTO_SYNC: '1',
       CLEO_STEWARD_UNIT_DISABLE: '1',
+      // The detached snapshot worker of `session end` would still write while the sandbox is removed.
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
       // A build in a git worktree may create only this throwaway store (T12687).
       CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
     };

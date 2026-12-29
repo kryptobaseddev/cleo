@@ -26,6 +26,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { SECRET_MARKER } from './capture.js';
 import { mergeGroupsOf } from './merge/rules.js';
+import { hasTable } from './schema.js';
 import { decodeEnc } from './sealer-values.js';
 
 /** `col` of the intent for a row insert. */
@@ -60,10 +61,16 @@ export interface ApplyIntent {
  * Columns a persistent trigger derives deterministically from a replicated
  * change, so every replica writes them identically when it applies the op
  * (§3.3). In an apply frame their residual changes are dropped rather than
- * sealed. Keyed by table. Empty until a trigger writing a sync-set column is
- * declared here.
+ * sealed. Keyed by table.
+ *
+ * `tasks_sessions.handoff_json` is filled by `trg_tasks_session_handoff_mirror`
+ * from the handoff entry. The device that wrote the entry ships the session
+ * change itself, possibly in a later transaction, so a receiver must not send
+ * its own copy with a newer clock (T16138).
  */
-export const SYNC_TRIGGER_DERIVED_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+export const SYNC_TRIGGER_DERIVED_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['tasks_sessions', new Set(['handoff_json'])],
+]);
 
 /**
  * Record what an apply wrote, in the caller's (apply frame) transaction.
@@ -283,4 +290,47 @@ export function subtractApplyIntents<C extends IntentCapture>(
     residual.push({ ...c, op: 'U', img: JSON.stringify(left) });
   });
   return { residual, removed };
+}
+
+/**
+ * The live captures that hold a change made here (T16346): those of an apply
+ * frame are cut by the frame's intents, as the sealer cuts them, so applied
+ * changes waiting for the next seal do not read as unsent. A capture that
+ * cannot be explained by an intent always counts. Read-only.
+ *
+ * @param db - The store.
+ * @returns How many, and when the oldest was captured (epoch ms), or null.
+ */
+export function localBacklog(db: DatabaseSync): { live: number; oldestAtMs: number | null } {
+  if (!hasTable(db, '_sync_capture')) return { live: 0, oldestAtMs: null };
+  const explained = hasTable(db, '_sync_apply_intent')
+    ? "kind IS 'apply' AND frame IS NOT NULL"
+    : '0';
+  const rest = db
+    .prepare(
+      `SELECT count(*) AS n, min(at_ms) AS at FROM _sync_capture WHERE state = 'live' AND NOT (${explained})`,
+    )
+    .get() as { n: number; at: number | null };
+  let live = rest.n;
+  let oldestAtMs = rest.at;
+  const frames = db
+    .prepare(`SELECT DISTINCT frame FROM _sync_capture WHERE state = 'live' AND ${explained}`)
+    .all() as Array<{ frame: string }>;
+  const captures = db.prepare(
+    "SELECT seq, tbl, op, uid, img, at_ms FROM _sync_capture WHERE frame = ? AND state = 'live' ORDER BY seq",
+  );
+  for (const { frame } of frames) {
+    const rows = captures.all(frame) as Array<{
+      seq: number;
+      tbl: string;
+      op: IntentCapture['op'];
+      uid: string | null;
+      img: string;
+      at_ms: number;
+    }>;
+    const { residual } = subtractApplyIntents(rows, loadFrameIntents(db, frame), (c) => c.uid);
+    live += residual.length;
+    for (const c of residual) oldestAtMs = Math.min(oldestAtMs ?? c.at_ms, c.at_ms);
+  }
+  return { live, oldestAtMs };
 }

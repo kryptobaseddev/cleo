@@ -46,6 +46,7 @@ describe('ci.yml wiring (T13141)', () => {
       'build',
       'packed-artifact',
       'post-build-checks',
+      'continuity-parts',
       'continuity-gate',
     ]) {
       expect(ci.jobs[job]?.if, job).toContain("needs.changes.outputs.version_only != 'true'");

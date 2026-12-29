@@ -36,11 +36,17 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { cpus, freemem } from 'node:os';
+import { cpus, freemem, totalmem } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 /** Bytes per GiB. */
 const GB = 1024 ** 3;
+
+/** A Linux CI runner: dedicated to this job, with no desktop to protect. */
+const LINUX_CI = Boolean(process.env['CI']) && process.platform === 'linux';
+
+/** A macOS runner of GitHub: 3 CPUs, 7 GB, dedicated to this job. Not a Mac where `CI` is set. */
+const MACOS_CI = process.env['GITHUB_ACTIONS'] === 'true' && process.platform === 'darwin';
 
 /**
  * RAM budget assumed per fork.
@@ -50,8 +56,17 @@ const GB = 1024 ** 3;
  * native `vec0` extension — those allocations are native and are never counted
  * against the heap cap. The gap between 4 GB of heap and this 6 GB budget is
  * that uncounted native footprint plus headroom.
+ *
+ * 3 on a Linux CI runner. The 6 GB figure protects a developer's desktop. On a
+ * dedicated 4-CPU / 16 GB runner it allowed two forks, so half of the CPUs sat
+ * idle: every shard of main run 52285395994 did two seconds of test work per
+ * second.
+ *
+ * 3 on a macOS CI runner too (T16445): its 7 GB allow two forks. With 6 it ran
+ * one file at a time, a shard took 40 minutes, and 66 % of the memory stayed
+ * free (run 52481542838).
  */
-export const RAM_BUDGET_PER_FORK_GB = 6;
+export const RAM_BUDGET_PER_FORK_GB = LINUX_CI || MACOS_CI ? 3 : 6;
 
 /**
  * Memory held back from the fork budget for everything that is NOT this test
@@ -119,6 +134,10 @@ function availableMemoryBytes(): number {
     }
   };
 
+  // T16445: `freemem()` on macOS leaves out the memory it can reclaim at once,
+  // so a fresh runner reads as almost full. Nothing else runs there.
+  if (MACOS_CI) return totalmem();
+
   const candidates: number[] = [];
 
   // 1. cgroup v2 — the ceiling that actually SIGKILLs us, wherever it is set.
@@ -183,7 +202,10 @@ export const MEMORY_SAFE_MAX_WORKERS = ((): number => {
   const budgetBytes = Math.max(0, availableMemoryBytes() - RESERVED_HEADROOM_GB * GB);
   const byMemory = Math.max(1, Math.floor(budgetBytes / (RAM_BUDGET_PER_FORK_GB * GB)));
 
-  return Math.max(1, Math.min(Math.max(1, cpus().length - 1), byMemory, MAX_FORKS_CEILING));
+  // The CPU left free keeps a desktop responsive. A CI runner has none to protect.
+  const byCpu = Math.max(1, cpus().length - (LINUX_CI ? 0 : 1));
+
+  return Math.min(byCpu, byMemory, MAX_FORKS_CEILING);
 })();
 
 /**

@@ -5,7 +5,7 @@
  *
  * Release never waits on GitHub macOS runners (the free plan runs five macOS
  * jobs at once, and the release preflight spent ~75 min queued on them).
- * macOS unit tests run every six hours and on demand in macos-main.yml. This command
+ * macOS unit tests run once a night and on demand in macos-main.yml. This command
  * is the release-time check that the built CLI opens, migrates and writes a
  * real store, the failure v2026.10.10 shipped (orphan view + RENAME). Each
  * durability phase runs it before its stable cut (T14250): a non-zero exit
@@ -75,14 +75,15 @@ const STORE_FAILURE =
 /**
  * A smoke step. `argv` may name `{var}` placeholders filled from earlier
  * steps' `save` pointers (dot paths into the stdout envelope); `check`
- * returns a failure message or null; `okExits` defaults to `[0]`. A step that
+ * returns a failure message or null. A step that exits with `deferExit` was not
+ * admitted: it passes, recorded as deferred, not as ok. A step that
  * succeeds but takes longer than `budgetMs` fails, with its real time recorded.
  *
  * @typedef {{
  *   argv: string[],
  *   save?: Record<string, string>,
  *   check?: (envelope: {data?: object}) => string|null,
- *   okExits?: number[],
+ *   deferExit?: number,
  *   timeoutMs?: number,
  *   budgetMs?: number,
  * }} SmokeStep
@@ -202,10 +203,12 @@ export const SMOKE_STEPS = Object.freeze([
     argv: ['docs', 'fetch', '{docSlug}'],
     check: (e) => (e.data ? null : 'docs fetch returned no document'),
   },
-  // Admission: the report names the wait; 75 is a deferral, not a failure.
+  // Admission: 75 is a deferral, not a failure. `cleo run` gives up well before
+  // this step's own limit, so the deferral arrives (T16434).
   {
-    argv: ['run', '--wait', '--timeout', '120', '--class', 'build', '--', 'node', '-e', '0'],
-    okExits: [0, 75],
+    argv: ['run', '--wait', '--timeout', '60', '--class', 'build', '--', 'node', '-e', '0'],
+    deferExit: 75,
+    timeoutMs: 180_000,
   },
   // session end snapshots the 1+ GB store copy into its backup rotation.
   { argv: ['session', 'end', '--note', 'release-mac-smoke'], timeoutMs: 900_000 },
@@ -346,7 +349,7 @@ function parseEnvelope(stdout) {
  * stderr under `out`.
  *
  * @param {{cli: string, env: NodeJS.ProcessEnv, cwd: string, out: string, steps?: readonly SmokeStep[]}} opts
- * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number, load?: number}>}}
+ * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number, load?: number, deferred?: string}>}}
  *   `load` is the one-minute load average when the step started.
  */
 export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
@@ -384,11 +387,13 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     const exit = r.status ?? (r.signal ? `signal ${r.signal}` : 'error');
     const envelope = parseEnvelope(r.stdout ?? '');
     let error = null;
+    const deferred = step.deferExit !== undefined && !r.error && exit === step.deferExit;
     // A signal handler can turn the timeout's SIGTERM into an ordinary exit code (T15548).
     if (r.error?.code === 'ETIMEDOUT') {
       error = `timed out after ${(step.timeoutMs ?? 120_000) / 1000}s, exit ${exit}`;
-    } else if (!(step.okExits ?? [0]).includes(exit)) error = `exit ${exit}`;
+    } else if (exit !== 0 && !deferred) error = `exit ${exit}`;
     else if (STORE_FAILURE.test(r.stderr ?? '')) error = (r.stderr.match(STORE_FAILURE) ?? [])[0];
+    else if (deferred) error = null;
     else if (envelope?.success === false)
       error = envelope.error?.message ?? 'envelope success:false';
     else if (step.check) error = step.check(envelope ?? {});
@@ -409,9 +414,10 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       error,
       ms,
       load,
+      ...(deferred && error === null ? { deferred: 'memory pressure' } : {}),
     });
     console.error(
-      `${error === null ? 'ok  ' : 'FAIL'} cleo ${argv.join(' ')}${error ? ` (${error})` : ''}`,
+      `${error !== null ? 'FAIL' : deferred ? 'deferred: memory pressure' : 'ok  '} cleo ${argv.join(' ')}${error ? ` (${error})` : ''}`,
     );
   }
   return { vars, results };
@@ -495,8 +501,6 @@ export function smokeStores({ cli, projects, globalDb, out, sha = null, remove =
     let run;
     try {
       const env = sandboxEnvironment(sandbox);
-      // The copies may need a migration from this build; only sandbox stores are opened (T12687).
-      env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS = '1';
       copyProjectState(projectCleo, join(env.CLEO_ROOT, '.cleo'));
       snapshotStore(globalDb, join(env.CLEO_HOME, 'cleo.db'));
       run = runSteps({ cli, env, cwd: env.CLEO_ROOT, out: join(out, basename(projectDir)) });

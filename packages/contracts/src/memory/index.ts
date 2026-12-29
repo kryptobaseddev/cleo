@@ -332,3 +332,28 @@ export interface LearningRecord {
   /** Retrieval count. */
   citationCount: number;
 }
+
+/** Record lifecycle and quality shown alongside a paginated memory result. */
+interface MemoryRecordStatus {
+  qualityScore: number | null;
+  verified: number;
+  validAt: string | null;
+  invalidAt: string | null;
+  pruneCandidate: number;
+}
+
+/** Pattern details for human inspection and linked record navigation. */
+export interface PatternDetail extends PatternRecord, MemoryRecordStatus {
+  frequency: number;
+  antiPattern: string | null;
+  mitigation: string | null;
+  successRate: number | null;
+}
+
+/** Learning details for human inspection and linked record navigation. */
+export interface LearningDetail extends LearningRecord, MemoryRecordStatus {
+  confidence: number | null;
+  actionable: number;
+  application: string | null;
+  applicableTypes: string[];
+}

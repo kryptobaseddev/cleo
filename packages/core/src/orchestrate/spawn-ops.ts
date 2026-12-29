@@ -150,15 +150,23 @@ import {
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { bindWorktreeToSession, resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
-import { harnessOfMbxCli, resolveLeadMailbox, workerMailboxName } from './agentmbx.js';
+import {
+  harnessOfMbxCli,
+  planWorkerMailbox,
+  resolveLeadMailbox,
+  workerMailReport,
+} from './agentmbx.js';
 import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
 import { openAgentRegistryDbForComposer } from './plan.js';
 import {
   abandonWorkerRecord,
+  endedWorkerMailboxes,
   findOrcaWorker,
+  listWorkerRecords,
   newWorkerInstanceId,
   recordWorker,
   settleWorkerAtSpawn,
+  WORKER_RESULT_LINE,
   type WorkerRecord,
 } from './worker-records.js';
 
@@ -736,6 +744,10 @@ export async function composeSpawnForTask(
     leadMailbox?: string;
     /** Mailbox the worker claims, printed in the prompt (T14884). */
     workerMailbox?: string;
+    /** Persistent role the agent is started as (T16374). */
+    persistentRole?: string;
+    /** CLEO records this worker, so its prompt asks for no report by mail (T16372). */
+    workerRecorded?: boolean;
     /**
      * Glob patterns excluded from the worktree (T9226). When set, a
      * `## Worktree Scope` section is injected into the spawn prompt.
@@ -815,6 +827,8 @@ async function composeTaskPrompt(
       ...(options.workerMailbox && !options.verdictOnly
         ? { workerMailbox: options.workerMailbox }
         : {}),
+      ...(options.persistentRole ? { persistentRole: options.persistentRole } : {}),
+      ...(options.workerRecorded ? { workerRecorded: true } : {}),
       spawnCloneExclude: options.spawnCloneExclude,
       ...(options.localOnly ? { localOnly: options.localOnly } : {}),
       // T10430 — pass the atomicity waiver into the composer. When set to
@@ -902,6 +916,11 @@ export interface OrchestrateSpawnExecuteOpts {
    * prompt and stored on its worker record.
    */
   leadMailbox?: string;
+  /**
+   * T16374 — start a persistent agent under this role name. Without it a worker is ephemeral and
+   * named after its task. A label only: the agent runs with a worker's rights either way.
+   */
+  role?: string;
   /**
    * T14363 — spawn the agent as a no-hands lead (`cleo orchestrate lead`).
    * The spawn context carries {@link LeadSpawnOptions.deniedTools}, which the
@@ -1044,6 +1063,11 @@ export async function orchestrateSpawnExecute(
     ).finally(() => clearTimeout(custodyTimer));
     if (external) return orcaCustodyRefusal(external);
     verifiedLead = opts.leadMailbox ? await resolveLeadMailbox(cwd, opts.leadMailbox) : undefined;
+    if (opts.role !== undefined) {
+      const { refuseNamedRole } = await import('./named-role.js');
+      const refusal = await refuseNamedRole(cwd, opts.role);
+      if (refusal) return refusal;
+    }
   } catch (error) {
     return spawnExecutionError(error);
   }
@@ -1084,7 +1108,7 @@ export async function orchestrateSpawnExecute(
   /** T12502 — the task claim + session this spawn took; undone unless dispatched. */
   let execClaim: SpawnSessionClaimed | undefined;
   let dispatched = false;
-  /** T14359 — worker record written before spawn (only with `orchestrate.leadWorker.v1`). */
+  /** T14359 — worker record written before spawn; a lead has none. */
   let pendingWorker: WorkerRecord | null = null;
   /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
   let execReservation: string | null = null;
@@ -1192,10 +1216,42 @@ export async function orchestrateSpawnExecute(
       role: opts.lead ? 'lead' : 'worker',
     };
 
-    // T14884 AC3 — on a host with a presence enrolment, a worker gets a named
-    // mailbox: its prompt says to claim it, and spawn posts it to the hub directory.
-    const workerMailbox =
-      opts.lead === undefined && hostPresenceEnrolled() ? workerMailboxName(taskId) : null;
+    // T16360 — a worker gets a mailbox name of its own: its prompt says to claim it, and
+    // the lead's start message opens it once the worker runs.
+    // Without the records a follow-up only gets the next number.
+    const records =
+      opts.lead === undefined ? await listWorkerRecords(cwd, () => undefined).catch(() => []) : [];
+    const plannedMailbox =
+      opts.lead === undefined
+        ? await planWorkerMailbox(taskId, {
+            root: cwd,
+            id: readDeclaredProjectIdentity(cwd)?.projectId,
+            ...(opts.role ? { role: opts.role } : {}),
+            ended: endedWorkerMailboxes(records, taskId),
+          })
+        : null;
+    if (plannedMailbox?.taken) {
+      // @sync-invariant none:local-only the claim this spawn took is handed back in `finally`
+      return engineError(
+        'E_AGENT_ROLE_HELD',
+        `The mailbox ${plannedMailbox.name} of the role ${opts.role} cannot be used: ${plannedMailbox.taken}.`,
+        {
+          exitCode: 6,
+          details: { taskId, role: opts.role, mailbox: plannedMailbox.name },
+          fix: `Send the work to ${plannedMailbox.name}, or start under another --role.`,
+        },
+      );
+    }
+    const workerMailbox = plannedMailbox?.name;
+    const earlierUses = records.filter((r) => workerMailbox && r.mailbox === workerMailbox).length;
+    const mailStart = {
+      projectRoot: cwd,
+      mailbox: plannedMailbox,
+      // Name and use are part of the key: a second worker can reuse the task's session, and a
+      // follow-up the name.
+      key: `cleo-worker-start:${activeSessionId}:${workerMailbox}${earlierUses ? `:${earlierUses + 1}` : ''}`,
+      ...(opts.role ? { role: opts.role } : {}),
+    };
     let payload = await composeTaskPrompt(
       taskId,
       cwd,
@@ -1208,8 +1264,9 @@ export async function orchestrateSpawnExecute(
         ...(orca ? { harnessHint: 'generic' as const } : {}),
         ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
         ...(workerMailbox ? { workerMailbox } : {}),
+        ...(opts.role ? { persistentRole: opts.role } : {}),
         // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
-        ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
+        ...(opts.lead !== undefined ? { role: 'lead' as const } : { workerRecorded: true }),
       },
       verifiedLead,
     );
@@ -1441,6 +1498,8 @@ export async function orchestrateSpawnExecute(
         worktreeBranch: worktreeResult.branch,
         ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
         ...(workerMailbox ? { workerMailbox } : {}),
+        ...(opts.role ? { persistentRole: opts.role } : {}),
+        workerRecorded: true,
       });
     } else if (isolationResolution.kind === 'refused') {
       const wtErr = isolationResolution.error;
@@ -1510,7 +1569,9 @@ export async function orchestrateSpawnExecute(
     // A lead's mode-specific instructions follow the final bound prompt.
     const rawPrompt = opts.lead?.promptAppendix
       ? `${composedPrompt}\n\n${opts.lead.promptAppendix}`
-      : composedPrompt;
+      : opts.lead === undefined
+        ? `${composedPrompt}\n\n${WORKER_RESULT_LINE}`
+        : composedPrompt;
     if (orca && opts.orca) {
       const identity = readDeclaredProjectIdentity(cwd);
       if (!identity || !execLock || isolationResolution.kind !== 'isolated') {
@@ -1543,6 +1604,8 @@ export async function orchestrateSpawnExecute(
             lockToken: execLock.token,
             prompt: rawPrompt,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            ...(workerMailbox ? { mailbox: workerMailbox } : {}),
+            ...(opts.role ? { persistentRole: opts.role } : {}),
             // T15383: forward the broker socket address (not a bearer token) to Orca launch.
             ...(brokerSocket ? { signingBrokerSocket: brokerSocket } : {}),
           },
@@ -1600,6 +1663,11 @@ export async function orchestrateSpawnExecute(
             atomicity: payload.atomicity,
             // T15081 — the MCP servers the Orca worker loads.
             ...(workerMcp ? { workerMcp } : {}),
+            // T16360 — "ready" is Orca's word for the terminal, not for mail.
+            workerMail: await workerMailReport(taskId, {
+              ...mailStart,
+              leadMailbox: record.leadMailbox,
+            }),
             execution: {
               runtimeId: execution.context.runtimeId,
               runId: execution.runId,
@@ -1759,11 +1827,10 @@ export async function orchestrateSpawnExecute(
       /* Hook registry unavailable — non-fatal */
     }
 
-    // T14359 — with `orchestrate.leadWorker.v1`, record the worker BEFORE
-    // spawning, under a pre-assigned instance id the adapter may adopt for
+    // T14359, T16366 — record every worker BEFORE spawning, under a pre-assigned instance id the adapter may adopt for
     // its exit hook, so a worker that dies at once still finds its record.
     const hookAgentId = cleoSpawnContext.options?.preferredAgent ?? `worker-${taskId}`;
-    if (opts.lead === undefined && leadWorkerV1) {
+    if (opts.lead === undefined) {
       const workerInstanceId = newWorkerInstanceId(adapter.providerId);
       try {
         pendingWorker = await recordWorker(
@@ -1776,6 +1843,8 @@ export async function orchestrateSpawnExecute(
             pgid: null,
             worktree: agentWorkingDirectory,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            mailbox: workerMailbox,
+            ...(opts.role ? { lifetime: 'persistent' as const, role: opts.role } : {}),
             sessionId: activeSessionId,
           },
           cwd,
@@ -1824,11 +1893,14 @@ export async function orchestrateSpawnExecute(
 
     // T14884 AC3 — list the started worker in the Nexus hub directory with its
     // harness. Best effort and bounded: it never fails or blocks the spawn.
-    if (workerMailbox && dispatched) {
+    if (workerMailbox && dispatched && hostPresenceEnrolled()) {
       const presence = await registerWorkerPresence({
         name: workerMailbox,
         harness: harnessOfMbxCli(adapter.providerId),
         status: 'online',
+        lifetime: opts.role ? 'persistent' : 'ephemeral',
+        role: opts.role ?? 'worker',
+        task: taskId,
       }).catch(() => ({ posted: false as const, reason: 'error' }));
       if (!presence.posted) {
         getLogger('engine:orchestrate').warn(
@@ -2003,6 +2075,17 @@ export async function orchestrateSpawnExecute(
         ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
         // T15065 — the MCP servers a worker spawn loaded.
         ...(result.workerMcp ? { workerMcp: result.workerMcp } : {}),
+        // T16360 — whether the running worker can be reached by mail.
+        ...(opts.lead === undefined && keepExecLock
+          ? {
+              workerMail: await workerMailReport(taskId, {
+                ...mailStart,
+                leadMailbox: plannedMailbox
+                  ? (verifiedLead ?? (await resolveLeadMailbox(cwd).catch(() => undefined)))
+                  : undefined,
+              }),
+            }
+          : {}),
         // T14363 — a detached lead's temp dir, for its lead record.
         ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
         ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),

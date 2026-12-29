@@ -15,6 +15,8 @@ import { acceptanceGateSchema } from '@cleocode/contracts/acceptance-gate-schema
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import { pushWarning } from '../output.js';
+import { acceptanceOfRows } from '../store/converters.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
@@ -87,7 +89,9 @@ async function loadTask(accessor: DataAccessor, taskId: string) {
       fix: `Run 'cleo find "${taskId}"' to verify the task ID`,
     });
   }
-  return task;
+  // The rows decide: a list written back from a text that lacks one would delete it (T16188).
+  const acceptance = acceptanceOfRows(task.acceptance ?? [], await accessor.getAcRows(taskId));
+  return { ...task, acceptance: [...acceptance] };
 }
 
 async function persistAcceptanceProjection(
@@ -199,6 +203,26 @@ function heuristicClassify(text: string, reqId: string): MigrationProposal['prop
   };
 }
 
+/**
+ * Warn when a stored vitest gate can never be proven by merged CI (T16394): the
+ * merge sweep would leave its task open until someone runs the gate. Only a
+ * project that lets CI satisfy evidence is told.
+ */
+async function warnIfCiCannotProve(projectRoot: string, gate: AcceptanceGate): Promise<void> {
+  if (gate.kind !== 'test' || !/\bvitest\b/.test([gate.command, ...(gate.args ?? [])].join(' ')))
+    return;
+  const { typedGateCiObstacle } = await import('./typed-gate-ci.js');
+  const obstacle = typedGateCiObstacle(gate);
+  if (!obstacle) return;
+  const { readCiSatisfies } = await import('../release/ci-evidence.js');
+  if (!readCiSatisfies(projectRoot)) return;
+  pushWarning({
+    // @sync-invariant none:local-only a hint after the write; nothing is refused
+    code: 'W_GATE_NOT_PROVABLE_BY_CI',
+    message: `Merged CI cannot prove gate "${gate.req ?? gate.description}", so its task waits for a local run: ${obstacle}.`,
+  });
+}
+
 // ─── Public operations ────────────────────────────────────────────────────────
 
 /**
@@ -241,7 +265,7 @@ export async function reqAdd(
   refuseArgsInCmd(validated, projectRoot);
   refuseUncountableMinCount(validated);
   const acc = accessor ?? (await getTaskAccessor(projectRoot));
-  return acc.transaction(async (tx) => {
+  const result = await acc.transaction(async (tx) => {
     const task = await loadTask(acc, taskId);
 
     const existing = (task.acceptance ?? []) as AcceptanceItem[];
@@ -267,6 +291,8 @@ export async function reqAdd(
 
     return { task: { id: taskId, acceptance: updated } };
   });
+  await warnIfCiCannotProve(projectRoot, validated);
+  return result;
 }
 
 /** Result of {@link reqReplace}. */
@@ -326,7 +352,7 @@ export async function reqReplace(
   refuseArgsInCmd(validated, projectRoot);
   refuseUncountableMinCount(validated);
   const acc = options.accessor ?? (await getTaskAccessor(projectRoot));
-  return acc.transaction(async (tx) => {
+  const result = await acc.transaction(async (tx) => {
     const task = await loadTask(acc, taskId);
     const existing = (task.acceptance ?? []) as AcceptanceItem[];
     const rows = await tx.getAcRows(taskId);
@@ -438,6 +464,8 @@ export async function reqReplace(
       changed: true,
     };
   });
+  if (result.changed) await warnIfCiCannotProve(projectRoot, validated);
+  return result;
 }
 
 /** Result of {@link reqMove}. */

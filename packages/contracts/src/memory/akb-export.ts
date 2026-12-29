@@ -1,0 +1,152 @@
+/**
+ * What the AKB memory pilot's export passes between its parts and reports (T16181).
+ *
+ * Types only (arch gate 10): no runtime values are exported from here.
+ *
+ * @task T16181
+ * @epic T14723
+ * @module memory/akb-export
+ */
+
+import type { TableScope } from '../table-classification.js';
+import type { MemoryProofReport, MemoryRowFinding } from './backend.js';
+import type { MemoryLeftOut } from './table-plan.js';
+
+/**
+ * One cell as SQLite stores it. Text is bytes, so no decoding can hide a change.
+ *
+ * @task T16181
+ */
+export interface MemoryCell {
+  readonly column: string;
+  /** What SQLite's `typeof` says. */
+  readonly type: string;
+  readonly value: string | number | bigint | Uint8Array | null;
+}
+
+/**
+ * One source row with every carried cell.
+ *
+ * @task T16181
+ */
+export interface MemoryCarriedRow {
+  /** The physical name. */
+  readonly table: string;
+  readonly cells: readonly MemoryCell[];
+}
+
+/**
+ * Who may read an entry: collaborators, the owner's own agents, or only the
+ * export and its proof.
+ *
+ * @task T16181
+ */
+export type MemoryAudience = 'internal' | 'personal' | 'restricted';
+
+/**
+ * How one source row stands in the AKB file.
+ *
+ * @task T16181
+ */
+export interface MemoryAkbEntry {
+  readonly row: MemoryCarriedRow;
+  /** Primary key values of the row, in key order. */
+  readonly id: readonly string[];
+  /** The entry's key. It says nothing about the row. */
+  readonly key: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly audience: MemoryAudience;
+  /** When it began to apply. */
+  readonly from: string;
+  /** When it stopped, or `null`. */
+  readonly to: string | null;
+  /** Key of the entry that replaced it. */
+  readonly successor?: string;
+  readonly data: Readonly<Record<string, string | readonly string[]>>;
+}
+
+/**
+ * A row the plan carries and the export does not.
+ *
+ * @task T16181
+ */
+export interface MemoryHeldRow extends MemoryRowFinding {
+  readonly row: MemoryCarriedRow;
+}
+
+/**
+ * What becomes of each row the table plan carries: an entry, or a reason.
+ *
+ * @task T16181
+ */
+export interface MemoryAkbPlan {
+  /** Rows that say something first, then the ties between them. */
+  readonly entries: readonly MemoryAkbEntry[];
+  readonly held: readonly MemoryHeldRow[];
+}
+
+/**
+ * Where the rows of one table went. `rows` is `carried` plus everything in `stays`.
+ *
+ * @task T16181
+ */
+export interface MemoryTableAccount {
+  /** The physical name. */
+  readonly table: string;
+  readonly rows: number;
+  /** Rows found in the AKB file. */
+  readonly carried: number;
+  /** Rows that are in SQLite only, counted by reason. */
+  readonly stays: Readonly<Record<string, number>>;
+}
+
+/**
+ * Where an AKB memory file comes from. Every change in the file names it.
+ *
+ * @task T16246
+ */
+export interface MemoryExportOrigin {
+  /** The AKB space of the store: the hashed project, or the global one. */
+  readonly scope: string;
+  /** The label of the device that the caller gave. An assertion, never a permission. */
+  readonly device: string;
+  /** One digest over every memory and document table of the source, carried or not. */
+  readonly source: string;
+  /** The mark of the rules that made entries of the rows, or `null` in a file from before there was one. */
+  readonly rules: string | null;
+  /** The `source` of the export that was in place when this one began, or `null`. */
+  readonly replaces: string | null;
+}
+
+/**
+ * How an AKB memory file stands to a source. `not current` does not say older:
+ * nothing in the file can prove that.
+ *
+ * @task T16246
+ */
+export type MemoryFileState = 'current' | 'direct predecessor' | 'not current';
+
+/**
+ * What one finished export did.
+ *
+ * @task T16181
+ */
+export interface MemoryAkbReport {
+  readonly scope: TableScope;
+  /** Every memory and document table that is not derived. */
+  readonly tables: readonly MemoryTableAccount[];
+  /** Derived tables and columns, and search indexes, each with its reason. */
+  readonly leftOut: readonly MemoryLeftOut[];
+  /** Rows of carried tables that were held back. */
+  readonly held: readonly MemoryRowFinding[];
+  readonly proof: MemoryProofReport;
+  readonly origin: MemoryExportOrigin;
+  /**
+   * Whether a search index was saved beside the file. AKB ignores one that does
+   * not fit without a word, so this does not say that a search uses it.
+   */
+  readonly indexed: boolean;
+  /** Whether the folder was flushed too. If not, a power cut may bring the earlier file back. */
+  readonly durable: boolean;
+}

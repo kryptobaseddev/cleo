@@ -279,8 +279,8 @@
 <div class="admin-view">
   <HeroHeader
     eyebrow="PROJECT REGISTRY"
-    title="Admin"
-    subtitle="Scan · index · doctor · backup. Every mutation is audited."
+    title="Projects"
+    subtitle="Manage registered projects, indexes and backups."
     meta={data.activeProjectName}
   >
     {#snippet actions()}

@@ -19,6 +19,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -28,21 +29,33 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { getCleoScratchRoot } from '@cleocode/paths';
+import type { MigrationMeta } from 'drizzle-orm/migrator';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createBackup } from '../../system/backup.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../dual-scope-db.js';
+import { establishBrainSchema, getBrainDb } from '../memory-sqlite.js';
 import { ensureColumns, migrateSanitized, reconcileJournal } from '../migration-manager.js';
+import { runBracketedMigrations } from '../migration-runner.js';
+import { snapshotBeforePendingMigrations } from '../pre-repair-snapshot.js';
+import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
+import { resetDbState } from '../sqlite.js';
+import { vacuumIntoBackupAll } from '../sqlite-backup.js';
+import { ensureSyncSchema } from '../sync/schema.js';
 import {
   ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV,
   devBuildWorktree,
   E_WORKTREE_BUILD_SCHEMA,
   installSchemaWriteGuard,
+  migrationRunsPath,
   readBuildProvenance,
   refreshSchemaWriteGuard,
   schemaWriteRefusal,
   setWorktreeBuildGuardForTests,
   TEST_SANDBOX_MARKER,
 } from '../worktree-build-guard.js';
+import { createTestDb } from './test-db-helper.js';
 
 // T9170: this file calls ensureColumns on purpose (the guard must deny the
 // ALTER), and ensureColumns WARNs "Adding missing column ... via ALTER TABLE"
@@ -221,14 +234,16 @@ describe('T12687 — who may change a store schema', () => {
     const r = scratchRepos();
     const base = { codePath: r.build, provenance: null, env: {}, honourTestSandbox: false };
     const installed = join(r.main, 'node_modules', '@cleocode', 'core', 'dist', 'x.js');
-    // Released: a stamp with no worktree, or an unstamped install.
+    // Released: the release stamp, or an unstamped install. A stamp that only
+    // names no worktree is a candidate since T16107 (own tests below).
     expect(
-      schemaWriteRefusal(r.store, { ...base, provenance: { linkedWorktree: null } }),
+      schemaWriteRefusal(r.store, {
+        ...base,
+        tempRoots: [],
+        provenance: { linkedWorktree: null, release: true },
+      }),
     ).toBeNull();
-    expect(schemaWriteRefusal(r.store, { ...base, codePath: installed })).toBeNull();
-    expect(
-      schemaWriteRefusal(r.store, { ...base, codePath: join(r.main, 'dist', 'x.js') }),
-    ).toBeNull();
+    expect(schemaWriteRefusal(r.store, { ...base, tempRoots: [], codePath: installed })).toBeNull();
     expect(schemaWriteRefusal(join(r.worktree, '.cleo', 'cleo.db'), base)).toBeNull();
     expect(schemaWriteRefusal(r.store, { ...base, env: { VITEST: 'true' } })).toBeNull();
     // A store below the fork sandbox marker (a CLI child a test spawned, no VITEST).
@@ -239,6 +254,383 @@ describe('T12687 — who may change a store schema', () => {
         env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: '1' },
       }),
     ).toBeNull();
+  });
+});
+
+describe('T16107 — a candidate build is not a release', () => {
+  const candidate = { linkedWorktree: null, release: false, gitHead: 'abc123' };
+
+  /** The options of a candidate installed under node_modules; no folder counts as temp. */
+  function installedCandidate(r: ReturnType<typeof scratchRepos>) {
+    return {
+      codePath: join(r.main, 'node_modules', '@cleocode', 'core', 'dist', 'store', 'x.js'),
+      provenance: candidate,
+      env: {},
+      honourTestSandbox: false,
+      tempRoots: [],
+    };
+  }
+
+  it('refuses a real store, naming the build, the store and the way to allow it', () => {
+    const r = scratchRepos();
+    const base = installedCandidate(r);
+    const refusal = schemaWriteRefusal(r.store, base);
+    expect(refusal).toContain('is not a published release (commit abc123');
+    expect(refusal).toContain(base.codePath);
+    expect(refusal).toContain(`${ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV}=${r.store}`);
+    // A stamp from before the release field, and an unstamped build outside node_modules.
+    expect(
+      schemaWriteRefusal(r.store, { ...base, provenance: { linkedWorktree: null } }),
+    ).not.toBeNull();
+    expect(
+      schemaWriteRefusal(r.store, {
+        ...base,
+        provenance: null,
+        codePath: join(r.main, 'dist', 'x.js'),
+      }),
+    ).not.toBeNull();
+  });
+
+  it('allows a store below a temp root, and any store on a GitHub runner', () => {
+    const r = scratchRepos();
+    const base = installedCandidate(r);
+    expect(schemaWriteRefusal(r.store, { ...base, tempRoots: [dirname(r.main)] })).toBeNull();
+    expect(schemaWriteRefusal(r.store, { ...base, env: { GITHUB_ACTIONS: 'true' } })).toBeNull();
+  });
+
+  it('the opt-in 1 never reaches a real store; naming the store or its folder does', () => {
+    const r = scratchRepos();
+    const allow = (value: string) => ({ env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: value } });
+    const builds = [
+      installedCandidate(r),
+      { ...installedCandidate(r), codePath: r.build, provenance: null }, // a worktree build
+    ];
+    for (const base of builds) {
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow('1') })).not.toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow('/') })).not.toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow('.') })).not.toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow(r.store) })).toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow(dirname(r.store)) })).toBeNull();
+    }
+  });
+
+  /** A build made in another worktree. */
+  function foreignWorktreeBuild(r: ReturnType<typeof scratchRepos>) {
+    return { ...installedCandidate(r), codePath: r.build, provenance: null };
+  }
+
+  it.each([
+    ['candidate', installedCandidate],
+    ['worktree build', foreignWorktreeBuild],
+  ])('a named store is backed up before a %s runs a pending data migration on it', (_n, build) => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    const folder = lineage(join(r.main, '..', 'next'), [
+      BASE,
+      [SLICE2[0], `${SLICE2[1]}\n--> statement-breakpoint\nINSERT INTO \`t\` (\`id\`) VALUES (1);`],
+    ]);
+    setWorktreeBuildGuardForTests({
+      ...build(r),
+      env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: r.store },
+    });
+    const native = new DatabaseSync(r.store);
+    try {
+      installSchemaWriteGuard(native);
+      runBracketedMigrations(native, drizzle({ client: native }), [{ folder }], {
+        beforePendingMigrations: (db: DatabaseSync, pending: readonly MigrationMeta[]) => {
+          snapshotBeforePendingMigrations(db, r.store, pending);
+        },
+      });
+    } finally {
+      native.close();
+    }
+    expect(columns(r.store)).toEqual(['id', 'shape']);
+    const backups = join(dirname(r.store), 'backups', 'sqlite');
+    const copies = readdirSync(backups).filter((f) => f.startsWith('cleo.db.migration-'));
+    expect(copies).toHaveLength(1);
+    expect(columns(join(backups, copies[0] ?? ''))).toEqual(['id']); // taken before the change
+  });
+
+  it('naming a store covers its CLEO scratch copies, and only while a store is named', () => {
+    const r = scratchRepos();
+    const copy = join(getCleoScratchRoot(), 'run', 'cleo.db');
+    const build = foreignWorktreeBuild(r);
+    const allow = (value: string) => ({ env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: value } });
+    expect(schemaWriteRefusal(copy, { ...build, ...allow(r.store) })).toBeNull();
+    expect(schemaWriteRefusal(copy, build)).not.toBeNull();
+    expect(schemaWriteRefusal(copy, { ...build, ...allow('.') })).not.toBeNull();
+  });
+
+  it('a named store stays allowed after a backup of it was attached and detached', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    setWorktreeBuildGuardForTests({
+      ...foreignWorktreeBuild(r),
+      env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: r.store },
+    });
+    const copy = join(dirname(r.store), 'copy.db');
+    const native = new DatabaseSync(r.store);
+    try {
+      installSchemaWriteGuard(native);
+      native.exec(`VACUUM INTO '${copy}'`);
+      native.exec(`ATTACH DATABASE '${copy}' AS backup`);
+      native.exec('DETACH DATABASE backup');
+      native.exec('ALTER TABLE t ADD COLUMN shape TEXT');
+    } finally {
+      native.close();
+    }
+    expect(columns(r.store)).toEqual(['id', 'shape']);
+  });
+
+  it.each([
+    ['a candidate, store not named', false, false],
+    ['a candidate, store named', false, true],
+    ['a worktree build, store named', true, true],
+  ])('the real backups of an existing store are written: %s', async (_n, inWorktree, named) => {
+    const env = await createTestDb();
+    try {
+      await getBrainDb(env.tempDir); // every lineage of the store is current
+      resetDbState();
+      const store = realpathSync(join(env.cleoDir, 'cleo.db'));
+      setWorktreeBuildGuardForTests({
+        provenance: { linkedWorktree: inWorktree ? '/elsewhere/wt' : null, release: false },
+        env: named ? { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: store } : {},
+        honourTestSandbox: false,
+        tempRoots: [],
+      });
+      const dir = join(env.cleoDir, 'backups', 'sqlite');
+      const stored = () => readdirSync(dir).filter((f) => /^(tasks-.*\.db|cleo\.db\..*)$/.test(f));
+      await vacuumIntoBackupAll({ cwd: env.tempDir, mode: 'required' });
+      const sessionEnd = stored();
+      expect(sessionEnd).toHaveLength(1);
+      const backup = await createBackup(env.tempDir);
+      expect(backup.files).toContain('cleo.db');
+      expect(stored()).toHaveLength(2);
+      for (const f of stored()) expect(columns(join(dir, f), 'tasks_tasks')).toContain('title');
+    } finally {
+      resetDbState();
+      await env.cleanup();
+    }
+  });
+
+  /**
+   * Forget the newest migrations of a lineage, as in a store written by an older build.
+   * Lineages may share a name; the one that ran last holds the newest row.
+   */
+  function forgetNewest(seed: DatabaseSync, lineageName: string, count = 1): string[] {
+    const newest = readdirSync(resolveCorePackageMigrationsFolder(lineageName))
+      .filter((f) => /^\d{14}_/.test(f))
+      .sort()
+      .slice(-count);
+    const forget = seed.prepare(
+      'DELETE FROM "__drizzle_migrations" WHERE id = (SELECT max(id) FROM "__drizzle_migrations" WHERE name = ?)',
+    );
+    for (const name of newest) expect(forget.run(name).changes).toBe(1);
+    return newest;
+  }
+  /** Run `act` on an open handle of the store, then close it. */
+  const onHandle = (act: (native: DatabaseSync) => void) => async (store: string) => {
+    const native = new DatabaseSync(store);
+    try {
+      act(native);
+    } finally {
+      native.close();
+    }
+  };
+  const openProject = (store: string) => openDualScopeDbAtPath('project', store);
+
+  it.each<[string, (seed: DatabaseSync) => void, (store: string) => Promise<unknown>]>([
+    [
+      'an old store, before the open pass creates its first tables',
+      (seed) => {
+        seed.exec('DROP TABLE cleo_trigger_suspend');
+        seed.exec('DROP TABLE _writer_leases');
+        seed.exec('DROP TABLE _writer_queue');
+        forgetNewest(seed, 'drizzle-cleo-project');
+      },
+      openProject,
+    ],
+    [
+      'a current store whose owned trigger differs',
+      (seed) => seed.exec('DROP TRIGGER tasks_tasks_lease_iso_insert'),
+      openProject,
+    ],
+    [
+      'a pending brain migration',
+      (seed) => forgetNewest(seed, 'drizzle-brain'),
+      (store) => onHandle((native) => establishBrainSchema(native, store))(store),
+    ],
+    ['pending sync migrations', () => {}, onHandle((native) => ensureSyncSchema(native))],
+  ])('a candidate changes nothing in a store that is not named: %s', async (_n, prepare, act) => {
+    const env = await createTestDb();
+    try {
+      await getBrainDb(env.tempDir); // every lineage of the store is current
+      const store = join(realpathSync(env.cleoDir), 'older', 'cleo.db');
+      mkdirSync(dirname(store));
+      const current = new DatabaseSync(join(env.cleoDir, 'cleo.db'));
+      current.exec(`VACUUM INTO '${store}'`);
+      current.close();
+      const seed = new DatabaseSync(store);
+      try {
+        prepare(seed);
+        const shape = () =>
+          JSON.stringify([
+            seed.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').all(),
+            seed.prepare('SELECT hash FROM "__drizzle_migrations" ORDER BY hash').all(),
+          ]);
+        const before = shape();
+        setWorktreeBuildGuardForTests({
+          provenance: { linkedWorktree: null, release: false },
+          env: {},
+          honourTestSandbox: false,
+          tempRoots: [],
+        });
+        await expect(act(store)).rejects.toThrow(E_WORKTREE_BUILD_SCHEMA);
+        expect(shape() === before).toBe(true);
+      } finally {
+        seed.close();
+      }
+    } finally {
+      setWorktreeBuildGuardForTests(null);
+      await env.cleanup();
+    }
+  });
+
+  it('the brain and sync runners record exactly the migrations they journal', async () => {
+    const env = await createTestDb();
+    try {
+      await getBrainDb(env.tempDir);
+      const store = join(realpathSync(env.cleoDir), 'older', 'cleo.db');
+      mkdirSync(dirname(store));
+      const current = new DatabaseSync(join(env.cleoDir, 'cleo.db'));
+      current.exec(`VACUUM INTO '${store}'`);
+      current.close();
+      await onHandle((native) => {
+        const brain = forgetNewest(native, 'drizzle-brain', 2);
+        const names = (sql: string) =>
+          (native.prepare(sql).all() as Array<{ name: string }>).map((row) => row.name);
+        const last = names('SELECT max(id) AS name FROM "__drizzle_migrations"')[0];
+        const recorded = (): string[][] =>
+          readFileSync(migrationRunsPath(store), 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => (JSON.parse(line) as { migrations: string[] }).migrations);
+
+        establishBrainSchema(native, store);
+        const journaled = names(
+          `SELECT name FROM "__drizzle_migrations" WHERE id > ${last} ORDER BY id`,
+        );
+        expect(journaled).toEqual(brain);
+        expect(recorded()).toEqual([journaled]);
+
+        ensureSyncSchema(native);
+        const applied = names(
+          "SELECT substr(key, 8) AS name FROM _sync_meta WHERE key LIKE 'schema:%' ORDER BY key",
+        );
+        expect(applied.length).toBeGreaterThan(0);
+        expect(recorded()).toEqual([journaled, applied]);
+
+        // Nothing pending, nothing recorded.
+        establishBrainSchema(native, store);
+        ensureSyncSchema(native);
+        expect(recorded()).toHaveLength(2);
+      })(store);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  it('a store still opens, migrated, when its migrations cannot be recorded', async () => {
+    const { main } = scratchRepos();
+    const store = join(main, '.cleo', 'unrecorded', 'cleo.db');
+    mkdirSync(dirname(store), { recursive: true });
+    writeFileSync(join(dirname(store), 'audit'), 'a file where the folder belongs');
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    try {
+      const { db } = await openDualScopeDbAtPath('project', store);
+      expect(db).toBeDefined();
+      const said = warn.mock.calls.map(([text]) => String(text));
+      expect(said).toContainEqual(
+        expect.stringMatching(/^Could not record the migration of .*unrecorded.*cleo\.db: .*audit/),
+      );
+    } finally {
+      warn.mockRestore();
+      _resetDualScopeDbCache();
+    }
+    const native = new DatabaseSync(store, { readOnly: true });
+    const { n } = native.prepare('SELECT count(*) AS n FROM "__drizzle_migrations"').get() as {
+      n: number;
+    };
+    native.close();
+    expect(n).toBeGreaterThan(0);
+  });
+
+  it('completing a partly applied migration is recorded too', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    const native = new DatabaseSync(r.store);
+    native.exec('ALTER TABLE `t` ADD COLUMN `shape` text');
+    native.close();
+    const partly: [string, string] = [
+      SLICE2[0],
+      `${SLICE2[1]}\n--> statement-breakpoint\nALTER TABLE \`t\` ADD COLUMN \`size\` text;`,
+    ];
+    openAndMigrate(r.store, lineage(join(dirname(r.main), 'next'), [BASE, partly]));
+    expect(columns(r.store)).toEqual(['id', 'shape', 'size']);
+    const runs = readFileSync(migrationRunsPath(r.store), 'utf8').trim().split('\n');
+    expect(runs.map((line) => (JSON.parse(line) as { migrations: string[] }).migrations)).toEqual([
+      [BASE[0]],
+      [SLICE2[0]],
+    ]);
+  });
+
+  it('a packed candidate leaves a real store unchanged; the release stamp migrates it', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    // Pack and unpack a package that carries the stamp of the real stamp script.
+    const pkg = join(dirname(r.main), 'pkg');
+    mkdirSync(join(pkg, 'scripts'), { recursive: true });
+    const script = join(pkg, 'scripts', 'write-build-provenance.mjs');
+    copyFileSync(
+      fileURLToPath(new URL('../../../scripts/write-build-provenance.mjs', import.meta.url)),
+      script,
+    );
+    writeFileSync(
+      join(pkg, 'package.json'),
+      JSON.stringify({ name: 'candidate', version: '9.9.9', files: ['dist'] }),
+    );
+    git(pkg, 'init', '-b', 'main');
+    const install = (release: string): string => {
+      execFileSync(process.execPath, [script], {
+        env: { ...process.env, CLEO_RELEASE_BUILD: release },
+      });
+      execFileSync('npm', ['pack', '--offline', '--ignore-scripts'], { cwd: pkg, stdio: 'ignore' });
+      const target = join(dirname(r.main), `installed-${release}`, 'node_modules', 'candidate');
+      mkdirSync(target, { recursive: true });
+      const tarball = join(pkg, 'candidate-9.9.9.tgz');
+      execFileSync('tar', ['-xzf', tarball, '-C', target, '--strip-components=1']);
+      return join(target, 'dist', 'x.js');
+    };
+    const next = lineage(join(dirname(r.main), 'next'), [BASE, SLICE2]);
+    const run = (codePath: string): void => {
+      setWorktreeBuildGuardForTests({ codePath, env: {}, honourTestSandbox: false, tempRoots: [] });
+      openAndMigrate(r.store, next);
+    };
+    expect(() => run(install('0'))).toThrow(E_WORKTREE_BUILD_SCHEMA);
+    expect(columns(r.store)).toEqual(['id']);
+
+    const released = install('1');
+    run(released);
+    expect(columns(r.store)).toEqual(['id', 'shape']);
+    const runs = readFileSync(migrationRunsPath(r.store), 'utf8').trim().split('\n');
+    expect(JSON.parse(runs.at(-1) ?? '')).toMatchObject({
+      store: r.store,
+      migrations: [SLICE2[0]],
+      version: '9.9.9',
+      release: true,
+      codePath: released,
+      pid: process.pid,
+    });
   });
 });
 
@@ -408,7 +800,8 @@ describe('T12687 review — stamp fails closed, marker scoping, attached schemas
       join(dist, 'build-provenance.json'),
       JSON.stringify({ schema: 1, gitHead: null }),
     );
-    expect(readBuildProvenance(r.build)).toBeNull();
+    // The stamp is read (T16107 needs its other fields), but names no worktree.
+    expect(readBuildProvenance(r.build)).toEqual({ release: false });
     expect(devBuildWorktree({ codePath: r.build })).toBe(r.worktree);
     // A non-null, non-string value is not trusted either.
     writeFileSync(join(dist, 'build-provenance.json'), JSON.stringify({ linkedWorktree: 0 }));

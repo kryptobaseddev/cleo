@@ -1929,13 +1929,14 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
   });
 
   it('records a failed worker stop as pending and stores no receipt (T15063 review)', async () => {
+    const calls: string[] = [];
     const id = await seedTask(['only criterion']);
     const { deps } = fakeDeps([pr(31, 'Closes: ' + id + ' AC1')]);
     const result = await sweepMergedClosures(
       root,
       { force: true },
       {
-        ...retiring(deps, []),
+        ...retiring(deps, calls),
         endTaskWorkers: async () => {
           throw new Error('ps failed');
         },
@@ -1945,6 +1946,8 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
       workersSignalled: [],
       pending: ['worker stop: ps failed'],
     });
+    // T16366: its session and worktree stay with a worker that may still run.
+    expect(calls).toEqual([]);
     expect(await lifecycleRows(id)).toHaveLength(0);
   });
 
@@ -3821,6 +3824,7 @@ describe('default retirement deps (T15063 review)', () => {
       workersEnded: [],
       signalled: [77],
       leftRunning: [],
+      putOff: [],
     });
     const cleanupModule = await import('../../worktree/merged-cleanup.js');
     const cleanup = vi.spyOn(cleanupModule, 'cleanupMergedWork').mockResolvedValue({
@@ -3855,6 +3859,16 @@ describe('default retirement deps (T15063 review)', () => {
         }),
         { mergeApply: true },
       );
+      stop.mockResolvedValueOnce({
+        leasesReleased: 0,
+        dequeued: false,
+        workersEnded: [],
+        signalled: [],
+        leftRunning: [],
+        putOff: [{ target: 77, reason: 'report' }],
+        serversStopped: [],
+      });
+      await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('put off');
       stop.mockRejectedValueOnce(new Error('ps failed'));
       await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('ps failed');
     } finally {
@@ -4319,5 +4333,139 @@ describe('the sweep proves a typed test gate from a merged CI results artifact (
     expect(waitingOn(swept)).toBe(
       "typed gate CI-1 not run (typed gates not proven by CI: downloading run 9's test results failed (HTTP 410: artifact expired))",
     );
+  });
+});
+
+describe('a PR that landed inside a joint branch closes on the joint PR (T16335)', () => {
+  const draftOnly: GhPrViewPayload['statusCheckRollup'] = [
+    {
+      name: 'CI (draft, lint only)',
+      workflowName: 'CI',
+      conclusion: 'SUCCESS',
+      status: 'COMPLETED',
+    },
+  ];
+
+  /** Member #50 with its `own` checks (default: only a draft run), landed by joint PR #60 with `rollup`. */
+  async function sweepMember(
+    rollup: GhPrViewPayload['statusCheckRollup'],
+    change: Partial<MergeCloseDeps> = {},
+    own: GhPrViewPayload['statusCheckRollup'] = draftOnly,
+  ) {
+    const id = await seedTask(['only criterion']);
+    const member = pr(50, `Closes: ${id} AC1`, own);
+    const joint = pr(60, 'train of #50', rollup);
+    const { deps, calls } = fakeDeps([member]);
+    const proofShas: string[] = [];
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { ciSatisfies: true } }),
+    );
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        viewPr: async (_root, n) => (n === 60 ? joint : n === 50 ? member : null),
+        typedGateCiProof: async (_store, _root, _task, sha) => {
+          proofShas.push(sha);
+          return { proven: new Map<string, string>(), problems: [] };
+        },
+        jointLanding: async () => ({
+          ok: true,
+          landing: {
+            number: 60,
+            headRefName: 'train/x',
+            baseRefName: 'main',
+            state: 'MERGED',
+            headRefOid: joint.headRefOid,
+            mergeCommitSha: joint.mergeCommitSha ?? '',
+            body: '',
+          },
+          files: ['a.ts'],
+          deleted: [],
+        }),
+        ...change,
+      },
+    );
+    return { id, member, joint, result, calls, proofShas };
+  }
+
+  it.each([
+    ['only a draft run', draftOnly],
+    ['its own green run', green],
+  ])('a member with %s closes on its verdicts and the green joint run, and the record names both PRs', async (_what, own) => {
+    const { id, joint, result, calls, proofShas } = await sweepMember(green, {}, own);
+    expect(result.closed).toEqual([id]);
+    expect(result.prs[0]?.outcomes[0]?.reason).toMatch(/CI from joint PR #60/);
+    expect(calls.record).toEqual([{ taskId: id, prNumber: 50, acs: ['AC1'], dryRun: false }]);
+    expect(proofShas).toEqual([joint.mergeCommitSha]);
+    const [row] = await mergeRows(id);
+    expect(JSON.parse(row?.detailsJson ?? '{}')).toMatchObject({
+      prNumber: 50,
+      jointPr: 60,
+      jointMergeSha: joint.mergeCommitSha,
+    });
+  });
+
+  it.each([
+    ['red', red],
+    ['a green draft run only', draftOnly],
+  ])('refuses when the joint PR is %s', async (_what, rollup) => {
+    const { result, calls } = await sweepMember(rollup);
+    expect(result.closed).toEqual([]);
+    expect(result.refused[0]?.reason).toMatch(/joint PR #60's required checks were not green/);
+    expect(calls.record).toHaveLength(0);
+  });
+
+  it('refuses a member with its own green run when the joint branch undid part of its change', async () => {
+    const { result, calls } = await sweepMember(
+      green,
+      {
+        jointLanding: async () => ({
+          ok: false,
+          codeName: 'E_EVIDENCE_CONTENT_MISMATCH',
+          reason: 'the merge undid a.ts',
+        }),
+      },
+      green,
+    );
+    expect(result.closed).toEqual([]);
+    expect(result.refused[0]?.reason).toBe('the merge undid a.ts');
+    expect(calls.record).toHaveLength(0);
+  });
+
+  it('a verdict on an older head of the member still closes nothing', async () => {
+    const { result, calls } = await sweepMember(green, {
+      reviewVerdicts: async (_store, taskId) => [verdict(taskId, 50, 'AC1', 'f'.repeat(40), 'met')],
+    });
+    expect(result.closed).toEqual([]);
+    expect(waitingOn(result)).toMatch(/AC1: no verdict on head/);
+    expect(calls.record).toHaveLength(0);
+  });
+
+  it('refuses on a failed git proof, and waits when the proof could not be read', async () => {
+    const mismatch = await sweepMember(green, {
+      jointLanding: async () => ({
+        ok: false,
+        codeName: 'E_EVIDENCE_CONTENT_MISMATCH',
+        reason: 'not a merged parent',
+      }),
+    });
+    expect(mismatch.result.refused[0]?.reason).toMatch(/not a merged parent/);
+    const unread = await sweepMember(green, {
+      jointLanding: async () => ({
+        ok: false,
+        codeName: 'E_EVIDENCE_TOOL_FAILED',
+        reason: 'gh timed out',
+      }),
+    });
+    expect(waitingOn(unread.result)).toMatch(/gh timed out/);
+  });
+
+  it('a PR that landed directly on a green draft run alone is refused', async () => {
+    const { result } = await sweepMember(green, { jointLanding: async () => null });
+    expect(result.closed).toEqual([]);
+    expect(result.refused[0]?.reason).toMatch(/not green/);
   });
 });

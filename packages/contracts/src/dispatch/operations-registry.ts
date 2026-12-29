@@ -447,7 +447,19 @@ export const OPERATIONS: OperationDef[] = [
         name: 'role',
         type: 'string',
         required: false,
-        description: 'Optional assignee/role lane filter',
+        description: 'Optional task kind filter (stored role, e.g. work or bug)',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Tasks per page (default 20, maximum 500)',
+      },
+      {
+        name: 'cursor',
+        type: 'string',
+        required: false,
+        description: 'Use pageInfo.nextCursor with the same root and role',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -1390,7 +1402,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'query',
         type: 'string',
         required: false,
-        description: 'Match against the session name',
+        description:
+          'Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.',
       },
       { name: 'limit', type: 'number', required: false, description: 'Maximum sessions to return' },
     ] satisfies ParamDef[],
@@ -1641,7 +1654,7 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Filter results to observations produced by the named agent (T418 mental models)',
-        cli: { flag: '--agent <name>' },
+        cli: { flag: 'agent' },
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
       {
@@ -1650,7 +1663,7 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
-        cli: { flag: '--include-partial' },
+        cli: { flag: 'include-partial' },
       },
       {
         name: 'allowIncomplete',
@@ -2700,7 +2713,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'session',
+        type: 'string',
+        required: false,
+        description: 'Session to read the context window of (default: the current one)',
+      },
+    ],
   },
   {
     // T549 Wave 5-A: JIT task context pull — bundles task + brain memories + handoff
@@ -2900,7 +2920,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the skill',
+      },
+    ],
   },
   {
     gateway: 'query',
@@ -2944,7 +2971,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the skill, or its folder at the command line',
+      },
+    ],
   },
   {
     gateway: 'query',
@@ -5082,6 +5116,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Verified AgentMBX mailbox for worker reports',
       },
       {
+        name: 'role',
+        type: 'string',
+        required: false,
+        description:
+          'T16374: start a persistent agent under this role name instead of a worker named after the task; leads and orchestrators only',
+      },
+      {
         name: 'baseRef',
         type: 'string',
         required: false,
@@ -5311,6 +5352,14 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'context parameter',
       },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
+      },
     ] satisfies ParamDef[],
   },
   {
@@ -5336,6 +5385,14 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: true,
         description: 'source parameter',
+      },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
       },
     ] satisfies ParamDef[],
   },
@@ -6668,7 +6725,76 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'action',
+        type: 'string',
+        required: false,
+        description: 'Omit to create a backup; restore takes backupId, restore.file takes file',
+        enum: ['restore', 'restore.file'],
+      },
+      {
+        name: 'type',
+        type: 'string',
+        required: false,
+        description: 'Kind of the new backup, a plain name (default: snapshot)',
+      },
+      {
+        name: 'note',
+        type: 'string',
+        required: false,
+        description: 'Note to keep with the new backup',
+      },
+      {
+        name: 'backupId',
+        type: 'string',
+        required: false,
+        description: 'ID of the backup to restore',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Which backup to restore: of this project (default) or of the global store',
+        enum: ['project', 'global'],
+      },
+      {
+        name: 'force',
+        type: 'boolean',
+        required: false,
+        description: 'Restore over data that is already there',
+      },
+      {
+        name: 'confirmOwnerStore',
+        type: 'boolean',
+        required: false,
+        description: 'Allow a restore from a worktree to replace the store of the owning project',
+      },
+      {
+        name: 'file',
+        type: 'string',
+        required: false,
+        description: 'Backup file to restore (action restore.file)',
+      },
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Show what restore.file would do and write nothing',
+      },
+      {
+        name: 'destination',
+        type: 'string',
+        required: false,
+        description: 'Directory for the new backup, outside the rotation',
+      },
+      {
+        name: 'includeGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Also back up the global store',
+      },
+    ],
   },
   // admin.restore and admin.backup.restore removed — merged into admin.backup via action param (T5615)
   {
@@ -6738,7 +6864,27 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name to install the skill under',
+      },
+      {
+        name: 'source',
+        type: 'string',
+        required: false,
+        description:
+          'Where the skill comes from: library:NAME (default), owner/repo, a GitHub or GitLab URL, @author/name, or a local path at the command line',
+      },
+      {
+        name: 'isGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Install for every project (default) or for this one',
+      },
+    ],
   },
   {
     gateway: 'mutate',
@@ -6749,7 +6895,20 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the installed skill',
+      },
+      {
+        name: 'isGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Remove the global install (default) or that of this project',
+      },
+    ],
   },
   // skill.enable/disable removed — aliases for install/uninstall (T5615)
   // skill.configure removed — stub with no real behavior (T5615)
@@ -9429,6 +9588,12 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string' as const,
         required: false,
         description: 'Optional owner scope',
+      },
+      {
+        name: 'project',
+        type: 'string' as const,
+        required: false,
+        description: 'Registered local project name or ID for read-only CLI search',
       },
       { name: 'limit', type: 'number' as const, required: false, description: 'Maximum matches' },
       {

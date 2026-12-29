@@ -251,11 +251,14 @@ describe('readKeyPairFile', () => {
 });
 
 describe('hostPresenceAgents (T14884)', () => {
-  it('fails (so the presence loop backs off) when agentmbx cannot be read, never posting an empty list', async () => {
+  it('fails with its cause when agentmbx cannot be read, never posting an empty list', async () => {
     const prev = process.env['CLEO_AGENTMBX_DISABLE'];
     process.env['CLEO_AGENTMBX_DISABLE'] = '1';
     try {
-      await expect(hostPresenceAgents()).rejects.toThrow('agentmbx is not installed');
+      await expect(hostPresenceAgents()).rejects.toMatchObject({
+        message: expect.stringContaining('agentmbx is not installed'),
+        cause: 'missing',
+      });
     } finally {
       if (prev === undefined) delete process.env['CLEO_AGENTMBX_DISABLE'];
       else process.env['CLEO_AGENTMBX_DISABLE'] = prev;
@@ -337,5 +340,7 @@ describe('G11 cloud listen sender wiring (T14903)', () => {
     expect(src).toContain('createAgentMbxCoreRpcMailbox(mbx, wiring.mailboxOptions)');
     expect(src).toContain('allowedSenderKeyIds: wiring.allowedSenderKeyIds');
     expect(src).toContain('withOrgBoundSender(mailbox, wiring.policy)');
+    // T16090: only the relay-direct listener sends its project link.
+    expect(src).toContain('cfg.relayDirect ? linkRelayProject(cfg, projectRoot, ac.signal) : null');
   });
 });

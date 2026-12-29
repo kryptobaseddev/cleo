@@ -17,6 +17,7 @@ import type {
   BrainEntrySummary,
   ContradictionDetail,
   ObserveBrainResult,
+  Session,
   SupersededEntry,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -42,11 +43,9 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
-import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
-import type { BoundSessionResolution } from '../store/session-store.js';
 import { toIsoUtc } from './brain-dates.js';
 import { linkMemoryToTask, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
@@ -57,7 +56,7 @@ import {
   searchBrainCompact,
   timelineBrain,
 } from './brain-retrieval.js';
-import { isMemoryQuestion, isQuestionFiller } from './brain-search.js';
+import { isMemoryQuestion } from './brain-search.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -88,6 +87,7 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
+import { countWordsHeld, isQuestionFiller, questionWords } from './recall-ranking.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
 import { applyPartialMatchPolicy } from './retrieval/search.js';
 import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
@@ -731,6 +731,7 @@ export async function memoryDecisionStore(
         type: row.type,
         decision: row.decision,
         createdAt: row.createdAt,
+        ...(row.originLinks ? { originLinks: row.originLinks } : {}),
         ...(await supersedeOutcome(row.id, (id) => accessor.getDecision(id))),
       },
     };
@@ -903,6 +904,85 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
       ...(_next ? { _next } : {}),
     }),
   );
+}
+
+/**
+ * Below this share of the question's words in the best hit, `memory find` calls
+ * its partial hits a weak match (T16268). On the tuning half of
+ * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
+ * more and the best of the unrelated ones 3/5. This lies between, so a question
+ * of three words may miss one. The held-out half has been read since: do not tune on
+ * these questions again.
+ */
+const ANSWER_WORD_SHARE = 2 / 3;
+
+/** The columns that the search reads, of all four memory tables. */
+const SEARCHED_FIELDS = [
+  'decision',
+  'rationale',
+  'pattern',
+  'context',
+  'insight',
+  'source',
+  'title',
+  'narrative',
+];
+
+/**
+ * How many of the question's words the best of the returned hits holds in its
+ * stored text (T16268). A single word gets the count but no mark: it is often
+ * a task or a name that a link leads from, and the linked text need not repeat it.
+ * Only hits that the search itself calls partial can be weak. One without that
+ * sign matched whole, matched parts of words, or came by a link; and the current
+ * entry that stands for a replaced one need not repeat the words that were found.
+ * Words cannot tell another wording, a missing detail or a missing source.
+ *
+ * @param root - The project root.
+ * @param query - The find query.
+ * @param hits - The hits returned, before they are compacted.
+ * @returns The fields for the reply; none when there is nothing to compare or a
+ *   text cannot be read, because then nothing is known.
+ * @task T16268
+ */
+async function wordEvidence(
+  root: string,
+  query: string,
+  hits: BrainCompactHit[],
+): Promise<Pick<SearchBrainCompactResult, 'wordsCovered' | 'weakMatch'>> {
+  const words = questionWords(query);
+  if (!words.length || !hits.length) return {};
+  const idsOf = (wanted: (hit: BrainCompactHit) => boolean) =>
+    hits.filter(wanted).map((hit) => hit.id);
+  try {
+    const { getBrainDb } = await import('../store/memory-sqlite.js');
+    const project = idsOf((hit) => hit.type !== 'doc' && hit.scope !== 'global');
+    // The open handle makes this a plain read that is not logged as a fetch.
+    const { results } = await fetchBrainEntries(root, { ids: project }, await getBrainDb(root));
+    const global = await fetchGlobalBrain(idsOf((hit) => hit.scope === 'global'));
+    let best = 0;
+    for (const { id, data } of [...results, ...global]) {
+      const fields = new Map<string, unknown>(Object.entries(Object(data)));
+      const text = [id, ...SEARCHED_FIELDS.map((name) => fields.get(name) ?? '')].join(' ');
+      best = Math.max(best, countWordsHeld(words, text));
+    }
+    const docs = idsOf((hit) => hit.type === 'doc');
+    if (docs.length) {
+      const { bestDocWordCount } = await import('../docs/docs-fts.js');
+      best = Math.max(best, await bestDocWordCount(root, docs, words));
+    }
+    const allPartial = hits.every(
+      (hit) => hit.partial && !hit.replaces && !hit.matchedHistoricalIds,
+    );
+    return {
+      wordsCovered: { best, of: words.length },
+      ...(allPartial && words.length > 1 && best / words.length < ANSWER_WORD_SHARE
+        ? { weakMatch: true as const }
+        : {}),
+    };
+  } catch {
+    // The hits stand on their own: no count is better than no answer.
+    return {};
+  }
 }
 
 /** A query word naming the lesson type itself (`lesson`, `lessons`). */
@@ -1088,6 +1168,7 @@ export async function memoryFind(
       return {
         success: true,
         data: {
+          ...(await wordEvidence(root, params.query, result.results)),
           ...result,
           results: params.compact ? compactFindHits(result.results) : result.results,
           ...(unavailable.size
@@ -1232,6 +1313,7 @@ export async function memoryFind(
         projectHits.length * 50,
       );
     }
+    const evidence = await wordEvidence(root, params.query, result.results);
     // Compact hits retain ranked docs but never carry attachments. Resolving
     // discarded attachments also emits a warning for every legacy document.
     if (params.compact) {
@@ -1246,7 +1328,11 @@ export async function memoryFind(
     }
     return {
       success: true,
-      data: { ...result, ...(await logGlobalRetrieval(root, 'find', result.results)) },
+      data: {
+        ...evidence,
+        ...result,
+        ...(await logGlobalRetrieval(root, 'find', result.results)),
+      },
     };
   } catch (error) {
     // @sync-invariant none:local-only a failed memory read, no mutation
@@ -1440,15 +1526,11 @@ export async function memoryObserve(
         const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
         const identity = readDeclaredProjectIdentity(contextRoot);
         if (identity) {
-          const daemon = process.env['CLEO_SENTIENT_DAEMON'] === '1';
-          let bound: BoundSessionResolution | null = null;
-          if (
-            (params.sourceSessionId === undefined || params.agent === undefined) &&
-            (!daemon || getCurrentConnectionSessionId() !== null)
-          ) {
+          let caller: Session | undefined;
+          if (params.sourceSessionId === undefined || params.agent === undefined) {
             try {
-              const { resolveBoundSession } = await import('../store/session-store.js');
-              bound = await resolveBoundSession(contextRoot);
+              const { activeCallerSession } = await import('./origin-links.js');
+              caller = await activeCallerSession(contextRoot);
             } catch (error) {
               pushWarning({
                 // @sync-invariant none:local-only lookup warning; capture continues without inferred attribution
@@ -1458,10 +1540,6 @@ export async function memoryObserve(
               });
             }
           }
-          const caller =
-            bound?.session.status === 'active' && (!daemon || bound.via === 'connection')
-              ? bound.session
-              : undefined;
           captureParams = {
             ...params,
             project: params.project ?? identity.projectId,
@@ -1605,12 +1683,16 @@ export async function memoryLessonRetire(
 /**
  * Store a pattern to BRAIN memory.
  *
- * @param params - Pattern data including pattern string, type, and confidence
+ * @param params - Pattern data including pattern string, type, and confidence; `linkedDoc`
+ *   names a source document by slug, id or SHA-256
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult with the stored pattern ID
+ * @returns EngineResult with the stored pattern ID and `originLinks`
  *
  * @remarks
  * Persists a detected pattern (success or failure) to brain.db for future scoring.
+ * Links it to the calling session, its current task, the task ids in `examples`
+ * and `linkedDoc` (T16078). An unknown `linkedDoc` is refused before the write; an
+ * unknown task id is reported in `originLinks.notLinked`.
  *
  * @example
  * ```typescript
@@ -1618,13 +1700,29 @@ export async function memoryLessonRetire(
  * ```
  */
 export async function memoryPatternStore(
-  params: StorePatternParams,
+  params: StorePatternParams & { linkedDoc?: string },
   projectRoot?: string,
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    // Loaded here, so that reading memory does not pay for it.
+    const { linkMemoryOrigins, resolveOriginDocument } = await import('./origin-links.js');
+    const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storePattern(root, params);
-    return { success: true, data: result };
+    const { id, pattern, context, qualityScore, type, impact } = result;
+    const originLinks = await linkMemoryOrigins(
+      root,
+      {
+        kind: 'pattern',
+        id,
+        text: pattern,
+        content: pattern + context,
+        qualityScore,
+        metadata: { type, impact: impact ?? undefined },
+      },
+      { tasks: params.examples, document },
+    );
+    return { success: true, data: { ...result, originLinks } };
   } catch (error) {
     return cleoErrorToEngineResult(error, 'E_PATTERN_STORE', String(error));
   }
@@ -1701,12 +1799,17 @@ export async function memoryPatternStats(projectRoot?: string): Promise<EngineRe
 /**
  * Store a learning to BRAIN memory.
  *
- * @param params - Learning data including text and confidence level
+ * @param params - Learning data including text and confidence level; `linkedDoc`
+ *   names a source document by slug, id or SHA-256
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult with the stored learning ID
+ * @returns EngineResult with the stored learning ID and `originLinks`
  *
  * @remarks
  * Creates a new learning entry in brain.db with an L-prefixed ID.
+ * Links it to the calling session, its current task, the task ids in
+ * `applicableTypes` (where `--linked-task` puts them) and `linkedDoc` (T16078).
+ * An unknown `linkedDoc` is refused before the write; an unknown task id is
+ * reported in `originLinks.notLinked`.
  *
  * @example
  * ```typescript
@@ -1714,13 +1817,29 @@ export async function memoryPatternStats(projectRoot?: string): Promise<EngineRe
  * ```
  */
 export async function memoryLearningStore(
-  params: StoreLearningParams,
+  params: StoreLearningParams & { linkedDoc?: string },
   projectRoot?: string,
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    // Loaded here, so that reading memory does not pay for it.
+    const { linkMemoryOrigins, resolveOriginDocument } = await import('./origin-links.js');
+    const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storeLearning(root, params);
-    return { success: true, data: result };
+    const { id, insight, application, qualityScore, source, confidence, actionable } = result;
+    const originLinks = await linkMemoryOrigins(
+      root,
+      {
+        kind: 'learning',
+        id,
+        text: insight,
+        content: insight + (application ?? ''),
+        qualityScore,
+        metadata: { source, confidence, actionable },
+      },
+      { tasks: params.applicableTypes, document },
+    );
+    return { success: true, data: { ...result, originLinks } };
   } catch (error) {
     return cleoErrorToEngineResult(error, 'E_LEARNING_STORE', String(error));
   }

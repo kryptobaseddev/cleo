@@ -2,7 +2,8 @@
  * Passive startup evidence retained by a host, independently of model tool selection.
  * @task T15596
  */
-import type { ResumeLeadRead } from '@cleocode/contracts/resume.js';
+import { GOAL_RUN_STATES, RESUME_GOAL_BYTES } from '@cleocode/contracts/goal-runtime.js';
+import type { ResumeGoal, ResumeLeadRead } from '@cleocode/contracts/resume.js';
 import type { ResolvedProject } from '@cleocode/paths';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
@@ -45,6 +46,17 @@ const checkpoint = z.looseObject({
 });
 const JOB_LOOKUP = 'cleo session job list';
 const JOB_COUNT = /^(?:\d+ jobs|Jobs unreadable): cleo session job list$/;
+/** Another save of the handoff. A reply with any other command loses only this field. */
+const namedSave = z
+  .looseObject({
+    author: z.string(),
+    text: z.string(),
+    read: z
+      .string()
+      .regex(/^cleo show \S+ --recent-notes 1 --before-note \d+ --field \/data\/task\/notePage$/),
+  })
+  .optional()
+  .catch(undefined);
 const harnessJobs = z.object({
   available: z.boolean(),
   items: z.array(
@@ -67,6 +79,47 @@ const harnessJobs = z.object({
 // Accept counts only. A malformed local observation is a coverage gap, never
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
+const goalRead = z.literal('cleo goal status');
+const goal: z.ZodType<ResumeGoal> = z
+  .discriminatedUnion('status', [
+    z.object({ status: z.literal('none') }),
+    z.object({ status: z.enum(['unknown', 'withheld']), read: goalRead }),
+    z.object({
+      status: z.enum(GOAL_RUN_STATES),
+      selection: z.enum(['latest-live', 'latest-finished']).optional(),
+      goal: z.string().min(1),
+      runId: z.string().min(1),
+      proven: count,
+      total: count,
+      counts: z.record(z.string(), count),
+      byCriterion: z.record(z.string().min(1), z.string().min(1)).optional(),
+      updatedAt: count,
+      next: z
+        .object({
+          id: z.string().min(1),
+          status: z.string().min(1),
+          statement: z.string().optional(),
+        })
+        .optional(),
+      read: goalRead,
+    }),
+  ])
+  .refine((row) => {
+    if (Buffer.byteLength(JSON.stringify(row)) > RESUME_GOAL_BYTES) return false;
+    if (!('counts' in row)) return true;
+    if ((row.counts['pass'] ?? 0) !== row.proven) return false;
+    if (Object.values(row.counts).reduce((a, b) => a + b, 0) !== row.total) return false;
+    if (!row.byCriterion) return true;
+    if (row.next && row.byCriterion[row.next.id] !== row.next.status) return false;
+    const states = Object.values(row.byCriterion);
+    return (
+      states.length === row.total &&
+      Object.entries(row.counts).every(
+        ([status, n]) => states.filter((state) => state === status).length === n,
+      )
+    );
+  });
+const DECISION_ID = /^D[\w-]+$/;
 const runs = z
   .object({
     active: count,
@@ -91,6 +144,7 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  goal: goal.optional().catch({ status: 'unknown', read: 'cleo goal status' }),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
     .object({
@@ -113,6 +167,25 @@ const board = observation.extend({
     })
     .optional()
     .catch({ count: null, read: 'cleo briefing --field /data/openQuestions' }),
+  changedSinceSave: z
+    .object({
+      count: count.nullable(),
+      more: z.literal('cleo memory decision-find --limit 20').optional(),
+      items: z
+        .array(
+          z.object({
+            id: z.string().regex(DECISION_ID),
+            cited: z.literal(true).optional(),
+            answer: z.string().optional(),
+            supersededBy: z.string().regex(DECISION_ID).optional(),
+            decision: z.string().optional(),
+            read: z.string().regex(/^cleo (?:ask show|memory decision-get) D[\w-]+$/),
+          }),
+        )
+        .max(3),
+    })
+    .optional()
+    .catch({ count: null, items: [] }),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
@@ -150,6 +223,10 @@ const board = observation.extend({
     }),
   ]),
   handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
+  // Who stands behind the handoff, and the saves beside it (T16164).
+  unverified: z.literal(true).optional(),
+  lastVerified: namedSave,
+  unverifiedSave: namedSave,
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   // A full board replaces its pointer with the job count.
@@ -218,19 +295,22 @@ export async function readLeadStartup(cwd: string) {
   const projectRoot = getProjectRoot(cwd);
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
   if (!projectId) return null;
-  const { computeLeadContinuity, readResumeLead } = await import('./resume-board.js');
+  const { computeLeadContinuity, freeSeatOf, readResumeLead } = await import('./resume-board.js');
   // A failed view throws, so the host shows its refusal instead of a longer board.
   const resume = await computeLeadContinuity(projectRoot);
   if (resume) {
     const { leadViewIncomplete } = await import('./resume-lead-view.js');
     const incomplete = leadViewIncomplete(resume);
-    return { transferAuthorized: false as const, incomplete, board: null, resume };
+    const seatFree = freeSeatOf(resume.notice);
+    return { transferAuthorized: false as const, incomplete, board: null, resume, seatFree };
   }
   const read = createLeadStartup(async (root, params) => ({
     success: true,
     data: await readResumeLead(root, true, params.prs),
   }));
-  return { ...(await read({ projectRoot, projectId })), resume: null };
+  const evidence = await read({ projectRoot, projectId });
+  const seatFree = freeSeatOf(evidence.board?.leadTransfer?.['notice']);
+  return { ...evidence, resume: null, seatFree };
 }
 
 function projectEvidence(value: Board) {
@@ -242,6 +322,8 @@ function projectEvidence(value: Board) {
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
+  if (data.goal?.status === 'unknown' || data.goal?.status === 'withheld') incomplete.push('goal');
+  if (data.changedSinceSave?.count === null) incomplete.push('decision changes');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
   if (

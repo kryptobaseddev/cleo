@@ -28,14 +28,14 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { WorktreeLifecycleAuditEntry } from '@cleocode/contracts';
+import { WORKTREE_LIFECYCLE_AUDIT_FILE } from '@cleocode/paths';
 import { getLogger } from '../logger.js';
 import { assertLiveProjectRoot } from '../paths.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 const log = getLogger('worktree:audit');
 
-/** Relative path within project root for worktree lifecycle audit log. */
-export const WORKTREE_LIFECYCLE_AUDIT_FILE = '.cleo/audit/worktree-lifecycle.jsonl';
+export { WORKTREE_LIFECYCLE_AUDIT_FILE };
 
 /**
  * Append a {@link WorktreeLifecycleAuditEntry} to the project's worktree
@@ -84,6 +84,8 @@ export function appendWorktreeAuditEntry(
       success: entry.success,
       ...(entry.branch !== undefined ? { branch: entry.branch } : {}),
       ...(entry.taskId !== undefined ? { taskId: entry.taskId } : {}),
+      ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
+      ...(entry.conversation !== undefined ? { conversation: entry.conversation } : {}),
       ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
       ...(entry.error !== undefined ? { error: entry.error } : {}),
     };

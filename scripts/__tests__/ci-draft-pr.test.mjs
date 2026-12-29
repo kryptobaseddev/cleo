@@ -3,7 +3,7 @@
  * `ready_for_review` starts the full pipeline, and the required `CI` context
  * is never reported for a draft (so it stays pending and cannot pass).
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -16,6 +16,7 @@ const DRAFT_GATE = "needs.changes.outputs.draft != 'true'";
 /** A job that runs the build, the test suites or a native/smoke gate. */
 const HEAVY = [
   'build',
+  'build-macos',
   'typecheck',
   'build-verify',
   'packed-artifact',
@@ -24,11 +25,15 @@ const HEAVY = [
   // T14368: one job replaced Manual Write Sweep, both Canon Drift Checks and
   // the Docs SSoT Drift Gate.
   'post-build-checks',
+  'continuity-parts',
   'continuity-gate',
   'worktree-napi-gate',
   'cant-napi-gate',
   'cleo-supervisor-smoke-gate',
   'release-pipeline-matrix-gate',
+  // T16428: `build` runs on a session draft, so its other users skip by themselves.
+  'unit-tests',
+  'core-bundle-budget',
 ];
 
 /**
@@ -47,6 +52,37 @@ describe('draft pull requests (T14385)', () => {
     expect(ci.on.pull_request.types).toEqual(
       expect.arrayContaining(['opened', 'synchronize', 'reopened', 'ready_for_review']),
     );
+  });
+
+  it('a draft that changes a session read runs the build, the read scenarios and its tests (T16428)', () => {
+    const { changes } = ci.jobs;
+    expect(changes.outputs.session_draft).toContain("steps.filter.outputs.session == 'true'");
+    expect(changes.outputs.session_draft).toContain('github.event.pull_request.draft');
+    const { session } = parseYaml(changes.steps.find((step) => step.id === 'filter').with.filters);
+    expect(session).toContain('packages/core/src/sessions/**');
+    for (const path of session.filter((entry) => !entry.endsWith('/**')))
+      expect(existsSync(`${REPO_ROOT}/${path}`), path).toBe(true);
+    const runs = Object.entries(ci.jobs).filter(([, job]) => job.if?.includes('session_draft'));
+    expect(runs.map(([id]) => id).sort()).toEqual(['build', 'continuity-gate', 'continuity-parts']);
+    for (const [id, job] of runs)
+      expect(job.if, id).toContain(
+        `(${DRAFT_GATE} || needs.changes.outputs.session_draft == 'true')`,
+      );
+    const tests = ci.jobs['continuity-parts'].steps.at(-1);
+    expect(tests.if).toBe("${{ !cancelled() && needs.changes.outputs.draft == 'true' }}");
+    expect(tests.run).toContain('sessions/__tests__/session-safety.test.ts');
+    expect(tests.run).toContain('sessions/__tests__/resume-');
+  });
+
+  it('a red Type Check ends the run of a pull request, but not a rerun (T16428)', () => {
+    const job = ci.jobs['stop-red-types'];
+    expect(job.needs).toEqual(['typecheck']);
+    // Not failure(): that is also true when a job before the type check failed.
+    expect(job.if).toBe(
+      "always() && needs.typecheck.result == 'failure' && github.event_name == 'pull_request' && github.run_attempt == '1'",
+    );
+    expect(job.permissions).toEqual({ actions: 'write' });
+    expect(job.steps[0].run).toContain('actions/runs/${GITHUB_RUN_ID}/force-cancel');
   });
 
   it('exposes the draft flag from the changes job', () => {

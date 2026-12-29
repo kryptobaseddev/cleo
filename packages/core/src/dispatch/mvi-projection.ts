@@ -887,6 +887,8 @@ function reserveResume(
   // previews eligible for reduction even when nested inside a briefing.
   const prefix = nested ? '/resume' : '';
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // A partial proof, run id or next criterion is misleading after a restart.
+  if (isRecord(summary['goal'])) paths.push(prefix + '/goal');
   // T15942: a missing action is a warning in its own right. The preview lists can shrink.
   const checkpoint = summary['leadCheckpoint'];
   if (
@@ -949,6 +951,8 @@ function reserveResume(
         if (!isRecord(pr) || !Array.isArray(pr['verdicts']) || jsonBytes(pr['verdicts']) <= 1024)
           continue;
         const verdicts = pr['verdicts'];
+        const unmet = unmetCriteria(pr);
+        if (unmet.length > 0) pr['unmet'] = unmet;
         pr['verdicts'] = [true, false].flatMap((stale) => {
           const verdict = verdicts.find((v) => isRecord(v) && v['stale'] === stale);
           return isRecord(verdict) ? [verdict] : [];
@@ -959,6 +963,200 @@ function reserveResume(
     paths,
     ...(jsonBytes(anchors) < before ? { trimmed: nested ? '/resume' : '/projectAnchors' } : {}),
   };
+}
+
+/** Criteria a current verdict on this PR calls unmet, eight at most plus a count of the rest. */
+function unmetCriteria(pr: Record<string, unknown>): unknown[] {
+  if (Array.isArray(pr['unmet'])) return pr['unmet'];
+  const all = (Array.isArray(pr['verdicts']) ? pr['verdicts'] : []).flatMap((v) =>
+    isRecord(v) && v['verdict'] === 'unmet' && v['stale'] !== true ? [v['ac']] : [],
+  );
+  return all.length > 8 ? [...all.slice(0, 8), `(+${all.length - 8} more)`] : all;
+}
+
+/** Read current directives and standing task holds without the retired history. */
+export const HOLD_CHECK_BRIEF = 'cleo session board --cursor rules';
+
+/**
+ * The one warning resume, briefing and board put beside a saved action (T15916).
+ *
+ * @param count - How many a read left out.
+ * @param read - The command, or the field that names it, which lists them.
+ * @param foreign - How many of them other sessions left at their end (T16129).
+ * @returns The warning.
+ */
+export function holdsWarning(count: number, read: string, foreign = 0): string {
+  const whose = foreign ? ` (${foreign} from other sessions)` : '';
+  return `${count} STOP or HOLD did not fit${whose}. Run ${read} before acting.`;
+}
+
+/**
+ * Shrink a briefing's resume section to the part that always fits (T16129): the holds and
+ * rules of the owner and the lead, how many others were left out with the command that lists
+ * them, and the next action. Holds other sessions left go first, oldest first, and are counted.
+ */
+function fitResumeCore(
+  data: Record<string, unknown>,
+  anchors: Record<string, unknown>,
+  read: string,
+  over: () => boolean,
+) {
+  const directives = anchors['directives'];
+  if (over() && isRecord(directives) && Array.isArray(directives['current'])) {
+    const rows = [...directives['current']];
+    const {
+      holds = 0,
+      others = 0,
+      foreign = 0,
+    } = isRecord(directives['omitted']) ? directives['omitted'] : {};
+    let dropped = 0;
+    while (over()) {
+      const oldest = rows.findIndex(
+        (d) => isRecord(d) && d['source'] === 'session-end' && !d['byLead'],
+      );
+      if (oldest < 0) break;
+      rows.splice(oldest, 1);
+      dropped++;
+      const left = Number(holds) + dropped;
+      anchors['directives'] = {
+        ...directives,
+        current: rows,
+        omitted: {
+          holds: left,
+          others,
+          foreign: Number(foreign) + dropped,
+          read: HOLD_CHECK_BRIEF,
+          warning: holdsWarning(left, HOLD_CHECK_BRIEF, Number(foreign) + dropped),
+        },
+      };
+    }
+  }
+  if (over() && Array.isArray(anchors['roots'])) {
+    anchors['rootsWithheld'] = { count: anchors['roots'].length, read };
+    for (const key of ['roots', 'index', 'source', 'projectRoot', 'file', 'sha256'])
+      Reflect.deleteProperty(anchors, key);
+  }
+  for (const key of ['knowledgeCoverage', 'worktreeRecovery', 'unownedClaims'])
+    if (over()) Reflect.deleteProperty(data, key);
+  // The lastSession section command in _withheldFetch reads the rest.
+  const last = data['lastSession'];
+  if (over() && isRecord(last))
+    data['lastSession'] = { endedAt: last['endedAt'], authority: last['authority'] };
+}
+
+/** A note preview in short. A hold is never cut, and any other cut is marked. */
+function shortNoteText(note: Record<string, unknown>): unknown {
+  const { text, handoffState, lead } = note;
+  if (typeof text !== 'string' || handoffState === 'held' || text.length <= 200) return text;
+  // A checkpoint preview opens with what was not verified and its blocker count.
+  const opening = lead ? /^.*?\d+ blockers?\./s.exec(text)?.[0] : undefined;
+  return `${opening && opening.length <= 200 ? opening : text.slice(0, 200)}…`;
+}
+
+/**
+ * Shrink an over-budget briefing around its root records (T16096): evidence detail goes
+ * first, then the note reads, then the checkpoint's detail. Only then does a root lose its
+ * id, title, status and claim, from the last one, counted beside the command that prints
+ * them all.
+ */
+function fitRootRecords(anchors: Record<string, unknown>, read: string, over: () => boolean) {
+  if (!Array.isArray(anchors['roots'])) return;
+  const roots = [...anchors['roots']];
+  const reduce = (fit: (task: Record<string, unknown>) => Record<string, unknown>) => {
+    if (!over()) return;
+    for (const [i, entry] of roots.entries())
+      if (isRecord(entry) && isRecord(entry['task']))
+        roots[i] = { ...entry, task: fit(entry['task']) };
+    anchors['roots'] = roots;
+  };
+  // An unmet verdict stays visible. Empty evidence and reviewer metadata do not.
+  reduce(({ lastEvidence, linkedPrs, ...task }) => ({
+    ...task,
+    ...(lastEvidence != null && { lastEvidence }),
+    ...(Array.isArray(linkedPrs) &&
+      linkedPrs.length > 0 && {
+        linkedPrs: linkedPrs.map((pr) =>
+          isRecord(pr) && Array.isArray(pr['verdicts'])
+            ? {
+                ...pr,
+                verdicts: pr['verdicts'].map((v) =>
+                  isRecord(v) ? { ac: v['ac'], verdict: v['verdict'], stale: v['stale'] } : v,
+                ),
+              }
+            : pr,
+        ),
+      }),
+  }));
+  reduce(({ id, title, status, stateClass, claim, linkedPrs }) => {
+    const unmet = (Array.isArray(linkedPrs) ? linkedPrs : []).flatMap((pr) =>
+      isRecord(pr) ? unmetCriteria(pr).map((ac) => `#${pr['prNumber']} ${ac}`) : [],
+    );
+    return { id, title, status, stateClass, claim, ...(unmet.length > 0 && { unmet }) };
+  });
+  // The resume section command in _withheldFetch lists every note read dropped here.
+  if (over()) Reflect.deleteProperty(anchors, 'rootNotes');
+  const continuation = anchors['continuation'];
+  if (over() && isRecord(continuation) && isRecord(continuation['latestNote'])) {
+    const note = continuation['latestNote'];
+    const { source, at, ref, handoffState, actionPrStatus, lead, fetch } = note;
+    const { unverified, lastVerified, unverifiedSave } = note;
+    anchors['continuation'] = {
+      ...continuation,
+      latestNote: {
+        source,
+        at,
+        ref,
+        text: shortNoteText(note),
+        handoffState,
+        unverified,
+        lastVerified,
+        unverifiedSave,
+        actionPrStatus,
+        lead,
+        fetch,
+      },
+    };
+  }
+  let count = 0;
+  for (let i = roots.length - 1; i >= 0 && over(); i--) {
+    const entry = roots[i];
+    if (!isRecord(entry) || !('task' in entry)) continue;
+    const { task: _task, ...reference } = entry;
+    roots[i] = reference;
+    anchors['rootsWithheld'] = { count: ++count, read };
+  }
+}
+
+/** Put later note reads back only in spare space. Never trade a hold or a claim for a lookup. */
+function restoreNewerRootReads(
+  anchors: Record<string, unknown>,
+  original: Record<string, unknown>,
+  over: () => boolean,
+) {
+  const reads = original['rootNotes'];
+  const before = original['continuation'];
+  const after = anchors['continuation'];
+  if (anchors['rootNotes'] || !isRecord(reads) || !Array.isArray(reads['items'])) return;
+  const note = isRecord(before) && before['latestNote'];
+  const latest = isRecord(after) && after['latestNote'];
+  if (!isRecord(note) || !isRecord(latest)) return;
+  const ids = note['newerRootTaskIds'];
+  if (!Array.isArray(ids) || !ids.length) return;
+  if (!latest['newerRootTaskIds']) {
+    latest['newerRootTaskIds'] = ids;
+    if (over()) {
+      Reflect.deleteProperty(latest, 'newerRootTaskIds');
+      return;
+    }
+  }
+  const newer = new Set(ids);
+  const items = reads['items'].filter(
+    (item) => isRecord(item) && isRecord(item['params']) && newer.has(item['params']['taskId']),
+  );
+  if (items.length !== newer.size) return;
+  const omitted = reads['items'].length - items.length;
+  anchors['rootNotes'] = omitted ? { ...reads, items, omitted } : reads;
+  if (over()) Reflect.deleteProperty(anchors, 'rootNotes');
 }
 
 function handoffPreview(handoff: Record<string, unknown>) {
@@ -1195,6 +1393,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       '/bindingSource',
       '/unbound',
       '/overrideCount',
+      '/memory',
       '/session/id',
       '/session/status',
       '/session/taskWork',
@@ -1317,17 +1516,9 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       }
       if (jsonBytes({ ...minimal, ...links }) <= capBytes) Object.assign(minimal, links);
     }
-    // Retain root identity and resolution before sacrificing any startup instructions.
-    if (
-      'lastSession' in essential &&
-      isRecord(anchors) &&
-      Array.isArray(anchors['roots']) &&
-      jsonBytes(minimal) > capBytes
-    ) {
-      anchors['roots'] = anchors['roots'].map((entry) =>
-        isRecord(entry) ? { ...entry, task: undefined } : entry,
-      );
-    }
+    const over = () => jsonBytes(minimal) > capBytes;
+    const original = 'lastSession' in essential && isRecord(anchors) ? { ...anchors } : null;
+    if (original && isRecord(anchors)) fitRootRecords(anchors, options.fullView, over);
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
       Object.assign(minimal, links);
@@ -1353,6 +1544,10 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     ] as const) {
       const group = summary[key];
       if (isRecord(group) && jsonBytes(minimal) > capBytes) group[rows] = [];
+    }
+    if (original && isRecord(anchors)) {
+      fitResumeCore(minimal, anchors, options.fullView, over);
+      restoreNewerRootReads(anchors, original, over);
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }

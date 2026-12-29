@@ -96,7 +96,10 @@ export async function auditWorktrees(
 ) {
   const start = Date.now();
   const deadline = start + (options.waitMs ?? 30_000);
-  const [{ checkouts }, raw] = await Promise.all([readResumeCheckouts(root), readResumeRefs(root)]);
+  const [{ checkouts }, raw] = await Promise.all([
+    readResumeCheckouts(root, deadline),
+    readResumeRefs(root, deadline),
+  ]);
   const { heads, upstream } = parseResumeRefs(raw);
   const commits = new Map<string, Promise<string[] | null>>();
   async function localOnly(tips: string[]) {

@@ -58,6 +58,7 @@ import {
   SESSION_LIVE_TTL_MS,
 } from '../../store/session-store.js';
 import { safestop } from '../../system/safestop.js';
+import { getLastHandoff } from '../handoff.js';
 import { endSession, startSession } from '../index.js';
 import { SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
 import { setCallerDirectory, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
@@ -406,12 +407,39 @@ describe('unbound callers (T12500)', () => {
     expect((await getSession(id, tempDir))?.nextSessionId).toBe(first);
   });
 
+  it('T16277: safestop stores its handoff text as the note of the ended session', async () => {
+    const id = await startIn(TERMINAL_A, 'agent-a');
+
+    const open = await inTerminal(TERMINAL_A, () =>
+      safestop(tempDir, { handoff: 'kept open', noSessionEnd: true }),
+    );
+    expect(open.sessionEnded).toBe(false);
+    expect((await getSession(id, tempDir))?.notes).toEqual([expect.stringContaining('kept open')]);
+
+    const stopped = await inTerminal(TERMINAL_A, () =>
+      safestop(tempDir, { reason: 'test', handoff: 'SAFESTOP NOTE' }),
+    );
+    expect(stopped.sessionEnded).toBe(true);
+    const last = await getLastHandoff(tempDir);
+    expect(last?.sessionId).toBe(id);
+    expect(last?.handoff.note).toBe('SAFESTOP NOTE');
+  });
+
+  it('T16277: safestop --handoff - prints the handoff document and stores no note', async () => {
+    const id = await startIn(TERMINAL_A, 'agent-a');
+    const stopped = await inTerminal(TERMINAL_A, () => safestop(tempDir, { handoff: '-' }));
+    expect(stopped.sessionEnded).toBe(true);
+    expect(stopped.handoff).toContain(id);
+    expect((await getLastHandoff(tempDir))?.handoff.note).toBeNull();
+  });
+
   it('safestop and switch from an unbound terminal end or suspend nobody', async () => {
     const sessionA = await startIn(TERMINAL_A, 'agent-a');
     const sessionB = await startIn(TERMINAL_B, 'agent-b');
 
     const stopped = await inTerminal(TERMINAL_C, () => safestop(tempDir, { reason: 'test' }));
     expect(stopped.sessionEnded).toBe(false);
+    expect(stopped.warnings?.join()).toContain('cleo session start');
 
     const switched = await inTerminal(TERMINAL_C, () => sessionSwitch(tempDir, sessionA));
     expect(switched.success).toBe(true);
