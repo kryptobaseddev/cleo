@@ -65,7 +65,12 @@ import type {
   WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions, clearQueryCache, readPortableProjectId } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  clearQueryCache,
+  readPortableProjectId,
+  withQueryCache,
+} from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import {
   _resolveMainRepoFromGitlink,
@@ -183,6 +188,12 @@ export interface MergedPrRecord extends Pick<GhPrViewPayload, 'statusCheckRollup
   headRefOid: string | null;
   /** Merge commit. */
   mergeCommitSha: string | null;
+  /**
+   * The `cleo/merge-close` status GitHub holds on the head (T14722), null when there is
+   * none. Set by {@link MergeCloseDeps.listOpenPrs} only. Another store's sweep may have
+   * overwritten the status this store last posted.
+   */
+  mergeCloseStatus?: { state: string; description: string } | null;
 }
 
 /** The outcome of recording or completing one task. */
@@ -365,14 +376,11 @@ export interface MergeCloseDeps {
    * run on the default branch's head stands in (T14434).
    */
   canRerun(): boolean;
-  /** Open PRs (one `gh` call), for the pre-merge verdict check; null when `gh` failed. */
-  listOpenPrs(root: string): Promise<MergedPrRecord[] | null>;
   /**
-   * The `cleo/merge-close` status GitHub holds on a head now (T14722), or
-   * null when there is none or it could not be read. Another store's sweep
-   * may have overwritten the status this store last posted.
+   * Open PRs with their `cleo/merge-close` status (one `gh` call for all, T16533), for the
+   * pre-merge verdict check; null when `gh` failed.
    */
-  getStatus(root: string, sha: string): Promise<{ state: string; description: string } | null>;
+  listOpenPrs(root: string): Promise<MergedPrRecord[] | null>;
   /**
    * Set the `cleo/merge-close` commit status on a head; false when it could
    * not. `pending` supersedes a verdict this store posted on a PR whose named
@@ -730,6 +738,8 @@ interface WaitingEntry {
   lines: Array<{ taskId: string; acs: string[] }>;
   /** Whether it waits only for reviewer verdicts (re-judged locally, no gh). */
   verdictOnly: boolean;
+  /** Tasks of the PR no sweep has judged yet: the time ran out between them (T16543). */
+  pending?: string[];
   /** The last waiting reason. */
   reason: string;
   /** Fingerprint of its tasks' verdicts when last judged; a change re-judges it at once. */
@@ -2013,36 +2023,33 @@ async function reportRefusals(
 }
 
 /**
- * Apply each merged PR's lines, oldest merge first, into `result`; returns
- * the per-PR hook results. PRs not reached before `deadline` are left out of
- * `result` and pushed to `carried`, for the waiting list.
+ * Apply each merged PR's lines, in `queue` order, into `result`; returns the
+ * per-PR hook results. The queue stops giving PRs at the sweep's deadline. A
+ * PR with many tasks may stop between two of them there (T16543): the rest go
+ * to `unreached`, and only they are judged next time (`waiting[pr].pending`).
  */
 async function applyMergedPrs(
   storeRoot: string,
   root: string,
-  prs: readonly MergedPrRecord[],
+  queue: AsyncIterable<MergedPrRecord>,
   required: readonly string[],
   deps: MergeCloseDeps,
   dryRun: boolean,
   result: MergeSweepResult,
   deadline: number,
-  carried: number[],
   clock: () => number,
+  waiting: Readonly<Record<string, WaitingEntry>>,
+  unreached: Map<number, string[]> | null,
 ): Promise<MergeSweepHooks> {
   const hooks: MergeSweepHooks = {};
   const silent = new Set<MergeTaskOutcome>();
   // A preview reports only the named tasks' lifecycle. Read other checkouts'
   // dependency links once for the sweep. No snapshot crosses into a write.
-  const mergePreview =
-    dryRun && deps.cleanupMerged && prs.some((pr) => pr.mergedAt !== '')
-      ? (await import('@cleocode/worktree')).createWorktreeDependentsScan()
-      : undefined;
+  let mergePreview: WorktreeDependentsScan | undefined;
   let attributed = 0;
-  for (const pr of [...prs].sort((a, b) => a.mergedAt.localeCompare(b.mergedAt))) {
-    if (clock() > deadline) {
-      carried.push(pr.number);
-      continue;
-    }
+  for await (const pr of queue) {
+    if (dryRun && deps.cleanupMerged && pr.mergedAt !== '')
+      mergePreview ??= (await import('@cleocode/worktree')).createWorktreeDependentsScan();
     let { receipt, checksStatus } = await judgeMergedPrDetailed(pr, required);
     // D11295 (T15241): when a merged PR's head rollup failed ONLY because
     // required heavy checks were absent (never failed, cancelled, or pending),
@@ -2125,7 +2132,16 @@ async function applyMergedPrs(
       foundJointCi ??= jointCi(root, pr, required, deps);
       return foundJointCi;
     };
-    for (const directive of receipt.directives) {
+    const pending = unreached && waiting[String(pr.number)]?.pending;
+    const directives = receipt.directives.filter((d) => !pending || pending.includes(d.taskId));
+    for (const [i, directive] of directives.entries()) {
+      if (unreached && i > 0 && clock() > deadline) {
+        unreached.set(
+          pr.number,
+          directives.slice(i).map((d) => d.taskId),
+        );
+        break;
+      }
       const applied = applyDirective(
         storeRoot,
         root,
@@ -2625,7 +2641,7 @@ async function checkOpenPrs(
     // T14878: a forced refresh (`cleo merge-close --pr N`) posts whatever the cache says.
     if (refresh.force !== true && posted[String(pr.number)] === key) {
       // The cache says posted; trust it only while GitHub still shows it (T14722).
-      const remote = await deps.getStatus(root, pr.headRefOid).catch(unlessLimited(null));
+      const remote = pr.mergeCloseStatus;
       if (
         remote?.state === state &&
         withoutJudgedAt(remote.description) === withoutJudgedAt(judged)
@@ -2699,7 +2715,8 @@ export async function sweepMergedClosures(
           ...emptySweepResult(opts.dryRun === true),
           skippedReason: `no CLEO project at ${storeRoot} (a removed worktree?); nothing written`,
         }
-      : await sweepUnderLock(owner, opts, deps);
+      : // T16533: the evidence readers of one sweep ask GitHub the same questions for every task.
+        await withQueryCache(() => sweepUnderLock(owner, opts, deps), { only: 'gh' });
   // T14878: a targeted refresh that did not happen says why, in the result and the refresh log.
   const targets = opts.prNumbers ?? [];
   if (result.skippedReason !== undefined && targets.length > 0)
@@ -2779,7 +2796,7 @@ async function sweepUnderLock(
     const result = await runSweep(storeRoot, opts, deps, empty, targeted);
     return reclaimedLock !== undefined ? { ...result, reclaimedLock } : result;
   } catch (err) {
-    // T16493: no cursor was written, so the next sweep after the reset does all of it again.
+    // T16493: what was read stands as due (T16543), so the next sweep after the reset does it again.
     if (err instanceof GithubLimitError) return { ...empty, skippedReason: err.message };
     throw err;
   } finally {
@@ -2878,6 +2895,11 @@ function newWaitingEntry(at: string, pr?: MergedPrRecord): WaitingEntry {
     reason: 'waiting',
     verdictKey: '',
   };
+}
+
+/** Whether no sweep has finished judging the PR yet: all of it, or some of its tasks. */
+function unjudged(entry: WaitingEntry): boolean {
+  return entry.pending !== undefined || entry.lines.length === 0;
 }
 
 /** The waiting list as entries; the earlier plain-number form is due now. */
@@ -3005,6 +3027,7 @@ async function runSweep(
   const waitingIn = normalizeWaiting(state.waiting, startedAt);
   const waitingOut: Record<string, WaitingEntry> = {};
   const agedOut: Array<[number, WaitingEntry]> = [];
+  let retries: Array<[string, WaitingEntry]> = [];
   const unreadSkips: NonNullable<MergeSweepResult['refreshSkips']> = [];
   if (targeted) {
     const viewed = await Promise.all((opts.prNumbers ?? []).map((n) => deps.viewPr(root, n)));
@@ -3020,41 +3043,27 @@ async function runSweep(
     if (listed.newestRead !== undefined)
       newHighWater =
         highWater === undefined || listed.newestRead > highWater ? listed.newestRead : highWater;
-    // PRs a previous sweep left waiting come back on their backoff (sooner
-    // when their verdicts changed); one gh could not view stays listed.
     const known = new Set(prs.map((pr) => pr.number));
-    // Reserve half the remaining time to judge PRs. Untouched retries keep their place.
-    const retryStart = clock();
-    const retryDeadline = retryStart + (deadline - retryStart) / 2;
-    const retries = Object.entries(waitingIn).sort(
-      ([, a], [, b]) => Date.parse(a.nextAt) - Date.parse(b.nextAt),
-    );
-    for (const [key, entry] of retries) {
-      const n = Number(key);
-      if (known.has(n)) continue;
-      if (clock() - Date.parse(entry.firstAt) > MERGE_WAITING_MAX_AGE_MS) {
-        agedOut.push([n, entry]);
-        continue;
-      }
-      if (clock() >= retryDeadline) {
-        waitingOut[key] = entry;
-        continue;
-      }
-      const verdictKey = await verdictKeyFor(storeRoot, deps, n, entry.lines);
-      const changed = verdictKey !== entry.verdictKey;
-      if (!changed && clock() < Date.parse(entry.nextAt)) {
-        waitingOut[key] = entry;
-        continue;
-      }
-      // Waiting only on verdicts that did not change: still unverified, no gh call.
-      if (entry.verdictOnly && !changed) {
-        waitingOut[key] = backedOff(entry, clock(), verdictKey, entry.reason);
-        continue;
-      }
-      const pr = await deps.viewPr(root, n);
-      if (pr === null) waitingOut[key] = backedOff(entry, clock(), verdictKey, entry.reason);
-      else prs.push(pr);
-    }
+    retries = Object.entries(waitingIn)
+      .filter(([key]) => !known.has(Number(key)))
+      .sort(
+        ([, a], [, b]) =>
+          // T16543: a PR no sweep finished judging goes first, the newest merge before the rest.
+          Number(unjudged(b)) - Number(unjudged(a)) ||
+          (unjudged(a) ? Date.parse(b.firstAt) - Date.parse(a.firstAt) : 0) ||
+          Date.parse(a.nextAt) - Date.parse(b.nextAt),
+      );
+    // T16543: what this sweep read is due before it applies anything, so a killed one loses nothing.
+    if (!dryRun)
+      writeSweepState(storeRoot, {
+        ...state,
+        ...(newHighWater !== undefined ? { highWater: newHighWater } : {}),
+        backlog,
+        waiting: {
+          ...Object.fromEntries(prs.map((pr) => [pr.number, newWaitingEntry(startedAt, pr)])),
+          ...waitingIn,
+        },
+      });
   }
   const required = await deps.requiredChecks(storeRoot);
   const result: MergeSweepResult = {
@@ -3071,6 +3080,52 @@ async function runSweep(
     };
   const statuses = { ...(state.statuses ?? {}) };
   const carried: number[] = [];
+  const unreached = new Map<number, string[]>();
+  // The PRs to judge: the listed ones, oldest merge first, then those a previous sweep left
+  // waiting, on their backoff (sooner when their verdicts changed). A waiting PR is read from
+  // GitHub only when its turn comes and its judgement still fits (T16533); an untouched one
+  // keeps its place, so each gets its turn. One gh could not view stays listed.
+  const queue = async function* (): AsyncGenerator<MergedPrRecord> {
+    const begin = clock();
+    // Retries that are due keep half of the time (T15915).
+    const due = retries.some(([, entry]) => Date.parse(entry.nextAt) <= begin);
+    const listedDeadline = due ? begin + (deadline - begin) / 2 : deadline;
+    for (const pr of [...prs].sort((a, b) => a.mergedAt.localeCompare(b.mergedAt))) {
+      if (clock() > listedDeadline) carried.push(pr.number);
+      else yield pr;
+    }
+    let lastTook = 0;
+    for (const [key, entry] of retries) {
+      const n = Number(key);
+      const turn = clock();
+      if (turn - Date.parse(entry.firstAt) > MERGE_WAITING_MAX_AGE_MS) {
+        agedOut.push([n, entry]);
+        continue;
+      }
+      if (turn + lastTook >= deadline) {
+        waitingOut[key] = entry;
+        continue;
+      }
+      const verdictKey = await verdictKeyFor(storeRoot, deps, n, entry.lines);
+      const changed = verdictKey !== entry.verdictKey;
+      if (!changed && turn < Date.parse(entry.nextAt)) {
+        waitingOut[key] = entry;
+        continue;
+      }
+      // Waiting only on verdicts that did not change: still unverified, no gh call.
+      if (entry.verdictOnly && !entry.pending && !changed) {
+        waitingOut[key] = backedOff(entry, clock(), verdictKey, entry.reason);
+        continue;
+      }
+      const pr = await deps.viewPr(root, n);
+      if (pr === null) waitingOut[key] = backedOff(entry, clock(), verdictKey, entry.reason);
+      else {
+        prs.push(pr);
+        yield pr;
+      }
+      lastTook = clock() - turn;
+    }
+  };
   // T14817: a one-PR refresh of an open PR also refreshes that PR's status (and only that PR's);
   // applying an open PR's lines stays a refusal ("has not merged").
   // T14878: `cleo merge-close --pr N --dry-run` judges the open PR and posts nothing.
@@ -3085,14 +3140,15 @@ async function runSweep(
     const hooks = await applyMergedPrs(
       storeRoot,
       root,
-      prs,
+      queue(),
       required,
       deps,
       dryRun,
       result,
       deadline,
-      carried,
       clock,
+      waitingIn,
+      targeted ? null : unreached,
     );
     if (refreshOpen !== null && refreshOpen.size > 0) {
       result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses, refreshOpen, {
@@ -3123,11 +3179,14 @@ async function runSweep(
     for (const entry of result.prs) {
       const waits = entry.outcomes.filter((o) => o.action === 'waiting');
       const pr = byNumber.get(entry.prNumber);
-      if (waits.length === 0 || pr === undefined) continue;
-      const lines = waits.map((o) => ({ taskId: o.taskId, acs: o.acs }));
       const prior = waitingIn[String(entry.prNumber)];
+      const pending = unreached.get(entry.prNumber);
+      // The waits an earlier sweep found on the tasks it reached before its time ran out.
+      const earlier = prior?.pending ? prior.lines : [];
+      const lines = [...earlier, ...waits.map((o) => ({ taskId: o.taskId, acs: o.acs }))];
+      if (pr === undefined || (lines.length === 0 && !pending)) continue;
       const verdictKey = await verdictKeyFor(storeRoot, deps, entry.prNumber, lines);
-      const reason = waits[0]?.reason ?? 'waiting';
+      const reason = waits[0]?.reason ?? (earlier.length > 0 ? prior?.reason : null) ?? 'waiting';
       const next: WaitingEntry = {
         firstAt: prior?.firstAt ?? startedAt,
         nextAt: startedAt,
@@ -3135,19 +3194,19 @@ async function runSweep(
         mergeSha: pr.mergeCommitSha,
         headSha: pr.headRefOid,
         lines,
-        verdictOnly: waits.every((o) => (o.reason ?? '').startsWith(NOT_VERIFIED)),
+        verdictOnly:
+          (earlier.length === 0 || prior?.verdictOnly === true) &&
+          waits.every((o) => (o.reason ?? '').startsWith(NOT_VERIFIED)),
         reason,
         verdictKey,
       };
-      waitingOut[String(entry.prNumber)] = backedOff(next, clock(), verdictKey, reason);
+      waitingOut[String(entry.prNumber)] = pending
+        ? { ...next, pending }
+        : backedOff(next, clock(), verdictKey, reason);
     }
-    // A PR a deadline left is re-judged at the next sweep, its age kept.
-    for (const n of carried) {
-      const prior = waitingIn[String(n)];
-      waitingOut[String(n)] = prior
-        ? { ...prior, nextAt: startedAt }
-        : newWaitingEntry(startedAt, byNumber.get(n));
-    }
+    // A PR a deadline left is re-judged at the next sweep, its age and place kept.
+    for (const n of carried)
+      waitingOut[String(n)] = waitingIn[String(n)] ?? newWaitingEntry(startedAt, byNumber.get(n));
     writeSweepState(storeRoot, {
       lastSweptAt: startedAt,
       ...(newHighWater !== undefined ? { highWater: newHighWater } : {}),
@@ -3362,30 +3421,27 @@ function toMergedPr(row: unknown): MergedPrRecord | null {
   };
 }
 
-/**
- * The newest `cleo/merge-close` status in `gh api --paginate --jq` output (one
- * JSON object per line, newest first), or null when there is none (T14711).
- *
- * @param out - The command's stdout.
- * @returns The status, or null.
- * @example
- * ```ts
- * newestStatus('{"state":"success","description":"ok"}\n'); // { state: 'success', description: 'ok' }
- * ```
- */
-export function newestStatus(out: string): { state: string; description: string } | null {
-  const first = out.split('\n').find((line) => line.trim() !== '');
-  if (first === undefined) return null;
-  try {
-    const row = JSON.parse(first) as { state?: unknown; description?: unknown };
-    if (typeof row.state !== 'string') return null;
-    return {
-      state: row.state,
-      description: typeof row.description === 'string' ? row.description : '',
-    };
-  } catch {
-    return null;
+/** Every open PR's head with this sweep's status on it, newest PR first (T16533). */
+const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $context: String!, $limit: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: $limit, orderBy: { field: CREATED_AT, direction: DESC }) {
+      nodes {
+        number body headRefOid
+        commits(last: 1) { nodes { commit { status { context(name: $context) { state description } } } } }
+      }
+    }
   }
+}`;
+
+/** One row of {@link OPEN_PRS_QUERY}'s status part. */
+interface OpenPrStatusNode {
+  commits?: {
+    nodes?: Array<{
+      commit?: {
+        status?: { context?: { state?: string; description?: string | null } | null } | null;
+      };
+    }>;
+  };
 }
 
 /** GitHub refuses requests for now (T16493): it ends the sweep, which never retries by itself. */
@@ -3781,33 +3837,41 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     return process.env['CLEO_MERGE_SWEEP_RERUN'] === '1' && process.env['CI'] !== 'true';
   },
   async listOpenPrs(root) {
-    const fields = 'number,body,headRefOid';
     const out = await gh(
-      ['pr', 'list', '--state', 'open', '--limit', String(MERGE_SWEEP_PR_LIMIT), '--json', fields],
+      [
+        'api',
+        'graphql',
+        '-f',
+        `query=${OPEN_PRS_QUERY}`,
+        '-F',
+        'owner={owner}',
+        '-F',
+        'name={repo}',
+        '-f',
+        `context=${MERGE_CLOSE_STATUS_CONTEXT}`,
+        '-F',
+        `limit=${MERGE_SWEEP_PR_LIMIT}`,
+      ],
       root,
     );
     if (out === null) return null;
-    const rows: unknown = JSON.parse(out);
-    return Array.isArray(rows) ? rows.flatMap((row) => toMergedPr(row) ?? []) : null;
+    const answer = JSON.parse(out) as {
+      data?: { repository?: { pullRequests?: { nodes?: OpenPrStatusNode[] } } };
+    };
+    const nodes = answer.data?.repository?.pullRequests?.nodes;
+    if (!Array.isArray(nodes)) return null;
+    return nodes.flatMap((node) => {
+      const pr = toMergedPr(node);
+      const held = node.commits?.nodes?.[0]?.commit?.status?.context;
+      const mergeCloseStatus = held?.state
+        ? { state: held.state.toLowerCase(), description: held.description ?? '' }
+        : null;
+      return pr ? [{ ...pr, mergeCloseStatus }] : [];
+    });
   },
   async reconcile(root) {
     const { reconcileLatestRelease } = await import('../release/reconcile-latest.js');
     return reconcileLatestRelease(root);
-  },
-  async getStatus(root, sha) {
-    // Every status on the head, newest first, across all pages (a head can
-    // carry more contexts than one page); one line per status of ours.
-    const out = await gh(
-      [
-        'api',
-        '--paginate',
-        `repos/{owner}/{repo}/commits/${sha}/statuses?per_page=100`,
-        '--jq',
-        `.[] | select(.context == "${MERGE_CLOSE_STATUS_CONTEXT}") | {state, description}`,
-      ],
-      root,
-    );
-    return out === null ? null : newestStatus(out);
   },
   async repoTargets(storeRoot, root) {
     const out = await gh(['repo', 'view', '--json', 'nameWithOwner'], root);

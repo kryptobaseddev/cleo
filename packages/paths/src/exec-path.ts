@@ -802,23 +802,38 @@ export function execGitSync(
 }
 
 type QueryAnswer = string | Error | Promise<string | null>;
-let queryScope: AsyncLocalStorage<Map<string, QueryAnswer>> | undefined;
+interface QueryScope {
+  answers: Map<string, QueryAnswer>;
+  ghOnly: boolean;
+}
+let queryScope: AsyncLocalStorage<QueryScope> | undefined;
+
+function sharedAnswers(file: 'git' | 'gh'): Map<string, QueryAnswer> | undefined {
+  const scope = queryScope?.getStore();
+  return scope && (file === 'gh' || !scope.ghOnly) ? scope.answers : undefined;
+}
 
 /**
  * Share read-only Git and GitHub answers for one command, including nested plans.
  * @remarks Outside this scope even a warm process reads the checkout afresh.
+ * With `only: 'gh'` (an operation that also writes, T16533) every Git read stays
+ * fresh and a failed `gh` read is asked again.
  *
  * @typeParam T - Result of the operation.
- * @param read - Plan or resume operation.
+ * @param read - Plan, resume or merge sweep operation.
+ * @param opts - `only: 'gh'` shares GitHub answers alone.
  * @returns The operation's result.
  * @example
  * ```ts
  * await withQueryCache(() => planTaskDone(taskId));
  * ```
  */
-export function withQueryCache<T>(read: () => Promise<T>): Promise<T> {
+export function withQueryCache<T>(read: () => Promise<T>, opts: { only?: 'gh' } = {}): Promise<T> {
   queryScope ??= new (process.getBuiltinModule('node:async_hooks').AsyncLocalStorage)();
-  return queryScope.getStore() ? read() : queryScope.run(new Map(), read);
+  const ghOnly = opts.only === 'gh';
+  const outer = queryScope.getStore();
+  if (outer && (outer.ghOnly || !ghOnly)) return read();
+  return queryScope.run({ answers: new Map(), ghOnly }, read);
 }
 
 function queryKey(
@@ -873,7 +888,7 @@ export function execQuerySync(
   args: readonly string[],
   options: ExecFileSyncOptionsWithStringEncoding,
 ): string {
-  const cache = queryScope?.getStore();
+  const cache = sharedAnswers(file);
   if (!cache) return execFileSync(file, args, options);
   if (file === 'git' && isGitWriteInvocation(args)) {
     cache.clear();
@@ -900,7 +915,7 @@ export function execQuerySync(
     cache.set(key, out);
     return out;
   } catch (error) {
-    if (error instanceof Error) {
+    if (error instanceof Error && !queryScope?.getStore()?.ghOnly) {
       const unavailable =
         file === 'gh' && args[0] === '--version' && 'code' in error && error.code === 'ENOENT';
       if (unavailable || exited(error)) cache.set(key, error);
@@ -927,7 +942,7 @@ export async function cachedGitRead(
   args: readonly string[] | 'tree',
   read: () => Promise<string | null>,
 ): Promise<string | null> {
-  const cache = queryScope?.getStore();
+  const cache = sharedAnswers('git');
   if (!cache) return read();
   const key =
     args === 'tree'
@@ -961,7 +976,7 @@ export async function cachedGitRead(
  * ```
  */
 export async function settleGitReads(): Promise<void> {
-  const cache = queryScope?.getStore();
+  const cache = sharedAnswers('git');
   if (cache) await Promise.allSettled(cache.values());
 }
 
@@ -975,5 +990,5 @@ export async function settleGitReads(): Promise<void> {
  * ```
  */
 export function clearQueryCache(): void {
-  queryScope?.getStore()?.clear();
+  sharedAnswers('git')?.clear();
 }
