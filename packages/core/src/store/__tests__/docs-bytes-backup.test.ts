@@ -238,15 +238,52 @@ describe('pre-adoption Docs history (T16420)', () => {
     for (const rel of docs) expect(readFileSync(join(cleoDir, rel), 'utf8')).toBe('previous text');
   });
 
-  it('refuses a conflicting audit before changing the project store', async () => {
+  it('restores older data, preserves both versions of changed history and supports undo', async () => {
     seedHistory();
+    seedDocs('original');
     const id = await backupAt(1);
+    const latest = '{"revisions":[1,2,3]}\n';
+    writeFileSync(join(env.tempDir, DOCS_VERSIONING_AUDIT_FILE), latest);
     writeFileSync(join(env.tempDir, DOCS_AUDIT_FILE), 'later');
+    makeDb('blobs/manifest.db', 'later');
     const result = await restoreId(id);
-    expect(result).toMatchObject({ restored: false, partial: true, kept: null });
-    expect(result.warnings).toContainEqual(expect.stringContaining('different local history'));
-    expect(readFileSync(join(env.tempDir, DOCS_AUDIT_FILE), 'utf8')).toBe('later');
+    expect(result.restored).toBe(true);
+    expect(result.docsBytes?.complete).toBe(true);
+    expect(dbValues('blobs/manifest.db')).toEqual(['manifest:original']);
+    for (const [name, prior, current] of [
+      ['docs-audit.jsonl', audit, 'later'],
+      ['docs-versioning.jsonl', versions, latest],
+    ] as const) {
+      const path = 'audit/' + name;
+      const copy = path + '.restored-' + id;
+      expect(result.docsBytes?.historyCopies?.[path]).toEqual(copy);
+      expect(readFileSync(join(cleoDir, path), 'utf8')).toBe(current);
+      expect(readFileSync(join(cleoDir, copy), 'utf8')).toBe(prior);
+    }
+    expect(result.kept?.backupId).toMatch(/^pre-restore-/);
+    const undo = await restoreId(String(result.kept?.backupId));
+    expect(undo.docsBytes?.complete).toBe(true);
+    expect(dbValues('blobs/manifest.db')).toEqual(['manifest:original', 'later']);
+    expect(readFileSync(join(env.tempDir, DOCS_VERSIONING_AUDIT_FILE), 'utf8')).toBe(latest);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'reports linked blob and attachment roots as incomplete',
+    () => {
+      seedHistory();
+      mkdirSync(join(cleoDir, 'blobs'), { recursive: true });
+      for (const path of ['blobs/blobs', 'attachments']) {
+        const link = join(cleoDir, path);
+        if (existsSync(link)) renameSync(link, link + '.saved');
+        symlinkSync(join(cleoDir, 'audit'), link, 'dir');
+      }
+      const result = backupDocsBytes(cleoDir, backupDir, 'unsafe');
+      expect(result?.skipped).toEqual(
+        expect.arrayContaining(['blobs/blobs: unsafe directory', 'attachments: unsafe directory']),
+      );
+      expect(existsSync(join(pool, sha('synthetic sentinel')))).toBe(false);
+    },
+  );
 
   it('keeps newer local history and refuses a damaged log or a forged secret target', () => {
     seedHistory();
@@ -265,7 +302,6 @@ describe('pre-adoption Docs history (T16420)', () => {
     expect(result?.complete).toBe(false);
     expect(result?.failed).toEqual(
       expect.arrayContaining([
-        expect.stringContaining('different local history retained'),
         expect.stringContaining('sha256 mismatch'),
         expect.stringContaining('not a docs byte path'),
       ]),
@@ -312,6 +348,13 @@ describe('restore --id brings the docs bytes back (T13708)', () => {
       complete: true,
       dbsRestored: ['blobs/manifest.db', 'attachments/index.db'],
       filesRestored: 2,
+      absentHistoryLogs: [
+        'audit/docs-audit.jsonl',
+        'audit/docs-versioning.jsonl',
+        'audit/docs-publications-prune.jsonl',
+        'audit/docs-doctor-repairs.jsonl',
+        'audit/docs-new-because.jsonl',
+      ],
       failed: [],
     });
     expect(readFileSync(join(cleoDir, 'blobs', 'blobs', s), 'utf-8')).toBe(content);
