@@ -138,3 +138,45 @@ it('docs remove with an unknown name removes nothing, says so and audits nothing
   expect(links()).toBe(2);
   expect(audited()).toBe(before);
 });
+
+it('docs remove names the owners when --from does not hold the document, and changes nothing (T16262)', async () => {
+  const added = await new DocsHandler().mutate('add', {
+    ownerId: 'T100',
+    content: '# Spec\n',
+    slug: 'spec',
+    type: 'note',
+  });
+  expect(added.success, JSON.stringify(added)).toBe(true);
+  const { attachmentId, sha256 } = added.data as { attachmentId: string; sha256: string };
+  const native = getNativeDb(env.tempDir)!;
+  const state = () =>
+    JSON.stringify([
+      native.prepare('SELECT * FROM docs_attachments').all(),
+      native.prepare('SELECT * FROM docs_attachment_refs').all(),
+      native.prepare('SELECT from_id, to_id, edge_type FROM brain_page_edges').all(),
+      readAuditLog(env.tempDir).entries,
+    ]);
+  const before = state();
+  vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new Error(`process.exit(${code})`);
+  });
+  for (const ref of [attachmentId, sha256]) {
+    stdout = [];
+    await expect(
+      runCommand(docsCommand, { rawArgs: ['remove', ref, '--from', 'T999'] }),
+    ).rejects.toThrow('process.exit(4)');
+    const line = stdout
+      .join('')
+      .split('\n')
+      .find((text) => text.startsWith('{'));
+    const reply = JSON.parse(line ?? '{}') as {
+      success?: boolean;
+      error?: { codeName?: string; message?: string };
+    };
+    expect(reply.success).toBe(false);
+    expect(reply.error?.codeName).toBe('E_NOT_FOUND');
+    expect(reply.error?.message).toContain('is not attached to task T999');
+    expect(reply.error?.message).toContain('it is attached to task T100');
+  }
+  expect(state()).toBe(before);
+});
