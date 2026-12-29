@@ -1334,58 +1334,106 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     }, 180_000);
 
     it.each([
-      ['the live lead, by a child with its name', 'race-second', 'lead', true, true],
-      ['the live lead, without a tie to the session', 'race-second', 'lead', false, false],
-      ['a caller while another conversation is the lead', 'race-other', 'lead', true, false],
-      ['a worker in the conversation of the lead', 'race-second', 'worker', true, false],
-      ['the lead while AgentMBX does not answer', null, 'lead', true, false],
-    ])(
+      ['the live lead', {}],
+      ['the live lead, without a tie to the session', { refused: true, child: false }],
+      ['a caller while another conversation is the lead', { refused: true, seat: 'race-other' }],
+      ['another agent in the conversation of the lead', { refused: true, agent: 'worker' }],
+      ['the lead while the program on record still runs', { refused: true, program: 'live' }],
+      [
+        'a worker when the lead has ended and the seat is free',
+        { refused: true, program: 'ended' },
+      ],
+      ['the lead while AgentMBX reports an error', { refused: true, answer: 'exit 75' }],
+      ['the lead while AgentMBX is slow', { refused: true, answer: 'exec sleep 20' }],
+      ['the lead without AgentMBX', { refused: true, answer: null }],
+    ] as Array<
+      [
+        string,
+        {
+          refused?: boolean;
+          child?: boolean;
+          seat?: string;
+          agent?: string;
+          program?: 'live' | 'ended';
+          answer?: string | null;
+        },
+      ]
+    >)(
       'T16276: an unnamed session that an earlier conversation started, written to by %s',
-      async (_, seat, agent, child, accepts) => {
+      async (
+        _,
+        { refused, child = true, seat = 'race-second', agent = 'lead', program, answer },
+      ) => {
         const lead = await startUnder19({});
         // An older release stored the lead without its name, and its own name as a child later.
         query(
           `UPDATE tasks_sessions SET agent_handle = NULL, agent_identifier = NULL WHERE id = '${lead}' RETURNING id`,
         );
         if (child) {
-          await insert('ses_20260101000200_cccccc', 'lead', Date.now() - 60_000);
+          const own = 'ses_20260101000200_cccccc';
+          await insert(own, agent, Date.now() - 60_000);
           query(
-            `UPDATE tasks_sessions SET parent_session_id = '${lead}' WHERE id = 'ses_20260101000200_cccccc' RETURNING id`,
+            `UPDATE tasks_sessions SET parent_session_id = '${lead}' WHERE id = '${own}' RETURNING id`,
           );
         }
+        const free = program === 'ended';
         const state = {
-          ...{ key: PROJECT, epoch: 5, state: 'live', evidence: null },
+          ...{ key: PROJECT, epoch: 5, state: free ? 'expired' : 'live', evidence: null },
           head: {
             ...{ agent: 'lead', host: 'here', kind: 'appointment', authority: 'mode' },
-            exp: new Date(Date.now() + 3_600_000).toISOString(),
+            exp: new Date(Date.now() + (free ? -1 : 1) * 3_600_000).toISOString(),
           },
-          liveness: {
-            ...{ state: 'active', authoritative: true, scope: 'native' },
-            ...{ heartbeat_age_s: 1, stale_after_s: 600, session: { session_id: seat } },
-          },
+          liveness: free
+            ? null
+            : {
+                ...{ state: 'active', authoritative: true, scope: 'native' },
+                ...{ heartbeat_age_s: 1, stale_after_s: 600, session: { session_id: seat } },
+              },
         };
+        const binary = join(root, 'bin/agentmbx');
         writeFileSync(
-          join(root, 'bin/agentmbx'),
-          `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 1\n${seat ? `echo '${JSON.stringify(state)}'` : 'exit 75'}\n`,
+          binary,
+          `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 1\n${answer ?? `echo '${JSON.stringify(state)}'`}\n`,
           { mode: 0o755 },
         );
         const caller = {
           CLAUDE_CODE_SESSION_ID: 'race-second',
           ...{ CLEO_AGENT_ID: agent, CLEO_SESSION_ID: lead },
           CLEO_AGENTMBX_DISABLE: undefined,
-          CLEO_AGENTMBX_BIN: join(root, 'bin/agentmbx'),
+          CLEO_AGENTMBX_BIN: answer === null ? `${binary}-none` : binary,
           MBX_HOME: join(root, 'mbx'),
         };
-        const before = kept();
-        const wrote = await shell('cleo update T7000 --note mine', caller);
-        if (!accepts) {
-          expect(wrote.body.error?.codeName, wrote.label).toBe('E_SESSION_UNBOUND');
-          expect(kept()).toEqual(before);
-          return;
+        const running =
+          program &&
+          shell(
+            `cleo update T7000 --note first >&2 && touch up; ${program === 'live' ? until('go') : 'true'}`,
+            { CLEO_SESSION_ID: lead },
+          );
+        const audits = () => query('SELECT action, details_json FROM tasks_audit_log ORDER BY id');
+        try {
+          if (program) await seen('up');
+          if (free) await running;
+          const before = [...kept(), audits()];
+          const wrote = await shell('cleo update T7000 --note mine', caller);
+          if (refused) {
+            expect(wrote.body.error?.codeName, wrote.label).toBe('E_SESSION_UNBOUND');
+            expect([...kept(), audits()]).toEqual(before);
+            return;
+          }
+          expect(wrote.code, wrote.label).toBe(0);
+          expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+        } finally {
+          writeFileSync(join(root, 'go'), '');
+          await running;
         }
-        expect(wrote.code, wrote.label).toBe(0);
-        expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
         expect(holder('T7001')).toBe(lead);
+        const rows = audits().filter((row) => row['action'] === 'session_lead_seat_resumed');
+        expect(rows.map((row) => JSON.parse(String(row['details_json'])))).toEqual([
+          {
+            ...{ seat: 'lead@here', epoch: 5, previousConversations: [conversation] },
+            conversation: 'env:CLAUDE_CODE_SESSION_ID=race-second',
+          },
+        ]);
         // Recorded: the same conversation goes on, in a new program and without AgentMBX.
         const again = await shell('cleo update T7000 --note again', {
           ...caller,

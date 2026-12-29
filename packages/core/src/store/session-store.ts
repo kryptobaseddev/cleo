@@ -2383,10 +2383,27 @@ async function continuesAsLead(
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
   if (!projectId) return false;
   const { observeLeadSeat } = await import('../sessions/resume-lead.js');
-  if (!(await observeLeadSeat(root, projectId)).held) return false;
-  const { getTaskAccessor } = await import('./data-accessor.js');
+  const { held, incumbent } = await observeLeadSeat(root, projectId);
+  if (!held || !('head' in incumbent) || !incumbent.head) return false;
+  const { epoch, head } = incumbent;
+  const accessor = await (await import('./data-accessor.js')).getTaskAccessor(root);
   const { resumeAsHolder } = await import('../sessions/role-guard.js');
-  await resumeAsHolder(root, await getTaskAccessor(root), session.id, undefined, true);
+  // In the transaction that records the caller: a refusal there leaves no row behind.
+  const audit = async () =>
+    accessor.appendLog({
+      action: 'session_lead_seat_resumed',
+      taskId: 'system',
+      actor: session.id,
+      sessionId: session.id,
+      timestamp: new Date().toISOString(),
+      details: {
+        seat: `${head.agent}@${head.host}`,
+        epoch,
+        previousConversations: await boundConversations(session.id, root),
+        conversation: keys.find((k) => k.kind === 'provider')?.key,
+      },
+    });
+  await resumeAsHolder(root, accessor, session.id, audit, true);
   return true;
 }
 
