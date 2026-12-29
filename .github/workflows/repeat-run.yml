@@ -194,6 +194,10 @@ jobs:
       - name: Docs rot
         if: ${{ !cancelled() }}
         run: node packages/cleo/dist/cli/index.js docs rot --strict
+      # As ci.yml: a draft skips this job, and one bad entry fails a whole joint branch.
+      - name: Every changeset parses
+        if: ${{ !cancelled() }}
+        run: node scripts/lint-changesets.mjs
       - uses: ./.github/actions/install-ripgrep
         if: ${{ !cancelled() }}
       - run: pnpm --filter @cleocode/studio exec svelte-kit sync
