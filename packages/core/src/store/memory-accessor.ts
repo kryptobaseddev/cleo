@@ -12,6 +12,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
+import type { ObservationLinkChange } from '@cleocode/contracts/knowledge-health';
 import type { SQL } from 'drizzle-orm';
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
@@ -19,7 +20,7 @@ import { CleoError } from '../errors.js';
 import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { assertOperationWriteFence } from './background-jobs.js';
-import { getBrainDb } from './memory-sqlite.js';
+import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
 // TWIN COLLAPSE (T12535, slice 1): the sticky→tag junction reads and writes the
 // prefixed `brain_sticky_tags`, not the bare `sticky_tags` twin that
 // `memory-schema.ts` still declares for the legacy drizzle-brain lineage. The
@@ -286,6 +287,35 @@ export function restoreObservationSupersedesNative(
     for (const id of created) deleted += Number(remove.run(id).changes);
     return { restored, deleted };
   });
+}
+
+/**
+ * Write the successor and end date of listed observations, each only while the row still
+ * holds the `before` values (T16390). No other column is written.
+ *
+ * @param nativeDb - The store's handle, inside the caller's transaction.
+ * @param changes - The columns of each row before and after.
+ * @returns Ids of the rows that changed.
+ * @example
+ * ```ts
+ * const changed = writeObservationLinksNative(db, plan.changes);
+ * ```
+ */
+export function writeObservationLinksNative(
+  nativeDb: DatabaseSync,
+  changes: readonly ObservationLinkChange[],
+): string[] {
+  const write = nativeDb.prepare(
+    `UPDATE main.brain_observations SET superseded_by = ?, invalid_at = ?
+     WHERE id = ? AND superseded_by IS ? AND invalid_at IS ?`,
+  );
+  return changes
+    .filter(
+      ({ id, before, after }) =>
+        write.run(after.supersededBy, after.invalidAt, id, before.supersededBy, before.invalidAt)
+          .changes > 0,
+    )
+    .map(({ id }) => id);
 }
 
 /** The supersession links one `decision-store` call asks for (T15658). */
@@ -2068,6 +2098,38 @@ export interface GlobalDecisionInsert {
   recorderAgentId: string | null;
 }
 
+/** Load what runs one write inside `BEGIN IMMEDIATE` and one capture frame of an open store. */
+async function loadCaptureFrame() {
+  const { finishCaptureFrame, openCaptureFrame } = await import('./sync/capture.js');
+  const { currentWriteActorJson } = await import('./sync/write-actor.js');
+  const { withImmediateTransaction } = await import('./sync/clock-store.js');
+  return <T>(db: DatabaseSync, write: (db: DatabaseSync) => T): T =>
+    withImmediateTransaction(db, () => {
+      const frame = openCaptureFrame(db, 'write', currentWriteActorJson());
+      const out = write(db);
+      finishCaptureFrame(db, frame);
+      return out;
+    });
+}
+
+/**
+ * Run one write on the project store as {@link inGlobalCaptureFrame} does on the global one.
+ * @param projectRoot - Project whose store is written.
+ * @param write - Synchronous operation in the open frame.
+ * @returns The operation result after commit.
+ * @internal
+ */
+export async function inProjectCaptureFrame<T>(
+  projectRoot: string,
+  write: (db: DatabaseSync) => T,
+): Promise<T> {
+  await getBrainDb(projectRoot);
+  const db = getBrainNativeDb(projectRoot);
+  // @sync-invariant none:local-only no store handle, so nothing is read or written
+  if (!db) throw new Error('BRAIN database unavailable for the write');
+  return (await loadCaptureFrame())(db, write);
+}
+
 /**
  * Run one write on the global store inside `BEGIN IMMEDIATE` and one capture
  * frame, so the sealer seals it as one transaction (no frame when capture is off).
@@ -2081,21 +2143,14 @@ export async function inGlobalCaptureFrame<T>(
   busyTimeoutMs?: number,
 ): Promise<T> {
   const { getDualScopeNativeDb, openDualScopeDb } = await import('./dual-scope-db.js');
-  const { finishCaptureFrame, openCaptureFrame } = await import('./sync/capture.js');
-  const { currentWriteActorJson } = await import('./sync/write-actor.js');
   const db = getDualScopeNativeDb(await openDualScopeDb('global'));
-  const { withImmediateTransaction } = await import('./sync/clock-store.js');
+  const inFrame = await loadCaptureFrame();
   const prior =
     busyTimeoutMs === undefined ? undefined : db.prepare('PRAGMA busy_timeout').get()?.timeout;
   try {
     if (typeof prior === 'number' && Number.isSafeInteger(busyTimeoutMs))
       db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-    return withImmediateTransaction(db, () => {
-      const frame = openCaptureFrame(db, 'write', currentWriteActorJson());
-      const out = write(db);
-      finishCaptureFrame(db, frame);
-      return out;
-    });
+    return inFrame(db, write);
   } finally {
     if (typeof prior === 'number') db.exec(`PRAGMA busy_timeout = ${prior}`);
   }

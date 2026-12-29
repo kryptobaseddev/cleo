@@ -3101,7 +3101,7 @@ async function assessKnowledge(
         id: `supersede-broken-observation-links:${store === 'global' ? store : coverage.projectId}`,
         projectId: coverage.projectId,
         affectedRecordIds: links.map((link) => link.id),
-        description: `Observations in the ${store} store hidden as replaced, whose replacements loop or end in a missing row: ${links.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}.`,
+        description: `Observations in the ${store} store hidden as replaced, whose replacements loop or end in a missing row: ${links.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}. Where the replacement is missing: ${repairModule.MISSING_SUCCESSOR_ADVICE}${store === 'global' ? ' Without an end date, another device may show the row as current; the choice "end" hides it there too.' : ''}`,
         evidence: [
           {
             id: 'brain_observations',
@@ -3115,7 +3115,7 @@ async function assessKnowledge(
         state: 'unresolved',
         proposedAction: null,
         verification: [
-          `Read each row with cleo memory fetch <id>; if it still holds, record it again with cleo memory observe --scope ${store}.`,
+          `Read each row with cleo memory fetch <id>, choose for each, and preview: cleo doctor knowledge --scope ${store} --links "<id>=restore,<id>=end,<id>=<successor id>". Add --fix --actor <name> to apply.`,
         ],
         recovery: null,
       });
