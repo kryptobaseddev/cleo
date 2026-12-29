@@ -757,6 +757,168 @@ const releaseReceipt = {
 };
 
 describe('AgentMbxClient RPC transport', () => {
+  const selector = { cli: 'codex', session: 'active' };
+  const snapshot = {
+    schema: 'mbx.status/v2',
+    identity: { state: 'bound', name: 'worker', role: 'reviewer' },
+    registration: { lease: { verified: true, holder_cli: 'codex', holder_session: 'active' } },
+    harness: { cli: 'codex', session_id: 'active' },
+    harness_session_id: 'active',
+    cleo_session_id: 'ses_1',
+    resolved_by: 'session_id',
+    mailbox: 'worker',
+    inbox: { new: 1, unread: 3 },
+    cloud: { account: 'private' },
+  };
+
+  it('reads an explicit v2 snapshot with the daemon down without presenting it as live', async () => {
+    const { runner } = adapterFixture(new Error('offline'), false);
+    runner.mockResolvedValue({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify(snapshot),
+    });
+    const client = createAgentMbxClient(runner, null);
+    expect(await client.mailboxSnapshot(selector)).toEqual({
+      ok: true,
+      value: {
+        name: 'worker',
+        role: 'reviewer',
+        unread: 3,
+        new: 1,
+        harnessSessionId: 'active',
+        cleoSessionId: 'ses_1',
+        source: 'cli-snapshot',
+      },
+    });
+    expect(runner.mock.calls[0]?.[0]).toEqual([
+      'status',
+      '--cli',
+      'codex',
+      '--session',
+      'active',
+      '--json',
+      '--schema',
+      'mbx.status/v2',
+    ]);
+  });
+
+  it('refuses another session, an unverified lease and old or unbound status without guessing', async () => {
+    const { runner } = adapterFixture(new Error('offline'), false);
+    const client = createAgentMbxClient(runner, null);
+    expect((await client.mailboxSnapshot({ ...selector, session: '' })).ok).toBe(false);
+    expect(runner).not.toHaveBeenCalled();
+    for (const patch of [
+      { schema: 'mbx.status/v1' },
+      { resolved_by: 'pid' },
+      { mailbox: 'other' },
+      { harness_session_id: 'other' },
+      { harness: { cli: 'claude', session_id: 'active' } },
+      { registration: { lease: { ...snapshot.registration.lease, holder_session: 'other' } } },
+      { registration: { lease: { ...snapshot.registration.lease, verified: false } } },
+      { identity: { state: 'unbound', name: null } },
+      { inbox: { new: 3, unread: 1 } },
+    ]) {
+      runner.mockResolvedValue({
+        missing: false,
+        exitCode: 0,
+        stderr: '',
+        stdout: JSON.stringify({ ...snapshot, ...patch }),
+      });
+      expect((await client.mailboxSnapshot(selector)).ok).toBe(false);
+    }
+  });
+
+  it('negotiates task.threads v1 over the pooled socket and scopes the page to this project and caller', async () => {
+    const version = { agentmbx: '0.5.124', rpc_revision: 5 };
+    const thread = {
+      id: 'thread',
+      subject: 'work',
+      messages: 2,
+      unread: 1,
+      last_activity: '2026-12-28T00:00:00Z',
+    };
+    const server = await fixture(
+      (request) => ({
+        v: 1,
+        id: request['id'],
+        ok: true,
+        data:
+          request['verb'] === 'version'
+            ? { ...version, rpc: [1], verbs: ['version', 'rpc.methods', 'task.threads'] }
+            : request['verb'] === 'rpc.methods'
+              ? { ...version, rpc: 1, methods: [{ name: 'task.threads', version: 1 }] }
+              : {
+                  schema: 'mbx.task-threads/v1',
+                  task: 'T1',
+                  threads: [{ ...thread, body: 'excluded' }],
+                  next_cursor: null,
+                },
+      }),
+      true,
+    );
+    const runner = vi.fn<MbxRunner>();
+    const client = createAgentMbxClient(runner, server.client);
+    try {
+      expect(await client.taskThreads('T1', 'east', selector, 'cursor')).toEqual({
+        ok: true,
+        value: { threads: [thread], next_cursor: null },
+      });
+      expect(server.requests.map((r) => r['verb'])).toEqual([
+        'version',
+        'rpc.methods',
+        'task.threads',
+      ]);
+      expect(server.requests[2]?.['args']).toEqual({
+        task: 'T1',
+        project: 'east',
+        cli: 'codex',
+        session: 'active',
+        limit: 20,
+        cursor: 'cursor',
+      });
+      expect(runner).not.toHaveBeenCalled();
+    } finally {
+      await client.close?.();
+      await server.close();
+    }
+  });
+
+  it('never falls back to unscoped search on a missing method, incompatible peer or uncertain read', async () => {
+    const { runner, rpc, call } = adapterFixture(new Error('closed'));
+    const client = createAgentMbxClient(runner, rpc);
+    expect((await client.taskThreads('T1', 'east', selector)).ok).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    vi.mocked(rpc.capabilities).mockResolvedValue({
+      agentmbx: '0.5.126',
+      rpc: [1],
+      rpcRevision: 5,
+      verbs: ['rpc.methods', 'task.threads'],
+    });
+    expect((await client.taskThreads('T1', ' ', selector)).ok).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    const methods = {
+      agentmbx: '0.5.126',
+      rpc: 1,
+      rpc_revision: 5,
+      methods: [{ name: 'task.threads', version: 1 }],
+    };
+    call.mockResolvedValueOnce({
+      ok: true,
+      data: { ...methods, methods: [{ name: 'task.threads', version: 2 }] },
+    });
+    expect((await client.taskThreads('T1', 'east', selector)).ok).toBe(false);
+    expect(call).toHaveBeenCalledTimes(1);
+    call.mockResolvedValueOnce({ ok: true, data: methods }).mockResolvedValueOnce({
+      ok: true,
+      data: { schema: 'mbx.task-threads/v1', task: 'T2', threads: [], next_cursor: null },
+    });
+    expect((await client.taskThreads('T1', 'east', selector)).ok).toBe(false);
+    expect((await client.taskThreads('T1', 'east', selector)).ok).toBe(false);
+    expect(runner).not.toHaveBeenCalled();
+  });
+
   it('reconciles an unanswered guarded release over RPC and rejects a different id', async () => {
     const id = '3bd70bed-407f-4f31-a039-d8bb6323f0fe';
     const proof = { generation: 'a'.repeat(64), seatEpoch: 0, callerRequestId: true as const };

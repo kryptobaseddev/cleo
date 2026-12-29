@@ -7,6 +7,8 @@ import { isValidSessionId } from '../sessions/session-id.js';
 /** AgentMBX daemon verbs supported by MBXRPC1. */
 export const MBX_RPC_VERBS = [
   'version',
+  'rpc.methods',
+  'task.threads',
   'session.join',
   'send',
   'inbox',
@@ -126,6 +128,30 @@ function normalizeTimeout(value: number): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Confirm the project-scoped thread method on this peer before requesting mailbox data. */
+export async function supportsMbxTaskThreads(rpc: MbxRpcClient): Promise<boolean> {
+  const caps = await rpc.capabilities();
+  if (
+    !caps ||
+    caps.rpcRevision < 3 ||
+    !caps.verbs.includes('rpc.methods') ||
+    !caps.verbs.includes('task.threads')
+  )
+    return false;
+  const result = await rpc.call({ verb: 'rpc.methods', args: {} });
+  if (!result.ok || !isRecord(result.data)) return false;
+  const { agentmbx, rpc: protocol, rpc_revision, methods } = result.data;
+  return (
+    agentmbx === caps.agentmbx &&
+    protocol === 1 &&
+    rpc_revision === caps.rpcRevision &&
+    Array.isArray(methods) &&
+    methods.some(
+      (method) => isRecord(method) && method['name'] === 'task.threads' && method['version'] === 1,
+    )
+  );
 }
 
 /**
