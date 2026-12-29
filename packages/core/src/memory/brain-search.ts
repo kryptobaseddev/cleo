@@ -21,7 +21,6 @@ import type {
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
 import { camelRow, typedAll } from '../store/typed-query.js';
-import { ISO_UTC_SQL_FORMAT, isoBound } from './brain-dates.js';
 import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
@@ -636,6 +635,7 @@ export async function respellQuery(
   const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
   const db = getBrainNativeDb(projectRoot);
   if (!db) return null;
+  const { ISO_UTC_SQL_FORMAT, isoBound } = await import('./brain-dates.js');
   const { agent, lessons, includeHistory } = options;
   const dateStart = isoBound(options.dateStart);
   const dateEnd = isoBound(options.dateEnd);
