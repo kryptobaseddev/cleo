@@ -298,6 +298,9 @@ Returns: resolved prompt with base protocol + conditional protocol + task contex
 The prompt's `## Lean Change` block follows the effective ct-lean level (T13663):
 `CLEO_LEAN_LEVEL`, then the spawning session's `cleo lean level --session`, then `lean.level`,
 then `full`. At `off` the block is omitted, so set the level before spawning, not after.
+Worker prompts and the SubagentStart hook also carry the scratch rule (T16368): heavy copies on the
+server, one store copy at a time, evidence in one named durable folder, own scratch folder cleaned up
+at the end. `cleo gc --report` shows what large scratch folders hold and what deleting them frees.
 
 The spawn provisions the worker's worktree, and its `pnpm install` is admitted through the heavy queue or deferred to the worker; the envelope's `install.status` says which. `cleo orchestrate spawn T1586 --no-install` provisions without installing, and the envelope names the command the worker runs instead (T13524).
 
