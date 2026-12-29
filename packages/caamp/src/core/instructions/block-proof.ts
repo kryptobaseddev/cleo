@@ -161,7 +161,9 @@ export function examineBlock(content: string, currentSources: string[]): BlockOw
   if (brokenLeaf) {
     return { foreign: [], doubt: 'the CLEO text inside the managed block was edited by hand' };
   }
-  const known = new Set(currentSources.flatMap((source) => source.split('\n')).map((l) => l.trim()));
+  const known = new Set(
+    currentSources.flatMap((source) => source.split('\n')).map((l) => l.trim()),
+  );
   for (const section of unproven) {
     const [first = '', ...others] = section.split('\n').map((line) => line.trim());
     const copied =

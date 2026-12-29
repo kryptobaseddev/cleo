@@ -1285,7 +1285,7 @@ export async function loadedInstructionVersions(
     if (provider.instructionDelivery !== 'link') continue;
     const text = await readFile(entry, 'utf-8');
     for (const source of (await resolveInstructionDelivery(text, dirname(entry))).sources) {
-      files.add(source);
+      files.add(realpathSync(source));
     }
   }
   const texts = await Promise.all([...files].map((path) => readFile(path, 'utf-8')));
@@ -1408,7 +1408,9 @@ export async function refreshStaleGlobalInstructions(
   });
   try {
     return await Promise.race([
-      runGlobalRefresh(options.projectRoot, options.providers).catch((err: Error) => failedRefresh(err.message)),
+      runGlobalRefresh(options.projectRoot, options.providers).catch((err: Error) =>
+        failedRefresh(err.message),
+      ),
       timeout,
     ]);
   } finally {

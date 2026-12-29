@@ -143,7 +143,6 @@ export {
   listedInstructionFiles,
   syncGlobalInstructions,
 } from './core/instructions/global-sync.js';
-export { undoGlobalInstructions } from './core/instructions/instruction-receipts.js';
 // Instructions
 export { isHomeProject } from './core/instructions/home-project.js';
 export type {
@@ -177,6 +176,7 @@ export {
   resolveGlobalInstructionPath,
   writeAgentFileToAllProviders,
 } from './core/instructions/injector.js';
+export { undoGlobalInstructions } from './core/instructions/instruction-receipts.js';
 // Marker engine — parsing, damage repair, canonical reconciliation (T12051)
 export type {
   BlockInsertPosition,

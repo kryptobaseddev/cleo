@@ -182,7 +182,7 @@ export function createHarnessSection(): WizardSectionRunner {
         const keep = await io.confirm(
           'May CLEO keep its own marked block in your global instruction files (CLAUDE.md, AGENTS.md, ...) ' +
             'current after each update? It backs up each file and never touches your own text.',
-          true,
+          false,
         );
         if (keep) {
           await setInstructionConsent(true);

@@ -1,5 +1,6 @@
 /**
- * The global bootstrap never writes a user-global instruction file (T13409).
+ * The global bootstrap writes no user-global instruction file (T13409), except
+ * CLEO's own block under the consent given at setup (D11314, T16507).
  *
  * `cleo self-update` runs `npm install -g`, whose postinstall runs
  * `bootstrapGlobalCleo({})`. Until T13409 that regenerated every provider's
@@ -35,7 +36,9 @@ const CLEO_OWNED_UNDER_HOME = ['.cleo', '.agents/skills', '.agents/agents', '.ag
 
 const USER_CLAUDE =
   '<!-- CAAMP:START -->\n@~/.agents/AGENTS.md\n<!-- CAAMP:END -->\n\n# My global Claude rules\n';
-const USER_CODEX = '# My Codex rules\n';
+/** Codex follows no reference, so this block is stale and CLEO must say so. */
+const USER_CODEX =
+  '<!-- CAAMP:START -->\n@~/.agents/AGENTS.md\n<!-- CAAMP:END -->\n\n# My Codex rules\n';
 const USER_HUB = '<!-- CAAMP:START -->\n@~/.cleo/templates/CLEO-INJECTION.md\n<!-- CAAMP:END -->\n';
 
 function snapshot(root: string, exclude: string[]): Map<string, string> {
@@ -123,12 +126,28 @@ describe('bootstrapGlobalCleo (npm postinstall, self-update) — T13409', () => 
     });
     expect(illegal).toEqual([]);
     expect(readFileSync(join(home, '.claude', 'CLAUDE.md'), 'utf-8')).toBe(USER_CLAUDE);
-    expect(ctx.warnings.join('\n')).toContain('caamp instructions update --global');
+    expect(ctx.warnings.join('\n')).toContain('cleo doctor global-delivery --repair');
   });
 
   it('never rewrites a provider instruction file even when the user runs install-global', async () => {
     await bootstrapGlobalCleo({ userRequested: true });
     expect(readFileSync(join(home, '.claude', 'CLAUDE.md'), 'utf-8')).toBe(USER_CLAUDE);
+    expect(readFileSync(join(home, '.codex', 'AGENTS.md'), 'utf-8')).toBe(USER_CODEX);
+  });
+
+  it('with the consent on record refreshes only the CLEO block, with a receipt', async () => {
+    const { setInstructionConsent } = await import('../injection.js');
+    await setInstructionConsent(true);
+    const ctx = await bootstrapGlobalCleo({});
+    const codex = readFileSync(join(home, '.codex', 'AGENTS.md'), 'utf-8');
+    expect(codex).toContain('# CLEO Protocol');
+    expect(codex.endsWith('<!-- CAAMP:END -->\n\n# My Codex rules\n')).toBe(true);
+    expect(readFileSync(join(home, '.claude', 'CLAUDE.md'), 'utf-8')).toBe(USER_CLAUDE);
+    expect(ctx.created.join('\n')).toContain('cleo doctor global-delivery --undo ');
+
+    await setInstructionConsent(false);
+    writeFileSync(join(home, '.codex', 'AGENTS.md'), USER_CODEX);
+    await bootstrapGlobalCleo({});
     expect(readFileSync(join(home, '.codex', 'AGENTS.md'), 'utf-8')).toBe(USER_CODEX);
   });
 });
