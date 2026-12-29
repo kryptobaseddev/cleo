@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.71.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.72.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -68,6 +68,7 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 | Goal | Command |
 |------|---------|
 | Check session | `cleo session status` (`--session <id>` reads active/ended without rebinding; `--full` for debrief; see `projection`) |
+| Find earlier work | `cleo session find --status active --query <handle>` includes title matches. Check `parentSessionId` and lead ownership before resuming. |
 | Resume | `cleo resume` reads the lead handoff; `--board` shows all and may release claims. `cleo briefing` → `_withheldFetch.projectHandoff` |
 | Start session | `cleo session start` (`--scope`/`--name` default) |
 | End session (optional) | `cleo session end` |
