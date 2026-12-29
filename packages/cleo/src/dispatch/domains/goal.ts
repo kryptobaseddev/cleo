@@ -27,15 +27,11 @@ export class GoalHandler implements DomainHandler {
       switch (operation) {
         case 'list': {
           const slug = params?.['slug'];
-          if (slug !== undefined && typeof slug !== 'string')
-            return errorResult(
-              'query',
-              'goal',
-              operation,
-              'E_INVALID_INPUT',
-              'Expected a goal slug',
-              startTime,
-            );
+          if (slug !== undefined && typeof slug !== 'string') {
+            const message = 'Expected a goal slug';
+            // @sync-invariant none:input-shape list is a read and the slug must be a string
+            return errorResult('query', 'goal', operation, 'E_INVALID_INPUT', message, startTime);
+          }
           const { listProjectGoals } = await import('@cleocode/core/goal/read.js');
           return wrapResult(
             await listProjectGoals({ projectRoot, slug }),
