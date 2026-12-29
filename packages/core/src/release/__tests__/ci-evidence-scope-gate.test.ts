@@ -139,6 +139,7 @@ function makePrPayload(opts: {
   rollup?: Array<Record<string, unknown>>;
 }): Record<string, unknown> {
   return {
+    number: opts.prNumber,
     state: 'MERGED',
     mergedAt: opts.mergedAt ?? '2030-01-01T12:00:00Z',
     headRefOid: opts.headSha,
@@ -2144,6 +2145,8 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
       writeFileSync(fixturePath, JSON.stringify(fixture));
       writeFileSync(log, '');
       const result = await sweepMergedClosures(root, { force: true, prNumbers: [prNumber] }, deps);
+      // A sweep that never read the PR closes nothing either: it must not pass for a judged one.
+      expect(result.prs.map((pr) => pr.prNumber)).toEqual([prNumber]);
       return { result, calls: readFileSync(log, 'utf-8').trim().split('\n') };
     };
     /** #224's head is green; the run on its merge commit is still going. */
@@ -2269,6 +2272,7 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
           return recorded;
         },
       });
+      expect(later, 'the evidence was recorded before the check turned red').toBe(121_000);
       expect(result.closed).toEqual([]);
       expect((await env.accessor.loadSingleTask(named[0]?.[0] ?? ''))?.status).not.toBe('done');
     } finally {
