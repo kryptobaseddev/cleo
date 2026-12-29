@@ -1,5 +1,5 @@
 /**
- * Goal reads a host serves besides `cleo goal status` (T16332): the run's
+ * Goal reads a host serves (T16332): the status without check output, the run's
  * progress and one drafted contract. Read-only.
  *
  * @task T16332
@@ -9,9 +9,42 @@ import { readFileSync, realpathSync } from 'node:fs';
 import type { EngineResult } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import type { GoalDraftShowResult, GoalProgressResult } from '@cleocode/contracts/operations/goal';
+import type {
+  GoalDraftShowResult,
+  GoalProgressResult,
+  GoalStatusResult,
+} from '@cleocode/contracts/operations/goal';
 import { getProjectRoot } from '../paths.js';
 import { draftedGoals, goalContractPath, goalStatus } from './status.js';
+
+/**
+ * {@link goalStatus} for a host: without each criterion's `detail` and the
+ * verdict's `lines`, which can quote check output. `cleo goal status` keeps them.
+ *
+ * @param opts - Project root, a task to filter by, and the environment.
+ * @returns The report, or the runtime's refusal.
+ */
+export async function hostedGoalStatus(
+  opts: {
+    projectRoot?: string;
+    taskId?: string;
+    env?: Readonly<Record<string, string | undefined>>;
+  } = {},
+): Promise<EngineResult<GoalStatusResult>> {
+  const status = await goalStatus(opts);
+  if (!status.success) return status;
+  const { live, ...report } = status.data;
+  if (!live) return engineSuccess({ ...report, live });
+  const { criteria, verdict, ...run } = live;
+  return engineSuccess({
+    ...report,
+    live: {
+      ...run,
+      criteria: criteria.map(({ detail: _detail, ...criterion }) => criterion),
+      verdict: verdict && { passed: verdict.passed, turn: verdict.turn },
+    },
+  });
+}
 
 /** Run states with no next step. */
 const ENDED: readonly string[] = ['complete', 'failed', 'aborted', 'superseded'];

@@ -12635,7 +12635,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'goal',
     operation: 'status',
     description:
-      'goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one) with its evidence.',
+      'goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one), without check output.',
     tier: 1,
     idempotent: true,
     sessionRequired: false,

@@ -26,8 +26,8 @@ export class GoalHandler implements DomainHandler {
       const taskId = typeof params?.['taskId'] === 'string' ? params['taskId'] : undefined;
       switch (operation) {
         case 'status': {
-          const { goalStatus } = await import('@cleocode/core/goal/status.js');
-          const result = await goalStatus({ projectRoot, taskId });
+          const { hostedGoalStatus } = await import('@cleocode/core/goal/read.js');
+          const result = await hostedGoalStatus({ projectRoot, taskId });
           return wrapResult(result, 'query', 'goal', operation, startTime);
         }
         case 'progress': {

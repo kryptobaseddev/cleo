@@ -18,7 +18,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { goalDraftShow, goalProgress } from '../read.js';
+import { goalDraftShow, goalProgress, hostedGoalStatus } from '../read.js';
 import { goalStatus } from '../status.js';
 
 let base: string;
@@ -91,6 +91,35 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(base, { recursive: true, force: true });
+});
+
+describe('hostedGoalStatus (T16332)', () => {
+  it('leaves out criterion detail and verdict lines, which the local status keeps', async () => {
+    fakeBin(LIVE);
+    const opts = { projectRoot: root, env: { PATH: bin } };
+    const hosted = await hostedGoalStatus(opts);
+    expect(hosted).toMatchObject({
+      success: true,
+      data: {
+        runtime: 'installed',
+        goals: [{ slug: 'ship-a' }],
+        live: {
+          goal: 'ship-a',
+          criteria: [{ id: 'C1', status: 'pass', by: 'host' }, {}, {}, {}],
+          verdict: { passed: false, turn: 3 },
+        },
+      },
+    });
+    expect(JSON.stringify(hosted)).not.toMatch(/secret|"detail"|"lines"/);
+    expect(await goalStatus(opts)).toMatchObject({
+      data: {
+        live: {
+          criteria: [{ detail: 'secret detail' }, {}, {}, {}],
+          verdict: { lines: ['secret verdict'] },
+        },
+      },
+    });
+  });
 });
 
 describe('goalProgress (T16332)', () => {

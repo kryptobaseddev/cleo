@@ -8,7 +8,11 @@
  */
 
 import type { GoalContract, GoalContractIssue, GoalStatusReport } from '../goal-contract.js';
-import type { GoalRuntimeRunStatus } from '../goal-runtime.js';
+import type {
+  GoalRuntimeCriterion,
+  GoalRuntimeRunStatus,
+  GoalRuntimeStatus,
+} from '../goal-runtime.js';
 
 /** Parameters for `goal.status` and `goal.progress`. */
 export interface GoalReadParams {
@@ -16,8 +20,22 @@ export interface GoalReadParams {
   taskId?: string;
 }
 
-/** Result of `goal.status`: what `cleo goal status` reports. */
-export type GoalStatusResult = GoalStatusReport;
+/** The run in `goal.status`: no judge's note on a criterion and no verdict lines. */
+export interface GoalStatusRun extends Omit<GoalRuntimeStatus, 'criteria' | 'verdict'> {
+  /** Every criterion and invariant. */
+  readonly criteria: readonly Omit<GoalRuntimeCriterion, 'detail'>[];
+  /** The last verdict; `null` before the first one. */
+  readonly verdict: Omit<NonNullable<GoalRuntimeStatus['verdict']>, 'lines'> | null;
+}
+
+/**
+ * Result of `goal.status`: what `cleo goal status` reports, without the check
+ * output that only the local command shows.
+ */
+export interface GoalStatusResult extends Omit<GoalStatusReport, 'live'> {
+  /** The live run, else the newest finished one; `null` when there is none. */
+  live: GoalStatusRun | null;
+}
 
 /** One criterion or invariant of a run, as `goal.progress` lists it. */
 export interface GoalProgressCriterion {

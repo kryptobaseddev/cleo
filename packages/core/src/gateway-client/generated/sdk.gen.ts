@@ -4933,7 +4933,7 @@ export const mutateAdminJanitorRun = <ThrowOnError extends boolean = false>(opti
 });
 
 /**
- * goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one) with its evidence.
+ * goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one), without check output.
  */
 export const queryGoalStatus = <ThrowOnError extends boolean = false>(options?: Options<QueryGoalStatusData, ThrowOnError>): RequestResult<QueryGoalStatusResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryGoalStatusResponses, unknown, ThrowOnError>({
     url: '/v1/goal/status',
