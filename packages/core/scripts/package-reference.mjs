@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { hash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { isBriefingRecoverySection } from '../dist/sessions/briefing-recovery.js';
+import { BRIEFING_RECOVERY_SECTIONS } from '../dist/sessions/types.js';
 import {
   checkedReferenceReader,
   CLEO_REFERENCE_TEMPLATE,
@@ -28,9 +28,9 @@ export async function packageReference() {
   const source = hash('sha256', bytes);
   const sections = Object.freeze(publicReferenceSections(bytes).map(Object.freeze));
   const core = readFileSync(new URL('../templates/CLEO-INJECTION.md', import.meta.url), 'utf8');
-  const reserved = new Set(listInjectionSections(core));
+  const reserved = new Set([...listInjectionSections(core), ...BRIEFING_RECOVERY_SECTIONS]);
   for (const { id } of sections) {
-    assert(!reserved.has(id) && !isBriefingRecoverySection(id), `Reserved reference id ${id}`);
+    assert(!reserved.has(id), `Reserved reference id ${id}`);
   }
 
   // Check every vendored byte before loading or copying any of it.

@@ -417,14 +417,10 @@ describe('vendored AKB builder and reader (T16048)', () => {
     mkdirSync(join(root, 'dist', 'sessions'));
     writeFileSync(join(root, 'dist/index.js'), '');
     mkdirSync(join(root, 'dist', 'scaffold'));
-    for (const name of ['templates/injection-sections', 'scaffold/init']) {
+    for (const name of ['templates/injection-sections', 'scaffold/init', 'sessions/types']) {
       const code = stripTypeScriptTypes(readFileSync(join(core, `src/${name}.ts`), 'utf8'));
       writeFileSync(join(root, `dist/${name}.js`), code);
     }
-    writeFileSync(
-      join(root, 'dist/sessions/briefing-recovery.js'),
-      'export const isBriefingRecoverySection = () => false;\n',
-    );
     // Every child process gets a fixed clock and no network. SWAP replaces the
     // builder or reader on disk as soon as its bytes have been read.
     writeFileSync(
@@ -522,6 +518,17 @@ describe('vendored AKB builder and reader (T16048)', () => {
     expect(using).toEqual(['packages/studio/package.json', 'pnpm-lock.yaml']);
   });
 
+  it('reserves recovery names before the session runtime and adapters exist', () => {
+    const root = fixture();
+    writeFileSync(join(root, 'templates', CLEO_REFERENCE_TEMPLATE), section('resume', 'public'));
+    const result = build(root, { CLEO_RELEASE_BUILD: '1' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Reserved reference id resume');
+    expect(stamp(root)).toMatchObject({ release: true });
+    expect(stamp(root)).not.toHaveProperty('reference');
+    for (const file of staged) expect(existsSync(join(root, 'dist', file))).toBe(false);
+  });
+
   it('packages the same bytes twice, reads them offline and falls back on damage', () => {
     const [root, again] = [fixture(), fixture()];
     const clocks = [
@@ -529,8 +536,9 @@ describe('vendored AKB builder and reader (T16048)', () => {
       { dir: again, TZ: 'America/Los_Angeles', NOW: '2042-11-12T13:14:15.000Z' },
     ];
     for (const { dir, ...env } of clocks) {
-      const result = build(dir, env);
+      const result = build(dir, { ...env, CLEO_RELEASE_BUILD: '1' });
       expect(result.status, result.stderr).toBe(0);
+      expect(stamp(dir).release).toBe(true);
       expect(stamp(dir).builtAt).toBe(env.NOW);
     }
     for (const file of staged) {
