@@ -705,10 +705,10 @@ export async function readCloudSyncStatus(
   for (const store of stores) {
     const read = await readStoreSnapshot(store.path, async (db) => {
       if (store.scope === 'project') {
-        const { oldReopensMessage, waitingOldReopens } = await import(
-          '../store/sync/old-reopens.js'
-        );
-        const message = oldReopensMessage(waitingOldReopens(db));
+        const { oldReopensMessage, readOldReopens } = await import('../store/sync/old-reopens.js');
+        const { oldReopens, warning } = readOldReopens(db);
+        if (warning !== null) warnings.push(warning);
+        const message = oldReopensMessage(oldReopens);
         if (message !== null) warnings.push({ code: W_SYNC_OLD_REOPENS, message });
       }
       return readStoreSyncStream(db, store.scope, store.stream, store.path);

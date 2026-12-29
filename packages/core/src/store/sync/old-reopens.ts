@@ -7,15 +7,19 @@
  * `task.verification.frozen-on-done` then refuses the evidence written after
  * it. This finds them before a drain does. Read-only.
  *
+ * Only a waiting reopen starts a count. When the reopen was sent or refused in
+ * an earlier run and only later evidence still waits (a drain done in parts),
+ * that evidence is refused without being announced here.
+ *
  * @module store/sync/old-reopens
  * @task T16487
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { CloudOldReopen } from '@cleocode/contracts';
-import type { LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
+import type { CloudOldReopen, CloudWarning } from '@cleocode/contracts';
+import { type LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
-import { OPEN_INBOX_STATUSES } from './inbox.js';
+import { UNRESOLVED_INBOX_STATUSES } from './inbox.js';
 import { TASK_STATUS_LEAVE_OPS } from './merge/rules.js';
 import { hasTable } from './schema.js';
 
@@ -49,23 +53,27 @@ const ofOp = (source: TaskChange['source'], op: string, o: LedgerOp): TaskChange
   evidence: o.a !== undefined && 'verification_json' in o.a,
 });
 
-/** Received and not applied yet, in the order the apply takes them. */
+/**
+ * Received and not applied yet, in the order the apply takes them. A row this
+ * build cannot read is left out: the apply refuses it too.
+ */
 function* received(db: DatabaseSync): Generator<TaskChange> {
   if (!hasTable(db, '_sync_inbox')) return;
   const rows = db
     .prepare(
       `SELECT CASE WHEN json_valid(txn_json) THEN txn_json END AS txn FROM _sync_inbox
-        WHERE status IN (${OPEN_INBOX_STATUSES.map(() => '?').join(', ')})
+        WHERE status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})
           AND instr(txn_json, '"tasks_tasks"')
           AND (instr(txn_json, '"status":') OR instr(txn_json, '"verification_json":'))
         ORDER BY stream, seq, txn_idx`,
     )
-    .iterate(...OPEN_INBOX_STATUSES) as Iterable<{ txn: string | null }>;
+    .iterate(...UNRESOLVED_INBOX_STATUSES) as Iterable<{ txn: string | null }>;
   for (const row of rows) {
     if (row.txn === null) continue;
-    const txn: LedgerTxn = JSON.parse(row.txn);
-    for (const o of txn.ops) {
-      if (o.t === 'tasks_tasks' && o.o === 'U') yield ofOp('received', txn.actor?.op ?? '', o);
+    const txn = LedgerTxn.safeParse(JSON.parse(row.txn));
+    if (!txn.success) continue;
+    for (const o of txn.data.ops) {
+      if (o.t === 'tasks_tasks' && o.o === 'U') yield ofOp('received', txn.data.actor?.op ?? '', o);
     }
   }
 }
@@ -73,15 +81,20 @@ function* received(db: DatabaseSync): Generator<TaskChange> {
 /** This store's own changes that no pushed segment carries: packed ones, then captures. */
 function* unsent(db: DatabaseSync): Generator<TaskChange> {
   if (!hasTable(db, '_sync_txn') || !hasTable(db, '_sync_capture')) return;
+  // The segment tables came later: without them nothing was pushed yet.
+  const inUnsentSegment =
+    hasTable(db, '_sync_segment') && hasTable(db, '_sync_segment_txn')
+      ? `OR t.txn IN (
+                SELECT st.txn FROM _sync_segment s JOIN _sync_segment_txn st
+                    ON st.stream = s.stream AND st.replica_id = s.replica_id AND st.replica_seq = s.replica_seq
+                 WHERE s.state = 'sealed')`
+      : '';
   const packed = db
     .prepare(
       `SELECT o.body, ${opOf('t.actor')} AS op
          FROM _sync_txn t JOIN _sync_op o ON o.txn = t.txn
         WHERE o.tbl = 'tasks_tasks' AND o.o = 'U'
-          AND (t.state = 'sealed' OR t.txn IN (
-                SELECT st.txn FROM _sync_segment s JOIN _sync_segment_txn st
-                    ON st.stream = s.stream AND st.replica_id = s.replica_id AND st.replica_seq = s.replica_seq
-                 WHERE s.state = 'sealed'))
+          AND (t.state = 'sealed' ${inUnsentSegment})
         ORDER BY t.local_seq, o.idx`,
     )
     .iterate() as Iterable<{ body: string; op: string }>;
@@ -158,6 +171,32 @@ export function waitingOldReopens(db: DatabaseSync): CloudOldReopen[] {
     }
   }
   return out;
+}
+
+/** Warning: the waiting changes could not be checked for old-style reopens (T16487). */
+export const W_SYNC_OLD_REOPENS_UNREADABLE = 'W_SYNC_OLD_REOPENS_UNREADABLE';
+
+/**
+ * {@link waitingOldReopens} for a report that must not fail with it.
+ *
+ * @param db - The store.
+ * @returns What was found, and a warning when the check failed.
+ */
+export function readOldReopens(db: DatabaseSync): {
+  oldReopens: CloudOldReopen[];
+  warning: CloudWarning | null;
+} {
+  try {
+    return { oldReopens: waitingOldReopens(db), warning: null };
+  } catch (err) {
+    return {
+      oldReopens: [],
+      warning: {
+        code: W_SYNC_OLD_REOPENS_UNREADABLE,
+        message: `could not check the waiting changes for reopens that sync refuses: ${err instanceof Error ? err.message : String(err)}`,
+      },
+    };
+  }
 }
 
 /**

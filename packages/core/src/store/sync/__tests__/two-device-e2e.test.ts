@@ -77,7 +77,7 @@ import { listConflicts } from '../conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
 import { inboxCounts } from '../inbox.js';
-import { waitingOldReopens } from '../old-reopens.js';
+import { W_SYNC_OLD_REOPENS_UNREADABLE, waitingOldReopens } from '../old-reopens.js';
 import {
   type PulledStreamSegment,
   type PullStreamOptions,
@@ -633,6 +633,70 @@ describe('old-style reopens are listed before a drain refuses them (T16487)', ()
     const { oldReopens } = await nexusCloudConflicts({ cwd: join(dir, 'b'), offline: true });
     expect(oldReopens).toEqual(found('received'));
     expect(await statusWarnings('b')).toHaveLength(1);
+  });
+
+  it('an unreadable waiting change hides neither the stream nor the conflicts', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    history(a.db, 'tasks.update');
+    await push(a, stream);
+    await pull(b, stream);
+    const statusOf = async (warnings: CloudWarning[]) =>
+      (await readCloudSyncStatus(join(dir, 'b'), STREAM, warnings, join(dir, 'cleo')))?.streams.map(
+        (s) => s.scope,
+      );
+
+    // One waiting row of a newer format, without ops; the others refused by an older schema.
+    b.db.exec("UPDATE _sync_inbox SET status = 'refused-schema'");
+    b.db.exec(`INSERT INTO _sync_inbox (stream, seq, txn_idx, replica_id, replica_seq, device_id,
+        schema_version, txn_json, hlc, status, staged_at)
+      SELECT stream, seq + 1000, txn_idx, replica_id, replica_seq, device_id, schema_version + 1,
+             '{"v":99,"changes":{"tasks_tasks":{"status":"pending"}}}', hlc, 'staged', staged_at
+        FROM _sync_inbox ORDER BY seq, txn_idx LIMIT 1`);
+    const read = await nexusCloudConflicts({ cwd: join(dir, 'b'), offline: true });
+    expect(read.oldReopens).toEqual(found('received'));
+    expect(read.conflicts).toHaveLength(3);
+    const warned: CloudWarning[] = [];
+    expect(await statusOf(warned)).toContain('project');
+    expect(warned.map((w) => w.code)).toContain(W_SYNC_OLD_REOPENS);
+
+    // The check itself fails: a packed change of this store is damaged.
+    write(b.db, "UPDATE tasks_tasks SET title = 'renamed' WHERE id = 'T1'");
+    sealPending(b.db, {
+      scope: 'project',
+      replica: replicaOf(b),
+      now: nextClock,
+      env: {},
+      allowUnreleased: true,
+    });
+    const damaged = b.db
+      .prepare(
+        `UPDATE _sync_op SET body = 'x' WHERE tbl = 'tasks_tasks' AND o = 'U'
+           AND txn IN (SELECT txn FROM _sync_txn WHERE state = 'sealed')`,
+      )
+      .run();
+    expect(damaged.changes).toBe(1);
+    const failed = await nexusCloudConflicts({ cwd: join(dir, 'b'), offline: true });
+    expect(failed.conflicts).toHaveLength(3);
+    expect(failed.oldReopens).toEqual([]);
+    expect(failed.warnings.map((w) => w.code)).toEqual([W_SYNC_OLD_REOPENS_UNREADABLE]);
+    const alsoWarned: CloudWarning[] = [];
+    expect(await statusOf(alsoWarned)).toContain('project');
+    expect(alsoWarned.map((w) => w.code)).toContain(W_SYNC_OLD_REOPENS_UNREADABLE);
+  });
+
+  it('a store without the segment tables is checked too', async () => {
+    const { a } = await twoDevices();
+    history(a.db, 'tasks.update');
+    sealPending(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      now: nextClock,
+      env: {},
+      allowUnreleased: true,
+    });
+    a.db.exec('DROP TABLE _sync_segment_txn; DROP TABLE _sync_segment');
+    expect(waitingOldReopens(a.db)).toEqual(found('unsent'));
   });
 
   it('a reopen under its own name is none', async () => {
