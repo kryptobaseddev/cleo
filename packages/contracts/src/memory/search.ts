@@ -190,6 +190,11 @@ export interface SearchBrainCompactResult {
    * missing detail or a missing source.
    */
   weakMatch?: true;
+  /**
+   * `memory find` only: the question found nothing as it was written, so these words
+   * were replaced by the nearest stored ones and the hits answer that (T16467).
+   */
+  searchedInstead?: Array<{ word: string; used: string }>;
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */

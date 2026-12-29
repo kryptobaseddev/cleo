@@ -585,6 +585,107 @@ function learningTags(tags: string | null): string[] {
   return [];
 }
 
+/** How alike a stored word must be to stand in for a misspelled one: one wrong letter in five. */
+const RESPELL_MIN_SCORE = 0.8;
+
+/** With more unknown words than this a question is about something else, and slow to respell. */
+const RESPELL_MAX_WORDS = 5;
+
+/**
+ * Replace each word of a query that no memory holds by the nearest word that one does
+ * (T16467). For a search that found nothing: it reads the word lists of the full-text
+ * indexes. Those also list the words of retired and hidden rows, so a word counts only
+ * when a row that recall may show holds it. Words under four letters, question framing
+ * and anything written with a digit, such as a task id, stay as they are.
+ *
+ * @param projectRoot - Project root, after a search has opened its brain.
+ * @param query - The query that found nothing.
+ * @param options - The tables and history setting of that search.
+ * @returns The query to ask instead and what it replaces, or null when nothing is near.
+ * @task T16467
+ */
+export async function respellQuery(
+  projectRoot: string,
+  query: string,
+  options: { tables?: readonly string[]; includeHistory?: boolean },
+): Promise<{ query: string; replaced: Array<{ word: string; used: string }> } | null> {
+  const letters = /[\p{L}\p{M}]+/gu;
+  const asked = new Set(
+    query
+      .split(/\s+/)
+      .filter((part) => !/\p{N}/u.test(part))
+      .flatMap((part) => part.toLowerCase().match(letters) ?? [])
+      .filter((word) => word.length >= 4 && !isQuestionFiller(word)),
+  );
+  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const db = getBrainNativeDb(projectRoot);
+  if (!db || !asked.size) return null;
+  const tables = (['decisions', 'patterns', 'learnings', 'observations'] as const).filter(
+    (table) => options.tables?.includes(table) ?? true,
+  );
+  /** How many rows that recall may show match the expression. */
+  const shown = (match: string) =>
+    tables.reduce((sum, table) => {
+      const row = db
+        .prepare(
+          `SELECT count(*) AS n FROM main.brain_${table}_fts fts
+           JOIN main.brain_${table} t ON t.rowid = fts.rowid
+           WHERE brain_${table}_fts MATCH ? AND (t.quality_score IS NULL OR t.quality_score >= ?)
+           ${memoryEligibilityClause(table, 't', options.includeHistory)}${autoRowExclusionClause(table, 't')}`,
+        )
+        .get(match, QUALITY_SCORE_THRESHOLD);
+      return sum + Number(row?.n);
+    }, 0);
+  const unknown = [...asked].filter((word) => !shown(`"${word}"*`));
+  if (!unknown.length || unknown.length > RESPELL_MAX_WORDS) return null;
+
+  const stored = new Set<string>();
+  for (const table of tables) {
+    // A temporary view of the index: it writes nothing to the store.
+    db.exec(
+      `CREATE VIRTUAL TABLE temp.brain_words USING fts5vocab(main, brain_${table}_fts, 'row')`,
+    );
+    try {
+      for (const { term } of db.prepare('SELECT term FROM temp.brain_words').all())
+        if (typeof term === 'string' && /^[\p{L}\p{M}]{4,}$/u.test(term)) stored.add(term);
+    } finally {
+      db.exec('DROP TABLE temp.brain_words');
+    }
+  }
+  if (!stored.size) return null;
+
+  const { similarityScore } = await import('../docs/slug-similarity.js');
+  const used = new Map<string, string>();
+  for (const word of unknown) {
+    // Two neighbouring letters in the wrong order are one mistake, not two.
+    const swapped = new Set(
+      Array.from(
+        { length: word.length - 1 },
+        (_, i) => word.slice(0, i) + word.charAt(i + 1) + word.charAt(i) + word.slice(i + 2),
+      ),
+    );
+    const near = [...stored]
+      .map((term) => ({
+        term,
+        score: swapped.has(term) ? RESPELL_MIN_SCORE : similarityScore(word, term),
+      }))
+      .filter(({ score }) => score >= RESPELL_MIN_SCORE)
+      .map((candidate) => ({ ...candidate, rows: shown(`"${candidate.term}"`) }))
+      .filter(({ rows }) => rows > 0)
+      .sort((a, b) => b.score - a.score || b.rows - a.rows);
+    if (near[0]) used.set(word, near[0].term);
+  }
+  if (!used.size) return null;
+  return {
+    query: query.replace(/\S+/g, (part) =>
+      /\p{N}/u.test(part)
+        ? part
+        : part.replace(letters, (word) => used.get(word.toLowerCase()) ?? word),
+    ),
+    replaced: [...used].map(([word, term]) => ({ word, used: term })),
+  };
+}
+
 /** Rank current project memories on an existing snapshot without repair or telemetry. */
 export function searchBrainSnapshot(db: DatabaseSync, query: string, limit: number) {
   // @sync-invariant none:local-only report a missing or incomplete derived memory index to the reader

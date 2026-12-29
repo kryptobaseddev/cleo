@@ -56,7 +56,7 @@ import {
   searchBrainCompact,
   timelineBrain,
 } from './brain-retrieval.js';
-import { isMemoryQuestion } from './brain-search.js';
+import { isMemoryQuestion, respellQuery } from './brain-search.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -1087,6 +1087,10 @@ async function lessonHits(
  * Designed for the cheapest-first retrieval pattern. Returns minimal fields
  * per hit to conserve tokens. Use memoryFetch for full entry details.
  *
+ * When partial matches are allowed and nothing is found, misspelled words are replaced
+ * by the nearest stored ones and the search runs once more; `searchedInstead` names
+ * them (T16467).
+ *
  * @example
  * ```typescript
  * const result = await memoryFind({ query: 'authentication', limit: 10 }, '/project');
@@ -1114,6 +1118,22 @@ export async function memoryFind(
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
+  const first = await findOnce(params, projectRoot);
+  if (!first.success || first.data.results.length || !params.includePartial) return first;
+  const root = resolveRoot(projectRoot);
+  // The empty answer stands when the words cannot be read.
+  const other = await respellQuery(root, params.query, params).catch(() => null);
+  if (!other) return first;
+  const second = await findOnce({ ...params, query: other.query }, root);
+  if (!second.success || !second.data.results.length) return first;
+  return { success: true, data: { searchedInstead: other.replaced, ...second.data } };
+}
+
+/** One search of {@link memoryFind}, for the words as they are given. */
+async function findOnce(
+  params: Parameters<typeof memoryFind>[0],
+  projectRoot?: string,
+): Promise<EngineResult<SearchBrainCompactResult>> {
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
   const unavailable = new Set<MemoryScope>();
