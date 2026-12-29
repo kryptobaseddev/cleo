@@ -1743,6 +1743,7 @@ function buildAgentCoordinationBlock(
     '',
     `Talk to your lead and other agents over AgentMBX, citing \`${taskId}\` in every message. ${lead}`,
     ORCA_REPORT_TRANSPORT,
+    buildWorkMessageLine(taskId, leadMailbox),
     '',
     identity,
     '2. `mbx_inbox` at start and after every wait; `mbx_send` to your lead; `mbx_reply` in a thread; `mbx_ack` what you acted on.',
@@ -1762,7 +1763,23 @@ function buildAgentCoordinationBlock(
  * @task T14429
  */
 function buildTier0LeadReportLine(taskId: string, leadMailbox: string): string {
-  return `Native workers: **Report to your lead:** \`mbx_send\` to \`${leadMailbox}\` (without the MCP server: \`agentmbx send --as <you> --to ${leadMailbox} --subject "${taskId}" -m "<report>"\`) a report of at most 100 words: conclusion, blocker, proof. ${ORCA_REPORT_TRANSPORT}`;
+  return `Native workers: **Report to your lead:** \`mbx_send\` to \`${leadMailbox}\` (without the MCP server: \`agentmbx send --as <you> --to ${leadMailbox} --subject "${taskId}" -m "<report>"\`) a report of at most 100 words: conclusion, blocker, proof. ${ORCA_REPORT_TRANSPORT} ${buildWorkMessageLine(taskId, leadMailbox)}`;
+}
+
+/**
+ * Build the line that tells every worker where questions and blockers go while
+ * it works. Workers started by Orca took Orca's own messages when only the final
+ * report had a named route.
+ *
+ * @param taskId - Task the worker writes a note on when it cannot send mail.
+ * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
+ * @returns A single Markdown line.
+ * @task T16351
+ */
+function buildWorkMessageLine(taskId: string, leadMailbox?: string): string {
+  const send = leadMailbox ? ` Send them with \`mbx_send\` to \`${leadMailbox}\`.` : '';
+  const missing = leadMailbox ? 'a mailbox of your own' : 'a lead address';
+  return `Every worker, Orca's included: questions, blockers and messages to other agents during the work go through AgentMBX, never through Orca's messages.${send} Without ${missing}, put them on the task (\`cleo update ${taskId} --note "<question>"\`) and in your final report.`;
 }
 
 /** Orca transports wake notifications; the durable CLEO outbox owns its sole mailbox report. */
@@ -1976,6 +1993,8 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
   } else if ((input.leadWorkerV1 || input.explicitLeadMailbox) && input.leadMailbox) {
     // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.
     authoredSections.push(buildTier0LeadReportLine(taskId, input.leadMailbox));
+  } else {
+    authoredSections.push(buildWorkMessageLine(taskId));
   }
   if (tier >= 1 && input.dashboardSummary) {
     authoredSections.push(buildDashboardContextBlock(input.dashboardSummary));

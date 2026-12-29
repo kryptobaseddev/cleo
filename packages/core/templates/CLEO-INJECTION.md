@@ -5,7 +5,7 @@ Version: 2.74.0 | CLI-only dispatch | `cleo <command> [args]`
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
 
-1. **Orient.** Confirm project/worktree. Run `cleo briefing`. Leads verify the incumbent via `cleo session board --lead`, read `checkpointAge.text` and its recovery preview there or `leadCheckpoint` on bare resume, and use `cleo session board --lead --crash-checkpoint` for the full saved checkpoint and expansion commands. Checkpoint age proves neither death nor transfer authority. Read `resume.projectAnchors` continuation and rootNotes (see `projection`). Then `cleo focus <id>`. Honor scope, safety and repo rules. Failed briefing leaves history unknown.
+1. **Orient.** Confirm project/worktree. Run `cleo briefing`. Leads verify the incumbent via `cleo session board --lead`, read `checkpointAge.text` and its recovery preview there or `leadCheckpoint` on bare resume, and use `cleo session board --lead --crash-checkpoint` for the full checkpoint and expansion commands. Checkpoint age proves neither death nor transfer authority. Read `resume.projectAnchors` continuation and rootNotes (see `projection`). Then `cleo focus <id>`. Honor scope, safety and repo rules. Failed briefing leaves history unknown.
 2. **Check authority and coverage.** Distinguish current evidence, historical guidance, conflicting claims and missing knowledge. Fetch cited records and their sourced successors. Recency or similarity alone does not establish authority.
 3. **Inspect evidence.** Before editing, inspect impact and its coverage. `UNKNOWN` means assessment is incomplete; `NONE` means no impact detected in the assessed graph. Static analysis cannot prove all runtime callers. Resolve ambiguous symbols by qualified candidate identifiers, verified against source.
 4. **Act.** Use the repair matrix: scope, evidence, repair class, proposed operation, prerequisites, verification and recovery. Automatic repairs must be bounded and reversible. The calling agent supplies sourced resolutions for ambiguous findings; owner decisions stay explicit. No background LLM is required for repair.
@@ -19,7 +19,7 @@ See `cleo <command> --help`. `cleo show <id>` names hidden fields in `_withheld`
 
 ## On-demand reference
 
-Before acting, run `cleo briefing inject --section <name>` for the relevant section.
+Before acting: `cleo briefing inject --section <name>`.
 
 | Section | Load it when you |
 |---------|------------------|
@@ -40,7 +40,7 @@ Before acting, run `cleo briefing inject --section <name>` for the relevant sect
 1. `cleo current` or `cleo next` → pick task
 2. `cleo focus {id}` → orient: identity + blockers + ready wave + docs + brain context
 3. Check authority, coverage and source evidence; do the work
-4. Close it. PR work: on a branch, open a PR whose body has `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). For no-PR work, record evidence from `cleo done {id} --plan`. In strict mode before `cleo complete {id}`, a non-author checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
+4. Close it. PR work: on a branch, open a PR with body `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). No-PR work: record evidence from `cleo done {id} --plan`. In strict mode before `cleo complete {id}`, a non-author checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
 5. `cleo next` → continue or stop
 
 Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every status), `cleo list --parent <id>` for direct children; never browse with bare `cleo list`. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."` (`--acceptance` is required). Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.
@@ -118,7 +118,7 @@ Missing output proves nothing; teardown may hang after commit. **Never retry a k
 <!-- CLEO-INJECTION:section=pre-complete-gate -->
 ## Pre-Complete Gate Ritual (ADR-051 — evidence required)
 
-PR work: the merge sweep records `pr:`, `ci:` and reviewer-bound `satisfies:` when it closes a PR's `Closes:` tasks, so no agent step follows the merge (ADR-099). No-PR work, typed gates no CI job runs, and PRs merged before the sweep: `cleo done <id> --plan`, then record each gate it names with `cleo verify T### --gate <gate> --evidence "<atoms>;satisfies:T####AC1"` (bare `cleo verify --all` rejects with `E_EVIDENCE_MISSING`), then `cleo complete T###`, which re-validates every hard atom (tampering → `E_EVIDENCE_STALE`). Record `testsPassed` and `qaPassed` separately with actual verification results and explicit criterion links. Documentation-only PRs cannot implement a code-fix task; changed criteria require fresh evidence, and a child waiver does not waive parent criteria. Atoms per gate, typed gates (`cleo verify --run`), `pr:` rules and the audited owner override: `cleo briefing inject --section evidence`.
+PR work: the merge sweep records `pr:`, `ci:` and reviewer-bound `satisfies:` when it closes a PR's `Closes:` tasks, so no agent step follows the merge. No-PR work, typed gates no CI job runs, and PRs merged before the sweep: `cleo done <id> --plan`, then record each gate it names with `cleo verify T### --gate <gate> --evidence "<atoms>;satisfies:T####AC1"` (bare `cleo verify --all` rejects with `E_EVIDENCE_MISSING`), then `cleo complete T###`, which re-validates every hard atom (tampering → `E_EVIDENCE_STALE`). Record `testsPassed` and `qaPassed` separately with actual verification results and explicit criterion links. Documentation-only PRs cannot implement a code-fix task; changed criteria require fresh evidence, and a child waiver does not waive parent criteria. Atoms per gate, typed gates (`cleo verify --run`), `pr:` rules and the audited owner override: `cleo briefing inject --section evidence`.
 
 Anti-patterns: completing without running tests · self-attesting without programmatic proof · running tests by hand, then again via `tool:test` · modifying files between `cleo verify` and `cleo complete`.
 <!-- /CLEO-INJECTION:section=pre-complete-gate -->
@@ -129,7 +129,7 @@ Anti-patterns: completing without running tests · self-attesting without progra
 - No time estimates; size `small`, `medium` or `large`
 - Heavy work (tests, typechecks, builds): one at a time via `cleo run --wait --class <test|build|full-build> -- <cmd>` (exit 75: wait, retry). Never wrap `cleo run`/`cleo verify` in another queue or raise heap/workers (`NODE_OPTIONS`, `--maxWorkers`). Prove with single files, `tool:test-affected` or `ci:<pr>`, never a whole suite
 - **Lean change (`ct-lean`).** Smallest complete change: reuse before writing, nothing unrequested, fix roots once, finish every caller and test it breaks. Never cut validation, data safety, security, evidence or the package boundary. Load `ct-lean` before coding
-- Message agents via project AgentMBX (`mbx_*` tools) first; no mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail. Orca workers' final report goes to the CLEO bridge only
+- Subagents and teammates of one harness: built-in tool or return the result. Other agents: project AgentMBX (`mbx_*`) first; no mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail. Orca workers' final report: CLEO bridge only
 - Skip full details of other tasks
 - Never read `.cleo/*.db` directly — the store is `.cleo/cleo.db` (prefixed tables); `tasks.db` and `tasks-*.db` snapshots are decoys. Ask the CLI (`cleo doctor superseded-store`)
 <!-- /CLEO-INJECTION:section=rules -->

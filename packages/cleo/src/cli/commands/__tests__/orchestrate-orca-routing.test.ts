@@ -360,6 +360,11 @@ describe('Orca AC1 routing across product worker entry points', () => {
         ? '**Report to your lead:** `mbx_send` to `fixture-lead`'
         : "Your lead's mailbox: `fixture-lead`",
     );
+    // T16351: the text Orca hands over names the route for questions, and keeps the report bridge.
+    expect(record?.execution?.launch.prompt).toContain(
+      "never through Orca's messages. Send them with `mbx_send` to `fixture-lead`.",
+    );
+    expect(record?.execution?.launch.prompt).toContain('worker_done --report-path');
     expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
   });
 
@@ -409,6 +414,7 @@ describe('Orca AC1 routing across product worker entry points', () => {
     expect(starts()).toHaveLength(1);
     expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
     expect(starts()[0]?.[3]).not.toContain('**Report to your lead:**');
+    expect(starts()[0]?.[3]).toContain('Without a lead address, put them on the task');
     expect(starts()[0]?.[3]).not.toContain('## Agent Coordination (AgentMBX)');
   });
 

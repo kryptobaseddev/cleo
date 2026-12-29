@@ -43,7 +43,7 @@ skipped or unverified. No preamble, recap or routine status chatter: report only
 - **Subagents never ask the human.** Return a closed-list question with its options to your
   orchestrator (`blocked` plus `{question, options[{label, description}], recommended}`
   in the manifest); the orchestrator asks via its ask tool.
-- **Messaging another agent:** project AgentMBX first (`mbx_whoami`, `mbx_send`, `mbx_inbox`). No mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail; Orca workers still hand their final report to the CLEO bridge (`worker_done --report-path`) and do not mail it again.
+- **Messaging another agent:** subagents and teammates of one harness session share a mailbox identity, so they use the built-in message tool or return the result. For every other agent, project AgentMBX first (`mbx_whoami`, `mbx_send`, `mbx_inbox`). No mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail; Orca workers still hand their final report to the CLEO bridge (`worker_done --report-path`) and do not mail it again.
 - Before opening any dialog, park it with `cleo ask <taskId> --request '<that JSON>'`. Wait for its decision ID, then show the same question and options. With no tool or answer, leave it parked and continue with `cleo next`.
   After a crash, follow `pendingQuestions.read` or check `ownerInput` and run `cleo ask show <decisionId>`. Reuse the ID. Relay only the owner's choice with `cleo ask answer <decisionId> --option <label> --via ask-tool`.
 
