@@ -333,24 +333,36 @@ function writeMacosTests(/** @type {string} */ base, /** @type {string} */ head)
   return 0;
 }
 
+/**
+ * Whether the change between two commits is darwin-specific ({@link detectDarwin}).
+ * When git cannot tell, it is.
+ *
+ * @param {string} base - The older commit.
+ * @param {string} head - The newer commit.
+ * @returns {{ darwin: boolean, reason: string }}
+ */
+export function darwinChange(base, head) {
+  try {
+    const paths = git(['diff', '--name-only', '--no-renames', base, head])
+      .split('\n')
+      .filter(Boolean);
+    const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...CODE_PATHSPECS]);
+    return detectDarwin(paths, patch);
+  } catch (err) {
+    return {
+      darwin: true,
+      reason: `darwin detection failed, so the change counts as darwin-specific: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 function main() {
   const [event = '', base, head] = process.argv.slice(2);
   if (event === 'macos-tests') return writeMacosTests(base, head);
-  let detection = { darwin: false, reason: 'not a pull request' };
-  if (event === 'pull_request') {
-    try {
-      const paths = git(['diff', '--name-only', '--no-renames', base, head])
-        .split('\n')
-        .filter(Boolean);
-      const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...CODE_PATHSPECS]);
-      detection = detectDarwin(paths, patch);
-    } catch (err) {
-      detection = {
-        darwin: true,
-        reason: `darwin detection failed, so the change counts as darwin-specific: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
+  const detection =
+    event === 'pull_request'
+      ? darwinChange(base, head)
+      : { darwin: false, reason: 'not a pull request' };
   const labelled = event === 'pull_request' && hasMacosLabel(process.env.PR_LABELS);
   const decision = macosDecision(event, detection.darwin, labelled);
   const { buildOs, testMatrix, macosTestMatrix } = platformMatrix(event, decision.runMacos);

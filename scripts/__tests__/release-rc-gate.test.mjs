@@ -570,6 +570,46 @@ describe('installed warm client benchmark (T15232)', () => {
   });
 });
 
+describe('a release with unchanged Rust source needs no Mac (T16450)', () => {
+  const load = (name) => parseYaml(readFileSync(path.join(WORKFLOWS, name), 'utf8'));
+  const macJobs = (workflow) =>
+    Object.entries(workflow.jobs).filter(([, job]) => {
+      const rows = job.strategy?.matrix?.include ?? [];
+      return /macos/.test(job['runs-on']) || rows.some((row) => /macos/.test(row.runner));
+    });
+
+  it.each([
+    ['cleo-warm-prebuild.yml', 'needs.source.outputs.hit'],
+    ['cleo-supervisor-prebuild.yml', 'needs.source.outputs.hit'],
+    ['worktree-napi-prebuild.yml', 'needs.source-hash.outputs.hit'],
+  ])('%s starts its Mac jobs only when no verified build exists', (name, hit) => {
+    const macs = macJobs(load(name));
+    expect(macs).toHaveLength(1);
+    expect(macs[0][1].if).toBe(`${hit} != 'true'`);
+  });
+
+  it.each([
+    'cleo-warm-prebuild.yml',
+    'cleo-supervisor-prebuild.yml',
+  ])('%s keeps builds only from a run that is not a pull request', (name) => {
+    const saves = Object.values(load(name).jobs).flatMap((job) =>
+      job.steps.filter((s) => s.uses?.startsWith('actions/cache/save@')).map((s) => s.if ?? job.if),
+    );
+    expect(saves).toHaveLength(1);
+    expect(saves[0]).toContain("github.event_name != 'pull_request'");
+  });
+
+  it('reuses the warm clients under the names the release downloads', () => {
+    const { build, reuse } = load('cleo-warm-prebuild.yml').jobs;
+    expect([...reuse.strategy.matrix.platform].sort()).toEqual(
+      build.strategy.matrix.include.map((row) => row.platform).sort(),
+    );
+    const name = (job) =>
+      job.steps.find((s) => s.uses?.startsWith('actions/upload-artifact@')).with.name;
+    expect(name(reuse)).toBe(name(build));
+  });
+});
+
 describe('macOS supervisor release binaries (T14436)', () => {
   const prebuild = parseYaml(
     readFileSync(path.join(WORKFLOWS, 'cleo-supervisor-prebuild.yml'), 'utf8'),

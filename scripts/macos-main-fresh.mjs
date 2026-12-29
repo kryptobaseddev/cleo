@@ -1,73 +1,128 @@
 #!/usr/bin/env node
 /**
- * Start the full macOS suite on main before a release when the nightly one
- * cannot speak for it (T16445).
+ * The full macOS suite a release rests on (T16445, T16450).
  *
  * Pull requests run only their Mac-specific tests on macOS; macos-main.yml runs
- * the full suite once a night. Release preparation calls this script. It starts
- * macos-main.yml when the last finished run was red or began more than 24 hours
- * ago, and does nothing while a run waits or runs. It never holds the release
- * and always exits 0: a red run opens the `macos-regression` issue.
+ * the full suite on main once a night. A release needs such a run that is green,
+ * not older than 24 hours, and followed by no Mac-relevant change up to the
+ * release commit. Release preparation calls this script twice:
  *
- * Usage: node scripts/macos-main-fresh.mjs   (needs `gh` with actions: write)
+ * - without an argument, first: it finds that run, or one that still waits or
+ *   runs, or starts one, and writes `run=<id>` for the caller to wait for
+ *   (empty when the suite is already green). It fails when the run that speaks
+ *   for this commit is red.
+ * - `--wait <id>`, beside the preflight: exits 0 when that run ends green.
+ *
+ * Usage: node scripts/macos-main-fresh.mjs [--wait <id>]   (`gh` with actions: write)
  *
  * @task T16445
+ * @task T16450
  */
 
-import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { darwinChange } from './ci-platform-matrix.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 /** A finished run older than this no longer speaks for main. */
 export const MAX_AGE_HOURS = 24;
 
+/** Between two looks at a run: one API request each. */
+const POLL_MS = 180_000;
+
 /**
- * Whether the full macOS suite must run again.
- *
- * @param {readonly { status: string, conclusion: string | null, createdAt: string }[]} runs - Runs on main, newest first.
- * @param {number} now - Epoch milliseconds.
- * @returns {{ needed: boolean, reason: string }}
+ * @typedef {{ databaseId: number, status: string, conclusion: string | null, startedAt: string, headSha: string }} MacRun
  */
-export function macosRunNeeded(runs, now) {
-  if (runs.some((r) => r.status !== 'completed'))
-    return { needed: false, reason: 'a run is waiting or running' };
-  // A cancelled run says nothing about main; look past it.
-  const last = runs.find((r) => r.conclusion !== 'cancelled' && r.conclusion !== 'skipped');
-  if (!last) return { needed: true, reason: 'no finished run found' };
-  if (last.conclusion !== 'success')
-    return { needed: true, reason: `the last finished run ended with ${last.conclusion}` };
-  const hours = (now - Date.parse(last.createdAt)) / 3_600_000;
-  return hours <= MAX_AGE_HOURS
-    ? { needed: false, reason: `green ${Math.floor(hours)} h ago` }
-    : { needed: true, reason: `the last green run began ${Math.floor(hours)} h ago` };
+
+/**
+ * Which full macOS run speaks for the release commit.
+ *
+ * @param {readonly MacRun[]} runs - Runs on main, newest first.
+ * @param {number} now - Epoch milliseconds.
+ * @param {(sha: string) => boolean} covers - Whether no Mac-relevant change lies between that
+ *   commit and the release commit.
+ * @returns {{ state: 'green' | 'red' | 'wait' | 'start', run?: MacRun }}
+ */
+export function macosEvidence(runs, now, covers) {
+  for (const run of runs) {
+    // A cancelled run says nothing about main; look past it.
+    if (run.conclusion === 'cancelled' || run.conclusion === 'skipped') continue;
+    if (run.status === 'completed' && now - Date.parse(run.startedAt) > MAX_AGE_HOURS * 3_600_000)
+      break;
+    if (!covers(run.headSha)) continue;
+    if (run.status !== 'completed') return { state: 'wait', run };
+    return { state: run.conclusion === 'success' ? 'green' : 'red', run };
+  }
+  return { state: 'start' };
 }
 
-function main() {
-  const gh = (/** @type {string[]} */ ...args) =>
-    spawnSync('gh', args, { encoding: 'utf8', timeout: 60_000 });
-  const listed = gh(
-    ...['run', 'list', '--workflow', 'macos-main.yml', '--branch', 'main', '--limit', '20'],
-    ...['--json', 'status,conclusion,createdAt'],
+const gh = (/** @type {string[]} */ ...args) =>
+  execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000 }).trim();
+
+/** @returns {MacRun[]} */
+const macRuns = () =>
+  JSON.parse(
+    gh(
+      ...['run', 'list', '--workflow', 'macos-main.yml', '--branch', 'main', '--limit', '20'],
+      ...['--json', 'databaseId,status,conclusion,startedAt,headSha'],
+    ),
   );
-  if (listed.status !== 0) {
+
+/** Whether the checkout has no Mac-relevant change against `sha`; an unknown commit has one. */
+function covers(/** @type {string} */ sha) {
+  try {
+    execFileSync('git', ['fetch', '--quiet', '--depth=1', 'origin', sha], { timeout: 120_000 });
+  } catch {
+    return false;
+  }
+  const { darwin, reason } = darwinChange(sha, 'HEAD');
+  if (darwin) console.log(`The run on ${sha.slice(0, 12)} does not count: ${reason}`);
+  return !darwin;
+}
+
+/** Find or start the run; write its id when the release must wait for it. */
+async function find() {
+  const runs = macRuns();
+  const { state, run } = macosEvidence(runs, Date.now(), covers);
+  let id = run?.databaseId;
+  if (state === 'red') {
     console.log(
-      '::warning::Could not read the macos-main.yml runs; the full macOS suite was not started.',
+      `::error::The full macOS suite is red for this commit (run ${id}). Fix it, or run its failed jobs again (gh run rerun ${id} --failed), then prepare the release again.`,
     );
-    return 0;
+    return 1;
   }
-  const { needed, reason } = macosRunNeeded(JSON.parse(listed.stdout), Date.now());
-  if (!needed) {
-    console.log(`Full macOS suite on main: ${reason}.`);
-    return 0;
+  if (state === 'start') {
+    gh('workflow', 'run', 'macos-main.yml', '--ref', 'main');
+    const known = new Set(runs.map((r) => r.databaseId));
+    for (let i = 0; id === undefined && i < 12; i++) {
+      await sleep(5_000);
+      id = macRuns().find((r) => !known.has(r.databaseId))?.databaseId;
+    }
+    if (id === undefined) {
+      console.log('::error::Started the full macOS suite, but its run did not appear.');
+      return 1;
+    }
   }
-  const started = gh('workflow', 'run', 'macos-main.yml', '--ref', 'main').status === 0;
-  console.log(
-    started
-      ? `::notice::Started the full macOS suite on main: ${reason}.`
-      : `::warning::The full macOS suite on main is due (${reason}) but could not be started: gh workflow run macos-main.yml --ref main`,
-  );
+  console.log(`::notice::Full macOS suite on main: ${state}, run ${id}`);
+  if (process.env.GITHUB_OUTPUT)
+    appendFileSync(process.env.GITHUB_OUTPUT, `run=${state === 'green' ? '' : id}\n`);
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exit(main());
+/** Wait until the run ends; the job's timeout is the limit. */
+async function wait(/** @type {string} */ id) {
+  for (;;) {
+    const { status, conclusion } = JSON.parse(gh('run', 'view', id, '--json', 'status,conclusion'));
+    if (status === 'completed') {
+      console.log(`Full macOS suite, run ${id}: ${conclusion}`);
+      return conclusion === 'success' ? 0 : 1;
+    }
+    await sleep(POLL_MS);
+  }
+}
+
+if (isMain(import.meta.url)) {
+  const [flag, id] = process.argv.slice(2);
+  process.exitCode = flag === '--wait' ? await wait(id) : await find();
 }

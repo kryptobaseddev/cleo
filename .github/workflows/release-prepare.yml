@@ -125,17 +125,19 @@ jobs:
   dispatch-preconditions:
     name: Dispatch preconditions
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 8
     outputs:
+      macos-run: ${{ steps.macos.outputs.run }}
       test-nodes: ${{ steps.tests.outputs.nodes }}
       reused-ci-run-url: ${{ steps.tests.outputs.reused_url }}
     steps:
       - uses: actions/checkout@v4
-      # T16445: the nightly macOS suite is red or older than 24 hours: start it
-      # on main now. The release does not wait for it.
-      - name: Start the full macOS suite on main when it is due (T16445)
+      # T16450: a release rests on a full macOS suite that is green, not older
+      # than 24 hours and followed by no Mac-relevant change. This finds it or
+      # starts it on main; the job macos-main waits when it has not ended yet.
+      - name: Find or start the full macOS suite (T16445, T16450)
+        id: macos
         if: hashFiles('scripts/macos-main-fresh.mjs') != ''
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/macos-main-fresh.mjs
@@ -406,9 +408,24 @@ jobs:
         # could not be prepared from a release-ready commit.
         timeout-minutes: 55
 
-  # T14104: keep macOS unit shards off the release path. macos-main.yml
-  # checks main once a night and on demand; dispatch-preconditions starts it
-  # when that run is red or old (T16445). The release branch still
+  # T16450: wait, beside the preflight, for the full macOS suite on main when
+  # no finished run speaks for this commit.
+  macos-main:
+    name: Full macOS suite on main
+    needs: [dispatch-preconditions]
+    if: needs.dispatch-preconditions.outputs.macos-run != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.dispatch-preconditions.outputs.macos-run }}
+        run: node scripts/macos-main-fresh.mjs --wait "$RUN"
+
+  # T14104: the macOS unit shards run in macos-main.yml, once a night and on
+  # demand, never in this workflow. The release branch still
   # dispatches the native macOS prebuild, and scripts/release-mac-smoke.mjs
   # checks the release commit on the owner's Mac.
   preflight-build:
@@ -459,11 +476,14 @@ jobs:
       - preflight-lint-typecheck
       - preflight-test
       - preflight-build
+      - macos-main
     if: |
       always() &&
       needs.dispatch-preconditions.result == 'success' &&
       needs.preflight-lint-typecheck.result == 'success' &&
       needs.preflight-build.result == 'success' &&
+      (needs.macos-main.result == 'success' ||
+        (needs.macos-main.result == 'skipped' && needs.dispatch-preconditions.outputs.macos-run == '')) &&
       (needs.preflight-test.result == 'success' ||
         (needs.preflight-test.result == 'skipped' && needs.dispatch-preconditions.outputs.test-nodes == '[]'))
     timeout-minutes: 20

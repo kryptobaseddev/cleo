@@ -404,8 +404,11 @@ jobs:
             warm_client:
               - 'crates/cleo-store/**'
               - 'crates/cleo-warm-client/**'
-              - 'packages/core/migrations/drizzle-cleo-project/**'
-              - 'packages/core/migrations/drizzle-cleo-global/**'
+              - 'packages/core/migrations/**'
+              - 'rust-toolchain.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'scripts/native-source-hash.mjs'
               - 'packages/core/src/tasks/show.ts'
               - 'packages/core/src/tasks/engine-converters.ts'
               - 'packages/core/src/store/converters.ts'

@@ -100,6 +100,19 @@ export function main(dryRun, run = exec) {
     console.log(`No canary: release run ${databaseId} (${headBranch}) is ${status}`);
     return;
   }
+  // T16450: a canary takes the machines, all Macs included, that a joint pull request waits for.
+  const joint = JSON.parse(
+    run('gh', [
+      ...['run', 'list', '--workflow', 'ci.yml', '--event', 'pull_request', '--limit', '100'],
+      ...['--json', 'databaseId,status,headBranch'],
+    ]),
+  ).find((r) => r.status !== 'completed' && r.headBranch.startsWith('train/'));
+  if (joint) {
+    console.log(
+      `No canary: joint pull request run ${joint.databaseId} (${joint.headBranch}) goes first`,
+    );
+    return;
+  }
 
   const version = nextCanaryVersion(run('git', ['tag', '--list', 'v*']).split('\n'), new Date());
   // A dispatch that failed leaves a tag that hides its commit from the search below.
@@ -150,6 +163,13 @@ export function main(dryRun, run = exec) {
     if (!push) reason = 'no CI push run';
     else if (push.status !== 'completed') reason = `CI ${push.status}`;
     else if (push.conclusion === 'cancelled') reason = 'CI cancelled';
+    // T16450: the version pull request of the release before brings nothing to try.
+    else if (
+      run('node', ['scripts/ci-detect-version-only.mjs', `${candidate}^1`, candidate]).startsWith(
+        'version_only=true',
+      )
+    )
+      reason = 'only version and release files';
     else {
       const jobs = run('gh', [
         ...['api', '--paginate', `repos/{owner}/{repo}/actions/runs/${push.id}/jobs?per_page=100`],
