@@ -1149,7 +1149,7 @@ export async function listWorkerRecords(
 ): Promise<WorkerRecord[]> {
   const rows =
     typeof strict === 'function'
-      ? readExecutorSnapshot(cwd)
+      ? await readExecutorSnapshot(cwd)
       : (await getDb(cwd))
           .select()
           .from(tasksAgentInstances)

@@ -267,7 +267,7 @@ export async function releaseSessionMailbox(
   // passes the same check, and it counts only where a harness of this session holds it.
   const workerBoxes = new Set<string>();
   let contestedBox: string | null = null;
-  const rows = readExecutorSnapshot(projectRoot, session.id);
+  const rows = await readExecutorSnapshot(projectRoot, session.id);
   const workers = rows.length
     ? (await import('../orchestrate/worker-records.js')).workerRecordsFromRows(
         rows,

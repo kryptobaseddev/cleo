@@ -79,7 +79,7 @@ import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { probePidLiveness } from './pid-alive.js';
-import { tasksAgentInstances } from './schema/cleo-project/runtime.js';
+import type { tasksAgentInstances } from './schema/cleo-project/runtime.js';
 import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
@@ -96,16 +96,17 @@ import { assertStorePathIsNotWorktreeResident } from './worktree-isolation-guard
  * @param openSessionId - Limit a session end to its own open executors. A board needs all rows.
  * @returns Executor rows for the worker metadata validator.
  */
-export function readExecutorSnapshot(
+export async function readExecutorSnapshot(
   cwd?: string,
   openSessionId?: string,
-): (typeof tasksAgentInstances.$inferSelect)[] {
+): Promise<(typeof tasksAgentInstances.$inferSelect)[]> {
+  // Loaded here: a static import would add this schema to every command that opens the store.
+  const { tasksAgentInstances: t } = await import('./schema/cleo-project/runtime.js');
   const path = getDbPath(cwd);
   assertStorePathIsNotWorktreeResident('tasks', path);
   const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
   try {
     const db = loadNodeSqliteDrizzle()({ client: snapshot.db });
-    const t = tasksAgentInstances;
     const executor = eq(t.agentType, 'executor');
     return db
       .select()
