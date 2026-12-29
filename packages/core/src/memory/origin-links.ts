@@ -23,6 +23,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Session } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type {
+  MemoryOriginKind,
+  MemoryOriginReport,
+} from '@cleocode/contracts/operations/memory.js';
 import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { CleoError } from '../errors.js';
 import {
@@ -33,16 +37,7 @@ import { taskExistsInTasksDbFresh } from '../store/cross-db-cleanup.js';
 import { linkMemoryToTask } from './brain-links.js';
 import { type BrainEdgeType, upsertGraphNode, writeGraphBatch } from './graph-auto-populate.js';
 
-/** What a memory entry can be linked to. */
-export type MemoryOriginKind = 'session' | 'task' | 'epic' | 'document';
-
-/** What was linked to a stored entry, and what was not and why. */
-export interface MemoryOriginReport {
-  /** Origins the entry is now linked to; empty when nothing was linked. */
-  linked: Array<{ kind: MemoryOriginKind; id: string }>;
-  /** Origins that were not linked, each with its reason. */
-  notLinked: Array<{ kind: MemoryOriginKind; id?: string; reason: string }>;
-}
+export type { MemoryOriginKind, MemoryOriginReport };
 
 /** A document an entry came from. */
 export interface MemoryOriginDocument {
