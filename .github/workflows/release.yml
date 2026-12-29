@@ -764,7 +764,7 @@ jobs:
     #                           deadline, two npm views and their kill grace
     #   candidate registry  30  BLOCKING_GATE_BUDGET (a hard deadline;
     #                           each fetch is bounded too, execute-payload.mjs)
-    #   candidate soak      45  soakWorstCaseMs() in release-canary-soak.mjs
+    #   candidate soak      46  soakWorstCaseMs() in release-canary-soak.mjs
     #   release publish     98  as above
     #   dependency gate     30  between waves 5 and 6; the CLI wave's budget
     #                           starts after it
@@ -772,7 +772,7 @@ jobs:
     #   downloads           25  timeout-minutes (5) on each of the 5 downloads
     #   other steps         10  checkout, setup, verify, stage, GitHub Release:
     #                           no bound of their own, covered by this reserve
-    #   total              346  < 355 (GitHub's cap is 360).
+    #   total              347  < 355 (GitHub's cap is 360).
     #                           release-rc-gate.test.mjs recomputes it.
     # A healthy release finishes in minutes.
     timeout-minutes: 355

@@ -82,6 +82,8 @@ export const NEXUS_ACCOUNT_ERROR_CODES = [
   'E_NEXUS_VAULT_VERIFY_FAILED',
   /** The account encryption key could not be obtained for this device. */
   'E_NEXUS_VAULT_KEY_UNAVAILABLE',
+  /** History written by a signed-out device is not accepted yet: nobody confirmed it, or it did not verify (T16325). */
+  'E_NEXUS_SIGNED_OUT_HISTORY',
   /** The project is not linked to Cleo Nexus (`cleo project link`). */
   'E_NEXUS_VAULT_NOT_LINKED',
   /** The cloud holds no snapshot to restore. */

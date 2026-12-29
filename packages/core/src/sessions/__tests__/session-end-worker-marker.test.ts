@@ -107,6 +107,12 @@ describe.skipIf(DIST_MISSING)('session-end worker marker (T12508)', { timeout: 1
     backupDir = join(projectRoot, '.cleo', 'backups', 'sqlite');
     mkdirSync(backupDir, { recursive: true });
     mkdirSync(join(workDir, 'home'), { recursive: true });
+    // These cases prove which worker runs; the minimum age between automatic
+    // copies (T16331, auto-copy-min-age.test.ts) would hide the second copy.
+    writeFileSync(
+      join(projectRoot, '.cleo', 'config.json'),
+      JSON.stringify({ backup: { autoMinAgeMinutes: 0 } }),
+    );
     process.env['CLEO_SESSION_END_SNAPSHOT'] = 'detached';
     process.env['CLEO_HOME'] = join(workDir, 'home');
     process.env['XDG_DATA_HOME'] = join(workDir, 'home');

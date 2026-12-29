@@ -622,6 +622,7 @@ esac
     // T15646: the lead view is the same on the CLI and MCP, for any session that names it.
     const view = cli(['session', 'board', '--resume', '--no-mbx', '--no-prs']);
     expect(view).toMatchObject({
+      projectLesson: board.projectLesson,
       savedNextAction: leadHandoff.savedNextAction,
       status: 'checked',
       blockers: leadHandoff.blockers,
@@ -633,6 +634,7 @@ esac
       prs: false,
     });
     const sameBytes = JSON.stringify(view);
+    expect(sameBytes).not.toContain('Private incident history');
     expect(JSON.stringify(JSON.parse(viaMcp.content[0]!.text).data)).toBe(sameBytes);
     if (kind === 'linked') {
       const mailbox = { CLEO_AGENTMBX_BIN: binary, CLEO_AGENTMBX_DISABLE: '0' };

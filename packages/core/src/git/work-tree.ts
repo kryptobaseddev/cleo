@@ -115,6 +115,25 @@ function gitProbe(dir: string, args: readonly string[]): string | null {
   }
 }
 
+/**
+ * Whether `root` is a local-only git repository (inside a git work tree with
+ * zero configured remotes and zero remote-tracking refs, T15353).
+ *
+ * Fails closed: returns `false` outside git, when git fails, or when any
+ * remote or remote-tracking ref exists.
+ *
+ * @param root - Directory to inspect.
+ * @returns True only for a git repository with no remotes.
+ * @task T15353
+ */
+export function isLocalOnlyGitRepo(root: string): boolean {
+  if (gitProbe(root, ['rev-parse', '--is-inside-work-tree']) !== 'true') return false;
+  const remotes = gitProbe(root, ['remote']);
+  if (remotes === null || remotes !== '') return false;
+  const remoteRefs = gitProbe(root, ['for-each-ref', '--count=1', 'refs/remotes']);
+  return remoteRefs === '';
+}
+
 /** Resolve symlinks where possible, falling back to a plain absolute path. */
 function canonical(path: string): string {
   try {
