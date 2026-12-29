@@ -993,6 +993,12 @@ export async function updateTask(
   // T12693 (D11161): who is changing ranking inputs — resolved before the
   // write transaction, recorded inside it.
   const rankingActor = await resolveRankingActor(cwd);
+  const auditSession = noteAuthor
+    ? noteAuthor.sessionId
+    : await (await import('../store/session-store.js')).resolveBoundSessionId(cwd, undefined, {
+        readOnly: true,
+        skipRestart: true,
+      });
   let rankingRecorded = false;
 
   // Wrap writes in a transaction for TOCTOU safety (T023)
@@ -1206,6 +1212,7 @@ export async function updateTask(
         id: `log-${Math.floor(Date.now() / 1000)}-${(await import('node:crypto')).randomBytes(3).toString('hex')}`,
         timestamp: new Date().toISOString(),
         action: lifecycleEvent,
+        sessionId: auditSession,
         taskId: options.taskId,
         actor: 'system',
         details: { title: written.title, changes },
@@ -1218,6 +1225,7 @@ export async function updateTask(
       id: `log-${Math.floor(Date.now() / 1000)}-${(await import('node:crypto')).randomBytes(3).toString('hex')}`,
       timestamp: new Date().toISOString(),
       action: 'task_updated',
+      sessionId: auditSession,
       taskId: options.taskId,
       actor: 'system',
       details: {

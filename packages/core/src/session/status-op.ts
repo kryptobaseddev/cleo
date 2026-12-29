@@ -23,6 +23,7 @@ import {
   resolveBoundSessionId,
   resolveSessionForRead,
   sessionUnboundFix,
+  withSessionTaskCounts,
 } from '../store/session-store.js';
 
 /**
@@ -105,7 +106,7 @@ export async function sessionStatus(
 
     return engineSuccess({
       hasActiveSession: !!active && active.status === 'active',
-      session: active ?? null,
+      session: active ? await withSessionTaskCounts(projectRoot, active) : null,
       ...('bindingSource' in read && read.bindingSource
         ? { bindingSource: read.bindingSource }
         : {}),
