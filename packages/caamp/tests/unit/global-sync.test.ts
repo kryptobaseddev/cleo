@@ -32,6 +32,7 @@ const OWNER_RULE =
 let home: string;
 let originalHome: string | undefined;
 let originalCleoHome: string | undefined;
+let originalXdgConfig: string | undefined;
 
 function providers(...ids: string[]): Provider[] {
   return ids.map((id) => {
@@ -56,6 +57,9 @@ beforeEach(async () => {
   process.env['HOME'] = home;
   originalCleoHome = process.env['CLEO_HOME'];
   process.env['CLEO_HOME'] = join(home, 'cleo-home');
+  // Set in CI: OpenCode's config would otherwise be the machine's, outside this home.
+  originalXdgConfig = process.env['XDG_CONFIG_HOME'];
+  delete process.env['XDG_CONFIG_HOME'];
   resetRegistry();
   for (const dir of ['.claude', '.codex', join('.pi', 'agent')]) {
     await mkdir(join(home, dir), { recursive: true });
@@ -67,6 +71,7 @@ afterEach(async () => {
   else process.env['HOME'] = originalHome;
   if (originalCleoHome === undefined) delete process.env['CLEO_HOME'];
   else process.env['CLEO_HOME'] = originalCleoHome;
+  if (originalXdgConfig !== undefined) process.env['XDG_CONFIG_HOME'] = originalXdgConfig;
   resetRegistry();
   await rm(home, { recursive: true, force: true });
 });

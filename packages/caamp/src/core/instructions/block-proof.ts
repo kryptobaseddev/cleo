@@ -111,8 +111,9 @@ function sections(text: string): string[] {
   return out
     .map((lines) => {
       const from = lines.findIndex((line) => line.trim() !== '');
-      const to = lines.findLastIndex((line) => line.trim() !== '');
-      return from === -1 ? '' : lines.slice(from, to + 1).join('\n');
+      let to = lines.length;
+      while (to > 0 && lines[to - 1]?.trim() === '') to--;
+      return from === -1 ? '' : lines.slice(from, to).join('\n');
     })
     .filter((section) => section !== '');
 }
