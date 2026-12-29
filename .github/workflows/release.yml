@@ -848,12 +848,17 @@ jobs:
         run: |
           git fetch --quiet --unshallow origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
             || git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
+          git fetch --quiet --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+          # The run publishes the commit it checked out: a dispatch without --ref has main's newest.
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "v${VERSION}^{commit}")" ]]; then
+            echo "::error::this run has $(git rev-parse HEAD), not the commit of v${VERSION}; dispatch it with --ref v${VERSION}"
+            exit 1
+          fi
           if [[ "$DIST_TAG" == "candidate" ]]; then
             git rev-list --first-parent origin/main | grep -cxF "$(git rev-parse HEAD)" > /dev/null \
               || { echo "::error::v${VERSION} is not on a first-parent commit of main"; exit 1; }
             exit 0
           fi
-          git fetch --quiet --force origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
           node packages/cleo/dist/cli/index.js release verify-tag "${VERSION}"
 
       - name: Measure CLI package before adding native clients

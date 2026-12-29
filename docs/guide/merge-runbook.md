@@ -366,6 +366,7 @@ that commit then skips steps 1 to 3 like after a canary. The candidate says noth
 CI: the stable run still refuses a commit whose CI on main is not green. Release runs go
 one at a time, so a stable tag pushed while the candidate runs waits for it. After a
 failed candidate, re-run its failed jobs or go on: without a receipt the stable run does the full round.
+Never move a candidate tag to another commit; take the next number. A moved tag counts as no proof.
 
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs

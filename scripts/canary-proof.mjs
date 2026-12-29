@@ -59,18 +59,21 @@ function gh(args) {
  */
 export function provenCanary(sha, run = gh, log = console.error) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`);
-  const { workflow_runs: runs } = JSON.parse(
-    run([
-      'api',
-      `repos/{owner}/{repo}/actions/workflows/release.yml/runs?head_sha=${sha}&per_page=100`,
-    ]),
-  );
-  for (const r of runs) {
+  const runsWhere = (query) =>
+    JSON.parse(
+      run(['api', `repos/{owner}/{repo}/actions/workflows/release.yml/runs?${query}&per_page=100`]),
+    ).workflow_runs;
+  for (const r of runsWhere(`head_sha=${sha}`)) {
     // Such a run is started from its tag, so the branch field names the version.
     const version = PROOF_TAG.exec(r.head_branch ?? '')?.[1];
     if (!version || r.head_sha !== sha) continue;
     if (r.conclusion !== 'success') {
       log(`${version}: run ${r.id} is ${r.conclusion ?? r.status}`);
+      continue;
+    }
+    // Publishing skips a version npm already has, so after a moved tag the soak tested the other commit.
+    if (runsWhere(`branch=v${version}`).some((other) => other.head_sha !== sha)) {
+      log(`${version}: its tag was moved from another commit`);
       continue;
     }
     const dir = mkdtempSync(join(tmpdir(), 'canary-proof-'));

@@ -432,7 +432,13 @@ describe('a candidate of a main commit, beside its CI (T16253)', () => {
     expect(verify.env.DIST_TAG).toBe(`\${{ needs.build-verify.outputs.dist_tag }}`);
     expect(run('candidate')).toBe(0);
     expect(run('latest')).toBe(6);
+    // The checked-out commit is not the tagged one: refused before any other check.
+    git('checkout', '-q', '--detach', 'main~1');
+    expect(run('candidate')).toBe(1);
+    expect(run('latest')).toBe(1);
+    // Tagged and checked out, but not on main's first-parent line.
     git('checkout', '-q', '--detach', side);
+    git('tag', '-f', `v${VERSION}`, side);
     expect(run('candidate')).toBe(1);
   });
 });

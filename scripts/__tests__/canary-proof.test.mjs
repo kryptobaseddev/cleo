@@ -15,7 +15,12 @@ const REPORT = { version: V, ok: true, checks: [{ name: 'install', ok: true }] }
 
 /** `gh` with these runs and, per run id, this soak report. */
 const gh = (runs, reports) => (args) => {
-  if (args[0] === 'api') return JSON.stringify({ workflow_runs: runs });
+  if (args[0] === 'api') {
+    const branch = /[?&]branch=([^&]+)/.exec(args[1])?.[1];
+    return JSON.stringify({
+      workflow_runs: runs.filter((r) => !branch || r.head_branch === branch),
+    });
+  }
   const report = reports[args[2]];
   if (!report) throw new Error('no artifact matches');
   expect(args[4]).toBe(
@@ -37,6 +42,11 @@ describe('provenCanary (T16253)', () => {
     expect(proof([run], { 7: { ...REPORT, version } })).toEqual({ version, runId: 7 });
     expect(proof([{ ...run, conclusion: null }], { 7: { ...REPORT, version } })).toBeNull();
     expect(proof([{ ...run, head_branch: 'v2026.12.26-rc.1' }])).toBeNull();
+  });
+
+  it('refuses a version whose tag was moved here from another commit', () => {
+    const before = { ...RUN, id: 6, head_sha: 'b'.repeat(40), conclusion: 'failure' };
+    expect(proof([RUN, before])).toBeNull();
   });
 
   it('passes over an unproven canary to an older proven one', () => {
