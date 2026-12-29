@@ -576,6 +576,29 @@ describe('restoreStoreSnapshot (T13240)', () => {
     await restore({ backupId: kept.backupId });
     expect(taskIds(live)).toEqual(['T001', 'T003']);
     expect(keptBytes(kept.backupId)).toEqual(before);
+
+    // When its WAL cannot be folded in, the newest commit would be lost: refused.
+    await restore({ snapshot: snap });
+    const liveBefore = liveBytes();
+    const open = openDb.openCleoDbSnapshot;
+    const failingFold = vi
+      .spyOn(openDb, 'openCleoDbSnapshot')
+      .mockImplementation((path, options) => {
+        if (options?.readOnly === false) throw new Error('disk I/O error');
+        return open(path, options);
+      });
+    try {
+      for (const dryRun of [true, false]) {
+        await expect(restore({ backupId: kept.backupId, dryRun })).rejects.toThrow(
+          /E_RESTORE_SNAPSHOT_INCOMPLETE.*disk I\/O error/,
+        );
+      }
+    } finally {
+      failingFold.mockRestore();
+    }
+    expect(liveBytes()).toEqual(liveBefore);
+    expect(keptBytes(kept.backupId)).toEqual(before);
+    expect(staged()).toEqual([]);
   });
 
   describe('between the keep and the swap (T16479)', () => {

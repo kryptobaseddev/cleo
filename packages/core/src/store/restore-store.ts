@@ -222,15 +222,20 @@ function resolveSource(opts: StoreRestoreOptions, cleoDir: string): StoreRestore
   return { kind: 'snapshot', path: real, backupId: null };
 }
 
-/** Refuse a snapshot whose own WAL holds commits the file lacks. */
+/** The WAL or rollback journal beside `file` that has content, if any: only the main file is ever placed. */
+function pendingSidecar(file: string): string | undefined {
+  return [`${file}-wal`, `${file}-journal`].find((p) => existsSync(p) && statSync(p).size > 0);
+}
+
+/** Refuse a snapshot whose own WAL or rollback journal holds what the file lacks. */
 function assertSelfContained(source: string): void {
-  const wal = `${source}-wal`;
-  if (existsSync(wal) && statSync(wal).size > 0) {
-    // @sync-invariant none:input-shape a snapshot with a live WAL is incomplete
+  const pending = pendingSidecar(source);
+  if (pending !== undefined) {
+    // @sync-invariant none:input-shape a snapshot with a live WAL or journal is incomplete
     throw restoreError(
       ExitCode.VALIDATION_ERROR,
       'E_RESTORE_SNAPSHOT_INCOMPLETE',
-      `${source} has a non-empty ${basename(wal)}: its newest commits are not in the file`,
+      `${source} has a non-empty ${basename(pending)}: the file alone is not complete`,
       'restore from a VACUUM INTO snapshot (cleo backup add), or checkpoint the copy first',
     );
   }
@@ -467,22 +472,36 @@ function keptCommits(kept: string): string[] {
 
 /**
  * Copy a restore source to the private file `to`. The commits that a kept store
- * has in its WAL are folded into this copy, never into the kept files.
+ * has in its WAL are folded into this copy, never into the kept files. Refuses
+ * when that fails: the swap places the main file only, and the commits left in
+ * a WAL beside it would be lost.
  */
 function stageSource(source: string, to: string): void {
   copyDurable(source, to);
   const commits = keptCommits(source);
   if (commits.length === 0) return;
   for (const suffix of commits) copyDurable(keptSidecar(source, suffix), to + suffix);
+  let failure: string | undefined;
   let db: DatabaseSync | undefined;
   try {
     db = openCleoDbSnapshot(to, { readOnly: false, applyPragmas: false }).db;
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  } catch {
-    // Too damaged to fold: the verification of this copy refuses it.
-  } finally {
+    db.close();
+    db = undefined;
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err);
     db?.close();
   }
+  // A checkpoint can also stop short without an error.
+  const pending = pendingSidecar(to);
+  if (failure === undefined && pending === undefined) return;
+  // @sync-invariant none:local-only the kept commits did not reach the private copy; nothing is replaced
+  throw restoreError(
+    ExitCode.FILE_ERROR,
+    'E_RESTORE_SNAPSHOT_INCOMPLETE',
+    `the commits in ${commits.map((s) => keptSidecar(source, s)).join(', ')} could not be folded into a copy of ${source}, so nothing was replaced: ${failure ?? `${basename(String(pending))} still has content`}`,
+    'check the free disk space and run the restore again; if the kept store itself is damaged, choose another backup with `cleo backup list`',
+  );
 }
 
 /** Verify a restore source on a dry run; a kept store with a WAL is folded in a scratch copy. */
