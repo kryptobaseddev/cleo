@@ -411,7 +411,7 @@ export function ambiguousDirection(
     }),
     ...(readOnly &&
       lead && {
-        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead, which gives it the exact confirmation command.`,
+        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead to review the evidence.`,
       }),
   };
 }
@@ -747,9 +747,9 @@ export async function readLeadHandoff(
     const refused = engineError<ResumeLeadCheckpoint>('E_VALIDATION', conflict, {
       details: 'context-only',
       fix:
-        (checked.success && checked.older
-          ? 'Read the root notes, then save a new checkpoint. '
-          : '') + targetFix('kind' in saved ? undefined : saved.prNumber),
+        checked.success && checked.older
+          ? 'Read the root notes and verify the current target before saving a new checkpoint.'
+          : targetFix('kind' in saved ? undefined : saved.prNumber),
     });
     if (!ambiguous) return { ...refused, older: checked.success && checked.older };
     return {
