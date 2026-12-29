@@ -2386,11 +2386,11 @@ async function continuesAsLead(
   const { held, incumbent } = await observeLeadSeat(root, projectId);
   if (!held || !('head' in incumbent) || !incumbent.head) return false;
   const { epoch, head } = incumbent;
-  const accessor = await (await import('./data-accessor.js')).getTaskAccessor(root);
+  const tasks = await (await import('./data-accessor.js')).getTaskAccessor(root);
   const { resumeAsHolder } = await import('../sessions/role-guard.js');
   // In the transaction that records the caller: a refusal there leaves no row behind.
   const audit = async () =>
-    accessor.appendLog({
+    tasks.appendLog({
       action: 'session_lead_seat_resumed',
       taskId: 'system',
       actor: session.id,
@@ -2403,7 +2403,7 @@ async function continuesAsLead(
         conversation: keys.find((k) => k.kind === 'provider')?.key,
       },
     });
-  await resumeAsHolder(root, accessor, session.id, audit, true);
+  await resumeAsHolder(root, tasks, session.id, audit, true);
   return true;
 }
 
