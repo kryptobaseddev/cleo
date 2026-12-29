@@ -25,8 +25,8 @@ let base: string;
 let root: string;
 let other: string;
 
-async function project(name: string, taskId: string): Promise<string> {
-  const dir = join(base, name);
+async function project(id: string, taskId: string, name = id): Promise<string> {
+  const dir = join(base, id);
   await mkdir(join(dir, '.cleo'), { recursive: true });
   await writeFile(join(dir, 'package.json'), '{}');
   await writeFile(
@@ -35,9 +35,9 @@ async function project(name: string, taskId: string): Promise<string> {
   );
   await writeFile(
     join(dir, '.cleo', 'project.json'),
-    formatProjectManifest({ schemaVersion: 1, id: name, name }),
+    formatProjectManifest({ schemaVersion: 1, id, name }),
   );
-  await writeFile(join(dir, '.cleo', 'project-info.json'), JSON.stringify({ projectId: name }));
+  await writeFile(join(dir, '.cleo', 'project-info.json'), JSON.stringify({ projectId: id }));
   await (await getTaskAccessor(dir)).upsertSingleTask({
     id: taskId,
     title: `Work ${taskId}`,
@@ -173,6 +173,19 @@ describe('saveState', () => {
     // The part does not take the place of what the agent saves there itself.
     const own = await saveState({ project: other, agent: 'lead', text: 'own' });
     expect(own.replaced).toBeUndefined();
+  });
+
+  it('keeps the parts of two projects with one display name apart', async () => {
+    const twin = await project('three', 'T3', 'one');
+    const save = (from: string, text: string) =>
+      saveState({ project: from, agent: 'lead', text, parts: [{ project: other, text }] });
+    const [first, second] = [await save(root, 'of one'), await save(twin, 'of its twin')];
+    expect(second.project).toBe(first.project);
+    await save(root, 'of one, later');
+    expect((await listSavedStates(other)).map((state) => state.text)).toEqual([
+      'of one, later',
+      'of its twin',
+    ]);
   });
 
   it('writes no part into the pinned project when the environment names one', async () => {

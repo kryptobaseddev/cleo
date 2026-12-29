@@ -26,7 +26,12 @@ import { containsSecret, redactWrittenText } from '@cleocode/utils';
 import { and, desc, eq, inArray, isNotNull, like, notInArray } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
-import { getProjectDisplayName, getProjectRoot, projectRootAbove } from '../project-scope.js';
+import {
+  computeStableProjectHash,
+  getProjectDisplayName,
+  getProjectRoot,
+  projectRootAbove,
+} from '../project-scope.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { bindTasksDomain, getDb } from '../store/sqlite.js';
 import * as schema from '../store/tasks-schema.js';
@@ -318,6 +323,7 @@ async function otherRoot(project: string): Promise<string> {
 /** Store one part in its own project. What cannot go there is kept whole in the main save. */
 async function writePart(
   part: { project: string; text: string; task?: string },
+  /** Identity of the saving project. Two projects may share a display name. */
   from: string,
   entry: Entry,
 ): Promise<SavedStatePart> {
@@ -380,7 +386,8 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
   };
   const placed: SavedStatePart[] = [];
   const project = getProjectDisplayName(root);
-  for (const part of parts) placed.push(await writePart(part, project, entry));
+  const from = readDeclaredProjectIdentity(root)?.projectId ?? computeStableProjectHash(root);
+  for (const part of parts) placed.push(await writePart(part, from, entry));
   const { unknown, replaced, ...written } = await writeState(root, { ...entry, parts: placed });
   return {
     ...written,
