@@ -823,7 +823,7 @@ export interface CloudStatusSyncStream {
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
   readonly flags: CloudSyncFlags;
-  /** Captured changes not yet sealed into ops (`_sync_capture` live rows). */
+  /** Changes made here and not yet sealed into ops; captures of applied changes do not count (T16346). */
   readonly unsealedOps: number;
   /** When the oldest unsealed change was captured (epoch ms), or `null`. */
   readonly oldestUnsealedAtMs: number | null;

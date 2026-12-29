@@ -486,7 +486,7 @@ export async function readStoreSyncStream(
   const [
     { killSwitchVar, readSyncFlags },
     { hasTable },
-    { sealBacklog },
+    { localBacklog },
     { suspectTables },
     { holdsReport },
     { undoBudget },
@@ -496,7 +496,7 @@ export async function readStoreSyncStream(
   ] = await Promise.all([
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
-    import('../store/sync/seal-backlog.js'),
+    import('../store/sync/apply-intent.js'),
     import('../store/sync/structural.js'),
     import('../store/sync/held.js'),
     import('../store/sync/sequencing.js'),
@@ -506,7 +506,7 @@ export async function readStoreSyncStream(
   ]);
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
-  const backlog = sealBacklog(db);
+  const backlog = localBacklog(db);
   const replica = activeReplica(db, scope)?.replicaId ?? null;
   let lastSealedSeq: number | null = null;
   if (hasTable(db, '_sync_txn')) {
