@@ -3,7 +3,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { execGitSync, prependPathEntry, withQueryCache } from '@cleocode/paths';
+import { execGitSync, execQuerySync, prependPathEntry, withQueryCache } from '@cleocode/paths';
 import { getGitRoot } from '@cleocode/worktree';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { collectCheckoutEvidence, projectPathFingerprint } from '../../nexus/identity.js';
@@ -185,6 +185,31 @@ it('invalidates negative answers on a git write, and retries failed spawns', asy
     expect(queries()).toHaveLength(2);
   });
 });
+
+it.skipIf(process.platform === 'win32')(
+  'only: gh shares GitHub answers, reads git afresh and asks a failed question again (T16533)',
+  async () => {
+    const head = () => execGitSync(['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' });
+    const ask = () => execQuerySync('gh', ['repo', 'view'], { cwd: root, encoding: 'utf-8' });
+    vi.stubEnv('PATH', prependPathEntry(root, process.env['PATH']));
+    writeFileSync(join(root, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await withQueryCache(
+      async () => {
+        expect(ask).toThrow();
+        writeFileSync(join(root, 'gh'), '#!/bin/sh\necho ok\n');
+        const before = head();
+        vi.clearAllMocks();
+        expect(ask()).toBe('ok\n');
+        git('commit', '--allow-empty', '-qm', 'next');
+        execGitSync(['update-ref', 'refs/heads/other', 'HEAD'], { cwd: root });
+        expect(head()).not.toBe(before);
+        expect(await withQueryCache(async () => ask())).toBe('ok\n');
+        expect(queries().filter((q) => q === 'gh repo view')).toHaveLength(1);
+      },
+      { only: 'gh' },
+    );
+  },
+);
 
 it('shares in-flight tree fingerprints across nested plans', async () => {
   vi.clearAllMocks();
