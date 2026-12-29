@@ -170,7 +170,8 @@ jobs:
   report-changed-tests:
     name: Report on the commit
     needs: changed-tests
-    if: always() && needs.changed-tests.outputs.sha != ''
+    # Not after a cancelled run: that would queue for a machine to report nothing.
+    if: ${{ !cancelled() && needs.changed-tests.outputs.sha != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
