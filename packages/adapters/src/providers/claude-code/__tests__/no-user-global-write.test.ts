@@ -2,7 +2,7 @@
  * The Claude Code adapter never writes the user-global Claude config (T13227).
  *
  * `ClaudeCodeAdapter.initialize` (native hooks), the install provider (plugin
- * + PreCompact hook templates) and `dispose` (hook removal) all write the
+ * and commands) and `dispose` (hook removal) all write the
  * PROJECT's `.claude/` only. Every case runs in a sandbox: `HOME`,
  * `CLAUDE_HOME` and `CLAUDE_SETTINGS` point into a throwaway dir, and the
  * user-global dir there is snapshotted (bytes + mtime of every file) before
@@ -132,20 +132,16 @@ describe('Claude Code adapter never writes the user-global Claude config (T13227
     expect(result.success).toBe(true);
     const afterInstall = JSON.parse(readFileSync(local, 'utf-8')) as {
       enabledPlugins: Record<string, boolean>;
-      hooks: Record<string, unknown[]>;
     };
     expect(afterInstall.enabledPlugins['cleo@cleocode']).toBe(true);
-    expect(afterInstall.hooks.PreCompact).toHaveLength(1);
-    expect(existsSync(join(projectDir, '.claude', 'hooks', 'precompact-safestop.sh'))).toBe(true);
 
     await adapter.dispose();
 
     expect(snapshot(claudeHome)).toEqual(before);
     expect(readFileSync(join(claudeHome, 'settings.json'), 'utf-8')).toBe(USER_SETTINGS);
-    // The per-machine files are kept out of git.
+    // The per-machine file is kept out of git.
     const exclude = readFileSync(join(projectDir, '.git', 'info', 'exclude'), 'utf-8');
     expect(exclude).toContain('/.claude/settings.local.json');
-    expect(exclude).toContain('/.claude/hooks/precompact-safestop.sh');
   });
 
   it('a project that is the home directory is refused: nothing written, steps skipped', async () => {
@@ -161,7 +157,6 @@ describe('Claude Code adapter never writes the user-global Claude config (T13227
       /refusing to write .*the project is the home directory/,
     );
     expect(install.details?.plugin).toBe('skipped');
-    expect(install.details?.hookTemplates).toBe('skipped');
     // ~/CLAUDE.md is loaded into every session under $HOME (#1898 review MED).
     expect(install.details?.instructionFile).toBe('skipped');
     expect(existsSync(join(home, 'CLAUDE.md'))).toBe(false);
@@ -198,7 +193,6 @@ describe('Claude Code adapter never writes the user-global Claude config (T13227
 
     expect(snapshot(projectClaude)).toEqual(before);
     expect(install.details?.plugin).toBe('skipped');
-    expect(install.details?.hookTemplates).toBe('skipped');
   });
 
   it('the Claude dir itself as the project is refused, CLAUDE.md included', async () => {
@@ -231,7 +225,6 @@ describe('Claude Code adapter never writes the user-global Claude config (T13227
     expect(hooks.getSettingsError()).toMatch(/inside the user-global Claude config dir/);
     expect(install.details?.instructionFile).toBe('skipped');
     expect(install.details?.plugin).toBe('skipped');
-    expect(install.details?.hookTemplates).toBe('skipped');
     expect(install.details?.commands).toBe('skipped');
   });
 
