@@ -58,17 +58,23 @@ on:
         type: boolean
         required: false
         default: false
+      extra:
+        description: 'With commit: three more lines beside the usual three. Only while no joint run or release waits for a machine'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 # At most three runs of the changed-tests mode at once, so that they do not take
-# the machines from the joint run they should speed up (T16451). GitHub has no
+# the machines from the joint run they should speed up (T16451), and three more
+# with `extra`, which the lead's builder sets while the machines are free. GitHub has no
 # counting limit: the last digit of the run number picks one of three lines, and
 # `queue: max` keeps every waiting run instead of only the newest.
 concurrency:
   group: >-
-    repeat-run-${{ inputs.commit == '' && format('{0}-{1}', github.sha, inputs.test)
+    repeat-run-${{ inputs.extra && 'extra-' || '' }}${{ inputs.commit == '' && format('{0}-{1}', github.sha, inputs.test)
     || (endsWith(github.run_number, '0') || endsWith(github.run_number, '3') || endsWith(github.run_number, '6') || endsWith(github.run_number, '9')) && 'commit-1'
     || (endsWith(github.run_number, '1') || endsWith(github.run_number, '4') || endsWith(github.run_number, '7')) && 'commit-2'
     || 'commit-3' }}

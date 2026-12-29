@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.36.0
+version: 3.37.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.36.0
+  version: 3.37.0
   tier: core
   install: harness
   covers:
@@ -554,8 +554,10 @@ task to PR to release (spec: `cleo docs fetch pr-cadence`):
   the group's full run is the proof.
   Only a joint branch (`train/…`), which the lead's builder makes from green
   members, and a PR the lead names as an exception leave draft and get the full
-  run. Never mark another PR ready yourself. At most three entry checks run at
-  once; the others wait.
+  run. Never mark another PR ready yourself. A head that stands on another branch
+  names that branch's commit as `base`: with `main` its tests run too. At most
+  three entry checks run at once; the others wait. The lead's builder adds
+  `-f extra=true` for three more while no joint run or release waits for a machine.
 - **Batch at release time, not in PRs.** PRs merge one at a time on green
   `CI`; `cleo release cut` ships everything merged since the last tag.
 
