@@ -596,7 +596,7 @@ export const leadRecords = sqliteTable(
 /**
  * `tasks_saved_records` — what an agent saved about its present state (T16577). A row is never
  * updated: a newer revision of the same kind, agent and source names the one it `supersedes`.
- * Local only until readable sync is released.
+ * Personal: it syncs between the owner's devices, like sessions.
  */
 export const savedRecords = sqliteTable(
   'tasks_saved_records',
@@ -623,16 +623,18 @@ export const savedRecords = sqliteTable(
     partsJson: text('parts_json').notNull(),
     /** Harness, tool and path it came from (TEXT per JSON audit). */
     originJson: text('origin_json').notNull(),
-    /** Who may read it once it is shared: `owner`. */
+    /** Who may read it: `owner`. */
     visibility: text('visibility').notNull(),
     /** Project identity at write time. */
     projectId: text('project_id'),
-    /** Task it is mainly about. Soft: a deleted task must not change a saved record. */
-    taskId: text('task_id'),
+    /** Task it is mainly about. */
+    taskId: text('task_id').references(() => tasksTasks.id, { onDelete: 'set null' }),
     /** Session that wrote it. Soft: a save needs none. */
     sessionId: text('session_id'),
     /** ISO-8601 write instant. */
     createdAt: text('created_at').notNull(),
+    /** Natural row identity over id. */
+    uid: text('uid'),
   },
   (table) => [
     index('idx_tasks_saved_records_chain').on(
@@ -642,6 +644,8 @@ export const savedRecords = sqliteTable(
       table.revision,
     ),
     index('idx_tasks_saved_records_created_at').on(table.kind, table.createdAt),
+    index('idx_tasks_saved_records_task_id').on(table.taskId),
+    uniqueIndex('uq_tasks_saved_records_uid').on(table.uid),
   ],
 );
 

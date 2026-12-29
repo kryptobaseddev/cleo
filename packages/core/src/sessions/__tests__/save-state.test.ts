@@ -14,6 +14,7 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
+import { SYNC_CATALOG } from '../../store/sync/merge/sync-catalog.generated.js';
 import { classifyTable } from '../../store/table-classification.js';
 import { listSavedStates, readSavedState, savedStateLinks, saveState } from '../save-state.js';
 
@@ -85,8 +86,14 @@ describe('saveState', () => {
       links: { tasks: ['T1'], prs: [12], runs: [] },
       current: true,
     });
-    // Nothing of it leaves the device before readable sync is released.
-    expect(classifyTable('project', 'tasks_saved_records')).toMatchObject({ class: 'local-only' });
+    // It travels to the owner's devices only, in the personal stream once sync is readable.
+    expect(classifyTable('project', 'tasks_saved_records')).toMatchObject({
+      class: 'portable-personal',
+    });
+    expect(SYNC_CATALOG.project['tasks_saved_records']).toMatchObject({
+      sync: 'rows',
+      class: 'portable-personal',
+    });
   });
 
   it('replaces the last state of the same agent and source only, and keeps the history', async () => {
@@ -173,11 +180,14 @@ describe('saveState', () => {
     expect((await readSavedState(root, first.id))?.current).toBe(false);
   });
 
-  it('keeps the revisions of another kind apart, readable by id', async () => {
+  it('keeps the revisions of another kind apart', async () => {
     const state = await saveState({ project: root, agent: 'a', text: 'state' });
     const plan = await saveState({ project: root, agent: 'a', kind: 'plan', text: 'plan' });
     expect(plan).toMatchObject({ revision: 1 });
-    expect((await listSavedStates(root)).map((row) => row.id)).toEqual([state.id]);
+    expect((await listSavedStates(root)).map(({ id, kind }) => [id, kind])).toEqual([
+      [plan.id, 'plan'],
+      [state.id, 'state'],
+    ]);
     expect(await readSavedState(root, plan.id)).toMatchObject({ kind: 'plan', text: 'plan' });
   });
 
