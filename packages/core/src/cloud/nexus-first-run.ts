@@ -65,11 +65,11 @@ import { NexusVaultState } from './nexus-vault-state.js';
 
 /** The question a terminal is asked before linking and backing up. */
 export const NEXUS_FIRST_RUN_QUESTION =
-  'This project is not linked to Cleo Nexus. Link it and back it up now (encrypted)?';
+  'This project is not linked to Cleo Nexus. Its name and Git address (like github.com/owner/repo) are sent unencrypted, so your other computers can find it; the backup is encrypted. Link it and back it up now?';
 
 /** The question a terminal is asked before restoring a backup this copy never synced. */
 export const NEXUS_FIRST_RUN_RESTORE_QUESTION =
-  'Cleo Nexus holds a backup of this project from another device. Restore it here now?';
+  'Cleo Nexus holds a backup of this project from another device. Its name and Git address (like github.com/owner/repo) are sent unencrypted, so your other computers can find it. Restore it here now?';
 
 /** Warning code: linking the project failed. */
 export const W_NEXUS_FIRST_RUN_LINK = 'W_NEXUS_FIRST_RUN_LINK';
@@ -249,31 +249,29 @@ async function consented(
 /**
  * Whether Cleo Nexus holds a backup of the project that this copy never
  * synced: the project is registered with a head snapshot (E14, a `GET`), and
- * the vault state records no sync of its stream from this project root. Any
- * failure answers `false`, so the run falls back to link and back up.
+ * the vault state records no sync of its stream from this project root. A
+ * failure throws: "no backup" is only ever the server's answer, so a project
+ * that could not be looked up is never registered as new (T16373).
  *
  * @param query - API URL, project root and id, stores and test overrides.
  * @returns `true` when a restore, not a backup, is the right first step.
+ * @throws {NexusAccountError} When Cleo Nexus could not be asked.
  */
 export async function hasUnsyncedNexusBackup(query: NexusCloudBackupQuery): Promise<boolean> {
-  try {
-    const conn = await connectNexusCloud(query);
-    const detail = await conn.find(
-      `/v1/projects/${encodeURIComponent(query.projectId)}`,
-      nexusCloudProjectDetailSchema,
-    );
-    const stream = detail?.stream ?? null;
-    if (stream === null || stream.headCheckpointId === null) return false;
-    const synced = (query.vaultState ?? new NexusVaultState()).stream(
-      conn.apiUrl,
-      conn.device.userId,
-      stream.streamId,
-      path.resolve(query.projectRoot),
-    );
-    return !synced?.lastCheckpointId;
-  } catch {
-    return false;
-  }
+  const conn = await connectNexusCloud(query);
+  const detail = await conn.find(
+    `/v1/projects/${encodeURIComponent(query.projectId)}`,
+    nexusCloudProjectDetailSchema,
+  );
+  const stream = detail?.stream ?? null;
+  if (stream === null || stream.headCheckpointId === null) return false;
+  const synced = (query.vaultState ?? new NexusVaultState()).stream(
+    conn.apiUrl,
+    conn.device.userId,
+    stream.streamId,
+    path.resolve(query.projectRoot),
+  );
+  return !synced?.lastCheckpointId;
 }
 
 /** The link step's options from the vault options. */
@@ -443,11 +441,26 @@ async function offerInProject(
   project: { root: string; projectId: string; link: NexusProjectLink | null },
 ): Promise<NexusFirstRunResult> {
   const projectId = project.link?.remoteProjectId ?? project.projectId;
-  const restore = await (opts.cloudBackup ?? hasUnsyncedNexusBackup)({
-    ...vault,
-    projectRoot: project.root,
-    projectId,
-  });
+  let restore: boolean;
+  try {
+    restore = await (opts.cloudBackup ?? hasUnsyncedNexusBackup)({
+      ...vault,
+      projectRoot: project.root,
+      projectId,
+    });
+  } catch (err) {
+    return nexusFirstRunResult('link-failed', {
+      projectRoot: project.root,
+      link: project.link,
+      nextCommand: `cleo login nexus${nexusApiUrlFlag(vault.apiUrl)}`,
+      warnings: [
+        {
+          code: W_NEXUS_FIRST_RUN_LINK,
+          message: `nothing was linked or sent: Cleo Nexus could not say whether it already holds this project (${describeFailure(err)})`,
+        },
+      ],
+    });
+  }
   const question = restore ? NEXUS_FIRST_RUN_RESTORE_QUESTION : NEXUS_FIRST_RUN_QUESTION;
   // A restore replaces what this copy holds, so an empty answer means no (review LOW-3).
   if (await consented(opts, question, !restore)) {

@@ -170,6 +170,42 @@ export function normalizeRemoteUrl(url: string | null | undefined): string | nul
   return key.toLowerCase() || null;
 }
 
+/** Longest address Cleo Nexus stores (`RegisterProjectRequest.remoteUrl`). */
+const GIT_ADDRESS_MAX = 500;
+
+/**
+ * The address of a hosted repository as `host/owner/repo`, the only form that is sent to Cleo
+ * Nexus (T16373). Stricter than {@link normalizeRemoteUrl}, which compares addresses on this
+ * machine: user, password, port, query and fragment are dropped, and anything that is not a full
+ * host name with exactly an owner and a repository (a local path, `file://`, an ssh alias, a
+ * server directory) answers `null`, so no path leaves the machine.
+ *
+ * shortcut: nested groups (`host/group/sub/repo`) answer `null`, allow them when a server path can
+ * be told from a group.
+ *
+ * @param url - Raw `git remote get-url` output.
+ * @returns The lowercase `host/owner/repo`, or `null`.
+ *
+ * @example
+ * ```ts
+ * sharedGitAddress('https://me:token@github.com:443/o/r.git?x=1'); // 'github.com/o/r'
+ * ```
+ * @task T16373
+ */
+export function sharedGitAddress(url: string | null | undefined): string | null {
+  const raw = (url ?? '').trim();
+  const match =
+    /^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\/(?:[^/?#]*@)?([^/?#:@]+)(?::\d*)?\/([^?#]+)/i.exec(
+      raw,
+    ) ?? /^(?:[^@/\s]+@)?([^/:@\s]+):(?!\/)([^?#]+)/.exec(raw);
+  const host = match?.[1] ?? '';
+  const path = (match?.[2] ?? '').replace(/\/+$/, '').replace(/\.git$/i, '');
+  if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(host)) return null;
+  if (!/^[\w-][\w.-]*\/[\w.-]*[\w-][\w.-]*$/.test(path)) return null;
+  const address = `${host}/${path}`.toLowerCase();
+  return address.length > GIT_ADDRESS_MAX ? null : address;
+}
+
 /**
  * Git facts about a checkout, recorded on its location for DISPLAY (T12470).
  * Never proof: a clone shares both, a bare `git init` can add any remote, and

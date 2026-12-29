@@ -5182,6 +5182,9 @@ describe('guided first run against the fake server (T13102)', () => {
     expect(
       await on(b, () => hasUnsyncedNexusBackup({ ...query(b), projectId: OTHER_PROJECT })),
     ).toBe(false);
+    // No answer is not "no backup" (T16373).
+    const down: FetchLike = async () => new Response('', { status: 503 });
+    await failure(on(b, () => hasUnsyncedNexusBackup({ ...query(b), fetch: down })));
   });
 
   it('a fresh clone on a new machine: --yes restores the backup there and links it, pushing nothing', async () => {

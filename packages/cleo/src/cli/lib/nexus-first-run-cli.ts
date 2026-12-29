@@ -41,7 +41,7 @@ type Args = Readonly<Record<string, unknown>>;
 
 /** Progress lines (stderr) for the steps that take a while. */
 const STEP_LINES = {
-  link: 'Linking this project to Cleo Nexus...',
+  link: 'Linking this project to Cleo Nexus (sends its name and Git address, like github.com/owner/repo)...',
   backup: 'Backing it up (encrypted)...',
   restore: 'Restoring its backup from Cleo Nexus...',
   projects: 'Looking up your Cleo Nexus projects...',
