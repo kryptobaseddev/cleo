@@ -11,7 +11,10 @@
 import { existsSync, lstatSync } from 'node:fs';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import type { MemoryBackendSetting } from '@cleocode/contracts/memory/backend.js';
+import type {
+  MemoryBackendName,
+  MemoryBackendSetting,
+} from '@cleocode/contracts/memory/backend.js';
 import { DEFAULT_ORCA_AGENTS } from '@cleocode/contracts/orca-execution.js';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './config/legacy-keys.js';
@@ -414,6 +417,22 @@ export async function getRawConfig(cwd?: string): Promise<Record<string, unknown
   return readJson<Record<string, unknown>>(getConfigPath(cwd));
 }
 
+/** Whether a value is one `brain.backend` accepts. */
+function isMemoryBackendName(value: unknown): value is MemoryBackendName {
+  return value === 'sqlite' || value === 'akb';
+}
+
+/**
+ * The value in effect for a key that no config file sets and {@link DEFAULTS}
+ * leaves out, so that `cleo config get` can show it (T16481).
+ *
+ * @param key - Dot-separated config key.
+ * @returns The value, or `undefined` when unset means there is none.
+ */
+export function unsetConfigValueInEffect(key: string): unknown {
+  return key === 'brain.backend' ? 'sqlite' : undefined;
+}
+
 /** Whether a path names anything at all, a link to nowhere included. */
 function isPathTaken(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
@@ -468,7 +487,7 @@ export async function readMemoryBackendSetting(projectRoot: string): Promise<Mem
           : null;
     }
     if (value === undefined) continue;
-    if (value === 'sqlite' || value === 'akb') return { backend: value };
+    if (isMemoryBackendName(value)) return { backend: value };
     return {
       backend: 'sqlite',
       problem: `brain.backend in the ${scope} config is neither "sqlite" nor "akb", so it counts as "sqlite".`,
@@ -647,6 +666,20 @@ export async function setConfigValue(
   const parsedValue = parseConfigValue(value);
 
   setNestedValue(config, targetKey, parsedValue);
+  // T16481: a write of the whole `brain` object counts too; a bad value already
+  // in the file does not block other keys.
+  const backend = getNestedValue(config, 'brain.backend');
+  if (
+    /^brain(\.backend(\..*)?)?$/.test(targetKey) &&
+    backend !== undefined &&
+    !isMemoryBackendName(backend)
+  ) {
+    // @sync-invariant none:input-shape an unknown backend is refused before config.json is saved
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      'brain.backend must be "sqlite" or "akb"; the value was not saved.',
+    );
+  }
 
   await saveJson(configPath, config, { mode });
 

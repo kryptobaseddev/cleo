@@ -672,8 +672,9 @@ export function maybeEmitDescribe(
  * - --fields <list>  → field-filter middleware filters the JSON response
  * - --mvi <level>    → envelope verbosity passed to field-filter middleware
  *
- * On success: calls cliOutput(response.data, outputOpts)
- * On error: calls cliError(message, exitCode) + process.exit(exitCode)
+ * On success: calls cliOutput(response.data, outputOpts); a health report whose
+ * overall result is `error` also sets exit code 2 (T16481)
+ * On error: calls cliError(message, exitCode) + process.exit(the code it printed)
  *
  * @epic T4953
  * @task T4955
@@ -814,11 +815,22 @@ export async function dispatchFromCli(
       opts.responseMeta = response.meta;
     }
     cliOutput(response.data, opts);
+    // T16481: a health report whose overall result is an error is a failed check.
+    if (operation === 'health' && domain === 'admin' && !process.exitCode) {
+      const report: unknown = response.data;
+      if (
+        typeof report === 'object' &&
+        report !== null &&
+        'overall' in report &&
+        report.overall === 'error'
+      )
+        process.exitCode = 2;
+    }
   } else {
     // Derive exit code from the string error code when exitCode is not set
     const errorCode = response.error?.code ?? 'E_GENERAL';
     const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
-    cliError(
+    const printed = cliError(
       response.error?.message ?? 'Unknown error',
       exitCode,
       {
@@ -844,7 +856,8 @@ export async function dispatchFromCli(
     );
     // T13164: settle best-effort writes (tracked hooks, buffered telemetry)
     // before exiting; a bare process.exit killed them.
-    await settleThenExit(exitCode);
+    // The printed code wins: a damaged store is always reported as 3 (T16481).
+    await settleThenExit(printed ?? exitCode);
   }
 }
 
@@ -863,19 +876,19 @@ export function reportRawError(
 ): number {
   const errorCode = response.error?.code ?? opts.fallbackCode ?? 'E_GENERAL';
   const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
-  emitRawError(response, errorCode, exitCode, opts.operation);
-  process.exitCode = exitCode;
-  return exitCode;
+  const printed = emitRawError(response, errorCode, exitCode, opts.operation);
+  process.exitCode = printed;
+  return printed;
 }
 
-/** The shared error envelope for a failed dispatchRaw() response. */
+/** The shared error envelope for a failed dispatchRaw() response. Returns the code to exit with. */
 function emitRawError(
   response: DispatchResponse,
   errorCode: string,
   exitCode: number,
   operation: string,
-): void {
-  cliError(
+): number {
+  const printed = cliError(
     response.error?.message ?? 'Unknown error',
     exitCode,
     {
@@ -897,6 +910,7 @@ function emitRawError(
         : {}),
     },
   );
+  return printed ?? exitCode;
 }
 
 /**
@@ -912,8 +926,7 @@ export function handleRawError(
   if (response.success) return;
   const errorCode = response.error?.code ?? 'E_GENERAL';
   const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
-  emitRawError(response, errorCode, exitCode, _opts.operation);
-  process.exit(exitCode);
+  process.exit(emitRawError(response, errorCode, exitCode, _opts.operation));
 }
 
 /**

@@ -119,7 +119,8 @@ export const SMOKE_STEPS = Object.freeze([
   },
   { argv: ['memory', 'find', 'release'] },
   { argv: ['nexus', 'status'] },
-  { argv: ['doctor'] },
+  // 2 is doctor's verdict on the copied store (T16481), not a failed command.
+  { argv: ['doctor'], okExits: [0, 2] },
   // The copy holds other agents' active sessions, hence --agent; the session
   // id it prints binds every later call (CLEO_SESSION_ID).
   {
