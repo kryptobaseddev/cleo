@@ -285,6 +285,38 @@ describe('pre-adoption Docs history (T16420)', () => {
     },
   );
 
+  it('reports lost and corrupt history but restores the database and valid bodies', async () => {
+    seedHistory();
+    const body = seedDocs('still readable');
+    const id = await backupAt(1);
+    wipeKeepingBackups();
+    rmSync(join(pool, sha(audit)));
+    writeFileSync(join(pool, sha(versions)), 'corrupted');
+    const plan = await restoreStoreSnapshot({
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+      backupId: id,
+      dryRun: true,
+    });
+    expect(plan).toMatchObject({ restored: false, partial: true });
+    expect(plan.warnings).toContainEqual(expect.stringContaining('audit/docs-audit.jsonl'));
+    expect(plan.warnings).toContainEqual(expect.stringContaining('audit/docs-versioning.jsonl'));
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(false);
+
+    const result = await restoreId(id);
+    expect(result).toMatchObject({ restored: true, partial: true, docsBytes: { complete: false } });
+    expect(result.docsBytes?.failed).toEqual([
+      'audit/docs-audit.jsonl: missing from the backup pool',
+      'audit/docs-versioning.jsonl: sha256 mismatch',
+    ]);
+    expect(result.warnings).toHaveLength(2);
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(true);
+    expect(dbValues('blobs/manifest.db')).toEqual(['manifest:still readable']);
+    expect(readFileSync(join(cleoDir, 'blobs', 'blobs', body), 'utf8')).toBe('still readable');
+    expect(existsSync(join(env.tempDir, DOCS_AUDIT_FILE))).toBe(false);
+    expect(existsSync(join(env.tempDir, DOCS_VERSIONING_AUDIT_FILE))).toBe(false);
+  });
+
   it('keeps newer local history and refuses a damaged log or a forged secret target', () => {
     seedHistory();
     const id = 'history';
