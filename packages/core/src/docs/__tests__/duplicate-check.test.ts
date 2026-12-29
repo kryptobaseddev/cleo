@@ -46,6 +46,22 @@ const existing: DuplicateCandidate[] = [
 ];
 
 describe('findDuplicateDoc', () => {
+  it('bounds word comparison to 1 MiB and excludes NUL bytes but always checks the full digest', () => {
+    const candidate = {
+      slug: 'original',
+      kind: 'guide',
+      title: 'original',
+      sha256: 'a'.repeat(64),
+      content: words('term', 80),
+    };
+    for (const content of [candidate.content.repeat(1800), candidate.content + '\0']) {
+      const proposed = { kind: 'guide', content };
+      expect(findDuplicateDoc(proposed, [candidate])).toBeNull();
+      expect(findDuplicateDoc({ ...proposed, sha256: candidate.sha256 }, [candidate])?.rule).toBe(
+        'exact',
+      );
+    }
+  });
   it('flags the same bytes under another slug as an exact duplicate', () => {
     expect(
       findDuplicateDoc({ slug: 'other', kind: 'note', sha256: 'a'.repeat(64) }, existing),

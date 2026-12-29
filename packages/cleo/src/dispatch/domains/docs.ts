@@ -1135,6 +1135,36 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       );
     }
 
+    const { MAX_DOC_UPLOAD_BYTES, MAX_DOC_TEXT_BYTES, readDocUpload, isDocText } = await import(
+      '@cleocode/core/store/blob-keep'
+    );
+    let source: Buffer | number | undefined;
+    if (filePath) {
+      try {
+        source = await readDocUpload(resolve(filePath));
+      } catch {
+        return lafsError(
+          'E_FILE_ERROR', // @sync-invariant none:input-shape upload is unreadable or changed while being read
+          `Cannot read file: ${resolve(filePath)}`,
+          'add',
+          'Check that the document is a stable, readable regular file and retry.',
+        );
+      }
+    } else if (hasContent) {
+      const size = Buffer.byteLength(inlineContent);
+      source = size > MAX_DOC_UPLOAD_BYTES ? size : Buffer.from(inlineContent);
+    }
+    if (typeof source === 'number') {
+      return lafsError(
+        'E_DOC_TOO_LARGE', // @sync-invariant none:input-shape reject oversize input before reserving a slug or writing a row
+        `Document is ${source} bytes. The local upload limit is ${MAX_DOC_UPLOAD_BYTES} bytes.`,
+        'add',
+        'Split the input into smaller documents and link them from an index.',
+        { sizeBytes: source, limitBytes: MAX_DOC_UPLOAD_BYTES },
+      );
+    }
+    const bytes = source;
+    const textSource = bytes && isDocText(bytes);
     const { captureDocumentProjection, projectDocumentAttachment } = await import(
       '@cleocode/core/docs/projection'
     );
@@ -1239,19 +1269,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           // sourced-observation work is prepared only after its accepted attachment,
           // using the same captured projection service as the other add branches.
           if (type === 'changeset') {
-            if (!filePath) {
+            if (!filePath || !bytes) {
               return lafsError(
                 'E_INVALID_INPUT',
                 'changeset writes require a --file path (URL attachments are not supported for changesets)',
                 'add',
               );
-            }
-            const absPath = resolve(filePath);
-            let bytes: Buffer;
-            try {
-              bytes = await readFile(absPath);
-            } catch {
-              return lafsError('E_FILE_ERROR', `Cannot read file: ${absPath}`, 'add');
             }
             const { parseChangesetFrontmatter } = await import(
               '@cleocode/core/changesets/parse-frontmatter'
@@ -1505,13 +1528,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 'add',
               );
             }
-            const bytes =
-              typeof inlineContent === 'string'
-                ? Buffer.from(inlineContent, 'utf-8')
-                : filePath
-                  ? await readFile(resolve(String(filePath))).catch(() => null)
-                  : null;
-            const text = bytes?.toString('utf-8');
+            const text =
+              type !== undefined && bytes && textSource && bytes.length <= MAX_DOC_TEXT_BYTES
+                ? bytes.toString('utf-8')
+                : undefined;
             const title =
               (typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle : null) ??
               (text ? dup.markdownTitle(text) : null);
@@ -1520,19 +1540,13 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             const match =
               type === undefined
                 ? null
-                : dup.findDuplicateDoc(
-                    {
-                      ...(slug !== undefined ? { slug } : {}),
-                      ...(type !== undefined ? { kind: type } : {}),
-                      ...(title !== null ? { title } : {}),
-                      ...(text !== undefined ? { content: text } : {}),
-                      ...(bytes
-                        ? { sha256: createHash('sha256').update(bytes).digest('hex') }
-                        : {}),
-                    },
-                    await dup.loadDuplicateCandidates(projectRoot, { kind: type }),
-                    await dup.readDuplicateThresholds(projectRoot),
-                  );
+                : await dup.findProjectDuplicate(projectRoot, {
+                    ...(slug !== undefined ? { slug } : {}),
+                    ...(type !== undefined ? { kind: type } : {}),
+                    ...(title !== null ? { title } : {}),
+                    ...(text !== undefined ? { content: text } : {}),
+                    ...(bytes ? { sha256: createHash('sha256').update(bytes).digest('hex') } : {}),
+                  });
             if (match && reason === undefined) {
               if (adrNumber !== undefined && slug !== undefined) releaseReservedSlug(slug);
               const { message, fix } = dup.describeDuplicate(match);
@@ -1610,15 +1624,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           const ownerType = inferOwnerType(ownerId);
           const store = createAttachmentStore();
 
-          if (filePath) {
+          if (filePath && bytes) {
             // Local file attachment
             const absPath = resolve(filePath);
-            let bytes: Buffer;
-            try {
-              bytes = await readFile(absPath);
-            } catch {
-              return lafsError('E_FILE_ERROR', `Cannot read file: ${absPath}`, 'add');
-            }
 
             // T10160 — body schema validation per DocKind.
             //
@@ -1634,7 +1642,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             // so a kind declared in `.cleo/docs-config.json` with
             // `requiredSections` participates in the same validator.
             if (type !== undefined) {
-              const bodyText = bytes.toString('utf-8');
+              const bodyText = textSource ? bytes : '';
               let registry: DocKindRegistry | undefined;
               try {
                 registry = DocKindRegistry.load(projectRoot);
@@ -1669,7 +1677,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             }
 
             const { docsUpdateMimeFromPath } = await import('@cleocode/core/docs/docs-update');
-            const mime = docsUpdateMimeFromPath(absPath);
+            const { isScannableTextMime } = await import('@cleocode/core/docs/derive-links');
+            const declared = docsUpdateMimeFromPath(absPath);
+            const mime =
+              !textSource && isScannableTextMime(declared) ? 'application/octet-stream' : declared;
             const attachment: Omit<LocalFileAttachment, 'sha256'> = {
               kind: 'local-file',
               path: absPath,
@@ -1737,7 +1748,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
               const blobMirror = createAttachmentBlobStore(projectRoot);
               const mirrorResult = await blobMirror.put(ownerId, {
                 name: absPath.split(/[\\/]/).pop() ?? meta.sha256.slice(0, 12),
-                data: new Uint8Array(bytes),
+                data: bytes,
                 contentType: mime,
               });
               backend = mirrorResult.backend;
@@ -1797,9 +1808,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           // addressed `blob` attachment so it flows through the EXACT same write
           // surface as a file-sourced add: tasks.db row (slug/refcount/lifecycle),
           // manifest.db mirror, graph node, memory observation, and audit trail.
-          if (hasContent) {
-            const bytes = Buffer.from(inlineContent, 'utf-8');
-
+          if (hasContent && bytes) {
             // T10160 — body schema validation per DocKind (mirrors the file branch;
             // there are real bytes to scan here, unlike URL attachments).
             if (type !== undefined) {
@@ -1886,7 +1895,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
               const blobMirror = createAttachmentBlobStore(projectRoot);
               const mirrorResult = await blobMirror.put(ownerId, {
                 name: blobName,
-                data: new Uint8Array(bytes),
+                data: bytes,
                 contentType: mime,
               });
               backend = mirrorResult.backend;

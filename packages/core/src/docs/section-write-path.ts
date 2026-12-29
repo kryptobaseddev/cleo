@@ -345,7 +345,7 @@ export interface ProjectDocCreateInput {
   readonly authorAgentId: string;
   /** The stored bytes. */
   readonly bytes: Buffer;
-  /** The bytes as text, or `null` for a binary body. */
+  /** Editable text, or `null` for whole-file revisions such as binaries and large Pages. */
   readonly text: string | null;
   /** Optional change summary for the first version. */
   readonly changeSummary?: string;
@@ -358,7 +358,7 @@ export interface ProjectDocCreateInput {
  *
  * A text body goes through {@link projectDocUpdateThroughSections} as a root
  * version (the same projection every update uses, so section state exists for
- * the next edit). A binary body has no sections: the identity, a root version
+ * the next edit). Large and binary bodies have no sections: the identity, a root version
  * addressing its bytes, and the head are written directly, in one
  * transaction. The identity is adopted from the doc's registry row
  * (`ensureConduitDoc`), so two devices converge on one uid (T13586).
@@ -389,17 +389,19 @@ export async function projectDocCreate(
     });
     return { docUid: projected.docUid, headVersionUid: projected.head.head.headVersionUid };
   }
+  // Hash and stage large immutable content before locking out other project writes.
+  const blob = stageWholeBytes(projectRoot, input.bytes);
   return withConduitDocWriteTransaction(projectRoot, async () => {
     const { uid } = await ensureConduitDoc(projectRoot, {
       slug: input.slug,
       authorAgentId: input.authorAgentId,
       content: input.bytes,
     });
-    const version = await appendWholeVersion(projectRoot, {
+    const version = await appendConduitAttachmentVersion(projectRoot, {
       attachmentUid: uid,
       parentVersionUid: null,
       authorAgentId: input.authorAgentId,
-      bytes: input.bytes,
+      ...blob,
       changeType: 'create',
       changeSummary,
     });
@@ -425,16 +427,22 @@ async function appendWholeVersion(
   },
 ): Promise<ConduitAttachmentVersionRow> {
   const { bytes, ...version } = input;
-  const contentHash = createHash('sha256').update(bytes).digest('hex');
-  writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, bytes);
   return appendConduitAttachmentVersion(projectRoot, {
     ...version,
+    ...stageWholeBytes(projectRoot, bytes),
+  });
+}
+
+function stageWholeBytes(projectRoot: string, bytes: Buffer) {
+  const contentHash = createHash('sha256').update(bytes).digest('hex');
+  writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, bytes);
+  return {
     storageKey: `sha256:${contentHash}`,
     contentHash,
     originalSize: bytes.length,
     compressedSize: bytes.length,
     tokens: 0,
-  });
+  };
 }
 
 /**
