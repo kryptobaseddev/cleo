@@ -31,6 +31,9 @@ jobs:
       contents: read
       actions: read
     timeout-minutes: 25
+    env:
+      # Node's default limit on the Mac runner is 2 GB; tsc for playbooks reached it (T16386).
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
