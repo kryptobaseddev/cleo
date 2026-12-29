@@ -124,16 +124,18 @@ export async function takeInSideFiles(
 ): Promise<RefusedSideFile[]> {
   const { project } = turn;
   if (project === null) return [];
+  const { open, told } = noted(turn, env);
+  const repo = repositoryOf(join(resolve(turn.cwd), 'x'));
+  const fresh = repo === null ? [] : newFiles(repo, lastLook(turn, env), env);
+  const files = [...new Set([...open, ...fresh.map(realPath)])];
+  // Most turns end here, before the config reader is loaded.
+  if (files.length === 0) return [];
   const { mode, by } = await resolveSideFileMode(env, project);
   if (mode === 'off') {
     noteOff(turn, env, by);
     return [];
   }
-  const { open, told } = noted(turn, env);
-  const repo = repositoryOf(join(resolve(turn.cwd), 'x'));
-  const fresh = repo === null ? [] : newFiles(repo, lastLook(turn, env), env);
   const tell: RefusedSideFile[] = [];
-  const files = [...new Set([...open, ...fresh.map(realPath)])];
   /** Note files that are not stored yet, so that the next turn finds them again. */
   const leave = (later: readonly string[]): void => {
     for (const path of later) if (!open.includes(path)) note(turn, env, { path, result: 'failed' });

@@ -120,9 +120,10 @@ describe('takeInSideFiles', () => {
 
   it('says nothing when only observing, and does nothing when off', async () => {
     put('RESUME.md');
-    expect(await turn('off')).toEqual([]);
-    expect(saved).toEqual([]);
     expect(await turn('observe')).toEqual([]);
+    expect(saved).toHaveLength(1);
+    utimesSync(put('TODO.md'), new Date(), new Date(Date.now() + 5_000));
+    expect(await turn('off')).toEqual([]);
     expect(saved).toHaveLength(1);
   });
 

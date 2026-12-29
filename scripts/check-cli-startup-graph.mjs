@@ -651,7 +651,8 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     expectExit: 0,
-    maxModules: 30,
+    // T16578: the look for side files at the end of a turn, `harness/side-file*` and what it reads with.
+    maxModules: 45,
     maxRssMb: 120,
   },
   {
