@@ -735,6 +735,8 @@ interface WaitingEntry {
   lines: Array<{ taskId: string; acs: string[] }>;
   /** Whether it waits only for reviewer verdicts (re-judged locally, no gh). */
   verdictOnly: boolean;
+  /** Tasks of the PR no sweep has judged yet: the time ran out between them (T16543). */
+  pending?: string[];
   /** The last waiting reason. */
   reason: string;
   /** Fingerprint of its tasks' verdicts when last judged; a change re-judges it at once. */
@@ -1954,7 +1956,9 @@ async function reportRefusals(
 
 /**
  * Apply each merged PR's lines, in `queue` order, into `result`; returns the
- * per-PR hook results. The queue stops giving PRs at the sweep's deadline.
+ * per-PR hook results. The queue stops giving PRs at the sweep's deadline. A
+ * PR with many tasks may stop between two of them there (T16543): the rest go
+ * to `unreached`, and only they are judged next time (`waiting[pr].pending`).
  */
 async function applyMergedPrs(
   storeRoot: string,
@@ -1966,6 +1970,8 @@ async function applyMergedPrs(
   result: MergeSweepResult,
   deadline: number,
   clock: () => number,
+  waiting: Readonly<Record<string, WaitingEntry>>,
+  unreached: Map<number, string[]> | null,
 ): Promise<MergeSweepHooks> {
   const hooks: MergeSweepHooks = {};
   const silent = new Set<MergeTaskOutcome>();
@@ -2058,7 +2064,16 @@ async function applyMergedPrs(
       foundJointCi ??= jointCi(root, pr, required, deps);
       return foundJointCi;
     };
-    for (const directive of receipt.directives) {
+    const pending = unreached && waiting[String(pr.number)]?.pending;
+    const directives = receipt.directives.filter((d) => !pending || pending.includes(d.taskId));
+    for (const [i, directive] of directives.entries()) {
+      if (unreached && i > 0 && clock() > deadline) {
+        unreached.set(
+          pr.number,
+          directives.slice(i).map((d) => d.taskId),
+        );
+        break;
+      }
       const applied = applyDirective(
         storeRoot,
         root,
@@ -2793,6 +2808,11 @@ function newWaitingEntry(at: string, pr?: MergedPrRecord): WaitingEntry {
   };
 }
 
+/** Whether no sweep has finished judging the PR yet: all of it, or some of its tasks. */
+function unjudged(entry: WaitingEntry): boolean {
+  return entry.pending !== undefined || entry.lines.length === 0;
+}
+
 /** The waiting list as entries; the earlier plain-number form is due now. */
 function normalizeWaiting(raw: SweepState['waiting'], at: string): Record<string, WaitingEntry> {
   if (raw === undefined) return {};
@@ -2937,7 +2957,24 @@ async function runSweep(
     const known = new Set(prs.map((pr) => pr.number));
     retries = Object.entries(waitingIn)
       .filter(([key]) => !known.has(Number(key)))
-      .sort(([, a], [, b]) => Date.parse(a.nextAt) - Date.parse(b.nextAt));
+      .sort(
+        ([, a], [, b]) =>
+          // T16543: a PR no sweep finished judging goes first, the newest merge before the rest.
+          Number(unjudged(b)) - Number(unjudged(a)) ||
+          (unjudged(a) ? Date.parse(b.firstAt) - Date.parse(a.firstAt) : 0) ||
+          Date.parse(a.nextAt) - Date.parse(b.nextAt),
+      );
+    // T16543: what this sweep read is due before it applies anything, so a killed one loses nothing.
+    if (!dryRun)
+      writeSweepState(storeRoot, {
+        ...state,
+        ...(newHighWater !== undefined ? { highWater: newHighWater } : {}),
+        backlog,
+        waiting: {
+          ...Object.fromEntries(prs.map((pr) => [pr.number, newWaitingEntry(startedAt, pr)])),
+          ...waitingIn,
+        },
+      });
   }
   const required = await deps.requiredChecks(storeRoot);
   const result: MergeSweepResult = {
@@ -2954,6 +2991,7 @@ async function runSweep(
     };
   const statuses = { ...(state.statuses ?? {}) };
   const carried: number[] = [];
+  const unreached = new Map<number, string[]>();
   // The PRs to judge: the listed ones, oldest merge first, then those a previous sweep left
   // waiting, on their backoff (sooner when their verdicts changed). A waiting PR is read from
   // GitHub only when its turn comes and its judgement still fits (T16533); an untouched one
@@ -2986,7 +3024,7 @@ async function runSweep(
         continue;
       }
       // Waiting only on verdicts that did not change: still unverified, no gh call.
-      if (entry.verdictOnly && !changed) {
+      if (entry.verdictOnly && !entry.pending && !changed) {
         waitingOut[key] = backedOff(entry, clock(), verdictKey, entry.reason);
         continue;
       }
@@ -3020,6 +3058,8 @@ async function runSweep(
       result,
       deadline,
       clock,
+      waitingIn,
+      targeted ? null : unreached,
     );
     if (refreshOpen !== null && refreshOpen.size > 0) {
       result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses, refreshOpen, {
@@ -3050,11 +3090,14 @@ async function runSweep(
     for (const entry of result.prs) {
       const waits = entry.outcomes.filter((o) => o.action === 'waiting');
       const pr = byNumber.get(entry.prNumber);
-      if (waits.length === 0 || pr === undefined) continue;
-      const lines = waits.map((o) => ({ taskId: o.taskId, acs: o.acs }));
       const prior = waitingIn[String(entry.prNumber)];
+      const pending = unreached.get(entry.prNumber);
+      // The waits an earlier sweep found on the tasks it reached before its time ran out.
+      const earlier = prior?.pending ? prior.lines : [];
+      const lines = [...earlier, ...waits.map((o) => ({ taskId: o.taskId, acs: o.acs }))];
+      if (pr === undefined || (lines.length === 0 && !pending)) continue;
       const verdictKey = await verdictKeyFor(storeRoot, deps, entry.prNumber, lines);
-      const reason = waits[0]?.reason ?? 'waiting';
+      const reason = waits[0]?.reason ?? (earlier.length > 0 ? prior?.reason : null) ?? 'waiting';
       const next: WaitingEntry = {
         firstAt: prior?.firstAt ?? startedAt,
         nextAt: startedAt,
@@ -3062,11 +3105,15 @@ async function runSweep(
         mergeSha: pr.mergeCommitSha,
         headSha: pr.headRefOid,
         lines,
-        verdictOnly: waits.every((o) => (o.reason ?? '').startsWith(NOT_VERIFIED)),
+        verdictOnly:
+          (earlier.length === 0 || prior?.verdictOnly === true) &&
+          waits.every((o) => (o.reason ?? '').startsWith(NOT_VERIFIED)),
         reason,
         verdictKey,
       };
-      waitingOut[String(entry.prNumber)] = backedOff(next, clock(), verdictKey, reason);
+      waitingOut[String(entry.prNumber)] = pending
+        ? { ...next, pending }
+        : backedOff(next, clock(), verdictKey, reason);
     }
     // A PR a deadline left is re-judged at the next sweep, its age and place kept.
     for (const n of carried)

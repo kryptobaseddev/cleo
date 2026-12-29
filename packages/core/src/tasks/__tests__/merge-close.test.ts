@@ -3437,6 +3437,89 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(viewed).toEqual(waiting);
   }, 120_000);
 
+  it('a PR with many tasks goes on where the time ran out, before older waiting PRs (T16543)', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push(await seedTask(['only criterion']));
+    const big = pr(80, ids.map((id) => `Closes: ${id} AC1`).join('\n'));
+    const { deps, calls, world } = fakeDeps([big]);
+    const unverified = ids[0] ?? '';
+    const sweep: MergeCloseDeps = {
+      ...deps,
+      reviewVerdicts: async (r, taskId, n) =>
+        taskId === unverified ? [] : metOnHead([big])(r, taskId, n),
+      complete: async (r, taskId, n) => {
+        const done = await deps.complete(r, taskId, n);
+        world.now += 60_000;
+        return done;
+      },
+    };
+    const first = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(first.closed).toEqual(ids.slice(1, 3));
+    const path = join(root, '.cleo', 'merge-sweep.json');
+    const state = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(state.waiting[80].pending).toEqual(ids.slice(3));
+    // A judged PR that has been due for longer does not come first.
+    const old = { ...state.waiting[80], pending: undefined, nextAt: '2026-10-28T10:00:00Z' };
+    writeFileSync(path, JSON.stringify({ ...state, waiting: { ...state.waiting, 7: old } }));
+    const viewed: number[] = [];
+    const rest = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...sweep,
+        listMergedPrs: async () => [],
+        viewPr: async (_, n) => {
+          viewed.push(n);
+          return n === 80 ? big : null;
+        },
+      },
+    );
+    expect(viewed[0]).toBe(80);
+    expect(rest.closed).toEqual(ids.slice(3));
+    expect(calls.complete).toEqual(ids.slice(1));
+    // The task that waits for a verdict is still known.
+    const after = JSON.parse(readFileSync(path, 'utf-8')).waiting[80];
+    expect(after.pending).toBeUndefined();
+    expect(after.lines).toEqual([{ taskId: unverified, acs: ['AC1'] }]);
+  });
+
+  it('a request GitHub refuses in the middle is asked again by a later sweep (T16543)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(82, `Closes: ${id} AC1`);
+    const { deps, world } = fakeDeps([merged]);
+    const refused: MergeCloseDeps = {
+      ...deps,
+      record: async () => {
+        throw new Error('gh: API rate limit exceeded (HTTP 403)');
+      },
+    };
+    const first = await sweepMergedClosures(root, { force: true }, refused);
+    expect(first.closed).toEqual([]);
+    expect(waitingOn(first)).toContain('rate limit');
+    world.now += HOUR;
+    const later = { ...deps, listMergedPrs: async () => [], viewPr: async () => merged };
+    expect((await sweepMergedClosures(root, { force: true }, later)).closed).toEqual([id]);
+  });
+
+  it('a sweep that dies while it applies leaves its PRs due for the next one (T16543)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(81, `Closes: ${id} AC1`);
+    const { deps } = fakeDeps([merged]);
+    const dying: MergeCloseDeps = {
+      ...deps,
+      requiredChecks: async () => {
+        throw new Error('killed');
+      },
+    };
+    await expect(sweepMergedClosures(root, { force: true }, dying)).rejects.toThrow('killed');
+    const next = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...deps, listMergedPrs: async () => [], viewPr: async () => merged },
+    );
+    expect(next.closed).toEqual([id]);
+  });
+
   it('a sweep past its run cap carries the rest on the waiting list', async () => {
     const ids = [await seedTask(['a']), await seedTask(['b', 'c'])];
     const prs = [
