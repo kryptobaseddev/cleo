@@ -116,6 +116,18 @@ describe('redactWrittenText (T16577)', () => {
     ['**Passphrase:** "two words" next', '**Passphrase:** [REDACTED] next'],
     ['{"note":"password: hunter2"}', '{"note":"password: [REDACTED]"}'],
     ['{"password":"hunter2"}', '{"password":"[REDACTED]"}'],
+    // A quotation mark inside the password does not end it.
+    ['password: hun"ter2, next', 'password: [REDACTED] next'],
+    ["password: it's,a`b next", 'password: [REDACTED] next'],
+    ['password: "ab"cd next', 'password: [REDACTED] next'],
+    ['password: "a\\"b c" next', 'password: [REDACTED] next'],
+    ['password: "open next', 'password: [REDACTED] next'],
+    // One that closes the text around it does.
+    ['use `password: hunter2`.', 'use `password: [REDACTED]`.'],
+    [
+      'log {"note":"password: hunter2","next":"x"}',
+      'log {"note":"password: [REDACTED]","next":"x"}',
+    ],
   ])('masks %s', (text, expected) => {
     expect(redactWrittenText(text)).toBe(expected);
     expect(redactWrittenText(expected)).toBe(expected);
@@ -125,6 +137,8 @@ describe('redactWrittenText (T16577)', () => {
     'reset the password, then go on',
     'password:\nnext line',
     'passwordless: yes',
+    'the label "password:" is',
+    'log {"password":"","user":"bob"}',
   ])('keeps %s', (text) => expect(redactWrittenText(text)).toBe(text));
 
   it('leaves audit text alone', () => {
