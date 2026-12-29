@@ -12,7 +12,13 @@ import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
 import { storeMark } from './copy-stamp.js';
-import { goalsAfter, type HarnessGoal, markRead, unreadGoals } from './harness-goal.js';
+import {
+  goalsAfter,
+  type HarnessGoal,
+  markRead,
+  sessionActiveAt,
+  unreadGoals,
+} from './harness-goal.js';
 import { goalStatusOf } from './run-file.js';
 
 /** Every harness goal the store holds. */
@@ -35,11 +41,11 @@ function storedGoals(db: Pick<NodeSQLiteDatabase, 'select'>): HarnessGoal[] {
  * Every goal set in a harness, with what its session recorded since the last copy.
  *
  * @param root - Real path of the project root.
- * @returns The goals, and whether the store holds each.
+ * @returns The goals, whether the store holds each, and when its session last wrote anything.
  */
 export async function harnessGoals(
   root: string,
-): Promise<(HarnessGoal & { readonly stored: boolean })[]> {
+): Promise<(HarnessGoal & { readonly stored: boolean; readonly activeAt: number })[]> {
   const stored = storedGoals((await getDb(root)) as NodeSQLiteDatabase);
   const now = new Map(stored.map((goal) => [goal.id, goal]));
   for (const { sessionId, records } of unreadGoals(root, storeMark(root))) {
@@ -47,7 +53,11 @@ export async function harnessGoals(
     for (const goal of goalsAfter(sessionId, records, before)) now.set(goal.id, goal);
   }
   const held = new Set(stored.map(({ id }) => id));
-  return [...now.values()].map((goal) => ({ ...goal, stored: held.has(goal.id) }));
+  return [...now.values()].map((goal) => ({
+    ...goal,
+    stored: held.has(goal.id),
+    activeAt: Math.max(goal.run.updatedAt, sessionActiveAt(root, goal.sessionId)),
+  }));
 }
 
 /**

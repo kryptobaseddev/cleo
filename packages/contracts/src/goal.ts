@@ -181,6 +181,17 @@ export interface GoalRunCopy {
    * the runtime does not say. Only `owner` gives a goal up; else an aborted goal stays open.
    */
   readonly endedBy: string | null;
+  /**
+   * Set by `cleo goal end`: who gave the goal up and when, and the revision of the run
+   * then. A run that goes on after it is open again. `shown` once a resume named the end.
+   */
+  readonly ended?: {
+    readonly by: string;
+    readonly at: number;
+    readonly reason: string | null;
+    readonly revision: number;
+    readonly shown?: true;
+  };
   /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
   readonly startedAt: number;
   /** When the engine last wrote the run, epoch milliseconds. */

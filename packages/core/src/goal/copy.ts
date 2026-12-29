@@ -670,15 +670,17 @@ export async function restoreGoal(
   const { run, status, goalKind } = read.goal;
   const over = run && ['complete', 'aborted', 'superseded'].includes(run.status);
   const archived = runId && (await archivedIn([target, goalKind.root, root], slug, runId));
-  const refusal = over
-    ? `its run is ${run.status}; only an unfinished run can go on`
-    : status !== 'active' && status !== 'paused'
-      ? 'a later run replaced it'
-      : archived || rootKind.endsWith('archive')
-        ? `it is archived in ${archived || followed}`
-        : followed !== folder && existsSync(join(followed, 'goal.yaml'))
-          ? `${followed} still has ${holdsGoal(followed, runId) ? 'this goal' : 'another run of it'}`
-          : occupied(folder, runId, run?.engineRevision ?? 0, contractHash);
+  const refusal = run?.ended
+    ? `it was ended by ${run.ended.by}`
+    : over
+      ? `its run is ${run.status}; only an unfinished run can go on`
+      : status !== 'active' && status !== 'paused'
+        ? 'a later run replaced it'
+        : archived || rootKind.endsWith('archive')
+          ? `it is archived in ${archived || followed}`
+          : followed !== folder && existsSync(join(followed, 'goal.yaml'))
+            ? `${followed} still has ${holdsGoal(followed, runId) ? 'this goal' : 'another run of it'}`
+            : occupied(folder, runId, run?.engineRevision ?? 0, contractHash);
   if (refusal) {
     // @sync-invariant none:local-only two goal folders on this device; nothing is written
     return engineError('E_GOAL_FOLDER_TAKEN', `${id} was not restored to ${folder}: ${refusal}`, {

@@ -389,6 +389,40 @@ const resumeCommand = defineCommand({
   },
 });
 
+/**
+ * `cleo goal end <slug> [--folder <dir>] [--reason <text>]` — give an open goal up, one set in a
+ * harness itself too. The store keeps who and when; the next `cleo resume` says it once.
+ *
+ * @task T16589
+ */
+const endCommand = defineCommand({
+  meta: {
+    name: 'end',
+    description:
+      'Give an open goal up and take it off resume: records who and when, and works for a goal set with /goal in Claude Code too. No goal file changes.',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Goal, as cleo goal status --open names it' },
+    folder: { type: 'string', description: 'Its folder, when two checkouts have this goal' },
+    reason: { type: 'string', description: 'Why it ends' },
+  },
+  async run({ args }) {
+    const { endGoal } = await import('@cleocode/core/goal/end.js');
+    const result = await endGoal(getProjectRoot(), {
+      slug: String(args.slug),
+      ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
+      ...(typeof args.reason === 'string' && args.reason && { reason: args.reason }),
+    });
+    if (!result.success) {
+      const { message, code, fix, details, exitCode } = result.error;
+      cliError(message, code, { fix, details });
+      process.exitCode = exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal end', operation: 'goal.end' });
+  },
+});
+
 const waitRecordCommand = defineCommand({
   meta: {
     name: 'record',
@@ -656,7 +690,7 @@ const waitCommand = defineCommand({
 
 /**
  * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
- * `install`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
+ * `end`, `install`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
  *
  * @task T13797
  */
@@ -664,12 +698,13 @@ export const goalCommand = defineCommand({
   meta: {
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, resume or end a goal, install CLEO Goal, show status or manage durable external waits.',
   },
   subCommands: {
     draft: draftCommand,
     start: startCommand,
     close: closeCommand,
+    end: endCommand,
     install: installCommand,
     resume: resumeCommand,
     status: statusCommand,

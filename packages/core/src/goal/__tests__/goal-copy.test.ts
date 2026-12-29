@@ -16,6 +16,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,11 +29,12 @@ import { tasksGoalFile } from '../../store/schema/goal.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
 import { copyGoals, isGoalStored, restoreGoal } from '../copy.js';
-import { copyGoalsNow, goalCopyLock } from '../copy-stamp.js';
+import { copyGoalsNow, goalCopyLock, storeMark } from '../copy-stamp.js';
 import { currentGoal, listOpenGoals } from '../current.js';
-import { noteSession } from '../harness-goal.js';
+import { endGoal, markEndsShown } from '../end.js';
+import { noteSession, unreadGoals } from '../harness-goal.js';
 import { resumeGoal } from '../resume.js';
-import { goalRowId } from '../run-file.js';
+import { goalRowId, minuteOf } from '../run-file.js';
 import { readResumeGoal } from '../runtime.js';
 import { getActiveGoal, getGoalById, listGoals } from '../store.js';
 
@@ -195,6 +197,12 @@ function moveToWorktree(): { linked: string; there: string } {
   renameSync(goal, there);
   return { linked, there };
 }
+
+const lineOf = async (): Promise<string> => {
+  const shown = await currentGoal(root);
+  if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
+  return shown.line;
+};
 
 beforeEach(() => {
   vi.stubEnv('CLEO_ROOT', undefined);
@@ -698,12 +706,6 @@ describe('the current goal on resume and briefing (T16589)', () => {
     );
   };
 
-  const lineOf = async (): Promise<string> => {
-    const shown = await currentGoal(root);
-    if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
-    return shown.line;
-  };
-
   it('names the goal, its counts, its next step and its holder, stored or not', async () => {
     const shown = {
       status: 'running',
@@ -780,7 +782,7 @@ describe('the current goal on resume and briefing (T16589)', () => {
     putRun({ status: 'aborted' });
     const shown = {
       status: 'aborted',
-      line: 'OWNER GOAL Ship A | ship-a | 1/2 | its run was aborted, nobody drives it | cleo goal start ship-a; to end it: cleo-goal archive ship-a',
+      line: 'OWNER GOAL Ship A | ship-a | 1/2 | its run was aborted, nobody drives it | cleo goal start ship-a; to end it: cleo goal end ship-a',
     };
     expect(await currentGoal(root)).toMatchObject(shown);
     await copyGoals(root);
@@ -1002,17 +1004,22 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     expect(await rows()).toHaveLength(1);
   });
 
-  it('ends it when it is met or cleared, and keeps the one a newer goal replaced', async () => {
+  it('ends it when it is met, not when it is cleared, and keeps the one a newer goal replaced', async () => {
     set(OWNER_TEXT);
     await copyGoals(root);
     set(NEWER);
     await copyGoals(root);
     const byText = async () => Object.fromEntries((await rows()).map((r) => [r.intent, r.status]));
     expect(await byText()).toEqual({ [OWNER_TEXT]: 'abandoned', [NEWER]: 'active' });
+    const cleared = `cleared in Claude Code at ${minuteOf(clock)}, not known by whom`;
     say({ type: 'goal_status', met: true, sentinel: true, condition: NEWER });
-    expect(await currentGoal(root)).toBeNull();
     await copyGoals(root);
-    expect(await byText()).toEqual({ [OWNER_TEXT]: 'abandoned', [NEWER]: 'abandoned' });
+    expect(await byText()).toEqual({ [OWNER_TEXT]: 'abandoned', [NEWER]: 'paused' });
+    expect(await lineOf()).toContain(`| ${cleared} | to end it: cleo goal end claude:11111111`);
+    // The same session shows it active again.
+    set(NEWER);
+    await copyGoals(root);
+    expect(await byText()).toEqual({ [OWNER_TEXT]: 'abandoned', [NEWER]: 'active' });
     set(OWNER_TEXT);
     judged(true, 'It is fast', { iterations: 3, tokens: 10, durationMs: 5 });
     await copyGoals(root);
@@ -1028,19 +1035,71 @@ describe('a goal set in Claude Code itself (T16589)', () => {
       status: 'running',
       goal: 'claude:11111111',
       line: expect.stringMatching(
-        new RegExp(
-          `^OWNER GOAL Make the shop fast: .*… \\| claude:11111111 \\| 0/0 \\| judged by claude itself; not stored: cleo goal store \\| claude --resume ${SESSION}$`,
-        ),
+        /^OWNER GOAL Make the shop fast: .*… \| claude:11111111 \| 0\/0 \| judged by claude itself, its session was active in the last 30 minutes; not stored: cleo goal store \| cleo goal status --open$/,
       ),
       read: 'cleo goal status --open',
     });
     await copyGoals(root);
     expect(await currentGoal(root)).toMatchObject({
-      line: expect.stringContaining('| judged by claude itself |'),
+      line: expect.stringContaining('in the last 30 minutes | cleo goal status --open'),
     });
     expect(await listOpenGoals(root)).toMatchObject([{ title: OWNER_TEXT }]);
     // cleo-goal cannot take it over.
     expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_NOT_FOUND' } });
+  });
+
+  it('offers to go on in the session only when it is quiet, also when a long turn writes no record', async () => {
+    const old = new Date(Date.now() - 3_600_000);
+    clock = old.getTime();
+    set(OWNER_TEXT);
+    utimesSync(session, old, old);
+    await copyGoals(root);
+    const go = `claude --resume ${SESSION}`;
+    expect(await lineOf()).toContain(
+      `| judged by claude itself, no judged turn since ${minuteOf(old.getTime())} | ${go}`,
+    );
+    say({ type: 'goal_status', met: true, sentinel: true, condition: OWNER_TEXT });
+    utimesSync(session, old, old);
+    expect(await lineOf()).toContain(
+      `| ${go} and set it again; to end it: cleo goal end claude:11111111`,
+    );
+    appendFileSync(session, '{"type":"assistant"}\n');
+    expect(await lineOf()).not.toContain(go);
+  });
+
+  it('skips no goal that stands before a long turn', async () => {
+    const limit = 1000;
+    set(OWNER_TEXT);
+    appendFileSync(session, '{"type":"assistant"}\n'.repeat(limit));
+    expect(noteSession(root, session, limit)).toBe(true);
+    await getDb(root);
+    const unread = (whole: boolean) =>
+      unreadGoals(root, storeMark(root), whole, process.env, limit);
+    // The end of the file alone says that more is unread, and marks nothing.
+    expect(unread(false)).toMatchObject([{ records: [] }]);
+    expect(unread(true)).toMatchObject([{ records: [{ text: OWNER_TEXT, event: 'set' }] }]);
+    expect(await copyGoals(root)).toMatchObject([{ state: 'stored' }]);
+    expect(unread(false)).toEqual([]);
+  });
+
+  it('is ended by an agent with cleo goal end, until the session sets it again', async () => {
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-one');
+    set(OWNER_TEXT);
+    expect(await endGoal(root, { slug: 'claude:11111111', reason: 'done' })).toMatchObject({
+      success: true,
+      data: { by: 'agent-one', reason: 'done' },
+    });
+    expect(await rows()).toMatchObject([{ status: 'abandoned', intent: OWNER_TEXT }]);
+    // The harness may judge one more turn: that is no new goal.
+    clock = Date.now() + 1000;
+    judged(false, 'Not yet');
+    await copyGoals(root);
+    expect(await listOpenGoals(root)).toEqual([]);
+    expect(await lineOf()).toContain('| ended by agent-one at ');
+    set(OWNER_TEXT);
+    await copyGoals(root);
+    expect(await rows()).toMatchObject([{ status: 'active' }]);
+    expect(await lineOf()).not.toContain('ended by');
   });
 
   it('reads at a turn end only what the session added, wherever the harness keeps it', async () => {
@@ -1124,5 +1183,43 @@ describe('cleo goal resume (T16589)', () => {
     expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
       error: { code: 'E_NOT_FOUND' },
     });
+  });
+});
+
+describe('cleo goal end (T16589)', () => {
+  it('takes a goal off resume, says once who ended it, and opens it again when its run goes on', async () => {
+    vi.stubEnv('CLEO_AGENT_ID', 'agent-one');
+    expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({
+      error: { code: 'E_GOAL_DRIVEN' },
+    });
+    putRun({ status: 'budget_limited' });
+    const before = folder();
+    expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: { goal: 'ship-a', by: 'agent-one', revision: 3 },
+    });
+    expect(folder()).toEqual(before);
+    expect(await listOpenGoals(root)).toEqual([]);
+    const ended = expect.stringMatching(
+      /^OWNER GOAL Ship A \| ship-a \| 1\/2 \| ended by agent-one at .*Z \| cleo goal status$/,
+    );
+    // An end that came after a resume had started is still news.
+    await markEndsShown(root, 0);
+    expect(await currentGoal(root)).toMatchObject({ line: ended });
+    await markEndsShown(root, Date.now() + 1);
+    expect(await currentGoal(root)).toEqual({ status: 'none' });
+    // Copied again, it stays ended, and it is not given back.
+    put('decisions.jsonl', '{}\n');
+    await copyGoals(root);
+    expect(await currentGoal(root)).toEqual({ status: 'none' });
+    rmSync(goal, { recursive: true });
+    expect(await restoreGoal(ID, root)).toMatchObject({
+      error: { message: expect.stringContaining('it was ended by agent-one') },
+    });
+    put('goal.yaml', YAML);
+    putRun({ revision: 4 });
+    expect(await lineOf()).toContain('| claude |');
+    await copyGoals(root);
+    expect((await stored()).status).toBe('active');
   });
 });

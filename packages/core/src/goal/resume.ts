@@ -49,6 +49,50 @@ const described = (goal: OpenGoal): string =>
   `${goal.slug} in ${folderOf(goal)} (revision ${goal.run.engineRevision}, last active ${new Date(goal.run.updatedAt).toISOString()})`;
 
 /**
+ * The one goal a caller means. CLEO never chooses between two.
+ *
+ * @param goals - The open goals of the project.
+ * @param root - Real path of the directory the caller works in.
+ * @param verb - The `cleo goal` command that asks.
+ * @param options - Its name, and its folder when two checkouts have it.
+ * @returns The goal, or why none is meant.
+ */
+export function chooseGoal(
+  goals: readonly OpenGoal[],
+  root: string,
+  verb: 'resume' | 'end',
+  options: { readonly slug?: string; readonly folder?: string },
+): EngineResult<OpenGoal> {
+  const { slug, folder } = options;
+  const open = goals.filter(
+    (goal) =>
+      (!slug || goal.slug === slug) && (!folder || folderOf(goal) === resolve(root, folder)),
+  );
+  const [goal] = open;
+  if (!goal) {
+    const what = [slug, folder && `in ${folder}`].filter(Boolean).join(' ') || 'here';
+    // @sync-invariant none:input-shape no such open goal; nothing is written
+    return engineError('E_NOT_FOUND', `No open goal ${what}`, {
+      exitCode: ExitCode.NOT_FOUND,
+      fix: 'cleo goal status --open',
+    });
+  }
+  if (open.length === 1) return engineSuccess(goal);
+  const sameName = open.every((each) => each.slug === goal.slug);
+  // @sync-invariant none:input-shape the caller names one goal; nothing is written
+  return engineError(
+    'E_GOAL_AMBIGUOUS',
+    `Several goals are open: ${open.map(described).join(', ')}`,
+    {
+      exitCode: ExitCode.VALIDATION_ERROR,
+      fix: sameName
+        ? `Name the folder: cleo goal ${verb} ${goal.slug} --folder ${shellQuote(folderOf(goal))}`
+        : `Name one: cleo goal ${verb} <slug>`,
+    },
+  );
+}
+
+/**
  * Continue an open goal in the calling harness session.
  *
  * @param projectRoot - Directory the caller works in.
@@ -61,38 +105,12 @@ export async function resumeGoal(
   options: { readonly slug?: string; readonly folder?: string; readonly from?: string } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
-  const { slug, folder: wanted, from } = options;
+  const { folder: wanted, from } = options;
   // A goal of the harness itself goes on in its own session only.
-  const named = (await openGoals(root)).filter(
-    (goal) => !goal.inHarness && (!slug || goal.slug === slug),
-  );
-  const open = wanted ? named.filter((goal) => folderOf(goal) === resolve(root, wanted)) : named;
-  const [goal] = open;
-  if (!goal) {
-    // @sync-invariant none:input-shape no such open goal; nothing is written
-    return engineError(
-      'E_NOT_FOUND',
-      `No open goal ${[slug, wanted && `in ${wanted}`].filter(Boolean).join(' ') || 'here'}`,
-      {
-        exitCode: ExitCode.NOT_FOUND,
-        fix: 'cleo goal status --open',
-      },
-    );
-  }
-  if (open.length > 1) {
-    const sameName = open.every((each) => each.slug === goal.slug);
-    // @sync-invariant none:input-shape the caller names one goal; nothing is written
-    return engineError(
-      'E_GOAL_AMBIGUOUS',
-      `Several goals are open: ${open.map(described).join(', ')}`,
-      {
-        exitCode: ExitCode.VALIDATION_ERROR,
-        fix: sameName
-          ? `Name the folder: cleo goal resume ${goal.slug} --folder ${shellQuote(folderOf(goal))}`
-          : 'Name one: cleo goal resume <slug>',
-      },
-    );
-  }
+  const named = (await openGoals(root)).filter((goal) => !goal.inHarness);
+  const chosen = chooseGoal(named, root, 'resume', options);
+  if (!chosen.success) return chosen;
+  const goal = chosen.data;
   const busy = named.find(
     (other) =>
       other !== goal &&
