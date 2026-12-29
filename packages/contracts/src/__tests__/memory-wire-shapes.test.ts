@@ -110,7 +110,7 @@ type _SearchBrainCompactResultShape = {
     parameter: 'includePartial';
   };
   wordsCovered?: { best: number; of: number };
-  likelyNoAnswer?: true;
+  weakMatch?: true;
   results: BrainCompactHit[];
   total: number;
   unavailableScopes?: Array<'project' | 'global'>;

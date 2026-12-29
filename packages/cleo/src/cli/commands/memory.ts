@@ -198,7 +198,7 @@ const findCommand = defineCommand({
   meta: {
     name: 'find',
     description:
-      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation|lesson|doc); --docs adds current docs ranked with the BRAIN hits. wordsCovered counts the words of the question that the best hit holds; likelyNoAnswer marks a reply where no hit holds enough. Both only compare words: they cannot tell an answer in other words, a missing detail or a missing source',
+      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation|lesson|doc); --docs adds current docs ranked with the BRAIN hits. wordsCovered counts the words of the question that the best hit holds; weakMatch marks a reply where no hit holds enough: ask again in other words, or treat the hits as unproven. Both only compare words: they cannot tell an answer in other words, a missing detail or a missing source',
   },
   args: {
     query: {

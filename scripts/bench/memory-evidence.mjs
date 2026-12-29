@@ -79,14 +79,13 @@ export function summarize(lines) {
       kind,
       with_answer: answered.length,
       found: answered.filter(({ place }) => place !== null).length,
-      found_but_said_no_answer: answered.filter(
-        ({ place, said_no_answer }) => place !== null && said_no_answer,
-      ).length,
+      found_but_weak_match: answered.filter(({ place, weak_match }) => place !== null && weak_match)
+        .length,
       found_first: answered.filter(({ place }) => place === 1).length,
       places: answered.map(({ place }) => place),
       without_answer: empty.length,
       without_answer_but_hits: empty.filter(({ hits }) => hits > 0).length,
-      said_no_answer: group.filter(({ said_no_answer }) => said_no_answer).length,
+      weak_match: group.filter(({ weak_match }) => weak_match).length,
       with_trap: group.filter(({ trap }) => trap.length > 0).length,
       trap_shown: group.filter(({ trap_place }) => trap_place !== null).length,
       first_rrf: group.map(({ first }) => first?.rrf ?? null),
@@ -208,7 +207,7 @@ async function measure(project) {
     lines.push({
       ...lineOf('find', question, data.results, coverageOf),
       said: data.wordsCovered ?? null,
-      said_no_answer: data.likelyNoAnswer === true,
+      weak_match: data.weakMatch === true,
     });
   }
   const briefings = new Map();

@@ -185,10 +185,11 @@ export interface SearchBrainCompactResult {
   wordsCovered?: { best: number; of: number };
   /**
    * `memory find` only: no returned hit holds enough of the question's words, so
-   * the hits are likely about something else (T16268). Its absence proves nothing:
-   * words cannot tell a missing detail or a missing source.
+   * ask again in other words or treat the hits as unproven (T16268). An answer in
+   * other words is marked too. Its absence proves nothing: words cannot tell a
+   * missing detail or a missing source.
    */
-  likelyNoAnswer?: true;
+  weakMatch?: true;
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */

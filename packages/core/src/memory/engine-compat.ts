@@ -910,8 +910,8 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
 }
 
 /**
- * Below this share of the question's words in the best hit, `memory find` says
- * that it likely has no answer (T16268). On the tuning half of
+ * Below this share of the question's words in the best hit, `memory find` calls
+ * its hits a weak match (T16268). On the tuning half of
  * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
  * more and the best of the unrelated ones 3/5. This lies between, so a question
  * of three words may miss one. Tune it on that half only.
@@ -932,7 +932,7 @@ const SEARCHED_FIELDS = [
 
 /**
  * How many of the question's words the best of the returned hits holds in its
- * stored text (T16268). A single word gets the count but no verdict: it is often
+ * stored text (T16268). A single word gets the count but no mark: it is often
  * a task or a name that a link leads from, and the linked text need not repeat it.
  * Words cannot tell another wording, a missing detail or a missing source.
  *
@@ -947,7 +947,7 @@ async function wordEvidence(
   root: string,
   query: string,
   hits: BrainCompactHit[],
-): Promise<Pick<SearchBrainCompactResult, 'wordsCovered' | 'likelyNoAnswer'>> {
+): Promise<Pick<SearchBrainCompactResult, 'wordsCovered' | 'weakMatch'>> {
   const words = questionWords(query);
   if (!words.length || !hits.length) return {};
   const idsOf = (wanted: (hit: BrainCompactHit) => boolean) =>
@@ -972,7 +972,7 @@ async function wordEvidence(
     return {
       wordsCovered: { best, of: words.length },
       ...(words.length > 1 && best / words.length < ANSWER_WORD_SHARE
-        ? { likelyNoAnswer: true as const }
+        ? { weakMatch: true as const }
         : {}),
     };
   } catch {

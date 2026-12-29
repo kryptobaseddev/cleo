@@ -1,6 +1,6 @@
 /**
  * `memory find` says how many of the question's words its best hit holds, and
- * that it likely has no answer when none holds enough (T16268).
+ * marks a weak match when none holds enough (T16268).
  *
  * @task T16268
  */
@@ -65,7 +65,7 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
       const data = await find('evening ferry parcels', { compact });
       expect(data.results).toMatchObject([{ id: 'O-ferry' }]);
       expect(data.wordsCovered).toEqual({ best: 3, of: 3 });
-      expect(data).not.toHaveProperty('likelyNoAnswer');
+      expect(data).not.toHaveProperty('weakMatch');
     }
   });
 
@@ -73,27 +73,27 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
     const enough = await find('Which evening ferry do island parcels leave with?');
     expect(enough.results).toMatchObject([{ id: 'O-ferry', partial: true }]);
     expect(enough.wordsCovered).toEqual({ best: 4, of: 5 });
-    expect(enough).not.toHaveProperty('likelyNoAnswer');
+    expect(enough).not.toHaveProperty('weakMatch');
 
     const weak = await find('Who repairs the ferry engine in winter?');
     expect(weak.results).toMatchObject([{ id: 'O-ferry', partial: true }]);
-    expect(weak).toMatchObject({ wordsCovered: { best: 1, of: 4 }, likelyNoAnswer: true });
+    expect(weak).toMatchObject({ wordsCovered: { best: 1, of: 4 }, weakMatch: true });
   });
 
   it('does not mark a missing detail, which words cannot tell', async () => {
     const data = await find('What does the evening ferry charge?');
     expect(data.wordsCovered).toEqual({ best: 2, of: 3 });
-    expect(data).not.toHaveProperty('likelyNoAnswer');
+    expect(data).not.toHaveProperty('weakMatch');
   });
 
-  it('gives a single word no verdict, and an empty reply no count', async () => {
+  it('gives a single word no mark, and an empty reply no count', async () => {
     const one = await find('ferry');
     expect(one.wordsCovered).toEqual({ best: 1, of: 1 });
-    expect(one).not.toHaveProperty('likelyNoAnswer');
+    expect(one).not.toHaveProperty('weakMatch');
     const none = await find('zeppelin hangar');
     expect(none.results).toEqual([]);
     expect(none).not.toHaveProperty('wordsCovered');
-    expect(none).not.toHaveProperty('likelyNoAnswer');
+    expect(none).not.toHaveProperty('weakMatch');
   });
 
   it('counts for a lesson search too', async () => {
@@ -103,7 +103,7 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
     const query = 'How should I weigh pallets for the northern zeppelin route?';
     const weak = await find(query, { lessons: true });
     expect(weak.results).toMatchObject([{ id: 'O-weigh', partial: true }]);
-    expect(weak).toMatchObject({ wordsCovered: { best: 2, of: 5 }, likelyNoAnswer: true });
+    expect(weak).toMatchObject({ wordsCovered: { best: 2, of: 5 }, weakMatch: true });
   });
 
   it('reads the body of a main-brain hit, not its title only', async () => {
@@ -115,7 +115,7 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
     const data = await find('satellite vestibule');
     expect(data.results).toMatchObject([{ title: 'Operations', scope: 'global' }]);
     expect(data.wordsCovered).toEqual({ best: 2, of: 2 });
-    expect(data).not.toHaveProperty('likelyNoAnswer');
+    expect(data).not.toHaveProperty('weakMatch');
   });
 
   it('reads the body of a document', async () => {
@@ -133,19 +133,19 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
     const right = await find('When do harbour crane permits expire?', { tables: ['docs'] });
     expect(right.results).toMatchObject([{ id: 'lifting', type: 'doc', partial: true }]);
     expect(right.wordsCovered).toEqual({ best: 4, of: 4 });
-    expect(right).not.toHaveProperty('likelyNoAnswer');
+    expect(right).not.toHaveProperty('weakMatch');
     const weak = await find('harbour swimming lanes', { tables: ['docs'] });
     expect(weak.results).toHaveLength(1);
-    expect(weak).toMatchObject({ wordsCovered: { best: 1, of: 3 }, likelyNoAnswer: true });
+    expect(weak).toMatchObject({ wordsCovered: { best: 1, of: 3 }, weakMatch: true });
   });
 
-  it('adds 33 bytes to a reply, and 55 when it likely has no answer', async () => {
+  it('adds 33 bytes to a reply, and 50 with the mark', async () => {
     const added = async (query: string) => {
       const data = await find(query);
-      const { wordsCovered: _, likelyNoAnswer: __, ...before } = data;
+      const { wordsCovered: _, weakMatch: __, ...before } = data;
       return JSON.stringify(data).length - JSON.stringify(before).length;
     };
     expect(await added('evening ferry parcels')).toBe(33);
-    expect(await added('Who repairs the ferry engine in winter?')).toBe(55);
+    expect(await added('Who repairs the ferry engine in winter?')).toBe(50);
   });
 });
