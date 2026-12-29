@@ -146,7 +146,7 @@ if (warmExitCode !== null) {
     args[1] === 'stop' ||
     args[1] === 'session-end' ||
     args[1] === 'subagent-start' ||
-    args[1] === 'status-file') &&
+    args[1] === 'side-file') &&
   !args.includes('--help') &&
   !args.includes('-h')
 ) {

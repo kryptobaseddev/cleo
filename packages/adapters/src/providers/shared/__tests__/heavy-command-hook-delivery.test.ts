@@ -328,18 +328,18 @@ describe('Claude question hooks reach new and upgraded projects (T15705)', () =>
     expect(readFileSync(global, 'utf-8')).toBe('{ "hooks": {} }');
   });
 
-  it('adds the status-file hint to a project that lacks only that (T16511)', async () => {
+  it('adds the side-file hook to a project that lacks only that (T16578)', async () => {
     released();
     await deliver();
     const text = readFileSync(local(), 'utf-8');
     const old = JSON.parse(text);
-    old.hooks.PostToolUse = old.hooks.PostToolUse.filter(
-      (group: { matcher?: string }) => group.matcher !== 'Write|Edit|MultiEdit',
+    old.hooks.PreToolUse = old.hooks.PreToolUse.filter(
+      (group: { matcher?: string }) => group.matcher !== 'Write|Edit|MultiEdit|Bash',
     );
     writeFileSync(local(), JSON.stringify(old));
     expect(inspect()).toMatchObject({
       state: 'outdated',
-      detail: expect.stringContaining('its status-file hint is missing'),
+      detail: expect.stringContaining('its side-file hook is missing'),
     });
     expect(await deliver()).toMatchObject({ status: 'updated' });
     expect(JSON.parse(readFileSync(local(), 'utf-8'))).toEqual(JSON.parse(text));

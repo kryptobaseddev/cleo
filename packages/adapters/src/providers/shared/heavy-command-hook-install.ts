@@ -889,47 +889,55 @@ export function installQuestionObservers(hooks: Record<string, unknown>): boolea
   return changed;
 }
 
-/** The command CLEO's status-file hint runs (T16511); also its marker. */
-export const STATUS_FILE_HOOK_ID = 'cleo hook status-file';
+/** The command CLEO's side-file hook runs (T16578); also its marker. */
+export const SIDE_FILE_HOOK_ID = 'cleo hook side-file';
 
-const STATUS_WORDS =
-  '(waiting|to[^a-z0-9"/]*do|open[^a-z0-9"/]*(item|task)|hand[^a-z0-9"/]*(off|over)|status)';
+/** Seconds before the harness runs the tool without an answer. The hook gives up sooner itself. */
+const SIDE_FILE_HOOK_TIMEOUT_SEC = 10;
+
+const TEXT_ENDING = '[.](md|markdown|txt|html?|ya?ml|json)';
 
 /**
- * Written files that are worth starting `cleo` for: a superset of core's
- * `statusFileKind`. It matches the raw payload, where a `"file_path"` inside
- * the written text is escaped and so cannot match.
+ * Tool calls that are worth starting `cleo` for: a text file, or a shell line that
+ * writes one. The rule itself is core's `classifySideFile`. It matches the raw
+ * payload, where a field name inside the written text is escaped and cannot match.
  */
-const STATUS_FILE_PAYLOAD = `"file_path"[[:space:]]*:[[:space:]]*"([^"]*/)?([^"/]*${STATUS_WORDS}[^"/]*[.](md|markdown|txt)|[^"/.]*${STATUS_WORDS}[^"/.]*)"`;
+const SIDE_FILE_PAYLOAD =
+  `"file_path"[[:space:]]*:[[:space:]]*"[^"]*(${TEXT_ENDING}|/[A-Z0-9_-]+)"` +
+  `|"tool_name"[[:space:]]*:[[:space:]]*"Bash".*(>|(tee|cp|mv)[[:space:]]|open[(]|Path[(]|writeFile).*(${TEXT_ENDING}|TODO|HANDOFF|STATUS)`;
 
 /**
- * CLEO's status-file hint (T16511), Claude Code only, after each file write.
- * Every other file ends in the shell, without starting Node. Like the
- * SubagentStart hook it forwards only a JSON answer and always exits 0.
+ * CLEO's side-file hook (T16578), Claude Code, before each file or shell tool.
+ * Every other call ends in the shell, without starting Node. It forwards only a
+ * JSON answer and always exits 0, so a broken hook never blocks a tool.
  */
-export const NATIVE_STATUS_FILE_COMMAND = `in="$(cat)"; printf '%s' "$in" | grep -Eiq '${STATUS_FILE_PAYLOAD}' || exit 0; command -v cleo >/dev/null 2>&1 || exit 0; out="$(printf '%s' "$in" | ${STATUS_FILE_HOOK_ID} --provider claude-code 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0 ${CLEO_HOOK_MARKER}`;
+export const NATIVE_SIDE_FILE_COMMAND = `in="$(cat)"; [ "$CLEO_SIDE_FILES" != off ] || exit 0; printf '%s' "$in" | grep -Eiq '${SIDE_FILE_PAYLOAD}' || exit 0; command -v cleo >/dev/null 2>&1 || exit 0; out="$(printf '%s' "$in" | ${SIDE_FILE_HOOK_ID} --provider claude-code 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0 ${CLEO_HOOK_MARKER}`;
 
 /**
- * Add or refresh the status-file hint in a settings `hooks` map (T16511).
+ * Add or refresh the side-file hook in a settings `hooks` map (T16578).
  *
  * @param hooks - the settings `hooks` map, edited in place.
  * @returns whether anything changed.
- * @throws when `PostToolUse` is not an array.
+ * @throws when `PreToolUse` is not an array.
  */
-export function installStatusFileHook(hooks: Record<string, unknown>): boolean {
-  const desired = { type: 'command', command: NATIVE_STATUS_FILE_COMMAND, timeout: 5 };
+export function installSideFileHook(hooks: Record<string, unknown>): boolean {
+  const desired = {
+    type: 'command',
+    command: NATIVE_SIDE_FILE_COMMAND,
+    timeout: SIDE_FILE_HOOK_TIMEOUT_SEC,
+  };
   const placed = placeHeavyHook(
     hooks,
     desired,
-    'PostToolUse',
+    'PreToolUse',
     (hook) =>
       isPlainObject(hook) &&
       typeof hook.command === 'string' &&
       hook.command.includes(CLEO_HOOK_MARKER) &&
-      hook.command.includes(`${STATUS_FILE_HOOK_ID} `),
+      hook.command.includes(`${SIDE_FILE_HOOK_ID} `),
   );
   if (placed.found) return placed.changed;
-  appendHookEntry(hooks, 'PostToolUse', { matcher: 'Write|Edit|MultiEdit', hooks: [desired] });
+  appendHookEntry(hooks, 'PreToolUse', { matcher: 'Write|Edit|MultiEdit|Bash', hooks: [desired] });
   return true;
 }
 

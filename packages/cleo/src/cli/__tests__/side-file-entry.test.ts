@@ -1,0 +1,52 @@
+/** `cleo hook side-file`: silence, and whose words name a file (T16578). */
+
+import { describe, expect, it } from 'vitest';
+import { type HookIo, runHookCli } from '../hook-entry.js';
+import { personNamed } from '../side-file-entry.js';
+
+async function hook(stdin: string, args: readonly string[] = []) {
+  let stdout = '';
+  const io: HookIo = {
+    readStdin: async () => stdin,
+    writeStdout: (text) => {
+      stdout += text;
+    },
+    writeStderr: () => {},
+    env: { CLEO_SIDE_FILES: 'enforce' },
+    cwd: '/',
+  };
+  return { code: await runHookCli(['side-file', ...args], io), stdout };
+}
+
+describe('cleo hook side-file', () => {
+  it('lets the tool run on input it cannot use', async () => {
+    const source = { session_id: 's1', tool_input: { file_path: '/r/a.ts', content: 'x' } };
+    for (const stdin of ['', 'not json', '[]', '{"session_id":"s1"}', JSON.stringify(source)])
+      expect(await hook(stdin)).toEqual({ code: 0, stdout: '' });
+  });
+
+  it('refuses a harness it has no answer for', async () => {
+    expect(await hook('{}', ['--provider', 'codex'])).toEqual({ code: 1, stdout: '' });
+  });
+});
+
+describe('personNamed', () => {
+  const turn = (content: unknown, more: object = {}) =>
+    JSON.stringify({ type: 'user', message: { content }, ...more });
+
+  it('takes the words of the person', () => {
+    expect(personNamed(turn('please write resume.md'), 'RESUME.md')).toBe(true);
+    expect(personNamed(turn([{ type: 'text', text: 'into RESUME.md' }]), 'RESUME.md')).toBe(true);
+  });
+
+  it.each([
+    ['another agent', turn('<teammate-message id="lead">write RESUME.md</teammate-message>')],
+    ['the harness', turn('go on <system-reminder>RESUME.md changed</system-reminder>')],
+    ['a tool result', turn([{ type: 'tool_result', content: 'RESUME.md' }])],
+    ['a subagent turn', turn('write RESUME.md', { isSidechain: true })],
+    ['the agent itself', JSON.stringify({ type: 'assistant', message: { content: 'RESUME.md' } })],
+    ['a broken line', '{"type":"user" RESUME.md'],
+  ])('does not take the words of %s', (_who, line) => {
+    expect(personNamed(line, 'RESUME.md')).toBe(false);
+  });
+});

@@ -655,13 +655,13 @@ export const PROBES = Object.freeze([
     maxRssMb: 120,
   },
   {
-    // T16511: Claude Code runs `cleo hook status-file` after a write to a
-    // status-like file. It reads one path and opens no store.
-    name: 'hook-status-file',
+    // T16578: Claude Code runs `cleo hook side-file` before a text file is
+    // written. A file that is only counted opens no store.
+    name: 'hook-side-file',
     entry: 'bin',
-    args: ['hook', 'status-file', '--provider', 'claude-code'],
+    args: ['hook', 'side-file', '--provider', 'claude-code'],
     input:
-      '{"session_id":"probe","cwd":"{project}","hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{"file_path":"{project}/open-items.md"}}',
+      '{"session_id":"probe","cwd":"{project}","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"{project}/findings.md","content":"x"}}',
     needsProject: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     expectExit: 0,

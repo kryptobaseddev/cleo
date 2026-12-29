@@ -135,7 +135,85 @@ describe('classifySideFile', () => {
   });
 });
 
+// Names agents gave their own tracking files, this repository's among them.
+const STATUS_FILES: readonly (readonly [string, string])[] = [
+  ['open-items.md', 'todo'],
+  ['OPEN_ITEMS.md', 'todo'],
+  ['TODO', 'todo'],
+  ['TODO.md', 'todo'],
+  ['notes/todo-list.txt', 'todo'],
+  ['STATUS.md', 'status'],
+  ['PROJECT_STATUS.md', 'status'],
+  ['status-2026-12-29.md', 'status'],
+  ['docs/project-status.md', 'status'],
+  ['docs/status-2026-12-29.md', 'status'],
+  ['HANDOFF', 'handoff'],
+  ['waiting-on-owner.md', 'waiting'],
+  ['NEXT-SESSION-HANDOFF.md', 'handoff'],
+  ['SESSION-HANDOFF-2026-05-08-v2026.5.51.md', 'handoff'],
+  ['T1566-HANDOFF-2026-05-01.md', 'handoff'],
+  ['lead-handover.md', 'handoff'],
+  ['/tmp/cache/open-items.md', 'todo'],
+  ['/home/a/.cleo/worktrees/p/T1/STATUS.md', 'status'],
+];
+
+const OTHER_FILES: readonly string[] = [
+  // Documentation about a status, a handoff or a todo.
+  'README.md',
+  'CHANGELOG.md',
+  'docs/adr/ADR-068-per-worktree-handoff.md',
+  'docs/adr/adr-018-unified-status-registry.md',
+  'docs/reference/http-status-codes.md',
+  'docs/guide/todo-app-tutorial.md',
+  'docs/spec/order-status.md',
+  'docs/plan/waiting-room.md',
+  'packages/skills/skills/ct-orchestrator/references/orchestrator-handoffs.md',
+  // Source and tests.
+  'packages/core/src/goal/status.ts',
+  'packages/core/src/sessions/handoff.ts',
+  'packages/core/src/sessions/__tests__/handoff.test.ts',
+  'packages/studio/src/lib/components/tasks/StatusBadge.svelte',
+  'src/todos.js',
+  // Changesets, CLEO's own files, templates and slash commands.
+  '.changeset/status.md',
+  '.changeset/plain-note-keeps-lead-handoff.md',
+  '.cleo/agent-outputs/NEXT-SESSION-HANDOFF.md',
+  '/home/a/.cleo/worktrees/p/T1/.cleo/status.md',
+  'node_modules/pkg/TODO.md',
+  'packages/core/templates/HANDOFF-REDIRECT-STUB.md',
+  '.claude/commands/handoff.md',
+  '.claude/commands/project/status.md',
+  '.claude/commands/team/handoff.md',
+  '.claude/skills/x/references/handoff.md',
+  // Scripts without an ending.
+  'bin/status',
+  'bin/handoff',
+  'scripts/todo',
+  'src/status',
+  // Reference pages, examples and test data.
+  'docs/status.md',
+  'docs/api/status.md',
+  'docs/reference/handoff.md',
+  'examples/todo.md',
+  'tests/fixtures/todo.txt',
+  'packages/core/src/__fixtures__/open-items.md',
+  // A qualifier alone says nothing.
+  'notes.md',
+  'project-notes.md',
+  '2026-12-29.md',
+];
+
+const inRepo = (file: string): string => (file.startsWith('/') ? file : `/repo/${file}`);
+
 describe('sideFileKind', () => {
+  it.each(STATUS_FILES)('takes %s as a %s file', (file, kind) => {
+    expect(sideFileKind(inRepo(file), '/repo')).toBe(kind);
+  });
+
+  it.each(OTHER_FILES)('leaves %s alone', (file) => {
+    expect(sideFileKind(inRepo(file), '/repo')).toBeNull();
+  });
+
   it('does not count folders above the root', () => {
     expect(sideFileKind('/x/node_modules/app/TODO.md', '/x/node_modules/app')).toBe('todo');
   });

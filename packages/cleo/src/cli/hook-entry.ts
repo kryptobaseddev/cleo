@@ -1251,7 +1251,7 @@ const USAGE =
   '       cleo hook stop [--provider claude-code|codex|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook session-end [--provider claude-code]\n' +
   '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n' +
-  '       cleo hook status-file [--provider claude-code] < post-tool-use-input.json\n';
+  '       cleo hook side-file [--provider claude-code] < pre-tool-use-input.json\n';
 
 /**
  * `cleo hook subagent-start` (T13667): the lean rules for harness-spawned
@@ -1275,22 +1275,22 @@ async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<nu
 }
 
 /**
- * `cleo hook status-file` (T16511): one line for an agent that keeps status in
- * a file outside CLEO, in `./status-file-entry.ts`. It only warns: any error
- * exits 0 with nothing on stdout.
+ * `cleo hook side-file` (T16578): store the state files a tool is about to write
+ * and refuse the clear ones, in `./side-file-entry.ts`. Fail-open: any error
+ * exits 0 with nothing on stdout, so the tool runs.
  */
-async function runStatusFile(rest: readonly string[], io: HookIo): Promise<number> {
-  const entry = await import('./status-file-entry.js');
-  if (!entry.STATUS_FILE_PROVIDERS.some((p) => p === providerArg(rest))) {
+async function runSideFile(rest: readonly string[], io: HookIo): Promise<number> {
+  const entry = await import('./side-file-entry.js');
+  if (!entry.SIDE_FILE_PROVIDERS.some((p) => p === providerArg(rest))) {
     io.writeStderr(USAGE);
     return 1;
   }
   try {
-    const answer = await entry.statusFileHook(await io.readStdin(), io.env, io.cwd);
+    const answer = await entry.sideFileHook(await io.readStdin(), io.env, io.cwd);
     if (answer !== '') io.writeStdout(answer);
   } catch (err) {
     io.writeStderr(
-      `[cleo hook] status-file skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+      `[cleo hook] side-file skipped: ${err instanceof Error ? err.message : String(err)}\n`,
     );
   }
   return 0;
@@ -1523,7 +1523,7 @@ export async function runHookCli(
   if (name === 'stop') return runStopDispatch(rest, io);
   if (name === 'session-end') return runSessionEnd(rest, io);
   if (name === 'subagent-start') return runSubagentStart(rest, io);
-  if (name === 'status-file') return runStatusFile(rest, io);
+  if (name === 'side-file') return runSideFile(rest, io);
   if (name !== 'heavy-command') {
     io.writeStderr(USAGE);
     return 1;

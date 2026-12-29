@@ -52,7 +52,7 @@ import {
   heavyCommandHookObject,
   hookFileVisibleToGit,
   installQuestionObservers,
-  installStatusFileHook,
+  installSideFileHook,
   isHeavyHookObject,
   isSessionEndHookObject,
   isStopDispatchHookObject,
@@ -457,7 +457,7 @@ async function syncProvider(
         projectClaudeSettingsPath(projectDir),
         (settings) => {
           const observed = installQuestionObservers(hookMap(settings));
-          return installStatusFileHook(hookMap(settings)) || observed;
+          return installSideFileHook(hookMap(settings)) || observed;
         },
       );
       if (added && result === 'unchanged') return { provider, status: 'updated', target };
@@ -594,8 +594,8 @@ function staleCompanion(
   // The installer itself decides, on a copy.
   if (provider === 'claude-code' && installQuestionObservers(structuredClone(hooks)))
     return 'its owner-question hooks are missing or outdated';
-  if (provider === 'claude-code' && installStatusFileHook(structuredClone(hooks)))
-    return 'its status-file hint is missing or outdated';
+  if (provider === 'claude-code' && installSideFileHook(structuredClone(hooks)))
+    return 'its side-file hook is missing or outdated';
   return null;
 }
 

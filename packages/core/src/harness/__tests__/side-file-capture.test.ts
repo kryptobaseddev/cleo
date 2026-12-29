@@ -1,0 +1,168 @@
+/**
+ * Side files are stored before they are refused, and any failure lets the
+ * write through (T16578, T16621).
+ */
+
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { HookJsonValue, SaveStateInput } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { captureSideFiles, refusalText, sideFileMode } from '../side-file-capture.js';
+
+let root: string;
+let home: string;
+let repo: string;
+let saved: SaveStateInput[];
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-side-file-')));
+  home = join(root, 'home');
+  repo = join(root, 'repo');
+  mkdirSync(home);
+  mkdirSync(repo);
+  execFileSync('git', ['init', '-q', repo]);
+  saved = [];
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+const save = async (input: SaveStateInput) => {
+  saved.push(input);
+  return { id: `id${saved.length}`, agent: input.agent ?? '', read: 'cleo save --show', notes: [] };
+};
+
+const capture = (
+  input: HookJsonValue,
+  more: {
+    mode?: string;
+    save?: typeof save;
+    project?: string | null;
+    named?: (file: string) => boolean;
+  } = {},
+) =>
+  captureSideFiles(
+    {
+      provider: 'claude-code',
+      sessionId: 's1',
+      input,
+      cwd: repo,
+      project: more.project === undefined ? repo : more.project,
+      named: more.named ?? (() => false),
+    },
+    { HOME: home, CLEO_SIDE_FILES: more.mode ?? 'enforce' },
+    more.save ?? save,
+  );
+
+const lines = (): Record<string, string>[] => {
+  const dir = join(home, '.cache', 'cleo', 'side-files');
+  return readdirSync(dir).flatMap((name) =>
+    readFileSync(join(dir, name), 'utf-8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line)),
+  );
+};
+
+const resume = (content = 'where I am') => ({ file_path: join(repo, 'RESUME.md'), content });
+
+describe('captureSideFiles', () => {
+  it('stores the whole text first, then refuses with the id', async () => {
+    const refused = await capture(resume());
+    expect(saved).toEqual([
+      {
+        project: repo,
+        text: 'where I am',
+        agent: 'claude-code:s1',
+        source: `file:${join(repo, 'RESUME.md')}`,
+      },
+    ]);
+    expect(refused).toEqual([
+      { path: join(repo, 'RESUME.md'), kind: 'resume', id: 'id1', read: 'cleo save --show' },
+    ]);
+    expect(refusalText(refused)).toContain('RESUME.md (resume): stored whole as id1');
+    // The count holds neither text nor path.
+    expect(lines()).toMatchObject([{ result: 'refused', kind: 'resume', ending: '.md' }]);
+    expect(JSON.stringify(lines())).not.toContain(repo);
+  });
+
+  it('stores but does not refuse in observe mode, and does nothing when off', async () => {
+    expect(await capture(resume(), { mode: 'observe' })).toEqual([]);
+    expect(saved).toHaveLength(1);
+    expect(await capture(resume(), { mode: 'off' })).toEqual([]);
+    expect(saved).toHaveLength(1);
+    expect(sideFileMode({ CLEO_SIDE_FILES: 'nonsense' })).toBe(sideFileMode({}));
+  });
+
+  it('stores the file an edit or an append leads to', async () => {
+    writeFileSync(join(repo, 'TODO.md'), 'one two');
+    await capture({ file_path: join(repo, 'TODO.md'), old_string: 'two', new_string: 'three' });
+    await capture({ command: 'echo four >> TODO.md' });
+    expect(saved.map((entry) => entry.text)).toEqual(['one three', 'one twofour\n']);
+  });
+
+  it('stores the source of a copy, but never a secret file', async () => {
+    writeFileSync(join(root, 'draft.md'), 'from the draft');
+    writeFileSync(join(root, '.env'), 'A=1');
+    expect(await capture({ command: 'cp ../draft.md RESUME.md' })).toHaveLength(1);
+    expect(await capture({ command: 'cp ../.env RESUME.md' })).toEqual([]);
+    symlinkSync(join(root, '.env'), join(root, 'plain.md'));
+    expect(await capture({ command: 'cp ../plain.md RESUME.md' })).toEqual([]);
+    expect(saved.map((entry) => entry.text)).toEqual(['from the draft']);
+  });
+
+  it('lets the write through when the text was masked', async () => {
+    expect(await capture(resume(`key sk-ant-${'a'.repeat(30)}`))).toEqual([]);
+    expect(lines()).toMatchObject([{ result: 'stored-masked' }]);
+  });
+
+  it('lets the write through and remembers the file when CLEO fails', async () => {
+    const fails = async () => {
+      throw new Error('locked');
+    };
+    expect(await capture(resume(), { save: fails })).toEqual([]);
+    expect(await capture(resume(), { project: null })).toEqual([]);
+    expect(await capture({ command: "python3 -c \"open('plan.md', 'w')\"" })).toEqual([]);
+    expect(lines().map((line) => [line.result, line.path])).toEqual([
+      ['failed', join(repo, 'RESUME.md')],
+      ['no-project', join(repo, 'RESUME.md')],
+      ['text-not-seen', join(repo, 'plan.md')],
+    ]);
+  });
+
+  it('does not wait for a store that hangs', async () => {
+    expect(await capture(resume(), { save: () => new Promise(() => {}) })).toEqual([]);
+    expect(lines()).toMatchObject([{ result: 'failed' }]);
+  });
+
+  it('mirrors a plan the harness demands', async () => {
+    const plan = join(home, '.claude', 'plans', 'x.md');
+    expect(await capture({ file_path: plan, content: 'step one' })).toEqual([]);
+    expect(saved).toMatchObject([{ text: 'step one', source: `file:${plan}` }]);
+  });
+
+  it('does not refuse a tracked file or one the person named', async () => {
+    writeFileSync(join(repo, 'TODO.md'), 'x');
+    execFileSync('git', ['-C', repo, 'add', 'TODO.md']);
+    expect(await capture({ file_path: join(repo, 'TODO.md'), content: 'y' })).toEqual([]);
+    expect(await capture(resume(), { named: (file) => file === 'RESUME.md' })).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
+  it('leaves source files and secret files without a trace', async () => {
+    await capture({ file_path: join(repo, 'a.ts'), content: 'x' });
+    await capture({ file_path: join(repo, '.env'), content: 'A=1' });
+    expect(readdirSync(home)).toEqual([]);
+  });
+});

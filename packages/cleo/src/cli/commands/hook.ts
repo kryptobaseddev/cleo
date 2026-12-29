@@ -251,11 +251,11 @@ const subagentStartSubcommand = defineCommand({
   },
 });
 
-const statusFileSubcommand = defineCommand({
+const sideFileSubcommand = defineCommand({
   meta: {
-    name: 'status-file',
+    name: 'side-file',
     description:
-      'PostToolUse hook (T16511): on the second write to a status-like file outside CLEO, name the CLEO command that fits. Never blocks; CLEO_STATUS_FILE_HINT=off turns it off. Reads the hook JSON on stdin; prints the harness answer.',
+      'PreToolUse hook (T16578): store a state, handoff, plan or to-do file in CLEO before an agent writes it, and refuse the clear ones with the id of the record. CLEO_SIDE_FILES=enforce|observe|off. Any failure lets the write through. Reads the hook JSON on stdin; prints the harness answer.',
   },
   args: {
     provider: {
@@ -266,7 +266,7 @@ const statusFileSubcommand = defineCommand({
   async run({ args }) {
     const { runHookCli } = await import('../hook-entry.js');
     const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
-    process.exitCode = await runHookCli(['status-file', '--provider', provider]);
+    process.exitCode = await runHookCli(['side-file', '--provider', provider]);
   },
 });
 
@@ -275,7 +275,7 @@ export const hookCommand = defineCommand({
   meta: {
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start|status-file --provider <harness>',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start|side-file --provider <harness>',
   },
   subCommands: {
     'heavy-command': heavyCommandSubcommand,
@@ -283,7 +283,7 @@ export const hookCommand = defineCommand({
     stop: stopSubcommand,
     'session-end': sessionEndSubcommand,
     'subagent-start': subagentStartSubcommand,
-    'status-file': statusFileSubcommand,
+    'side-file': sideFileSubcommand,
     sync: syncSubcommand,
     run: runSubcommand,
     check: checkSubcommand,
