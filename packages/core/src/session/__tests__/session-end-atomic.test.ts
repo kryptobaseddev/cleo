@@ -1341,6 +1341,39 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual([]);
   });
 
+  // T16349: a helper's end released the seat of the live lead whose conversation it ran in.
+  it.each([
+    ['without an agent name', null, 'provider'],
+    ['with its own name, as the last to start there', 'helper', 'provider'],
+    ['with its own name beside the lead', 'helper', 'agent'],
+  ])('T16349: ends a helper %s, and leaves the mailbox of the lead in its conversation alone', async (_, agent, kind) => {
+    const lead = 'ses_20261224000001_abcdef';
+    exec('DELETE FROM session_terminal_bindings');
+    await setAgent(lead, 'office-lead');
+    bind(`${KEY}|agent:office-lead`, lead, 'agent');
+    bind(kind === 'agent' ? `${KEY}|agent:helper` : KEY, SID, kind);
+    exec(
+      `UPDATE tasks_sessions SET agent_identifier = ${agent ? `'${agent}'` : 'NULL'} WHERE id = '${SID}'`,
+    );
+    const box = agentmbx({ name: 'office-lead' });
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    const calls: string[] = [];
+    fault.mbx = async (args) => {
+      calls.push(args.slice(0, 2).join(' '));
+      return runner(args);
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { ended: true, mailbox: { state: 'unchecked' } },
+    });
+    expect(await status()).toBe('ended');
+    expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
+    // Without a name or a lead record nothing is even read.
+    if (!agent) expect(calls).toEqual([]);
+  });
+
   it('leaves a mailbox alone when its harness session belongs to another active session', async () => {
     exec('DELETE FROM session_terminal_bindings');
     await setAgent('ses_20261224000001_abcdef', 'teammate');
