@@ -120,6 +120,8 @@ export interface SavedState {
 export interface SaveStateResult {
   /** Record id. */
   id: string;
+  /** Name of the project it was saved in. */
+  project: string;
   /** Who it was saved for. */
   agent: string;
   /** Command that prints it whole. */

@@ -26,7 +26,7 @@ import { containsSecret, redactJsonText } from '@cleocode/utils';
 import { and, desc, eq, inArray, isNotNull, like, notInArray } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
-import { getProjectDisplayName, getProjectRoot } from '../project-scope.js';
+import { getProjectDisplayName, getProjectRoot, projectRootAbove } from '../project-scope.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { bindTasksDomain, getDb } from '../store/sqlite.js';
 import * as schema from '../store/tasks-schema.js';
@@ -92,7 +92,7 @@ export async function listSavedStates(
   project: string,
   options: { agent?: string; history?: boolean } = {},
 ): Promise<SavedState[]> {
-  const db = await getDb(getProjectRoot(project));
+  const db = await getDb(storeRoot(project));
   const rows = db
     .select()
     .from(saved)
@@ -117,7 +117,7 @@ export async function listSavedStates(
  */
 export async function readSavedState(project: string, id: string): Promise<SavedState | null> {
   if (!id) return null;
-  const db = await getDb(getProjectRoot(project));
+  const db = await getDb(storeRoot(project));
   const [row, another] = db
     .select()
     .from(saved)
@@ -151,14 +151,38 @@ async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessi
   return { agent: name || sessionId || UNNAMED_AGENT, sessionId };
 }
 
-/** The store of an existing project. A save never creates one. */
+/** Whether a store file belongs to the project a directory lies in, whatever the environment pins. */
+function isStoreOf(store: string, project: string): boolean {
+  const owners = [dirname(store), dirname(dirname(store))].map((path) => realpathSync(path));
+  const isOwner = (path: string) => existsSync(path) && owners.includes(realpathSync(path));
+  try {
+    return isOwner(project) || isOwner(projectRootAbove(project));
+  } catch {
+    // The directory lies in no project at all.
+    return false;
+  }
+}
+
+/** The store of an existing project. A save never creates one, and never lands in another's. */
 function storeRoot(project: string): string {
   const root = getProjectRoot(project);
-  if (!existsSync(resolveDualScopeDbPath('project', root))) {
+  const store = resolveDualScopeDbPath('project', root);
+  if (!existsSync(store)) {
     // @sync-invariant none:input-shape a directory without a store has nowhere to keep the state
     throw new CleoError(ExitCode.NOT_FOUND, `No CLEO project at ${project}`, {
       fix: 'Run it inside a CLEO project, or name one.',
     });
+  }
+  // A worktree scope, CLEO_ROOT, CLEO_PROJECT_ROOT and CLEO_DIR win over the path.
+  if (!isStoreOf(store, project)) {
+    // @sync-invariant none:input-shape the state must never land in another project's store
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `This process is bound to the store ${store}, not to the project at ${project}`,
+      {
+        fix: 'Unset CLEO_ROOT, CLEO_PROJECT_ROOT and CLEO_DIR, or name the project they point to.',
+      },
+    );
   }
   return root;
 }
@@ -318,8 +342,8 @@ async function writePart(
  *
  * @param input - The text, the project and who saves.
  * @returns The record id and the command that prints it.
- * @throws CleoError when there is nothing to save or no project to save it in, and the store's
- *   own error when it cannot be written. Nothing was saved then.
+ * @throws CleoError when there is nothing to save, no project to save it in, or the environment
+ *   binds this process to the store of another project, and the store's own error when it cannot be written. Nothing was saved then.
  * @example
  * ```ts
  * const { id, read } = await saveState({ project: process.cwd(), text: 'Next: merge #12' });
@@ -353,10 +377,12 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
     task: input.task?.trim() || undefined,
   };
   const placed: SavedStatePart[] = [];
-  for (const part of parts) placed.push(await writePart(part, getProjectDisplayName(root), entry));
+  const project = getProjectDisplayName(root);
+  for (const part of parts) placed.push(await writePart(part, project, entry));
   const { unknown, replaced, ...written } = await writeState(root, { ...entry, parts: placed });
   return {
     ...written,
+    project,
     agent: who.agent,
     read: savedStateRead(written.id),
     ...(replaced && { replaced }),

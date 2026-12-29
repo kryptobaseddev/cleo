@@ -12,6 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { worktreeScope } from '../../project-scope.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { createSession } from '../../store/session-store.js';
 import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
@@ -183,6 +184,30 @@ describe('saveState', () => {
       parts: [{ project: other, text: 'for two' }],
     });
     expect(saved.parts?.[0]).toMatchObject({ text: 'for two', error: expect.any(String) });
+    expect(await listSavedStates(root)).toHaveLength(1);
+  });
+
+  it('refuses a project other than the one the environment is bound to', async () => {
+    const inside = join(root, 'packages', 'core');
+    await mkdir(inside, { recursive: true });
+    const save = (project: string) => saveState({ project, agent: 'a', text: project });
+    expect(await save(inside)).toMatchObject({ project: 'one' });
+    for (const [key, value] of [
+      ['CLEO_ROOT', other],
+      ['CLEO_PROJECT_ROOT', other],
+      ['CLEO_DIR', join(other, '.cleo')],
+    ] as const) {
+      vi.stubEnv(key, value);
+      await expect(save(root)).rejects.toThrow('bound to the store');
+      await expect(listSavedStates(inside)).rejects.toThrow('bound to the store');
+      expect(await save(other)).toMatchObject({ project: 'two' });
+      vi.stubEnv(key, undefined);
+    }
+    const scope = { worktreeRoot: other, projectHash: 'two' };
+    await expect(worktreeScope.run(scope, () => save(root))).rejects.toThrow('bound to the store');
+    // A pin to the project itself changes nothing.
+    vi.stubEnv('CLEO_ROOT', root);
+    expect(await save(inside)).toMatchObject({ project: 'one', changed: false });
     expect(await listSavedStates(root)).toHaveLength(1);
   });
 
