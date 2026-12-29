@@ -24,6 +24,13 @@ export function urlFor(ref: KnowledgeRef, full = false) {
   return '/docs?' + params;
 }
 
+/** A heading fragment stays in the browser. Never pass it to slug resolution. */
+export function noteHref(project: string, address: string) {
+  const [target, heading] = address.split('#');
+  const base = target.trim() ? urlFor(linked(project, target.trim())) : '';
+  return base + (heading ? '#' + encodeURIComponent(heading.trim()) : '');
+}
+
 /** Split plain Markdown text only. Code, raw tags and link destinations bypass this parser. */
 export function noteParts(text: string) {
   return text.split(

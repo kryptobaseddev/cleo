@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { MarkedToken, Token } from 'marked';
-  import { linked, noteParts, urlFor } from './links.js';
+  import { noteHref, noteParts } from './links.js';
 
   let {
     token,
@@ -52,7 +52,7 @@
         {#if i % 2 === 0}{part}
         {:else if part.startsWith('[[')}
           {@const [target, label] = part.slice(2, -2).split('|')}
-          <a href={urlFor(linked(project, target.split('#')[0].trim()))}>{label || target}</a>
+          <a href={noteHref(project, target)}>{label || target}</a>
         {:else}
           <button class="mention" onclick={() => search(part)}>{part}</button>
         {/if}

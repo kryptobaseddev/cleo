@@ -21,27 +21,28 @@ const markdown = new Marked({
   },
 });
 
+// Frontmatter carries metadata, including examples of references. Preserve its bytes as one block.
+function lex(source: string) {
+  const header = /^\uFEFF?---[ \t]*\r?\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(
+    source,
+  )?.[0];
+  const tokens = markdown.lexer(source.slice(header?.length ?? 0));
+  if (header) tokens.unshift({ type: 'code', raw: header, text: header.trimEnd(), lang: 'yaml' });
+  return tokens;
+}
+
 /** Project directly onto the author's bytes. Marked normalizes CRLF and may omit definitions. */
 export function noteBlocks(source: string): NoteBlock[] {
   const normalized = source.replace(/\r\n?/g, '\n');
   const blocks: NoteBlock[] = [];
   let cursor = 0;
   let offset = 0;
-  for (const token of markdown.lexer(normalized)) {
+  for (const token of lex(normalized)) {
     if (token.type === 'space') continue;
     const raw = token.raw.replace(/\n+$/, '');
     if (!raw) continue;
     const index = normalized.indexOf(raw, cursor);
-    if (index < 0 || normalized.slice(cursor, index).trim()) {
-      // A non-contiguous token (e.g. a link definition) must never swallow the omitted bytes.
-      return [
-        {
-          start: 0,
-          end: source.length,
-          token: { type: 'code' as const, text: source, raw: source },
-        },
-      ];
-    }
+    if (index < 0) break;
     const advance = (end: number) => {
       while (cursor < end) {
         if (source[offset] === '\r' && source[offset + 1] === '\n') offset++;
@@ -50,7 +51,11 @@ export function noteBlocks(source: string): NoteBlock[] {
       }
       return offset;
     };
+    const gap = offset;
     const start = advance(index);
+    const omitted = source.slice(gap, start);
+    if (omitted.trim())
+      blocks.push({ start: gap, end: start, token: { type: 'code', raw: omitted, text: omitted } });
     blocks.push({ start, end: advance(index + raw.length), token });
   }
   if (source.slice(offset).trim() || !blocks.length)
@@ -66,7 +71,7 @@ export function noteBlocks(source: string): NoteBlock[] {
 export function hasSymbol(source: string, symbol: string) {
   const term = symbol.toLowerCase();
   let found = false;
-  markdown.walkTokens(markdown.lexer(source), (token) => {
+  markdown.walkTokens(lex(source), (token) => {
     if (!found && token.type === 'text' && !token.tokens)
       found = noteParts(token.raw).some((part, i) => i % 2 === 1 && part.toLowerCase() === term);
   });
@@ -76,8 +81,7 @@ export function hasSymbol(source: string, symbol: string) {
 /** The inline editor can edit text around an agent widget, never replace its executable payload. */
 export function sameWidgets(before: string, after: string) {
   const widgets = (value: string) =>
-    markdown
-      .lexer(value)
+    lex(value)
       .filter((token) => token.type === 'code' && token.lang === 'cleo-html')
       .map((token) => token.raw.trimEnd());
   const previous = widgets(before);
@@ -97,7 +101,7 @@ export function renderPage(source: string, htmlPage: boolean, run: boolean) {
   let interactive = html;
   let body = source;
   if (!html) {
-    const tokens = markdown.lexer(source);
+    const tokens = lex(source);
     body = '';
     for (const token of tokens) {
       if (token.type === 'code' && token.lang === 'cleo-html') {
@@ -105,7 +109,7 @@ export function renderPage(source: string, htmlPage: boolean, run: boolean) {
         body += token.text;
         continue;
       }
-      const component = queryText(token.raw);
+      const component = token.type === 'code' ? '' : queryText(token.raw);
       if (component && !query) query = component;
       else body += markdown.parser([token]);
     }

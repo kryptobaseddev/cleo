@@ -2,6 +2,7 @@
   import type { KnowledgeRef, KnowledgeSearch } from '@cleocode/contracts/docs-library.js';
   import type { LoroDoc, LoroText, UndoManager } from 'loro-crdt/base64';
   import { tick, untrack, type Snippet } from 'svelte';
+  import { page } from '$app/state';
   import Confirm from '$lib/ui/Confirm.svelte';
   import Note from './Note.svelte';
   import Preview from './Preview.svelte';
@@ -26,6 +27,26 @@
   } = $props();
 
   let confirmation: Confirm;
+  let surface: HTMLDivElement;
+
+  $effect(() => {
+    const hash = page.url.hash;
+    if (!hash || editing || !surface) return;
+    let heading: string;
+    try {
+      heading = decodeURIComponent(hash.slice(1)).trim().toLowerCase();
+    } catch {
+      return;
+    }
+    const target = Array.from(surface.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')).find(
+      (node) => node.textContent?.trim().toLowerCase() === heading,
+    );
+    if (target) {
+      target.scrollIntoView({ block: 'center' });
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    }
+  });
   let base = $state('');
   let active = $state(-1);
   let area: HTMLTextAreaElement | undefined;
@@ -237,7 +258,7 @@
 </script>
 
 <Confirm bind:this={confirmation} />
-<div class="note" onkeydown={shortcut} role="group" aria-label="Document">
+<div class="note" bind:this={surface} onkeydown={shortcut} role="group" aria-label="Document">
   {#if editing}
     <div class="tools">
       <button disabled={!undo || saving || !ready} onclick={() => restore(true)}>Undo</button>
@@ -247,7 +268,7 @@
     </div>
   {/if}
   {#each blocks as block, i}
-    {@const query = queryText(block.token.raw)}
+    {@const query = block.token.type === 'code' ? '' : queryText(block.token.raw)}
     {@const widget = block.token.type === 'code' && block.token.lang === 'cleo-html'}
     <div class="note-block" class:active={editing && i === active}>
       {#if editing && i === active}

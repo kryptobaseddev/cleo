@@ -18,8 +18,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getTasksDbPath, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
 import * as registry from '$lib/server/project-context.js';
-import { linked, noteParts, urlFor } from '../../docs/links.js';
-import { noteBlocks, queryText, renderPage, sameWidgets } from '../../docs/render.js';
+import { linked, noteHref, noteParts, urlFor } from '../../docs/links.js';
+import { hasSymbol, noteBlocks, queryText, renderPage, sameWidgets } from '../../docs/render.js';
 import { DELETE, GET, POST } from './+server.js';
 
 let root: string;
@@ -188,11 +188,25 @@ it('keeps inline Markdown edits lossless outside the selected block and isolates
   expect(sameWidgets(source, next)).toBe(true);
   expect(sameWidgets(source, source.replace('Run', 'Change'))).toBe(false);
   expect(sameWidgets('', source)).toBe(false);
+  expect(renderPage('    <CleoQuery q="example" />', false, false).query).toBe('');
   expect(queryText('<CleoQuery q="orchard" />')).toBe('orchard');
   expect(queryText('```\n<CleoQuery q="orchard" />\n```')).toBe('');
 });
 
 it('resolves inline references in their own project and avoids email and URL fragments', () => {
+  expect(noteHref('alpha', 'beta/guide#First steps')).toBe(
+    '/docs?project=beta&source=doc&id=guide#First%20steps',
+  );
+  expect(noteHref('alpha', '#Harvest')).toBe('#Harvest');
+  const header = '---\r\nexample: "#orchard @picker"\r\n---\r\n';
+  const source = header + '\r\n# Title\r\n\r\n\\#orchard `@picker`\r\n';
+  expect(hasSymbol(source, '#orchard')).toBe(false);
+  expect(hasSymbol(source, '@picker')).toBe(false);
+  expect(noteBlocks(source).map((b) => source.slice(b.start, b.end))).toEqual([
+    header.trimEnd(),
+    '# Title',
+    '\\#orchard `@picker`',
+  ]);
   const text = 'a@example.com https://example.com/#skip #orchard @picker [[beta/guide]]';
   expect(noteParts(text).filter((_, i) => i % 2)).toEqual([
     '#orchard',
