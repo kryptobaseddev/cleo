@@ -192,7 +192,8 @@ export interface ApplyStagedOptions {
   /**
    * Seal this replica's pending captures first (§3.2 step 1), so the row
    * meta the merge reads covers every local write. Called again before a page
-   * when another writer wrote since (T16452).
+   * when another writer wrote since (T16452). Leave it out for a store that
+   * never seals: one that takes nothing leaves the rest staged.
    */
   readonly seal?: () => void;
   /** At most this many passes; defaults to 16. */
@@ -2719,14 +2720,21 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   // T16452: a write made between two pages is a capture no page sees, so the
   // merge would write an older value over it. Whatever was captured after
   // `sealedTo` is sealed before the next page; what the seal below leaves is
-  // stuck for another reason, and never stops an apply.
+  // stuck for another reason, and never stops an apply. The protection lasts
+  // this one call: a write still unsealed when the next apply starts counts as
+  // stuck there, so an older value can go over it; its capture stays, and is
+  // sent once it can be sealed.
   const watched = opts.seal !== undefined && hasTable(db, '_sync_capture');
   let sealedTo = watched ? capturePosition(db) : 0;
   const sealAll = (): void => {
+    // Only what is there now: a writer that never rests would hide what a seal took.
+    const upTo = watched ? capturePosition(db) : 0;
     opts.seal?.();
     if (!watched) return;
-    const live = db.prepare("SELECT count(*) AS n FROM _sync_capture WHERE state = 'live'");
-    const left = (): number => Number((live.get() as { n: number }).n);
+    const live = db.prepare(
+      "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live' AND seq <= ?",
+    );
+    const left = (): number => Number((live.get(upTo) as { n: number }).n);
     // One seal takes a bounded batch: go on while it takes any.
     for (let n = left(); n > 0; ) {
       opts.seal?.();

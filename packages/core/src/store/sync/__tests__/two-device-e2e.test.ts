@@ -71,6 +71,7 @@ import {
 import { listConflicts } from '../conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
+import { parseHlc } from '../hlc.js';
 import { inboxCounts } from '../inbox.js';
 import {
   type PulledStreamSegment,
@@ -2410,6 +2411,7 @@ describe('a local write made while an apply runs keeps its value (T16452)', () =
   it('the page that rebases the same column does not write an older value over it', async () => {
     const { a, b, stream } = await beforePull();
     let turns = 0;
+    let wroteAt = 0;
     const out = await pull(
       a,
       stream,
@@ -2418,7 +2420,10 @@ describe('a local write made while an apply runs keeps its value (T16452)', () =
         pageOps: 1,
         writerTurn: () => {
           turns += 1;
-          if (turns === 1) retitle(a, 'T1', 'during the pull');
+          if (turns === 1) {
+            wroteAt = nextClock();
+            retitle(a, 'T1', 'during the pull');
+          }
           else retitle(a, 'T4', `turn ${turns}`); // a writer that never rests
         },
       },
@@ -2443,6 +2448,9 @@ describe('a local write made while an apply runs keeps its value (T16452)', () =
       ['shared', 'before the pull'],
       ['before the pull', 'during the pull'],
     ]);
+    const [first = '', second = ''] = sent.map((o) => o.h);
+    expect(second > first, 'the later write has the later clock').toBe(true);
+    expect(parseHlc(second).phys).toBeGreaterThanOrEqual(wroteAt);
     for (const r of [a, b, a]) await pull(r, stream);
     for (const r of [a, b]) expect(titleOf(r, 'T1')).toBe('during the pull');
     expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
