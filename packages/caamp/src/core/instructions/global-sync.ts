@@ -368,6 +368,13 @@ async function planTarget(
       entry.reason = 'no CLEO block here; only a command you run adds one';
       return { entry, writes };
     }
+    if (config !== null && config.text === null) {
+      entry.action = 'needs-review';
+      entry.reason =
+        `${target.configPath} does not exist, and the consent creates no file; to create it: ` +
+        'cleo doctor global-delivery --repair';
+      return { entry, writes };
+    }
   }
   const stripped =
     options.keepLegacyBlocks === true || isSource
