@@ -215,8 +215,8 @@ describe('backups restore onto the live cleo.db (T13245)', () => {
     });
     expect(result.restored).toBe(true);
     expect(fingerprint(live)).toEqual(backedUp);
-    // The damaged file is kept raw, not checkpointed.
-    expect(result.kept?.checkpointed).toBe(false);
+    // The damaged file is kept as it was.
+    expect(readFileSync(String(result.kept?.path)).equals(bytes)).toBe(true);
   });
 
   it('--no-delta dry run picks the snapshot and writes nothing', async () => {

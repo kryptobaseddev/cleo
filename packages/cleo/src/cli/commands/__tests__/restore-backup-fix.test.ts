@@ -44,14 +44,18 @@ const source = readFileSync(
 const refusals = source
   .split("'E_RESTORE_STORE_BUSY',")
   .slice(1)
-  .map((rest) => rest.slice(0, rest.search(/\n\s+\);/)));
+  // `${global ? ' --scope global' : ''}` reads as its longer form.
+  .map((rest) =>
+    rest.slice(0, rest.search(/\n\s+\);/)).replace(/\$\{[^{}?]*\? '( --[^']*)' : ''\}/g, '$1'),
+  );
 const advised = refusals.flatMap((text) =>
   [...text.matchAll(/\\?`cleo ([^`\\]+)\\?`/g)].map((match) => match[1] ?? ''),
 );
 
 describe('the fix texts of E_RESTORE_STORE_BUSY', () => {
-  it('advise at least the daemon stop and the vouched recovery', () => {
+  it('advise at least the daemon stop and the vouched restore', () => {
     expect(advised.some((c) => c.startsWith('daemon stop'))).toBe(true);
+    expect(advised).toContain('restore backup --scope global --id <backupId> --force');
     expect(advised.some((c) => c.startsWith('backup recover tasks'))).toBe(true);
   });
 
@@ -64,9 +68,11 @@ describe('the fix texts of E_RESTORE_STORE_BUSY', () => {
     }
   });
 
-  it('name no flag outside a full command', () => {
+  it('name no flag outside a full command that restore backup does not have', async () => {
+    const args = Object.keys(await findCommand(['restore', 'backup']));
     for (const text of refusals) {
-      expect(text.replace(/\\?`cleo [^`\\]+\\?`/g, '')).not.toMatch(/\s--[a-z]/);
+      const prose = text.replace(/\\?`cleo [^`\\]+\\?`/g, '');
+      for (const flag of prose.matchAll(/\s--([a-z-]+)/g)) expect(args).toContain(flag[1]);
     }
   });
 });

@@ -14,18 +14,21 @@
  * 2. Copy it to a private file next to the live store and verify the COPY
  *    (what is placed is exactly what was checked): a SQLite header,
  *    `PRAGMA integrity_check` = ok, and a project store's shape.
- * 3. Refuse while anything else uses the live store: this process's handles
- *    are closed first, then any live writer lease of another process, or any
- *    other connection holding the file open, refuses (re-checked under the
- *    first-open lock that a store's first open also takes). A store too
- *    damaged for SQLite to answer is checked through the operating system alone.
- * 4. Under that lock, keep the replaced store: copy it (with its `-wal`),
- *    fold the WAL into the copy, and list it as a `pre-restore-*` backup, so
- *    `--id` undoes the restore.
- * 5. Remove the live `-wal`/`-shm`/`-journal` (they belong to the replaced
+ * 3. Refuse unless nobody else uses the live store: this process's handles
+ *    are closed first, then the operating system is asked who has the file
+ *    open. The live files are never opened with SQLite, so a damaged store can
+ *    be asked about and a refusal leaves it as it was. A holder that is seen
+ *    refuses; when nothing proves that nobody is there, only the operator's
+ *    word (`--force`) goes on.
+ * 4. Under the first-open lock (a store's first open also takes it), keep the
+ *    replaced store: copy it with its sidecars, byte for byte, and list it as
+ *    a `pre-restore-*` backup, so `--id` undoes the restore (its WAL is folded
+ *    in then, in the private copy). A copy that fails replaces nothing.
+ * 5. Check once more that nobody opened the store and that no byte changed
+ *    since the keep; a refusal here names the kept files. Then remove the live `-wal`/`-shm`/`-journal` (they belong to the replaced
  *    file), rename the verified copy over `cleo.db`, and check the result.
  * 6. For a backup id that captured the docs byte surfaces (T13708): before
- *    step 3's lock, refuse while a docs database is open elsewhere and keep
+ *    step 4's lock, refuse while a docs database is open elsewhere and keep
  *    the live docs bytes under the same `pre-restore-*` backup; after the
  *    swap, place every verified docs byte. Anything that fails verification
  *    makes the result `partial`, with `warnings` (T13709). If a live docs
@@ -33,8 +36,8 @@
  *    holding only docs bytes (the docs-only undo of a restore onto a project
  *    with no live store) restores them alone.
  *
- * Residual: a process that opens the store between the check under the lock
- * and the rename (milliseconds; a first open waits on the same lock). And
+ * Residual: a program other than CLEO that opens the store between the last
+ * check and the rename is not excluded (CLEO itself waits on the marker). And
  * a docs write (`cleo docs add`) between the docs keep in step 6 (before the
  * first-open lock) and the docs placement (after it is released) lands in
  * neither the kept nor the restored manifest: stop every cleo process first.
@@ -61,6 +64,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  StoreRepairFile,
   StoreRestoreKept,
   StoreRestoreResult,
   StoreRestoreSource,
@@ -85,16 +89,17 @@ import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { withLock } from './lock.js';
 import {
   captureStoreRestoreIntent,
+  copyRepairOriginals,
   openCleoDbSnapshot,
   prepareStoreRestoreIntent,
   repairFileHash,
+  repairFsync,
 } from './open-cleo-db.js';
 import { writeRestoreMarker, writeStoreRestoreIntentMarker } from './restore-marker.js';
 import {
   assertRestoreTargetConfirmed,
   ownerStoreRewriteRefusal,
 } from './worktree-isolation-guard.js';
-import { foreignWriterLeases, storeOpenElsewhere } from './writer-lease.js';
 
 /** Options of {@link restoreStoreSnapshot}. Exactly one of `snapshot` and `backupId`. */
 export interface StoreRestoreOptions {
@@ -119,10 +124,9 @@ export interface StoreRestoreOptions {
   /** The invocation directory (the worktree guard; core never falls back to `process.cwd()`). */
   readonly cwd: string;
   /**
-   * When neither SQLite (a damaged file) nor the operating system can say
-   * whether another process uses the live store: proceed only with this, the
-   * operator's statement that every cleo process is stopped (`cleo backup
-   * recover --force`). It never overrides a holder that WAS detected.
+   * When nobody is seen using the live store and nothing proves that nobody
+   * does: proceed only with this, the operator's statement that no process has
+   * it open (`--force`). It never overrides a holder that WAS seen.
    */
   readonly assumeStoppedIfUnverifiable?: boolean;
   /** Clock (tests). */
@@ -329,45 +333,38 @@ async function closeOwnHandles(): Promise<void> {
 }
 
 /**
- * Refuse while the operating system shows `target` open in another process. The
- * file is never opened with SQLite, so this works on a damaged store and writes
- * nothing (T16479).
+ * Refuse unless the operating system shows that nobody has `target` open. The
+ * live files are never opened with SQLite: closing such a handle would fold the
+ * WAL in and delete it, on a store that may then not be restored (T16479).
  */
-async function assertClosedByOs(
+async function assertQuiescent(
   target: string,
   assumeStoppedIfUnverifiable: boolean,
   scope: 'project' | 'global',
   holderWaitMs?: number,
 ): Promise<void> {
   if (!existsSync(target)) return;
-  const { assertRepairQuiescent, StoreHolder } = await import('./repair-store-files.js');
-  try {
-    await assertRepairQuiescent(target, [], holderWaitMs);
-  } catch (err) {
-    const why = (err instanceof Error ? err.message : String(err)).replace(/^E_STORE_IN_USE: /, '');
-    if (err instanceof CleoError && err.cause instanceof StoreHolder) {
-      // @sync-invariant none:local-only a proven holder of the local store; nothing is written
-      throw restoreError(
-        ExitCode.LOCK_TIMEOUT,
-        'E_RESTORE_STORE_BUSY',
-        `another process uses ${target}: ${why}`,
-        `${err.fix ?? 'Stop it.'} Then run it again.${globalHintOf(scope)}`,
-      );
-    }
-    // Nothing could be proven; the operator vouched that every cleo process is stopped.
-    if (assumeStoppedIfUnverifiable) return;
-    // @sync-invariant none:local-only the liveness of the store cannot be checked; nothing is written
+  const { probeStoreHolders } = await import('./repair-store-files.js');
+  const answer = await probeStoreHolders(target, holderWaitMs);
+  if (answer.state === 'free') return;
+  if (answer.state === 'held') {
+    // @sync-invariant none:local-only a proven holder of the local store; nothing is replaced
     throw restoreError(
       ExitCode.LOCK_TIMEOUT,
       'E_RESTORE_STORE_BUSY',
-      `cannot check whether another process uses ${target}: ${why}`,
-      `stop every cleo process (sessions, daemons, agents), then run it again.${
-        scope === 'project'
-          ? ' If it still cannot be checked, `cleo backup recover tasks --no-delta --from-snapshot <absolute path of the backup file> --force` restores on your word that all of them are stopped.'
-          : globalHintOf(scope)
-      }`,
+      `another process uses ${target}: ${answer.reason}`,
+      `${answer.fix ?? 'Stop it.'} Then run it again (\`cleo daemon stop\` stops the daemon).${globalHintOf(scope)}`,
     );
   }
+  // Nobody was seen and nothing proves that nobody is there; the operator vouched for it.
+  if (assumeStoppedIfUnverifiable) return;
+  // @sync-invariant none:local-only the liveness of the store cannot be proven; nothing is replaced
+  throw restoreError(
+    ExitCode.LOCK_TIMEOUT,
+    'E_RESTORE_STORE_BUSY',
+    `cannot tell whether another process uses ${target}: ${answer.reason}`,
+    `stop everything that may have this store open, for every user and in every container, then run the same command with --force: \`cleo restore backup${scope === 'global' ? ' --scope global' : ''} --id <backupId> --force\`${scope === 'project' ? ' (or `cleo backup recover tasks --no-delta --force`)' : ''}. With --force you vouch that nothing has it open; a process that is seen is refused all the same.`,
+  );
 }
 
 /**
@@ -378,6 +375,7 @@ async function dryRunRefusal(
   opts: StoreRestoreOptions,
   scope: 'project' | 'global',
   files: readonly string[],
+  docsOnly = false,
 ): Promise<Pick<StoreRestoreResult, 'blocked'>> {
   try {
     if (scope === 'project') {
@@ -390,58 +388,15 @@ async function dryRunRefusal(
     }
     await closeOwnHandles();
     for (const file of files) {
-      await assertClosedByOs(file, opts.assumeStoppedIfUnverifiable === true, scope, 0);
+      // The real run asks SQLite about the docs databases: only a seen holder counts there.
+      const vouched = opts.assumeStoppedIfUnverifiable === true || file !== files[0] || docsOnly;
+      await assertQuiescent(file, vouched, scope, 0);
     }
     return {};
   } catch (err) {
     if (!(err instanceof CleoError)) throw err;
     return { blocked: { reason: err.message, ...(err.fix ? { fix: err.fix } : {}) } };
   }
-}
-
-/**
- * Refuse while another process uses the live store. This process's own
- * handles are closed first.
- */
-async function assertQuiescent(
-  target: string,
-  assumeStoppedIfUnverifiable = false,
-  scope: 'project' | 'global' = 'project',
-): Promise<void> {
-  const globalHint = globalHintOf(scope);
-  await closeOwnHandles();
-  if (!existsSync(target)) return;
-  let held: ReturnType<typeof foreignWriterLeases>;
-  let open: boolean;
-  try {
-    held = foreignWriterLeases(target);
-    open = storeOpenElsewhere(target);
-  } catch {
-    // SQLite cannot read a damaged live store; the operating system still
-    // knows who has the file open (T16479).
-    return assertClosedByOs(target, assumeStoppedIfUnverifiable, scope);
-  }
-  if (held.length > 0) {
-    // @sync-invariant none:local-only another process holds a writer lease; nothing is written
-    throw restoreError(
-      ExitCode.LOCK_TIMEOUT,
-      'E_RESTORE_STORE_BUSY',
-      `another cleo process is writing to ${target} (${held.map((h) => `${h.lane} lane, pid ${h.holderPid}`).join('; ')}); restoring now would lose its writes`,
-      `wait for it to finish (or stop it), then run it again.${globalHint}`,
-    );
-  }
-  if (open) {
-    // @sync-invariant none:local-only another connection holds the store open; nothing is written
-    throw restoreError(
-      ExitCode.LOCK_TIMEOUT,
-      'E_RESTORE_STORE_BUSY',
-      `another process has ${target} open (a cleo session, daemon or tool); it would keep writing to the replaced store`,
-      `close it (end the session, \`cleo daemon stop\`), then run it again.${globalHint}`,
-    );
-  }
-  // SQLite does not see a handle that holds no lock; the operating system does.
-  // SQLite did answer here, so an inconclusive check does not refuse (T16479).
-  await assertClosedByOs(target, true, scope);
 }
 
 /** Copy `from` to `to` and flush it to disk. */
@@ -455,63 +410,148 @@ function copyDurable(from: string, to: string): void {
   }
 }
 
+/** Where a kept store file has its sidecar `suffix`: named so the backup list reads it as part of that backup. */
+function keptSidecar(kept: string, suffix: string): string {
+  return join(dirname(kept), basename(kept).replace(/^cleo\.db/, `cleo.db${suffix}`));
+}
+
+/** The sidecars of a kept store that hold commits its main file lacks. */
+function keptCommits(kept: string): string[] {
+  if (!basename(kept).startsWith('cleo.db.')) return [];
+  return ['-wal', '-journal'].filter((suffix) => {
+    const p = keptSidecar(kept, suffix);
+    return existsSync(p) && statSync(p).size > 0;
+  });
+}
+
 /**
- * Keep the live store before it is replaced: copy it with its sidecars, fold
- * the WAL into the copy (a writable private copy, so the live file is never
- * opened), and list it as a backup so `--id` restores it.
+ * Copy a restore source to the private file `to`. The commits that a kept store
+ * has in its WAL are folded into this copy, never into the kept files.
  */
-function keepLiveStore(
-  target: string,
-  sqliteDir: string,
-  backupId: string,
-  now: Date,
-): StoreRestoreKept {
-  mkdirSync(sqliteDir, { recursive: true });
-  const kept = join(sqliteDir, `cleo.db.${backupId}`);
-  copyDurable(target, kept);
-  for (const s of SIDECARS) {
-    if (existsSync(target + s)) copyDurable(target + s, kept + s);
-  }
-  let checkpointed = false;
+function stageSource(source: string, to: string): void {
+  copyDurable(source, to);
+  const commits = keptCommits(source);
+  if (commits.length === 0) return;
+  for (const suffix of commits) copyDurable(keptSidecar(source, suffix), to + suffix);
   let db: DatabaseSync | undefined;
   try {
-    db = openCleoDbSnapshot(kept, { readOnly: false, applyPragmas: false }).db;
+    db = openCleoDbSnapshot(to, { readOnly: false, applyPragmas: false }).db;
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    db.close();
-    db = undefined;
-    checkpointed = true;
   } catch {
-    // A damaged live store: its raw files are kept as they are.
+    // Too damaged to fold: the verification of this copy refuses it.
   } finally {
     db?.close();
   }
-  // After a clean checkpoint the copy is self-contained; its sidecars go.
-  const sidecars: string[] = [];
-  for (const s of SIDECARS) {
-    const p = kept + s;
-    if (!existsSync(p)) continue;
-    if (checkpointed) rmSync(p, { force: true });
-    else {
-      // Named so the backup list treats them as part of this backup.
-      const named = join(sqliteDir, `cleo.db${s}.${backupId}`);
-      renameSync(p, named);
-      sidecars.push(named);
-    }
+}
+
+/** Verify a restore source on a dry run; a kept store with a WAL is folded in a scratch copy. */
+async function verifySource(
+  source: string,
+  scope: 'project' | 'global',
+): Promise<StoreRestoreVerification> {
+  if (keptCommits(source).length === 0) return verifySnapshot(source, scope);
+  const { allocateScratch, releaseScratch } = await import('../paths.js');
+  const scratch = allocateScratch({ owner: 'store/restore-store', purpose: 'verify-copy' });
+  try {
+    const copy = join(scratch, 'cleo.db');
+    stageSource(source, copy);
+    return verifySnapshot(copy, scope);
+  } finally {
+    releaseScratch(scratch);
   }
-  writePreRestoreMeta(
-    sqliteDir,
-    backupId,
-    now,
-    ['cleo.db'],
-    `the live cleo.db replaced by a restore (T13240)${checkpointed ? '' : '; its WAL could not be folded in, raw sidecars kept'}`,
-  );
-  return { backupId, path: kept, checkpointed, sidecars };
+}
+
+/** The live files as they were kept. */
+interface KeptStore {
+  readonly kept: StoreRestoreKept;
+  /** Hashes of the live files at that moment. */
+  readonly files: readonly StoreRepairFile[];
+}
+
+/**
+ * Keep the live store before anything opens or replaces it: the store file and
+ * its sidecars, byte for byte, checked and flushed, listed as a backup so
+ * `--id` restores it. When a copy fails, the partial copies go and the live
+ * files stay as they are.
+ */
+function keepLiveStore(target: string, sqliteDir: string, backupId: string, now: Date): KeptStore {
+  const kept = join(sqliteDir, `cleo.db.${backupId}`);
+  let files: StoreRepairFile[];
+  const sidecars: string[] = [];
+  try {
+    mkdirSync(sqliteDir, { recursive: true });
+    files = copyRepairOriginals(target, kept);
+    for (const s of SIDECARS) {
+      if (!existsSync(kept + s)) continue;
+      renameSync(kept + s, keptSidecar(kept, s));
+      sidecars.push(keptSidecar(kept, s));
+    }
+    writePreRestoreMeta(
+      sqliteDir,
+      backupId,
+      now,
+      ['cleo.db'],
+      'the live cleo.db replaced by a restore (T13240), with its sidecars, byte for byte',
+    );
+    if (process.platform !== 'win32') repairFsync(sqliteDir);
+  } catch (err) {
+    for (const s of ['', ...SIDECARS]) {
+      rmSync(kept + s, { force: true });
+      rmSync(keptSidecar(kept, s), { force: true });
+    }
+    rmSync(join(sqliteDir, `${backupId}.meta.json`), { force: true });
+    // @sync-invariant none:local-only the safety copy of the local store failed; nothing is replaced
+    throw restoreError(
+      ExitCode.FILE_ERROR,
+      'E_RESTORE_KEEP_FAILED',
+      `${target} could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
+      `make room for a copy of the store in ${sqliteDir} and stop what may write to it, then run the restore again`,
+    );
+  }
+  return {
+    kept: { backupId, path: kept, checkpointed: keptCommits(kept).length === 0, sidecars },
+    files,
+  };
+}
+
+/**
+ * The last check before the swap: nobody opened the store and no byte of it
+ * changed since it was kept. A refusal names the kept files.
+ */
+async function assertUnchangedSinceKept(
+  target: string,
+  { kept, files }: KeptStore,
+  assumeStoppedIfUnverifiable: boolean,
+  scope: 'project' | 'global',
+): Promise<void> {
+  const where = `; nothing was replaced, and the store as it was is kept as backup ${kept.backupId} (${[kept.path, ...kept.sidecars].join(', ')})`;
+  try {
+    await assertQuiescent(target, assumeStoppedIfUnverifiable, scope);
+  } catch (err) {
+    if (!(err instanceof CleoError)) throw err;
+    // @sync-invariant none:local-only a holder appeared after the keep; nothing is replaced
+    throw new CleoError(err.code, `${err.message}${where}`, err.fix ? { fix: err.fix } : undefined);
+  }
+  const { assertRepairOriginals } = await import('./repair-store-files.js');
+  try {
+    assertRepairOriginals(target, files);
+  } catch {
+    // @sync-invariant none:local-only the live store changed after the keep; nothing is replaced
+    throw restoreError(
+      ExitCode.CONCURRENT_MODIFICATION,
+      'E_RESTORE_RACED',
+      `another process changed ${target} while it was being restored${where}`,
+      'stop every process that writes to this store, then run the restore again',
+    );
+  }
 }
 
 /** A fresh `pre-restore-<timestamp>[-n]` backup id. */
 function preRestoreId(sqliteDir: string, now: Date): string {
   let backupId = `pre-restore-${formatBackupTimestamp(now)}`;
-  for (let n = 2; existsSync(join(sqliteDir, `${backupId}.meta.json`)); n++) {
+  const taken = (id: string) =>
+    [`${id}.meta.json`, `cleo.db.${id}`].some((name) => existsSync(join(sqliteDir, name)));
+  for (let n = 2; taken(backupId); n++) {
     backupId = `pre-restore-${formatBackupTimestamp(now)}-${n}`;
   }
   return backupId;
@@ -715,7 +755,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     if (undo) {
       const result = restoreDocsOnly(opts, source, target, id, captureWarnings);
       return opts.dryRun === true
-        ? { ...result, ...(await dryRunRefusal(opts, scope, docsDbPaths(cleoDir))) }
+        ? { ...result, ...(await dryRunRefusal(opts, scope, docsDbPaths(cleoDir), true)) }
         : result;
     }
   }
@@ -726,7 +766,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   }
   assertSelfContained(source.path);
   if (opts.dryRun === true) {
-    const verification = verifySnapshot(source.path, scope);
+    const verification = await verifySource(source.path, scope);
     const docs =
       scope === 'project' &&
       source.backupId !== null &&
@@ -755,10 +795,12 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   // The private copy is what gets verified and placed.
   mkdirSync(cleoDir, { recursive: true });
   const staged = `${target}.restore-${process.pid}-${Date.now()}`;
-  copyDurable(source.path, staged);
+  const vouched = opts.assumeStoppedIfUnverifiable === true;
   try {
+    stageSource(source.path, staged);
     const verification = verifySnapshot(staged, scope);
-    await assertQuiescent(target, opts.assumeStoppedIfUnverifiable === true, scope);
+    await closeOwnHandles();
+    await assertQuiescent(target, vouched, scope);
     const now = opts.now ?? new Date();
     const sqliteDir = join(cleoDir, 'backups', 'sqlite');
     const keepId = preRestoreId(sqliteDir, now);
@@ -783,8 +825,8 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
         // never take this lock) waits on, then refuses, this marker.
         const release = writeRestoreMarker(target, 'restore');
         try {
-          await assertQuiescent(target, opts.assumeStoppedIfUnverifiable === true, scope);
-          const kept = existsSync(target) ? keepLiveStore(target, sqliteDir, keepId, now) : null;
+          const keep = existsSync(target) ? keepLiveStore(target, sqliteDir, keepId, now) : null;
+          const kept = keep?.kept ?? null;
           if (kept === null && docsKept) {
             writePreRestoreMeta(
               sqliteDir,
@@ -796,6 +838,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
           }
           const intent = captureStoreRestoreIntent(target, source.path, now.toISOString());
           const intentMarker = prepareStoreRestoreIntent(target, intent, repairFileHash(staged));
+          if (keep) await assertUnchangedSinceKept(target, keep, vouched, scope);
           const removed: string[] = [];
           for (const s of SIDECARS) {
             if (existsSync(target + s)) {

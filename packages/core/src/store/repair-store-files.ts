@@ -10,10 +10,12 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   statSync,
   writeSync,
 } from 'node:fs';
+import { userInfo } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { StoreRepairFile } from '@cleocode/contracts/db-recovery.js';
@@ -97,8 +99,8 @@ function skipInaccessibleProcess(pid: string, error: Error, diagnostics: string[
   return true;
 }
 
-/** A proven holder, kept separate from failures to inspect handles; the cause of its refusal. */
-export class StoreHolder extends Error {
+/** A proven holder, kept separate from failures to inspect handles. */
+class StoreHolder extends Error {
   constructor(
     readonly pids: readonly number[],
     message: string,
@@ -189,6 +191,105 @@ export async function assertRepairQuiescent(
         },
       );
     }
+  }
+}
+
+/** Who has a store open: a process that was seen, nobody, or no answer (T16479). */
+export type StoreHolderAnswer =
+  | { readonly state: 'free' }
+  | { readonly state: 'held' | 'unknown'; readonly reason: string; readonly fix?: string };
+
+/**
+ * Whether a group may have members besides this user. Linux gives most users a
+ * group of their own, so its permissions grant nobody else anything.
+ */
+function groupIsShared(gid: number): boolean {
+  if (process.platform !== 'linux') return true;
+  try {
+    const me = userInfo().username;
+    const rows = (file: string) =>
+      readFileSync(file, 'utf8')
+        .split('\n')
+        .map((line) => line.split(':'));
+    const group = rows('/etc/group').find((row) => Number(row[2]) === gid);
+    if (!group || group[0] !== me) return true;
+    return (
+      (group[3] ?? '').split(',').some((name) => name !== '' && name !== me) ||
+      rows('/etc/passwd').some((row) => row.length > 3 && Number(row[3]) === gid && row[0] !== me)
+    );
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Why a process outside our view could have the store open, or null when none
+ * could. Without root, lsof and /proc show only this user's processes, and
+ * /proc shows nothing of other containers. So seeing nobody proves something
+ * only for files that this user alone can open: they are ours, and group and
+ * others have no access to them or cannot pass a folder above them.
+ *
+ * @param files - The store file and its existing sidecars.
+ */
+export function unseenHolderReason(files: readonly string[]): string | null {
+  // Windows refuses an exclusive open whoever holds the file; root's lsof sees every process.
+  if (process.platform === 'win32' || (process.platform === 'darwin' && process.getuid?.() === 0))
+    return null;
+  const me = process.getuid?.();
+  const shared = new Map<number, boolean>();
+  const groupHas = (gid: number, mode: number, bits: number): boolean => {
+    if ((mode & bits) === 0) return false;
+    const known = shared.get(gid) ?? groupIsShared(gid);
+    shared.set(gid, known);
+    return known;
+  };
+  for (const file of files.map((f) => realpathSync(f))) {
+    const { uid, gid, mode } = statSync(file);
+    if (uid !== me)
+      return `${file} belongs to another user (uid ${uid}), whose processes are not visible`;
+    if ((mode & 0o006) === 0 && !groupHas(gid, mode, 0o060)) continue;
+    let folder = dirname(file);
+    let reachable = true;
+    for (;;) {
+      const dir = statSync(folder);
+      const foreignOwner = dir.uid !== me && dir.uid !== 0 && (dir.mode & 0o100) !== 0;
+      if ((dir.mode & 0o001) === 0 && !groupHas(dir.gid, dir.mode, 0o010) && !foreignOwner) {
+        reachable = false;
+        break;
+      }
+      if (dirname(folder) === folder) break;
+      folder = dirname(folder);
+    }
+    if (reachable)
+      return `other users can open ${file} (mode ${(mode & 0o777).toString(8).padStart(4, '0')}), and their processes are not visible`;
+  }
+  return null;
+}
+
+/**
+ * Ask the operating system who has a store open, without opening it with
+ * SQLite: nothing is written, and a damaged store can be asked about (T16479).
+ * A holder that is seen is named with its pid and command.
+ *
+ * @param target - The store file; its sidecars are included.
+ * @param holderWaitMs - How long to wait for a CLEO process that is ending.
+ */
+export async function probeStoreHolders(
+  target: string,
+  holderWaitMs?: number,
+): Promise<StoreHolderAnswer> {
+  try {
+    await assertRepairQuiescent(target, [], holderWaitMs);
+    const unseen = unseenHolderReason(REPAIR_SIDECARS.map((s) => target + s).filter(existsSync));
+    return unseen === null ? { state: 'free' } : { state: 'unknown', reason: unseen };
+  } catch (error) {
+    const reason = (error instanceof Error ? error.message : String(error)).replace(
+      /^E_STORE_IN_USE: /,
+      '',
+    );
+    return error instanceof CleoError && error.cause instanceof StoreHolder
+      ? { state: 'held', reason, ...(error.fix ? { fix: error.fix } : {}) }
+      : { state: 'unknown', reason };
   }
 }
 
