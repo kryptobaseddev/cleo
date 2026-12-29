@@ -138,6 +138,8 @@ export const GET: RequestHandler = ({ locals, url }) => {
                  FROM brain_decisions
                  WHERE context_task_id = ?
                    AND invalid_at IS NULL
+                   AND superseded_by IS NULL
+                   AND confirmation_state != 'superseded'
                  ORDER BY created_at DESC
                  LIMIT 5`,
               )

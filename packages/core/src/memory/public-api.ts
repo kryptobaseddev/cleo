@@ -30,7 +30,7 @@ import { getProjectRoot } from '../paths.js';
 import { truncateString } from '../render/helpers.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { listDecisions, searchDecisions } from './decisions.js';
-import { autoRowExclusionClause } from './eligibility.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { graphStats } from './graph-queries.js';
 import { searchLearnings } from './learnings.js';
 import { type PatternType, searchPatterns } from './patterns.js';
@@ -137,7 +137,7 @@ export async function findMemoryEntries(
                   citation_count, created_at
            FROM brain_observations
            WHERE (title LIKE ? ESCAPE '\\' OR narrative LIKE ? ESCAPE '\\')
-             AND invalid_at IS NULL
+             ${memoryEligibilityClause('observations')}
            ORDER BY citation_count DESC, created_at DESC
            LIMIT ?`,
         )
@@ -177,7 +177,7 @@ export async function findMemoryEntries(
                   created_at
            FROM brain_decisions
            WHERE (decision LIKE ? ESCAPE '\\' OR rationale LIKE ? ESCAPE '\\')
-             AND invalid_at IS NULL
+             ${memoryEligibilityClause('decisions')}
            ORDER BY created_at DESC
            LIMIT ?`,
         )
@@ -738,13 +738,13 @@ export async function getTierStats(
   ] as const;
 
   const tables: TableTierCounts[] = [];
-  for (const { name: tblName } of brainTables) {
+  for (const { name: tblName, kind } of brainTables) {
     try {
       const rows = db
         .prepare(
           `SELECT COALESCE(memory_tier, 'short') as tier, COUNT(*) as cnt
            FROM ${tblName}
-           WHERE invalid_at IS NULL
+           WHERE 1=1${memoryEligibilityClause(kind)}
            GROUP BY memory_tier`,
         )
         .all() as Array<{ tier: string; cnt: number }>;
@@ -778,7 +778,7 @@ export async function getTierStats(
           `SELECT id, ${dateCol} as created_at, citation_count, verified
            FROM ${tblName}
            WHERE memory_tier = 'medium'
-             AND invalid_at IS NULL${autoRowExclusionClause(kind, tblName)}
+             ${memoryEligibilityClause(kind)}${autoRowExclusionClause(kind, tblName)}
              AND (citation_count >= 5 OR verified = 1)
            ORDER BY ${dateCol} ASC
            LIMIT 20`,
@@ -851,7 +851,7 @@ const PENDING_VERIFY_TABLES = [
                  created_at AS createdAt
           FROM brain_observations
           WHERE verified = 0
-            AND invalid_at IS NULL
+            ${memoryEligibilityClause('observations')}
             AND citation_count >= ?
           ORDER BY citation_count DESC, created_at DESC
           LIMIT ?`,
@@ -864,7 +864,7 @@ const PENDING_VERIFY_TABLES = [
                  created_at AS createdAt
           FROM brain_decisions
           WHERE verified = 0
-            AND invalid_at IS NULL
+            ${memoryEligibilityClause('decisions')}
             AND COALESCE(citation_count, 0) >= ?
           ORDER BY citation_count DESC, created_at DESC
           LIMIT ?`,
@@ -1240,7 +1240,7 @@ export async function scanDuplicateEntries(): Promise<ScanDuplicatesResult> {
           `SELECT ${t.hashCol} AS hash, COUNT(*) AS cnt
            FROM ${t.name}
            WHERE ${t.hashCol} IS NOT NULL
-             AND invalid_at IS NULL
+             ${memoryEligibilityClause(t.name)}
            GROUP BY ${t.hashCol}
            HAVING cnt > 1
            ORDER BY cnt DESC
@@ -1259,7 +1259,7 @@ export async function scanDuplicateEntries(): Promise<ScanDuplicatesResult> {
             `SELECT id, COALESCE(${t.labelCol}, id) AS label
              FROM ${t.name}
              WHERE ${t.hashCol} = ?
-               AND invalid_at IS NULL
+               ${memoryEligibilityClause(t.name)}
              LIMIT 3`,
           )
           .all(row.hash) as Array<{ id: string; label: string }>;

@@ -59,7 +59,7 @@ export function lessonRuleError(title: string | undefined): string | null {
 }
 
 const CURRENT_LESSONS = `FROM main.brain_observations
-  WHERE type = 'lesson' AND invalid_at IS NULL
+  WHERE type = 'lesson' AND invalid_at IS NULL AND superseded_by IS NULL
   ORDER BY created_at DESC, id DESC LIMIT ?`;
 
 /**
@@ -222,7 +222,7 @@ export async function requireCurrentLesson(
       .prepare("SELECT * FROM main.brain_observations WHERE id = ? AND type = 'lesson'")
       .get(id);
     if (!row) continue;
-    if (row.invalid_at === null) return store;
+    if (row.invalid_at === null && row.superseded_by === null) return store;
     // @sync-invariant none:input-shape a stale lesson id is refused before any write
     throw lessonRetiredError(id, row.superseded_by);
   }

@@ -57,6 +57,7 @@ const BRAIN_DDL = `
     verified INTEGER DEFAULT 0,
     valid_at TEXT,
     invalid_at TEXT,
+    superseded_by TEXT,
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
     created_at TEXT
@@ -77,6 +78,8 @@ const BRAIN_DDL = `
     verified INTEGER DEFAULT 0,
     valid_at TEXT,
     invalid_at TEXT,
+    superseded_by TEXT,
+    confirmation_state TEXT NOT NULL DEFAULT 'accepted',
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
     created_at TEXT,

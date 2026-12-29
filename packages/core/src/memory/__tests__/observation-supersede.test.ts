@@ -9,6 +9,7 @@
  * @task T13061
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -190,6 +191,64 @@ describe('observation supersede chains (T13061)', () => {
       deleted: 1,
     });
     expect(snapshot(db)).toEqual(before);
+  });
+
+  it('clearing invalid_at alone does not resurface a superseded row (T14732)', async () => {
+    const db = await openStore();
+    const text = 'the zebra gate opens at nine';
+    const contentHash = createHash('sha256').update(text).digest('hex').slice(0, 16);
+    await addObservation('O-zebra-old', { title: 'Zebra gate', narrative: text, contentHash });
+    await addObservation('O-zebra-new', {
+      title: 'Zebra gate',
+      narrative: 'the zebra gate opens at ten',
+      contentHash: 'hash-zebra-new',
+    });
+    // Self-link and missing successor: hidden too, as decisions are; doctor lists them.
+    for (const id of ['O-zebra-self', 'O-zebra-lost'])
+      await addObservation(id, { title: 'Zebra gate', narrative: id, contentHash: `hash-${id}` });
+    const retired = '2026-01-01 00:00:00';
+    const replace = db.prepare(
+      'UPDATE brain_observations SET superseded_by = ?, invalid_at = ? WHERE id = ?',
+    );
+    replace.run('O-zebra-new', retired, 'O-zebra-old');
+    replace.run('O-zebra-self', null, 'O-zebra-self');
+    replace.run('O-gone', null, 'O-zebra-lost');
+
+    // The guarded restore refuses the row; a merge that clears the column does not ask.
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const accessor = await getBrainAccessor(tempDir);
+    const ids = ['O-zebra-old'];
+    expect(await accessor.setInvalidAtWhere('observations', ids, null, retired)).toEqual([]);
+    replace.run('O-zebra-new', null, 'O-zebra-old');
+
+    const { searchBrainCompact } = await import('../brain-retrieval.js');
+    for (const mode of [undefined, 'recency'] as const) {
+      const find = async (includeHistory: boolean) => {
+        const { results } = await searchBrainCompact(tempDir, {
+          query: 'zebra',
+          tables: ['observations'],
+          includeHistory,
+          ...(mode ? { mode } : {}),
+        });
+        return results.map((hit) => hit.id).sort();
+      };
+      expect(await find(false)).toEqual(['O-zebra-new']);
+      const all = ['O-zebra-lost', 'O-zebra-new', 'O-zebra-old', 'O-zebra-self'];
+      expect(await find(true)).toEqual(all);
+    }
+    expect((await accessor.findObservations({})).map((o) => o.id)).toEqual(['O-zebra-new']);
+
+    const { generateMemoryBridgeContent } = await import('../memory-bridge.js');
+    const bridge = await generateMemoryBridgeContent(tempDir);
+    expect(bridge).toContain('O-zebra-new');
+    expect(bridge).not.toContain('O-zebra-old');
+    const { isLatest } = await import('../temporal-supersession.js');
+    expect(await isLatest(tempDir, 'O-zebra-old')).toBe(false);
+    expect(await isLatest(tempDir, 'O-zebra-new')).toBe(true);
+
+    // The hidden row is no duplicate: the same text stored again becomes a new current row.
+    const { checkHashDedup } = await import('../extraction-gate.js');
+    expect(await checkHashDedup(tempDir, text, 'brain_observations')).toEqual({ matched: false });
   });
 
   it('refuses a file that is not a supersede receipt', async () => {

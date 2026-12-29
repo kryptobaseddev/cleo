@@ -22,7 +22,7 @@ vi.mock('../../store/memory-sqlite.js', () => ({
 
 import { runTierPromotion } from '../brain-lifecycle.js';
 
-const LIFECYCLE = `memory_tier TEXT, invalid_at TEXT, citation_count INTEGER DEFAULT 0,
+const LIFECYCLE = `memory_tier TEXT, invalid_at TEXT, superseded_by TEXT, citation_count INTEGER DEFAULT 0,
   quality_score REAL, verified INTEGER DEFAULT 0, updated_at TEXT,
   tier_promoted_at TEXT, tier_promotion_reason TEXT`;
 

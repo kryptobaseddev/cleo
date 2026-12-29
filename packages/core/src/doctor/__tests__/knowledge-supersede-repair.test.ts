@@ -585,6 +585,28 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     expect(obsRow).toEqual({ invalid_at: null, superseded_by: null });
   });
 
+  it('lists hidden observations whose successor is themselves or missing, and changes nothing (T14732)', async () => {
+    for (const id of ['O-self', 'O-lost', 'O-replaced', 'O-current'])
+      insertObservation(id, `Note ${id}`, `Content of ${id}`, { type: 'discovery' });
+    const db = getBrainNativeDb(root)!;
+    const replace = db.prepare('UPDATE main.brain_observations SET superseded_by = ? WHERE id = ?');
+    replace.run('O-self', 'O-self');
+    replace.run('O-gone', 'O-lost');
+    replace.run('O-current', 'O-replaced');
+
+    const { health, proposals } = await runKnowledgeDoctor(root, { dryRun: true, budgetMs: 10000 });
+    const finding = health.findings.find((f) =>
+      f.id.startsWith('supersede-broken-observation-links:'),
+    );
+    expect(finding).toMatchObject({
+      affectedRecordIds: ['O-lost', 'O-self'],
+      repairClass: 'agent-resolvable',
+      proposedAction: null,
+    });
+    expect(finding?.description).toContain('O-lost -> O-gone, O-self -> O-self');
+    expect(proposals).toEqual([]);
+  });
+
   it('merges only session summaries that say nothing or are exact copies, with an exact rollback', async () => {
     const title = 'Session summary: 0 completed, 0 created (global)';
     const nothing = (session: string) =>

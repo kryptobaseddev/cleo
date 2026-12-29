@@ -148,7 +148,7 @@ function countNewObservations(projectRoot: string, afterTimestamp: string): numb
     const row = db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM brain_observations
-         WHERE created_at > ? AND invalid_at IS NULL`,
+         WHERE created_at > ? AND invalid_at IS NULL AND superseded_by IS NULL`,
       )
       .get(afterTimestamp) as { cnt: number } | undefined;
     return row?.cnt ?? 0;

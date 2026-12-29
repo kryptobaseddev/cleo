@@ -2706,6 +2706,7 @@ async function assessKnowledge(
         : []),
     ];
     const emptySessionSummaries = repairModule.scanEmptySessionSummaryDuplicates(db);
+    const brokenObservationLinks = repairModule.scanBrokenObservationLinks(db);
     const semanticReasons: string[] = [
       ...brokenLinks.map((item) => item.reason),
       ...questionableLinks.map((item) => item.reason),
@@ -2722,6 +2723,11 @@ async function assessKnowledge(
       ...(observationEdges.totalCurrentObservations > 0
         ? [
             `${observationEdges.totalCurrentObservations} current observation(s) sit on the older side of extractor-inferred supersedes edges; flagged for review and never retired automatically.`,
+          ]
+        : []),
+      ...(brokenObservationLinks.length
+        ? [
+            `${brokenObservationLinks.length} observation(s) are hidden as replaced, but the successor they name is themselves or missing.`,
           ]
         : []),
     ];
@@ -3054,6 +3060,30 @@ async function assessKnowledge(
         proposedAction: null,
         verification: [
           'Extractor-inferred supersedes edges require explicit review before retiring any observation.',
+        ],
+        recovery: null,
+      });
+    }
+    if (brokenObservationLinks.length > 0) {
+      result.health.findings.push({
+        id: `supersede-broken-observation-links:${coverage.projectId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: brokenObservationLinks.map((link) => link.id),
+        description: `Observations hidden as replaced, whose recorded successor is themselves or missing: ${brokenObservationLinks.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}.`,
+        evidence: [
+          {
+            id: 'brain_observations',
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'project',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          'Read each row with cleo memory fetch <id>; if it still holds, record it again with cleo memory observe.',
         ],
         recovery: null,
       });

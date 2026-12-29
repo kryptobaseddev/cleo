@@ -647,6 +647,33 @@ export function scanObservationSupersedeEdges(
   return { totalCurrentObservations, sampleIds, scanned, total: targets.length };
 }
 
+/**
+ * List observations whose recorded successor is the row itself or a row that does
+ * not exist. Current memory leaves them out like any replaced row, so they are
+ * reported instead of disappearing unseen (T14732).
+ *
+ * @param db - Open project database handle.
+ * @returns Affected observation ids with the successor they name, sorted by id.
+ * @example
+ * ```ts
+ * const broken = scanBrokenObservationLinks(db);
+ * ```
+ */
+export function scanBrokenObservationLinks(
+  db: DatabaseSync,
+): Array<{ id: string; supersededBy: string }> {
+  return db
+    .prepare(
+      `SELECT id, superseded_by FROM main.brain_observations AS replaced
+       WHERE superseded_by IS NOT NULL
+         AND (superseded_by = id OR NOT EXISTS (
+           SELECT 1 FROM main.brain_observations AS successor WHERE successor.id = replaced.superseded_by))
+       ORDER BY id`,
+    )
+    .all()
+    .map((row) => ({ id: String(row.id), supersededBy: String(row.superseded_by) }));
+}
+
 /** Observation columns that decide whether a session summary holds content of its own. */
 type SessionSummaryRow = {
   id: string;

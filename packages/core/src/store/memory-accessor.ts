@@ -1358,6 +1358,7 @@ export class BrainDataAccessor {
    * @param table - `patterns` or `observations`.
    * @param ids - Row ids, written in one transaction.
    * @param invalidAt - New value: the quarantine timestamp, or `null` to restore.
+   *   A restore leaves an observation that was replaced meanwhile retired (T14732).
    * @param expected - Required current value: `null` to quarantine, the timestamp to restore.
    * @param guardRules - Optional auto-row rule ids; a row must still match one of them,
    *   current and unverified, in the same statement (a row that stopped matching is skipped).
@@ -1378,11 +1379,15 @@ export class BrainDataAccessor {
     const guard = guardRules ? sql.raw(`(${autoRowGuard(table, guardRules)})`) : undefined;
     const target = table === 'patterns' ? brainSchema.brainPatterns : brainSchema.brainObservations;
     const current = expected === null ? isNull(target.invalidAt) : eq(target.invalidAt, expected);
+    const unreplaced =
+      invalidAt === null && table === 'observations'
+        ? isNull(brainSchema.brainObservations.supersededBy)
+        : undefined;
     return this.db.transaction((tx) =>
       tx
         .update(target)
         .set({ invalidAt })
-        .where(and(inArray(target.id, [...ids]), current, guard))
+        .where(and(inArray(target.id, [...ids]), current, guard, unreplaced))
         .returning({ id: target.id })
         .all()
         .map((row) => row.id),
@@ -2117,7 +2122,7 @@ export async function addGlobalObservation(row: GlobalObservationInsert): Promis
     const existing = db
       .prepare(
         `SELECT id FROM main.brain_observations
-         WHERE content_hash = ? AND type = ? AND invalid_at IS NULL LIMIT 1`,
+         WHERE content_hash = ? AND type = ?${memoryEligibilityClause('observations')} LIMIT 1`,
       )
       .get(row.contentHash, row.type);
     if (existing) return String(existing.id);
@@ -2157,6 +2162,7 @@ export async function addGlobalObservation(row: GlobalObservationInsert): Promis
  * @param table - `patterns` or `observations`.
  * @param ids - Row ids.
  * @param invalidAt - New value: the quarantine timestamp, or `null` to restore.
+ *   A restore leaves an observation that was replaced meanwhile retired (T14732).
  * @param expected - Required current value: `null` to quarantine, the timestamp to restore.
  * @param guardRules - Optional auto-row rule ids; a row must still match one of them,
  *   current and unverified, in the same statement (a row that stopped matching is skipped).
@@ -2173,11 +2179,13 @@ export async function setGlobalInvalidAtWhere(
   if (ids.length === 0) return [];
   const placeholders = ids.map(() => '?').join(',');
   const recheck = guardRules ? ` AND (${autoRowGuard(table, guardRules)})` : '';
+  const unreplaced =
+    invalidAt === null && table === 'observations' ? ' AND superseded_by IS NULL' : '';
   return inGlobalCaptureFrame((db) =>
     db
       .prepare(
         `UPDATE main.brain_${table} SET invalid_at = ?
-         WHERE id IN (${placeholders}) AND invalid_at IS ?${recheck} RETURNING id`,
+         WHERE id IN (${placeholders}) AND invalid_at IS ?${recheck}${unreplaced} RETURNING id`,
       )
       .all(invalidAt, ...ids, expected)
       .map((row) => String(row.id)),
