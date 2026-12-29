@@ -15,11 +15,17 @@
  * another task's session is never touched). Only the worker's own group is signalled:
  * a group is recorded only when the worker leads it.
  *
+ * Two ends are put off, with the record and the leases left as they are: when `ps` cannot say
+ * what a process is, and when a live worker has not stored its final report yet. The second
+ * waits {@link WORKER_REPORT_WAIT_MS} in a background process, never in the caller (T16366).
+ *
  * @task T14805
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { getLogger } from '../logger.js';
 import { liveAgentLeases, releaseAgentLease } from '../resources/agent-lease.js';
 import { isSafeSignalTarget, killProcessGroup, ownProcessGroup } from '../resources/safe-signal.js';
 import { resolveSessionIdFromEnv } from '../sessions/session-id.js';
@@ -31,6 +37,9 @@ export { isSafeSignalTarget, ownProcessGroup };
 
 /** How far a process's start may differ from its worker record's and still be that worker. */
 export const WORKER_START_TOLERANCE_MS = 60_000;
+
+/** How long a worker whose task was closed by someone else may still write its report. */
+export const WORKER_REPORT_WAIT_MS = 60_000;
 
 /** Whose leases a cleanup is about: a task's (its id) or one session's. */
 export type LeaseScope = string | { readonly sessionId: string };
@@ -57,8 +66,21 @@ export interface EndWorkerDeps {
       pgid: number | null;
       startedAt: string;
       sessionId?: string | null;
+      /** The stored record; without one the end is never put off. */
+      recordId?: string;
+      /** Whether the worker stored its final report. */
+      reported?: boolean;
+      /** Set by an earlier call that put the end off. */
+      endDueAt?: string;
     }>
   >;
+  /** Store when a worker is to be ended, and end it then in the background. */
+  readonly putOffEnd: (
+    projectRoot: string,
+    taskId: string,
+    recordId: string,
+    dueAt: string,
+  ) => Promise<void>;
   /** The worker processes recorded on the task's live leases in the project. */
   readonly leaseProcesses: (
     projectRoot: string,
@@ -83,10 +105,13 @@ export interface EndWorkerDeps {
   readonly releaseLeases: (projectRoot: string, scope: LeaseScope) => number;
   /** Take the task off the lane queue. */
   readonly dequeue: (projectRoot: string, taskId: string) => boolean;
-  /** When the process started (epoch ms), or null when it is not running. */
-  readonly processStartMs: (pid: number) => number | null;
-  /** Whether the pid is the caller or one of its ancestors. */
-  readonly isCallerOrAncestor: (pid: number) => boolean;
+  /**
+   * When the process started (epoch ms), null when it is not running, or `unknown` when it runs
+   * and `ps` gives no answer (a macOS sandbox refuses `ps`).
+   */
+  readonly processStartMs: (pid: number) => number | null | 'unknown';
+  /** Whether the pid is the caller or one of its ancestors, or `unknown` when `ps` fails. */
+  readonly isCallerOrAncestor: (pid: number) => boolean | 'unknown';
   /** Stop the supervised servers the scope's worker started (T15059); returns their job ids. */
   readonly stopServers: (projectRoot: string, scope: LeaseScope) => Promise<string[]>;
   /**
@@ -111,6 +136,11 @@ export interface EndWorkerResult {
    * leader is gone, so nothing proves that it is still the worker's.
    */
   readonly leftRunning: number[];
+  /**
+   * Processes whose end is put off: `report` until the worker has stored its report or its time is
+   * up, `unknown` because `ps` failed, so a later call tries again. Record and leases stay.
+   */
+  readonly putOff: ReadonlyArray<{ target: number; reason: 'report' | 'unknown' }>;
   /** Supervised servers stopped because their dispatch ended (T15059). */
   readonly serversStopped: string[];
 }
@@ -126,18 +156,60 @@ function psField(field: string, pid: number): string | null {
   }
 }
 
+/** Whether a process with this pid exists; EPERM means it does. Needs no `ps`. */
+function pidExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/** Start the process that ends a worker once its report is stored or its time is up. */
+function startEndProcess(projectRoot: string, taskId: string): void {
+  // The next `cleo orchestrate status` ends it as well, so tests start none.
+  if (process.env['VITEST'] !== undefined || process.env['NODE_ENV'] === 'test') return;
+  const entry = createRequire(import.meta.url).resolve(
+    '@cleocode/core/orchestrate/worker-end-entry',
+  );
+  const child = spawn(process.execPath, [entry, projectRoot, taskId], {
+    cwd: projectRoot,
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.on('error', () => undefined);
+  child.unref();
+}
+
 const realDeps = (): EndWorkerDeps => ({
   runningWorkers: async (projectRoot, taskId) => {
     const { listWorkerRecords } = await import('./worker-records.js');
     return (await listWorkerRecords(projectRoot))
       .filter((r) => r.taskId === taskId && r.stoppedAt === null)
-      .map(({ instanceId, pid, pgid, startedAt, sessionId }) => ({
+      .map(({ recordId, instanceId, pid, pgid, startedAt, sessionId, result, endDueAt }) => ({
         instanceId,
         pid,
         pgid,
         startedAt,
         sessionId,
+        recordId,
+        reported: result?.source === 'report',
+        ...(endDueAt ? { endDueAt } : {}),
       }));
+  },
+  putOffEnd: async (projectRoot, taskId, recordId, dueAt) => {
+    const { saveWorkerEndDue } = await import('./worker-records.js');
+    // Whoever sets the time starts the process; a second close finds it set.
+    if (!(await saveWorkerEndDue(recordId, dueAt, projectRoot))) return;
+    try {
+      startEndProcess(projectRoot, taskId);
+    } catch (err) {
+      getLogger('engine:orchestrate').warn(
+        { taskId, err: err instanceof Error ? err.message : String(err) },
+        'worker end not scheduled; the next cleo orchestrate status ends it',
+      );
+    }
   },
   leaseProcesses: (projectRoot, scope) => {
     const root = resolve(projectRoot);
@@ -188,13 +260,18 @@ const realDeps = (): EndWorkerDeps => ({
   processStartMs: (pid) => {
     const etime = psField('etime', pid);
     const ms = etime === null ? null : elapsedMs(etime);
-    return ms === null ? null : Date.now() - ms;
+    if (ms !== null) return Date.now() - ms;
+    // `ps` fails alike for a process that is gone and when it may not run at all.
+    return pidExists(pid) ? 'unknown' : null;
   },
   isCallerOrAncestor: (pid) => {
+    if (ownProcessGroup() === null) return 'unknown';
     let cur = process.pid;
     for (let i = 0; i < 32 && cur > 1; i++) {
       if (cur === pid) return true;
-      const parent = Number(psField('ppid', cur));
+      const ppid = psField('ppid', cur);
+      if (ppid === null) return 'unknown';
+      const parent = Number(ppid);
       if (!Number.isInteger(parent) || parent <= 0 || parent === cur) return false;
       cur = parent;
     }
@@ -261,21 +338,26 @@ async function endWorker(
 
   const signalled: number[] = [];
   const leftRunning: number[] = [];
+  const putOff: Array<{ target: number; reason: 'report' | 'unknown' }> = [];
   const workersEnded: string[] = [];
   const others = deps.otherTaskProcesses(root, scope);
   const callerPgid = deps.callerPgid();
   const callerSession = deps.callerSession();
   const seen = new Set<number>();
+  /** Sessions of the workers whose end is put off. */
+  const waiting = new Set<string>();
 
   /**
    * Signal one recorded worker process when every ownership check holds.
-   * Returns true when that worker is the caller, which still has its report to store.
+   * Returns true when its record stays open: that worker is the caller, which still has its report
+   * to store, or its end is put off.
    */
   const endProcess = (
     pid: number | null,
     pgid: number | null,
     recordedMs: number,
     sessionId: string | null | undefined,
+    waitForReport = false,
   ): boolean => {
     // Its harness may run commands outside its process tree; the session still names it.
     const own = Boolean(sessionId) && sessionId === callerSession;
@@ -283,6 +365,15 @@ async function endWorker(
     if (target === null || target <= 1 || seen.has(target)) return own;
     seen.add(target);
     const started = deps.processStartMs(pid ?? target);
+    const ancestry = [pid ?? target, ...(pgid !== null ? [pgid] : [])].map((id) =>
+      started === null || started === 'unknown' ? false : deps.isCallerOrAncestor(id),
+    );
+    const unsure = !own && !ancestry.includes(true) && ancestry.includes('unknown');
+    if (started === 'unknown' || unsure) {
+      // No answer is no proof that it ended, nor whose it is.
+      putOff.push({ target, reason: 'unknown' });
+      return true;
+    }
     const ours =
       started !== null &&
       Number.isFinite(recordedMs) &&
@@ -293,12 +384,12 @@ async function endWorker(
       return own;
     }
     if (others.has(target) || (pid !== null && others.has(pid))) return own;
-    if (
-      own ||
-      deps.isCallerOrAncestor(pid ?? target) ||
-      (pgid !== null && (deps.isCallerOrAncestor(pgid) || pgid === callerPgid))
-    ) {
+    if (own || ancestry.includes(true) || (pgid !== null && pgid === callerPgid)) {
       leftRunning.push(target);
+      return true;
+    }
+    if (waitForReport && !dryRun) {
+      putOff.push({ target, reason: 'report' });
       return true;
     }
     if (!dryRun && !deps.signal(pgid !== null ? -pgid : target, 'SIGTERM')) {
@@ -313,13 +404,30 @@ async function endWorker(
     for (const w of await deps.runningWorkers(root, recordsOfTask)) {
       // A worker that closes its own task still runs. Its record stays open for its report, and
       // its exit closes it.
-      if (endProcess(w.pid, w.pgid, Date.parse(w.startedAt), w.sessionId)) continue;
+      const due = w.endDueAt;
+      const wait =
+        w.recordId !== undefined && !w.reported && !(due && Date.parse(due) <= deps.now());
+      const before = putOff.length;
+      if (endProcess(w.pid, w.pgid, Date.parse(w.startedAt), w.sessionId, wait)) {
+        if (putOff.length > before) {
+          if (w.sessionId) waiting.add(w.sessionId);
+          if (w.recordId !== undefined && !due && !dryRun)
+            await deps.putOffEnd(
+              root,
+              recordsOfTask,
+              w.recordId,
+              new Date(deps.now() + WORKER_REPORT_WAIT_MS).toISOString(),
+            );
+        }
+        continue;
+      }
       if (!dryRun) await deps.markExited(w.instanceId, root);
       workersEnded.push(w.instanceId);
     }
   }
   // The lease carries the worker's process with leadWorker.v1 off and on a packet spawn.
   for (const p of deps.leaseProcesses(root, scope)) {
+    if (p.sessionId && waiting.has(p.sessionId)) continue;
     if (p.procStartedAtMs !== null) endProcess(p.pid, p.pgid, p.procStartedAtMs, p.sessionId);
   }
   if (dryRun)
@@ -330,15 +438,51 @@ async function endWorker(
       workersEnded,
       signalled,
       leftRunning,
+      putOff,
     };
   // T15059: servers the worker started under supervision end with its dispatch.
-  const serversStopped = await deps.stopServers(root, scope).catch((): string[] => []);
+  const serversStopped =
+    putOff.length > 0 ? [] : await deps.stopServers(root, scope).catch((): string[] => []);
   return {
     serversStopped,
-    leasesReleased: deps.releaseLeases(root, scope),
+    // The lease is what names the process for the next try.
+    leasesReleased: putOff.length > 0 ? 0 : deps.releaseLeases(root, scope),
     dequeued: recordsOfTask !== null ? deps.dequeue(root, recordsOfTask) : false,
     workersEnded,
     signalled,
     leftRunning,
+    putOff,
   };
+}
+
+/**
+ * End the workers whose end was put off for their report and whose report is stored, whose process
+ * is gone or whose time is up. A task that was opened again keeps its worker.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - Only this task's workers.
+ * @param overrides - Fakes for the process table and stores (tests).
+ * @returns How many workers still have time, or could not be checked.
+ * @task T16366
+ */
+export async function endDueWorkers(
+  projectRoot: string,
+  taskId?: string,
+  overrides: Partial<EndWorkerDeps> = {},
+): Promise<number> {
+  const { listWorkerRecords, saveWorkerEndDue } = await import('./worker-records.js');
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const waiting = (await listWorkerRecords(projectRoot)).filter(
+    (r) => r.stoppedAt === null && r.endDueAt && (taskId === undefined || r.taskId === taskId),
+  );
+  let left = 0;
+  for (const record of waiting) {
+    const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(record.taskId);
+    if (task && !['done', 'cancelled', 'archived'].includes(task.status)) {
+      await saveWorkerEndDue(record.recordId, null, projectRoot);
+      continue;
+    }
+    left += (await endTaskWorker(record.taskId, projectRoot, overrides)).putOff.length;
+  }
+  return left;
 }

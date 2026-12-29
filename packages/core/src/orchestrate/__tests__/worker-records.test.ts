@@ -526,6 +526,44 @@ describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {
     expect(stopCalls(spy)).toHaveLength(1);
   });
 
+  it('a task closed by the lead ends its worker after the wait, or never once it is reopened (T16366)', async () => {
+    const { spy, mod } = await setup();
+    const { endDueWorkers, endTaskWorker } = await import('../worker-finish.js');
+    const started = Date.now();
+    const signals: number[] = [];
+    let clock = started;
+    const deps = {
+      leaseProcesses: () => [],
+      processStartMs: () => started,
+      isCallerOrAncestor: () => false,
+      callerSession: () => 'ses_lead',
+      signal: (target: number) => signals.push(target) > 0,
+      now: () => clock,
+    };
+    const due = async () => (await mod.listWorkerRecords(env.tempDir))[0]?.endDueAt;
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(signals).toEqual([]);
+    expect(stopCalls(spy)).toHaveLength(0);
+    expect(await due()).toBeDefined();
+
+    await env.accessor.updateTaskFields('T001', {
+      status: 'active',
+      pipelineStage: 'implementation',
+    });
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(await due()).toBeUndefined();
+
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    await endTaskWorker('T001', env.tempDir, deps);
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(1);
+    clock += 61_000;
+    expect(await endDueWorkers(env.tempDir, 'T001', deps)).toBe(0);
+    expect(signals).toEqual([-999_999]);
+    expect(stopCalls(spy)).toHaveLength(1);
+  });
+
   it('hook then sweep: the worker-exit hook emits, the sweep emits nothing', async () => {
     const { spy, mod, dead } = await setup();
     const exit = await mod.markWorkerExited({ instanceId: 'inst-9' }, 'complete', env.tempDir);
