@@ -190,6 +190,8 @@ export interface MemoryFindParams {
   useRRF?: boolean;
   /** Return each hit as id, type, title, date and its `_next` fetch command only (T15046). */
   compact?: boolean;
+  /** Return the requested page without the default MCP and HTTP byte cap. */
+  full?: boolean;
 }
 /** Result of `memory.find`. */
 export interface MemoryFindResult {

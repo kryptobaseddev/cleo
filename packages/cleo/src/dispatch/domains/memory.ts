@@ -14,6 +14,7 @@
 import type { DocAttachmentObservationPayload, ObserveBrainResult } from '@cleocode/contracts';
 import type { MemoryScope } from '@cleocode/contracts/memory/search.js';
 import { memoryFetchIdsSchema } from '@cleocode/contracts/operations/memory.js';
+import { capEnvelopeData } from '@cleocode/core/dispatch/mvi-projection';
 import {
   OAUTH_STATUS_PROVIDERS,
   resolveCredentials,
@@ -31,7 +32,7 @@ import { getProjectRoot } from '@cleocode/core/project-scope';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { getBrainNativeDb } from '@cleocode/core/store/memory-sqlite';
 import { typedAll } from '@cleocode/core/store/typed-query';
-import type { DispatchResponse, DomainHandler } from '../types.js';
+import type { DispatchResponse, DomainHandler, GatewaySource } from '../types.js';
 import {
   errorResult,
   handleErrorResult,
@@ -167,7 +168,11 @@ export class MemoryHandler implements DomainHandler {
   // Query
   // -----------------------------------------------------------------------
 
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const projectRoot = getProjectRoot();
     const startTime = Date.now();
 
@@ -185,7 +190,7 @@ export class MemoryHandler implements DomainHandler {
               startTime,
             );
           // T418: optional agent filter for per-agent mental model retrieval
-          return wrapResult(
+          const response = wrapResult(
             await memoryFind(
               {
                 query,
@@ -207,6 +212,17 @@ export class MemoryHandler implements DomainHandler {
             operation,
             startTime,
           );
+          // MCP and HTTP skip the CLI budget middleware (T15053).
+          if (
+            response.success &&
+            (source === 'mcp' || source === 'http') &&
+            params?.['full'] !== true
+          ) {
+            response.data = capEnvelopeData(response.data, {
+              fullView: 'Repeat memory.find with full=true and the same filters',
+            }).data;
+          }
+          return response;
         }
 
         case 'timeline': {
