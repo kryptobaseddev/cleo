@@ -100,8 +100,22 @@ cleo add 'Foo' --type task --acceptance "..." --field /data/task/id
 # → "T9920\n"
 ```
 
-Pointer-not-found returns the canonical `E_NOT_FOUND` envelope (code 4) so
-shell scripts can branch on exit code.
+**A failure never fills the variable (T16627).** When a command run with
+`--field` is refused or fails, stdout stays EMPTY, the exit code is not zero and
+the error envelope goes to stderr. A pointer that resolves to nothing
+(`E_FIELD_NOT_FOUND`, code 4) is such a failure. The same holds for `--output`
+`id`, `count`, `table` and `silent` (§2.3), for every command. This is the one
+exception to §2.7.
+
+The reason: a scalar form is made for a shell variable, and a variable must never
+hold an error as a value. On 2026-12-29 a refused `cleo add … --field` left its
+envelope in the variable, and the script went on with the first task number in
+it, which was the parent's. Take a new number in one form only, with the exit
+code checked:
+
+```bash
+id=$(cleo add 'Foo' --type task --acceptance "..." --field /data/created/0) || exit 1
+```
 
 ### §2.3 `--output {envelope|id|table|count|silent}` (T9930)
 
@@ -114,6 +128,9 @@ Every operation MUST support `--output <mode>` where:
 | `table`    | Tab-separated values, one row per record, no header             |
 | `count`    | Single integer: number of affected rows                         |
 | `silent`   | Nothing on stdout. Exit code is the only signal                 |
+
+In every mode but `envelope` a failure leaves stdout empty and writes the error
+envelope to stderr (§2.2); `silent` writes its one error line there instead.
 
 `--field` and `--output` are mutually exclusive on a single invocation.
 Combining them returns `E_VALIDATION`. `--output id` is the canonical pipeline
@@ -162,17 +179,18 @@ to produce fully clean shell pipelines:
 
 ```bash
 # Fully clean pipeline — stdout has IDs only, stderr is empty unless an error fires
-id=$(cleo add 'Foo' --acceptance "..." --quiet --field /data/task/id)
+id=$(cleo add 'Foo' --acceptance "..." --quiet --field /data/created/0) || exit 1
 ```
 
 ### §2.7 Error envelopes
 
-Errors MUST land on BOTH stdout (as a LAFS error envelope, so `JSON.parse`
-of stdout is always successful) AND stderr (as a one-line human-readable
-summary). Exit code reflects the canonical `codeName` (e.g. `E_NOT_FOUND`
+In the default JSON output, errors MUST land on BOTH stdout (as a LAFS error
+envelope, so `JSON.parse` of stdout is always successful) AND stderr (as a
+one-line human-readable summary). Exit code reflects the canonical `codeName` (e.g. `E_NOT_FOUND`
 → 4, `E_VALIDATION` → 6, `E_PARENT_NOT_FOUND` → 10). Agents that route
 `2>/dev/null` still receive a parseable envelope on stdout; agents that
-route `>/dev/null` still see the human summary on stderr.
+route `>/dev/null` still see the human summary on stderr. The scalar forms are
+the exception: their stdout stays empty on a failure (§2.2).
 
 ---
 
@@ -237,9 +255,9 @@ improvement.
 ## §5 Canonical Agent Patterns (the post-E9 contract)
 
 ```bash
-# Scalar extract — no jq needed.
+# Scalar extract — no jq needed. A refusal leaves $id empty and stops the script.
 id=$(cleo add 'Title' --type task --parent T9927 --acceptance "..." \
-       --field /data/task/id)
+       --field /data/created/0) || exit 1
 
 # ID-only pipeline — no JSON parsing.
 cleo list --parent T9927 --output id | while read child; do
