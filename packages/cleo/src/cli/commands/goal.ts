@@ -489,7 +489,11 @@ const waitShowCommand = defineCommand({
     description: 'Show a durable external wait and its terminal outcome, when present.',
   },
   args: {
-    waitId: { type: 'positional', description: 'Wait to show (optional with --wait)', required: false },
+    waitId: {
+      type: 'positional',
+      description: 'Wait to show (optional with --wait)',
+      required: false,
+    },
     wait: { type: 'string', description: 'Stable wait identity' },
   },
   async run({ args }) {
