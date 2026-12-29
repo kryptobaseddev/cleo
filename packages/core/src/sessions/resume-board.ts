@@ -6810,7 +6810,10 @@ async function readResumeBoardSnapshot(
     );
   const hasWork = (row: PageRow) =>
     (row.state !== 'ready' && row.state !== 'proposed') || row.waiting_on !== null;
-  const readMailbox = (targetIds: string[]) =>
+  const readMailbox = (
+    targetIds: string[],
+    deadline?: number,
+  ): ReturnType<typeof readMbxIntents> =>
     options.mbx === false
       ? Promise.resolve({
           byTask: new Map<string, ResumeIntentEntry>(),
@@ -6820,7 +6823,7 @@ async function readResumeBoardSnapshot(
       : guarded(
           warnings,
           'mbx threads',
-          () => readMbxIntents(targetIds, options.readMbxIntent, projectRoot),
+          () => readMbxIntents(targetIds, options.readMbxIntent, projectRoot, deadline),
           { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: true },
         );
 
@@ -7080,20 +7083,16 @@ async function readResumeBoardSnapshot(
     new Map<string, HeadCommit>(),
   );
   const mbxRead = (async () => {
-    if (options.mbx === false) {
-      return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
-    }
-    const targetIds = inFlight.slice(0, MBX_TASKS_MAX);
-    if (targetIds.length === 0) {
+    if (options.mbx === false || inFlight.length === 0) {
       return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
     }
     const earlySet = new Set(earlyMbxIds);
-    const missingIds = targetIds.filter((id) => !earlySet.has(id));
-    const base = earlyMailbox
+    const missingIds = inFlight.filter((id) => !earlySet.has(id));
+    const base: Awaited<ReturnType<typeof readMbxIntents>> = earlyMailbox
       ? await earlyMailbox
       : { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: false };
     const byTask = new Map<string, ResumeIntentEntry>();
-    for (const id of targetIds) {
+    for (const id of inFlight) {
       const hit = base.byTask.get(id);
       if (hit) byTask.set(id, hit);
     }
@@ -7102,6 +7101,11 @@ async function readResumeBoardSnapshot(
       if (w && !mbxWarnings.includes(w)) mbxWarnings.push(w);
     };
     pushWarning(base.warning);
+    const unchecked = (count: number, reason: string) =>
+      pushWarning(
+        `mbx threads: ${reason} with ${count} tasks unchecked. Retry with --limit ${MBX_TASKS_MAX} and follow the task cursor.`,
+      );
+    if (base.unavailable && !base.accessDenied) unchecked(inFlight.length, 'interrupted');
     // Only skip the follow-up fetch on a global mailbox outage; a non-fatal
     // warning (such as legacy AgentMBX scope limitations) must still read mail
     // for branch- or PR-backed ready and proposed tasks (T15265).
@@ -7109,9 +7113,30 @@ async function readResumeBoardSnapshot(
       missingIds.length > 0 &&
       (!earlyMailbox || !base.unavailable || options.readMbxIntent !== undefined);
     if (shouldFetchMissing) {
-      const extra = await readMailbox(missingIds);
-      for (const [id, hit] of extra.byTask) byTask.set(id, hit);
-      pushWarning(extra.warning);
+      // AgentMBX accepts ten IDs per request. All follow-up batches share one deadline.
+      const { withDeadline } = await import('../git/bounded-git.js');
+      const deadline = Date.now() + 2000;
+      for (let i = 0; i < missingIds.length; i += MBX_TASKS_MAX) {
+        const extra =
+          Date.now() >= deadline
+            ? undefined
+            : await withDeadline(
+                readMailbox(missingIds.slice(i, i + MBX_TASKS_MAX), deadline),
+                deadline,
+              );
+        if (!extra || typeof extra === 'symbol') {
+          unchecked(missingIds.length - i, 'deadline exceeded');
+          break;
+        }
+        pushWarning(extra.warning);
+        if (extra.unavailable) {
+          // Only a refused lease or grant invalidates the earlier authorized pages.
+          if (extra.accessDenied) byTask.clear();
+          else unchecked(missingIds.length - i, 'interrupted');
+          break;
+        }
+        for (const [id, hit] of extra.byTask) byTask.set(id, hit);
+      }
     }
     return { byTask, warnings: mbxWarnings };
   })();
