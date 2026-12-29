@@ -28,7 +28,7 @@ import type {
 } from '../store/schema/memory-schema.js';
 import { isEmbeddingAvailable } from './brain-embedding.js';
 import { searchSimilar } from './brain-similarity.js';
-import { autoRowExclusionClause } from './eligibility.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 
 // ============================================================================
 // Types
@@ -282,7 +282,9 @@ async function hashDedupCheck(
   const kind =
     lesson === undefined ? '' : lesson ? " AND type = 'lesson'" : " AND type != 'lesson'";
   const row = nativeDb
-    .prepare(`SELECT id FROM ${table} WHERE content_hash = ? AND invalid_at IS NULL${kind} LIMIT 1`)
+    .prepare(
+      `SELECT id FROM ${table} WHERE content_hash = ?${memoryEligibilityClause(table)}${kind} LIMIT 1`,
+    )
     .all(hash)[0];
   if (!row) return { matched: false };
   if (typeof row.id !== 'string' || !row.id)

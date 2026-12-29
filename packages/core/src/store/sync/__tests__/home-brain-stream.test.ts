@@ -28,7 +28,7 @@ import {
   memoryLessonReplace,
   memoryObserve,
 } from '../../../memory/engine-compat.js';
-import { fetchGlobalBrain } from '../../../memory/global-brain.js';
+import { fetchGlobalBrain, findGlobalBrain } from '../../../memory/global-brain.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -496,6 +496,49 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
       },
     ]);
     expect(rowHashes(b.db, 'brain_observations')).toEqual(rowHashes(a.db, 'brain_observations'));
+  });
+
+  it('a supersede on A merged with a later restore on B leaves the pointer alone, and the row stays replaced on both (T14732)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    writeBrain(a.db);
+    write(
+      a.db,
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at, valid_at) VALUES
+         ('O-home0002', 'discovery', 'home stream verified', 'second', '2026-10-10T10:00:00.000Z', '2026-10-10 10:00:00');
+       UPDATE brain_observations SET invalid_at = '2026-10-11T09:00:00.000Z' WHERE id = 'O-home0001';`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    await pull(a, stream); // own echo
+
+    // Offline, concurrently: A replaces the quarantined row, B lifts the quarantine later.
+    write(
+      a.db,
+      `UPDATE brain_observations SET superseded_by = 'O-home0002', invalid_at = '2026-10-12T09:00:00.000Z'
+         WHERE id = 'O-home0001'`,
+    );
+    await push(a, stream);
+    write(b.db, "UPDATE brain_observations SET invalid_at = NULL WHERE id = 'O-home0001'");
+    await push(b, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+
+    for (const [name, { db }] of Object.entries({ a, b })) {
+      expect(
+        db
+          .prepare('SELECT superseded_by, invalid_at FROM brain_observations WHERE id = ?')
+          .get('O-home0001'),
+        name,
+      ).toEqual({ superseded_by: 'O-home0002', invalid_at: null });
+      vi.stubEnv('CLEO_HOME', join(dir, name));
+      const find = async (includeHistory: boolean) => {
+        const hits = await findGlobalBrain('stream', { tables: ['observations'], includeHistory });
+        return hits.map((hit) => hit.id).sort();
+      };
+      expect(await find(false), name).toEqual(['O-home0002']);
+      expect(await find(true), name).toEqual(['O-home0001', 'O-home0002']);
+    }
   });
 
   it('a concurrent edit to one observation resolves to the same row on both, with the same conflicts', async () => {

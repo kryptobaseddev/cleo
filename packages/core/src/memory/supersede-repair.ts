@@ -647,6 +647,46 @@ export function scanObservationSupersedeEdges(
   return { totalCurrentObservations, sampleIds, scanned, total: targets.length };
 }
 
+/**
+ * List observations whose replacements lead nowhere: the chain of successors comes
+ * back to a row already on it (itself, or A to B to A) or ends in a missing row.
+ * Current memory leaves them out like any replaced row, so they are reported
+ * instead of disappearing unseen (T14732).
+ *
+ * @param db - Open project or global database handle.
+ * @returns Affected observation ids with the successor they name, sorted by id.
+ * @example
+ * ```ts
+ * const broken = scanBrokenObservationLinks(db);
+ * ```
+ */
+export function scanBrokenObservationLinks(
+  db: DatabaseSync,
+): Array<{ id: string; supersededBy: string }> {
+  const successors = new Map(
+    db
+      .prepare(
+        'SELECT id, superseded_by FROM main.brain_observations WHERE superseded_by IS NOT NULL ORDER BY id',
+      )
+      .all()
+      .map((row) => [String(row.id), String(row.superseded_by)]),
+  );
+  const exists = db.prepare('SELECT 1 FROM main.brain_observations WHERE id = ?');
+  const leadsNowhere = (start: string): boolean => {
+    const seen = new Set<string>();
+    let id = start;
+    for (let next = successors.get(id); next !== undefined; next = successors.get(id)) {
+      if (seen.has(id)) return true;
+      seen.add(id);
+      id = next;
+    }
+    return exists.get(id) === undefined;
+  };
+  return [...successors]
+    .filter(([id]) => leadsNowhere(id))
+    .map(([id, supersededBy]) => ({ id, supersededBy }));
+}
+
 /** Observation columns that decide whether a session summary holds content of its own. */
 type SessionSummaryRow = {
   id: string;

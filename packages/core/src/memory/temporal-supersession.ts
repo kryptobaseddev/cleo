@@ -25,9 +25,11 @@
  * @task T739
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import { getLogger } from '../logger.js';
 import { getBrainDb, getBrainNativeDb, isBrainVecLoaded } from '../store/memory-sqlite.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 // Structured (pino) logger — direct stderr write, NOT `console.*`, so these
 // best-effort deferred logs do not race vitest worker teardown
@@ -394,8 +396,7 @@ export async function detectSupersession(
         SELECT id, COALESCE(${tableConfig.textCol}, '') AS text,
                created_at, quality_score
         FROM ${tableConfig.table}
-        WHERE invalid_at IS NULL
-          AND id != ?
+        WHERE id != ?${memoryEligibilityClause(tableConfig.table)}
         ORDER BY created_at DESC
         LIMIT 200
       `),
@@ -535,11 +536,7 @@ export async function getSupersessionChain(
       // Determine the table from the node ID prefix
       const nodeType = colonIdx >= 0 ? currentNodeId.slice(0, colonIdx) : '';
       const tc = SUPERSEDABLE_TABLES.find((t) => t.type === nodeType) ?? tableConfig;
-      const validRow = typedGet<{ invalid_at: string | null }>(
-        nativeDb.prepare(`SELECT invalid_at FROM ${tc.table} WHERE id = ? LIMIT 1`),
-        sourceEntryId,
-      );
-      isLatestEntry = validRow !== undefined && validRow.invalid_at === null;
+      isLatestEntry = isCurrentRow(nativeDb, tc.table, sourceEntryId);
     } catch {
       isLatestEntry = false;
     }
@@ -606,7 +603,7 @@ export async function getSupersessionChain(
 /**
  * Check whether a brain entry is the latest (non-superseded) version in its chain.
  *
- * An entry is "latest" when its `invalid_at` column IS NULL. This is the same
+ * An entry is "latest" when {@link memoryEligibilityClause} keeps it, the same
  * gate used by all query paths to filter out stale entries.
  *
  * @param projectRoot - Absolute path to the CLEO project root.
@@ -618,14 +615,11 @@ export async function isLatest(projectRoot: string, entryId: string): Promise<bo
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return false;
 
-  for (const tc of SUPERSEDABLE_TABLES) {
-    const row = typedGet<{ invalid_at: string | null }>(
-      nativeDb.prepare(`SELECT invalid_at FROM ${tc.table} WHERE id = ? LIMIT 1`),
-      entryId,
-    );
-    if (row !== undefined) {
-      return row.invalid_at === null;
-    }
-  }
-  return false;
+  return SUPERSEDABLE_TABLES.some((tc) => isCurrentRow(nativeDb, tc.table, entryId));
+}
+
+/** Whether a table holds this entry as current memory. */
+function isCurrentRow(db: DatabaseSync, table: TableConfig['table'], id: string): boolean {
+  const sql = `SELECT 1 FROM ${table} WHERE id = ?${memoryEligibilityClause(table)}`;
+  return db.prepare(sql).get(id) !== undefined;
 }

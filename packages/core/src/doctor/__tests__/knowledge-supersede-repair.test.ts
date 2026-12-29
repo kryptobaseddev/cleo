@@ -30,6 +30,7 @@ import {
 } from '../../memory/supersede-repair.js';
 import { generateProjectHash } from '../../nexus/hash.js';
 import { computeBriefing } from '../../sessions/briefing.js';
+import { getDualScopeNativeDb, openDualScopeDb } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../../store/memory-sqlite.js';
 import { getNexusDb } from '../../store/nexus-sqlite.js';
@@ -583,6 +584,53 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
       .prepare("SELECT invalid_at, superseded_by FROM main.brain_observations WHERE id = 'O-old'")
       .get();
     expect(obsRow).toEqual({ invalid_at: null, superseded_by: null });
+  });
+
+  it('lists hidden observations whose replacements loop or go missing, and changes nothing (T14732)', async () => {
+    for (const id of ['O-self', 'O-lost', 'O-loop-a', 'O-loop-b', 'O-replaced', 'O-current'])
+      insertObservation(id, `Note ${id}`, `Content of ${id}`, { type: 'discovery' });
+    const db = getBrainNativeDb(root)!;
+    const replace = db.prepare('UPDATE main.brain_observations SET superseded_by = ? WHERE id = ?');
+    replace.run('O-self', 'O-self');
+    replace.run('O-gone', 'O-lost');
+    replace.run('O-loop-b', 'O-loop-a');
+    replace.run('O-loop-a', 'O-loop-b');
+    replace.run('O-current', 'O-replaced');
+
+    const { health, proposals } = await runKnowledgeDoctor(root, { dryRun: true, budgetMs: 10000 });
+    const finding = health.findings.find((f) =>
+      f.id.startsWith('supersede-broken-observation-links:'),
+    );
+    expect(finding).toMatchObject({
+      affectedRecordIds: ['O-loop-a', 'O-loop-b', 'O-lost', 'O-self'],
+      repairClass: 'agent-resolvable',
+      proposedAction: null,
+    });
+    expect(finding?.description).toContain('O-lost -> O-gone, O-self -> O-self');
+    expect(proposals).toEqual([]);
+  });
+
+  it('lists broken replacements of the global store and leaves the store unchanged (T14732)', async () => {
+    const globalDb = getDualScopeNativeDb(await openDualScopeDb('global'));
+    globalDb.exec(`INSERT INTO main.brain_observations (id, type, title, narrative, superseded_by) VALUES
+      ('O-main-lost', 'discovery', 'Lost', 'Content', 'O-gone'),
+      ('O-main-old', 'discovery', 'Old', 'Content', 'O-main-new'),
+      ('O-main-new', 'discovery', 'New', 'Content', NULL)`);
+    const rows = () => globalDb.prepare('SELECT * FROM main.brain_observations ORDER BY id').all();
+    const before = rows();
+
+    const { health, proposals } = await assess();
+    const findings = health.findings.filter((f) =>
+      f.id.startsWith('supersede-broken-observation-links:'),
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({
+      id: 'supersede-broken-observation-links:global',
+      affectedRecordIds: ['O-main-lost'],
+      proposedAction: null,
+    });
+    expect(proposals).toEqual([]);
+    expect(rows()).toEqual(before);
   });
 
   it('merges only session summaries that say nothing or are exact copies, with an exact rollback', async () => {
