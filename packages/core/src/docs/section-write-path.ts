@@ -51,7 +51,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { readVerifiedBlobBytes, utf8TextOf, writeBlobStoreBytesSync } from '../store/blob-keep.js';
+import {
+  MAX_DOC_TEXT_BYTES,
+  readVerifiedBlobBytes,
+  utf8TextOf,
+  writeBlobStoreBytesSync,
+} from '../store/blob-keep.js';
 import {
   appendConduitAttachmentVersion,
   type ConduitAttachmentVersionRow,
@@ -276,10 +281,11 @@ async function readHeadSectionTexts(
   head: ConduitDocHeadRow,
 ): Promise<string[] | null> {
   const version = await getConduitAttachmentVersion(projectRoot, head.headVersionUid);
-  if (!version) return null;
+  // A whole-byte head has no section state. Older states cannot supply edits to it.
+  if (!version || version.originalSize > MAX_DOC_TEXT_BYTES) return null;
   // T14329: by content hash (blob store, then the legacy tree), whatever the key layout.
   const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), version.contentHash);
-  const text = bytes === null ? null : utf8TextOf(bytes);
+  const text = bytes === null || bytes.length > MAX_DOC_TEXT_BYTES ? null : utf8TextOf(bytes);
   return text === null ? null : splitDocIntoSections(text);
 }
 
@@ -345,7 +351,7 @@ export interface ProjectDocCreateInput {
   readonly authorAgentId: string;
   /** The stored bytes. */
   readonly bytes: Buffer;
-  /** The bytes as text, or `null` for a binary body. */
+  /** Editable text, or `null` for whole-file revisions such as binaries and large Pages. */
   readonly text: string | null;
   /** Optional change summary for the first version. */
   readonly changeSummary?: string;
@@ -358,7 +364,7 @@ export interface ProjectDocCreateInput {
  *
  * A text body goes through {@link projectDocUpdateThroughSections} as a root
  * version (the same projection every update uses, so section state exists for
- * the next edit). A binary body has no sections: the identity, a root version
+ * the next edit). Large and binary bodies have no sections: the identity, a root version
  * addressing its bytes, and the head are written directly, in one
  * transaction. The identity is adopted from the doc's registry row
  * (`ensureConduitDoc`), so two devices converge on one uid (T13586).
@@ -389,17 +395,19 @@ export async function projectDocCreate(
     });
     return { docUid: projected.docUid, headVersionUid: projected.head.head.headVersionUid };
   }
+  // Hash and stage large immutable content before locking out other project writes.
+  const blob = stageWholeBytes(projectRoot, input.bytes);
   return withConduitDocWriteTransaction(projectRoot, async () => {
     const { uid } = await ensureConduitDoc(projectRoot, {
       slug: input.slug,
       authorAgentId: input.authorAgentId,
       content: input.bytes,
     });
-    const version = await appendWholeVersion(projectRoot, {
+    const version = await appendConduitAttachmentVersion(projectRoot, {
       attachmentUid: uid,
       parentVersionUid: null,
       authorAgentId: input.authorAgentId,
-      bytes: input.bytes,
+      ...blob,
       changeType: 'create',
       changeSummary,
     });
@@ -425,26 +433,36 @@ async function appendWholeVersion(
   },
 ): Promise<ConduitAttachmentVersionRow> {
   const { bytes, ...version } = input;
-  const contentHash = createHash('sha256').update(bytes).digest('hex');
-  writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, bytes);
   return appendConduitAttachmentVersion(projectRoot, {
     ...version,
-    storageKey: `sha256:${contentHash}`,
-    contentHash,
-    originalSize: bytes.length,
-    compressedSize: bytes.length,
-    tokens: 0,
+    ...stageWholeBytes(projectRoot, bytes),
   });
 }
 
+function stageWholeBytes(projectRoot: string, bytes: Buffer) {
+  const contentHash = createHash('sha256').update(bytes).digest('hex');
+  writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, bytes);
+  return wholeVersionFields(contentHash, bytes.length);
+}
+
+function wholeVersionFields(contentHash: string, size: number) {
+  return {
+    storageKey: `sha256:${contentHash}`,
+    contentHash,
+    originalSize: size,
+    compressedSize: size,
+    tokens: 0,
+  };
+}
+
 /**
- * Record the version and head of an update whose bytes are not text (T16080). It has no
+ * Record the version and head of a binary or large update (T16080, T15963). It has no
  * sections to merge, so the bytes land whole, on top of the bytes they replaced.
  *
  * Runs inside the caller's write transaction, so the row and its version land together.
  *
  * @param projectRoot - Absolute path to the CLEO project root.
- * @param input - The doc's slug (it already has an identity), author, new bytes and the
+ * @param input - The doc's slug (it already has an identity), author, staged content hash, size and the
  *   content hash of the row they replaced.
  * @task T16080
  */
@@ -453,7 +471,8 @@ export async function recordBinaryDocUpdate(
   input: {
     readonly slug: string;
     readonly authorAgentId: string;
-    readonly bytes: Buffer;
+    readonly contentHash: string;
+    readonly size: number;
     readonly replacedSha256: string;
     readonly changeSummary?: string;
   },
@@ -482,11 +501,12 @@ export async function recordBinaryDocUpdate(
       }));
     parentVersionUid = prior?.uid ?? null;
   }
-  const version = await appendWholeVersion(projectRoot, {
+  // updateDocBySlug already verified and stored these bytes before taking the writer lock.
+  const version = await appendConduitAttachmentVersion(projectRoot, {
     attachmentUid,
     parentVersionUid,
     authorAgentId,
-    bytes: input.bytes,
+    ...wholeVersionFields(input.contentHash, input.size),
     changeType: 'patch',
     ...(input.changeSummary !== undefined ? { changeSummary: input.changeSummary } : {}),
   });
