@@ -594,6 +594,11 @@ describe('goal copy (T16589)', () => {
       expect((await copyGoals(linked))?.[0]?.state).toBe('stored');
       expect((await stored(theirs)).goalKind).toMatchObject({ root: linked });
       expect(await restoreGoal(theirs, root)).toMatchObject(refused('still has this goal'));
+      // A session can still drive a folder that lost its contract.
+      renameSync(join(there, 'goal.yaml'), join(linked, 'goal.yaml'));
+      expect(await resumeGoal(root)).toMatchObject(refused('still has this goal'));
+      expect(calls()).toEqual(['export']);
+      renameSync(join(linked, 'goal.yaml'), join(there, 'goal.yaml'));
       // A newer run that no copy has seen yet: the stored one was replaced.
       writeFileSync(join(there, 'run.json'), JSON.stringify({ ...RUN, runId: SECOND }));
       expect(await restoreGoal(theirs, root)).toMatchObject(refused('still has another run'));
@@ -885,6 +890,34 @@ describe('the current goal on resume and briefing (T16589)', () => {
       status: 'withheld',
       line: expect.stringContaining('| ship-a | 0/60 |'),
     });
+  });
+
+  it.each([
+    ['one\nother\n', true],
+    ['one\n', false],
+  ])('of a deleted worktree, lists the ledger %j beside "one, two": %s', async (ledger, listed) => {
+    put('ledger.jsonl', ledger);
+    const { linked, there } = moveToWorktree();
+    try {
+      await copyGoals(linked);
+      put('goal.yaml', YAML);
+      putRun();
+      put('ledger.jsonl', 'one\ntwo\n');
+      await copyGoals(root);
+      const folders = async () => (await listOpenGoals(root)).map((row) => row.folder).sort();
+      const both = [goal, there].sort();
+      rmSync(there, { recursive: true });
+      expect(await folders()).toEqual(listed ? both : [goal]);
+      // The same when both folders are gone.
+      rmSync(goal, { recursive: true });
+      expect(await folders()).toEqual(listed ? both : [goal]);
+      const theirs = { slug: 'ship-a', folder: there };
+      expect(await resumeGoal(root, theirs)).toMatchObject({ success: listed });
+      if (listed) expect(readFileSync(join(goal, 'ledger.jsonl'), 'utf8')).toBe(ledger);
+    } finally {
+      closeDb();
+      rmSync(linked, { recursive: true, force: true });
+    }
   });
 
   it('shows a goal of another worktree with the state of its files, and is resumed there only', async () => {
