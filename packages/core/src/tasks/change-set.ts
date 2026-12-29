@@ -932,7 +932,7 @@ function hasCommit(root: string, sha: string | null): boolean {
 const FETCH_ORIGIN_TIMEOUT_MS = 30_000;
 
 /** The default {@link ChangeSetDeps.fetchOrigin}: `git fetch --quiet origin`, no prompts, at most 30 s. */
-function fetchOriginDefault(root: string): boolean {
+export function fetchOriginDefault(root: string): boolean {
   return git(root, ['fetch', '--quiet', 'origin'], FETCH_ORIGIN_TIMEOUT_MS) !== null;
 }
 

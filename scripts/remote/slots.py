@@ -8,19 +8,24 @@ slots.py free <who> | resume                                     stop our VMs an
 
 Limits come from the environment (host.env). A lock lives as long as the process that holds it, so a
 killed job frees its slot without any cleanup. Our VMs follow each other for at most BLOCK_MINUTES, then the
-host is left to others for GAP_MINUTES. <minutes> is what must be left of a running block for the job to start.
+host is left to others for GAP_MINUTES. <minutes> is what must be left of a running block for the job to start;
+until then later jobs that fit go ahead, and in a new block the job that came first is first again.
 OWN_SLOT_DIR/first, one job id per line, is the operator's list of jobs that go before all others.
 """
 import contextlib
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
 
+# host.sh: before a test or command of the job ran, the VM failed (76) or had to make room (77).
+NOT_STARTED, MADE_ROOM = 76, 77
+ATTEMPTS = 3  # for a VM that fails; making room for others is no fault and does not count
 SHORT_JOB_HEAD_START = 7200  # seconds: a short job may pass a long one, but not for ever
 
 
@@ -36,10 +41,21 @@ def committed(vms, ours):
     return sum(vm["limit"] for vm in vms) + sum(mem for name, mem in ours.items() if name not in listed)
 
 
+def busy_ci(vms, conf):
+    """How many CI machines count as busy: all but one that matches the idle machine of host.env in name and
+    size. Whatever does not match exactly, and every further one, counts."""
+    ci = [vm for vm in vms if vm["name"].startswith("ci-")]
+    try:
+        idle = any(re.fullmatch(conf["idle_name"], vm["name"]) and f"{vm['limit']:g}" == conf["idle_gib"] for vm in ci)
+    except re.error:
+        idle = False
+    return len(ci) - idle
+
+
 def refusal(vms, ours, mem, available, shared_held, conf):
     """Why a VM of mem GiB may not start now, or an empty string."""
     used = {vm["name"]: vm["used"] for vm in vms}
-    ci = sum(vm["name"].startswith("ci-") for vm in vms)
+    ci = busy_ci(vms, conf)
     others = [vm for vm in vms if not vm["name"].startswith("ci-") and vm["name"] not in ours]
     if shared_held and not others:
         return "a job of the shared agent slot goes first"
@@ -58,9 +74,17 @@ def must_stop(vm, vms, ours, starts, available, conf):
     return pressed and vm in starts and starts[vm] == max(starts.values())
 
 
-def order(job, ticket, first):
-    """Sort key: the operator's list, then short jobs, then arrival."""
-    return (first.index(job) if job in first else len(first), ticket["at"] - (SHORT_JOB_HEAD_START if ticket["short"] else 0))
+def order(job, ticket, first, left=0):
+    """Sort key: jobs whose VM failed, the operator's list, then short jobs, then arrival. A new block (left is None) opens with the
+    job that came first: behind a short one, a job that needs most of a block would never fit."""
+    head_start = SHORT_JOB_HEAD_START if ticket["short"] and left is not None else 0
+    place = -1 if ticket.get("again") else first.index(job) if job in first else len(first)
+    return (place, ticket["at"] - head_start)
+
+
+def fits(ticket, left):
+    """Whether the job can start in what is left of the block. A ticket of an older version has no minutes."""
+    return left is None or ticket.get("minutes", 0) * 60 <= left
 
 
 def available_gib():
@@ -95,7 +119,9 @@ class Slots:
         self.block_start = self.root / "block"
         self.hold = self.root / "hold"
         self.conf = {"total": int(env["TOTAL_LIMIT_GIB"]), "start_free": int(env["START_FREE_GIB"]),
-                     "max_ci": int(env.get("ADMIT_MAX_CI_VMS", -1)), "min_available": int(env.get("WATCHDOG_MIN_AVAIL_GIB", 0))}
+                     "max_ci": int(env.get("ADMIT_MAX_CI_VMS", -1)),
+                     "idle_name": env.get("CI_IDLE_VM_NAME", ""), "idle_gib": env.get("CI_IDLE_VM_GIB", ""),
+                     "min_available": int(env.get("WATCHDOG_MIN_AVAIL_GIB", 0))}
 
     @contextlib.contextmanager
     def guard(self):
@@ -108,6 +134,8 @@ class Slots:
         return {i["vm"]: i["mem"] for i in infos}, {i["vm"]: i["at"] for i in infos}
 
     def waiting(self):
+        """Tickets in their order; those that do not fit into the running block come after all others."""
+        left = self.block_left() if self.gap else 0
         live = {}
         for path in self.root.glob("*.ticket"):
             if held(path):
@@ -116,7 +144,7 @@ class Slots:
                 path.unlink()
         first = self.root / "first"
         first = first.read_text().split() if first.exists() else []
-        return sorted(live, key=lambda path: order(path.stem, live[path], first))
+        return sorted(live, key=lambda path: (self.gap > 0 and not fits(live[path], left), *order(path.stem, live[path], first, left)))
 
     def last_end(self):
         """When our last VM ended. A slot whose job was killed ends when we see it."""
@@ -171,12 +199,18 @@ class Slots:
 
     def run(self, job, vm, mem, short, minutes, command):
         path = self.root / f"{job}.ticket"
-        with self.guard():
+        at = time.time()
+
+        def queue(again):
             ticket = path.open("w+")  # one that a killed process left is replaced
-            json.dump({"at": time.time(), "short": short}, ticket)
+            json.dump({"at": at, "short": short, "minutes": minutes, "again": again}, ticket)
             ticket.flush()
             fcntl.flock(ticket, fcntl.LOCK_EX)
-        child, stopped, last = None, 0, None
+            return ticket
+
+        with self.guard():
+            ticket = queue(False)
+        child, stopped = None, 0
 
         def stop(signum, _frame):
             nonlocal stopped
@@ -186,26 +220,37 @@ class Slots:
 
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, stop)
-        slot = None
-        while not stopped and not slot:
-            slot, why = self.take(path, vm, mem, minutes)
-            if not slot:
-                if why != last:
-                    print("WAIT", why, flush=True)
-                last = why
-                time.sleep(3)
-        path.unlink(missing_ok=True)
-        ticket.close()
-        if stopped:
-            return 128 + stopped
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, pass_fds=(slot.fileno(),))
-        if stopped:
-            child.terminate()
-        code = child.wait()
-        slot.close()
-        with self.guard():
-            self.last_end()  # notes it
-        return code
+        attempt = 1
+        while True:
+            slot = last = None
+            while not stopped and not slot:
+                slot, why = self.take(path, vm, mem, minutes)
+                if not slot:
+                    if why != last:
+                        print("WAIT", why, flush=True)
+                    last = why
+                    time.sleep(3)
+            path.unlink(missing_ok=True)
+            ticket.close()
+            if stopped:
+                if slot:
+                    slot.close()
+                return 128 + stopped
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, pass_fds=(slot.fileno(),))
+            if stopped:
+                child.terminate()
+            code = child.wait()
+            child = None
+            again = not stopped and (code == MADE_ROOM or (code == NOT_STARTED and attempt < ATTEMPTS))
+            with self.guard():
+                if again:
+                    ticket = queue(True)  # before the slot is free, so that nobody passes
+                slot.close()
+                self.last_end()  # notes it
+            if not again:
+                return code
+            attempt += code == NOT_STARTED
+            print(f"AGAIN attempt {attempt} of {ATTEMPTS}", flush=True)
 
 
 def main(argv):

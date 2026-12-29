@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { spawnGroup } from './helpers/process-groups.js';
 import {
   holder,
   insert,
@@ -10,6 +10,7 @@ import {
   query,
   root,
   shell,
+  until,
   useSharedConversation,
 } from './helpers/start-race.js';
 
@@ -63,7 +64,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       // The copy tries in the old conversation, then after a /clear of its own.
       const tries =
         'cleo update T7000 --note copy >copy1.json; export CLAUDE_CODE_SESSION_ID=race-copy; cleo update T7000 --note copy >copy2.json; touch tried; exec sleep 60';
-      const copy = `CLEO_AGENT_ID=lead CLAUDE_CODE_SESSION_ID=race-conversation ./claude -c '${tries}' >&2 & while [ ! -e tried ]; do sleep 0.1; done`;
+      const copy = `CLEO_AGENT_ID=lead CLAUDE_CODE_SESSION_ID=race-conversation ./claude -c '${tries}' >&2 & ${until('tried')}`;
       const clear = 'export CLEO_AGENT_ID=lead CLAUDE_CODE_SESSION_ID=race-cleared';
       const wrote = await shell(
         [
@@ -114,12 +115,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       expect(lead.code, lead.label).toBe(0);
       const env = by === 'name' ? named : { CLEO_SESSION_ID: String(holder('T7001')) };
       const other = winner === 'lead' ? 'copy' : 'lead';
-      const wait = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
       const act = (name: string) =>
         `cleo update T7000 --note ${name} >${name}.json; echo $? >${name}.code`;
       const run = (name: string) =>
         shell(
-          `echo $$ >${name}.pid; ${wait(`${name}.go`)}; ${act(name)}; touch ${name}.done; ${wait(`${name}.stop`)}`,
+          `echo $$ >${name}.pid; ${until(`${name}.go`)}; ${act(name)}; touch ${name}.done; ${until(`${name}.stop`)}`,
           env,
         );
       const at = (name: string) => join(root, name);
@@ -165,13 +165,12 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         env,
       );
       expect(lead.code, lead.label).toBe(0);
-      const row = spawn('sleep', ['120']);
+      const row = spawnGroup('sleep', ['120'], { stdio: 'ignore' });
       try {
         if (old) leaveRow(row.pid ?? 0);
-        const wait = (file: string) => `while [ ! -e ${file} ]; do sleep 0.05; done`;
         const act = (self: string, other: string, first: string) =>
           shell(
-            `read CLEO_SESSION_ID <lead.id; export CLEO_SESSION_ID; touch ${self}.up; ${wait(first)}; cleo update T7000 --note ${self}; code=$?; touch ${self}.done; ${wait(`${other}.done`)}; exit $code`,
+            `read CLEO_SESSION_ID <lead.id; export CLEO_SESSION_ID; touch ${self}.up; ${until(first)}; cleo update T7000 --note ${self}; code=$?; touch ${self}.done; ${until(`${other}.done`)}; exit $code`,
             { CLEO_AGENT_ID: name },
           );
         const both = await Promise.all([
