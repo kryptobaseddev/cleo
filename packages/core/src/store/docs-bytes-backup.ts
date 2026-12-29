@@ -54,14 +54,14 @@ import {
 import { dirname, isAbsolute, join } from 'node:path';
 import type { StoreRestoreDocsBytes } from '@cleocode/contracts';
 import { z } from 'zod';
+import { getLogger } from '../logger.js';
 import {
   DOCS_DUPLICATE_LOG,
   DOCS_MUTATION_LOG,
   DOCS_PRUNE_LOG,
   DOCS_REPAIR_LOG,
   DOCS_REVISION_LOG,
-} from '../docs/audit-paths.js';
-import { getLogger } from '../logger.js';
+} from '../paths.js';
 import { type BackupSidecar, isBackupSidecar } from './backup-sidecar.js';
 import { withLockSync } from './lock.js';
 import { integrityCheck, vacuumSnapshot } from './portable-bundle-scan.js';

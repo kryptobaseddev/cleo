@@ -23,7 +23,7 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
-import { DOCS_DUPLICATE_LOG } from './audit-paths.js';
+import { DOCS_DUPLICATE_LOG } from '../paths.js';
 import { similarityScore } from './slug-similarity.js';
 
 /** Default thresholds; a project may only tighten them (lower values catch more). */

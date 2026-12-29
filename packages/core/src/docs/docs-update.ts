@@ -36,7 +36,7 @@ import { DOCS_LIFECYCLE_STATUSES } from '@cleocode/contracts/operations/docs.js'
 import { and, eq } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
-import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
+import { DOCS_REVISION_LOG, getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
 import { fileBytesMatchSha256, readVerifiedBlobBytes, utf8TextOf } from '../store/blob-keep.js';
 import {
   conduitAttachments,
@@ -47,7 +47,6 @@ import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import { attachmentRefs, docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
 import { writeFileAtomic } from '../tools/fs.js';
-import { DOCS_REVISION_LOG } from './audit-paths.js';
 import {
   deriveDocLinks,
   extractWikilinkTargets,

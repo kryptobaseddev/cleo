@@ -129,7 +129,7 @@ import { getCleoWorktreesRoot } from '@cleocode/paths';
 import { eq } from 'drizzle-orm';
 import { gitDefaultBranchRefs, gitRefHasPath, gitToplevel } from '../git/work-tree.js';
 import { pushWarning } from '../output.js';
-import { resolveCleoDir } from '../paths.js';
+import { DOCS_PRUNE_LOG, DOCS_REPAIR_LOG, resolveCleoDir } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import {
   backfillBlobStoreBytes,
@@ -147,7 +147,6 @@ import {
 import { docsWikilinks } from '../store/schema/attachments.js';
 import { getDb } from '../store/sqlite.js';
 import { docsAttachments } from '../store/tasks-schema.js';
-import { DOCS_PRUNE_LOG, DOCS_REPAIR_LOG } from './audit-paths.js';
 import {
   applyConduitHistoryBackfill,
   type ConduitDocBackfillPlan,

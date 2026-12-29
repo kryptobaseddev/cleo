@@ -35,7 +35,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { pushWarning } from '../output.js';
-import { DOCS_MUTATION_LOG } from './audit-paths.js';
+import { DOCS_MUTATION_LOG } from '../paths.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
