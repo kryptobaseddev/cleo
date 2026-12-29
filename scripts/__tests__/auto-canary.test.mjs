@@ -135,6 +135,10 @@ describe('one tick', () => {
     expect(w.runs).toEqual([canary()]);
     expect(w.calls.filter((c) => c.includes('object=tested'))).toHaveLength(1);
     expect(w.calls.filter((c) => c.includes('/ci.yml/runs?'))).toHaveLength(1);
+    // A commit that only has a candidate tag (T16253) still counts as unreleased.
+    expect(w.calls.find((c) => c.startsWith('git rev-list'))).toContain(
+      '--not --exclude=v*-rc.candidate.* --tags=v[0-9]*',
+    );
     // The cancelled run cannot pass, so its jobs are not read.
     expect(w.calls.filter((c) => c.includes('/jobs?'))).toHaveLength(1);
     // Started: the next tick starts nothing.
