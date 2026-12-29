@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.53.0
+  version: 4.54.0
   tier: core
   install: harness
   covers:
@@ -132,8 +132,9 @@ independently send another AgentMBX completion report.
 Only affirmative release proof (including stopped helpers where required) records
 `resourceRelease` and emits one `SubagentStop`; done, retained, missing or unknown
 observations keep custody. Physical exit can precede or follow report ingestion.
-Neither releases the CLEO task claim or worktree, changes acceptance gates or
-creates a replacement Orca Task. An explicit resource-free retry retires the
+An ingested complete report releases the worker's own task claim. Without one the claim stays
+for the retry, also after the exit; it lapses with its lease. Neither releases the worktree,
+changes acceptance gates or creates a replacement Orca Task. An explicit resource-free retry retires the
 predecessor mapping separately from its original physical exit timestamp.
 
 ## Trustworthy project knowledge
@@ -387,6 +388,10 @@ ends without one gets a result from its task, marked `source: "derived"`: nobody
 the work. Read it without mail in `cleo orchestrate status` under `workers[].result`.
 A record closed at spawn (no hook, no pid) shows no `result` until the worker
 reports.
+
+**Claim of a finished worker (T16371)**: when a worker CLEO started has ended, CLEO ends its
+session, which releases the claims that session holds and no other. If CLEO died in between,
+the next `cleo orchestrate status` does it. Orca workers: see above.
 
 **Mailbox of a finished worker (T16364)**: the record names the worker's own `mailbox`. After the
 stored exit (for an Orca worker, once its resources are released) CLEO gives the mailbox back with

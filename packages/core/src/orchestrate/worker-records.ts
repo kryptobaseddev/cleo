@@ -56,7 +56,7 @@ import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cle
 import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
 import { getDb, getDbPath } from '../store/sqlite.js';
-import { claimFromColumns, isLiveClaim } from '../store/task-claim.js';
+import { claimFromColumns, isLiveClaim, taskClaimLeaseMs } from '../store/task-claim.js';
 import { assertStorePathIsNotWorktreeResident } from '../store/worktree-isolation-guard.js';
 import type { MbxReleaseProof } from './agentmbx.js';
 import type { MailboxAttempt } from './lead-records.js';
@@ -136,6 +136,8 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   mailbox?: string | null;
   /** What became of that mailbox after the worker stopped. */
   mailboxEnd?: WorkerMailboxEnd;
+  /** CLEO ended the worker's session after its stop; its claims are released (T16371). */
+  sessionHandled?: true;
   /** CLEO session the worker was spawned under. */
   sessionId: string | null;
   /** ISO time the worker was spawned. */
@@ -180,6 +182,8 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   leadMailbox?: string | null;
   mailbox?: string | null;
   mailboxEnd?: WorkerMailboxEnd;
+  /** The worker's session was dealt with after its stop ({@link endWorkerSession}). */
+  sessionHandled?: true;
   exitStatus?: WorkerExitStatus;
   result?: WorkerResult;
   execution?: OrcaAttempt;
@@ -288,6 +292,7 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     leadMailbox: meta.leadMailbox ?? null,
     ...(meta.mailbox ? { mailbox: meta.mailbox } : {}),
     ...(meta.mailboxEnd ? { mailboxEnd: meta.mailboxEnd } : {}),
+    ...(meta.sessionHandled ? { sessionHandled: true } : {}),
     sessionId: row.sessionId,
     startedAt: row.startedAt,
     lastHeartbeat: row.lastHeartbeat,
@@ -1495,11 +1500,49 @@ async function closeWorker(
   if (!closed?.stoppedAt) return null;
   await dispatchWorkerStop(closed, closed.stoppedAt, closed.exitStatus, cwd);
   if (workerGone) {
-    const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
-    await retireSpawnedWorkerSession(cwd, closed.sessionId);
+    await endWorkerSession(closed, cwd);
     await settleWorkerMailbox(closed, cwd);
   }
   return closed;
+}
+
+/**
+ * End the session of a worker that is gone, which releases the claims that session holds and no
+ * other, then note it on the record: a session somebody resumes later is never ended again.
+ */
+async function endWorkerSession(record: WorkerRecord, cwd: string): Promise<void> {
+  const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
+  await retireSpawnedWorkerSession(cwd, record.sessionId);
+  const db = await getDb(cwd);
+  db.update(tasksAgentInstances)
+    .set({
+      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.sessionHandled', json('true'))`,
+    })
+    .where(eq(tasksAgentInstances.id, record.recordId))
+    .run();
+}
+
+/**
+ * Finish what a crash between a worker's stop and {@link endWorkerSession} left open (T16371).
+ * Once the claim's lease is over there is nothing left to release. A session that serves another
+ * open worker, or was used after the stop, is left alone.
+ */
+async function finishWorkerSession(
+  record: WorkerRecord,
+  records: readonly WorkerRecord[],
+  cwd: string,
+  isAlive: (pid: number) => boolean,
+): Promise<void> {
+  const { sessionId, stoppedAt, pid } = record;
+  if (!sessionId || !stoppedAt || record.execution || record.sessionHandled) return;
+  if (Date.now() > Date.parse(stoppedAt) + taskClaimLeaseMs()) return;
+  // Without a pid only a derived result proves that the worker is gone.
+  if (pid === null ? record.result?.source !== 'derived' : isAlive(pid)) return;
+  if (records.some((other) => other.stoppedAt === null && other.sessionId === sessionId)) return;
+  const { getSession } = await import('../store/session-store.js');
+  const lastActivity = (await getSession(sessionId, cwd))?.lastActivity;
+  if (lastActivity && Date.parse(lastActivity) > Date.parse(stoppedAt)) return;
+  await endWorkerSession(record, cwd);
 }
 
 /**
@@ -1685,8 +1728,9 @@ function isProcessAlive(pid: number): boolean {
  * A record with no pid waits for its exit hook ({@link settleWorkerAtSpawn}
  * closes at spawn any record that has neither). The status is derived from
  * the task ({@link deriveWorkerExitStatus}): a crashed worker whose task is
- * still active reports `partial`. A stopped worker whose mailbox is not settled
- * yet is checked again here ({@link settleWorkerMailbox}).
+ * still active reports `partial`. A stopped worker whose session or mailbox is
+ * not settled yet is checked again here ({@link finishWorkerSession},
+ * {@link settleWorkerMailbox}).
  *
  * @param cwd - Project root.
  * @param isAlive - Liveness probe (injectable for tests).
@@ -1697,7 +1741,9 @@ export async function reconcileWorkerExits(
   isAlive: (pid: number) => boolean = isProcessAlive,
 ): Promise<WorkerRecord[]> {
   const closed: WorkerRecord[] = [];
-  for (const record of await listWorkerRecords(cwd)) {
+  const records = await listWorkerRecords(cwd);
+  for (const record of records) {
+    await finishWorkerSession(record, records, cwd, isAlive);
     await settleWorkerMailbox(record, cwd);
     if (record.execution || record.stoppedAt !== null || record.pid === null || isAlive(record.pid))
       continue;
