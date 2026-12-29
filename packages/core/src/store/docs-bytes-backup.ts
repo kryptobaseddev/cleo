@@ -118,6 +118,7 @@ const sha256Hex = /^[0-9a-f]{64}$/;
 
 const sidecarSchema = z.object({
   version: z.literal(1),
+  absentHistoryLogs: z.array(z.string().refine((path) => HISTORY_LOGS.includes(path))).optional(),
   dbs: z.array(
     z.object({ label: z.string(), path: z.string(), sha256: z.string().regex(sha256Hex) }),
   ),
@@ -166,11 +167,11 @@ function contentAddress(rel: string): string | null {
 }
 
 /** Every regular file under `dir`, as paths relative to `cleoDir` with `/` separators. */
-function walkFiles(cleoDir: string, dir: string, out: string[], rejected?: string[]): void {
+function walkFiles(cleoDir: string, dir: string, out: string[], rejected: string[]): void {
   const info = lstatSync(dir, { throwIfNoEntry: false });
   if (!info) return;
   if (!info.isDirectory()) {
-    rejected?.push('modernize: unsafe directory');
+    rejected.push(`${dir.slice(cleoDir.length + 1)}: unsafe directory`);
     return;
   }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -181,9 +182,10 @@ function walkFiles(cleoDir: string, dir: string, out: string[], rejected?: strin
         .slice(cleoDir.length + 1)
         .split('\\')
         .join('/');
-      if (rejected && !isHistoryPath(rel)) rejected.push('modernize: unsupported history path');
+      if (rel.startsWith('modernize/') && !isHistoryPath(rel))
+        rejected.push('modernize: unsupported history path');
       else out.push(rel);
-    } else rejected?.push('modernize: unsafe history entry');
+    } else rejected.push(`${abs.slice(cleoDir.length + 1)}: unsafe byte entry`);
   }
 }
 
@@ -205,51 +207,45 @@ function readHistory(cleoDir: string, rel: string): Buffer | undefined {
     if (!dir.isDirectory()) throw new Error('unsafe history directory');
   }
   path = join(cleoDir, rel);
-  const file = lstatSync(path, { throwIfNoEntry: false });
-  if (!file) return;
-  // @sync-invariant none:local-only refuse links and special files
-  if (!file.isFile() || file.nlink !== 1) throw new Error('unsafe history file');
-  const fd = openSync(
-    path,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-  );
-  try {
-    const bytes = readFileSync(fd);
-    const end = fstatSync(fd);
-    if (
-      end.dev !== file.dev ||
-      end.ino !== file.ino ||
-      end.nlink !== 1 ||
-      end.size !== bytes.length ||
-      file.size !== end.size ||
-      file.ctimeMs !== end.ctimeMs
-    ) {
-      // @sync-invariant none:local-only an unstable capture cannot prove recovery
-      throw new Error('history changed during capture');
+  // Revision squashing rewrites the previous line, so an old byte prefix is not a snapshot.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const file = lstatSync(path, { throwIfNoEntry: false });
+    if (!file) return;
+    // @sync-invariant none:local-only refuse links and special files
+    if (!file.isFile() || file.nlink !== 1) throw new Error('unsafe history file');
+    const fd = openSync(
+      path,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      const bytes = readFileSync(fd);
+      const end = fstatSync(fd);
+      if (
+        end.dev !== file.dev ||
+        end.ino !== file.ino ||
+        end.nlink !== 1 ||
+        end.size !== bytes.length ||
+        file.size !== end.size ||
+        file.ctimeMs !== end.ctimeMs
+      ) {
+        continue;
+      }
+      return bytes;
+    } finally {
+      closeSync(fd);
     }
-    return bytes;
-  } finally {
-    closeSync(fd);
   }
+  // @sync-invariant none:local-only an unstable capture cannot prove recovery
+  throw new Error('history changed during three capture attempts');
 }
 
 /** Check history before swapping the project database, including on a dry run. */
-export function docsHistoryConflicts(
-  cleoDir: string,
-  backupDir: string,
-  backupId: string,
-): string[] {
+export function docsHistoryFailures(backupDir: string, backupId: string): string[] {
   const sidecar = readSidecarFile(join(backupDir, `${DOCS_BYTES_SIDECAR_LABEL}.${backupId}`));
   const failures: string[] = [];
   for (const file of sidecar?.files ?? []) {
     if (!isHistoryPath(file.path)) continue;
     try {
-      const existing = readHistory(cleoDir, file.path);
-      if (existing && createHash('sha256').update(existing).digest('hex') !== file.sha256) {
-        failures.push(
-          `${file.path}: different local history retained. Restore into an empty project`,
-        );
-      }
       const address = contentAddress(file.path);
       if (
         (address !== null && address !== file.sha256) ||
@@ -337,8 +333,9 @@ export function backupDocsBytes(
     }
 
     const files: string[] = [...HISTORY_LOGS];
+    const absentHistoryLogs: string[] = [];
     walkFiles(cleoDir, join(cleoDir, 'modernize'), files, skipped);
-    for (const tree of DOCS_BYTE_TREES) walkFiles(cleoDir, join(cleoDir, tree), files);
+    for (const tree of DOCS_BYTE_TREES) walkFiles(cleoDir, join(cleoDir, tree), files, skipped);
     let pooled = 0;
     for (const rel of files) {
       if (isDocsDbFile(rel)) continue;
@@ -355,6 +352,7 @@ export function backupDocsBytes(
         const bytes = history ? readHistory(cleoDir, rel) : undefined;
         if (history && !bytes) {
           if (rel.startsWith('modernize/')) skipped.push(`${rel}: history file disappeared`);
+          else absentHistoryLogs.push(rel);
           continue;
         }
         const sha256 = bytes ? createHash('sha256').update(bytes).digest('hex') : sha256OfFile(abs);
@@ -374,6 +372,7 @@ export function backupDocsBytes(
     }
 
     if (sidecar.dbs.length === 0 && sidecar.files.length === 0 && skipped.length === 0) return null;
+    if (absentHistoryLogs.length) sidecar.absentHistoryLogs = absentHistoryLogs;
     const dest = join(backupDir, `${DOCS_BYTES_SIDECAR_LABEL}.${backupId}`);
     const tmp = `${dest}.tmp`;
     writeFileSync(tmp, JSON.stringify(sidecar));
@@ -525,6 +524,7 @@ export function restoreDocsBytes(
   const pool = docsBytePoolDir(backupDir);
   let filesRestored = 0;
   let auditNotice: string | undefined;
+  const historyCopies: Record<string, string> = {};
   for (const file of sidecar.files) {
     // Restrict audit history to exact file names. The checkpoint key stays local.
     const history = isHistoryPath(file.path);
@@ -558,10 +558,15 @@ export function restoreDocsBytes(
       if (history) {
         // A restore never rewinds audit evidence on a live project.
         if (existing && createHash('sha256').update(existing).digest('hex') !== file.sha256) {
-          // @sync-invariant none:local-only preserve conflicting audit evidence
-          throw new Error('different local history retained. Restore into an empty project');
-        }
-        if (!existing) copyFileSync(staged, dest, constants.COPYFILE_EXCL);
+          const copy = file.path + '.restored-' + backupId;
+          const previous = readHistory(cleoDir, copy);
+          if (previous && createHash('sha256').update(previous).digest('hex') !== file.sha256) {
+            // @sync-invariant none:local-only preserve both the local file and an existing recovery copy
+            throw new Error('different recovery copy already exists');
+          }
+          if (!previous) copyFileSync(staged, join(cleoDir, copy), constants.COPYFILE_EXCL);
+          historyCopies[file.path] = copy;
+        } else if (!existing) copyFileSync(staged, dest, constants.COPYFILE_EXCL);
         if (file.path === DOCS_MUTATION_LOG) {
           auditNotice =
             'Docs audit log is readable. Checkpoint signatures have not been verified. Another machine cannot verify them without the original device key, which is excluded from backups.';
@@ -581,6 +586,8 @@ export function restoreDocsBytes(
     filesRestored,
     failed,
     ...(auditNotice && { auditNotice }),
+    ...(Object.keys(historyCopies).length > 0 && { historyCopies }),
+    ...(sidecar.absentHistoryLogs && { absentHistoryLogs: sidecar.absentHistoryLogs }),
   };
 }
 
