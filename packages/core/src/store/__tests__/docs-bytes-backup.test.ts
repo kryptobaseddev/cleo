@@ -16,19 +16,23 @@
 import { createHash } from 'node:crypto';
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DOCS_AUDIT_FILE } from '../../docs/docs-audit.js';
+import { DOCS_VERSIONING_AUDIT_FILE } from '../../docs/docs-update.js';
 import { createBackup, restoreBackupById } from '../../system/backup.js';
-import { docsBytePoolDir } from '../docs-bytes-backup.js';
+import { backupDocsBytes, docsBytePoolDir, restoreDocsBytes } from '../docs-bytes-backup.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { resetDbState } from '../sqlite.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
@@ -184,6 +188,113 @@ describe('backup: one shared pool, rotation per backup (T13710)', () => {
     for (const s of early.slice(0, 5)) expect(existsSync(join(pool, s))).toBe(false);
     for (const s of [...early.slice(5), late]) expect(existsSync(join(pool, s))).toBe(true);
   });
+});
+
+describe('pre-adoption Docs history (T16420)', () => {
+  const versions = '{"revisions":[]}\r\n';
+  const audit = '{"checkpoint":"original","summary":"🍐"}\n';
+
+  function seedHistory(): void {
+    mkdirSync(backupDir, { recursive: true });
+    mkdirSync(join(cleoDir, 'audit'), { recursive: true });
+    writeFileSync(join(env.tempDir, DOCS_VERSIONING_AUDIT_FILE), versions);
+    writeFileSync(join(env.tempDir, DOCS_AUDIT_FILE), audit);
+    writeFileSync(join(cleoDir, 'audit', '.audit-secret'), 'synthetic sentinel');
+    writeFileSync(join(cleoDir, 'audit', 'other.jsonl'), 'unrelated');
+  }
+
+  it('round trips both revision histories, including bytes the audit checkpoint covers', async () => {
+    seedHistory();
+    const id = await backupAt(1);
+    expect(sidecarOf(id).files.filter((f) => f.path.startsWith('audit/'))).toEqual([
+      { path: 'audit/docs-audit.jsonl', sha256: sha(audit) },
+      { path: 'audit/docs-versioning.jsonl', sha256: sha(versions) },
+    ]);
+    expect(existsSync(join(pool, sha('synthetic sentinel')))).toBe(false);
+    wipeKeepingBackups();
+    const result = await restoreId(id);
+    expect(result.docsBytes?.complete).toBe(true);
+    expect(result.docsBytes?.auditNotice).toMatch(/not been verified/);
+    expect(readFileSync(join(env.tempDir, DOCS_VERSIONING_AUDIT_FILE), 'utf8')).toBe(versions);
+    expect(readFileSync(join(env.tempDir, DOCS_AUDIT_FILE), 'utf8')).toBe(audit);
+    expect(existsSync(join(cleoDir, 'audit', '.audit-secret'))).toBe(false);
+  });
+
+  it('recovers receipts, journals, previous text and removal records without a checkout', async () => {
+    const docs = [
+      'audit/docs-doctor-repairs.jsonl',
+      'audit/docs-publications-prune.jsonl',
+      'audit/docs-new-because.jsonl',
+      'modernize/run.json',
+      'modernize/run.ops.jsonl',
+      'modernize/run/' + sha('previous text'),
+    ];
+    mkdirSync(join(cleoDir, 'audit'), { recursive: true });
+    mkdirSync(join(cleoDir, 'modernize/run'), { recursive: true });
+    for (const rel of docs) writeFileSync(join(cleoDir, rel), 'previous text');
+    const id = await backupAt(1);
+    wipeKeepingBackups();
+    expect((await restoreId(id)).docsBytes?.complete).toBe(true);
+    for (const rel of docs) expect(readFileSync(join(cleoDir, rel), 'utf8')).toBe('previous text');
+  });
+
+  it('refuses a conflicting audit before changing the project store', async () => {
+    seedHistory();
+    const id = await backupAt(1);
+    writeFileSync(join(env.tempDir, DOCS_AUDIT_FILE), 'later');
+    const result = await restoreId(id);
+    expect(result).toMatchObject({ restored: false, partial: true, kept: null });
+    expect(result.warnings).toContainEqual(expect.stringContaining('different local history'));
+    expect(readFileSync(join(env.tempDir, DOCS_AUDIT_FILE), 'utf8')).toBe('later');
+  });
+
+  it('keeps newer local history and refuses a damaged log or a forged secret target', () => {
+    seedHistory();
+    const id = 'history';
+    backupDocsBytes(cleoDir, backupDir, id);
+    const sidecar = sidecarOf(id);
+    sidecar.files.push(
+      { path: 'audit/.audit-secret', sha256: sha(audit) },
+      { path: 'modernize/../audit/other.jsonl', sha256: sha(audit) },
+    );
+    writeFileSync(join(backupDir, 'docs-bytes.json.' + id), JSON.stringify(sidecar));
+    writeFileSync(join(pool, sha(versions)), 'altered');
+    writeFileSync(join(env.tempDir, DOCS_AUDIT_FILE), 'later');
+    rmSync(join(env.tempDir, DOCS_VERSIONING_AUDIT_FILE));
+    const result = restoreDocsBytes(cleoDir, backupDir, id);
+    expect(result?.complete).toBe(false);
+    expect(result?.failed).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('different local history retained'),
+        expect.stringContaining('sha256 mismatch'),
+        expect.stringContaining('not a docs byte path'),
+      ]),
+    );
+    expect(readFileSync(join(env.tempDir, DOCS_AUDIT_FILE), 'utf8')).toBe('later');
+    expect(readFileSync(join(cleoDir, 'audit', '.audit-secret'), 'utf8')).toBe(
+      'synthetic sentinel',
+    );
+    expect(existsSync(join(env.tempDir, DOCS_VERSIONING_AUDIT_FILE))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses symlinks and hard links to the excluded key',
+    () => {
+      seedHistory();
+      const secret = join(cleoDir, 'audit', '.audit-secret');
+      for (const [log, makeLink] of [
+        [DOCS_AUDIT_FILE, symlinkSync],
+        [DOCS_VERSIONING_AUDIT_FILE, linkSync],
+      ] as const) {
+        const path = join(env.tempDir, log);
+        rmSync(path);
+        makeLink(secret, path);
+      }
+      const result = backupDocsBytes(cleoDir, backupDir, 'links');
+      expect(result?.skipped.filter((s) => s.startsWith('audit/'))).toHaveLength(2);
+      expect(existsSync(join(pool, sha('synthetic sentinel')))).toBe(false);
+    },
+  );
 });
 
 describe('restore --id brings the docs bytes back (T13708)', () => {

@@ -5,7 +5,8 @@
  *   - `.cleo/blobs/manifest.db` (blob-store metadata) and
  *     `.cleo/blobs/blobs/<sha256>` (the bytes);
  *   - `.cleo/attachments/index.db` and the legacy byte tree under
- *     `.cleo/attachments/` (`sha256/<2>/<62><ext>`, `keep/...`).
+ *     `.cleo/attachments/` (`sha256/<2>/<62><ext>`, `keep/...`),
+ *   - the Docs logs and modernization journals needed to reconstruct pre-adoption history (T16420).
  *
  * The two databases are snapshotted per backup with `VACUUM INTO`, checked
  * with `PRAGMA integrity_check`, and stored as flat `<label>.<backupId>`
@@ -35,9 +36,14 @@
 
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
+  constants,
   copyFileSync,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -48,6 +54,13 @@ import {
 import { dirname, isAbsolute, join } from 'node:path';
 import type { StoreRestoreDocsBytes } from '@cleocode/contracts';
 import { z } from 'zod';
+import {
+  DOCS_DUPLICATE_LOG,
+  DOCS_MUTATION_LOG,
+  DOCS_PRUNE_LOG,
+  DOCS_REPAIR_LOG,
+  DOCS_REVISION_LOG,
+} from '../docs/audit-paths.js';
 import { getLogger } from '../logger.js';
 import { type BackupSidecar, isBackupSidecar } from './backup-sidecar.js';
 import { withLockSync } from './lock.js';
@@ -65,6 +78,35 @@ const DOCS_DBS = [
 
 /** The byte trees pooled by content address. Paths relative to `.cleo/`. */
 const DOCS_BYTE_TREES = ['blobs/blobs', 'attachments'] as const;
+
+// The rest of audit/ includes a device-local secret. Never walk it.
+const HISTORY_LOGS = [
+  DOCS_MUTATION_LOG,
+  DOCS_REVISION_LOG,
+  DOCS_PRUNE_LOG,
+  DOCS_REPAIR_LOG,
+  DOCS_DUPLICATE_LOG,
+];
+
+function isHistoryPath(rel: string): boolean {
+  return (
+    HISTORY_LOGS.includes(rel) ||
+    (rel.startsWith('modernize/') &&
+      !rel.includes('\\') &&
+      !rel.includes(':') &&
+      !rel.includes('\0') &&
+      rel
+        .split('/')
+        .every(
+          (part) =>
+            part !== '' &&
+            part !== '.' &&
+            part !== '..' &&
+            !part.endsWith(' ') &&
+            !part.endsWith('.'),
+        ))
+  );
+}
 
 /** SQLite sidecars of a live database: never copied as bytes. */
 const DB_SIDECARS = ['-wal', '-shm', '-journal'] as const;
@@ -112,7 +154,7 @@ function sha256OfFile(path: string): string {
  */
 function contentAddress(rel: string): string | null {
   const parts = rel.split('/');
-  if (parts[0] === 'blobs' && parts.length === 3) {
+  if ((parts[0] === 'blobs' || parts[0] === 'modernize') && parts.length === 3) {
     return sha256Hex.test(parts[2] ?? '') ? (parts[2] ?? null) : null;
   }
   if (parts[0] !== 'attachments' || parts.length !== 4) return null;
@@ -124,18 +166,24 @@ function contentAddress(rel: string): string | null {
 }
 
 /** Every regular file under `dir`, as paths relative to `cleoDir` with `/` separators. */
-function walkFiles(cleoDir: string, dir: string, out: string[]): void {
-  if (!existsSync(dir)) return;
+function walkFiles(cleoDir: string, dir: string, out: string[], rejected?: string[]): void {
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  if (!info) return;
+  if (!info.isDirectory()) {
+    rejected?.push('modernize: unsafe directory');
+    return;
+  }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const abs = join(dir, entry.name);
-    if (entry.isDirectory()) walkFiles(cleoDir, abs, out);
-    else if (entry.isFile())
-      out.push(
-        abs
-          .slice(cleoDir.length + 1)
-          .split('\\')
-          .join('/'),
-      );
+    if (entry.isDirectory()) walkFiles(cleoDir, abs, out, rejected);
+    else if (entry.isFile() && !entry.name.includes('\\')) {
+      const rel = abs
+        .slice(cleoDir.length + 1)
+        .split('\\')
+        .join('/');
+      if (rejected && !isHistoryPath(rel)) rejected.push('modernize: unsupported history path');
+      else out.push(rel);
+    } else rejected?.push('modernize: unsafe history entry');
   }
 }
 
@@ -146,12 +194,83 @@ function isDocsDbFile(rel: string): boolean {
   );
 }
 
+/** Read one optional log once. Do not follow a redirect to a secret or pool changing bytes. */
+function readHistory(cleoDir: string, rel: string): Buffer | undefined {
+  let path = cleoDir;
+  for (const part of rel.split('/').slice(0, -1)) {
+    path = join(path, part);
+    const dir = lstatSync(path, { throwIfNoEntry: false });
+    if (!dir) return;
+    // @sync-invariant none:local-only reject links in a local history path
+    if (!dir.isDirectory()) throw new Error('unsafe history directory');
+  }
+  path = join(cleoDir, rel);
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file) return;
+  // @sync-invariant none:local-only refuse links and special files
+  if (!file.isFile() || file.nlink !== 1) throw new Error('unsafe history file');
+  const fd = openSync(
+    path,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const bytes = readFileSync(fd);
+    const end = fstatSync(fd);
+    if (
+      end.dev !== file.dev ||
+      end.ino !== file.ino ||
+      end.nlink !== 1 ||
+      end.size !== bytes.length ||
+      file.size !== end.size ||
+      file.ctimeMs !== end.ctimeMs
+    ) {
+      // @sync-invariant none:local-only an unstable capture cannot prove recovery
+      throw new Error('history changed during capture');
+    }
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Check history before swapping the project database, including on a dry run. */
+export function docsHistoryConflicts(
+  cleoDir: string,
+  backupDir: string,
+  backupId: string,
+): string[] {
+  const sidecar = readSidecarFile(join(backupDir, `${DOCS_BYTES_SIDECAR_LABEL}.${backupId}`));
+  const failures: string[] = [];
+  for (const file of sidecar?.files ?? []) {
+    if (!isHistoryPath(file.path)) continue;
+    try {
+      const existing = readHistory(cleoDir, file.path);
+      if (existing && createHash('sha256').update(existing).digest('hex') !== file.sha256) {
+        failures.push(
+          `${file.path}: different local history retained. Restore into an empty project`,
+        );
+      }
+      const address = contentAddress(file.path);
+      if (
+        (address !== null && address !== file.sha256) ||
+        sha256OfFile(join(docsBytePoolDir(backupDir), file.sha256)) !== file.sha256
+      ) {
+        failures.push(`${file.path}: sha256 mismatch`);
+      }
+    } catch {
+      failures.push(`${file.path}: missing or unsafe history`);
+    }
+  }
+  return failures;
+}
+
 /** Copy `from` to a private name beside `to`, then rename it into place. */
-function copyAtomic(from: string, to: string): void {
+function copyAtomic(from: string | Buffer, to: string): void {
   mkdirSync(dirname(to), { recursive: true });
   const tmp = `${to}.tmp-${process.pid}-${Date.now()}`;
   try {
-    copyFileSync(from, tmp);
+    if (typeof from === 'string') copyFileSync(from, tmp, constants.COPYFILE_EXCL);
+    else writeFileSync(tmp, from, { mode: 0o600, flag: 'wx' });
     renameSync(tmp, to);
   } finally {
     rmSync(tmp, { force: true });
@@ -185,7 +304,13 @@ export function backupDocsBytes(
   backupDir: string,
   backupId: string,
 ): DocsBytesBackupSummary | null {
-  if (!existsSync(join(cleoDir, 'blobs')) && !existsSync(join(cleoDir, 'attachments'))) return null;
+  if (
+    !existsSync(join(cleoDir, 'blobs')) &&
+    !existsSync(join(cleoDir, 'attachments')) &&
+    !lstatSync(join(cleoDir, 'modernize'), { throwIfNoEntry: false }) &&
+    !lstatSync(join(cleoDir, 'audit'), { throwIfNoEntry: false })
+  )
+    return null;
   return withPoolLock(backupDir, () => {
     const pool = docsBytePoolDir(backupDir);
     const skipped: string[] = [];
@@ -211,7 +336,8 @@ export function backupDocsBytes(
       }
     }
 
-    const files: string[] = [];
+    const files: string[] = [...HISTORY_LOGS];
+    walkFiles(cleoDir, join(cleoDir, 'modernize'), files, skipped);
     for (const tree of DOCS_BYTE_TREES) walkFiles(cleoDir, join(cleoDir, tree), files);
     let pooled = 0;
     for (const rel of files) {
@@ -220,14 +346,25 @@ export function backupDocsBytes(
         // A content-addressed name already in the pool was verified when it
         // was written: reference it without reading the live file again.
         const claimed = contentAddress(rel);
-        if (claimed !== null && existsSync(join(pool, claimed))) {
+        const history = isHistoryPath(rel);
+        if (!history && claimed !== null && existsSync(join(pool, claimed))) {
           sidecar.files.push({ path: rel, sha256: claimed });
           continue;
         }
         const abs = join(cleoDir, rel);
-        const sha256 = sha256OfFile(abs);
-        if (!existsSync(join(pool, sha256))) {
-          copyAtomic(abs, join(pool, sha256));
+        const bytes = history ? readHistory(cleoDir, rel) : undefined;
+        if (history && !bytes) {
+          if (rel.startsWith('modernize/')) skipped.push(`${rel}: history file disappeared`);
+          continue;
+        }
+        const sha256 = bytes ? createHash('sha256').update(bytes).digest('hex') : sha256OfFile(abs);
+        if (history && claimed !== null && claimed !== sha256) {
+          skipped.push(`${rel}: sha256 mismatch`);
+          continue;
+        }
+        const dest = join(pool, sha256);
+        if (!existsSync(dest) || (history && sha256OfFile(dest) !== sha256)) {
+          copyAtomic(bytes ?? abs, dest);
           pooled++;
         }
         sidecar.files.push({ path: rel, sha256 });
@@ -387,38 +524,64 @@ export function restoreDocsBytes(
 
   const pool = docsBytePoolDir(backupDir);
   let filesRestored = 0;
+  let auditNotice: string | undefined;
   for (const file of sidecar.files) {
-    // The sidecar is data read from disk: place bytes only inside the two trees.
+    // Restrict audit history to exact file names. The checkpoint key stays local.
+    const history = isHistoryPath(file.path);
     const inTree =
       (file.path.startsWith('blobs/blobs/') || file.path.startsWith('attachments/')) &&
       !file.path.includes('\\') &&
       !isAbsolute(file.path) &&
       !file.path.split('/').includes('..') &&
       !isDocsDbFile(file.path);
-    if (!inTree) {
+    if (!inTree && !history) {
       failed.push(`${file.path}: not a docs byte path`);
       continue;
     }
     const dest = join(cleoDir, file.path);
-    const staged = `${dest}.restore-${process.pid}-${Date.now()}`;
+    let staged: string | undefined;
     try {
       const from = join(pool, file.sha256);
       // @sync-invariant none:local-only caught below and listed; a local backup/restore file, no synced row
       if (!existsSync(from)) throw new Error('missing from the backup pool');
-      mkdirSync(dirname(dest), { recursive: true });
-      copyFileSync(from, staged);
+      const existing = history ? readHistory(cleoDir, file.path) : undefined;
+      if (history && contentAddress(file.path) && contentAddress(file.path) !== file.sha256) {
+        // @sync-invariant none:local-only modernize undo bodies are addressed by digest
+        throw new Error('history address mismatch');
+      }
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      const tmp = `${dest}.restore-${process.pid}-${Date.now()}`;
+      copyFileSync(from, tmp, constants.COPYFILE_EXCL);
+      staged = tmp;
       // @sync-invariant none:local-only caught below and listed; a local backup/restore file, no synced row
       if (sha256OfFile(staged) !== file.sha256) throw new Error('sha256 mismatch');
-      renameSync(staged, dest);
+      if (history) {
+        // A restore never rewinds audit evidence on a live project.
+        if (existing && createHash('sha256').update(existing).digest('hex') !== file.sha256) {
+          // @sync-invariant none:local-only preserve conflicting audit evidence
+          throw new Error('different local history retained. Restore into an empty project');
+        }
+        if (!existing) copyFileSync(staged, dest, constants.COPYFILE_EXCL);
+        if (file.path === DOCS_MUTATION_LOG) {
+          auditNotice =
+            'Docs audit log is readable. Checkpoint signatures have not been verified. Another machine cannot verify them without the original device key, which is excluded from backups.';
+        }
+      } else renameSync(staged, dest);
       filesRestored++;
     } catch (err) {
       failed.push(`${file.path}: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      rmSync(staged, { force: true });
+      if (staged) rmSync(staged, { force: true });
     }
   }
 
-  return { complete: failed.length === 0, dbsRestored, filesRestored, failed };
+  return {
+    complete: failed.length === 0,
+    dbsRestored,
+    filesRestored,
+    failed,
+    ...(auditNotice && { auditNotice }),
+  };
 }
 
 /**

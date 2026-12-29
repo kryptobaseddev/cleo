@@ -26,6 +26,7 @@
  * @saga T10400
  */
 
+import type { Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -132,4 +133,20 @@ export function assertParentNotIrreversiblyTerminal(
       details: { field: 'parentId', parentId: parent.id, actual: parent.status },
     },
   );
+}
+
+/**
+ * The done tasks a new or moved child under `parent` reopens: the parent and
+ * its ancestors, nearest first (T10538).
+ *
+ * @param accessor - Reads the ancestor chain.
+ * @param parent - The task the child goes under.
+ * @returns The done ones, empty when none is.
+ */
+export async function doneAncestors(
+  accessor: Pick<DataAccessor, 'getAncestorChain'>,
+  parent: Task,
+): Promise<Task[]> {
+  const chain = [parent, ...(await accessor.getAncestorChain(parent.id))];
+  return chain.filter((t) => t.status === 'done');
 }

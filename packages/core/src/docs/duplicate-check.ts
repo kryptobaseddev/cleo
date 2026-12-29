@@ -23,6 +23,7 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { DOCS_DUPLICATE_LOG } from './audit-paths.js';
 import { similarityScore } from './slug-similarity.js';
 
 /** Default thresholds; a project may only tighten them (lower values catch more). */
@@ -348,7 +349,7 @@ export async function recordNewBecause(
   const dir = join(projectRoot, '.cleo', 'audit');
   await mkdir(dir, { recursive: true });
   await appendFile(
-    join(dir, 'docs-new-because.jsonl'),
+    join(projectRoot, '.cleo', DOCS_DUPLICATE_LOG),
     `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`,
     'utf-8',
   );
