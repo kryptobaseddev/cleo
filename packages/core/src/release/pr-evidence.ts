@@ -1282,6 +1282,12 @@ export function evaluateRollup(
     readonly requiredSource?: string;
     /** PR number, embedded in the missing-workflows rejection header. */
     readonly prNumber?: number;
+    /**
+     * Required names that are job names (T16335): only a check of that name
+     * satisfies one, never another job of a workflow that shares the name. A
+     * draft run reports its lint aggregate under another name on purpose.
+     */
+    readonly jobNames?: ReadonlySet<string>;
   } = {},
 ):
   | { ok: true; successCount: number; totalChecks: number }
@@ -1316,7 +1322,7 @@ export function evaluateRollup(
 
     for (const req of requiredWorkflows) {
       const nameMatch = req === name || (qualifiedName !== '' && req === qualifiedName);
-      const workflowMatch = req === workflow;
+      const workflowMatch = req === workflow && !opts.jobNames?.has(req);
       if (!nameMatch && !workflowMatch) continue;
       const entry = status.get(req);
       if (!entry) continue;

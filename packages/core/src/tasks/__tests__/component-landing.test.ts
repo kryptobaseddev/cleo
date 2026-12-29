@@ -38,6 +38,7 @@ import {
   type ComponentPrView,
   defaultComponentLandingDeps,
   findComponentLanding,
+  findJointLanding,
   type LandingCandidate,
   landingCommitOn,
   resolveComponentPr,
@@ -644,5 +645,150 @@ describe('every git subprocess is bounded (T12710 review)', () => {
     const found = await findComponentLanding(repo, view, 'origin/main', deps);
     expect(found?.ok).toBe(false);
     expect(found?.ok === false && found.reason).toMatch(/PR #40 skipped: the 1ms candidate budget/);
+  });
+});
+
+describe('a PR whose exact head landed inside a joint branch (T16335)', () => {
+  /**
+   * main ← joint PR #20 ← `merge` of task/T1's head (#11), then `after` on the
+   * joint branch. Returns the verdict for #11 with the given head and merge.
+   */
+  async function judge(
+    opts: { merge?: () => void; after?: () => void; head?: (c1: string) => string } = {},
+  ) {
+    const origin = join(base, 'joint.git');
+    repo = join(base, 'joint');
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'T']);
+    git(repo, ['config', 'user.email', 't@e.x']);
+    commitFile(repo, 'a.ts', 'export const a = 1;\n', 'init');
+    git(repo, ['remote', 'add', 'origin', origin]);
+    git(repo, ['switch', '-q', '-c', 'task/T1']);
+    writeFileSync(join(repo, 'a.ts'), 'export const a = 2;\n');
+    const c1 = commitFile(repo, 't1.ts', 'export const t1 = 1;\n', 'T1: work');
+    git(repo, ['switch', '-q', '-c', 'joint', 'main']);
+    commitFile(repo, 'other.ts', 'export const o = 1;\n', 'T9: other member');
+    (opts.merge ?? (() => git(repo, ['merge', '-q', '--no-ff', '-m', 'Merge #11', 'task/T1'])))();
+    const merge = git(repo, ['rev-parse', 'HEAD']);
+    opts.after?.();
+    const jointHead = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['switch', '-q', 'main']);
+    git(repo, ['merge', '-q', '--no-ff', '-m', 'Merge pull request #20', 'joint']);
+    const landing = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['push', '-q', '-u', 'origin', 'main']);
+    const head = opts.head?.(c1) ?? c1;
+    const member: ComponentPrView = {
+      number: 11,
+      title: 'T1: work',
+      body: '',
+      headRefName: 'task/T1',
+      baseRefName: 'main',
+      state: 'MERGED',
+      mergeCommitSha: merge,
+      headRefOid: head,
+      commits: [c1],
+    };
+    const out = await findJointLanding(repo, member, 'origin/main', {
+      prsByMergeCommit: async (sha) => ({
+        ok: true,
+        prs: sha === landing ? [{ ...candidate(20, landing), headRefOid: jointHead }] : [],
+      }),
+      prsListingComponent: async () => ({ ok: true, prs: [] }),
+    });
+    return { out, landing, jointHead, member };
+  }
+
+  it('names the joint PR when the head is a merged parent and nothing changed since', async () => {
+    const { out, landing, jointHead } = await judge({
+      after: () => commitFile(repo, 'later.ts', 'export const l = 1;\n', 'T9: later member'),
+    });
+    expect(out).toMatchObject({
+      ok: true,
+      landing: { number: 20, headRefOid: jointHead, mergeCommitSha: landing },
+      files: ['a.ts', 't1.ts'],
+    });
+  });
+
+  it('answers null for a PR that landed directly', async () => {
+    const { member, landing, jointHead } = await judge();
+    const direct = { ...member, number: 20, mergeCommitSha: landing, headRefOid: jointHead };
+    expect(await findJointLanding(repo, direct, 'origin/main', {})).toBeNull();
+  });
+
+  it.each([
+    ['cherry-picked', () => git(repo, ['cherry-pick', 'task/T1'])],
+    [
+      'squashed',
+      () => {
+        git(repo, ['merge', '-q', '--squash', 'task/T1']);
+        git(repo, ['commit', '-q', '-m', 'T1: squashed']);
+      },
+    ],
+  ])('refuses a head that was only %s', async (_how, merge) => {
+    const { out } = await judge({ merge });
+    expect(out).toMatchObject({ ok: false, codeName: 'E_EVIDENCE_CONTENT_MISMATCH' });
+    expect(out?.ok === false && out.reason).toMatch(/exact head \w+ is not a merged parent/);
+  });
+
+  it('refuses a head pushed after the joint branch took the PR', async () => {
+    const { out } = await judge({
+      head: () => {
+        git(repo, ['switch', '-q', 'task/T1']);
+        const pushed = commitFile(repo, 't1.ts', 'export const t1 = 2;\n', 'T1: late push');
+        git(repo, ['switch', '-q', 'main']);
+        return pushed;
+      },
+    });
+    expect(out?.ok === false && out.reason).toMatch(/is not a merged parent/);
+  });
+
+  it.each([
+    ['reverted', () => git(repo, ['revert', '--no-edit', '-m', '1', 'HEAD']), 'a.ts, t1.ts'],
+    ['edited', () => commitFile(repo, 't1.ts', 'export const t1 = 3;\n', 'T9: edit'), 't1.ts'],
+  ])('refuses a PR whose files were %s on the joint branch', async (_how, after, paths) => {
+    const { out } = await judge({ after });
+    expect(out).toMatchObject({ ok: false, codeName: 'E_EVIDENCE_CONTENT_MISMATCH' });
+    expect(out?.ok === false && out.reason).toContain(
+      `changed on the joint branch after its merge (joint PR #20): ${paths}.`,
+    );
+  });
+
+  it.each([
+    [
+      'another part of its file',
+      'export const a = 2;\n// x\n// y\n// z\nexport const z = 1;\n',
+      true,
+    ],
+    ['its own lines', 'export const a = 9;\n', false],
+  ])('a later member that changes %s', async (_what, text, stands) => {
+    const { out } = await judge({
+      after: () => {
+        git(repo, ['switch', '-q', '-c', 'task/T2']);
+        commitFile(repo, 'a.ts', text, 'T2: work');
+        git(repo, ['switch', '-q', 'joint']);
+        git(repo, ['merge', '-q', '--no-ff', '-m', 'Merge #12', 'task/T2']);
+      },
+    });
+    expect(out?.ok).toBe(stands);
+    if (out?.ok === false) expect(out.reason).toMatch(/after its merge \(joint PR #20\): a\.ts\./);
+  });
+
+  it('refuses a change the merge commit itself dropped, and accepts a conflict solution', async () => {
+    const mergeWith = (text: string) => () => {
+      git(repo, ['merge', '-q', '--no-ff', '--no-commit', 'task/T1']);
+      writeFileSync(join(repo, 'a.ts'), text);
+      git(repo, ['add', 'a.ts']);
+      git(repo, ['commit', '-q', '-m', 'Merge #11']);
+    };
+    const dropped = await judge({ merge: mergeWith('export const a = 1;\n') });
+    expect(dropped.out?.ok === false && dropped.out.reason).toContain(
+      'undone in its merge commit (joint PR #20): a.ts.',
+    );
+    rmSync(base, { recursive: true, force: true });
+    mkdirSync(base);
+    const solved = await judge({ merge: mergeWith('export const a = 2;\nexport const b = 1;\n') });
+    expect(solved.out).toMatchObject({ ok: true, landing: { number: 20 } });
   });
 });

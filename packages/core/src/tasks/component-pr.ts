@@ -986,6 +986,121 @@ async function locateLanding(
 }
 
 /**
+ * Prove in git that a merged PR's exact head landed inside a joint branch,
+ * and name the joint PR whose CI then stands for it (T16335). On top of
+ * {@link findComponentLanding}:
+ *
+ * - the PR's merge commit has its exact head as a merged (non-first) parent,
+ *   so a squash, a cherry-pick or a later push proves nothing;
+ * - the joint PR's final head contains that merge commit;
+ * - the PR's change still stands at the joint PR's head: the merge commit did
+ *   not undo a file, no commit made directly on the joint branch edited one
+ *   later, and where another merge did, the PR's own lines are still there
+ *   ({@link changesCarriedBy}). A conflict solution in the merge commit is fine.
+ *
+ * `E_EVIDENCE_CONTENT_MISMATCH` is final; the other codes mean the proof could
+ * not be read yet (a commit not fetched, `gh` failed).
+ *
+ * @param root - Git checkout with the default branch fetched.
+ * @param c - The merged PR, with its exact head and commits.
+ * @param defaultRef - The default branch ref, e.g. `origin/main`.
+ * @param deps - `gh` lookups (tests inject).
+ * @returns The joint PR, a refusal, or `null` when the PR landed directly.
+ * @task T16335
+ */
+export async function findJointLanding(
+  root: string,
+  c: ComponentPrView,
+  defaultRef: string,
+  deps: ComponentLandingDeps = {},
+): Promise<ComponentLanding | null> {
+  try {
+    const n = c.number;
+    const merge = c.mergeCommitSha;
+    const head = c.headRefOid;
+    if (!hasCommit(root, merge) || !hasCommit(root, head)) {
+      return refuse(
+        'E_EVIDENCE_INSUFFICIENT',
+        `PR #${n}'s head or merge commit is not available locally in ${root} (git fetch origin).`,
+      );
+    }
+    const landedBy = landingCommit(root, merge, defaultRef);
+    if (landedBy === merge) return null;
+    if (landedBy === null) {
+      return refuse(
+        'E_EVIDENCE_INSUFFICIENT',
+        `PR #${n}'s merge commit ${merge.slice(0, 12)} is not on ${defaultRef} yet.`,
+      );
+    }
+    const parents = (git(root, ['rev-list', '--parents', '-n', '1', merge]) ?? '').split(' ');
+    if (!parents.slice(2).includes(head)) {
+      return refuse(
+        'E_EVIDENCE_CONTENT_MISMATCH',
+        `PR #${n}'s exact head ${head.slice(0, 12)} is not a merged parent of ${merge.slice(0, 12)} (squashed, rebased or cherry-picked).`,
+      );
+    }
+    const found = await findComponentLanding(root, c, defaultRef, deps);
+    if (found === null || !found.ok) return found;
+    const jointHead = found.landing.headRefOid;
+    const joint = `joint PR #${found.landing.number}`;
+    if (!hasCommit(root, jointHead)) {
+      return refuse(
+        'E_EVIDENCE_INSUFFICIENT',
+        `The head of ${joint} is not available locally in ${root} (git fetch origin).`,
+      );
+    }
+    if (!isAncestor(root, merge, jointHead)) {
+      return refuse(
+        'E_EVIDENCE_CONTENT_MISMATCH',
+        `The head of ${joint} does not contain PR #${n}'s merge commit ${merge.slice(0, 12)}.`,
+      );
+    }
+    const own = changedPaths(root, `${merge}^1...${head}`);
+    const kept = changedPaths(root, `${merge}^1`, merge);
+    const solved = changedPaths(root, head, merge);
+    const later = changedPaths(root, merge, jointHead);
+    const direct = git(root, [
+      'log',
+      '--first-parent',
+      '--no-merges',
+      '--no-renames',
+      '--name-only',
+      '--format=',
+      '-z',
+      `${merge}..${jointHead}`,
+    ]);
+    if (!own || !kept || !solved || !later || direct === null) {
+      return refuse('E_EVIDENCE_TOOL_FAILED', `git could not compare PR #${n} with ${joint}.`);
+    }
+    // The merge took the branch's side although the PR's side differs.
+    const undone = [...own].filter((path) => !kept.has(path) && solved.has(path));
+    const touched = [...own].filter((path) => later.has(path));
+    const edited = new Set(direct.split('\0').map((path) => path.trim()));
+    const carried = new Set(changesCarriedBy(root, merge, jointHead, touched));
+    const changed = touched.filter((path) => edited.has(path) || !carried.has(path));
+    if (undone.length > 0 || changed.length > 0) {
+      const [what, paths] =
+        undone.length > 0
+          ? ['were undone in its merge commit', undone]
+          : ['were changed on the joint branch after its merge', changed];
+      return refuse(
+        'E_EVIDENCE_CONTENT_MISMATCH',
+        `Files of PR #${n} ${what} (${joint}): ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ', …' : ''}. Put its Closes:/Refs: lines on ${joint} and record the verdicts on that head.`,
+      );
+    }
+    return found;
+  } catch (err) {
+    return timeoutRefusal(err);
+  }
+}
+
+/** Paths `git diff <range>` lists, or null when git failed. */
+function changedPaths(root: string, ...range: string[]): Set<string> | null {
+  const out = git(root, ['diff', '--name-only', '--no-renames', '-z', ...range, '--']);
+  return out === null ? null : new Set(out.split('\0').filter(Boolean));
+}
+
+/**
  * The original T12671 proof: the component PR merged into the integration
  * PR's head branch, and that head contains its merge commit. Null when it
  * holds; the refusal otherwise.
