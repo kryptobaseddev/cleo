@@ -2059,6 +2059,61 @@ describe('cloud vault restore and verify across two devices', () => {
     expect(again.status).toBe('up-to-date');
   });
 
+  it('a snapshot carries no path of the device, and a pull keeps the device its own (T16407)', async () => {
+    const { a, b } = await twoMachines();
+    const mine = JSON.stringify({
+      evidence: {
+        implemented: {
+          atoms: [
+            {
+              kind: 'files',
+              files: [{ path: 'src/a.ts', sha256: 'aa', resolvedPath: `${a.root}/src/a.ts` }],
+            },
+          ],
+        },
+      },
+      gateResults: [
+        {
+          binding: {
+            identity: { projectRoot: '/Users/somebody/shop' },
+            invocation: { cwd: '/Users/somebody/shop/packages' },
+            artifacts: [{ path: '/Users/somebody/shop/out/report.json' }],
+          },
+        },
+      ],
+    });
+    exec(
+      a,
+      `ALTER TABLE tasks_tasks ADD COLUMN uid TEXT;
+       ALTER TABLE tasks_tasks ADD COLUMN verification_json TEXT;
+       ALTER TABLE brain_observations ADD COLUMN tree_id INTEGER;
+       UPDATE tasks_tasks SET uid = 'uid-' || id;
+       UPDATE tasks_tasks SET verification_json = '${mine}' WHERE id = 'T1';
+       UPDATE brain_observations SET tree_id = 7;`,
+    );
+    const evidenceOf = (m: Machine) =>
+      sql<{ v: string }>(m, "SELECT verification_json AS v FROM tasks_tasks WHERE id = 'T1'")[0]?.v;
+    await on(a, () => pushNexusVault(vopts(a)));
+    expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
+
+    await restoreOntoB(b);
+    const theirs = evidenceOf(b) ?? '';
+    expect(theirs).toContain('src/a.ts');
+    for (const never of ['resolvedPath', '/Users/', a.root]) {
+      expect(theirs, never).not.toContain(never);
+    }
+    expect(sql(b, 'SELECT tree_id FROM brain_observations')).toEqual([{ tree_id: null }]);
+    expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+
+    exec(b, "INSERT INTO tasks_tasks (id, uid, title) VALUES ('B1', 'uid-B1', 'from b')");
+    await on(b, () => pushNexusVault(vopts(b)));
+    const pulled = await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+    expect(pulled.status).toBe('restored');
+    expect(taskCount(a)).toBe(6);
+    expect(evidenceOf(a)).toBe(mine);
+    expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
+  });
+
   it('a pull takes the snapshot over what memory reads wrote, never over an edit (T13850)', async () => {
     const { a, b } = await twoMachines();
     exec(

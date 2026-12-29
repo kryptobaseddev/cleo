@@ -65,6 +65,7 @@ import {
   streamStarted,
   syncSchemaPending,
 } from './schema.js';
+import { type StripRules, stripRulesOf } from './sealer-values.js';
 import {
   canonicalizeStoreTimestamps,
   settledTimestampCanon,
@@ -130,6 +131,11 @@ export interface CaptureTableDef {
    * planning (T13719), so an op from a build that still sent one applies.
    */
   readonly localOnly?: ReadonlySet<string>;
+  /**
+   * Columns and JSON parts captured here that never leave the device (T16407):
+   * left out of what is sent and of the row hash, never of this store.
+   */
+  readonly strip?: StripRules;
   /**
    * Retired columns this store's table no longer has
    * (`RETIRED_SYNC_COLUMNS`, T14311). A received op's values for them are
@@ -201,6 +207,7 @@ export function captureTableDef(
   const retired = new Set(
     retiredSyncColumns(scope, table).filter((c) => !info.some((i) => i.name === c)),
   );
+  const strip = stripRulesOf(scope, table);
   const wholeSecret = cls.class === 'portable-secret';
   const secret = new Set(
     wholeSecret
@@ -237,6 +244,7 @@ export function captureTableDef(
     timestamps: timestampColumns(scope, table),
     appendOnly: (spec.content?.length ?? 0) > 0,
     localOnly,
+    ...(strip ? { strip } : {}),
     ...(retired.size > 0 ? { retired } : {}),
     ...(localRowid ? { localRowid } : {}),
     ...(localRowid && spec.localKey === localRowid && !isIntegerColumn(info, localRowid)

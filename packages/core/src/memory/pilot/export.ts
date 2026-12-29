@@ -14,7 +14,8 @@
  * The table plan says what is read. Derived tables and search indexes are left
  * out and named, and so is every column the replication registry strips as
  * derived (`brain_observations.tree_id`, which a rebuild splitting at random
- * writes). Nothing uses this module outside the pilot.
+ * writes). A JSON part that never leaves the device is left out of its cell, by
+ * the rule sync and the vault backup use (T16407). Nothing uses this module outside the pilot.
  *
  * @task T16117
  * @epic T14723
@@ -37,6 +38,7 @@ import type {
 import { CleoError } from '../../errors.js';
 import { combineDigests, rowDigest } from '../../store/migration-safety.js';
 import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
+import { sharedValue, stripRulesOf } from '../../store/sync/sealer-values.js';
 import { classifyTable, getTableRegistry } from '../../store/table-classification.js';
 import { memoryRowStays, memoryTablePlan } from './table-plan.js';
 
@@ -131,6 +133,7 @@ function planExport(
 /** The rows of one table, one at a time. */
 function* rowsOf(
   db: DatabaseSync,
+  scope: TableScope,
   table: string,
   skipped: ReadonlySet<string | undefined>,
 ): Generator<Cell[]> {
@@ -147,13 +150,21 @@ function* rowsOf(
       `THEN CAST(${q(name)} AS BLOB) ELSE ${q(name)} END AS v${i}`,
   );
   const statement = db.prepare(`SELECT ${cells.join(', ')} FROM ${q(table)}`);
+  const strip = stripRulesOf(scope, table);
+  const shared = (column: string, value: Value): Value => {
+    const parts = strip?.get(column);
+    if (!parts || !(value instanceof Uint8Array)) return value;
+    const text = Buffer.from(value).toString('utf8');
+    const out = sharedValue(parts, text);
+    return out === text ? value : Buffer.from(out, 'utf8');
+  };
   // Without it, 1 and 1.0 read alike, and an integer past 2^53 throws.
   statement.setReadBigInts(true);
   for (const row of statement.iterate() as Iterable<Record<string, Value>>) {
     yield columns.map((column, i) => ({
       column,
       type: String(row[`t${i}`]),
-      value: row[`v${i}`] ?? null,
+      value: shared(column, row[`v${i}`] ?? null),
     }));
   }
 }
@@ -282,7 +293,7 @@ export function exportMemoryTables(
       const deciding = plan.home === 'carried' ? Object.keys(plan.rowsThatStay?.where ?? {}) : [];
       const all: string[] = [];
       const carried: string[] = [];
-      for (const cells of rowsOf(db, table, skipped)) {
+      for (const cells of rowsOf(db, scope, table, skipped)) {
         const digest = cellsDigest(cells);
         all.push(digest);
         const decides = cells.filter(({ column }) => deciding.includes(column));
