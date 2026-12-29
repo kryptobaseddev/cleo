@@ -14,3 +14,6 @@ task's or decision's current document, and the briefing marks it. When either do
 version history, the removal still works, but the name cannot be kept: the reply then carries the
 warning `W_DOC_SUCCESSOR_UNNAMED`. Removing the replaced document itself failed the same way and
 now works too; its successor stays in force.
+
+The janitor no longer archives a superseded document whose file is missing, which could have made it
+look current again; it reports the document and leaves it superseded.

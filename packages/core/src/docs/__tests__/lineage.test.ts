@@ -175,6 +175,31 @@ describe('T14110 — doc lineage', () => {
     expect(lineage).not.toHaveProperty('noCurrentDoc');
   });
 
+  it('the janitor reports a superseded doc without its file and never makes it current (T16409)', async () => {
+    await seed('old-guide', '# Old guide\n', 'T300');
+    await seed('guide', '# Guide\n', 'T300');
+    await supersedeDoc(projectRoot, { oldSlug: 'old-guide', newSlug: 'guide' });
+    const store = createAttachmentStore();
+    const old = (await store.findBySlug('old-guide', projectRoot))?.metadata.id ?? '';
+    const guide = (await store.findBySlug('guide', projectRoot))?.metadata.id ?? '';
+    expect(await store.deref(guide, 'task', 'T300', projectRoot)).toEqual({ status: 'removed' });
+    for (const tree of ['blobs', 'attachments'])
+      rmSync(join(projectRoot, '.cleo', tree), { recursive: true, force: true });
+
+    const { repairAttachmentStore } = await import('../../store/attachment-repair.js');
+    const report = await repairAttachmentStore({ cwd: projectRoot });
+    expect(report).toMatchObject({
+      rowsWithoutFilesCount: 0,
+      supersededRowsWithoutFilesCount: 1,
+      actions: [{ kind: 'keep-superseded-row-without-file', attachmentId: old }],
+    });
+    expect(await readDocLineage(projectRoot, 'old-guide')).toMatchObject({
+      lifecycleStatus: 'superseded',
+      noCurrentDoc: true,
+    });
+    expect(await currentDocsForTask(projectRoot, 'T300')).toEqual([]);
+  });
+
   it('docs fetch of a superseded doc points at the current doc', async () => {
     await seed('old-guide', '# Old guide\n', 'T300');
     await seed('guide', '# Guide\n', 'T300');
