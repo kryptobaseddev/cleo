@@ -27,6 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -62,6 +63,7 @@ import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
+  establishLazySchemas,
   finishCaptureFrame,
   installCaptureTriggers,
   openCaptureFrame,
@@ -70,6 +72,7 @@ import {
 import { listConflicts } from '../conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
+import { encodeHlc } from '../hlc.js';
 import { inboxCounts } from '../inbox.js';
 import {
   type PulledStreamSegment,
@@ -2374,5 +2377,187 @@ describe('both devices list the same conflicts after a rebase under an unframed 
     expect(conflictKeys(a.db)).toEqual([]);
     expect(conflictKeys(b.db)).toEqual([]);
     expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+  });
+});
+
+describe('values that never leave the device (T16407)', () => {
+  /** Evidence as the device that ran it stores it. */
+  const evidence = (gate: string, home = '/Users/somebody/shop'): string =>
+    JSON.stringify({
+      passed: true,
+      evidence: {
+        [gate]: {
+          atoms: [
+            {
+              kind: 'test-run',
+              path: `${home}/out/run.json`,
+              resolvedPath: `${home}/out/run.json`,
+            },
+            {
+              kind: 'files',
+              files: [
+                { path: 'src/a.ts', sha256: 'aa', resolvedPath: `${home}/src/a.ts` },
+                { path: `${home}/b.json`, sha256: 'bb' },
+              ],
+            },
+          ],
+        },
+      },
+      gateResults: [
+        {
+          index: 0,
+          binding: {
+            identity: { projectId: 'p', projectRoot: home },
+            invocation: { cwd: `${home}/packages`, executable: '/opt/bin/node', args: ['--run'] },
+            artifacts: [{ path: `${home}/out/report.json`, sha256: 'cc' }],
+          },
+        },
+      ],
+    });
+  const stored = (r: Replica): string =>
+    (
+      r.db.prepare("SELECT verification_json AS v FROM tasks_tasks WHERE id = 'T1'").get() as {
+        v: string;
+      }
+    ).v;
+  const treeOf = (r: Replica): unknown =>
+    r.db.prepare("SELECT tree_id AS t FROM brain_observations WHERE id = 'O-1'").get();
+  const sentText = (stream: Stream): string =>
+    stream.segments.map((s) => inflateRawSync(s.plaintext).toString('utf8')).join('\n');
+
+  /** A holds a done task with evidence and an observation in a tree; both devices have the rows. */
+  async function shared(done: boolean) {
+    const { a, b } = await twoDevices();
+    // As on a device in use: the first pull would add brain columns after the seal.
+    await establishLazySchemas(a.db, 'project');
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+         VALUES ('T1', 'with evidence', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1');
+       INSERT INTO brain_observations (id, type, title, created_at)
+         VALUES ('O-1', 'discovery', 'one', '2026-10-17T15:00:00.000Z');`,
+    );
+    a.db.exec(
+      "PRAGMA foreign_keys = OFF; UPDATE brain_observations SET tree_id = 77 WHERE id = 'O-1'; PRAGMA foreign_keys = ON",
+    );
+    write(
+      a.db,
+      `UPDATE tasks_tasks SET verification_json = '${evidence('implemented')}' WHERE id = 'T1'`,
+    );
+    if (done) {
+      write(
+        a.db,
+        `UPDATE tasks_tasks SET status = 'done', completed_at = '${new Date(nextClock()).toISOString()}',
+           pipeline_stage = 'contribution' WHERE id = 'T1'`,
+      );
+    }
+    await push(a, stream);
+    await pull(b, stream);
+    return { a, b, stream };
+  }
+
+  for (const done of [false, true]) {
+    it(`are not sent, and the device keeps them (${done ? 'done' : 'open'} task)`, async () => {
+      const { a, b, stream } = await shared(done);
+      const sent = sentText(stream);
+      expect(sent).toContain('src/a.ts');
+      for (const never of ['resolvedPath', '/Users/', '/opt/', 'tree_id']) {
+        expect(sent, never).not.toContain(never);
+      }
+      const theirs = JSON.parse(stored(b));
+      expect(theirs.evidence.implemented.atoms[0]).toEqual({ kind: 'test-run', path: 'run.json' });
+      expect(theirs.gateResults[0].binding).toEqual({
+        identity: { projectId: 'p', projectRoot: 'shop' },
+        invocation: { cwd: 'packages', executable: 'node', args: ['--run'] },
+        artifacts: [{ path: 'report.json', sha256: 'cc' }],
+      });
+
+      // B edits the task before A sees its own echo, so A rewinds and replays over it.
+      write(b.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'");
+      await push(b, stream);
+      write(a.db, "UPDATE tasks_tasks SET title = 'renamed here' WHERE id = 'T1'");
+      await pull(a, stream);
+      await push(a, stream);
+      await pull(a, stream);
+      await pull(b, stream);
+
+      expect(task(a.db, 'T1')).toMatchObject({ title: 'renamed here', priority: 'high' });
+      expect(stored(a)).toBe(evidence('implemented'));
+      expect(treeOf(a)).toEqual({ t: 77 });
+      expect(treeOf(b)).toEqual({ t: null });
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+      for (const r of [a, b]) {
+        expect(listConflicts(r.db, { open: true })).toEqual([]);
+        settle(r);
+        for (const table of ['tasks_tasks', 'brain_observations']) {
+          const plan = planRepair(r.db, 'project', table);
+          expect(plan.skipped).toBeNull();
+          expect([...plan.inserts, ...plan.updates, ...plan.deletes], table).toEqual([]);
+        }
+      }
+    });
+  }
+
+  it('stay when another device adds evidence, and what it adds brings none', async () => {
+    const { a, b, stream } = await shared(false);
+    await pull(a, stream);
+    const both = JSON.parse(stored(b));
+    both.evidence.testsPassed = JSON.parse(evidence('t', '/home/other/shop')).evidence.t;
+    write(
+      b.db,
+      `UPDATE tasks_tasks SET verification_json = '${JSON.stringify(both)}' WHERE id = 'T1'`,
+    );
+    await push(b, stream);
+    await pull(a, stream);
+    const mine = JSON.parse(stored(a));
+    expect(mine.evidence.implemented).toEqual(
+      JSON.parse(evidence('implemented')).evidence.implemented,
+    );
+    expect(mine.gateResults).toEqual(JSON.parse(evidence('implemented')).gateResults);
+    expect(JSON.stringify(mine.evidence.testsPassed)).not.toContain('/home/other');
+    expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+  });
+
+  it('are dropped from what an older release still sends', async () => {
+    const { a, b, stream } = await shared(true);
+    await pull(a, stream);
+    // The row hash of an older release covers them: it is no repair either.
+    const def = captureTableDef(a.db, 'project', 'tasks_tasks');
+    if (!def) throw new Error('no capture definition');
+    const old = rowChash(a.db, 'project', { ...def, strip: undefined }, 'uid-T1');
+    expect(old).not.toBe(rowChash(a.db, 'project', def, 'uid-T1'));
+    a.db.prepare("UPDATE _sync_row_meta SET chash = ? WHERE uid = 'uid-T1'").run(old);
+    expect(planRepair(a.db, 'project', 'tasks_tasks').updates).toEqual([]);
+
+    const before = stored(b);
+    const last = stream.segments.at(-1);
+    if (!last) throw new Error('nothing was sent');
+    const txn = (JSON.parse(inflateRawSync(last.plaintext).toString('utf8')) as LedgerTxn[]).at(-1);
+    if (!txn) throw new Error('no transaction was sent');
+    const hlc = encodeHlc({ phys: nextClock(), ctr: 0, replica: replicaOf(a) });
+    const oldTxn = signTxn(KEYS['dev-a'], STREAM, {
+      ...txn,
+      txn: `${replicaOf(a)}:${Number(txn.txn.split(':').at(-1)) + 1}`,
+      hlc,
+      ops: [
+        {
+          t: 'tasks_tasks',
+          u: 'uid-T1',
+          o: 'U',
+          h: hlc,
+          a: { verification_json: evidence('implemented') },
+        },
+      ],
+    });
+    stream.append(
+      deflateRawSync(Buffer.from(JSON.stringify([oldTxn]))),
+      last.replicaSeq + 1,
+      replicaOf(a),
+      'dev-a',
+    );
+    await pull(b, stream);
+    expect(stored(b)).toBe(before);
+    expect(listConflicts(b.db, { open: true })).toEqual([]);
   });
 });

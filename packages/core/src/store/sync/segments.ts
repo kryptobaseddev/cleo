@@ -40,6 +40,7 @@ import { persistStoreSeq, storeHwm } from './replica.js';
 import { hasTable } from './schema.js';
 import { completeLegacyGroupsBeforePack } from './sealer.js';
 import { canonicalJson } from './sealer-values.js';
+import { sharedOp, stripRulesOf } from './strip-values.js';
 
 /** Encrypts a segment for one stream (the journal client's `sealSegment`). */
 export type SegmentSealer = (
@@ -86,7 +87,11 @@ export const SEGMENT_PLAINTEXT_BUDGET = 512 * 1024;
 /** The server's cap on transactions per segment (`MAX_TXNS_PER_SEGMENT`). */
 const MAX_TXNS_PER_SEGMENT = 10_000;
 
-/** A sealed local transaction as the wire carries it, before {@link BuildSegmentOptions.signTxn} signs it. */
+/**
+ * A sealed local transaction as the wire carries it, before
+ * {@link BuildSegmentOptions.signTxn} signs it. Values that never leave the
+ * device stay in `_sync_op` only (T16407).
+ */
 function ledgerTxnOf(
   db: DatabaseSync,
   row: {
@@ -105,17 +110,21 @@ function ledgerTxnOf(
     const parsed = LedgerActor.safeParse(JSON.parse(row.actor));
     if (parsed.success) actor = parsed.data;
   }
+  const scope: TableScope = row.scope === 'global' ? 'global' : 'project';
   const ops = (
     db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx').all(row.txn) as Array<{
       body: string;
     }>
-  ).map((o) => LedgerOp.parse(JSON.parse(o.body)));
+  ).map((o) => {
+    const op = LedgerOp.parse(JSON.parse(o.body));
+    return sharedOp(op, stripRulesOf(scope, op.t));
+  });
   return {
     v: 1,
     txn: row.txn,
     hlc: row.hlc,
     project,
-    scope: row.scope === 'global' ? 'global' : 'project',
+    scope,
     via: row.via as LedgerTxn['via'],
     kind: row.kind as LedgerTxn['kind'],
     actor,

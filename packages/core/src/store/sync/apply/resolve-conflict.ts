@@ -36,6 +36,7 @@ import { encodeHlc, genesisHlc, maxHlc, parseHlc, tick } from '../hlc.js';
 import { applyOp } from '../merge/engine.js';
 import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
 import { activeReplica } from '../replica.js';
+import { localizedValue, sharedValue } from '../strip-values.js';
 import { loadRowState } from './applier.js';
 import { resolveRef } from './refs.js';
 import { createApplyWriteApi } from './write-api.js';
@@ -173,15 +174,18 @@ function resolveInTxn(
   const local: Record<string, LedgerWireValue> = {};
   for (const col of toWrite) {
     // As this store holds it (T13861), so a redacted column compares equal.
-    const incoming = transformColumnValue(
+    const received = transformColumnValue(
       c.table,
       col,
       op?.a?.[col] ?? op?.k?.[col] ?? c.incoming?.[col] ?? null,
     );
+    const current = before.fields[col]?.value;
+    // This device's own paths stay (T16407): another device's value never brings any.
+    const parts = def.strip?.get(col);
+    const incoming = localizedValue(parts, sharedValue(parts, received), current);
     if (incoming !== null && typeof incoming === 'object' && '$inc' in incoming) {
       return refuse(`${col} is a counter`, 'acknowledge it: counters merge by summing');
     }
-    const current = before.fields[col]?.value;
     let value: LedgerWireValue = incoming;
     if (side(col) === 'mine') {
       const kept = c.local?.[col];
