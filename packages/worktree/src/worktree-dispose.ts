@@ -68,6 +68,7 @@ import {
   removeDir as napiRemoveDir,
 } from './napi-binding.js';
 import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
+import { recordWorktreeAutoRemoval } from './worktree-audit.js';
 import { describeDisposalBlockers, guardWorktreeDisposal } from './worktree-dependents.js';
 import { releaseWorktreeTaskLock, withWorktreeTaskLockHeld } from './worktree-lock.js';
 import { pnpmProvisioningProbe, readPnpmStoreProvisioning } from './worktree-pnpm.js';
@@ -963,12 +964,25 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
     archive = written;
   }
 
+  const head = git(worktreePath, ['rev-parse', '--verify', '-q', 'HEAD'])?.trim() || null;
+  const branch = git(worktreePath, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() || null;
   if (!removeCheckout(gitRoot, worktreePath)) {
     const failed = `removal failed: ${worktreePath} is still on disk`;
     return keep(failed, {
       failed,
       ...(unpreserved !== null ? { unpreserved } : {}),
       ...(archive ? { archive } : {}),
+    });
+  }
+  if (opts.requested !== true) {
+    // The main checkout holds the store; a CLEO root apart from the git root is the caller's.
+    recordWorktreeAutoRemoval([...(repo === null ? [] : [repo.mainCheckout]), projectRoot], {
+      at: new Date().toISOString(),
+      taskId: opts.taskId,
+      path: worktreePath,
+      branch,
+      head,
+      reason: opts.reason,
     });
   }
   // T12506: a removed worktree's per-task lock guards nothing.

@@ -53,6 +53,7 @@ import type {
   TaskVerification,
   TaskWaitingOn,
   UnownedClaimsReport,
+  WorktreeAutoRemovals,
 } from '@cleocode/contracts';
 import type { EngineErrorPayload, EngineResult } from '@cleocode/contracts/engine-result.js';
 import type {
@@ -1006,6 +1007,8 @@ export interface ResumeLeadBoard
   omittedFields?: string[];
   headsRead?: string;
   decisionsRead?: string;
+  /** Worktrees CLEO removed by itself (T16412). Absent when there was none. */
+  removedWorktrees?: WorktreeAutoRemovals;
 }
 
 /**
@@ -1108,8 +1111,33 @@ export async function readResumeLead(
   };
   const unshown = await holdsCheck(taskHolds?.standing ?? []);
   const { HOLD_CHECK } = await import('./task-holds.js');
-  // A refused board can still show the saved action, so it counts what it left out too (T15916).
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const page = await finishAction(source);
+    const { readWorktreeAutoRemovals } = await import('../worktree/audit.js');
+    const removed = readWorktreeAutoRemovals(projectRoot, saved?.at ?? null);
+    if (!removed) return page;
+    // Details give way first, then the guidance; the count is what must be seen.
+    const show = (rows: number): ResumeLeadBoard => ({
+      ...page,
+      removedWorktrees: { ...removed, newest: removed.newest.slice(0, rows) },
+    });
+    return fitLeadAddition(
+      page,
+      limit,
+      show(removed.newest.length),
+      show(1),
+      show(0),
+      { ...show(0), guidance: undefined },
+      {
+        ...show(0),
+        guidance: undefined,
+        omittedFields: [...new Set([...(page.omittedFields ?? []), 'guidance', 'roots.title'])],
+        roots: page.roots.map((row) => ({ ...row, title: undefined })),
+      },
+    );
+  };
+  // A refused board can still show the saved action, so it counts what it left out too (T15916).
+  const finishAction = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const page = await finishHolds(source);
     if (page.newCheckpoint || page.handoffState === 'current') return page;
     // Without --prs nobody asked whether the saved PR ended. Every hold comes first.

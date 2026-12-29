@@ -2309,6 +2309,8 @@ export type {
   UnexplainedBranch,
   UnexplainedWorktreesResult,
   WorktreeArchiveReceipt,
+  WorktreeAutoRemoval,
+  WorktreeAutoRemovals,
   WorktreeBinding,
   WorktreeDependentsScan,
   WorktreeDisposalBlockers,
