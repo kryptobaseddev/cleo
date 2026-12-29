@@ -147,6 +147,10 @@ describe('an end killed before it committed (T16277)', () => {
       const killed = await getSession(KILLED, env.tempDir);
       const lastActivity = new Date(Date.now() - 10 * MINUTE).toISOString();
       await env.accessor.upsertSingleSession({ ...killed!, lastActivity });
+      // Long idle, but the note was saved just now: that end could still be running.
+      expect((await computeBriefing(env.tempDir)).resume).not.toHaveProperty('crashedSessions');
+      const saved = await env.accessor.getMetaValue<SessionEndSaved>(key);
+      await savedOnly({ ...saved!, savedAt: lastActivity });
       const before = stored();
       const shown = {
         count: 1,

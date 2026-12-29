@@ -1243,12 +1243,13 @@ async function claimedTasks(projectRoot: string) {
 
 /**
  * The note an interrupted end of a session left, as its recovery would mark it (T16480).
- * Read-only. Null when there is none, or when a handoff already carries it.
+ * Read-only. Null when there is none, when a handoff already carries it, or when it was
+ * saved within the grace window: saving it renews no activity, so that end may still run.
  */
-async function interruptedEndNote(projectRoot: string, session: Session) {
+async function interruptedEndNote(projectRoot: string, session: Session, now: number) {
   // An unreadable note must not hide the crashed sessions.
   const saved = await soft(() => readUncommittedEnd(session, projectRoot), null);
-  if (!saved) return null;
+  if (!saved || now - Date.parse(saved.savedAt) < ORPHAN_HARNESS_GRACE_MS) return null;
   const { holdExcerpts, markRecoveredEnd } = await import('./handoff.js');
   const given = markRecoveredEnd(saved.inputs, session.id, saved.savedAt);
   const blockers = given.continuation?.blockers ?? [];
@@ -1312,7 +1313,7 @@ export async function readHeldWork(
       byHolder.delete(session.id);
       const end =
         until === null && session.id !== inUse
-          ? await interruptedEndNote(projectRoot, session)
+          ? await interruptedEndNote(projectRoot, session, now)
           : null;
       if (!tasks.length && !end) continue;
       sessions.push({
