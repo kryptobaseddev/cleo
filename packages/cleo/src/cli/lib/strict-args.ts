@@ -318,8 +318,9 @@ export class UnknownFlagError extends Error {
         : input.suggestions.length > 0
           ? ` Did you mean: ${input.suggestions.join(', ')}?`
           : '';
+    const form = input.invocation?.noArgs ? ` Valid form: cleo ${input.command}.` : '';
     super(
-      `${E_UNKNOWN_FLAG}: unknown flag '${input.flag}' for '${input.command}'.${suggestionPart}`,
+      `${E_UNKNOWN_FLAG}: unknown flag '${input.flag}' for '${input.command}'.${suggestionPart}${form}`,
     );
     this.name = 'UnknownFlagError';
     this.flag = input.flag;
@@ -348,6 +349,8 @@ export interface FlagInvocation {
   readonly argv: readonly string[];
   /** Index in {@link FlagInvocation.argv} of the token holding the unknown flag. */
   readonly index: number;
+  /** A leaf that accepts only global flags. */
+  readonly noArgs?: boolean;
 }
 
 /** Tokens a POSIX shell reads literally; anything else is single-quoted. */
@@ -495,7 +498,11 @@ export function assertKnownFlags(
   rawArgs: readonly string[] | undefined,
   schema: CittyArgsSchema,
   commandName: string,
-  invocation?: { readonly argv: readonly string[]; readonly offset: number },
+  invocation?: {
+    readonly argv: readonly string[];
+    readonly offset: number;
+    readonly noArgs?: boolean;
+  },
 ): void {
   if (!rawArgs || rawArgs.length === 0) return;
   // T14867: the fix rewrites the caller's whole command. By default the
@@ -503,7 +510,11 @@ export function assertKnownFlags(
   // longer argv passes the full argv and the slice's offset in it.
   const argv = invocation?.argv ?? [...commandName.split(' '), ...rawArgs];
   const offset = invocation?.offset ?? argv.length - rawArgs.length;
-  const at = (i: number): FlagInvocation => ({ argv, index: offset + i });
+  const at = (i: number): FlagInvocation => ({
+    argv,
+    index: offset + i,
+    noArgs: invocation?.noArgs ?? false,
+  });
   if (schema === undefined) return;
 
   // Narrow the Resolvable<ArgsDef> shape to its plain-record form.
@@ -753,8 +764,8 @@ export const DESCRIBE_SENTINEL = '__cleo_describe__';
  */
 export interface NoPositionalGuidance {
   /**
-   * Commands to run instead, most likely first. The first is the error's
-   * `fix`; with none, the fix is `cleo <command> --help`.
+   * Alternatives, most likely first. Argument-free commands always use help
+   * as the automatic fix because the bare command may mutate state.
    */
   readonly instead?: readonly string[];
 }
@@ -809,23 +820,32 @@ export class UnexpectedArgumentError extends Error {
   readonly command: string;
   /** Commands to run instead, most likely first. */
   readonly instead: readonly string[];
-  /** Suggested fix: the first of {@link UnexpectedArgumentError.instead}. */
+  /** Safe next command for callers that execute fixes automatically. */
   readonly fix: string;
 
   /**
    * @param input - The stray token, the command label and the guidance.
    */
-  constructor(input: { argument: string; command: string; instead: readonly string[] }) {
+  constructor(input: {
+    argument: string;
+    command: string;
+    instead: readonly string[];
+    noArgs?: boolean;
+  }) {
     const help = `cleo ${input.command} --help`;
     const instead = input.instead.length > 0 ? input.instead : [help];
+    const advice =
+      input.noArgs && !input.instead.length
+        ? `Valid form: cleo ${input.command}.`
+        : `Instead: ${instead.join(', ')}.`;
     super(
-      `${E_UNEXPECTED_ARGUMENT}: '${input.command}' takes no positional argument, got '${input.argument}'; nothing was run. Instead: ${instead.join(', ')}.`,
+      `${E_UNEXPECTED_ARGUMENT}: '${input.command}' takes no positional argument, got '${input.argument}'; nothing was run. ${advice}`,
     );
     this.name = 'UnexpectedArgumentError';
     this.argument = input.argument;
     this.command = input.command;
     this.instead = instead.includes(help) ? instead : [...instead, help];
-    this.fix = instead[0] ?? help;
+    this.fix = input.noArgs ? help : (instead[0] ?? help);
   }
 }
 
@@ -899,11 +919,16 @@ export function assertNoPositionals(
   ) {
     return;
   }
-  const [argument] = collectPositionalTokens(rawArgs, schema ?? {});
+  const [argument, task] = collectPositionalTokens(rawArgs, schema ?? {});
   if (argument === undefined) return;
+  const instead = guidance?.instead ?? [];
   throw new UnexpectedArgumentError({
     argument,
     command: commandName,
-    instead: guidance?.instead ?? [],
+    noArgs,
+    instead:
+      task && /^T\d{1,7}$/.test(task)
+        ? instead.map((form) => form.replace('<taskId>', task))
+        : instead,
   });
 }

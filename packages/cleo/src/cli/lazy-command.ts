@@ -68,7 +68,7 @@ async function validateCommandPath(
   } else {
     // An omitted schema on a leaf means no arguments. Groups still own dispatch.
     const noArgs = !Object.keys(children ?? {}).length && !Object.keys(schema ?? {}).length;
-    assertKnownFlags(rawArgs, noArgs ? {} : schema, label, { argv, offset });
+    assertKnownFlags(rawArgs, noArgs ? {} : schema, label, { argv, offset, noArgs });
     assertNoPositionals(command, rawArgs, schema, label, noArgs);
   }
 }

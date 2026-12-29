@@ -138,16 +138,21 @@ it('refuses stray words and flags on every argument-free command before dispatch
         );
         expect(result, `${path} ${token}`).toBe(refused);
         expect(exit).toHaveBeenLastCalledWith(6);
-        expect(error.mock.lastCall?.[2], path).toMatchObject({
-          name,
-          fix: expect.stringContaining('cleo '),
-        });
+        expect(error.mock.lastCall?.[0], path).toContain(`cleo ${path}`);
+        expect(error.mock.lastCall?.[2], path).toMatchObject({ name, fix: `cleo ${path} --help` });
       }
     }
-    for (const args of [['show', 'T4873'], ['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
+    await expect(preflightCommand(commands, ['plan', 'show', 'T4873'])).rejects.toBe(refused);
+    expect(error.mock.lastCall?.[0]).toContain('cleo plan, cleo show T4873');
+    expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
+    await expect(preflightCommand(commands, ['stop', 'T485'])).rejects.toBe(refused);
+    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo stop.');
+    expect(error.mock.lastCall?.[2]?.fix).toBe('cleo stop --help');
+    for (const args of [['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
       await expect(preflightCommand(commands, ['plan', ...args])).rejects.toBe(refused);
       expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
     }
+    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo plan.');
   } finally {
     exit.mockRestore();
     error.mockRestore();
