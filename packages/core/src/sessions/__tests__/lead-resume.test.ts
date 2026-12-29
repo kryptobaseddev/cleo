@@ -1172,14 +1172,14 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
   const GOAL_LINE =
     'OWNER GOAL Release the store | release | 0/1 | its run is used up, nobody drives it | cleo goal resume release';
   /** An open goal whose run is used up. */
-  const activeGoal = async () => {
+  const activeGoal = async (others = '') => {
     await mkdir(join(root, '.cleo', 'goals'));
     const runtime = await import('../../goal/runtime.js');
     const goal = {
       status: 'budget_limited',
       runId: 'active-run',
       goal: 'release',
-      line: GOAL_LINE,
+      line: GOAL_LINE + others,
       updatedAt: 123,
       proven: 0,
       total: 1,
@@ -1203,10 +1203,14 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
   // T16589, owner order: the goal line always has its place. A hold may be cut to its first
   // line for it, but every one stays in the list and in the count.
   it.each([
-    [60, ' Record approval in the log.', 0],
-    [40, ` ${'x'.repeat(400)}`, 20],
-  ])('T16589 names the goal above %i holds, and lists every one of them', async (count, padding, claimed) => {
-    await activeGoal();
+    [60, ' Record approval in the log.', 0, 0],
+    [40, ` ${'x'.repeat(400)}`, 20, 0],
+    // T16630: the names of other goals take room from the text of a hold, never its place.
+    [60, ' Record approval in the log.', 0, 256],
+  ])('T16589 names the goal above %i holds, and lists every one of them', async (count, padding, claimed, names) => {
+    const others = names > 0 ? ` | ${'n'.repeat(names)}` : '';
+    const line = GOAL_LINE + others;
+    await activeGoal(others);
     await addStops(0, count, padding);
     const claim = getNativeTasksDb(root)!.prepare(
       `UPDATE tasks_tasks SET status = 'active', claimed_by_session = 'ses_worker',
@@ -1214,14 +1218,14 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     );
     for (let i = 0; i < claimed; i++) claim.run(AT, FUTURE, `T${20000 + i}`);
     const view = await read();
-    expect(view?.goal).toMatchObject({ line: GOAL_LINE });
+    expect(view?.goal).toMatchObject({ line });
     const keys = Object.keys(view ?? {});
     expect(keys.indexOf('goal')).toBeLessThan(keys.indexOf('holds'));
     expectListed(view, count, padding);
     expect(view?.savedNextAction).toBe(ACTION);
     expect(bytes(view)).toBeLessThanOrEqual(8192);
     const board = await readResumeLead(root, false, true);
-    expect(board.goal).toMatchObject({ line: GOAL_LINE });
+    expect(board.goal).toMatchObject({ line });
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     const { current, omitted } = board.directives!;
     expect(current.length + (omitted?.holds ?? 0)).toBe(count);
