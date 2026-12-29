@@ -103,9 +103,11 @@ after it; `release.yml` starts one on the release tag when there is none and
 publishes only after it is green; its log and `cleo release cut` name the run and
 its state. Jobs that only a machine or the network failed run once more by
 themselves. To save that wait, start it right after the last merge:
-`gh workflow run macos-main.yml --ref main`. When it is red, fix it or run its
-failed jobs again (`gh run rerun <id> --failed`), then the failed jobs of the
-release run. A failure on `main` opens or updates the `macos-regression` issue.
+`gh workflow run macos-main.yml --ref main`. A run on a commit newer than
+the release does not count. When the run is red by chance, run its failed jobs
+again (`gh run rerun <id> --failed`), then those of the release run. When it
+needs a fix, that version cannot be released: merge the fix and cut the next
+one. A failure on `main` opens or updates the `macos-regression` issue.
 PR merges do not wait for this check.
 
 **macOS at release.** After opening the bump PR, `release-prepare.yml`

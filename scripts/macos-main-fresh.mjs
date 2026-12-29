@@ -4,7 +4,8 @@
  *
  * Pull requests run only their Mac-specific tests on macOS; macos-main.yml runs
  * the full suite on main once a night. A release needs such a run that is green,
- * not older than 24 hours, and followed by no Mac-relevant change up to the
+ * not older than 24 hours, on the release commit or an older one, and followed by
+ * no Mac-relevant change up to the
  * release commit. release.yml calls this script twice (release-prepare.yml makes
  * the first call too, so that the run starts early):
  *
@@ -38,25 +39,30 @@ const POLL_MS = 180_000;
  */
 
 /**
- * Which full macOS run speaks for the release commit.
+ * Which full macOS run speaks for the release commit. A run on that very commit
+ * comes before any other, so that a red one is not hidden. A red run on an
+ * older commit says nothing about what came after it: the suite starts anew.
  *
- * @param {readonly MacRun[]} runs - Runs on main, newest first.
+ * @param {readonly MacRun[]} runs - Newest first.
  * @param {number} now - Epoch milliseconds.
- * @param {(sha: string) => boolean} covers - Whether no Mac-relevant change lies between that
- *   commit and the release commit.
+ * @param {string} head - The release commit.
+ * @param {(sha: string) => boolean} covers - Whether that commit is the release commit or an
+ *   older one, with no Mac-relevant change between the two.
  * @returns {{ state: 'green' | 'red' | 'wait' | 'start', run?: MacRun }}
  */
-export function macosEvidence(runs, now, covers) {
-  for (const run of runs) {
-    // A cancelled run says nothing about main; look past it.
-    if (run.conclusion === 'cancelled' || run.conclusion === 'skipped') continue;
-    if (run.status === 'completed' && now - Date.parse(run.startedAt) > MAX_AGE_HOURS * 3_600_000)
-      break;
-    if (!covers(run.headSha)) continue;
-    if (run.status !== 'completed') return { state: 'wait', run };
-    return { state: run.conclusion === 'success' ? 'green' : 'red', run };
-  }
-  return { state: 'start' };
+export function macosEvidence(runs, now, head, covers) {
+  const counting = runs.filter(
+    (run) =>
+      // A cancelled run says nothing.
+      run.conclusion !== 'cancelled' &&
+      run.conclusion !== 'skipped' &&
+      (run.status !== 'completed' || now - Date.parse(run.startedAt) <= MAX_AGE_HOURS * 3_600_000),
+  );
+  const run = counting.find((r) => r.headSha === head) ?? counting.find((r) => covers(r.headSha));
+  if (!run) return { state: 'start' };
+  if (run.status !== 'completed') return { state: 'wait', run };
+  if (run.conclusion === 'success') return { state: 'green', run };
+  return run.headSha === head ? { state: 'red', run } : { state: 'start' };
 }
 
 const gh = (/** @type {string[]} */ ...args) =>
@@ -75,31 +81,63 @@ const macRuns = (/** @type {typeof gh} */ run, /** @type {string} */ ref) =>
     )
     .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
 
-/** Whether the checkout has no Mac-relevant change against `sha`; an unknown commit has one. */
-function covers(/** @type {string} */ sha) {
+/**
+ * Whether a commit is the release commit or an ancestor of it. A run on a newer
+ * commit proves nothing: the fix that made it green is not in this release.
+ *
+ * @param {string} sha - The commit of a run.
+ * @param {string} head - The release commit.
+ * @param {typeof gh} [run] - Calls gh; tests replace it. The checkout has no history to ask.
+ * @returns {boolean} False when GitHub's answer cannot be read.
+ */
+export function sameOrOlder(sha, head, run = gh) {
+  if (sha === head) return true;
+  try {
+    const path = `repos/{owner}/{repo}/compare/${sha}...${head}?per_page=1`;
+    return ['ahead', 'identical'].includes(run('api', path, '--jq', '.status'));
+  } catch {
+    return false;
+  }
+}
+
+/** See {@link macosEvidence}. */
+const covers = (/** @type {string} */ head) => (/** @type {string} */ sha) => {
+  if (!sameOrOlder(sha, head)) {
+    console.log(
+      `The run on ${sha.slice(0, 12)} does not count: that commit is not in this release`,
+    );
+    return false;
+  }
   try {
     execFileSync('git', ['fetch', '--quiet', '--depth=1', 'origin', sha], { timeout: 120_000 });
   } catch {
     return false;
   }
-  const { darwin, reason } = darwinChange(sha, 'HEAD');
+  const { darwin, reason } = darwinChange(sha, head);
   if (darwin) console.log(`The run on ${sha.slice(0, 12)} does not count: ${reason}`);
   return !darwin;
-}
+};
 
 /**
  * Find or start the run; write its id when the release must wait for it.
  *
  * @param {string} ref - Where a run starts: the release tag, so that it tests the release commit
  *   and not what main gained since, or main.
+ * @param {string} head - The release commit.
  * @param {typeof gh} [run] - Calls gh; tests replace it.
  * @param {(sha: string) => boolean} [speaksFor] - See {@link macosEvidence}.
  * @param {() => Promise<unknown>} [pause] - Between two looks for the new run.
  * @returns {Promise<number>} Exit code.
  */
-export async function find(ref, run = gh, speaksFor = covers, pause = () => sleep(5_000)) {
+export async function find(
+  ref,
+  head,
+  run = gh,
+  speaksFor = covers(head),
+  pause = () => sleep(5_000),
+) {
   const runs = macRuns(run, ref);
-  const evidence = macosEvidence(runs, Date.now(), speaksFor);
+  const evidence = macosEvidence(runs, Date.now(), head, speaksFor);
   const { state } = evidence;
   let found = evidence.run;
   if (state === 'start') {
@@ -115,7 +153,7 @@ export async function find(ref, run = gh, speaksFor = covers, pause = () => slee
     }
     if (!speaksFor(found.headSha)) {
       console.log(
-        `::error::${runUrl(found.databaseId)} tests ${found.headSha}, and a Mac-relevant change lies between that commit and this one. Start the release from its tag: gh workflow run release.yml --ref v<version> -f version=<version>`,
+        `::error::${runUrl(found.databaseId)} tests ${found.headSha}, which does not speak for this commit. Start the release from its tag: gh workflow run release.yml --ref v<version> -f version=<version>`,
       );
       return 1;
     }
@@ -206,7 +244,7 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
         );
       if (!machines) {
         console.log(
-          `::error::The full macOS suite ended with ${conclusion} (${runUrl(id)}): ${names}. If the tests are at fault, fix them on main. If a new commit already fixed it, this run is too old: gh workflow run macos-main.yml --ref main. If it was chance: gh run rerun ${id} --failed. When the suite is green, run the failed jobs of this run again.`,
+          `::error::The full macOS suite ended with ${conclusion} (${runUrl(id)}): ${names}. This version is not published. If it was chance, run the failed jobs of that run again (gh run rerun ${id} --failed) and, when they are green, those of this run. If it needs a fix, this version cannot be released: merge the fix, start the suite with gh workflow run macos-main.yml --ref main, and cut the next version.`,
         );
         return 1;
       }
@@ -223,5 +261,6 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
 if (isMain(import.meta.url)) {
   const [flag, id] = process.argv.slice(2);
   const tag = process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : undefined;
-  process.exitCode = flag === '--wait' ? await wait(id) : await find(tag ?? 'main');
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  process.exitCode = flag === '--wait' ? await wait(id) : await find(tag ?? 'main', head);
 }

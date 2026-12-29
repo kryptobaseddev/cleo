@@ -1,10 +1,11 @@
 /** The full macOS suite a release rests on (T16445, T16450). */
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { find, machineFailure, macosEvidence, wait } from '../macos-main-fresh.mjs';
+import { find, machineFailure, macosEvidence, sameOrOlder, wait } from '../macos-main-fresh.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const NOW = Date.parse('2026-12-29T12:00:00Z');
@@ -16,7 +17,7 @@ const run = (conclusion, hoursAgo, headSha = 'same') => ({
   headSha,
 });
 const evidence = (...runs) => {
-  const found = macosEvidence(runs, NOW, (sha) => sha === 'same');
+  const found = macosEvidence(runs, NOW, 'release', (sha) => sha === 'release' || sha === 'same');
   return [found.state, found.run?.databaseId];
 };
 
@@ -26,8 +27,14 @@ describe('macosEvidence', () => {
     expect(evidence(run('cancelled', 1), run('success', 23))).toEqual(['green', 23]);
   });
 
-  it('is red after a red run on this source, also when an older one was green', () => {
-    expect(evidence(run('failure', 2), run('success', 8))).toEqual(['red', 2]);
+  it('is red after a red run on this very commit, whatever another commit shows', () => {
+    const red = run('failure', 2, 'release');
+    expect(evidence(red, run('success', 8))).toEqual(['red', 2]);
+    expect(evidence(run('success', 1), red)).toEqual(['red', 2]);
+  });
+
+  it('starts one after a red run on an older commit, which a later one may have fixed', () => {
+    expect(evidence(run('failure', 2), run('success', 8))).toEqual(['start', undefined]);
   });
 
   it('starts one after an old or no finished run', () => {
@@ -47,12 +54,32 @@ describe('macosEvidence', () => {
   });
 });
 
+describe('sameOrOlder', () => {
+  const says = (status) => sameOrOlder('run', 'release', () => status);
+
+  it('counts the release commit and older ones only', () => {
+    expect(sameOrOlder('release', 'release')).toBe(true);
+    expect(says('ahead')).toBe(true);
+    expect(says('behind')).toBe(false);
+    expect(says('diverged')).toBe(false);
+  });
+
+  it('does not count a commit GitHub cannot compare', () => {
+    expect(
+      sameOrOlder('run', 'release', () => {
+        throw new Error('HTTP 404');
+      }),
+    ).toBe(false);
+  });
+});
+
 describe('find', () => {
   /** gh with runs per branch; `started` appears on the ref that is asked for, after the start. */
   async function found(ref, branches, started, speaksFor = (sha) => sha === 'release') {
     const starts = [];
     const code = await find(
       ref,
+      'release',
       (...args) => {
         if (args[0] === 'workflow') {
           starts.push(args.at(-1));
@@ -84,6 +111,22 @@ describe('find', () => {
     const run = at('success', 'release', 1, 1);
     expect(await found(tag, { main: [run] })).toEqual({ code: 0, starts: [] });
     expect(await found(tag, { [tag]: [run] })).toEqual({ code: 0, starts: [] });
+  });
+
+  it('does not publish a version whose own run is red, however green main is now', async () => {
+    const branches = {
+      [tag]: [at('failure', 'release', 1, 2)],
+      main: [at('success', 'fixed', 2, 1)],
+    };
+    const output = path.join(mkdtempSync(path.join(tmpdir(), 'mac-suite-')), 'out');
+    vi.stubEnv('GITHUB_OUTPUT', output);
+    try {
+      expect(await found(tag, branches)).toEqual({ code: 0, starts: [] });
+      // The release waits for the red run, not for nothing.
+      expect(readFileSync(output, 'utf8')).toBe('run=1\n');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('stops when the run it started tests another source', async () => {

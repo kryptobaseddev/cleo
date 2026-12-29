@@ -759,10 +759,11 @@ jobs:
           retention-days: 7
 
   # T16450: a stable release rests on a full macOS suite on main that is green,
-  # not older than 24 hours and followed by no Mac-relevant change. When there is
-  # none, this starts it on the release tag and waits. When it ends red: fix it, or run its failed
-  # jobs again, then the failed jobs of this run. The steps are conditional, not
-  # the job, because a skipped job would skip every job after `publish` too.
+  # not older than 24 hours, on this commit or an older one, and followed by no
+  # Mac-relevant change. When there is none, this starts it on the release tag and
+  # waits. When it ends red by chance, run its failed jobs again, then those of
+  # this run; when it needs a fix, cut the next version. The steps are conditional,
+  # not the job, because a skipped job would skip every job after `publish` too.
   macos-main:
     name: Full macOS suite on main
     runs-on: ubuntu-latest
@@ -770,6 +771,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+      checks: read # tells a lost machine from a failed test
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
