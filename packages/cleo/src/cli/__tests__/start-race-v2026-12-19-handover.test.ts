@@ -1,5 +1,6 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readProcessEntry } from '@cleocode/core/sessions/terminal-identity';
 import { bindTerminalToSession } from '@cleocode/core/store/session-store';
 import { describe, expect, it } from 'vitest';
 import {
@@ -243,12 +244,23 @@ describe('T16276: a named session whose program is gone needs an explicit handov
       const running =
         program &&
         shell(
-          `cleo update T7000 --note first >&2 && touch up; ${program === 'live' ? until('go') : 'true'}`,
+          `cleo update T7000 --note first >&2 && echo $$ > pid && touch up; ${program === 'live' ? until('go') : 'true'}`,
           { CLEO_SESSION_ID: lead },
         );
       const audits = () => query('SELECT action, details_json FROM tasks_audit_log ORDER BY id');
       try {
         if (program) await seen('up');
+        if (program === 'live') {
+          // An unnamed session never records a later program beside its conversation (T15922).
+          const pid = Number(readFileSync(join(root, 'pid'), 'utf8'));
+          const startedAt = readProcessEntry(pid)?.startedAt;
+          expect(startedAt).toBeTruthy();
+          const key = `harness:claude:${pid}@${startedAt}|${conversation}`;
+          await bindTerminalToSession(lead, root, [
+            provider,
+            { key, source: 'process', kind: 'harness' },
+          ]);
+        }
         if (free) await running;
         const before = [...kept(), audits()];
         const wrote = await shell('cleo update T7000 --note mine', caller);
