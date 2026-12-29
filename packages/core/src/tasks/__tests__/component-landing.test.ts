@@ -649,6 +649,10 @@ describe('every git subprocess is bounded (T12710 review)', () => {
 });
 
 describe('a PR whose exact head landed inside a joint branch (T16335)', () => {
+  /** `a.ts` with its first line, then enough lines that its end is another part of the file. */
+  const aFile = (first: string, last = ''): string =>
+    `${first}\n${Array.from({ length: 12 }, (_, i) => `// line ${i}\n`).join('')}${last}`;
+
   /**
    * main ← joint PR #20 ← `merge` of task/T1's head (#11), then `after` on the
    * joint branch. Returns the verdict for #11 with the given head and merge.
@@ -663,10 +667,10 @@ describe('a PR whose exact head landed inside a joint branch (T16335)', () => {
     git(repo, ['init', '-q', '-b', 'main']);
     git(repo, ['config', 'user.name', 'T']);
     git(repo, ['config', 'user.email', 't@e.x']);
-    commitFile(repo, 'a.ts', 'export const a = 1;\n', 'init');
+    commitFile(repo, 'a.ts', aFile('export const a = 1;'), 'init');
     git(repo, ['remote', 'add', 'origin', origin]);
     git(repo, ['switch', '-q', '-c', 'task/T1']);
-    writeFileSync(join(repo, 'a.ts'), 'export const a = 2;\n');
+    writeFileSync(join(repo, 'a.ts'), aFile('export const a = 2;'));
     const c1 = commitFile(repo, 't1.ts', 'export const t1 = 1;\n', 'T1: work');
     git(repo, ['switch', '-q', '-c', 'joint', 'main']);
     commitFile(repo, 'other.ts', 'export const o = 1;\n', 'T9: other member');
@@ -745,23 +749,30 @@ describe('a PR whose exact head landed inside a joint branch (T16335)', () => {
   });
 
   it.each([
-    ['reverted', () => git(repo, ['revert', '--no-edit', '-m', '1', 'HEAD']), 'a.ts, t1.ts'],
-    ['edited', () => commitFile(repo, 't1.ts', 'export const t1 = 3;\n', 'T9: edit'), 't1.ts'],
-  ])('refuses a PR whose files were %s on the joint branch', async (_how, after, paths) => {
+    [
+      'all reverted',
+      () => git(repo, ['revert', '--no-edit', '-m', '1', 'HEAD']),
+      "None of component PR #11's changes survive in PR #20's merge commit. Its files: a.ts, t1.ts.",
+    ],
+    [
+      'partly reverted',
+      () => commitFile(repo, 'a.ts', aFile('export const a = 1;'), 'T9: undo'),
+      'changed on the joint branch after its merge (joint PR #20): a.ts.',
+    ],
+    [
+      'edited elsewhere by a direct commit',
+      () => commitFile(repo, 'a.ts', aFile('export const a = 2;', '// end\n'), 'T9: edit'),
+      'changed on the joint branch after its merge (joint PR #20): a.ts.',
+    ],
+  ])('refuses a PR whose files were %s on the joint branch', async (_how, after, reason) => {
     const { out } = await judge({ after });
     expect(out).toMatchObject({ ok: false, codeName: 'E_EVIDENCE_CONTENT_MISMATCH' });
-    expect(out?.ok === false && out.reason).toContain(
-      `changed on the joint branch after its merge (joint PR #20): ${paths}.`,
-    );
+    expect(out?.ok === false && out.reason).toContain(reason);
   });
 
   it.each([
-    [
-      'another part of its file',
-      'export const a = 2;\n// x\n// y\n// z\nexport const z = 1;\n',
-      true,
-    ],
-    ['its own lines', 'export const a = 9;\n', false],
+    ['another part of its file', aFile('export const a = 2;', 'export const z = 1;\n'), true],
+    ['its own lines', aFile('export const a = 9;'), false],
   ])('a later member that changes %s', async (_what, text, stands) => {
     const { out } = await judge({
       after: () => {
@@ -782,13 +793,15 @@ describe('a PR whose exact head landed inside a joint branch (T16335)', () => {
       git(repo, ['add', 'a.ts']);
       git(repo, ['commit', '-q', '-m', 'Merge #11']);
     };
-    const dropped = await judge({ merge: mergeWith('export const a = 1;\n') });
+    const dropped = await judge({ merge: mergeWith(aFile('export const a = 1;')) });
     expect(dropped.out?.ok === false && dropped.out.reason).toContain(
       'undone in its merge commit (joint PR #20): a.ts.',
     );
     rmSync(base, { recursive: true, force: true });
     mkdirSync(base);
-    const solved = await judge({ merge: mergeWith('export const a = 2;\nexport const b = 1;\n') });
+    const solved = await judge({
+      merge: mergeWith(aFile('export const a = 2;\nexport const b = 1;')),
+    });
     expect(solved.out).toMatchObject({ ok: true, landing: { number: 20 } });
   });
 });

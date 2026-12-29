@@ -1042,8 +1042,13 @@ export async function findJointLanding(
         `PR #${n}'s exact head ${head.slice(0, 12)} is not a merged parent of ${merge.slice(0, 12)} (squashed, rebased or cherry-picked).`,
       );
     }
+    const own = changedPaths(root, `${merge}^1...${head}`);
     const found = await findComponentLanding(root, c, defaultRef, deps);
-    if (found === null || !found.ok) return found;
+    if (found === null) return null;
+    if (!found.ok) {
+      const files = own ? ` Its files: ${listPaths([...own])}.` : '';
+      return { ...found, reason: `${found.reason}${files}` };
+    }
     const jointHead = found.landing.headRefOid;
     const joint = `joint PR #${found.landing.number}`;
     if (!hasCommit(root, jointHead)) {
@@ -1060,7 +1065,6 @@ export async function findJointLanding(
         `The head of ${joint} does not contain PR #${n}'s merge commit ${merge.slice(0, 12)}.`,
       );
     }
-    const own = changedPaths(root, `${merge}^1...${head}`);
     const kept = changedPaths(root, `${merge}^1`, merge);
     const solved = changedPaths(root, head, merge);
     const later = changedPaths(root, merge, jointHead);
@@ -1092,13 +1096,18 @@ export async function findJointLanding(
       return refuse(
         // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
         'E_EVIDENCE_CONTENT_MISMATCH',
-        `Files of PR #${n} ${what} (${joint}): ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ', …' : ''}. Put its Closes:/Refs: lines on ${joint} and record the verdicts on that head.`,
+        `Files of PR #${n} ${what} (${joint}): ${listPaths(paths)}. Put its Closes:/Refs: lines on ${joint} and record the verdicts on that head.`,
       );
     }
     return found;
   } catch (err) {
     return timeoutRefusal(err);
   }
+}
+
+/** At most five paths, for a refusal. */
+function listPaths(paths: readonly string[]): string {
+  return `${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ', …' : ''}`;
 }
 
 /** Paths `git diff <range>` lists, or null when git failed. */
