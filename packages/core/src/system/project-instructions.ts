@@ -11,9 +11,10 @@
  * @task T16507
  */
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { accessSync, constants, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, sep } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import type {
   GlobalInstructionSyncFile,
   GlobalInstructionSyncResult,
@@ -148,24 +149,99 @@ interface LocalProject {
   path: string;
 }
 
+/** How long all registered projects together get to answer. */
+const PROBE_TIMEOUT_MS = 5000;
+
+/** Reads the files of every project at once; prints the index and state of each that answers. */
+const PROBE = `
+const { readFile, stat } = require('node:fs/promises');
+let input = '';
+process.stdin.on('data', (chunk) => (input += chunk)).on('end', () => {
+  const { paths, names } = JSON.parse(input);
+  paths.forEach(async (path, index) => {
+    const there = await stat(path).then(() => true, () => false);
+    if (there) await Promise.all(names.map((name) => readFile(path + '/' + name).catch(() => null)));
+    process.stdout.write(index + (there ? ' there' : ' gone') + '\\n');
+  });
+});`;
+
+/**
+ * Which folders are there. A read on a disconnected network disk can block
+ * forever and cannot be cancelled, so another process does it (T16507).
+ *
+ * @returns The state per path; a path that did not answer in time has none.
+ */
+async function probeFolders(
+  paths: string[],
+  names: string[],
+): Promise<Map<string, 'there' | 'gone'>> {
+  if (paths.length === 0) return new Map();
+  const child = spawn(process.execPath, ['-e', PROBE], {
+    // A blocked read holds a thread; the default four would starve the others.
+    env: { ...process.env, UV_THREADPOOL_SIZE: '64' },
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  let output = '';
+  await new Promise<void>((done, fail) => {
+    const timer = setTimeout(done, PROBE_TIMEOUT_MS);
+    const settle = (then: () => void) => () => {
+      clearTimeout(timer);
+      then();
+    };
+    child.on('error', (error) => settle(() => fail(error))());
+    child.on('close', settle(done));
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ paths, names }));
+  });
+  // A process stuck in the kernel may outlive the kill: never wait for it.
+  child.kill('SIGKILL');
+  child.stdout.destroy();
+  child.unref();
+  const states = new Map<string, 'there' | 'gone'>();
+  for (const [, index, state] of output.matchAll(/^(\d+) (there|gone)$/gm)) {
+    const path = paths[Number(index)];
+    if (path !== undefined) states.set(path, state === 'there' ? 'there' : 'gone');
+  }
+  return states;
+}
+
+/** The instruction file names of every harness CLEO knows. */
+function instructionFileNames(caamp: typeof import('@cleocode/caamp')): Set<string> {
+  return new Set([
+    'AGENTS.md',
+    ...caamp.getAllProviders().map((provider) => provider.instructFile),
+  ]);
+}
+
 /** Registered projects, one row per real folder; the home directory is never one. */
 async function localProjects(
-  isHomeProject: (path: string) => boolean,
-): Promise<{ found: LocalProject[]; unreachable: number }> {
+  caamp: typeof import('@cleocode/caamp'),
+): Promise<{ found: LocalProject[]; unreachable: number; silent: string[] }> {
   const { nexusList } = await import('../nexus/registry.js');
   const found = new Map<string, LocalProject>();
+  const silent: string[] = [];
   let unreachable = 0;
-  for (const row of await nexusList()) {
-    if (row.remote) continue;
-    if (!existsSync(row.path)) {
+  const rows = (await nexusList()).filter((row) => !row.remote);
+  const states = await probeFolders(
+    rows.map((row) => row.path),
+    [...instructionFileNames(caamp)],
+  );
+  for (const row of rows) {
+    const state = states.get(row.path);
+    if (state === undefined) silent.push(row.path);
+    if (state !== 'there') {
       unreachable++;
       continue;
     }
-    if (!isHomeProject(row.path)) {
+    if (!caamp.isHomeProject(row.path)) {
       found.set(realpathSync(row.path), { name: row.name, path: row.path });
     }
   }
-  return { found: [...found.values()], unreachable };
+  return { found: [...found.values()], unreachable, silent };
 }
 
 /** Options for {@link checkProjectInstructions}. */
@@ -192,14 +268,11 @@ export async function checkProjectInstructions(
   const caamp = await import('@cleocode/caamp');
   const { found, unreachable } = options.projects
     ? { found: options.projects, unreachable: 0 }
-    : await localProjects(caamp.isHomeProject);
+    : await localProjects(caamp);
   const protocol = new Set(
     (getInjectionTemplateContent() ?? '').split('\n').map((line) => line.trim()),
   );
-  const names = new Set([
-    'AGENTS.md',
-    ...caamp.getAllProviders().map((provider) => provider.instructFile),
-  ]);
+  const names = instructionFileNames(caamp);
   const inspect = (paths: Iterable<string>, leaveOut?: Set<string>): InstructionFileReport[] => {
     const seen = new Set(leaveOut);
     const reports: InstructionFileReport[] = [];
@@ -300,12 +373,26 @@ export async function projectInstructionCheck(): Promise<InjectionCheckResult> {
   }
 }
 
+/** Whether a file can be replaced; that takes a new file beside it. */
+function isWritable(path: string): boolean {
+  try {
+    const real = realpathSync(path);
+    accessSync(real, constants.W_OK);
+    accessSync(dirname(real), constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Turn every embedded copy in the registered projects into links, for a command
- * the user ran or, with `consentAt`, after an install. Where an installed harness needs a copy, an old one becomes a
- * current one. Text that is not CLEO's moves below the block, a doubt or a link
- * that leads nowhere leaves the file alone, no file is created, and one receipt
- * undoes the run (`cleo doctor global-delivery --undo`).
+ * the user ran or, with `consentAt`, after an install. Where an installed harness
+ * needs a copy, an old one becomes a current one. Text that is not CLEO's moves
+ * below the block, a doubt or a link that leads nowhere leaves the file alone, no
+ * file is created, and one receipt undoes the run
+ * (`cleo doctor global-delivery --undo`). A project that is missing, read-only or
+ * on a disk that does not answer never stops the others.
  *
  * @param options - Projects, whether links suffice, dry run, the dry run of the
  *   global refresh that would come first, and the consent when no command asked.
@@ -324,18 +411,26 @@ export async function repairProjectInstructions(
 ): Promise<ProjectInstructionReport> {
   const caamp = await import('@cleocode/caamp');
   const delivered = options.delivered ?? (await globalFilesDeliver(options.planned));
-  const before = await checkProjectInstructions({ ...options, delivered });
+  const local = options.projects ? null : await localProjects(caamp);
+  const projects = local?.found ?? options.projects;
+  const before = await checkProjectInstructions({ projects, delivered });
+  before.unreachable = local?.unreachable ?? 0;
   const needed = new Set(before.needsRepair);
-  const left: GlobalInstructionSyncFile[] = [];
+  const left: GlobalInstructionSyncFile[] = (local?.silent ?? []).map((path) => ({
+    path,
+    providers: [],
+    action: 'needs-review',
+    reason: `the project did not answer in ${PROBE_TIMEOUT_MS / 1000} seconds (a disconnected disk?) and was skipped`,
+  }));
   const targets: Parameters<typeof caamp.syncInstructionFiles>[0] = [];
   const read = (path: string): string => (existsSync(path) ? readFileSync(path, 'utf-8') : '');
   const hub = [
     read(join(homedir(), '.agents', 'AGENTS.md')),
     read(join(homedir(), '.cleo', 'templates', 'CLEO-INJECTION.md')),
   ];
-  for (const project of before.projects) {
+  const plan = async (project: ProjectInstructionReport['projects'][number]): Promise<void> => {
     const files = project.files.filter((file) => needed.has(file.path));
-    if (files.length === 0) continue;
+    if (files.length === 0) return;
     const linked = await projectLinkPolicy(project.path, delivered);
     const reference = await projectInstructionReference(project.path);
     const agentsMd = join(project.path, 'AGENTS.md');
@@ -352,9 +447,11 @@ export async function repairProjectInstructions(
       const broken = delivery.findings.filter((finding) => finding.kind !== 'duplicate');
       const reason = !realpathSync(path).startsWith(root)
         ? 'a link to a file outside the project'
-        : broken.length > 0
-          ? `CLEO's text cannot be loaded from here: ${broken.map(({ kind, path: source }) => `${kind}: ${source}`).join('; ')}`
-          : null;
+        : !isWritable(path)
+          ? 'the file or its folder is read-only'
+          : broken.length > 0
+            ? `CLEO's text cannot be loaded from here: ${broken.map(({ kind, path: source }) => `${kind}: ${source}`).join('; ')}`
+            : null;
       if (reason !== null) {
         left.push({ path, providers: [], action: 'needs-review', reason });
         continue;
@@ -372,6 +469,14 @@ export async function repairProjectInstructions(
           ...(own ? [] : [ownRules]),
         ],
       });
+    }
+  };
+  for (const project of before.projects) {
+    try {
+      await plan(project);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      left.push({ path: project.path, providers: [], action: 'needs-review', reason });
     }
   }
   const repair: GlobalInstructionSyncResult = await caamp.syncInstructionFiles(targets, {
@@ -396,6 +501,6 @@ export async function repairProjectInstructions(
   }
   repair.files.push(...left);
   const report =
-    options.dryRun === true ? before : await checkProjectInstructions({ ...options, delivered });
-  return { ...report, repair };
+    options.dryRun === true ? before : await checkProjectInstructions({ projects, delivered });
+  return { ...report, unreachable: before.unreachable, repair };
 }

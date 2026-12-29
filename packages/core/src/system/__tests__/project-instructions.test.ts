@@ -8,6 +8,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,7 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { resetDetectionCache, resetRegistry, undoGlobalInstructions } from '@cleocode/caamp';
 import { CAAMP_MARKER_END, CAAMP_MARKER_START } from '@cleocode/contracts/caamp-markers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -56,10 +57,13 @@ const read = (name: string): string => readFileSync(join(project, name), 'utf-8'
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), 'project-instructions-'));
   project = join(base, 'project');
-  for (const name of ['HOME', 'USERPROFILE', 'CLEO_HOME']) saved[name] = process.env[name];
+  for (const name of ['HOME', 'USERPROFILE', 'CLEO_HOME', 'CLEO_CONFIG_HOME'])
+    saved[name] = process.env[name];
   process.env['HOME'] = base;
   process.env['USERPROFILE'] = base;
   process.env['CLEO_HOME'] = join(base, '.cleo');
+  // The consent is stored here; HOME does not move it.
+  process.env['CLEO_CONFIG_HOME'] = join(base, 'config');
   put(join(base, '.cleo', 'templates', 'CLEO-INJECTION.md'), '# CLEO Protocol\n\nVersion: 9.0.0\n');
   put(join(base, '.agents', 'AGENTS.md'), block('@~/.cleo/templates/CLEO-INJECTION.md'));
   mkdirSync(project);
@@ -266,6 +270,53 @@ describe('repairProjectInstructions (T16507 AC2)', () => {
     expect(read('AGENTS.md')).toBe(oldCopy() + MINE);
     resetNexusDbState();
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'a missing, read-only or silent project never stops the others (T16507)',
+    async () => {
+      const { nexusRegister, resetNexusDbState } = await import('../../nexus/registry.js');
+      resetNexusDbState();
+      const make = async (name: string): Promise<string> => {
+        const dir = join(base, name);
+        put(
+          join(dir, '.cleo', 'project.json'),
+          JSON.stringify({ schemaVersion: 1, id: name, name }),
+        );
+        put(join(dir, 'AGENTS.md'), oldCopy());
+        await nexusRegister(dir, name);
+        return dir;
+      };
+      project = await make('good');
+      const [gone, locked, silent] = [
+        await make('gone'),
+        await make('locked'),
+        await make('silent'),
+      ];
+      rmSync(gone, { recursive: true });
+      chmodSync(locked, 0o555);
+      // Reading a pipe nobody writes to blocks, as a disconnected disk does.
+      rmSync(join(silent, 'AGENTS.md'));
+      execFileSync('mkfifo', [join(silent, 'AGENTS.md')]);
+      try {
+        const report = await repairProjectInstructions({ delivered: true, consentAt: 'now' });
+        // The registry stores the real path.
+        const outcome = (dir: string) =>
+          report.repair?.files.find((file) => file.path.includes(basename(dir)));
+        expect(outcome(project)?.action).toBe('updated');
+        expect(outcome(locked)).toMatchObject({
+          action: 'needs-review',
+          reason: 'the file or its folder is read-only',
+        });
+        expect(outcome(silent)?.reason).toContain('did not answer in 5 seconds');
+        expect(outcome(gone)).toBeUndefined();
+        expect(report.unreachable).toBe(2);
+      } finally {
+        chmodSync(locked, 0o755);
+        resetNexusDbState();
+      }
+    },
+    20_000,
+  );
 
   it('refreshes an untracked copy while a harness may need it, but links a tracked one', async () => {
     put(join(project, 'AGENTS.md'), oldCopy());
