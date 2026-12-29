@@ -113,20 +113,27 @@ export interface GoalStartRefusalRecord {
   readonly reason: string;
 }
 
-/** Run state reported by `cleo-goal status --json`; `none` when no goal is live. */
-export type GoalRuntimeRunStatus =
-  | 'running'
-  | 'waiting'
-  | 'verifying'
-  | 'paused'
-  | 'blocked'
-  | 'needs_review'
-  | 'budget_limited'
-  | 'complete'
-  | 'failed'
-  | 'aborted'
-  | 'superseded'
-  | 'none';
+/** Recorded run states from the project goal runtime, including its budget holds. */
+export const GOAL_RUN_STATES = [
+  'running',
+  'waiting',
+  'verifying',
+  'paused',
+  'blocked',
+  'needs_review',
+  'budget_limited',
+  'backstop_limited',
+  'complete',
+  'failed',
+  'aborted',
+  'superseded',
+] as const;
+
+/** Run state reported by `cleo-goal status --json`; `none` when there is no run. */
+export type GoalRuntimeRunStatus = (typeof GOAL_RUN_STATES)[number] | 'none';
+
+/** Maximum UTF-8 JSON size of the project goal in a startup read. */
+export const RESUME_GOAL_BYTES = 384;
 
 /** One criterion of the live goal. */
 export interface GoalRuntimeCriterion {

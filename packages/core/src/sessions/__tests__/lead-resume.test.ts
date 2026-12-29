@@ -464,8 +464,60 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     }
   });
 
+  it('preserves a goal through projections and invalidates the lead cursor on goal progress alone', async () => {
+    const runtime = await import('../../goal/runtime.js');
+    const { computeBriefing } = await import('../briefing.js');
+    const { capEnvelopeData } = await import('../../dispatch/mvi-projection.js');
+    const goal = {
+      goal: 'release',
+      runId: 'same-project',
+      status: 'running',
+      proven: 4,
+      total: 5,
+      counts: { pass: 4, fail: 1 },
+      byCriterion: { C1: 'pass', C2: 'pass', C3: 'pass', C4: 'pass', C5: 'fail' },
+      updatedAt: 123,
+      next: { id: 'C5', status: 'fail', statement: 'Check the review' },
+      read: 'cleo goal status',
+    } as const;
+    const get = vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+    await mkdir(join(root, '.cleo', 'goals'));
+    const view = await read();
+    expect(view).toMatchObject({
+      goal,
+      savedNextAction: ACTION,
+      blockers: BLOCKERS,
+      transferAuthorized: false,
+    });
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const board = await readResumeLead(root, false, true);
+    expect(board.goal).toEqual(goal);
+    expect(board.recheckCursor).toBeTruthy();
+    expect(view?.cursor).toBe(board.recheckCursor);
+    const brief = await computeBriefing(root, { prs: false });
+    const page = capEnvelopeData(
+      { ...brief, padding: 'x'.repeat(9000) },
+      { fullView: 'cleo briefing --full' },
+    );
+    expect(page.capped).toBe(true);
+    expect(page.data).toMatchObject({ resume: { goal } });
+    get.mockResolvedValue({ ...goal, updatedAt: 124 });
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(board.recheckCursor);
+    get.mockResolvedValue({ ...goal, status: 'paused', updatedAt: 124 });
+    const after = await readResumeLead(root, false, true);
+    expect(after.recheckCursor).toBeTruthy();
+    expect(after.recheckCursor).not.toBe(board.recheckCursor);
+    get.mockResolvedValue({ status: 'unknown', read: 'cleo goal status' });
+    const unavailable = await read();
+    expect(unavailable?.cursor).toBeTruthy();
+    expect(unavailable?.cursor).not.toBe(after.recheckCursor);
+    expect(leadViewIncomplete(unavailable!)).toContain('goal');
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(unavailable?.cursor);
+  });
+
   it('prints action, blockers, PR, directives and named tasks under 4 KB on a 3477-task store', async () => {
     const view = await read();
+    expect(view?.goal).toEqual({ status: 'none' });
     expect(view).toMatchObject({
       savedNextAction: ACTION,
       status: 'checked',
@@ -1079,12 +1131,12 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   const stopText = (i: number) =>
     `STOP merging lane ${i} until its independent review is recorded and CI is green.`;
-  const addStops = async (from: number, to: number) => {
+  const addStops = async (from: number, to: number, padding = '') => {
     // Same-millisecond captures sort by random UUID bits. Give each fixture a distinct instant.
     const clock = vi.spyOn(Date, 'now');
     for (let i = from; i < to; i++) {
       clock.mockReturnValue(Date.parse(AT) + i);
-      await captureSessionHolds(root, `ses_${i}`, { note: stopText(i) });
+      await captureSessionHolds(root, `ses_${i}`, { note: stopText(i) + padding });
     }
     clock.mockRestore();
   };
@@ -1094,6 +1146,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const directives = await listLeadDirectives(root);
     expect(new Set(directives.map((d) => d.createdAt)).size).toBe(45);
     const board = await readResumeLead(root, false, true);
+    expect(board).not.toHaveProperty('goal');
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     expect(board.directives?.current.map((d) => d.text)).toEqual(
       Array.from({ length: 45 }, (_, i) => stopText(i)),
@@ -1116,6 +1169,47 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     );
   });
 
+  const activeGoal = async () => {
+    await mkdir(join(root, '.cleo', 'goals'));
+    const runtime = await import('../../goal/runtime.js');
+    const goal = {
+      status: 'running',
+      runId: 'active-run',
+      goal: 'release',
+      updatedAt: 123,
+      proven: 0,
+      total: 1,
+      counts: { fail: 1 },
+      next: { id: 'C1', status: 'fail', statement: 'Δ'.repeat(85) },
+      read: 'cleo goal status',
+    } as const;
+    expect(bytes(goal)).toBeLessThanOrEqual(384);
+    vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+  };
+
+  it('T15374 keeps a goal read on resume before cutting a STOP', async () => {
+    await activeGoal();
+    const padding = ' Record approval in the log.';
+    await addStops(0, 60, padding);
+    const resumed = await read();
+    expect(resumed?.holds.map((hold) => hold.text)).toEqual(
+      Array.from({ length: 60 }, (_, i) => stopText(i) + padding).toReversed(),
+    );
+    expect(resumed?.goal).toEqual({ status: 'withheld', read: 'cleo goal status' });
+    expect(bytes(resumed)).toBeLessThanOrEqual(8192);
+  });
+
+  it('T15374 keeps a goal read on a full board without displacing STOPs', async () => {
+    await activeGoal();
+    await addStops(0, 75);
+    const full = await readResumeLead(root, false, true);
+    expect(bytes(full)).toBeLessThanOrEqual(8192);
+    expect(full.directives?.current.map((d) => d.text)).toEqual(
+      Array.from({ length: 75 }, (_, i) => stopText(i)),
+    );
+    expect(full.goal).toEqual({ status: 'withheld', read: 'cleo goal status' });
+  });
+
   it('calls the board and resume partial, with no cursor, when a STOP does not fit (T15642)', async () => {
     await addStops(0, 45);
     for (let i = 45; i < 70; i++)
@@ -1127,7 +1221,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(board).toMatchObject({
       handoffState: 'partial',
       handoff: { success: false, error: { fix: 'cleo session board --cursor rules' } },
-      leadTransfer: { next: expect.stringContaining('directives.omitted.read') },
+      leadTransfer: {
+        next: expect.stringContaining('directives.omitted.read and obey every STOP or HOLD first'),
+      },
       directives: { omitted: { holds: 70 - shown, read: 'cleo session board --cursor rules' } },
       recheckCursor: null,
     });
@@ -1798,16 +1894,17 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
         view: [view?.savedNextAction, view?.status, view?.holds, view?.blockers, view?.directives],
         board: [board.directives, board.handoffState, board.handoff, board.recheckCursor === null],
-      };
+      } as const;
     };
     for (const [from, to, padding, partial] of [
       [0, 45, '', false],
-      [45, 70, 'x'.repeat(200), true],
+      [45, 70, ' ' + 'x'.repeat(200), true],
     ] as const) {
       await rm(registry, { force: true });
-      for (let i = from; i < to; i++)
-        await captureSessionHolds(root, `ses_${i}`, { note: `${stopText(i)} ${padding}` });
+      await addStops(from, to, padding);
       const without = await evidence();
+      // Matching two smaller pages would still lose STOPs.
+      expect(without.board[0]?.current.length).toBeGreaterThanOrEqual(partial ? 25 : 45);
       expect(without.jobs).toBe(false);
       expect(without.board[3]).toBe(partial);
       // The holds leave no room for the root notes, and a cut note is never `checked` (T15916).
