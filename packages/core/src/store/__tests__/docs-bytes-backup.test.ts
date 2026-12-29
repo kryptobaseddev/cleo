@@ -441,6 +441,61 @@ describe('review hardening (#2253)', () => {
     ]);
   });
 
+  it('refuses an incomplete backup before restoring docs or configuration (T13755)', async () => {
+    seedDocs('# captured\n');
+    const config = join(cleoDir, 'config.json');
+    writeFileSync(config, '{}');
+    const id = await backupAt(1);
+    writeFileSync(config, '{"live":true}');
+    makeDb('blobs/manifest.db', 'live row');
+    rmSync(join(backupDir, `cleo.db.${id}`));
+
+    const direct = await restoreId(id);
+    const dispatch = await restoreBackupById(env.tempDir, { backupId: id, cwd: env.tempDir });
+    expect(direct).toMatchObject({ partial: true, restored: false, kept: null, undo: null });
+    expect(direct.warnings).toEqual([expect.stringContaining('cleo.db')]);
+    expect(dispatch).toMatchObject({ restored: false, filesRestored: [], store: direct });
+    expect(dbValues('blobs/manifest.db')).toEqual(['manifest:# captured\n', 'live row']);
+    expect(readFileSync(config, 'utf-8')).toBe('{"live":true}');
+
+    rmSync(join(backupDir, `docs-bytes.json.${id}`));
+    expect(await restoreId(id)).toMatchObject({ partial: true, restored: false });
+  });
+
+  it('reports each failed capture even with a readable store, including on dry runs (T13755)', async () => {
+    const id = await backupAt(1);
+    const path = join(backupDir, `${id}.meta.json`);
+    const meta = JSON.parse(readFileSync(path, 'utf-8'));
+    const captureErrors = [
+      { target: 'project-info.json', error: 'disk full' },
+      { target: 'config.json', error: 'permission denied' },
+    ];
+    writeFileSync(path, JSON.stringify({ ...meta, captureErrors }));
+    for (const dryRun of [true, false]) {
+      const result = await restoreStoreSnapshot({
+        projectRoot: env.tempDir, cwd: env.tempDir, backupId: id, dryRun,
+      });
+      expect(result).toMatchObject({ partial: true, dryRun, restored: false, undo: null });
+      expect(result.warnings).toEqual([
+        expect.stringMatching(/project-info\.json.*disk full/),
+        expect.stringMatching(/config\.json.*permission denied/),
+      ]);
+    }
+
+    writeFileSync(path, JSON.stringify({ ...meta, captureErrors: [{}] }));
+    await expect(restoreId(id)).rejects.toThrow(/metadata/);
+  });
+
+  it('refuses an undo whose original store copy went missing (T13755)', async () => {
+    seedDocs('# before\n');
+    const id = await backupAt(1);
+    const result = await restoreId(id);
+    const undoId = result.kept?.backupId;
+    expect(undoId).toBeDefined();
+    rmSync(join(backupDir, `cleo.db.${undoId}`));
+    expect(await restoreId(String(undoId))).toMatchObject({ partial: true, restored: false });
+  });
+
   it('with no live store, the docs-only keep is undone by --id', async () => {
     seedDocs('# in the backup\n');
     const id = await backupAt(1);

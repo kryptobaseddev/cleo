@@ -399,6 +399,17 @@ describe('system/backup', () => {
     expect(withoutStore.captureErrors).toBeUndefined();
   });
 
+  it('records the original open failure when an existing store cannot be captured (T13755)', async () => {
+    vi.doMock('../../store/sqlite.js', () => ({
+      getDb: vi.fn().mockRejectedValue(new Error('store denied by guard')),
+      getNativeDb: () => null,
+    }));
+    writeFileSync(join(testDir, '.cleo', 'cleo.db'), 'live-store');
+    const { createBackup } = await import('../backup.js');
+    const backup = await createBackup(testDir);
+    expect(backup.captureErrors).toEqual([{ target: 'cleo.db', error: 'store denied by guard' }]);
+  });
+
   it('listSystemBackups reads sidecars from the canonical sqlite/ directory', async () => {
     const canonicalDir = join(testDir, '.cleo', 'backups', 'sqlite');
     mkdirSync(canonicalDir, { recursive: true });
