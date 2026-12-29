@@ -146,6 +146,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
     orchestrate: r.renderTree,
     session: r.renderSession,
     'session job list': r.renderJobList,
+    'session board': r.renderJobList,
     version: r.renderVersion,
     // T1593 — `cleo briefing` reads tasks.db + brain.db (NEVER markdown handoffs).
     briefing: r.renderBriefing,

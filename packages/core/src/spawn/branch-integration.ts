@@ -33,6 +33,7 @@ import {
   locateTaskWorktree,
   WORKTREE_LIFECYCLE_AUDIT_FILE,
 } from '@cleocode/worktree';
+import { isLocalOnlyGitRepo } from '../git/work-tree.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { pruneWorktree, resolveAgentWorktreeRoot } from './branch-lock.js';
@@ -436,13 +437,33 @@ interface WorktreeIntegrationDecision extends WorktreeIntegrationPlan {
 }
 
 /**
+ * How to land a branch CLEO does not merge itself: through a PR, or, in a
+ * repository without a remote, by a local merge and a local review (T15353 AC5).
+ */
+function landingAdvice(
+  gitRoot: string,
+  taskId: string,
+  branch: string,
+  targetBranch: string,
+): string {
+  if (!isLocalOnlyGitRepo(gitRoot)) return `land '${branch}' through a PR`;
+  const inRoot = `git -C ${shellQuoteAlways(gitRoot)}`;
+  return `merge it into local '${targetBranch}' yourself (\`${inRoot} switch ${shellQuoteAlways(targetBranch)} && ${inRoot} merge --no-ff ${shellQuoteAlways(branch)}\`); a non-author then reviews it with \`cleo review packet local --task ${taskId}\` and \`cleo review verdict local --task ${taskId}\``;
+}
+
+/**
  * Why a local merge must not run in the main checkout at `gitRoot`, or null
  * when it may (T14053). The merge checks out `targetBranch` there, so the
  * checkout must already be on it with no uncommitted tracked changes, and must
  * be the main checkout rather than a linked worktree (another task's). CLEO
  * never switches a checkout's branch.
  */
-function mainCheckoutRefusal(gitRoot: string, branch: string, targetBranch: string): string | null {
+function mainCheckoutRefusal(
+  gitRoot: string,
+  taskId: string,
+  branch: string,
+  targetBranch: string,
+): string | null {
   let linked: boolean;
   try {
     const gitDir = gitSync(['rev-parse', '--absolute-git-dir'], gitRoot);
@@ -461,7 +482,7 @@ function mainCheckoutRefusal(gitRoot: string, branch: string, targetBranch: stri
     head = '(detached HEAD)';
   }
   if (head !== targetBranch) {
-    return `the main checkout is on '${head}', not '${targetBranch}', and CLEO does not switch it; switch it yourself and run \`cleo orchestrate worktree-complete\`, or land '${branch}' through a PR.`;
+    return `the main checkout is on '${head}', not '${targetBranch}', and CLEO does not switch it; switch it yourself and run \`cleo orchestrate worktree-complete ${taskId}\`, or ${landingAdvice(gitRoot, taskId, branch, targetBranch)}.`;
   }
   let dirty: boolean;
   try {
@@ -470,7 +491,7 @@ function mainCheckoutRefusal(gitRoot: string, branch: string, targetBranch: stri
     dirty = true;
   }
   if (dirty) {
-    return `the main checkout has uncommitted changes, so CLEO does not merge into it; commit or stash them and run \`cleo orchestrate worktree-complete\`, or land '${branch}' through a PR.`;
+    return `the main checkout has uncommitted changes, so CLEO does not merge into it; commit or stash them and run \`cleo orchestrate worktree-complete ${taskId}\`, or ${landingAdvice(gitRoot, taskId, branch, targetBranch)}.`;
   }
   return null;
 }
@@ -524,7 +545,7 @@ function decideWorktreeIntegration(
       ...at,
       rule: 'not-provisioned',
       action: 'skip',
-      reason: `'${branch}' was not provisioned by CLEO (no create or adopt for ${worktreePath} in ${WORKTREE_LIFECYCLE_AUDIT_FILE}), so it is not merged; land it through a PR.`,
+      reason: `'${branch}' was not provisioned by CLEO (no create or adopt for ${worktreePath} in ${WORKTREE_LIFECYCLE_AUDIT_FILE}), so CLEO does not merge it; ${landingAdvice(gitRoot, taskId, branch, targetBranch)}.`,
     };
   }
   // T12773 — never merge locally what already landed upstream, and never
@@ -547,7 +568,7 @@ function decideWorktreeIntegration(
       reason: `refusing local merge of '${branch}' into '${targetBranch}': ${upstream.hint}`,
     };
   }
-  const refusal = mainCheckoutRefusal(gitRoot, branch, targetBranch);
+  const refusal = mainCheckoutRefusal(gitRoot, taskId, branch, targetBranch);
   if (refusal !== null) return { ...known, rule: 'root', action: 'refuse', reason: refusal };
   return {
     ...known,

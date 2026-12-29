@@ -107,16 +107,26 @@ export type SnapshotGateMode = 'routine' | 'required';
 
 /**
  * What a snapshot function did for one prefix: wrote a file, hard-linked the
- * file already written in this run for the same physical database, or found
- * no database to snapshot.
+ * file already written in this run for the same physical database, found no
+ * database to snapshot, or (automatic requests only) left a {@link RecentCopy}
+ * to stand.
  */
-export type SnapshotOutcome = 'written' | 'linked' | 'absent';
+export type SnapshotOutcome = 'written' | 'linked' | 'absent' | RecentCopy;
+
+/** A verified copy young enough that an automatic snapshot is not repeated (T16331). */
+export interface RecentCopy {
+  /** Basename of the copy in the backup directory. */
+  readonly file: string;
+  /** Its age in milliseconds, from the stamp in its name. */
+  readonly ageMs: number;
+}
 
 /** Why a gated snapshot request did not snapshot anything. */
 export type SnapshotGateSkipReason =
   | 'debounced'
   | 'in-flight'
   | 'covered'
+  | 'recent-copy'
   | 'state-unavailable'
   | 'lock-timeout';
 
@@ -133,6 +143,12 @@ export interface SnapshotGateResult {
   readonly absent: readonly string[];
   /** Prefixes whose snapshot was attempted and threw. */
   readonly failed: readonly string[];
+  /**
+   * Prefixes not copied because a verified copy younger than the minimum age
+   * exists (T16331). Never recorded in the gate state, so it covers no
+   * `required` request.
+   */
+  readonly recent?: ReadonlyArray<RecentCopy & { readonly prefix: string }>;
   /** Set when no snapshot was attempted; `null` when at least one prefix was admitted. */
   readonly skipped: SnapshotGateSkipReason | null;
   /** Human-readable cause when `skipped` is `lock-timeout`. */
@@ -175,6 +191,11 @@ export interface SnapshotGateOptions {
    * generation claimed next covers it. Errors are ignored.
    */
   readonly onLockAcquired?: () => void;
+  /**
+   * `routine` mode: the copy that makes this request unnecessary, looked up
+   * without the lock once the debounce has passed (T16331).
+   */
+  readonly recentCopy?: () => RecentCopy | null;
   /** Clock override for tests (debounce and timestamps only). Defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -323,6 +344,13 @@ export async function runGatedSnapshot(
     if (!opts.prefixes.some((p) => needsSnapshot(entryState.prefixes[p], mode, nowMs, null))) {
       return none('debounced');
     }
+    const copy = opts.recentCopy?.();
+    if (copy) {
+      return {
+        ...none('recent-copy'),
+        recent: opts.prefixes.map((prefix) => ({ prefix, ...copy })),
+      };
+    }
   }
 
   const lockPath = join(opts.backupDir, GATE_LOCK_BASENAME);
@@ -383,10 +411,12 @@ export async function runGatedSnapshot(
     const linked: string[] = [];
     const absent: string[] = [];
     const failed: string[] = [];
+    const recent: Array<RecentCopy & { prefix: string }> = [];
     for (const prefix of admitted) {
       try {
         const outcome = await snapshot(prefix);
-        if (outcome === 'absent') absent.push(prefix);
+        if (typeof outcome === 'object') recent.push({ prefix, ...outcome });
+        else if (outcome === 'absent') absent.push(prefix);
         else {
           snapshotted.push(prefix);
           if (outcome === 'linked') linked.push(prefix);
@@ -410,7 +440,15 @@ export async function runGatedSnapshot(
         // The snapshot exists; losing its record only makes the next request run.
       }
     }
-    return { snapshotted, linked, absent, failed, skipped: null };
+    const onlyRecent = recent.length > 0 && snapshotted.length === 0 && failed.length === 0;
+    return {
+      snapshotted,
+      linked,
+      absent,
+      failed,
+      ...(recent.length > 0 && { recent }),
+      skipped: onlyRecent ? 'recent-copy' : null,
+    };
   } finally {
     await release().catch(() => {});
   }
@@ -419,7 +457,8 @@ export async function runGatedSnapshot(
 /**
  * Explain why a `required` snapshot request left no fresh snapshot behind, or
  * return `null` when it succeeded (written, covered by a later snapshot, or
- * every prefix absent). Used by callers that must tell the user.
+ * every prefix absent) or an automatic request left a recent copy to stand.
+ * Used by callers that must tell the user.
  *
  * @param result - Gate outcome; `null` means nothing could be attempted.
  * @returns A one-line reason, or `null` on success.
@@ -428,7 +467,7 @@ export async function runGatedSnapshot(
 export function describeSnapshotMiss(result: SnapshotGateResult | null): string | null {
   if (!result) return 'the backup directory could not be resolved';
   if (result.skipped === 'lock-timeout') return result.error ?? 'the snapshot lock stayed held';
-  if (result.skipped !== null && result.skipped !== 'covered') {
+  if (result.skipped !== null && result.skipped !== 'covered' && result.skipped !== 'recent-copy') {
     return `the snapshot was skipped (${result.skipped})`;
   }
   if (result.failed.length > 0) return `the snapshot failed for: ${result.failed.join(', ')}`;
@@ -457,16 +496,16 @@ export interface SnapshotRetentionPolicy {
 }
 
 /**
- * Default policy: at most 10 slotted files per prefix, the same ceiling as the
- * former newest-10 rotation, spread across quarter hours, hours and days. The
- * quarter-hour slots keep an active session's history from collapsing into
- * the one hourly bucket it is in.
+ * Default policy: the last three copies, then one per day for seven days
+ * (T16331). Automatic copies are at least an hour apart, so the quarter-hour
+ * and hour slots name the same three files; when required copies come faster,
+ * the two kinds of slot keep a burst from evicting the older hours.
  */
 export const DEFAULT_SNAPSHOT_RETENTION: SnapshotRetentionPolicy = {
   latest: 1,
   quarterHourly: 3,
   hourly: 3,
-  daily: 3,
+  daily: 7,
 };
 
 /** Inputs to {@link selectSnapshotsToKeep} besides the filenames. */
