@@ -6,8 +6,6 @@
 
 import { execFileSync } from 'node:child_process';
 import {
-  constants,
-  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -286,7 +284,8 @@ describe('walkScratch', () => {
     mkdirSync(one);
     mkdirSync(two);
     writeFileSync(join(one, 'a'), Buffer.alloc(8 * MIB, 7));
-    copyFileSync(join(one, 'a'), join(one, 'b'), constants.COPYFILE_FICLONE_FORCE);
+    // Node refuses a forced clone on macOS (ENOSYS); its cp makes one.
+    execFileSync('cp', ['-c', join(one, 'a'), join(one, 'b')]);
     writeFileSync(join(two, 'c'), Buffer.alloc(4 * MIB, 9));
     execFileSync('sync');
     const [pair, single] = (await walkScratch([one, two], soon(), soon()))?.folders ?? [];
