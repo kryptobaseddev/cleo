@@ -29,12 +29,14 @@
 
 import type {
   GoalExternalWait,
+  GoalFileCopy,
   GoalJudgeVerdict,
   GoalKind,
+  GoalRunCopy,
   GoalWaitOutcome,
 } from '@cleocode/contracts';
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { blob, index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 import { jsonb } from './jsonb.js';
 
 /**
@@ -98,8 +100,19 @@ export const tasksGoal = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** ISO-8601 last-update timestamp. */
     updatedAt: text('updated_at').notNull(),
+    /** Short name for people (T16589). */
+    title: text('title'),
+    /** The run as its engine last recorded it (T16589), read through `json(run)`. */
+    run: jsonb<GoalRunCopy>('run'),
+    /** The files the copy holds, whose bytes are in `tasks_goal_file`; read through `json(files)`. */
+    files: jsonb<GoalFileCopy[]>('files'),
+    /** Raised by one with every change of the copy. */
+    revision: integer('revision').notNull().default(0),
+    /** Portable natural row identity. */
+    uid: text('uid'),
   },
   (table) => [
+    uniqueIndex('uq_tasks_goal_uid').on(table.uid),
     // Dominant lookup: "the active goal for THIS (session, agent)". Keying the
     // index on (session_id, agent_id, status) lets getActiveGoal hit an index
     // instead of scanning, and structurally scopes the read per agent.
@@ -113,6 +126,35 @@ export const tasksGoal = sqliteTable(
 export type TasksGoalRow = typeof tasksGoal.$inferSelect;
 /** Row type for `tasks_goal` INSERT operations (T11377). */
 export type NewTasksGoalRow = typeof tasksGoal.$inferInsert;
+
+/**
+ * The bytes of a goal's files, in parts (T16589). A file that only grows, such as
+ * the ledger, rewrites its last part. `tasks_goal.files` says which rows make up a
+ * file and what the whole must hash to; both change in one transaction.
+ */
+export const tasksGoalFile = sqliteTable(
+  'tasks_goal_file',
+  {
+    /** `<goal id>/<path>#<part>`: the same on every device. */
+    id: text('id').primaryKey(),
+    /** The `tasks_goal` row the file belongs to. */
+    goalId: text('goal_id').notNull(),
+    /** Path inside the goal folder, with forward slashes. */
+    path: text('path').notNull(),
+    /** Position of this part, from 0. */
+    part: integer('part').notNull(),
+    /** The part's bytes, unchanged. */
+    body: blob('body', { mode: 'buffer' }).notNull(),
+    /** SHA-256 of this part. */
+    sha256: text('sha256').notNull(),
+    /** Portable natural row identity. */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_goal_file_goal').on(table.goalId, table.path, table.part),
+    uniqueIndex('uq_tasks_goal_file_uid').on(table.uid),
+  ],
+);
 
 /** Durable external-wait descriptor and its current terminal/resume state. */
 export const tasksGoalWait = sqliteTable(

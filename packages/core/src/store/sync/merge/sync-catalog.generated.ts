@@ -1363,9 +1363,60 @@ export const SYNC_CATALOG: SyncCatalog = {
       "task": "T12920"
     },
     "tasks_goal": {
-      "sync": "not-sent",
+      "sync": "rows",
       "class": "portable-project",
-      "task": "T12920"
+      "identity": {
+        "kind": "natural",
+        "key": ["idempotency_key"]
+      },
+      "columns": {
+        "idempotency_key": {"type":"TEXT","notNull":true},
+        "session_id": {"type":"TEXT"},
+        "agent_id": {"type":"TEXT"},
+        "parent_goal_id": {"type":"TEXT"},
+        "goal_kind": {"type":"BLOB","notNull":true},
+        "intent": {"type":"TEXT","notNull":true},
+        "criteria": {"type":"BLOB","notNull":true,"default":"jsonb('[]')"},
+        "status": {"type":"TEXT","notNull":true,"default":"'active'"},
+        "turn_budget": {"type":"INTEGER","notNull":true},
+        "turns_used": {"type":"INTEGER","notNull":true,"default":"0"},
+        "paused_reason": {"type":"TEXT"},
+        "last_verdict": {"type":"BLOB"},
+        "created_at": {"type":"TEXT","notNull":true,"timestamp":true},
+        "updated_at": {"type":"TEXT","notNull":true,"timestamp":true},
+        "title": {"type":"TEXT"},
+        "run": {"type":"BLOB"},
+        "files": {"type":"BLOB"},
+        "revision": {"type":"INTEGER","notNull":true,"default":"0"},
+        "uid": {"type":"TEXT"}
+      },
+      "references": [],
+      "foreignKeys": [],
+      "uniqueKeys": [
+        {"columns":["idempotency_key"],"onClash":"same-row"}
+      ]
+    },
+    "tasks_goal_file": {
+      "sync": "rows",
+      "class": "portable-project",
+      "identity": {
+        "kind": "natural",
+        "key": ["id"]
+      },
+      "columns": {
+        "id": {"type":"TEXT","notNull":true},
+        "goal_id": {"type":"TEXT","notNull":true},
+        "path": {"type":"TEXT","notNull":true},
+        "part": {"type":"INTEGER","notNull":true},
+        "body": {"type":"BLOB","notNull":true},
+        "sha256": {"type":"TEXT","notNull":true},
+        "uid": {"type":"TEXT"}
+      },
+      "references": [],
+      "foreignKeys": [],
+      "uniqueKeys": [
+        {"columns":["id"],"onClash":"same-row"}
+      ]
     },
     "tasks_goal_wait": {
       "sync": "rows",

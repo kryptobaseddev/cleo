@@ -561,6 +561,19 @@ function commandLogs(): RowIdentitySpec[] {
 export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[]>> = {
   project: [
     {
+      // T16589: a parent goal's key is the same on every device, so it stays raw.
+      table: 'tasks_goal',
+      kind: 'natural',
+      key: ['idempotency_key'],
+      task: 'T16589',
+    },
+    {
+      table: 'tasks_goal_file',
+      kind: 'natural',
+      key: ['id'],
+      task: 'T16589',
+    },
+    {
       table: 'tasks_goal_wait',
       kind: 'natural',
       key: ['wait_id'],
@@ -1071,7 +1084,6 @@ export const ROW_IDENTITY_EXEMPT: Readonly<
         'tasks_acceptance_projection_state',
         'tasks_agent_credentials',
         'tasks_external_task_links',
-        'tasks_goal',
         'tasks_task_work_history',
       ],
       PROJECT_MISC,

@@ -1,22 +1,38 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { isWithin } from '../nexus/stored-roots.js';
+
+/** The project's own goal and archive folders, when `.cleo/goal-store.json` pins them. */
+async function pinnedStore(root: string): Promise<{ goalsDir?: string; archiveDir?: string }> {
+  const config = join(root, '.cleo', 'goal-store.json');
+  if (!existsSync(config)) return {};
+  const { z } = await import('zod');
+  const dir = z.string().trim().min(1).optional();
+  const pinned = z
+    .object({ goalsDir: dir, archiveDir: dir })
+    .parse(JSON.parse(readDraftFile(root, config)));
+  for (const [key, path] of Object.entries(pinned)) {
+    if (path && (isAbsolute(path) || path.split(/[\\/]/).includes('..'))) {
+      // @sync-invariant none:input-shape a goal store must stay inside its project
+      throw new Error(`Invalid ${key} in .cleo/goal-store.json`);
+    }
+  }
+  return pinned;
+}
 
 /** Goal lookup order for launch and status. A pinned store replaces the default. */
 export async function draftDirectories(root: string): Promise<[string, string]> {
-  const config = join(root, '.cleo', 'goal-store.json');
-  let goals: string | undefined;
-  if (existsSync(config)) {
-    const { z } = await import('zod');
-    goals = z
-      .object({ goalsDir: z.string().trim().min(1).optional() })
-      .parse(JSON.parse(readDraftFile(root, config))).goalsDir;
-  }
-  if (goals && (isAbsolute(goals) || goals.split(/[\\/]/).includes('..'))) {
-    // @sync-invariant none:input-shape a goal store must stay inside its project
-    throw new Error('Invalid goalsDir in .cleo/goal-store.json');
-  }
-  return [join(root, goals ?? '.cleo/goals'), join(root, '.opencode/goals')];
+  const { goalsDir } = await pinnedStore(root);
+  return [join(root, goalsDir ?? '.cleo/goals'), join(root, '.opencode/goals')];
+}
+
+/** Where the runtime moves finished goals: beside each store, unless pinned. */
+export async function archiveDirectories(root: string): Promise<[string, string]> {
+  const { goalsDir, archiveDir } = await pinnedStore(root);
+  return [
+    join(root, archiveDir ?? join(dirname(goalsDir ?? '.cleo/goals'), 'goals-archive')),
+    join(root, '.opencode/goals-archive'),
+  ];
 }
 
 /** Read only a regular file within this project, including after following symlinks. */
