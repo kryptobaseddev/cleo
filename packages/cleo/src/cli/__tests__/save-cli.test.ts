@@ -70,6 +70,14 @@ describe.skipIf(!existsSync(CLI))('cleo save', () => {
     expect(cleo(['save', '--list', '--history', '--agent', 'helper']).json.data.count).toBe(2);
   }, 120_000);
 
+  it('comes first in cleo resume', () => {
+    const { id } = cleo(['save', 'next: release'], { agent: 'resumer' }).json.data;
+    const { data } = cleo(['resume', '--no-prs', '--no-mbx'], { agent: 'resumer' }).json;
+    expect(Object.keys(data)[0]).toBe('savedStates');
+    expect(data.savedStates.own).toMatchObject({ text: 'next: release' });
+    expect(data.savedStates.own.read).toContain(id);
+  }, 120_000);
+
   it('is there after a hard stop right behind the answer', async () => {
     const child = spawn(process.execPath, [CLI, 'save', 'before the stop'], {
       cwd: project,

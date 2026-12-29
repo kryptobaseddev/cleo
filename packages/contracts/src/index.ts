@@ -2728,7 +2728,9 @@ export type {
 } from './row-identity.js';
 // === Saved agent state (T16577) ===
 export type {
+  ResumeSavedStates,
   SavedState,
+  SavedStateLine,
   SavedStateLinks,
   SavedStatePart,
   SaveStateInput,

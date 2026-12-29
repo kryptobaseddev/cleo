@@ -12,7 +12,9 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import type {
+  ResumeSavedStates,
   SavedState,
+  SavedStateLine,
   SavedStateLinks,
   SavedStatePart,
   SaveStateInput,
@@ -288,6 +290,58 @@ export function firstLineOf(text: string): string {
   const line = whole.split(/\r?\n/, 1)[0] ?? '';
   const shown = Array.from(line).slice(0, 160).join('');
   return shown === whole ? shown : `${shown}…`;
+}
+
+/** Characters of the asking agent's own state that `cleo resume` prints. */
+const RESUME_OWN_CHARS = 6000;
+/** Other states that `cleo resume` lists. */
+const RESUME_OTHERS = 12;
+
+/**
+ * The saved states `cleo resume` starts with: the asking agent's newest whole or by its start,
+ * then one line for every other one, so a lead also sees its helpers. A caller without a name or
+ * a state of its own gets the lines alone.
+ *
+ * @param project - Any directory of the project.
+ * @returns The states, or undefined when nothing was ever saved.
+ */
+export async function savedStatesForResume(
+  project: string,
+): Promise<ResumeSavedStates | undefined> {
+  const all = await listSavedStates(project);
+  if (!all.length) return undefined;
+  const { agent, sessionId } = await author(getProjectRoot(project), {});
+  const mine = all.filter(
+    (state) => state.agent !== UNNAMED_AGENT && [agent, sessionId].includes(state.agent),
+  );
+  const own = mine.find((state) => state.source === SAVE_COMMAND_SOURCE);
+  const others = [...mine, ...all.filter((state) => !mine.includes(state))].filter(
+    (state) => state !== own,
+  );
+  const line = (state: SavedState): SavedStateLine => ({
+    agent: state.agent,
+    ...(state.source !== SAVE_COMMAND_SOURCE && { source: state.source }),
+    createdAt: state.createdAt,
+    text: firstLineOf(state.text),
+    read: savedStateRead(state.id),
+  });
+  const chars = own ? Array.from(own.text) : [];
+  const clipped = chars.length > RESUME_OWN_CHARS;
+  return {
+    ...(own && {
+      own: {
+        agent: own.agent,
+        createdAt: own.createdAt,
+        text: clipped ? `${chars.slice(0, RESUME_OWN_CHARS).join('')}…` : own.text,
+        ...(clipped && { clipped }),
+        read: savedStateRead(own.id),
+      },
+    }),
+    ...(others.length && { others: others.slice(0, RESUME_OTHERS).map(line) }),
+    ...(others.length > RESUME_OTHERS && {
+      more: { count: others.length - RESUME_OTHERS, read: 'cleo save --list' },
+    }),
+  };
 }
 
 /**

@@ -85,6 +85,30 @@ export interface SavedState {
   current: boolean;
 }
 
+/** One saved state on one line. */
+export interface SavedStateLine {
+  /** Who saved it. */
+  agent: string;
+  /** What it replaces when saved again, when it is not a save by command. */
+  source?: string;
+  /** When it was saved. */
+  createdAt: string;
+  /** First line of the text. */
+  text: string;
+  /** Command that prints it whole. */
+  read: string;
+}
+
+/** Saved states as `cleo resume` shows them, ahead of everything older. */
+export interface ResumeSavedStates {
+  /** The newest state of the asking agent. `clipped` when only its start is shown. */
+  own?: Omit<SavedStateLine, 'source'> & { clipped?: true };
+  /** Newest first: other states of this agent, then those of every other agent. */
+  others?: SavedStateLine[];
+  /** How many more there are, and the command that lists them. */
+  more?: { count: number; read: string };
+}
+
 /** The answer to a save. It is given only once the state is on disk. */
 export interface SaveStateResult {
   /** Record id. */
