@@ -458,7 +458,11 @@ const activeWorker = z
       runId: workerLabel,
       host: z.object({ kind: workerLabel }),
       workspace: z.object({ id: identifier, kind: workerLabel }),
-      provider: z.object({ id: workerLabel }),
+      // Orca 1.4.323 reports null for some active dispatches with unverifiable liveness.
+      provider: z
+        .object({ id: workerLabel })
+        .nullable()
+        .transform((provider) => provider ?? { id: 'unknown' }),
       stage: z.object({
         worker: workerLabel,
         dispatch: workerLabel,

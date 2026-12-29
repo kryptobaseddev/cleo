@@ -150,6 +150,15 @@ const taskRestore = lazyOperation(
 const taskContainmentTree = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskContainmentTree,
 );
+const taskGraphRollup = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphRollup,
+);
+const taskGraphFrontier = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphFrontier,
+);
+const taskCompletionEvaluate = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskCompletionEvaluate,
+);
 const taskUnarchive = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskUnarchive,
 );
@@ -320,6 +329,13 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
     const projectRoot = getProjectRoot();
     return wrapCoreResult(await taskContainmentTree(projectRoot, params), 'tree');
   },
+
+  rollup: async (params) =>
+    wrapCoreResult(await taskGraphRollup(getProjectRoot(), params), 'rollup'),
+  frontier: async (params) =>
+    wrapCoreResult(await taskGraphFrontier(getProjectRoot(), params), 'frontier'),
+  'completion.evaluate': async (params) =>
+    wrapCoreResult(await taskCompletionEvaluate(getProjectRoot(), params), 'completion.evaluate'),
 
   blockers: async (params) => {
     const projectRoot = getProjectRoot();
@@ -787,6 +803,9 @@ const QUERY_OPS = new Set<string>([
   'list',
   'find',
   'tree',
+  'rollup',
+  'frontier',
+  'completion.evaluate',
   'blockers',
   'claim.show',
   'depends',
@@ -1371,74 +1390,6 @@ export class TasksHandler implements DomainHandler {
 
   /** Declared operations for introspection and validation. */
   getSupportedOperations(): { query: string[]; mutate: string[] } {
-    return {
-      query: [
-        'show',
-        'list',
-        'find',
-        'tree',
-        'blockers',
-        'claim.show',
-        'depends',
-        // T11787 (epic T11556) — slice/context: registered + implemented; now gated-in.
-        'slice',
-        'context',
-        'deps.validate',
-        'deps.tree',
-        'analyze',
-        'impact',
-        'next',
-        'plan',
-        'relates',
-        'complexity.estimate',
-        'history',
-        'current',
-        'label.list',
-        'sync.links',
-        // Saga sub-domain (ADR-073)
-        'saga.list',
-        'saga.members',
-        'saga.rollup',
-        'req.list',
-        'req.migrate.preview',
-      ],
-      mutate: [
-        'add',
-        'update',
-        'complete',
-        'cancel',
-        'delete',
-        'archive',
-        'restore',
-        'reparent',
-        'reorder',
-        // T11786 (epic T11556) — bulk task mutate ops Studio's Kanban binds to.
-        'reorder-rank',
-        'bulk-move',
-        'assignee',
-        'relates.add',
-        'relates.remove',
-        'ranking.revert',
-        'start',
-        'stop',
-        'sync.reconcile',
-        'sync.links.remove',
-        'claim',
-        'unclaim',
-        // Saga sub-domain (ADR-073)
-        'saga.create',
-        'saga.add',
-        // T10117 — repair an I5-violating saga.
-        'saga.repair',
-        // T10118 — repair verb for ADR-073 §1.2 I7 violations
-        'saga.detach',
-        // T10121 — idempotent cron-safe auto-close repair.
-        'saga.reconcile',
-        'req.add',
-        'req.replace',
-        'req.move',
-        'req.migrate',
-      ],
-    };
+    return { query: [...QUERY_OPS], mutate: [...MUTATE_OPS] };
   }
 }
