@@ -1,0 +1,57 @@
+name: verify onboarding
+on:
+  push:
+    branches: ['verify/T16373-published-first-run']
+permissions: {}
+jobs:
+  first-run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: install the published version
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          time npm install -g @cleocode/cleo@latest 2>&1 | tail -15
+          cleo --version
+      - name: set up a new project
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+          git config --global init.defaultBranch main
+          mkdir -p "$HOME/demo" && cd "$HOME/demo" && git init -q && echo demo > README.md && git add . && git commit -qm first
+          time cleo init < /dev/null > "$RUNNER_TEMP/out/init.json" 2> "$RUNNER_TEMP/out/init.err"; echo "exit $?"
+          head -c 5000 "$RUNNER_TEMP/out/init.json"; echo; echo "--- stderr"; head -c 3000 "$RUNNER_TEMP/out/init.err"
+          echo "--- files"; git status --short; ls -la . .cleo
+          for f in CLAUDE.md AGENTS.md GEMINI.md "$HOME/.claude/CLAUDE.md" "$HOME/.agents/AGENTS.md" "$HOME/.codex/AGENTS.md"; do [ -f "$f" ] && { echo "=== $f ($(wc -c < "$f") bytes)"; head -c 1200 "$f"; echo; }; done; true
+      - name: the first calls of an agent
+        run: |
+          cd "$HOME/demo"
+          fail=0
+          step() { echo "::group::$*"; local s=$SECONDS; "$@" < /dev/null > out.json 2> err.txt; local c=$?; head -c 3500 out.json; echo; head -c 1500 err.txt; echo "exit $c after $((SECONDS-s)) s, $(wc -c < out.json) bytes"; echo "::endgroup::"; echo "RESULT exit=$c secs=$((SECONDS-s)) bytes=$(wc -c < out.json) :: $*"; [ $c -eq 0 ] || fail=1; }
+          set +e
+          step cleo session start --scope global --name first
+          step cleo briefing
+          step cleo add "Build the demo" --type epic --acceptance "The demo runs" --size medium
+          epic=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync("out.json","utf8"));console.log(d.data.created[0]?.id??d.data.created[0])}catch{console.log("")}')
+          step cleo add "Write the first page" --type task --parent "$epic" --acceptance "The page opens"
+          task=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync("out.json","utf8"));console.log(d.data.created[0]?.id??d.data.created[0])}catch{console.log("")}')
+          step cleo next
+          step cleo focus "$task"
+          step cleo show "$task"
+          step cleo find page
+          step cleo memory observe "The demo uses plain HTML" --title "Plain HTML"
+          step cleo memory find HTML
+          step cleo briefing inject --section task-creation
+          step cleo doctor
+          step cleo session end
+          exit $fail
