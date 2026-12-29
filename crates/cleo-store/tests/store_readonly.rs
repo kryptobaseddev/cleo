@@ -692,6 +692,8 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
             &[
                 ("CLEO_SESSION_ID", "ses_agent"),
                 ("CLEO_AGENT_ID", "agent-1"),
+                // T16276: without its conversation, Node may ask this caller for a resume.
+                ("CLAUDE_CODE_SESSION_ID", "claude-1"),
             ],
             AncestorKind::None,
         )?
@@ -850,6 +852,11 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
     let beta = ("env:CLAUDE_CODE_SESSION_ID=a|agent:beta", "agent", 1);
     let tree = ("worktree:/w/T1", "worktree", 1);
     let by_id = ("CLEO_SESSION_ID", "s");
+    let program = (
+        "harness:claude:9@Mon|env:CLAUDE_CODE_SESSION_ID=a",
+        "harness",
+        1,
+    );
     let none = AncestorKind::None;
 
     // The owner, on every tier, also when idle for a direct binding.
@@ -874,6 +881,30 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
         ("worktree", IDLE, &[own, tree], &[CLAUDE], Some(wt), none),
         ("bare worktree", FRESH, &[tree], &[], Some(wt), none),
         ("explicit id", IDLE, &[own], &[CLAUDE, by_id], None, none),
+        (
+            "explicit id, its program on record",
+            IDLE,
+            &[own, program],
+            &[CLAUDE, by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id nobody ran yet",
+            IDLE,
+            &[],
+            &[CLAUDE, by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id, plain script",
+            IDLE,
+            &[own],
+            &[by_id],
+            None,
+            none,
+        ),
         (
             "human tab",
             IDLE,
@@ -985,6 +1016,38 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
                 ),
             ],
             &[CLAUDE, ("CLEO_AGENT_ID", "alpha")],
+            None,
+            none,
+        ),
+        (
+            "explicit id, agent program without a conversation",
+            FRESH,
+            &[own, program],
+            &[by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id and name without a conversation",
+            FRESH,
+            &[alpha],
+            &[("CLEO_AGENT_ID", "alpha"), by_id],
+            None,
+            none,
+        ),
+        (
+            "explicit id, conversation without a program on record",
+            FRESH,
+            &[own],
+            &[CLAUDE, by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id, only a program on record",
+            FRESH,
+            &[("harness:claude:9@Mon|session:s", "harness", 1)],
+            &[CLAUDE, by_id],
             None,
             none,
         ),

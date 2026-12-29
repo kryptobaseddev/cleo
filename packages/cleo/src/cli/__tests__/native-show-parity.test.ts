@@ -1584,28 +1584,34 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           timeout: 30_000,
         });
       const cli = nodeCli as NonNullable<typeof nodeCli>;
-      const inherited = claude('owner');
-      const nodeRes = underKimi(
-        cli.cmd,
-        [...cli.prefixArgs, ...args],
-        baseEnv(fixtureHome, { CLEO_NATIVE: '0', ...inherited }),
-      );
-      expect(nodeRes.status, nodeRes.stderr).toBe(0);
-      expect(
-        (JSON.parse(nodeRes.stdout) as { meta: { sessionId?: string } }).meta.sessionId,
-        'wrong harness: Node refuses',
-      ).toBeUndefined();
-      const spy = underKimi(
-        nativeBin as string,
-        args,
-        baseEnv(fixtureHome, {
-          CLEO_NATIVE: '1',
-          CLEO_WARM_DIRECT: BIN_DIR,
-          PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
-          ...inherited,
-        }),
-      );
-      expect.soft(spy.status, 'wrong harness: fallback').toBe(91);
+      const callers: Array<[string, Record<string, string>]> = [
+        ['wrong harness', claude('owner')],
+        // T16276: the exported id alone does not hand the session to an agent program.
+        ['no conversation, explicit id', { CLEO_SESSION_ID: owned }],
+      ];
+      for (const [label, inherited] of callers) {
+        const nodeRes = underKimi(
+          cli.cmd,
+          [...cli.prefixArgs, ...args],
+          baseEnv(fixtureHome, { CLEO_NATIVE: '0', ...inherited }),
+        );
+        expect(nodeRes.status, nodeRes.stderr).toBe(0);
+        expect(
+          (JSON.parse(nodeRes.stdout) as { meta: { sessionId?: string } }).meta.sessionId,
+          `${label}: Node refuses`,
+        ).toBeUndefined();
+        const spy = underKimi(
+          nativeBin as string,
+          args,
+          baseEnv(fixtureHome, {
+            CLEO_NATIVE: '1',
+            CLEO_WARM_DIRECT: BIN_DIR,
+            PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+            ...inherited,
+          }),
+        );
+        expect.soft(spy.status, `${label}: fallback`).toBe(91);
+      }
     }, 90_000);
 
     it('T15876: native and Node name the same session for a caller that exports a second one', () => {
@@ -1640,11 +1646,12 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           unchecked,
           91,
         ],
-        ['the lead, a dead process', { ...leadEnv, CLEO_SESSION_ID: died }, died, 91],
+        // Changed by T16276: a helper inherits the id too, so a dead program needs a resume first.
+        ['the lead, a dead process', { ...leadEnv, CLEO_SESSION_ID: died }, undefined, 91],
         [
           'a new conversation, a dead process',
           { ...claude('new'), CLEO_SESSION_ID: died },
-          died,
+          undefined,
           91,
         ],
       ];
