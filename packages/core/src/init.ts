@@ -40,7 +40,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { appendFile, copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -684,7 +684,7 @@ export async function initNexusRegistration(
 // ── GitHub Templates ─────────────────────────────────────────────────
 
 /**
- * Install GitHub issue and PR templates to .github/ if a git repo exists
+ * Install GitHub issue templates to .github/ if a git repo exists
  * but .github/ISSUE_TEMPLATE/ is not yet present.
  *
  * Idempotent: skips files that already exist. Never overwrites existing
@@ -732,20 +732,6 @@ export async function installGitHubTemplates(
       const content = readFileSync(join(issueSrcDir, file), 'utf-8');
       await writeFile(dest, content, 'utf-8');
       created.push(`.github/ISSUE_TEMPLATE/${file}`);
-    }
-  }
-
-  // ── pull_request_template.md ─────────────────────────────────────
-  const prTemplateSrc = join(templateSrcDir, 'pull_request_template.md');
-  const prTemplateDest = join(githubDir, 'pull_request_template.md');
-  if (existsSync(prTemplateSrc)) {
-    if (existsSync(prTemplateDest)) {
-      skipped.push('.github/pull_request_template.md');
-    } else {
-      const content = readFileSync(prTemplateSrc, 'utf-8');
-      // T10368-audit-ok: init.pr-template
-      await writeFile(prTemplateDest, content, 'utf-8');
-      created.push('.github/pull_request_template.md');
     }
   }
 }
@@ -1841,7 +1827,7 @@ async function scaffoldInitTarget(
     );
   }
 
-  // GitHub issue/PR templates (.github/ directory)
+  // GitHub issue templates (.github/ directory)
   try {
     await installGitHubTemplates(projRoot, created, skipped);
   } catch (err) {
@@ -1864,19 +1850,9 @@ async function scaffoldInitTarget(
     );
   }
 
-  // T441: Deploy starter CANT bundle (team + agents) to project-tier .cleo/cant/
-  // This gives the CANT bridge a working team topology on first `cleoos` run.
-  // Only deploys if .cleo/cant/ does not already contain .cant files (idempotent).
-  try {
-    await deployStarterBundle(cleoDir, created, warnings);
-  } catch (err) {
-    warnings.push(`Starter bundle deploy: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
   // T1934 / ADR-068: Register all 5 worker templates from @cleocode/agents/templates/
-  // directly into signaldock.db.agents at project tier. This replaces the old two-step
-  // flow (deployStarterBundle copies files → forceInstallProjectTierAgents registers them)
-  // with a single atomic pass that writes both the .cant file and the DB row per template.
+  // directly into signaldock.db.agents at project tier, in a single atomic pass that
+  // writes both the .cant file and the DB row per template.
   // Force semantics ensure stale rows from prior init runs are overwritten (idempotent).
   try {
     const templateResult = await installTemplatesAtProjectTier(projRoot);
@@ -2121,99 +2097,4 @@ export async function getVersion(projectRoot?: string): Promise<{ version: strin
   }
 
   return { version: '0.0.0' };
-}
-
-// ---------------------------------------------------------------------------
-// Starter bundle deployment (T441) — shared between init and upgrade
-// ---------------------------------------------------------------------------
-
-/**
- * Deploy the starter CANT bundle (team + agents) to a project's `.cleo/cant/`.
- *
- * Idempotent: skips deployment if `.cleo/cant/` already contains `.cant` files.
- * Does not overwrite existing files. Resolves the starter bundle via the
- * {@link resolveStarterBundle} SDK helper — per D035 (v2026.4.111) the bundle
- * lives in `@cleocode/agents/starter-bundle/` rather than
- * `@cleocode/cleo-os/starter-bundle/`.
- *
- * Called by both `initProject()` and `runUpgrade()` to ensure every project
- * gets a working team topology for the CANT bridge.
- *
- * @param cleoDir - Absolute path to the project's `.cleo/` directory.
- * @param created - Array to push created-file descriptions into.
- * @param warnings - Array to push warning messages into.
- */
-export async function deployStarterBundle(
-  cleoDir: string,
-  created: string[],
-  warnings: string[],
-): Promise<void> {
-  const cantDir = join(cleoDir, 'cant');
-  const cantAgentsDir = join(cantDir, 'agents');
-  const hasCantFiles =
-    existsSync(cantDir) &&
-    readdirSync(cantDir, { recursive: true }).some(
-      (f) => typeof f === 'string' && f.endsWith('.cant'),
-    );
-
-  if (hasCantFiles) return; // Already deployed — idempotent
-
-  // Resolve the agent templates via the core SDK helper (T1935 / ADR-068).
-  const { resolveAgentTemplates } = await import('./agents/resolveAgentTemplates.js');
-  const starterBundleSrc = resolveAgentTemplates();
-
-  if (!starterBundleSrc) {
-    warnings.push(
-      'Agent templates not found — .cleo/cant/ will remain empty. Ensure @cleocode/agents is installed.',
-    );
-    return;
-  }
-
-  await mkdir(cantDir, { recursive: true });
-  await mkdir(cantAgentsDir, { recursive: true });
-
-  // Copy team.cant
-  const teamSrc = join(starterBundleSrc, 'team.cant');
-  const teamDst = join(cantDir, 'team.cant');
-  let copied = 0;
-  if (existsSync(teamSrc) && !existsSync(teamDst)) {
-    await copyFile(teamSrc, teamDst);
-    copied++;
-  }
-
-  // Copy agent .cant files
-  const agentsSrc = join(starterBundleSrc, 'agents');
-  if (existsSync(agentsSrc)) {
-    const agentFiles = readdirSync(agentsSrc).filter((f) => f.endsWith('.cant'));
-    for (const agentFile of agentFiles) {
-      const dst = join(cantAgentsDir, agentFile);
-      if (!existsSync(dst)) {
-        await copyFile(join(agentsSrc, agentFile), dst);
-        copied++;
-      }
-    }
-  }
-
-  // Deploy CLEOOS-IDENTITY.md to global XDG via shared utility.
-  // Single SSoT at global path; project path reserved for optional per-project
-  // override (loader: cant-context.ts readIdentityFile reads project→global).
-  // Same utility is called by `cleo upgrade` so existing projects self-heal.
-  try {
-    const { ensureGlobalIdentity } = await import('./scaffold.js');
-    const identityResult = await ensureGlobalIdentity();
-    if (identityResult.action === 'created') {
-      created.push(`identity: ${identityResult.path}`);
-    } else if (identityResult.action === 'skipped' && identityResult.details) {
-      warnings.push(`identity skipped: ${identityResult.details}`);
-    }
-  } catch (err) {
-    warnings.push(`identity deploy failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  // T13409: report only a deploy that copied something, so a re-run is quiet.
-  if (copied > 0) {
-    created.push(
-      'starter-bundle: team + agent .cant files deployed to .cleo/ (identity at global XDG)',
-    );
-  }
 }

@@ -1369,36 +1369,6 @@ export async function runUpgrade(
       });
     }
 
-    // Deploy starter CANT bundle (team + agents) to .cleo/cant/ if missing.
-    // Ensures existing projects get agent definitions on upgrade, not just init. (T555)
-    try {
-      const { deployStarterBundle } = await import('./init.js');
-      const cantCreated: string[] = [];
-      const cantWarnings: string[] = [];
-      await deployStarterBundle(cleoDir, cantCreated, cantWarnings);
-      if (cantCreated.length > 0) {
-        actions.push({
-          action: 'cant_starter_bundle',
-          status: 'applied',
-          details: cantCreated.join(', '),
-        });
-      }
-      for (const w of cantWarnings) {
-        actions.push({
-          action: 'cant_starter_bundle',
-          status: 'skipped',
-          details: w,
-        });
-      }
-    } catch (err) {
-      actions.push({
-        action: 'cant_starter_bundle',
-        status: 'error',
-        details: `CANT starter bundle deploy failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo upgrade',
-      });
-    }
-
     // Reconcile agent registry against on-disk .cant files (T1243).
     // After seed-agents are deployed to disk, sync the global signaldock.db:agents
     // table so it reflects current truth. Reuses cleo agent doctor's
@@ -1474,28 +1444,6 @@ export async function runUpgrade(
         status: 'error',
         details: `Agent registry reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
         fix: 'Run: cleo agent doctor --repair --import-legacy-json',
-      });
-    }
-
-    // Ensure global CLEOOS-IDENTITY.md is present (T631 — single SSoT).
-    // Self-heals if file is missing on existing projects after upgrade.
-    try {
-      const { ensureGlobalIdentity } = await import('./scaffold.js');
-      const identityResult = await ensureGlobalIdentity();
-      actions.push({
-        action: 'global_identity',
-        status:
-          identityResult.action === 'created' || identityResult.action === 'repaired'
-            ? 'applied'
-            : 'skipped',
-        details: `${identityResult.path} (${identityResult.details ?? identityResult.action})`,
-      });
-    } catch (err) {
-      actions.push({
-        action: 'global_identity',
-        status: 'error',
-        details: `Global identity ensure failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo upgrade',
       });
     }
 

@@ -951,27 +951,50 @@ export async function verifyPackedSchemas(app, env, options = {}) {
 }
 
 /**
+ * Init warnings that say something is missing on the machine, not in the package:
+ * the global AGENTS.md hub, and the user's own Codex hooks.
+ */
+const MISSING_ON_MACHINE = [
+  /^Instruction delivery failed: missing-reference: (?!.*node_modules)/,
+  /hooks are missing from the user-global /,
+];
+
+/** What init reports on a fresh home and repository for packaged files it would skip silently. */
+const PACKAGED_FILES_INSTALLED = [
+  ['the models catalog', /^models-catalog: seeded /],
+  ['schemas', /^schemas\/ \(/],
+  ['git hooks', /^Installed \d+ git hooks/],
+  ['issue templates', /^\.github\/ISSUE_TEMPLATE\//],
+  ['agent templates', /project-tier worker templates$/],
+];
+
+/**
  * Require that an installed `cleo init` found every packaged file it read (T16481).
- * Init reports such a miss only as a warning and exits 0.
+ * Init reports such a miss only as a warning and exits 0, so any warning that
+ * something is missing fails here unless it is known to be about the machine.
  * @param {string} output - The init envelope.
  * @returns {{created: number, warnings: string[]}} What init reported.
  */
 export function assertPackedInit(output) {
   const { success, data } = JSON.parse(output);
   const warnings = data?.warnings ?? [];
-  const missing = warnings.filter((warning) =>
-    /ENOENT.*node_modules|\b(?:package|templates) not found\b/s.test(warning),
+  const missing = warnings.filter(
+    (warning) =>
+      /ENOENT|no such file|\bnot found\b|\bmissing\b/i.test(warning) &&
+      !MISSING_ON_MACHINE.some((known) => known.test(warning)),
   );
   if (missing.length > 0)
     throw new Error(`Installed cleo init misses packaged files: ${missing.join('; ')}`);
-  // On a fresh home the seed runs, so its line proves that the check saw it.
-  if (!success || !data?.created?.some((line) => line.startsWith('models-catalog: seeded')))
-    throw new Error('Installed cleo init did not seed the models catalog.');
+  const absent = PACKAGED_FILES_INSTALLED.filter(
+    ([, line]) => !data?.created?.some((created) => line.test(created)),
+  ).map(([name]) => name);
+  if (!success || absent.length > 0)
+    throw new Error(`Installed cleo init did not install: ${absent.join(', ')}`);
   return { created: data.created.length, warnings };
 }
 
 /**
- * Run the installed `cleo init` in a project and home of its own.
+ * Run the installed `cleo init` in a git repository and home of its own.
  * @param {string} app - Fresh npm installation containing the CLI.
  * @param {string} root - Owned evidence directory.
  * @param {object} [options] - Bounded process capture options.
@@ -979,6 +1002,7 @@ export function assertPackedInit(output) {
  */
 export async function verifyPackedInit(app, root, options = {}) {
   const env = packedEnvironment(join(root, 'init'));
+  await runPackedCommand('git', ['init', '-q'], { cwd: env.CLEO_ROOT, env, ...options });
   const output = await runPackedCommand(
     process.execPath,
     [join(app, 'node_modules', '.bin', 'cleo'), 'init', '--name', 'packed-init'],

@@ -109,32 +109,41 @@ describe('T15831 packed reference footprint', () => {
 });
 
 describe('T16481 packed init', () => {
-  const seeded = 'models-catalog: seeded 7 models (v1.0.0)';
-  const init = (warnings, created = [seeded]) =>
+  const installed = [
+    'models-catalog: seeded 7 models (v1.0.0)',
+    'schemas/ (8 files)',
+    'Installed 7 git hooks',
+    '.github/ISSUE_TEMPLATE/bug_report.yml',
+    'agents: registered 5 project-tier worker templates',
+  ];
+  const init = (warnings, created = installed) =>
     JSON.stringify({ success: true, data: { created, warnings } });
 
   it('accepts warnings about the machine or the project', () => {
     const warnings = [
-      'No git repository found, skipping git hook installation',
+      'Brownfield detected — run `cleo init --map-codebase` to anchor the existing codebase in BRAIN (Phase 5 context anchoring).',
       'Instruction delivery failed: missing-reference: /tmp/home/.agents/AGENTS.md',
-      'identity skipped: CLEOOS-IDENTITY.md source not found in monorepo or installed package',
+      "codex needs-consent: CLEO's Codex hooks are missing from the user-global /tmp/codex/hooks.json",
     ];
-    expect(assertPackedInit(init(warnings))).toEqual({ created: 1, warnings });
+    expect(assertPackedInit(init(warnings))).toEqual({ created: 5, warnings });
     expect(
-      assertPackedInit(JSON.stringify({ success: true, data: { created: [seeded] } })),
-    ).toEqual({ created: 1, warnings: [] });
+      assertPackedInit(JSON.stringify({ success: true, data: { created: installed } })),
+    ).toEqual({ created: 5, warnings: [] });
   });
 
   it.each([
     "models_catalog seed failed: ENOENT: no such file or directory, open '/tmp/app/node_modules/@cleocode/core/dist/llm/curated-catalog.json'",
     'skills package not found, skipping core skill installation',
+    'identity skipped: CLEOOS-IDENTITY.md source not found in monorepo or installed package',
+    'Instruction delivery failed: missing-reference: /tmp/app/node_modules/@cleocode/core/templates/CLEO-INJECTION.md',
     'project-tier agent templates not found — ensure @cleocode/agents is installed',
   ])('rejects %s', (warning) => {
     expect(() => assertPackedInit(init([warning]))).toThrow(warning);
   });
 
-  it('rejects an init that did not seed the catalog', () => {
-    expect(() => assertPackedInit(init([], ['config.json']))).toThrow('did not seed');
+  it.each(installed)('rejects an init that does not report "%s"', (line) => {
+    const created = installed.filter((other) => other !== line);
+    expect(() => assertPackedInit(init([], created))).toThrow('did not install');
   });
 });
 

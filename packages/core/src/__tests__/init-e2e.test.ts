@@ -269,6 +269,8 @@ describe('E2E: cleo init in fresh project (T4694)', () => {
     expect(result.initialized).toBe(true);
     expect(result.directory).toContain('.cleo');
     expect(result.created.length).toBeGreaterThan(0);
+    // T16481: init reads no file that the packages do not carry.
+    expect(result.warnings.join('\n')).not.toMatch(/source not found|templates not found/);
   });
 
   it('handles --detect flag for project type detection', async () => {
