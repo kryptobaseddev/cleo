@@ -34,12 +34,13 @@ const okDispatch: DispatchFn = async (_baseUrl, taskId, tier) => ({
 /** Build a component over the given rows with injected deps. */
 function makeComponent(
   rows: TuiTaskRow[],
-  deps: { dispatch?: DispatchFn; subscribe?: SubscribeFn } = {},
+  deps: { dispatch?: DispatchFn; subscribe?: SubscribeFn; refresh?: () => Promise<void> } = {},
 ): KanbanBoardComponent {
   return new KanbanBoardComponent(buildKanbanBoard(rows), {
     baseUrl: BASE,
     dispatch: deps.dispatch ?? okDispatch,
     subscribe: deps.subscribe ?? noopSubscribe,
+    refresh: deps.refresh,
   });
 }
 
@@ -113,6 +114,17 @@ describe('KanbanBoardComponent dispatch — confirm gate (T11935 · AC1/AC3)', (
 });
 
 describe('KanbanBoardComponent dispatch — inline error surface (T11935 · AC3)', () => {
+  it('still says that it dispatched when only the refresh after it fails (T16144)', async () => {
+    const c: KanbanBoardComponent = makeComponent([READY_ROW], {
+      dispatch: okDispatch,
+      refresh: async () => c.showStatus('The board is not up to date: daemon down'),
+    });
+    c.focusNextLane();
+    await c.requestDispatch(); // confirm
+    await c.requestDispatch(); // spawn
+    expect(c.statusLine()).toMatch(/^Dispatched .*The board is not up to date: daemon down$/);
+  });
+
   it('renders a dispatch failure on the status line, never throws', async () => {
     const failing: DispatchFn = async (_b, taskId) => ({
       ok: false,

@@ -97,10 +97,18 @@ changes and those that import a changed Mac-specific module. For the full suite
 on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
 
 **macOS on main.** `macos-main.yml` builds and runs the full suite in ten
-shards once a night at 07:41 UTC. A push does not start this workflow. Release
-preparation starts it when its last finished run is red or older than 24 hours.
-A failure on `main` opens or updates the `macos-regression` issue. Neither PR
-merges nor release preparation wait for this check.
+shards once a night at 07:41 UTC. A push does not start this workflow. A stable
+release needs a green run not older than 24 hours with no Mac-relevant change
+after it; `release.yml` starts one on the release tag when there is none and
+publishes only after it is green; its log and `cleo release cut` name the run and
+its state. Jobs that only a machine or the network failed run once more by
+themselves. To save that wait, start it right after the last merge:
+`gh workflow run macos-main.yml --ref main`. A run on a commit newer than
+the release does not count. When the run is red by chance, run its failed jobs
+again (`gh run rerun <id> --failed`), then those of the release run. When it
+needs a fix, that version cannot be released: merge the fix and cut the next
+one. A failure on `main` opens or updates the `macos-regression` issue.
+PR merges do not wait for this check.
 
 **macOS at release.** After opening the bump PR, `release-prepare.yml`
 dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
@@ -465,7 +473,8 @@ installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 - **What qualifies.** The commit's own CI push run has `CI`, `Contracts Dep Lint`, the
   `Continuity Gate` and every unit-test shard at `success`; a skipped job does not count.
   `release.yml` then verifies the tag again before it publishes.
-- **Pace.** At most one an hour, and none while another `release.yml` run is active. A running
+- **Pace.** At most one an hour, and none while another `release.yml` run or the CI run of a joint
+  pull request (`train/…`) is active (that one for six hours after the last canary at most), or for a commit that brings only version files. A running
   canary does not block a stable cut: the tag is pushed at once, and its run waits for the canary's.
   Releases run one at a time, and a waiting run is never dropped (`queue: max` in `release.yml`).
   When a stable release has waited more than 30 minutes for a canary, cancel the canary run

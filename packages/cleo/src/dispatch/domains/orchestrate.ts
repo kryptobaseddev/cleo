@@ -239,6 +239,8 @@ interface OrchestrateHandoffParams {
 
 interface OrchestrateSpawnExecuteParams {
   leadMbx?: string;
+  /** T16374 — persistent role to start the agent as. */
+  role?: string;
   taskId: string;
   adapterId?: string;
   protocolType?: string;
@@ -493,6 +495,7 @@ async function orchestrateSpawnExecuteOp(params: OrchestrateSpawnExecuteParams) 
     {
       ...(params.baseRef !== undefined ? { baseRef: params.baseRef } : {}),
       ...(params.leadMbx !== undefined ? { leadMailbox: params.leadMbx } : {}),
+      ...(params.role !== undefined ? { role: params.role } : {}),
       ...(params.override === true
         ? { laneOverride: { reason: params.overrideReason ?? '' } }
         : {}),
@@ -995,6 +998,7 @@ export class OrchestrateHandler implements DomainHandler {
             tierRaw === 0 || tierRaw === 1 || tierRaw === 2 ? (tierRaw as 0 | 1 | 2) : undefined;
           const p: OrchestrateSpawnExecuteParams = {
             ...(leadMbx !== undefined ? { leadMbx } : {}),
+            ...(typeof params.role === 'string' ? { role: params.role } : {}),
             taskId: params.taskId as string,
             adapterId: params.adapterId as string | undefined,
             protocolType: params.protocolType as string | undefined,

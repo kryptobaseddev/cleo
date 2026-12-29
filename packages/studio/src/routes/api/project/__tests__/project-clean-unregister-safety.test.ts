@@ -37,6 +37,10 @@ import { handle } from '../../../../hooks.server.js';
 import { DELETE as deleteProject } from '../[id]/+server.js';
 import { POST as postProjectClean } from '../clean/+server.js';
 
+// Sign-in and Host check have their own tests (T16144, access.test.ts).
+vi.mock('$app/environment', () => ({ dev: false }));
+vi.mock('$lib/server/access.js', () => ({ guardAccess: () => undefined }));
+
 interface RegistryFixture {
   root: string;
   globalHome: string;

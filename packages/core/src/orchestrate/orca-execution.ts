@@ -114,6 +114,9 @@ export async function launchOrcaWorker(
       worktree: launch.worktreePath,
       leadMailbox: launch.leadMailbox,
       mailbox: launch.mailbox,
+      ...(launch.persistentRole
+        ? { lifetime: 'persistent' as const, role: launch.persistentRole }
+        : {}),
       sessionId: launch.workerSessionId,
       execution,
     },
