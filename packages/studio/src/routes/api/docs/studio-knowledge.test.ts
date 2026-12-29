@@ -6,8 +6,14 @@ import { join } from 'node:path';
 import { type Actor, Akb, sqlite } from '@cleocode/akb-core';
 import { buildGitDocs, type GitDocs } from '@cleocode/akb-core/git';
 import type { BlobAttachment } from '@cleocode/contracts';
-import type { KnowledgeRecord, KnowledgeSearch } from '@cleocode/contracts/docs-library.js';
+import type {
+  DocChanges,
+  KnowledgeRecord,
+  KnowledgeSearch,
+} from '@cleocode/contracts/docs-library.js';
 import { syncDocsFts } from '@cleocode/core/docs/docs-fts';
+import { recordNewDocIdentity, updateDocBySlug } from '@cleocode/core/docs/docs-update';
+import { renameDocSlug } from '@cleocode/core/docs/slug-rename';
 import { ensureFts5Tables, rebuildFts5Index } from '@cleocode/core/memory/brain-search';
 import { observeBrain } from '@cleocode/core/memory/retrieval/observe';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
@@ -307,6 +313,76 @@ it('finds identical heads across projects and refuses a reassigned project path'
     JSON.stringify({ projectId: 'another' }),
   );
   await expect(GET(event('project=alpha&id=manual'))).rejects.toMatchObject({ status: 409 });
+});
+
+it('resumes only committed changes for one registered project without reading back bodies', async () => {
+  const path = projects[0].projectPath;
+  const slug = 'garden-notes';
+  const poll = async (cursor = '') => {
+    const response = await GET(
+      event('project=alpha&changes=1' + (cursor ? '&cursor=' + cursor : '')),
+    );
+    expect(response.status).toBe(200);
+    const data: DocChanges = await response.json();
+    if (data.state !== 'baseline' && data.state !== 'delta') throw new Error(data.state);
+    return data;
+  };
+  await withStudioProjectScope(path, async () => {
+    const store = createAttachmentStore();
+    const bytes = Buffer.from('# Garden\n\nprivate-body-sentinel');
+    await store.put(bytes, blob(bytes), 'task', 'T100', 'test', path, { slug, type: 'note' });
+    const { docUid } = await recordNewDocIdentity(path, { slug, bytes, authorAgentId: 'test' });
+    const first = await poll();
+    expect(first.state).toBe('baseline');
+    expect(await poll(first.cursor)).toEqual({ ...first, state: 'delta' });
+
+    const { native } = await bindTasksDomain(path);
+    native.exec('BEGIN IMMEDIATE');
+    try {
+      const busy = await GET(event('project=alpha&changes=1&cursor=' + first.cursor));
+      expect(busy.status).toBe(503);
+    } finally {
+      native.exec('ROLLBACK');
+    }
+    expect((await poll(first.cursor)).changes).toEqual([]);
+    const update = await updateDocBySlug(path, { slug, content: '# New\n\nprivate-body-sentinel' });
+    if (!update.ok) throw new Error(update.error.message);
+    const changed = await poll(first.cursor);
+    expect(changed.changes).toMatchObject([
+      { kind: 'updated', slug, docUid, sha256: update.result.sha256 },
+    ]);
+    expect(JSON.stringify(changed)).not.toContain('private-body-sentinel');
+    await renameDocSlug(path, {
+      oldSlug: slug,
+      newSlug: 'pear-guide',
+      reason: 'rename',
+      authorAgentId: 'test',
+    });
+    const renamed = await poll(changed.cursor);
+    expect(renamed.changes).toMatchObject([
+      { kind: 'renamed', docUid, previousSlug: slug, slug: 'pear-guide' },
+    ]);
+    const resumed = await poll(first.cursor);
+    expect(resumed.changes).toMatchObject([
+      { kind: 'renamed', docUid, sha256: update.result.sha256 },
+    ]);
+    const current = await store.findBySlug('pear-guide', path);
+    if (!current) throw new Error('renamed record missing');
+    await store.deref(current.metadata.id, 'task', 'T100', path);
+    expect((await poll(renamed.cursor)).changes).toEqual([
+      { kind: 'removed', docUid, slug: 'pear-guide' },
+    ]);
+    const invalid = await GET(event('project=alpha&changes=1&cursor=garbled'));
+    expect(invalid.status).toBe(410);
+    expect(await invalid.json()).toEqual({ state: 'reset' });
+    await expect(GET(event('changes=1'))).rejects.toMatchObject({ status: 400 });
+    await withStudioProjectScope(projects[1].projectPath, () =>
+      bindTasksDomain(projects[1].projectPath),
+    );
+    const foreign = await GET(event('project=beta&changes=1&cursor=' + first.cursor));
+    expect(foreign.status).toBe(410);
+    expect(await foreign.json()).toEqual({ state: 'reset' });
+  });
 });
 
 it('retrieves memory in the project that supplied the search hit', async () => {
