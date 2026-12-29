@@ -13,6 +13,8 @@ import { execFileSync } from 'node:child_process';
 import { isMain } from './lib/is-main.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
+/** Joint pull requests hold a canary back until the last one is this old (T16450). */
+const MAX_HOLD_MS = 6 * HOUR_MS;
 /** Commits looked at per run, newest first. */
 const MAX_CANDIDATES = 10;
 
@@ -107,7 +109,13 @@ export function main(dryRun, run = exec) {
       ...['--json', 'databaseId,status,headBranch'],
     ]),
   ).find((r) => r.status !== 'completed' && r.headBranch.startsWith('train/'));
-  if (joint) {
+  const lastCanary = Number(
+    run('git', [
+      ...['for-each-ref', '--sort=-creatordate', '--count=1'],
+      ...['--format=%(creatordate:unix)', 'refs/tags/v*-canary.*'],
+    ]),
+  );
+  if (joint && Date.now() - lastCanary * 1000 < MAX_HOLD_MS) {
     console.log(
       `No canary: joint pull request run ${joint.databaseId} (${joint.headBranch}) goes first`,
     );
@@ -128,12 +136,6 @@ export function main(dryRun, run = exec) {
     return;
   }
 
-  const lastCanary = Number(
-    run('git', [
-      ...['for-each-ref', '--sort=-creatordate', '--count=1'],
-      ...['--format=%(creatordate:unix)', 'refs/tags/v*-canary.*'],
-    ]),
-  );
   if (Date.now() - lastCanary * 1000 < HOUR_MS) {
     console.log('No canary: the last one was tagged less than an hour ago');
     return;

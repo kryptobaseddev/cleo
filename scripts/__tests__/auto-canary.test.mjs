@@ -84,13 +84,16 @@ describe('one tick', () => {
       active: [],
       prs: [],
       versionOnly: [],
+      lastCanaryHours: 5,
     };
     w.run = (cmd, args) => {
       const line = [cmd, ...args].join(' ');
       w.calls.push(line);
       if (line === 'git tag --list v*') return w.tags.join('\n');
       if (line.startsWith('git for-each-ref'))
-        return w.tags.length > 1 ? String(Date.now() / 1000) : '';
+        return w.tags.length > 1
+          ? String(Date.now() / 1000)
+          : String(Date.now() / 1000 - w.lastCanaryHours * 3600);
       if (line.startsWith('git rev-list'))
         return w.tags.length > 1 ? 'newer' : 'newer\ntested\nolder';
       if (line.startsWith('gh run list --workflow ci.yml')) return JSON.stringify(w.prs);
@@ -177,6 +180,14 @@ describe('one tick', () => {
     main(false, w.run);
     expect(w.tags).toEqual([stable]);
     w.prs[1] = { databaseId: 9, status: 'in_progress', headBranch: 'task/T1' };
+    main(false, w.run);
+    expect(w.runs).toEqual([canary()]);
+  });
+
+  it('is held back for six hours at most', () => {
+    const w = world();
+    w.prs = [{ databaseId: 9, status: 'queued', headBranch: 'train/new' }];
+    w.lastCanaryHours = 7;
     main(false, w.run);
     expect(w.runs).toEqual([canary()]);
   });

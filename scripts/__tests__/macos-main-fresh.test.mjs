@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { machineFailure, macosEvidence, wait } from '../macos-main-fresh.mjs';
+import { find, machineFailure, macosEvidence, wait } from '../macos-main-fresh.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const NOW = Date.parse('2026-12-29T12:00:00Z');
@@ -44,6 +44,50 @@ describe('macosEvidence', () => {
 
   it('waits for a run on this source that waits or runs', () => {
     expect(evidence(run(null, 0), run('failure', 9))).toEqual(['wait', 0]);
+  });
+});
+
+describe('find', () => {
+  /** gh with runs per branch; `started` appears on the ref that is asked for, after the start. */
+  async function found(ref, branches, started, speaksFor = (sha) => sha === 'release') {
+    const starts = [];
+    const code = await find(
+      ref,
+      (...args) => {
+        if (args[0] === 'workflow') {
+          starts.push(args.at(-1));
+          branches = { ...branches, [args.at(-1)]: [started, ...(branches[args.at(-1)] ?? [])] };
+          return '';
+        }
+        return JSON.stringify(branches[args[args.indexOf('--branch') + 1]] ?? []);
+      },
+      speaksFor,
+      async () => {},
+    );
+    return { code, starts };
+  }
+  const at = (conclusion, headSha, databaseId, hoursAgo = 0) => ({
+    databaseId,
+    status: conclusion ? 'completed' : 'queued',
+    conclusion,
+    startedAt: new Date(Date.now() - hoursAgo * 3_600_000).toISOString(),
+    headSha,
+  });
+  const tag = 'v2026.12.27';
+
+  it('starts the suite on the release tag, not on what main gained since', async () => {
+    const main = [at('success', 'newer', 1, 1)];
+    expect(await found(tag, { main }, at(null, 'release', 2))).toEqual({ code: 0, starts: [tag] });
+  });
+
+  it('accepts a run on main or on that tag', async () => {
+    const run = at('success', 'release', 1, 1);
+    expect(await found(tag, { main: [run] })).toEqual({ code: 0, starts: [] });
+    expect(await found(tag, { [tag]: [run] })).toEqual({ code: 0, starts: [] });
+  });
+
+  it('stops when the run it started tests another source', async () => {
+    expect(await found('main', {}, at(null, 'newer', 2))).toEqual({ code: 1, starts: ['main'] });
   });
 });
 

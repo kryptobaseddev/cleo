@@ -9,7 +9,7 @@
  * the first call too, so that the run starts early):
  *
  * - without an argument, first: it finds that run, or one that still waits or
- *   runs, or starts one, and writes `run=<id>` for the caller to wait for
+ *   runs, on main or on the release tag, or starts one on that tag, and writes `run=<id>` for the caller to wait for
  *   (empty when the suite is already green).
  * - `--wait <id>`: names the run and its state every three minutes and exits 0
  *   when it ends green. Jobs that only a machine or the network failed run once
@@ -62,14 +62,18 @@ export function macosEvidence(runs, now, covers) {
 const gh = (/** @type {string[]} */ ...args) =>
   execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000 }).trim();
 
-/** @returns {MacRun[]} */
-const macRuns = () =>
-  JSON.parse(
-    gh(
-      ...['run', 'list', '--workflow', 'macos-main.yml', '--branch', 'main', '--limit', '20'],
-      ...['--json', 'databaseId,status,conclusion,startedAt,headSha'],
-    ),
-  );
+/** Runs on main and on `ref`, newest first. @returns {MacRun[]} */
+const macRuns = (/** @type {typeof gh} */ run, /** @type {string} */ ref) =>
+  [...new Set(['main', ref])]
+    .flatMap((branch) =>
+      JSON.parse(
+        run(
+          ...['run', 'list', '--workflow', 'macos-main.yml', '--branch', branch, '--limit', '20'],
+          ...['--json', 'databaseId,status,conclusion,startedAt,headSha'],
+        ),
+      ),
+    )
+    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
 
 /** Whether the checkout has no Mac-relevant change against `sha`; an unknown commit has one. */
 function covers(/** @type {string} */ sha) {
@@ -83,26 +87,45 @@ function covers(/** @type {string} */ sha) {
   return !darwin;
 }
 
-/** Find or start the run; write its id when the release must wait for it. */
-async function find() {
-  const runs = macRuns();
-  const { state, run } = macosEvidence(runs, Date.now(), covers);
-  let id = run?.databaseId;
+/**
+ * Find or start the run; write its id when the release must wait for it.
+ *
+ * @param {string} ref - Where a run starts: the release tag, so that it tests the release commit
+ *   and not what main gained since, or main.
+ * @param {typeof gh} [run] - Calls gh; tests replace it.
+ * @param {(sha: string) => boolean} [speaksFor] - See {@link macosEvidence}.
+ * @param {() => Promise<unknown>} [pause] - Between two looks for the new run.
+ * @returns {Promise<number>} Exit code.
+ */
+export async function find(ref, run = gh, speaksFor = covers, pause = () => sleep(5_000)) {
+  const runs = macRuns(run, ref);
+  const evidence = macosEvidence(runs, Date.now(), speaksFor);
+  const { state } = evidence;
+  let found = evidence.run;
   if (state === 'start') {
-    gh('workflow', 'run', 'macos-main.yml', '--ref', 'main');
+    run('workflow', 'run', 'macos-main.yml', '--ref', ref);
     const known = new Set(runs.map((r) => r.databaseId));
-    for (let i = 0; id === undefined && i < 12; i++) {
-      await sleep(5_000);
-      id = macRuns().find((r) => !known.has(r.databaseId))?.databaseId;
+    for (let i = 0; found === undefined && i < 12; i++) {
+      await pause();
+      found = macRuns(run, ref).find((r) => !known.has(r.databaseId));
     }
-    if (id === undefined) {
+    if (found === undefined) {
       console.log('::error::Started the full macOS suite, but its run did not appear.');
       return 1;
     }
+    if (!speaksFor(found.headSha)) {
+      console.log(
+        `::error::${runUrl(found.databaseId)} tests ${found.headSha}, and a Mac-relevant change lies between that commit and this one. Start the release from its tag: gh workflow run release.yml --ref v<version> -f version=<version>`,
+      );
+      return 1;
+    }
   }
-  console.log(`::notice::Full macOS suite on main: ${state}, ${runUrl(id)}`);
+  console.log(`::notice::Full macOS suite: ${state}, ${runUrl(found?.databaseId)}`);
   if (process.env.GITHUB_OUTPUT)
-    appendFileSync(process.env.GITHUB_OUTPUT, `run=${state === 'green' ? '' : id}\n`);
+    appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `run=${state === 'green' ? '' : found?.databaseId}\n`,
+    );
   return 0;
 }
 
@@ -183,7 +206,7 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
         );
       if (!machines) {
         console.log(
-          `::error::The full macOS suite ended with ${conclusion} (${runUrl(id)}): ${names}. Fix it, or run its failed jobs again (gh run rerun ${id} --failed), then the failed jobs of this one.`,
+          `::error::The full macOS suite ended with ${conclusion} (${runUrl(id)}): ${names}. If the tests are at fault, fix them on main. If a new commit already fixed it, this run is too old: gh workflow run macos-main.yml --ref main. If it was chance: gh run rerun ${id} --failed. When the suite is green, run the failed jobs of this run again.`,
         );
         return 1;
       }
@@ -199,5 +222,6 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
 
 if (isMain(import.meta.url)) {
   const [flag, id] = process.argv.slice(2);
-  process.exitCode = flag === '--wait' ? await wait(id) : await find();
+  const tag = process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : undefined;
+  process.exitCode = flag === '--wait' ? await wait(id) : await find(tag ?? 'main');
 }

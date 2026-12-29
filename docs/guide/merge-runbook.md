@@ -99,9 +99,10 @@ on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
 **macOS on main.** `macos-main.yml` builds and runs the full suite in ten
 shards once a night at 07:41 UTC. A push does not start this workflow. A stable
 release needs a green run not older than 24 hours with no Mac-relevant change
-after it; `release.yml` starts one when there is none and publishes only after it
-is green; its log and `cleo release cut` name the run and its state. Jobs that
-only a machine or the network failed run once more by themselves. To save that wait, start it right after the last merge:
+after it; `release.yml` starts one on the release tag when there is none and
+publishes only after it is green; its log and `cleo release cut` name the run and
+its state. Jobs that only a machine or the network failed run once more by
+themselves. To save that wait, start it right after the last merge:
 `gh workflow run macos-main.yml --ref main`. When it is red, fix it or run its
 failed jobs again (`gh run rerun <id> --failed`), then the failed jobs of the
 release run. A failure on `main` opens or updates the `macos-regression` issue.
@@ -471,7 +472,7 @@ installed CLIs show the stronger HOTFIX notice once it is `latest` (see
   `Continuity Gate` and every unit-test shard at `success`; a skipped job does not count.
   `release.yml` then verifies the tag again before it publishes.
 - **Pace.** At most one an hour, and none while another `release.yml` run or the CI run of a joint
-  pull request (`train/…`) is active, or for a commit that brings only version files. A running
+  pull request (`train/…`) is active (that one for six hours after the last canary at most), or for a commit that brings only version files. A running
   canary does not block a stable cut: the tag is pushed at once, and its run waits for the canary's.
   Releases run one at a time, and a waiting run is never dropped (`queue: max` in `release.yml`).
   When a stable release has waited more than 30 minutes for a canary, cancel the canary run
