@@ -21,7 +21,6 @@ import {
   statSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { compareSemver } from './migration/index.js';
 import { getCleoSchemasDir } from './paths.js';
 import { getPackageRoot } from './scaffold.js';
 
@@ -170,7 +169,10 @@ function compareInstalledSchema(
   const installed = readVersionFromPath(target);
   // An unversioned bundled file proves nothing stale.
   if (bundled === null || bundled === installed) return 'current';
-  return installed !== null && compareSemver(installed, bundled) > 0 ? 'newer' : 'stale';
+  // Numeric order puts 2.10.0 after 2.9.0. The migration module's comparison would
+  // load the whole migration runner into `cleo doctor`.
+  const isNewer = (installed?.localeCompare(bundled, 'en', { numeric: true }) ?? 0) > 0;
+  return isNewer ? 'newer' : 'stale';
 }
 
 /**
