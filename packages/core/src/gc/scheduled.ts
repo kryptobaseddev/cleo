@@ -267,6 +267,8 @@ export interface ScheduledGcOptions {
   readonly rename?: (from: string, to: string) => void;
   /** Worktree disposal (tests); default the worktree package's `disposeWorktree`. */
   readonly dispose?: (opts: DisposeWorktreeOptions) => DisposeWorktreeResult;
+  /** Creation and change time of a worktree (tests); default `fs.statSync`. */
+  readonly stat?: StatTimes;
 }
 
 const EMPTY_STATE: ScheduledGcState = { schemaVersion: 1, lastRun: null, approvals: {}, kept: {} };
@@ -333,6 +335,22 @@ function canonical(path: string): string {
 function stillThere(path: string, askedAt: string): boolean {
   try {
     return statSync(path).birthtimeMs <= Date.parse(askedAt);
+  } catch {
+    return false;
+  }
+}
+
+/** The times {@link provenThere} reads. */
+type StatTimes = (path: string) => { readonly birthtimeMs: number; readonly ctimeMs: number };
+
+/**
+ * {@link stillThere} for a removal: the creation time must be known. A birthtime of 0 or equal
+ * to the ctime is the filesystem saying "unknown", and proves nothing.
+ */
+function provenThere(path: string, askedAt: string, stat: StatTimes = statSync): boolean {
+  try {
+    const { birthtimeMs, ctimeMs } = stat(path);
+    return birthtimeMs > 0 && birthtimeMs !== ctimeMs && birthtimeMs <= Date.parse(askedAt);
   } catch {
     return false;
   }
@@ -708,6 +726,7 @@ export async function runScheduledGc(
         },
         persist: () => saveState(state.lastRun),
         dispose: opts.dispose,
+        stat: opts.stat,
       });
     } catch (err) {
       approval = { state: 'skipped', decisionId: null, items: 0, reason: String(err) };
@@ -777,6 +796,7 @@ async function handleApproval(
     addFreed: (bytes: number) => void;
     persist: () => Promise<void>;
     dispose: ScheduledGcOptions['dispose'];
+    stat: ScheduledGcOptions['stat'];
   },
 ): Promise<ScheduledGcRun['approval']> {
   const key = canonical(projectRoot);
@@ -825,9 +845,11 @@ async function handleApproval(
   if (open !== undefined) {
     // The approval covers the worktrees that existed when asked, not later ones at their paths.
     const { decisionId, askedAt } = open;
-    const items = open.items.filter((i) => !existsSync(i.path) || stillThere(i.path, askedAt));
+    const items = open.items.filter(
+      (i) => !existsSync(i.path) || provenThere(i.path, askedAt, ctx.stat),
+    );
     for (const { path } of open.items.filter((i) => !items.includes(i)))
-      ctx.errors.push({ path, reason: `made after ${decisionId} was asked; kept` });
+      ctx.errors.push({ path, reason: `not proven older than ${decisionId}; kept` });
     if (items.length < open.items.length) {
       open = items.length === 0 ? undefined : { ...open, items };
       if (open === undefined) delete approvals[key];
@@ -866,16 +888,26 @@ async function handleApproval(
       } else {
         // force archives unpreserved work (ref + patch + receipt) before removing;
         // the in-use probe and the dependents/evidence guard still keep it.
-        const disposal = dispose({
-          worktreePath: item.path,
-          projectRoot,
-          taskId: item.taskId,
-          reason: `gc: owner approved ${open.decisionId}`,
-          force: true,
-          evidence: await loadTaskEvidence(projectRoot, item.taskId),
-          inUse: await worktreeReaperInUseProbe(projectRoot, item.taskId, item.path),
-        });
-        if (disposal.removed) {
+        const evidence = await loadTaskEvidence(projectRoot, item.taskId);
+        const inUse = await worktreeReaperInUseProbe(projectRoot, item.taskId, item.path);
+        // Looked at again right before the removal: another may have been made here meanwhile.
+        const disposal = provenThere(item.path, open.askedAt, ctx.stat)
+          ? dispose({
+              worktreePath: item.path,
+              projectRoot,
+              taskId: item.taskId,
+              reason: `gc: owner approved ${open.decisionId}`,
+              force: true,
+              evidence,
+              inUse,
+            })
+          : null;
+        if (disposal === null) {
+          ctx.errors.push({
+            path: item.path,
+            reason: `not proven older than ${open.decisionId}; kept`,
+          });
+        } else if (disposal.removed) {
           ctx.addFreed(item.bytes);
           ctx.done(id, {
             class: 'unproven-terminal-worktree',
@@ -911,9 +943,15 @@ async function handleApproval(
       return askedAt === undefined || stillThere(path, askedAt);
     }),
   );
-  const fresh = unprovenTerminalRows(projectRoot, census).filter(
-    (r) => !skip.has(r.path) && existsSync(r.path),
-  );
+  // Before the look: a worktree made from here on is later than the question.
+  const askedAt = new Date().toISOString();
+  const fresh = unprovenTerminalRows(projectRoot, census).filter((r) => {
+    if (skip.has(r.path) || !existsSync(r.path)) return false;
+    if (provenThere(r.path, askedAt, ctx.stat)) return true;
+    // An approval could not be applied to it, so it is not asked about.
+    ctx.errors.push({ path: r.path, reason: 'creation time unknown; kept' });
+    return false;
+  });
   if (fresh.length === 0) {
     for (const q of untracked)
       if (recheckGcQuestion(projectRoot, q) === null)
@@ -959,7 +997,7 @@ async function handleApproval(
     ],
     recommended: GC_APPROVE_OPTION,
   });
-  approvals[key] = { decisionId: asked.decisionId, askedAt: new Date().toISOString(), items };
+  approvals[key] = { decisionId: asked.decisionId, askedAt, items };
   await ctx.persist();
   await withdrawUntracked(`${asked.decisionId} asks again from a newer check`);
   return { state: 'asked', decisionId: asked.decisionId, items: items.length };

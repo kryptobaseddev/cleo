@@ -339,6 +339,9 @@ describe('scheduled GC: needs-approval findings', () => {
   const worktree = (id: string) => join(base, 'worktrees', 'abc', id);
   const make = (...ids: string[]) => {
     for (const id of ids) mkdirSync(worktree(id), { recursive: true });
+    // As in a real worktree, the folder changes after it is made: birthtime and ctime differ.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    for (const id of ids) writeFileSync(join(worktree(id), '.git'), 'gitdir: x\n');
   };
   /** Remove a worktree and make another at its path, clearly later. */
   const replace = async (id: string) => {
@@ -433,6 +436,46 @@ describe('scheduled GC: needs-approval findings', () => {
       { path: worktree('T001'), reason: expect.stringContaining(second) },
     ]);
     expect(third?.approval.state).toBe('asked');
+  });
+
+  it('T16299: a worktree made at an approved path while the run removes another one survives', async () => {
+    make('T001', 'T002');
+    const decisionId = (await run({}, ['T001', 'T002']))?.approval.decisionId as string;
+    await answerOwner(
+      env.tempDir,
+      { decisionId, option: GC_APPROVE_OPTION },
+      { CLEO_SESSION_ID: OWNER },
+    );
+    rmSync(worktree('T002'), { recursive: true });
+    const dispose = vi.fn((opts: DisposeWorktreeOptions): DisposeWorktreeResult => {
+      rmSync(opts.worktreePath, { recursive: true });
+      make('T002');
+      return { worktreePath: opts.worktreePath, removed: true };
+    });
+    const applied = await run({ dispose }, ['T001', 'T002']);
+    expect(dispose.mock.calls.map(([opts]) => opts.worktreePath)).toEqual([worktree('T001')]);
+    expect(existsSync(worktree('T002'))).toBe(true);
+    expect(applied?.errors).toEqual([
+      { path: worktree('T002'), reason: expect.stringContaining(decisionId) },
+    ]);
+  });
+
+  it.each([
+    ['0', { birthtimeMs: 0, ctimeMs: 5 }],
+    ['the ctime', { birthtimeMs: 5, ctimeMs: 5 }],
+  ])('T16299: a creation time reported as %s is unknown: nothing is removed or asked', async (_, times) => {
+    make('T001');
+    const decisionId = (await run({}, ['T001']))?.approval.decisionId as string;
+    await answerOwner(
+      env.tempDir,
+      { decisionId, option: GC_APPROVE_OPTION },
+      { CLEO_SESSION_ID: OWNER },
+    );
+    const dispose = vi.fn();
+    const applied = await run({ dispose, stat: () => times }, ['T001']);
+    expect(dispose).not.toHaveBeenCalled();
+    expect(existsSync(worktree('T001'))).toBe(true);
+    expect(applied?.approval.state).toBe('none');
   });
 
   it("T16299: a run keeps the open question another project's run saved meanwhile", async () => {
