@@ -1111,6 +1111,7 @@ async function notedHarnessGoal(
 ): Promise<boolean> {
   const payload: HookJsonValue = JSON.parse(input);
   if (!isRecord(payload) || typeof payload.transcript_path !== 'string') return false;
+  if (!existsSync(payload.transcript_path)) return false;
   const root = [...stopDirectories(input, env)].find((dir) => existsSync(join(dir, '.cleo')));
   if (!root) return false;
   const { noteSession } = await import('@cleocode/core/goal/harness-goal.js');
