@@ -389,7 +389,7 @@ describe('Orca AC1 routing across product worker entry points', () => {
       fixtureRunner.mock.invocationCallOrder[fixtureRunner.mock.calls.indexOf(start!)];
     expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(startOrder ?? 0);
     expect(readFileSync(join(worktree, '.codex', 'config.toml'), 'utf8')).toContain(
-      '[mcp_servers.playwright]\nenabled = false',
+      '[mcp_servers.playwright]\ncommand = "false"\nenabled = false',
     );
   });
 
