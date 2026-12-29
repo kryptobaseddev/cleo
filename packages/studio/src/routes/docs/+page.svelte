@@ -11,6 +11,7 @@
   import type { PageData } from './$types';
   import Editor from './Editor.svelte';
   import Preview from './Preview.svelte';
+  import { refreshDocsList } from './render.js';
 
   let { data }: { data: PageData } = $props();
   const sources = ['doc', 'page', 'memory', 'akb'] as const;
@@ -152,7 +153,7 @@
             if (controller.signal.aborted || saving || creating) return;
             if (batch.state === 'delta' || batch.state === 'baseline') {
               cursor = batch.cursor;
-              if (batch.changes.length || (!firstRead && batch.state === 'baseline')) refresh++;
+              if (refreshDocsList(batch)) refresh++;
               // Revalidate links and file availability even if the text heads stayed identical.
               else if (batch.state === 'delta' && now < recheck) return;
             }

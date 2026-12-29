@@ -24,7 +24,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getTasksDbPath, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
 import * as registry from '$lib/server/project-context.js';
-import { renderPage } from '../../docs/render.js';
+import { refreshDocsList, renderPage } from '../../docs/render.js';
 import { GET, POST } from './+server.js';
 
 let root: string;
@@ -227,14 +227,29 @@ it('resumes only committed changes for one registered project without reading ba
   };
   await withStudioProjectScope(path, async () => {
     const store = createAttachmentStore();
+    const { native } = await bindTasksDomain(path);
+    native.exec('BEGIN IMMEDIATE');
+    try {
+      expect((await GET(event('project=alpha&changes=1'))).status).toBe(503);
+    } finally {
+      native.exec('ROLLBACK');
+    }
     const bytes = Buffer.from('# Garden\n\nprivate-body-sentinel');
     await store.put(bytes, blob(bytes), 'task', 'T100', 'test', path, { slug, type: 'note' });
+    const registered = await poll();
+    expect(registered.state).toBe('baseline');
+    expect(refreshDocsList(registered)).toBe(true);
+    const list: KnowledgeSearch = await (await GET(event('project=alpha&source=doc'))).json();
+    expect(list.hits.some((hit) => hit.id === slug)).toBe(true);
     const { docUid } = await recordNewDocIdentity(path, { slug, bytes, authorAgentId: 'test' });
+    const identified = await poll(registered.cursor);
+    expect(identified.changes).toMatchObject([{ kind: 'updated', slug, docUid }]);
     const first = await poll();
     expect(first.state).toBe('baseline');
-    expect(await poll(first.cursor)).toEqual({ ...first, state: 'delta' });
+    const same = await poll(first.cursor);
+    expect(same).toEqual({ ...first, state: 'delta' });
+    expect(refreshDocsList(same)).toBe(false);
 
-    const { native } = await bindTasksDomain(path);
     native.exec('BEGIN IMMEDIATE');
     try {
       const busy = await GET(event('project=alpha&changes=1&cursor=' + first.cursor));

@@ -473,11 +473,15 @@ export async function readDocChanges(
     }
     for (const doc of heads.values()) {
       if (doc.status === 'superseded') continue;
-      const key = doc.docUid ?? 'legacy:' + doc.slug;
-      const old = prior.get(key);
-      prior.delete(key);
+      // A poll can land between registration and identity creation. Prefer the UID
+      // across renames, then match by slug when either snapshot lacks a UID.
+      const legacyKey = 'legacy:' + doc.slug;
+      const key = doc.docUid ?? previous.heads.get(doc.slug)?.docUid ?? legacyKey;
+      const old = prior.get(key) ?? prior.get(legacyKey);
+      if (old) prior.delete(old.docUid ?? legacyKey);
       if (
         old &&
+        doc.docUid === old.docUid &&
         doc.slug === old.slug &&
         doc.sha256 === old.sha256 &&
         doc.versionUid === old.versionUid &&
@@ -496,8 +500,11 @@ export async function readDocChanges(
         sha256: doc.sha256,
       });
     }
-    for (const old of prior.values())
-      changes.push({ kind: 'removed', slug: old.slug, docUid: old.docUid });
+    for (const old of prior.values()) {
+      const current = heads.get(old.slug);
+      if (!current || current.status === 'superseded')
+        changes.push({ kind: 'removed', slug: old.slug, docUid: old.docUid });
+    }
   }
   const next = cursor && !changes.length ? cursor : randomUUID();
   remember(next, root, project, heads);
