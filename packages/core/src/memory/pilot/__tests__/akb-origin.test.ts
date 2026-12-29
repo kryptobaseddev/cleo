@@ -601,6 +601,135 @@ describe('in a fresh process', () => {
       states: ['not current', 'direct predecessor'],
     });
   }, 120_000);
+
+  it('tells an older file from the store after the setting went to sqlite and back, and with sqlite nobody looks at it', async () => {
+    // Every file and database that is named to Node counts, whoever asks for it.
+    const SWITCHED = `
+      import { createRequire, syncBuiltinESMExports } from 'node:module';
+      import { readMemoryBackendSetting } from '../../../config.ts';
+      import { loadAkbEngine } from '../akb-engine.ts';
+      import { exportMemoryToAkb } from '../akb-export.ts';
+      import { memoryFileState, readMemoryOrigin } from '../akb-proof.ts';
+      import { openCurrentMemoryExport } from '../akb-read.ts';
+      import { exportMemoryTables } from '../export.ts';
+      const load = createRequire(import.meta.url);
+      const [fs, sqlite] = [load('node:fs'), load('node:sqlite')];
+      const { writeFileSync } = fs;
+      const [, , out, given] = process.argv;
+      const { projectRoot, ...options } = JSON.parse(given);
+      const { file, storePath, scope } = options;
+      const looked = new Set();
+      const note = (args) => {
+        for (const arg of args.slice(0, 2)) {
+          if (typeof arg !== 'string' && !(arg instanceof URL)) continue;
+          if (String(arg).includes('akb-pilot')) looked.add(String(arg).split(/[\\\\/]/).at(-1));
+        }
+      };
+      const watch = {
+        apply: (real, self, args) => (note(args), Reflect.apply(real, self, args)),
+        construct: (real, args, as) => (note(args), Reflect.construct(real, args, as)),
+      };
+      for (const from of [fs, fs.promises]) {
+        for (const [name, real] of Object.entries(from)) {
+          if (typeof real === 'function' && /^[a-z]/.test(name)) from[name] = new Proxy(real, watch);
+        }
+      }
+      sqlite.DatabaseSync = new Proxy(sqlite.DatabaseSync, watch);
+      syncBuiltinESMExports();
+
+      const { backend } = await readMemoryBackendSetting(projectRoot);
+      const attempt = async (ask) => {
+        try {
+          return await ask();
+        } catch (error) {
+          return error.codeName ?? error.message;
+        }
+      };
+      const read = await attempt(async () => {
+        const caller = () => ({ audience: 'personal' });
+        await (await openCurrentMemoryExport({ ...options, backend, caller })).close();
+        return 'answers';
+      });
+      const state = await attempt(async () => {
+        const reader = await loadAkbEngine(backend).openStore(file);
+        try {
+          const origin = await readMemoryOrigin(reader);
+          return memoryFileState(origin, scope, exportMemoryTables(storePath, scope.scope));
+        } finally {
+          await reader.close();
+        }
+      });
+      // With akb this would replace the older file, which is what the next question is about.
+      const written =
+        backend === 'akb' || (await attempt(() => exportMemoryToAkb({ ...options, backend })));
+      writeFileSync(out, JSON.stringify({ backend, read, state, written, looked: [...looked] }));
+    `;
+    const script = join(root, 'switched.mjs');
+    await bundleChild(SWITCHED, script);
+
+    placeFirst();
+    const live = copyOf(store);
+    writeFileSync(
+      join(live, '..', 'project-info.json'),
+      JSON.stringify({ projectId: 'synthetic-one' }),
+    );
+    const settings = mkdtempSync(join(root, 'settings-'));
+    /** Set the provider, and ask in a process that has never seen another one. */
+    const askWith = (backend: 'akb' | 'sqlite'): unknown => {
+      writeFileSync(join(settings, 'config.json'), JSON.stringify({ brain: { backend } }));
+      const out = join(settings, 'found.json');
+      const given = {
+        projectRoot: settings,
+        storePath: live,
+        scope: PROJECT,
+        file,
+        device: DEVICE,
+      };
+      const run = spawnSync(process.execPath, [script, out, JSON.stringify(given)], {
+        encoding: 'utf8',
+        env: { ...process.env, CLEO_DIR: settings },
+        timeout: 60_000,
+      });
+      expect(run.status, run.stderr).toBe(0);
+      return JSON.parse(readFileSync(out, 'utf8'));
+    };
+    const looked = expect.arrayContaining(['project.akb']);
+    const stamps = () =>
+      readdirSync(pilot).map((name) => {
+        const { ino, mtimeNs, ctimeNs } = statSync(join(pilot, name), { bigint: true });
+        return [name, ino, mtimeNs, ctimeNs];
+      });
+
+    expect(askWith('akb')).toEqual({
+      backend: 'akb',
+      read: 'answers',
+      state: 'current',
+      written: true,
+      looked,
+    });
+
+    const before = { files: contents(), stamps: stamps() };
+    const off = 'The AKB memory pilot is off: brain.backend is sqlite.';
+    const refused = { backend: 'sqlite', read: off, state: off, written: off, looked: [] };
+    expect(askWith('sqlite')).toEqual(refused);
+    const db = new DatabaseSync(live);
+    try {
+      db.exec(`INSERT INTO brain_observations (id, type, title, narrative, created_at)
+        VALUES ('O-newer', 'discovery', 'Newer', 'a newer note', '2026-03-01 00:00:00')`);
+    } finally {
+      db.close();
+    }
+    expect(askWith('sqlite')).toEqual(refused);
+    expect({ files: contents(), stamps: stamps() }).toEqual(before);
+
+    expect(askWith('akb')).toEqual({
+      backend: 'akb',
+      read: 'E_MEMORY_EXPORT_WITHHELD',
+      state: 'not current',
+      written: true,
+      looked,
+    });
+  }, 180_000);
 });
 
 it('tells a copy of a store without its log from the store', async () => {

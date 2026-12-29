@@ -167,7 +167,7 @@ function applyChange(store, { later, withdraw }) {
   const db = new DatabaseSync(store, { enableForeignKeyConstraints: false });
   let changes;
   if (withdraw) {
-    const update = db.prepare('UPDATE brain_decisions SET peer_id = ? WHERE id = ?');
+    const update = db.prepare('UPDATE main.brain_decisions SET peer_id = ? WHERE id = ?');
     ({ changes } = update.run(inputs.peer, withdraw));
   } else {
     db.prepare('ATTACH ? AS later').run(later);
