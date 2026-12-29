@@ -4,6 +4,7 @@
  *
  * @task T14775
  */
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,5 +73,17 @@ describe('composeSpawnForTask and --local-only (T14775 AC3)', () => {
       'LOCAL-ONLY SPAWN (reason: offline demo laptop, nothing to push)',
     );
     expect(payload.prompt).not.toContain('PUBLISH YOUR WORK');
+  });
+
+  it('T15353 AC5: a worker without a worktree gets the local text only when there is no remote', async () => {
+    execFileSync('git', ['init', '-q', root]);
+    const local = (await composeSpawnForTask('T9321', root)).prompt;
+    expect(local).toContain('Local-only work (no push, no PR)');
+    expect(local).not.toContain('push it, and open a PR whose body');
+
+    execFileSync('git', ['-C', root, 'remote', 'add', 'origin', 'https://example.invalid/r.git']);
+    expect((await composeSpawnForTask('T9321', root)).prompt).toContain(
+      'push it, and open a PR whose body',
+    );
   });
 });
