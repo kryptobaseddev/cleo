@@ -183,9 +183,7 @@ export async function loadTasks(projectRoot?: string): Promise<Task[]> {
  * @returns The worker records, and every dead lead record the reap found,
  *   removed or kept (T14513), so a cleanup is never silent.
  */
-async function loadWorkerRecords(
-  root: string,
-): Promise<{
+async function loadWorkerRecords(root: string): Promise<{
   workers: Array<WorkerRecord | OrchestrateSessionWorker>;
   reapedLeads: ReapedLead[];
 }> {
