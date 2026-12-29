@@ -714,6 +714,111 @@ describe('modernize plan → apply → rollback (fixture tree)', () => {
     if (!edit.ok) expect(edit.error.code).toBe('E_INVALID_STATUS');
   });
 
+  it.each([
+    'rename',
+    'keep',
+  ])('binds an identical %s survivor before supersession and keeps both names on rollback', async (disposition) => {
+    const { readDocLineage } = await import('../../lineage.js');
+    const { resolveDocRef } = await import('../../slug-rename.js');
+    const path = 'specs/T832-gate-integrity-spec.md';
+    const old = 't832-gate-integrity-spec';
+    const slug = 'gate-integrity-spec';
+    const previous = 'misc/random-thoughts.md';
+    const body = original.get(path) ?? '';
+    const store = createAttachmentStore();
+    const attachment = await store.put(
+      body,
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: Buffer.byteLength(body) },
+      'task',
+      'T832',
+      'test',
+      projectRoot,
+      { slug: old, type: 'spec' },
+    );
+    const before = await resolveDocRef(projectRoot, old);
+    expect(before?.headVersionUid).toBeTruthy();
+    const plan = await planDocsModernize({
+      root: docsRoot,
+      projectRoot,
+      decide: { connection: null },
+      overrides: {
+        [previous]: { disposition: 'delete', target: slug, reason: 'reviewed replacement' },
+      },
+    });
+    const rows = plan.rows
+      .filter((row) => row.path === path || row.path === previous)
+      .map((row) =>
+        row.path === path && disposition === 'keep'
+          ? { ...row, disposition: 'keep' as const, target: path }
+          : row,
+      );
+    const receipt = await applyDocsModernize({
+      plan: { ...plan, rows, linkFixes: [] },
+      projectRoot,
+      allowDirty: true,
+    });
+    expect(receipt.ops).toContainEqual(
+      expect.objectContaining({
+        op: 'reslug',
+        slug: old,
+        target: slug,
+        attachmentId: attachment.id,
+        state: 'done',
+      }),
+    );
+    for (const key of [old, slug]) {
+      expect(await resolveDocRef(projectRoot, key)).toMatchObject({
+        slug,
+        docUid: before?.docUid,
+        headVersionUid: before?.headVersionUid,
+        sha256: sha(body),
+      });
+    }
+    const edge = receipt.ops.find((op) => op.op === 'supersede');
+    expect(edge?.target).toBe(slug);
+    expect(await readDocLineage(projectRoot, edge?.slug ?? '')).toMatchObject({
+      lifecycleStatus: 'superseded',
+      supersededBy: slug,
+    });
+    await rollbackDocsModernize(projectRoot, receipt.runId);
+    expect(await resolveDocRef(projectRoot, slug)).toMatchObject({
+      slug: old,
+      docUid: before?.docUid,
+    });
+    expect(readFileSync(join(docsRoot, path), 'utf8')).toBe(body);
+  });
+
+  it('refuses to rename an unrelated owner’s document based on byte equality alone', async () => {
+    const path = 'specs/T832-gate-integrity-spec.md';
+    const body = original.get(path) ?? '';
+    const store = createAttachmentStore();
+    await store.put(
+      body,
+      { kind: 'blob', mime: 'text/markdown', storageKey: '', size: body.length },
+      'task',
+      'T999',
+      'test',
+      projectRoot,
+      { slug: 'independent-copy', type: 'spec' },
+    );
+    const plan = await planDocsModernize({
+      root: docsRoot,
+      projectRoot,
+      decide: { connection: null },
+    });
+    await expect(
+      applyDocsModernize({
+        plan: { ...plan, rows: plan.rows.filter((row) => row.path === path), linkFixes: [] },
+        projectRoot,
+        allowDirty: true,
+      }),
+    ).rejects.toThrow(/owned live document/);
+    expect((await store.findBySlug('independent-copy', projectRoot))?.slug).toBe(
+      'independent-copy',
+    );
+    expect(readFileSync(join(docsRoot, path), 'utf8')).toBe(body);
+  });
+
   it('skips a torn last journal line and refuses to revert a doc another writer updated', async () => {
     const store = createAttachmentStore();
     const storedBody =

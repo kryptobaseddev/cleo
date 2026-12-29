@@ -41,7 +41,7 @@ import { writeFileAtomic } from '../../tools/fs.js';
 import { assembleAdrSlug, findHighestAdrNumber } from '../adr-allocator.js';
 import { docNameViolation } from '../doc-name-rule.js';
 import { IMPORT_OWNER_TYPE, IMPORT_PROJECT_OWNER_ID } from '../import/attachment-store-accessor.js';
-import { journalPath, modernizeReceiptPath, StepJournal } from './apply.js';
+import { journalPath, MODERNIZE_ACTOR, modernizeReceiptPath, StepJournal } from './apply.js';
 import { DocsModernizeUnsafeError } from './guard.js';
 import { judgeDocKind, resolveModernizeJudgeSettings } from './judge.js';
 import { ownerIdsFromPath } from './plan.js';
@@ -49,9 +49,6 @@ import { classifyDocByRules, MODERNIZE_CLASSIFY_FLOOR, stableSlugFor } from './r
 
 /** System One asks per store run; past it the rule acts and the row says so. */
 export const MODERNIZE_STORE_JUDGE_LIMIT = 200;
-
-/** Actor recorded on adopted docs and task refs. */
-const ACTOR = 'cleo docs modernize';
 
 /** Options for {@link planDocsStoreModernize}. */
 export interface PlanDocsStoreModernizeOptions {
@@ -356,7 +353,7 @@ export async function applyDocsStoreModernize(
     });
   };
   await save();
-  const { renameDocSlug, setDocKind, getDocKind } = await import('../slug-rename.js');
+  const { setDocKind, getDocKind } = await import('../slug-rename.js');
   const store = createAttachmentStore();
   const { rebuildDocsWikilinks } = await import('../wikilinks.js');
   let edgeCount = 0;
@@ -372,25 +369,13 @@ export async function applyDocsStoreModernize(
         journal.done(i);
       }
       if (row.slug && row.newSlug && row.newSlug !== row.slug) {
-        const i = journal.begin({
-          op: 'reslug',
-          attachmentId: row.attachmentId,
-          slug: row.slug,
-          target: row.newSlug,
-        });
-        await renameDocSlug(projectRoot, {
-          oldSlug: row.slug,
-          newSlug: row.newSlug,
-          reason: 'modernize',
-          authorAgentId: ACTOR,
-        });
-        journal.done(i);
+        await journal.reslug(projectRoot, row.attachmentId, row.slug, row.newSlug);
       }
       for (const task of row.ownerTasks) {
         const refs = await store.listRefs(row.attachmentId, projectRoot);
         if (refs.some((r) => r.ownerType === IMPORT_OWNER_TYPE && r.ownerId === task)) continue;
         const i = journal.begin({ op: 'link-task', attachmentId: row.attachmentId, ownerId: task });
-        await store.ref(row.attachmentId, IMPORT_OWNER_TYPE, task, ACTOR, projectRoot);
+        await store.ref(row.attachmentId, IMPORT_OWNER_TYPE, task, MODERNIZE_ACTOR, projectRoot);
         journal.done(i);
       }
     }
@@ -474,12 +459,19 @@ export async function reverseStoreOp(
       const store = createAttachmentStore();
       // A pending rename that never happened has nothing to undo.
       const renamed = op.target ? await store.findBySlug(op.target, projectRoot) : null;
-      if (op.slug && op.target && renamed) {
+      if (op.slug && op.target && renamed && renamed.slug !== op.slug) {
+        if (renamed.slug !== op.target || renamed.metadata.id !== op.attachmentId) {
+          // @sync-invariant none:local-only rollback must not move a later writer's document
+          throw new DocsModernizeUnsafeError(
+            `The document at ${op.target} changed after the rename.`,
+          );
+        }
         await renameDocSlug(projectRoot, {
           oldSlug: op.target,
           newSlug: op.slug,
+          expectedAttachmentId: renamed.metadata.id,
           reason: 'modernize-rollback',
-          authorAgentId: ACTOR,
+          authorAgentId: MODERNIZE_ACTOR,
         });
       }
       return true;
