@@ -1,6 +1,6 @@
 # T16445: the full macOS suite, on main once a night. Pull requests run only
-# their Mac-specific tests on macOS. Release preparation starts this workflow
-# when its last finished run is red or older than 24 hours.
+# their Mac-specific tests on macOS. A stable release waits for a green
+# run of the last 24 hours and starts one when there is none (T16450).
 # T13187: let an active run finish even if another run is requested.
 #
 # ci.yml handles macOS for merge groups and labelled pull requests.

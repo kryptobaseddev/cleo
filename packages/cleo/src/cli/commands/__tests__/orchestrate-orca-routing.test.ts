@@ -372,10 +372,10 @@ describe('Orca AC1 routing across product worker entry points', () => {
     expect(record?.mailbox).toBe('fixture-app-t001');
     expect(record?.execution?.launch.prompt).toContain('claim exactly `fixture-app-t001`');
     expect(record?.execution?.launch.prompt).toContain('cleo orchestrate worker-exit --report');
-    expect(record?.execution?.launch.prompt).toContain(
-      tier === 0
-        ? '**Report to your lead:** `mbx_send` to `fixture-lead`'
-        : "Your lead's mailbox: `fixture-lead`",
+    expect(record?.execution?.launch.prompt).toContain("Your lead's mailbox: `fixture-lead`");
+    // T16372: CLEO passes the stored result on, so the worker is not asked to mail it as well.
+    expect(record?.execution?.launch.prompt).not.toMatch(
+      /Report to your lead|Native workers send reports/,
     );
     // T16351: the text Orca hands over names the route for questions, and keeps the report bridge.
     expect(record?.execution?.launch.prompt).toContain(
@@ -411,7 +411,7 @@ describe('Orca AC1 routing across product worker entry points', () => {
       fixtureRunner.mock.invocationCallOrder[fixtureRunner.mock.calls.indexOf(start!)];
     expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(startOrder ?? 0);
     expect(readFileSync(join(worktree, '.codex', 'config.toml'), 'utf8')).toContain(
-      '[mcp_servers.playwright]\nenabled = false',
+      '[mcp_servers.playwright]\ncommand = "false"\nenabled = false',
     );
   });
 

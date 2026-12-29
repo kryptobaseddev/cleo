@@ -1429,12 +1429,31 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     if (!/^T\d+$/.test(taskId)) throw new Error('Canonical task creation returned no exact ID.');
     if (runCli('task-read', ['show', taskId, '--field', '/data/task/title']).trim() !== title)
       throw new Error('Fresh CLI task readback differs.');
-    runCli('web-start', ['web', 'start', '--host', '127.0.0.1', '--port', String(port)]);
+    // Studio answers a signed-in browser only (T16144): use the login URL like one.
+    const loginUrl = runCli('web-start', [
+      'web',
+      'start',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--field',
+      '/data/loginUrl',
+    ]).trim();
+    const login = await fetch(loginUrl, { signal: AbortSignal.timeout(15_000) });
+    const cookie = login.headers.get('set-cookie')?.split(';')[0];
+    if (login.status !== 200 || !cookie) throw new Error(`Studio login returned ${login.status}`);
+    const locked = await fetch(`http://127.0.0.1:${port}/api/tasks`, {
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (locked.status !== 401)
+      throw new Error(`Studio answered ${locked.status} to a request without a login`);
     for (const [label, path] of [
       ['health', '/api/health'],
       ['tasks', '/api/tasks'],
     ]) {
       const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+        headers: { cookie },
         signal: AbortSignal.timeout(15_000),
       });
       const bytes = Buffer.from(await response.arrayBuffer());

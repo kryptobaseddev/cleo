@@ -46,6 +46,9 @@ import {
   WS_PTY_PATH,
 } from '../ws-pty.js';
 
+/** The gateway token of these tests (T16144). */
+const TOKEN = 'test-token';
+
 /** A no-op fake handler — the WS path never touches the unary handler. */
 function fakeHandler(): GatewayHandler {
   return {
@@ -97,7 +100,10 @@ interface WsClient {
 }
 
 /** Open a WS upgrade against the endpoint, returning the connected client once handshaken. */
-function openWsClient(port: number, headers: Record<string, string> = {}): Promise<WsClient> {
+function openWsClient(
+  port: number,
+  headers: Record<string, string> = { Authorization: `Bearer ${TOKEN}` },
+): Promise<WsClient> {
   return new Promise((resolve, reject) => {
     const socket = connect({ host: '127.0.0.1', port });
     const received: string[] = [];
@@ -364,7 +370,7 @@ describe('T11922 in-process WS-PTY round-trip (AC1/AC2/AC3)', () => {
 
   it('upgrades on the existing listener and echoes a PTY round-trip (AC1+AC2)', async () => {
     const stub = installEchoPtyStub();
-    const server = await startHttpServer(fakeHandler(), { port: 0, wsPty: {} });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN, wsPty: {} });
     closers.push(() => server.close());
 
     const client = await openWsClient(server.port);
@@ -383,7 +389,11 @@ describe('T11922 in-process WS-PTY round-trip (AC1/AC2/AC3)', () => {
 
   it('rejects an upgrade with a 401 when the token is wrong (AC4 — before PTY spawn)', async () => {
     installEchoPtyStub();
-    const server = await startHttpServer(fakeHandler(), { port: 0, wsPty: { token: 'right' } });
+    const server = await startHttpServer(fakeHandler(), {
+      port: 0,
+      token: TOKEN,
+      wsPty: { token: 'right' },
+    });
     closers.push(() => server.close());
 
     await expect(openWsClient(server.port, { Authorization: 'Bearer wrong' })).rejects.toThrow(
@@ -397,7 +407,7 @@ describe('T11922 in-process WS-PTY round-trip (AC1/AC2/AC3)', () => {
     __setWsPtyTestHooks({
       importer: () => Promise.reject(new Error('Cannot find module node-pty')),
     });
-    const server = await startHttpServer(fakeHandler(), { port: 0, wsPty: {} });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN, wsPty: {} });
     closers.push(() => server.close());
 
     const client = await openWsClient(server.port);
@@ -408,7 +418,7 @@ describe('T11922 in-process WS-PTY round-trip (AC1/AC2/AC3)', () => {
 
   it('tears every live session down on server close (AC3 — leak-free)', async () => {
     installEchoPtyStub();
-    const server = await startHttpServer(fakeHandler(), { port: 0, wsPty: {} });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN, wsPty: {} });
 
     const c1 = await openWsClient(server.port);
     const c2 = await openWsClient(server.port);
@@ -427,7 +437,7 @@ describe('T11922 in-process WS-PTY round-trip (AC1/AC2/AC3)', () => {
 
   it('de-registers a session on client disconnect (AC3 — no leak on abort)', async () => {
     installEchoPtyStub();
-    const server = await startHttpServer(fakeHandler(), { port: 0, wsPty: {} });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN, wsPty: {} });
     closers.push(() => server.close());
 
     const client = await openWsClient(server.port);

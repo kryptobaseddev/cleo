@@ -2372,7 +2372,6 @@ const diffCommand = defineCommand({
     after: {
       type: 'string',
       description: 'Git SHA or ref for the "after" snapshot (default: HEAD)',
-      default: 'HEAD',
     },
     path: { type: 'string', description: 'Repository directory to analyze (default: cwd)' },
     json: { type: 'boolean', description: 'Output result as JSON (LAFS envelope format)' },
@@ -2386,9 +2385,12 @@ const diffCommand = defineCommand({
     const startTime = Date.now();
     const repoPath = args.path ? path.resolve(args.path as string) : getProjectRoot();
     const projectIdOverride = args['project-id'] as string | undefined;
-    const beforeRef = (args.before as string | undefined) ?? 'HEAD~1';
-    const afterRef = (args.after as string | undefined) ?? 'HEAD';
-    humanInfo(`[nexus] Diffing relations: ${beforeRef}..${afterRef} in ${repoPath}`);
+    // Core sets the defaults: it refuses only a ref that the user gave (T16144).
+    const beforeRef = args.before as string | undefined;
+    const afterRef = args.after as string | undefined;
+    humanInfo(
+      `[nexus] Diffing relations: ${beforeRef ?? 'HEAD~1'}..${afterRef ?? 'HEAD'} in ${repoPath}`,
+    );
     const response = await dispatchRaw('query', 'nexus', 'diff', {
       repoPath,
       beforeRef,
