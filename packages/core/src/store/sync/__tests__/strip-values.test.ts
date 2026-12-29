@@ -66,4 +66,28 @@ describe('the registry strip rule', () => {
     expect(localizedValue(rules, atoms(shared(two), other), mine)).toBe(atoms(two, other));
     expect(localizedValue(rules, atoms(other), null)).toBe(atoms(other));
   });
+
+  it('stores the other text as it was received', () => {
+    const one = { path: '/Users/me/a', resolvedPath: '/Users/me/a' };
+    const mine = JSON.stringify({ n: 2.1, evidence: { g: { atoms: [one, { k: 1 }] } } });
+    // Nothing of this device in it.
+    for (const text of ['{ "n": 2.10,  "x": "\\u00e9\\/" }', '{"a":1,"a":2.0}', '[1.0, 1e2]']) {
+      expect(localizedValue(rules, text, mine)).toBe(text);
+    }
+    // Its own path comes back, around numbers and spaces that stay.
+    const got = (atom: string): string =>
+      `{ "n": 2.10, "evidence": {"g": {"atoms": [ {"k": 1.0}, ${atom} ]}}, "x": 1e2 }`;
+    expect(localizedValue(rules, got('{ "path": "a" }'), mine)).toBe(
+      got('{ "path": "/Users/me/a" ,"resolvedPath":"/Users/me/a"}'),
+    );
+    expect(localizedValue(rules, got('{"path":"a"}'), mine)).toBe(got(JSON.stringify(one)));
+    const notes = stripRulesOf('project', 'tasks_audit_log')?.get('details_json');
+    expect(
+      localizedValue(
+        notes,
+        '{"v": 2.10, "~/b": {"n": 1.0, "p": "~/a"}}',
+        '{"v":3,"/Users/me/b":{"n":1,"p":"/Users/me/a"}}',
+      ),
+    ).toBe('{"v": 2.10, "/Users/me/b": {"n": 1.0, "p": "/Users/me/a"}}');
+  });
 });
