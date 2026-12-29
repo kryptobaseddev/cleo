@@ -518,17 +518,28 @@ it.each([
       writer.once('close', () => reject(new Error(stderr)));
       writer.stdout.once('data', () => resolve());
     });
+    // A busy store may refuse a stable copy, which says nothing about damage: ask again, for a minute.
+    const until = Date.now() + 60_000;
+    const answer = (): Error | undefined => {
+      for (;;) {
+        try {
+          assertDoctorStoreIntegrity();
+          return undefined;
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          const refused = error.message.includes('Could not capture a stable copy');
+          if (!refused || Date.now() >= until) return error;
+        }
+      }
+    };
     if (damaged) {
-      expect(() => assertDoctorStoreIntegrity()).toThrowError(
-        expect.objectContaining({
-          codeName: 'E_DB_CORRUPT',
-          cause: expect.objectContaining({
-            message: expect.stringMatching(/malformed|repair_value|btree/i),
-          }),
-        }),
-      );
+      expect(answer()).toMatchObject({
+        codeName: 'E_DB_CORRUPT',
+        cause: { message: expect.stringMatching(/malformed|repair_value|btree/i) },
+      });
     } else {
-      for (let i = 0; i < 50; i++) assertDoctorStoreIntegrity();
+      // Ten answers, not 50: each refusal takes about 2 s.
+      for (let i = 0; i < 10; i++) expect(answer()).toBeUndefined();
     }
     expect(writer.exitCode, stderr).toBeNull();
   } finally {

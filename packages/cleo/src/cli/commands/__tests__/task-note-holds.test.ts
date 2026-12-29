@@ -503,6 +503,30 @@ async function mcp(tool: string, params: Record<string, unknown>) {
   return JSON.parse((await callTool(gateway, tool, params)).content[0]!.text).data;
 }
 
+it('T16435 CLI and MCP reach a dated hold behind fifty ordinary handoffs in one read', async () => {
+  const at = '2026-12-26T00:00:00.000Z';
+  for (let i = 0; i <= 50; i++) {
+    const id = 'ses_20261226000000_' + String(i).padStart(6, '0');
+    await env.accessor.upsertSingleSession({
+      id,
+      name: id,
+      scope: { type: 'global' },
+      status: 'ended',
+      startedAt: at,
+      endedAt: at,
+      taskWork: { taskId: null, setAt: null },
+      handoffJson: JSON.stringify({ note: i ? 'Routine update' : STOP }),
+    });
+  }
+  const page = await cli(sessionCommand, 'board', '--lead', '--cursor', 'holds.first');
+  expect(page).toEqual({
+    holds: [{ sessionId: 'ses_20261226000000_000000', endedAt: at, note: STOP }],
+    nextCursor: null,
+    authority: 'evidence-only',
+  });
+  expect(await mcp('cleo_session_board', { lead: true, cursor: 'holds.first' })).toEqual(page);
+});
+
 /** Every view of the lead, those only a flag or MCP gives included. */
 const views: Record<string, () => Promise<unknown>> = {
   ...surfaces,

@@ -65,6 +65,13 @@ describe('readDocCovers', () => {
 });
 
 describe('scanDocsRot', () => {
+  it('never gives git an option in place of the range (T16144)', () => {
+    write('target.txt', 'keep');
+    const changed = `--output=${join(root, 'target.txt')}`;
+    expect(() => scanDocsRot({ projectRoot: root, changed })).toThrow(/git diff failed/);
+    expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('keep');
+  });
+
   it('AC1: flags the doc whose covered code a merged change touched', () => {
     const base = git(['rev-parse', 'HEAD']);
     write('src/release/cut.ts', 'export const a = 2;\n');

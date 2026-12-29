@@ -51,7 +51,10 @@ describe('spawn providers apply the worker MCP profile (T15065)', () => {
       join(root, '.claude.json'),
       JSON.stringify({ mcpServers: { mbx: { type: 'stdio', command: mbxBin, args: ['mcp'] } } }),
     );
-    writeFileSync(join(root, 'config.toml'), '[mcp_servers.mbx]\n[mcp_servers.playwright]\n');
+    writeFileSync(
+      join(root, 'config.toml'),
+      '[mcp_servers.mbx]\ncommand = "agentmbx"\n[mcp_servers.playwright]\ncommand = "npx"\n',
+    );
   });
 
   afterEach(() => rmSync(root, { recursive: true, force: true }));
