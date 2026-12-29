@@ -470,6 +470,22 @@ export const EXEMPT = {
         'rows kept aside (local-only): put when not written whole, dropped when they are (T16536)',
     },
   },
+  'packages/core/src/store/sync/readable-resend.ts': {
+    _sync_txn: {
+      count: 2,
+      reason: `${SEALER}; a refused change is sent again as a new sealed transaction, which takes over its frame (T16559)`,
+    },
+    _sync_op: { count: 1, reason: `${SEALER}; the corrected ops of such a transaction (T16559)` },
+    _sync_row_undo: {
+      count: 1,
+      reason: 'row undo (local-only): it moves with the op that is sent again (T16559)',
+    },
+    _sync_readable_outbox: {
+      count: 2,
+      reason:
+        'upload outbox (local-only): a text signed again under its number, and a refused change under a new one (T16559)',
+    },
+  },
   'packages/core/src/store/sync/readable-stream.ts': {
     _sync_readable_store: {
       count: 1,

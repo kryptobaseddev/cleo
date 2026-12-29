@@ -87,22 +87,25 @@ export const SEGMENT_PLAINTEXT_BUDGET = 512 * 1024;
 /** The server's cap on transactions per segment (`MAX_TXNS_PER_SEGMENT`). */
 const MAX_TXNS_PER_SEGMENT = 10_000;
 
+/** What {@link ledgerTxnOf} reads of a `_sync_txn` row. */
+export type SealedTxnRow = {
+  txn: string;
+  hlc: string;
+  scope: string;
+  via: string;
+  kind: string;
+  actor: string | null;
+  retire_json: string | null;
+};
+
 /**
  * A sealed local transaction as the wire carries it, before
  * {@link BuildSegmentOptions.signTxn} signs it. Values that never leave the
  * device stay in `_sync_op` only (T16407).
  */
-function ledgerTxnOf(
+export function ledgerTxnOf(
   db: DatabaseSync,
-  row: {
-    txn: string;
-    hlc: string;
-    scope: string;
-    via: string;
-    kind: string;
-    actor: string | null;
-    retire_json: string | null;
-  },
+  row: SealedTxnRow,
   project: string | null,
 ): LedgerTxn {
   let actor: LedgerActor | null = null;
@@ -242,15 +245,7 @@ export function buildSegment(db: DatabaseSync, o: BuildSegmentOptions): Persiste
         `SELECT txn, hlc, scope, via, kind, actor, retire_json FROM _sync_txn
           WHERE state = 'sealed' AND replica = ? ORDER BY local_seq LIMIT ?`,
       )
-      .all(o.replica, MAX_TXNS_PER_SEGMENT) as Array<{
-      txn: string;
-      hlc: string;
-      scope: string;
-      via: string;
-      kind: string;
-      actor: string | null;
-      retire_json: string | null;
-    }>;
+      .all(o.replica, MAX_TXNS_PER_SEGMENT) as SealedTxnRow[];
     const txns: LedgerTxn[] = [];
     let bytes = 0;
     for (const r of rows) {

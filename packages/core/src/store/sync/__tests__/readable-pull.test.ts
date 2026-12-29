@@ -12,7 +12,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
-import type { LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { type LedgerOp, LedgerTxn, type LedgerWireValue } from '@cleocode/contracts/ledger';
 import type {
   PulledConflict,
   PulledRow,
@@ -21,6 +21,7 @@ import type {
   TxnOutcome,
 } from '@cleocode/contracts/readable-sync';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { generateEd25519 } from '../../../cloud/crypto.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -47,6 +48,7 @@ import {
   recordOutcome,
   stagePulledPage,
 } from '../readable-pull.js';
+import { type SendAgainOptions, sendRefusedAgain, signAgain } from '../readable-resend.js';
 import {
   checkReadableStore,
   joinReadableStreams,
@@ -58,6 +60,7 @@ import { activeReplica } from '../replica.js';
 import { sealPending } from '../sealer.js';
 import { undoBudget } from '../sequencing.js';
 import { sharedOp, stripRulesOf } from '../strip-values.js';
+import { signTxn, verifyTxnSignature } from '../txn-signing.js';
 
 const STREAM = 'project:p1';
 const EPOCH = 'e1';
@@ -228,6 +231,31 @@ class Server {
       if (o.answerLost !== true) {
         expect(recordOutcome(db, { stream: STREAM, replicaId }, answer)).toBe('stored');
       }
+    }
+  }
+
+  /** Decide the signed texts that wait in the outbox, as a push would bring them. */
+  take(db: DatabaseSync): void {
+    const replicaId = replicaOf(db);
+    const own = this.outcomes.get(replicaId) ?? [];
+    const waiting = db
+      .prepare(
+        `SELECT replica_seq AS replicaSeq, body FROM _sync_readable_outbox
+          WHERE replica_id = ? AND outcome IS NULL ORDER BY replica_seq`,
+      )
+      .all(replicaId) as Array<{ replicaSeq: number; body: string }>;
+    for (const { replicaSeq, body } of waiting) {
+      expect(replicaSeq).toBe(own.length);
+      const { ops } = LedgerTxn.parse(JSON.parse(body));
+      this.seq += 1;
+      for (const op of ops) this.decide(db, op);
+      const outcome: TxnOutcome = {
+        status: 'applied',
+        ops: ops.map(() => ({ result: 'applied' })),
+      };
+      const answer = { replicaSeq, seq: this.seq, bodyHash: sha256(body), outcome };
+      own.push(answer);
+      expect(recordOutcome(db, { stream: STREAM, replicaId }, answer)).toBe('stored');
     }
   }
 
@@ -662,6 +690,181 @@ describe('an unsent change', () => {
     pull(a, server);
     expect(mine()).toEqual({ id: 'T2', title: 'mine' });
     expect(unsettled(a)).toBe(0);
+  });
+});
+
+describe('a refused change', () => {
+  const keys = generateEd25519();
+  const sign = (stream: string, txn: LedgerTxn): LedgerTxn => signTxn(keys, stream, txn);
+  const titled =
+    (title: string) =>
+    (op: LedgerOp): LedgerOp => ({ ...op, a: { ...op.a, title } });
+  const again = (db: DatabaseSync, txn: string, o: Partial<SendAgainOptions> = {}) =>
+    sendRefusedAgain(db, {
+      ...{ scope: 'project', stream: STREAM, txn, project: 'p1', sign, nowMs: ++clock },
+      correct: titled('corrected'),
+      ...o,
+    });
+  const frameOf = (db: DatabaseSync, txn: string): unknown =>
+    db.prepare('SELECT frame FROM _sync_txn WHERE txn = ?').get(txn)?.frame;
+  const waitingText = (db: DatabaseSync) =>
+    db
+      .prepare(
+        'SELECT body, body_hashes AS hashes FROM _sync_readable_outbox WHERE outcome IS NULL',
+      )
+      .get() as { body: string; hashes: string } | undefined;
+
+  /** Device A whose last change was refused, and a pull has settled that. */
+  async function refused(sql: string) {
+    const server = new Server();
+    const a = await device('a');
+    write(a, addTask('T1'));
+    server.push(a);
+    pull(a, server);
+    write(a, sql);
+    server.push(a, { refuse: 'malformed' });
+    const [txn = ''] = pull(a, server).refused;
+    expect(task(a, 'T1')?.title).toBe('title T1');
+    return { a, server, txn };
+  }
+
+  it('goes out again under a new id and number, and takes the undo and the frame along', async () => {
+    const { a, server, txn } = await refused(setTask('T1', "title = 'refused'"));
+    const frame = frameOf(a, txn);
+    const correct = vi.fn(titled('corrected'));
+    const sent = again(a, txn, { correct });
+    expect(correct.mock.calls.map(([op, ...why]) => [op.u, ...why])).toEqual([
+      ['uid-T1', 'refused by the server: malformed'],
+    ]);
+    expect(sent.replicaSeq).toBe(2);
+    expect(sent.txn).not.toBe(txn);
+    expect(frame).not.toBeNull();
+    expect([frameOf(a, txn), frameOf(a, sent.txn)]).toEqual([null, frame]);
+    expect(listHeldOps(a).map((h) => [h.txn, h.idx, h.uid])).toEqual([[sent.txn, 0, 'uid-T1']]);
+    const text = LedgerTxn.parse(JSON.parse(waitingText(a)?.body ?? ''));
+    expect(text.txn).toBe(sent.txn);
+    expect(verifyTxnSignature(keys.publicKey, STREAM, text)).toBe(true);
+    const before = everything(a);
+    expect(() => again(a, txn)).toThrow(ReadableStepError);
+    expect(everything(a)).toBe(before);
+
+    // A pull replays the new one, and says nothing of the old one.
+    const b = await device('b');
+    pull(b, server);
+    write(b, setTask('T1', "description = 'from B'"));
+    server.push(b);
+    expect(pull(a, server)).toMatchObject({ settled: 0, refused: [], stuck: [], held: [] });
+    expect(task(a, 'T1')).toMatchObject({ title: 'corrected', description: 'from B' });
+    expect(unsettled(a)).toBe(1);
+
+    server.take(a);
+    expect(pull(a, server)).toMatchObject({ settled: 1, refused: [], stuck: [], held: [] });
+    expect([unsettled(a), listHeldOps(a)]).toEqual([0, []]);
+    const c = await device('c');
+    pull(c, server);
+    expect(task(c, 'T1')?.title).toBe('corrected');
+    expect(synced(a).tasks).toEqual(synced(c).tasks);
+  });
+
+  it('that was an insert comes back with the correction', async () => {
+    const { a, server, txn } = await refused(addTask('T2'));
+    expect(task(a, 'T2')).toBeUndefined();
+    again(a, txn);
+    server.take(a);
+    expect(pull(a, server)).toMatchObject({ settled: 1, refused: [], stuck: [] });
+    expect(task(a, 'T2')?.title).toBe('corrected');
+    expect([unsettled(a), listHeldOps(a)]).toEqual([0, []]);
+  });
+
+  it('does not bring back what the row had before a newer change of another device', async () => {
+    const { a, server, txn } = await refused(setTask('T1', "title = 'refused'"));
+    const b = await device('b');
+    pull(b, server);
+    write(b, setTask('T1', "title = 'by B'"));
+    server.push(b);
+    pull(a, server);
+    expect(task(a, 'T1')?.title).toBe('by B');
+    again(a, txn);
+    // This run has another row only, so the undo alone says what T1 was.
+    write(b, addTask('T3'));
+    server.push(b);
+    pull(a, server);
+    expect(task(a, 'T1')?.title).toBe('by B');
+  });
+
+  it('is not sent again before a pull settled it, nor as another change', async () => {
+    const { a, server, txn } = await refused(setTask('T1', "title = 'refused'"));
+    write(a, setTask('T1', "priority = 'high'"));
+    server.push(a, { refuse: 'malformed' });
+    const early = a.prepare('SELECT txn FROM _sync_txn ORDER BY local_seq DESC LIMIT 1').get();
+    const before = everything(a);
+    expect(() => again(a, String(early?.txn))).toThrow(/no pull has settled/);
+    expect(() => again(a, txn, { correct: (op) => ({ ...op, u: 'uid-T9' }) })).toThrow(
+      /another one/,
+    );
+    expect(everything(a)).toBe(before);
+  });
+
+  it('is sent again whole or not at all, wherever it stops', async () => {
+    const { a, txn } = await refused(setTask('T1', "title = 'refused'"));
+    const before = everything(a);
+    const run = StatementSync.prototype.run;
+    let stops = 0;
+    for (let at = 1; ; at++) {
+      let n = 0;
+      const spy = vi.spyOn(StatementSync.prototype, 'run').mockImplementation(function (
+        this: StatementSync,
+        ...args: Parameters<StatementSync['run']>
+      ) {
+        n += 1;
+        if (n === at) throw new Error('stopped here');
+        return run.apply(this, args);
+      });
+      let error = '';
+      try {
+        again(a, txn);
+      } catch (err) {
+        error = String(err);
+      } finally {
+        spy.mockRestore();
+      }
+      if (error === '') break;
+      stops += 1;
+      expect(error).toContain('stopped here');
+      expect(a.isTransaction).toBe(false);
+      expect(everything(a)).toBe(before);
+    }
+    expect(stops).toBeGreaterThan(5);
+    expect(waitingText(a)).toBeDefined();
+  });
+
+  it('is signed again under its number, and a late answer to the old text settles it', async () => {
+    const { a, txn } = await refused(setTask('T1', "title = 'refused'"));
+    const { txn: id, replicaSeq } = again(a, txn);
+    const at = { stream: STREAM, replicaId: replicaOf(a), replicaSeq };
+    const first = waitingText(a);
+    const edited = (change: (op: LedgerOp) => LedgerOp) => (t: LedgerTxn) => ({
+      ...t,
+      ops: t.ops.map(change),
+    });
+    const before = everything(a);
+    const other = edited((op) => ({ ...op, u: 'uid-T9' }));
+    expect(() => signAgain(a, at, other, sign)).toThrow(/another change/);
+    expect(() => signAgain(a, at, (t) => ({ ...t, txn: 'x:1' }), sign)).toThrow(/another change/);
+    expect(everything(a)).toBe(before);
+
+    signAgain(a, at, edited(titled('signed again')), sign);
+    const second = waitingText(a);
+    const text = LedgerTxn.parse(JSON.parse(second?.body ?? ''));
+    expect([text.txn, text.ops[0]?.a?.title]).toEqual([id, 'signed again']);
+    expect(verifyTxnSignature(keys.publicKey, STREAM, text)).toBe(true);
+    const hashes = [first, second].map((t) => sha256(t?.body ?? ''));
+    expect(JSON.parse(second?.hashes ?? '[]')).toEqual(hashes);
+
+    const outcome: TxnOutcome = { status: 'applied', ops: [{ result: 'applied' }] };
+    const late = { replicaSeq, seq: 9, bodyHash: hashes[0] ?? '', outcome };
+    expect(recordOutcome(a, at, late)).toBe('stored');
+    expect(() => signAgain(a, at, (t) => t, sign)).toThrow(/no text waits/);
   });
 });
 
