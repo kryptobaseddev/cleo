@@ -143,6 +143,30 @@ describe('gh#1377 — three states, not two', () => {
     expect(attempts).toBeGreaterThanOrEqual(3);
   });
 
+  it('asks for the tarball only one round after a missing version appears (T16474)', async () => {
+    let round = 1;
+    const asked = [];
+    // @ts-expect-error - minimal Response shape
+    const late = async (url) => {
+      if (String(url).includes('/-/')) {
+        asked.push(round);
+        return { ok: true, status: 200 };
+      }
+      const status = round >= 3 ? 200 : 404;
+      return { ok: status === 200, status, json: async () => ({ version: '2026.9.2' }) };
+    };
+    const results = await verifyAll(['core'], '2026.9.2', {
+      fetchImpl: late,
+      timeoutMs: 60_000,
+      intervalMs: 1,
+      sleepImpl: async () => {
+        round++;
+      },
+    });
+    expect(results[0].ok).toBe(true);
+    expect(asked, 'listed in round 3, so the first tarball request is in round 4').toEqual([4]);
+  });
+
   it('gives up with a failure — never a pass — when the budget expires', async () => {
     const results = await verifyAll(['cleo'], '2026.9.2', {
       fetchImpl: stubFetch({ metadata: 200, tarball: 404 }),
