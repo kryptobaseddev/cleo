@@ -105,7 +105,8 @@ cleo add 'Foo' --type task --acceptance "..." --field /data/task/id
 the error envelope goes to stderr. A pointer that resolves to nothing
 (`E_FIELD_NOT_FOUND`, code 4) is such a failure. The same holds for `--output`
 `id`, `count`, `table` and `silent` (§2.3), for every command. This is the one
-exception to §2.7.
+exception to §2.7. It applies from the version that contains T16627; older
+versions still print the envelope on stdout.
 
 The reason: a scalar form is made for a shell variable, and a variable must never
 hold an error as a value. On 2026-12-29 a refused `cleo add … --field` left its

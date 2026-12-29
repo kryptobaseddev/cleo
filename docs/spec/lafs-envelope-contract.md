@@ -114,7 +114,7 @@ recover.
 The CLEO CLI emits exactly one JSON envelope per invocation on stdout
 (ADR-086). With `--field` or `--output` `id`, `count`, `table` or `silent`, stdout
 carries only the value; a failure then leaves it empty and reports on stderr
-(ADR-086 §2.2). Its shape is `CliEnvelope<T>` from `packages/lafs/src/envelope.ts`:
+(ADR-086 §2.2), from the version that contains T16627. Its shape is `CliEnvelope<T>` from `packages/lafs/src/envelope.ts`:
 
 ```json
 {
