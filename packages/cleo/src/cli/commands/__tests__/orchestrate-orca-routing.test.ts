@@ -136,6 +136,10 @@ vi.mock('../../../../../core/src/orchestrate/agentmbx.js', async (importOriginal
     createAgentMbxClient: () => client,
     resolveLeadMailbox: (root: string, explicit?: string) =>
       actual.resolveLeadMailbox(root, explicit, client),
+    planWorkerMailbox: (...[task, project]: Parameters<typeof actual.planWorkerMailbox>) =>
+      actual.planWorkerMailbox(task, { ...project, root: '/work/fixture-app' }, runMbxFixture),
+    workerMailReport: (...[task, start]: Parameters<typeof actual.workerMailReport>) =>
+      actual.workerMailReport(task, start, client),
   };
 });
 vi.mock('../../../../../core/src/orchestration/spawn.js', async (original) => ({
@@ -352,9 +356,20 @@ describe('Orca AC1 routing across product worker entry points', () => {
       leadMbx: 'fixture-lead',
       tier,
     });
-    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    expect(result).toMatchObject({
+      success: true,
+      // T16360: the lead's start message opened the mailbox; the worker still has to claim it.
+      data: {
+        backend: 'orca',
+        workerMail: {
+          address: 'fixture-app-t001@fixture-host',
+          state: 'registered_unclaimed',
+        },
+      },
+    });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBe('fixture-lead');
+    expect(record?.execution?.launch.prompt).toContain('claim exactly `fixture-app-t001`');
     expect(record?.execution?.launch.prompt).toContain(
       tier === 0
         ? '**Report to your lead:** `mbx_send` to `fixture-lead`'
@@ -408,7 +423,10 @@ describe('Orca AC1 routing across product worker entry points', () => {
       taskId: 'T001',
       tier: 0,
     });
-    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    expect(result).toMatchObject({
+      success: true,
+      data: { backend: 'orca', workerMail: { address: null, state: 'not_registered' } },
+    });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBeNull();
     expect(starts()).toHaveLength(1);

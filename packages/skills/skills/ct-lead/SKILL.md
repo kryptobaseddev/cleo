@@ -247,6 +247,10 @@ cleo orchestrate fanout "${EPIC}" --tasks T9101,T9102,T9103
 
 ### 3. Convergence (AgentMBX messages + manifest)
 
+Each worker started with `spawn-execute` or `fanout` has a mailbox name of its own, and your start
+message opens it. Mail it only at the `address` its receipt gives under `data.workerMail`; without
+one, follow `reach`. `agentId` is never a mail address (T16360).
+
 #### Completion drain
 
 Read worker completion messages with `mbx_inbox` / `mbx_read` (or

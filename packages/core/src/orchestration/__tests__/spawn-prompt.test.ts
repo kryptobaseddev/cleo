@@ -650,6 +650,20 @@ describe('buildSpawnPrompt — tier-0 lead report line under leadWorker.v1 (T144
   });
 });
 
+describe('buildSpawnPrompt — the mailbox a worker claims (T16360)', () => {
+  it.each([0, 1, 2] as const)('tier %i tells the worker to claim exactly its name', (tier) => {
+    const input = {
+      task: BASE_TASK,
+      protocol: 'implementation' as const,
+      projectRoot: PROJECT_ROOT,
+      tier,
+    };
+    const claim = '`mbx_identity {"action":"claim","name":"fixture-t9000","role":"worker"}`';
+    expect(buildSpawnPrompt({ ...input, workerMailbox: 'fixture-t9000' }).prompt).toContain(claim);
+    expect(buildSpawnPrompt(input).prompt).not.toContain('claim exactly');
+  });
+});
+
 describe('resolvePromptTokens', () => {
   it('resolves known tokens', () => {
     const { resolved, unresolved } = resolvePromptTokens('Task: {{TASK_ID}} Date: {{DATE}}', {
