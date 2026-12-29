@@ -273,6 +273,20 @@ describe('the server decides (T15185)', () => {
       db.exec('ROLLBACK TO t; RELEASE t');
       expect(all(db)).toEqual(before);
     }
+    const base = { epoch: 'e1', state: 'open', cursor: null } as const;
+    const running = state === 'trial' || state === 'closing';
+    const refused: Array<() => unknown> = [
+      () => recordComparison(db, [SHARED], 'h1', compared('verified', running ? 8 : null)),
+      () => recordComparison(db, [SHARED], 'h0', null),
+      () => settleForReplicaChange(db, SHARED),
+      () => finishReplicaChange(db),
+      () => beginReplicaChange(db, mine(db)),
+      ...(state === 'old' ? [] : [() => joinReadableStreams(db, [SHARED], base)]),
+    ];
+    for (const step of refused) {
+      expect(step).toThrow(ReadableStepError);
+      expect(all(db)).toEqual(before);
+    }
   });
 
   /** From, what the server says, and the state afterwards. `me` is this store, `x` another. */
@@ -376,8 +390,30 @@ describe('the server decides (T15185)', () => {
     expect(() => recordComparison(db, [SHARED], 'h0', compared('verified', 9))).toThrow(
       /another handshake/,
     );
-    recordComparison(db, [SHARED], 'h1', compared('verified', 9, { maySwitch: false }));
-    expect(() => intendHandshake(db, [SHARED], 'switch', open())).toThrow(/since the close/);
+    for (const no of [{ maySwitch: false }, { proven: false, maySwitch: true }]) {
+      recordComparison(db, [SHARED], 'h1', compared('verified', 9, no));
+      expect(() => intendHandshake(db, [SHARED], 'switch', open())).toThrow(/since the close/);
+    }
+  });
+
+  it('a proven project asks to switch again and again while the server stores the base', async () => {
+    const db = await store();
+    reach(db, 'closing');
+    recordComparison(
+      db,
+      [SHARED],
+      'h1',
+      compared('verified', 9, { proven: true, maySwitch: false }),
+    );
+    const waiting = says('closing', { running: ['h1', mine(db)] });
+    for (let i = 0; i < 2; i++) {
+      intendHandshake(db, [SHARED], 'switch', open());
+      takeServerState(db, [SHARED], waiting);
+      expect(readReadableStreams(db)[0]).toMatchObject({ state: 'closing', intent: null });
+    }
+    intendHandshake(db, [SHARED], 'switch', open());
+    takeServerState(db, [SHARED], says('open', { last: 'switched' }));
+    expect(stateOf(db)).toBe('open');
   });
 
   it('the streams of one handshake move together or not at all', async () => {
@@ -434,7 +470,7 @@ describe('the replica id belongs to the store (T15185)', () => {
     expect(id).not.toBe(old);
     expect(() => settleForReplicaChange(db, SHARED)).toThrow(/no replica change/);
     expect(() => finishReplicaChange(db)).toThrow(/none is under way/);
-    expect(stopAtEachWrite(db, () => beginReplicaChange(db, id))).toBe(3);
+    expect(stopAtEachWrite(db, () => beginReplicaChange(db, id))).toBe(5);
     expect(readReadableStreams(db).map((s) => s.state)).toEqual(['rejoining', 'rejoining']);
     stopAtEachWrite(db, () => settleForReplicaChange(db, SHARED));
     db = await restart();
@@ -462,12 +498,14 @@ describe('the replica id belongs to the store (T15185)', () => {
       pullCursor: 'c2',
     });
     beginReplicaChange(db, 'r2');
+    expect(readReadableStreams(db)[0]?.pullCursor).toBeNull();
+    db.exec("UPDATE _sync_readable_stream SET pull_cursor = 'c3'");
     settleForReplicaChange(db, SHARED);
     finishReplicaChange(db);
     expect(readReadableStreams(db)[0]).toMatchObject({
       state: 'open',
       epoch: 'e2',
-      pullCursor: 'c2',
+      pullCursor: 'c3',
     });
   });
 });
@@ -525,7 +563,7 @@ describe('what a step makes void, and what stays (T15185)', () => {
     db.exec(`
       INSERT INTO _sync_readable_upload VALUES ('h1', 'e1', 0, 'x', NULL);
       INSERT INTO _sync_readable_upload_item VALUES ('h1', 'e1', '${SHARED}', 'row', 't', 'u', 'd', 0);
-      INSERT INTO _sync_readable_outbox VALUES ('${SHARED}', '${r}', 0, 'r:1', 0, 1, '{}', 'x', NULL, 'now');
+      INSERT INTO _sync_readable_outbox VALUES ('${SHARED}', '${r}', 0, 'r:1', 0, 1, '{}', '["x"]', NULL, 'now');
       INSERT INTO _sync_readable_aside VALUES ('${SHARED}', 't', 'u', '{}', 'unknown column', 'now');
       INSERT INTO _sync_readable_page VALUES ('${SHARED}', 0, '{}');
       INSERT INTO _sync_readable_numbers VALUES ('${SHARED}', '${r}', 'tasks_tasks', 500, 699, 500);
@@ -545,6 +583,28 @@ describe('what a step makes void, and what stays (T15185)', () => {
     settleForReplicaChange(db, SHARED);
     finishReplicaChange(db);
     expect([rows(db, 'numbers'), rows(db, 'outbox'), rows(db, 'aside')]).toEqual([0, 1, 1]);
+  });
+
+  it.each([
+    'open',
+    'push-stopped',
+    'stopped',
+    'rejoining',
+  ] as const)('a cloud restore over a store in %s: the pull starts at the base, unsent changes stay', async (state) => {
+    const db = await store();
+    reach(db, state);
+    fill(db, mine(db));
+    db.exec("UPDATE _sync_readable_stream SET pull_cursor = 'c5'");
+    const { serverEpoch } = readReadableStreams(db)[0] ?? {};
+    rebindReplica(db, open());
+    beginReplicaChange(db, mine(db));
+    expect(readReadableStreams(db)[0]).toMatchObject({
+      state: 'rejoining',
+      epoch: 'e1',
+      serverEpoch,
+      pullCursor: null,
+    });
+    expect([rows(db, 'page'), rows(db, 'outbox'), rows(db, 'aside')]).toEqual([0, 1, 1]);
   });
 
   it('the sync tables are not dropped while they hold the only copy of something, or a stream was open', async () => {

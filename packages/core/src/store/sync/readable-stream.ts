@@ -228,9 +228,11 @@ export function intendHandshake(
     check(s.intent === null, `ask the server first what became of '${s.intent}'`);
     const c = s.comparison;
     if (intent === 'close') check(c?.status === 'verified', 'the last comparison did not match');
+    // Proven but not yet `maySwitch`: the server stores the base, answers
+    // `base-waiting` until it has it, and the switch is asked again.
     if (intent === 'switch')
       check(
-        c?.status === 'verified' && c.maySwitch && c.closedAt === s.closedAt,
+        c?.status === 'verified' && (c.proven ?? c.maySwitch) && c.closedAt === s.closedAt,
         'no matching comparison since the close',
       );
     return { ...s, intent };
@@ -346,6 +348,10 @@ export function blockReadableStream(
  * every stream the server is in charge of rejoins, so nothing is pushed until
  * {@link finishReplicaChange}. Again with the same id: nothing changes.
  *
+ * Their pull starts at the base again, also within the same epoch: after a
+ * restore the rows are older than the cursor, and what lies between would
+ * never be pulled. The outbox stays.
+ *
  * @param db - The store.
  * @param nextReplicaId - The new id.
  * @param now - The `updated_at` stamp.
@@ -360,7 +366,10 @@ export function beginReplicaChange(
   return changeStore(db, now, (store, streams) => {
     need(nextReplicaId !== store.replicaId, 'this store', 'replica change', 'it needs a new id');
     if (store.nextReplicaId === nextReplicaId) return store;
-    for (const s of streams) if (serving(s.state)) putStream(db, { ...s, state: 'rejoining' }, now);
+    for (const s of streams) {
+      if (serving(s.state) || s.state === 'rejoining')
+        replaceStream(db, s, { ...s, state: 'rejoining', pullCursor: null }, now, true);
+    }
     return { ...store, nextReplicaId, settled: [] };
   });
 }
@@ -569,8 +578,14 @@ function update(
 }
 
 /** Write a stream and drop what its change made void. Outbox and set-aside rows are never dropped. */
-function replaceStream(db: DatabaseSync, s: ReadableStream, next: ReadableStream, now: Date): void {
-  if (next.serverEpoch !== s.serverEpoch) {
+function replaceStream(
+  db: DatabaseSync,
+  s: ReadableStream,
+  next: ReadableStream,
+  now: Date,
+  dropPages = next.serverEpoch !== s.serverEpoch,
+): void {
+  if (dropPages) {
     db.prepare('DELETE FROM _sync_readable_page WHERE stream = ?').run(s.stream);
   }
   if (next.serverEpoch !== s.serverEpoch || next.handshakeId !== s.handshakeId) {

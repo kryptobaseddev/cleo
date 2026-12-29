@@ -834,7 +834,9 @@ export type ReadableSyncState =
 export interface ReadableSyncComparison {
   /** `incomplete`: nothing differs, but not everything could be compared. */
   readonly status: 'verified' | 'mismatch' | 'incomplete';
-  /** The server lets the stream switch after this comparison. */
+  /** Everything is equal at the closing point. A server without bases leaves it out. */
+  readonly proven?: boolean;
+  /** The server would switch now. False with `proven` while it still stores the base. */
   readonly maySwitch: boolean;
   /** The closing point it was made for, or `null` during a trial. */
   readonly closedAt: number | null;

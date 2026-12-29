@@ -20,8 +20,10 @@
 --   comparison: the last comparison as JSON, with the tables that differ.
 --
 -- _sync_readable_outbox: signed transactions, stored before the first send.
---   body is the exact signed text, body_hash its sha256. part of parts
---   numbers a transaction sent in parts. outcome is NULL until the server's
+--   body is the exact signed text; NULL once a removal took it. body_hashes is
+--   a JSON list: the sha256 of every text ever sent under this replica_seq, the
+--   newest last, so a late answer still settles it. part of parts numbers a
+--   transaction sent in parts. outcome is NULL until the server's
 --   decision is stored as JSON.
 --
 -- _sync_readable_page: pulled pages, kept until the last one is here and all
@@ -70,8 +72,8 @@ CREATE TABLE IF NOT EXISTS _sync_readable_outbox (
   txn_id      TEXT NOT NULL,
   part        INTEGER NOT NULL DEFAULT 0,
   parts       INTEGER NOT NULL DEFAULT 1,
-  body        TEXT NOT NULL,
-  body_hash   TEXT NOT NULL,
+  body        TEXT,
+  body_hashes TEXT NOT NULL,
   outcome     TEXT,
   created_at  TEXT NOT NULL,
   PRIMARY KEY (stream, replica_id, replica_seq)

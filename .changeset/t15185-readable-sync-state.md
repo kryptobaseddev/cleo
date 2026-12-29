@@ -1,6 +1,6 @@
 ---
 id: t15185-readable-sync-state
-tasks: [T15185]
+tasks: [T16499]
 kind: feat
 summary: Local tables and states for readable cloud sync; nothing uses them yet
 ---
