@@ -53,7 +53,8 @@ function fileOf(db: DatabaseSync): { path: string; key: string } | null {
  */
 export function markSyntheticStore(db: DatabaseSync, scope: TableScope): void {
   const file = fileOf(db);
-  if (!file?.path.startsWith(realpathSync(tmpdir()) + sep)) {
+  const temporary = realpathSync(tmpdir()) + sep; // scratch-allowed: only read, to compare paths
+  if (!file?.path.startsWith(temporary)) {
     // @sync-invariant none:local-only refuses to mark a store; nothing is written
     throw new NotSyntheticStoreError('it is not in the temporary folder');
   }
