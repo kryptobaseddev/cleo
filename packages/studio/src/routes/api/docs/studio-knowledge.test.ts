@@ -178,6 +178,41 @@ it('keeps identical slugs distinct, reads live heads and rejects stale or wrong-
   });
 });
 
+it('finds identical heads across projects and refuses a reassigned project path', async () => {
+  const bytes = Buffer.from(
+    '# Reference\n\n[[memory:O-9]] [[beta/manual]] [[project:orchard/crop.size@1]]',
+  );
+  for (const { projectPath } of projects) {
+    await withStudioProjectScope(projectPath, () =>
+      createAttachmentStore().put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
+        slug: 'manual',
+        type: 'note',
+      }),
+    );
+  }
+  const beta = projects[1].projectPath;
+  await withStudioProjectScope(beta, () => syncDocsFts(beta));
+  const doc: KnowledgeRecord = await (await GET(event('project=alpha&id=manual'))).json();
+  expect(doc.links).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ source: 'memory', id: 'O-9' }),
+      expect.objectContaining({ project: 'beta', id: 'manual' }),
+      expect.objectContaining({
+        source: 'akb',
+        id: 'crop.size',
+        citation: 'project:orchard/crop.size@1',
+      }),
+    ]),
+  );
+  const duplicates: KnowledgeSearch = await (await GET(event('sha256=' + doc.sha256))).json();
+  expect(duplicates.hits.map((hit) => hit.project)).toEqual(['alpha', 'beta']);
+  writeFileSync(
+    join(projects[0].projectPath, '.cleo', 'project-info.json'),
+    JSON.stringify({ projectId: 'another' }),
+  );
+  await expect(GET(event('project=alpha&id=manual'))).rejects.toMatchObject({ status: 409 });
+});
+
 it('resumes only committed changes for one registered project without reading back bodies', async () => {
   const path = projects[0].projectPath;
   const slug = 'garden-notes';
@@ -246,41 +281,6 @@ it('resumes only committed changes for one registered project without reading ba
     expect(foreign.status).toBe(410);
     expect(await foreign.json()).toEqual({ state: 'reset' });
   });
-});
-
-it('finds identical heads across projects and refuses a reassigned project path', async () => {
-  const bytes = Buffer.from(
-    '# Reference\n\n[[memory:O-9]] [[beta/manual]] [[project:orchard/crop.size@1]]',
-  );
-  for (const { projectPath } of projects) {
-    await withStudioProjectScope(projectPath, () =>
-      createAttachmentStore().put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
-        slug: 'manual',
-        type: 'note',
-      }),
-    );
-  }
-  const beta = projects[1].projectPath;
-  await withStudioProjectScope(beta, () => syncDocsFts(beta));
-  const doc: KnowledgeRecord = await (await GET(event('project=alpha&id=manual'))).json();
-  expect(doc.links).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ source: 'memory', id: 'O-9' }),
-      expect.objectContaining({ project: 'beta', id: 'manual' }),
-      expect.objectContaining({
-        source: 'akb',
-        id: 'crop.size',
-        citation: 'project:orchard/crop.size@1',
-      }),
-    ]),
-  );
-  const duplicates: KnowledgeSearch = await (await GET(event('sha256=' + doc.sha256))).json();
-  expect(duplicates.hits.map((hit) => hit.project)).toEqual(['alpha', 'beta']);
-  writeFileSync(
-    join(projects[0].projectPath, '.cleo', 'project-info.json'),
-    JSON.stringify({ projectId: 'another' }),
-  );
-  await expect(GET(event('project=alpha&id=manual'))).rejects.toMatchObject({ status: 409 });
 });
 
 it('retrieves memory in the project that supplied the search hit', async () => {
