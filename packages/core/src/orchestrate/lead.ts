@@ -428,6 +428,8 @@ export async function orchestrateLead(
   }): Promise<void> => {
     state.record = {
       epicId,
+      lifetime: 'persistent',
+      role: 'lead',
       // This CLI (it waits in the owner's terminal for an interactive lead);
       // the lead's own process joins once it starts (onStarted).
       processes: [{ role: 'cli', pid: process.pid, startedAt: readProcessStartTime(process.pid) }],

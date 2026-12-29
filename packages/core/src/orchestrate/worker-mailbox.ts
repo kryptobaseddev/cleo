@@ -26,7 +26,7 @@ import {
 import { parseAttempt, releaseClaimedMailbox } from './lead-records.js';
 import {
   isWorkerMailboxOpen,
-  saveWorkerMailboxEnd,
+  saveWorkerEndStep,
   type WorkerMailboxEnd,
   type WorkerRecord,
 } from './worker-records.js';
@@ -82,7 +82,7 @@ export async function endWorkerMailbox(
   let saved = record.mailboxEnd;
   /** Compare-and-set: a second caller that lost the race stops here. */
   const save = async (next: WorkerMailboxEnd): Promise<boolean> => {
-    if (!(await saveWorkerMailboxEnd(record.recordId, saved, next, cwd))) return false;
+    if (!(await saveWorkerEndStep(record.recordId, 'mailboxEnd', saved, next, cwd))) return false;
     saved = next;
     return true;
   };
@@ -105,6 +105,7 @@ export async function endWorkerMailbox(
         if (!(await isWorkerHolder(record, holder, cwd, deps.env ?? process.env))) {
           await settle({
             state: 'held',
+            unread,
             reason: `${holder.cli} session ${holder.session} holds it, and nothing ties that session to this worker, so it was left alone.`,
           });
           return saved;

@@ -27,9 +27,18 @@ export function createSanitizer(getProjectRoot?: () => string): Middleware {
     if (req.params) {
       try {
         const root = getProjectRoot ? getProjectRoot() : undefined;
+        const remote = req.source !== 'cli';
         req.params = legacySanitizeParams(req.params, root, {
           domain: req.domain,
           operation: req.operation,
+          remote,
+          // Loaded for the calls that need it only: the module brings zod with it.
+          ...(remote && req.params['evidence'] !== undefined
+            ? {
+                parseEvidence: (await import('@cleocode/contracts/evidence-atom-schema.js'))
+                  .parseEvidenceString,
+              }
+            : {}),
         });
       } catch (error) {
         // T14867 AC3: a refused `tasks.add` (invalid status/priority, title over

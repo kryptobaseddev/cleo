@@ -993,13 +993,14 @@ export async function readSessionHoldPage(
     ];
   };
   const size = PROJECT_HANDOFF_SESSION_WINDOW;
-  // Keep explicit history pages independent of retirement. On the passive
-  // board apply the limit after classification so harmless hits cannot hide
-  // a real instruction or make the board permanently partial.
+  // Bound pages by evidence. Only the passive board filters recorded holds.
+  const candidates = readSessionHoldCandidates(projectRoot, size + 1, inspect, before);
+  // If the index is unavailable, leave the board incomplete and keep its
+  // explicit recovery command working via the original raw session window.
+  const matches = recorded ? await candidates : await candidates.catch(() => null);
   let holds: ReturnType<typeof inspect>;
   let last: { id: string; endedAt: string } | undefined;
-  if (recorded && !before) {
-    const matches = await readSessionHoldCandidates(projectRoot, size + 1, inspect);
+  if (matches) {
     holds = matches.slice(0, size);
     const boundary = holds.at(-1);
     if (matches.length > size && boundary)

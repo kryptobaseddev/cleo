@@ -1,0 +1,2283 @@
+/** Budget, paging, Git and PR reads of the resume board (T14919; apart from resume-board.test.ts since T16376). */
+import { ChildProcess, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
+import { existsSync, writeFileSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { ResumeMergeQueue, Session } from '@cleocode/contracts';
+import { estimateTokens } from '@cleocode/lafs';
+import { describe, expect, it, vi } from 'vitest';
+import { compactResumeBoard } from '../../dispatch/mvi-projection.js';
+import type { MbxRunner } from '../../orchestrate/agentmbx.js';
+import { writeProjectResumeAnchors } from '../../project-info.js';
+import { getTaskAccessor } from '../../store/data-accessor.js';
+import { getNativeTasksDb } from '../../store/sqlite.js';
+import { setClaimClock } from '../../store/task-claim.js';
+import { linkTaskPr } from '../../tasks/pr-link.js';
+import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
+import {
+  computeFittedResumeBoard,
+  computeResumeBoard,
+  computeResumeSummary,
+  fitResumeBoard,
+  RESUME_SECTION_LIMIT,
+  RESUME_TOKEN_CEILING,
+  readMergeQueue,
+  readResumeEpicPage,
+} from '../resume-board.js';
+import { resizeResumeGitPage } from '../resume-git.js';
+import {
+  ANCHOR_PROJECT,
+  AT,
+  anchorDocument,
+  anchors,
+  FILLER,
+  FUTURE,
+  PAST,
+  queue,
+  root,
+  session,
+  task,
+  useResumeProject,
+} from './helpers/resume-board.js';
+import { reads } from './helpers/resume-reads.js';
+
+vi.mock('../../store/data-accessor.js', async (importOriginal) => {
+  const { watchReads } = await import('./helpers/resume-reads.js');
+  return watchReads(await importOriginal<typeof import('../../store/data-accessor.js')>());
+});
+
+useResumeProject();
+
+describe('project anchors survive recovery', () => {
+  it('reopens a v2 import in an absent target after 55 workers, without seeding the target', async () => {
+    const { exportPortableBundle } = await import('../../store/portable-bundle.js');
+    const { importPortableBundle, detectBundleFormat } = await import(
+      '../../store/portable-bundle-import.js'
+    );
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    const { computeBriefing } = await import('../briefing.js');
+    const index = await anchorDocument();
+    const receipt = writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index }));
+    const raw = await readFile(receipt.file);
+    const accessor = await getTaskAccessor(root);
+    for (let i = 0; i < 55; i++)
+      await accessor.upsertSingleSession({
+        ...session('ses_portable_worker_' + i, 'ended'),
+        endedAt: new Date(Date.parse(AT) + 1000 * (i + 1)).toISOString(),
+        handoffJson: JSON.stringify({
+          lastTask: 'T' + (20000 + i),
+          note: 'Historical worker context',
+        }),
+      });
+    const original = (await computeResumeSummary(root)).projectAnchors;
+    await closeAllDatabases();
+    const bundlePath = join(root, 'out', 'recovery.cleobundle.tar.gz');
+    await exportPortableBundle({
+      scope: 'project',
+      projectRoot: root,
+      outputPath: bundlePath,
+      label: 'recovery',
+      cleoHome: join(root, 'source-home'),
+      configHome: join(root, 'source-config'),
+    });
+    expect(await detectBundleFormat(bundlePath)).toBe('v2');
+    const target = join(root, 'moved');
+    const file = join(target, '.cleo', 'project.json');
+    const { stat } = await import('node:fs/promises');
+    await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+    const imported = await importPortableBundle({
+      bundlePath,
+      cwd: root,
+      target,
+      cleoHome: join(root, 'destination-home'),
+      configHome: join(root, 'destination-config'),
+    });
+    expect(imported.lossless).toBe(true);
+    await closeAllDatabases();
+    expect(await readFile(file)).toEqual(raw);
+    const board = await computeFittedResumeBoard(target, { prs: false, mbx: false });
+    expect(board.board.summary?.projectAnchors).toEqual({ ...original, projectRoot: target, file });
+    expect(board.board.summary?.projectAnchors.index?.status).toBe('resolved');
+    expect(board.board.projectHandoff?.sessionsRead).toBe(50);
+    await closeAllDatabases();
+    expect((await computeBriefing(target, {})).resume?.projectAnchors).toEqual({
+      ...original,
+      projectRoot: target,
+      file,
+    });
+    expect(await readFile(file)).toEqual(raw);
+  });
+});
+
+it('T15303 compact boards round-trip exact duplicates in place without changing the fitted page', async () => {
+  const board = await computeResumeBoard(root, { limit: 3, prs: false, mbx: false });
+  const handoff = board.projectHandoff;
+  const stream = handoff.workstreams[0];
+  const [first, second] = board.tasks.items;
+  if (!stream || !first || !second) throw new Error('Missing page fixtures');
+  handoff.openBlockers = Array.from({ length: 92 }, (_, i) => `T${9000 + i}`);
+  handoff.workstreams = [
+    { ...stream, openBlockers: [...handoff.openBlockers] },
+    { ...stream, key: 'older', openBlockers: [...handoff.openBlockers].reverse() },
+    { ...stream, key: 'shorter', openBlockers: handoff.openBlockers.slice(1) },
+  ];
+  const entry = {
+    source: 'mbx' as const,
+    at: AT,
+    ref: 'mail-1',
+    text: 'Keep the board intact '.repeat(8),
+  };
+  first.intent = { latest: { ...entry, ref: 'mail-2' }, sources: [entry] };
+  second.intent = { latest: { ...entry }, sources: [entry] };
+  const fit = await fitResumeBoard(board);
+  const original = JSON.stringify(fit);
+  const before = reads.length;
+  const compact = compactResumeBoard(fit);
+  expect(reads).toHaveLength(before);
+  expect(JSON.stringify(fit)).toBe(original);
+  expect(compact.estimatedTokens).toBe(estimateTokens(compact.board));
+  expect(compact.estimatedTokens).toBeLessThan(fit.estimatedTokens);
+  const copy = structuredClone(compact.board);
+  const row = copy.projectHandoff?.workstreams[0];
+  const intent = copy.tasks?.items[1]?.intent;
+  if (!row || Array.isArray(row.openBlockers) || !intent?.latest || !('$ref' in intent.latest))
+    throw new Error('Expected compact references');
+  expect(row.openBlockers.$ref).toBe('#/projectHandoff/openBlockers');
+  expect(intent.latest.$ref).toBe('#/tasks/items/1/intent/sources/0');
+  const { extractByJsonPointer } = await import('../../dispatch/projection.js');
+  expect(extractByJsonPointer(copy, row.openBlockers.$ref.slice(1))).toEqual(handoff.openBlockers);
+  expect(extractByJsonPointer(copy, intent.latest.$ref.slice(1))).toEqual(entry);
+  row.openBlockers = handoff.openBlockers;
+  intent.latest = entry;
+  expect(JSON.stringify(copy)).toBe(JSON.stringify(fit.board));
+
+  const { projectHandoff, ...partial } = fit.board;
+  const truncated = compactResumeBoard({
+    ...fit,
+    truncated: true,
+    board: {
+      ...partial,
+      _truncated: true,
+      _truncatedFields: ['projectHandoff'],
+      _withheld: { projectHandoff: JSON.stringify(projectHandoff).length },
+    },
+  });
+  expect(truncated.board).not.toHaveProperty('projectHandoff');
+  expect(truncated.board._truncatedFields).toEqual(['projectHandoff']);
+  expect(truncated.board.tasks?.items[1]?.intent?.latest).toEqual({
+    $ref: '#/tasks/items/1/intent/sources/0',
+  });
+  expect(truncated.board.tasks?.coverage).toEqual(board.tasks.coverage);
+  expect(truncated.truncated).toBe(true);
+});
+
+it('T15305 resolves only matching notes in the returned continuity rows, independent of order', async () => {
+  const board = await computeResumeBoard(root, { limit: 1, prs: false, mbx: false });
+  const stream = board.projectHandoff.workstreams[0];
+  const session = board.continuity[0];
+  if (!stream || !session) throw new Error('Missing handoff fixture');
+  const note = 'Verify the new PR head before resuming. '.repeat(12);
+  const source = { ...session, note, endedAt: AT, agent: 'lead' };
+  const target = { ...stream, sessionId: source.id, note, endedAt: AT, agent: source.agent };
+  board.continuity = [{ ...source, id: 'other', note: 'short' }, source];
+  board.projectHandoff.workstreams = [
+    target,
+    { ...target, sessionId: 'missing' },
+    { ...target, note: note.trimEnd() },
+    { ...target, endedAt: '2025-01-01T00:00:00.000Z' },
+    { ...target, agent: 'different' },
+    { ...target, sessionId: 'other', note: 'short' },
+    { ...target, note: null },
+  ];
+  const fit = await fitResumeBoard(board);
+  const original = JSON.stringify(fit);
+  const compact = compactResumeBoard(fit);
+  expect(JSON.stringify(fit)).toBe(original);
+  expect(compact.estimatedTokens).toBeLessThan(fit.estimatedTokens);
+  expect(compact.estimatedTokens).toBe(estimateTokens(compact.board));
+  const copy = structuredClone(compact.board);
+  const row = copy.projectHandoff?.workstreams[0];
+  if (!row?.note || typeof row.note === 'string') throw new Error('Expected a note reference');
+  expect(row.note.$ref).toBe('#/continuity/1/note');
+  const { extractByJsonPointer } = await import('../../dispatch/projection.js');
+  const resolved = extractByJsonPointer(copy, row.note.$ref.slice(1));
+  if (typeof resolved !== 'string') throw new Error('Missing standalone note');
+  row.note = resolved;
+  expect(JSON.stringify(copy)).toBe(JSON.stringify(fit.board));
+
+  const { continuity, projectHandoff, ...rest } = fit.board;
+  for (const retained of [
+    { continuity },
+    { projectHandoff },
+    { projectHandoff, continuity: continuity?.slice(0, 1) },
+  ]) {
+    const partial = { ...rest, ...retained, _truncated: true as const };
+    const capped = compactResumeBoard({ ...fit, board: partial, truncated: true });
+    expect(capped.board.projectHandoff).toEqual(partial.projectHandoff);
+    expect(capped.board.continuity).toEqual(partial.continuity);
+  }
+});
+
+it('T15303 compact boards leave short, empty or absent values inline', async () => {
+  const board = await computeResumeBoard(root, { limit: 1, prs: false, mbx: false });
+  board.projectHandoff.openBlockers = ['T1'];
+  for (const row of board.projectHandoff.workstreams) row.openBlockers = ['T1'];
+  for (const task of board.tasks.items) task.intent = { latest: null, sources: [] };
+  const fit = await fitResumeBoard(board);
+  expect(compactResumeBoard(fit)).toEqual(fit);
+  const empty = { ...fit, board: {}, estimatedTokens: estimateTokens({}) };
+  expect(compactResumeBoard(empty)).toEqual(empty);
+});
+
+describe('project anchors retain resume budget', () => {
+  it('retains a usable first page with independent continuation when 50 tasks would hide the handoff', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index: await anchorDocument() }));
+    const accessor = await getTaskAccessor(root);
+    for (let i = 0; i < 55; i++)
+      await accessor.upsertSingleTask(
+        task('T' + (50000 + i), {
+          position: -100 + i,
+          title: 'task ' + i + ' ' + 'x'.repeat(1350),
+          status: 'blocked',
+        }),
+      );
+    await accessor.upsertSingleSession({
+      ...session('ses_last_summary', 'ended'),
+      endedAt: '2026-12-18T00:00:00Z',
+      handoffJson: JSON.stringify({ lastTask: 'T50000', note: 'Keep the project board visible' }),
+    });
+    const opts = { readMergeQueue: async () => queue, mbx: false };
+    const all = await computeResumeBoard(root, opts);
+    const fit = await computeFittedResumeBoard(root, opts);
+    expect(fit.withinBudget).toBe(true);
+    expect(fit.estimatedTokens).toBeLessThanOrEqual(RESUME_TOKEN_CEILING);
+    expect(fit.board.summary).toEqual(all.summary);
+    expect(fit.board.mergeQueue).toEqual(all.mergeQueue);
+    expect(fit.board.mergeQueue?.prs).toMatchObject(queue.prs);
+    expect(fit.board.projectHandoff?.workstreams).toEqual(all.projectHandoff.workstreams);
+    expect(fit.board.spawnCommands).toEqual(all.spawnCommands);
+    const first = fit.board.tasks;
+    if (!first?.coverage.nextCursor) throw new Error('missing task cursor');
+    expect(first.items.length).toBeGreaterThan(0);
+    expect(first.items.length).toBeLessThan(50);
+    expect(first.items).toEqual(all.tasks.items.slice(0, first.items.length));
+    expect(first.coverage).toMatchObject({
+      total: all.tasks.coverage.total,
+      returned: first.items.length,
+    });
+    const next = await computeResumeBoard(root, {
+      ...opts,
+      cursor: first.coverage.nextCursor,
+      limit: 1,
+    });
+    expect(next.tasks.items[0]?.id).toBe(all.tasks.items[first.items.length]?.id);
+    // An oversized first page can defer expensive merge checks. It must
+    // distinguish a live PR list from a verified merge decision.
+    const git = (...args: string[]) =>
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args],
+        {
+          cwd: root,
+          input: '',
+        },
+      );
+    git('init', '-b', 'task/T9001');
+    git('commit', '--allow-empty', '--no-gpg-sign', '-m', 'base');
+    const listed: ResumeMergeQueue = {
+      available: false,
+      listing: 'live',
+      prs: queue.prs.map((pr) => ({
+        ...pr,
+        headRef: 'task/T9001',
+        closes: ['T9002'],
+        review: null,
+        action: 'retry',
+        reason: 'unchecked',
+      })),
+    };
+    const finish = vi.fn(async (needed: boolean) => (needed ? queue : listed));
+    const live = {
+      ...opts,
+      readMergeQueue: async () => ({ queue: listed, bodies: new Map(), finish }),
+    };
+    const preview = await computeFittedResumeBoard(root, live);
+    expect(finish).toHaveBeenCalledExactlyOnceWith(false);
+    expect(preview.board.mergeQueue).toMatchObject({
+      ...listed,
+      reason: expect.stringContaining('cleo resume --limit 1'),
+    });
+    expect(preview.board.warnings).toContainEqual(
+      expect.stringContaining('merge queue: PR list only'),
+    );
+    expect(
+      preview.board.git?.branches.find((row) => row.ref === 'refs/heads/task/T9001')?.prs,
+    ).toContainEqual(
+      expect.objectContaining({ number: 42, headSha: 'b'.repeat(40), review: null }),
+    );
+    expect(preview.board.git?.anomalies).toContainEqual({
+      kind: 'closes-mismatch',
+      pr: 42,
+      taskId: 'T9001',
+      closes: ['T9002'],
+    });
+    const checked = await computeFittedResumeBoard(root, { ...live, limit: 1 });
+    expect(finish).toHaveBeenLastCalledWith(true);
+    expect(checked.board.mergeQueue?.available).toBe(true);
+    const explicit = { ...opts, limit: 1 };
+    const small = await computeResumeBoard(root, explicit);
+    expect(small.sections.projectHandoff.returned).toBeGreaterThan(0);
+    const dense = await computeFittedResumeBoard(root, explicit, estimateTokens(small) - 120);
+    expect(dense.withinBudget).toBe(true);
+    expect(dense.board._withheld?.['projectHandoff']).toBeGreaterThan(0);
+    expect(dense.board.sections?.projectHandoff).toEqual({
+      ...small.sections.projectHandoff,
+      returned: 0,
+      truncated: true,
+    });
+  });
+  it('reserves declaration, window, linked review and liveness uncertainty ahead of huge history and diagnostics', async () => {
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ index: await anchorDocument() }));
+    const board = await computeResumeBoard(root, {
+      limit: 2,
+      mbx: false,
+      readMergeQueue: async () => queue,
+    });
+    const anchor = board.summary.projectAnchors.roots[0]?.task;
+    if (!anchor) throw new Error('missing root');
+    anchor.linkedPrs = [
+      {
+        taskId: anchor.id,
+        prNumber: 42,
+        state: 'OPEN',
+        headSha: 'b'.repeat(40),
+        ciState: 'pending',
+        refreshedAt: AT,
+        staleVerdictCount: 1,
+        verdicts: [
+          {
+            id: 'v',
+            ac: 'AC1',
+            verdict: 'met',
+            reviewer: { sessionId: 's', agentId: null },
+            headSha: 'a'.repeat(40),
+            stale: true,
+            createdAt: AT,
+          },
+        ],
+      },
+    ];
+    anchor.title = 'source '.repeat(25000);
+    board.warnings = ['diagnostic '.repeat(20000)];
+    board.projectHandoff.openBlockers = ['history '.repeat(20000)];
+    const fit = await fitResumeBoard(board);
+    expect(fit.withinBudget).toBe(true);
+    expect(fit.estimatedTokens).toBeLessThanOrEqual(RESUME_TOKEN_CEILING);
+    expect(fit.board.tasks).toEqual(board.tasks);
+    expect(fit.board.summary?.projectAnchors).toMatchObject({
+      sha256: board.summary.projectAnchors.sha256,
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      roots: [
+        { reference: { id: 'T9000' }, task: { liveness: 'unknown', linkedPrs: anchor.linkedPrs } },
+      ],
+      index: board.summary.projectAnchors.index,
+      continuation: board.summary.projectAnchors.continuation,
+    });
+    expect(fit.board.summary?.open).toEqual(board.summary.open);
+    expect(fit.board.warnings?.join(' ')).toContain('diagnostic');
+    expect(JSON.stringify(fit.board)).toContain('cleo briefing inject --section resume');
+    expect(fit.truncated).toBe(true);
+    expect(board.warnings[0]?.length).toBeGreaterThan(100000);
+  });
+  it('never substitutes recent history for an invalid project source', async () => {
+    await writeFile(join(root, '.cleo', 'project.json'), '{');
+    const board = await computeResumeBoard(root, { limit: 1, mbx: false, prs: false });
+    board.warnings = ['no source '.repeat(10000)];
+    const fit = await fitResumeBoard(board);
+    expect(fit.withinBudget).toBe(true);
+    expect(fit.board.summary?.projectAnchors).toMatchObject({
+      status: 'malformed',
+      authority: 'unassessed',
+      roots: [],
+    });
+    expect(fit.board.summary?.totals).toEqual(board.summary.totals);
+    expect(fit.board.tasks?.coverage).toEqual(board.tasks.coverage);
+  });
+});
+
+it('pages Git refs and five anomalies within the cold resume budget (T14994)', async () => {
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      input: '',
+    }).trim();
+  git('init', '-b', 'task/T9002');
+  await writeFile(join(root, '.gitignore'), '.cleo/\n');
+  git('add', '.gitignore');
+  git('commit', '--no-gpg-sign', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  const commit = (...parents: string[]) =>
+    git('commit-tree', 'HEAD^{tree}', ...parents.flatMap((p) => ['-p', p]), '-m', 'fixture');
+  const merged = commit(base);
+  const main = commit(base, merged);
+  const local = git('commit-tree', 'HEAD^{tree}', '-p', base, '-m', 'unpushed');
+  git('update-ref', 'HEAD', local);
+  git('update-ref', 'refs/remotes/origin/main', main);
+  git('update-ref', 'refs/heads/fix/T9001-old', merged);
+  git('update-ref', 'refs/heads/task/T9001', base);
+  git('update-ref', 'refs/remotes/origin/task/T9001', base);
+  git('update-ref', 'refs/remotes/origin/task/T9002', main);
+  git('update-ref', 'refs/remotes/origin/task/T9006', main);
+  git('update-ref', 'refs/heads/unbound', base);
+  git('update-ref', 'refs/remotes/origin/unbound', base);
+  git('update-ref', 'refs/remotes/origin/release/v1', base);
+  git('update-ref', 'refs/heads/develop', base);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd: root,
+    input: Array.from(
+      { length: 51 },
+      (_, i) => `create refs/heads/task/T${20000 + i} ${base}\n`,
+    ).join(''),
+  });
+  await writeFile(join(root, 'dirty'), 'dirty');
+  const start = performance.now();
+  const board = await computeResumeBoard(root, {
+    readMergeQueue: async () => ({
+      available: true,
+      prs: queue.prs.map((pr) => ({ ...pr, headRef: 'task/T9002', closes: ['T9001'] })),
+    }),
+  });
+  expect(performance.now() - start).toBeLessThan(2000);
+  const envelope = { success: true, data: board, meta: { operation: 'resume.board' } };
+  expect(Buffer.byteLength(JSON.stringify(envelope))).toBeLessThan(64_000);
+  expect(estimateTokens(envelope)).toBeLessThan(24_000);
+  expect(board.tasks.items).toHaveLength(50);
+  expect(board.git?.coverage).toMatchObject({
+    total: 59,
+    returned: 50,
+    assessed: 50,
+    unassessed: 0,
+    truncated: true,
+  });
+  for (const limit of [1, 3, 10]) {
+    const smaller = await computeResumeBoard(root, {
+      limit,
+      mbx: false,
+      readMergeQueue: async () => ({
+        available: true,
+        prs: queue.prs.map((pr) => ({ ...pr, headRef: 'task/T9002', closes: ['T9001'] })),
+      }),
+    });
+    expect(resizeResumeGitPage(board.git, limit)).toEqual(smaller.git);
+  }
+  const next = await computeResumeBoard(root, {
+    gitCursor: board.git?.coverage.nextCursor ?? '',
+    prs: false,
+  });
+  expect(next.git?.coverage).toMatchObject({
+    total: 59,
+    returned: 9,
+    truncated: false,
+    nextCursor: null,
+  });
+  await expect(computeResumeBoard(root, { gitCursor: 'nope', prs: false })).rejects.toThrow(
+    'not a Git cursor',
+  );
+  const rows = [...(board.git?.branches ?? []), ...(next.git?.branches ?? [])];
+  expect(new Set(rows.map((row) => row.ref)).size).toBe(59);
+  expect(rows).toContainEqual(
+    expect.objectContaining({ ref: 'refs/heads/unbound', upstream: 'refs/remotes/origin/unbound' }),
+  );
+  expect(rows).toContainEqual(
+    expect.objectContaining({ ref: 'refs/heads/task/T9001', ownerLive: true, worktreePath: null }),
+  );
+  expect(board.git?.branches).toContainEqual(
+    expect.objectContaining({
+      ref: 'refs/heads/task/T9002',
+      head: local,
+      taskId: 'T9002',
+      ownerLive: false,
+      dirtyFiles: 1,
+      ahead: 1,
+      behind: 2,
+      prs: [{ number: 42, headSha: 'b'.repeat(40), review: 'ready' }],
+    }),
+  );
+  const anomalies = [...(board.git?.anomalies ?? []), ...(next.git?.anomalies ?? [])];
+  expect(anomalies).toEqual(
+    expect.arrayContaining([
+      { kind: 'unbound-branch', ref: 'refs/heads/unbound' },
+      { kind: 'merged-undeleted', ref: 'refs/heads/fix/T9001-old' },
+      { kind: 'multi-branch-task', taskId: 'T9001', branches: ['fix/T9001-old', 'task/T9001'] },
+      { kind: 'ownerless-dirty-worktree', path: expect.stringContaining('cleo-t14919-') },
+      { kind: 'closes-mismatch', pr: 42, taskId: 'T9002', closes: ['T9001'] },
+    ]),
+  );
+  expect(anomalies).toHaveLength(5);
+
+  const bounded = await import('../../git/bounded-git.js');
+  const run = bounded.runBoundedGit;
+  const spy = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async (args, options) => {
+    if (args[0] === 'status')
+      return {
+        code: null,
+        stdout: '',
+        stderr: '',
+        timedOut: true,
+        overflowed: false,
+        spawnError: null,
+      };
+    return run(args, options);
+  });
+  try {
+    const partial = await computeResumeBoard(root, { limit: 1, prs: false });
+    const firstDeadline = spy.mock.calls[0]?.[1].deadline ?? 0;
+    const statusDeadline = spy.mock.calls.find(([args]) => args[0] === 'status')?.[1].deadline;
+    expect(statusDeadline).toBeGreaterThan(firstDeadline);
+    expect(partial.git?.coverage).toMatchObject({
+      assessed: 0,
+      unassessed: 1,
+      reasons: ['worktree status unavailable'],
+    });
+    expect(partial.git?.branches[0]).toMatchObject({
+      dirtyFiles: null,
+      unassessed: ['worktree status unavailable'],
+      ahead: 1,
+      behind: 2,
+    });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('T14971 pages every epic in order and refuses drift, ambiguous and malformed cursors', async () => {
+  const accessor = await getTaskAccessor(root);
+  const ids = Array.from({ length: 23 }, (_, i) => 'T' + (42000 + i));
+  for (const id of ids) await accessor.upsertSingleTask(task(id, { type: 'epic' }));
+  const board = await computeResumeBoard(root, {
+    prs: false,
+    mbx: false,
+    gitPage: false,
+    limit: 1,
+  });
+  const first = board.epics.coverage.nextCursor;
+  expect(first).toMatch(/^epics\./);
+  if (!first) throw Error('Expected epic continuation');
+  expect(board.sections.epics.full).toBe(`cleo session board --cursor ${first}`);
+  const seen = board.epics.items.map((e) => e.epicId);
+  let cursor: string | null = first;
+  while (cursor) {
+    const result = await readResumeEpicPage(root, { cursor });
+    if (!result.success) throw Error(result.error.message);
+    const { items, coverage } = result.data.epics;
+    expect(coverage.total).toBe(ids.length + 1);
+    expect(coverage.returned).toBe(items.length);
+    expect(coverage.truncated).toBe(Boolean(coverage.nextCursor));
+    seen.push(...items.map((e) => e.epicId));
+    expect(seen.length).toBeLessThanOrEqual(coverage.total);
+    cursor = coverage.nextCursor;
+  }
+  expect(seen).toEqual(['T9000', ...ids]);
+  for (const input of [
+    { cursor: 'epics.' },
+    { cursor: first, gitCursor: 'git' },
+    { cursor: first, prs: true },
+  ])
+    expect(await readResumeEpicPage(root, input)).toMatchObject({
+      success: false,
+      error: { code: 'E_VALIDATION' },
+    });
+  await accessor.upsertSingleTask(task('T99002', { parentId: 'T42022' }));
+  expect(await readResumeEpicPage(root, { cursor: first })).toMatchObject({
+    success: false,
+    error: { code: 'E_CURSOR_STALE' },
+  });
+});
+
+it('fits a default board on a store as large as cleocode, capping sections with pointers (T14994)', async () => {
+  // cleocode at v2026.12.9: 294 open epics, 50+ paused claims, 64 unowned claims,
+  // 20 handoff workstreams and more than 50 Git refs.
+  const accessor = await getTaskAccessor(root);
+  for (let i = 0; i < 25; i++)
+    await accessor.upsertSingleSession({
+      ...session(`ses_end${i}`, 'ended'),
+      handoffJson: JSON.stringify({
+        note: `Workstream ${i}: finished the reader, next wire the writer and rerun the gate`,
+        lastTask: `T${30000 + i}`,
+        nextSuggested: [`T${30100 + i}`, `T${30200 + i}`],
+      }),
+    });
+  const db = getNativeTasksDb(root);
+  if (!db) throw new Error('no store');
+  const insert = db.prepare(
+    `INSERT INTO tasks_tasks (id, title, description, status, priority, type, position, created_at,
+       updated_at, claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at)
+     VALUES (?, ?, '', ?, 'high', ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  db.exec('BEGIN');
+  for (let i = 0; i < 300; i++)
+    insert.run(
+      `T${40000 + i}`,
+      `Epic ${i}: a long-running stream of related work items`,
+      'pending',
+      'epic',
+      i,
+      AT,
+      AT,
+      null,
+      null,
+      null,
+      null,
+    );
+  for (let i = 0; i < 70; i++)
+    insert.run(
+      `T${41000 + i}`,
+      `Paused ${i}: an agent claimed this and its session went away`,
+      'active',
+      'task',
+      i,
+      AT,
+      AT,
+      'ses_gone',
+      `agent-${i}`,
+      AT,
+      PAST,
+    );
+  db.exec('COMMIT');
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      input: '',
+    }).trim();
+  git('init', '-b', 'main');
+  await writeFile(join(root, '.gitignore'), '.cleo/\n');
+  git('add', '.gitignore');
+  git('commit', '--no-gpg-sign', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', base);
+  execFileSync('git', ['update-ref', '--stdin'], {
+    cwd: root,
+    input: Array.from(
+      { length: 80 },
+      (_, i) =>
+        [
+          `create refs/heads/task/T${41000 + i} ${base}`,
+          `create refs/remotes/origin/task/T${41000 + i} ${base}`,
+        ].join('\n') + '\n',
+    ).join(''),
+  });
+
+  const board = await computeResumeBoard(root, { prs: false });
+  expect(estimateTokens(board)).toBeLessThan(RESUME_TOKEN_CEILING);
+  expect(await fitResumeBoard(board)).toMatchObject({
+    truncated: false,
+    withinBudget: true,
+    board,
+  });
+
+  // Over the ceiling, trailing sections are withheld and named; tasks and pointers stay.
+  const fit = await fitResumeBoard(board, estimateTokens(board) - 500);
+  expect(fit).toMatchObject({ truncated: true, withinBudget: true });
+  expect(fit.board._truncated).toBe(true);
+  expect(fit.board._truncatedFields?.length).toBeGreaterThan(0);
+  expect(fit.board.tasks).toEqual(board.tasks);
+  expect(fit.board.sections).toEqual(board.sections);
+  expect(board.tasks.items).toHaveLength(50);
+  expect(board.git?.branches).toHaveLength(50);
+  expect(board.sections).toEqual({
+    epics: {
+      total: 301,
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: `cleo session board --cursor ${board.epics.coverage.nextCursor}`,
+    },
+    respawn: {
+      total: 71,
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo resume --state paused --limit 500',
+    },
+    unowned: expect.objectContaining({
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo unclaim --unowned --dry-run',
+    }),
+    projectHandoff: expect.objectContaining({
+      returned: RESUME_SECTION_LIMIT,
+      truncated: true,
+      full: 'cleo briefing inject --section projectHandoff --full',
+    }),
+  });
+  expect(board.sections.unowned.total).toBeGreaterThanOrEqual(64);
+  expect(board.sections.projectHandoff.total).toBeGreaterThanOrEqual(20);
+  expect(board.epics.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.respawn).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.unowned.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(board.projectHandoff.workstreams).toHaveLength(RESUME_SECTION_LIMIT);
+
+  // The PR summary still belongs on the task when there is no room for the queue.
+  const listed = { available: false, prs: [{ ...queue.prs[0]!, tasks: ['T41000'] }] };
+  const finish = vi.fn(async (needed: boolean) =>
+    needed ? { ...listed, available: true } : listed,
+  );
+  const options = {
+    mbx: false,
+    readMergeQueue: async () => ({
+      queue: listed,
+      bodies: new Map([[42, 'Keep the fix.']]),
+      finish,
+    }),
+  };
+  const { sections, summary, tasks } = board;
+  // Under pressure prefer a smaller consistent page over a count with no epic rows.
+  const pressure = await computeFittedResumeBoard(
+    root,
+    options,
+    estimateTokens({ sections, summary, tasks }) + 500,
+  );
+  expect(pressure.withinBudget).toBe(true);
+  expect(pressure.board.epics?.items).toHaveLength(RESUME_SECTION_LIMIT);
+  expect(pressure.board.sections?.epics.returned).toBe(pressure.board.epics?.items.length);
+  const small = await computeFittedResumeBoard(
+    root,
+    options,
+    estimateTokens({ sections, summary, tasks, epics: board.epics }) + 1000,
+  );
+  expect(finish).toHaveBeenLastCalledWith(false);
+  expect(small.board.tasks?.items).toHaveLength(50);
+  expect(small.board.epics).toEqual(board.epics);
+  expect(small.board.mergeQueue).toBeUndefined();
+  expect(small.board.git).toBeUndefined();
+  expect(small.board.tasks?.items.find((row) => row.id === 'T41000')?.intent?.latest?.text).toBe(
+    'Keep the fix.',
+  );
+  const full = await computeFittedResumeBoard(root, options);
+  expect(finish).toHaveBeenLastCalledWith(true);
+  expect(full.board.mergeQueue?.available).toBe(true);
+  expect(full.board.tasks).toEqual(small.board.tasks);
+});
+
+it('fits one snapshot without repeating MBX, Git, PR or decision reads (T15001)', async () => {
+  const accessor = await getTaskAccessor(root);
+  const ids = Array.from({ length: 32 }, (_, i) => `T${50000 + i}`);
+  for (const [i, id] of ids.entries()) {
+    await accessor.upsertSingleTask(
+      task(id, { status: 'blocked', position: -100 + i, title: `${id} ${'x'.repeat(6000)}` }),
+    );
+  }
+  const git = await import('../resume-git.js');
+  const intent = await import('../resume-intent.js');
+  const gitRead = vi.spyOn(git, 'readResumeGit');
+  const decisionRead = vi.spyOn(intent, 'readTaskDecisions');
+  const mbxRead = vi.fn(async (id: string) => ({
+    source: 'mbx' as const,
+    at: AT,
+    text: `Continue ${id}`,
+    ref: `mbx:${id}`,
+  }));
+  const prRead = vi.fn(async () => queue);
+  const options = {
+    state: 'blocked' as const,
+    limit: 32,
+    readMbxIntent: mbxRead,
+    readMergeQueue: prRead,
+  };
+  const legacyStart = performance.now();
+  let legacyLimit = options.limit;
+  let legacy = await fitResumeBoard(await computeResumeBoard(root, options), 8000);
+  while (!legacy.withinBudget && legacyLimit > 1) {
+    legacyLimit = Math.max(1, Math.floor(legacyLimit / 2));
+    legacy = await fitResumeBoard(
+      await computeResumeBoard(root, { ...options, limit: legacyLimit }),
+      8000,
+    );
+  }
+  const before = {
+    ms: performance.now() - legacyStart,
+    gitReads: gitRead.mock.calls.length,
+    decisionReads: decisionRead.mock.calls.length,
+    prReads: prRead.mock.calls.length,
+    mbxReads: mbxRead.mock.calls.length,
+  };
+  expect(before.gitReads).toBeGreaterThan(1);
+  gitRead.mockClear();
+  decisionRead.mockClear();
+  prRead.mockClear();
+  mbxRead.mockClear();
+  const snapshotStart = performance.now();
+  const fit = await computeFittedResumeBoard(root, options, 8000);
+  const after = {
+    ms: performance.now() - snapshotStart,
+    gitReads: gitRead.mock.calls.length,
+    decisionReads: decisionRead.mock.calls.length,
+    prReads: prRead.mock.calls.length,
+    mbxReads: mbxRead.mock.calls.length,
+  };
+  expect(fit.withinBudget).toBe(true);
+  expect(fit.board.tasks).toEqual(legacy.board.tasks);
+  const page = fit.board.tasks;
+  expect(page).toBeDefined();
+  if (!page) throw new Error('task truth field was withheld');
+  expect(page.coverage.limit).toBeLessThan(16);
+  expect(page.coverage.returned).toBe(page.items.length);
+  expect(page.coverage.total).toBe(34);
+  expect(page.coverage.truncated).toBe(true);
+  expect(page.coverage.nextCursor).not.toBeNull();
+  expect(gitRead).toHaveBeenCalledTimes(1);
+  expect(decisionRead).toHaveBeenCalledTimes(1);
+  expect(prRead).toHaveBeenCalledTimes(1);
+  expect(mbxRead.mock.calls.length).toBeGreaterThan(1);
+  expect(new Set(mbxRead.mock.calls.map(([id]) => id)).size).toBe(mbxRead.mock.calls.length);
+  expect(page.items[0]?.intent?.latest?.text).toBe(`Continue ${ids[0]}`);
+  await mkdir(join(process.cwd(), 'temp'), { recursive: true });
+  await writeFile(
+    join(process.cwd(), 'temp', 'T15001-snapshot-benchmark.json'),
+    JSON.stringify({
+      fixture: '32 oversized blocked tasks, isolated SQLite/Git, stubbed MBX and PR reads',
+      requestedLimit: options.limit,
+      servedLimit: page.coverage.limit,
+      tokenBudget: 8000,
+      estimatedTokens: fit.estimatedTokens,
+      taskPageUnchanged: true,
+      before,
+      after,
+      limitation: 'One synthetic comparison; not an Axiom latency or 100x result',
+    }),
+  );
+
+  const next = await computeResumeBoard(root, {
+    state: 'blocked',
+    limit: 500,
+    cursor: page.coverage.nextCursor ?? undefined,
+    prs: false,
+    mbx: false,
+  });
+  const traversed = [...page.items, ...next.tasks.items].map((row) => row.id);
+  expect(traversed).toEqual([...ids, 'T9000', 'T9004']);
+  expect(new Set(traversed).size).toBe(page.coverage.total);
+});
+
+it('starts the mailbox before Git refs and GitHub settle and preserves the page on a source outage', async () => {
+  execFileSync('git', ['init', '-b', 'main'], { cwd: root });
+  const baseline = await computeResumeBoard(root, { prs: false, mbx: false });
+  const bounded = await import('../../git/bounded-git.js');
+  const run = bounded.runBoundedGit;
+  const refs = Promise.withResolvers<void>();
+  const queueRead = Promise.withResolvers<ResumeMergeQueue>();
+  const mailbox = Promise.withResolvers<void>();
+  const started = new Set<string>();
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async (args, options) => {
+    if (args[0] === 'for-each-ref') {
+      started.add('git');
+      await refs.promise;
+    }
+    return run(args, options);
+  });
+  const pending = computeFittedResumeBoard(root, {
+    readMergeQueue: async () => {
+      started.add('gh');
+      return queueRead.promise;
+    },
+    readMbxIntent: async () => {
+      started.add('mbx');
+      mailbox.resolve();
+      throw new Error('no lease');
+    },
+  });
+  await mailbox.promise;
+  expect([...started].sort()).toEqual(['gh', 'git', 'mbx']);
+  refs.resolve();
+  queueRead.resolve({ available: false, reason: 'gh missing', prs: [] });
+  const { board } = await pending;
+  expect(board.tasks).toEqual(baseline.tasks);
+  expect(board.warnings).toContain('merge queue: gh missing');
+  expect(board.warnings).toContain('mbx threads: not read (no lease)');
+});
+
+it('bounds a stalled queue without suppressing the other intent sources', async () => {
+  const baseline = await computeResumeBoard(root, { prs: false, mbx: false });
+  const board = await computeResumeBoard(root, {
+    readMergeQueue: async () => new Promise<never>(() => {}),
+    readMbxIntent: async (id) => ({ source: 'mbx', text: id, ref: null, at: AT }),
+  });
+  expect(board.tasks.coverage).toEqual(baseline.tasks.coverage);
+  expect(board.tasks.items.map((t) => t.id)).toEqual(baseline.tasks.items.map((t) => t.id));
+  expect(board.tasks.items[0]?.intent?.sources.some((s) => s.source === 'mbx')).toBe(true);
+  expect(board.warnings).toContain('merge queue: GitHub deadline exceeded');
+});
+
+it.skipIf(process.platform === 'win32')(
+  'starts active-task mail while worktree listing and real gh are stalled, even with ready rows in the first ten',
+  async ({ onTestFinished }) => {
+    const bounded = await import('../../git/bounded-git.js');
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+    await writeFile(join(root, 'gh'), '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
+    vi.stubEnv('PATH', root + ':' + process.env.PATH);
+    vi.stubEnv('CLEO_GH_TIMEOUT_MS', '250');
+
+    // A successful spawn can time out before the shell runs its first instruction.
+    const launches = channel('child_process');
+    const children: ChildProcess[] = [];
+    const observe = (event: unknown) => {
+      if (
+        event &&
+        typeof event === 'object' &&
+        'process' in event &&
+        event.process instanceof ChildProcess
+      )
+        children.push(event.process);
+    };
+    launches.subscribe(observe);
+    onTestFinished(() => {
+      launches.unsubscribe(observe);
+    });
+
+    const worktreeStarted = Promise.withResolvers<void>();
+    const worktreeGate = Promise.withResolvers<void>();
+    const mailboxStarted = Promise.withResolvers<void>();
+    const mbxIds: string[] = [];
+    vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+      if (verb === 'worktree') worktreeStarted.resolve();
+      if (verb === 'worktree' || verb === 'for-each-ref') await worktreeGate.promise;
+      return {
+        code: 128,
+        stdout: '',
+        stderr: 'stalled',
+        timedOut: true,
+        overflowed: false,
+        spawnError: null,
+      };
+    });
+
+    const pending = computeFittedResumeBoard(root, {
+      reconcile: true,
+      readMbxIntent: async (id) => {
+        mbxIds.push(id);
+        mailboxStarted.resolve();
+        return { source: 'mbx', text: `mail for ${id}`, ref: null, at: AT };
+      },
+    });
+    // Ready tasks without a wait (T9005, T20000...) appear in the first ten rows,
+    // yet active-task mail must start before worktree listing settles.
+    await Promise.all([worktreeStarted.promise, mailboxStarted.promise]);
+    expect(mbxIds).toContain('T9001');
+    worktreeGate.resolve();
+    const { board } = await pending;
+    const gh = children.find(
+      (child) => child.spawnfile === 'gh' && child.spawnargs.slice(1, 3).join(' ') === 'pr list',
+    );
+    expect(gh?.pid, board.warnings.join('\n')).toBeGreaterThan(0);
+    expect(gh?.killed).toBe(true);
+    expect(board.tasks?.items.find((t) => t.id === 'T9001')?.intent?.latest?.text).toBe(
+      'mail for T9001',
+    );
+    expect(board.warnings).toContain('merge queue: GitHub deadline exceeded');
+  },
+);
+
+it('runs orphan reconciliation asynchronously with its own deadline without blocking mail or calling gitSync', async () => {
+  const accessor = await getTaskAccessor(root);
+  const { bindTerminalToSession } = await import('../../store/session-store.js');
+  const worktreeLocate = await import('@cleocode/worktree/worktree-locate.js');
+  const bounded = await import('../../git/bounded-git.js');
+  const syncSpy = vi.spyOn(worktreeLocate, 'readWorktreePorcelain');
+  const orphanId = 'ses_20261216100000_stall1';
+  const past = Date.now() - 10 * 60_000;
+  await accessor.upsertSingleSession({
+    id: orphanId,
+    name: 'stalled-orphan',
+    status: 'active',
+    scope: { type: 'global' },
+    taskWork: { taskId: 'T20001', setAt: new Date(past).toISOString() },
+    startedAt: new Date(past).toISOString(),
+    notes: [],
+    tasksCompleted: [],
+    tasksCreated: [],
+  } as Session);
+  await accessor.claimTask('T20001', {
+    sessionId: orphanId,
+    agentId: 'orphan-agent',
+    mode: 'acquire',
+  });
+  await bindTerminalToSession(orphanId, root, [
+    { key: 'worktree:/w/T20001', source: 'cwd', kind: 'worktree' },
+    {
+      key: 'harness:claude:1@1|env:CLAUDE_CODE_SESSION_ID=dead',
+      source: 'process',
+      kind: 'harness',
+    },
+  ]);
+
+  const gitGate = Promise.withResolvers<void>();
+  const mailStarted = Promise.withResolvers<void>();
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+    if (verb === 'worktree') await gitGate.promise;
+    return {
+      code: 0,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      overflowed: false,
+      spawnError: null,
+    };
+  });
+
+  const pending = computeResumeBoard(root, {
+    prs: false,
+    reconcile: true,
+    reconcileOptions: {
+      now: Date.now(),
+      deadline: Date.now() + 120,
+      isHarnessLive: () => false,
+      keys: [],
+      callerSessionId: 'ses_live',
+    },
+    readMbxIntent: async (id) => {
+      mailStarted.resolve();
+      return { source: 'mbx', text: id, ref: null, at: AT };
+    },
+  });
+  await mailStarted.promise;
+  // Release after the reconcile deadline so the board's own checkout read completes.
+  const release = setTimeout(() => gitGate.resolve(), 180);
+  try {
+    const board = await pending;
+    expect(syncSpy).not.toHaveBeenCalled();
+    expect(board.warnings).toContain('session recovery: deadline exceeded');
+    expect(board.tasks.items).toHaveLength(50);
+    expect(board.tasks.items[0]?.intent?.sources.some((s) => s.source === 'mbx')).toBe(true);
+  } finally {
+    clearTimeout(release);
+    gitGate.resolve();
+  }
+});
+
+it('preserves existing notes on ready tasks with a branch when checkout listing fails', async () => {
+  const accessor = await getTaskAccessor(root);
+  const existing = await accessor.loadSingleTask('T9005');
+  if (!existing) throw new Error('missing T9005');
+  await accessor.upsertSingleTask({
+    ...existing,
+    notes: ['2026-12-16 20:00:00 UTC: ready task note to keep'],
+  });
+  const bounded = await import('../../git/bounded-git.js');
+  const headSha = 'c'.repeat(40);
+  const branchSpy = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: 0,
+    stdout:
+      verb === 'worktree'
+        ? `worktree ${join(root, 'wt-T9005')}\nHEAD ${headSha}\nbranch refs/heads/task/T9005\n\n`
+        : verb === 'for-each-ref'
+          ? `refs/heads/task/T9005 ${headSha}\nrefs/remotes/origin/main ${headSha}`
+          : '',
+    stderr: '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  const baseline = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(baseline.tasks.items.find((t) => t.id === 'T9005')?.branch?.branch).toBe('task/T9005');
+  expect(baseline.tasks.items.find((t) => t.id === 'T9005')?.intent?.latest?.text).toBe(
+    'ready task note to keep',
+  );
+  expect(baseline.tasks.items.find((t) => t.id === 'T20000')?.intent).toBeNull();
+
+  branchSpy.mockResolvedValue({
+    code: 128,
+    stdout: '',
+    stderr: 'fatal: worktree list failed',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  });
+  const degraded = await computeResumeBoard(root, { prs: false, mbx: false });
+  expect(degraded.warnings).toContain('worktrees: git worktree list unavailable');
+  expect(degraded.tasks.items.find((t) => t.id === 'T9005')?.intent?.latest?.text).toBe(
+    'ready task note to keep',
+  );
+  expect(degraded.tasks.items.find((t) => t.id === 'T20000')?.intent).toBeNull();
+});
+
+it('collapses per-path git probe failures into one warning so a nearly full page is not halved', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const trees = Array.from(
+    { length: 42 },
+    (_, i) =>
+      `worktree ${join(root, 'very-long-worktree-directory-name-for-budget-pressure', 'checkout-' + i, 'T' + i)}\nHEAD ${'a'.repeat(40)}\nbranch refs/heads/task/T${i}\n\n`,
+  ).join('');
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: verb === 'status' ? 128 : 0,
+    stdout:
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + 'b'.repeat(40)
+          : verb === 'rev-list'
+            ? '1 0'
+            : '',
+    stderr: verb === 'status' ? 'fatal: status failed' : '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  const clean = await computeResumeBoard(root, { prs: false, mbx: false });
+  const gitWarnings = clean.warnings.filter((w) => w.startsWith('git '));
+  expect(gitWarnings).toEqual(['git probes unavailable: status (42 checkouts)']);
+  const { sections, summary, tasks, epics } = clean;
+  const tightBudget =
+    estimateTokens({ sections, summary, tasks, epics, warnings: clean.warnings }) + 400;
+  const spy = vi.mocked(bounded.runBoundedGit);
+  spy.mockClear();
+  const fit = await computeFittedResumeBoard(root, { prs: false, mbx: false }, tightBudget);
+  expect(fit.withinBudget).toBe(true);
+  expect(fit.board.tasks?.items).toHaveLength(50);
+  expect(fit.board.git).toBeUndefined();
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'status')).toBe(false);
+  expect(fit.board.warnings?.filter((w) => w.startsWith('git '))).toEqual([]);
+  // Explicit continuation must also defer probes when the Git section won't fit.
+  const cursor = fit.board.tasks?.coverage.nextCursor;
+  expect(cursor).toBeTruthy();
+  const next = await computeFittedResumeBoard(
+    root,
+    { prs: false, mbx: false, limit: 50, cursor: cursor ?? '' },
+    tightBudget,
+  );
+  expect(next.withinBudget).toBe(true);
+  expect(next.board.tasks?.items).toHaveLength(50);
+  expect(next.board.git).toBeUndefined();
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'status')).toBe(false);
+});
+
+it('walks 500 task rows without repeating checkout probes for hidden Git pages (T15329)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const head = 'a'.repeat(40);
+  // Long synthetic paths force the separate Git page over budget on every read.
+  const trees = Array.from({ length: 50 }, (_, i) => {
+    const path = join(root, 'nested/'.repeat(300), 'tree-' + i);
+    return `worktree ${path}\nHEAD ${head}\nbranch refs/heads/task/T${80000 + i}\n\n`;
+  }).join('');
+  let probes = 0;
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+    if (verb === 'status') probes++;
+    const stdout =
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + head
+          : '';
+    return { code: 0, stdout, stderr: '', timedOut: false, overflowed: false, spawnError: null };
+  });
+
+  async function walk(mode: 'eager' | 'fitted' | 'skip') {
+    probes = 0;
+    const hash = createHash('sha256');
+    const ids = new Set<string>();
+    const times: number[] = [];
+    let bytes = 0;
+    let cursor: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const options = { state: 'ready' as const, limit: 50, cursor, prs: false, mbx: false };
+      const start = performance.now();
+      // The eager reference assesses the entire requested page before fitting it.
+      const fit =
+        mode === 'eager'
+          ? await fitResumeBoard(await computeResumeBoard(root, options))
+          : await computeFittedResumeBoard(root, { ...options, gitPage: mode !== 'skip' });
+      const payload = JSON.stringify(fit.board);
+      times.push(performance.now() - start);
+      bytes += Buffer.byteLength(payload);
+      expect(fit.withinBudget).toBe(true);
+      if (mode !== 'skip') expect(fit.board.git).toBeUndefined();
+      const tasks = fit.board.tasks;
+      if (!tasks?.coverage.nextCursor) throw new Error('expected a full task page with a cursor');
+      cursor = tasks.coverage.nextCursor;
+      hash.update(JSON.stringify(tasks));
+      for (const row of tasks.items) ids.add(row.id);
+    }
+    expect(ids.size).toBe(500);
+    times.sort((a, b) => a - b);
+    const totalMs = times.reduce((sum, ms) => sum + ms, 0);
+    // Timing is descriptive only. Mock status calls are free on this fixture.
+    console.info(
+      'T15329 synthetic',
+      JSON.stringify({ mode, totalMs, p50Ms: times[4], p95Ms: times[9], bytes, probes }),
+    );
+    return { digest: hash.digest('hex'), probes };
+  }
+  const eager = await walk('eager');
+  expect(eager.probes).toBe(500);
+  for (const mode of ['fitted', 'skip'] as const) {
+    expect(await walk(mode)).toEqual({ digest: eager.digest, probes: 0 });
+  }
+});
+
+it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX emits a scope warning', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const mbx = await import('../../orchestrate/agentmbx.js');
+  const headSha = 'd'.repeat(40);
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: 0,
+    stdout:
+      verb === 'worktree'
+        ? `worktree ${join(root, 'wt-T9005')}\nHEAD ${headSha}\nbranch refs/heads/task/T9005\n\n`
+        : verb === 'for-each-ref'
+          ? `refs/heads/task/T9005 ${headSha}\nrefs/remotes/origin/main ${headSha}`
+          : '',
+    stderr: '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  await linkTaskPr(
+    root,
+    { taskId: 'T20000', prNumber: 77 },
+    { readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }) },
+    { CLEO_AGENT_ID: 'agent-live' },
+  );
+
+  const searched: string[] = [];
+  const legacyRun: MbxRunner = async (args) => {
+    if (args[0] === 'inbox' && args[1] === '--backlog') {
+      return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--backlog'" };
+    }
+    if (args.includes('--tasks')) {
+      return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--tasks'" };
+    }
+    const taskId = args[1] ?? '';
+    searched.push(taskId);
+    if (taskId === 'T9001') {
+      return {
+        missing: false,
+        exitCode: 0,
+        stdout:
+          '01MA8TXKMD2FHB58SV8ABYAGJ1  2026-12-20T04:20Z  peer@host → me@host  [message]  Active T9001 mail',
+        stderr: '',
+      };
+    }
+    if (taskId === 'T9005') {
+      return {
+        missing: false,
+        exitCode: 0,
+        stdout:
+          '01MA8TXKMD2FHB58SV8ABYAGJ2  2026-12-20T04:21Z  peer@host → me@host  [message]  Branch-backed ready T9005 mail',
+        stderr: '',
+      };
+    }
+    if (taskId === 'T20000') {
+      return {
+        missing: false,
+        exitCode: 0,
+        stdout:
+          '01MA8TXKMD2FHB58SV8ABYAGJ3  2026-12-20T04:22Z  peer@host → me@host  [message]  PR-backed ready T20000 mail',
+        stderr: '',
+      };
+    }
+    return { missing: false, exitCode: 0, stdout: '[]', stderr: '' };
+  };
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(legacyRun);
+
+  const board = await computeResumeBoard(root, { prs: false });
+  expect(board.mail?.backlog).toEqual({ state: 'unknown', reason: 'unavailable' });
+  expect(searched).toContain('T9001');
+  expect(searched).toContain('T9005');
+  expect(searched).toContain('T20000');
+  expect(board.tasks.items.find((t) => t.id === 'T9001')?.intent?.sources).toContainEqual(
+    expect.objectContaining({ source: 'mbx', text: 'peer@host: Active T9001 mail' }),
+  );
+  expect(board.tasks.items.find((t) => t.id === 'T9005')?.intent?.sources).toContainEqual(
+    expect.objectContaining({ source: 'mbx', text: 'peer@host: Branch-backed ready T9005 mail' }),
+  );
+  expect(board.tasks.items.find((t) => t.id === 'T20000')?.intent?.sources).toContainEqual(
+    expect.objectContaining({ source: 'mbx', text: 'peer@host: PR-backed ready T20000 mail' }),
+  );
+  const scopeWarnings = board.warnings.filter((w) => w.includes('cannot verify project scope'));
+  expect(scopeWarnings).toHaveLength(1);
+
+  // Contrast: a fatal global outage (e.g. unbound lease) still skips the follow-up fetch.
+  searched.length = 0;
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(async (args) => {
+    if (args.includes('--tasks')) {
+      return { missing: false, exitCode: 2, stdout: '', stderr: "Unknown option '--tasks'" };
+    }
+    if (args[0] === 'search') searched.push(args[1] ?? '');
+    return {
+      missing: false,
+      exitCode: 1,
+      stdout: '',
+      stderr: 'agentmbx: no current identity lease belongs to this caller.',
+    };
+  });
+  const outage = await computeResumeBoard(root, { prs: false });
+  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unbound' });
+  expect(outage.mail?.mcp).toMatch(/mailbox unbound.*mbx_whoami.*expected_epoch/);
+  expect(outage.mail?.cli).toBe('cleo session board --lead');
+  expect(searched).toEqual(['T9001']);
+  expect(outage.warnings.filter((w) => w.includes('no current mailbox lease'))).toHaveLength(1);
+});
+
+it.skipIf(process.platform === 'win32')(
+  'runs gh pr list in resolveEvidenceExecutionRoot for CLEO_EVIDENCE_GIT_ROOT, evidence.gitRoot, and nested repos',
+  async () => {
+    const { realpath } = await import('node:fs/promises');
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    const bounded = await import('../../git/bounded-git.js');
+    vi.spyOn(bounded, 'runBoundedGit').mockResolvedValue({
+      code: 0,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      overflowed: false,
+      spawnError: null,
+    });
+
+    const binDir = join(root, 'fake-gh-bin');
+    const cwdLog = join(root, 'gh-cwd.log');
+    await mkdir(binDir, { recursive: true });
+    const prPayload = JSON.stringify([
+      {
+        number: 88,
+        headRefOid: 'e'.repeat(40),
+        headRefName: 'task/T9001',
+        isCrossRepository: false,
+        body: 'Closes: T9001 AC1',
+        labels: [],
+      },
+    ]);
+    await writeFile(
+      join(binDir, 'gh'),
+      `#!/bin/sh
+if [ "$1 $2" = "pr list" ]; then
+  pwd -P >> ${JSON.stringify(cwdLog)}
+  printf '%s' ${JSON.stringify(prPayload)}
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', `${binDir}:${process.env.PATH ?? ''}`);
+
+    const makeRepo = async (dir: string) => {
+      await mkdir(dir, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      return realpath(dir);
+    };
+
+    // 1. Nested single child git repository under a non-git CLEO root.
+    const nestedDir = await makeRepo(join(root, 'nested-repo'));
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({
+      ...platform,
+      cache: join(root, 'cache-nested'),
+    });
+    const nestedBoard = await computeResumeBoard(root, { mbx: false });
+    expect(nestedBoard.mergeQueue.prs.map((p) => p.number)).toEqual([88]);
+
+    // 2. Declared evidence.gitRoot in .cleo/project-context.json.
+    const configuredDir = await makeRepo(join(root, 'configured-repo'));
+    await writeFile(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { gitRoot: 'configured-repo' } }),
+    );
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({
+      ...platform,
+      cache: join(root, 'cache-config'),
+    });
+    const configBoard = await computeResumeBoard(root, { mbx: false });
+    expect(configBoard.mergeQueue.prs.map((p) => p.number)).toEqual([88]);
+
+    // 3. Explicit CLEO_EVIDENCE_GIT_ROOT env override.
+    const envDir = await makeRepo(join(root, 'env-repo'));
+    vi.stubEnv('CLEO_EVIDENCE_GIT_ROOT', envDir);
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({
+      ...platform,
+      cache: join(root, 'cache-env'),
+    });
+    const envBoard = await computeResumeBoard(root, { mbx: false });
+    expect(envBoard.mergeQueue.prs.map((p) => p.number)).toEqual([88]);
+
+    const recordedCwds = (await readFile(cwdLog, 'utf8')).trim().split('\n');
+    expect(recordedCwds).toEqual([nestedDir, configuredDir, envDir]);
+  },
+);
+
+it('probes just the fitted checkout page and returns the same records as an explicit page (T15293)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const paths = Array.from({ length: 58 }, (_, i) =>
+    join(root, 'tree-' + String(i).padStart(2, '0')),
+  );
+  const head = 'a'.repeat(40);
+  const trees = paths
+    .map((path, i) => `worktree ${path}\nHEAD ${head}\nbranch refs/heads/task/T${61000 + i}\n\n`)
+    .reverse()
+    .join('');
+  const probes: string[] = [];
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb], { cwd }) => {
+    if (verb === 'status') probes.push(cwd);
+    const timedOut = verb === 'status' && (cwd === paths[2] || cwd === paths[49]);
+    const stdout =
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + head
+          : verb === 'status' && cwd === paths[0]
+            ? '? draft.txt\0'
+            : '';
+    return {
+      code: timedOut ? null : 0,
+      stdout,
+      stderr: '',
+      timedOut,
+      overflowed: false,
+      spawnError: null,
+    };
+  });
+  const options = {
+    mbx: false,
+    readMergeQueue: async () => ({
+      available: true,
+      prs: queue.prs
+        .slice(0, 1)
+        .map((pr) => ({ ...pr, headRef: 'task/T61000', closes: ['T9001'] })),
+    }),
+  };
+  // An unpressured page keeps the normal default. PR joins belong to the final records once.
+  const small = await computeFittedResumeBoard(root, { ...options, state: 'active' });
+  expect(small.board.git?.coverage.returned).toBe(50);
+  expect(probes.sort()).toEqual(paths.slice(0, 50));
+  expect(small.board.git?.branches[0]?.prs).toHaveLength(1);
+  expect(small.board.git?.anomalies.filter((a) => a.kind === 'closes-mismatch')).toHaveLength(1);
+  probes.length = 0;
+  const accessor = await getTaskAccessor(root);
+  for (let i = 0; i < 50; i++) {
+    const id = 'T' + (61000 + i);
+    await accessor.upsertSingleTask(
+      task(id, { status: 'blocked', position: -100 + i, title: id + ' ' + 'x'.repeat(1300) }),
+    );
+  }
+  const { board, withinBudget } = await computeFittedResumeBoard(root, options);
+  expect(withinBudget).toBe(true);
+  const limit = board.tasks?.coverage.limit;
+  expect(limit).toBe(25);
+  expect(probes.sort()).toEqual(paths.slice(0, limit));
+  expect(board.git?.branches[0]?.dirtyFiles).toBe(1);
+  expect(board.git?.coverage).toMatchObject({
+    returned: limit,
+    assessed: 24,
+    unassessed: 1,
+    truncated: true,
+  });
+  expect(board.warnings).toContain('git probes unavailable: status (1 checkout)');
+  probes.length = 0;
+  const explicit = await computeResumeBoard(root, { ...options, limit: 25 });
+  expect(board.tasks).toEqual(explicit.tasks);
+  expect(board.git).toEqual(explicit.git);
+  expect(probes.sort()).toEqual(paths.slice(0, 25));
+  probes.length = 0;
+  const next = await computeResumeBoard(root, {
+    ...options,
+    limit: 25,
+    gitCursor: board.git?.coverage.nextCursor ?? '',
+  });
+  expect(next.git.branches[0]?.worktreePath).toBe(paths[25]);
+  expect(probes.sort()).toEqual(paths.slice(25, 50));
+  probes.length = 0;
+  const cursor = board.tasks?.coverage.nextCursor ?? '';
+  const query = { ...options, cursor, limit: 25 };
+  const continuation = await computeFittedResumeBoard(root, query);
+  expect(probes.length).toBe(continuation.board.git?.coverage.returned ?? 0);
+  probes.length = 0;
+  const spy = vi.mocked(bounded.runBoundedGit);
+  spy.mockClear();
+  const skipped = await computeFittedResumeBoard(root, { ...query, gitPage: false });
+  expect(skipped.board.tasks).toEqual(continuation.board.tasks);
+  expect(skipped.board.tasks?.items.find((task) => task.id === 'T61025')?.branch).toEqual({
+    branch: 'task/T61025',
+    head,
+    worktreePath: paths[25],
+  });
+  expect(skipped.board.git?.coverage).toMatchObject({
+    returned: 0,
+    unassessed: 1,
+    reasons: ['Git page skipped (--no-git-page)'],
+  });
+  expect(spy.mock.calls.map(([[verb]]) => verb)).toContain('worktree');
+  expect(spy.mock.calls.some(([[verb]]) => verb === 'for-each-ref')).toBe(false);
+  expect(probes).toEqual([]);
+  await expect(
+    computeFittedResumeBoard(root, { ...query, gitPage: false, gitCursor: 'invalid' }),
+  ).rejects.toThrow('A Git cursor requires the Git page');
+});
+
+it('skips history reads when a ref-only Git page is withheld (T15329)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const head = 'a'.repeat(40);
+  const refs = Array.from(
+    { length: 50 },
+    (_, i) => `refs/heads/${'long-name/'.repeat(240)}${i} ${head}`,
+  );
+  refs.push('refs/remotes/origin/main ' + head);
+  const run = vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => ({
+    code: 0,
+    stdout: verb === 'for-each-ref' ? refs.join('\n') : '',
+    stderr: '',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  }));
+  const result = await computeFittedResumeBoard(root, { limit: 50, prs: false, mbx: false });
+  expect(result.withinBudget).toBe(true);
+  expect(result.board.git).toBeUndefined();
+  const verbs = run.mock.calls.map(([[verb]]) => verb);
+  expect(verbs.filter((v) => v === 'for-each-ref')).toHaveLength(1);
+  expect(verbs).not.toContain('rev-list');
+  expect(verbs).not.toContain('status');
+});
+
+for (const [failure, warning] of [
+  ['omitted', null],
+  ['visible', 'status (1 checkout)'],
+  ['inventory', 'for-each-ref'],
+  ['history', 'rev-list'],
+  ['shared', 'rev-list'],
+] as const) {
+  it(`scopes ${failure} Git failures to the final page after late shrink (T15294, T15295)`, async () => {
+    const bounded = await import('../../git/bounded-git.js');
+    // A path appears once in the preview and again in its dirty-worktree
+    // anomaly. Make only the second copy push the board over the normal cap.
+    const paths = Array.from({ length: 58 }, (_, i) =>
+      join(root, 'nested-directory/'.repeat(56), 'tree-' + String(i).padStart(2, '0')),
+    );
+    const base = 'a'.repeat(40);
+    const trees = paths
+      .map(
+        (path, i) =>
+          `worktree ${path}\nHEAD ${i === 49 || (i === 2 && failure === 'shared') ? 'b'.repeat(40) : base}\nbranch refs/heads/task/T${66000 + i}\n\n`,
+      )
+      .join('');
+    const probes: string[] = [];
+    vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb, flag], { cwd }) => {
+      if (verb === 'status') probes.push(cwd);
+      const timedOut =
+        (verb === 'status' && (cwd === paths[49] || (failure === 'visible' && cwd === paths[1]))) ||
+        (verb === 'for-each-ref' && failure === 'inventory') ||
+        (verb === 'rev-list' && (flag === '--left-right' || failure === 'history'));
+      const stdout =
+        verb === 'worktree'
+          ? trees
+          : verb === 'for-each-ref'
+            ? 'refs/remotes/origin/main ' + base
+            : verb === 'status'
+              ? '? note.txt\0'
+              : '';
+      return {
+        code: timedOut ? null : 0,
+        stdout,
+        stderr: '',
+        timedOut,
+        overflowed: false,
+        spawnError: null,
+      };
+    });
+    const options = { prs: false, mbx: false, state: 'active' as const };
+    const { board, withinBudget } = await computeFittedResumeBoard(root, options);
+    expect(withinBudget).toBe(true);
+    expect(probes.sort()).toEqual(paths.slice(0, 50)); // a late fit, with no second probe pass
+    expect(board.tasks?.coverage.limit).toBe(25);
+    expect(board.git?.coverage.returned).toBe(25);
+    expect(board.git?.coverage.nextCursor).toBeTruthy();
+    const expected = await computeResumeBoard(root, { ...options, limit: 25 });
+    expect(board.warnings?.filter((w) => w.startsWith('git probes unavailable:'))).toEqual(
+      warning ? [`git probes unavailable: ${warning}`] : [],
+    );
+    expect(board.warnings).toEqual(expected.warnings);
+    expect(board.git).toEqual(expected.git);
+    expect(board.tasks).toEqual(expected.tasks);
+  });
+}
+
+it('gives each checkout its own probe deadline even after earlier waves took three seconds', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const { readResumeGit } = await import('../resume-git.js');
+  const db = getNativeTasksDb(root);
+  if (!db) throw new Error('no store');
+  const trees = Array.from(
+    { length: 42 },
+    (_, i) =>
+      `worktree ${join(root, 'tree' + i)}\nHEAD ${'a'.repeat(40)}\nbranch refs/heads/task/T${i}\n\n`,
+  ).join('');
+  let now = Date.now();
+  let probes = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb], { deadline }) => {
+    // Six checkouts per wave. None of the individual reads takes over 600 ms.
+    if (verb === 'status' && ++probes % 6 === 0) now += 600;
+    const timedOut = now >= deadline;
+    const stdout =
+      verb === 'worktree'
+        ? trees
+        : verb === 'for-each-ref'
+          ? 'refs/remotes/origin/main ' + 'b'.repeat(40)
+          : verb === 'rev-list'
+            ? '1 0'
+            : '';
+    return {
+      code: timedOut ? null : 0,
+      stdout,
+      stderr: '',
+      timedOut,
+      overflowed: false,
+      spawnError: null,
+    };
+  });
+  const warnings: string[] = [];
+  const { git } = await readResumeGit(root, db, AT, warnings, 50, '');
+  expect(probes).toBe(42);
+  expect(warnings).toEqual([]);
+  expect(
+    git.branches
+      .filter((row) => row.worktreePath)
+      .every((row) => row.dirtyFiles === 0 && row.ahead === 1),
+  ).toBe(true);
+});
+
+it('reports a Git read that failed completely as unassessed (T14994)', async () => {
+  const bounded = await import('../../git/bounded-git.js');
+  const spy = vi.spyOn(bounded, 'runBoundedGit').mockResolvedValue({
+    code: 128,
+    stdout: '',
+    stderr: 'fatal: not a git repository',
+    timedOut: false,
+    overflowed: false,
+    spawnError: null,
+  });
+  try {
+    const board = await computeResumeBoard(root, { prs: false });
+    expect(board.git.coverage).toMatchObject({ total: 0, assessed: 0, unassessed: 1 });
+    expect(board.git.coverage.reasons).toHaveLength(1);
+    expect(board.git.coverage.reasons[0]).toMatch(/^worktrees: |^ref inventory unavailable$/);
+    expect(resizeResumeGitPage(board.git, 1)).toEqual({
+      ...board.git,
+      coverage: { ...board.git.coverage, limit: 1 },
+    });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+describe('independent PR navigation (T15278)', () => {
+  const head = 'a'.repeat(40);
+  const fixture = {
+    number: 42,
+    headRefOid: head,
+    headRefName: 'task/T9002',
+    isCrossRepository: false,
+    body: 'Closes: T9001 AC1\nRefs: T9002 AC1',
+    isDraft: true,
+    baseRefName: 'main',
+    files: [{ path: 'db/0001_prior.sql', changeType: 'MODIFIED' }],
+  };
+  const navigation = {
+    number: 42,
+    headSha: head,
+    headRef: 'task/T9002',
+    tasks: ['T9001', 'T9002'],
+    closes: ['T9001'],
+  };
+
+  async function snapshot(
+    mode:
+      | 'live'
+      | 'actions'
+      | 'both'
+      | 'list'
+      | 'empty'
+      | 'disabled'
+      | 'capped'
+      | 'capped-outage'
+      | 'concurrent',
+  ) {
+    const calls = join(root, 'gh-calls');
+    const rows =
+      mode === 'empty'
+        ? []
+        : mode === 'capped' || mode === 'capped-outage'
+          ? Array.from({ length: 100 }, (_, i) => ({ ...fixture, number: i + 1 }))
+          : [fixture];
+    await writeFile(calls, '');
+    await writeFile(
+      join(root, 'gh'),
+      `#!/bin/sh
+echo "$1 $2" >> "${calls}"
+case "$1 $2" in
+  'repo view')
+    ${
+      mode === 'concurrent'
+        ? `
+    touch "${calls}.started"
+    n=0
+    while [ ! -f "${calls}.ready" ]; do
+      n=$((n+1))
+      if [ "$n" -ge 100 ]; then echo "node event loop blocked" >&2; exit 1; fi
+      sleep 0.02
+    done`
+        : ''
+    }
+    echo main ;;
+  'pr list') ${mode === 'both' || mode === 'list' ? 'echo "listing failed" >&2; exit 1' : `printf '%s' '${JSON.stringify(rows)}'`} ;;
+  'api '*actions/runs*) ${mode === 'actions' || mode === 'capped-outage' || mode === 'both' ? 'echo "gh: API rate limit exceeded (HTTP 403)" >&2; exit 1' : 'exit 0'} ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', root + ':' + process.env.PATH);
+    const board = await computeResumeBoard(root, {
+      prs: mode !== 'disabled',
+      // Run the real evaluator in this process. Vitest transforms TypeScript imports
+      // here but not in the production evaluator fork. Exercise its parent separately.
+      readMergeQueue: (projectRoot) => readMergeQueue(projectRoot),
+      mbx: false,
+      reconcile: false,
+    });
+    const reads = (await readFile(calls, 'utf8')).split('\n').filter(Boolean);
+    expect(reads.filter((x) => x === 'pr list')).toHaveLength(mode === 'disabled' ? 0 : 1);
+    // The current reader lists heads first. No evaluation is safe if that fails.
+    expect(reads.filter((x) => x === 'repo view')).toHaveLength(
+      ['disabled', 'both', 'list'].includes(mode) ? 0 : 1,
+    );
+    if (mode === 'disabled') expect(reads).toEqual([]);
+    return {
+      queue: board.mergeQueue,
+      warnings: board.warnings.filter((w) => w.startsWith('merge queue:')),
+    };
+  }
+
+  it('lets other board reads progress while GitHub is still running', async () => {
+    // The child cannot finish until this process handles a timer after it starts.
+    const timer = setInterval(() => {
+      if (existsSync(join(root, 'gh-calls.started')))
+        writeFileSync(join(root, 'gh-calls.ready'), '');
+    }, 10);
+    try {
+      const { queue } = await snapshot('concurrent');
+      expect(queue.available, queue.reason).toBe(true);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+  it('discloses a full GitHub page and withholds incomplete ordering', async () => {
+    const { queue, warnings } = await snapshot('capped');
+    expect(queue.prs).toHaveLength(100);
+    expect(queue.possiblyTruncated).toBe(true);
+    expect(queue.order).toBeUndefined();
+    expect(warnings).toEqual([expect.stringContaining('More may exist')]);
+  });
+  it('reports both a capped listing and a checks outage exactly once (T15290)', async () => {
+    const { queue, warnings } = await snapshot('capped-outage');
+    expect(queue).toMatchObject({ available: false, listing: 'live', possiblyTruncated: true });
+    expect(queue.order).toBeUndefined();
+    expect(warnings).toHaveLength(2);
+    expect(warnings).toContainEqual(expect.stringContaining('More may exist'));
+    expect(warnings).toContainEqual(expect.stringContaining('checks unavailable'));
+  });
+
+  it('retries incomplete checks and reuses the parent listing and completed queue (T15291)', async () => {
+    vi.stubEnv('GH_REPO', undefined);
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+    const calls = join(root, 'gh-calls');
+    await writeFile(
+      join(root, 'gh'),
+      `#!/bin/sh
+echo "$1 $2" >> "${calls}"
+[ "$1 $2" = "pr list" ] || exit 1
+printf '%s' '${JSON.stringify([fixture])}'
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('PATH', root + ':' + process.env.PATH);
+
+    // Vitest only transforms the parent's TS imports. Keep the real fork and
+    // IPC protocol, substituting a deterministic evaluator for the child.
+    const worker = join(root, 'checks.cjs');
+    await writeFile(
+      worker,
+      `
+process.once('message', ({open}) => {
+  const pr = open[0];
+  if (open.length !== 1 || pr.number !== 42 || !pr.body.includes('T9001')) process.exit(1);
+  const available = process.argv[2] === 'complete';
+  const queue = { available, listing: 'live', prs: [{
+    number: pr.number, headSha: pr.headSha, headRef: pr.headRef, tasks: ['T9001','T9002'], closes: ['T9001'],
+    review: null, action: available ? 'skip' : 'retry', reason: available ? 'draft' : 'outage'
+  }] };
+  process.send({snapshot:{queue}}, () => process.exit(0));
+});
+process.send({ready:true});
+`,
+    );
+    const child = await import('node:child_process');
+    let evaluations = 0;
+    const fork = vi.fn(
+      (_entry: URL, args: string[], options: import('node:child_process').ForkOptions) => {
+        expect(args).toEqual([root]);
+        return child.fork(worker, [++evaluations === 1 ? 'partial' : 'complete'], options);
+      },
+    );
+    vi.doMock('node:child_process', () => ({ ...child, fork }));
+    try {
+      const read = async () =>
+        (await computeResumeBoard(root, { mbx: false, reconcile: false })).mergeQueue;
+      const partial = await read();
+      expect(partial).toMatchObject({
+        listing: 'live',
+        available: false,
+        prs: [{ ...navigation, reason: 'outage' }],
+      });
+      expect(partial.order).toBeUndefined();
+      const complete = await read();
+      expect(complete).toMatchObject({
+        listing: 'cached',
+        available: true,
+        prs: [{ ...navigation, reason: 'draft' }],
+      });
+      expect(await read()).toEqual(complete);
+      expect(fork).toHaveBeenCalledTimes(2);
+      expect((await readFile(calls, 'utf8')).trim()).toBe('pr list');
+      // T15395: a read-only MCP hit must not prevent the following CLI from capturing the listing.
+      const history = async () =>
+        (await getTaskAccessor(root)).getMetaValue('resume.github.last-listing.v1');
+      expect(await history()).toBeNull();
+      const reconcile = async () =>
+        (await computeResumeBoard(root, { mbx: false, reconcile: true })).mergeQueue;
+      expect((await reconcile()).listing).toBe('live');
+      expect(await history()).toMatchObject({ prs: [{ number: 42, headSha: head }] });
+      expect((await reconcile()).listing).toBe('cached');
+      expect((await readFile(calls, 'utf8')).trim().split('\n')).toEqual(['pr list', 'pr list']);
+    } finally {
+      vi.doUnmock('node:child_process');
+    }
+  });
+
+  it('starts migration reads during PR checks and keeps decisions on a read failure (T15297)', async () => {
+    const train = await import('../../tasks/merge-train.js');
+    const order = await import('../resume-merge-order.js');
+    const source = vi
+      .spyOn(order, 'ghMigrationSource')
+      .mockRejectedValueOnce(new Error('migration outage'));
+    const evaluate = train.runMergeTrain;
+    vi.spyOn(train, 'runMergeTrain').mockImplementationOnce(async (project, opts, deps) => {
+      if (!deps) throw new Error('missing merge queue dependencies');
+      const openPrs = deps.github.openPrs;
+      return evaluate(project, opts, {
+        ...deps,
+        github: {
+          ...deps.github,
+          openPrs: async () => {
+            const open = await openPrs();
+            // The old serial implementation cannot reach the reader until this call returns.
+            await vi.waitFor(() => expect(source).toHaveBeenCalledWith(project, open));
+            return open;
+          },
+        },
+      });
+    });
+    const { queue } = await snapshot('live');
+    expect(queue).toMatchObject({
+      available: true,
+      prs: [{ ...navigation, action: 'skip', reason: 'draft' }],
+      migrationsUnread: 'migration outage',
+    });
+    expect(source).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains live navigation without authority after an Actions outage', async () => {
+    const order = await import('../resume-merge-order.js');
+    const source = vi.spyOn(order, 'ghMigrationSource');
+    const { queue, warnings } = await snapshot('actions');
+    expect(source).not.toHaveBeenCalled();
+    expect(queue).toMatchObject({
+      available: false,
+      listing: 'live',
+      prs: [{ ...navigation, review: null, action: 'retry' }],
+    });
+    expect(queue.reason).toMatch(/rate limit/i);
+    expect(queue.order).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/navigation/i);
+  });
+  it.each([
+    'both',
+    'list',
+  ] as const)('discloses missing navigation after %s failed without retrying', async (mode) => {
+    const { queue, warnings } = await snapshot(mode);
+    expect(queue).toMatchObject({ available: false, listing: 'unavailable', prs: [] });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/unavailable/i);
+  });
+  it('keeps the decisions and migration paths tied to one head', async () => {
+    const { queue, warnings } = await snapshot('live');
+    expect(queue).toMatchObject({
+      available: true,
+      listing: 'live',
+      prs: [
+        {
+          ...navigation,
+          action: 'skip',
+          reason: 'draft',
+          migrationEdits: [{ path: 'db/0001_prior.sql', change: 'modified' }],
+        },
+      ],
+    });
+    expect(warnings).toEqual([]);
+  });
+  it.each(['empty', 'disabled'] as const)('distinguishes %s from a failed read', async (mode) => {
+    const { queue, warnings } = await snapshot(mode);
+    expect(queue).toMatchObject({
+      available: mode === 'empty',
+      listing: mode === 'empty' ? 'live' : 'disabled',
+      prs: [],
+    });
+    expect(warnings).toEqual([]);
+  });
+});
+
+it('reads same-repository heads from gh and excludes Refs from Closes', async () => {
+  const train = await import('../../tasks/merge-train.js');
+  const pr = {
+    number: 42,
+    headRefOid: 'b'.repeat(40),
+    headRefName: 'task/T9002',
+    isCrossRepository: false,
+    body: 'Closes: T9001 AC1\nRefs: T9002 AC1',
+  };
+  const json = JSON.stringify([pr, { ...pr, number: 43, isCrossRepository: true }]);
+  await writeFile(
+    join(root, 'gh'),
+    `#!/bin/sh
+[ "$1 $2" = "pr list" ] || exit 1
+printf '%s' '${json}'
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv('PATH', root + ':' + process.env.PATH);
+  const spy = vi
+    .spyOn(train, 'runMergeTrain')
+    .mockImplementationOnce(async (_root, _opts, deps) => {
+      if (!deps) throw new Error('missing merge queue dependencies');
+      const prs = await deps.github.openPrs();
+      return {
+        ran: true,
+        dryRun: true,
+        sweeps: [],
+        decisions: prs.map((p) => ({
+          prNumber: p.number,
+          headSha: p.headSha,
+          action: 'skip' as const,
+          reason: 'fixture',
+        })),
+      };
+    });
+  try {
+    const paths = await import('@cleocode/paths');
+    const platform = paths.getCleoPlatformPaths();
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
+    const order = await import('../resume-merge-order.js');
+    const source = vi.spyOn(order, 'ghMigrationSource');
+    const listed = await readMergeQueue(root, { onListed: async () => false });
+    expect(source).not.toHaveBeenCalled();
+    expect(listed.prs).toHaveLength(2);
+    expect(listed.listing).toBe('live');
+    expect(spy).not.toHaveBeenCalled();
+    await writeFile(join(root, 'gh'), '#!/bin/sh\nexit 1\n');
+    const result = await readMergeQueue(root, { onListed: async () => true });
+    expect(result.listing).toBe('cached');
+    expect(spy).toHaveBeenCalledTimes(1);
+    const at = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(at + 30_001);
+    const expired = await readMergeQueue(root, { onListed: async () => false });
+    expect(expired.prs).toHaveLength(0);
+    expect(expired.listing).toBe('unavailable');
+    expect(result.prs[0]).toMatchObject({
+      headRef: 'task/T9002',
+      tasks: ['T9001', 'T9002'],
+      closes: ['T9001'],
+    });
+    expect(result.prs[1]).not.toHaveProperty('headRef');
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+describe('cleo resume cold start past the briefing cap (T14919)', () => {
+  it.each([
+    'briefing',
+    'resume',
+  ])('T15806: %s classifies each open task once for counts and selections', async (command) => {
+    const db = getNativeTasksDb(root)!;
+    const prepare = db.prepare.bind(db);
+    let evaluations = 0;
+    db.function('probe_status', (status) => {
+      evaluations++;
+      return status;
+    });
+    // Count visits to the first CASE arm, excluding independent epic rollups.
+    vi.spyOn(db, 'prepare').mockImplementation((sql) =>
+      prepare(
+        /^WITH board AS/.test(sql)
+          ? sql.replace("WHEN t.status = 'proposed'", "WHEN probe_status(t.status) = 'proposed'")
+          : sql,
+      ),
+    );
+    const summary =
+      command === 'briefing'
+        ? await computeResumeSummary(root)
+        : (await computeResumeBoard(root, { limit: 2, prs: false, mbx: false, gitPage: false }))
+            .summary;
+    expect(summary.open.ready).toBe(FILLER + 1);
+    expect(summary.ready).toHaveLength(10);
+    expect(summary.respawn).toEqual(['T9002']);
+    expect(summary.waitingOnOwner).toEqual(['T9003']);
+    expect(evaluations).toBe(FILLER + 7);
+  });
+
+  it('T15806: rereads owner waits and claim expiry across pages and invocations', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'owner' });
+    const options = {
+      limit: 1,
+      state: 'waiting-on-owner' as const,
+      prs: false,
+      mbx: false,
+      gitPage: false,
+    };
+    try {
+      setClaimClock(() => Date.parse(FUTURE) - 1);
+      const first = await computeResumeBoard(root, options);
+      expect(first.summary.open).toMatchObject({ active: 1, paused: 1, 'waiting-on-owner': 2 });
+      expect(first.summary.waitingOnOwner).toEqual(['T20000', 'T9003']);
+      expect(first.summary.waitingOn.owner).toEqual({ count: 1, ids: ['T20000'] });
+      expect(first.tasks.items.map((item) => item.id)).toEqual(['T20000']);
+      const cursor = first.tasks.coverage.nextCursor;
+      if (!cursor) throw new Error('missing owner cursor');
+      setClaimClock(() => Date.parse(FUTURE));
+      const second = await computeResumeBoard(root, { ...options, cursor });
+      expect(second.tasks.items.map((item) => item.id)).toEqual(['T9003']);
+      expect(second.tasks.coverage.nextCursor).toBeNull();
+      expect(second.summary.open).toMatchObject({ active: 0, paused: 2 });
+      expect(second.summary.respawn).toEqual(['T9002']);
+      await accessor.updateTaskFields('T20000', { waitingOn: 'ci' });
+      const summary = await computeResumeSummary(root);
+      expect(summary.waitingOnOwner).toEqual(['T9003']);
+      expect(summary.waitingOn.ci).toEqual({ count: 1, ids: ['T20000'] });
+      await expect(computeResumeBoard(root, { ...options, cursor })).rejects.toMatchObject({
+        code: 'E_CURSOR_STALE',
+      });
+    } finally {
+      setClaimClock(null);
+    }
+  });
+
+  it('counts and classifies every open task, uncapped', async () => {
+    const summary = await computeResumeSummary(root);
+    const openTotal = Object.values(summary.open).reduce((sum, n) => sum + n, 0);
+    // Filler + the epic and its 6 open children: more than the 2,000-row cap.
+    expect(openTotal).toBe(FILLER + 7);
+    expect(summary.totals.all).toBe(FILLER + 8);
+    expect(summary.totals.done).toBe(1);
+    expect(summary.open).toMatchObject({
+      active: 1,
+      paused: 1,
+      'waiting-on-owner': 1,
+      blocked: 2,
+      proposed: 1,
+    });
+    expect(summary.respawn).toEqual(['T9002']);
+    expect(summary.waitingOnOwner).toEqual(['T9003']);
+    // Highest priority first, though it lies past the cap by position.
+    expect(summary.ready[0]).toBe('T9005');
+    expect(summary.next).toBe('cleo resume');
+  });
+
+  it('lists each workstream with its evidence, PR head, blocker and spawn command', async () => {
+    // T14922: the PR linked to T9001, as `cleo review link` stores it.
+    await linkTaskPr(
+      root,
+      { taskId: 'T9001', prNumber: 42 },
+      { readPr: async () => ({ headSha: 'b'.repeat(40), state: 'OPEN', ciState: 'success' }) },
+      { CLEO_AGENT_ID: 'agent-live' },
+    );
+    const board = await computeResumeBoard(root, { readMergeQueue: async () => queue });
+    const byId = new Map(board.tasks.items.map((item) => [item.id, item]));
+    // Board order: active, paused, waiting-on-owner, blocked come before the filler.
+    expect(board.tasks.items.slice(0, 5).map((item) => item.id)).toEqual([
+      'T9001',
+      'T9002',
+      'T9003',
+      'T9000',
+      'T9004',
+    ]);
+    expect(board.tasks.coverage).toMatchObject({
+      total: FILLER + 7,
+      returned: 50,
+      limit: 50,
+      truncated: true,
+    });
+    expect(board.tasks.coverage.nextCursor).toEqual(expect.any(String));
+    expect(byId.get('T9001')).toMatchObject({
+      stateClass: 'active',
+      epicId: 'T9000',
+      claim: { agentId: 'agent-live', live: true },
+      linkedPrs: [
+        {
+          prNumber: 42,
+          headSha: 'b'.repeat(40),
+          state: 'OPEN',
+          ciState: 'success',
+          verdicts: [],
+          staleVerdictCount: 0,
+        },
+      ],
+      spawn: null,
+    });
+    expect(byId.get('T9002')).toMatchObject({
+      stateClass: 'paused',
+      spawn: 'cleo orchestrate spawn T9002',
+    });
+    expect(byId.get('T9003')).toMatchObject({
+      stateClass: 'waiting-on-owner',
+      waitingOnOwner: true,
+      blockedReason: 'owner decision D1',
+    });
+    expect(byId.get('T9004')).toMatchObject({
+      stateClass: 'blocked',
+      blockingDependencies: ['T9005'],
+    });
+    expect(board.respawn).toEqual([
+      {
+        taskId: 'T9002',
+        agentId: 'agent-gone',
+        sessionId: 'ses_gone',
+        reason: 'lease-expired',
+        spawn: 'cleo orchestrate spawn T9002',
+      },
+    ]);
+    expect(board.spawnCommands[0]).toBe('cleo orchestrate spawn T9002');
+    expect(board.spawnCommands[1]).toBe('cleo orchestrate spawn T9005');
+    expect(board.mergeQueue.prs[0]?.tasks).toEqual(['T9001']);
+    // T14998: PRs without migrations are placed by their tasks' depends edges.
+    expect(board.mergeQueue.order).toEqual({
+      migrations: [],
+      others: [{ pr: 42, after: [] }],
+      cycle: [],
+      missing: [],
+    });
+    const epic = board.epics.items.find((item) => item.epicId === 'T9000');
+    expect(epic).toMatchObject({ title: 'Board epic', finished: 1 });
+    expect(epic?.open).toMatchObject({ active: 1, paused: 1, blocked: 1, ready: 1, proposed: 1 });
+    expect(board.continuity.map((note) => note.note)).toContain('handoff of ses_gone');
+  });
+
+  it('pages one state class and reads the evidence of the page', async () => {
+    const proposed = await computeResumeBoard(root, { state: 'proposed', prs: false });
+    expect(proposed.tasks.coverage).toMatchObject({
+      total: 1,
+      returned: 1,
+      truncated: false,
+      nextCursor: null,
+    });
+    expect(proposed.tasks.items[0]?.lastEvidence).toEqual({
+      gate: 'implemented',
+      capturedAt: '2026-12-01T00:00:00.000Z',
+      capturedBy: 'agent-x',
+      atoms: ['commit:aaaaaaa'],
+    });
+    expect(proposed.mergeQueue).toMatchObject({ available: false });
+
+    // Keyset paging walks the ready class in stable order, no row twice, none skipped.
+    const first = await computeResumeBoard(root, { state: 'ready', limit: 300, prs: false });
+    expect(first.tasks.coverage).toMatchObject({
+      total: FILLER + 1,
+      returned: 300,
+      truncated: true,
+    });
+    const second = await computeResumeBoard(root, {
+      state: 'ready',
+      limit: 300,
+      cursor: first.tasks.coverage.nextCursor ?? '',
+      prs: false,
+    });
+    const ids = [...first.tasks.items, ...second.tasks.items].map((item) => item.id);
+    expect(new Set(ids).size).toBe(600);
+    expect(ids[0]).toBe('T9005');
+    expect(ids[1]).toBe('T20000');
+    expect(ids[599]).toBe('T20598');
+    await expect(computeResumeBoard(root, { cursor: 'nope', prs: false })).rejects.toThrow(
+      /cursor/,
+    );
+  });
+
+  it('honours the page size and never reads the whole task table', async () => {
+    reads.length = 0;
+    const board = await computeResumeBoard(root, { limit: 7, prs: false });
+    const summary = await computeResumeSummary(root);
+    expect(board.tasks.items).toHaveLength(7);
+    expect(board.tasks.coverage).toMatchObject({ total: FILLER + 7, returned: 7, truncated: true });
+    // Counts are aggregates over the whole store, not over the page.
+    expect(summary.open.ready).toBe(FILLER + 1);
+    expect(board.epics.items.find((e) => e.epicId === 'T9000')?.open.ready).toBe(1);
+    // No accessor read returned more rows than a page; tasks are never listed through it.
+    expect(reads.filter((r) => r.method === 'queryTasks' || r.method === 'loadTasks')).toEqual([]);
+    for (const read of reads) expect(read.rows).toBeLessThanOrEqual(7);
+  });
+
+  it('groups open tasks by waitingOn and parks waiting-on-owner tasks (T14921)', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'pr' });
+    await accessor.updateTaskFields('T20001', { waitingOn: 'pr' });
+    await accessor.updateTaskFields('T20002', { waitingOn: 'ci' });
+    await accessor.updateTaskFields('T20003', { waitingOn: 'owner' });
+    // A closed task's wait no longer counts.
+    await accessor.updateTaskFields('T9006', { waitingOn: 'lab' });
+
+    const summary = await computeResumeSummary(root);
+    expect(summary.waitingOn).toEqual({
+      owner: { count: 1, ids: ['T20003'] },
+      person: { count: 0, ids: [] },
+      pr: { count: 2, ids: ['T20000', 'T20001'] },
+      lab: { count: 0, ids: [] },
+      ci: { count: 1, ids: ['T20002'] },
+    });
+    expect(summary.open['waiting-on-owner']).toBe(2);
+    expect(summary.waitingOnOwner).toEqual(['T20003', 'T9003']);
+
+    const board = await computeResumeBoard(root, { state: 'waiting-on-owner', prs: false });
+    const item = board.tasks.items.find((i) => i.id === 'T20003');
+    expect(item).toMatchObject({ waitingOn: 'owner', waitingOnOwner: true });
+    expect(board.tasks.items.find((i) => i.id === 'T9003')?.waitingOn).toBeNull();
+  });
+
+  it('carries the summary in the ordinary briefing', async () => {
+    const { computeBriefing } = await import('../briefing.js');
+    const briefing = await computeBriefing(root, {});
+    expect(briefing.taskCap?.cap).toBe(OPEN_SCOPE_TASK_CAP);
+    expect(briefing.resume?.open.ready).toBe(FILLER + 1);
+    expect(briefing.resume?.respawn).toEqual(['T9002']);
+
+    // `cleo session resume` carries the same aggregate summary.
+    const { sessionResume } = await import('../../session/engine-ops.js');
+    const resumed = await sessionResume(root, 'ses_other');
+    expect(resumed.success).toBe(true);
+    const data = resumed.success ? (resumed.data as { resume?: typeof briefing.resume }) : {};
+    expect(data.resume?.open).toEqual(briefing.resume?.open);
+  });
+});
