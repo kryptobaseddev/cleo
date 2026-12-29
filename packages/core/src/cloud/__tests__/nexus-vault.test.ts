@@ -5174,10 +5174,13 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
     logged.lines.filter((l) => /WITHOUT running|partially-applied|partial migration/.test(l.msg));
 
   it.each([
-    false,
-    true,
-  ])('T15115: restores populated frozen docs with a published receiver %s', async (published) => {
-    setFreezeBuildForTests({ published: false, version: '2026.12.11' });
+    [false, false],
+    [true, false],
+    // Every installed build records the release that froze the docs (T16056).
+    [false, true],
+    [true, true],
+  ])('T15115: restores populated frozen docs with a published receiver %s and sender %s', async (published, sender) => {
+    setFreezeBuildForTests({ published: sender, version: '2026.12.11' });
     try {
       const a = await machine('a', DEVICE_A, REPLICA_A);
       const b = await machine('b', DEVICE_B, REPLICA_B);
@@ -5222,6 +5225,8 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
       }
       // Bind the upgraded store normally, including identities for fixture rows.
       await openStore(a);
+      // The frozen row is now history: a second collapse would undo this edit (T16056).
+      exec(a, "UPDATE docs_attachments SET summary = 'after the freeze' WHERE id = 'legacy-doc'");
       expect(() => exec(a, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
         'docs moved to docs_attachments',
       );
@@ -5240,6 +5245,13 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
       ];
       const rows = tables.map((table) => sql(a, `SELECT * FROM ${table}`));
       const guards = schemaOf(a);
+      const collapseKeys = (m: Machine) =>
+        sql(
+          m,
+          "SELECT key, value FROM tasks_schema_meta WHERE key LIKE 'twin_collapse%' ORDER BY key",
+        );
+      const collapsed = collapseKeys(a);
+      expect(collapsed).not.toHaveLength(0);
       const sourceHash = createHash('sha256')
         .update(fs.readFileSync(path.join(a.root, '.cleo', 'cleo.db')))
         .digest('hex');
@@ -5265,6 +5277,7 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
           expect(sql(m, `SELECT * FROM ${table}`), `${m.name}:${table}`).toEqual(rows[index]);
         }
         expect(schemaOf(m)).toEqual(guards);
+        expect(collapseKeys(m), m.name).toEqual(collapsed);
         expect(() => exec(m, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
           'docs moved to docs_attachments',
         );
@@ -6634,6 +6647,58 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           .n,
       ).toBe(1);
     });
+  });
+
+  it.each([
+    'plan-required',
+    'plan-lapsed',
+  ])('C-1: a push refused with %s still pulls, and the change goes out later (T16225)', async (reason) => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const add = (id: string) =>
+      on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('${id}', 'title ${id}', 'task', 'pending', 'medium', 'uid-${id}', 'fp-${id}')`,
+        );
+      });
+    // One segment waits on the stream: it was pushed while pull was off.
+    await add('P1');
+    await on(m, () => pushSyncStream(vopts(m, { allowUnreleased: true })));
+    await on(m, async () =>
+      setSyncFlag(await storeOf(dbPath), 'sync.pull', true, { allowUnreleased: true }),
+    );
+    await add('P2');
+    const before = fake.stream(STREAM).segments.length;
+    fake.beforeSegment = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(
+          403,
+          'E_FORBIDDEN',
+          { reason, fix: { text: 'Open Settings, Billing.', command: 'cleo cloud sync' } },
+          'No running plan.',
+        );
+      },
+    };
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const refused = await sync();
+    expect(refused.streams[0]).toMatchObject({
+      status: 'refused',
+      refused: 'No running plan. Open Settings, Billing.',
+      sent: 0,
+      received: 1,
+      staged: 1,
+      applied: 1,
+    });
+    expect(fake.stream(STREAM).segments).toHaveLength(before);
+    expect((await sync()).streams[0]).toMatchObject({
+      status: 'synced',
+      built: 0,
+      sent: 1,
+      received: 1,
+    });
+    expect(fake.stream(STREAM).segments).toHaveLength(before + 1);
   });
 
   it('C-1: with the journal flags off, cloud sync refuses with E_SYNC_DISABLED naming the remedy', async () => {

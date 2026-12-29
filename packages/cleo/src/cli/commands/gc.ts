@@ -116,10 +116,11 @@ const statusCommand = defineCommand({
     try {
       const state = await readGCState(statePath);
       // T15069: the scheduled policy run (safe-auto classes, owner approvals).
-      const { describeScheduledGcRun, readScheduledGcState } = await import(
+      const { currentGcApprovals, describeScheduledGcRun, readScheduledGcState } = await import(
         '@cleocode/core/gc/scheduled.js'
       );
-      const scheduled = readScheduledGcState();
+      const gc = readScheduledGcState();
+      const scheduled = { ...gc, approvals: currentGcApprovals(gc.approvals) };
       const diskStr =
         state.lastDiskUsedPct !== null ? `${state.lastDiskUsedPct.toFixed(1)}%` : 'unknown';
       cliOutput(

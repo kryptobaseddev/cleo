@@ -191,7 +191,8 @@ export async function ingestedWorkerReports(
   const byPath = new Map<string, string[]>();
   try {
     const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-    for (const worker of await listWorkerRecords(projectRoot)) {
+    // An unreadable record yields no digest, so only its own report stays unproven.
+    for (const worker of await listWorkerRecords(projectRoot, () => undefined)) {
       if (!worker.report) continue;
       const key = canonical(worker.worktree);
       byPath.set(key, [...(byPath.get(key) ?? []), worker.report.reportDigest]);
@@ -235,7 +236,12 @@ export async function worktreeReaperInUseProbe(
   if (isOwnProjectStore(projectRoot)) {
     try {
       const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-      const workers = await listWorkerRecords(projectRoot, true);
+      // An unreadable record keeps only the checkout it could own: its task's, or one it mentions.
+      const workers = await listWorkerRecords(
+        projectRoot,
+        true,
+        (row) => row.taskId === taskId || (row.metadataJson ?? '').includes(basename(worktreePath)),
+      );
       if (
         workers.some(
           (worker) =>
@@ -245,8 +251,9 @@ export async function worktreeReaperInUseProbe(
       ) {
         return () => 'a worker record has not been closed';
       }
-    } catch {
-      return () => 'worker record probe unavailable';
+    } catch (error) {
+      const why = error instanceof Error ? `: ${error.message}` : '';
+      return () => `worker record probe unavailable${why}`;
     }
   } else {
     const { worktreeScope } = await import('../project-scope.js');

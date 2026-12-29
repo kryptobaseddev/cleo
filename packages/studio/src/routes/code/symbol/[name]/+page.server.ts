@@ -37,12 +37,12 @@ export interface SymbolPageData {
 }
 
 export const load: PageServerLoad = async ({ params, fetch }) => {
-  const name = decodeURIComponent(params.name);
+  const name = params.name;
   const resp = await fetch(`/api/nexus/symbol/${encodeURIComponent(name)}`);
 
   if (!resp.ok) {
     if (resp.status === 404) error(404, `Symbol "${name}" not found`);
-    if (resp.status === 503) error(503, 'nexus.db not available');
+    if (resp.status === 503) error(503, 'Code index unavailable');
     error(resp.status, 'Failed to load symbol');
   }
 
@@ -67,7 +67,7 @@ export const load: PageServerLoad = async ({ params, fetch }) => {
   }
 
   return {
-    symbolName: name,
+    symbolName: center?.label ?? name,
     nodes: payload.nodes,
     edges: payload.edges,
     center,

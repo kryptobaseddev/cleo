@@ -13,6 +13,7 @@
 import type { WorktreeRecoverySummary } from '../doctor.js';
 import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
+import type { SessionJournalMemorySummary } from '../session-journal.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,8 @@ export interface SessionStatusResult {
   session?: Session | null;
   /** Current task work state from `meta.focus_state`. */
   taskWork?: import('../task.js').TaskWorkState | null;
+  /** What the end of the selected session did with its memory items, when known (T16269). */
+  memory?: SessionJournalMemorySummary;
 }
 
 // session.list
@@ -791,6 +794,11 @@ export interface SessionEndResult {
   /** Follow-up work that failed after the end committed (T15648). */
   warnings?: string[];
   /**
+   * What became of the session's memory items (T15626); the session journal keeps
+   * the same counts. Absent when there was nothing to store.
+   */
+  memory?: SessionJournalMemorySummary;
+  /**
    * A summarization prompt built from this session's debrief data.
    * Populated when `brain.summarization.enabled` is true.
    * @task T140 @epic T134
@@ -913,6 +921,8 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   state: 'running' | 'gone' | 'unknown';
   /** Evidence that the original process is gone. */
   goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
+  /** Why an `unknown` state is not settled, when the pid itself is alive (T16097). */
+  unknownReason?: string;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
@@ -933,7 +943,7 @@ export interface SessionJobInspection
     Partial<
       Pick<
         SessionBackgroundJobStatus,
-        'kind' | 'owner' | 'target' | 'host' | 'remoteId' | 'registeredAt'
+        'unknownReason' | 'kind' | 'owner' | 'target' | 'host' | 'remoteId' | 'registeredAt'
       >
     > {
   /** Lifts the hold once its reason no longer applies. Never starts the job. */

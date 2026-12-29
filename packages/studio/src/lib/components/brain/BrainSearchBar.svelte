@@ -1,22 +1,20 @@
 <!--
   BrainSearchBar — node search input for the Brain canvas header.
 
-  Queries `/api/brain/search?q=…` when that endpoint is available, falling
-  back to client-side label filtering of the current node list. Selecting a
-  result fires `onResultSelect` so the page shell can animate the camera to
-  that node and select it.
+  Search the nodes in the current view so each result can be focused.
 
   @task T990
   @wave 1A
 -->
 <script lang="ts">
+  import { SUBSTRATE_LABELS } from '$lib/graph/cluster-label-layer.svelte';
   import type { GraphNode } from '$lib/graph/types.js';
 
   /**
    * Props for {@link BrainSearchBar}.
    */
   interface Props {
-    /** All currently rendered nodes — used for client-side fallback filtering. */
+    /** All currently rendered nodes — searched locally. */
     nodes: GraphNode[];
     /** Fired when the user selects a search result. */
     onResultSelect?: (node: GraphNode) => void;
@@ -28,8 +26,6 @@
 
   let query = $state('');
   let open = $state(false);
-  let loading = $state(false);
-  let results = $state<GraphNode[]>([]);
   let activeIndex = $state(-1);
 
   const substratePalette: Record<string, string> = {
@@ -40,54 +36,28 @@
     'agent-registry': 'var(--danger)',
   };
 
-  /**
-   * Run the search. Tries the API endpoint first; falls back to client-side
-   * label filtering on network errors or 404.
-   */
-  async function runSearch(q: string): Promise<void> {
-    const trimmed = q.trim();
-    if (trimmed.length < 2) {
-      results = [];
-      open = false;
-      return;
-    }
-
-    loading = true;
-    activeIndex = -1;
-
-    try {
-      const res = await fetch(`/api/brain/search?q=${encodeURIComponent(trimmed)}`, {
-        signal: AbortSignal.timeout(3000),
-      });
-      if (res.ok) {
-        const json = (await res.json()) as { nodes?: GraphNode[] };
-        results = Array.isArray(json.nodes) ? json.nodes.slice(0, 20) : [];
-      } else {
-        throw new Error('api-unavailable');
+  // Only a node in the loaded graph can be selected or focused.
+  const results = $derived.by(() => {
+    const term = query.trim().toLowerCase();
+    const matches: GraphNode[] = [];
+    if (term.length >= 2) {
+      for (const node of nodes) {
+        if ([node.label, node.id, node.kind].some((value) => value.toLowerCase().includes(term))) {
+          matches.push(node);
+          if (matches.length === 20) break;
+        }
       }
-    } catch {
-      // Fallback: client-side filter.
-      const lower = trimmed.toLowerCase();
-      results = nodes
-        .filter(
-          (n) =>
-            n.label.toLowerCase().includes(lower) ||
-            n.id.toLowerCase().includes(lower) ||
-            n.kind.toLowerCase().includes(lower),
-        )
-        .slice(0, 20);
-    } finally {
-      loading = false;
-      open = results.length > 0;
     }
-  }
+    return matches;
+  });
 
   function handleInput(): void {
-    void runSearch(query);
+    activeIndex = -1;
+    open = true;
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
-    if (!open) return;
+    if (!open || results.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       activeIndex = Math.min(activeIndex + 1, results.length - 1);
@@ -105,8 +75,7 @@
 
   function selectResult(node: GraphNode): void {
     query = node.label;
-    open = false;
-    results = [];
+    closeDropdown();
     onResultSelect?.(node);
   }
 
@@ -142,10 +111,11 @@
       autocomplete="off"
       spellcheck={false}
       aria-label="Search brain nodes"
-      aria-expanded={open}
+      aria-expanded={open && results.length > 0}
+      aria-controls={open && results.length > 0 ? 'brain-search-results' : undefined}
       aria-autocomplete="list"
       aria-haspopup="listbox"
-      aria-activedescendant={activeIndex >= 0 ? `brain-search-result-${activeIndex}` : undefined}
+      aria-activedescendant={open && results[activeIndex] ? `brain-search-result-${activeIndex}` : undefined}
       role="combobox"
       bind:value={query}
       oninput={handleInput}
@@ -153,17 +123,12 @@
       onblur={handleBlur}
     />
 
-    <!-- Loading spinner -->
-    {#if loading}
-      <span class="search-spinner" aria-hidden="true"></span>
-    {/if}
-
     <!-- Clear button -->
     {#if query.length > 0}
       <button
         type="button"
         class="search-clear"
-        onclick={() => { query = ''; results = []; open = false; }}
+        onclick={() => { query = ''; closeDropdown(); }}
         aria-label="Clear search"
         tabindex="-1"
       >
@@ -200,7 +165,7 @@
               aria-hidden="true"
             ></span>
             <span class="result-label">{result.label}</span>
-            <span class="result-meta">{result.substrate} · {result.kind}</span>
+            <span class="result-meta">{SUBSTRATE_LABELS[result.substrate]} · {result.kind}</span>
           </button>
         </li>
       {/each}
@@ -263,20 +228,6 @@
   /* Remove native search clear button */
   .search-input::-webkit-search-cancel-button {
     display: none;
-  }
-
-  .search-spinner {
-    width: 12px;
-    height: 12px;
-    border: 1.5px solid var(--border-strong);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 600ms linear infinite;
-    flex-shrink: 0;
-  }
-
-  @keyframes spin {
-    to { transform: rotate(360deg); }
   }
 
   .search-clear {
@@ -377,9 +328,5 @@
   }
 
   /* Reduced motion */
-  @media (prefers-reduced-motion: reduce) {
-    .search-spinner {
-      animation: none;
-    }
-  }
+
 </style>
