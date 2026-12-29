@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.57.0
+  version: 4.58.0
   tier: core
   install: harness
   covers:
@@ -414,6 +414,11 @@ without a report. The worker does not mail the same report. `workers[].leadNotic
 missing message is no proof that a worker still runs: read `workers[].result` with
 `cleo orchestrate status <taskId>`. A report Orca
 relays has its own delivery, see `reportDelivery`.
+
+**Old worker records (T14400)**: each new worker start removes closed records older than 30 days,
+and those beyond the newest 500 once they are a day old and their result has reached you. Never
+removed: an open record, one with unread or uncounted mail, an undelivered Orca report, an Orca
+worker of an open task.
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
 

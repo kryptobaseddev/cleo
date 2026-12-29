@@ -105,6 +105,7 @@ export async function endWorkerMailbox(
         if (!(await isWorkerHolder(record, holder, cwd, deps.env ?? process.env))) {
           await settle({
             state: 'held',
+            unread,
             reason: `${holder.cli} session ${holder.session} holds it, and nothing ties that session to this worker, so it was left alone.`,
           });
           return saved;
