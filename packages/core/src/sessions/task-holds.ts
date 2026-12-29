@@ -5,8 +5,8 @@
  * still stand. Nothing is indexed, so no crash or older store can leave a hold out. A routine
  * note never retires one, and neither does a checkpoint (T16632). Only these do:
  * - `cleo session directive retire <task>#<note>`, for that one hold and with a reason;
- * - `--retire-handoff`, for what that handoff itself said and never for a hold of the owner;
- * - a checkpoint the verified lead saved before T16632, which is history and stays as it was.
+ * - a checkpoint or `--retire-handoff` from before T16632, which is history and stays as it was.
+ *   Now a checkpoint leaves every hold standing, and a handoff that carries one is not withdrawn.
  *
  * Code placed in `packages/core/` per Package-Boundary Check — verified against AGENTS.md.
  *
@@ -76,14 +76,14 @@ export function holdId({
 }
 
 /**
- * Whether a hold names the owner, whose words no save may end (T16632). One that only mentions
- * them counts too: that costs a command with a reason, never a lost instruction.
+ * Whether a hold names the owner or a decision (T16632). No field says whose a hold is, so in
+ * doubt it is the owner's: that costs a reason that names what ends it, never a lost instruction.
  *
  * @param text - The whole text that holds it.
  * @returns `true` when it does.
  */
 export function isOwnerHold(text: string): boolean {
-  return /\bowner\b/iu.test(text);
+  return /\bowner\b|\bD\d+\b/iu.test(text);
 }
 
 /** The same holds with those of the owner first, each part in the order given. */

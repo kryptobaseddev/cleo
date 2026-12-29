@@ -6,6 +6,7 @@ summary: A new lead checkpoint never retires a STOP or HOLD; only cleo session d
 ---
 
 - A checkpoint used to retire every STOP and HOLD on its task that it did not repeat word for word, and said so only in its reply. Now each one stands beside it until `cleo session directive retire <id> --reason "<why>"`. That command also takes a hold a checkpoint carries (`T123#4.2`). What older checkpoints retired stays retired.
-- `--retire-handoff` is refused, with the text, while the handoff carries a hold that names the owner.
-- `cleo resume` shows the holds that name the owner before all others.
-- The save reply no longer has `keep`: there is nothing to keep by hand.
+- For a hold that names the owner or a decision, the reason must name the owner or the decision that ends it. Otherwise the command is refused with the text of the hold.
+- `--retire-handoff` and `cleo session directive replace` need `--reason`. `--retire-handoff` is refused, with the text, while the handoff carries a STOP or HOLD.
+- `cleo resume` shows the holds that name the owner or a decision before all others.
+- The save reply lists the holds that still stand beside the checkpoint under `keptHolds`. `retiredHolds` is gone from it.

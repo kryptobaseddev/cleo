@@ -4952,11 +4952,11 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: ['id', 'text'],
+    requiredParams: ['id', 'text', 'reason'],
     params: [
       { name: 'id', type: 'string', required: true, description: 'Current directive id' },
       { name: 'text', type: 'string', required: true, description: 'The whole new instruction' },
-      { name: 'reason', type: 'string', required: false, description: 'Why it changed' },
+      { name: 'reason', type: 'string', required: true, description: 'Why it changed' },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },

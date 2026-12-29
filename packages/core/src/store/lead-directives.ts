@@ -750,6 +750,17 @@ function find(all: readonly LeadDirective[], id: string): LeadDirective {
   );
 }
 
+/** Refuse to end a hold of the owner for a reason that names neither the owner nor a decision (T16632). */
+async function refuseOwnerHold(id: string, text: string, reason: string): Promise<void> {
+  const { isOwnerHold } = await import('../sessions/task-holds.js');
+  if (!isSessionHold(text) || !isOwnerHold(text) || isOwnerHold(reason)) return;
+  // @sync-invariant none:input-shape the reason is judged before anything is written
+  throw new CleoError(ExitCode.VALIDATION_ERROR, `${id} is a hold of the owner: ${text}`, {
+    fix: 'Name the decision that ends it in --reason, for example its id (D123) or what the owner said.',
+    details: { field: 'reason' },
+  });
+}
+
 /**
  * Record a standing directive.
  *
@@ -794,16 +805,18 @@ export async function addLeadDirective(
  * @param projectRoot - Project root.
  * @param input - The directive to replace, its whole new text and why.
  * @returns The new directive and the superseded one.
- * @throws CleoError when the directive is not current, or the text is refused as in {@link addLeadDirective}.
+ * @throws CleoError when the directive is not current, the reason is blank or does not end a hold
+ *   of the owner, or the text is refused as in {@link addLeadDirective}.
  */
 export async function replaceLeadDirective(
   projectRoot: string,
-  input: { id: string; text: string; reason?: string },
+  input: { id: string; text: string; reason: string },
 ): Promise<{ directive: LeadDirective; superseded: LeadDirective }> {
   const text = await required(input.text, 'text');
-  const reason = input.reason === undefined ? undefined : await required(input.reason, 'reason');
+  const reason = await required(input.reason, 'reason');
   const author = await caller(projectRoot, 'replace a directive');
   const db = await getDb(projectRoot);
+  await refuseOwnerHold(input.id, find(readAll(db), input.id).text, reason);
   return db.transaction(
     (tx) => {
       const before = readAll(tx);
@@ -860,6 +873,7 @@ async function retireTaskNoteHold(
     );
   const { key } = hold;
   const id = holdId(hold);
+  await refuseOwnerHold(id, hold.text, reason);
   // Notes are append-only, so the key read above still names this note. A second retirement
   // of it by a racing writer changes nothing: the first one counts.
   insert(db, author, { kind: 'retire', taskId, supersedes: key }, { reason });
@@ -876,7 +890,8 @@ async function retireTaskNoteHold(
  * @param input - The directive id, or the hold's own (`<taskId>#<note number>`, with `.<text>` for
  *   one of several in a checkpoint), and why it no longer applies.
  * @returns The retired directive.
- * @throws CleoError when it does not stand, the id names several, or the reason is blank.
+ * @throws CleoError when it does not stand, the id names several, or the reason is blank or names
+ *   no decision for a hold of the owner.
  */
 export async function retireLeadDirective(
   projectRoot: string,
@@ -894,6 +909,7 @@ export async function retireLeadDirective(
     );
   const author = await caller(projectRoot, 'retire a directive');
   const db = await getDb(projectRoot);
+  await refuseOwnerHold(input.id, find(readAll(db), input.id).text, reason);
   return db.transaction(
     (tx) => {
       const before = readAll(tx);

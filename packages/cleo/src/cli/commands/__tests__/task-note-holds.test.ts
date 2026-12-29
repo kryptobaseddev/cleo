@@ -61,7 +61,7 @@ async function cli(command: Parameters<typeof runCommand>[0], ...rawArgs: string
 const note = (task: string, text: string) => cli(updateCommand, task, '--note', text);
 const save = (task: string, text = ACTION, ...more: string[]) =>
   cli(updateCommand, task, '--checkpoint-pr', '317', '--note', text, ...more);
-const retire = (id: string, reason = 'The review is done') =>
+const retire = (id: string, reason = 'The owner said it is done') =>
   cli(sessionCommand, 'directive', 'retire', id, '--reason', reason);
 type Anchors = { resume: { projectAnchors: ResumeProjectAnchors } };
 const surfaces = {
@@ -1423,7 +1423,9 @@ describe('retirement', () => {
     await note('T001', STOP);
     asLead();
     for (const action of [ACTION, 'Write the next notes']) {
-      expect(await save('T001', action)).not.toHaveProperty('retiredHolds');
+      const reply = (await save('T001', action)) as object;
+      expect(Object.keys(reply)[0]).toBe('keptHolds');
+      expect(reply).toMatchObject({ keptHolds: [{ id: 'T001#1', text: STOP }] });
       await expectShown(STOP);
     }
     await retire('T001#1', 'The owner checked the export');
@@ -1457,7 +1459,9 @@ describe('retirement', () => {
       'Hold extended by the owner on 2026-12-29: no session end and no restart until the proof list has passed.';
     await save('T001', 'Write the goal notes', ...blockers);
     await note('T001', owner);
-    expect(await save('T001', ACTION, ...blockers)).not.toHaveProperty('retiredHolds');
+    expect(await save('T001', ACTION, ...blockers)).toMatchObject({
+      keptHolds: [{ id: 'T001#2', text: owner }],
+    });
     asWorker(1);
     await expectShown(owner);
     const { holds } = (await surfaces.resume()) as ResumeLeadView;
@@ -1467,19 +1471,27 @@ describe('retirement', () => {
     ]);
   });
 
-  it('--retire-handoff is refused with the text of a hold of the owner (T16632)', async () => {
+  it('--retire-handoff needs a reason and is refused with the text of every hold it carries (T16632)', async () => {
     await save('T001', ACTION, '--blocker', HOLD, '--blocker', STOP);
     vi.mocked(cliError).mockClear();
-    const withdraw = () => cli(updateCommand, 'T001', '--retire-handoff');
+    const said = () => String(vi.mocked(cliError).mock.calls.at(-1)?.[0]);
+    const withdraw = (...why: string[]) => cli(updateCommand, 'T001', '--retire-handoff', ...why);
     await expect(withdraw()).rejects.toThrow('process.exit(6)');
-    expect(vi.mocked(cliError).mock.calls.at(-1)?.[0]).toContain(STOP);
+    expect(said()).toContain('needs a reason');
+    await expect(withdraw('--reason', 'Done')).rejects.toThrow('process.exit(6)');
+    expect(said()).toContain(STOP);
+    expect(said()).toContain(HOLD);
     await expectShown(STOP, HOLD);
     // One checkpoint carries two, so the note alone names neither.
     await expect(retire('T001#1')).rejects.toThrow('process.exit(6)');
-    expect(vi.mocked(cliError).mock.calls.at(-1)?.[0]).toContain('T001#1.2, T001#1.3');
+    expect(said()).toContain('T001#1.2, T001#1.3');
+    // Only the reason can say that the owner ended it.
+    await expect(retire('T001#1.3', 'Looked fine to me')).rejects.toThrow('process.exit(6)');
+    expect(said()).toContain(STOP);
     await retire('T001#1.3', 'The owner checked the export');
     expect(await surfaces.board()).toMatchObject({ holds: { total: 1, notes: [{ text: HOLD }] } });
-    expect(await withdraw()).toMatchObject({ handoff: 'retired', retiredHolds: [{ text: HOLD }] });
+    await retire('T001#1.2', 'The schema review passed');
+    expect(await withdraw('--reason', 'Done')).toMatchObject({ handoff: 'retired' });
   });
 
   it('a STOP repeated as a blocker stands once', async () => {
@@ -1535,7 +1547,7 @@ describe('retirement', () => {
     await note('T001', STOP);
     asWorker(0);
     await save('T001', ACTION, '--blocker', STOP);
-    await cli(updateCommand, 'T001', '--retire-handoff');
+    await cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done');
     asLead();
     await expectShown(STOP);
     expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({
@@ -1543,14 +1555,13 @@ describe('retirement', () => {
     });
   });
 
-  it('--retire-handoff withdraws only what the checkpoint said', async () => {
+  it('--retire-handoff leaves every plain note standing', async () => {
     await note('T005', HOLD);
     await note('T001', STOP);
-    await save('T001', ACTION, '--blocker', STOP, '--blocker', 'STOP: wait for legal');
+    await save('T001', ACTION, '--blocker', STOP);
     await note('T001', 'HOLD: a later plain note');
-    const reply = await cli(updateCommand, 'T001', '--retire-handoff');
-    expect(Object.keys(reply as object)[0]).toBe('retiredHolds');
-    await expectShown(HOLD, 'HOLD: a later plain note');
+    await cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done');
+    await expectShown(HOLD, STOP, 'HOLD: a later plain note');
   });
 
   it('the command works without AgentMBX and records who, what and why', async () => {
@@ -1580,7 +1591,7 @@ describe('retirement', () => {
     await save('T001');
     await note('T001', STOP);
     asWorker(0);
-    await retire('T001#2', 'Looked fine to me');
+    await retire('T001#2', 'The owner looked fine to me');
     asLead();
     const seen = {
       retiredHolds: {
@@ -1589,7 +1600,9 @@ describe('retirement', () => {
           {
             text: STOP,
             author: expect.stringContaining(LEAD),
-            retiredBy: expect.stringMatching(new RegExp(`${WORKERS[0]}.*Looked fine to me$`)),
+            retiredBy: expect.stringMatching(
+              new RegExp(`${WORKERS[0]}.*The owner looked fine to me$`),
+            ),
           },
         ],
       },
@@ -1597,23 +1610,6 @@ describe('retirement', () => {
     for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
     await save('T001');
     for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
-  });
-
-  it("a worker's --retire-handoff shows the lead which STOP it withdrew", async () => {
-    // Only a project that never had an AgentMBX lead lets another session withdraw one (T16164).
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
-    asWorker(0);
-    await save('T001', ACTION, '--blocker', HOLD);
-    await cli(updateCommand, 'T001', '--retire-handoff');
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
-    asLead();
-    await save('T001');
-    for (const name of names)
-      expect(await surfaces[name](), name).toMatchObject({
-        retiredHolds: {
-          notes: [{ text: HOLD, retiredBy: expect.stringContaining(WORKERS[0]) }],
-        },
-      });
   });
 
   it('the command retires one note, on record, and never a later identical STOP', async () => {
@@ -1658,7 +1654,7 @@ describe('a save by a session that is not the verified lead (T16164)', () => {
     (_, i) => `B${String(i + 1).padStart(2, '0')}: open point ${i + 1}`,
   );
   const leadSave = () => save('T001', ACTION, ...BLOCKERS.flatMap((text) => ['--blocker', text]));
-  const retireHandoff = () => cli(updateCommand, 'T001', '--retire-handoff');
+  const retireHandoff = () => cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done');
   /** AgentMBX is installed and cannot answer. */
   const breakMbx = () => writeFileSync(join(env.tempDir, 'agentmbx'), '#!/bin/sh\nexit 3\n');
   const storeNotes = (...values: object[]) =>

@@ -7693,7 +7693,7 @@ export type MutateSessionDirectiveReplaceData = {
         /**
          * Why it changed
          */
-        reason?: string;
+        reason: string;
     };
     path?: never;
     query?: never;

@@ -991,7 +991,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       statusReason: expect.stringContaining('Held by a STOP or HOLD note.'),
       holds: [{ taskId: 'T4009', text: stop }],
     });
-    await updateTask({ taskId: 'T4009', retireHandoff: true }, root);
+    // The handoff carries the STOP, so that one is ended first and by name (T16632).
+    const withdraw = { taskId: 'T4009', retireHandoff: true, reason: 'Signed off' };
+    await expect(updateTask(withdraw, root)).rejects.toThrow(stop);
+    const saved = (await getTaskAccessor(root)).loadSingleTask('T4009');
+    const last = (await saved)?.notes?.length;
+    await retireLeadDirective(root, { id: `T4009#${last}`, reason: 'Signed off' });
+    await updateTask(withdraw, root);
     expect(await read(false)).toBeNull();
   });
 

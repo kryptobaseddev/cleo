@@ -90,9 +90,11 @@ They do not change `status` or `handoffState`. `cleo session directive list` sho
 `outside`, each with the task's status and the command that retires it. `standingHolds` lists those the saved action does not name: check that none covers
 it. Only the command above retires one. No checkpoint does: a hold it does not name stands beside
 it, so a reworded hold stands twice until you retire the old one. A checkpoint can carry several,
-so there the id ends with the number of the text (`T123#4.2`). `--retire-handoff` withdraws the
-holds the handoff itself gave and lists them under `retiredHolds`, each with `undo`. It is refused
-while one of them names the owner. `cleo resume` shows the holds that name the owner first.
+so there the id ends with the number of the text (`T123#4.2`). The save reply lists what still
+stands beside it under `keptHolds`. For a hold that names the owner or a decision, the reason must
+name the owner or the decision that ends it. `--retire-handoff` needs `--reason` and is refused, with
+the text, while the handoff carries a hold. `cleo resume` shows the holds that name the owner or a
+decision first.
 
 To find holds that predate the directive ledger, the lead board walks a partial index of
 ended sessions, newest first. Each batch starts after the previous end time and session ID.
