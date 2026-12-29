@@ -34,6 +34,7 @@ import { memoryEligibilityClause } from '../memory/eligibility.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
+import { subtreeWithClause } from './hierarchy.js';
 
 /** Label that parks a task on an open owner question. */
 export const OWNER_DECISION_LABEL = 'owner-decision';
@@ -972,18 +973,19 @@ export function leadDecisionRows(
     .get();
   const current = `AND d.confirmation_state = 'accepted' ${memoryEligibilityClause('decisions', 'd')}
     ${expires ? 'AND d.expired_at IS NULL' : ''}`;
-  // UNION terminates cycles in both the parent graph and replacement chains.
+  const scope = subtree
+    ? subtreeWithClause()
+    : 'WITH RECURSIVE tree(id) AS (SELECT value FROM json_each(?))';
+  // UNION terminates cycles in replacement chains.
   const rows = db
-    .prepare(`WITH RECURSIVE
-      tasks(id) AS (SELECT value FROM json_each(?)
-        ${subtree ? 'UNION SELECT t.id FROM main.tasks_tasks t JOIN tasks ON t.parent_id = tasks.id' : ''}),
+    .prepare(`${scope},
       cited(id) AS (SELECT value FROM json_each(?)
         UNION SELECT d.superseded_by FROM main.brain_decisions d JOIN cited ON d.id = cited.id
           WHERE d.superseded_by IS NOT NULL AND d.decision_category != 'agent_dispatch'),
       selected(id) AS (
         SELECT id FROM cited UNION
         SELECT id FROM main.brain_decisions d WHERE d.decision_category != 'agent_dispatch'
-          AND (d.context_task_id IN tasks ${subtree ? 'OR d.context_epic_id IN tasks' : ''})
+          AND (d.context_task_id IN tree ${subtree ? 'OR d.context_epic_id IN tree' : ''})
           ${subtree ? '' : current}),
       active AS NOT MATERIALIZED (
         SELECT id, supersedes FROM main.brain_decisions d
