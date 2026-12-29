@@ -105,6 +105,11 @@ export function isWorkspace(path: string, folders: readonly (string | null)[], e
   return false;
 }
 
+/** Kind of the stored record. The harness's own files are not what `cleo resume` starts from. */
+export function recordKind(verdict: SideFileVerdict): string {
+  return verdict.reason === 'harness' ? 'harness' : (verdict.kind ?? 'notes');
+}
+
 /** Whether git tracks the file. No answer counts as yes: it must not lead to a refusal. */
 function isTracked(repo: string, path: string): boolean {
   try {
@@ -124,7 +129,12 @@ function isTracked(repo: string, path: string): boolean {
 }
 
 /** Decide one write; git and the person's messages are asked only when it matters. */
-function judge(write: ToolWrite, path: string, call: SideFileCall, env: Env): SideFileVerdict {
+export function judge(
+  write: ToolWrite,
+  path: string,
+  call: SideFileCall,
+  env: Env,
+): SideFileVerdict {
   const repo = repositoryOf(path);
   const text = write.text ?? write.edits?.map((edit) => edit.next).join('\n');
   const facts = {
@@ -137,12 +147,13 @@ function judge(write: ToolWrite, path: string, call: SideFileCall, env: Env): Si
     ...(text !== undefined && { text }),
   };
   const first = classifySideFile(facts, env);
-  if (first.action !== 'refuse' && first.action !== 'count') return first;
+  const ours = first.action === 'refuse' || first.reason === 'agent-notes';
+  if (!ours && first.action !== 'count') return first;
   return classifySideFile(
     {
       ...facts,
       tracked: repo !== null && isTracked(repo, path),
-      named: first.action === 'refuse' && call.named(basename(path)),
+      named: ours && call.named(basename(path)),
     },
     env,
   );
@@ -288,8 +299,7 @@ export async function captureSideFiles(
             text,
             agent: env.CLEO_AGENT_ID?.trim() || `${call.provider}:${call.sessionId}`,
             source: `file:${path}`,
-            // The harness's own files are not what `cleo resume` starts from.
-            kind: verdict.action === 'mirror' ? 'harness' : (verdict.kind ?? 'notes'),
+            kind: recordKind(verdict),
             origin: { harness: call.provider, path },
             timeoutMs: SIDE_FILE_SAVE_MS,
           });
