@@ -1402,7 +1402,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'query',
         type: 'string',
         required: false,
-        description: 'Match against the session name',
+        description:
+          'Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.',
       },
       { name: 'limit', type: 'number', required: false, description: 'Maximum sessions to return' },
     ] satisfies ParamDef[],

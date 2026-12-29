@@ -514,6 +514,34 @@ export async function readDocChanges(
   return { state: previous ? 'delta' : 'baseline', cursor: next, changes };
 }
 
+/**
+ * The most of `words` that one of these docs holds, from the index: it keeps no
+ * body to read (T16268). Call it after a search, which brings the index up to date.
+ *
+ * @param projectRoot - Project root.
+ * @param slugs - The docs to look at.
+ * @param words - Words of letters and digits only, with their accents: the index
+ *   folds them as it folded the doc. A word in the doc may go on.
+ * @returns The count of the best doc. Throws when there is no index.
+ */
+export async function bestDocWordCount(
+  projectRoot: string,
+  slugs: readonly string[],
+  words: readonly string[],
+): Promise<number> {
+  const { native } = await bindTasksDomain(projectRoot);
+  const holding = native.prepare(
+    `SELECT DISTINCT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
+      `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
+      'AND r.slug IN (SELECT value FROM json_each(?))',
+  );
+  const counts = new Map<unknown, number>();
+  for (const word of words)
+    for (const { slug } of holding.all(`"${word}"*`, JSON.stringify(slugs)))
+      counts.set(slug, (counts.get(slug) ?? 0) + 1);
+  return Math.max(0, ...counts.values());
+}
+
 /** Browse live text heads or resolve a ranked full-text query, with no body copies. */
 export async function browseDocs(
   projectRoot: string,

@@ -2085,14 +2085,26 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
     const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);
 
-    if (derefResult.status === 'not-found') {
+    if (derefResult.status === 'not-found' || derefResult.status === 'not-attached') {
+      const holders = (await store.listRefs(attachmentId)).map(
+        (r) => `${r.ownerType} ${r.ownerId}`,
+      );
       return lafsError(
         'E_NOT_FOUND',
-        `Attachment ref not found: ${attachmentId} on owner ${fromOwner}` +
+        (derefResult.status === 'not-found'
+          ? `Attachment ref not found: ${attachmentId} on owner ${fromOwner}`
+          : `Nothing removed: ${attachmentId} is not attached to ${ownerType} ${fromOwner}; ` +
+            `it is attached to ${holders.join(', ') || 'no owner'}`) +
           (derefResult.linksCleared
             ? `; graph links an earlier removal of it had left to ${fromOwner} are now cleared`
             : ''),
         'remove',
+        // The stored file holds the exact bytes, so the add finds this row again and only
+        // gives it an owner; two devices that each removed a different last owner leave none.
+        derefResult.status === 'not-attached' && holders.length === 0
+          ? `cleo docs add ${shellQuote(fromOwner)} "$(cleo docs fetch ${shellQuote(attachmentId)} --field /data/path)" && ` +
+              `cleo docs remove ${shellQuote(attachmentId)} --from ${shellQuote(fromOwner)}`
+          : undefined,
       );
     }
 

@@ -13,7 +13,7 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type { DestroyWorktreeOptions, DestroyWorktreeResult } from '@cleocode/contracts';
-import { countUnmergedCommits, getGitRoot, gitSilent, gitSync } from './git.js';
+import { countUnmergedCommits, getGitRoot, gitSync, unregisterMissingWorktree } from './git.js';
 import {
   computeProjectHash,
   resolveTaskWorktreePath,
@@ -275,9 +275,9 @@ export async function destroyWorktree(
     archive = disposal.archive;
     worktreeRemoved = true;
   } else if (located !== null) {
-    // Registered with git but absent from disk — a stale registration. Pruning
+    // Registered with git but absent from disk — a stale registration. Dropping
     // it IS the removal; without this the entry lingers forever.
-    gitSilent(['worktree', 'prune'], gitRoot);
+    unregisterMissingWorktree(gitRoot, worktreePath);
     worktreeRemoved = true;
     if (taskId !== null) releaseWorktreeTaskLock(projectHash, taskId);
   } else {

@@ -333,6 +333,11 @@ export const gcCommand = defineCommand({
       type: 'string',
       description: 'With --report: idle age before a session counts as stale (default: 24h)',
     },
+    'budget-ms': {
+      type: 'string',
+      description:
+        'With --report: time for measuring, in ms (default: 20000). Large agent scratch folders may need more',
+    },
   },
   subCommands: {
     run: runCommand,
@@ -347,6 +352,16 @@ export const gcCommand = defineCommand({
       await showUsage(cmd);
       return;
     }
+    const budget = args['budget-ms'];
+    if (budget !== undefined && !/^[1-9]\d{0,8}$/.test(budget)) {
+      cliError(
+        '--budget-ms must be a whole number of milliseconds above 0',
+        'E_VALIDATION',
+        { name: 'E_VALIDATION', fix: 'cleo gc --report --budget-ms 300000' },
+        { operation: 'gc.report' },
+      );
+      process.exit(6);
+    }
     const { collectGcReport } = await import('@cleocode/core/gc/report.js');
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
     let projectRoot: string | null = null;
@@ -358,6 +373,7 @@ export const gcCommand = defineCommand({
     const report = await collectGcReport({
       projectRoot,
       ...(typeof args.stale === 'string' ? { staleAge: args.stale } : {}),
+      ...(budget === undefined ? {} : { budgetMs: Number(budget) }),
     });
     // T15069: the last scheduled GC run, what it removed and freed.
     const { describeScheduledGcRun, readScheduledGcState } = await import(
@@ -372,7 +388,11 @@ export const gcCommand = defineCommand({
         message:
           `GC report (read-only) — disk ${formatBytes(report.disk.totalBytes)} in ${report.disk.items.length} items, ` +
           `RAM ${formatBytes(report.ram.totalBytes)} in ${report.ram.items.length}, ` +
-          `stale ${report.stale.items.length}; ${describeScheduledGcRun(lastScheduledRun)}`,
+          `stale ${report.stale.items.length}; ` +
+          (report.scratch && report.scratch.duBytes > 0
+            ? `agent scratch frees ${report.scratch.freesNow === null ? 'an unknown amount' : formatBytes(report.scratch.freesNow)} now (${formatBytes(report.scratch.duBytes)} by du); `
+            : '') +
+          `${describeScheduledGcRun(lastScheduledRun)}`,
       },
     );
   },

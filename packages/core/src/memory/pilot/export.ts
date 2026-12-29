@@ -251,6 +251,8 @@ const rowSet = (digests: readonly string[]): MemoryRowSet => ({
  * @param scope - Which of the two stores it is.
  * @param onRow - Is given each carried row. They hold private text. Rows that
  *   stay in SQLite are not handed out.
+ * @param within - An open connection to that store, in a transaction that the caller
+ *   ends. What it reads later is then of the same moment.
  * @returns The digests, and everything they do not cover. Private: see the module.
  * @throws {CleoError} When a table without a plan holds rows or cannot be read, or when a
  *   planned table is missing.
@@ -265,12 +267,13 @@ export function exportMemoryTables(
   storePath: string,
   scope: TableScope,
   onRow?: (row: MemoryCarriedRow) => void,
+  within?: DatabaseSync,
 ): MemoryExportReport {
-  const snapshot = openCleoDbSnapshot(storePath);
+  const snapshot = within ? { db: within, close: () => {} } : openCleoDbSnapshot(storePath);
   try {
     const { db } = snapshot;
     // The first read fixes the moment; closing the handle ends the transaction.
-    db.exec('BEGIN');
+    if (!within) db.exec('BEGIN');
     const { read, leftOut } = planExport(db, scope);
     const tables = read.map(([table, plan]): MemoryTableDigest => {
       const skipped = new Set(

@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import type { AcceptanceGate, AcRow, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CleoError } from '../../errors.js';
+import { drainWarnings } from '../../output.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { _forceSystemdRunAvailable } from '../../resources/spawn-wrapper.js';
 import { awaitBackgroundOps, createOperationExecutionContext } from '../../store/background-ops.js';
@@ -111,6 +112,36 @@ describe('typed requirement persistence', () => {
     vi.unstubAllEnvs();
     _forceSystemdRunAvailable(undefined);
     await rm(root, { recursive: true, force: true });
+  });
+
+  it('add and replace warn when merged CI can never prove the vitest gate (T16394)', async () => {
+    const vitest = (req: string, ...tail: string[]): AcceptanceGate => ({
+      kind: 'test',
+      command: 'pnpm',
+      args: ['exec', 'vitest', 'run', 'src/a.test.ts', ...tail],
+      expect: 'pass',
+      description: 'Named tests pass',
+      req,
+    });
+    const warned = () =>
+      (drainWarnings() ?? []).filter((w) => w.code === 'W_GATE_NOT_PROVABLE_BY_CI');
+    warned();
+    // Without evidence.ciSatisfies no merged CI stands in for a run.
+    await reqAdd(root, 'T121', vitest('CI-1', '-t', 'one'), accessor);
+    expect(warned()).toEqual([]);
+    await writeFile(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { ciSatisfies: true } }),
+    );
+    await reqAdd(root, 'T121', vitest('CI-2'), accessor);
+    await reqAdd(root, 'T121', gate(), accessor);
+    expect(warned()).toEqual([]);
+    await reqAdd(root, 'T121', vitest('CI-3', '-t', 'one'), accessor);
+    await reqReplace(root, 'T121', 'CI-2', vitest('CI-2', '--config', 'x.ts'), { accessor });
+    expect(warned().map((w) => w.message)).toEqual([
+      expect.stringMatching(/"CI-3".*its argument "-t".*CI can prove "pnpm/),
+      expect.stringMatching(/"CI-2".*its argument "--config"/),
+    ]);
   });
 
   it('keeps a criterion the acceptance text lacks when it adds a gate (T16188)', async () => {

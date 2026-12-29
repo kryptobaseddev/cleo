@@ -69,7 +69,7 @@ export class AttachmentIntegrityError extends Error {
  * Discriminated union for the result of a `deref` operation.
  */
 export type DerefResult =
-  | { status: 'not-found'; linksCleared?: true }
+  | { status: 'not-found' | 'not-attached'; linksCleared?: true }
   | { status: 'derefd'; refCountAfter: number }
   | { status: 'removed' };
 
@@ -402,8 +402,10 @@ export interface AttachmentStore {
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
    * @returns Discriminated union:
-   *   - `{ status: 'not-found' }` if the attachment does not exist; `linksCleared: true`
-   *     when graph links its earlier removal left to this owner were removed now (T16080)
+   *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
+   *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
+   *     `linksCleared: true` when graph links an earlier removal left to this owner were
+   *     removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
    *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
    */
@@ -1188,17 +1190,19 @@ export function createAttachmentStore(): AttachmentStore {
         try {
           nativeDb.prepare('BEGIN IMMEDIATE').run();
 
+          const ownRef = and(
+            eq(attachmentRefs.attachmentId, attachmentId),
+            eq(attachmentRefs.ownerType, assertOwnerType(ownerType)),
+            eq(attachmentRefs.ownerId, ownerId),
+          );
+          // T16262: an owner without a ref removes nothing, not even a doc no owner holds.
+          if (!(await db.select().from(attachmentRefs).where(ownRef).get())) {
+            nativeDb.prepare('ROLLBACK').run();
+            return { status: 'not-attached' };
+          }
+
           // Delete the ref row.
-          await db
-            .delete(attachmentRefs)
-            .where(
-              and(
-                eq(attachmentRefs.attachmentId, attachmentId),
-                eq(attachmentRefs.ownerType, assertOwnerType(ownerType)),
-                eq(attachmentRefs.ownerId, ownerId),
-              ),
-            )
-            .run();
+          await db.delete(attachmentRefs).where(ownRef).run();
 
           // T12535: count the refs that remain instead of trusting the stored
           // `ref_count` (a merge or an older build may have added refs).
@@ -1264,8 +1268,8 @@ export function createAttachmentStore(): AttachmentStore {
       // T16080: the owner's graph links go once the removal is committed; it never throws.
       const { removeDocumentLinks } = await import('../docs/projection.js');
       const unlinked = await removeDocumentLinks(cwd, { ownerType, ownerId }, contents);
-      return result.status === 'not-found' && unlinked
-        ? { status: 'not-found', linksCleared: true }
+      return unlinked && (result.status === 'not-found' || result.status === 'not-attached')
+        ? { status: result.status, linksCleared: true }
         : result;
     },
   };

@@ -146,6 +146,40 @@ describe('findSessions (T5119)', () => {
     expect(result[0]!.name).toBe('Beta');
   });
 
+  it('finds a named agent before limiting and distinguishes its child from an older lead (T16307)', async () => {
+    const parent = makeSession({
+      id: 'original',
+      name: 'project-lead restart',
+      startedAt: '2026-01-01T00:00:00Z',
+    });
+    const child = makeSession({
+      id: 'child',
+      name: 'Intake cleanup',
+      agentHandle: 'project-lead',
+      parentSessionId: parent.id,
+      startedAt: '2026-01-02T00:00:00Z',
+    });
+    const accessor = mockAccessor([
+      makeSession({ id: 'other', agentHandle: 'project-lead-review' }),
+      makeSession({ id: 'past', status: 'ended', agentIdentifier: 'project-lead' }),
+      child,
+      parent,
+    ]);
+    vi.mocked(getTaskAccessor).mockResolvedValue(accessor);
+    const lookup = { status: 'active', query: 'project-lead' };
+    const matches = await findSessions(MOCK_ROOT, lookup);
+    expect(matches.map((row) => row.id)).toEqual(['child', 'original']);
+    expect(matches[0]).toMatchObject({ parentSessionId: 'original', agentHandle: 'project-lead' });
+    expect(matches[1]).not.toHaveProperty('parentSessionId');
+    expect(await findSessions(MOCK_ROOT, { ...lookup, limit: 1 })).toEqual([matches[0]]);
+    expect(await findSessions(MOCK_ROOT, { ...lookup, status: 'ended' })).toMatchObject([
+      { id: 'past', agentIdentifier: 'project-lead' },
+    ]);
+    expect(accessor.loadSessions).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'active', newestStarted: {}, lean: true }),
+    );
+  });
+
   it('applies limit', async () => {
     const result = await findSessions(MOCK_ROOT, { limit: 2 });
 
