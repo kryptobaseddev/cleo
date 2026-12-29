@@ -57,8 +57,17 @@ on:
 permissions:
   contents: read
 
+# At most three runs of the changed-tests mode at once, so that they do not take
+# the machines from the joint run they should speed up (T16451). GitHub has no
+# counting limit: the last digit of the run number picks one of three lines, and
+# `queue: max` keeps every waiting run instead of only the newest.
 concurrency:
-  group: repeat-run-${{ github.sha }}-${{ inputs.commit || inputs.test }}
+  group: >-
+    repeat-run-${{ inputs.commit == '' && format('{0}-{1}', github.sha, inputs.test)
+    || (endsWith(github.run_number, '0') || endsWith(github.run_number, '3') || endsWith(github.run_number, '6') || endsWith(github.run_number, '9')) && 'commit-1'
+    || (endsWith(github.run_number, '1') || endsWith(github.run_number, '4') || endsWith(github.run_number, '7')) && 'commit-2'
+    || 'commit-3' }}
+  queue: max
   cancel-in-progress: false
 
 jobs:

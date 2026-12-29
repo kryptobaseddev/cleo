@@ -42,6 +42,23 @@ describe('repeat-run.yml structure (T14149)', () => {
     expect(doc().concurrency.group).toMatch(/^repeat-run-/);
   });
 
+  it('runs at most three changed-tests runs at once and drops none (T16451)', () => {
+    const { group, queue } = doc().concurrency;
+    const expression = /^repeat-run-\$\{\{(.*)\}\}$/.exec(group)[1];
+    const line = (runNumber, commit, test = '') =>
+      new Function('inputs', 'github', 'format', 'endsWith', `return ${expression}`)(
+        { commit, test },
+        { sha: 'sha', run_number: String(runNumber) },
+        (_, a, b) => `${a}-${b}`,
+        (text, end) => text.endsWith(end),
+      );
+    const lines = Array.from({ length: 30 }, (_, n) => line(n + 100, `commit${n}`));
+    expect([...new Set(lines)].sort()).toEqual(['commit-1', 'commit-2', 'commit-3']);
+    expect(queue).toBe('max');
+    // A repeated test keeps its own line.
+    expect(line(7, '', 'x.test.ts')).toBe('sha-x.test.ts');
+  });
+
   it('names the test and count in the run title, which cleo cross-checks with the report', () => {
     // A run of the changed tests has another title, so it never reads as a repeat (T16448).
     expect(doc()['run-name']).toMatch(
