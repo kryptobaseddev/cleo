@@ -787,6 +787,18 @@ async function compareScope(name, storePath, count, heldBack) {
     rounds.push(timing);
   }
   const saved = existsSync(`${file}.index.json`);
+  let alone = { why: 'no saved index' };
+  if (saved) {
+    const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+    const { memoryReader } = await load('memory/pilot/akb-proof');
+    const reader = memoryReader(scope, 'personal');
+    // One object for every search, as a host would keep it, and as many answers as the comparison asks for.
+    const opts = { index: JSON.parse(readFileSync(`${file}.index.json`, 'utf8')), limit: 200 };
+    alone = await timeIndexAlone(
+      () => loadAkbEngine('akb').openStore(file),
+      (store, query, onIndex) => store.search(reader, query, opts, onIndex),
+    );
+  }
   const { ok, index, find } = found;
   const { faults, ...explained } = await explain(scope, storePath, file, found, sets, made);
   return {
@@ -794,6 +806,7 @@ async function compareScope(name, storePath, count, heldBack) {
     reasons: [...reasonsOf(found), ...faults],
     index: { ...index, saved, counters: countersOf(index, find.length) },
     rounds,
+    alone,
     asked: {
       fetch: questions.fetch.length,
       graph: `${questions.neighbours.length} + ${questions.trace.length}`,
@@ -802,6 +815,44 @@ async function compareScope(name, storePath, count, heldBack) {
     outdated: find.reduce((sum, one) => sum + one.outdated.length, 0),
     ...explained,
   };
+}
+
+/**
+ * Time searches with the saved index on readers that never load the view, each open for one round.
+ *
+ * AKB reads the whole view when it does not use the index it is given, so one other answer than
+ * "used" makes the times worthless, and there are none.
+ *
+ * @param {() => Promise<{search: Function, close: () => Promise<void>}>} open - Opens a new reader of the export.
+ * @param {(reader: object, query: string, onIndex: (status: string) => void) => Promise<unknown>} ask -
+ *   One search with the saved index.
+ * @returns {Promise<{first: number[], rest: number[]} | {why: string}>} Milliseconds of each round for
+ *   the first question and for all the others together, or why there are none.
+ */
+export async function timeIndexAlone(open, ask) {
+  const times = { first: [], rest: [] };
+  for (let i = 0; i < ROUNDS; i++) {
+    const reader = await open();
+    try {
+      const marks = [performance.now()];
+      for (const query of QUESTIONS) {
+        let status = 'not reported';
+        await ask(reader, query, (one) => {
+          status = one;
+        });
+        marks.push(performance.now());
+        if (status !== 'used') {
+          const view = status === 'not reported' ? 'the view may be loaded' : 'the view was loaded';
+          return { why: `no time: index ${status} for "${query}", so ${view}` };
+        }
+      }
+      times.first.push(marks[1] - marks[0]);
+      times.rest.push(marks.at(-1) - marks[1]);
+    } finally {
+      await reader.close();
+    }
+  }
+  return times;
 }
 
 /** One side opens its file in a fresh process and answers its first question. */
@@ -915,7 +966,7 @@ Learnings that have an asked subject only as their source, which CLEO searches a
   }
 }
 
-function printTimes({ rounds, asked }, cold) {
+function printTimes({ rounds, alone, asked }, cold) {
   const spread = (values) => {
     const sorted = [...values].sort((a, b) => a - b);
     const [low, middle, high] = [0, (sorted.length - 1) / 2, sorted.length - 1].map((at) =>
@@ -927,7 +978,7 @@ function printTimes({ rounds, asked }, cold) {
   const opened = (what) => SIDES.map((side) => spread(cold[side].map((one) => one[what])));
   const row = (what, cells) => console.log(`| ${[what, ...cells].join(' | ')} |`);
   console.log(`
-Times in milliseconds, the median of ${ROUNDS} rounds with the least and the most, no measure of quality. Cold is a fresh process each time, without Node's start and with the file system's cache. "load" is the code each side needs and no other: the modules of CLEO's store and search, or those of the pilot's reader with the check and start of the AKB engine. Warm is one process, all questions of a kind together. In "fetch" AKB is asked twice for each memory, at its own time and now. In "graph" AKB first reads the graph out of the file.
+Times in milliseconds, the median of ${ROUNDS} rounds with the least and the most, no measure of quality. Cold is a fresh process each time, without Node's start and with the file system's cache. "load" is the code each side needs and no other: the modules of CLEO's store and search, or those of the pilot's reader with the check and start of the AKB engine. Warm is one process, all questions of a kind together. In "fetch" AKB is asked twice for each memory, at its own time and now. In "graph" AKB first reads the graph out of the file. In "find" the reader has the whole view in memory, also for the searches with the index. "find with the index alone" has a new reader for each round, which is only asked with the index and never loads the view: AKB reported the index as used for every question, or the row gives the reason instead of a time. Its opening is not in the time.
 
 | what | ${SIDES.join(' | ')} |
 | --- |${' ---: |'.repeat(SIDES.length)}`);
@@ -939,6 +990,9 @@ Times in milliseconds, the median of ${ROUNDS} rounds with the least and the mos
     `warm: find, ${QUESTIONS.length} questions`,
     ['sqlite', 'akb', 'indexed'].map((side) => warm('find', side)),
   );
+  const withIndex = (part) => ['-', '-', alone.why ?? spread(alone[part])];
+  row('warm: find with the index alone, first question', withIndex('first'));
+  row(`warm: find with the index alone, the other ${QUESTIONS.length - 1}`, withIndex('rest'));
   row(`warm: fetch, ${asked.fetch} ids`, [warm('fetch', 'sqlite'), warm('fetch', 'akb'), '-']);
   row(`warm: graph, ${asked.graph} neighbours + traces`, [
     warm('graph', 'sqlite'),
