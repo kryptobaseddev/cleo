@@ -98,6 +98,7 @@ describe('cleo worktree list --bindings (T15084)', () => {
     const { status, envelope } = cli('worktree', 'list', '--unexplained', '--days=3', '--json');
     expect(status).toBe(6);
     expect((envelope['error'] as Record<string, unknown>)['message']).toContain('--unexplained');
+    expect(readdirSync(join(repo, '.cleo'))).toEqual([]);
   });
 
   it.skipIf(!CLI_DIST_AVAILABLE)('refuses --status and --days alongside --bindings', () => {

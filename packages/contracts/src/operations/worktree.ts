@@ -1100,6 +1100,11 @@ export interface WorktreeInfo {
  * @task T9546
  */
 export interface ListWorktreesOpts {
+  /**
+   * Record each worktree the lifecycle log does not know (T16296). Only `cleo worktree list`
+   * asks for it: a preview, a prune or the census reads without writing.
+   */
+  recordUnseen?: boolean;
   /** Limit enrichment and disposal proofs to this task (terminal lifecycle cleanup). */
   taskId?: string;
   /**

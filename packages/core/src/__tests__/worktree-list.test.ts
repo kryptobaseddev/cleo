@@ -275,7 +275,7 @@ describe('listWorktrees — integration (T9546 AC1-AC5)', () => {
       appendFileSync(logPath(root), `${JSON.stringify(row)}\n`);
     };
     const listed = async (root: string, path: string) => {
-      const result = await listWorktrees({ projectRoot: root });
+      const result = await listWorktrees({ projectRoot: root, recordUnseen: true });
       if (!result.success) throw new Error('expected success');
       return result.data.worktrees.find((w) => w.path === path);
     };
@@ -285,6 +285,8 @@ describe('listWorktrees — integration (T9546 AC1-AC5)', () => {
       const root = fixture.projectRoot;
       mkdirSync(join(root, '.cleo'));
       const path = addLinkedWorktree(fixture, 'T7001');
+      await listWorktrees({ projectRoot: root }); // a preview, prune or census read
+      expect(existsSync(logPath(root))).toBe(false);
 
       const first = await listed(root, path);
       expect(first?.unexplained).toEqual(['maker-unknown']);

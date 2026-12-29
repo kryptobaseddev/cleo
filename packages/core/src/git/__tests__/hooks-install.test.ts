@@ -871,7 +871,7 @@ describe('task binding hooks (T14995)', () => {
     // Checking out a branch that already has history does not make you its maker.
     gitAs({}, 'checkout', '-q', '-b', 'older');
     git('commit', '-q', '--allow-empty', '--no-verify', '-m', 'T1: more');
-    gitAs({}, 'checkout', '-q', 'main');
+    gitAs({}, 'checkout', '-q', 'by-name');
     gitAs({ CLEO_AGENT_ID: 'bob' }, 'checkout', '-q', 'older');
     expect(configOf('branch.older.cleoAgent')).toBeNull();
   });

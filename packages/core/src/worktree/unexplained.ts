@@ -2,7 +2,7 @@
  * Worktrees and branches nobody accounts for (T16296): `git worktree add` by
  * hand leaves its row in the lifecycle log through the managed post-checkout
  * hook; whatever the hook missed (not installed, `--no-checkout`) is recorded
- * here the first time CLEO lists the project's worktrees.
+ * here the first time `cleo worktree list` shows it.
  *
  * @task T16296
  */
