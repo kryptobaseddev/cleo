@@ -4,7 +4,7 @@
  * An explicit export is the only writer; everything else opens a store read-only.
  *
  * Written by hand and checked by reading against the declarations of
- * `@cleocode/akb-core` 0.15.1. That package is not a dependency, because pinning
+ * `@cleocode/akb-core` 0.15.2. That package is not a dependency, because pinning
  * it re-resolved unrelated Zod peers. Check this file again when the pin moves.
  * What an entry holds stays `unknown`: check it where it arrives.
  *
@@ -202,7 +202,7 @@ export interface AkbReader {
     opts?: { spaces?: string[]; at?: string; known?: number },
   ): Promise<AkbEntry | null>;
   /**
-   * An index that no longer fits is ignored, and the whole store is loaded. `onIndex` is
+   * An index that no longer fits, or that another version of AKB made, is ignored, and the whole store is loaded. `onIndex` is
    * called once after a search that succeeds, and what it throws is ignored. For the host alone.
    */
   search(

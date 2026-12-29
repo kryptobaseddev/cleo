@@ -25,7 +25,12 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { AkbActor, AkbOp, AkbStore } from '@cleocode/contracts/memory/akb-engine.js';
+import type {
+  AkbActor,
+  AkbOp,
+  AkbSearchIndex,
+  AkbStore,
+} from '@cleocode/contracts/memory/akb-engine.js';
 import { getDefaultCleoHome } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadAkbEngine } from '../akb-engine.js';
@@ -33,7 +38,8 @@ import { loadAkbEngine } from '../akb-engine.js';
 const core = fileURLToPath(new URL('../../../../', import.meta.url));
 const LOADER = 'src/memory/pilot/akb-engine.ts';
 const ENGINE = 'vendor/akb/engine-file.mjs';
-const BYTES = 1_236_441;
+const VERSION = '0.15.2';
+const BYTES = 1_236_451;
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -73,7 +79,7 @@ describe('vendored AKB engine (T16148)', () => {
     const bytes = readFileSync(join(core, ENGINE));
     expect(bytes.length).toBe(BYTES);
     expect(hash('sha256', bytes)).toBe(
-      'c19adca5850870ea9b7ca88a6cc18edcd3a8529ccfd30e428728a709be165e2a',
+      '6cd0b58b05e4d28485d3847196dc5b4c7b236e06cfe7d78909f86f84e33a6f38',
     );
     const text = bytes.toString('utf8');
     for (const name of ['akb-core contributors', 'node_modules/ajv', 'node_modules/zod']) {
@@ -278,6 +284,46 @@ describe('AKB pilot stores (T16148)', () => {
       const full = await search({});
       expect(full.keys).toEqual(['notes.heron']);
       expect(full.most).toBeGreaterThan(names.length);
+    } finally {
+      await reader.close();
+    }
+  });
+
+  it('does not use an index that an older engine made, until it is made again', async () => {
+    const path = join(folder, 'older.db');
+    const store = await openForExport(path);
+    await store.submit(actor, { ops: [heron], reason: 'Synthetic test' });
+    const fresh = await store.searchIndex(actor);
+    await store.close();
+
+    /** The index for the same store and reader, by this engine with another version number. */
+    const madeBy = (version: string): AkbSearchIndex => {
+      const text = readFileSync(join(core, ENGINE), 'utf8');
+      const parts = text.split(`"${VERSION}"`);
+      expect(parts).toHaveLength(2);
+      const file = join(tempDir(), 'engine.mjs');
+      writeFileSync(file, parts.join(`"${version}"`));
+      const [engine, uri] = [file, path].map((at) => pathToFileURL(at).href);
+      const script = `const { Akb, sqlite } = await import(${JSON.stringify(engine)});
+        const kb = await Akb.open(sqlite(${JSON.stringify(`${uri}?immutable=1`)}, { readOnly: true }), {});
+        console.log(JSON.stringify(await kb.searchIndex(${JSON.stringify(actor)})));
+        await kb.close();`;
+      const args = ['--input-type=module', '-e', script];
+      return JSON.parse(execFileSync(process.execPath, args, { cwd: home, encoding: 'utf8' }));
+    };
+
+    const reader = await openStore(path);
+    try {
+      const statusOf = async (index: AkbSearchIndex | null) => {
+        const statuses: string[] = [];
+        const hits = await reader.search(actor, 'heron', { index }, (one) => statuses.push(one));
+        expect(hits.map(({ key }) => key)).toEqual(['notes.heron']);
+        return statuses;
+      };
+      expect(await statusOf(madeBy('0.15.1'))).toEqual(['rejected']);
+      // The control: only the version number differs.
+      expect(await statusOf(madeBy(VERSION))).toEqual(['used']);
+      expect(await statusOf(fresh)).toEqual(['used']);
     } finally {
       await reader.close();
     }

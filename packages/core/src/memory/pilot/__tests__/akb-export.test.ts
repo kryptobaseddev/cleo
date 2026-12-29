@@ -937,8 +937,10 @@ describe('the earlier file', () => {
     expect(readdirSync(pilot).sort()).toEqual(DONE);
 
     during.proof = () => {};
-    await exportTo(file, 'project', store);
+    writeFileSync(`${file}.index.json`, 'an index of an older engine');
+    expect(await exportTo(file, 'project', store)).toMatchObject({ indexed: true });
     expect(readFileSync(file).equals(before)).toBe(false);
+    expect(JSON.parse(readFileSync(`${file}.index.json`, 'utf8'))).toHaveProperty('digest');
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
 
