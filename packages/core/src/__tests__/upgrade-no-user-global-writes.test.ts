@@ -17,6 +17,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -347,14 +348,115 @@ describe('runUpgrade in a git checkout (T13489)', () => {
     expect(readFileSync(join(project, 'CLAUDE.md'), 'utf-8')).toBe(CLAUDE_MD);
   });
 
-  it('init writes @path references in a git checkout (files that get committed)', async () => {
+  /** What a committed instruction file must never hold: a path of this machine, or the hub's text. */
+  function expectNothingPrivate(text: string): void {
+    expect(text).not.toContain(home);
+    expect(text).not.toContain(encodeURIComponent(home));
+    expect(text).not.toContain('# Owner hub rule');
+  }
+
+  it('init writes the protocol text itself in a git checkout, and nothing private (T16622)', async () => {
     commitAll(project);
     rmSync(join(project, 'AGENTS.md'));
+    const before = snapshot(home);
+    const { checkInjection, ensureInjection } = await import('../injection.js');
+    await ensureInjection(project);
+    const agents = readFileSync(join(project, 'AGENTS.md'), 'utf-8');
+    expect(agents).toContain('# CLEO Protocol');
+    // This hub holds a rule of the user, so the line that loads it stays.
+    expect(agents).toContain('@~/.agents/AGENTS.md');
+    expectNothingPrivate(agents);
+    expect(checkInjection(project).status).toBe('passed');
+    // Only the allowed hub may change in the home folder.
+    expect(diff(before, snapshot(home)).filter((e) => !e.endsWith('.agents/AGENTS.md'))).toEqual(
+      [],
+    );
+
+    // Neither upgrade nor a commit turns the text back into references.
+    await runUpgrade({ cwd: project });
+    expect(readFileSync(join(project, 'AGENTS.md'), 'utf-8')).toBe(agents);
+    commitAll(project);
+    await runUpgrade({ cwd: project });
+    expect(readFileSync(join(project, 'AGENTS.md'), 'utf-8')).toBe(agents);
+  });
+
+  it('init drops the hub line when the hub holds no text of the user (T16622)', async () => {
+    writeFileSync(
+      join(home, '.agents', 'AGENTS.md'),
+      USER_HUB.slice(0, USER_HUB.indexOf('\n\n# Owner')),
+    );
+    commitAll(project);
     const { ensureInjection } = await import('../injection.js');
     await ensureInjection(project);
     const agents = readFileSync(join(project, 'AGENTS.md'), 'utf-8');
-    expect(agents).toContain('@~/.agents/AGENTS.md');
-    expect(agents).not.toContain('CAAMP:SOURCE');
+    expect(agents).not.toContain('@~/.agents/AGENTS.md');
+    expect(agents.endsWith(AGENTS_MD.slice(AGENTS_MD.indexOf('\n\n# Project')))).toBe(true);
+  });
+
+  it('init keeps the references when the project opted out (T16622)', async () => {
+    writeFileSync(
+      join(project, '.cleo', 'config.json'),
+      JSON.stringify({ ...CONFIG, injection: { delivery: 'reference' } }),
+    );
+    commitAll(project);
+    const { ensureInjection } = await import('../injection.js');
+    await ensureInjection(project);
+    expect(readFileSync(join(project, 'AGENTS.md'), 'utf-8')).toBe(AGENTS_MD);
+  });
+
+  it('refreshes an old protocol text in a tracked file and keeps its form (T16622)', async () => {
+    const { checkInjection, ensureInjection } = await import('../injection.js');
+    const { fixInjectionHealth } = await import('../system/health.js');
+    await ensureInjection(project);
+    commitAll(project);
+    await ensureInjection(project);
+    const path = join(project, 'AGENTS.md');
+    const current = readFileSync(path, 'utf-8');
+    writeFileSync(path, current.replace(/ [a-f0-9]{64} -->/, ` ${'0'.repeat(64)} -->`));
+    expect(checkInjection(project).message).toContain('stale CAAMP-managed protocol block');
+    await fixInjectionHealth(project);
+    expect(readFileSync(path, 'utf-8')).toBe(current);
+  });
+
+  it('names the harness no instructions reach, and updateDocs gives it the text (T16622)', async () => {
+    commitAll(project);
+    const { getProvider, resetRegistry } = await import('@cleocode/caamp');
+    resetRegistry();
+    const providers = ['codex', 'claude-code'].map((id) => {
+      const provider = getProvider(id);
+      if (!provider) throw new Error(`${id} provider missing`);
+      return provider;
+    });
+    const { checkHarnessInstructions, ensureInjection, refreshStaleGlobalInstructions } =
+      await import('../injection.js');
+    const start = () =>
+      refreshStaleGlobalInstructions({ force: true, providers, projectRoot: project });
+
+    // Codex has a file of the user's own; the project offers it only @ lines.
+    const before = snapshot(home);
+    expect(await start()).toMatchObject({
+      status: 'missing',
+      missing: ['codex'],
+      remedy: 'cleo init --update-docs',
+    });
+    expect(await checkHarnessInstructions(project, providers)).toMatchObject({
+      status: 'warning',
+      fix: 'cleo init --update-docs',
+    });
+    expect(diff(before, snapshot(home))).toEqual([]);
+
+    await ensureInjection(project);
+    expect((await start()).status).toBe('current');
+    expect(readFileSync(join(home, '.codex', 'AGENTS.md'), 'utf-8')).toBe(USER_GLOBAL_CODEX);
+
+    // Codex stops reading at 32 KiB: say so.
+    appendFileSync(join(project, 'AGENTS.md'), 'x'.repeat(32_768));
+    expect((await start()).warning).toContain('project_doc_max_bytes');
+    expect(await checkHarnessInstructions(project, providers)).toMatchObject({
+      status: 'warning',
+      fix: null,
+    });
+    resetRegistry();
   });
 
   it('treats a CLEO root nested inside a git work tree as git (T13499)', async () => {
@@ -374,7 +476,7 @@ describe('runUpgrade in a git checkout (T13489)', () => {
     expect(readFileSync(join(project, 'CLAUDE.md'), 'utf-8')).toBe(CLAUDE_MD);
     rmSync(join(project, 'AGENTS.md'));
     await ensureInjection(project);
-    expect(readFileSync(join(project, 'AGENTS.md'), 'utf-8')).not.toContain('CAAMP:SOURCE');
+    expectNothingPrivate(readFileSync(join(project, 'AGENTS.md'), 'utf-8'));
   });
 
   it('init re-embeds only the file whose block is already embedded (T13499)', async () => {
@@ -386,7 +488,7 @@ describe('runUpgrade in a git checkout (T13489)', () => {
     commitAll(project);
     const { ensureInjection } = await import('../injection.js');
     await ensureInjection(project);
-    expect(readFileSync(join(project, 'AGENTS.md'), 'utf-8')).not.toContain('CAAMP:SOURCE');
+    expectNothingPrivate(readFileSync(join(project, 'AGENTS.md'), 'utf-8'));
     const claude = readFileSync(join(project, 'CLAUDE.md'), 'utf-8');
     expect(claude).toContain('CAAMP:SOURCE');
     expect(claude.endsWith(`<!-- CAAMP:END -->${CLAUDE_OUTSIDE}`)).toBe(true);

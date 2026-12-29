@@ -979,13 +979,60 @@ export function assertPackedInit(output) {
  */
 export async function verifyPackedInit(app, root, options = {}) {
   const env = packedEnvironment(join(root, 'init'));
-  const output = await runPackedCommand(
-    process.execPath,
-    [join(app, 'node_modules', '.bin', 'cleo'), 'init', '--name', 'packed-init'],
-    { cwd: env.CLEO_ROOT, env, timeout: 120_000, ...options },
-  );
+  // T16622: a home as a person has it, with Codex installed and nothing written yet.
+  delete env.AGENTS_HOME;
+  delete env.CODEX_HOME;
+  mkdirSync(join(env.HOME, '.codex'), { recursive: true });
+  const project = env.CLEO_ROOT;
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], {
+      cwd: project,
+      env,
+      stdio: 'ignore',
+    });
+  git('init', '-q');
+  const cleo = (...args) =>
+    runPackedCommand(process.execPath, [join(app, 'node_modules', '.bin', 'cleo'), ...args], {
+      cwd: project,
+      env,
+      timeout: 120_000,
+      ...options,
+    });
+  const output = await cleo('init', '--name', 'packed-init');
   writeFileSync(join(root, 'init.json'), output);
-  return assertPackedInit(output);
+  const result = assertPackedInit(output);
+  assertProjectInstructions(project, env.HOME);
+
+  // An older project whose committed file holds only @ lines, which Codex does not expand.
+  const userText = '\n# My own rules\n\n- keep me\n';
+  writeFileSync(
+    join(project, 'AGENTS.md'),
+    `<!-- CAAMP:START -->\n@~/.agents/AGENTS.md\n@.cleo/project-context.json\n<!-- CAAMP:END -->\n${userText}`,
+  );
+  git('add', 'AGENTS.md');
+  git('commit', '-qm', 'old instructions', '--no-verify');
+  writeFileSync(join(root, 'init-update-docs.json'), await cleo('init', '--update-docs'));
+  assertProjectInstructions(project, env.HOME);
+  if (!readFileSync(join(project, 'AGENTS.md'), 'utf8').endsWith(userText))
+    throw new Error('cleo init --update-docs changed text outside the managed block.');
+  return result;
+}
+
+/**
+ * The project's AGENTS.md carries CLEO's protocol text, and CLEO put no instruction
+ * file into the home folder besides the hub `~/.agents/AGENTS.md` (T13409, T16622).
+ * @param {string} project - Project root.
+ * @param {string} home - Home folder the CLI ran with.
+ */
+export function assertProjectInstructions(project, home) {
+  if (!/^# CLEO Protocol$/m.test(readFileSync(join(project, 'AGENTS.md'), 'utf8')))
+    throw new Error("The project's AGENTS.md does not carry the CLEO protocol text.");
+  const written = readdirSync(home, { recursive: true })
+    .map(String)
+    .filter((path) => /^(?:AGENTS|CLAUDE|GEMINI)\.md$/.test(basename(path)))
+    .filter((path) => path !== join('.agents', 'AGENTS.md') && !path.split(sep).includes('skills'));
+  if (written.length > 0)
+    throw new Error(`CLEO wrote instruction files into the home folder: ${written.join(', ')}`);
 }
 
 /**

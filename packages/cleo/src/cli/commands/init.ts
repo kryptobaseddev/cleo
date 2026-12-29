@@ -116,6 +116,12 @@ export const initCommand = defineCommand({
         'Install only Git hooks without initializing or resetting other project settings',
       default: false,
     },
+    'update-docs': {
+      type: 'boolean',
+      description:
+        "Write CLEO's instructions into the instruction files of an existing project for every installed harness, and change nothing else. Text outside the managed block stays as it is.",
+      default: false,
+    },
     'allow-tracked-hooks-path': {
       type: 'boolean',
       description:
@@ -185,6 +191,31 @@ export const initCommand = defineCommand({
           allowTrackedHooksPath: !!args['allow-tracked-hooks-path'],
         });
         cliOutput(result, { command: 'init', operation: 'init.git-hooks' });
+        return;
+      }
+
+      // T16622: the command session start and doctor name for a harness without instructions.
+      if (args['update-docs']) {
+        const [{ updateDocs }, { checkHarnessInstructions }, { getProjectRoot }] =
+          await Promise.all([
+            import('@cleocode/core/init'),
+            import('@cleocode/core/injection'),
+            import('@cleocode/core/paths.js'),
+          ]);
+        const result = await updateDocs();
+        const reach = await checkHarnessInstructions(getProjectRoot());
+        if (reach.fix !== null || result.warnings.length > 0) {
+          const why = [...result.warnings, ...(reach.fix === null ? [] : [reach.message])];
+          cliError(`The instructions are not complete: ${why.join('; ')}`, 1, {
+            name: 'E_INSTRUCTIONS_INCOMPLETE',
+            fix: 'cleo doctor',
+          });
+          process.exit(1);
+        }
+        cliOutput(
+          { directory: result.directory, updated: result.created, instructions: reach.message },
+          { command: 'init', operation: 'init.update-docs' },
+        );
         return;
       }
 

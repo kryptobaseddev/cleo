@@ -932,7 +932,7 @@ export async function sessionStart(
     let previousDebrief: DebriefData | null = null;
     // T12378: the global provider-instruction refresh runs beside the briefing
     // (bounded, non-fatal) and reports in the envelope.
-    const deliveryPromise = refreshGlobalInstructionDelivery();
+    const deliveryPromise = refreshGlobalInstructionDelivery(projectRoot);
     if (params.briefing) {
       try {
         briefing = await computeBriefing(projectRoot, {
@@ -2118,17 +2118,21 @@ export async function sessionComputeHandoff(
 }
 
 /**
- * Report stale global provider instruction files (T12378); never writes them (T13409).
+ * Report stale global provider instruction files (T12378) and harnesses that get no
+ * instructions in this project (T16622); never writes them (T13409).
  *
  * Bounded and non-fatal: a failure — including failing to load the module —
  * becomes a `failed` report in the envelope instead of failing the command.
  *
+ * @param projectRoot - Project whose instruction files count.
  * @returns The refresh report for the envelope.
  */
-async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefreshReport> {
+async function refreshGlobalInstructionDelivery(
+  projectRoot: string,
+): Promise<GlobalInstructionRefreshReport> {
   try {
     const { refreshStaleGlobalInstructions } = await import('../injection.js');
-    return await refreshStaleGlobalInstructions();
+    return await refreshStaleGlobalInstructions({ projectRoot });
   } catch (err) {
     // Loaded lazily: this module is on the startup path of `cleo show` (gate 39).
     const { GLOBAL_INSTRUCTION_REFRESH_COMMAND } = await import(
@@ -2208,7 +2212,7 @@ export async function sessionBriefing(
         ...options,
         ...(resolvedSessionId ? { activeSessionId: resolvedSessionId } : {}),
       }),
-      refreshGlobalInstructionDelivery(),
+      refreshGlobalInstructionDelivery(projectRoot),
     ]);
     // T12684: a stale focus pointer is a coded warning on the envelope too.
     if (briefing.staleFocus) {

@@ -1278,7 +1278,8 @@ async function snapshotBeforeForcedReinit(projRoot: string, cleoDir: string): Pr
 
 /**
  * Run update-docs only: refresh all injections without reinitializing.
- * Re-injects CLEO-INJECTION.md into all detected agent instruction files.
+ * Re-injects CLEO-INJECTION.md into all detected agent instruction files of the
+ * project (`cleo init --update-docs`).
  *
  * @task T4686
  */
@@ -1293,6 +1294,8 @@ export async function updateDocs(): Promise<InitResult> {
     const result = await ensureInjection(projRoot);
     if (result.action !== 'skipped') {
       created.push(`injection: ${result.details ?? result.action}`);
+    } else if (result.details) {
+      warnings.push(result.details);
     }
   } catch (err) {
     warnings.push(`CAAMP injection: ${err instanceof Error ? err.message : String(err)}`);

@@ -22,7 +22,12 @@ import { syncSealerDoctorCheck } from '../doctor/sync-sealer.js';
 import { syncTriggersDoctorCheck } from '../doctor/sync-triggers.js';
 import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
 import { checkGitHooks, type HookCheckResult } from '../hooks.js';
-import { checkCaampBinary, checkGlobalInstructionDelivery, checkInjection } from '../injection.js';
+import {
+  checkCaampBinary,
+  checkGlobalInstructionDelivery,
+  checkHarnessInstructions,
+  checkInjection,
+} from '../injection.js';
 import { findActiveLogFile, resolveLoggerConfig } from '../logger.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import type { HostStepRunner } from '../orchestrate/agentmbx-host.js';
@@ -1652,6 +1657,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   for (const result of await checkGlobalInstructionDelivery()) {
     checks.push(mapCheckResult(result));
   }
+  // T16622: does every installed harness get CLEO's instructions in this project?
+  checks.push(mapCheckResult(await checkHarnessInstructions(projectRoot)));
   checks.push(mapCheckResult(checkCaampBinary()));
 
   // T13124: is the heavy-command hook in place for every agent harness in use?

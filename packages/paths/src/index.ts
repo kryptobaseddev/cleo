@@ -56,6 +56,7 @@ export {
   readDeclaredProjectIdentity,
   releaseCanonicalCleoDirLookup,
   resolveCanonicalCleoDir,
+  resolveInstructionSource,
   resolveLegacyCleoDir,
   resolveNexusCredentialsPath,
   resolveNexusDevicePath,
