@@ -109,6 +109,7 @@ describe('restoreStoreSnapshot (T13240)', () => {
     expect(taskIds(kept.path)).toEqual(['T001', 'T002']);
     expect(listSystemBackups(env.tempDir).map((b) => b.backupId)).toContain(kept.backupId);
     expect(result.undo).toBe(`cleo restore backup --id ${kept.backupId}`);
+    expect(result.damaged).toBeUndefined();
     expect(staged()).toEqual([]);
 
     const undo = await restore({ backupId: kept.backupId });
@@ -266,7 +267,25 @@ describe('restoreStoreSnapshot (T13240)', () => {
           .filter((f) => f.startsWith('cleo.db') && f.endsWith(`.${result.kept?.backupId}`))
           .sort(),
       );
-      expect(result.undo).toBe(`cleo restore backup --id ${result.kept?.backupId}`);
+      // The undo is offered only when that command would not refuse the kept store (T16489).
+      const undo = `cleo restore backup --id ${result.kept?.backupId}`;
+      const kept = [result.kept?.path, ...(result.kept?.sidecars ?? [])];
+      const verifies = await restore({ backupId: result.kept?.backupId, dryRun: true }).then(
+        () => true,
+        () => false,
+      );
+      if (part !== 'leftover WAL') expect(verifies).toBe(false);
+      if (verifies) expect(result).toMatchObject({ undo });
+      else {
+        expect(result).toMatchObject({ undo: null, damaged: { files: kept } });
+        expect(result.damaged?.next).toContain(`\`${undo}\` would refuse it`);
+        expect(result.damaged?.next).toMatch(/sqlite3 <copy> \.recover.*/);
+      }
+      // Asking left the kept files as they were, and nothing beside them.
+      expect(keptBytes(result.kept?.backupId)).toEqual(damaged);
+      expect(
+        readdirSync(backups).filter((f) => /\.pre-restore-.*-(?:wal|shm|journal)$/.test(f)),
+      ).toEqual([]);
     }
 
     it('nobody holds it: restored, and the damaged store is kept and named', async () => {

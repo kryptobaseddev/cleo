@@ -25,9 +25,9 @@ export interface StoreRestoreVerification {
   readonly sizeBytes: number;
 }
 
-/** The live store file that was replaced, kept so the restore can be undone. */
+/** The live store file that was replaced, kept as it was. */
 export interface StoreRestoreKept {
-  /** Backup id the kept file is listed under (`cleo backup list`), restorable with `--id`. */
+  /** Backup id the kept file is listed under (`cleo backup list`); `--id` restores it if it verifies. */
   readonly backupId: string;
   /** The kept store file. */
   readonly path: string;
@@ -69,7 +69,10 @@ export interface StoreRestoreResult {
   readonly kept: StoreRestoreKept | null;
   /** Live-file sidecars removed so the restored file is not read with the old journal. */
   readonly removedSidecars: readonly string[];
-  /** How to undo the restore (`null` on a dry run, or when nothing was replaced). */
+  /**
+   * How to undo the restore. `null` on a dry run, when nothing was replaced, or
+   * when the replaced store does not verify: then see `damaged` (T16489).
+   */
   readonly undo: string | null;
   /**
    * Replaced files that were damaged, kept byte for byte, and what can be done

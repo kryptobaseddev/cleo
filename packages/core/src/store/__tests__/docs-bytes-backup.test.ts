@@ -599,7 +599,9 @@ describe('a damaged live docs database (T16488)', () => {
     expect(result.damaged?.files).toEqual(
       ['', '-wal'].map((s) => join(backupDir, `attachments.index.db${s}.${keepId}`)),
     );
-    // The sound one is a verified capture, and only that is brought back by --id.
+    // The store is sound: --id brings it back with the other docs database (T16489).
+    expect(result.undo).toBe(`cleo restore backup --id ${keepId}`);
+    expect(result.damaged?.next).toContain('no backup id brings them back');
     expect(sidecarOf(keepId).dbs.map((d) => d.label)).toEqual(['blobs.manifest.db']);
   });
 

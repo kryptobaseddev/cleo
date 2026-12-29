@@ -257,11 +257,13 @@ function hasSqliteHeader(file: string): boolean {
 
 /**
  * Verify a snapshot file read-only: the header, `PRAGMA integrity_check`, and
- * a project store's shape (`tasks_tasks`). Throws on any failure.
+ * a project store's shape (`tasks_tasks`). Throws on any failure; the error
+ * calls the file `named`.
  */
 function verifySnapshot(
   file: string,
   scope: 'project' | 'global' = 'project',
+  named = file,
 ): StoreRestoreVerification {
   const sizeBytes = statSync(file).size;
   if (sizeBytes === 0 || !hasSqliteHeader(file)) {
@@ -269,7 +271,7 @@ function verifySnapshot(
     throw restoreError(
       ExitCode.VALIDATION_ERROR,
       'E_RESTORE_SNAPSHOT_CORRUPT',
-      `${file} is not a SQLite database (${sizeBytes} bytes, no header)`,
+      `${named} is not a SQLite database (${sizeBytes} bytes, no header)`,
     );
   }
   let snap: ReturnType<typeof openCleoDbSnapshot> | undefined;
@@ -284,7 +286,7 @@ function verifySnapshot(
       throw restoreError(
         ExitCode.VALIDATION_ERROR,
         'E_RESTORE_SNAPSHOT_CORRUPT',
-        `${file} fails integrity_check: ${integrity.slice(0, 500)}`,
+        `${named} fails integrity_check: ${integrity.slice(0, 500)}`,
       );
     }
     const db = snap.db;
@@ -303,8 +305,8 @@ function verifySnapshot(
         ExitCode.VALIDATION_ERROR,
         'E_RESTORE_SNAPSHOT_SHAPE',
         scope === 'project'
-          ? `${file} is not a project cleo.db (no tasks_tasks table)`
-          : `${file} is not the global cleo.db (no nexus_project_registry table, or it holds task tables)`,
+          ? `${named} is not a project cleo.db (no tasks_tasks table)`
+          : `${named} is not the global cleo.db (no nexus_project_registry table, or it holds task tables)`,
       );
     }
     const tasks = has('tasks_tasks')
@@ -317,7 +319,7 @@ function verifySnapshot(
     throw restoreError(
       ExitCode.VALIDATION_ERROR,
       'E_RESTORE_SNAPSHOT_CORRUPT',
-      `${file} cannot be read: ${err instanceof Error ? err.message : String(err)}`,
+      `${named} cannot be read: ${err instanceof Error ? err.message : String(err)}`,
     );
   } finally {
     snap?.close();
@@ -527,18 +529,22 @@ function stageSource(source: string, to: string): void {
   );
 }
 
-/** Verify a restore source on a dry run; a kept store with a WAL is folded in a scratch copy. */
+/**
+ * Verify a restore source without placing it. A kept store is verified on a
+ * private copy: its WAL is folded in there, and SQLite leaves no file beside it.
+ */
 async function verifySource(
   source: string,
   scope: 'project' | 'global',
 ): Promise<StoreRestoreVerification> {
-  if (keptCommits(source).length === 0) return verifySnapshot(source, scope);
+  if (keptCommits(source).length === 0 && !basename(source).includes('.pre-restore-'))
+    return verifySnapshot(source, scope);
   const { allocateScratch, releaseScratch } = await import('../paths.js');
   const scratch = allocateScratch({ owner: 'store/restore-store', purpose: 'verify-copy' });
   try {
     const copy = join(scratch, 'cleo.db');
     stageSource(source, copy);
-    return verifySnapshot(copy, scope);
+    return verifySnapshot(copy, scope, source);
   } finally {
     releaseScratch(scratch);
   }
@@ -755,14 +761,49 @@ async function isDamaged(kept: string): Promise<boolean> {
 }
 
 /** What the answer says about replaced files that no `--id` brings back. */
-function damagedNote(files: readonly string[]): Pick<StoreRestoreResult, 'damaged'> {
+function damagedNote(
+  files: readonly string[],
+  why = 'These replaced files were damaged, so no backup id brings them back.',
+  then = '',
+): Pick<StoreRestoreResult, 'damaged'> {
   if (files.length === 0) return {};
   return {
     damaged: {
       files,
-      next: 'These replaced files were damaged and are kept byte for byte; no backup id brings them back. To read what is left in one, copy it to another folder, with its -wal beside the copy as <copy>-wal, and run `sqlite3 <copy> .recover`.',
+      next: `${why} The files are kept byte for byte. To save what is left in one, copy it to another folder, with its -wal beside the copy as <copy>-wal, and run \`sqlite3 <copy> .recover | sqlite3 <new file>\`; that cannot read a file whose header is destroyed.${then}`,
     },
   };
+}
+
+/**
+ * How the restore can be undone. The kept store is the replaced one, so when
+ * that was damaged, `--id` would refuse it: then the answer says where the files
+ * are and what can be done with them (T16489).
+ */
+async function undoOf(
+  kept: StoreRestoreKept | null,
+  docs: KeptDocs | null,
+  keepId: string,
+  scope: 'project' | 'global',
+): Promise<Pick<StoreRestoreResult, 'undo' | 'damaged'>> {
+  const scoped = `cleo restore backup${scope === 'global' ? ' --scope global' : ''}`;
+  const damagedDocs = docs?.damaged ?? [];
+  if (kept !== null) {
+    try {
+      await verifySource(kept.path, scope);
+    } catch (err) {
+      return {
+        undo: null,
+        ...damagedNote(
+          [kept.path, ...kept.sidecars, ...damagedDocs],
+          `The replaced store does not verify, so \`${scoped} --id ${kept.backupId}\` would refuse it: ${err instanceof Error ? err.message : String(err)}.`,
+          ` A store saved like this is placed with \`${scoped} --snapshot <new file> --allow-external\`.`,
+        ),
+      };
+    }
+  }
+  const undoable = kept !== null || docs?.undoable === true;
+  return { undo: undoable ? `${scoped} --id ${keepId}` : null, ...damagedNote(damagedDocs) };
 }
 
 /** Placeholder verification of a docs-only backup: there is no store file to check. */
@@ -830,8 +871,7 @@ async function restoreDocsOnly(
     dryRun: false,
     restored:
       docsBytes !== null && (docsBytes.dbsRestored.length > 0 || docsBytes.filesRestored > 0),
-    undo: docsKept?.undoable ? `cleo restore backup --id ${keepId}` : null,
-    ...damagedNote(docsKept?.damaged ?? []),
+    ...(await undoOf(null, docsKept, keepId, 'project')),
     ...(docsBytes !== null ? { docsBytes } : {}),
     ...(warnings.length > 0 ? { partial: true, warnings } : {}),
   };
@@ -1045,12 +1085,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       verification,
       kept: placed.kept,
       removedSidecars: placed.removed,
-      undo: placed.kept
-        ? `cleo restore backup${scope === 'global' ? ' --scope global' : ''} --id ${placed.kept.backupId}`
-        : docsKept?.undoable
-          ? `cleo restore backup --id ${keepId}`
-          : null,
-      ...damagedNote(docsKept?.damaged ?? []),
+      ...(await undoOf(placed.kept, docsKept, keepId, scope)),
       ...(docsBytes !== null ? { docsBytes } : {}),
       ...(warnings.length > 0 ? { partial: true, warnings } : {}),
     };
