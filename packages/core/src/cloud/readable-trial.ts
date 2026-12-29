@@ -49,6 +49,10 @@ import { type HandshakeCalls, syncRefusalOf } from './readable-sync.js';
 
 /** Pages held in memory at once, at most 4 MiB each. A larger store is read again for the rest. */
 const PAGES_PER_READING = 16;
+/** Readings in one run, enough for 60 GiB. A busy or larger store goes on in the next run. */
+const READINGS_PER_RUN = 1000;
+/** Page numbers found used in one run. A lost answer explains one; more means that the server is wrong. */
+const USED_NUMBERS_PER_RUN = 3;
 /** Files offered in one call. Their links end after 15 minutes. */
 const FILES_PER_OFFER = Math.min(20, READABLE_SYNC_LIMITS.files);
 
@@ -142,7 +146,8 @@ export async function runReadableTrial(o: TrialOptions): Promise<TrialResult> {
 /** Send what the server does not have, until one reading fits what was sent. */
 async function sendPages(run: Run): Promise<UploadReading> {
   const { db, at, both, streams, calls, ask } = run;
-  for (;;) {
+  let used = 0;
+  for (let readings = 0; readings < READINGS_PER_RUN; readings++) {
     forgetUnanswered(db, at);
     const before = sentBefore(db, at);
     const pages: UploadPage[] = [];
@@ -166,6 +171,7 @@ async function sendPages(run: Run): Promise<UploadReading> {
         await ask(() => calls.page(at, n, page.stream, page.items));
       } catch (err) {
         if (syncRefusalOf(err)?.reason !== 'page-number-used') throw err;
+        if (++used > USED_NUMBERS_PER_RUN) throw err;
         // An earlier run sent another text under this number and never heard of it.
         pageArrived(db, at, n, null);
         whole = false;
@@ -175,6 +181,7 @@ async function sendPages(run: Run): Promise<UploadReading> {
     }
     if (whole) return reading;
   }
+  throw new ReadableStepError(streams.shared, 'upload', 'this run sent its limit; run it again');
 }
 
 /** Send the files that uploaded rows name. What does not arrive is reported, not thrown. */

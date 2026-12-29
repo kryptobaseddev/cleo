@@ -72,11 +72,15 @@ class StandIn {
   loseAnswer = 0;
   /** The same, but the call never reaches the server. */
   loseRequest = 0;
+  /** Answer every page as if its number were taken. */
+  alwaysUsed = false;
   pages = new Map<number, string>();
   rows = new Map<string, Row & { stream: string }>();
   files = new Map<string, Uint8Array>();
 
   readonly fetch: FetchLike = async (input, init) => {
+    // Nothing here waits for a timer, so a test timeout could not stop an endless run.
+    if (this.calls.length >= 200) throw new Error('too many calls for one test step');
     const method = init?.method ?? 'GET';
     const path = input.replace(API, '').replace(`/v1/projects/${PROJECT}/handshake`, '');
     this.calls.push(`${method} ${path.replace(/\?.*/, '')}`);
@@ -125,7 +129,7 @@ class StandIn {
       const n = Number(path.slice(7));
       expect(sha(canonicalJson(body.items))).toBe(body.sha256);
       const had = this.pages.get(n);
-      if (had !== undefined && had !== body.sha256) {
+      if (this.alwaysUsed || (had !== undefined && had !== body.sha256)) {
         const error = { code: 'E_CONFLICT', message: 'used', requestId: 'r' };
         const details = { reason: 'page-number-used' };
         return new Response(JSON.stringify({ success: false, error: { ...error, details } }), {
@@ -377,11 +381,21 @@ describe('a trial', () => {
     expect(server.rows.size).toBe(rows.size);
   });
 
+  it('gives up when the server calls every page number used', async () => {
+    server.alwaysUsed = true;
+    await expect(trial()).rejects.toMatchObject({ details: { reason: 'page-number-used' } });
+    expect(server.calls.filter((call) => call.startsWith('PUT'))).toHaveLength(4);
+    server.alwaysUsed = false;
+    server.forget();
+    expect((await trial()).comparison.status).toBe('verified');
+  });
+
   it('goes on after a stop at each local write', async () => {
     const run = StatementSync.prototype.run;
     let at = 0;
     for (let done = false; !done; ) {
       at += 1;
+      expect(at).toBeLessThan(200);
       let n = 0;
       const spy = vi.spyOn(StatementSync.prototype, 'run').mockImplementation(function (
         this: StatementSync,
@@ -398,6 +412,7 @@ describe('a trial', () => {
       await reopen();
       expect((await trial()).comparison.status, `write ${at}`).toBe('verified');
       server.forget();
+      server.calls = [];
     }
     expect(at).toBeGreaterThan(20);
   }, 120_000);
@@ -413,6 +428,7 @@ describe('a trial', () => {
       let at = 0;
       for (let done = false; !done; ) {
         at += 1;
+        expect(at).toBeLessThan(200);
         server.calls = [];
         server[lose] = at;
         const lost = await trial().catch((err: Error) => err);
