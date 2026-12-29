@@ -266,7 +266,14 @@ describe('superviseServer (T15059)', () => {
     expect(groupAlive(job?.server?.serverPid ?? 0)).toBe(false);
     expect(notify).toHaveBeenCalledWith(
       expect.objectContaining({ id }),
-      expect.stringContaining('memory ceiling'),
+      expect.stringMatching(
+        new RegExp(
+          `^Supervised server ${id} stopped \\(ceiling\\): .*memory ceiling.*Log: .*server\\.log$`,
+        ),
+      ),
+    );
+    expect(JSON.stringify(notify.mock.calls.map((call: unknown[]) => call[1]))).not.toContain(
+      'setInterval',
     );
   });
 

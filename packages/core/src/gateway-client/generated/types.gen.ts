@@ -14879,6 +14879,10 @@ export type QueryDocsSearchData = {
          */
         ownerId?: string;
         /**
+         * Registered local project name or ID for read-only CLI search
+         */
+        project?: string;
+        /**
          * Maximum matches
          */
         limit?: number;

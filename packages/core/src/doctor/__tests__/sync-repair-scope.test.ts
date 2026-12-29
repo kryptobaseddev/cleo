@@ -18,6 +18,7 @@ import {
   openDualScopeDbAtPath,
 } from '../../store/dual-scope-db.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
+import { markSyncDisabled } from '../../store/sync/disable.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { genesisPreconditions } from '../../store/sync/genesis.js';
 import { activeReplica } from '../../store/sync/replica.js';
@@ -80,6 +81,10 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
     db.prepare("INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, 'x', 'x')").run(SUSPECT);
 
     const plan = await runSyncRepair(undefined, { scope: 'global' });
+    expect(plan.syncDisabled).toBeNull();
+    markSyncDisabled(db, { by: 'agent-a', reason: 'large backlog' });
+    const off = await runSyncRepair(undefined, { scope: 'global' });
+    expect(off.syncDisabled).toMatchObject({ by: 'agent-a', reason: 'large backlog' });
     expect(plan.dbPath).toBe(join(home, 'cleo.db'));
     expect(plan.report.tables.map((t) => t.table)).toEqual(['nexus_audit_log']);
     expect(suspectKeys(db)).toEqual([SUSPECT]);

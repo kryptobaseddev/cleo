@@ -33,6 +33,7 @@ import type {
 } from '@cleocode/contracts';
 import type { SyncDisableResult } from '@cleocode/core/cloud/nexus-sync-switch.js';
 import { shellQuote } from '@cleocode/core/lib/shell-quote';
+import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { runCloudRead, stringArg } from './nexus-cloud-cli.js';
 import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
@@ -137,6 +138,7 @@ export async function runSyncDisable(args: Args): Promise<void> {
       return disableSyncStore({
         scope: scopeArg(args, 'sync.disable'),
         flags: parseDisableFlags(stringArg(args, 'flag')),
+        reason: stringArg(args, 'reason'),
       });
     },
     (r) => {
@@ -383,7 +385,7 @@ export function cloudVerifySummary(r: CloudVerifyResult): string {
       (d) => `${who(d.deviceName, d.deviceId)} ${d.matchesHead ? 'matches' : 'differs from'} head`,
     )
     .join('; ');
-  return `Verify ${r.scope}: ${r.verdict}${bad.length ? ` (${bad.length} table(s) differ: ${bad.slice(0, 8).join(', ')}${bad.length > 8 ? ', …' : ''})` : ''}; local integrity ${r.localIntegrity ? 'ok' : 'FAILED'}${devices ? `; ${devices}` : ''}${deepVerifyClause(r.deep)}. Local backups: \`cleo backup verify\`.`;
+  return `Verify ${r.scope}: ${r.verdict}${bad.length ? ` (${bad.length} table(s) differ: ${bad.slice(0, 8).join(', ')}${bad.length > 8 ? ', …' : ''})` : ''}; local integrity ${r.localIntegrity ? 'ok' : 'FAILED'}${devices ? `; ${devices}` : ''}${deepVerifyClause(r.deep)}.${r.syncDisabled ? ` ${terminalSafe(describeSyncDisabled(r.syncDisabled))}.` : ''} Local backups: \`cleo backup verify\`.`;
 }
 
 /**
