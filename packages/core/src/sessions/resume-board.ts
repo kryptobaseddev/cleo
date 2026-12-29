@@ -2871,7 +2871,7 @@ async function projectLeadSnapshot(
       next: holds
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
         : unseen
-          ? 'Partial. Run directives.omitted.read and obey every STOP or HOLD first.'
+          ? 'Run directives.omitted.read and obey every STOP or HOLD first.'
           : unresolved
             ? `${unresolvedFirst(taskHolds)} The rest is unverified. See roots[].note.`
             : 'Unverified. See roots[].note.',
