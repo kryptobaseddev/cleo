@@ -17,6 +17,7 @@ import { HOME_PATH_WORDS } from './home-paths.js';
 import { hasTable } from './schema.js';
 import { chashBaselineSnapshot, rebaselineChash } from './sealer.js';
 import { sharedOp, sharedValue, stripRulesOf } from './strip-values.js';
+import { withStagedTextWritable } from './trigger-classes.js';
 
 const q = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
@@ -88,12 +89,14 @@ export function stripSnapshot(snapshotPath: string, scope: TableScope): number {
       for (const table of tables) {
         for (const [column, rules] of stripRulesOf(scope, table) ?? []) {
           if (rules === null) continue;
-          changed += rewriteColumn(
-            db,
-            { table, key: ['rowid'], column },
-            (text) => sharedValue(rules, text),
-            null,
-            rules.every((r) => r.homePaths) ? HOME_PATH_WORDS : [],
+          changed += withStagedTextWritable(db, () =>
+            rewriteColumn(
+              db,
+              { table, key: ['rowid'], column },
+              (text) => sharedValue(rules, text),
+              null,
+              rules.every((r) => r.homePaths) ? HOME_PATH_WORDS : [],
+            ),
           );
         }
       }

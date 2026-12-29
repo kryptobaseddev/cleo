@@ -53,6 +53,7 @@ import { localizedValue, sharedValue, stripRulesOf } from './sync/strip-values.j
 import {
   hasTriggerSuspendTable,
   TRIGGER_SUSPEND_TABLE,
+  withStagedTextWritable,
   withTriggersSuspended,
 } from './sync/trigger-classes.js';
 import {
@@ -1088,7 +1089,9 @@ export function carryMachineState(
           }
 
           const common = new Set(stagedCols.filter((n) => liveCols.includes(n)));
-          if (common.has(UID_COLUMN)) carryJsonParts(staged, live, scope, t, common);
+          if (common.has(UID_COLUMN)) {
+            withStagedTextWritable(staged, () => carryJsonParts(staged, live, scope, t, common));
+          }
           const local = vaultLocalColumns(scope, t).filter((n) => stagedCols.includes(n));
           if (c.class !== 'portable-secret' && local.length === 0) continue;
           // This machine's rows: a secret table's whole (kept whole or inserted);

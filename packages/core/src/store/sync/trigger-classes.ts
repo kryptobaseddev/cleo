@@ -551,3 +551,30 @@ export function withTriggersSuspended<T>(
     assertTriggerSuspendEmpty(db);
   }
 }
+
+/**
+ * Run `fn` with the guards off as well, to rewrite free text in a STAGED copy
+ * of a store (T16413): a backup takes home directories out of it and a restore
+ * puts this device's own back, also in a write-once row (T1609). Never for a
+ * live store, and only for columns no guard compares: such a write forms no
+ * cycle and changes no status.
+ *
+ * Inside the caller's {@link withTriggersSuspended}, whose classes stay suspended.
+ *
+ * @param db - The staged copy, in a transaction.
+ * @param fn - Writes the text.
+ * @returns What `fn` returns.
+ */
+export function withStagedTextWritable<T>(db: DatabaseSync, fn: () => T): T {
+  if (!db.isTransaction) {
+    // @sync-invariant none:local-only programming-error guard on the local suspension bracket
+    throw new Error('withStagedTextWritable must run inside the caller transaction');
+  }
+  if (!hasTriggerSuspendTable(db)) return fn();
+  db.exec("INSERT OR IGNORE INTO main.cleo_trigger_suspend (scope) VALUES ('guard')");
+  try {
+    return fn();
+  } finally {
+    db.exec("DELETE FROM main.cleo_trigger_suspend WHERE scope = 'guard'");
+  }
+}

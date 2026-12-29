@@ -5447,17 +5447,27 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
       a,
       `PRAGMA foreign_keys = OFF;
        INSERT INTO tasks_tasks (id, title, verification_json) VALUES ('T1', 'with evidence', '${mine}');
-       INSERT INTO brain_observations (id, type, title, tree_id) VALUES ('O1', 'discovery', 'one', 7);`,
+       INSERT INTO brain_observations (id, type, title, tree_id) VALUES ('O1', 'discovery', 'one', 7);
+       INSERT INTO tasks_sessions (id, name) VALUES ('ses_1', 'one');
+       INSERT INTO tasks_session_handoff_entries (session_id, handoff_json, created_at) VALUES
+         ('ses_1', '{"note":"in /Users/somebody/shop"}', '2026-12-29 09:00:00');`,
     );
     // Gives the rows their identities, as every command does.
     await openStore(a);
     link(a);
     const evidenceOf = (m: Machine) =>
       sql<{ v: string }>(m, "SELECT verification_json AS v FROM tasks_tasks WHERE id = 'T1'")[0]?.v;
+    // A handoff is write-once (T1609): the staged copy is rewritten all the same.
+    const handoffOf = (m: Machine) =>
+      sql<{ h: string }>(m, 'SELECT handoff_json AS h FROM tasks_session_handoff_entries');
     await on(a, () => pushNexusVault(vopts(a)));
     expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
 
     await restoreOntoB(b);
+    expect(handoffOf(b)).toEqual([{ h: '{"note":"in ~/shop"}' }]);
+    expect(() => exec(b, "UPDATE tasks_session_handoff_entries SET handoff_json = '{}'")).toThrow(
+      /T1609_HANDOFF_IMMUTABLE/,
+    );
     const theirs = evidenceOf(b) ?? '';
     expect(theirs).toContain('src/a.ts');
     expect(theirs).toContain('stdoutTail in ~/shop');
@@ -5474,6 +5484,7 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
     expect(pulled.status).toBe('restored');
     expect(taskCount(a)).toBe(2);
     expect(evidenceOf(a)).toBe(mine);
+    expect(handoffOf(a)).toEqual([{ h: '{"note":"in /Users/somebody/shop"}' }]);
     expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
   });
 
