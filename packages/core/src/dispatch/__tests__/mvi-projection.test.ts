@@ -685,6 +685,59 @@ describe('T16096 root records of a capped briefing', () => {
     expect(data).not.toHaveProperty('resume.projectAnchors.rootsWithheld');
   });
 
+  it.each([
+    4800, 5400,
+  ])('keeps newer root reads beside a held checkpoint with %i bytes of job holds (T16303)', (holdBytes) => {
+    const newerRootTaskIds = ['T2', 'T7'];
+    const source = briefing(8, holdBytes, {
+      handoffState: 'held',
+      text: 'HOLD until the reviewer signs off.',
+      newerRootTaskIds,
+    });
+    const anchors = source.resume.projectAnchors;
+    const before = structuredClone(source);
+    const cut = capEnvelopeData(source, { fullView: 'cleo briefing --full' });
+    expect(cut.bytes).toBeLessThanOrEqual(8192);
+    expect(cut.data).toHaveProperty(
+      'resume.projectAnchors.continuation.latestNote.newerRootTaskIds',
+      newerRootTaskIds,
+    );
+    expect(cut.data).toHaveProperty('resume.projectAnchors.rootNotes', {
+      mcp: 'cleo_tasks_show',
+      items: [anchors.rootNotes.items[1], anchors.rootNotes.items[6]],
+      omitted: 5,
+    });
+    expect(cut.data).toHaveProperty(
+      'resume.projectAnchors.continuation.latestNote.text',
+      'HOLD until the reviewer signs off.',
+    );
+    expect(cut.data).toHaveProperty('resume.projectAnchors.roots.1.task.unmet', ['#9101 AC3']);
+    expect(source).toEqual(before);
+  });
+
+  it.each([
+    [5100, ['T2', 'T7']],
+    [5400, ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7']],
+  ] as const)('preserves safety evidence and all later IDs if the pages do not fit beside %i bytes of holds (T16303)', (holdBytes, newerRootTaskIds) => {
+    const data = cut(8, holdBytes, {
+      newerRootTaskIds,
+      handoffState: 'held',
+      text: 'HOLD until the reviewer signs off.',
+    });
+    expect(data).toHaveProperty(
+      'resume.projectAnchors.continuation.latestNote.newerRootTaskIds',
+      newerRootTaskIds,
+    );
+    expect(data).not.toHaveProperty('resume.projectAnchors.rootNotes');
+    expect(data).toHaveProperty('_capped.fullView', 'cleo briefing --full');
+    expect(data).toHaveProperty('resume.projectAnchors.roots.5.task.claim.agentId', 'worker-5');
+    if (holdBytes === 5100)
+      expect(data).toHaveProperty(
+        'resume.projectAnchors.continuation.latestNote.driftCause',
+        'd'.repeat(600),
+      );
+  });
+
   it('never cuts a held note and marks any other cut', () => {
     const text = `Held by T4: 2 blockers. STOP: ${'do not publish. '.repeat(20)}`;
     const path = 'resume.projectAnchors.continuation.latestNote';
