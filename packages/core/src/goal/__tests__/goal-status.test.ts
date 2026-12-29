@@ -250,7 +250,7 @@ describe('goalStatus (T13821)', () => {
     });
     fakeBin({ ...LIVE, status: 'waiting' });
     expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
-      data: { driver: { driven: 'no', line: expect.stringContaining('ship-a is waiting') } },
+      data: { driver: { driven: 'held', line: expect.stringContaining('ship-a is waiting') } },
     });
     fakeBin({ ...LIVE, status: 'complete' });
     expect(await goalStatus({ projectRoot: root, env })).not.toHaveProperty('data.driver');

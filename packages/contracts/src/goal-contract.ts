@@ -589,8 +589,11 @@ export type GoalHookState = 'not-configured' | 'untrusted' | 'installed' | 'deli
 
 /** Whether a harness is driving an unfinished goal now (T16503). */
 export interface GoalDriver {
-  /** `yes`: a turn ended in the last 30 minutes. `no`: the run is held, or its Stop hook is gone. */
-  driven: 'yes' | 'no' | 'unknown';
+  /**
+   * `yes`: a turn ended in the last 30 minutes. `held`: the run waits, is paused,
+   * blocked, in review or at a limit. `no`: its Stop hook is missing or not trusted.
+   */
+  driven: 'yes' | 'held' | 'no' | 'unknown';
   /** End of the last recorded turn, epoch milliseconds; `null` when none is recorded. */
   lastTurnAt: number | null;
   /** Since when no turn has ended: the last turn or a later binding; `null` when neither is known. */

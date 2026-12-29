@@ -170,7 +170,8 @@ export function goalDriver(
   const delivered = seen && found !== 'not-configured' && !(stalled && found === 'untrusted');
   const hook: GoalHookState = delivered ? 'delivered' : found;
   const recent = seen && lastTurnAt !== null && now - lastTurnAt <= GOAL_QUIET_MS;
-  const driven = !moving || hook === 'not-configured' ? 'no' : recent ? 'yes' : 'unknown';
+  const broken = hook === 'not-configured' || hook === 'untrusted';
+  const driven = !moving ? 'held' : broken ? 'no' : recent ? 'yes' : 'unknown';
 
   const iso = (at: number): string => new Date(at).toISOString();
   const last =

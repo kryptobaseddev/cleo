@@ -6,7 +6,7 @@ summary: 'Goal status says whether a host drives the goal, and goal waits number
 ---
 
 `cleo goal status` adds `driver` to an unfinished run: whether a host drives it
-(yes, no, unknown), when its last turn ended, the state of the Stop hook and the
+(yes, held, no, unknown), when its last turn ended, the state of the Stop hook and the
 next step. A hook that left the hook file, or that Codex has not been told to
 trust, is named instead of a goal that only looks like it is running. A waiting
 goal is shown as waiting. Briefing and the lead board carry `stalledSince` once

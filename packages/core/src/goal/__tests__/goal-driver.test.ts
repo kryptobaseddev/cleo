@@ -128,7 +128,7 @@ describe('goalDriver', () => {
     hooks(CLEO);
     trust();
     expect(goalDriver(run('running', false), turns({}), file, NOW)).toMatchObject({
-      driven: 'unknown',
+      driven: 'no',
       lastTurnAt: null,
       quietSince: LONG_AGO,
       hook: 'untrusted',
@@ -144,9 +144,16 @@ describe('goalDriver', () => {
     hooks(CLEO);
     const held = turns({ lastTurnAt: LONG_AGO, waitUntil: NOW + 1_000 });
     const driver = goalDriver(run('waiting', true), held, file, NOW);
-    expect(driver).toMatchObject({ driven: 'no', hook: 'delivered' });
+    expect(driver).toMatchObject({ driven: 'held', hook: 'delivered' });
     expect(driver.line).toContain(`is waiting until ${new Date(NOW + 1_000).toISOString()}`);
     expect(driver).not.toHaveProperty('fix');
+    // Held on purpose stays held; a missing hook is still named with its repair.
+    hooks(OTHER);
+    expect(goalDriver(run('paused', true), held, file, NOW)).toMatchObject({
+      driven: 'held',
+      hook: 'not-configured',
+      fix: expect.stringContaining('cleo goal install'),
+    });
     expect(goalStalledSince('waiting', held, NOW)).toBeNull();
     expect(goalStalledSince('running', held, NOW)).toBe(LONG_AGO);
     // A later binding starts the count again.
