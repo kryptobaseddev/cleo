@@ -178,6 +178,52 @@ export async function createSession(session: Session, cwd?: string): Promise<Ses
   });
 }
 
+/**
+ * Project committed task counts only on single-session reads. The session index
+ * bounds the aggregate. Dispatch attempts can be dry runs or name a parent.
+ * Older writers did not always attribute mutations, and audit rows can expire.
+ */
+export async function withSessionTaskCounts(root: string, session: Session): Promise<Session> {
+  const saved = session.stats;
+  const a = schema.auditLog;
+  try {
+    const db = await getDb(root);
+    const counts = db
+      .select({
+        created: sql<number>`count(distinct case when ${a.action} = 'task_created' then ${a.taskId} end)`,
+        completed: sql<number>`count(distinct case when ${a.action} = 'task_completed' then ${a.taskId} end)`,
+        updated: sql<number>`count(case when ${a.action} = 'task_updated' then 1 end)`,
+      })
+      .from(a)
+      .where(and(eq(a.sessionId, session.id), isNull(a.operation), isNull(a.success)))
+      .get();
+    return {
+      ...session,
+      stats: {
+        focusChanges: 0,
+        totalActiveMinutes: 0,
+        suspendCount: 0,
+        ...saved,
+        tasksCreated: Math.max(
+          saved?.tasksCreated ?? 0,
+          session.tasksCreated?.length ?? 0,
+          counts?.created ?? 0,
+        ),
+        tasksCompleted: Math.max(
+          saved?.tasksCompleted ?? 0,
+          session.tasksCompleted?.length ?? 0,
+          counts?.completed ?? 0,
+        ),
+        tasksUpdated: Math.max(saved?.tasksUpdated ?? 0, counts?.updated ?? 0),
+        taskCountCoverage: 'lower-bound',
+      },
+    };
+  } catch {
+    // Progress is optional. Keep the session and its end snapshot readable.
+    return saved ? { ...session, stats: { ...saved, taskCountCoverage: 'unavailable' } } : session;
+  }
+}
+
 /** Get a session by ID. */
 export async function getSession(sessionId: string, cwd?: string): Promise<Session | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
