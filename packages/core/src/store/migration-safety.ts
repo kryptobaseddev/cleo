@@ -100,14 +100,13 @@ export interface MigrationStepContext {
 /**
  * Per-step verification declaration.
  *
- * Everything is optional: the defaults verify EVERY user table with a zero
- * expected row-count delta, which is the strictest useful contract for a
- * carried-table migration.
+ * By default, check every user table for a zero row-count delta except
+ * the two journals populated automatically by capture triggers.
  */
 export interface MigrationStepVerificationSpec {
   /**
    * Tables to fingerprint before/after. Defaults to every user table
-   * (`sqlite_*` internals excluded) present when the step starts. Tables the
+   * except SQLite internals and the capture and undo journals. Tables the
    * step creates are reported as `addedTables`, not verified.
    */
   readonly tables?: readonly string[];
@@ -472,6 +471,11 @@ export function countForeignKeyViolations(db: DatabaseSync): number {
   return db.prepare('PRAGMA foreign_key_check').all().length;
 }
 
+/** Only these trigger journals change as a side effect of a migration write. */
+function isCaptureJournal(name: string): boolean {
+  return name === '_sync_capture' || name === '_sync_undo';
+}
+
 /**
  * List user tables (everything except `sqlite_*` internals) in name order.
  * Read-only.
@@ -502,10 +506,9 @@ const NO_SUCH_MODULE = /no such module/i;
  */
 function captureFingerprints(
   db: DatabaseSync,
-  tables: readonly string[] | undefined,
+  names: readonly string[],
   sampleSize: number,
 ): { fingerprints: TableFingerprint[]; skipped: UnreadableTable[] } {
-  const names = tables ?? listUserTables(db);
   const fingerprints: TableFingerprint[] = [];
   const skipped: UnreadableTable[] = [];
   for (const table of names) {
@@ -566,6 +569,7 @@ export async function runMigrationSteps(
     let status: MigrationStepStatus = 'completed';
     const verifications: TableVerification[] = [];
     let beforeTables: TableFingerprint[] = [];
+    let beforeNames = new Set<string>();
     let unreadableTables: UnreadableTable[] = [];
     let addedTables: string[] = [];
     let removedTables: string[] = [];
@@ -625,7 +629,10 @@ export async function runMigrationSteps(
     //    be compared against cannot move underneath the bracket.
     if (status === 'completed') {
       try {
-        const captured = captureFingerprints(opts.db, spec.tables, stepSampleSize);
+        // Fingerprint exclusions never hide a dropped table or report an existing journal as new.
+        beforeNames = new Set(listUserTables(opts.db));
+        const tables = spec.tables ?? [...beforeNames].filter((name) => !isCaptureJournal(name));
+        const captured = captureFingerprints(opts.db, tables, stepSampleSize);
         beforeTables = captured.fingerprints;
         unreadableTables = captured.skipped;
       } catch (err) {
@@ -651,7 +658,6 @@ export async function runMigrationSteps(
     if (status === 'completed') {
       try {
         fkViolations = countForeignKeyViolations(opts.db);
-        const beforeNames = new Set(beforeTables.map((fp) => fp.table));
         const afterNames = new Set(listUserTables(opts.db));
         addedTables = [...afterNames].filter((name) => !beforeNames.has(name));
         removedTables = [...beforeNames].filter((name) => !afterNames.has(name));
