@@ -18,7 +18,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { captureSideFiles, isWorkspace, refusalText } from '../side-file-capture.js';
+import {
+  captureSideFiles,
+  isWorkspace,
+  judge,
+  recordKind,
+  refusalText,
+} from '../side-file-capture.js';
 
 let root: string;
 let home: string;
@@ -181,6 +187,28 @@ describe('captureSideFiles', () => {
   it('does not wait for a store that hangs', async () => {
     expect(await capture(resume(), { save: () => new Promise(() => {}) })).toEqual([]);
     expect(lines()).toMatchObject([{ result: 'failed' }]);
+  });
+
+  it("stores an agent's notes as notes, and not when the person named the file", () => {
+    const text = 'the third run failed because the lease of the other lead was still alive';
+    // Not below the test's own folder: that one is temporary, where nothing is kept.
+    const judged = (named: boolean) =>
+      judge(
+        { path: '/nowhere/keep/run-7.md', text, append: false, generated: false },
+        '/nowhere/keep/run-7.md',
+        {
+          provider: 'claude-code',
+          sessionId: 's1',
+          input: null,
+          cwd: repo,
+          project: repo,
+          named: () => named,
+        },
+        { HOME: home },
+      );
+    expect(judged(false)).toMatchObject({ action: 'mirror', reason: 'agent-notes' });
+    expect(recordKind(judged(false))).toBe('notes');
+    expect(judged(true).reason).toBe('named-by-person');
   });
 
   it('mirrors a plan the harness demands', async () => {

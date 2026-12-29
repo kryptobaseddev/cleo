@@ -7,10 +7,10 @@
  * carries out the answer; no adapter has a rule of its own.
  *
  * The question is turned round: a text file counts as tracking material unless
- * something speaks against it. Refused are a clear name outside the product, and
- * sentences the agent keeps in a lasting folder that belongs to no repository and
- * no work of its own. The rest is counted, so false alarms are measured before
- * more is refused.
+ * something speaks against it. A clear name outside the product is refused. The
+ * sentences an agent keeps in a lasting folder outside every repository are
+ * stored and let through ({@link AGENT_NOTES_ACTION}). The rest is counted, so
+ * false alarms are measured before more is refused.
  *
  * Pure: it opens no file. The caller finds the repository of the file, asks git
  * whether it is tracked, and passes the text it was about to write.
@@ -37,7 +37,8 @@ export type SideFileKind =
  *
  * - `pass`: not ours, keep nothing.
  * - `count`: let it through and count it; nobody can tell from outside.
- * - `mirror`: let it through and store its text; the harness itself demands the file.
+ * - `mirror`: let it through and store its text: the harness itself demands the file, or only
+ *   its place speaks against it.
  * - `refuse`: store its text, then refuse the write and name the record.
  */
 export type SideFileAction = 'pass' | 'count' | 'mirror' | 'refuse';
@@ -261,6 +262,13 @@ function holdsProse(text: string): boolean {
 }
 
 /**
+ * What happens to a file that only its place gives away. It becomes `refuse` once the test in
+ * real programs shows less than one wrong refusal in a hundred: of 346 such files in three days
+ * of sessions, about 70 were commit messages and pull request texts.
+ */
+export const AGENT_NOTES_ACTION: 'mirror' | 'refuse' = 'mirror';
+
+/**
  * Whether an agent keeps notes for itself here: sentences, in a lasting folder
  * outside every repository, that is neither the person's nor the session's work.
  */
@@ -280,11 +288,13 @@ function isAgentNote(write: SideFileWrite, home: string | undefined): boolean {
  *
  * @param write - the file and what is known about it.
  * @param env - environment of the hook, for the harness folders.
+ * @param notes - what happens to an agent's notes; the constant, except in a test.
  * @returns the action, its reason, and the kind when the name tells.
  */
 export function classifySideFile(
   write: SideFileWrite,
   env: Readonly<Record<string, string | undefined>>,
+  notes: typeof AGENT_NOTES_ACTION = AGENT_NOTES_ACTION,
 ): SideFileVerdict {
   const { path, repo } = write;
   const pass = (reason: SideFileReason): SideFileVerdict => ({
@@ -316,6 +326,6 @@ export function classifySideFile(
   if (write.tracked) return pass('tracked');
   if (write.generated) return pass('data');
   if (data && (write.text === undefined || !holdsProse(write.text))) return pass('data');
-  if (isAgentNote(write, env.HOME)) return { action: 'refuse', reason: 'agent-notes', kind: null };
+  if (isAgentNote(write, env.HOME)) return { action: notes, reason: 'agent-notes', kind: null };
   return { action: 'count', reason: 'unclear', kind: null };
 }

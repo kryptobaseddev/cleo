@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { classifySideFile, isSecretFile, sideFileKind } from '../side-file.js';
+import { AGENT_NOTES_ACTION, classifySideFile, isSecretFile, sideFileKind } from '../side-file.js';
 
 const ENV = { HOME: '/home/a' };
 const SENTENCE = 'the third run failed because the lease of the other lead was still alive';
@@ -69,13 +69,13 @@ describe('classifySideFile', () => {
     '/home/a/.local/share/reviews/pr-41.md',
     '/home/a/kept/lead-v2026.12.28.md',
     '/work/lead-keep/findings.txt',
-  ])('refuses the sentences an agent keeps in %s', (file) => {
+  ])('stores the sentences an agent keeps in %s, and lets them through for now', (file) => {
     const text = `# Run\n\n${SENTENCE}\n`;
-    expect(verdict(file, { text })).toEqual({
-      action: 'refuse',
-      reason: 'agent-notes',
-      kind: null,
-    });
+    const notes = { reason: 'agent-notes', kind: null };
+    expect(AGENT_NOTES_ACTION).toBe('mirror');
+    expect(verdict(file, { text })).toEqual({ action: 'mirror', ...notes });
+    const write = { path: file, repo: null, tracked: false, named: false, text };
+    expect(classifySideFile(write, ENV, 'refuse')).toEqual({ action: 'refuse', ...notes });
     // Asked for, not seen, a copy or output, no sentences, or work of its own.
     expect(verdict(file, { text, named: true }).action).toBe('pass');
     expect(verdict(file).action).toBe('count');
@@ -102,7 +102,7 @@ describe('classifySideFile', () => {
     '/home/a/.Trash/keep/RESUME.md',
     'findings.md',
   ])('only counts sentences in %s, or lets them pass', (file) => {
-    expect(verdict(file, { text: SENTENCE }).action).not.toBe('refuse');
+    expect(verdict(file, { text: SENTENCE }).action).toMatch(/^(?:count|pass)$/);
   });
 
   it('counts a tracked tracking file instead of blocking its edits', () => {
