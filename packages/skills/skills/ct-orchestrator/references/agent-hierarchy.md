@@ -1,27 +1,21 @@
 # Agent hierarchy and lifetimes
 
-The one place that says who is who among CLEO agents (T16374). ct-lead and ct-orchestrator point
-here.
+The levels, names, addresses and what persistent and ephemeral mean are fixed in one document for
+AgentMBX, CLEO and Cleo Nexus: `cleo docs fetch adr-037-project-mailbox-role-personas` in the
+`agentmbx` project, section "Amendment 2026-12-29". This page says only how CLEO applies it
+(T16374).
 
-| Level | Lifetime | Name | Started by |
-|-------|------|------|------------|
-| Orchestrator | persistent | chosen by the owner | the owner |
-| Project lead, epic lead | persistent | the project's or epic's lead mailbox | the owner or an orchestrator; an epic lead with `cleo orchestrate lead <epicId>` |
-| Named role (docs, release, sync) | persistent | `<project alias>-<role>` | a lead or orchestrator: `cleo orchestrate spawn-execute T1586 --role docs` |
-| Task worker | ephemeral | `<project alias>-t1586`, then `-2` | a lead or orchestrator: `cleo orchestrate spawn-execute T1586` |
+| Level | Started in CLEO by |
+|-------|--------------------|
+| Project lead, epic lead | the owner or an orchestrator; an epic lead with `cleo orchestrate lead <epicId>` |
+| Named role | a lead or orchestrator: `cleo orchestrate spawn-execute T1586 --role docs` |
+| Task worker | `cleo orchestrate spawn-execute T1586` |
 
-Reports go up one level; decisions for the owner go up to the level that has the ask tool.
-
-## What the lifetime means
-
-- **Persistent**: the agent keeps its name and mailbox. A named role runs once at a time; the next
-  start under the same `--role` takes the same mailbox with the mail in it.
-- **Ephemeral**: the agent exists for one task. While it runs, a second worker of the task gets
-  `-2`; once it has ended and its mailbox is free, the follow-up gets the same name. A worker
-  cannot make itself persistent.
-
-The lifetime is a label for lists and mail. It grants nothing: a named role runs with a worker's
-session, environment and rights, and a lead's rights come from its lead record or seat.
+- A named role runs once at a time; the next start under the same `--role` takes the same mailbox.
+- A second worker of a task gets `-2` while the first one runs. Once a worker has ended and its
+  mailbox is free, the follow-up on the same task gets its name.
+- A named role runs with a worker's session, environment and rights; a lead's rights come from its
+  lead record or seat.
 
 ## Lists
 

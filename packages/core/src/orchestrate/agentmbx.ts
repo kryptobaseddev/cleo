@@ -32,6 +32,7 @@ import type {
   WorkerMailReport,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { AGENT_TASK_ID } from '@cleocode/contracts/operations/orchestrate.js';
 import type { TaskV1Meta } from '@cleocode/contracts/task-v1.js';
 import { loadConfig, setConfigValue } from '../config.js';
 import { CleoError } from '../errors.js';
@@ -99,7 +100,7 @@ export interface MbxSendInput {
   /** Create the recipient's mailbox when it does not exist yet (`--new-mailbox`, CLI only). */
   newMailbox?: boolean;
   /** What the created mailbox is; only for an AgentMBX that says it stores it (T16374). */
-  mailbox?: { lifetime: AgentLifetime; role: string; task: string };
+  mailbox?: { lifetime: AgentLifetime; role: string; task?: string };
   /** Signed task/v1 metadata; supported only by the in-process signed-node transport. */
   metadata?: { task: TaskV1Meta };
   /**
@@ -837,8 +838,7 @@ export function createAgentMbxClient(
                 input.mailbox.lifetime,
                 MAILBOX_LIFETIME.roleFlag,
                 input.mailbox.role,
-                MAILBOX_LIFETIME.taskFlag,
-                input.mailbox.task,
+                ...(input.mailbox.task ? [MAILBOX_LIFETIME.taskFlag, input.mailbox.task] : []),
               ]
             : []),
           ...sessionArgs(input.session),
@@ -1827,7 +1827,7 @@ export async function workerMailReport(
                 mailbox: {
                   lifetime: start.role ? ('persistent' as const) : ('ephemeral' as const),
                   role: start.role ?? 'worker',
-                  task: taskId,
+                  ...(AGENT_TASK_ID.test(taskId) ? { task: taskId } : {}),
                 },
               }
             : {}),

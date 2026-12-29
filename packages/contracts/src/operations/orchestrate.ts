@@ -1019,6 +1019,9 @@ export interface WorkerMailReport {
  */
 export type AgentLifetime = 'persistent' | 'ephemeral';
 
+/** A task id AgentMBX and Cleo Nexus take beside the lifetime of an agent; any other is left out. */
+export const AGENT_TASK_ID = /^T[0-9]{1,7}$/;
+
 /**
  * Tool policy applied to a lead spawn under the lead/worker split.
  *
