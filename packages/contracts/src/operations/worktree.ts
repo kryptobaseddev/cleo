@@ -892,7 +892,7 @@ export interface PruneWorktreesResult {
   quarantinedPaths: string[];
   /** Entries that failed to remove (with reasons). */
   errors: Array<{ path: string; reason: string }>;
-  /** Whether `git worktree prune` was run. */
+  /** Whether `git worktree prune` was run; never while `worktree.holdRemoval` is on (T16400). */
   gitPruneRan: boolean;
   /**
    * True when pruning was skipped entirely because the preserve set was empty

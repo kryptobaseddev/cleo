@@ -301,7 +301,7 @@ describe('a crowded plain briefing (T16129)', () => {
     `${start} ${'until the count of the storage room is written down '.repeat(12)}`.slice(0, 480);
   const LEAD_HOLD = long('STOP: do not merge PR #317 before the owner says so,');
   const RULE = long('Never merge with --admin,');
-  const READ = 'cleo session directive list';
+  const READ = 'cleo session board --cursor rules';
 
   it.each(
     [3, 6, 12, 20, 40].flatMap((others) =>
@@ -471,6 +471,10 @@ describe('below the roots', () => {
       continuation: { latestNote: { handoffState: 'partial' } },
     });
     expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({ unreadableTasks: ids });
+    const rules = await cli(sessionCommand, 'board', '--cursor', 'rules');
+    expect(rules).toMatchObject({ partial: true, unreadableTasks: 9, transferAuthorized: false });
+    expect(rules).not.toHaveProperty('recheckCursor');
+    expect(await mcp('cleo_session_board', { cursor: 'rules' })).toEqual(rules);
   });
 
   it('counts 300 holds on 300 tasks in one entry with one command', async () => {
@@ -488,7 +492,7 @@ describe('below the roots', () => {
       const view = JSON.stringify(await surfaces[name]());
       if (name !== 'briefing') expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(8192);
       expect(view, name).toMatch(name === 'resume' ? /"holdsCheck":"300 / : /"total":300\b/);
-      expect(view, name).toContain('cleo session directive list');
+      expect(view, name).toContain('cleo session board --cursor rules');
     }
     await expectShown(STOP);
   }, 60_000);
@@ -498,6 +502,30 @@ async function mcp(tool: string, params: Record<string, unknown>) {
   const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
   return JSON.parse((await callTool(gateway, tool, params)).content[0]!.text).data;
 }
+
+it('T16435 CLI and MCP reach a dated hold behind fifty ordinary handoffs in one read', async () => {
+  const at = '2026-12-26T00:00:00.000Z';
+  for (let i = 0; i <= 50; i++) {
+    const id = 'ses_20261226000000_' + String(i).padStart(6, '0');
+    await env.accessor.upsertSingleSession({
+      id,
+      name: id,
+      scope: { type: 'global' },
+      status: 'ended',
+      startedAt: at,
+      endedAt: at,
+      taskWork: { taskId: null, setAt: null },
+      handoffJson: JSON.stringify({ note: i ? 'Routine update' : STOP }),
+    });
+  }
+  const page = await cli(sessionCommand, 'board', '--lead', '--cursor', 'holds.first');
+  expect(page).toEqual({
+    holds: [{ sessionId: 'ses_20261226000000_000000', endedAt: at, note: STOP }],
+    nextCursor: null,
+    authority: 'evidence-only',
+  });
+  expect(await mcp('cleo_session_board', { lead: true, cursor: 'holds.first' })).toEqual(page);
+});
 
 /** Every view of the lead, those only a flag or MCP gives included. */
 const views: Record<string, () => Promise<unknown>> = {
@@ -518,6 +546,167 @@ const views: Record<string, () => Promise<unknown>> = {
 
 type Listed = SessionOps['directive.list'][1];
 const directives = () => cli(sessionCommand, 'directive', 'list');
+
+describe('T16361 current instruction pages', () => {
+  const page = async (cursor: string) => {
+    const data = await mcp('cleo_session_board', { cursor });
+    expect(data).toBeDefined();
+    expect(await cli(sessionCommand, 'board', '--cursor', cursor)).toEqual(data);
+    expect(Buffer.byteLength(JSON.stringify(data))).toBeLessThanOrEqual(8192);
+    return data;
+  };
+
+  it('shows buried STOPs up front and names every page of their full text', async () => {
+    const prose = 'The customer summary is drafted and its owner has read it. '.repeat(75);
+    const stops = Array.from({ length: 5 }, (_, i) => `STOP: no merge of v2.1 until signoff ${i}.`);
+    const notes = stops.map((stop) => `${prose}Done. ${stop} ${prose}`);
+    await seedTasks(env.accessor, [{ id: 'T002', title: 'Second root', notes }]);
+    await save('T001');
+    let result = await page('rules');
+    expect(result.excerptsOmitted).toBeUndefined();
+    expect(result.excerpts).toEqual(
+      stops.map((excerpt) => ({
+        taskId: 'T002',
+        excerpt,
+        read: 'cleo session directive list --task T002',
+      })),
+    );
+    const recovered: string[] = [];
+    let fragment = '';
+    for (;;) {
+      for (const item of result.items) {
+        fragment += item.text ?? item.fragment;
+        if (item.part === item.parts) {
+          recovered.push(fragment);
+          fragment = '';
+        }
+      }
+      if (!result.nextCursor) break;
+      expect(result.warning).toContain('all pages');
+      expect(result.omitted).toEqual({
+        section: 'holds',
+        count: stops.length - recovered.length,
+        read: `cleo session board --cursor ${result.nextCursor}`,
+      });
+      expect(recovered.length).toBeLessThan(stops.length);
+      result = await page(result.nextCursor);
+    }
+    expect(result.omitted).toBeUndefined();
+    expect(fragment).toBe('');
+    expect(recovered).toEqual(notes);
+  }, 60_000);
+
+  it('keeps current text and provenance, refuses changed pages and never authorizes work', async () => {
+    await seedTree();
+    await note('T005', 'STOP: obsolete');
+    await retire('T005#1');
+    await note('T012', 'HOLD: outside the roots');
+    const notes = Array.from(
+      { length: 59 },
+      (_, i) => `2026-12-26 10:00:00 UTC: STOP: restriction ${i} ${'check '.repeat(115)}`,
+    );
+    await seedTasks(env.accessor, [{ id: 'T002', title: 'Second root', notes }]);
+    await save('T001');
+    const listed = (await directives()) as Listed;
+    expect(listed.outside?.total).toBe(1);
+    const expected = listed.directives.filter((row) => row.state === 'current');
+    expect(expected).toHaveLength(59);
+    const resume = (await surfaces.resume()) as ResumeLeadView;
+    expect(JSON.stringify(resume)).toContain('cleo session board --cursor rules');
+    expect(resume.reviewChildTasks).toBeDefined();
+    expect(Buffer.byteLength(JSON.stringify(resume))).toBeLessThanOrEqual(8192);
+    const first = await page('rules');
+    expect(first).toMatchObject({
+      total: 59,
+      outside: 1,
+      history: 'cleo session directive list',
+      partial: true,
+      transferAuthorized: false,
+    });
+    expect(first.recheckCursor).toBeUndefined();
+    expect(first.warning).toContain('Excerpts are incomplete');
+    expect(first.excerptsOmitted).toBeGreaterThan(0);
+    expect(first.excerpts.length + first.excerptsOmitted).toBe(notes.length);
+    expect(JSON.stringify(first)).not.toContain('obsolete');
+    const recovered = [...first.items];
+    let last = first;
+    while (last.nextCursor) {
+      expect(recovered.length).toBeLessThan(59);
+      last = await page(last.nextCursor);
+      recovered.push(...last.items);
+    }
+    expect(recovered).toEqual(expected);
+    expect(last.partial).toBe(false);
+    const check = await page(last.recheckCursor);
+    expect(check).toMatchObject({ unchanged: true, transferAuthorized: false });
+    expect(Buffer.byteLength(JSON.stringify(check))).toBeLessThan(256);
+    const manifest = join(env.cleoDir, 'project.json');
+    const original = readFileSync(manifest);
+    writeFileSync(
+      manifest,
+      formatProjectManifest({ schemaVersion: 1, id: 'other-project', name: 'Other' }),
+    );
+    expect(await new SessionHandler().query('board', { cursor: last.recheckCursor })).toMatchObject(
+      {
+        success: false,
+        error: { code: 'E_CURSOR_STALE' },
+      },
+    );
+    writeFileSync(manifest, original);
+    await note('T005', 'STOP: verification changed');
+    for (const cursor of [first.nextCursor, last.recheckCursor, 'rules.not-a-page']) {
+      expect(await new SessionHandler().query('board', { cursor })).toMatchObject({
+        success: false,
+        error: { code: 'E_CURSOR_STALE' },
+      });
+    }
+    expect(
+      (await new SessionHandler().query('board', { cursor: 'rules', lead: true })).success,
+    ).toBe(false);
+  }, 90_000);
+
+  it('cannot certify an empty list when the declared lead task is missing', async () => {
+    declareContinuation('T999');
+    const result = await page('rules');
+    expect(result).toMatchObject({
+      partial: true,
+      coverageUnknown: true,
+      transferAuthorized: false,
+    });
+    expect(result).not.toHaveProperty('recheckCursor');
+  });
+
+  it('does not certify unreadable instruction text', async () => {
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    getNativeTasksDb()
+      ?.prepare(
+        "INSERT INTO tasks_lead_records (id, kind, body_json, created_at) VALUES (?, 'directive', ?, ?)",
+      )
+      .run('broken', '{"text":7}', '2026-12-26T10:00:00Z');
+    const result = await page('rules');
+    expect(result).toMatchObject({ partial: true, coverageUnknown: true });
+    expect(result.items[0].text).toContain('Unreadable directive broken');
+    expect(result).not.toHaveProperty('recheckCursor');
+  });
+
+  it('reassembles a large note with escaped and multibyte characters without clipping', async () => {
+    const text = 'HOLD: ' + '🐾"\\Δ'.repeat(2400);
+    await seedTasks(env.accessor, [
+      { id: 'T005', title: 'Third root', notes: ['2026-12-26 10:00:00 UTC: ' + text] },
+    ]);
+    const parts: string[] = [];
+    let cursor = 'rules';
+    do {
+      const result = await page(cursor);
+      for (const item of result.items) {
+        expect(item).toMatchObject({ id: 'T005#1', part: parts.length + 1 });
+        parts.push(item.fragment);
+      }
+      cursor = result.nextCursor;
+    } while (cursor && parts.length < 50);
+    expect(parts.join('')).toBe(text);
+  }, 60_000);
+});
 
 describe('outside the roots', () => {
   const line = (count: number) =>
@@ -784,14 +973,14 @@ describe('with more holds than one answer can print', () => {
             ? new RegExp(`"total":${count}\\b`)
             : new RegExp(`"holdsCheck":"${count} `),
         );
-        expect(before, name).toContain('cleo session directive list');
+        expect(before, name).toContain('cleo session board --cursor rules');
         expect(before, name).toMatch(/"(handoffState|status)":"(partial|held|unconfirmed)"/);
         // What the lead saved keeps its place before any note's hold.
         for (const text of own) expect(view, name).toContain(text);
       }
       const briefing = await surfaces.briefing();
       expect(briefing).toMatchObject({
-        standingHolds: { total: count, check: expect.stringContaining('directive list') },
+        standingHolds: { total: count, check: expect.stringContaining('board --cursor rules') },
       });
       for (const text of own) expect(JSON.stringify(briefing)).toContain(text);
     }

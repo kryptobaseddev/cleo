@@ -884,6 +884,7 @@ const goalProgressOutputContract: OperationOutputContract = {
           updatedAt: { type: 'number' },
         },
       },
+      continuationWarning: { type: 'string' },
     },
   },
   fieldPointers: [

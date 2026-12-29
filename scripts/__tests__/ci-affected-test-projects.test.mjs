@@ -144,7 +144,11 @@ describe('ci.yml wiring (T13142)', () => {
   it('selects affected projects on pull requests only, from the merge commit against its base', () => {
     const select = steps.find((s) => s.id === 'affected');
     expect(select?.if).toBe("github.event_name == 'pull_request'");
-    expect(select?.run).toBe('node scripts/ci-affected-test-projects.mjs HEAD^1 HEAD');
+    // T16445: the macOS shards run their own selection.
+    expect(select?.run).toBe(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
+      "node scripts/${{ matrix.os == 'macos-latest' && 'ci-platform-matrix.mjs macos-tests' || 'ci-affected-test-projects.mjs' }} HEAD^1 HEAD",
+    );
     expect(steps[0].with?.['fetch-depth']).toBe(2);
     // It runs after the build output and dependencies are in place, before the tests.
     const at = (pred) => steps.findIndex(pred);

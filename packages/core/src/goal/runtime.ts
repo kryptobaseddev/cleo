@@ -32,12 +32,15 @@ import type { EngineResult, HeavyHookDeliveryOutcome, TaskRecord } from '@cleoco
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
+  GOAL_RUN_STATES,
   GOAL_RUNTIME_SCHEMA_VERSION,
   GOAL_TICK_PROVIDER_ENV,
   type GoalRuntimeError,
   type GoalRuntimeInstall,
   type GoalRuntimeStatus,
+  RESUME_GOAL_BYTES,
 } from '@cleocode/contracts/goal-runtime.js';
+import type { ResumeGoal } from '@cleocode/contracts/resume.js';
 import type { CleoReader } from '@cleocode/goal/status';
 import { findOnPath } from '@cleocode/paths';
 import type { JsonLike } from '@cleocode/utils';
@@ -720,6 +723,99 @@ export async function readGoalStatus(
   );
   const reply = (await within(read, deadline)) ?? timedOut;
   return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
+}
+
+/**
+ * Project evidence for briefing and resume (T15374). Use the installed runtime's
+ * read-only selector, including runs bound to a different harness. Never tick,
+ * spawn the fallback bin or recursively query CLEO for linked task rollups.
+ */
+export async function readResumeGoal(
+  projectRoot: string,
+  env: Env = process.env,
+): Promise<ResumeGoal> {
+  const read = 'cleo goal status';
+  const unavailable = { status: 'unknown', read } as const;
+  try {
+    const bin = resolveGoalBin(env);
+    if (!bin) return unavailable;
+    const deadline = Date.now() + 500;
+    const api = await within(
+      importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
+      deadline,
+    );
+    if (!api) return unavailable;
+    const skip = () => undefined;
+    const run = await within(
+      api.readStatus(realpathSync(projectRoot), {
+        env,
+        cleo: { task: skip, tasks: skip, children: skip, sagaMembers: skip, rollup: skip },
+      }),
+      deadline,
+    );
+    if (run?.schemaVersion !== GOAL_RUNTIME_SCHEMA_VERSION) return unavailable;
+    const { status, goal, runId, proven, total, criteria, updatedAt } = run;
+    if (status === 'none') return goal === null && runId === null ? { status } : unavailable;
+    if (
+      typeof goal !== 'string' ||
+      !goal ||
+      typeof runId !== 'string' ||
+      !runId ||
+      !GOAL_RUN_STATES.includes(status) ||
+      !Number.isSafeInteger(updatedAt) ||
+      !Array.isArray(criteria) ||
+      criteria.length !== total ||
+      criteria.some(
+        (row) =>
+          typeof row.id !== 'string' ||
+          !row.id ||
+          typeof row.status !== 'string' ||
+          !row.status ||
+          typeof row.statement !== 'string',
+      ) ||
+      criteria.filter((row) => row.status === 'pass').length !== proven
+    )
+      return unavailable;
+    const counts = Object.create(null) as Record<string, number>;
+    const byCriterion = Object.create(null) as Record<string, string>;
+    let minBytes = 0;
+    for (const row of criteria) {
+      if (Object.hasOwn(byCriterion, row.id)) return unavailable;
+      byCriterion[row.id] = row.status;
+      minBytes += row.id.length + row.status.length;
+      counts[row.status] = (counts[row.status] ?? 0) + 1;
+    }
+    const finished = ['complete', 'failed', 'aborted', 'superseded'].includes(status);
+    const first = !finished && criteria.find((row) => row.status !== 'pass');
+    const summary: ResumeGoal = {
+      status,
+      selection: finished ? 'latest-finished' : 'latest-live',
+      goal,
+      runId,
+      proven,
+      total,
+      counts,
+      updatedAt,
+      read,
+      ...(first && { next: { id: first.id, status: first.status } }),
+    };
+    // Drop an oversized statement whole. Never cut an identifier or an instruction.
+    const fits = () => Buffer.byteLength(JSON.stringify(summary)) <= RESUME_GOAL_BYTES;
+    if (!fits()) delete summary.selection;
+    if (!fits()) return unavailable;
+    if (first && summary.next && first.statement.length <= RESUME_GOAL_BYTES) {
+      summary.next.statement = first.statement;
+      if (!fits()) delete summary.next.statement;
+    }
+    // Keep the instruction first. A prefix of the criteria would hide unproven work.
+    if (total > 0 && minBytes < RESUME_GOAL_BYTES) {
+      summary.byCriterion = byCriterion;
+      if (!fits()) delete summary.byCriterion;
+    }
+    return summary;
+  } catch {
+    return unavailable;
+  }
 }
 
 /** Result of {@link installGoalForHarness}. */

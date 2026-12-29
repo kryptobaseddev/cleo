@@ -107,7 +107,7 @@ function liveGoal(cleo = '', statements = ['s']): void {
       'criteria:',
       ...statements.map(
         (statement, i) =>
-          `  - {id: C${i + 1}, statement: ${JSON.stringify(statement)}, essential: true, check: {kind: command, run: "test -f done.txt"}}`,
+          `  - {id: C${i + 1}, statement: ${JSON.stringify(statement)}, essential: true, check: {kind: command, run: "test -f done${i || ''}.txt"}}`,
       ),
       '',
     ].join('\n'),
@@ -134,6 +134,115 @@ function liveGoal(cleo = '', statements = ['s']): void {
 }
 
 describe('goal status in-process (T15534)', () => {
+  it('recovers project proof and the next criterion in briefing and resume without a rollup subprocess', async () => {
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { computeFittedResumeBoard } = await import('../../sessions/resume-board.js');
+    liveGoal('cleo: {epics: [T1]}', ['Recover the release evidence', 'Second']);
+    const installed = runtime('exports');
+    vi.stubEnv('PATH', installed.PATH);
+    const sentinel = join(aux, 'invoked');
+    const external = join(aux, 'external');
+    script(external, `#!/bin/sh\ntouch "${sentinel}"\nexit 1\n`);
+    vi.stubEnv('OCGOAL_CLEO_BIN', external);
+    const brief = await computeBriefing(root, { prs: false });
+    const { board } = await computeFittedResumeBoard(root, {
+      prs: false,
+      mbx: false,
+      reconcile: false,
+    });
+    expect(existsSync(sentinel)).toBe(false);
+    expect(brief.resume?.goal).toMatchObject({
+      goal: 'ship-a',
+      selection: 'latest-live',
+      runId: expect.any(String),
+      status: 'running',
+      proven: 0,
+      total: 2,
+      counts: { unknown: 2 },
+      byCriterion: { C1: 'unknown', C2: 'unknown' },
+      next: { id: 'C1', status: 'unknown', statement: 'Recover the release evidence' },
+      read: 'cleo goal status',
+    });
+    expect(board.summary?.goal).toEqual(brief.resume?.goal);
+  });
+
+  it('T16204 names each passing criterion and the remaining failure after a real tick', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal('', ['Build', 'Test', 'Review', 'Publish', 'Confirm']);
+    for (const file of ['done.txt', 'done1.txt', 'done2.txt', 'done3.txt']) {
+      writeFileSync(join(root, file), 'proof');
+    }
+    const env = runtime('exports');
+    execFileSync(
+      process.execPath,
+      [join(DIST, 'cli.js'), 'claim', '--session', 's1', '--summary', 'Check all five files'],
+      { cwd: root, env: { ...env, CLEO_HOOK_PROVIDER: PROVIDER } },
+    );
+    const result = await runGoalTick(STOP, {
+      projectRoot: root,
+      provider: PROVIDER,
+      timeoutMs: 20_000,
+      env,
+    });
+    expect(result?.status).toBe(0);
+    expect(await readResumeGoal(root, env)).toMatchObject({
+      proven: 4,
+      total: 5,
+      byCriterion: { C1: 'pass', C2: 'pass', C3: 'pass', C4: 'pass', C5: 'fail' },
+      next: { id: 'C5', status: 'fail', statement: 'Confirm' },
+    });
+  }, 30_000);
+
+  it('T16204 never presents a partial criterion list as the full run', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal(
+      '',
+      Array.from({ length: 20 }, (_, i) => `Check result ${i}`),
+    );
+    const goal = await readResumeGoal(root, runtime('exports'));
+    expect(goal).toMatchObject({
+      counts: { unknown: 20 },
+      next: { id: 'C1', statement: 'Check result 0' },
+      read: 'cleo goal status',
+    });
+    expect(goal).not.toHaveProperty('byCriterion');
+    expect(Buffer.byteLength(JSON.stringify(goal))).toBeLessThanOrEqual(384);
+  });
+
+  it('keeps a long multibyte criterion recoverable without quoting a partial instruction', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal('', ['Δ'.repeat(260)]);
+    const goal = await readResumeGoal(root, runtime('exports'));
+    expect(goal).toMatchObject({ next: { id: 'C1', status: 'unknown' }, read: 'cleo goal status' });
+    expect(goal).not.toHaveProperty('next.statement');
+    expect(Buffer.byteLength(JSON.stringify(goal))).toBeLessThanOrEqual(384);
+  });
+
+  it('T15374 never recommends continuing an unfinished criterion of a terminal run', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal();
+    const path = join(root, '.opencode', 'goals', 'ship-a', 'run.json');
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    const env = runtime('exports');
+    for (const status of ['aborted', 'failed', 'superseded', 'complete']) {
+      writeFileSync(path, JSON.stringify({ ...saved, status }));
+      const goal = await readResumeGoal(root, env);
+      expect(goal).toMatchObject({ status, selection: 'latest-finished', total: 1, proven: 0 });
+      expect(goal).not.toHaveProperty('next');
+    }
+  });
+
+  it('distinguishes no project goal from a runtime with no in-process read', async () => {
+    const { computeResumeSummary } = await import('../../sessions/resume-board.js');
+    expect((await computeResumeSummary(root, false)).goal).toEqual({ status: 'none' });
+    liveGoal();
+    vi.stubEnv('PATH', runtime('older').PATH);
+    expect((await computeResumeSummary(root, false)).goal).toEqual({
+      status: 'unknown',
+      read: 'cleo goal status',
+    });
+  });
+
   it('reports the same JSON as the spawned bin, including the CLEO rollup read from core', async () => {
     await seedTasks(env.accessor, [
       { id: 'T1', title: 'Epic', type: 'epic', status: 'active' },

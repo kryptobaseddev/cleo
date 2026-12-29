@@ -285,8 +285,7 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
         ['docs', 'remove', doc.attachmentId, '--from', 'T99999', '--json'],
         projectRoot,
       );
-      // The remove command succeeds even if the attachment hasn't been ref-counted
-      // previously — it's idempotent.
+      // Only an owner that holds the document can remove it; repeating this fails (T16262).
       expect(result.status).toBe(0);
       const env = parseEnvelope(result.stdout);
       expect(env.success).toBe(true);

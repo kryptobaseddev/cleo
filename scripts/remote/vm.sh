@@ -9,13 +9,14 @@ PHASE=${1:?prepare|steps} SOURCE=${2:?repository} NATIVE=${3:?key of the native 
 JOB=/root/job OUT=/root/results
 W=/home/runner/work/cleo/cleo
 spec() { sed -n "s/^$1=//p" "$JOB/spec.env" | head -1; }
-SHA=$(spec SHA) TYPECHECK=$(spec TYPECHECK) BUILD=$(spec BUILD)
+SHA=$(spec SHA) TYPECHECK=$(spec TYPECHECK) BUILD=$(spec BUILD) STUDIO=$(spec STUDIO)
 
 fatal() { echo "$1" | tee "$OUT/fatal.txt"; exit 6; }
 as_runner() {
   runuser -u runner -- env -i HOME=/home/runner USER=runner LOGNAME=runner SHELL=/bin/bash LANG=C.UTF-8 CI=true \
     PATH="/cache/node-$NODE/bin:/cache/tools-$PNPM/bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store bash -c "cd '$W' && $1"
+    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store ${HEAP:+NODE_OPTIONS=$HEAP} \
+    ${SESSION:+XDG_RUNTIME_DIR=$SESSION} bash -c "cd '$W' && $1"
 }
 step() { # step <name> <shell>
   local t rc; t=$(date +%s)
@@ -36,8 +37,25 @@ versions() {
   [[ "$NODE" =~ ^[0-9.]+$ && "$PNPM" =~ ^[0-9.]+$ ]] || fatal "no exact node or pnpm version"
 }
 
+# A systemd user manager for "runner", as on CI's runners: the packed smoke puts its commands into user scopes.
+user_session() {
+  local dir; dir=/run/user/$(id -u runner)
+  loginctl enable-linger runner
+  for _ in $(seq 1 30); do
+    if [ -S "$dir/bus" ]; then SESSION=$dir; return; fi
+    sleep 1
+  done
+  echo "NO_USER_SESSION: systemd-run --user does not work in this run"
+}
+
 prepare() {
+# Node sizes its heap by the machine: give tsc and the builds what they get on CI's 16 GiB runner.
+HEAP=--max-old-space-size=4096
 id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
+# CI's runner has /tmp on disk. In memory, every file there counts against the memory limit of the scope that writes it.
+if [ "$(stat -f -c %T /tmp)" = tmpfs ]; then
+  umount -l /tmp && chmod 1777 /tmp && echo "/tmp was in memory, now on disk" | tee -a "$OUT/phases.txt"
+fi
 if [ -d /cache-ro ]; then
   mkdir -p /cache /var/cache-layer/new /var/cache-layer/work
   mount -t overlay overlay -o lowerdir=/cache-ro,upperdir=/var/cache-layer/new,workdir=/var/cache-layer/work /cache || fatal "no cache layer"
@@ -76,7 +94,7 @@ fi
 
 # 3. Native addons: rebuilt only when their Rust source changed.
 need_build=0
-if [ "$BUILD" = 1 ] || [ -s "$JOB/test.txt" ] || [ -s "$JOB/cmd.sh" ]; then need_build=1; fi
+if [ "$BUILD$STUDIO" != 00 ] || [ -s "$JOB/test.txt" ] || [ -s "$JOB/cmd.sh" ]; then need_build=1; fi
 if [ "$need_build" = 1 ]; then
   native=/cache/native/$NATIVE.tgz
   if [ -f "$native" ]; then
@@ -93,8 +111,7 @@ cmp -s "$W/node_modules/.pnpm/lock.yaml" "$W/pnpm-lock.yaml" && echo true > "$OU
 
 # 4. The requested steps. The type check runs from source, before any build output exists.
 if [ "$TYPECHECK" = 1 ]; then
-  # Node sizes its heap by the machine: give tsc what it gets on CI's 16 GiB runner.
-  step typecheck "NODE_OPTIONS=--max-old-space-size=4096 pnpm run typecheck"
+  step typecheck "pnpm run typecheck"
   as_runner "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo"
 fi
 if [ "$need_build" = 1 ]; then
@@ -108,10 +125,16 @@ if [ "$need_build" = 1 ]; then
     keep build.tgz -T /tmp/build-output.list
   fi
 fi
+# The steps after the build in "Build release JavaScript and Studio content" of ci.yml.
+if [ "$STUDIO" = 1 ]; then
+  must studio "pnpm --filter @cleocode/brain run build && pnpm --filter @cleocode/studio exec svelte-kit sync \
+    && pnpm --filter @cleocode/studio run build && node packages/cleo/scripts/copy-studio-dist.mjs"
+fi
 }
 
 steps() {
 versions
+user_session
 if [ -s "$JOB/test.txt" ]; then
   must studio-types "pnpm --filter @cleocode/studio exec svelte-kit sync"
   files=$(tr '\n' ' ' < "$JOB/test.txt")

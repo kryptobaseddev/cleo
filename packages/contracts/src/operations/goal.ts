@@ -91,6 +91,8 @@ export interface GoalProgressResult {
   runtime: 'installed' | 'not-installed';
   /** The run, or `null` when the project (or task) has none. */
   run: GoalProgressRun | null;
+  /** Why the harness cannot continue the run, or why that is unproven, and how to proceed. */
+  continuationWarning?: string;
 }
 
 /** Parameters for `goal.draft.show`. */

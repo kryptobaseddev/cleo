@@ -5,8 +5,8 @@
  * @task T16332
  */
 
-import { readFileSync, realpathSync } from 'node:fs';
-import type { EngineResult } from '@cleocode/contracts';
+import { realpathSync } from 'node:fs';
+import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
@@ -15,13 +15,35 @@ import type {
   GoalStatusResult,
 } from '@cleocode/contracts/operations/goal';
 import { getProjectRoot } from '../paths.js';
-import { draftedGoals, goalContractPath, goalStatus } from './status.js';
+import { isStoredDraft, readDraft } from './draft-paths.js';
+import { draftedGoals, goalStatus } from './status.js';
+
+/**
+ * The refusal of a goal store that cannot be read. The cause can name a path of
+ * the host or quote a file, so only `cleo goal status` on the host shows it.
+ */
+function storeRefusal(): EngineResult<never> {
+  // @sync-invariant none:input-shape the project's goal store cannot be read; nothing is written
+  return engineError('E_VALIDATION', "This project's goal store cannot be read", {
+    exitCode: ExitCode.VALIDATION_ERROR,
+    fix: 'On the host, run: cleo goal status',
+  });
+}
+
+/** {@link goalStatus} without the cause of an unreadable store. */
+async function readStatus(
+  opts: Parameters<typeof goalStatus>[0],
+): Promise<EngineResult<GoalStatusReport>> {
+  const status = await goalStatus(opts);
+  return !status.success && status.error.code === 'E_VALIDATION' ? storeRefusal() : status;
+}
 
 /**
  * {@link goalStatus} for a host: only the fields the contract lists. Left out are
  * each criterion's `detail` and the verdict's `lines`, which can quote check output,
- * and whatever else the runtime reports, such as the harness session a run is bound
- * to. `cleo goal status` keeps them all.
+ * the id of the harness session a run is bound to, why a draft cannot be read (it can
+ * name a path or quote the file), and whatever else the runtime reports.
+ * `cleo goal status` keeps them all.
  *
  * @param opts - Project root, a task to filter by, and the environment.
  * @returns The report, or the runtime's refusal.
@@ -33,9 +55,13 @@ export async function hostedGoalStatus(
     env?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<EngineResult<GoalStatusResult>> {
-  const status = await goalStatus(opts);
+  const status = await readStatus(opts);
   if (!status.success) return status;
-  const { live, ...report } = status.data;
+  const { live, ...rest } = status.data;
+  const report = {
+    ...rest,
+    goals: rest.goals.map((g) => (g.problem ? { ...g, problem: 'goal.yaml cannot be read' } : g)),
+  };
   if (!live) return engineSuccess({ ...report, live });
   return engineSuccess({
     ...report,
@@ -46,6 +72,18 @@ export async function hostedGoalStatus(
       title: live.title,
       status: live.status,
       harness: live.harness,
+      bound: live.bound && {
+        harness: live.bound.harness,
+        stops: live.bound.stops,
+        seen: live.bound.seen,
+      },
+      recovery: live.recovery && {
+        reason: live.recovery.reason,
+        since: live.recovery.since,
+        note: live.recovery.note,
+        resume: live.recovery.resume,
+        abort: live.recovery.abort,
+      },
       refusal: live.refusal,
       priority: live.priority,
       turn: live.turn,
@@ -85,9 +123,9 @@ export async function goalProgress(
     env?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<EngineResult<GoalProgressResult>> {
-  const status = await goalStatus(opts);
+  const status = await readStatus(opts);
   if (!status.success) return status;
-  const { runtime, live, goals } = status.data;
+  const { runtime, live, goals, continuationWarning } = status.data;
   if (!live?.goal) return engineSuccess({ runtime, run: null });
   const open = ENDED.includes(live.status)
     ? undefined
@@ -117,14 +155,16 @@ export async function goalProgress(
       blocker: live.blocker?.reason ?? null,
       updatedAt: live.updatedAt,
     },
+    ...(continuationWarning !== undefined ? { continuationWarning } : {}),
   });
 }
 
 /**
  * One drafted goal's contract, by slug.
  *
- * The slug is matched against the goal directories, never joined into a path,
- * and a `goal.yaml` linked from outside `.opencode/goals` is not read.
+ * Drafts are looked up as goal start does. The slug is matched against the goal
+ * directories before it becomes part of a path, and a `goal.yaml` that links to a
+ * file outside the goal stores is not read.
  *
  * @param opts - The slug and the project root.
  * @returns The contract with its lock and issues, or `E_NOT_FOUND`.
@@ -134,9 +174,15 @@ export async function goalDraftShow(opts: {
   projectRoot?: string;
 }): Promise<EngineResult<GoalDraftShowResult>> {
   const root = realpathSync(opts.projectRoot ?? getProjectRoot());
-  const entry = (await draftedGoals(root)).find((g) => g.slug === opts.slug);
-  const path = entry && goalContractPath(root, entry.slug);
-  if (!entry || !path) {
+  let entry: GoalDraftEntry | undefined;
+  let text: string | undefined;
+  try {
+    entry = (await draftedGoals(root)).find((g) => g.slug === opts.slug);
+    if (entry && (await isStoredDraft(root, entry.slug))) text = await readDraft(root, entry.slug);
+  } catch {
+    return storeRefusal();
+  }
+  if (!entry || text === undefined) {
     // @sync-invariant none:input-shape no drafted goal has this slug; nothing is written
     return engineError('E_NOT_FOUND', `No drafted goal named '${opts.slug}'`, {
       exitCode: ExitCode.NOT_FOUND,
@@ -144,7 +190,7 @@ export async function goalDraftShow(opts: {
     });
   }
   const { parseContract } = await import('./contract/parse.js');
-  const { contract, issues, lock } = parseContract(readFileSync(path, 'utf8'), {
+  const { contract, issues, lock } = parseContract(text, {
     slug: entry.slug,
     projectRoot: root,
   });

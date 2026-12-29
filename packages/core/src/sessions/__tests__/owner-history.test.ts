@@ -169,7 +169,7 @@ describe('owner history probe', () => {
     expect(git(root, 'ls-tree', 'refs/stash^3', '--', path)).toContain(path);
 
     // Simulate an incorrect earlier proof in this disposable repository.
-    // Only its final log result is stubbed. The entire repeat runs real Git.
+    // Only the path of its final log is replaced. The entire repeat runs real Git.
     const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
     vi.mocked(execFile).mockImplementation(((
       file: string,
@@ -179,7 +179,8 @@ describe('owner history probe', () => {
     ) =>
       native.execFile(
         file,
-        args.includes('--stdin') ? ['log', '--', 'unused'] : args,
+        // Git still reads the tips from stdin: a git that exits early breaks that pipe (EPIPE).
+        args.includes('--stdin') ? args.map((arg) => (arg === path ? 'unused' : arg)) : args,
         options,
         done,
       )) as typeof execFile);

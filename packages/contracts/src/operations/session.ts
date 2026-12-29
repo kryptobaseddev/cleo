@@ -170,6 +170,7 @@ export type SessionShowResult = Session | SessionDebriefData;
 export interface SessionFindParams {
   status?: string;
   scope?: string;
+  /** Substring of name or session ID, or exact agent handle or identifier. */
   query?: string;
   limit?: number;
 }
@@ -178,6 +179,10 @@ export interface SessionFindResult {
   sessions: Array<{
     id: string;
     name: string;
+    parentSessionId?: string;
+    agentHandle?: string;
+    /** Omitted when identical to agentHandle. */
+    agentIdentifier?: string;
     status: string;
     startedAt: string;
     /** When the session ended; present once it has (T15479). */
@@ -875,8 +880,10 @@ export interface SessionBackgroundJob {
  * Why a supervised server stopped (T15059): `ceiling` its process tree went over
  * its memory ceiling, `ttl` it reached its maximum lifetime, `idle` it wrote no
  * output for its idle window, `owner-exited` the agent process that started it
- * is gone, `dispatch-ended` its worker's task or session ended (completed,
- * worker_done, session end, or its claim no longer live), `unmeasured` its
+ * is gone, `dispatch-ended` its supervisor was told to stop it (task completed,
+ * worker_done, session end, or a signal), `session-ended`, `task-closed` and
+ * `task-taken-over` its supervisor found the session over, the task done or
+ * cancelled, or the task claimed by another session (T16320), `unmeasured` its
  * footprint could not be read for several samples in a row, `supervisor-lost`
  * its supervisor died and the janitor stopped it, `exited` it exited by itself.
  */
@@ -886,6 +893,9 @@ export type SupervisedServerStopReason =
   | 'idle'
   | 'owner-exited'
   | 'dispatch-ended'
+  | 'session-ended'
+  | 'task-closed'
+  | 'task-taken-over'
   | 'unmeasured'
   | 'supervisor-lost'
   | 'exited';

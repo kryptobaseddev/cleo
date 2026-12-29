@@ -49,6 +49,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import type { StoreRestoreDocsBytes } from '@cleocode/contracts';
 import { z } from 'zod';
 import { getLogger } from '../logger.js';
+import { type BackupSidecar, isBackupSidecar } from './backup-sidecar.js';
 import { withLockSync } from './lock.js';
 import { integrityCheck, vacuumSnapshot } from './portable-bundle-scan.js';
 import { storeOpenElsewhere } from './writer-lease.js';
@@ -444,6 +445,7 @@ export interface DocsBytesMeta {
 }
 
 const metaSchema = z.object({
+  captureErrors: z.array(z.object({ target: z.string().min(1), error: z.string() })).optional(),
   docsBytes: z
     .object({
       dbs: z.array(z.string()).optional(),
@@ -454,6 +456,21 @@ const metaSchema = z.object({
     .optional(),
 });
 
+/** Validate the backup identity and capture record before restoring any files. */
+export function readRestoreMetadata(
+  backupDir: string,
+  backupId: string,
+): (BackupSidecar & z.infer<typeof metaSchema>) | null {
+  try {
+    const raw = JSON.parse(readFileSync(join(backupDir, `${backupId}.meta.json`), 'utf-8'));
+    if (!isBackupSidecar(raw) || raw.backupId !== backupId) return null;
+    const parsed = metaSchema.safeParse(raw);
+    return parsed.success ? { ...raw, ...parsed.data } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Where backup `backupId` falls short of the docs capture its
  * `<backupId>.meta.json` records (T13709): a capture that failed or skipped
@@ -463,18 +480,15 @@ const metaSchema = z.object({
  *
  * @param backupDir - `.cleo/backups/sqlite`.
  * @param backupId - The backup.
+ * @param metadata - The validated capture record, read on demand when omitted.
  * @returns One warning per shortfall.
  */
-export function docsBytesMetaWarnings(backupDir: string, backupId: string): string[] {
-  let meta: DocsBytesMeta | undefined;
-  try {
-    const parsed = metaSchema.safeParse(
-      JSON.parse(readFileSync(join(backupDir, `${backupId}.meta.json`), 'utf-8')),
-    );
-    meta = parsed.success ? parsed.data.docsBytes : undefined;
-  } catch {
-    return [];
-  }
+export function docsBytesMetaWarnings(
+  backupDir: string,
+  backupId: string,
+  metadata = readRestoreMetadata(backupDir, backupId),
+): string[] {
+  const meta = metadata?.docsBytes;
   if (meta === undefined) return [];
   const warnings: string[] = [];
   if (meta.error !== undefined) warnings.push(`docs bytes were not captured: ${meta.error}`);
