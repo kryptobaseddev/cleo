@@ -1492,6 +1492,14 @@ describe('retirement', () => {
     expect(await surfaces.board()).toMatchObject({ holds: { total: 1, notes: [{ text: HOLD }] } });
     await retire('T001#1.2', 'The schema review passed');
     expect(await withdraw('--reason', 'Done')).toMatchObject({ handoff: 'retired' });
+    // The withdrawal does not take the place of what ended each hold.
+    const { directives } = (await cli(sessionCommand, 'directive', 'list')) as {
+      directives: { id: string; state: string; reason: string }[];
+    };
+    expect(directives.map(({ id, state, reason }) => [id, state, reason]).sort()).toEqual([
+      ['T001#1.2', 'retired', 'The schema review passed'],
+      ['T001#1.3', 'retired', 'The owner checked the export'],
+    ]);
   });
 
   it('a hold in new words stands beside the old one, and no handoff takes either away (T16632)', async () => {

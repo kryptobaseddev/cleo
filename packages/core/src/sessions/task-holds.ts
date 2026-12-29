@@ -288,6 +288,8 @@ export function replayTaskHolds(
     let { at, text } = splitNote(note, isoOf);
     const digest = noteDigest(taskId, note);
     if (typed?.leadHandoff === null) {
+      // What a command ended before keeps its own reason, author and time.
+      settle((retirement) => retiredBefore(retirement, at));
       // `--retire-handoff` withdraws what the checkpoint itself said, never a plain note.
       if (!isUnverifiedValue(typed))
         leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
