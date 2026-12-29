@@ -27,7 +27,11 @@ import type {
   MemoryCarriedRow,
   MemoryExportOrigin,
 } from '@cleocode/contracts/memory/akb-export.js';
-import type { CurrentMemoryExport, MemoryCaller } from '@cleocode/contracts/memory/akb-read.js';
+import type {
+  CurrentMemoryExport,
+  MemoryCaller,
+  MemoryRefusalCounts,
+} from '@cleocode/contracts/memory/akb-read.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { exportMemoryToAkb } from '../akb-export.js';
@@ -160,6 +164,7 @@ async function open(
     file = sides[side].file,
     device = DEVICE,
     caller = (): MemoryCaller | undefined => PERSONAL,
+    refusals = {} as MemoryRefusalCounts,
   } = {},
 ): Promise<CurrentMemoryExport> {
   const scope = scopeOf(side);
@@ -170,6 +175,7 @@ async function open(
     file,
     device,
     caller,
+    refusals,
   });
   opened.push(memory);
   return memory;
@@ -635,3 +641,74 @@ it('gives the past only when it is asked for, to a caller who may', async () => 
   change(store, replace());
   await isWithheld(memory.get(older.key, older.from));
 }, 120_000);
+
+describe('why there was no answer is counted for the host (T16557)', () => {
+  it('one for each refusal, also while the store is as the file has it', async () => {
+    const store = copyOf(sides.east.store, PROJECTS.east);
+    const file = fileCopy('east');
+    const refusals: MemoryRefusalCounts = {};
+    let caller: MemoryCaller | undefined = PERSONAL;
+    const memory = await open(store, { file, refusals, caller: () => caller });
+    for (const [, ask] of routes) expect(isAnswer(await ask(memory))).toBe(true);
+    // An entry that is missing is an answer.
+    expect(await memory.get('decision.absent')).toBeNull();
+    expect(refusals).toEqual({});
+
+    const off = { storePath: store, scope: scopeOf('east'), file, device: DEVICE, refusals };
+    for (const backend of [undefined, 'sqlite'] as const) {
+      const asked = openCurrentMemoryExport({ ...off, backend, caller: () => PERSONAL });
+      await expect(asked).rejects.toThrow('The AKB memory pilot is off');
+    }
+    await isWithheld(open(store, { file, refusals, device: OTHER_DEVICE }));
+    await isWithheld(open(store, { file: sides.west.file, refusals }));
+    await isWithheld(open(store, { file: join(pilot, 'none.akb'), refusals }));
+    await isWithheld(open(copyOf(sides.east.store, PROJECTS.west), { refusals }));
+    caller = undefined;
+    for (const [, ask] of routes) await isWithheld(ask(memory));
+    caller = PERSONAL;
+    const { key, from } = decision();
+    for (const asOf of [from, 'some time ago', from]) {
+      await expect(memory.get(key, asOf)).rejects.toMatchObject({
+        codeName: 'E_MEMORY_HISTORY_REFUSED',
+      });
+    }
+    during.read = () => {
+      throw new Error(`cannot read ${key}`);
+    };
+    await isWithheld(memory.get(key));
+    during.read = () => {};
+    const closed = await open(store, { file, refusals });
+    await closed.close();
+    for (const [, ask] of routes) await isWithheld(ask(closed));
+    const current: MemoryRefusalCounts = {
+      'not allowed here': 2,
+      'file from elsewhere': 2,
+      'unusable file': 1,
+      'store of another project': 1,
+      'caller not known': 4,
+      'history not open': 3,
+      'read failed': 1,
+      'reader closed': 4,
+    };
+    expect(refusals).toEqual(current);
+    // The store never changed: none of these came from a file that lags behind.
+    expect(await memory.get(key)).not.toBeNull();
+
+    let titles = 0;
+    during.digest = () => change(store, `UPDATE tasks SET title = 'title ${titles++}'`);
+    change(store, "UPDATE tasks SET title = 'the first'");
+    await isWithheld(memory.get(key));
+    during.digest = () => {};
+    change(store, replace());
+    for (const [, ask] of routes) await isWithheld(ask(memory));
+    await isWithheld(open(store, { file, refusals }));
+    rmSync(store);
+    await isWithheld(memory.get(key));
+    expect(refusals).toEqual({
+      ...current,
+      'store never rests': 1,
+      'not current': 5,
+      'unusable store': 1,
+    });
+  }, 120_000);
+});

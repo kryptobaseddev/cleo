@@ -18,11 +18,13 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { FetchedBrainEntry } from '@cleocode/contracts';
 import type { AkbReader } from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   MemoryAkbReport,
@@ -30,9 +32,23 @@ import type {
   MemoryExportOrigin,
 } from '@cleocode/contracts/memory/akb-export.js';
 import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
+import type { MemoryDecisionGetResult } from '@cleocode/contracts/operations/memory.js';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { purgeSticky } from '../../../sticky/purge.js';
+import { getSticky } from '../../../sticky/show.js';
+import { awaitBackgroundOps } from '../../../store/background-ops.js';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { combineDigests } from '../../../store/migration-safety.js';
+import { closeAllDatabases } from '../../../store/sqlite.js';
+import { getMemoryLinks } from '../../brain-links.js';
+import {
+  memoryDecisionGet,
+  memoryDecisionStore,
+  memoryFetch,
+  memoryLessonRetire,
+  memoryLink,
+  memoryObserve,
+} from '../../engine-compat.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb } from '../akb-export.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from '../akb-plan.js';
@@ -40,6 +56,7 @@ import {
   MEMORY_PLAN_RULES,
   memoryFileState,
   memoryOrigin,
+  memoryReader,
   originRef,
   proveMemoryAkb,
   readMemoryOrigin,
@@ -77,6 +94,7 @@ vi.mock('../akb-proof.js', async (importOriginal) => {
 });
 
 const PROJECT: MemoryStoreScope = { scope: 'project', projectId: 'synthetic-one' };
+const SCOPES: readonly MemoryStoreScope[] = [PROJECT, { scope: 'global' }];
 const DEVICE = '3f1c2b4a-5d6e-4f70-8a91-b2c3d4e5f607';
 const OTHER_DEVICE = '9b8a7c6d-1e2f-4a3b-9c4d-5e6f708192a3';
 
@@ -103,7 +121,8 @@ function copyOf(path: string, sql = ''): string {
   return copy;
 }
 
-const idOf = (name: string): string => String(stores.named.project.get(name)?.key['id']);
+const idOf = (name: string, scope: MemoryStoreScope['scope'] = 'project'): string =>
+  String(stores.named[scope].get(name)?.key['id']);
 
 const exportFrom = (
   storePath: string,
@@ -120,10 +139,10 @@ async function reading<T>(path: string, use: (reader: AkbReader) => Promise<T>):
   }
 }
 
-function sourceOf(path: string) {
+function sourceOf(path: string, scope = PROJECT) {
   const rows: MemoryCarriedRow[] = [];
-  const report = exportMemoryTables(path, 'project', (row) => rows.push(row));
-  return { rows, report, plan: planAkbEntries(rows, PROJECT) };
+  const report = exportMemoryTables(path, scope.scope, (row) => rows.push(row));
+  return { rows, report, plan: planAkbEntries(rows, scope) };
 }
 
 /** A folder's files with their bytes. */
@@ -397,16 +416,16 @@ it('is not made of a store that has nothing to carry, as it could name no origin
 }, 120_000);
 
 /** Delete every row of every table that an export reads. The tables stay as the product made them. */
-function emptyTables(path: string): void {
+function emptyTables(path: string, scope = PROJECT): void {
   const db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
   try {
     const triggers = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger'").all();
     for (const { name } of triggers) db.exec(`DROP TRIGGER "${name}"`);
-    for (const { table } of sourceOf(path).report.tables) db.exec(`DELETE FROM "${table}"`);
+    for (const { table } of sourceOf(path, scope).report.tables) db.exec(`DELETE FROM "${table}"`);
   } finally {
     db.close();
   }
-  expect(sourceOf(path).report.tables.filter(({ rows }) => rows > 0)).toEqual([]);
+  expect(sourceOf(path, scope).report.tables.filter(({ rows }) => rows > 0)).toEqual([]);
 }
 
 /** Insert rows that were taken back from an export. */
@@ -433,15 +452,24 @@ function insertRows(path: string, rows: readonly MemoryCarriedRow[]): void {
   }
 }
 
-it('recovers: a second export holds the newer writes, an older copy is told from it, and its rows fill an empty store', async () => {
-  placeFirst();
+it.each(
+  SCOPES,
+)('recovers the $scope store: a second export holds the newer writes, an older copy is told from it, and its rows fill an empty store', async (scope) => {
+  const start = copyOf(stores.paths[scope.scope]);
+  const first = await exportFrom(start, { scope });
+  const firstBytes = readFileSync(file);
+  // Only a project holds documents.
+  const [table, column] =
+    scope.scope === 'project'
+      ? ['docs_attachments', 'summary']
+      : ['brain_observations', 'narrative'];
   const [gone, withdrawn, changed] = [
-    idOf('brain_patterns:non-ascii'),
-    idOf('brain_learnings:current'),
-    idOf('docs_attachments:current'),
+    idOf('brain_patterns:non-ascii', scope.scope),
+    idOf('brain_learnings:current', scope.scope),
+    idOf(`${table}:current`, scope.scope),
   ];
   const newer = copyOf(
-    store,
+    start,
     `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, created_at)
        VALUES ('D-newer', 'technical', 'a newer decision', 'a reason', 'high', '2026-03-01 00:00:00');
      INSERT INTO brain_observations (id, type, title, narrative, created_at)
@@ -451,19 +479,19 @@ it('recovers: a second export holds the newer writes, an older copy is told from
      INSERT INTO brain_memory_links (memory_type, memory_id, task_id, link_type, created_at)
        SELECT 'decision', 'D-newer', task_id, 'applies_to', '2026-03-01 00:00:00'
        FROM brain_memory_links LIMIT 1;
-     UPDATE docs_attachments SET summary = 'a newer summary' WHERE id = '${changed}';
+     UPDATE ${table} SET ${column} = 'a newer text' WHERE id = '${changed}';
      DELETE FROM brain_page_nodes WHERE id = 'pattern:${gone}';
      DELETE FROM brain_patterns WHERE id = '${gone}';
      UPDATE brain_learnings SET peer_id = 'synthetic-peer' WHERE id = '${withdrawn}';`,
   );
-  const now = sourceOf(newer);
-  const older = first.report.origin;
+  const now = sourceOf(newer, scope);
+  const older = first.origin;
   // Before any newer export there is no proof of an order.
-  expect(memoryFileState(older, PROJECT, now.report)).toBe('not current');
+  expect(memoryFileState(older, scope, now.report)).toBe('not current');
 
-  const second = await exportFrom(newer);
+  const second = await exportFrom(newer, { scope });
   expect(second.proof).toMatchObject({ ok: true, missing: [], changed: [], extra: [] });
-  expect(second.origin).toEqual(memoryOrigin(PROJECT, DEVICE, now.report, older.source));
+  expect(second.origin).toEqual(memoryOrigin(scope, DEVICE, now.report, older.source));
 
   // Every one of the writes is in the file, or has a reason why not.
   const back = await reading(file, takeBackMemoryRows);
@@ -479,26 +507,27 @@ it('recovers: a second export holds the newer writes, an older copy is told from
   expect(cell('brain_decisions', 'id', 'D-newer', 'decision')).toEqual(['a newer decision']);
   expect(cell('brain_observations', 'id', 'O-newer', 'narrative')).toEqual(['a newer note']);
   expect(cell('brain_memory_links', 'memory_id', 'D-newer', 'link_type')).toEqual(['applies_to']);
-  expect(cell('docs_attachments', 'id', changed, 'summary')).toEqual(['a newer summary']);
+  expect(cell(table, 'id', changed, column)).toEqual(['a newer text']);
   expect(cell('brain_patterns', 'id', gone, 'id')).toEqual([]);
   expect(cell('brain_learnings', 'id', withdrawn, 'id')).toEqual([]);
   const heldBack = { table: 'brain_learnings', key: [withdrawn], reason: 'belongs to one peer' };
-  expect(first.report.held).not.toContainEqual(heldBack);
+  expect(first.held).not.toContainEqual(heldBack);
   expect(second.held).toContainEqual(heldBack);
   const feedback = ({ tables }: MemoryAkbReport) =>
     tables.find(({ table }) => table === 'brain_usage_log');
-  const [before, after] = [feedback(first.report), feedback(second)];
+  const [before, after] = [feedback(first), feedback(second)];
   expect(after).toMatchObject({ rows: Number(before?.rows) + 1, carried: 0 });
   expect(Object.values(after?.stays ?? {})).toEqual([after?.rows]);
 
   // The older copy is put back under the name of the newer one, and looks newer by its date.
   const newest = readFileSync(file);
-  copyFileSync(first.file, file);
-  expect(statSync(file).mtimeMs).toBeGreaterThanOrEqual(statSync(first.file).mtimeMs);
+  const { mtimeMs } = statSync(file);
+  writeFileSync(file, firstBytes);
+  expect(statSync(file).mtimeMs).toBeGreaterThanOrEqual(mtimeMs);
   const inPlace = await reading(file, readMemoryOrigin);
   if (!inPlace) throw new Error('the older copy names no origin');
   const state = (origin: MemoryExportOrigin, latest?: MemoryExportOrigin) =>
-    memoryFileState(origin, PROJECT, now.report, latest);
+    memoryFileState(origin, scope, now.report, latest);
   expect(state(second.origin)).toBe('current');
   expect(state(inPlace)).toBe('not current');
   expect(state(inPlace, second.origin)).toBe('direct predecessor');
@@ -512,14 +541,16 @@ it('recovers: a second export holds the newer writes, an older copy is told from
   expect(memoryFileState(second.origin, elsewhere, now.report)).toBe('not current');
 
   // SQLite has kept everything, so the next export is as good as the lost one.
-  const third = await exportFrom(newer);
+  const third = await exportFrom(newer, { scope });
   expect(third.origin).toEqual(second.origin);
   writeFileSync(file, newest);
 
   const empty = copyOf(newer);
-  emptyTables(empty);
+  emptyTables(empty, scope);
   insertRows(empty, await reading(file, takeBackMemoryRows));
-  const restored = new Map(sourceOf(empty).report.tables.map((table) => [table.table, table]));
+  const restored = new Map(
+    sourceOf(empty, scope).report.tables.map((table) => [table.table, table]),
+  );
   for (const { table, carried } of now.report.tables) {
     const kept = now.rows.filter(
       (row) => row.table === table && !now.plan.held.some((held) => held.row === row),
@@ -556,10 +587,9 @@ describe('in a fresh process', () => {
     await bundleChild(CHILD, child);
   }, 60_000);
 
-  it.each<MemoryStoreScope>([
-    PROJECT,
-    { scope: 'global' },
-  ])('the older of two files of the $scope store is told from the newer, and each gives back its own rows', async (scope) => {
+  it.each(
+    SCOPES,
+  )('the older of two files of the $scope store is told from the newer, and each gives back its own rows', async (scope) => {
     const before = copyOf(stores.paths[scope.scope]);
     const after = copyOf(
       before,
@@ -602,7 +632,10 @@ describe('in a fresh process', () => {
     });
   }, 120_000);
 
-  it('tells an older file from the store after the setting went to sqlite and back, and with sqlite nobody looks at it', async () => {
+  // T16557: the way back. SQLite has every write first, so nothing is lost with the setting.
+  it.each(
+    SCOPES,
+  )('after the $scope setting went to sqlite and back the old file is refused, SQLite has every write, and a new file carries them', async (scope) => {
     // Every file and database that is named to Node counts, whoever asks for it.
     const SWITCHED = `
       import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -618,6 +651,7 @@ describe('in a fresh process', () => {
       const [, , out, given] = process.argv;
       const { projectRoot, ...options } = JSON.parse(given);
       const { file, storePath, scope } = options;
+      const refusals = {};
       const looked = new Set();
       const note = (args) => {
         for (const arg of args.slice(0, 2)) {
@@ -647,7 +681,7 @@ describe('in a fresh process', () => {
       };
       const read = await attempt(async () => {
         const caller = () => ({ audience: 'personal' });
-        await (await openCurrentMemoryExport({ ...options, backend, caller })).close();
+        await (await openCurrentMemoryExport({ ...options, backend, caller, refusals })).close();
         return 'answers';
       });
       const state = await attempt(async () => {
@@ -662,17 +696,24 @@ describe('in a fresh process', () => {
       // With akb this would replace the older file, which is what the next question is about.
       const written =
         backend === 'akb' || (await attempt(() => exportMemoryToAkb({ ...options, backend })));
-      writeFileSync(out, JSON.stringify({ backend, read, state, written, looked: [...looked] }));
+      writeFileSync(out, JSON.stringify({ backend, read, refusals, state, written, looked: [...looked] }));
     `;
     const script = join(root, 'switched.mjs');
     await bundleChild(SWITCHED, script);
 
-    placeFirst();
-    const live = copyOf(store);
+    // The product finds its stores by these names. No folder on the pilot's path is a `.cleo`.
+    const projectStore = copyOf(stores.paths.project);
+    const projectRoot = mkdtempSync(join(root, 'project-'));
+    symlinkSync(dirname(projectStore), join(projectRoot, '.cleo'), 'junction');
     writeFileSync(
-      join(live, '..', 'project-info.json'),
-      JSON.stringify({ projectId: 'synthetic-one' }),
+      join(dirname(projectStore), 'project-info.json'),
+      JSON.stringify({ projectId: 'synthetic-one', projectRoot }),
     );
+    const globalStore = join(dirname(pilot), 'cleo.db');
+    copyFileSync(copyOf(stores.paths.global), globalStore);
+    const isProject = scope.scope === 'project';
+    const live = isProject ? projectStore : globalStore;
+    const first = await exportFrom(live, { scope });
     const settings = mkdtempSync(join(root, 'settings-'));
     /** Set the provider, and ask in a process that has never seen another one. */
     const askWith = (backend: 'akb' | 'sqlite'): unknown => {
@@ -681,7 +722,7 @@ describe('in a fresh process', () => {
       const given = {
         projectRoot: settings,
         storePath: live,
-        scope: PROJECT,
+        scope,
         file,
         device: DEVICE,
       };
@@ -700,40 +741,147 @@ describe('in a fresh process', () => {
         return [name, ino, mtimeNs, ctimeNs];
       });
 
-    expect(askWith('akb')).toEqual({
-      backend: 'akb',
-      read: 'answers',
-      state: 'current',
-      written: true,
-      looked,
-    });
+    // The global store holds nothing that says which one it is, so it never answers (T16300).
+    const read = isProject ? 'answers' : 'E_MEMORY_EXPORT_WITHHELD';
+    const refusals = isProject ? {} : { 'store of another project': 1 };
+    const on = { backend: 'akb', written: true, looked };
+    expect(askWith('akb')).toEqual({ ...on, read, refusals, state: 'current' });
 
     const before = { files: contents(), stamps: stamps() };
     const off = 'The AKB memory pilot is off: brain.backend is sqlite.';
-    const refused = { backend: 'sqlite', read: off, state: off, written: off, looked: [] };
+    const refused = {
+      backend: 'sqlite',
+      read: off,
+      refusals: { 'not allowed here': 1 },
+      state: off,
+      written: off,
+      looked: [],
+    };
     expect(askWith('sqlite')).toEqual(refused);
-    const db = new DatabaseSync(live);
-    try {
-      db.exec(`INSERT INTO brain_observations (id, type, title, narrative, created_at)
-        VALUES ('O-newer', 'discovery', 'Newer', 'a newer note', '2026-03-01 00:00:00')`);
-    } finally {
-      db.close();
+
+    vi.stubEnv('CLEO_DIR', join(projectRoot, '.cleo'));
+    vi.stubEnv('CLEO_ROOT', projectRoot);
+    const done = <T>(answer: { success: boolean; data?: unknown; error?: unknown }): T => {
+      if (!answer.success) throw new Error(JSON.stringify(answer.error));
+      return answer.data as T;
+    };
+    const settle = async (): Promise<void> => {
+      await awaitBackgroundOps();
+      await closeAllDatabases();
+      _resetDualScopeDbCache();
+    };
+    const which = scope.scope;
+    const observe = async (type: string, title: string, text: string): Promise<string> =>
+      done<{ id: string }>(await memoryObserve({ type, title, text, scope: which }, projectRoot))
+        .id;
+    const note = await observe(
+      'discovery',
+      'A new note',
+      'wombatnote was written after the switch',
+    );
+    const lesson = await observe('lesson', 'Write it down', 'wombatlesson no longer holds');
+    done(await memoryLessonRetire({ id: lesson, scope: which }, projectRoot));
+    const replaced = idOf('brain_decisions:current', which);
+    const { id: decision } = done<{ id: string }>(
+      await memoryDecisionStore(
+        {
+          decision: 'wombatplan takes over from the older plan',
+          rationale: 'the older one failed',
+          supersedes: replaced,
+          confirmationState: 'accepted',
+          decidedBy: 'owner',
+          scope: which,
+        },
+        projectRoot,
+      ),
+    );
+    // CLEO links to tasks and deletes for good in a project only.
+    const sticky = idOf('brain_sticky_notes:current', which);
+    if (isProject) {
+      done(await memoryLink({ taskId: 'T1', entryId: note }, projectRoot));
+      expect((await purgeSticky(sticky, projectRoot))?.id).toBe(sticky);
     }
+    await settle();
     expect(askWith('sqlite')).toEqual(refused);
     expect({ files: contents(), stamps: stamps() }).toEqual(before);
 
     expect(askWith('akb')).toEqual({
-      backend: 'akb',
+      ...on,
       read: 'E_MEMORY_EXPORT_WITHHELD',
+      refusals: isProject ? { 'not current': 1 } : refusals,
       state: 'not current',
-      written: true,
-      looked,
+    });
+
+    const written = {
+      [note]: 'wombatnote was written after the switch',
+      [lesson]: 'wombatlesson no longer holds',
+      [decision]: 'wombatplan takes over from the older plan',
+    };
+    const { results } = done<{ results: FetchedBrainEntry[] }>(
+      await memoryFetch({ ids: Object.keys(written) }, projectRoot),
+    );
+    const told = results
+      .filter((entry) => (entry.scope ?? 'project') === which)
+      .map(({ id, data }) => {
+        const { narrative, decision: said } = data as { narrative?: string; decision?: string };
+        return [id, narrative ?? said];
+      });
+    expect(Object.fromEntries(told)).toEqual(written);
+    const former = done<MemoryDecisionGetResult>(
+      await memoryDecisionGet({ id: replaced, scope: which }, projectRoot),
+    );
+    expect(former.supersededBy).toBe(decision);
+    if (isProject) {
+      expect((await getMemoryLinks(projectRoot, 'observation', note)).map((l) => l.taskId)).toEqual(
+        ['T1'],
+      );
+      expect(await getSticky(sticky, projectRoot)).toBeNull();
+    }
+    await settle();
+
+    const second = await exportFrom(live, { scope });
+    expect(second.origin.replaces).toBe(first.origin.source);
+    expect(askWith('akb')).toEqual({ ...on, read, refusals, state: 'current' });
+    const { plan } = sourceOf(live, scope);
+    const entryOf = (table: string, id: string) =>
+      plan.entries.find(({ row, id: key, kind }) => {
+        return row.table === table && key.join() === id && kind !== 'memory_tie';
+      });
+    const [noted, taught, decided, older] = [
+      entryOf('brain_observations', note),
+      entryOf('brain_observations', lesson),
+      entryOf('brain_decisions', decision),
+      entryOf('brain_decisions', replaced),
+    ];
+    await reading(file, async (reader) => {
+      const personal = memoryReader(scope, 'personal');
+      const textOf = async (key = '') => (await reader.get(personal, key))?.data['text'];
+      expect(await textOf(noted?.key)).toContain(written[note]);
+      expect(await textOf(decided?.key)).toContain(written[decision]);
+      // What was replaced leads to its successor, and what was retired has ended.
+      expect((await reader.get(personal, older?.key ?? ''))?.key).toBe(decided?.key);
+      expect(await textOf(taught?.key)).toBeUndefined();
+      const found = async (word: string) =>
+        (await reader.search(personal, word)).map(({ key }) => key);
+      expect(await found('wombatnote')).toContain(noted?.key);
+      expect(await found('wombatplan')).toContain(decided?.key);
+      expect(await found('wombatlesson')).not.toContain(taught?.key);
+      const back = await takeBackMemoryRows(reader);
+      const ids = (table: string, column: string) =>
+        back
+          .filter((row) => row.table === table)
+          .map(({ cells }) => cells.find((cell) => cell.column === column)?.value)
+          .map((value) => (value instanceof Uint8Array ? Buffer.from(value).toString() : value));
+      expect(ids('brain_observations', 'id')).toEqual(expect.arrayContaining([note, lesson]));
+      expect(ids('brain_memory_links', 'memory_id').includes(note)).toBe(isProject);
+      expect(ids('brain_sticky_notes', 'id').includes(sticky)).toBe(!isProject);
     });
   }, 180_000);
 });
 
-it('tells a copy of a store without its log from the store', async () => {
-  const live = copyOf(store);
+it.each(SCOPES)('tells a copy of the $scope store without its log from the store', (scope) => {
+  const live = copyOf(stores.paths[scope.scope]);
+  const before = memoryOrigin(scope, DEVICE, sourceOf(live, scope).report);
   const db = new DatabaseSync(live);
   try {
     db.exec(`PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
@@ -742,11 +890,11 @@ it('tells a copy of a store without its log from the store', async () => {
     expect(statSync(`${live}-wal`).size).toBeGreaterThan(0);
     const without = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
     copyFileSync(live, without);
-    const whole = memoryOrigin(PROJECT, DEVICE, sourceOf(live).report);
-    const { report } = sourceOf(without);
-    expect(memoryFileState(whole, PROJECT, report)).toBe('not current');
+    const whole = memoryOrigin(scope, DEVICE, sourceOf(live, scope).report);
+    const { report } = sourceOf(without, scope);
+    expect(memoryFileState(whole, scope, report)).toBe('not current');
     // It is the store as it was before the write.
-    expect(memoryFileState(first.report.origin, PROJECT, report)).toBe('current');
+    expect(memoryFileState(before, scope, report)).toBe('current');
   } finally {
     db.close();
   }
