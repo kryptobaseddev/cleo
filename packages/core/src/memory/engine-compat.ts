@@ -893,7 +893,8 @@ export function rankAndCapFindHits(
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
   return hits.map(
-    ({ id, type, title, date, _next, scope, partial, observationType, verified }) => ({
+    ({ id, type, title, date, _next, scope, partial, observationType, verified, historical }) => ({
+      ...(historical ? { historical } : {}),
       ...(observationType ? { observationType, verified } : {}),
       ...(scope === 'global' ? { scope } : {}),
       ...(partial ? { partial } : {}),
@@ -1012,6 +1013,7 @@ function lessonTerms(query: string): string[] {
  * @param limit - The most to return.
  * @param unavailable - Per-request record of failed memory stores.
  * @param scores - Per-request ranking evidence for eligible partial hits.
+ * @param includeHistory - Include literal matches from retired or replaced lessons.
  * @returns Literal hits first, then qualified suggestions, newest first on ties.
  * @task T14321
  */
@@ -1022,6 +1024,7 @@ async function lessonHits(
   limit: number,
   unavailable: Set<MemoryScope>,
   scores: Map<BrainCompactHit, number>,
+  includeHistory = false,
 ): Promise<BrainCompactHit[]> {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const named = only || words.some((w) => LESSON_WORD.test(w));
@@ -1031,49 +1034,42 @@ async function lessonHits(
   if (!named && candidates.length < 2) return [];
   const lessons = await listLessons(root, {
     scope: 'all',
-    limit: MEMORY_FIND_ALL_LIMIT,
+    includeHistory,
+    limit: Math.min(limit, MEMORY_FIND_ALL_LIMIT),
+    match(l) {
+      const text = named ? `${l.rule} ${l.why}`.toLowerCase() : '';
+      if (named && terms.every((t) => text.includes(t))) return 'exact';
+      // Historical evidence must never become a suggested rule.
+      if (l.historical || candidates.length < 2) return 0;
+      const rule = wordSet(l.rule);
+      const matched = candidates.filter((term) => rule.has(term));
+      if (!matched.length) return 0;
+      const why = wordSet(l.why);
+      const support = matched.length + matched.filter((term) => why.has(term)).length;
+      return support >= 2 ? support : 0;
+    },
     onStoreError: (scope) => unavailable.add(scope),
   }).catch(() => {
     // Under scope 'all', listLessons throws only if both readers failed.
     unavailable.add('project').add('global');
     return [];
   });
-  const exact: BrainCompactHit[] = [];
-  const partial: BrainCompactHit[] = [];
-  for (const l of lessons) {
-    const text = named ? `${l.rule} ${l.why}`.toLowerCase() : '';
-    const literal = named && terms.every((t) => text.includes(t));
-    let support = 0;
-    if (!literal) {
-      if (candidates.length < 2) continue;
-      // A term in the rule needs corroboration in the incident or a second
-      // rule term. Never suggest a lesson based on an incidental body hit.
-      const rule = wordSet(l.rule);
-      const matched = candidates.filter((term) => rule.has(term));
-      if (!matched.length) continue;
-      const why = wordSet(l.why);
-      support = matched.length + matched.filter((term) => why.has(term)).length;
-      if (support < 2) continue;
-    }
+  return lessons.map((l) => {
     const hit: BrainCompactHit = {
       id: l.id,
+      ...(l.historical ? { historical: l.historical } : {}),
       type: 'observation' as const,
       title: l.rule.slice(0, 80),
       date: l.createdAt,
       _next: memoryFindHitNext(l.id),
       ...(l.scope === 'global' ? { scope: 'global' as const } : {}),
     };
-    if (literal) {
-      exact.push(hit);
-      if (exact.length === limit) break;
-    } else {
+    if (l.partialSupport) {
       hit.partial = true;
-      scores.set(hit, support);
-      partial.push(hit);
+      scores.set(hit, l.partialSupport);
     }
-  }
-  partial.sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0));
-  return exact.concat(partial).slice(0, limit);
+    return hit;
+  });
 }
 
 /**
@@ -1134,6 +1130,12 @@ export async function memoryFind(
     };
     const lessonScores = new Map<BrainCompactHit, number>();
     if (params.lessons === true) {
+      if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 0)) {
+        // @sync-invariant none:input-shape invalid page sizes are refused before reading either store
+        return engineError('E_INVALID_INPUT', 'Lesson search needs a non-negative integer limit.', {
+          fix: 'Omit the limit for the default page or supply a non-negative integer such as --limit 10.',
+        });
+      }
       if (
         params.agent !== undefined ||
         params.dateStart ||
@@ -1157,6 +1159,7 @@ export async function memoryFind(
         params.limit ?? 10,
         unavailable,
         lessonScores,
+        params.includeHistory === true,
       );
       requirePartialCoverage();
       const result: SearchBrainCompactResult = {

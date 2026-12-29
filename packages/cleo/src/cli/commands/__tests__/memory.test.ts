@@ -308,6 +308,106 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(adapter.data).toEqual(expanded.data);
   });
 
+  it.each([
+    'project',
+    'global',
+  ])('recovers %s lesson history only on request (T15953)', async (scope) => {
+    const query = 'queuecanary';
+    const save = await runMemory([
+      'observe',
+      'Original hold',
+      '--type',
+      'lesson',
+      '--scope',
+      scope,
+      '--title',
+      'Check queuecanary first',
+    ]);
+    const original = JSON.parse(save).data.id;
+    const replace = await runMemory([
+      'lesson-replace',
+      original,
+      'Corrected hold',
+      '--title',
+      'Check all queuecanary heads',
+      '--scope',
+      scope,
+    ]);
+    const replacement = JSON.parse(replace).data.id;
+    // Newer unrelated owner history must not hide older matches in either store.
+    getDualScopeNativeDb(await openDualScopeDb('global')).exec(`
+      WITH RECURSIVE noise(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM noise WHERE n<1000)
+      INSERT INTO main.brain_observations
+        (id, type, title, narrative, source_type, created_at, invalid_at)
+      SELECT 'O-noise-' || n, 'lesson', 'Unrelated rule ' || n, 'Old incident', 'manual',
+        '2099-01-01 00:00:00', '2099-01-02 00:00:00' FROM noise
+    `);
+    const args = ['find', query, '--type', 'lesson', '--compact'];
+    expect(JSON.parse(await runMemory(args)).data.results).toMatchObject([{ id: replacement }]);
+    const mixed = JSON.parse(await runMemory([...args, '--history', '--limit', '0'])).data;
+    expect(mixed.results).toHaveLength(2);
+    expect(mixed.results).toContainEqual(expect.objectContaining({ id: replacement }));
+    expect(mixed.results).not.toContainEqual(
+      expect.objectContaining({ id: replacement, historical: true }),
+    );
+    // Newer partial matches must also leave room for an older exact match on a short page.
+    db.exec(`
+      WITH RECURSIVE suggestions(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM suggestions WHERE n<8)
+      INSERT INTO main.brain_observations
+        (id, type, title, narrative, source_type, created_at)
+      SELECT 'O-suggestion-' || n, 'lesson', 'Check all releases ' || n, 'Check releases', 'manual',
+        '2099-01-01 00:00:00' FROM suggestions
+    `);
+    const shortPage = await runMemory([
+      'find',
+      'check all queuecanary',
+      '--type',
+      'lesson',
+      '--limit',
+      '1',
+      '--include-partial',
+    ]);
+    expect(JSON.parse(shortPage).data.results).toMatchObject([{ id: replacement }]);
+    const partial = [
+      'find',
+      'queuecanary heads missing',
+      '--type',
+      'lesson',
+      '--history',
+      '--include-partial',
+    ];
+    expect(JSON.parse(await runMemory(partial)).data.results).toMatchObject([
+      { id: replacement, partial: true },
+    ]);
+    await runMemory(['lesson-retire', replacement, '--reason', 'Released', '--scope', scope]);
+    expect(JSON.parse(await runMemory(args)).data.results).toEqual([]);
+    expect(JSON.parse(await runMemory(partial)).data.results).toEqual([]);
+    const history = JSON.parse(await runMemory([...args, '--history', '--limit', '0'])).data;
+    expect(history.results).toHaveLength(2);
+    for (const id of [original, replacement]) {
+      expect(history.results).toContainEqual(
+        expect.objectContaining({
+          id,
+          historical: true,
+          ...(scope === 'global' ? { scope } : {}),
+        }),
+      );
+    }
+    const adapter = await new MemoryHandler().query('find', {
+      query,
+      lessons: true,
+      includeHistory: true,
+      compact: true,
+    });
+    expect(adapter.data).toEqual(history);
+    expect(
+      await new MemoryHandler().query('find', { query, lessons: true, limit: -1 }),
+    ).toMatchObject({
+      success: false,
+      error: { code: 'E_INVALID_INPUT' },
+    });
+  });
+
   it('answers default questions from the project when the main brain is unreadable (T15659)', async () => {
     await (await getBrainAccessor(project)).addObservation({
       id: 'O-ledger',

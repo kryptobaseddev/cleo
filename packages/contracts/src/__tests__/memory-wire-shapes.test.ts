@@ -59,6 +59,7 @@ type AssertEquals1<T extends 1> = T;
 // ─── Search: BrainCompactHit shape pin ──────────────────────────────
 
 type _BrainCompactHitShape = {
+  historical?: true;
   partial?: true;
   matchedHistoricalIds?: string[];
   id: string;

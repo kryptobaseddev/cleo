@@ -18,6 +18,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type { ResumeBoard } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 /** Longest one-line rule a lesson title may hold. */
 export const LESSON_RULE_MAX = 200;
@@ -27,6 +28,10 @@ export type LessonScope = 'project' | 'global' | 'all';
 
 /** One row of the lessons index. */
 export interface LessonEntry {
+  /** Lexical support for a partial search match. Absent for literal hits and plain lists. */
+  partialSupport?: number;
+  /** Invalidated rule returned only when history was explicitly requested. */
+  historical?: true;
   /** Observation id. */
   id: string;
   /** The one-line rule (the observation title). */
@@ -58,9 +63,11 @@ export function lessonRuleError(title: string | undefined): string | null {
   return null;
 }
 
-const CURRENT_LESSONS = `FROM main.brain_observations
-  WHERE type = 'lesson' AND invalid_at IS NULL
-  ORDER BY created_at DESC, id DESC LIMIT ?`;
+function lessonRows(includeHistory = false) {
+  return `FROM main.brain_observations
+    WHERE type = 'lesson'${memoryEligibilityClause('observations', undefined, includeHistory)}
+    ORDER BY created_at DESC, id DESC LIMIT ?`;
+}
 
 /**
  * Read the newest current lesson on the open project connection. Leave incident
@@ -74,7 +81,7 @@ const CURRENT_LESSONS = `FROM main.brain_observations
  * ```
  */
 export function readProjectLessonPreview(db: DatabaseSync) {
-  const row = db.prepare(`SELECT id, title ${CURRENT_LESSONS}`).get(1);
+  const row = db.prepare(`SELECT id, title ${lessonRows()}`).get(1);
   if (!row) return undefined;
   return preview(row);
 }
@@ -170,18 +177,52 @@ export function readTaskMemoryPreview(
   return matches.length ? { taskId, matches } : undefined;
 }
 
-/** Read current lessons from one store, newest first. */
-function readLessons(db: DatabaseSync, scope: 'project' | 'global', limit: number): LessonEntry[] {
-  return db
-    .prepare(`SELECT id, title, narrative, created_at ${CURRENT_LESSONS}`)
-    .all(limit)
-    .map((row) => ({
+type LessonMatch = (lesson: LessonEntry) => 'exact' | number;
+
+function lessonOrder(a: LessonEntry, b: LessonEntry): number {
+  const left = a.partialSupport ?? Number.MAX_SAFE_INTEGER;
+  const right = b.partialSupport ?? Number.MAX_SAFE_INTEGER;
+  return right - left || (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0);
+}
+
+/** Read newest first. For search, bound matches, never the number of unrelated rows scanned. */
+function readLessons(
+  db: DatabaseSync,
+  scope: 'project' | 'global',
+  limit: number,
+  includeHistory = false,
+  match?: LessonMatch,
+): LessonEntry[] {
+  const rows = db
+    .prepare(`SELECT id, title, narrative, created_at, invalid_at ${lessonRows(includeHistory)}`)
+    .iterate(match ? -1 : limit);
+  const lessons: LessonEntry[] = [];
+  let exact = 0;
+  for (const row of rows) {
+    const lesson: LessonEntry = {
+      ...(row.invalid_at !== null ? { historical: true } : {}),
       id: String(row.id),
       rule: String(row.title ?? ''),
       why: String(row.narrative ?? ''),
       createdAt: String(row.created_at ?? ''),
       scope,
-    }));
+    };
+    if (match) {
+      const score = match(lesson);
+      if (!score) continue;
+      if (score === 'exact') exact++;
+      else lesson.partialSupport = score;
+    }
+    lessons.push(lesson);
+    if (exact === limit) break;
+    // An older exact match can still displace a suggestion. Keep a bounded pool.
+    if (match && lessons.length >= 2 * limit) {
+      lessons.sort(lessonOrder);
+      lessons.length = limit;
+    }
+  }
+  if (match && lessons.length > limit) return lessons.sort(lessonOrder).slice(0, limit);
+  return lessons;
 }
 
 /** The project brain's native handle. */
@@ -290,7 +331,7 @@ export async function retireLesson(
 
 /**
  * List current lessons, newest first, from the project brain, the global
- * (main) brain, or both.
+ * (main) brain, or both. Explicit history also returns invalidated rules.
  *
  * With scope `all` each store is read on its own: a store that fails is
  * reported to `onStoreError` and the other store's lessons are still listed.
@@ -299,10 +340,11 @@ export async function retireLesson(
  *
  * @param projectRoot - Project whose brain is read for `project` / `all`.
  * @param options - `scope` (default `all`), `limit` (default 50),
+ *   `match` (exact, positive partial support or zero for a miss),
  *   `perStore` (keep each store's `limit` newest rather than the `limit`
  *   newest overall, so one store never crowds the other out; T15050) and
  *   `onStoreError`, told which store failed under scope `all`.
- * @returns Lessons merged across the requested stores, newest first.
+ * @returns Lessons merged across stores, literal matches first, then support and recency.
  * @example
  * ```ts
  * const lessons = await listLessons(root, { scope: 'all', limit: 20 });
@@ -312,6 +354,8 @@ export async function listLessons(
   projectRoot: string,
   options: {
     scope?: LessonScope;
+    includeHistory?: boolean;
+    match?: LessonMatch;
     limit?: number;
     perStore?: boolean;
     onStoreError?: (scope: 'project' | 'global', error: Error) => void;
@@ -323,11 +367,22 @@ export async function listLessons(
   if (scope !== 'global') {
     readers.push([
       'project',
-      async () => readLessons(await projectBrain(projectRoot), 'project', limit),
+      async () =>
+        readLessons(
+          await projectBrain(projectRoot),
+          'project',
+          limit,
+          options.includeHistory,
+          options.match,
+        ),
     ]);
   }
   if (scope !== 'project') {
-    readers.push(['global', async () => readLessons(await globalBrain(), 'global', limit)]);
+    readers.push([
+      'global',
+      async () =>
+        readLessons(await globalBrain(), 'global', limit, options.includeHistory, options.match),
+    ]);
   }
   const lessons: LessonEntry[] = [];
   const errors: Array<['project' | 'global', Error]> = [];
@@ -345,8 +400,6 @@ export async function listLessons(
     throw new Error(errors.map(([store, error]) => `${store} brain: ${error.message}`).join('; '));
   }
   for (const [store, error] of errors) options.onStoreError?.(store, error);
-  const newestFirst = lessons.sort((a, b) =>
-    a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
-  );
-  return options.perStore ? newestFirst : newestFirst.slice(0, limit);
+  lessons.sort(lessonOrder);
+  return options.perStore ? lessons : lessons.slice(0, limit);
 }
