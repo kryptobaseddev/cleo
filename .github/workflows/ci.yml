@@ -2266,7 +2266,8 @@ jobs:
         id: affected
         if: github.event_name == 'pull_request'
         shell: bash
-        run: node scripts/ci-affected-test-projects.mjs HEAD^1 HEAD
+        # T16445: macOS runs its own selection, the Mac-specific and changed tests.
+        run: node scripts/${{ matrix.os == 'macos-latest' && 'ci-platform-matrix.mjs macos-tests' || 'ci-affected-test-projects.mjs' }} HEAD^1 HEAD
       # T14369: the timings the `changes` job fetched; read by the vitest
       # sequencer (scripts/ci-duration-sequencer.mjs) to split by duration.
       - uses: actions/download-artifact@v4
