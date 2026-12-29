@@ -3440,6 +3440,47 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(viewed).toEqual(waiting);
   }, 120_000);
 
+  it('a limit reached while the evidence is read never refuses a task for good (T16533)', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(84, `Closes: ${id} AC1`)]);
+    let limited = false;
+    const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], options: object) => {
+      if (file !== 'gh') return actual.execFileSync(file, args, options);
+      if (limited)
+        throw Object.assign(new Error('gh failed'), { stderr: 'gh: API rate limit exceeded' });
+      return JSON.stringify([{ databaseId: 79, status: 'completed', conclusion: 'failure' }]);
+    }) as typeof execFileSync);
+    try {
+      const result = await sweepMergedClosures(
+        root,
+        { force: true },
+        {
+          ...deps,
+          mergeCiRun: defaultMergeCloseDeps.mergeCiRun,
+          record: async () => {
+            limited = true;
+            return { ok: false, reason: 'later runs could not be read' };
+          },
+        },
+      );
+      expect(limited).toBe(true);
+      expect(result.refused).toEqual([]);
+      expect(result.skippedReason).toContain('GitHub refuses requests');
+    } finally {
+      vi.mocked(execFileSync).mockImplementation(actual.execFileSync);
+    }
+  });
+
+  it('a merge run lookup that throws keeps no PR from closing (T16533)', async () => {
+    const ids = [await seedTask(['one']), await seedTask(['one'])];
+    const { deps } = fakeDeps([pr(85, `Closes: ${ids[0]} AC1`), pr(86, `Closes: ${ids[1]} AC1`)]);
+    const mergeCiRun = vi.fn(deps.mergeCiRun).mockRejectedValueOnce(new Error('unreadable JSON'));
+    const result = await sweepMergedClosures(root, { force: true }, { ...deps, mergeCiRun });
+    expect(mergeCiRun).toHaveBeenCalledTimes(2);
+    expect(result.closed).toEqual(ids);
+  });
+
   it('while the merge run is going a Refs: line binds and only the closing waits (T16533)', async () => {
     const [bound, closing] = [await seedTask(['one']), await seedTask(['one'])];
     const { deps, calls, world } = fakeDeps([pr(83, `Refs: ${bound} AC1\nCloses: ${closing} AC1`)]);

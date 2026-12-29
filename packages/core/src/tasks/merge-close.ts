@@ -347,12 +347,14 @@ export interface MergeCloseDeps {
   requiredCheckWorkflow?(storeRoot: string, check: string): Promise<string>;
   /**
    * The newest run of `workflow` on a commit, null when there is none yet, or
-   * `{ error }` with `gh`'s message when the lookup itself failed (T14535).
+   * `{ error }` with `gh`'s message when the lookup itself failed (T14535). `fresh`: never an
+   * answer this sweep already holds (T16533).
    */
   mergeCiRun(
     root: string,
     sha: string,
     workflow: string,
+    fresh?: boolean,
   ): Promise<MergeCiRun | { error: string } | null>;
   /**
    * The repository's complete workflow list (T14540): an HTTP 404 from the run
@@ -1634,7 +1636,15 @@ async function mergeCiWait(
   if (sha === null) return null;
   const found = await mergeRunOf(storeRoot, root, sha, deps);
   if (found === null) return null;
-  const { check, workflow, run } = found;
+  const { check, workflow } = found;
+  let { run } = found;
+  const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
+  // T14434: the ci: refusal says so while only a green head run is missing.
+  const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
+  // T16533: a failed run refuses for good, so it is asked anew: a used-up limit may be all that
+  // kept the evidence from finding a later green run, and here it ends the sweep instead.
+  if (run !== null && 'conclusion' in run && failedRun(run) && !standInOpen)
+    run = await deps.mergeCiRun(root, sha, workflow, true);
   const short = sha.slice(0, 12);
   if (run !== null && 'error' in run) {
     const missing =
@@ -1662,11 +1672,8 @@ async function mergeCiWait(
   const seen = run.url ? ` (run ${run.url})` : ` (run ${run.runId})`;
   const unfinished = unfinishedRunReason(workflow, sha, run);
   if (unfinished !== null) return { reason: unfinished, reran: false };
-  const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
-  // T14434: the ci: refusal says so while only a green head run is missing.
-  const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
   const recheck = `re-checked every sweep; \`${context.cleo(`cleo done --from-merge ${pr.number}`)}\` re-checks now`;
-  if (run.conclusion === 'failure' || run.conclusion === 'timed_out') {
+  if (failedRun(run)) {
     if (standInOpen)
       return {
         reason: `${workflow} failed on merge commit ${short}${seen}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
@@ -1727,6 +1734,11 @@ async function mergeRunOf(
     ? await deps.requiredCheckWorkflow(storeRoot, check)
     : check;
   return { check, workflow, run: await deps.mergeCiRun(root, sha, workflow) };
+}
+
+/** Whether a finished run failed, rather than being cancelled or skipped. */
+function failedRun(run: MergeCiRun): boolean {
+  return run.conclusion === 'failure' || run.conclusion === 'timed_out';
 }
 
 /** How the reason of a wait for an unfinished run ends. */
@@ -2173,7 +2185,10 @@ async function applyMergedPrs(
     // Only checks green on the head itself lead on to the merge commit's run.
     let runWait =
       checksStatus === null && receipt.errors.length === 0
-        ? await mergeRunWait(storeRoot, root, pr, receipt.directives, deps)
+        ? // A lookup that fails otherwise decides nothing: each task is judged on its own evidence.
+          await mergeRunWait(storeRoot, root, pr, receipt.directives, deps).catch(
+            unlessLimited(null),
+          )
         : null;
     // T14252 (SHADOW, D11224): every merged PR's attribution receipt, keyed by
     // (PR, merge sha), whether or not it names a task; listed beside the
@@ -3893,10 +3908,14 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const file = requiredWorkflowFile(workflow);
     return file ? basename(file) : workflow;
   },
-  async mergeCiRun(root, sha, workflow) {
+  async mergeCiRun(root, sha, workflow, fresh) {
     const args = ['run', 'list', '--commit', sha, '--workflow', workflow, '--limit', '1'];
     const fields = ['--json', 'databaseId,status,conclusion,url'];
-    const result = await ghOrError([...args, ...fields], root, execQuerySync);
+    const result = await ghOrError(
+      [...args, ...fields],
+      root,
+      fresh ? execFileSync : execQuerySync,
+    );
     if ('error' in result) return result;
     const [run] = JSON.parse(result.out) as Array<{
       databaseId?: number;
