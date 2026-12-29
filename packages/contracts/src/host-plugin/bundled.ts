@@ -263,6 +263,11 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
       },
       {
         type: 'file',
+        pattern: '$HOME/.kimi-code',
+        description: 'Kimi Coding configuration directory',
+      },
+      {
+        type: 'file',
         pattern: '$HOME/.kimi',
         description: 'Kimi Coding configuration directory',
       },
