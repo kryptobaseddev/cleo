@@ -429,7 +429,9 @@ export function waitingFields(
     const def = captureTableDef(db, scope, c.tbl);
     if (!def?.identity.includes(UID_COLUMN)) continue;
     const pair =
-      c.op === 'K' ? (JSON.parse(c.img) as Record<string, [string, string]>)[UID_COLUMN] : undefined;
+      c.op === 'K'
+        ? (JSON.parse(c.img) as Record<string, [string, string]>)[UID_COLUMN]
+        : undefined;
     const uid =
       (pair ? decodeText(pair[1]) : c.uid) ??
       (

@@ -2143,7 +2143,11 @@ export interface RewoundUnsent {
    */
   readonly keptFields: (table: string, uid: string) => ReadonlySet<string> | null | undefined;
   /** Whether a rewound insert keeps its number: the row's key is taken, though no row holds it now. */
-  readonly keyTaken: (table: string, uid: string, row: Readonly<Record<string, unknown>>) => boolean;
+  readonly keyTaken: (
+    table: string,
+    uid: string,
+    row: Readonly<Record<string, unknown>>,
+  ) => boolean;
   /** The uid the stream still knows a locally re-keyed row by, else `uid` itself. */
   readonly streamUid: (table: string, uid: string) => string;
   /** Replay them, once the caller brought the rows to the merged state; `wrote` names the rows it changed. */

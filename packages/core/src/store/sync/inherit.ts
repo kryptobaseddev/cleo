@@ -172,7 +172,9 @@ export function adoptUnsentTxns(
   const seen = hasTable(merged, '_sync_seen_txn')
     ? merged.prepare('SELECT 1 FROM _sync_seen_txn WHERE stream = ? AND txn = ?')
     : null;
-  const own = db.prepare("UPDATE _sync_txn SET txn = ?, replica = ?, state = 'sealed' WHERE txn = ?");
+  const own = db.prepare(
+    "UPDATE _sync_txn SET txn = ?, replica = ?, state = 'sealed' WHERE txn = ?",
+  );
   const keyed = ['_sync_op', '_sync_row_undo']
     .filter((t) => hasTable(db, t))
     .map((t) => db.prepare(`UPDATE ${t} SET txn = ? WHERE txn = ?`));

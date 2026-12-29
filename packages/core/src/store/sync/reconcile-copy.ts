@@ -268,7 +268,12 @@ export function reconcileCopy(
     };
     const wrote: Array<{ table: string; uid: string }> = [];
     /** The typed-rule state of adopted columns comes with them: a reopen must stay one here too. */
-    const adoptState = (table: string, uid: string, from: string, cols: readonly string[]): void => {
+    const adoptState = (
+      table: string,
+      uid: string,
+      from: string,
+      cols: readonly string[],
+    ): void => {
       const adopted = new Set(cols);
       const own = <V>(all: Readonly<Record<string, V>>): Array<[string, V]> =>
         Object.entries(all).filter(([c]) => adopted.has(c));
@@ -411,10 +416,7 @@ export function reconcileCopy(
           }
           // A row with no local meta (a never-synced store merging in, T13466)
           // takes the merged meta even when its values already match.
-          if (
-            Object.keys(adoptH).length > 0 ||
-            (lMeta === undefined && mMeta && !mMeta.deleted)
-          ) {
+          if (Object.keys(adoptH).length > 0 || (lMeta === undefined && mMeta && !mMeta.deleted)) {
             if (Object.keys(adopt).length > 0) api.writeFields(def.table, uid, adopt);
             adoptState(def.table, uid, from, Object.keys(adoptH));
             if (mMeta) {
