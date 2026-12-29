@@ -125,7 +125,7 @@ export const INTENT_TEXT_MAX = 240;
 /** Decisions kept per task. */
 const DECISIONS_PER_TASK = 5;
 
-/** Tasks the mbx reader searches per board page in one lease. */
+/** Maximum distinct IDs in one AgentMBX task-search request. */
 export const MBX_TASKS_MAX = 10;
 
 /** One line, collapsed and cut to {@link INTENT_TEXT_MAX}. */
@@ -668,7 +668,7 @@ async function writeMbxNoTasksCache(identity: string): Promise<void> {
 }
 
 /** Recheck the current lease on each resume. A cached mailbox name cannot prove access. */
-async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
+async function searchTaskMail(tasks: readonly string[], projectRoot: string, deadline?: number) {
   const unavailable = (why: string) => ({
     byTask: new Map<string, ResumeIntentEntry>(),
     warning: `mbx threads: not read (${why})`,
@@ -679,8 +679,15 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
       '../orchestrate/agentmbx.js'
     );
     // Keep the runner's bounded startup allowance above AgentMBX's store busy deadline.
-    const run = runnerOf();
-    const isRealRunner = run === runAgentMbx;
+    const runner = runnerOf();
+    const isRealRunner = runner === runAgentMbx;
+    // The board's outer timeout cannot stop a child process or a late legacy fallback.
+    const run = (args: string[]) => {
+      if (deadline === undefined) return runner(args);
+      const timeoutMs = deadline - Date.now();
+      if (timeoutMs <= 0) throw new Error('mail search deadline exceeded');
+      return runner(args, { timeoutMs });
+    };
     const root = resolve(projectRoot);
     const runLegacySearch = async () => {
       // Legacy searches are lease-checked but cannot attest to project scope.
@@ -729,18 +736,20 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
 export type MbxIntentReader = (taskId: string) => Promise<ResumeIntentEntry | null>;
 
 /**
- * Read newest visible project mail once for the in-flight tasks on this page.
+ * Read newest visible project mail for one batch of up to {@link MBX_TASKS_MAX} tasks.
  * The injected per-task reader remains available for custom integrations.
  *
  * @param ids - In-flight task ids in page order.
  * @param reader - Optional per-task reader.
  * @param projectRoot - Root of the board being resumed.
+ * @param deadline - Absolute deadline in milliseconds shared by follow-up batches.
  * @returns Visible entries keyed by task, any warning, and whether the mailbox itself was unavailable.
  */
 export async function readMbxIntents(
   ids: readonly string[],
   reader?: MbxIntentReader,
   projectRoot?: string,
+  deadline?: number,
 ): Promise<{
   byTask: Map<string, ResumeIntentEntry>;
   warning: string | null;
@@ -751,11 +760,11 @@ export async function readMbxIntents(
   if (!tasks.length) return { byTask, warning: null, unavailable: false };
   if (!reader)
     return projectRoot
-      ? searchTaskMail(tasks, projectRoot)
+      ? searchTaskMail(tasks, projectRoot, deadline)
       : { byTask, warning: 'mbx threads: project root unavailable', unavailable: true };
-  const deadline = Date.now() + 2000;
+  const until = deadline ?? Date.now() + 2000;
   const results = await Promise.allSettled(
-    tasks.map(async (id) => withDeadline(reader(id), deadline)),
+    tasks.map(async (id) => withDeadline(reader(id), until)),
   );
   let warning: string | null = null;
   for (const [i, result] of results.entries()) {
