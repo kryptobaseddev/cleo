@@ -396,16 +396,21 @@ export async function compareMemoryAkb({
         return (column) => String(fields.get(field(column)) ?? '');
       };
 
-      /** Whether AKB says of a memory what SQLite does, at its own time and now. */
+      /**
+       * Whether AKB says of a memory what SQLite does, at its own time and now. One that the plan
+       * has as replaced and SQLite as current is `unended` when AKB says what the plan does.
+       */
       const saysTheSame = async (
         name: string,
         { row, entry }: Planned,
         textIn: (column: string) => string,
-      ): Promise<'same' | 'missing' | 'changed'> => {
+      ): Promise<'same' | 'missing' | 'changed' | 'unended'> => {
         const there = held.memories.get(name);
         if (!there || !entry) return 'missing';
         const { key, from } = there;
-        const current = graphMemoryAuthority(db, name, name.split(':', 1)[0] ?? '') === 'current';
+        const inForce = graphMemoryAuthority(db, name, name.split(':', 1)[0] ?? '') === 'current';
+        const half = inForce && entry.data.standing === 'superseded';
+        const current = inForce && !half;
         // What is current may be closed to ordinary readers. What is not must not reach them.
         const [then, now] = await timed(timing.fetch, 'akb', async () => [
           await reader.get(everything, key, from === undefined ? {} : { at: from }),
@@ -417,11 +422,13 @@ export async function compareMemoryAkb({
         const open = heir !== entry && heir?.to === null && heir.audience !== 'restricted';
         const leadsTo = current ? key : open ? heir?.key : undefined;
         const fits = then.data.text === entryText(row.table, textIn) && now?.key === leadsTo;
-        return fits ? 'same' : 'changed';
+        if (!fits) return 'changed';
+        return half ? 'unended' : 'same';
       };
 
       const fetch = emptyTallies();
       const fetchThroughPlan = emptyTallies();
+      const unended: string[] = [];
       for (const id of new Set(questions.fetch)) {
         const name = `${parseIdPrefix(id)}:${id}`;
         const tally = (onlyInPlan(id) ? fetchThroughPlan : fetch)[kindOf(name)];
@@ -435,6 +442,7 @@ export async function compareMemoryAkb({
         }
         const verdict = await saysTheSame(name, source, textIn);
         if (verdict === 'same') tally.same++;
+        else if (verdict === 'unended') unended.push(name);
         else tally[verdict].push(name);
       }
 
@@ -567,6 +575,7 @@ export async function compareMemoryAkb({
       const ok =
         proof.ok &&
         disclosed.length === 0 &&
+        unended.length === 0 &&
         find.every((one) => one.disclosed.length + one.outdated.length === 0) &&
         index.differing.length === 0 &&
         unproven.length === 0 &&
@@ -576,6 +585,7 @@ export async function compareMemoryAkb({
         proof,
         unproven,
         disclosed,
+        unended,
         fetch,
         fetchThroughPlan,
         neighbours,

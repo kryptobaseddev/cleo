@@ -106,8 +106,11 @@ async function makeEmpty(scope, path) {
   }
 }
 
-/** Fill a store with memories, a node and an edge for each. Gives back their graph ids. */
-function fill(path, count) {
+/**
+ * Fill a store with memories, a node and an edge for each. Gives back their graph ids.
+ * Without `ended`, a replaced memory names its successor and has no end date.
+ */
+function fill(path, count, ended = true) {
   const db = new DatabaseSync(path);
   const put = (table, row) =>
     db
@@ -158,7 +161,14 @@ function fill(path, count) {
       source_confidence: SOURCES[bytes[22] % SOURCES.length],
       ...(standing === 0 ? { peer_id: 'synthetic-peer' } : {}),
       ...(standing === 1 ? { invalid_at: new Date(born + 3_600_000).toISOString() } : {}),
-      ...(replaced ? { superseded_by: idOf(i + TYPES.length) } : {}),
+      ...(replaced
+        ? {
+            superseded_by: idOf(i + TYPES.length),
+            ...(ended
+              ? { invalid_at: new Date(born + TYPES.length * 21_600_000).toISOString() }
+              : {}),
+          }
+        : {}),
     });
     put('brain_page_nodes', {
       id: nameOf(i),
@@ -448,34 +458,90 @@ async function explain(scope, storePath, file, found) {
   }
 }
 
+const UNENDED = 'replaced without an end date: CLEO shows it as current, the plan as replaced';
+
+/** Everything that keeps a comparison from being ok, each with how many and the first few. */
+function reasonsOf({ ok, proof, unproven, disclosed, unended, find, index, ...answers }) {
+  const found = [
+    ...['missing', 'changed', 'extra'].map((fault) => [`proof: ${fault}`, proof[fault]]),
+    ['not proven', unproven],
+    ['in the file and not in the plan', disclosed],
+    [UNENDED, unended],
+    ['search: closed to the reader', find.flatMap((one) => one.disclosed)],
+    ['search: does not apply now', find.flatMap((one) => one.outdated)],
+    ['search: another answer with the saved index, by question', index.differing],
+  ];
+  for (const question of ['fetch', 'fetchThroughPlan', 'neighbours', 'trace']) {
+    for (const [kind, tally] of Object.entries(answers[question])) {
+      for (const fault of ['missing', 'extra', 'changed', 'misplaced']) {
+        found.push([`${question}, ${kind} rows: ${fault}`, tally[fault]]);
+      }
+    }
+  }
+  const reasons = found
+    .filter(([, rows]) => rows.length > 0)
+    .map(([what, rows]) => {
+      const some = rows
+        .slice(0, 5)
+        .map((row) => (typeof row === 'object' ? JSON.stringify(row) : row));
+      return `${what}: ${rows.length} (${some.join(', ')}${rows.length > 5 ? ', ...' : ''})`;
+    });
+  assert.equal(
+    reasons.length === 0,
+    ok,
+    `the reasons do not fit the verdict: ${reasons.join('; ')}`,
+  );
+  return reasons;
+}
+
+/** How the saved index served each search, by the names that the comparison gives. */
+function countersOf(index) {
+  const counters = Object.entries(index).filter(([, value]) => typeof value === 'number');
+  const sum = counters.reduce((all, [, value]) => all + value, 0);
+  assert.equal(
+    sum,
+    QUESTIONS.length,
+    `a counter of the index is missing: ${JSON.stringify(index)}`,
+  );
+  return counters.map(([name, value]) => `${name} ${value}`).join(', ');
+}
+
 /** One scope, from an empty store to its explained comparison. */
 async function compareScope(name, storePath, count) {
   const scope = SCOPES[name];
   mkdirSync(dirname(storePath));
   await makeEmpty(scope, storePath);
-  const names = fill(storePath, count);
-  const file = join(process.env.CLEO_HOME, 'akb-pilot', `${name}.akb`);
+  const half = `${storePath}.half`;
+  for (const part of ['', '-wal']) {
+    if (existsSync(storePath + part)) copyFileSync(storePath + part, half + part);
+  }
   const { exportMemoryToAkb } = await load('memory/pilot/akb-export');
   const { compareMemoryAkb } = await load('memory/pilot/akb-compare');
-  await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: randomUUID() });
-  const saved = existsSync(`${file}.index.json`);
-  const found = await compareMemoryAkb({
-    backend: 'akb',
-    storePath,
-    scope,
-    file,
-    questions: {
+  const compareFilled = async (path, ended) => {
+    const names = fill(path, count, ended);
+    const file = join(process.env.CLEO_HOME, 'akb-pilot', `${name}${ended ? '' : '-half'}.akb`);
+    await exportMemoryToAkb({ backend: 'akb', storePath: path, scope, file, device: randomUUID() });
+    const questions = {
       fetch: [...names.map((one) => one.slice(one.indexOf(':') + 1)), 'D-none', 'O-none'],
       neighbours: names.slice(0, 50),
       trace: names.slice(0, 10),
       find: QUESTIONS,
-    },
-  });
-  const { ok, unproven, index, timing, find } = found;
+    };
+    return [
+      file,
+      await compareMemoryAkb({ backend: 'akb', storePath: path, scope, file, questions }),
+    ];
+  };
+  // A case of its own, as it is never ok: the same memories, the replaced ones without an end.
+  const [, halved] = await compareFilled(half, false);
+  const [file, found] = await compareFilled(storePath, true);
+  const saved = existsSync(`${file}.index.json`);
+  const { ok, index, timing, find } = found;
   return {
     ok,
-    unproven,
-    index: { ...index, saved },
+    reasons: reasonsOf(found),
+    halved: reasonsOf(halved),
+    index: { ...index, saved, counters: countersOf(index) },
     timing,
     disclosed: find.reduce((sum, one) => sum + one.disclosed.length, 0),
     outdated: find.reduce((sum, one) => sum + one.outdated.length, 0),
@@ -489,7 +555,12 @@ function print(name, found) {
   console.log(`
 ### ${name} store
 
-Comparison: ${state}${found.unproven.map((one) => `; ${one}`).join('')}. Hits that a reader may not see: ${found.disclosed}. Hits that do not apply now: ${found.outdated}.
+Comparison: ${state}.${found.reasons.map((one) => `\n- ${one}`).join('')}
+
+Hits that a reader may not see: ${found.disclosed}. Hits that do not apply now: ${found.outdated}.
+
+The same memories, the replaced ones without an end date. Never ok, and that must be the only reason:
+${found.halved.map((one) => `- ${one}`).join('\n')}
 
 | question | CLEO | AKB | both | places CLEO/AKB | pairs turned round | misses (closed on purpose) | extras | held back |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |`);
@@ -509,7 +580,7 @@ Comparison: ${state}${found.unproven.map((one) => `; ${one}`).join('')}. Hits th
   }
   const ms = (value) => `${value.toFixed(1)} ms`;
   console.log(`
-Saved index: ${index.saved ? 'there' : 'MISSING'}. Searches that used it: ${index.hits}, refused it: ${index.refusals}, never looked into it: ${index.bypassed}. Other answers than without it: ${index.differing.length}, same answers with other scores: ${index.rescored.length}.
+Saved index: ${index.saved ? 'there' : 'MISSING'}. Searches by how it served: ${index.counters}. Other answers than without it: ${index.differing.length}, same answers with other scores: ${index.rescored.length}.
 
 Times, one run each, all questions together, no measure of quality: find CLEO ${ms(timing.find.sqlite)}, AKB ${ms(timing.find.akb)}, AKB with the index ${ms(timing.find.indexed)}; fetch CLEO ${ms(timing.fetch.sqlite)}, AKB ${ms(timing.fetch.akb)}; graph CLEO ${ms(timing.graph.sqlite)}, AKB ${ms(timing.graph.akb)}.`);
 }
@@ -523,7 +594,10 @@ function main(count) {
     const stores = join(root, 'stores');
     mkdirSync(stores);
     // An unreleased build may migrate these stores too (T16107).
-    env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS += `${delimiter}${stores}`;
+    // It covers what lies in a named folder itself, and nothing deeper.
+    for (const name of Object.keys(SCOPES)) {
+      env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS += `${delimiter}${join(stores, name)}`;
+    }
     console.log(`## AKB memory search against CLEO
 
 Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthetic memories in each store, the first ${FIRST} answers of each side. A difference with several causes counts for each.`);
@@ -550,7 +624,8 @@ Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthet
       assert.equal(child.status, 0, child.stderr);
       const found = JSON.parse(child.output[3]);
       print(name, found);
-      if (!found.ok) process.exitCode = 1;
+      const asExpected = found.halved.length === 1 && found.halved[0].startsWith(UNENDED);
+      if (!found.ok || !asExpected) process.exitCode = 1;
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
