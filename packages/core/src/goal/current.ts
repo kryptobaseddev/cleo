@@ -10,12 +10,13 @@
  * @task T16589
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { GoalKind, GoalRunCopy } from '@cleocode/contracts';
+import type { GoalFileCopy, GoalKind, GoalRunCopy } from '@cleocode/contracts';
 import { GOAL_RUN_STATES, RESUME_GOAL_BYTES } from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
-import { sql } from 'drizzle-orm';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
@@ -72,6 +73,32 @@ interface StoredRun {
   readonly run: GoalRunCopy;
   readonly over: boolean;
   readonly hasBytes: boolean;
+  /** Its ledger as the store lists it, and the way to its bytes. */
+  readonly ledger?: GoalFileCopy & { readonly read: () => Buffer };
+}
+
+/**
+ * The stored bytes of one file of a goal.
+ *
+ * @param tx - The store, or a transaction on it.
+ * @param id - The `tasks_goal` row.
+ * @param path - The file as the row lists it.
+ * @returns Its parts joined; empty when the store has none.
+ */
+export function storedBody(
+  tx: Pick<NodeSQLiteDatabase, 'select'>,
+  id: string,
+  path: string,
+): Buffer {
+  return Buffer.concat(
+    tx
+      .select({ body: tasksGoalFile.body })
+      .from(tasksGoalFile)
+      .where(and(eq(tasksGoalFile.goalId, id), eq(tasksGoalFile.path, path)))
+      .orderBy(asc(tasksGoalFile.part))
+      .all()
+      .map((row) => row.body),
+  );
 }
 
 /** Every stored run by its row. Without a store, or with one that cannot be read: none. */
@@ -87,6 +114,7 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
         title: tasksGoal.title,
         status: tasksGoal.status,
         run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
+        files: jsonbText<GoalFileCopy[] | null>(sql`${tasksGoal.files}`),
       })
       .from(tasksGoal)
       .all();
@@ -97,13 +125,15 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
         .all()
         .map(({ id }) => id),
     );
-    for (const { id, kind, title, status, run } of rows) {
+    for (const { id, kind, title, status, run, files } of rows) {
       if (kind.kind !== 'contract' || kind.runId === null || run === null) continue;
       const over =
         (status !== 'active' && status !== 'paused') || kind.rootKind.endsWith('archive');
       const { slug, runId, dir } = kind;
       const hasBytes = withBytes.has(id);
-      runs.set(id, { id, slug, runId, title, root: kind.root, dir, run, over, hasBytes });
+      const listed = files?.find(({ path }) => path === 'ledger.jsonl');
+      const ledger = listed && { ...listed, read: () => storedBody(db, id, listed.path) };
+      runs.set(id, { id, slug, runId, title, root: kind.root, dir, run, over, hasBytes, ledger });
     }
   } catch (error) {
     getLogger('goal').warn({ err: error }, 'stored goals not read; the goal files still are');
@@ -201,7 +231,7 @@ async function goalsToShow(
       });
     }
   }
-  for (const [id, { over, hasBytes, ...row }] of stored) {
+  for (const [id, { over, hasBytes, ledger, ...row }] of stored) {
     if (seen.has(id)) continue;
     const folder = join(row.root, row.dir);
     const there = readRun(folder);
@@ -219,8 +249,20 @@ async function goalsToShow(
       files,
       storedRevision: row.run.engineRevision,
       over: over || replaced,
+      ledger: ledger?.bytes,
     });
   }
+  /** Whether all the work in the stored ledger of `goal` is also in that of `other`. */
+  const isInside = (goal: OpenGoal, other: (typeof found)[number]): boolean => {
+    const mine = stored.get(goal.id)?.ledger;
+    if (!mine?.bytes) return true;
+    const its = isGone(other) ? stored.get(other.id)?.ledger : undefined;
+    if (its?.sha256 === mine.sha256) return true;
+    if ((other.ledger ?? 0) < mine.bytes) return false;
+    const bytes = its?.read() ?? readFileSync(join(other.root, other.dir, 'ledger.jsonl'));
+    const start = createHash('sha256').update(bytes.subarray(0, mine.bytes)).digest('hex');
+    return start === mine.sha256;
+  };
   /** Of a goal without files: whether a later run, or the same run elsewhere, speaks for it. */
   const replaced = (goal: OpenGoal, index: number): boolean =>
     isGone(goal) &&
@@ -229,9 +271,11 @@ async function goalsToShow(
       const [mine, its] = [goal.run, other.run];
       if (other.runId !== goal.runId)
         return other.root === goal.root && mine.startedAt > 0 && its.startedAt > mine.startedAt;
-      if (its.engineRevision !== mine.engineRevision)
-        return its.engineRevision > mine.engineRevision;
-      return !isGone(other) || (i < index && !other.over);
+      if (i === index || its.engineRevision < mine.engineRevision || !isInside(goal, other))
+        return false;
+      if (its.engineRevision > mine.engineRevision || !isGone(other)) return true;
+      // Both are gone: the longer one stays, and of two equal ones the first.
+      return !other.over && (i < index || !isInside(other, goal));
     });
   const goals = found
     .filter((goal, i) => !replaced(goal, i))

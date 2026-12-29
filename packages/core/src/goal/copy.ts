@@ -29,7 +29,7 @@ import {
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { and, asc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { z } from 'zod';
 import { getLogger } from '../logger.js';
@@ -50,6 +50,7 @@ import {
   saveCopiedStamps,
   storeMark,
 } from './copy-stamp.js';
+import { storedBody } from './current.js';
 import { archiveDirectories } from './draft-paths.js';
 import { storeHarnessGoals } from './harness-copy.js';
 import { unreadGoals } from './harness-goal.js';
@@ -420,19 +421,6 @@ function endReplacedRuns(
     .run();
 }
 
-/** The stored bytes of one listed file. */
-function storedBody(tx: Pick<NodeSQLiteDatabase, 'select'>, id: string, path: string): Buffer {
-  return Buffer.concat(
-    tx
-      .select({ body: tasksGoalFile.body })
-      .from(tasksGoalFile)
-      .where(and(eq(tasksGoalFile.goalId, id), eq(tasksGoalFile.path, path)))
-      .orderBy(asc(tasksGoalFile.part))
-      .all()
-      .map((row) => row.body),
-  );
-}
-
 /** Name how far the stored copy of a goal is behind when the folder could not be read. */
 async function behind(root: string, slug: string, dir: string, cause: string): Promise<string> {
   try {
@@ -678,7 +666,8 @@ export async function restoreGoal(
         ? 'a later run replaced it'
         : archived || rootKind.endsWith('archive')
           ? `it is archived in ${archived || followed}`
-          : followed !== folder && existsSync(join(followed, 'goal.yaml'))
+          : followed !== folder &&
+              ['goal.yaml', 'run.json'].some((name) => existsSync(join(followed, name)))
             ? `${followed} still has ${holdsGoal(followed, runId) ? 'this goal' : 'another run of it'}`
             : occupied(folder, runId, run?.engineRevision ?? 0, contractHash);
   if (refusal) {
