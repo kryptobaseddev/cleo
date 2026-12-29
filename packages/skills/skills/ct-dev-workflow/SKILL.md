@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.32.0
+version: 3.33.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.32.0
+  version: 3.33.0
   tier: core
   install: harness
   covers:
@@ -121,6 +121,9 @@ A branch is bound to its task when it is created (T14995): `createWorktree`,
 branch naming a task: the first word-bounded `T####` under any prefix, `docs/T1-x` too) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
 `CLEO_SESSION_ID`); a branch made by plain `git branch` is bound by commit-msg on its first
 commit. An existing binding is never overwritten and git carries it across `git branch -m`.
+`post-checkout` also records who made a new branch (`cleoAgent`, `cleoConversation`) and logs every
+hand-made `git worktree add` with its caller (T16296). What it missed is logged when CLEO next lists
+worktrees; `cleo worktree list --unexplained` shows each worktree and branch with no known maker or task.
 commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit git runs
 it for, merges, reverts and fixups included (a revert or fixup that already has one keeps it).
 Commits git makes without the hook (`git revert --no-edit`, `--no-verify`, some cherry-picks)
