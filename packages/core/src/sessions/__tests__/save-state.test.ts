@@ -8,12 +8,13 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
-import { listLeadDirectives } from '../../store/lead-directives.js';
 import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
+import { classifyTable } from '../../store/table-classification.js';
 import {
   listSavedStates,
   parseSaveInput,
@@ -90,8 +91,8 @@ describe('saveState', () => {
       links: { tasks: ['T1'], prs: [12], runs: [] },
       current: true,
     });
-    // It is not a directive: a HOLD in it binds nobody else.
-    expect(await listLeadDirectives(root)).toEqual([]);
+    // Nothing of it leaves the device before readable sync is released.
+    expect(classifyTable('project', 'tasks_saved_records')).toMatchObject({ class: 'local-only' });
   });
 
   it('replaces the last state of the same agent and source only, and keeps the history', async () => {
@@ -153,9 +154,67 @@ describe('saveState', () => {
     expect(await listSavedStates(root)).toHaveLength(1);
   });
 
+  it('writes no second row for the same text, and a new revision for a new one', async () => {
+    const save = (text: string) =>
+      saveState({
+        project: root,
+        agent: 'a',
+        source: 'file:/x/state.md',
+        origin: { harness: 'claude-code', tool: 'Write', path: '/x/state.md' },
+        text,
+      });
+    const first = await save('one');
+    expect(first).toMatchObject({ revision: 1, changed: true, masked: false });
+    expect(await save('one')).toMatchObject({ id: first.id, revision: 1, changed: false });
+    expect(await save('two')).toMatchObject({ revision: 2, changed: true, replaced: first.id });
+    // Back to the first text is a new state, not the old one.
+    const third = await save('one');
+    expect(third).toMatchObject({ revision: 3, changed: true, digest: first.digest });
+    expect(await readSavedState(root, third.id)).toMatchObject({
+      origin: { harness: 'claude-code', tool: 'Write', path: '/x/state.md' },
+      visibility: 'owner',
+      projectId: 'one',
+      current: true,
+    });
+    expect((await readSavedState(root, first.id))?.current).toBe(false);
+  });
+
+  it('keeps the revisions of another kind apart, readable by id', async () => {
+    const state = await saveState({ project: root, agent: 'a', text: 'state' });
+    const plan = await saveState({ project: root, agent: 'a', kind: 'plan', text: 'plan' });
+    expect(plan).toMatchObject({ revision: 1 });
+    expect((await listSavedStates(root)).map((row) => row.id)).toEqual([state.id]);
+    expect(await readSavedState(root, plan.id)).toMatchObject({ kind: 'plan', text: 'plan' });
+  });
+
+  it('gives up in time while another writer holds the store, and saves nothing', async () => {
+    const other = new DatabaseSync(join(root, '.cleo', 'cleo.db'));
+    other.exec('BEGIN IMMEDIATE');
+    try {
+      const started = performance.now();
+      await expect(
+        saveState({ project: root, agent: 'a', sessionId: 's', text: 'late', timeoutMs: 300 }),
+      ).rejects.toThrow();
+      expect(performance.now() - started).toBeLessThan(10_000);
+    } finally {
+      other.exec('ROLLBACK');
+      other.close();
+    }
+    expect(await listSavedStates(root)).toEqual([]);
+  });
+
+  it('never stores a file that holds secrets', async () => {
+    for (const path of ['/x/.env', '/x/server.pem'])
+      await expect(
+        saveState({ project: root, agent: 'a', source: `file:${path}`, text: 'x' }),
+      ).rejects.toThrow('secrets');
+    expect(await listSavedStates(root)).toEqual([]);
+  });
+
   it('masks a credential and says so', async () => {
     const token = `ghp_${'a'.repeat(36)}`;
     const saved = await saveState({ project: root, agent: 'a', text: `token ${token} in .env` });
+    expect(saved.masked).toBe(true);
     expect(saved.notes).toEqual(['A credential in the text was masked.']);
     expect((await readSavedState(root, saved.id))?.text).toBe('token [REDACTED] in .env');
   });
@@ -170,6 +229,7 @@ describe('saveState', () => {
     const settings = () => [
       native.prepare('PRAGMA synchronous').get(),
       native.prepare('PRAGMA fullfsync').get(),
+      native.prepare('PRAGMA busy_timeout').get(),
     ];
     const before = settings();
     const saved = await saveState({ project: root, agent: 'a', text: 'kept' });
@@ -178,7 +238,7 @@ describe('saveState', () => {
     const script =
       "const { DatabaseSync } = require('node:sqlite');" +
       'const db = new DatabaseSync(process.argv[1], { readOnly: true });' +
-      "console.log(db.prepare('SELECT count(*) n FROM tasks_lead_records WHERE id = ?').get(process.argv[2]).n);";
+      "console.log(db.prepare('SELECT count(*) n FROM tasks_saved_records WHERE id = ?').get(process.argv[2]).n);";
     const read = spawnSync(process.execPath, [
       '-e',
       script,

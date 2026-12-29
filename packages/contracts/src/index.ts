@@ -2730,6 +2730,7 @@ export type {
 export type {
   SavedState,
   SavedStateLinks,
+  SavedStateOrigin,
   SavedStatePart,
   SaveStateInput,
   SaveStatePart,

@@ -1,26 +1,29 @@
 /**
  * Save the present state of any agent in one step, and read it back (T16577).
  *
- * A save is one append-only row of kind `state` in `tasks_lead_records`. The next save of the
- * same agent and source names the row it replaces, so the history stays and two devices merge
- * as a union. Nothing here needs a session or refuses a text for its form.
+ * A save is one append-only row of `tasks_saved_records`. The next save of the same agent and
+ * source names the row it replaces, so the history stays. The table is local only until readable
+ * sync is released. Nothing here needs a session or refuses a text for its form.
  *
  * @task T16577
  * @epic T16576
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
+import { basename, dirname, isAbsolute } from 'node:path';
 import type {
   SavedState,
   SavedStateLinks,
+  SavedStateOrigin,
   SavedStatePart,
   SaveStateInput,
   SaveStateResult,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { redactJsonText } from '@cleocode/utils';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { containsSecret, redactJsonText } from '@cleocode/utils';
+import { and, desc, eq, inArray, isNotNull, like, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
@@ -29,14 +32,15 @@ import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { bindTasksDomain, getDb } from '../store/sqlite.js';
 import * as schema from '../store/tasks-schema.js';
 
-/** Row kind of a saved state in `tasks_lead_records`. */
+/** Kind of a record saved with `cleo save` or caught by a hook. */
 export const SAVED_STATE_KIND = 'state';
 /** Source of a state saved with the command. */
 export const SAVE_COMMAND_SOURCE = 'save';
 /** Name of an agent that could not be told. Its saves never replace each other. */
 export const UNNAMED_AGENT = 'unnamed';
 
-type Row = typeof schema.leadRecords.$inferSelect;
+const saved = schema.savedRecords;
+type Row = typeof saved.$inferSelect;
 type Db = Awaited<ReturnType<typeof getDb>>;
 
 // Strict: an unknown field would be lost, so the whole input is kept as text instead.
@@ -48,8 +52,7 @@ const saveFields = z.strictObject({
     .optional(),
 });
 
-const isState = eq(schema.leadRecords.kind, SAVED_STATE_KIND);
-const newestFirst = [desc(schema.leadRecords.createdAt), desc(schema.leadRecords.id)] as const;
+const newestFirst = [desc(saved.createdAt), desc(saved.id)] as const;
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const unique = <T>(values: Iterable<T>): T[] => [...new Set(values)];
 
@@ -73,39 +76,20 @@ export function savedStateLinks(text: string): SavedStateLinks {
 }
 
 function toState(row: Row, current: boolean): SavedState {
-  let body: Partial<Pick<SavedState, 'text' | 'source' | 'links' | 'parts'>> = {};
-  try {
-    const value: unknown = JSON.parse(row.bodyJson);
-    if (typeof value === 'object' && value !== null) body = value;
-  } catch {
-    // An unreadable body is given back as it is stored.
-  }
+  const { linksJson, partsJson, originJson, supersedes, ...rest } = row;
   return {
-    id: row.id,
-    agent: row.agent ?? UNNAMED_AGENT,
-    source: body.source ?? SAVE_COMMAND_SOURCE,
-    taskId: row.taskId,
-    sessionId: row.sessionId,
-    createdAt: row.createdAt,
-    text: body.text ?? row.bodyJson,
-    links: body.links ?? { tasks: [], prs: [], runs: [] },
-    parts: body.parts ?? [],
-    replaces: row.supersedes,
+    ...rest,
+    links: JSON.parse(linksJson),
+    parts: JSON.parse(partsJson),
+    origin: JSON.parse(originJson),
+    replaces: supersedes,
     current,
   };
 }
 
-/** Saved states newest first. One is current until a later save names it. */
-function readStates(db: Pick<Db, 'select'>, agent?: string): SavedState[] {
-  const rows = db
-    .select()
-    .from(schema.leadRecords)
-    .where(agent === undefined ? isState : and(isState, eq(schema.leadRecords.agent, agent)))
-    .orderBy(...newestFirst)
-    .all();
-  const replaced = new Set(rows.map((row) => row.supersedes));
-  return rows.map((row) => toState(row, !replaced.has(row.id)));
-}
+/** Every record a later one took the place of. */
+const replacedIds = (db: Pick<Db, 'select'>) =>
+  db.select({ id: saved.supersedes }).from(saved).where(isNotNull(saved.supersedes));
 
 /**
  * Saved states of a project, newest first.
@@ -118,23 +102,42 @@ export async function listSavedStates(
   project: string,
   options: { agent?: string; history?: boolean } = {},
 ): Promise<SavedState[]> {
-  const all = readStates(await getDb(getProjectRoot(project)), options.agent);
-  return options.history ? all : all.filter((state) => state.current);
+  const db = await getDb(getProjectRoot(project));
+  const rows = db
+    .select()
+    .from(saved)
+    .where(
+      and(
+        eq(saved.kind, SAVED_STATE_KIND),
+        options.agent === undefined ? undefined : eq(saved.agent, options.agent),
+        options.history ? undefined : notInArray(saved.id, replacedIds(db)),
+      ),
+    )
+    .orderBy(...newestFirst)
+    .all();
+  const replaced = new Set(options.history ? rows.map((row) => row.supersedes) : []);
+  return rows.map((row) => toState(row, !replaced.has(row.id)));
 }
 
 /**
- * One saved state by its id, or by the start of it.
+ * One saved record of any kind by its id, or by the start of it.
  *
  * @param project - Any directory of the project.
  * @param id - Record id.
- * @returns The whole state, or null when there is none or the start names several.
+ * @returns The whole record, or null when there is none or the start names several.
  */
 export async function readSavedState(project: string, id: string): Promise<SavedState | null> {
   if (!id) return null;
-  const found = readStates(await getDb(getProjectRoot(project))).filter((state) =>
-    state.id.startsWith(id),
-  );
-  return found.length === 1 ? (found[0] ?? null) : null;
+  const db = await getDb(getProjectRoot(project));
+  const [row, another] = db
+    .select()
+    .from(saved)
+    .where(like(saved.id, `${id}%`))
+    .limit(2)
+    .all();
+  if (!row || another) return null;
+  const later = db.select({ id: saved.id }).from(saved).where(eq(saved.supersedes, row.id)).get();
+  return toState(row, !later);
 }
 
 /** Who saves: the given name, `CLEO_AGENT_ID`, the bound session, else nobody known. */
@@ -168,24 +171,44 @@ interface Entry {
   agent: string;
   sessionId: string | null;
   source: string;
+  kind: string;
   text: string;
   task?: string;
+  origin: SavedStateOrigin;
   parts?: SavedStatePart[];
+  /** Instant, on the monotonic clock, after which nothing may be reported as saved. */
+  deadline: number;
+}
+
+/** What is left of the caller's time. */
+function timeLeft(deadline: number): number {
+  const left = Math.floor(deadline - performance.now());
+  if (left > 0) return left;
+  // @sync-invariant none:local-only the caller's time ran out before anything was written
+  throw new CleoError(ExitCode.LOCK_TIMEOUT, 'The state was not saved in time', {
+    fix: 'Save again, with more time.',
+  });
 }
 
 /** Write one row and wait until it is on disk. */
 async function writeState(root: string, entry: Entry) {
   const { db, native } = await bindTasksDomain(root);
   const text = redactJsonText(entry.text);
+  const digest = createHash('sha256').update(text).digest('hex');
   const links = savedStateLinks(text);
   const wanted = unique([...(entry.task ? [entry.task] : []), ...links.tasks]);
-  const id = uuidv7();
+  const projectId = readDeclaredProjectIdentity(root)?.projectId ?? null;
+  const pragma = (name: string) => Object.values(native.prepare(`PRAGMA ${name}`).get() ?? {})[0];
+  const before = [pragma('busy_timeout'), pragma('synchronous'), pragma('fullfsync')];
+  const set = ([busy, sync, full]: readonly unknown[]) =>
+    native.exec(
+      `PRAGMA busy_timeout=${busy}; PRAGMA synchronous=${sync}; PRAGMA fullfsync=${full}`,
+    );
   // The store runs with synchronous NORMAL, which may lose the last commit in a power cut.
   // A save is answered only once it would survive one.
-  native.exec('PRAGMA synchronous=FULL; PRAGMA fullfsync=ON');
+  set([Math.min(Number(before[0]), timeLeft(entry.deadline)), 'FULL', 'ON']);
   try {
     return db.transaction(
-      // @sync-invariant lead.directive.supersede-current a save names the last one of its agent and source; two devices naming the same one both keep their row, and both stay current
       (tx) => {
         const known = new Set(
           wanted.length
@@ -201,47 +224,62 @@ async function writeState(root: string, entry: Entry) {
           entry.agent === UNNAMED_AGENT
             ? undefined
             : tx
-                .select({ id: schema.leadRecords.id })
-                .from(schema.leadRecords)
+                .select()
+                .from(saved)
                 .where(
                   and(
-                    isState,
-                    eq(schema.leadRecords.agent, entry.agent),
-                    sql`json_extract(${schema.leadRecords.bodyJson}, '$.source') = ${entry.source}`,
+                    eq(saved.kind, entry.kind),
+                    eq(saved.agent, entry.agent),
+                    eq(saved.source, entry.source),
                   ),
                 )
-                .orderBy(...newestFirst)
+                .orderBy(desc(saved.revision), ...newestFirst)
                 .limit(1)
                 .get();
-        const body = {
-          text,
-          source: entry.source,
-          links: { ...links, tasks: links.tasks.filter((task) => known.has(task)) },
-          ...(entry.parts?.length && { parts: entry.parts }),
+        const said = {
+          digest,
+          linksJson: JSON.stringify({ ...links, tasks: links.tasks.filter((id) => known.has(id)) }),
+          partsJson: JSON.stringify(entry.parts ?? []),
+          taskId: entry.task && known.has(entry.task) ? entry.task : null,
         };
-        tx.insert(schema.leadRecords)
+        const report = {
+          digest,
+          masked: text !== entry.text,
+          unknown: wanted.filter((id) => !known.has(id)),
+          replaced: undefined,
+        };
+        if (
+          last?.digest === digest &&
+          last.linksJson === said.linksJson &&
+          last.partsJson === said.partsJson &&
+          last.taskId === said.taskId
+        )
+          return { ...report, id: last.id, revision: last.revision, changed: false };
+        const id = uuidv7();
+        const revision = (last?.revision ?? 0) + 1;
+        tx.insert(saved)
           .values({
+            ...said,
             id,
-            kind: SAVED_STATE_KIND,
-            taskId: entry.task && known.has(entry.task) ? entry.task : null,
-            bodyJson: JSON.stringify(body),
-            supersedes: last?.id ?? null,
-            sessionId: entry.sessionId,
+            revision,
+            text,
+            kind: entry.kind,
             agent: entry.agent,
+            source: entry.source,
+            supersedes: last?.id ?? null,
+            originJson: JSON.stringify(entry.origin),
+            visibility: 'owner',
+            projectId,
+            sessionId: entry.sessionId,
             createdAt: new Date().toISOString(),
           })
           .run();
-        return {
-          id,
-          replaced: last?.id,
-          masked: text !== entry.text,
-          unknown: wanted.filter((task) => !known.has(task)),
-        };
+        return { ...report, id, revision, changed: true, replaced: last?.id };
       },
       { behavior: 'immediate' },
     );
   } finally {
-    native.exec('PRAGMA fullfsync=OFF; PRAGMA synchronous=NORMAL');
+    set(before);
   }
 }
 
@@ -332,28 +370,39 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
       fix: 'cleo save "<what is running, what is next, what binds you>"',
     });
   }
+  const source = input.source?.trim() || SAVE_COMMAND_SOURCE;
+  if ([source, input.origin?.path ?? ''].some((path) => containsSecret(basename(path)))) {
+    // @sync-invariant none:input-shape a file that holds secrets is never stored
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'A file that holds secrets is never saved', {
+      fix: 'Name where the secret is kept instead.',
+    });
+  }
+  const deadline = performance.now() + (input.timeoutMs ?? Number.POSITIVE_INFINITY);
   const root = storeRoot(input.project);
   const who = await author(root, input);
   const entry: Entry = {
     ...who,
-    source: input.source?.trim() || SAVE_COMMAND_SOURCE,
+    source,
+    kind: input.kind?.trim() || SAVED_STATE_KIND,
+    origin: input.origin ?? {},
+    deadline,
     text: input.text,
     task: input.task?.trim() || undefined,
   };
   const placed: SavedStatePart[] = [];
   for (const part of parts) placed.push(await writePart(part, getProjectDisplayName(root), entry));
-  const { id, replaced, masked, unknown } = await writeState(root, { ...entry, parts: placed });
+  const { unknown, replaced, ...written } = await writeState(root, { ...entry, parts: placed });
   return {
-    id,
+    ...written,
     agent: who.agent,
-    read: savedStateRead(id),
+    read: savedStateRead(written.id),
     ...(replaced && { replaced }),
     ...(placed.length && { parts: placed }),
     notes: [
       ...(who.agent === UNNAMED_AGENT
         ? ['Saved without a name, so it replaces no earlier state. Set CLEO_AGENT_ID.']
         : []),
-      ...(masked ? ['A credential in the text was masked.'] : []),
+      ...(written.masked ? ['A credential in the text was masked.'] : []),
       ...(unknown.length ? [`Not tasks of this project: ${unknown.join(', ')}.`] : []),
       ...placed
         .filter((part) => part.error)

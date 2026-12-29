@@ -17,7 +17,8 @@
  *   tasks_session_handoff_entries · tasks_task_work_history ·
  *   tasks_task_acceptance_criteria_history · tasks_external_task_links ·
  *   tasks_task_operation_results · tasks_rpc_grant_usage ·
- *   tasks_task_claim_reservations · tasks_task_v1_outbox · tasks_lead_records.
+ *   tasks_task_claim_reservations · tasks_task_v1_outbox · tasks_lead_records ·
+ *   tasks_saved_records.
  * (The `tasks_task_labels` junction was authored in batch 2.)
  *
  * ## E10 §3 — booleans
@@ -589,6 +590,58 @@ export const leadRecords = sqliteTable(
   (table) => [
     index('idx_tasks_lead_records_task_id').on(table.taskId),
     uniqueIndex('uq_tasks_lead_records_uid').on(table.uid),
+  ],
+);
+
+/**
+ * `tasks_saved_records` — what an agent saved about its present state (T16577). A row is never
+ * updated: a newer revision of the same kind, agent and source names the one it `supersedes`.
+ * Local only until readable sync is released.
+ */
+export const savedRecords = sqliteTable(
+  'tasks_saved_records',
+  {
+    /** UUIDv7, unique across devices. */
+    id: text('id').primaryKey(),
+    /** `state` for `cleo save`. Readers ask for the kind they know. */
+    kind: text('kind').notNull(),
+    /** Agent that saved it. */
+    agent: text('agent').notNull(),
+    /** `save` for the command, `file:<path>` for a captured file. */
+    source: text('source').notNull(),
+    /** 1 for the first save of this kind, agent and source, then one more each time. */
+    revision: integer('revision').notNull(),
+    /** Id of the revision this one took the place of. */
+    supersedes: text('supersedes'),
+    /** SHA-256 of `text`. */
+    digest: text('digest').notNull(),
+    /** The whole text, credentials masked. */
+    text: text('text').notNull(),
+    /** Tasks, pull requests and runs the text names (TEXT per JSON audit). */
+    linksJson: text('links_json').notNull(),
+    /** Parts stored in other projects (TEXT per JSON audit). */
+    partsJson: text('parts_json').notNull(),
+    /** Harness, tool and path it came from (TEXT per JSON audit). */
+    originJson: text('origin_json').notNull(),
+    /** Who may read it once it is shared: `owner`. */
+    visibility: text('visibility').notNull(),
+    /** Project identity at write time. */
+    projectId: text('project_id'),
+    /** Task it is mainly about. Soft: a deleted task must not change a saved record. */
+    taskId: text('task_id'),
+    /** Session that wrote it. Soft: a save needs none. */
+    sessionId: text('session_id'),
+    /** ISO-8601 write instant. */
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_tasks_saved_records_chain').on(
+      table.kind,
+      table.agent,
+      table.source,
+      table.revision,
+    ),
+    index('idx_tasks_saved_records_created_at').on(table.kind, table.createdAt),
   ],
 );
 
