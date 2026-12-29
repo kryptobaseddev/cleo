@@ -150,11 +150,11 @@ function storeDigest(path, now, count) {
   const db = new DatabaseSync(path, { readOnly: true });
   const rows = db
     .prepare(`SELECT 'decision' AS kind, id, type, decision AS title, rationale AS text,
-        peer_id AS peer, created_at AS at FROM brain_decisions
-      UNION ALL SELECT 'pattern', id, type, pattern, context, peer_id, extracted_at FROM brain_patterns
-      UNION ALL SELECT 'learning', id, NULL, insight, source, peer_id, created_at FROM brain_learnings
+        peer_id AS peer, created_at AS at FROM main.brain_decisions
+      UNION ALL SELECT 'pattern', id, type, pattern, context, peer_id, extracted_at FROM main.brain_patterns
+      UNION ALL SELECT 'learning', id, NULL, insight, source, peer_id, created_at FROM main.brain_learnings
       UNION ALL SELECT 'observation', id, type, title, narrative, peer_id, created_at
-        FROM brain_observations
+        FROM main.brain_observations
       ORDER BY id`)
     .all()
     .map(({ at, ...row }) => ({
@@ -162,7 +162,7 @@ function storeDigest(path, now, count) {
       days_old: Math.round((now - Date.parse(`${at.replace(' ', 'T')}Z`)) / DAY_MS),
     }));
   const edges = db
-    .prepare('SELECT from_id, to_id, edge_type FROM brain_page_edges ORDER BY from_id, to_id')
+    .prepare('SELECT from_id, to_id, edge_type FROM main.brain_page_edges ORDER BY from_id, to_id')
     .all();
   db.close();
   assert.equal(rows.length, count, 'the store does not hold the entries of the set');
