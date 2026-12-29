@@ -130,6 +130,9 @@ jobs:
             DIST_TAG="dev"
           elif [[ "$VERSION" == *"-beta"* ]] || [[ "$VERSION" == *"-rc"* ]]; then
             DIST_TAG="beta"
+          elif [[ "$VERSION" == *"-"* ]]; then
+            echo "::error::Unknown version suffix in $VERSION; only a version without a suffix goes to latest"
+            exit 1
           else
             DIST_TAG="latest"
             RC_VERSION="${VERSION}-rc.ci.${RUN_NUMBER}"
