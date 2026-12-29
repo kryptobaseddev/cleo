@@ -9,7 +9,7 @@
  * store: one memory in a copy is no longer private, or no longer replaced, and AKB answers
  * from an export of that copy. In the other rows the control swaps an answer of one side
  * for a wrong one. That shows that the row can tell the two apart, not what another store
- * would give. The reader is for a project; both scopes are compared row by row in
+ * would give. The exports here are of a project store; both scopes are compared row by row in
  * akb-compare.test.ts.
  *
  * Synthetic stores in temporary folders only.
@@ -672,7 +672,7 @@ describe('learning from use while the pilot is on', () => {
     expect(held()).toEqual(before);
   }, 120_000);
 
-  it('withholds the export after a use, and carries what was learned with the next', async () => {
+  it('answers after a use, withholds the export once that taught something, and carries it with the next', async () => {
     const on = await open('akb');
     const old = await copyOf(on.env);
     await exportMemoryToAkb(pilot(on.env, old));
@@ -680,13 +680,17 @@ describe('learning from use while the pilot is on', () => {
     expect(await memory.search(QUERY)).toHaveLength(2);
     await memory.close();
 
-    // A find changes no memory. Its line in the log of retrieval is part of the digest.
+    // Neither a find nor its line in the log of retrieval changes an answer (T16567).
     await given(memoryFind({ query: QUERY }, on.root));
+    await trackMemoryUsage(on.root, USED, true, 'T1', 'success');
+    const still = await openPilot(on.env, await copyOf(on.env));
+    expect(await still.search(QUERY)).toHaveLength(2);
+    await still.close();
+
+    // The score that is made from the use does.
+    recomputeDerivedQualities(on.db, NOW);
     const outdated = { codeName: 'E_MEMORY_EXPORT_WITHHELD' };
     await expect(openPilot(on.env, await copyOf(on.env))).rejects.toMatchObject(outdated);
-
-    await trackMemoryUsage(on.root, USED, true, 'T1', 'success');
-    recomputeDerivedQualities(on.db, NOW);
     const now = await copyOf(on.env);
     await exportMemoryToAkb(pilot(on.env, now));
     const next = await openPilot(on.env, now);

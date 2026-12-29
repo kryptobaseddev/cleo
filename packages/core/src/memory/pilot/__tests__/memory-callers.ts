@@ -23,7 +23,6 @@ export const MEMORY_CALLERS: Readonly<
   ],
   /** Writes memory or document rows, or calls what does. Most of them read too. */
   changes: [
-    'packages/adapters/src/providers/shared/templates/hooks/cleo-precompact-core.sh',
     'packages/cleo-os/extensions/cleo-hooks-bridge.ts',
     'packages/cleo/src/cli/commands/backfill.ts',
     'packages/cleo/src/cli/commands/brain.ts',
@@ -32,6 +31,7 @@ export const MEMORY_CALLERS: Readonly<
     'packages/cleo/src/cli/commands/docs/modernize.ts',
     'packages/cleo/src/cli/commands/docs/set-alias.ts',
     'packages/cleo/src/cli/commands/docs/triage.ts',
+    'packages/cleo/src/cli/commands/doctor-knowledge.ts',
     'packages/cleo/src/cli/commands/doctor-manifest-rows.ts',
     'packages/cleo/src/cli/commands/maintain.ts',
     'packages/cleo/src/cli/commands/manifest.ts',

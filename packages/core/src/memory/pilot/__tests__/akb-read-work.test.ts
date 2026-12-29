@@ -5,6 +5,7 @@
  * folders only.
  *
  * @task T16567
+ * @task T16049
  * @epic T14723
  */
 
@@ -19,7 +20,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { EngineResult } from '@cleocode/contracts';
 import type { MemoryExportOrigin } from '@cleocode/contracts/memory/akb-export.js';
 import type { CurrentMemoryExport } from '@cleocode/contracts/memory/akb-read.js';
@@ -223,6 +225,54 @@ it.each<[string, string, () => Promise<unknown>]>([
   },
   120_000,
 );
+
+it('answers for the global store after a logged search, and not after a changed text', async () => {
+  const text = 'The wombatmarker rule holds in every project';
+  const noted = await dataOf(
+    memoryObserve({ title: 'A rule', text, type: 'discovery', scope: 'global' }, project),
+  );
+  const id = String(Object(noted).id);
+  const home = dirname(dirname(file));
+  const options = {
+    backend: 'akb',
+    storePath: join(home, 'cleo.db'),
+    scope: { scope: 'global' },
+    file: join(home, 'akb-pilot', 'global.akb'),
+    device: DEVICE,
+  } as const;
+  const { origin: named } = await exportMemoryToAkb(options);
+  const refusals = {};
+  const shared = await openCurrentMemoryExport({
+    ...options,
+    caller: () => ({ audience: 'personal', history: false }),
+    refusals,
+  });
+  try {
+    const found = await shared.search('wombatmarker');
+    expect(found).toHaveLength(1);
+    const report = () => exportMemoryTables(options.storePath, 'global');
+    const logged = Number(rowsOf(report(), 'brain_retrieval_log'));
+    const answer = await dataOf(memoryFind({ query: 'wombatmarker' }, project));
+    expect(JSON.stringify(answer)).toContain(id);
+    expect(rowsOf(report(), 'brain_retrieval_log')).toBe(logged + 1);
+    expect(await shared.search('wombatmarker')).toEqual(found);
+    expect(refusals).toEqual({});
+    expect(memoryFileState(named, options.scope, report())).toBe('not current');
+
+    const db = new DatabaseSync(options.storePath);
+    try {
+      db.prepare('UPDATE brain_observations SET narrative = ? WHERE id = ?').run('Not now', id);
+    } finally {
+      db.close();
+    }
+    await expect(shared.search('wombatmarker')).rejects.toMatchObject({
+      codeName: 'E_MEMORY_EXPORT_WITHHELD',
+    });
+    expect(refusals).toEqual({ 'not current': 1 });
+  } finally {
+    await shared.close();
+  }
+}, 120_000);
 
 // In this order: feedback counts for a linked memory only, and one that ended is not found.
 it.each<[string, () => Promise<unknown>]>([
