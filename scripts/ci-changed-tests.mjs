@@ -1,0 +1,91 @@
+#!/usr/bin/env node
+/**
+ * Pick the tests nearest to a change, for the `commit` mode of
+ * `.github/workflows/repeat-run.yml` (T16448).
+ *
+ * A draft pull request runs lint only, so a branch could join a group of
+ * branches with red tests. This picks the few that say most about it, to run on
+ * one machine: the changed test files, and the test files that import a changed
+ * module directly or name a changed file by its path. The full import graph
+ * (ci-affected-test-projects.mjs) reaches hundreds of files and needs a build.
+ *
+ *   node scripts/ci-changed-tests.mjs <base-ref> <head-ref>
+ *
+ * Runs in a checkout of the head. Writes `args=<test files>` to
+ * `$GITHUB_OUTPUT`, empty when no test is near the change, and fails when git
+ * cannot read the change. Not seen: a change that a test reaches only through a
+ * barrel or a second module. The pull request's own CI covers those.
+ *
+ * @task T16448
+ */
+
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { testFileArgs } from './ci-affected-test-projects.mjs';
+
+/** A test file the root vitest config runs. */
+const TEST_FILE = /(?<!\.integration)\.(test|spec)\.(ts|tsx|mjs)$/;
+
+const MODULE = /\.(ts|tsx|mts|js|mjs|cjs)$/;
+
+/** A package's barrel: nearly every test imports one, so a changed one says nothing. */
+const BARREL = /^packages\/[^/]+\/src\/(index|internal|contracts)$/;
+
+const stem = (/** @type {string} */ file) => file.replace(MODULE, '').replace(/\/index$/, '');
+
+/**
+ * The module a quoted string in a test file names, without extension.
+ *
+ * @param {string} test - The test file.
+ * @param {string} name - The string: `../lock.js` or `@cleocode/core/sessions/lock`.
+ * @returns {string | null} Null when it names no module of this repository.
+ */
+function moduleOf(test, name) {
+  if (name.startsWith('.')) return stem(path.posix.join(path.posix.dirname(test), name));
+  const own = name.match(/^@cleocode\/([\w-]+)\/(.+)$/);
+  return own ? stem(`packages/${own[1]}/src/${own[2]}`) : null;
+}
+
+/**
+ * The test files nearest to a change.
+ *
+ * @param {readonly string[]} tracked - Every tracked repo-relative path.
+ * @param {readonly string[]} changed - The changed paths, deleted ones included.
+ * @param {(file: string) => string} read - A tracked file's text.
+ * @returns {string[]} Sorted.
+ */
+export function changedTests(tracked, changed, read) {
+  const isChanged = new Set(changed);
+  const modules = new Set(
+    changed.filter((f) => MODULE.test(f) && !BARREL.test(f.replace(MODULE, ''))).map(stem),
+  );
+  const near = (/** @type {string} */ test) => {
+    const names = [...read(test).matchAll(/['"`]([^'"`\s]+)['"`]/g)].map((m) => m[1]);
+    return names.some((n) => isChanged.has(n) || modules.has(moduleOf(test, n) ?? ''));
+  };
+  return tracked.filter((f) => TEST_FILE.test(f) && (isChanged.has(f) || near(f))).sort();
+}
+
+function main() {
+  const [base, head] = process.argv.slice(2);
+  const git = (/** @type {string[]} */ ...args) =>
+    execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+      .split('\n')
+      .filter(Boolean);
+  const files = changedTests(
+    git('ls-files'),
+    git('diff', '--name-only', '--no-renames', `${base}...${head}`),
+    (f) => readFileSync(f, 'utf8'),
+  );
+  console.log(
+    files.length === 0
+      ? '::notice::No test file is near this change; nothing ran.'
+      : `${files.length} test files near the change:\n${files.join('\n')}`,
+  );
+  if (process.env.GITHUB_OUTPUT)
+    appendFileSync(process.env.GITHUB_OUTPUT, `args=${testFileArgs(files)}\n`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

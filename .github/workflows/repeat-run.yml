@@ -11,6 +11,12 @@
 #
 # Dispatch: gh workflow run repeat-run.yml --ref <branch> -f test=<repo-relative test file> -f runs=50
 #
+# Or, before a branch joins a group of branches (T16448): run the tests nearest
+# to one commit once, on one Linux machine. A draft pull request runs lint only.
+#   gh workflow run repeat-run.yml --ref <branch with this file> -f commit=<branch or sha> [-f base=<branch or sha>]
+# `commit` needs no pull request. This mode is no ci-run evidence: its title
+# differs, and it uploads no report.
+#
 # Inputs never reach a shell: they pass through `env:` to
 # scripts/ci-repeat-run.mjs, which validates them before running anything and
 # spawns vitest without a shell. A branch dispatch proves a fix before merge;
@@ -18,7 +24,7 @@
 # out of ci.yml's live main group.
 name: Repeat Run
 
-run-name: repeat-run ${{ inputs.test }} x${{ inputs.runs }}
+run-name: ${{ inputs.commit && format('changed-tests {0} against {1}', inputs.commit, inputs.base) || format('repeat-run {0} x{1}', inputs.test, inputs.runs) }}
 
 on:
   workflow_dispatch:
@@ -26,7 +32,7 @@ on:
       test:
         description: 'Repo-relative test file, e.g. packages/core/src/x/__tests__/y.test.ts'
         type: string
-        required: true
+        required: false
       runs:
         description: 'How many consecutive runs (1-200)'
         type: string
@@ -36,18 +42,27 @@ on:
         description: 'Optional test name pattern for branch verification (main repeats the full file)'
         type: string
         required: false
+      commit:
+        description: 'Instead of test: a branch or commit whose changed and nearest tests run once'
+        type: string
+        required: false
+      base:
+        description: 'With commit: the branch or commit it is compared with'
+        type: string
+        required: false
+        default: 'main'
 
 permissions:
   contents: read
 
 concurrency:
-  group: repeat-run-${{ github.sha }}-${{ inputs.test }}
+  group: repeat-run-${{ github.sha }}-${{ inputs.commit || inputs.test }}
   cancel-in-progress: false
 
 jobs:
   repeat:
     name: Repeat test file
-    if: startsWith(github.ref, 'refs/heads/')
+    if: startsWith(github.ref, 'refs/heads/') && inputs.commit == ''
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -83,3 +98,45 @@ jobs:
           path: ${{ runner.temp }}/repeat-run/repeat-report.json
           if-no-files-found: ignore
           retention-days: 90
+
+  changed-tests:
+    name: Changed and nearest tests
+    if: inputs.commit != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+      # The selection of the dispatched branch: the tested commit may not have it.
+      - uses: actions/checkout@v4
+        with:
+          path: .selection
+          sparse-checkout: scripts
+      - name: Select the tests
+        id: select
+        env:
+          BASE: ${{ inputs.base }}
+        run: |
+          mv .selection "$RUNNER_TEMP/selection"
+          git fetch --quiet origin "$BASE"
+          node "$RUNNER_TEMP/selection/scripts/ci-changed-tests.mjs" FETCH_HEAD HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm run build
+      - uses: ./.github/actions/install-ripgrep
+      - run: pnpm --filter @cleocode/studio exec svelte-kit sync
+      - name: Run the tests
+        if: steps.select.outputs.args != ''
+        env:
+          TESTS: ${{ steps.select.outputs.args }}
+        # shellcheck disable=SC2086 # word splitting is intended: a list of test files
+        run: pnpm exec vitest run $TESTS

@@ -33,7 +33,7 @@ describe('repeat-run.yml structure (T14149)', () => {
   it('runs only on branches, under a bounded timeout, and only on workflow_dispatch', () => {
     const d = doc();
     expect(Object.keys(d.on)).toEqual(['workflow_dispatch']);
-    expect(d.jobs.repeat.if).toBe("startsWith(github.ref, 'refs/heads/')");
+    expect(d.jobs.repeat.if).toBe("startsWith(github.ref, 'refs/heads/') && inputs.commit == ''");
     expect(d.jobs.repeat['timeout-minutes']).toBeLessThanOrEqual(90);
     expect(d.permissions).toEqual({ contents: 'read' });
   });
@@ -43,9 +43,9 @@ describe('repeat-run.yml structure (T14149)', () => {
   });
 
   it('names the test and count in the run title, which cleo cross-checks with the report', () => {
-    // Regex, not a literal: `${{ … }}` in a plain string trips biome's noTemplateCurlyInString.
+    // A run of the changed tests has another title, so it never reads as a repeat (T16448).
     expect(doc()['run-name']).toMatch(
-      /^repeat-run \$\{\{ inputs\.test \}\} x\$\{\{ inputs\.runs \}\}$/,
+      /^\$\{\{ inputs\.commit && format\('changed-tests .*\) \|\| format\('repeat-run \{0\} x\{1\}', inputs\.test, inputs\.runs\) \}\}$/,
     );
   });
 });
