@@ -9,10 +9,12 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Task } from '@cleocode/contracts';
+import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { worktreeScope } from '../../project-scope.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { createSession } from '../../store/session-store.js';
 import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
 import { SYNC_CATALOG } from '../../store/sync/merge/sync-catalog.generated.js';
 import { classifyTable } from '../../store/table-classification.js';
@@ -126,6 +128,36 @@ describe('saveState', () => {
     expect(await listSavedStates(root)).toHaveLength(2);
   });
 
+  it('finds the state of a named agent again in its next session', async () => {
+    const start = async (id: string, names: object) =>
+      createSession(
+        {
+          id,
+          name: id,
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: AT,
+          ...names,
+        } as Session,
+        root,
+      );
+    await start('ses_1', { agentIdentifier: 'x', agentHandle: 'handle' });
+    await start('ses_2', { agentIdentifier: 'x' });
+    await start('ses_3', { agentHandle: 'handle' });
+    await start('ses_4', {});
+    const save = (sessionId: string, text: string, agent?: string) =>
+      saveState({ project: root, sessionId, text, agent });
+    const first = await save('ses_1', 'before the restart');
+    expect(first.agent).toBe('x');
+    expect(await save('ses_2', 'after it')).toMatchObject({ agent: 'x', replaced: first.id });
+    expect((await save('ses_3', 'by handle')).agent).toBe('handle');
+    expect((await save('ses_4', 'no name')).agent).toBe('ses_4');
+    vi.stubEnv('CLEO_AGENT_ID', 'helper');
+    expect((await save('ses_1', 'by env')).agent).toBe('helper');
+    expect((await save('ses_1', 'by option', 'given')).agent).toBe('given');
+  });
+
   it('puts each part into its own project and keeps what cannot go there', async () => {
     const saved = await saveState({
       project: root,
@@ -158,6 +190,30 @@ describe('saveState', () => {
       parts: [{ project: other, text: 'for two' }],
     });
     expect(saved.parts?.[0]).toMatchObject({ text: 'for two', error: expect.any(String) });
+    expect(await listSavedStates(root)).toHaveLength(1);
+  });
+
+  it('refuses a project other than the one the environment is bound to', async () => {
+    const inside = join(root, 'packages', 'core');
+    await mkdir(inside, { recursive: true });
+    const save = (project: string) => saveState({ project, agent: 'a', text: project });
+    expect(await save(inside)).toMatchObject({ project: 'one' });
+    for (const [key, value] of [
+      ['CLEO_ROOT', other],
+      ['CLEO_PROJECT_ROOT', other],
+      ['CLEO_DIR', join(other, '.cleo')],
+    ] as const) {
+      vi.stubEnv(key, value);
+      await expect(save(root)).rejects.toThrow('bound to the store');
+      await expect(listSavedStates(inside)).rejects.toThrow('bound to the store');
+      expect(await save(other)).toMatchObject({ project: 'two' });
+      vi.stubEnv(key, undefined);
+    }
+    const scope = { worktreeRoot: other, projectHash: 'two' };
+    await expect(worktreeScope.run(scope, () => save(root))).rejects.toThrow('bound to the store');
+    // A pin to the project itself changes nothing.
+    vi.stubEnv('CLEO_ROOT', root);
+    expect(await save(inside)).toMatchObject({ project: 'one', changed: false });
     expect(await listSavedStates(root)).toHaveLength(1);
   });
 
@@ -227,6 +283,33 @@ describe('saveState', () => {
     expect(saved.masked).toBe(true);
     expect(saved.notes).toEqual(['A credential in the text was masked.']);
     expect((await readSavedState(root, saved.id))?.text).toBe('token [REDACTED] in .env');
+  });
+
+  it('masks keys and written passwords in the text and in every part, and says where', async () => {
+    const block = (end: string) => `-----${end} RSA PRIVATE KEY-----`;
+    const key = [block('BEGIN'), 'MIIabcdefghijklmnop+/==', block('END')].join('\n');
+    const aws = `AKIA${'A1'.repeat(8)}`;
+    const saved = await saveState({
+      project: root,
+      agent: 'a',
+      text: 'nothing secret',
+      parts: [
+        { project: other, text: `key:\n${key}\nthen ${aws}` },
+        { project: join(base, 'gone'), text: 'password: hunter2, then go on' },
+        { project: other, text: 'nothing secret either' },
+      ],
+    });
+    const [there, kept, clean] = saved.parts ?? [];
+    expect(saved.masked).toBe(true);
+    expect(saved.notes.slice(0, 2)).toEqual([
+      `A credential in the part for ${other} was masked.`,
+      `A credential in the part for ${join(base, 'gone')} was masked.`,
+    ]);
+    expect((await readSavedState(other, there?.id ?? ''))?.text).toBe(
+      'key:\n[REDACTED]\nthen [REDACTED]',
+    );
+    expect(kept?.text).toBe('password: [REDACTED] then go on');
+    expect(clean?.masked).toBeUndefined();
   });
 
   it('refuses an empty text and a directory without a project', async () => {
