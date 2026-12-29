@@ -128,7 +128,8 @@ export function main(dryRun, run = exec) {
 
   const unreleased = run('git', [
     ...['rev-list', '--first-parent', `--max-count=${MAX_CANDIDATES}`],
-    ...['origin/main', '--not', '--tags=v[0-9]*'],
+    // A candidate (T16253) is no release: its commit still gets a canary.
+    ...['origin/main', '--not', '--exclude=v*-rc.candidate.*', '--tags=v[0-9]*'],
   ])
     .split('\n')
     .filter(Boolean);
