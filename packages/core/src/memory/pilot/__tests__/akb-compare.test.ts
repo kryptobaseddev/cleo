@@ -594,6 +594,50 @@ describe('a damaged export', () => {
     expect(faultsOf(found.fetch)).toEqual({});
   }, 120_000);
 
+  it('names an older memory link as SQLite alone, and fails when AKB lost its row (T16478)', async () => {
+    const decision = id('brain_decisions:current');
+    const reached = `${id('brain_page_nodes:current')} ... task:T1`;
+    const isLink = ({ row, id: key }: MemoryAkbEntry): boolean =>
+      row.table === 'brain_memory_links' && key.includes(decision);
+    const storePath = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
+    for (const suffix of ['', '-wal']) {
+      const from = `${paths.project}${suffix}`;
+      if (existsSync(from)) copyFileSync(from, `${storePath}${suffix}`);
+    }
+    const db = new DatabaseSync(storePath);
+    try {
+      db.exec(
+        `INSERT INTO tasks_tasks (id, title, status, priority, type, created_at, updated_at)
+           VALUES ('T1', 'Synthetic task', 'pending', 'medium', 'task', '2026-03-01', '2026-03-01')`,
+      );
+      db.prepare(
+        `INSERT INTO brain_memory_links (memory_type, memory_id, task_id, link_type, created_at)
+           VALUES ('decision', ?, 'T1', 'produced_by', '2026-03-01 00:00:00')`,
+      ).run(decision);
+    } finally {
+      db.close();
+    }
+    const kept = paths.project;
+    paths.project = storePath;
+    try {
+      const file = join(home, 'akb-pilot', 'old-link.akb');
+      const scope = scopeOf('project');
+      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: DEVICE });
+      const whole = await compare('project', file);
+      expect(whole).toMatchObject({ ok: true, proof: { ok: true } });
+      expect(Object.values(whole.trace).flatMap((tally) => tally.staysInSqlite)).toContain(reached);
+
+      const lost = await compareWith((entries) => {
+        expect(entries.some(isLink)).toBe(true);
+        return entries.filter((entry) => !isLink(entry));
+      });
+      expect(lost.proof).toMatchObject({ ok: false });
+      expect(JSON.stringify(lost.proof)).toContain('brain_memory_links');
+    } finally {
+      paths.project = kept;
+    }
+  }, 120_000);
+
   it('fails for a reversed link, which only neighbours can see', async () => {
     const [last, second] = ['last', 'second'].map((name) =>
       id(`brain_page_nodes:observation-superseded-${name}`),

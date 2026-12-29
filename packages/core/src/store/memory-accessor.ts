@@ -274,13 +274,19 @@ export function writeMemoryLinkEdge(
  * are not stored. Graph readers add them to the stored tables; nothing is
  * written.
  *
+ * @param follow - False gives the same two CTEs without a row, and reads no table.
  * @returns SQL for a `WITH` list, with no bind parameters.
  * @example
  * ```ts
  * db.prepare(`WITH ${edgelessLinksSql()} SELECT * FROM link_edges WHERE from_id = ?`);
  * ```
  */
-export function edgelessLinksSql(): string {
+export function edgelessLinksSql(follow = true): string {
+  if (!follow) {
+    return `link_edges(from_id, to_id, edge_type, weight) AS (SELECT NULL, NULL, NULL, NULL WHERE 0),
+    link_nodes(id, node_type, label, quality_score, content_hash, last_activity_at, metadata_json,
+      created_at, updated_at) AS (SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 0)`;
+  }
   const selects = LINKABLE_MEMORY.map((memory) =>
     linkGraphSelects(
       memory,

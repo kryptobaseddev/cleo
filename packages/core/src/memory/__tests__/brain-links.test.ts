@@ -8,7 +8,7 @@
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let tempDir: string;
 let cleoDir: string;
@@ -441,6 +441,31 @@ describe('Brain Memory Links', () => {
         db.exec('PRAGMA query_only = 0');
       }
       expect(stored()).toEqual(before);
+
+      // Every step of a trace searches an index, none scans the links per path.
+      let asked = '';
+      const prepare = vi.spyOn(db, 'prepare').mockImplementation((text) => {
+        asked = text;
+        prepare.mockRestore();
+        return db.prepare(text);
+      });
+      await traceBrainGraph(tempDir, 'task:T1000', 3, db);
+      const steps = db
+        .prepare(`EXPLAIN QUERY PLAN ${asked}`)
+        .all('task:T1000', 3)
+        .map((row) =>
+          /^SEARCH ([el]) USING (?:COVERING )?INDEX \w+ \((.*)\)$/.exec(String(row['detail'])),
+        )
+        .filter((found) => found && /from_id|to_id|memory_id|task_id/.test(found[2] ?? ''))
+        .map((found) => found?.slice(1).join(' '));
+      expect(steps).toEqual(
+        expect.arrayContaining([
+          'e from_id=?',
+          'e to_id=?',
+          'l memory_type=? AND memory_id=?',
+          'l task_id=?',
+        ]),
+      );
 
       // A link with a stored edge is shown once, beside one without.
       await linkMemoryToTask(tempDir, 'decision', 'D001', 'T1000', 'informed_by');

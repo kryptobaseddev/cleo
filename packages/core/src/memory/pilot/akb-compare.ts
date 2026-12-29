@@ -11,7 +11,9 @@
  * plan and reported apart, and a global search is compared on those two types.
  *
  * The graph is asked twice in SQLite: as it is, and without what the plan holds
- * back or leaves behind. The second answer is what AKB must give. What only the
+ * back or leaves behind, and without memory links that have no edge: AKB holds
+ * their rows, which the proof checks, and follows edges only. The second answer
+ * is what AKB must give. What only the
  * first one has stays in SQLite.
  *
  * First the proof of the whole export runs on that snapshot, for the rows that no
@@ -142,8 +144,11 @@ function plannedRows(plan: MemoryAkbPlan) {
   return { memories, kindOf };
 }
 
-/** The graph as the product reads it from an open store. */
-function sqliteGraph(db: DatabaseSync, root: string): Graph {
+/**
+ * The graph as the product reads it from an open store. `followLinks` adds the
+ * memory links that have no edge, which only the product's trace shows.
+ */
+function sqliteGraph(db: DatabaseSync, root: string, followLinks: boolean): Graph {
   const accessor = new BrainDataAccessor(loadNodeSqliteDrizzle()({ client: db }));
   return {
     // The accessor returns nodes without their edges, so it is asked for one type at a time.
@@ -158,7 +163,7 @@ function sqliteGraph(db: DatabaseSync, root: string): Graph {
     },
     // Nodes of one depth and quality have no order among them.
     async trace(asked) {
-      const nodes = await traceBrainGraph(root, asked, DEPTH, db);
+      const nodes = await traceBrainGraph(root, asked, DEPTH, db, followLinks);
       return new Map(
         nodes.map(({ id, depth, qualityScore }) => [
           `${asked} ... ${id}`,
@@ -563,10 +568,11 @@ export async function compareMemoryAkb({
         for (const name of asked.trace) answers.trace.push(await graph.trace(name));
         return answers;
       };
-      const sqlite = sqliteGraph(db, root);
-      const whole = await timed(timing.graph, 'sqlite', () => askAll(sqlite));
+      const product = sqliteGraph(db, root, scope.scope === 'project');
+      const whole = await timed(timing.graph, 'sqlite', () => askAll(product));
       hideWhatStays(db, plan);
-      const wanted = await askAll(sqlite);
+      // A link without an edge stays in SQLite's trace. The proof checks that AKB has its row.
+      const wanted = await askAll(sqliteGraph(db, root, false));
       const akb = await timed(timing.graph, 'akb', async () =>
         askAll(await akbGraph(reader, everything, held)),
       );

@@ -53,7 +53,7 @@ export interface MemoryAnswerTally {
   readonly changed: readonly string[];
   /** Both answer with it, at another place. */
   readonly misplaced: readonly string[];
-  /** Held back, or reached only over what was held back. This is no fault. */
+  /** Held back, or reached only over what was held back or a memory link without an edge. This is no fault. */
   readonly staysInSqlite: readonly string[];
 }
 

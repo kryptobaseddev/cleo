@@ -165,6 +165,8 @@ function foundNodesSql(extra: string): string {
  * @param nodeId      - Starting node ID (format: '<type>:<source-id>')
  * @param maxDepth    - Maximum traversal depth (default 3)
  * @param snapshot    - Read this open store instead of the project's
+ * @param followLinks - Also follow memory links that have no edge; false for the
+ *   global store, which holds no tasks (T16478)
  * @returns Array of nodes annotated with their discovery depth
  *
  * @example
@@ -178,35 +180,46 @@ export async function traceBrainGraph(
   nodeId: string,
   maxDepth = 3,
   snapshot?: DatabaseSync,
+  followLinks = true,
 ): Promise<TraceNode[]> {
   if (!snapshot) await getBrainDb(projectRoot);
   const nativeDb = snapshot ?? getBrainNativeDb(projectRoot);
 
   if (!nativeDb) return [];
 
-  const step = (edges: 'brain_page_edges' | 'link_edges') => `
-      SELECT
-        CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END AS next_id,
-        c.depth + 1,
-        c.path || '|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END
-      FROM ${edges} e
-      JOIN connected c ON (e.from_id = c.id OR e.to_id = c.id)
-      WHERE c.depth < ?2
-        AND ${liveEdgeSql('e')}
-        AND ('|' || c.path || '|') NOT LIKE (
-          '%|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END || '|%'
-        )`;
+  // One step per table and direction, each an equality that an index of the
+  // stored table answers. `link_edges` has no index, so its steps go over the
+  // links themselves and look the pair up in it.
+  const steps = [
+    ['e.to_id', `brain_page_edges e ON e.from_id = c.id AND ${liveEdgeSql('e')}`],
+    ['e.from_id', `brain_page_edges e ON e.to_id = c.id AND ${liveEdgeSql('e')}`],
+    [
+      "'task:' || l.task_id",
+      `main.brain_memory_links l ON l.memory_type = substr(c.id, 1, instr(c.id, ':') - 1)
+        AND l.memory_id = substr(c.id, instr(c.id, ':') + 1)
+        AND (c.id, 'task:' || l.task_id) IN (SELECT from_id, to_id FROM link_edges)`,
+    ],
+    [
+      "l.memory_type || ':' || l.memory_id",
+      `main.brain_memory_links l ON c.id LIKE 'task:%' AND l.task_id = substr(c.id, 6)
+        AND (l.memory_type || ':' || l.memory_id, c.id) IN (SELECT from_id, to_id FROM link_edges)`,
+    ],
+  ].map(
+    ([next, hop]) => `UNION ALL
+      SELECT ${next}, c.depth + 1, c.path || '|' || ${next}
+      FROM connected c CROSS JOIN ${hop}
+      WHERE c.depth < ?2 AND ('|' || c.path || '|') NOT LIKE ('%|' || ${next} || '|%')`,
+  );
 
   // Recursive CTE — bidirectional BFS with cycle detection via path string.
   // The path is '|'-delimited node IDs. We check membership with a LIKE guard.
   const rows = typedAll<RawNode & { depth: number }>(
     nativeDb.prepare(
       `
-    WITH RECURSIVE ${edgelessLinksSql()},
+    WITH RECURSIVE ${edgelessLinksSql(followLinks)},
     connected(id, depth, path) AS (
       SELECT ?1, 0, ?1
-      UNION ALL ${step('brain_page_edges')}
-      UNION ALL ${step('link_edges')}
+      ${steps.join('\n      ')}
     ),
     found AS MATERIALIZED (SELECT id, MIN(depth) AS depth FROM connected GROUP BY id)
     ${foundNodesSql('f.depth')}
