@@ -32,6 +32,7 @@
  */
 
 import { defineGatewaySubsystem, type GatewayScope } from './daemon-subsystem.js';
+import type { HttpServerOptions } from './http/listen.js';
 import type { GatewayHandler } from './index.js';
 
 /** Default loopback host for the HTTP gateway — local-process-facing only. */
@@ -44,6 +45,7 @@ const DEFAULT_HOST = '127.0.0.1';
  * coordinates so the runtime stays free of `@cleocode/paths`/`@cleocode/cleo`.
  */
 export interface ServeGatewayOptions {
+  projectEvents?: HttpServerOptions['projectEvents'];
   /** The transport-neutral gateway handler every hosted transport routes through. */
   handler: GatewayHandler;
   /** TCP port to bind. `0` selects an ephemeral port (readable from the handle). */
@@ -119,7 +121,12 @@ export async function serveGateway(opts: ServeGatewayOptions): Promise<ServeGate
   const subsystem = defineGatewaySubsystem({
     scope,
     handler: opts.handler,
-    http: { port: opts.port, host, studioStaticDir: opts.studioStaticDir },
+    http: {
+      port: opts.port,
+      host,
+      studioStaticDir: opts.studioStaticDir,
+      projectEvents: opts.projectEvents,
+    },
   });
 
   const context = await subsystem.start();

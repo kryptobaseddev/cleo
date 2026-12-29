@@ -29,9 +29,11 @@ import type {
   DispatchResponse,
   GatewayStreamEvent,
 } from '@cleocode/contracts/gateway';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GatewayHandler } from '../../index.js';
 import { parseHttpRoute, startHttpServer } from '../listen.js';
+import { createSseStream } from '../sse.js';
+import { tickStreamSource } from '../stream-sources.js';
 
 /** A fake gateway handler — unary streaming never routes through it, so it just records. */
 function fakeHandler(): GatewayHandler {
@@ -139,6 +141,94 @@ describe('T11921 in-process SSE round-trip (AC3+AC4)', () => {
   const closers: Array<() => Promise<void>> = [];
   afterEach(async () => {
     for (const close of closers.splice(0)) await close();
+  });
+
+  it('T15007 rejects other projects and never widens a numeric root', async () => {
+    const close = vi.fn();
+    const open = vi.fn(() => ({ changes: () => [], close }));
+    const server = await startHttpServer(fakeHandler(), {
+      port: 0,
+      projectEvents: { projectId: 'local', open },
+    });
+    closers.push(() => server.close());
+    for (const query of ['projectId=other', 'root=', 'root=T1&root=T2', 'projectPath=/elsewhere']) {
+      const res = await openSse(server.port, '/v1/tasks/subscribe?ticks=1&' + query);
+      res.destroy();
+      expect(res.statusCode).toBe(400);
+    }
+    expect(open).not.toHaveBeenCalled();
+    const live = await openSse(server.port, '/v1/tasks/subscribe?projectId=local&root=007');
+    live.destroy();
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(open).toHaveBeenCalledWith('tasks', '007');
+    const workers = await openSse(server.port, '/v1/orchestrate/events');
+    await server.close();
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+    workers.destroy();
+  });
+
+  it('T15007 stops a stalled reader with a reload notice and tears down on cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const close = vi.fn();
+      const open = () => ({ changes: () => [], close });
+      const stream = () =>
+        createSseStream((emitter) =>
+          tickStreamSource(emitter, {
+            domain: 'tasks',
+            operation: 'subscribe',
+            requestId: 'test',
+            params: {},
+            projectEvents: { projectId: null, open },
+          }),
+        );
+      await stream().cancel();
+      expect(close).toHaveBeenCalledOnce();
+      const slow = stream();
+      vi.advanceTimersByTime(90_000);
+      expect(close).toHaveBeenCalledTimes(2);
+      const frames = parseSseBody(await new Response(slow).text());
+      expect(frames).toHaveLength(33);
+      expect(frames.at(-2)?.data).toMatchObject({ seq: 31, data: { event: 'reload' } });
+      expect(frames.at(-1)?.data).toMatchObject({ seq: 32, kind: 'done' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('T15007 never reports a connected heartbeat or private data on an unavailable store', async () => {
+    const open = vi.fn(() => {
+      throw new Error('private path');
+    });
+    const server = await startHttpServer(fakeHandler(), {
+      port: 0,
+      projectEvents: { projectId: null, open },
+    });
+    closers.push(() => server.close());
+    const response = await fetch(`http://127.0.0.1:${server.port}/v1/tasks/subscribe`);
+    const text = await response.text();
+    expect(text).not.toMatch(/heartbeat|private/);
+    expect(parseSseBody(text)).toMatchObject([
+      { data: { kind: 'error', seq: 0, error: { code: 'E_STREAM_UNAVAILABLE' } } },
+    ]);
+  });
+
+  it('T15007 reports a missed batch and closes at the requested frame limit', async () => {
+    const close = vi.fn();
+    const changes = vi.fn(() => null);
+    const server = await startHttpServer(fakeHandler(), {
+      port: 0,
+      projectEvents: { projectId: null, open: () => ({ changes, close }) },
+    });
+    closers.push(() => server.close());
+    const response = await fetch(`http://127.0.0.1:${server.port}/v1/tasks/subscribe?ticks=2`);
+    expect(parseSseBody(await response.text()).map((r) => r.data)).toMatchObject([
+      { seq: 0, data: { event: 'heartbeat' } },
+      { seq: 1, data: { event: 'reload', message: 'Missed events, please reload' } },
+      { seq: 2, kind: 'done' },
+    ]);
+    expect(changes).toHaveBeenCalledWith(1);
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it('streams multiple data frames terminated by a done frame, then closes cleanly', async () => {

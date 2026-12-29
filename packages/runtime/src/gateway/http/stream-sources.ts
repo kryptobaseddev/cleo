@@ -30,7 +30,6 @@
  * @saga T10400
  */
 
-import type { GatewayStreamEvent } from '@cleocode/contracts/gateway';
 import type { SseEmitter } from './sse.js';
 
 /** Default interval (ms) between emitted stream frames — the keepalive cadence. */
@@ -39,6 +38,12 @@ const DEFAULT_TICK_INTERVAL_MS = 1000;
 /** Hard upper bound on emitted frames so an unbounded `ticks` cannot run forever. */
 const MAX_TICKS = 86_400;
 
+interface ChangeCursor {
+  /** Null means the batch exceeds the client's remaining capacity. */
+  changes(limit: number): Record<string, string>[] | null;
+  close(): void;
+}
+
 /**
  * The bind coordinates a {@link GatewayStreamSource} receives: the resolved
  * `(domain, operation)` of the streaming route, the already-validated request
@@ -46,6 +51,11 @@ const MAX_TICKS = 86_400;
  * request).
  */
 export interface StreamSourceContext {
+  /** Bound by the server. An absent origin keeps standalone heartbeat support. */
+  projectEvents?: {
+    readonly projectId: string | null;
+    open(domain: string, root: string | null): ChangeCursor;
+  };
   /** The canonical domain segment of the streaming route. */
   domain: string;
   /** The operation segment of the streaming route. */
@@ -93,144 +103,82 @@ function resolveTickBudget(raw: unknown): number {
   return Math.min(Math.floor(raw), MAX_TICKS);
 }
 
-/**
- * The default `orchestrate.events` source: a bounded tick/heartbeat producer.
- *
- * Emits a monotonic sequence of `data` {@link GatewayStreamEvent} frames at
- * {@link DEFAULT_TICK_INTERVAL_MS}, then a terminal `done` frame once the
- * `ticks` budget is exhausted; a client disconnect tears the timer down before
- * then. It carries no DB handle and no secret — each frame's payload is a public
- * heartbeat (`{ tick, ts }`) standing in for an agent/worker/board lifecycle
- * event until the daemon injects its real origin-tailing source.
- *
- * A first frame is emitted SYNCHRONOUSLY so a client (and the test) observes a
- * well-formed `data:` frame immediately, without waiting a full interval.
- *
- * @param emitter - The SSE emitter for this stream.
- * @param context - The resolved streaming-route context.
- * @returns A teardown that clears the tick timer.
- */
+const MAX_BUFFERED = 32;
+
+/** Poll the server's committed view between keepalives. Sequence counts data frames only. */
 export const tickStreamSource: GatewayStreamSource = (emitter, context) => {
-  const budget = resolveTickBudget(context.params.ticks);
+  const { domain, params, requestId, projectEvents } = context;
+  const board = domain === 'tasks';
+  const root = typeof params.root === 'string' ? params.root : null;
+  const budget = resolveTickBudget(params.ticks);
+  const scope = board ? { scope: 'tasks.board', root } : {};
   let seq = 0;
-
-  /** Emit one `data` frame; the emitter drops it after close (never throws). */
-  const emitData = (): void => {
-    const frame: GatewayStreamEvent = {
+  const send = (data: Record<string, unknown>) => {
+    emitter.sendStreamEvent({
       kind: 'data',
-      seq,
-      data: { tick: seq, ts: new Date().toISOString() },
-      requestId: context.requestId,
-    };
-    emitter.sendStreamEvent(frame);
-    seq += 1;
+      seq: seq++,
+      requestId,
+      data: { ...scope, ...data, ts: new Date().toISOString() },
+    });
   };
-
-  /** Emit the terminal `done` frame and close the stream. */
-  const emitDone = (): void => {
-    const frame: GatewayStreamEvent = {
+  const done = () => {
+    emitter.sendStreamEvent({
       kind: 'done',
       seq,
-      data: { ticks: seq, ts: new Date().toISOString() },
-      requestId: context.requestId,
-    };
-    emitter.sendStreamEvent(frame);
+      requestId,
+      data: {
+        ...scope,
+        ...(board ? { frames: seq } : { ticks: seq }),
+        ts: new Date().toISOString(),
+      },
+    });
     emitter.close();
   };
-
-  // Emit the first frame synchronously so a consumer sees a frame immediately.
-  if (budget <= 0) {
-    emitDone();
-    return undefined;
-  }
-  emitData();
-
-  const interval = setInterval(() => {
-    if (emitter.closed) {
-      clearInterval(interval);
-      return;
-    }
-    if (seq >= budget) {
-      clearInterval(interval);
-      emitDone();
-      return;
-    }
-    emitData();
-  }, DEFAULT_TICK_INTERVAL_MS);
-
-  // Teardown: stop the timer when the stream ends (disconnect, done, close).
-  return () => clearInterval(interval);
-};
-
-/**
- * The default `tasks.subscribe` source: a bounded board-event heartbeat producer
- * (T11785 · epic T11556).
- *
- * Emits `data` {@link GatewayStreamEvent} frames standing in for task/board
- * lifecycle events (`created`/`updated`/`deleted`) until the `ticks` budget is
- * exhausted, then a terminal `done` frame; a client disconnect tears the timer
- * down before then. Each frame carries the optional `root` scope (a saga/parent
- * task ID) so a consumer can correlate the stream to the board slice it
- * subscribed to. Like {@link tickStreamSource} it carries NO DB handle and NO
- * secret — it proves the SSE pipe end-to-end without reaching across the runtime
- * package boundary, and the daemon injects its real store-tailing source via
- * {@link registerStreamSource} at boot.
- *
- * @param emitter - The SSE emitter for this stream.
- * @param context - The resolved streaming-route context (carries `params.root`).
- * @returns A teardown that clears the heartbeat timer.
- */
-export const taskBoardStreamSource: GatewayStreamSource = (emitter, context) => {
-  const budget = resolveTickBudget(context.params.ticks);
-  const root = typeof context.params.root === 'string' ? context.params.root : null;
-  let seq = 0;
-
-  /** Emit one board-event `data` frame; dropped after close (never throws). */
-  const emitData = (): void => {
-    const frame: GatewayStreamEvent = {
-      kind: 'data',
+  const failed = () => {
+    emitter.sendStreamEvent({
+      kind: 'error',
       seq,
-      data: { scope: 'tasks.board', root, event: 'heartbeat', ts: new Date().toISOString() },
-      requestId: context.requestId,
-    };
-    emitter.sendStreamEvent(frame);
-    seq += 1;
-  };
-
-  /** Emit the terminal `done` frame and close the stream. */
-  const emitDone = (): void => {
-    const frame: GatewayStreamEvent = {
-      kind: 'done',
-      seq,
-      data: { scope: 'tasks.board', root, frames: seq, ts: new Date().toISOString() },
-      requestId: context.requestId,
-    };
-    emitter.sendStreamEvent(frame);
+      requestId,
+      error: { code: 'E_STREAM_UNAVAILABLE', message: 'Project stream unavailable, please reload' },
+    });
     emitter.close();
   };
-
-  if (budget <= 0) {
-    emitDone();
+  if (!budget) {
+    done();
     return undefined;
   }
-  // Emit the first frame synchronously so a consumer sees a frame immediately.
-  emitData();
-
-  const interval = setInterval(() => {
-    if (emitter.closed) {
-      clearInterval(interval);
-      return;
+  let cursor: ChangeCursor | undefined;
+  try {
+    // Capture the baseline before telling the client it's connected.
+    cursor = projectEvents?.open(domain, root);
+  } catch {
+    failed();
+    return undefined;
+  }
+  const heartbeat = () => send(board ? { event: 'heartbeat' } : { tick: seq });
+  heartbeat();
+  const timer = setInterval(() => {
+    if (emitter.closed) return;
+    const space = MAX_BUFFERED - (emitter.buffered ?? 0);
+    try {
+      const batch =
+        space <= 1 ? null : cursor ? cursor.changes(Math.min(budget - seq, space - 1)) : [];
+      if (batch === null) send({ event: 'reload', message: 'Missed events, please reload' });
+      else if (!batch.length) heartbeat();
+      else for (const change of batch) send(change);
+      if (seq >= budget || space <= 1) done();
+    } catch {
+      failed();
     }
-    if (seq >= budget) {
-      clearInterval(interval);
-      emitDone();
-      return;
-    }
-    emitData();
   }, DEFAULT_TICK_INTERVAL_MS);
-
-  return () => clearInterval(interval);
+  if (seq >= budget) done();
+  return () => {
+    clearInterval(timer);
+    cursor?.close();
+  };
 };
+
+export const taskBoardStreamSource: GatewayStreamSource = tickStreamSource;
 
 /**
  * The registry of streaming-operation sources, keyed by `<domain>.<operation>`.

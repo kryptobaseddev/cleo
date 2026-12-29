@@ -16,11 +16,7 @@
  * (`GET /v1/tasks/subscribe`, T11785). When `cleo daemon serve` is up this route
  * PROXIES that stream byte-for-byte (the daemon owns the real store-tailing
  * source). When the daemon is unreachable — Studio dev without a daemon — it
- * falls back to a Studio-local board-change detector that routes through the
- * `@cleocode/core` `listTasks` FACADE (CORE-first — NO raw SQL: the change
- * signal is `max(updatedAt)` + active count derived from the core projection,
- * the same surface `/api/tasks` GET reads), emitted as canonical
- * `GatewayStreamEvent` frames so the board stays live either way.
+ * falls back to the same read-only CORE change source in the selected project.
  *
  * Secrets never cross the wire: the proxy forwards only the public stream body,
  * and the local fallback emits only the public board-change signal.
@@ -31,156 +27,58 @@
  * @saga T11555
  */
 
-import type { GatewayStreamEvent } from '@cleocode/contracts/gateway';
-import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
-import { listTasks } from '@cleocode/core/tasks/list';
-import { createSseStream, encodeStreamEvent, SSE_HEADERS } from '@cleocode/runtime/gateway/http';
+import { createProjectEvents } from '@cleocode/core/store/project-events';
+import { createSseStream, resolveStreamSource, SSE_HEADERS } from '@cleocode/runtime/gateway/http';
+import { withStudioProjectScope } from '$lib/server/cleo-home.js';
 import { resolveGatewayBaseUrl } from '../_dispatch.js';
 import type { RequestHandler } from './$types';
 
-/** Poll cadence (ms) for the Studio-local board-change detector fallback. */
-const POLL_INTERVAL_MS = 2000;
-
-/** Connect timeout (ms) for the gateway proxy attempt before falling back. */
-const GATEWAY_CONNECT_TIMEOUT_MS = 1500;
-
-/**
- * Attempt to proxy the gateway `GET /v1/tasks/subscribe` SSE. Returns the
- * upstream `Response` (its `text/event-stream` body) on success, or `null` when
- * the daemon listener is unreachable (so the caller falls back to the local
- * board-change detector).
- *
- * @param baseUrl - The resolved gateway base URL.
- * @param root - Optional saga/parent scope forwarded as `?root=`.
- * @param signal - Abort signal tied to the client disconnect.
- * @returns The upstream SSE response, or `null` when unreachable.
- */
-async function tryProxyGatewayStream(
-  baseUrl: string,
-  root: string | null,
-  signal: AbortSignal,
-): Promise<Response | null> {
-  const qs = root ? `?root=${encodeURIComponent(root)}` : '';
-  const url = `${baseUrl}/v1/tasks/subscribe${qs}`;
-  // Bound the initial connect so an unreachable daemon falls back fast.
-  const connectCtl = new AbortController();
-  const timer = setTimeout(() => connectCtl.abort(), GATEWAY_CONNECT_TIMEOUT_MS);
-  // Tie the upstream request to BOTH the connect timeout and the client abort.
-  const onClientAbort = (): void => connectCtl.abort();
-  signal.addEventListener('abort', onClientAbort);
+/** Only proxy a known project. A listener serving another one refuses the request. */
+async function tryProxyGatewayStream(projectId: string, root: string | null, signal: AbortSignal) {
+  if (!projectId) return null;
+  const params = new URLSearchParams({ projectId });
+  if (root) params.set('root', root);
+  const connect = new AbortController();
+  const timeout = setTimeout(() => connect.abort(), 1500);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(`${resolveGatewayBaseUrl()}/v1/tasks/subscribe?${params}`, {
       headers: { accept: 'text/event-stream' },
-      signal: connectCtl.signal,
+      signal: AbortSignal.any([signal, connect.signal]),
     });
-    clearTimeout(timer);
-    signal.removeEventListener('abort', onClientAbort);
-    if (!res.ok || res.body === null) return null;
-    return res;
-  } catch {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', onClientAbort);
+    if (res.ok && res.headers.get('content-type')?.startsWith('text/event-stream')) return res.body;
+    await res.body?.cancel();
     return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
 export const GET: RequestHandler = async ({ locals, url, request }) => {
-  const ctx = locals.projectCtx;
+  const { projectId, projectPath } = locals.projectCtx;
   const root = url.searchParams.get('root');
-  const baseUrl = resolveGatewayBaseUrl();
-
-  // 1) Gateway-first — proxy the daemon's real store-tailing stream verbatim.
-  const upstream = await tryProxyGatewayStream(baseUrl, root, request.signal);
-  if (upstream?.body) {
-    return new Response(upstream.body, {
-      status: 200,
-      headers: {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      },
-    });
+  if (root !== null && (!root.trim() || url.searchParams.getAll('root').length !== 1)) {
+    return new Response('Invalid root', { status: 400 });
   }
-
-  // 2) Studio-local fallback — emit canonical GatewayStreamEvent frames from a
-  //    CORE-first board-change probe (listTasks facade, NO raw SQL) so the board
-  //    stays live without a running daemon.
-  const requestId = `studio-${Date.now().toString(36)}`;
-  const projectPath = ctx.projectPath;
-  const stream = createSseStream((emitter) => {
-    let seq = 0;
-    let lastUpdated = '';
-    let lastCount = -1;
-    /** Guards against overlapping ticks when a probe outlives its interval. */
-    let probing = false;
-
-    /** Emit one canonical board-event `data` frame (dropped after close). */
-    function emit(event: 'connected' | 'updated' | 'heartbeat'): void {
-      const frame: GatewayStreamEvent = {
-        kind: 'data',
-        seq,
-        data: { scope: 'tasks.board', root: root ?? null, event, ts: new Date().toISOString() },
-        requestId,
-      };
-      emitter.sendRaw(encodeStreamEvent(frame));
-      seq += 1;
-    }
-
-    /**
-     * Derive the board-change signal through the `@cleocode/core` facade: the
-     * latest `updatedAt` + the non-archived task count. CORE-first — the same
-     * projection `/api/tasks` GET reads, never raw SQL.
-     */
-    async function probe(): Promise<{ latest: string; count: number }> {
-      const accessor = await getTaskAccessor(projectPath);
-      const result = await listTasks({ excludeArchived: true, limit: 1000 }, projectPath, accessor);
-      let latest = '';
-      for (const t of result.tasks) {
-        const u = t.updatedAt ?? t.createdAt;
-        if (typeof u === 'string' && u > latest) latest = u;
-      }
-      return { latest, count: result.tasks.length };
-    }
-
-    // Initial connected frame so the store flips `connected` immediately.
-    emit('connected');
-
-    const interval = setInterval(() => {
-      if (emitter.closed) {
-        clearInterval(interval);
-        return;
-      }
-      if (probing) return;
-      probing = true;
-      void probe()
-        .then(({ latest, count }) => {
-          if (emitter.closed) return;
-          // First probe seeds the baseline (no spurious initial 'updated').
-          if (lastCount === -1) {
-            lastUpdated = latest;
-            lastCount = count;
-            emit('heartbeat');
-            return;
-          }
-          if (latest !== lastUpdated || count !== lastCount) {
-            lastUpdated = latest;
-            lastCount = count;
-            emit('updated');
-          } else {
-            emit('heartbeat');
-          }
-        })
-        .catch(() => {
-          // Transient read error — keep the stream alive; next tick retries.
-        })
-        .finally(() => {
-          probing = false;
-        });
-    }, POLL_INTERVAL_MS);
-
-    return () => clearInterval(interval);
-  }, request.signal);
-
-  return new Response(stream, { headers: { ...SSE_HEADERS } });
+  const upstream = await tryProxyGatewayStream(projectId, root, request.signal);
+  if (upstream) return new Response(upstream, { headers: SSE_HEADERS });
+  const source = resolveStreamSource('tasks', 'subscribe');
+  if (!source) return new Response('Subscription unavailable', { status: 503 });
+  const projectEvents = withStudioProjectScope(projectPath, () => createProjectEvents(projectPath));
+  if (projectEvents.projectId && projectEvents.projectId !== projectId) {
+    return new Response('Project mismatch', { status: 409 });
+  }
+  const stream = createSseStream(
+    (emitter) =>
+      source(emitter, {
+        domain: 'tasks',
+        operation: 'subscribe',
+        projectEvents,
+        params: { root },
+        requestId: crypto.randomUUID(),
+      }),
+    request.signal,
+  );
+  return new Response(stream, { headers: SSE_HEADERS });
 };

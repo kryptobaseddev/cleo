@@ -31,6 +31,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { DispatchResponse, Gateway, GatewayStreamEvent } from '@cleocode/contracts/gateway';
 import { getLogger } from '@cleocode/core';
@@ -65,6 +66,8 @@ const V1_PREFIX = 'v1';
  * `@cleocode/paths` dependency.
  */
 export interface HttpServerOptions {
+  /** Optional read-only change origin for this listener's project. */
+  projectEvents?: StreamSourceContext['projectEvents'];
   /**
    * TCP port to bind. `0` selects an ephemeral port (the bound port is then
    * readable from {@link HttpServerHandle.port}).
@@ -340,20 +343,28 @@ function writeHealth(res: ServerResponse): void {
 /**
  * Decode the query string of a streaming `GET` into a params object.
  *
- * Numeric-looking values (e.g. `?ticks=3`) are coerced to numbers so a declared
- * `number` param (`ticks`) arrives typed; everything else stays a string. This
- * mirrors how the unary path receives an already-decoded JSON body, but for the
- * GET-with-query-string streaming shape.
+ * Only ticks is numeric. Scope identifiers stay opaque and must be unambiguous.
  *
  * @param url - The raw request URL (path + query).
  * @returns The decoded params object (empty when there is no query string).
  */
-function parseStreamParams(url: string | undefined): Record<string, unknown> {
+function parseStreamParams(
+  url: string | undefined,
+  origin: HttpServerOptions['projectEvents'],
+): Record<string, unknown> | null {
   const parsed = new URL(url ?? '/', 'http://localhost');
-  const params: Record<string, unknown> = {};
+  const params: Record<string, unknown> = Object.create(null);
   for (const [key, value] of parsed.searchParams.entries()) {
-    const asNumber = Number(value);
-    params[key] = value !== '' && Number.isFinite(asNumber) ? asNumber : value;
+    if (
+      origin &&
+      (key in params ||
+        !value.trim() ||
+        !['projectId', 'root', 'ticks'].includes(key) ||
+        (key === 'projectId' && value !== origin.projectId))
+    )
+      return null;
+    params[key] =
+      key === 'ticks' && value !== '' && Number.isFinite(Number(value)) ? Number(value) : value;
   }
   return params;
 }
@@ -415,6 +426,8 @@ async function handleStreamRequest(
   domain: string,
   operation: string,
   log: ReturnType<typeof getLogger>,
+  projectEvents: HttpServerOptions['projectEvents'],
+  streams: Set<ServerResponse>,
 ): Promise<void> {
   const requestId = randomUUID();
   const source = resolveStreamSource(domain, operation);
@@ -424,15 +437,21 @@ async function handleStreamRequest(
     return;
   }
 
+  const params = parseStreamParams(req.url, projectEvents);
+  if (!params) {
+    writeEdgeError(res, 400, 'E_HTTP_BAD_REQUEST', 'Invalid stream parameters or project mismatch');
+    return;
+  }
   // Bridge client disconnect → abort so createSseStream tears the source down.
   const controller = new AbortController();
   const onClose = (): void => controller.abort();
-  req.once('close', onClose);
+  res.once('close', onClose);
 
   const context: StreamSourceContext = {
     domain,
     operation,
-    params: parseStreamParams(req.url),
+    params,
+    projectEvents,
     requestId,
   };
 
@@ -446,21 +465,23 @@ async function handleStreamRequest(
   // variance under `tsup --dts`. Reading the reader manually keeps the types
   // exact and gives us a single place to honor backpressure + abort.
   const reader = webStream.getReader();
+  streams.add(res);
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (res.writableEnded) break;
+      if (res.writableEnded || res.destroyed) break;
       // Honor backpressure: if the kernel buffer is full, wait for `drain`.
       if (!res.write(value)) {
-        await new Promise<void>((resolve) => res.once('drain', resolve));
+        await once(res, 'drain', { signal: controller.signal });
       }
     }
   } catch (err) {
-    log.warn({ err, domain, operation }, 'sse stream pipe failed');
+    if (!controller.signal.aborted) log.warn({ err, domain, operation }, 'sse stream pipe failed');
   } finally {
     reader.releaseLock();
-    req.removeListener('close', onClose);
+    streams.delete(res);
+    res.removeListener('close', onClose);
     if (!controller.signal.aborted) controller.abort();
     if (!res.writableEnded) res.end();
     log.debug({ domain, operation, requestId }, 'sse stream closed');
@@ -492,6 +513,8 @@ async function handleHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
   log: ReturnType<typeof getLogger>,
+  projectEvents: HttpServerOptions['projectEvents'],
+  streams: Set<ServerResponse>,
   studioOpts?: StudioStaticOptions,
 ): Promise<void> {
   // Studio static serving (T11979) — intercept /studio/* before the API gateway.
@@ -512,7 +535,7 @@ async function handleHttpRequest(
     return;
   }
   if (route.kind === 'stream') {
-    await handleStreamRequest(req, res, route.domain, route.operation, log);
+    await handleStreamRequest(req, res, route.domain, route.operation, log, projectEvents, streams);
     return;
   }
 
@@ -590,17 +613,20 @@ export function startHttpServer(
     log.info({ studioStaticDir: opts.studioStaticDir }, 'studio static serving enabled at /studio');
   }
 
+  const streams = new Set<ServerResponse>();
   const server = createServer((req, res) => {
-    handleHttpRequest(handler, req, res, log, studioOpts).catch((err: unknown) => {
-      // handleHttpRequest traps its own failures; this guards the wire path.
-      const message = err instanceof Error ? err.message : String(err);
-      log.warn({ err }, 'http request handling failed');
-      if (!res.headersSent) {
-        writeEdgeError(res, 500, 'E_HTTP_INTERNAL', message);
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
+    handleHttpRequest(handler, req, res, log, opts.projectEvents, streams, studioOpts).catch(
+      (err: unknown) => {
+        // handleHttpRequest traps its own failures; this guards the wire path.
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn({ err }, 'http request handling failed');
+        if (!res.headersSent) {
+          writeEdgeError(res, 500, 'E_HTTP_INTERNAL', message);
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      },
+    );
   });
 
   // Attach the WS terminal/PTY endpoint (T11922) to the SAME server's `'upgrade'`
@@ -631,6 +657,7 @@ export function startHttpServer(
           // BEFORE closing the HTTP server, so a hung terminal cannot block
           // shutdown (deterministic teardown — AC3).
           wsPty?.close();
+          for (const stream of streams) stream.destroy();
           return new Promise<void>((res) => {
             server.close(() => res());
             // Drop keep-alive connections so close() resolves promptly.
