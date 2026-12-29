@@ -257,6 +257,8 @@ export interface ComposeSpawnPayloadOptions {
   workerMailbox?: string;
   /** Persistent role the agent was started as (T16374). Passed through to {@link buildSpawnPrompt}. */
   persistentRole?: string;
+  /** CLEO records this worker (T16372). Passed through to {@link buildSpawnPrompt}. */
+  workerRecorded?: boolean;
   /**
    * Glob patterns excluded from the worktree via spawn-clone-exclude filter
    * (T9226). Passed through verbatim to {@link buildSpawnPrompt}.
@@ -927,6 +929,7 @@ export async function composeSpawnPayload(
     explicitLeadMailbox: options.explicitLeadMailbox,
     ...(options.workerMailbox ? { workerMailbox: options.workerMailbox } : {}),
     ...(options.persistentRole ? { persistentRole: options.persistentRole } : {}),
+    ...(options.workerRecorded ? { workerRecorded: true } : {}),
     ...(leadWorkerV1 ? { leadWorkerV1 } : {}),
     dashboardSummary,
     retrievalBundle,

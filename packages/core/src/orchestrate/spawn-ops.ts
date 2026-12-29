@@ -746,6 +746,8 @@ export async function composeSpawnForTask(
     workerMailbox?: string;
     /** Persistent role the agent is started as (T16374). */
     persistentRole?: string;
+    /** CLEO records this worker, so its prompt asks for no report by mail (T16372). */
+    workerRecorded?: boolean;
     /**
      * Glob patterns excluded from the worktree (T9226). When set, a
      * `## Worktree Scope` section is injected into the spawn prompt.
@@ -826,6 +828,7 @@ async function composeTaskPrompt(
         ? { workerMailbox: options.workerMailbox }
         : {}),
       ...(options.persistentRole ? { persistentRole: options.persistentRole } : {}),
+      ...(options.workerRecorded ? { workerRecorded: true } : {}),
       spawnCloneExclude: options.spawnCloneExclude,
       ...(options.localOnly ? { localOnly: options.localOnly } : {}),
       // T10430 — pass the atomicity waiver into the composer. When set to
@@ -1263,7 +1266,7 @@ export async function orchestrateSpawnExecute(
         ...(workerMailbox ? { workerMailbox } : {}),
         ...(opts.role ? { persistentRole: opts.role } : {}),
         // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
-        ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
+        ...(opts.lead !== undefined ? { role: 'lead' as const } : { workerRecorded: true }),
       },
       verifiedLead,
     );
@@ -1496,6 +1499,7 @@ export async function orchestrateSpawnExecute(
         ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
         ...(workerMailbox ? { workerMailbox } : {}),
         ...(opts.role ? { persistentRole: opts.role } : {}),
+        workerRecorded: true,
       });
     } else if (isolationResolution.kind === 'refused') {
       const wtErr = isolationResolution.error;

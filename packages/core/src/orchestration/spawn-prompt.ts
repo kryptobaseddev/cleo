@@ -361,6 +361,8 @@ export interface BuildSpawnPromptInput {
   workerMailbox?: string;
   /** Persistent role the agent was started as, named in its claim (T16374). */
   persistentRole?: string;
+  /** CLEO records this worker and passes its stored result to the lead, so the prompt asks for no report by mail (T16372). */
+  workerRecorded?: boolean;
   /**
    * Whether `orchestrate.leadWorker.v1` is on. With it on and a
    * {@link leadMailbox} known, a tier-0 prompt (which has no Agent
@@ -1744,6 +1746,7 @@ function buildDashboardContextBlock(summary: string): string {
  * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
  * @param workerMailbox - Mailbox this agent claims, when spawn named one (T16360).
  * @param persistentRole - Role it was started as, when it is a persistent one (T16374).
+ * @param workerRecorded - CLEO passes its stored result to the lead (T16372).
  * @returns Markdown section ready to concatenate into the spawn prompt.
  * @task T13943
  */
@@ -1752,12 +1755,13 @@ function buildAgentCoordinationBlock(
   leadMailbox?: string,
   workerMailbox?: string,
   persistentRole?: string,
+  workerRecorded?: boolean,
 ): string {
   const identity = workerMailbox
     ? `1. ${buildClaimMailboxLine(workerMailbox, persistentRole)} Claude Code Agent-tool subagents share their parent session's identity.`
     : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
-    ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
+    ? `Your lead's mailbox: \`${leadMailbox}\`.${workerRecorded ? '' : ' Native workers send reports and completion messages there.'}`
     : `No lead mailbox was given at spawn. Check \`cleo show ${taskId} --recent-notes 3 --field /data/task/notePage\` for the address. If it is missing, report the gap in your return.`;
   return [
     '## Agent Coordination (AgentMBX)',
@@ -1792,11 +1796,18 @@ function buildClaimMailboxLine(workerMailbox: string, role = 'worker'): string {
  *
  * @param taskId - Task the worker reports on.
  * @param leadMailbox - AgentMBX mailbox of the spawning lead.
+ * @param workerRecorded - CLEO passes its stored result to the lead (T16372).
  * @returns A single Markdown line.
  * @task T14429
  */
-function buildTier0LeadReportLine(taskId: string, leadMailbox: string): string {
-  return `Native workers: **Report to your lead:** \`mbx_send\` to \`${leadMailbox}\` (without the MCP server: \`agentmbx send --as <you> --to ${leadMailbox} --subject "${taskId}" -m "<report>"\`) a report of at most 100 words: conclusion, blocker, proof. ${ORCA_REPORT_TRANSPORT} ${buildWorkMessageLine(taskId, leadMailbox)}`;
+function buildTier0LeadReportLine(
+  taskId: string,
+  leadMailbox: string,
+  workerRecorded?: boolean,
+): string {
+  const rest = `${ORCA_REPORT_TRANSPORT} ${buildWorkMessageLine(taskId, leadMailbox)}`;
+  if (workerRecorded) return `Your lead's mailbox: \`${leadMailbox}\`. ${rest}`;
+  return `Native workers: **Report to your lead:** \`mbx_send\` to \`${leadMailbox}\` (without the MCP server: \`agentmbx send --as <you> --to ${leadMailbox} --subject "${taskId}" -m "<report>"\`) a report of at most 100 words: conclusion, blocker, proof. ${rest}`;
 }
 
 /**
@@ -2032,11 +2043,14 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
         input.leadMailbox,
         input.workerMailbox,
         input.persistentRole,
+        input.workerRecorded,
       ),
     );
   } else if ((input.leadWorkerV1 || input.explicitLeadMailbox) && input.leadMailbox) {
     // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.
-    authoredSections.push(buildTier0LeadReportLine(taskId, input.leadMailbox));
+    authoredSections.push(
+      buildTier0LeadReportLine(taskId, input.leadMailbox, input.workerRecorded),
+    );
   } else {
     authoredSections.push(buildWorkMessageLine(taskId));
   }

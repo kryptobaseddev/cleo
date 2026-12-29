@@ -156,6 +156,32 @@ describe('notice about a finished worker (T16372)', () => {
     expect(isWorkerNoticeOpen(record)).toBe(false);
   });
 
+  it('leaves a report that Orca relays to its own delivery', async () => {
+    await start();
+    await end();
+    const record = await stored();
+    expect(isWorkerNoticeOpen(record)).toBe(true);
+    const report: WorkerRecord['report'] = {
+      event: {
+        messageId: 'msg_report',
+        runtimeId: 'runtime_fixture',
+        runId: 'run_fixture',
+        orcaTaskId: 'task_fixture',
+        dispatchId: 'ctx_fixture',
+        senderHandle: 'worker_fixture',
+        outcome: 'succeeded',
+        body: 'done',
+        reportPath: '/tmp/report.txt',
+      },
+      manifestId: 'report-fixture',
+      manifestDigest: 'a'.repeat(64),
+      reportText: 'done',
+      reportDigest: 'b'.repeat(64),
+      ingestedAt: new Date().toISOString(),
+    };
+    expect(isWorkerNoticeOpen({ ...record, report })).toBe(false);
+  });
+
   it('sends nothing for a failed start or without a lead mailbox', async () => {
     const { box, client } = agentmbx();
     await abandonWorkerRecord(await start(), env.tempDir);

@@ -509,7 +509,8 @@ through AgentMBX, never through Orca's messages; without a mailbox or lead addre
 task note and part of the final report (T16351), so read the notes of such a worker.
 Tier-0 prompts stay minimal and have no such section; with
 `orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
-and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
+and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). A worker that
+`spawn-execute` starts is not asked to mail its report: CLEO passes the stored one on (T16372). The conduit messaging verbs, including the `conduit-*` sub-commands of
 orchestrate, were removed (T13955).
 
 `--lead-mbx` can name the held owner-designated project mailbox or an epic
