@@ -2621,8 +2621,8 @@ function hasStoredGoal(root: string): boolean {
 function goalRead(goal: NonNullable<ResumeSummary['goal']>) {
   if (goal.status === 'none') return {};
   if (!('runId' in goal)) return { goal };
-  const { line, read } = goal;
-  return { goal: { status: 'withheld' as const, ...(line && { line }), read } };
+  const { status, line, read } = goal;
+  return { goal: { status, ...(line && { line }), read } };
 }
 
 /** Only the saved action and blockers can name decisions outside a lead's roots. */

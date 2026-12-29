@@ -739,9 +739,9 @@ describe('the current goal on resume and briefing (T16589)', () => {
     });
   });
 
-  it('puts the goal the owner set last first, and counts the others', async () => {
+  it('puts the goal the owner set last first, and names the others', async () => {
     other({ status: 'budget_limited', createdAt: RUN.createdAt - 1, updatedAt: RUN.updatedAt + 9 });
-    const others = '1 other open goal: cleo goal status --open';
+    const others = '1 other open goal: lead-continuity; all: cleo goal status --open';
     expect(await lineOf()).toBe(
       `OWNER GOAL Ship A | ship-a | 1/2 | claude | cleo goal status | ${others}`,
     );
@@ -749,8 +749,33 @@ describe('the current goal on resume and briefing (T16589)', () => {
       ['ship-a', 'running'],
       ['lead-continuity', 'budget_limited'],
     ]);
-    other({ createdAt: RUN.createdAt + 1 });
+    other({ createdAt: RUN.createdAt + 1, bound: { ...RUN.bound, sessionID: 'native-9' } });
     expect(await currentGoal(root)).toMatchObject({ goal: 'lead-continuity' });
+    // T16630: the goal this session holds comes before one set later.
+    const holder = { ...process.env, CLAUDE_CODE_SESSION_ID: RUN.bound.sessionID };
+    expect(await currentGoal(root, holder)).toMatchObject({
+      goal: 'ship-a',
+      line: expect.stringContaining('1 other open goal: lead-continuity; all: '),
+    });
+  });
+
+  it('names as many of many goals as fit, and counts the rest (T16630)', async () => {
+    const many = Array.from({ length: 30 }, (_, i) => `goal-number-${String(i).padStart(2, '0')}`);
+    for (const slug of many) {
+      const dir = join(root, '.cleo', 'goals', slug);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'goal.yaml'), YAML.replace('ship-a', slug));
+      writeFileSync(
+        join(dir, 'run.json'),
+        JSON.stringify({ ...RUN, slug, runId: slug, createdAt: RUN.createdAt - 1 }),
+      );
+    }
+    const line = await lineOf();
+    expect(Buffer.byteLength(line)).toBeLessThanOrEqual(768);
+    const named = many.filter((slug) => line.includes(slug)).length;
+    expect(named).toBeGreaterThan(5);
+    expect(line).toContain('| 30 other open goals: goal-number-');
+    expect(line).toContain(` and ${30 - named} more; all: cleo goal status --open`);
   });
 
   it('never shows a goal that is met, given up by the owner or replaced', async () => {
@@ -887,7 +912,7 @@ describe('the current goal on resume and briefing (T16589)', () => {
     );
     putRun({ criteria });
     expect(await currentGoal(root)).toMatchObject({
-      status: 'withheld',
+      status: 'running',
       line: expect.stringContaining('| ship-a | 0/60 |'),
     });
   });

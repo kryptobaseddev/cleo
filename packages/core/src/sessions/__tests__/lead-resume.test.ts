@@ -1227,6 +1227,39 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(current.length + (omitted?.holds ?? 0)).toBe(count);
   });
 
+  it('T16630 names two running goals above 40 holds and 20 tasks, from a process without any id', async () => {
+    const stamp = await import('../../goal/copy-stamp.js');
+    vi.spyOn(stamp, 'copyChangedGoalsInBackground').mockResolvedValue(false);
+    const criteria = { C1: { status: 'pass' }, C2: { status: 'fail' } };
+    for (const [i, slug] of ['move-the-shop', 'restore-the-desk'].entries()) {
+      const dir = join(root, '.cleo', 'goals', slug);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'goal.yaml'), `schema: goal/v1\nid: ${slug}\n`);
+      const run = { version: 1, slug, title: slug, runId: `run-${i}`, revision: 1, turn: 1 };
+      const at = { createdAt: 1000 + i, updatedAt: Date.now() };
+      await writeFile(
+        join(dir, 'run.json'),
+        JSON.stringify({ ...run, ...at, status: 'running', criteria }),
+      );
+    }
+    await addStops(0, 40, ` ${'x'.repeat(400)}`);
+    const claim = getNativeTasksDb(root)!.prepare(
+      `UPDATE tasks_tasks SET status = 'active', claimed_by_session = 'ses_worker',
+         claimed_by_agent = 'agent-one', claimed_at = ?, lease_expires_at = ? WHERE id = ?`,
+    );
+    for (let i = 0; i < 20; i++) claim.run(AT, FUTURE, `T${20000 + i}`);
+    const view = await read();
+    const board = await readResumeLead(root, false, true);
+    for (const shown of [view, board]) {
+      expect(shown?.goal).toMatchObject({
+        status: 'running',
+        line: expect.stringMatching(/restore-the-desk \| 1\/2 .*1 other open goal: move-the-shop;/),
+      });
+      expect(bytes(shown)).toBeLessThanOrEqual(8192);
+    }
+    expect(view?.holds).toHaveLength(40);
+  });
+
   it('T16589 names the goal on a full board, and counts every STOP', async () => {
     await activeGoal();
     await addStops(0, 75);
