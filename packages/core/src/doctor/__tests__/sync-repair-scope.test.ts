@@ -21,7 +21,7 @@ import { setCaptureEnabled } from '../../store/sync/capture.js';
 import { markSyncDisabled } from '../../store/sync/disable.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { genesisPreconditions } from '../../store/sync/genesis.js';
-import { activeReplica } from '../../store/sync/replica.js';
+import { activeReplica, rebindReplica } from '../../store/sync/replica.js';
 import { runSyncRepair } from '../sync-repair.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../migrations/sync-journal');
@@ -95,5 +95,17 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
     expect(suspectKeys(db)).toEqual([]);
     const refused = genesisPreconditions(db, { scope: 'global', env: {}, allowUnreleased: true });
     expect(refused ?? '').not.toMatch(/suspect/);
+  });
+
+  it('names the replicas an older CLEO replaced because the undo was full (T16418)', async () => {
+    const db = await globalStore();
+    const rebind = (reason: 'undo-budget' | 'device-reenrolled') =>
+      rebindReplica(db, { dbPath: join(home, 'cleo.db'), scope: 'global', mode: 'live' }, reason);
+    const old = rebind('undo-budget');
+    rebind('device-reenrolled');
+    const { undoBudgetRebinds } = await runSyncRepair(undefined, { scope: 'global' });
+    expect(undoBudgetRebinds).toEqual([
+      { from: old.previousReplicaId, to: old.replicaId, at: expect.any(String) },
+    ]);
   });
 });
