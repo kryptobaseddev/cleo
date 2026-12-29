@@ -819,6 +819,37 @@ describe('held rows (§3.5 Rule 5)', () => {
     expect(ledgerBalanced(a2)).toBe(0);
   });
 
+  it('a missing row marked held with no insert on record keeps the mark, and no delete is sent (T16338)', async () => {
+    const { a2, lk } = await heldThenRebound();
+    dropUndoAsOlder(a2);
+    a2.db.prepare('DELETE FROM _sync_op WHERE txn = ?').run(lk);
+    const left = { staleHolds: 1, unexplainedHolds: [{ table: 'tasks_tasks', uid: 'k' }] };
+    expect(repairNow(a2, true)).toMatchObject(left);
+    for (let i = 0; i < 2; i++) {
+      expect(repairNow(a2)).toMatchObject({ ...left, tables: [], sealed: { ops: 0 } });
+      expect(heldMeta(a2, 'k')).toBe(1);
+    }
+    expect(planRepair(a2.db, 'project', 'tasks_tasks')).toMatchObject({ held: 1, deletes: [] });
+  });
+
+  it('a refused insert whose seen record was pruned is not held again (T16338)', async () => {
+    const { a2, lk } = await heldThenRebound();
+    dropUndoAsOlder(a2);
+    const at = lk.lastIndexOf(':');
+    const seq = Number(lk.slice(at + 1));
+    a2.db
+      .prepare(
+        `INSERT INTO _sync_seen_floor (stream, origin, staged_upto, pruned_upto) VALUES ('s', ?, ?, ?)
+         ON CONFLICT (stream, origin) DO UPDATE SET pruned_upto = excluded.pruned_upto`,
+      )
+      .run(lk.slice(0, at), seq + 1, seq);
+    expect(repairNow(a2)).toMatchObject({ staleHolds: 1, unexplainedHolds: [] });
+    expect(listHeldOps(a2.db)).toEqual([]);
+    expect(heldMeta(a2, 'k')).toBeUndefined();
+    expect(ledgerBalanced(a2)).toBe(0);
+    expect(countStaleHolds(a2.db)).toBe(0);
+  });
+
   it('a row an older CLEO left marked held after its insert landed is compared by the repair again (T16338)', async () => {
     const [a] = await threeReplicas();
     // The mark and both counters as that CLEO left them, and a write no trigger saw.

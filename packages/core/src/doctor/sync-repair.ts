@@ -92,6 +92,7 @@ export async function runSyncRepair(
     tables: [],
     sealed: { txns: 0, ops: 0 },
     staleHolds: 0,
+    unexplainedHolds: [],
   };
   if (!existsSync(dbPath)) {
     return {

@@ -53,7 +53,12 @@ import type { TableScope } from '@cleocode/contracts';
 import { rowIdentitySpec, syncedRowsWhere, UID_COLUMN } from '../row-identity-registry.js';
 import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
-import { countStaleHolds, settleStaleHolds } from './held.js';
+import {
+  countStaleHolds,
+  settleStaleHolds,
+  type UnexplainedHold,
+  unexplainedHolds,
+} from './held.js';
 import { encodeHlc, MAX_PHYS, parseHlc, tick } from './hlc.js';
 import { activeReplica } from './replica.js';
 import { fieldHlcsOf, readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
@@ -185,6 +190,8 @@ export interface RepairReport {
   readonly sealed: { readonly txns: number; readonly ops: number };
   /** Rows marked held with no hold on record: found by a dry run, settled by a repair (T16338). */
   readonly staleHolds: number;
+  /** Of these, the rows that stay marked: missing, with no delete and no insert on record. */
+  readonly unexplainedHolds: readonly UnexplainedHold[];
 }
 
 /** Options of {@link repairSuspectTables}. */
@@ -224,6 +231,7 @@ const empty = (refused: string | null, dryRun: boolean): RepairReport => ({
   tables: [],
   sealed: { txns: 0, ops: 0 },
   staleHolds: 0,
+  unexplainedHolds: [],
 });
 
 /** The live captures of `table` still waiting to seal. */
@@ -797,6 +805,7 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
   }
   const wanted = opts.tables ? new Set(opts.tables) : null;
   const staleHolds = countStaleHolds(db);
+  const unexplained = unexplainedHolds(db);
   const suspectNow = () => suspectTables(db).filter((t) => wanted === null || wanted.has(t));
   if (dryRun) {
     const view = sealerRowView(db, opts.scope);
@@ -809,6 +818,7 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
       }),
       sealed: { txns: 0, ops: 0 },
       staleHolds,
+      unexplainedHolds: unexplained,
     };
   }
   const refused = sealPreconditions(db, env, opts.allowUnreleased === true);
@@ -840,7 +850,8 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
     });
   }
   const suspect = suspectNow();
-  if (suspect.length === 0) return { refused: null, dryRun, tables: [], sealed, staleHolds };
+  const holds = { staleHolds, unexplainedHolds: unexplained };
+  if (suspect.length === 0) return { refused: null, dryRun, tables: [], sealed, ...holds };
 
   const results: RepairTableResult[] = [];
   const written: Array<{ plan: RepairPlan; frame: string | null; mark: string }> = [];
@@ -868,5 +879,5 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
     const verdict = verifyAndClear(db, opts.scope, w.plan.table, w.mark, replica, now());
     results.push(resultOf(w.plan, w.frame, verdict));
   }
-  return { refused: null, dryRun, tables: results, sealed, staleHolds };
+  return { refused: null, dryRun, tables: results, sealed, ...holds };
 }

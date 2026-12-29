@@ -282,6 +282,64 @@ const STALE_HOLDS_SQL = `SELECT m.tbl, m.uid, m.deleted FROM _sync_row_meta m
 
 type StaleHold = { tbl: string; uid: string; deleted: number };
 
+/** Whether the store has the row now. */
+function rowIsHere(db: DatabaseSync, tbl: string, uid: string): boolean {
+  return db.prepare(`SELECT 1 FROM "${tbl}" WHERE uid = ?`).get(uid) !== undefined;
+}
+
+/** The newest insert of a row in this store's journal. */
+function ownInsert(
+  db: DatabaseSync,
+  tbl: string,
+  uid: string,
+): { txn: string; idx: number } | undefined {
+  return db
+    .prepare(
+      `SELECT o.txn, o.idx FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        WHERE o.tbl = ? AND o.uid = ? AND o.o = 'I' ORDER BY t.local_seq DESC LIMIT 1`,
+    )
+    .get(tbl, uid) as { txn: string; idx: number } | undefined;
+}
+
+/** Whether a transaction came back on the stream; its record may have been pruned (T13318). */
+function wasSeen(db: DatabaseSync, txn: string): boolean {
+  if (
+    hasTable(db, '_sync_seen_txn') &&
+    db.prepare('SELECT 1 FROM _sync_seen_txn WHERE txn = ? LIMIT 1').get(txn) !== undefined
+  ) {
+    return true;
+  }
+  if (!hasTable(db, '_sync_seen_floor')) return false;
+  const at = txn.lastIndexOf(':');
+  return (
+    db
+      .prepare('SELECT 1 FROM _sync_seen_floor WHERE origin = ? AND pruned_upto >= ? LIMIT 1')
+      .get(txn.slice(0, at), Number(txn.slice(at + 1))) !== undefined
+  );
+}
+
+/** A row marked held that is missing here, with nothing on record that says why. */
+export interface UnexplainedHold {
+  readonly table: string;
+  readonly uid: string;
+}
+
+/**
+ * The marks {@link settleStaleHolds} leaves: the row is missing, no delete of
+ * it arrived, and the journal has no insert of it. Without the mark the repair
+ * would send its delete to every device. Read-only.
+ *
+ * @param db - The store.
+ * @returns The rows; none when the journal has no row undo.
+ * @task T16338
+ */
+export function unexplainedHolds(db: DatabaseSync): UnexplainedHold[] {
+  if (!hasTable(db, '_sync_row_undo')) return [];
+  return (db.prepare(STALE_HOLDS_SQL).all() as StaleHold[])
+    .filter((s) => s.deleted !== 1 && !rowIsHere(db, s.tbl, s.uid) && !ownInsert(db, s.tbl, s.uid))
+    .map((s) => ({ table: s.tbl, uid: s.uid }));
+}
+
 /**
  * How many rows are marked held with no hold on record. Read-only.
  *
@@ -299,14 +357,15 @@ export function countStaleHolds(db: DatabaseSync): number {
  * stopped changing the replica at a full undo budget, that change deleted the
  * records, and the mark kept the repair away from the row for good.
  *
- * - The row is here, a delete arrived, or the journal has no insert of it: the
- *   mark goes, so the repair compares it.
+ * - The row is here, or a delete arrived: the mark goes, so the repair compares it.
+ * - The row is missing and the journal has no insert of it: the mark stays
+ *   ({@link unexplainedHolds}).
  * - The row is missing and its insert is on the stream: the stream refused it,
  *   and its meta goes, as after a refused echo.
  * - The row is missing and its insert never came back: it is held again under
  *   its old transaction, so status, doctor and `cleo show` name it.
  *
- * Each table's counter then follows the holds on record.
+ * The counter of each table touched then follows the holds on record.
  *
  * @param db - The store, inside a transaction.
  * @param nowIso - The time of a hold recorded again.
@@ -316,31 +375,25 @@ export function countStaleHolds(db: DatabaseSync): number {
 export function settleStaleHolds(db: DatabaseSync, nowIso: string): string[] {
   if (!hasTable(db, '_sync_row_undo')) return [];
   const stale = db.prepare(STALE_HOLDS_SQL).all() as StaleHold[];
-  const insertOf = db.prepare(
-    `SELECT o.txn, o.idx FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
-      WHERE o.tbl = ? AND o.uid = ? AND o.o = 'I' ORDER BY t.local_seq DESC LIMIT 1`,
-  );
-  const seen = hasTable(db, '_sync_seen_txn')
-    ? db.prepare('SELECT 1 FROM _sync_seen_txn WHERE txn = ? LIMIT 1')
-    : null;
   const hold = db.prepare(
     `INSERT INTO _sync_row_undo (txn, idx, tbl, uid, held_at, held_reason, held_effect)
      VALUES (?, ?, ?, ?, ?, ?, 1)
      ON CONFLICT (txn, idx) DO UPDATE SET held_at = excluded.held_at,
        held_reason = excluded.held_reason, held_effect = excluded.held_effect`,
   );
+  const tables = new Set<string>();
   for (const { tbl, uid, deleted } of stale) {
-    const op = insertOf.get(tbl, uid) as { txn: string; idx: number } | undefined;
-    const here = db.prepare(`SELECT 1 FROM "${tbl}" WHERE uid = ?`).get(uid) !== undefined;
-    if (here || deleted === 1 || !op) {
+    if (deleted === 1 || rowIsHere(db, tbl, uid)) {
       const meta = readRowMetaFull(db, tbl, uid);
       if (meta) restoreRowMeta(db, tbl, uid, { ...meta, held: 0 });
-      continue;
+    } else {
+      const op = ownInsert(db, tbl, uid);
+      if (!op) continue;
+      if (wasSeen(db, op.txn)) restoreRowMeta(db, tbl, uid, null);
+      else hold.run(op.txn, op.idx, tbl, uid, nowIso, LOST_REASON);
     }
-    if (seen?.get(op.txn) !== undefined) restoreRowMeta(db, tbl, uid, null);
-    else hold.run(op.txn, op.idx, tbl, uid, nowIso, LOST_REASON);
+    tables.add(tbl);
   }
-  const tables = [...new Set(stale.map((s) => s.tbl))];
   for (const tbl of tables) {
     const ledgerRow = db.prepare('SELECT held FROM _sync_ledger WHERE tbl = ?').get(tbl) as
       | { held: number }
@@ -353,7 +406,7 @@ export function settleStaleHolds(db: DatabaseSync, nowIso: string): string[] {
     const by = Number(n) - Number(ledgerRow?.held ?? 0);
     adjustLedger(db, tbl, by, by);
   }
-  return tables;
+  return [...tables];
 }
 
 /** The reason of a hold recorded again. */

@@ -11,5 +11,6 @@ summary: "a task that sync holds back stays on record when the store gets a new 
 - `cleo doctor sync-journal` reports `staleHolds`: rows an older CLEO left marked
   held after it deleted the record. `--repair` compares the rows that are here,
   and holds an insert that never landed again, so `cleo show` names it with its
-  values.
+  values. A missing row with neither a delete nor an insert on record stays
+  marked and is listed in `unexplainedHolds`; no delete of it is sent.
 - `cleo show` of such a held insert says that this store does not send it again.
