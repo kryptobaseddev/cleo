@@ -12,9 +12,9 @@
  *   node scripts/ci-changed-tests.mjs <base-ref> <head-ref>
  *
  * Runs in a checkout of the head. Writes `args=<test files>` (empty when no
- * test is near the change) and their `count` to `$GITHUB_OUTPUT`, and fails when git
- * cannot read the change. Not seen: a change that a test reaches only through a
- * barrel or a second module. The pull request's own CI covers those.
+ * test is near the change), their `count` and `not_run` (near, but quarantined) to
+ * `$GITHUB_OUTPUT`, and fails when git cannot read the change. Not seen: a change
+ * that a test reaches only through a barrel or a second module. The pull request's own CI covers those.
  *
  * @task T16448
  */
@@ -24,6 +24,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { testFileArgs } from './ci-affected-test-projects.mjs';
+import { quarantinedFiles } from './lint-test-files-run.mjs';
 
 /** A test file the root vitest config runs. */
 const TEST_FILE = /(?<!\.integration)\.(test|spec)\.(ts|tsx|mjs)$/;
@@ -74,20 +75,29 @@ function main() {
     execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
       .split('\n')
       .filter(Boolean);
-  const files = changedTests(
+  const near = changedTests(
     git('ls-files'),
     git('diff', '--name-only', '--no-renames', `${base}...${head}`),
     (f) => readFileSync(f, 'utf8'),
   );
+  const quarantine = new Set(
+    quarantinedFiles(readFileSync('packages/cleo/vitest.quarantine.ts', 'utf8')),
+  );
+  const files = near.filter((f) => !quarantine.has(f));
+  const notRun = near.filter((f) => quarantine.has(f));
   console.log(
     files.length === 0
-      ? '::notice::No test file is near this change; nothing ran.'
+      ? '::notice::No test file that runs is near this change.'
       : `${files.length} test files near the change:\n${files.join('\n')}`,
   );
+  if (notRun.length > 0)
+    console.log(
+      `::warning::Not run, quarantined in packages/cleo/vitest.quarantine.ts: ${notRun.join(', ')}`,
+    );
   if (process.env.GITHUB_OUTPUT)
     appendFileSync(
       process.env.GITHUB_OUTPUT,
-      `args=${testFileArgs(files)}\ncount=${files.length}\n`,
+      `args=${testFileArgs(files)}\ncount=${files.length}\nnot_run=${notRun.length}\n`,
     );
 }
 

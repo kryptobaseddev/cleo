@@ -118,6 +118,7 @@ jobs:
     outputs:
       sha: ${{ steps.select.outputs.sha }}
       count: ${{ steps.select.outputs.count }}
+      not_run: ${{ steps.select.outputs.not_run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -194,9 +195,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.changed-tests.outputs.sha }}
           COUNT: ${{ needs.changed-tests.outputs.count }}
+          NOT_RUN: ${{ needs.changed-tests.outputs.not_run }}
           STATE: ${{ needs.changed-tests.result == 'success' && 'success' || 'failure' }}
           BASE: ${{ inputs.base }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$STATE" -f context='Member tests' \
-            -f description="$COUNT test files, module budgets, docs rot and types against $BASE" \
+            -f description="$COUNT test files ($NOT_RUN quarantined, not run), module budgets, docs rot, types against $BASE" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
