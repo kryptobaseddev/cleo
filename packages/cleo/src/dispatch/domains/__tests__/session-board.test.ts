@@ -252,6 +252,7 @@ describe('session.board is a read-only project query (T15277)', () => {
       expect((await handler.query('board', params)).data).toEqual(page);
       expect(decisionPage).toHaveBeenCalledExactlyOnceWith('/local-project', cursor);
       expect((await handler.query('board', params)).success).toBe(false);
+      expect(unsaved).not.toHaveBeenCalled();
       expect(leadRead).not.toHaveBeenCalled();
     } finally {
       dispatch.mockRestore();

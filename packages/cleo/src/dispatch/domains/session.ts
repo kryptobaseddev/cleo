@@ -1049,7 +1049,10 @@ export class SessionHandler implements DomainHandler {
       if (response.success && operation === 'board' && (params?.lead || params?.resume)) {
         const cursor = params.cursor;
         // Detail pages add no new recovery decision. Rechecks still need fresh Git evidence.
-        if (typeof cursor === 'string' && /^(tasks$|workers$|heads\.|holds\.)/.test(cursor))
+        if (
+          typeof cursor === 'string' &&
+          /^(tasks$|workers$|heads\.|holds\.|decisions\.)/.test(cursor)
+        )
           return response;
         // Scan after the board. A large synchronous read can exhaust Git's deadline (T16024).
         const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
