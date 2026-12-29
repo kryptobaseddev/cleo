@@ -30,7 +30,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { WorktreeLockRecord } from '@cleocode/contracts';
 import { BRANCH_LOCK_ERROR_CODES, ExitCode } from '@cleocode/contracts';
-import { resolveNoindexWorktreeRoot, resolveWorktreeTaskLockPath } from '@cleocode/paths';
+import {
+  resolveNoindexWorktreeRoot,
+  resolveWorktreeTaskLockPath,
+  WORKTREE_AUTO_REMOVED_FILE,
+} from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeProjectHash, resolveTaskWorktreePath } from '../paths.js';
 import { createWorktree } from '../worktree-create.js';
@@ -548,6 +552,85 @@ describe('createWorktree — per-task lock (T12506)', () => {
     expect(readWorktreeTaskLock(projectHash, 'T7012')?.token).toBe(retry?.lock?.record.token);
   });
 
+  /** Fail `taskId`'s provisioning after its worktree exists; `work` runs in it first (T16591). */
+  async function failProvision(taskId: string, work?: (path: string) => void) {
+    writeFileSync(join(projectRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+    git(['add', 'pnpm-lock.yaml'], projectRoot);
+    git(['commit', '-m', 'lockfile'], projectRoot);
+    const path = join(resolveNoindexWorktreeRoot(projectRoot), taskId);
+    const err = await createWorktree(projectRoot, {
+      taskId,
+      lockWorktree: false,
+      admitInstall: async () => {
+        work?.(path);
+        throw new Error('admission failed');
+      },
+    }).catch((e: unknown) => e);
+    return { path, err };
+  }
+
+  /** Write the project's `worktree.holdRemoval`. */
+  function setHold(holdRemoval: boolean): void {
+    mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(projectRoot, '.cleo', 'config.json'),
+      JSON.stringify({ worktree: { holdRemoval } }),
+    );
+  }
+
+  it('worktree.holdRemoval keeps the worktree of a failed provision and names its path and branch (T16591 AC1)', async () => {
+    setHold(true);
+    const { path, err } = await failProvision('T7015');
+    expect(err).toMatchObject({
+      message: 'admission failed',
+      cleanup: { worktreeRemoved: false, branchDeleted: false },
+    });
+    const { error } = (err as { cleanup: { error: string } }).cleanup;
+    expect(error).toContain(`${path} (branch task/T7015)`);
+    expect(error).toContain('worktree.holdRemoval is on');
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(join(projectRoot, WORKTREE_AUTO_REMOVED_FILE))).toBe(false);
+  });
+
+  it('without the hold, the removal is listed for the lead (T16591 AC2)', async () => {
+    setHold(false);
+    const { path, err } = await failProvision('T7016');
+    expect(err).toMatchObject({ cleanup: { worktreeRemoved: true } });
+    expect(existsSync(path)).toBe(false);
+    const rows = readFileSync(join(projectRoot, WORKTREE_AUTO_REMOVED_FILE), 'utf-8').trim();
+    expect(JSON.parse(rows)).toMatchObject({
+      taskId: 'T7016',
+      path,
+      branch: 'task/T7016',
+      head: git(['rev-parse', 'main'], projectRoot).trim(),
+      reason: 'failed-provision-cleanup',
+    });
+  });
+
+  it.each([
+    { work: 'uncommitted', hold: false },
+    { work: 'uncommitted', hold: true },
+    { work: 'unpushed', hold: false },
+    { work: 'unpushed', hold: true },
+  ])('a failed provision never removes $work work (hold: $hold) (T16591 AC3)', async ({
+    work,
+    hold,
+  }) => {
+    setHold(hold);
+    const { path, err } = await failProvision('T7017', (wt) => {
+      if (work === 'unpushed') commitIn(wt, 'work.txt', 'work\n');
+      else writeFileSync(join(wt, 'work.txt'), 'work\n');
+    });
+    expect(err).toMatchObject({
+      cleanup: {
+        worktreeRemoved: false,
+        branchDeleted: false,
+        error: expect.stringContaining('not proven preserved'),
+      },
+    });
+    expect(readFileSync(join(path, 'work.txt'), 'utf-8')).toBe('work\n');
+  });
+
   it('a failed provision removes exactly the worktree it created, never an older checkout of the task (T14407)', async () => {
     writeFileSync(join(projectRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
     git(['add', 'pnpm-lock.yaml'], projectRoot);
@@ -853,7 +936,6 @@ describe('disposeOwnedWorktree — dispose under the task lock (T14407)', () => 
       branch,
       lockToken: token,
       reason: 'failed-provision-cleanup',
-      force: true,
       // Runs after the ownership check, right before the removal: the same
       // caller re-spawns the task, 60 s later by its clock.
       inUse: () => {
@@ -888,7 +970,6 @@ describe('disposeOwnedWorktree — dispose under the task lock (T14407)', () => 
       branch,
       lockToken: token,
       reason: 'failed-provision-cleanup',
-      force: true,
     });
     expect(result).toMatchObject({ outcome: 'kept', lockReleased: false });
     expect(result.reason).toContain('passed to another acquisition');
@@ -898,7 +979,7 @@ describe('disposeOwnedWorktree — dispose under the task lock (T14407)', () => 
 
   it('keeps the worktree on a path or branch mismatch', () => {
     const { path, branch, token } = provision('T7103');
-    const base = { projectHash: hash, taskId: 'T7103', lockToken: token, reason: 'r', force: true };
+    const base = { projectHash: hash, taskId: 'T7103', lockToken: token, reason: 'r' };
     const wrongPath = disposeOwnedWorktree({ ...base, worktreePath: projectRoot, branch });
     expect(wrongPath.outcome).toBe('kept');
     expect(wrongPath.reason).toContain("is not the task's worktree path");
@@ -1098,7 +1179,6 @@ describe('disposeOwnedWorktree — dispose under the task lock (T14407)', () => 
           branch: ${JSON.stringify(branch)},
           lockToken: lock.record.token,
           reason: 'failed-provision-cleanup',
-          force: true,
           // Mid-dispose, under the mutex: report, then hang until killed.
           inUse: () => {
             process.stdout.write('HOLDING');
@@ -1185,7 +1265,6 @@ describe('disposeOwnedWorktree — dispose under the task lock (T14407)', () => 
       branch,
       lockToken: token,
       reason: 'failed-provision-cleanup',
-      force: true,
       // Right before the removal: the owner's session ends, then another
       // session spawns the task.
       inUse: () => {
@@ -1224,7 +1303,6 @@ describe('disposeOwnedWorktree — dispose under the task lock (T14407)', () => 
           branch,
           lockToken: token,
           reason: 'failed-provision-cleanup',
-          force: true,
         });
       } finally {
         chmodSync(parent, 0o755);

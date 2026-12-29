@@ -14,7 +14,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   CreateWorktreeFailure,
@@ -552,7 +552,8 @@ export async function createWorktree(
  * checkout of the task git lists first, through {@link disposeOwnedWorktree}:
  * only while `ctx.lock` still holds the task lock, checked and removed under
  * the lock's mutex (T14489). A same-holder re-spawn that re-entered replaced
- * the token and owns the worktree now, so it is kept.
+ * the token and owns the worktree now, so it is kept. So is one that
+ * `worktree.holdRemoval` or unsaved work keeps (T16591).
  *
  * @internal
  */
@@ -567,7 +568,6 @@ function removeFailedProvision(
     taskId,
     worktreeRemoved: false,
     branchDeleted: false,
-    force: true,
   };
   // T14489: the token check, path and branch match and removal all run under
   // the lock's mutex, so no re-entered or successor lock loses its worktree.
@@ -580,14 +580,14 @@ function removeFailedProvision(
     gitRoot,
     projectRoot,
     reason,
-    force: true,
   });
   const { disposal } = owned;
-  if (disposal?.archive) result.archive = disposal.archive;
   if (disposal?.kept) result.kept = disposal.kept;
   if (disposal) result.dirty = disposal.unpreserved !== undefined;
   if (owned.outcome !== 'removed') {
-    result.error = `Worktree kept: ${owned.reason}`;
+    result.error = `Worktree kept: ${worktreePath} (branch ${branch}): ${owned.reason}`;
+    // Said here, once for every caller: some go on without isolation (T16591).
+    process.stderr.write(`[worktree] ${taskId}: provisioning failed. ${result.error}\n`);
   } else {
     result.worktreeRemoved = true;
     unregisterMissingWorktree(gitRoot, worktreePath);
@@ -837,19 +837,7 @@ async function provisionUnderLock(
 
       if (parentProjectId && parentProjectId !== worktreeProjectId) {
         // Identity mismatch — the worktree doesn't belong to this project.
-        // Unwind the worktree before returning an error to the caller.
-        try {
-          gitSilent(['worktree', 'unlock', worktreePath], gitRoot);
-          gitSilent(['worktree', 'remove', '--force', worktreePath], gitRoot);
-        } catch {
-          /* best-effort unwind */
-        }
-        try {
-          rmSync(worktreePath, { recursive: true, force: true });
-        } catch {
-          /* directory may already be gone */
-        }
-
+        // `createWorktree` unwinds it under the task lock (T16591).
         throw Object.assign(
           new Error(
             `E_WT_IDENTITY_MISMATCH: worktree projectId "${worktreeProjectId}" ` +

@@ -3,12 +3,6 @@
  * pipeline (T9545, Saga T10176, Decision D010).
  *
  * Covers:
- * - {@link runTimeoutCleanup} happy path — calls destroyWorktree with the
- *   expected options and returns a normalised result envelope.
- * - {@link runTimeoutCleanup} timeout path — cleanup that exceeds
- *   {@link CLEANUP_BUDGET_MS} resolves with an error and does NOT throw.
- * - {@link runTimeoutCleanup} idempotency — re-running against an absent
- *   worktree reports `worktreeRemoved: true`.
  * - {@link orchestrateSpawn} happy path — completes under
  *   {@link SPAWN_BUDGET_MS} and returns a success envelope.
  * - {@link orchestrateSpawn} timeout path — when an internal step hangs past
@@ -32,7 +26,7 @@ import {
   E_WORKTREE_BUILD_SCHEMA,
   WorktreeBuildSchemaError,
 } from '../../store/worktree-build-guard.js';
-import { CLEANUP_BUDGET_MS, runTimeoutCleanup, SPAWN_BUDGET_MS } from '../spawn-ops.js';
+import { SPAWN_BUDGET_MS } from '../spawn-ops.js';
 import type { WorkerRecord } from '../worker-records.js';
 
 // ---------------------------------------------------------------------------
@@ -261,103 +255,6 @@ describe('runLintChangesets — changeset hygiene gate (T10448)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// runTimeoutCleanup
-// ---------------------------------------------------------------------------
-
-describe('runTimeoutCleanup — bounded auto-cleanup helper (T9545)', () => {
-  it('returns a normalised result when destroyWorktree succeeds', async () => {
-    destroyWorktreeMock.mockReset();
-    destroyWorktreeMock.mockResolvedValueOnce({
-      taskId: 'T9999',
-      worktreeRemoved: true,
-      branchDeleted: true,
-      dirty: false,
-      force: true,
-      hookResults: [],
-    });
-
-    const result = await runTimeoutCleanup('/tmp/cleo-spawn-test-root', 'T9999');
-
-    expect(result.attempted).toBe(true);
-    expect(result.worktreeRemoved).toBe(true);
-    expect(result.branchDeleted).toBe(true);
-    expect(result.error).toBeUndefined();
-    expect(result.elapsedMs).toBeGreaterThanOrEqual(0);
-    expect(destroyWorktreeMock).toHaveBeenCalledWith('/tmp/cleo-spawn-test-root', {
-      taskId: 'T9999',
-      deleteBranch: true,
-      force: true,
-      reason: 'spawn-timeout-cleanup',
-    });
-  });
-
-  it('reports its own budget overrun without throwing', async () => {
-    destroyWorktreeMock.mockReset();
-    // Stall destroyWorktree beyond CLEANUP_BUDGET_MS so the inner race wins.
-    destroyWorktreeMock.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          setTimeout(
-            () =>
-              resolve({
-                taskId: 'T9999',
-                worktreeRemoved: true,
-                branchDeleted: true,
-                dirty: false,
-                force: true,
-                hookResults: [],
-              }),
-            CLEANUP_BUDGET_MS + 250,
-          );
-        }),
-    );
-
-    const result = await runTimeoutCleanup('/tmp/cleo-spawn-test-root', 'T9999');
-
-    expect(result.attempted).toBe(true);
-    expect(result.worktreeRemoved).toBe(false);
-    expect(result.branchDeleted).toBe(false);
-    expect(result.error).toMatch(/Cleanup exceeded/);
-  }, 15_000);
-
-  it('returns worktreeRemoved=true when destroyWorktree reports the path is already absent (idempotency)', async () => {
-    destroyWorktreeMock.mockReset();
-    destroyWorktreeMock.mockResolvedValueOnce({
-      taskId: 'T9999',
-      worktreeRemoved: true, // destroyWorktree contract: absent path => removed=true
-      branchDeleted: true,
-      dirty: false,
-      force: true,
-      hookResults: [],
-    });
-
-    const result = await runTimeoutCleanup('/tmp/cleo-spawn-test-root', 'T9999');
-
-    expect(result.worktreeRemoved).toBe(true);
-    expect(result.attempted).toBe(true);
-  });
-
-  it('captures destroyWorktree errors in result.error without throwing', async () => {
-    destroyWorktreeMock.mockReset();
-    destroyWorktreeMock.mockResolvedValueOnce({
-      taskId: 'T9999',
-      worktreeRemoved: false,
-      branchDeleted: false,
-      error: 'simulated git failure',
-      dirty: false,
-      force: true,
-      hookResults: [],
-    });
-
-    const result = await runTimeoutCleanup('/tmp/cleo-spawn-test-root', 'T9999');
-
-    expect(result.attempted).toBe(true);
-    expect(result.worktreeRemoved).toBe(false);
-    expect(result.error).toBe('simulated git failure');
-  });
-});
-
-// ---------------------------------------------------------------------------
 // SPAWN_BUDGET_MS — T9823 regression lock
 // ---------------------------------------------------------------------------
 
@@ -556,7 +453,6 @@ describe('orchestrateSpawn — supervisor end-to-end (T9545 / Saga T10176)', () 
       lockToken: 'tok-timeout',
       projectRoot: '/tmp/cleo-spawn-test-root',
       reason: 'spawn-timeout-cleanup',
-      force: true,
     });
   });
 });
@@ -795,6 +691,37 @@ describe('orchestrateSpawn — worktree lock safety (T12506 review)', () => {
     // Only its own token is released, which leaves the re-spawn's lock alone.
     expect(releaseWorktreeTaskLockMock).toHaveBeenCalledWith('deadbeef', 'T9999', 'tok-1');
     expect(releaseWorktreeTaskLockMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('a timeout reports the path and branch of its own worktree when the disposal keeps it (T16591)', async () => {
+    reset();
+    spawnWorktreeMock.mockResolvedValue(wtResult());
+    composeSpawnPayloadMock.mockResolvedValueOnce({
+      ...atomicityRefusal,
+      atomicity: { allowed: true },
+    });
+    composeSpawnPayloadMock.mockImplementationOnce(() => {
+      throw Object.assign(new Error(`E_TIMEOUT: step 'compose-prompt' aborted`), {
+        code: 'E_TIMEOUT',
+      });
+    });
+    const reason = 'held: worktree.holdRemoval is on';
+    disposeOwnedWorktreeMock.mockReturnValueOnce({
+      outcome: 'kept',
+      reason,
+      lockReleased: false,
+      disposal: { worktreePath: '/tmp/wt/T9999', removed: false, keptReason: reason },
+    });
+
+    const result = await orchestrateSpawn('T9999');
+
+    const error = `Worktree kept: /tmp/wt/T9999 (branch task/T9999): ${reason}`;
+    expect(result.error?.code).toBe('E_TIMEOUT');
+    expect(result.error?.details).toMatchObject({
+      cleanup: { attempted: true, worktreeRemoved: false, error },
+    });
+    expect(result.error?.details).not.toHaveProperty('cleanup.notOwned');
+    expect(result.error?.fix).toContain(error);
   });
 
   it('T14126: a --resume packet carries every isolation variable its prompt exports', async () => {
