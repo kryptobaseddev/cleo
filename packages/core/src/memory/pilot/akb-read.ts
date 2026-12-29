@@ -99,6 +99,18 @@ function identityOf(path: string, whole: boolean): string {
   return (whole ? [dev, ino, size, mtimeNs, ctimeNs] : [dev, ino]).join(':');
 }
 
+/** What a tie says, when both its ends are in the file. No other kind of entry has an edge. */
+function linkIn({ edge, from, to }: Readonly<Record<string, unknown>>): MemoryLink | undefined {
+  const [start, end] = [from, to].map((keys): unknown =>
+    Array.isArray(keys) ? keys[0] : undefined,
+  );
+  if (typeof edge !== 'string' || typeof start !== 'string' || typeof end !== 'string') {
+    return undefined;
+  }
+  // Handed out as it is kept, so nobody may change it.
+  return Object.freeze({ edge, from: start, to: end });
+}
+
 /** The project that CLEO's own record beside a store names. */
 function projectOf(storePath: string): unknown {
   const info: unknown = JSON.parse(
@@ -222,15 +234,10 @@ export async function openCurrentMemoryExport({
     const readTies = async (): Promise<Map<string, MemoryLink[]>> => {
       if (ties) return ties;
       const found = new Map<string, MemoryLink[]>();
-      for (const { kind, data } of (await readHoldings(reader)).entries.values()) {
-        if (kind !== 'memory_tie') continue;
-        const [from, to] = [data.from, data.to].map((end): unknown =>
-          Array.isArray(end) ? end[0] : undefined,
-        );
-        if (typeof from !== 'string' || typeof to !== 'string') continue;
-        // Handed out as it is kept, so nobody may change it.
-        const link = Object.freeze({ edge: String(data.edge), from, to });
-        for (const end of new Set([from, to])) {
+      const { entries } = await readHoldings(reader, (_name, data) => linkIn(data));
+      for (const { kind, kept: link } of entries.values()) {
+        if (kind !== 'memory_tie' || !link) continue;
+        for (const end of new Set([link.from, link.to])) {
           const joined = found.get(end);
           if (joined) joined.push(link);
           else found.set(end, [link]);

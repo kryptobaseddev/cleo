@@ -71,8 +71,10 @@ vi.mock('../akb-engine.js', async (importOriginal) => {
           return {
             get: async (...args) => then(await reader.get(...args)),
             search: async (...args) => then(await reader.search(...args)),
-            dump: () => reader.dump(),
+            checkpoint: () => reader.checkpoint(),
             verifyIntegrity: () => reader.verifyIntegrity(),
+            readTables: (use) => reader.readTables(use),
+            unchanged: () => reader.unchanged(),
             close: () => reader.close(),
           };
         },
