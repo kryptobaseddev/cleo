@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { worktreeScope } from '../../project-scope.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { createSession } from '../../store/session-store.js';
-import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
+import { bindTasksDomain, closeAllDatabases, hasSavedRecords } from '../../store/sqlite.js';
 import { SYNC_CATALOG } from '../../store/sync/merge/sync-catalog.generated.js';
 import { classifyTable } from '../../store/table-classification.js';
 import {
@@ -382,7 +382,9 @@ describe('savedStatesForResume', () => {
 
   it('gives the lead its own state whole and one line for every other agent', async () => {
     expect(await savedStatesForResume(root)).toBeUndefined();
+    expect(await hasSavedRecords(root)).toBe(false);
     await save('lead', 'old');
+    expect(await hasSavedRecords(root)).toBe(true);
     const own = await save('lead', 'merge #12\nthen release');
     await save('helper', 'waits for CI\nand more');
     await save('lead', 'from a file', 'file:/x/RESUME.md', 'resume');
