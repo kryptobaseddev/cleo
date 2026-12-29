@@ -308,7 +308,11 @@ const storeCommand = defineCommand({
       'Copy goals into the CLEO store, so a deleted goal folder loses nothing and backups carry it. Without a slug: every goal that changed.',
   },
   args: {
-    slug: { type: 'positional', description: 'Only this goal', required: false },
+    slug: {
+      type: 'positional',
+      description: 'Only this goal (optional; default: every goal that changed)',
+      required: false,
+    },
     run: { type: 'string', description: 'Run that changed; with --revision, a hint' },
     revision: {
       type: 'string',
@@ -485,7 +489,7 @@ const waitShowCommand = defineCommand({
     description: 'Show a durable external wait and its terminal outcome, when present.',
   },
   args: {
-    waitId: { type: 'positional', description: 'Same as --wait', required: false },
+    waitId: { type: 'positional', description: 'Wait to show (optional with --wait)', required: false },
     wait: { type: 'string', description: 'Stable wait identity' },
   },
   async run({ args }) {
