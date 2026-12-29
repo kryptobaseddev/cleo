@@ -16,6 +16,11 @@
  * - **sourceWeight** ranks provenance: owner > task outcome > agent >
  *   speculative ({@link SOURCE_WEIGHTS}).
  *
+ * Quality ranks here and in the budgeted retrieval by one rule: among hits that
+ * match the words equally, the higher stored quality comes first (T16285). Find
+ * reads "equally" from BM25, so quality never lifts a weaker word match above a
+ * better one; the budgeted retrieval counts every text match alike.
+ *
  * The result is the FTS source list for RRF fusion with the vector and graph
  * sources.
  *
@@ -38,6 +43,12 @@ export const SOURCE_WEIGHTS: Readonly<Record<string, number>> = {
   speculative: 0.4,
 };
 
+/** Share of each match signal in a budgeted retrieval score, before quality multiplies it. */
+export const MATCH_WEIGHTS = { text: 0.5, vector: 0.4, graph: 0.1 } as const;
+
+/** The quality a memory without a stored score counts as, in every ranking. */
+export const UNSCORED_QUALITY = 0.5;
+
 const MS_PER_DAY = 86_400_000;
 
 /**
@@ -53,6 +64,7 @@ export interface RankableRow {
   extractedAt?: string | null;
   sourceConfidence?: string | null;
   decidedBy?: string | null;
+  qualityScore?: number | null;
 }
 
 /** An FTS hit with its cross-table score. */
@@ -104,7 +116,8 @@ function rowDate(row: RankableRow): string {
 }
 
 /**
- * Merge per-table FTS results into one list ranked by recency and source.
+ * Merge per-table FTS results into one list ranked by recency and source;
+ * equal scores are ordered by stored quality.
  *
  * @param fts - Per-table rows, each already BM25-ordered.
  * @param nowMs - Clock, injectable for tests.
@@ -146,16 +159,18 @@ export function rankFtsAcrossTables(
       hit: { id: o.id, type: 'observation', title: o.title, text: o.narrative ?? o.title },
     })),
   ];
-  const ranked: RankedFtsHit[] = [];
+  const ranked: Array<{ hit: RankedFtsHit; quality: number }> = [];
   for (const list of lists) {
     for (const [rank, { row, hit }] of list.entries()) {
       const date = rowDate(row);
+      const score = (1 / (1 + rank)) * recencyWeight(date, nowMs) * sourceWeight(row);
       ranked.push({
-        ...hit,
-        date,
-        score: (1 / (1 + rank)) * recencyWeight(date, nowMs) * sourceWeight(row),
+        hit: { ...hit, date, score },
+        quality: row.qualityScore ?? UNSCORED_QUALITY,
       });
     }
   }
-  return ranked.sort((a, b) => b.score - a.score);
+  return ranked
+    .sort((a, b) => b.hit.score - a.hit.score || b.quality - a.quality)
+    .map(({ hit }) => hit);
 }

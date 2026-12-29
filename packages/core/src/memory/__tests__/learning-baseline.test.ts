@@ -154,6 +154,13 @@ async function budgetOrder(root: string): Promise<string[]> {
   return (await retrieveWithBudget(root, QUERY, 5000)).entries.map((entry) => entry.id);
 }
 
+async function findOrder(root: string): Promise<string[]> {
+  const found = await memoryFind({ query: QUERY }, root);
+  if (!found.success) throw new Error(JSON.stringify(found.error));
+  const { results } = found.data as { results: BrainCompactHit[] };
+  return results.map((hit) => hit.id);
+}
+
 describe('one successful use against none', () => {
   it('raises the quality by 0.05, and only on the used row', async () => {
     const control = await runArm([RIVAL, USED], []);
@@ -256,8 +263,8 @@ describe.each(['FTS', 'LIKE'] as const)('stored quality in retrieveWithBudget, %
     'observations',
     'patterns',
   ])('%s', (table) => {
-    // Text search returns twins in one fixed order, so each case also runs with
-    // the ids swapped: only the stored quality can put a different one first.
+    // Twins differ only in id and quality, so each case also runs with the ids
+    // swapped: only the stored quality can put a different one first.
     it.each([
       ['X-1', 'X-2'],
       ['X-2', 'X-1'],
@@ -335,6 +342,46 @@ describe.each(['FTS', 'LIKE'] as const)('stored quality of searched rows, %s', (
   });
 });
 
+describe.each([
+  'FTS',
+  'LIKE',
+] as const)('stored quality in memory find, %s (T16285)', (strategy) => {
+  it.each<MemoryTable>([
+    'decisions',
+    'learnings',
+    'observations',
+    'patterns',
+  ])('orders equal matches by quality, null as 0.5: %s', async (table) => {
+    const root = await openStore();
+    await addTwin(root, table, 'X-1', 0.35);
+    await addTwin(root, table, 'X-2', 0.665);
+    await addTwin(root, table, 'X-3', 0.49);
+    await addTwin(root, table, 'X-null', null);
+    await addTwin(root, table, 'X-hidden', 0.2);
+    const { likeReads } = searchBy(strategy, await brain(root));
+
+    expect(await findOrder(root)).toEqual(['X-2', 'X-null', 'X-3', 'X-1']);
+    // The better row is also the one a limit keeps.
+    const [kept] = (await searchBrain(root, QUERY, { tables: [table], limit: 1 }))[table];
+    expect(kept?.id).toBe('X-2');
+    expect(likeReads() > 0).toBe(strategy === 'LIKE');
+  });
+
+  it.each([
+    ['X-1', 'X-2'],
+    ['X-2', 'X-1'],
+  ])('one successful use puts %s before its twin', async (used, other) => {
+    const root = await openStore();
+    await addTwin(root, 'learnings', 'X-1', 0.6);
+    await addTwin(root, 'learnings', 'X-2', 0.6);
+    const db = await brain(root);
+    await trackMemoryUsage(root, used, true, 'T1', 'success');
+    expect(recomputeDerivedQualities(db, NOW).boosted).toBe(1);
+    searchBy(strategy, db);
+    expect(await findOrder(root)).toEqual([used, other]);
+  });
+});
+
 describe('feedback that must not raise the score', () => {
   it.each<[string, Feedback, number]>([
     ['failure only', { id: USED.id, used: true, outcome: 'failure' }, 0.47],
@@ -381,7 +428,7 @@ describe('feedback that must not raise the score', () => {
 });
 
 describe('memory find', () => {
-  // Quality does not order this path; it only decides who passes the 0.3 threshold.
+  // Equally long texts: the words match equally, so quality orders these two (T16285).
   const BELOW: Seed = { id: 'L-below', insight: 'ledger rotation keeps a copy', confidence: 0.36 };
   const ABOVE: Seed = { id: 'L-above', insight: 'ledger rotation keeps a log', confidence: 0.42 };
 
@@ -390,15 +437,89 @@ describe('memory find', () => {
     [
       'one success lifts 0.282 to 0.332',
       [{ id: BELOW.id, used: true, outcome: 'success' }],
-      [ABOVE.id, BELOW.id],
+      [BELOW.id, ABOVE.id],
     ],
     ['one failure drops 0.324 to 0.274', [{ id: ABOVE.id, used: true, outcome: 'failure' }], []],
   ])('%s', async (_name, feedback, expected) => {
     const { root } = await runArm([BELOW, ABOVE], feedback);
-    const found = await memoryFind({ query: QUERY }, root);
-    if (!found.success) throw new Error(JSON.stringify(found.error));
-    const { results } = found.data as { results: BrainCompactHit[] };
-    expect(results.map((hit) => hit.id).sort()).toEqual(expected);
+    expect(await findOrder(root)).toEqual(expected);
+  });
+
+  it('keeps the better word match first, with and without a use of the other', async () => {
+    // The budget counts every text match alike, so there the same use flips the order.
+    for (const feedback of [[], [SUCCESS]]) {
+      const { root } = await runArm([USED, RIVAL], feedback);
+      expect(await findOrder(root)).toEqual([RIVAL.id, USED.id]);
+    }
+  });
+
+  it.each([
+    ['better match stored first', ['X-short', 'X-long']],
+    ['better match stored last', ['X-long', 'X-short']],
+  ])('a much higher quality does not beat a better word match: %s', async (_name, ids) => {
+    const root = await openStore();
+    const accessor = await getBrainAccessor(root);
+    for (const id of ids) {
+      const short = id === 'X-short';
+      await accessor.addLearning({
+        id,
+        insight: short ? RIVAL.insight : USED.insight,
+        source: 'synthetic',
+        confidence: 0.7,
+        createdAt: SEEDED_AT,
+        validAt: SEEDED_AT,
+        qualityScore: short ? 0.35 : 0.95,
+      });
+    }
+    expect(await findOrder(root)).toEqual(['X-short', 'X-long']);
+  });
+
+  it('orders equal matches of different tables by quality', async () => {
+    for (const [decision, learning] of [
+      [0.9, 0.4],
+      [0.4, 0.9],
+    ] as const) {
+      const root = await openStore();
+      await addTwin(root, 'decisions', 'X-decision', decision);
+      await addTwin(root, 'learnings', 'X-learning', learning);
+      expect(await findOrder(root)).toEqual(
+        decision > learning ? ['X-decision', 'X-learning'] : ['X-learning', 'X-decision'],
+      );
+    }
+  });
+
+  it('adds no measurable time to a search of 10,000 memories', async () => {
+    const root = await openStore();
+    const db = await brain(root);
+    db.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+       INSERT INTO main.brain_learnings
+         (id, insight, source, confidence, quality_score, created_at, valid_at)
+       SELECT 'L-' || i, 'ledger rotation needs a lock', 'synthetic', 0.7,
+              0.3 + (i % 70) / 100.0, ?, ? FROM n`,
+    ).run(SEEDED_AT, SEEDED_AT);
+    const search = () => searchBrain(root, QUERY, { tables: ['learnings'], limit: 78 });
+    const prepare = db.prepare.bind(db);
+    let ranked = true;
+    let stripped = 0;
+    vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+      const plain = sql.replace(/, COALESCE\(l\.quality_score, 0\.5\) DESC/, '');
+      if (!ranked && plain !== sql) stripped++;
+      return prepare(ranked ? sql : plain);
+    });
+    expect((await search()).learnings[0]?.qualityScore).toBeCloseTo(0.99, 9);
+
+    // The fastest of interleaved runs, every row matching: the worst case for a sort.
+    const fastest = { ranked: Infinity, plain: Infinity };
+    for (let run = 0; run < 24; run++) {
+      ranked = run % 2 === 0;
+      const start = performance.now();
+      await search();
+      const arm = ranked ? 'ranked' : 'plain';
+      fastest[arm] = Math.min(fastest[arm], performance.now() - start);
+    }
+    expect(stripped).toBe(12);
+    expect(fastest.ranked).toBeLessThan(fastest.plain * 1.5 + 5);
   });
 });
 

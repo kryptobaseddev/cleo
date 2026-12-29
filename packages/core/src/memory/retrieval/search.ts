@@ -28,7 +28,7 @@ import {
   isCurrentMemoryEntry,
   memoryEligibilityClause,
 } from '../eligibility.js';
-import { rankFtsAcrossTables } from '../recall-ranking.js';
+import { MATCH_WEIGHTS, rankFtsAcrossTables, UNSCORED_QUALITY } from '../recall-ranking.js';
 import { scheduleRetrievalTelemetry } from './telemetry.js';
 
 // Re-export budget types so callers that import from brain-retrieval.ts keep working.
@@ -568,7 +568,7 @@ async function retrieveWithBudgetScoped(
       ftsScore: FTS_BASE,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: d.qualityScore ?? 0.5,
+      qualityScore: d.qualityScore ?? UNSCORED_QUALITY,
       memoryTier: d.memoryTier ?? undefined,
       memoryType: d.memoryType ?? undefined,
       updatedAt: d.updatedAt ?? undefined,
@@ -585,7 +585,7 @@ async function retrieveWithBudgetScoped(
       ftsScore: FTS_BASE,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: p.qualityScore ?? 0.5,
+      qualityScore: p.qualityScore ?? UNSCORED_QUALITY,
       memoryTier: p.memoryTier ?? undefined,
       memoryType: p.memoryType ?? undefined,
       updatedAt: p.updatedAt ?? undefined,
@@ -602,7 +602,7 @@ async function retrieveWithBudgetScoped(
       ftsScore: FTS_BASE,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: l.qualityScore ?? 0.5,
+      qualityScore: l.qualityScore ?? UNSCORED_QUALITY,
       memoryTier: l.memoryTier ?? undefined,
       memoryType: l.memoryType ?? undefined,
       updatedAt: l.updatedAt ?? undefined,
@@ -619,7 +619,7 @@ async function retrieveWithBudgetScoped(
       ftsScore: FTS_BASE,
       vecScore: 0,
       graphScore: 0,
-      qualityScore: o.qualityScore ?? 0.5,
+      qualityScore: o.qualityScore ?? UNSCORED_QUALITY,
       memoryTier: o.memoryTier ?? undefined,
       memoryType: o.memoryType ?? undefined,
       updatedAt: o.updatedAt ?? undefined,
@@ -644,7 +644,7 @@ async function retrieveWithBudgetScoped(
         ftsScore: 0,
         vecScore: simScore,
         graphScore: 0,
-        qualityScore: 0.5,
+        qualityScore: UNSCORED_QUALITY,
         memoryTier: undefined,
         memoryType: undefined,
       });
@@ -669,7 +669,10 @@ async function retrieveWithBudgetScoped(
 
   const candidates = Array.from(candidateMap.values()).map((c) => {
     // Fused score
-    let score = c.ftsScore * 0.5 + c.vecScore * 0.4 + c.graphScore * 0.1;
+    let score =
+      c.ftsScore * MATCH_WEIGHTS.text +
+      c.vecScore * MATCH_WEIGHTS.vector +
+      c.graphScore * MATCH_WEIGHTS.graph;
 
     // Quality multiplier
     score *= c.qualityScore;

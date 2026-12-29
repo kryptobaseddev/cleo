@@ -24,7 +24,7 @@ import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
-import { rankFtsAcrossTables } from './recall-ranking.js';
+import { rankFtsAcrossTables, UNSCORED_QUALITY } from './recall-ranking.js';
 
 /** Search result grouped by backing memory table. */
 export interface BrainMemorySearchResult {
@@ -607,6 +607,15 @@ function memoryRows<T extends Record<string, SQLOutputValue | boolean>>(
 }
 
 /**
+ * ORDER BY term that puts the higher stored quality first among rows matching
+ * the words equally (T16285). It follows the match terms and precedes LIMIT, so
+ * a tie never drops the better row.
+ */
+function qualityOrder(tableAlias: string): string {
+  return `COALESCE(${tableAlias}.quality_score, ${UNSCORED_QUALITY}) DESC`;
+}
+
+/**
  * Search using FTS5 MATCH with BM25 ranking.
  */
 function searchWithFts5(
@@ -643,7 +652,7 @@ function searchWithFts5(
           AND (d.quality_score IS NULL OR d.quality_score >= ?)
           ${memoryEligibilityClause('decisions', 'd', includeHistory)}
           ${clause}
-        ORDER BY CASE WHEN d.decision_category = 'agent_dispatch' THEN 1 ELSE 0 END, bm25(brain_decisions_fts)
+        ORDER BY CASE WHEN d.decision_category = 'agent_dispatch' THEN 1 ELSE 0 END, bm25(brain_decisions_fts), ${qualityOrder('d')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainDecisionRow>(
@@ -678,7 +687,7 @@ function searchWithFts5(
           ${memoryEligibilityClause('patterns', 'p', includeHistory)}
           ${autoRowExclusionClause('patterns', 'p')}
           ${clause}
-        ORDER BY bm25(brain_patterns_fts)
+        ORDER BY bm25(brain_patterns_fts), ${qualityOrder('p')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainPatternRow>(
@@ -711,7 +720,7 @@ function searchWithFts5(
           AND (l.quality_score IS NULL OR l.quality_score >= ?)
           ${memoryEligibilityClause('learnings', 'l', includeHistory)}
           ${clause}
-        ORDER BY bm25(brain_learnings_fts)
+        ORDER BY bm25(brain_learnings_fts), ${qualityOrder('l')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainLearningRow>(
@@ -746,7 +755,7 @@ function searchWithFts5(
           ${autoRowExclusionClause('observations', 'o')}
           ${clause}
         ORDER BY CASE WHEN o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%' THEN 1 ELSE 0 END,
-          (instr(lower(o.title), ?) > 0) DESC, bm25(brain_observations_fts)
+          (instr(lower(o.title), ?) > 0) DESC, bm25(brain_observations_fts), ${qualityOrder('o')}
         LIMIT ?
       `);
       // Apply the title preference before LIMIT. The final cross-source rank
@@ -783,7 +792,8 @@ function searchWithFts5(
 }
 
 /**
- * Search using LIKE queries as fallback when FTS5 is unavailable.
+ * Search using LIKE queries as fallback when FTS5 is unavailable. Every hit
+ * holds the whole query, so stored quality decides before date or frequency.
  */
 function searchWithLike(
   nativeDb: DatabaseSync,
@@ -866,7 +876,7 @@ function likeSearchDecisions(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY created_at DESC
+    ORDER BY ${qualityOrder('brain_decisions')}, created_at DESC
     LIMIT ?
   `),
     likePattern,
@@ -895,7 +905,7 @@ function likeSearchPatterns(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY frequency DESC
+    ORDER BY ${qualityOrder('brain_patterns')}, frequency DESC
     LIMIT ?
   `),
     likePattern,
@@ -924,7 +934,7 @@ function likeSearchLearnings(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY confidence DESC
+    ORDER BY ${qualityOrder('brain_learnings')}, confidence DESC
     LIMIT ?
   `),
     likePattern,
@@ -953,7 +963,7 @@ function likeSearchObservations(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY (instr(lower(title), ?) > 0) DESC, created_at DESC
+    ORDER BY (instr(lower(title), ?) > 0) DESC, ${qualityOrder('brain_observations')}, created_at DESC
     LIMIT ?
   `),
     likePattern,
