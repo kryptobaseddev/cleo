@@ -566,6 +566,7 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
   /** Keep full-scope diagnostics independent of the traversal page. Frontier pages use tasks.frontier. */
   audit(options: WorkGraphAuditOptions): WorkGraphAuditResult {
     const { rootId, limit, maxDepth, cursor } = options;
+    const size = normalizeLimit(limit);
     const descendants = this.#descendants(rootId);
     const boundary = this.#db
       .prepare(`SELECT ${TASK_COLUMNS} FROM tasks_tasks t
@@ -578,13 +579,18 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
     ).violations.filter((v) => scoped.has(v.taskId));
     return {
       rootId,
-      hierarchy: { valid: violations.length === 0, violations },
+      hierarchy: {
+        valid: violations.length === 0,
+        violations: violations.slice(0, size),
+        ...(violations.length > size && { truncated: true as const }),
+      },
       traversal: this.traverse({ rootId, limit, maxDepth, cursor, direction: 'descendants' }),
       frontier: this.readyFrontier({ rootId, limit }),
       rollup: this.#summary({ rootId }, descendants),
       ...(options.includeRelations && {
         relationEdges: new SqliteWorkGraphRelationQueryService(this.#db).listRelationEdges({
           rootId,
+          limit: size,
           includeDependencies: true,
         }),
       }),
@@ -596,11 +602,19 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
     const { rootId, direction } = options;
     const page = direction === 'descendants' ? this.tree(options) : this.#walk(options);
     if (!options.includeRelations) return { ...page, direction };
-    const { edges } = new SqliteWorkGraphRelationQueryService(this.#db).listRelationEdges({
+    const { edges, truncated } = new SqliteWorkGraphRelationQueryService(
+      this.#db,
+    ).listRelationEdges({
       rootId,
+      limit: normalizeLimit(options.limit),
     });
     const links = edges.map(({ fromId, toId, kind }) => ({ fromId, toId, kind }));
-    return { ...page, direction, edges: [...page.edges, ...links] };
+    return {
+      ...page,
+      direction,
+      edges: [...page.edges, ...links],
+      ...(truncated && { truncated }),
+    };
   }
 
   #walk({ rootId, direction, limit, maxDepth, cursor }: WorkGraphTraversalOptions) {
@@ -618,8 +632,16 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
     const seen = new Set([rootId]);
     const nodes: WorkGraphNode[] = [];
     const edges: WorkGraphEdge[] = [];
+    const shared: WorkGraphEdge[] = [];
     let wave = [rootId];
     let nextCursor: string | undefined;
+    const page = (hasMore: boolean) => ({
+      rootId,
+      nodes,
+      edges: [...edges, ...shared.slice(0, size - edges.length)],
+      ...(edges.length + shared.length > size && { truncated: true as const }),
+      pageInfo: hasMore ? { hasMore, nextCursor } : { hasMore },
+    });
     for (let depth = 1; wave.length && depth <= (maxDepth ?? Infinity); depth++) {
       const ids = JSON.stringify(wave);
       const rows = step.iterate?.(ids) ?? step.all(ids);
@@ -628,23 +650,23 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
         const edge = ancestors
           ? containmentEdge(row.parent, row.child)
           : { fromId: row.child, toId: row.parent, kind: 'depends_on' as const };
-        // Multiple prerequisites can reach the same task in this wave. Keep every discovery edge.
+        // Reserve one edge per returned task before filling spare space with shared prerequisites.
         if (seen.has(row.id)) {
-          if (nodes.at(-1)?.id === row.id && wave.at(-1) === row.id) edges.push(edge);
+          if (nodes.at(-1)?.id === row.id && wave.at(-1) === row.id && shared.length < size)
+            shared.push(edge);
           continue;
         }
         seen.add(row.id);
         wave.push(row.id);
         const key = String(depth).padStart(8, '0') + ':' + row.id;
         if (cursor && key <= cursor) continue;
-        if (nodes.length === size)
-          return { rootId, nodes, edges, pageInfo: { hasMore: true, nextCursor } };
+        if (nodes.length === size) return page(true);
         nextCursor = key;
         nodes.push(toNode(row));
         edges.push(edge);
       }
     }
-    return { rootId, nodes, edges, pageInfo: { hasMore: false } };
+    return page(false);
   }
 }
 

@@ -747,6 +747,16 @@ describe('TasksHandler', () => {
             kind: 'relates_to',
           });
           expect(related.nodes).toHaveLength(3);
+          await store.addRelation('T100', 'T201', 'related', 'another out-of-scope reference');
+          const linked = { ...scope, includeRelations: true };
+          const clipped = await traversal({ ...linked, direction: 'descendants' });
+          expect(clipped.truncated).toBe(true);
+          expect(clipped.edges.filter((edge) => edge.kind === 'relates_to')).toHaveLength(1);
+          const edges = tasksWorkGraphAuditResultSchema.parse(
+            await read('workgraph.audit', linked),
+          ).relationEdges;
+          expect(edges?.truncated).toBe(true);
+          expect(edges?.edges).toHaveLength(1);
           expect((await traversal({ rootId: 'T100', direction: 'upstream' })).nodes).toEqual([]);
           // A shared prerequisite appears once on the next page with both discovery edges.
           await store.upsertSingleTask({ ...child, depends: ['T101', 'T103'] });
@@ -761,6 +771,9 @@ describe('TasksHandler', () => {
           const rest = await traversal({ ...walk, cursor: first.pageInfo.nextCursor });
           expect(rest.nodes.map((n) => n.id)).toEqual(['T201']);
           expect(rest.edges.map((edge) => edge.fromId)).toEqual(['T101', 'T103']);
+          const bounded = await traversal({ ...walk, cursor: first.pageInfo.nextCursor, limit: 1 });
+          expect(bounded.truncated).toBe(true);
+          expect(bounded.edges).toHaveLength(1);
           expect(rest.pageInfo.hasMore).toBe(false);
           expect((await traversal({ ...walk, maxDepth: 0 })).nodes).toEqual([]);
           await store.upsertSingleTask({ ...child, type: 'subtask' });
@@ -768,6 +781,14 @@ describe('TasksHandler', () => {
             valid: false,
             violations: [{ taskId: 'T102', parentId: 'T100' }],
           });
+          const otherChild = await store.loadSingleTask('T101');
+          if (!otherChild) throw new Error('Fixture missing T101');
+          await store.upsertSingleTask({ ...otherChild, type: 'subtask' });
+          const invalid = tasksWorkGraphAuditResultSchema.parse(
+            await read('workgraph.audit', scope),
+          ).hierarchy;
+          expect(invalid).toMatchObject({ valid: false, truncated: true });
+          expect(invalid.violations).toHaveLength(1);
           await read('workgraph.audit', { ...scope, cursor: 'bad' }, 'E_INVALID_INPUT');
           await read('traverse', { ...scope, direction: 'none' }, 'E_INVALID_INPUT');
           await read('completion.list', { ...task, kind: 'bogus' }, 'E_INVALID_INPUT');
