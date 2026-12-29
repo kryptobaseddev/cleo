@@ -571,32 +571,28 @@ it.each([
       writer.once('close', () => reject(new Error(stderr)));
       writer.stdout.once('data', () => resolve());
     });
-    if (damaged) {
-      expect(() => assertDoctorStoreIntegrity()).toThrowError(
-        expect.objectContaining({
-          codeName: 'E_DB_CORRUPT',
-          cause: expect.objectContaining({
-            message: expect.stringMatching(/malformed|repair_value|btree/i),
-          }),
-        }),
-      );
-    } else {
-      let checked = 0;
-      // One busy answer takes about 2 s, so 50 of them would outlast this test.
-      const until = Date.now() + 60_000;
-      for (let i = 0; i < 50 && Date.now() < until; i++) {
+    // A busy store may refuse a stable copy, which says nothing about damage: ask again, for a minute.
+    const until = Date.now() + 60_000;
+    const answer = (): Error | undefined => {
+      for (;;) {
         try {
           assertDoctorStoreIntegrity();
-          checked++;
+          return undefined;
         } catch (error) {
-          // A busy store may refuse a stable copy. Any other answer, above all corrupt, is wrong.
-          expect(error).toMatchObject({
-            codeName: 'E_CONCURRENT_MODIFICATION',
-            message: expect.stringContaining('Could not capture a stable copy'),
-          });
+          if (!(error instanceof Error)) throw error;
+          const refused = error.message.includes('Could not capture a stable copy');
+          if (!refused || Date.now() >= until) return error;
         }
       }
-      expect(checked).toBeGreaterThan(0);
+    };
+    if (damaged) {
+      expect(answer()).toMatchObject({
+        codeName: 'E_DB_CORRUPT',
+        cause: { message: expect.stringMatching(/malformed|repair_value|btree/i) },
+      });
+    } else {
+      // Ten answers, not 50: each refusal takes about 2 s.
+      for (let i = 0; i < 10; i++) expect(answer()).toBeUndefined();
     }
     expect(writer.exitCode, stderr).toBeNull();
   } finally {
