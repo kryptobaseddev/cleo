@@ -91,6 +91,71 @@ describe('docs.add --content inline authoring (T10965)', () => {
     }
   });
 
+  it('exports only the selected owner’s searchable Page without a repository (T16311, T16345)', async () => {
+    vi.stubEnv('CLEO_HOME', join(tempDir, 'home'));
+    const projectId = '7f6b09d3-0b65-487d-a35e-e251b6c5df50';
+    await writeFile(join(tempDir, '.cleo/project-id'), projectId + '\n');
+    const { nexusRegister, resetNexusDbState } = await import('@cleocode/core/nexus/registry');
+    const { readTaskPack, writeTaskPack } = await import('@cleocode/core/docs/task-pack');
+    const handler = new DocsHandler();
+    const html = '<!doctype html>\r\n<h1>Cinnamon orchard 🍐</h1>\r\n' + 'ripe pears '.repeat(100);
+    const slug = 'fruit-page';
+    const ownerId = 'T100';
+    expect(
+      (await handler.mutate('add', { ownerId, content: html, slug, type: 'note' })).success,
+    ).toBe(true);
+    expect(
+      (
+        await handler.mutate('add', {
+          ownerId: 'T101',
+          content: 'Other cinnamon orchard',
+          slug: 'other-guide',
+          type: 'note',
+        })
+      ).success,
+    ).toBe(true);
+    for (const query of ['cinnamon', 'Cinnamon orchard', slug]) {
+      const response = await handler.query('search', { ownerId, query }, 'cli');
+      expect(response).toMatchObject({
+        success: true,
+        data: { totalDocs: 1, hits: [{ slug, ownerId }] },
+      });
+    }
+    expect((await handler.query('search', { query: slug, project: 'orchard' })).success).toBe(
+      false,
+    );
+    expect(
+      (await handler.query('search', { query: 'cinnamon', ownerId: '  ' }, 'cli')).success,
+    ).toBe(false);
+
+    resetNexusDbState();
+    try {
+      await nexusRegister(tempDir, { path: tempDir, name: 'orchard', permission: 'read' });
+      await awaitBackgroundOps();
+      const response = await handler.query(
+        'search',
+        {
+          ownerId,
+          query: 'Cinnamon orchard',
+          project: 'orchard',
+        },
+        'cli',
+      );
+      expect(response).toMatchObject({
+        success: true,
+        data: { totalDocs: 1, hits: [{ slug, ownerId }] },
+      });
+    } finally {
+      resetNexusDbState();
+    }
+
+    const target = join(tempDir, 'hand-off.zst');
+    const pack = await writeTaskPack(tempDir, ownerId, target);
+    expect(pack.documents).toBe(1);
+    const { hits } = await readTaskPack(target, ownerId, slug);
+    expect(hits).toMatchObject([{ slug, content: html, version: expect.any(String) }]);
+  });
+
   it('stores a 76,730-character sectioned council document byte-for-byte (T15239)', async () => {
     const prefix = '# The Council\n\n## Phase 1 — advisors\n\n';
     const body = `${prefix}${'x'.repeat(76_730 - prefix.length)}`;
