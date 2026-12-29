@@ -1,4 +1,10 @@
+import type { DocChanges } from '@cleocode/contracts/docs-library.js';
 import { Marked } from 'marked';
+
+/** The first successful baseline can follow a hidden tab or a busy store. */
+export function refreshDocsList(batch: DocChanges) {
+  return batch.state === 'baseline' || (batch.state === 'delta' && batch.changes.length > 0);
+}
 
 const markdown = new Marked({
   renderer: {
