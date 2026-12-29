@@ -224,7 +224,8 @@ export interface CloudSyncPushEnableResult {
    * own writes and pulls the stream's after it, with no genesis of its own (T13312). A store that
    * never synced with the stream joins too, keeping its own rows (see `merged`, T13466).
    * `kept-off`: an automatic enable (login, cloud restore) left a store the operator turned off
-   * with `cleo sync disable` off and warned `W_SYNC_DISABLED_KEPT` (T14911).
+   * with `cleo sync disable` off and warned `W_SYNC_DISABLED_KEPT` (T14911), or a project on hold in
+   * Cleo Nexus, or without an answer about it, off and warned `W_SYNC_HELD` (T16381).
    */
   status: 'enabled' | 'resumed' | 'already' | 'joined' | 'kept-off';
   /**

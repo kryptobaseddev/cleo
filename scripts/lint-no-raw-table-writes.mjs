@@ -364,6 +364,13 @@ export const EXEMPT = {
     _sync_clock: { count: 1, reason: SYNC_BOOKKEEPING },
   },
   'packages/core/src/store/sync/flags.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
+  'packages/core/src/store/sync/hold.ts': {
+    _sync_meta: {
+      count: 1,
+      reason:
+        'project hold marker (local-only): what THIS store knows of a hold in Cleo Nexus; the DELETE when Nexus reports none or a person enables sync by hand (the set goes through putSyncMeta) (T16381)',
+    },
+  },
   'packages/core/src/store/sync/disable.ts': {
     _sync_meta: {
       count: 1,

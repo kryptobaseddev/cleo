@@ -543,10 +543,12 @@ async function withSyncOn(
   const warnings = [...result.warnings];
   for (const scope of ['project', 'global'] as const) {
     try {
-      // A store the operator disabled stays off; its W_SYNC_DISABLED_KEPT reaches the login envelope.
-      warnings.push(
-        ...keptOffWarnings(await enable({ ...vault, projectRoot, scope, keepDisabled: true })),
+      // A store the operator disabled, or a project on hold, stays off and the login envelope says
+      // so, once: a restore just before may have said it already.
+      const kept = keptOffWarnings(
+        await enable({ ...vault, projectRoot, scope, keepDisabled: true }),
       );
+      warnings.push(...kept.filter((k) => !result.warnings.some((w) => w.message === k.message)));
     } catch (err) {
       warnings.push({
         code: W_NEXUS_FIRST_RUN_SYNC,
