@@ -493,6 +493,81 @@ it('plain doctor diagnoses global damage without auto-repair or original changes
   expect(existsSync(join(global, '..', 'quarantine'))).toBe(false);
 });
 
+it('T15982 reports persistent churn as retryable without recommending repair', async () => {
+  const fs = await import('node:fs');
+  const copy = fs.copyFileSync;
+  let changes = 0;
+  vi.spyOn(fs, 'copyFileSync').mockImplementation((from, to, flags) => {
+    copy(from, to, flags);
+    if (from === live) utimesSync(live, 1000, 1000 + ++changes);
+  });
+  expect(() => assertDoctorStoreIntegrity()).toThrowError(
+    expect.objectContaining({
+      codeName: 'E_CONCURRENT_MODIFICATION',
+      fix: expect.stringContaining('Retry cleo doctor'),
+    }),
+  );
+  expect(changes).toBeGreaterThan(1);
+});
+
+it.each([
+  false,
+  true,
+])('T15982 plain doctor checks a store during commits and checkpoints (damaged=%s)', async (damaged) => {
+  if (damaged) damageIndex();
+  const writer = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+      const update = db.prepare("UPDATE damage_marker SET body=? WHERE id=1");
+      let count = 0;
+      const timer = setInterval(() => {
+        update.run(String(++count));
+        if (count % 4 === 0) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        if (count === 4) process.stdout.write('ready');
+      }, 5);
+      setTimeout(() => { clearInterval(timer); db.close() }, 120000);
+    `,
+      live,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const closed = new Promise<NodeJS.Signals | null>((resolve) =>
+    writer.once('close', (_, signal) => resolve(signal)),
+  );
+  let stderr = '';
+  writer.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      writer.once('error', reject);
+      writer.once('close', () => reject(new Error(stderr)));
+      writer.stdout.once('data', () => resolve());
+    });
+    if (damaged) {
+      expect(() => assertDoctorStoreIntegrity()).toThrowError(
+        expect.objectContaining({
+          codeName: 'E_DB_CORRUPT',
+          cause: expect.objectContaining({
+            message: expect.stringMatching(/malformed|repair_value|btree/i),
+          }),
+        }),
+      );
+    } else {
+      for (let i = 0; i < 50; i++) assertDoctorStoreIntegrity();
+    }
+    expect(writer.exitCode, stderr).toBeNull();
+  } finally {
+    writer.kill();
+    expect(await closed, stderr).toBe('SIGTERM');
+  }
+}, 90_000);
+
 function damageIndex(name = 'repair_value'): void {
   const db = new DatabaseSync(live);
   const page = Number(

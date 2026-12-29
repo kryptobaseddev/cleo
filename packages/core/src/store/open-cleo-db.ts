@@ -530,7 +530,7 @@ export function assertDoctorStoreIntegrity(): void {
     if (!isMissingProjectError(error)) throw error;
   }
   for (const target of targets) {
-    const result = inspectStoreIntegrity(target);
+    const result = inspectStoreCopy(target, undefined, copyDoctorView);
     if (!result.healthy)
       // @sync-invariant none:local-only doctor reports store damage without opening a live writer
       throw heldStoreDamage(target) ?? storeCorruptError(target, new Error(result.detail));
@@ -676,17 +676,73 @@ export function storeEmptied(target: string): boolean {
   );
 }
 
+/**
+ * A diagnostic copy needs one stable view across all files. Never open a live
+ * writer or reuse a partial copy. Repair still requires byte-verified originals.
+ */
+function copyDoctorView(target: string, file: string): void {
+  const deadline = Date.now() + 2_000;
+  // SQLite updates the mapped WAL index without necessarily changing its mtime.
+  const sidecar = (path: string): string => (existsSync(path) ? repairFileHash(path) : '');
+  for (let attempt = 0; attempt < 16; attempt++) {
+    try {
+      const before = storeSnapshotIdentity(target);
+      const shm = sidecar(`${target}-shm`);
+      const journal = sidecar(`${target}-journal`);
+      for (const suffix of REPAIR_SIDECARS) {
+        if (suffix && !existsSync(target + suffix)) continue;
+        copyFileSync(
+          target + suffix,
+          file + suffix,
+          constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+        );
+      }
+      if (
+        shm === sidecar(`${file}-shm`) &&
+        shm === sidecar(`${target}-shm`) &&
+        journal === sidecar(`${file}-journal`) &&
+        journal === sidecar(`${target}-journal`) &&
+        before.duplicateKey === storeSnapshotIdentity(file).duplicateKey &&
+        before.cacheKey === storeSnapshotIdentity(target).cacheKey
+      )
+        return;
+    } catch (error) {
+      // A checkpoint or last close can remove a sidecar between stat and copy.
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    }
+    if (Date.now() >= deadline) break;
+    for (const suffix of REPAIR_SIDECARS) rmSync(file + suffix, { force: true });
+  }
+  // @sync-invariant none:local-only the diagnostic could not establish a stable view
+  throw new CleoError(
+    ExitCode.CONCURRENT_MODIFICATION,
+    `Store changed during inspection: ${target}`,
+    {
+      codeName: 'E_CONCURRENT_MODIFICATION',
+      fix: 'Retry cleo doctor after the current writes finish.',
+    },
+  );
+}
+
 /** Inspect a disposable live view and every distinct retained snapshot, opened read-only. */
 export function inspectStoreIntegrity(
   target: string,
   fromSnapshot?: string,
+): StoreIntegrityInspection {
+  return inspectStoreCopy(target, fromSnapshot, copyRepairOriginals);
+}
+
+function inspectStoreCopy(
+  target: string,
+  fromSnapshot: string | undefined,
+  copy: (target: string, file: string) => void,
 ): StoreIntegrityInspection {
   if (!existsSync(target)) return { healthy: true, detail: 'absent' };
   if (storeEmptied(target)) return { healthy: false, detail: STORE_EMPTIED_DETAIL };
   const scratch = allocateScratch({ owner: 'store/open-cleo-db', purpose: 'integrity-probe' });
   try {
     const file = join(scratch, 'store.db');
-    copyRepairOriginals(target, file);
+    copy(target, file);
     const snap = openCleoDbSnapshot(file, { applyPragmas: false, loadSqliteVec: true });
     try {
       const result = snap.db.prepare('PRAGMA integrity_check').all();
@@ -840,6 +896,7 @@ export function inspectStoreIntegrity(
       snap.close();
     }
   } catch (error) {
+    if (error instanceof CleoError && error.code === ExitCode.CONCURRENT_MODIFICATION) throw error;
     return { healthy: false, detail: error instanceof Error ? error.message : String(error) };
   } finally {
     releaseScratch(scratch);
