@@ -1447,20 +1447,23 @@ export async function settleWorkerAtSpawn(
     cwd,
   );
   if (spawned.running && (hasExitHook || pid !== null)) return true;
-  // A still-running worker closed only for lack of tracking keeps its session.
-  await closeWorker(updated, spawned.stopStatus, cwd, !spawned.running);
+  // A still-running worker closed only for lack of tracking keeps its session. A failed spawn
+  // ends its own session, after it gave the task claim back (T12502).
+  const ran = spawned.stopStatus !== 'failed';
+  await closeWorker(updated, spawned.stopStatus, cwd, !spawned.running, !spawned.running && ran);
   return false;
 }
 
 /**
- * Close a pre-spawn record whose spawn threw: the worker never ran.
+ * Close a pre-spawn record whose spawn threw: the worker never ran. Its session is left to
+ * the spawn, which first gives the task claim back (T12502).
  *
  * @param record - The record written before spawn.
  * @param cwd - Project root.
  */
 export async function abandonWorkerRecord(record: WorkerRecord, cwd: string): Promise<void> {
   if (record.execution) return;
-  await closeWorker(record, 'failed', cwd, true);
+  await closeWorker(record, 'failed', cwd, true, false);
 }
 
 /** SubagentStop completion status a worker exit reports. */
@@ -1514,6 +1517,7 @@ export async function deriveWorkerExitStatus(
  * exit ({@link settleOrcaWorkerResource}).
  *
  * @param workerGone - True when the worker process has exited or never ran.
+ * @param retireSession - Whether to retire the worker's session too.
  * @returns The closed record, or null when another caller closed it first.
  */
 async function closeWorker(
@@ -1521,15 +1525,16 @@ async function closeWorker(
   explicitStatus: WorkerExitStatus | undefined,
   cwd: string,
   workerGone: boolean,
+  retireSession: boolean = workerGone,
 ): Promise<WorkerRecord | null> {
   const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd, workerGone);
   if (!closed?.stoppedAt) return null;
   await dispatchWorkerStop(closed, closed.stoppedAt, closed.exitStatus, cwd);
-  if (workerGone) {
+  if (retireSession) {
     const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
     await retireSpawnedWorkerSession(cwd, closed.sessionId);
-    await settleWorkerMailbox(closed, cwd);
   }
+  if (workerGone) await settleWorkerMailbox(closed, cwd);
   return closed;
 }
 
