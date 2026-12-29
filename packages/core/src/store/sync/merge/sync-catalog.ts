@@ -42,6 +42,10 @@ export interface SyncColumn {
    * `false` when an op's images never carry the column: a local-only column, a
    * device's own row number, a secret the seal drops, or the local key behind
    * a stored uid. `uid` and `birth_fp` travel as the op's `u` and `bfp`.
+   *
+   * A `portable-secret` column without this must arrive sealed: a server
+   * refuses a readable value in it. With it, a server drops a value an older
+   * client still sends and never stores it (T16407).
    */
   readonly onWire?: boolean;
 }
@@ -136,10 +140,23 @@ export interface SyncIdentity {
   readonly localUnlessFirst?: readonly string[];
 }
 
-/** A table whose rows travel in the journal. */
-export interface SyncRowsTable {
-  readonly sync: 'rows';
+/** What every table's entry may say about its class. */
+export interface SyncTableClass {
   readonly class: TableClass;
+  /** Present when the owner has not ruled on the class yet, so it may change. */
+  readonly provisional?: true;
+}
+
+/** A column whose class differs from its table's, for a table listed without its columns. */
+export interface SyncColumnClass {
+  readonly column: string;
+  readonly class: ColumnClass;
+  readonly jsonPath?: string;
+}
+
+/** A table whose rows travel in the journal. */
+export interface SyncRowsTable extends SyncTableClass {
+  readonly sync: 'rows';
   /** A column whose value gives a row its own class; other values use {@link class}. */
   readonly rowRouting?: {
     readonly column: string;
@@ -163,16 +180,20 @@ export interface SyncRowsTable {
   readonly uniqueKeys: readonly SyncUniqueKey[];
 }
 
-/** A table of credentials: its rows travel sealed, and only its name is listed. */
-export interface SyncSecretTable {
+/** A table of credentials: its rows travel sealed. A server refuses a readable row. */
+export interface SyncSecretTable extends SyncTableClass {
   readonly sync: 'sealed';
   readonly class: 'portable-secret';
+  readonly columnClasses?: readonly SyncColumnClass[];
 }
 
-/** A table whose class syncs but whose rows the journal does not carry yet. */
-export interface SyncUnsentTable {
+/**
+ * A table whose class syncs but whose rows the journal does not carry yet. A
+ * server refuses every row of it, whatever its columns say.
+ */
+export interface SyncUnsentTable extends SyncTableClass {
   readonly sync: 'not-sent';
-  readonly class: TableClass;
+  readonly columnClasses?: readonly SyncColumnClass[];
   /** The task that settles how it travels. */
   readonly task: string;
 }

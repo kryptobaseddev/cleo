@@ -35,6 +35,7 @@ export {
   type SyncCatalog,
   type SyncCatalogTable,
   type SyncColumn,
+  type SyncColumnClass,
   type SyncDisplayId,
   type SyncForeignKey,
   type SyncIdentity,

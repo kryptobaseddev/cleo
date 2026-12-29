@@ -87,13 +87,15 @@ describe('sync catalog', () => {
     try {
       stores.project.exec(`CREATE UNIQUE INDEX t16180_a ON tasks_tasks (title);
         CREATE UNIQUE INDEX t16180_b ON tasks_sessions (lower(name));
-        DROP INDEX uniq_docs_attachments_slug;`);
+        DROP INDEX uniq_docs_attachments_slug;
+        CREATE TABLE t16180_new (id TEXT PRIMARY KEY);`);
       const derive = () => deriveSyncCatalog(stores);
       expect(derive).toThrow(/project\.tasks_tasks: unique key \(title\) has no clash answer/);
       expect(derive).toThrow(
         /project\.tasks_sessions: unique index t16180_b is over an expression/,
       );
       expect(derive).toThrow(/project\.docs_attachments: KEY_CLASHES answers \(slug\)/);
+      expect(derive).toThrow(/project\.t16180_new: it has no class/);
     } finally {
       stores.project.exec('ROLLBACK TO t16180; RELEASE t16180');
     }
@@ -107,10 +109,20 @@ describe('sync catalog', () => {
       columns: { claimed_by_session: { class: 'local-only', onWire: false } },
       onParentDelete: 'conflict',
     });
-    expect(syncCatalogTable('global', 'accounts')).toEqual({
+    expect(syncCatalogTable('global', 'accounts')).toMatchObject({
       sync: 'sealed',
       class: 'portable-secret',
+      columnClasses: expect.arrayContaining([{ column: 'secret_enc', class: 'portable-secret' }]),
     });
+    // A secret column is named also where the table is not sent.
+    expect(
+      Object.values(SYNC_CATALOG.project)
+        .concat(Object.values(SYNC_CATALOG.global))
+        .some(
+          (t) =>
+            t.sync === 'not-sent' && t.columnClasses?.some((c) => c.class === 'portable-secret'),
+        ),
+    ).toBe(true);
     expect(syncCatalogTable('global', 'tasks_tasks')).toBeUndefined();
     expect(syncCatalogTable('project', 'constructor')).toBeUndefined();
   });

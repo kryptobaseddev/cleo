@@ -11,7 +11,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { RowIdentitySpec, TableScope } from '@cleocode/contracts';
+import type { RowIdentitySpec, TableRegistryEntry, TableScope } from '@cleocode/contracts';
 import {
   DISPLAY_KEYS,
   ROW_IDENTITY_EXEMPT,
@@ -26,6 +26,7 @@ import type {
   SyncCatalog,
   SyncCatalogTable,
   SyncColumn,
+  SyncColumnClass,
   SyncForeignKey,
   SyncIdentity,
   SyncKeyClash,
@@ -83,6 +84,24 @@ function tableInfo(db: DatabaseSync, table: string): ColumnRow[] {
   return db
     .prepare('SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?) ORDER BY cid')
     .all(table) as unknown as ColumnRow[];
+}
+
+/** The mark of a class the owner has not ruled on. */
+const provisionalOf = (entry: TableRegistryEntry | undefined): { provisional?: true } =>
+  entry?.status === 'needs-owner-call' ? { provisional: true } : {};
+
+/** The column classes of a table that is listed without its columns. */
+function columnClassesOf(entry: TableRegistryEntry | undefined): {
+  columnClasses?: readonly SyncColumnClass[];
+} {
+  if (!entry?.columns?.length) return {};
+  return {
+    columnClasses: entry.columns.map((o) => ({
+      column: o.column,
+      class: o.class,
+      ...(o.jsonPath ? { jsonPath: o.jsonPath } : {}),
+    })),
+  };
 }
 
 function columnsOf(
@@ -274,7 +293,14 @@ function rowsTable(
 ): SyncCatalogTable | undefined {
   const cls = classifyTable(scope, spec.table);
   if (cls.kind !== 'entry') return undefined;
-  if (cls.class === 'portable-secret') return { sync: 'sealed', class: 'portable-secret' };
+  if (cls.class === 'portable-secret') {
+    return {
+      sync: 'sealed',
+      class: 'portable-secret',
+      ...provisionalOf(cls.entry),
+      ...columnClassesOf(cls.entry),
+    };
+  }
   const def = captureTableDef(db, scope, spec.table);
   if (!def) {
     report('it is in the sync set but not in the migrated store');
@@ -305,6 +331,7 @@ function rowsTable(
   const table: SyncRowsTable = {
     sync: 'rows',
     class: cls.class,
+    ...provisionalOf(cls.entry),
     ...(rowRouting ? { rowRouting: { column: rowRouting.column, routes: rowRouting.routes } } : {}),
     identity: identityOf(spec),
     ...(def.appendOnly ? { appendOnly: true } : {}),
@@ -318,10 +345,15 @@ function rowsTable(
   return table;
 }
 
-/** Whether a table's class syncs and the runtime still uses it. */
-function classSyncs(scope: TableScope, table: string): boolean {
+/** Whether a table's class syncs and the runtime still uses it. A table without a class is a problem. */
+function classSyncs(scope: TableScope, table: string, report: Report): boolean {
   const cls = classifyTable(scope, table);
-  if (cls.kind === 'pending' || cls.kind === 'unclassified') return false;
+  if (cls.kind === 'pending' || cls.kind === 'unclassified') {
+    report(
+      'it has no class, so whether it syncs is unknown: classify it in table-classification.ts',
+    );
+    return false;
+  }
   if (cls.kind === 'entry' && cls.entry.status === 'frozen-legacy') return false;
   return isPortableTableClass(cls.class);
 }
@@ -334,7 +366,9 @@ function scopeCatalog(
   const syncSet = new Set(syncSetTables(scope));
   const parents = syncSetChildKeys(db, scope);
   const inStore = db
-    .prepare("SELECT name FROM main.sqlite_master WHERE type = 'table'")
+    .prepare(
+      "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+    )
     .all() as Array<{ name: string }>;
   // An exempt table a fresh store leaves out is still named.
   const names = new Set([
@@ -344,8 +378,8 @@ function scopeCatalog(
   ]);
   const out: Record<string, SyncCatalogTable> = {};
   for (const name of [...names].sort()) {
-    if (!classSyncs(scope, name)) continue;
     const report: Report = (problem) => problems.push(`${scope}.${name}: ${problem}`);
+    if (!classSyncs(scope, name, report)) continue;
     const spec = syncSet.has(name) ? rowIdentitySpec(scope, name) : undefined;
     const cls = classifyTable(scope, name);
     const exemption = ROW_IDENTITY_EXEMPT[scope][name];
@@ -353,7 +387,14 @@ function scopeCatalog(
       const table = rowsTable(db, scope, spec, parents.has(name), report);
       if (table) out[name] = table;
     } else if (exemption && 'class' in cls) {
-      out[name] = { sync: 'not-sent', class: cls.class, task: exemption.task };
+      const entry = cls.kind === 'entry' ? cls.entry : undefined;
+      out[name] = {
+        sync: 'not-sent',
+        class: cls.class,
+        ...provisionalOf(entry),
+        ...columnClassesOf(entry),
+        task: exemption.task,
+      };
     } else {
       report('its class syncs, but it has neither a row identity nor an exemption');
     }
