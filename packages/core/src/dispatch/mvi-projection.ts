@@ -1331,6 +1331,18 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
   }
 }
 
+/** Keep every session and its first task. The group's read returns the remaining tasks. */
+export function compactCrashTasks<T>(sessions: T[]): T[] {
+  return sessions.map((row) => {
+    if (!isRecord(row)) return row;
+    const tasks = row['tasks'];
+    const more = row['moreTasks'] ?? 0;
+    if (!Array.isArray(tasks) || tasks.length < 2 || typeof more !== 'number') return row;
+    const brief = { ...row, tasks: tasks.slice(0, 1), moreTasks: more + tasks.length - 1 };
+    return jsonBytes(brief) < jsonBytes(row) ? brief : row;
+  });
+}
+
 /**
  * Cut a default envelope's `data` payload to a byte cap, disclosing every cut.
  *
@@ -1536,6 +1548,20 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
       jobs['preview'] = [];
       jobs['truncated'] = true;
+    }
+    // The read prints the whole interrupted note. Keep session IDs and noteHolds (T16485).
+    const crashed = summary['crashedSessions'];
+    if (over() && isRecord(crashed) && crashed['read'] && Array.isArray(crashed['sessions'])) {
+      const sessions = crashed['sessions'];
+      for (const limit of [120, 0]) {
+        for (const row of sessions) {
+          if (!isRecord(row) || typeof row['note'] !== 'string') continue;
+          const text = Array.from(row['note']);
+          if (text.length > limit) row['note'] = text.slice(0, limit).join('') + '…';
+        }
+        if (!over()) break;
+      }
+      if (over()) crashed['sessions'] = compactCrashTasks(sessions);
     }
     // The count and the command that lists the rest stay.
     for (const [key, rows] of [

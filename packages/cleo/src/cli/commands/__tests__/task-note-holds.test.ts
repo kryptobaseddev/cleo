@@ -6,6 +6,7 @@
  * @task T15688
  * @task T15717
  */
+import { hash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionOps } from '@cleocode/contracts/operations/session.js';
@@ -616,6 +617,15 @@ describe('T16361 current instruction pages', () => {
     expect(resume.reviewChildTasks).toBeDefined();
     expect(Buffer.byteLength(JSON.stringify(resume))).toBeLessThanOrEqual(8192);
     const first = await page('rules');
+    // A reader already on page one at upgrade must still finish the original current-only read.
+    const before = hash(
+      'sha256',
+      JSON.stringify(['rules-v2', env.tempDir, projectId, expected, [], false, 1]),
+      'base64url',
+    );
+    const oldCursor = (at: number | 'check') =>
+      `rules.${at}.${hash('sha256', before + '.' + at, 'base64url')}`;
+    expect(first.nextCursor).toBe(oldCursor(first.items.length));
     expect(first).toMatchObject({
       total: 59,
       outside: 1,
@@ -637,6 +647,7 @@ describe('T16361 current instruction pages', () => {
     }
     expect(recovered).toEqual(expected);
     expect(last.partial).toBe(false);
+    expect(last.recheckCursor).toBe(oldCursor('check'));
     const check = await page(last.recheckCursor);
     expect(check).toMatchObject({ unchanged: true, transferAuthorized: false });
     expect(Buffer.byteLength(JSON.stringify(check))).toBeLessThan(256);
@@ -665,6 +676,188 @@ describe('T16361 current instruction pages', () => {
     ).toBe(false);
   }, 90_000);
 
+  it('T16501 offers one combined walk and one explicit exact-text read across both scopes', async () => {
+    const rows = (n: number) =>
+      Array.from(
+        { length: n },
+        (_, i) => `2026-12-26 10:00:00 UTC: HOLD: case ${i} ${'check α '.repeat(110)}`,
+      );
+    await seedTasks(env.accessor, [
+      { id: 'T009', title: 'Below', parentId: 'T002', notes: rows(60) },
+      { id: 'T010', title: 'Outside', status: 'done', notes: rows(26) },
+    ]);
+    await save('T001');
+    const list = (await directives()) as Listed;
+    const current = list.directives.filter((d) => d.state === 'current');
+    expect(current).toHaveLength(60);
+    for (const read of [
+      surfaces.board,
+      surfaces.resume,
+      views['MCP lead']!,
+      views['MCP resume']!,
+    ]) {
+      const view = await read();
+      const body = JSON.stringify(view);
+      expect(Buffer.byteLength(body)).toBeLessThanOrEqual(8192);
+      expect(body).toContain('cleo session board --cursor rules.all');
+      expect(body).not.toMatch(/--cursor rules(?!\.)/);
+      if (read === surfaces.resume || read === views['MCP resume']) {
+        const { omitted, holds } = view as ResumeLeadView;
+        const walk = omitted?.filter(
+          (row) => row.section === 'holds' && row.read === 'cleo session board --cursor rules.all',
+        );
+        expect(walk).toHaveLength(1);
+        // An excerpt is still owed in full, even when it occupies a visible row.
+        const hidden = current.filter((d) => !holds?.some((h) => h.text === d.text));
+        expect(walk![0]!.count).toBe(hidden.length);
+      }
+    }
+    const cursor = 'rules.all.text';
+    expect((await page('rules.all')).textRead).toBe('cleo session board --cursor rules.all.text');
+    const data = await mcp('cleo_session_board', { cursor });
+    expect(await cli(sessionCommand, 'board', '--cursor', cursor)).toEqual(data);
+    expect(data).toMatchObject({
+      total: 86,
+      outside: 26,
+      partial: false,
+      transferAuthorized: false,
+    });
+    expect(data.items).toEqual([
+      ...current.map(({ id, text }) => ({ id, text })),
+      ...list.outside!.holds.map(({ id, text }) => ({ id, text, outside: true })),
+    ]);
+    expect(await page(data.recheckCursor)).toMatchObject({
+      unchanged: true,
+      transferAuthorized: false,
+    });
+    await note('T010', 'STOP: later');
+    expect(await new SessionHandler().query('board', { cursor: data.recheckCursor })).toMatchObject(
+      {
+        success: false,
+        error: { code: 'E_CURSOR_STALE' },
+      },
+    );
+  }, 60000);
+
+  it('T16449 rechecks the entire project including changed outside holds beyond the first 50', async () => {
+    await note('T005', HOLD);
+    const old = Array.from({ length: 55 }, (_, i) => ({
+      id: `T1${String(i).padStart(2, '0')}`,
+      title: `Old ${i}`,
+      status: 'done' as const,
+      notes: [`2026-12-26 10:00:${String(i).padStart(2, '0')} UTC: STOP: rule ${i}`],
+    }));
+    await seedTasks(env.accessor, old);
+    const listed = (await directives()) as Listed;
+    expect(listed.outside?.more).toHaveLength(5);
+    const first = await page('rules.all');
+    expect(first).toMatchObject({
+      scope: 'project',
+      total: 56,
+      outside: 55,
+      partial: true,
+      transferAuthorized: false,
+    });
+    expect(first.recheckCursor).toBeUndefined();
+    expect(first.excerpts).toContainEqual(
+      expect.objectContaining({ taskId: 'T154', outside: true }),
+    );
+    const rows = [...first.items];
+    let last = first;
+    while (last.nextCursor) {
+      expect(last.omitted.read).toBe(`cleo session board --cursor ${last.nextCursor}`);
+      last = await page(last.nextCursor);
+      rows.push(...last.items);
+    }
+    expect(rows[0]).toEqual(listed.directives[0]);
+    expect(rows.slice(1, 51)).toEqual(listed.outside!.holds.map((h) => ({ ...h, outside: true })));
+    expect(rows.slice(51).map((h) => h.id)).toEqual(listed.outside!.more);
+    const compact = await page('rules.all.text');
+    expect(compact.items).toHaveLength(56);
+    expect(compact.items.at(-1)).toEqual({ id: 'T100#1', outside: true, text: 'STOP: rule 0' });
+    expect(compact.recheckCursor).not.toBe(last.recheckCursor);
+    expect(rows.at(-1)).toMatchObject({
+      outside: true,
+      taskStatus: 'done',
+      text: 'STOP: rule 0',
+      createdAt: '2026-12-26T10:00:00.000Z',
+    });
+    expect(await page(last.recheckCursor)).toEqual({
+      scope: 'project',
+      total: 56,
+      unchanged: true,
+      transferAuthorized: false,
+    });
+    const narrow = await page('rules');
+    expect(narrow.total).toBe(1);
+    const stale = async (cursor: string) =>
+      expect(await new SessionHandler().query('board', { cursor })).toMatchObject({
+        success: false,
+        error: { code: 'E_CURSOR_STALE' },
+      });
+    await stale(narrow.recheckCursor.replace('rules.', 'rules.all.'));
+    await stale(last.recheckCursor.replace('rules.all.', 'rules.'));
+    await stale('rules.all.bad');
+    await seedTasks(env.accessor, [
+      { ...old[0]!, notes: ['2026-12-26 10:00:00 UTC: STOP: rule X'] },
+    ]);
+    await stale(first.nextCursor);
+    await stale(last.recheckCursor);
+    expect((await page(narrow.recheckCursor)).unchanged).toBe(true);
+    await retire('T100#1');
+    expect((await page('rules.all')).outside).toBe(54);
+  }, 90_000);
+
+  it('T16449 skips rescans only until a root moves or another connection writes', async () => {
+    await note('T005', STOP);
+    const holds = await import('../../../../../core/src/sessions/task-holds.js');
+    const scan = vi.spyOn(holds, 'readOtherNotes');
+    const { recheckCursor } = await page('rules.all');
+    expect(scan).toHaveBeenCalled();
+    scan.mockClear();
+    expect((await page(recheckCursor)).unchanged).toBe(true);
+    expect(scan).not.toHaveBeenCalled();
+    const recheck = () => new SessionHandler().query('board', { cursor: recheckCursor });
+    declareContinuation('T001', 'T002', ['T001', 'T002']);
+    expect(await recheck()).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+    declareContinuation('T001');
+    expect((await page(recheckCursor)).unchanged).toBe(true);
+    const { DatabaseSync } = await import('node:sqlite');
+    const { getDbPath } = await import('../../../../../core/src/store/sqlite.js');
+    const peer = new DatabaseSync(getDbPath(env.tempDir));
+    try {
+      peer
+        .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id = 'T005'")
+        .run(JSON.stringify([HOLD]));
+    } finally {
+      peer.close();
+    }
+    expect(await recheck()).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('--cursor rules.all') },
+    });
+    expect((await page('rules.all')).items[0].text).toBe(HOLD);
+  }, 60_000);
+
+  it('T16449 never reuses a read of a rolled back hold', async () => {
+    const { bindTasksDomain } = await import('../../../../../core/src/store/sqlite.js');
+    const { native } = await bindTasksDomain(env.tempDir);
+    const { readDirectivePage } = await import('../../../../../core/src/store/lead-directives.js');
+    native.exec('BEGIN');
+    let cursor: string | undefined;
+    try {
+      native
+        .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id = 'T005'")
+        .run(JSON.stringify([STOP]));
+      const read = await readDirectivePage(env.tempDir, 'rules.all');
+      if (read && 'recheckCursor' in read) cursor = read.recheckCursor;
+    } finally {
+      native.exec('ROLLBACK');
+    }
+    expect(cursor).toMatch(/^rules\.all\.check\./);
+    expect(await readDirectivePage(env.tempDir, cursor!)).toBeNull();
+  });
+
   it('cannot certify an empty list when the declared lead task is missing', async () => {
     declareContinuation('T999');
     const result = await page('rules');
@@ -674,6 +867,33 @@ describe('T16361 current instruction pages', () => {
       transferAuthorized: false,
     });
     expect(result).not.toHaveProperty('recheckCursor');
+    expect(await page('rules.all')).not.toHaveProperty('recheckCursor');
+    const compact = await page('rules.all.text');
+    expect(compact).toMatchObject({
+      partial: true,
+      coverageUnknown: true,
+      transferAuthorized: false,
+    });
+    expect(compact).not.toHaveProperty('recheckCursor');
+  });
+
+  it('T16501 falls back to full pages without treating oversized text as complete', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T005',
+        title: 'Third root',
+        notes: ['2026-12-26 10:00:00 UTC: HOLD: ' + 'α'.repeat(70000)],
+      },
+    ]);
+    const text = await page('rules.all.text');
+    expect(text).toMatchObject({
+      partial: true,
+      items: [],
+      nextCursor: 'rules.all',
+      omitted: { count: 1, read: 'cleo session board --cursor rules.all' },
+    });
+    expect(text).not.toHaveProperty('recheckCursor');
+    expect((await page(text.nextCursor)).items[0].fragment).toContain('HOLD:');
   });
 
   it('does not certify unreadable instruction text', async () => {
@@ -710,7 +930,7 @@ describe('T16361 current instruction pages', () => {
 
 describe('outside the roots', () => {
   const line = (count: number) =>
-    `${count} STOP or HOLD outside the lead's roots. All: cleo session directive list`;
+    `${count} STOP or HOLD outside the lead's roots. All: cleo session board --cursor rules.all`;
 
   it('counts closed, moved and source-only tasks in one line, and the state ignores them', async () => {
     declareContinuation('T001', 'T006');
@@ -805,7 +1025,9 @@ describe('outside the roots', () => {
     await note('T005', long);
     await save('T001');
     const view = await surfaces.resume();
-    expect(view).toMatchObject({ outsideHolds: '60 outside: cleo session directive list' });
+    expect(view).toMatchObject({
+      outsideHolds: '60 outside: cleo session board --cursor rules.all',
+    });
     expect(JSON.stringify(view)).toContain(long);
   });
 

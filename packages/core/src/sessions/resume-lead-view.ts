@@ -54,6 +54,10 @@ export interface LeadViewSource
     | 'budget'
   > {
   more: { lead: string; board: string };
+  /** One project walk also covers open tasks when outside holds are present. */
+  currentRead?: string;
+  /** Holds below the roots left out before fitting the first screen. */
+  unlistedHolds?: number;
   /** What a view past {@link RESUME_LEAD_BYTES} says instead, so that no hold pays for a check line. */
   brief?: Pick<ResumeLeadView, 'holdsCheck' | 'outsideHolds' | 'workers'>;
   /** The command that prints the handoff note whole. */
@@ -216,10 +220,13 @@ export function compactNoteRead(item: ResumeLeadOmission): ResumeLeadOmission {
 }
 
 /** One entry per root (or for all sessions), so every hold left out stays reachable. */
-function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
-  const read = HOLD_CHECK_BRIEF;
+function heldBack(
+  holds: readonly LeadHoldSource[],
+  read: string = HOLD_CHECK_BRIEF,
+  unlisted = 0,
+): ResumeLeadOmission[] {
   const rules = holds.filter((hold) => hold.rule).length;
-  const standing = holds.filter((hold) => hold.directiveId || hold.below).length - rules;
+  const standing = unlisted + holds.filter((hold) => hold.directiveId || hold.below).length - rules;
   const groups = new Map<string | undefined, number[]>();
   for (const { taskId, noteNumber = 0, directiveId, below } of holds)
     if (!directiveId && !below) groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
@@ -269,7 +276,7 @@ function build(
   const { heads = [], ...prs } = source.prs;
   const { recovery } = source;
   const left = source.holds.filter((hold) => !holds.includes(hold));
-  const omitted = [...source.omitted, ...heldBack(left)];
+  const omitted = [...source.omitted, ...heldBack(left, source.currentRead, source.unlistedHolds)];
   // One note can carry several holds. Its row counts once, so add the others.
   const extra = (from: readonly LeadHoldSource[]) =>
     from.reduce(
@@ -778,11 +785,13 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   const gaps = new Set<string>();
   if (view.status !== 'checked') gaps.add('handoff');
   if (view.clipped) gaps.add('action text');
+  if (view.outsideHolds) gaps.add('outside holds');
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.goal?.status === 'unknown' || view.goal?.status === 'withheld') gaps.add('goal');
   if (view.decisions?.count === null) gaps.add('decisions');
+  if (view.projectLesson === null || view.projectLesson?.rule === null) gaps.add('project lesson');
   if (view.unmetVerdicts?.count === null) gaps.add('review verdicts');
   if (view.changedSinceSave?.count === null) gaps.add('decision changes');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)

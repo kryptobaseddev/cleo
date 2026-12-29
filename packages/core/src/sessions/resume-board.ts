@@ -81,7 +81,7 @@ import type {
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
-import { holdsWarning } from '../dispatch/mvi-projection.js';
+import { compactCrashTasks, holdsWarning } from '../dispatch/mvi-projection.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -779,7 +779,9 @@ async function readProjectAnchors(
       };
     }
     return {
-      ...(count && { holdsWarning: holdsWarning(count, HOLD_CHECK_BRIEF) }),
+      ...(count && {
+        holdsWarning: holdsWarning(count, holds.outside?.currentRead ?? HOLD_CHECK_BRIEF),
+      }),
       ...holdFields(holds),
       ...result,
     };
@@ -1108,8 +1110,7 @@ export async function readResumeLead(
     }
     return result;
   };
-  const unshown = await holdsCheck(taskHolds?.standing ?? []);
-  const { HOLD_CHECK } = await import('./task-holds.js');
+  const unshown = await holdsCheck(taskHolds);
   // A refused board can still show the saved action, so it counts what it left out too (T15916).
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const held = await finishHolds(source);
@@ -1151,7 +1152,8 @@ export async function readResumeLead(
         ...(standingHolds && {
           standingHolds: {
             ...standingHolds,
-            ...(standing > 0 && { check: HOLD_CHECK }),
+            ...(standing > 0 &&
+              taskHolds?.unresolvedHolds && { check: taskHolds.unresolvedHolds.check }),
             notes: taskHolds?.unresolvedHolds?.notes.slice(0, standing) ?? [],
           },
         }),
@@ -1757,7 +1759,10 @@ async function readLeadBoard(
   const changed = withChanges(
     all.length
       ? await fitLeadDirectives((fit) =>
-          render(fitDirectives(all, lead, fit), fit.otherBytes === 0),
+          render(
+            fitDirectives(all, lead, { ...fit, read: input.taskHolds?.outside?.currentRead }),
+            fit.otherBytes === 0,
+          ),
         )
       : await render(),
   );
@@ -2436,7 +2441,7 @@ const handoffTooLarge = 'The saved handoff does not fit this read.';
  * Check a lead board for STOPs and HOLDs on the lead's tasks that it does not carry in full
  * (T15916). The check returns the warning, with their count and the command that prints them.
  */
-async function holdsCheck(holds: readonly TaskHold[]) {
+async function holdsCheck(holds: LeadTaskHolds | undefined) {
   const { unshownHolds, HOLD_CHECK_BRIEF } = await import('./task-holds.js');
   return (board: {
     handoff: EngineResult<ResumeLeadCheckpoint>;
@@ -2451,7 +2456,7 @@ async function holdsCheck(holds: readonly TaskHold[]) {
     }[];
   }) => {
     const { handoff, roots } = board;
-    const count = unshownHolds(holds, [
+    const count = unshownHolds(holds?.standing ?? [], [
       ...quotedNotes(board.holds, board.standingHolds),
       ...(handoff.success ? handoff.data.blockers.map((text) => ({ text })) : []),
       ...roots.flatMap(({ id, beforeNote, note, historicalWarning, holds: lines = [] }) =>
@@ -2462,7 +2467,7 @@ async function holdsCheck(holds: readonly TaskHold[]) {
         })),
       ),
     ]);
-    return count ? holdsWarning(count, HOLD_CHECK_BRIEF) : undefined;
+    return count ? holdsWarning(count, holds?.outside?.currentRead ?? HOLD_CHECK_BRIEF) : undefined;
   };
 }
 
@@ -2742,7 +2747,7 @@ async function projectLeadSnapshot(
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
   const { compareLeadQueue, readLeadHandoff } = await import('./resume-lead.js');
   const { HOLD_CHECK_BRIEF } = await import('./task-holds.js');
-  const unshown = await holdsCheck(taskHolds?.standing ?? []);
+  const unshown = await holdsCheck(taskHolds);
   const unseen = directives?.omitted?.holds ?? 0;
   const unchecked =
     observation.state === 'skipped' ||
@@ -2894,7 +2899,7 @@ async function projectLeadSnapshot(
         fix: holds
           ? resolveLeadHolds
           : unseen
-            ? HOLD_CHECK_BRIEF
+            ? (taskHolds?.outside?.currentRead ?? HOLD_CHECK_BRIEF)
             : history
               ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
               : refreshLeadSources,
@@ -3629,7 +3634,7 @@ interface LeadTaskHolds {
    */
   unresolvedHolds?: ResumeStandingHolds;
   /** Counts every other hold of the project, which stands on none of these tasks. */
-  outside?: { text: string; brief: string };
+  outside?: ReturnType<typeof import('./task-holds.js').outsideHoldsLine>;
   /** Retired by the checkpoint in force or since. */
   since?: ResumeRetiredHolds;
   /** Tasks whose notes could not all be read, and the sentence that says so. */
@@ -3662,7 +3667,7 @@ async function leadTaskHolds(
       outsideHoldsLine,
       authorName,
       retiredBy,
-      HOLD_CHECK,
+      holdCheck,
     },
     { readNoteRetirements, readNoteAuthors },
     { holdQuote, isoOf },
@@ -3792,7 +3797,12 @@ async function leadTaskHolds(
     retired,
     barsSeat: [...all, ...outside].some((row) => row.unreadable || row.standing.length > 0),
     ...(held.length && { held: quote(held) }),
-    ...(unresolved.length && { unresolvedHolds: { check: HOLD_CHECK, ...quote(unresolved) } }),
+    ...(unresolved.length && {
+      unresolvedHolds: {
+        check: holdCheck(outsideLine?.currentRead),
+        ...quote(unresolved),
+      },
+    }),
     ...(outsideLine && { outside: outsideLine }),
     ...(since.length && {
       since: {
@@ -3822,7 +3832,10 @@ function holdFields(
   return {
     ...(standing.length && { holdsTotal: standing.length }),
     ...(unresolvedHolds && {
-      standingHolds: { ...unresolvedHolds, ...(checkBrief && { check: checkBrief, notes: [] }) },
+      standingHolds: {
+        ...unresolvedHolds,
+        ...(checkBrief && { check: outside?.currentRead ?? checkBrief, notes: [] }),
+      },
     }),
     ...(since && { retiredHolds: { ...since, ...(checkBrief && { notes: [] }) } }),
     ...(unreadable && { unreadableNotes: unreadable.tasks }),
@@ -4105,6 +4118,7 @@ async function leadResumeView(
     outside,
     unreadable,
   } = read.taskHolds ?? {};
+  const currentRead = outside?.currentRead ?? HOLD_CHECK_BRIEF;
   // More could never fit, and each one costs another try. The rest are counted.
   const unlisted = Math.max(0, taskHolds.filter((hold) => hold.below).length - VIEW_BELOW_MAX);
   const [workers, recorded, lead] = await Promise.all([
@@ -4305,6 +4319,7 @@ async function leadResumeView(
           .join(' '),
       }),
     ...(taskHolds.length && { holdsTotal: taskHolds.length }),
+    currentRead,
     ...(outside && { outsideHolds: outside.text }),
     ...(unresolvedHolds && {
       holdsCheck: `${unresolvedHolds.total} STOP or HOLD: ${unresolvedHolds.check}`,
@@ -4313,7 +4328,7 @@ async function leadResumeView(
       brief: {
         ...(outside && { outsideHolds: outside.brief }),
         ...(unresolvedHolds && {
-          holdsCheck: `${unresolvedHolds.total} ${HOLD_CHECK_BRIEF}`,
+          holdsCheck: `${unresolvedHolds.total} ${currentRead}`,
           // A zero says little. The worker count is kept when runs add to it.
           ...(workers === 0 && !read.governed && { workers: undefined }),
         }),
@@ -4392,11 +4407,8 @@ async function leadResumeView(
       }),
     workers: { recorded: workers, read: 'cleo session board --workers' },
     harnessJobs: jobs,
-    omitted: [
-      ...unshown,
-      ...(unlisted ? [{ section: 'holds' as const, count: unlisted, read: HOLD_CHECK_BRIEF }] : []),
-      ...fromSessions.omitted,
-    ],
+    unlistedHolds: unlisted,
+    omitted: [...unshown, ...fromSessions.omitted],
     cursor: ambiguous ? null : read.board.recheckCursor,
     more: {
       // The flags the cursor was bound to.
@@ -4852,6 +4864,17 @@ async function addLeadFacts(
         { ...page, projectLesson: reference },
       ]),
     );
+    // Page extra tasks before losing the lesson. Keep all session IDs, notes and holds.
+    const crashed = fitted.crashedSessions;
+    if (fitted.projectLesson === undefined && crashed?.sessions.length && crashed.read) {
+      const crashedSessions = { ...crashed, sessions: compactCrashTasks(crashed.sessions) };
+      fitted = fitLeadAddition(
+        fitted,
+        spare,
+        { ...fitted, crashedSessions, projectLesson },
+        { ...fitted, crashedSessions, projectLesson: reference },
+      );
+    }
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
   const grown = bytes > budget.bytes && bytes + 48 > budget.limitBytes;
@@ -5406,9 +5429,13 @@ async function summarize(
     totals.all += n;
   }
   const { readResumeDirectives } = await import('../store/lead-directives.js');
-  const directives = await readResumeDirectives(projectRoot, holdBytes);
   const found: AnchorEvidence = {};
   const anchors = await readProjectAnchors(projectRoot, db, now, undefined, found);
+  const directives = await readResumeDirectives(
+    projectRoot,
+    holdBytes,
+    found.holds?.outside?.currentRead,
+  );
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
   const held = mayHoldWork(db)
     ? await (await import('./orphan-recovery.js')).readHeldWork(projectRoot)
