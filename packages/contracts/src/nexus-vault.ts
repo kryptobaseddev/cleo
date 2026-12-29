@@ -27,7 +27,7 @@
 
 import { z } from 'zod';
 import type { LedgerValue, LedgerWireValue } from './ledger/index.js';
-import type { CloudWarning } from './nexus-cloud.js';
+import type { CloudSyncDisabled, CloudWarning } from './nexus-cloud.js';
 
 const isoTime = z.iso.datetime({ offset: true });
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
@@ -365,6 +365,12 @@ export interface CloudRestoreResult {
     current: string;
     reason: 'vault-restore' | 'file-identity' | 'foreign-device' | null;
   } | null;
+  /**
+   * Changes newer than the snapshot that the restore read from the change journal and applied
+   * (T16325). Absent when there were none, or when sync is off here. A
+   * `W_NEXUS_VAULT_JOURNAL_UNREAD` warning says the copy is still behind.
+   */
+  newerChanges?: number;
   warnings: CloudWarning[];
   /**
    * The step that makes a project restored into another directory usable: the
@@ -417,6 +423,8 @@ export interface CloudVerifyResult {
   verdict: 'match' | 'ahead' | 'behind' | 'diverged' | 'empty' | 'untrusted';
   /** What to do about a verdict other than `match` (or a failed integrity check); `null` when nothing. */
   remedy: string | null;
+  /** Sync was turned off here on purpose (T16333); `null` when it was not. */
+  syncDisabled?: CloudSyncDisabled | null;
   /** Local store passed SQLite integrity_check. */
   localIntegrity: boolean;
   head: CloudVaultSnapshot | null;
