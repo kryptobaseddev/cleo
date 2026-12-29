@@ -67,7 +67,7 @@ import {
   ensureGlobalAgentRegistryDb,
   getGlobalAgentRegistryNativeDb,
 } from './agent-registry-store.js';
-import { applyBackupByteCap } from './backup-sidecar.js';
+import { applyBackupByteCap, resolveAutoBackupMinAgeMs, snapshotOpens } from './backup-sidecar.js';
 import { ensureConduitDb, getConduitNativeDb } from './conduit-sqlite.js';
 import { getGlobalSaltPath } from './global-salt.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
@@ -75,6 +75,7 @@ import { getNexusDb, getNexusNativeDb } from './nexus-sqlite.js';
 import { snapshotRecoveryReason, stampStoreSnapshot } from './recover-malformed-db.js';
 import { getSkillsNativeDb, openSkillsDb } from './skills-db.js';
 import {
+  type RecentCopy,
   readSnapshotGeneration,
   runGatedSnapshot,
   type SnapshotGateMode,
@@ -579,11 +580,41 @@ function snapshotPattern(prefix: string): RegExp {
 }
 
 /**
+ * The newest copy of a database that is younger than `minAgeMs` and opens, or
+ * `null`. The unified store's `tasks` prefix also counts `cleo backup add`
+ * and migration copies of `cleo.db`. A future stamp (a stepped clock) and a
+ * copy that is empty or unreadable never count.
+ *
+ * @task T16331
+ */
+function newestRecentCopy(
+  backupDir: string,
+  filePrefix: string,
+  minAgeMs: number,
+): RecentCopy | null {
+  const own = snapshotPattern(filePrefix);
+  const typed = /^cleo\.db\.(?:snapshot|migration)-\d{8}-\d{6}$/;
+  const now = Date.now();
+  const recent: RecentCopy[] = [];
+  for (const file of readdirSync(backupDir)) {
+    if (!own.test(file) && !(filePrefix === 'tasks' && typed.test(file))) continue;
+    const m = /(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)(?:\.db)?$/.exec(file);
+    if (!m) continue;
+    const [y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0] = m.slice(1).map(Number);
+    const ageMs = now - new Date(y, mo - 1, d, h, mi, s).getTime();
+    if (ageMs >= 0 && ageMs < minAgeMs) recent.push({ file, ageMs });
+  }
+  recent.sort((a, b) => a.ageMs - b.ageMs);
+  return recent.find((c) => snapshotOpens(join(backupDir, c.file))) ?? null;
+}
+
+/**
  * Apply time-spread retention to a single prefix: delete every snapshot not
  * selected by {@link selectSnapshotsToKeep} (latest, quarter-hourly, hourly
  * and daily slots). Runs AFTER the new snapshot is written, so a failed
- * `VACUUM INTO` never costs an existing recovery point, and the file just
- * written is pinned. Non-fatal on any filesystem error.
+ * `VACUUM INTO` never costs an existing recovery point, and only when that
+ * file opens with data in it (T16331); the file just written is pinned.
+ * Non-fatal on any filesystem error.
  *
  * @param backupDir - Snapshot directory.
  * @param prefix - Snapshot prefix to prune.
@@ -597,6 +628,7 @@ function rotateSnapshots(
   justWritten: string,
   source: string | null,
 ): void {
+  if (!snapshotOpens(join(backupDir, justWritten))) return;
   try {
     const pattern = snapshotPattern(prefix);
     const names = readdirSync(backupDir).filter((f) => pattern.test(f));
@@ -693,6 +725,13 @@ export interface VacuumOptions {
    */
   mode?: SnapshotGateMode;
   /**
+   * Nobody asked for this copy and no risky step follows it: skip a database
+   * whose newest verified copy is younger than `backup.autoMinAgeMinutes`
+   * (T16331). Defaults to true for `routine` and false for `required`, so a
+   * copy before a repair, migration or upgrade is never skipped.
+   */
+  automatic?: boolean;
+  /**
    * `required` mode: the gate generation the caller observed when it made the
    * request (see `readSnapshotGeneration`); only a later snapshot covers it.
    * Defaults to the generation read when this call starts.
@@ -767,6 +806,9 @@ async function snapshotProjectTargetsGated(
     targets.filter((t) => t.strategy !== 'skip-derived').map((t) => [t.prefix, t] as const),
   );
   if (byPrefix.size === 0) return null;
+  const mode = opts.mode ?? 'routine';
+  const minAgeMs =
+    (opts.automatic ?? mode === 'routine') ? resolveAutoBackupMinAgeMs(backupDir) : 0;
 
   // One snapshot per physical database file per run (T12508, T13891): tasks,
   // brain and conduit share the project cleo.db handle, so only the first of
@@ -779,7 +821,13 @@ async function snapshotProjectTargetsGated(
       backupDir,
       stateDb: await resolveGateStateDb(cwd),
       prefixes: [...byPrefix.keys()],
-      mode: opts.mode ?? 'routine',
+      mode,
+      // The per-write checkpoint copies only the tasks store: decide before
+      // taking the lock. Other targets are decided per database file below.
+      ...(byPrefix.size === 1 &&
+        byPrefix.has('tasks') && {
+          recentCopy: () => newestRecentCopy(backupDir, 'tasks', minAgeMs),
+        }),
       ...(opts.seenGeneration !== undefined && { seenGeneration: opts.seenGeneration }),
       ...(opts.alwaysSnapshot !== undefined && { alwaysSnapshot: opts.alwaysSnapshot }),
       ...(opts.lockWaitRetries !== undefined && { lockWaitRetries: opts.lockWaitRetries }),
@@ -788,11 +836,13 @@ async function snapshotProjectTargetsGated(
     async (prefix) => {
       const target = byPrefix.get(prefix);
       return target
-        ? snapshotOne(target, backupDir, writtenBySource, coveredByUnified, cwd, opts.mode)
+        ? snapshotOne(target, backupDir, writtenBySource, coveredByUnified, cwd, mode, minAgeMs)
         : 'absent';
     },
   );
-  if (coveredByUnified.size > 0) pruneLegacyProjectSnapshots(backupDir, coveredByUnified);
+  const unifiedOpens = [...writtenBySource.values()].every(snapshotOpens);
+  if (coveredByUnified.size > 0 && unifiedOpens)
+    pruneLegacyProjectSnapshots(backupDir, coveredByUnified);
   // T14278: one byte cap over every snapshot family in the directory.
   applyBackupByteCap(backupDir);
   return result;
@@ -977,11 +1027,14 @@ async function freeSnapshotName(backupDir: string, prefix: string): Promise<stri
  * @param cwd — optional working directory propagated to `target.openDb`
  * @param writtenBySource — snapshot files already written in this run, keyed
  *        by source realpath; a second target on the same file writes nothing.
+ * @param minAgeMs — automatic requests: leave a younger verified copy to stand (0 = never)
  * @returns `'written'` when a snapshot file was written; `'linked'` when the
  *          same physical database was already snapshotted in this run under
  *          another prefix, so this prefix is covered by that one file (T13891);
  *          `'absent'` when the database does not exist in this project (or
- *          is a derived row). Opener, ownership and `VACUUM INTO` errors throw.
+ *          is a derived row); a {@link RecentCopy} when a verified copy younger
+ *          than `minAgeMs` exists and nothing was written (T16331). Opener,
+ *          ownership and `VACUUM INTO` errors throw.
  *
  * @task T10316 — eager-open via openCleoDb chokepoint (Saga T10281 / E3)
  * @task T10317 — raw-file-vacuum-readonly strategy for opener-less roles
@@ -994,6 +1047,7 @@ async function snapshotOne(
   coveredByUnified: Set<string>,
   cwd?: string,
   mode: SnapshotGateMode = 'routine',
+  minAgeMs = 0,
 ): Promise<SnapshotOutcome> {
   if (target.strategy === 'skip-derived') {
     // Derived row — file is rebuildable from the blob CAS. Inventory row
@@ -1042,6 +1096,11 @@ async function snapshotOne(
     // (conduit-* or tasks-*) never sees (T13891).
     if (target.tier === 'project' && source !== null && basename(source) === 'cleo.db') {
       filePrefix = 'tasks';
+    }
+    const recent = minAgeMs > 0 ? newestRecentCopy(backupDir, filePrefix, minAgeMs) : null;
+    if (recent) {
+      if (opened && target.closeDb) target.closeDb(opened);
+      return recent;
     }
     destName = await freeSnapshotName(backupDir, filePrefix);
   } catch (err) {
@@ -1122,10 +1181,9 @@ export async function vacuumIntoBackup(
  * Create VACUUM INTO snapshots of every project-tier (and opt-in `derived`)
  * SQLite database registered in `DB_INVENTORY`, through the project-wide
  * cross-process gate (see `snapshot-gate.ts`). The session-end hook passes
- * `mode: 'required'`: the snapshot is not debounced by earlier per-write
- * checkpoints, so it captures the session's final writes, and requests that
- * queue behind one running snapshot are all covered by the next one — a burst
- * of session ends produces one snapshot.
+ * `mode: 'required'` with `automatic: true`: it waits for the lock, then
+ * copies each database whose newest verified copy is older than the minimum
+ * age (T16331) — ten session ends within an hour make one copy.
  *
  * This is the preferred entry point for session-lifecycle hooks and
  * pre-destructive-operation snapshots — it guarantees that BRAIN memory is

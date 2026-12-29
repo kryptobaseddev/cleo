@@ -216,7 +216,8 @@ SQLite stores are backed up with `VACUUM INTO`, which writes a WAL-free copy (`p
 
 - Project-tier snapshots go to `.cleo/backups/sqlite/`, global-tier snapshots to `<cleoHome>/backups/sqlite/`.
 - Snapshot names match `<prefix>-YYYYMMDD-HHmmss.db`.
-- Project-tier retention is time-spread: the latest, quarter-hourly, hourly and daily slots are kept (`selectSnapshotsToKeep`, `packages/core/src/store/snapshot-gate.ts`). Global-tier snapshots keep the newest 10.
+- An automatic project copy (session end, after a write) is skipped while a copy younger than `backup.autoMinAgeMinutes` (default 60) opens. Copies before a repair, migration or upgrade, and by hand, are always made.
+- Project-tier retention is time-spread: the last three copies (quarter-hourly and hourly slots), then one per day for seven days; nothing is removed unless the new copy opens. `selectSnapshotsToKeep` in `packages/core/src/store/snapshot-gate.ts` chooses. Global-tier snapshots keep the newest 10.
 - Snapshot failures never interrupt the operation. Before a destructive step, the data-safety layer takes a `mode: 'required'` snapshot and waits for it to finish; a failure is logged at error level, not thrown.
 - The data-safety layer (`packages/core/src/store/data-safety-central.ts`) calls `vacuumIntoBackup` alongside `gitCheckpoint`. `cleo session end` runs `vacuumIntoBackupAll` (`packages/core/src/sessions/session-end-snapshot.ts`).
 

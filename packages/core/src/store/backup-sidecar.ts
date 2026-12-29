@@ -972,6 +972,69 @@ export function enforceBackupByteCap(
   return finish();
 }
 
+/** The `backup` section of the project's `.cleo/config.json`; empty when it cannot be read. */
+function backupConfig(backupDir: string): { maxBytes?: unknown; autoMinAgeMinutes?: unknown } {
+  try {
+    const config = JSON.parse(
+      readFileSync(join(backupDir, '..', '..', 'config.json'), 'utf-8'),
+    ) as { backup?: { maxBytes?: unknown; autoMinAgeMinutes?: unknown } };
+    return config.backup ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** The default `backup.autoMinAgeMinutes`: one hour. */
+export const DEFAULT_AUTO_BACKUP_MIN_AGE_MINUTES = 60;
+
+/**
+ * How old the newest verified copy must be before an AUTOMATIC snapshot
+ * (session end, after a write) makes another one: `backup.autoMinAgeMinutes`
+ * from the project's `.cleo/config.json`, else
+ * {@link DEFAULT_AUTO_BACKUP_MIN_AGE_MINUTES}. `0` turns the rule off. Copies
+ * before a risky step and copies made by hand never consult it.
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`.
+ * @returns The minimum age in milliseconds.
+ * @task T16331
+ */
+export function resolveAutoBackupMinAgeMs(backupDir: string): number {
+  const configured = backupConfig(backupDir).autoMinAgeMinutes;
+  const minutes =
+    typeof configured === 'number' && configured >= 0
+      ? configured
+      : DEFAULT_AUTO_BACKUP_MIN_AGE_MINUTES;
+  return minutes * 60_000;
+}
+
+/** A copy CLEO made by itself: `<prefix>-<stamp>.db` or a migration copy. */
+const AUTOMATIC_COPY_RE =
+  /^(?:[a-z][a-z0-9_-]*-\d{8}-\d{6}\.db|.+\.migration-\d{8}-\d{6}(?:-\d+)?)$/;
+
+/**
+ * Count and size of the copies CLEO made by itself in a backup directory
+ * (session end, after a write, before a risky step); `cleo backup add` copies
+ * are not counted.
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`.
+ * @returns The number of files and their total size; zeros when there is no directory.
+ * @task T16331
+ */
+export function automaticCopyUsage(backupDir: string): { files: number; bytes: number } {
+  const usage = { files: 0, bytes: 0 };
+  if (!existsSync(backupDir)) return usage;
+  for (const name of readdirSync(backupDir)) {
+    if (!AUTOMATIC_COPY_RE.test(name)) continue;
+    try {
+      usage.bytes += statSync(join(backupDir, name)).size;
+      usage.files += 1;
+    } catch {
+      // rotated away meanwhile
+    }
+  }
+  return usage;
+}
+
 /**
  * The byte cap for a backup directory (T14278): `backup.maxBytes` from the
  * project's `.cleo/config.json`, else {@link DEFAULT_BACKUP_MAX_BYTES_FACTOR}
@@ -983,15 +1046,7 @@ export function enforceBackupByteCap(
  */
 export function resolveBackupMaxBytes(backupDir: string): number | null {
   const cleoDir = join(backupDir, '..', '..');
-  let configured: unknown;
-  try {
-    const config = JSON.parse(readFileSync(join(cleoDir, 'config.json'), 'utf-8')) as {
-      backup?: { maxBytes?: unknown };
-    };
-    configured = config.backup?.maxBytes;
-  } catch {
-    configured = undefined;
-  }
+  const configured = backupConfig(backupDir).maxBytes;
   if (typeof configured === 'number' && configured > 0) return configured;
   try {
     const maxBytes = DEFAULT_BACKUP_MAX_BYTES_FACTOR * statSync(join(cleoDir, 'cleo.db')).size;

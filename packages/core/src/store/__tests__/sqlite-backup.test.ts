@@ -33,16 +33,15 @@ let gateStateDb: DatabaseSync;
 
 /**
  * Build a mocked native handle whose `exec` is the test's spy. On
- * `VACUUM INTO '<path>'` it creates an empty file at `<path>`, as SQLite does:
- * the snapshot writer (T12508) fsyncs and renames that temp file, so a spy
- * that wrote nothing would make every snapshot fail.
+ * `VACUUM INTO '<path>'` it writes a real copy of the gate-state database to
+ * `<path>`: the snapshot writer fsyncs and renames that temp file (T12508), and
+ * retention removes nothing unless the new copy opens (T16331).
  */
 function fakeVacuum(exec: (sql: string) => void): { exec: (sql: string) => void } {
   return {
     exec: (sql: string): void => {
       exec(sql);
-      const m = /^VACUUM INTO '(.*)'$/.exec(sql);
-      if (m?.[1]) writeFileSync(m[1].replace(/''/g, "'"), '');
+      if (sql.startsWith('VACUUM INTO')) gateStateDb.exec(sql);
     },
   };
 }
@@ -214,6 +213,45 @@ describe('sqlite-backup', () => {
       (f) => f.startsWith('tasks-') && f.endsWith('.db'),
     );
     expect(remaining.length).toBeLessThanOrEqual(10);
+  });
+
+  it('an unreadable new copy removes no older one (T16331)', async () => {
+    const tempDir = join(tmpdir(), `cleo-t16331-bad-${Date.now()}`);
+    const backupDir = join(tempDir, 'backups', 'sqlite');
+    mkdirSync(backupDir, { recursive: true });
+    vi.doMock('../sqlite.js', () => ({
+      getNativeDb: () => ({
+        exec: (sql: string): void => {
+          const m = /^VACUUM INTO '(.*)'$/.exec(sql);
+          if (m?.[1]) writeFileSync(m[1], 'not a database');
+        },
+        prepare: (sql: string) => gateStateDb.prepare(sql),
+      }),
+      getDb: async () => null,
+    }));
+    vi.doMock('../memory-sqlite.js', () => ({
+      getBrainNativeDb: () => null,
+      getBrainDb: async () => null,
+    }));
+    vi.doMock('../conduit-sqlite.js', () => ({
+      getConduitNativeDb: () => null,
+      ensureConduitDb: () => ({ action: 'exists', path: '' }),
+    }));
+    stubOtherChokepointOpeners();
+    vi.doMock('../../paths.js', () => ({
+      getCleoDir: () => tempDir,
+      getCleoHome: () => tempDir,
+      resolveOrCwd: (cwd?: string) => cwd ?? tempDir,
+    }));
+    for (let day = 10; day < 22; day++) {
+      writeFileSync(join(backupDir, `tasks-202601${day}-120000.db`), 'fake');
+    }
+
+    const { vacuumIntoBackup } = await import('../sqlite-backup.js');
+    const r = await vacuumIntoBackup({ mode: 'required' });
+
+    expect(r?.snapshotted).toEqual(['tasks']);
+    expect(readdirSync(backupDir).filter((f) => f.startsWith('tasks-202601'))).toHaveLength(12);
   });
 
   it('enforces rotation independently per prefix (tasks + brain)', async () => {
@@ -678,6 +716,11 @@ describe('sqlite-backup', () => {
     }));
 
     const { vacuumIntoBackup, vacuumIntoBackupAll } = await import('../sqlite-backup.js');
+    // The minimum age (T16331) would leave the first copy to stand: off here.
+    writeFileSync(
+      join(tempDir, 'config.json'),
+      JSON.stringify({ backup: { autoMinAgeMinutes: 0 } }),
+    );
     // A tasks-only snapshot refreshes the tasks debounce; the next all-snapshot
     // run admits only brain and conduit.
     await vacuumIntoBackup();
@@ -710,9 +753,9 @@ describe('sqlite-backup', () => {
     const tempDir = join(tmpdir(), `cleo-t13910-legacy-${Date.now()}`);
     const backupDir = join(tempDir, 'backups', 'sqlite');
     mkdirSync(backupDir, { recursive: true });
-    // Five daily tasks-* snapshots: with the new one, daily retention keeps the
-    // three newest days (new, 05, 04) and evicts 01-03.
-    for (const day of ['01', '02', '03', '04', '05']) {
+    // Nine daily tasks-* snapshots: with the new one, daily retention keeps the
+    // seven newest days (new, 09-04) and evicts 01-03.
+    for (const day of ['01', '02', '03', '04', '05', '06', '07', '08', '09']) {
       writeFileSync(join(backupDir, `tasks-202601${day}-120000.db`), 'fake');
     }
     // Pre-T13891 legacy links: 01 is older than every retained tasks-*; 04 and
@@ -749,7 +792,7 @@ describe('sqlite-backup', () => {
 
     const files = readdirSync(backupDir);
     const tasks = files.filter((f) => /^tasks-\d{8}-\d{6}\.db$/.test(f)).sort();
-    expect(tasks).toHaveLength(3);
+    expect(tasks).toHaveLength(7);
     expect(tasks.slice(0, 2)).toEqual(['tasks-20260104-120000.db', 'tasks-20260105-120000.db']);
     const legacy = files.filter((f) => /^(brain|conduit)-\d{8}-\d{6}\.db$/.test(f)).sort();
     expect(legacy).toEqual(['brain-20260104-120000.db', 'conduit-20260105-120000.db']);
