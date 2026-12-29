@@ -989,6 +989,7 @@ export interface ResumeLeadBoard
   cloud?: string;
   /** The saved action and holds when the evidence behind them no longer matches. Never verified. */
   savedHandoff?: ResumeSavedHandoff;
+  savedListingMissing?: true;
   mcp?: string;
   next?: LeadSnapshot['next'];
   withheldRead?: string;
@@ -3126,6 +3127,7 @@ async function projectLeadSnapshot(
   }
   const {
     unboundQueue,
+    missingListing,
     drifted,
     headsUnverified,
     older,
@@ -3173,7 +3175,12 @@ async function projectLeadSnapshot(
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
   const bind = (handoff: typeof result.handoff, visibleRoots: typeof roots, listed = false) => {
-    const projected = { ...result, roots: visibleRoots, handoff };
+    const projected = {
+      ...result,
+      roots: visibleRoots,
+      handoff,
+      ...(missingListing && { savedListingMissing: true as const }),
+    };
     // Any note outside a verified checkpoint may carry a hold. Without
     // a checkpoint, review every visible note. Never classify free text.
     const covered: readonly string[] = handoff.success ? handoff.data.sourceTaskIds : [];
@@ -3190,9 +3197,9 @@ async function projectLeadSnapshot(
     // The action never stands without this beside it (T15916).
     const warning = handoff.success ? unshown(projected) : undefined;
     // Never let a reader reuse, or call current, a board that left a later note out.
-    const partial = visibleRoots.some(
-      (row) => row.withheld || (row.history && !row.history.interveningNotes),
-    );
+    const partial =
+      missingListing ||
+      visibleRoots.some((row) => row.withheld || (row.history && !row.history.interveningNotes));
     if (
       (input.provisional || warning || partial || unresolved) &&
       projected.handoffState === 'current'
@@ -4287,7 +4294,7 @@ async function leadResumeView(
       ambiguous || read.provisional
         ? 'unconfirmed'
         : handoff.success
-          ? missingSessions || unresolvedHolds || unreadable
+          ? board.savedListingMissing || missingSessions || unresolvedHolds || unreadable
             ? 'partial'
             : 'checked'
           : superseded && handoff.error.details !== 'decision-replaced'
@@ -4295,8 +4302,10 @@ async function leadResumeView(
             : 'unconfirmed',
     ...(reason && { statusReason: reason }),
     ...(handoff.success &&
-      (missingSessions || unreadable || read.provisional) && {
+      (board.savedListingMissing || missingSessions || unreadable || read.provisional) && {
         statusReason: [
+          board.savedListingMissing &&
+            'Saved PR listing incomplete. Run cleo session board --lead --prs.',
           read.provisional && 'No verified lead saved this handoff.',
           missingSessions && 'Session holds are incomplete. Run omitted[].read before acting.',
           unreadable?.text,
@@ -4365,7 +4374,12 @@ async function leadResumeView(
     prs: {
       state: prCheck.state,
       ...(prCheck.state === 'live' && { open: prCheck.open, savedQueue: prCheck.savedQueue }),
-      ...(!('kind' in saved) && saved.savedPrQueue && { savedPrQueue: saved.savedPrQueue }),
+      // A single automatic head already appears in checkpoint.pr.
+      ...(!('kind' in saved) &&
+        saved.savedPrQueue &&
+        (saved.savedPrQueue.source !== 'listing' || saved.savedPrQueue.entries.length > 1) && {
+          savedPrQueue: saved.savedPrQueue,
+        }),
       ...(live && {
         heads: live.nodes.map(({ number, headRefOid }) => ({ number, headRefOid })),
       }),
@@ -5290,7 +5304,10 @@ function checkpointEvidence(
     preview.checkpoint = check;
     if ('prNumber' in found.handoff)
       preview.actionPrStatus = live?.states[found.handoff.prNumber] ?? 'unknown';
-    if (check.freshness === 'stale' && preview.handoffState === 'current')
+    if (
+      check.freshness === 'stale' &&
+      (preview.handoffState === 'current' || preview.handoffState === 'partial')
+    )
       preview.handoffState = 'drifted';
   }
   const result = { check: heads.size ? check : undefined, moved };

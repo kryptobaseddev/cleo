@@ -2528,6 +2528,84 @@ echo '${JSON.stringify({ data: { repository } })}'
     }
   });
 
+  it('T15996 T16198 warns at both automatic queue limits and never presents a partial save as current', async () => {
+    await updateTask({ taskId: 'T2', notes: 'See the PR links' }, env.tempDir, env.accessor);
+    const nodes = [430, 431].map((number) => ({ number, headRefOid: HEAD }));
+    vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockImplementation(
+      async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p430: { number: 430, state: 'OPEN', headRefOid: nodes[0]!.headRefOid },
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
+          },
+        }),
+    );
+    const save = async (length: number) => {
+      drainWarnings();
+      const { task } = await saveAction('Δ'.padEnd(length, 'x'));
+      const stored = task.notes!.at(-1)!;
+      const warning = drainWarnings()?.find((entry) => entry.code === 'W_CHECKPOINT_QUEUE');
+      expect(stored).toContain('review pending');
+      return { stored, warning, limit: length + 5120 - Buffer.byteLength(JSON.stringify(stored)) };
+    };
+    const full = await save(1);
+    expect(full.stored).toContain('"savedPrQueue"');
+    expect((await save(full.limit)).warning).toBeUndefined();
+    const reduced = await save(full.limit + 1);
+    expect(reduced.stored).not.toContain('"savedPrQueue"');
+    expect(reduced.stored).toContain('"headsDigest"');
+    expect(reduced.warning?.message).toMatch(/2 PRs.*5120.*comparison retained.*shorten.*--note/i);
+    const check = async () => {
+      const briefing = await computeBriefing(env.tempDir);
+      const preview = briefing.resume?.projectAnchors.continuation?.latestNote;
+      expect(preview?.lead?.cli).toBe('cleo session board --lead --prs');
+      expect(preview?.handoffState).not.toBe('current');
+      for (const prs of [false, true]) {
+        const page = await readResumeLead(env.tempDir, false, prs);
+        expect(page.handoffState).not.toBe('current');
+        if (prs) expect(page.openPrHeads).toEqual(nodes);
+      }
+      const resume = await computeLeadContinuity(env.tempDir, { mbx: false, prs: true });
+      expect(resume?.status).not.toBe('checked');
+      expect(resume?.prs.heads).toEqual(nodes);
+    };
+    await check();
+    expect((await save(reduced.limit)).stored).toContain('"headsDigest"');
+    const bare = await save(reduced.limit + 1);
+    expect(bare.stored).not.toContain('"headsDigest"');
+    expect(bare.warning?.message).toMatch(/2 PRs.*5120.*comparison omitted.*shorten.*--note/i);
+    await check();
+    const last = await save(bare.limit);
+    await expect(save(bare.limit + 1)).rejects.toMatchObject({
+      codeName: 'E_CHECKPOINT_TOO_LARGE',
+      details: { bytes: 5121, limitBytes: 5120 },
+    });
+    expect((await env.accessor.loadSingleTask('T1'))?.notes?.at(-1)).toBe(last.stored);
+
+    drainWarnings();
+    const hold = 'review pending' + 'x'.repeat(full.limit);
+    const long = await updateTask(
+      { taskId: 'T1', notes: 'Go', checkpointPr: 430, checkpointBlockers: [hold] },
+      env.tempDir,
+      env.accessor,
+    );
+    expect(long.task.notes!.at(-1)).toContain(hold);
+    expect(drainWarnings()?.find((w) => w.code === 'W_CHECKPOINT_QUEUE')?.message).toMatch(
+      /keep every hold in --blocker.*shorten repeated explanations/i,
+    );
+    nodes[0]!.headRefOid = 'b'.repeat(40);
+    const moved = await computeBriefing(env.tempDir, { prs: true });
+    expect(moved.resume?.projectAnchors.continuation?.latestNote?.handoffState).toBe('drifted');
+    nodes[0]!.headRefOid = HEAD;
+    for (let number = 432; number < 530; number++) nodes.push({ number, headRefOid: HEAD });
+    const huge = await save(1);
+    expect(huge.warning?.message).toMatch(/100 PRs.*cannot fit.*cleo session board --lead --prs/);
+    expect(huge.warning?.message).not.toContain('Shorten');
+  });
+
   it('T15702 refuses one byte over the limit by size, and shows the largest action in full', async () => {
     const notesOf = async () => (await env.accessor.loadSingleTask('T1'))?.notes ?? [];
     await saveAction('x');
@@ -2562,6 +2640,39 @@ echo '${JSON.stringify({ data: { repository } })}'
       success: true,
       data: { savedNextAction: pointer, blockers: ['review pending'] },
     });
+  });
+
+  it('T16198 distinguishes merged and ambiguous receipts without replacing the prior action', async () => {
+    const { task } = await saveAction();
+    await linkTaskPr(
+      env.tempDir,
+      { taskId: 'T2', prNumber: 432 },
+      { readPr: async () => ({ headSha: HEAD, state: 'MERGED', ciState: 'success' }) },
+    );
+    await expect(
+      updateTask(
+        { taskId: 'T1', notes: 'Review PR #432', checkpointPr: 432 },
+        env.tempDir,
+        env.accessor,
+      ),
+    ).rejects.toThrow(/link on T2 is MERGED/);
+    const { projectId } = JSON.parse(
+      readFileSync(join(env.cleoDir, 'project-info.json'), 'utf8'),
+    ) as { projectId: string };
+    writeProjectResumeAnchors(env.tempDir, projectId, {
+      schemaVersion: 1,
+      projectId,
+      rootTaskIds: ['T2', 'T3'],
+      source: { kind: 'task', id: 'T2' },
+      continuation: { kind: 'task', id: 'T1' },
+    });
+    await linkTaskPr(
+      env.tempDir,
+      { taskId: 'T3', prNumber: 430 },
+      { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+    );
+    await expect(saveAction('Wait for PR #430')).rejects.toThrow(/Multiple roots have links/);
+    expect((await env.accessor.loadSingleTask('T1'))?.notes).toEqual(task.notes);
   });
 
   it('T15702 binds one of several open links and names them when the PR is not linked', async () => {
