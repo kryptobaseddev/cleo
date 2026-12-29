@@ -558,7 +558,10 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
     }
   });
 
-  it('T15963: refuses oversized updates and stores large text whole without section edits', async () => {
+  it.each([
+    false,
+    true,
+  ])('T15963: preserves small edits after large updates (guarded %s)', async (guarded) => {
     const root = await mkdtemp(join(tmpdir(), 'cleo-docs-size-'));
     const dir = join(root, '.cleo');
     process.env['CLEO_DIR'] = dir;
@@ -617,7 +620,11 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
 
       // The old small version's Alpha is still in the section store.
       const small = joinSections([S0_TEXT, alpha, '## Beta\n\nshort replacement']);
-      const saved = await updateDocBySlug(root, { slug: SLUG, content: small });
+      const saved = await updateDocBySlug(root, {
+        slug: SLUG,
+        content: small,
+        ...(guarded ? { ifMatch: next.headVersionUid } : {}),
+      });
       if (!saved.ok) throw Error(saved.error.message);
       expect(saved.result.sectionConflicts ?? []).toEqual([]);
       const last = await getConduitDocHead(root, uid);
