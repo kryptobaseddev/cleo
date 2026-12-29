@@ -23,6 +23,7 @@ import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateEd25519 } from '../../../cloud/crypto.js';
 import { readStoreSyncStream } from '../../../cloud/nexus-cloud-status.js';
+import { memoryEligibilityClause } from '../../../memory/eligibility.js';
 import {
   memoryDecisionStore,
   memoryLessonReplace,
@@ -545,47 +546,80 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
     }
   });
 
-  it('a repaired link and its undo reach the other device (T16390)', async () => {
+  it('a link to a missing row reaches B as null; a repair and its undo travel (T16390)', async () => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();
     writeBrain(a.db);
-    write(a.db, "UPDATE brain_observations SET superseded_by = 'O-gone' WHERE id = 'O-home0001'");
-    await push(a, stream);
-    await pull(b, stream);
-    await pull(a, stream); // own echo
-    const successorOnB = () =>
-      b.db.prepare("SELECT superseded_by FROM brain_observations WHERE id = 'O-home0001'").get()
-        ?.superseded_by;
-    expect(successorOnB()).toBe('O-gone');
+    write(
+      a.db,
+      `INSERT INTO brain_observations (id, type, title, created_at) VALUES
+         ('O-home0002', 'discovery', 'home stream verified', '2026-10-10T10:00:00.000Z');
+       UPDATE brain_observations SET superseded_by = 'O-gone' WHERE id = 'O-home0001';`,
+    );
+    const sync = async () => {
+      await push(a, stream);
+      await pull(b, stream);
+      await pull(a, stream); // own echo
+      expect(rowHashes(b.db, 'brain_observations')).toEqual(rowHashes(a.db, 'brain_observations'));
+    };
+    const links = (db: DatabaseSync) =>
+      db
+        .prepare("SELECT superseded_by, invalid_at FROM brain_observations WHERE id = 'O-home0001'")
+        .get();
+    /** Whether the eligibility rule shows the row, on A and on B. */
+    const shown = () =>
+      [a.db, b.db].map(
+        (db) =>
+          db
+            .prepare(
+              `SELECT 1 FROM brain_observations WHERE id = 'O-home0001'${memoryEligibilityClause('brain_observations')}`,
+            )
+            .get() !== undefined,
+      );
+    const asReceived = { superseded_by: null, invalid_at: null };
+    await sync();
+    // Known gap: a uid is all that travels, and the missing row has none.
+    expect(links(b.db)).toEqual(asReceived);
+    expect(shown()).toEqual([false, true]);
 
     vi.stubEnv('CLEO_HOME', join(dir, 'a'));
-    const { receipt } = await repairObservationLinks(dir, {
-      store: 'global',
-      choices: [{ id: 'O-home0001', choice: 'restore' }],
-      actor: 'tester',
-    });
-    await push(a, stream);
-    await pull(b, stream);
-    expect(successorOnB()).toBeNull();
+    for (const [choice, after] of [
+      [{ id: 'O-home0001', choice: 'end' }, [false, false]],
+      [{ id: 'O-home0001', choice: 'replace', successorId: 'O-home0002' }, [false, false]],
+      [{ id: 'O-home0001', choice: 'restore' }, [true, true]],
+    ] as const) {
+      const { receipt } = await repairObservationLinks(dir, {
+        store: 'global',
+        choices: [choice],
+        actor: 'tester',
+      });
+      await sync();
+      expect(shown(), choice.choice).toEqual(after);
+      const ended = choice.choice === 'restore' ? null : expect.any(String);
+      expect(links(b.db), choice.choice).toMatchObject({ invalid_at: ended });
 
-    await rollbackObservationSupersede(dir, receipt!);
-    await push(a, stream);
-    await pull(b, stream);
-    expect(successorOnB()).toBe('O-gone');
-    expect(rowHashes(b.db, 'brain_observations')).toEqual(rowHashes(a.db, 'brain_observations'));
+      await rollbackObservationSupersede(dir, receipt!);
+      await sync();
+      expect(links(a.db), choice.choice).toEqual({ superseded_by: 'O-gone', invalid_at: null });
+      expect(links(b.db), choice.choice).toEqual(asReceived);
+    }
   });
 
   it('brings no row back while received changes wait, unless confirmed (T16390)', async () => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();
     writeBrain(a.db);
-    write(a.db, "UPDATE brain_observations SET superseded_by = 'O-late' WHERE id = 'O-home0001'");
     await push(a, stream);
     await pull(b, stream);
+    // Set on B itself: a link to a missing row does not travel.
+    write(b.db, "UPDATE brain_observations SET superseded_by = 'O-late' WHERE id = 'O-home0001'");
     const waiting = b.db
-      .prepare("UPDATE _sync_inbox SET status = 'pending' WHERE status = 'applied'")
+      .prepare(
+        `UPDATE _sync_inbox SET status = 'pending'
+          WHERE (stream, seq, txn_idx) = (SELECT stream, seq, txn_idx FROM _sync_inbox LIMIT 1)`,
+      )
       .run().changes;
-    expect(waiting).toBeGreaterThan(0);
+    expect(waiting).toBe(1);
 
     vi.stubEnv('CLEO_HOME', join(dir, 'b'));
     const restore = (confirmMissing: boolean) =>

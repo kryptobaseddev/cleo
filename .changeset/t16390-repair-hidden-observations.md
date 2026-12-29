@@ -24,3 +24,5 @@ cleo doctor knowledge --scope project --links "O-1=restore,O-2=end,O-3=O-9"
   and the preview say so; `cleo cloud status` shows whether sync is behind. While received
   changes still wait on this device, `restore` for a missing replacement is refused unless you
   add `--confirm-missing`.
+- In the global store, another device may show a row as current when its replacement is missing
+  and it has no end date. `end` hides it there too.

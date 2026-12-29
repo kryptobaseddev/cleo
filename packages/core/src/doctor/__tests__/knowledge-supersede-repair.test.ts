@@ -635,7 +635,7 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
       ['O-lost', 'O-gone', ended],
       ['O-behind', 'O-lost', ended],
       ['O-ring-a', 'O-ring-b', null],
-      ['O-ring-b', 'O-ring-a', ended],
+      ['O-ring-b', 'O-ring-a', null],
     ] as const)
       add.run(id, id, next, end);
     const rows = () => db.prepare('SELECT * FROM main.brain_observations ORDER BY id').all();
@@ -681,7 +681,7 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
       'O-lost': [null, ended],
       'O-behind': ['O-lost', ended],
       'O-ring-a': [null, expect.any(String)],
-      'O-ring-b': ['O-now', ended],
+      'O-ring-b': ['O-now', expect.any(String)],
     });
     // Nothing but the two columns changed, on the rows it names alone.
     const rest = (all: typeof before) =>
@@ -775,6 +775,7 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
       affectedRecordIds: ['O-main-lost'],
       proposedAction: null,
     });
+    expect(findings[0]?.description).toContain('another device may show the row as current');
     expect(proposals).toEqual([]);
     expect(rows()).toEqual(before);
   });
