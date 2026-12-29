@@ -555,9 +555,10 @@ task to PR to release (spec: `cleo docs fetch pr-cadence`):
   Only a joint branch (`train/…`), which the lead's builder makes from green
   members, and a PR the lead names as an exception leave draft and get the full
   run. Never mark another PR ready yourself. A head that stands on another branch
-  names that branch's commit as `base`: with `main` its tests run too. At most
-  three entry checks run at once; the others wait. The lead's builder adds
-  `-f extra=true` for three more while no joint run or release waits for a machine.
+  names that branch's commit as `base`: with `main` that branch's files count too
+  (the log says `Own change: n files, tests: m`). At most three entry checks run
+  at once; the others wait. The lead's builder adds `-f extra=true` for three more
+  while no joint run or release waits for a machine.
 - **Batch at release time, not in PRs.** PRs merge one at a time on green
   `CI`; `cleo release cut` ships everything merged since the last tag.
 

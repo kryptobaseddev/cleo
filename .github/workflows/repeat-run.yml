@@ -153,7 +153,7 @@ jobs:
           git fetch --quiet origin "$BASE"
           echo "base=$(git merge-base FETCH_HEAD HEAD)" >> "$GITHUB_OUTPUT"
           if [ "$JOINED" != true ]; then
-            node "$RUNNER_TEMP/selection/scripts/ci-changed-tests.mjs" FETCH_HEAD HEAD
+            node "$RUNNER_TEMP/selection/scripts/ci-changed-tests.mjs" FETCH_HEAD HEAD origin/main
           fi
       - uses: actions/setup-node@v4
         with:

@@ -65,6 +65,11 @@ describe('repeat-run.yml structure (T14149)', () => {
     expect(line(7, '', 'x.test.ts')).toBe('sha-x.test.ts');
   });
 
+  it('hands main to the selection, so that files only main changed never count (T16451)', () => {
+    const select = doc().jobs['changed-tests'].steps.find((s) => s.id === 'select');
+    expect(select.run).toMatch(/ci-changed-tests\.mjs" FETCH_HEAD HEAD origin\/main$/m);
+  });
+
   it('names the test and count in the run title, which cleo cross-checks with the report', () => {
     // A run of the changed tests has another title, so it never reads as a repeat (T16448).
     expect(doc()['run-name']).toMatch(
