@@ -2423,8 +2423,7 @@ describe('a local write made while an apply runs keeps its value (T16452)', () =
           if (turns === 1) {
             wroteAt = nextClock();
             retitle(a, 'T1', 'during the pull');
-          }
-          else retitle(a, 'T4', `turn ${turns}`); // a writer that never rests
+          } else retitle(a, 'T4', `turn ${turns}`); // a writer that never rests
         },
       },
       { now: slowNow },
