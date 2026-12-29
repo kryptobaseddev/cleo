@@ -369,9 +369,8 @@ export async function coreTaskCancel(
   const reopened = target
     ? [...(await doneAncestors(accessor, target)), ...(await accessor.getAncestorChain(taskId))]
     : [];
-  await runAsReopen(
-    reopened.some((t) => t.status === 'done') ? ['done'] : [],
-    () => accessor.transaction(persist),
+  await runAsReopen(reopened.some((t) => t.status === 'done') ? ['done'] : [], () =>
+    accessor.transaction(persist),
   );
 
   const { releaseTaskWorktrees } = await import('../worktree/prune.js');

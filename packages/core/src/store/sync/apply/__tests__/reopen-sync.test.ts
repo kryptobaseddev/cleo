@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { importTasks } from '../../../../admin/import.js';
 import { applyTypeMatrixRepair } from '../../../../doctor/type-matrix-repair.js';
+import { exportSnapshot, importSnapshot } from '../../../../snapshot/index.js';
 import { uncancelTask } from '../../../../system/safestop.js';
 import { addTask } from '../../../../tasks/add.js';
 import { addBatchTasks } from '../../../../tasks/add-batch.js';
@@ -19,6 +20,7 @@ import { coreTaskCancel } from '../../../../tasks/engine-wrap.js';
 import { coreTaskBulkMove, coreTaskReparent } from '../../../../tasks/task-reparent.js';
 import { updateTask } from '../../../../tasks/update.js';
 import { getTaskAccessor } from '../../../data-accessor.js';
+import { updateTask as updateStoredTask } from '../../../tasks-sqlite.js';
 import { listConflicts } from '../../conflicts.js';
 import { all, type Device, quiet, shared, sync, write } from './display-key-fixture.js';
 
@@ -124,6 +126,25 @@ const REOPENS: ReadonlyArray<{
       return uncancelTask(root, { taskId: 'T190' });
     },
   },
+  {
+    name: 'a newer snapshot',
+    id: 'T200',
+    rows: insert('T200', 'epic'),
+    run: async (root) => {
+      const snapshot = await exportSnapshot(root);
+      const updatedAt = new Date(Date.now() + 60_000).toISOString();
+      const task = snapshot.tasks.find((t) => t.id === 'T200');
+      if (!task) throw new Error('T200 is not in the snapshot');
+      const newer = { ...task, status: 'pending', updatedAt };
+      return importSnapshot({ ...snapshot, tasks: [newer] }, root);
+    },
+  },
+  {
+    name: 'the store update of the SDK',
+    id: 'T210',
+    rows: insert('T210', 'epic'),
+    run: (root) => updateStoredTask('T210', { status: 'pending' }, root),
+  },
 ];
 
 const read = (d: Device, column: string) =>
@@ -134,8 +155,7 @@ const read = (d: Device, column: string) =>
     ]),
   );
 const every = (v: string) => Object.fromEntries(REOPENS.map((r) => [r.name, v]));
-const taskConflicts = (d: Device) =>
-  listConflicts(d.db).filter((c) => c.table === 'tasks_tasks');
+const taskConflicts = (d: Device) => listConflicts(d.db).filter((c) => c.table === 'tasks_tasks');
 
 describe('a reopened task stays open on every device (T16357)', () => {
   it('whichever command reopened it, and its new evidence is kept', async () => {

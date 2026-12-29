@@ -1241,7 +1241,9 @@ export async function updateTask(
       after: { changes, title: written.title },
     });
   };
-  // T16357: sync keeps a reopen only under its own name.
+  // T16357: sync keeps a reopen only under its own name. The status is the one
+  // read before the transaction: a task closed by another process in between is
+  // reopened without the name, and sync then closes it again.
   const reopenedFrom =
     options.status === 'pending' && lifecycleBeforeStatus ? [lifecycleBeforeStatus] : [];
   await runAsReopen(reopenedFrom, () => acc.transaction(persist));

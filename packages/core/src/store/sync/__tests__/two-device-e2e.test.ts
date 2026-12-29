@@ -516,7 +516,10 @@ describe('evidence dropped with a refused reopen can be brought back (T16357)', 
 
   it.each([
     ['the value the conflict kept, the inbox row gone', 'DELETE FROM _sync_inbox'],
-    ['the inbox row, for a conflict of an older release', 'UPDATE _sync_conflict SET incoming_json = NULL'],
+    [
+      'the inbox row, for a conflict of an older release',
+      'UPDATE _sync_conflict SET incoming_json = NULL',
+    ],
   ])('restore, --keep theirs, complete: from %s', async (_from, lose) => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();
