@@ -8,9 +8,11 @@
     project,
     card,
     htmlPage = false,
+    queryOnly = false,
   }: {
     content: string;
     htmlPage?: boolean;
+    queryOnly?: boolean;
     project: string;
     card: Snippet<[KnowledgeRef]>;
   } = $props();
@@ -68,14 +70,16 @@
     <small>Scripts run in a sandbox. Only run pages you trust.</small>
   </div>
 {/if}
-{#key running}
-  <iframe
-    title="Document preview"
-    sandbox={running ? 'allow-scripts' : ''}
-    referrerpolicy="no-referrer"
-    {srcdoc}
-  ></iframe>
-{/key}
+{#if !queryOnly}
+  {#key running}
+    <iframe
+      title="Document preview"
+      sandbox={running ? 'allow-scripts' : ''}
+      referrerpolicy="no-referrer"
+      {srcdoc}
+    ></iframe>
+  {/key}
+{/if}
 {#if query}
   <section>
     <strong>Live results · {query}</strong>

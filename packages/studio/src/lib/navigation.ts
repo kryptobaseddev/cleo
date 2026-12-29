@@ -8,6 +8,16 @@ interface ProjectNavigation {
 /** Coordinate editor and project transitions within a single Studio layout. */
 export const [getProjectNavigation, setProjectNavigation] = createContext<ProjectNavigation>();
 
+/** Change the active store only after the server accepts the registered project. */
+export async function activateProject(projectId: string) {
+  const response = await fetch('/api/project/switch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId }),
+  });
+  return response.ok;
+}
+
 /** Drop the previous project's selection and approval on a Docs project switch. */
 export function switchDocsHref(current: URL, project: string, query = ''): string | null {
   if (current.pathname !== '/docs' || current.searchParams.get('project') === project) return null;

@@ -18,6 +18,7 @@
   @epic E-CONFIG-AUTH-UNIFY (E3 §5.3 T-E3-7)
 -->
 <script lang="ts">
+  import Confirm from '$lib/ui/Confirm.svelte';
   import { onMount } from 'svelte';
   import { Badge, Button, Card, Input, Select } from '$lib/ui';
   import type { SafeCredentialEntry } from '../api/credentials/+server.js';
@@ -150,14 +151,12 @@
   async function removeEntry(entry: SafeCredentialEntry): Promise<void> {
     const key = `${entry.provider}::${entry.label}`;
     if (removingKey === key) return;
-    if (
-      !confirm(
-        `Remove credential '${entry.provider}/${entry.label}' (source: ${entry.source})?\n\n` +
-          `This may also remove matching credentials from connected tools and block future automatic imports.`,
-      )
-    ) {
-      return;
-    }
+    if (!(await confirmation.ask(
+      'Remove credential?',
+      `Remove ${entry.provider}/${entry.label} from ${entry.source}? Matching credentials in connected tools may also be removed and future automatic imports blocked.`,
+      'Remove credential',
+      true,
+    ))) return;
     removingKey = key;
     try {
       const encProvider = encodeURIComponent(entry.provider);
@@ -232,7 +231,10 @@
   }
 
   onMount(loadEntries);
+  let confirmation: Confirm;
 </script>
+
+<Confirm bind:this={confirmation} />
 
 <svelte:head>
   <title>Provider keys · Vault — CLEO Studio</title>

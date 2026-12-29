@@ -38,6 +38,8 @@ export interface KnowledgeRecord extends KnowledgeRef {
   fields?: Record<string, string>;
   html?: boolean;
   version?: string | null;
+  /** Only exposed for a note with one removable local task reference. */
+  taskOwner?: string;
   links: KnowledgeRef[];
   citations?: string[];
   requestedCitation?: string;
