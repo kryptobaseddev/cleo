@@ -1385,6 +1385,15 @@ function fitLeadAddition<T extends object, U extends readonly object[]>(
   return candidates.find((item) => Buffer.byteLength(JSON.stringify(item)) <= limit) ?? floor;
 }
 
+/** Distinguish an empty lesson index from a failed read without losing the handoff. */
+function currentProjectLesson(db: DatabaseSync) {
+  try {
+    return readProjectLessonPreview(db);
+  } catch {
+    return null;
+  }
+}
+
 /** Apply one owner-wait observation after all source, queue and hold projections. */
 async function readLeadWithWait(
   projectRoot: string,
@@ -1417,6 +1426,10 @@ async function readLeadWithWait(
       'lead.' +
       hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
   }
+  const projectLesson = currentProjectLesson(nativeDb(projectRoot));
+  if (recheckCursor && projectLesson !== undefined)
+    recheckCursor =
+      'lead.' + hash('sha256', JSON.stringify([recheckCursor, projectLesson]), 'base64url');
   const changes = read.check?.prChanges;
   const headChanges =
     !board.handoff.success &&
@@ -1436,6 +1449,7 @@ async function readLeadWithWait(
       : undefined;
   return {
     ...read,
+    projectLesson,
     // A refreshed link can hide a moved head from the handoff check. The old reviews cannot authorize a cache hit.
     board: { ...board, recheckCursor: headChanges ? null : recheckCursor },
     saved,
@@ -4560,6 +4574,7 @@ async function addLeadFacts(
     unmet,
     moved,
     decisions,
+    projectLesson,
     jobs,
     registeredJobs,
   }: Awaited<ReturnType<typeof readLeadWithWait>>,
@@ -4630,6 +4645,7 @@ async function addLeadFacts(
       spare,
       ...leanerViews(fitted, headsPage).map((page) => ({ ...page, movedHeads: someMoved(0) })),
     );
+  const fewerVerdicts: NonNullable<ResumeLeadView['unmetVerdicts']>[] = [];
   if (unmetVerdicts && unmet) {
     const items = unmet.map((row) => ({
       ...row,
@@ -4654,6 +4670,10 @@ async function addLeadFacts(
       })),
       ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unmetVerdicts: some(0) })),
     );
+    if (projectLesson && fitted.unmetVerdicts) {
+      const shown = fitted.unmetVerdicts.items.length;
+      for (let i = 1; i <= Math.min(2, shown); i++) fewerVerdicts.push(some(shown - i));
+    }
   }
   if (movedHeads)
     fitted = fitLeadAddition(
@@ -4685,6 +4705,19 @@ async function addLeadFacts(
         return { ...fitted, decisions: { count, items: shown, ...(rest && { read }) } };
       }),
       { ...fitted, decisions: { count, items: [], read } },
+    );
+  }
+  if (projectLesson !== undefined) {
+    // Fold at most two verdicts into their exact grouped reads. Keep every PR and criterion.
+    const pages = [fitted, ...fewerVerdicts.map((row) => ({ ...fitted, unmetVerdicts: row }))];
+    const reference = projectLesson && { ...projectLesson, rule: null };
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...pages.flatMap((page) => [
+        { ...page, projectLesson },
+        { ...page, projectLesson: reference },
+      ]),
     );
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
@@ -6525,14 +6558,8 @@ async function readResumeBoardSnapshot(
     import('./resume-intent.js'),
   ]);
   const db = nativeDb(projectRoot);
-  let projectLesson: ResumeBoard['projectLesson'];
-  if (!after && !gitAfter) {
-    try {
-      projectLesson = readProjectLessonPreview(db);
-    } catch {
-      warnings.push('Project lesson unavailable');
-    }
-  }
+  const projectLesson = !after && !gitAfter ? currentProjectLesson(db) : undefined;
+  if (projectLesson === null) warnings.push('Project lesson unavailable');
 
   const readLinkedPrs = (targetIds: readonly string[]) =>
     guarded<LinkedPr[]>(

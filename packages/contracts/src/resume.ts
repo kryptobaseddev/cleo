@@ -1130,6 +1130,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
+  /** Latest project rule. A null rule needs a fetch. A null preview means the read failed. */
+  projectLesson?: ResumeBoard['projectLesson'] | null;
   /**
    * Unanswered unmet verdicts on the live heads of open PRs, one row per PR and task (T16207).
    * Verdicts on an older head do not count. A failed read has a null count.
