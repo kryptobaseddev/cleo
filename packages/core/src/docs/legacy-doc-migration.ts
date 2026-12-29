@@ -820,16 +820,10 @@ export async function runLegacyDocMigration(opts: {
 /** Project roots whose doc identities are being ensured in this process. */
 const ensuringRoots = new Set<string>();
 
-/**
- * Per store handle, the doc-table counts the last migration run left, and why
- * it failed (null when it completed). The migration plans every doc, so it
- * re-runs only when a doc row arrives (a write or a sync pull), never once
- * per resolve: a doc that stays without a head, its bytes not on this device,
- * leaves the counts as they were, and so does a run the harness halted.
- */
+/** Avoid repeating a full scan per slug, but retry transient failures on long-lived handles. */
 const ensuredOutcome = new WeakMap<
   DatabaseSync,
-  { readonly counts: string; readonly failure: string | null }
+  { readonly counts: string; readonly failure: string | null; readonly retryAt: number }
 >();
 
 /**
@@ -868,7 +862,7 @@ async function docTableCounts(projectRoot: string): Promise<string> {
  * device its identity, and gives an identity with no version its root from
  * the row's local bytes, every row derived from the doc's facts so two
  * devices converge. A store is never refused. It re-runs only when a doc row
- * arrived since its last completed run on this store handle; inside an open
+ * arrived since a successful run, or a failed run can be retried. Inside an open
  * transaction, or while this root is already being ensured, it does nothing
  * and the next resolve retries.
  *
@@ -885,9 +879,16 @@ export async function ensureDocIdentities(
     await getDb(projectRoot);
     const native = getNativeDb(projectRoot);
     if (!native || native.isTransaction) return null;
-    if (ensuredOutcome.get(native)?.counts === (await docTableCounts(projectRoot))) return null;
+    const prior = ensuredOutcome.get(native);
+    if (
+      prior &&
+      (prior.failure === null || Date.now() < prior.retryAt) &&
+      prior.counts === (await docTableCounts(projectRoot))
+    )
+      return null;
     const run = await runLegacyDocMigration({ projectRoot, db: native, cwd: projectRoot });
     ensuredOutcome.set(native, {
+      retryAt: Date.now() + 30_000,
       counts: await docTableCounts(projectRoot),
       failure:
         run.report.status === 'completed'

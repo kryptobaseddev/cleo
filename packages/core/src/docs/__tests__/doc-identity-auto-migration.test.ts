@@ -7,7 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -154,5 +154,19 @@ describe('automatic doc-identity migration (D11279)', () => {
     expect(write).toMatchObject({ ok: false, error: { code: 'E_DOC_NOT_MIGRATED' } });
     // Nothing was written outside the harness.
     expect(await (await getDb(env.tempDir)).select().from(conduitAttachments).all()).toEqual([]);
+
+    renameSync(join(env.cleoDir, 'backups'), join(env.cleoDir, 'old-blocker'));
+    expect((await resolveDocRef(env.tempDir, 'held-doc', { quiet: true }))?.identity).toBe(
+      'legacy',
+    );
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000);
+    try {
+      expect(await resolveDocRef(env.tempDir, 'held-doc')).toMatchObject({
+        identity: 'uid',
+        sha256: sha(body),
+      });
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
