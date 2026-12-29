@@ -4,6 +4,7 @@
  * @task T14379
  */
 
+import * as childProcess from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +30,10 @@ import {
 } from '../agentmbx.js';
 
 const { mailboxWarning } = vi.hoisted(() => ({ mailboxWarning: vi.fn() }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof childProcess>();
+  return { ...actual, execFile: vi.fn(actual.execFile) };
+});
 vi.mock('../../logger.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../logger.js')>();
   return {
@@ -430,6 +435,19 @@ describe('AgentMBX lead epochs (T15774)', () => {
 
 describe('runAgentMbx', () => {
   afterEach(() => vi.unstubAllEnvs());
+  it('T16209 preserves the timeout when a killed seat read reports a clean exit', async () => {
+    const exec = vi.mocked(childProcess.execFile).mockImplementation((...args: unknown[]) => {
+      const done = args.at(-1) as (err: null, stdout: string, stderr: string) => void;
+      queueMicrotask(() => done(null, '', ''));
+      return { killed: true } as childProcess.ChildProcess;
+    });
+    try {
+      expect((await runAgentMbx(['lead', 'state'])).exitCode).toBeNull();
+      expect((await runAgentMbx(['send'])).exitCode).toBe(0);
+    } finally {
+      exec.mockRestore();
+    }
+  });
   it.skipIf(!process.env['CLEO_MBX_LIVE_NAME'])(
     'verifies an existing Claude MCP holder from a CLI and names it in the worker prompt (T14559)',
     async () => {

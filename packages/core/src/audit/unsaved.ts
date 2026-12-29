@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { readWorktreePorcelain } from '@cleocode/worktree';
-import { discoveryEnv } from '../git/work-tree.js';
+import { discoveryEnv, isLocalOnlyGitRepo } from '../git/work-tree.js';
 
 /** The kinds of unsaved work this sweep reports. */
 export type UnsavedKind =
@@ -272,6 +272,9 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
   }
   const repo = top.out;
   const upstream = remoteDefault(repo);
+  // T15353 AC5: without a remote there is nowhere to push, so no save command names one.
+  const localOnly = isLocalOnlyGitRepo(repo);
+  const thenPush = (push: string): string => (localOnly ? '' : ' && ' + push);
   const all: UnsavedRow[] = [];
 
   // 1. Local branches with commits no remote ref holds.
@@ -308,7 +311,9 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
       kind: 'unpushed-branch',
       ref: b,
       detail: ahead + ' commit(s) on no remote',
-      save: unpushedSaveCommand(b, checkedOut.get(b)),
+      save: localOnly
+        ? 'git -C ' + repo + ' bundle create <file on another disk> ' + b
+        : unpushedSaveCommand(b, checkedOut.get(b)),
       repo,
     });
   }
@@ -335,17 +340,14 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
             w.path +
             ' add -A && git -C ' +
             w.path +
-            ' commit -m "wip" && git -C ' +
-            w.path +
-            ' push -u origin rescue/wip-' +
-            w.head.slice(0, 7)
+            ' commit -m "wip"' +
+            thenPush('git -C ' + w.path + ' push -u origin rescue/wip-' + w.head.slice(0, 7))
           : 'git -C ' +
             w.path +
             ' add -A && git -C ' +
             w.path +
-            ' commit -m "wip" && git -C ' +
-            w.path +
-            ' push -u origin HEAD',
+            ' commit -m "wip"' +
+            thenPush('git -C ' + w.path + ' push -u origin HEAD'),
         repo,
       });
     }
@@ -367,8 +369,7 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
             w.head.slice(0, 7) +
             ' ' +
             w.head +
-            ' && git push -u origin rescue/' +
-            w.head.slice(0, 7),
+            thenPush('git push -u origin rescue/' + w.head.slice(0, 7)),
           repo,
         });
       }
@@ -387,7 +388,7 @@ export function scanUnsaved(repoRoot: string, options: ScanUnsavedOptions = {}):
         (ref as string).replace(/\D/g, '') +
         ' ' +
         ref +
-        ' && git push -u origin HEAD',
+        thenPush('git push -u origin HEAD'),
       repo,
     });
   }

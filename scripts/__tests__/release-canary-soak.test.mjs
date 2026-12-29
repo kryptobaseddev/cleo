@@ -10,14 +10,25 @@
  * @task T13144
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as sandbox from '../lib/sandbox-env.mjs';
 import {
   INSTALL_CONVERGE_MS,
   installedCleocodePackages,
   isPropagationPending,
+  main,
   parseArgs,
   resolveTag,
   runCommand,
@@ -226,6 +237,100 @@ describe('soak', () => {
     );
     expect(check?.ok).toBe(false);
     expect(check?.detail).toContain('tasks_db');
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('T16334 sandbox writers', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('requires process inspection for the soak without changing other callers', async () => {
+    vi.stubEnv('PATH', join(root, 'empty'));
+    expect(sandbox.waitForSandboxProcesses(root)).toBe(true);
+    const { run, calls } = fakeRunner();
+    const report = await soak({ version: VERSION, root, run });
+    expect(report.ok).toBe(false);
+    expect(calls.at(-1)[1]).toBe('find');
+  });
+
+  it('lets a real writer finish before the doctor copies its file', async () => {
+    const { run } = fakeRunner();
+    const file = join(root, 'fixture-wal');
+    const copy = join(root, 'copy');
+    const report = await soak({
+      version: VERSION,
+      root,
+      run: (bin, args, opts) => {
+        if (args[0] === 'find') {
+          writeFileSync(file, 'before');
+          spawn(
+            process.execPath,
+            [
+              '-e',
+              "setTimeout(() => require('node:fs').appendFileSync(process.argv[1], ' after'), 200)",
+              file,
+            ],
+            { stdio: 'ignore' },
+          );
+        }
+        if (args[0] === 'doctor') {
+          copyFileSync(file, copy);
+          if (!sandbox.waitForSandboxProcesses(root, { timeoutMs: 3000 }))
+            throw Error('writer stayed');
+          if (readFileSync(file, 'utf8') !== readFileSync(copy, 'utf8'))
+            throw Error('file changed while copying');
+        }
+        return run(bin, args, opts);
+      },
+    });
+    expect(report.ok).toBe(true);
+    expect(readFileSync(copy, 'utf8')).toBe('before after');
+  });
+
+  it('does not start doctor or hooks when the writer never settles', async () => {
+    const { run, calls } = fakeRunner();
+    vi.spyOn(sandbox, 'waitForSandboxProcesses').mockReturnValue(false);
+    const report = await soak({ version: VERSION, root, run });
+    expect(report.ok).toBe(false);
+    expect(report.checks.find((c) => c.name === 'doctor')).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('sandbox'),
+    });
+    expect(calls.at(-1)[1]).toBe('find');
+  });
+
+  it.each([
+    true,
+    false,
+  ])('fails cleanup and retains sandbox and doctor result (passed=%s)', async (passed) => {
+    vi.stubEnv('GITHUB_STEP_SUMMARY', undefined);
+    const { run } = fakeRunner(
+      passed ? {} : { override: { doctor: { status: 3, stdout: 'E_DB_CORRUPT' } } },
+    );
+    const out = join(root, 'report.json');
+    const wait = vi
+      .spyOn(sandbox, 'waitForSandboxProcesses')
+      .mockReturnValueOnce(true)
+      .mockReturnValueOnce(false);
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      expect(await main(['--version', VERSION, '--out', out], run)).toBe(1);
+      const report = JSON.parse(readFileSync(out, 'utf8'));
+      expect(report.ok).toBe(false);
+      const doctor = report.checks.find((c) => c.name === 'doctor');
+      expect(doctor.ok).toBe(passed);
+      if (!passed) expect(doctor.detail).toContain('E_DB_CORRUPT');
+      expect(report.checks.at(-1)).toMatchObject({ name: 'cleanup', ok: false });
+      expect(report.sandbox).toBe(wait.mock.calls[1][0]);
+      expect(existsSync(report.sandbox)).toBe(true);
+    } finally {
+      const dir = wait.mock.calls[0]?.[0];
+      if (dir?.startsWith(join(tmpdir(), 'cleo-canary-soak-')))
+        rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
