@@ -20,7 +20,6 @@ MIRROR=$ROOT/mirror.git
 CACHE=$ROOT/cache
 VMS=$ROOT/vms
 RAM=${CLEO_REMOTE_RAM:-/run/cleo-remote}
-RUN_TIMEOUT=2700
 PRIVATE_LOG_MINUTES=120 PRIVATE_START_MINUTES=15
 ADMIT_MIN_AVAIL_GIB=0 ADMIT_MAX_CI_VMS=-1 WATCHDOG_MIN_AVAIL_GIB=0 QEMU_OOM_SCORE_ADJ=0 MAX_AGENT_VMS=1
 set -a # slots.py reads the limits from the environment
@@ -141,16 +140,17 @@ manifest() { python3 -I "$DIR/manifest.py" "$DIR" "$@" || echo MANIFEST_FAILED; 
 
 # Waits for the host's turn; only the run itself is inside the time limit.
 cmd_queued() {
-  local t0 vm rc short=0 minutes=25
+  local t0 vm rc short=0 minutes=25 limit
   t0=$(date +%s); vm="agent-rv-${ID:0:40}-$t0"
+  limit=$(spec MINUTES)
   # The kill delay covers one VM start (300 s), which bash cannot interrupt, plus the cleanup.
-  local job=(timeout -k 600 "$RUN_TIMEOUT" bash "$DIR/host.sh" __run "$ID" "$vm" "$t0")
+  local job=(timeout -k 600 "$((${limit:-45} * 60))" bash "$DIR/host.sh" __run "$ID" "$vm" "$t0")
   if [ -n "${OWN_SLOTS:-}" ]; then
     [ "$MEM" -le "$SLOT_MEM_GIB" ] || { echo "SLOT_BUSY: a slot has $SLOT_MEM_GIB GiB"; manifest "$vm" true 2 "$t0"; return 2; }
     # Short: the build is stored already, or only named test files run.
-    if [ -f "$CACHE/build/$SHA.tgz" ] || { [ ! -s "$DIR/cmd.sh" ] && [ "$(spec TYPECHECK)$(spec BUILD)" = 00 ]; }; then short=1; fi
-    # A command may use the whole time limit; the other steps usually end within 25 minutes.
-    [ ! -s "$DIR/cmd.sh" ] || minutes=55
+    if [ -f "$CACHE/build/$SHA.tgz" ] || { [ ! -s "$DIR/cmd.sh" ] && [ "$(spec TYPECHECK)$(spec BUILD)$(spec STUDIO)" = 000 ]; }; then short=1; fi
+    # A command may use the whole time limit, plus 5 minutes to clean up; other steps usually end within 25.
+    if [ -n "$limit" ] || [ -s "$DIR/cmd.sh" ]; then minutes=$((${limit:-45} + 5)); fi
     python3 -I "$DIR/slots.py" run "$ID" "$vm" "$MEM" "$short" "$minutes" "${job[@]}"
   elif [ -n "${QUEUE_PROGRAM:-}" ]; then
     python3 "$QUEUE_PROGRAM" --directory "$QUEUE_DIR" --lock "$AGENT_LOCK" --max-vms "$MAX_AGENT_VMS" \

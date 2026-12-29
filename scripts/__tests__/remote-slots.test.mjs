@@ -68,6 +68,18 @@ describe('order of waiting jobs', () => {
     keys.sort(([, a], [, b]) => a[0] - b[0] || a[1] - b[1]);
     expect(keys.map(([job]) => job)).toEqual(['y', 'quick', 'old']);
   });
+
+  it('opens a new block with the job that came first', () => {
+    const long = call('order', 'long', { at: 100, short: false }, [], null);
+    const quick = call('order', 'quick', { at: 5000, short: true }, [], null);
+    expect(long[1]).toBeLessThan(quick[1]);
+  });
+
+  it('counts the time a job needs against what is left of the block', () => {
+    expect(call('fits', { minutes: 25 }, 1500)).toBe(true);
+    expect(call('fits', { minutes: 25 }, 1499)).toBe(false);
+    expect(call('fits', { minutes: 50 }, null)).toBe(true);
+  });
 });
 
 describe('making room for CI', () => {
@@ -96,7 +108,7 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function run(job, seconds, more = {}) {
+  function run(job, seconds, more = {}, minutes = 25) {
     const env = {
       ...more,
       PATH: `${join(root, 'bin')}:${process.env.PATH}`,
@@ -109,7 +121,7 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
     const command = ['sh', '-c', `touch ${join(root, job)}; exec sleep ${seconds}`];
     const child = spawn(
       'python3',
-      ['-I', join(DIR, 'slots.py'), 'run', job, `vm-${job}`, '0', '0', '25', ...command],
+      ['-I', join(DIR, 'slots.py'), 'run', job, `vm-${job}`, '0', '0', String(minutes), ...command],
       { env },
     );
     children.push(child);
@@ -133,6 +145,23 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
     const last = { vm: 'vm-two', mem: 0, at: minutesAgo(12), end: minutesAgo(11) };
     writeFileSync(join(root, 'slots', '0.json'), JSON.stringify(last));
     await started('three');
+  });
+
+  it('lets a job that fits pass one that does not, which then opens the next block', {
+    timeout: 60_000,
+  }, async () => {
+    const gap = { GAP_MINUTES: '10', BLOCK_MINUTES: '60' };
+    const now = Date.now() / 1000;
+    const slot = (end) => JSON.stringify({ vm: 'vm-before', mem: 0, at: now - 1800, end });
+    mkdirSync(join(root, 'slots'));
+    writeFileSync(join(root, 'slots', 'block'), String(now - 1800)); // 30 minutes are left
+    writeFileSync(join(root, 'slots', '0.json'), slot(now));
+    run('long', 0, gap, 50);
+    await expect.poll(() => existsSync(join(root, 'slots', 'long.ticket'))).toBe(true);
+    expect(await run('quick', 0, gap).exit).toBe(0);
+    expect(existsSync(join(root, 'long'))).toBe(false);
+    writeFileSync(join(root, 'slots', '0.json'), slot(now - 660));
+    await started('long');
   });
 
   it('starts nothing while the host is kept free', { timeout: 60_000 }, async () => {

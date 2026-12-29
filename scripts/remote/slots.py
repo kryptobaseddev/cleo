@@ -8,7 +8,8 @@ slots.py free <who> | resume                                     stop our VMs an
 
 Limits come from the environment (host.env). A lock lives as long as the process that holds it, so a
 killed job frees its slot without any cleanup. Our VMs follow each other for at most BLOCK_MINUTES, then the
-host is left to others for GAP_MINUTES. <minutes> is what must be left of a running block for the job to start.
+host is left to others for GAP_MINUTES. <minutes> is what must be left of a running block for the job to start;
+until then later jobs that fit go ahead, and in a new block the job that came first is first again.
 OWN_SLOT_DIR/first, one job id per line, is the operator's list of jobs that go before all others.
 """
 import contextlib
@@ -58,9 +59,16 @@ def must_stop(vm, vms, ours, starts, available, conf):
     return pressed and vm in starts and starts[vm] == max(starts.values())
 
 
-def order(job, ticket, first):
-    """Sort key: the operator's list, then short jobs, then arrival."""
-    return (first.index(job) if job in first else len(first), ticket["at"] - (SHORT_JOB_HEAD_START if ticket["short"] else 0))
+def order(job, ticket, first, left=0):
+    """Sort key: the operator's list, then short jobs, then arrival. A new block (left is None) opens with the
+    job that came first: behind a short one, a job that needs most of a block would never fit."""
+    head_start = SHORT_JOB_HEAD_START if ticket["short"] and left is not None else 0
+    return (first.index(job) if job in first else len(first), ticket["at"] - head_start)
+
+
+def fits(ticket, left):
+    """Whether the job can start in what is left of the block. A ticket of an older version has no minutes."""
+    return left is None or ticket.get("minutes", 0) * 60 <= left
 
 
 def available_gib():
@@ -108,6 +116,8 @@ class Slots:
         return {i["vm"]: i["mem"] for i in infos}, {i["vm"]: i["at"] for i in infos}
 
     def waiting(self):
+        """Tickets in their order; those that do not fit into the running block come after all others."""
+        left = self.block_left() if self.gap else 0
         live = {}
         for path in self.root.glob("*.ticket"):
             if held(path):
@@ -116,7 +126,7 @@ class Slots:
                 path.unlink()
         first = self.root / "first"
         first = first.read_text().split() if first.exists() else []
-        return sorted(live, key=lambda path: order(path.stem, live[path], first))
+        return sorted(live, key=lambda path: (self.gap > 0 and not fits(live[path], left), *order(path.stem, live[path], first, left)))
 
     def last_end(self):
         """When our last VM ended. A slot whose job was killed ends when we see it."""
@@ -173,7 +183,7 @@ class Slots:
         path = self.root / f"{job}.ticket"
         with self.guard():
             ticket = path.open("w+")  # one that a killed process left is replaced
-            json.dump({"at": time.time(), "short": short}, ticket)
+            json.dump({"at": time.time(), "short": short, "minutes": minutes}, ticket)
             ticket.flush()
             fcntl.flock(ticket, fcntl.LOCK_EX)
         child, stopped, last = None, 0, None

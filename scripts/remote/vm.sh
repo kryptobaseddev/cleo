@@ -9,7 +9,7 @@ PHASE=${1:?prepare|steps} SOURCE=${2:?repository} NATIVE=${3:?key of the native 
 JOB=/root/job OUT=/root/results
 W=/home/runner/work/cleo/cleo
 spec() { sed -n "s/^$1=//p" "$JOB/spec.env" | head -1; }
-SHA=$(spec SHA) TYPECHECK=$(spec TYPECHECK) BUILD=$(spec BUILD)
+SHA=$(spec SHA) TYPECHECK=$(spec TYPECHECK) BUILD=$(spec BUILD) STUDIO=$(spec STUDIO)
 
 fatal() { echo "$1" | tee "$OUT/fatal.txt"; exit 6; }
 as_runner() {
@@ -76,7 +76,7 @@ fi
 
 # 3. Native addons: rebuilt only when their Rust source changed.
 need_build=0
-if [ "$BUILD" = 1 ] || [ -s "$JOB/test.txt" ] || [ -s "$JOB/cmd.sh" ]; then need_build=1; fi
+if [ "$BUILD$STUDIO" != 00 ] || [ -s "$JOB/test.txt" ] || [ -s "$JOB/cmd.sh" ]; then need_build=1; fi
 if [ "$need_build" = 1 ]; then
   native=/cache/native/$NATIVE.tgz
   if [ -f "$native" ]; then
@@ -107,6 +107,11 @@ if [ "$need_build" = 1 ]; then
       | grep -vE '(^|/)node_modules/?\$' | grep -vE '^target/?\$' | sort -u > /tmp/build-output.list"
     keep build.tgz -T /tmp/build-output.list
   fi
+fi
+# The steps after the build in "Build release JavaScript and Studio content" of ci.yml.
+if [ "$STUDIO" = 1 ]; then
+  must studio "pnpm --filter @cleocode/brain run build && pnpm --filter @cleocode/studio exec svelte-kit sync \
+    && pnpm --filter @cleocode/studio run build && node packages/cleo/scripts/copy-studio-dist.mjs"
 fi
 }
 

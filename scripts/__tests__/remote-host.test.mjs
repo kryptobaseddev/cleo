@@ -3,10 +3,12 @@
  */
 import { spawnSync } from 'node:child_process';
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -82,6 +84,19 @@ describe.skipIf(process.platform !== 'linux')('the VM of a finished private job'
     expect(kept()).toEqual([false, true, false]);
   });
 
+  it.each([
+    ['MINUTES=12\n', '17', '720'],
+    ['', '50', '2700'],
+  ])('a command with "%s" asks for that time and is stopped after it', (minutes, needed, limit) => {
+    writeFileSync(at('host.env'), 'AGENT_LOCK=/dev/null\nOWN_SLOTS=1\nSLOT_MEM_GIB=12\n');
+    appendFileSync(join(job, 'spec.env'), `TYPECHECK=0\nBUILD=0\nSTUDIO=0\n${minutes}`);
+    writeFileSync(join(job, 'cmd.sh'), 'true\n');
+    writeFileSync(at('bin', 'python3'), '#!/bin/sh\necho "$@"\n', { mode: 0o755 });
+    // slots.py run <job> <vm> <GiB> <short> <minutes> timeout -k 600 <seconds> ...
+    const words = host('__queued', ID).stdout.trim().split(' ');
+    expect(words.slice(7, 12)).toEqual([needed, 'timeout', '-k', '600', limit]);
+  });
+
   it('says REMOVED once the VM is gone', () => {
     expect(host('release', ID)).toMatchObject({ status: 0, stdout: 'REMOVED\n' });
     expect(kept()).toEqual([false, true, false]);
@@ -97,4 +112,15 @@ describe.skipIf(process.platform !== 'linux')('the VM of a finished private job'
     expect(existsSync(at('vms', ID))).toBe(false);
     expect(spawnSync('cat', [at('list')], { encoding: 'utf8' }).stdout).toBe('ci-1\n');
   });
+});
+
+it('builds Studio with the steps of the release build in ci.yml', () => {
+  const read = (...parts) => readFileSync(join(import.meta.dirname, '..', ...parts), 'utf8');
+  const ci = read('..', '.github', 'workflows', 'ci.yml')
+    .split('Build release JavaScript and Studio content')[1]
+    .split('mkdir -p')[0]
+    .match(/(pnpm|node) .+/g);
+  expect(ci[0]).toBe('pnpm run build');
+  const step = read('remote', 'vm.sh').match(/must studio "([^"]+)"/)[1];
+  expect(step.split(/\s*(?:\\\n\s*)?&&\s*/)).toEqual(ci.slice(1));
 });
