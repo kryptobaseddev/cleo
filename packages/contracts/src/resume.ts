@@ -10,6 +10,7 @@
  */
 
 import type { BrainSourceConfidence } from './brain.js';
+import type { GoalRuntimeCriterion, GoalRuntimeRunStatus } from './goal-runtime.js';
 import type {
   SessionBackgroundJobStatus,
   SessionEndResult,
@@ -1073,6 +1074,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
   cloud?: string;
+  /** Project evidence only. A running goal does not authorize action. */
+  goal?: ResumeGoal;
   /**
    * First when another session holds the seat or the lead mailbox is unbound.
    * The view is read-only: every command in it is a read, except those under
@@ -1700,11 +1703,34 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
+/** Latest project goal across harnesses. Proof counts cover goal criteria, not linked tasks. */
+export type ResumeGoal =
+  | { status: 'none' }
+  | { status: 'unknown' | 'withheld'; read: 'cleo goal status' }
+  | {
+      status: Exclude<GoalRuntimeRunStatus, 'none'>;
+      /** The runtime selects one run. Other project goals can still be active. */
+      selection?: 'latest-live' | 'latest-finished';
+      goal: string;
+      runId: string;
+      proven: number;
+      total: number;
+      counts: Record<string, number>;
+      /** All criterion IDs and their states, or omitted as a unit. Match runId on the full read. */
+      byCriterion?: Record<string, string>;
+      updatedAt: number;
+      /** First unproven criterion to inspect. Read the full status for long statements and holds. */
+      next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
+      read: 'cleo goal status';
+    };
+
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts, the work to pick up and checkpoint drift when available.
  */
 export interface ResumeSummary {
+  /** Project evidence only, even when another harness started the run. */
+  goal?: ResumeGoal;
   /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */

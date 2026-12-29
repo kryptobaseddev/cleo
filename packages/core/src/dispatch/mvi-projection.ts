@@ -887,6 +887,8 @@ function reserveResume(
   // previews eligible for reduction even when nested inside a briefing.
   const prefix = nested ? '/resume' : '';
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // A partial proof, run id or next criterion is misleading after a restart.
+  if (isRecord(summary['goal'])) paths.push(prefix + '/goal');
   // T15942: a missing action is a warning in its own right. The preview lists can shrink.
   const checkpoint = summary['leadCheckpoint'];
   if (
