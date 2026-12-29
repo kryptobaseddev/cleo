@@ -176,11 +176,11 @@ function hideWhatStays(db: DatabaseSync, { entries }: MemoryAkbPlan): void {
   // Private labels stay off the disk. A temporary table comes before the store's own.
   db.exec('PRAGMA temp_store = MEMORY');
   db.prepare(
-    `CREATE TEMP TABLE brain_page_nodes AS SELECT * FROM main.brain_page_nodes
+    `CREATE TABLE temp.brain_page_nodes AS SELECT * FROM main.brain_page_nodes
       WHERE id IN (SELECT value ->> 0 FROM json_each(?))`,
   ).run(ids('brain_page_nodes'));
   db.prepare(
-    `CREATE TEMP TABLE brain_page_edges AS SELECT * FROM main.brain_page_edges
+    `CREATE TABLE temp.brain_page_edges AS SELECT * FROM main.brain_page_edges
       WHERE (from_id, to_id, edge_type) IN
         (SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?))`,
   ).run(ids('brain_page_edges'));
