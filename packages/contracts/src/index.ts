@@ -1348,6 +1348,14 @@ export type {
   SearchBrainCompactParams,
   SearchBrainCompactResult,
 } from './memory/search.js';
+// === AKB memory pilot: where each table lives (T16114) ===
+export type {
+  MemoryDateForm,
+  MemoryRebuild,
+  MemoryRowsThatStay,
+  MemoryTableHome,
+  MemoryTablePlan,
+} from './memory/table-plan.js';
 export type {
   BrainAnchor,
   TimelineBrainParams,
@@ -2731,6 +2739,7 @@ export type {
   SessionJournalDebriefSummary,
   SessionJournalDoctorSummary,
   SessionJournalEntry,
+  SessionJournalMemorySummary,
 } from './session-journal.js';
 // === Session Journal Types (T1263 PSYCHE E6) ===
 export {
@@ -2738,6 +2747,7 @@ export {
   sessionJournalDebriefSummarySchema,
   sessionJournalDoctorSummarySchema,
   sessionJournalEntrySchema,
+  sessionJournalMemorySummarySchema,
 } from './session-journal.js';
 // === Skills Hermes Import (T9691 — SG-CLEO-SKILLS Sphere B) ===
 export type {
@@ -3478,6 +3488,7 @@ export type {
   CloudRetiredReplica,
   CloudStatusGlobalStore,
   CloudStatusHolder,
+  CloudStatusIncoming,
   CloudStatusLocal,
   CloudStatusOfflineDetails,
   CloudStatusResult,
@@ -3561,6 +3572,7 @@ export {
   type CloudConflictField,
   type CloudConflictResolveResult,
   type CloudConflictsResult,
+  type CloudConflictsRetryResult,
   type CloudDeviceOverviewResult,
   type CloudDeviceOverviewRow,
   type CloudJournalActivityDevice,
@@ -3568,6 +3580,7 @@ export {
   type CloudJournalActivityResult,
   type CloudJournalTableOps,
   type CloudLeaseReleaseResult,
+  type CloudNumberReport,
   type CloudPushResult,
   type CloudRestoreNext,
   type CloudRestoreResult,

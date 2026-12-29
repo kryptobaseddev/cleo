@@ -1,58 +1,95 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="CLEO — Agent First Task Orchestration" width="100%" />
+  <a href="https://cleocode.dev"><img src="docs/assets/banner.png" alt="Cleo Code. The one plan and one memory for your coding agents." width="100%" /></a>
 </p>
 
-# CLEO
+<p align="center">
+  <a href="https://cleocode.dev"><b>cleocode.dev</b></a> &nbsp;|&nbsp;
+  <a href="https://cleocode.dev/#install">Install and set up Cleo</a> &nbsp;|&nbsp;
+  <a href="#your-first-task">Your first task</a> &nbsp;|&nbsp;
+  <a href="docs">Docs</a>
+</p>
 
-[![npm version](https://img.shields.io/npm/v/@cleocode/cleo.svg)](https://www.npmjs.com/package/@cleocode/cleo)
-[![CI](https://github.com/kryptobaseddev/cleo/actions/workflows/ci.yml/badge.svg)](https://github.com/kryptobaseddev/cleo/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js Version](https://img.shields.io/badge/node-%3E%3D24.16.0-brightgreen.svg)](https://nodejs.org/)
+<p align="center">
+  <a href="https://www.npmjs.com/package/@cleocode/cleo"><img src="https://img.shields.io/npm/v/@cleocode/cleo.svg" alt="npm version" /></a>
+  <a href="https://github.com/kryptobaseddev/cleo/actions/workflows/ci.yml"><img src="https://github.com/kryptobaseddev/cleo/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT license" /></a>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D24.16.0-brightgreen.svg" alt="Node.js 24.16.0 or newer" /></a>
+</p>
 
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/H2H815OTBU)
+# Cleo Code
 
-CLEO is a harness-agnostic core for AI coding agents: project management,
-evidence, memory and docs, plus the coordination that lets agents in different
-harnesses work on one project. It has no agent loop of its own. Agents run in
-their own harness (Claude Code, Codex, OpenCode, Kimi, Gemini and others) and
-call one CLI, `cleo <command>`; every call returns a single JSON envelope on
-stdout, so any harness can read it. Any agent can call it and any project can
-integrate it.
+**The one plan and one memory for your coding agents.**
 
-CLEO keeps each change traceable from task to pull request to release, demands
-evidence before a task counts as done, remembers what was learned across
-sessions, and keeps documentation from rotting. Its data lives in one SQLite
-store per scope: `<project>/.cleo/cleo.db` for the project, and a global
-`cleo.db` in the CLEO home directory for what spans projects.
+Your coding agents don't share a plan or a memory. Every new tool or session
+starts from zero.
 
-## What it does
+Cleo is the system of record for your software project. Plan in one place,
+then work in Claude Code, Codex, Gemini or another coding agent. Switch
+providers and keep the same tasks, decisions and evidence.
 
-| Area | What you get | Start with |
-|---|---|---|
-| **Tasks** | Sagas, epics and tasks with acceptance criteria, dependencies and ready waves; sessions that survive interruptions | `cleo add`, `cleo next`, `cleo focus <id>` |
-| **Evidence** | A task is done only when its gates are proven: commits and files, CI or test runs, lint and typecheck, linked to each acceptance criterion | `cleo done <id> --plan` |
-| **Pull requests** | A PR names its tasks (`Closes: T#### AC1,AC2`); an independent reviewer records a verdict per criterion; merging on green CI closes the task | `cleo done --from-merge <pr> --dry-run`, `cleo review packet` |
-| **Docs** | One canonical home per doc, stable names, published mirrors and drift checks (see below) | `cleo docs query`, `cleo docs update` |
-| **Memory (BRAIN)** | Observations, decisions and lessons kept across sessions and searchable | `cleo memory observe`, `cleo memory find`, `cleo briefing` |
-| **Code intelligence (Nexus)** | A symbol graph of your repo: callers, blast radius, impact before you edit | `cleo nexus analyze`, `cleo nexus impact <symbol>` |
-| **Release** | One command tags the newest commit on main with green CI and publishes from changesets | `cleo release cut <version> --dry-run` |
-| **Multi-agent work** | A lead splits an epic into waves; `cleo orchestrate spawn` prepares a worker's prompt for any harness, and `cleo orchestrate spawn-execute` can start a harness CLI through a provider adapter. Each worker gets its own worktree and session binding. AgentMBX is the messaging layer between agents: `--lead-mbx` names the lead's mailbox in the worker's prompt | `cleo orchestrate start <epic>`, `cleo orchestrate spawn <task>` |
-| **Autonomous runs (CLEO Goal)** | CLEO Goal (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous driver: it keeps a harness working toward a goal through that harness's own hook. CLEO drafts the goal from task criteria and closes tasks from the run's evidence | `cleo goal draft`, `cleo goal start`, `cleo goal status` |
+Tell your lead agent what you want. It can split the work, hand parts to other
+agents and have another one check the result. You keep the tools and
+subscriptions you already have.
 
-Run `cleo <command> --help` for the full flags of any command.
+## Install
 
-## Quick start
+[Setup on cleocode.dev](https://cleocode.dev/#install) · [@cleocode/cleo on npm](https://www.npmjs.com/package/@cleocode/cleo)
+
+You need Git and [Node.js](https://nodejs.org/) 24.16.0 or newer.
 
 ```bash
 npm install -g @cleocode/cleo
 
 cd your-project
 cleo init
+```
+
+Then open your usual coding agent in that project and tell it what you want to
+build. `cleo init` gives the agent the instructions it needs.
+
+Windows, pnpm and upgrades are covered in the [install guide](docs/guide/install.md).
+
+## Why use it
+
+- **You stop repeating yourself.** Decisions, lessons and docs carry over from
+  one agent, session and tool to the next.
+- **"Done" comes with proof.** A task closes on commits, tests and a review
+  tied to its acceptance criteria. An agent's word isn't enough.
+- **A bad merge can't scramble your plan.** Git keeps your code. Cleo keeps
+  tasks and memory in its own local store, outside your branches.
+- **You aren't locked in.** Any agent that can run a command can use Cleo.
+  It includes adapters for Claude Code, Codex, Cursor, Gemini, Kimi, OpenCode
+  and Pi.
+
+## Free on your machines, connected with Nexus
+
+[Cleo Nexus](https://cleocode.dev) is the hosted workspace for your projects. Use it
+to manage devices and see which coding agents are working.
+
+| | Cleo | Cleo Nexus |
+|---|---|---|
+| **What it is** | The open source tool in this repo | The hosted workspace for your projects and agents |
+| **Where it runs** | On each of your machines, as many as you like | In your browser, or on your phone's Home Screen |
+| **What you get** | Tasks, memory, docs, code intelligence and multi-agent work | Your projects, devices and live agents in one place |
+| **Account** | None | `cleo login nexus`, or sign in at cleocode.dev |
+
+Inside a project, `cleo login nexus` asks whether to link that project and upload
+an encrypted copy to your Cleo Nexus account. When an agent runs it without a
+terminal, it does both without asking.
+
+Cleo works fully without Nexus. Each machine then keeps its own projects, tasks
+and memory, and Cleo doesn't sync them between machines.
+
+## Your first task
+
+Your agent normally runs these commands for you. This is what happens underneath.
+
+```bash
 cleo session start --scope global --name "first session"
 
 # Work is a tree: a saga at the root, epics under it, tasks under those.
-# By default every task needs at least 3 acceptance criteria, and an epic
-# needs 5 plus a description.
+# Aim for at least 3 acceptance criteria per task. An epic needs at least 5
+# plus a description.
 cleo saga create --title "Ship the auth hardening" \
   --acceptance "login is rate limited|sessions expire|both are documented"
 cleo add "Auth hardening" --type epic --parent T001 \
@@ -73,44 +110,57 @@ Then do the work and close it.
   (`cleo review packet <pr> --task T003`, then `cleo review verdict`), and
   merge on green CI. The merge sweep records the evidence and closes the task.
 - **Without a pull request:** `cleo done T003 --plan` names the evidence each
-  gate needs; record it with `cleo verify`, then `cleo complete T003`.
+  gate needs. Record it with `cleo verify`, have another agent check
+  `cleo review packet local --task T003` and record `cleo review verdict local`
+  for each criterion, then run `cleo complete T003`.
 
 Finish with `cleo memory observe "<what you learned>" --title "<short title>"`
 and `cleo session end --note "<handoff>"`. The next session starts with
 `cleo briefing`.
 
+## Everything it does
+
+<details>
+<summary><b>All features, with the command to start each one</b></summary>
+
+| Area | What you get | Start with |
+|---|---|---|
+| **Tasks** | Sagas, epics and tasks with acceptance criteria, dependencies and ready waves; sessions that survive interruptions | `cleo add`, `cleo next`, `cleo focus <id>` |
+| **Evidence** | A task is done only when its gates are proven: commits and files, CI or test runs, lint and typecheck, linked to each acceptance criterion | `cleo done <id> --plan` |
+| **Pull requests** | A PR names its tasks (`Closes: T#### AC1,AC2`); an independent reviewer records a verdict per criterion; merging on green CI closes the task | `cleo done --from-merge <pr> --dry-run`, `cleo review packet` |
+| **Docs** | One canonical home per doc, stable names, published mirrors and drift checks (see below) | `cleo docs query`, `cleo docs update` |
+| **Memory (BRAIN)** | Observations, decisions and lessons kept across sessions and searchable | `cleo memory observe`, `cleo memory find`, `cleo briefing` |
+| **Code intelligence (Nexus)** | A symbol graph of your repo: callers, blast radius, impact before you edit | `cleo nexus analyze`, `cleo nexus impact <symbol>` |
+| **Release** | One command tags the newest commit on main with green CI and publishes from changesets | `cleo release cut <version> --dry-run` |
+| **Multi-agent work** | A lead splits an epic into waves; `cleo orchestrate spawn` prepares a worker's prompt for any harness, and `cleo orchestrate spawn-execute` can start a harness CLI through a provider adapter. Each worker gets its own worktree and session binding. Agents message each other through the `agentmbx` package: `--lead-mbx` names the lead's mailbox in the worker's prompt | `cleo orchestrate start <epic>`, `cleo orchestrate spawn <task>` |
+| **Autonomous runs (Cleo Goal)** | Cleo Goal (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous driver: it keeps a harness working toward a goal through that harness's own hook. Cleo drafts the goal from task criteria and closes tasks from the run's evidence | `cleo goal draft`, `cleo goal start`, `cleo goal status` |
+
+</details>
+
+Run `cleo <command> --help` for the full flags of any command. Every call
+returns a single JSON envelope on stdout, so any agent can read it.
+
 ## Docs that don't rot
 
-AI agents write a lot of documentation, and most of it rots. An agent that
-cannot find the existing doc writes a new one; names carry task ids and dates;
-two copies drift apart; nobody can tell which one is current. After a few
-months the docs folder is a pile of near-duplicates that agents keep extending.
+Agents write a lot of documentation, and most of it goes stale. Cleo keeps one
+home per document, gives it a stable name, and flags it when the code it covers
+has changed.
 
-CLEO Docs fixes this at the source:
+```bash
+cleo docs query "<topic>"        # find the doc before writing a new one
+cleo docs update <slug>          # update it in place
+cleo docs rot                    # list docs whose code changed after them
+cleo docs modernize <folder>     # plan a cleanup of a messy docs folder
+```
 
-- **One canonical home per doc.** The store is the source of truth; files in
-  `docs/` are published mirrors. Find before you write
-  (`cleo docs query "<topic>"`), and update the existing doc
-  (`cleo docs update <slug>`) instead of adding a second one. `cleo docs add`
-  is for genuinely new docs.
-- **Stable names.** Every doc name and slug is lowercase kebab-case with no
-  task id, session id or date; task and decision links live in metadata. A CI
-  gate (`cleo check canon docs`) refuses new violators.
-- **One kind per folder.** `docs/adr`, `docs/spec`, `docs/plan`,
-  `docs/research`, `docs/guide`, `docs/concept`, `docs/reference`,
-  `docs/migration`, `docs/release` and `docs/note`.
-- **Drift is visible.** `cleo docs status` compares each published mirror with
-  the store, `cleo docs rot` flags docs whose covered code changed after them,
-  and `cleo docs doctor` repairs the store.
-- **Messy folders can be migrated.** `cleo docs modernize <folder>` plans a
-  kind, a stable name and keep/rename/merge/delete for every file, and applies
-  it with a receipt you can roll back.
-
-The how-to is [docs/guide/cleo-documentation-sop.md](docs/guide/cleo-documentation-sop.md).
+The full guide is [docs/guide/cleo-documentation-sop.md](docs/guide/cleo-documentation-sop.md).
 
 ## Packages
 
-The CLI is `@cleocode/cleo`; it depends on the rest. The main packages:
+The CLI is `@cleocode/cleo`, and it installs the rest.
+
+<details>
+<summary><b>Main packages</b></summary>
 
 | Package | Purpose |
 |---|---|
@@ -121,8 +171,10 @@ The CLI is `@cleocode/cleo`; it depends on the rest. The main packages:
 | [`@cleocode/nexus`](packages/nexus) | Code intelligence and the cross-project registry |
 | [`@cleocode/caamp`](packages/caamp) | Provider registry and agent package management |
 | [`@cleocode/adapters`](packages/adapters) | Provider adapters (Claude Code, Codex, Cursor, Gemini, Kimi, OpenCode and more) |
-| [`@cleocode/skills`](packages/skills) | The `ct-*` skills that teach agents how to use CLEO |
+| [`@cleocode/skills`](packages/skills) | The `ct-*` skills that teach agents how to use Cleo |
 | [`@cleocode/cant`](packages/cant) | The CANT agent-definition language |
+
+</details>
 
 ## Development
 
@@ -144,14 +196,8 @@ cut from main with `cleo release cut`.
 
 ## Support
 
-If CLEO helps your workflow, consider supporting development:
-
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/H2H815OTBU)
+If Cleo helps your work, star the repo or [buy a coffee](https://ko-fi.com/H2H815OTBU).
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=kryptobaseddev/cleo&type=Date)](https://star-history.com/#kryptobaseddev/cleo&Date)
+MIT. See [LICENSE](LICENSE).

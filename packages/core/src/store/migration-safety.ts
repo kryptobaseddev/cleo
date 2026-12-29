@@ -343,8 +343,11 @@ function encodeValue(value: unknown): string {
 /**
  * SHA-256 digest of one result row: sorted column names plus tagged values,
  * so it is independent of the row's key order and of physical row order.
+ *
+ * @param row - The row by column name. Read integers as bigint, or 1 and 1.0 digest alike.
+ * @returns Lowercase hex.
  */
-function rowDigest(row: Record<string, unknown>): string {
+export function rowDigest(row: Record<string, unknown>): string {
   const hash = createHash('sha256');
   for (const key of Object.keys(row).sort()) {
     hash.update(encodeValue(key));
@@ -359,8 +362,11 @@ function rowDigest(row: Record<string, unknown>): string {
  * Combine per-row digests into one table hash: sort the digests and hash the
  * list, making the fingerprint an order-independent multiset hash (a carried
  * table survives a rowid-shuffling rebuild unchanged).
+ *
+ * @param digests - One {@link rowDigest} per row, in any order.
+ * @returns Lowercase hex.
  */
-function combineDigests(digests: readonly string[]): string {
+export function combineDigests(digests: readonly string[]): string {
   const hash = createHash('sha256');
   for (const digest of [...digests].sort()) {
     hash.update(digest);

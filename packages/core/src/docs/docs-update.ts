@@ -53,6 +53,7 @@ import {
   isScannableTextMime,
   linksJsonOrNull,
 } from './derive-links.js';
+import { textAttachmentMime } from './docs-fts.js';
 import type { DocUpdatePreview, ProjectDocUpdateInput } from './section-write-path.js';
 import {
   preserveIncomingSupersessionOnReuse,
@@ -899,8 +900,11 @@ export async function updateDocBySlug(
     // T14657: a successor writes the same link the deprecated `docs supersede`
     // did (status, superseded_by and the successor's supersedes, one
     // transaction, both identity rows mirrored).
+    const supersedes =
+      successor !== null &&
+      (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId);
     if (successor !== null) {
-      if (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId) {
+      if (supersedes) {
         await supersedeDoc(projectRoot, { oldSlug: slug, newSlug: successor.slug });
       }
     } else if (oldRow.lifecycleStatus !== status) {
@@ -913,6 +917,12 @@ export async function updateDocBySlug(
       // T14288: the doc's identity row carries its lifecycle too.
       const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
       await mirrorConduitDocMeta(projectRoot, { rowId: oldRow.id });
+    }
+    // T16080: running the same command again finishes a graph projection that
+    // failed. `supersedeDoc` above projects its own link.
+    if (!supersedes) {
+      const { projectDocumentVersion } = await import('./projection.js');
+      await projectDocumentVersion(projectRoot, successor?.slug ?? slug, attachedBy);
     }
     const { readDocHeadVersionUid } = await import('./fetch-result.js');
     const noopHead = await readDocHeadVersionUid(projectRoot, slug);
@@ -967,7 +977,12 @@ export async function updateDocBySlug(
   // creating a duplicate.
   // T13918: a file keeps the type `docs add` infers from its extension (a
   // `.md` stays text/markdown, read back as `content`), not octet-stream.
-  const mime = hasFile ? mimeFromPath(params.file as string) : 'text/plain';
+  // Inline edits to an HTML page must not turn it into a plain text attachment.
+  const mime = hasFile
+    ? mimeFromPath(params.file as string)
+    : textAttachmentMime(ref.row.attachmentJson)?.split(';')[0] === 'text/html'
+      ? 'text/html'
+      : 'text/plain';
   // T13357: re-derive mention links from the new body; topics carry over
   // from the old row (labels do not flow through the update path).
   const derivedRelatedTasks =
@@ -1390,6 +1405,11 @@ export async function updateDocBySlug(
       });
     }
   }
+
+  // T16080: the new version's node, owner links and `supersedes` edge, once the
+  // head is committed; it never throws.
+  const { projectDocumentVersion } = await import('./projection.js');
+  await projectDocumentVersion(projectRoot, slug, attachedBy);
 
   const { readDocHeadVersionUid } = await import('./fetch-result.js');
   const headVersionUid = await readDocHeadVersionUid(projectRoot, slug);

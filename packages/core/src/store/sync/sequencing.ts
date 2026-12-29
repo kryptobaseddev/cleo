@@ -134,6 +134,14 @@ export const DROP_NETTED_UNDO_SQL = `DELETE FROM _sync_undo WHERE txn_local IS N
   AND NOT EXISTS (SELECT 1 FROM _sync_txn t WHERE t.frame = _sync_undo.txn_local)
   AND NOT EXISTS (SELECT 1 FROM _sync_capture c WHERE c.frame = _sync_undo.txn_local AND c.state = 'live')`;
 
+/**
+ * Drop the undo of unframed writes that are sealed (T16102): only the sealer
+ * reads undo by seq, and an unframed transaction has no frame to find it by
+ * later, so it would count against the budget for good.
+ */
+export const DROP_UNFRAMED_UNDO_SQL = `DELETE FROM _sync_undo WHERE txn_local IS NULL
+  AND NOT EXISTS (SELECT 1 FROM _sync_capture c WHERE c.seq = _sync_undo.seq AND c.state = 'live')`;
+
 /** The oldest unsequenced local transaction's position, or null when none has undo. */
 function oldestUnsequencedPosition(db: DatabaseSync): number | null {
   const row = db.prepare(OLDEST_UNSEQUENCED_SQL).get() as { p: number | null };
@@ -262,6 +270,74 @@ export function ownEchoFastPath(
   return !rows.some((r) => hit.get(r.table, r.uid, local.position) !== undefined);
 }
 
+/** The next own transaction waiting for its echo. */
+export interface NextUnsequenced {
+  readonly txn: string;
+  readonly frame: string | null;
+  readonly localSeq: number;
+}
+
+/**
+ * The first unsequenced local transaction after `localSeq`, in commit order.
+ *
+ * @param db - The store.
+ * @param localSeq - Every transaction up to here is known to be sequenced.
+ * @returns The transaction, or null when none waits.
+ */
+export function nextUnsequenced(db: DatabaseSync, localSeq: number): NextUnsequenced | null {
+  // The unary plus keeps the planner on the local_seq index.
+  const row = db
+    .prepare(
+      `SELECT t.txn, t.frame, t.local_seq AS localSeq FROM _sync_txn t
+        WHERE t.local_seq > ? AND +t.state IN ('sealed', 'segmented')
+          AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
+        ORDER BY t.local_seq LIMIT 1`,
+    )
+    .get(localSeq) as { txn: string; frame: string | null; localSeq: number } | undefined;
+  return row ? { txn: row.txn, frame: row.frame, localSeq: Number(row.localSeq) } : null;
+}
+
+/**
+ * Whether the store provably still holds exactly what `next` wrote (T15958):
+ * the echo's ops equal the sealed ones, nothing holds or replayed it over a
+ * foreign write, and no foreign write touched any row at or after its commit.
+ * The caller has checked that the echo carries `next`'s transaction id.
+ *
+ * @param db - The store.
+ * @param next - The first unsequenced local transaction.
+ * @param ops - The ops the echo carries.
+ * @param received - What receiving does to an op's columns, done to the sealed ones too.
+ * @returns True when applying the echo could change nothing.
+ */
+export function echoUnchanged(
+  db: DatabaseSync,
+  next: NextUnsequenced,
+  ops: readonly LedgerOp[],
+  received: (ops: readonly LedgerOp[]) => readonly LedgerOp[],
+): boolean {
+  if (counterRestarted(db)) return false;
+  if (
+    db.prepare('SELECT 1 FROM _sync_meta WHERE key = ?').get(FOREIGN_TOUCH_INCOMPLETE_KEY) !==
+    undefined
+  ) {
+    return false;
+  }
+  if (replayedOverForeign(db, next.txn)) return false;
+  const touch = db.prepare('SELECT max(pos) AS p FROM _sync_foreign_touch').get() as {
+    p: number | null;
+  };
+  if (touch.p !== null) {
+    const position = unsequencedLocalTxn(db, next.txn)?.position ?? null;
+    if (position === null || Number(touch.p) >= position) return false;
+  }
+  const rows = db
+    .prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx')
+    .all(next.txn) as Array<{ body: string }>;
+  if (rows.length !== ops.length) return false;
+  const sealed = received(rows.map((r) => JSON.parse(r.body) as LedgerOp));
+  return sealed.every((op, i) => canonicalJson(op) === canonicalJson(ops[i]));
+}
+
 /** Whether a rebase replayed any op of `txn` (its row undo then holds the values it sat on). */
 function replayedOverForeign(db: DatabaseSync, txn: string): boolean {
   return (
@@ -282,31 +358,52 @@ function replayedOverForeign(db: DatabaseSync, txn: string): boolean {
  * @param local - The echoed local transaction.
  * @param at - The echo's stream position and the time.
  */
-export function markSequenced(
+export function markSequenced(db: DatabaseSync, local: LocalTxn, at: SequencedAt): void {
+  markAllSequenced(db, [{ local, at }]);
+}
+
+/** Where, when and how a stream decided an own transaction. */
+export interface SequencedAt {
+  readonly stream: string;
+  readonly seq: number;
+  readonly nowIso: string;
+  /** `void` when the stream refused it: it stays rewound and keeps its undo (Rule 6). */
+  readonly outcome?: 'applied' | 'void';
+}
+
+/**
+ * {@link markSequenced} for several transactions. `_sync_undo` has no
+ * `txn_local` index, so their undo goes in one scan, not one each (T15958).
+ *
+ * @param db - The store, inside the apply frame.
+ * @param done - The echoed local transactions, each with its stream position.
+ */
+export function markAllSequenced(
   db: DatabaseSync,
-  local: LocalTxn,
-  at: {
-    readonly stream: string;
-    readonly seq: number;
-    readonly nowIso: string;
-    /** `void` when the stream refused it: it stays rewound and keeps its undo (Rule 6). */
-    readonly outcome?: 'applied' | 'void';
-  },
+  done: readonly { readonly local: Pick<LocalTxn, 'txn' | 'frame'>; readonly at: SequencedAt }[],
 ): void {
-  const outcome = at.outcome ?? 'applied';
-  db.prepare(
+  const sequenced = db.prepare(
     'INSERT INTO _sync_sequenced (txn, stream, seq, at, outcome) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
-  ).run(local.txn, at.stream, at.seq, at.nowIso, outcome);
-  if (outcome === 'applied') {
-    if (local.frame !== null) {
-      db.prepare('DELETE FROM _sync_undo WHERE txn_local = ?').run(local.frame);
-    }
-    db.prepare('DELETE FROM _sync_row_undo WHERE txn = ?').run(local.txn);
+  );
+  const dropRowUndo = db.prepare('DELETE FROM _sync_row_undo WHERE txn = ?');
+  const frames: string[] = [];
+  for (const { local, at } of done) {
+    const outcome = at.outcome ?? 'applied';
+    sequenced.run(local.txn, at.stream, at.seq, at.nowIso, outcome);
+    if (outcome !== 'applied') continue;
+    if (local.frame !== null) frames.push(local.frame);
+    dropRowUndo.run(local.txn);
+  }
+  if (frames.length > 0) {
+    db.prepare('DELETE FROM _sync_undo WHERE txn_local IN (SELECT value FROM json_each(?))').run(
+      JSON.stringify(frames),
+    );
   }
   // A frame whose ops all netted away was sealed into no transaction: its
   // undo can never be sequenced or rewound, so it goes too (its captures are
   // consumed; a frame still waiting to seal keeps live captures).
   db.prepare(DROP_NETTED_UNDO_SQL).run();
+  db.prepare(DROP_UNFRAMED_UNDO_SQL).run();
   const oldest = oldestUnsequencedPosition(db);
   if (oldest === null) {
     db.prepare('DELETE FROM _sync_foreign_touch').run();
@@ -331,6 +428,8 @@ export interface UnsequencedTxn extends LocalTxn {
    * `via: 'repair'` too, and its actor tells it apart.
    */
   readonly journalOnly: boolean;
+  /** This replica gave a row that lost its uid another one; a rewind leaves that standing (T16251). */
+  readonly rekey: boolean;
   /** The frame's actor (`LedgerActor`), when it was JSON. */
   readonly actor: LedgerActor | null;
   readonly actorOp: string | null;
@@ -369,11 +468,17 @@ export function unsequencedLocalTxns(
 ): UnsequencedTxn[] {
   const txns = db
     .prepare(
-      `SELECT t.txn, t.frame, t.via, t.actor FROM _sync_txn t
+      `SELECT t.txn, t.frame, t.via, t.kind, t.actor FROM _sync_txn t
         WHERE t.state IN ('sealed', 'segmented') AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
         ORDER BY t.local_seq`,
     )
-    .all() as Array<{ txn: string; frame: string | null; via: string; actor: string | null }>;
+    .all() as Array<{
+    txn: string;
+    frame: string | null;
+    via: string;
+    kind: string;
+    actor: string | null;
+  }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
   // Every frame's undo position in one pass (T15148): `_sync_undo` has no
   // `txn_local` index, and a lookup per transaction scanned it each time.
@@ -404,6 +509,7 @@ export function unsequencedLocalTxns(
     return {
       ...local,
       journalOnly: isJournalVia(t.via) && t.actor !== FK_ORPHANS_ACTOR,
+      rekey: t.kind === 'rekey',
       actor,
       actorOp: actorOpOf(t.actor),
       ops: (ops.all(t.txn) as Array<{ body: string }>).map(({ body }) => {

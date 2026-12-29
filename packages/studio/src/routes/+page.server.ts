@@ -199,7 +199,7 @@ export const load: PageServerLoad = ({ locals }) => {
       try {
         const decisions = brain
           .prepare(
-            'SELECT id, title, created_at FROM brain_decisions ORDER BY created_at DESC LIMIT 6',
+            'SELECT id, decision AS title, created_at FROM brain_decisions ORDER BY created_at DESC LIMIT 6',
           )
           .all() as Array<{ id: string; title: string; created_at: string }>;
         for (const row of decisions) {

@@ -167,10 +167,25 @@ export interface ShowOwnerQuestionResult {
   readonly answeredAt: string | null;
   /** CLEO session that recorded the answer; null while open or recorded before T15597. */
   readonly sessionId: string | null;
+  /** When and why the question was withdrawn unanswered (T16299); absent otherwise. */
+  readonly withdrawn?: string;
+}
+
+/** An open question machine maintenance asked, as stored. */
+export interface OpenSubjectQuestion {
+  /** The question's D-record id. */
+  readonly decisionId: string;
+  /** ISO time it was asked. */
+  readonly askedAt: string;
+  /** The question text, as asked. */
+  readonly question: string;
 }
 
 /** Process env shape read for the caller's session and harness. */
 type Env = Readonly<Record<string, string | undefined>>;
+
+/** Prefix of the sentence {@link withdrawOwnerQuestion} adds to a question's rationale. */
+const WITHDRAWN = 'Withdrawn ';
 
 /** Rationale sentence marking a question asked with {@link askOwnerUnparked}: it parks no task. */
 const UNPARKED_MARK = 'Parks no task.';
@@ -303,6 +318,52 @@ export async function askOwnerUnparked(
   validateRequest(request);
   const stored = await storeOwnerQuestion(projectRoot, subject, null, request, env);
   return { decisionId: stored.id };
+}
+
+/**
+ * The open questions one maintenance subject asked with {@link askOwnerUnparked}, as stored.
+ *
+ * @param projectRoot - Project root.
+ * @param subject - The subject given when asking, e.g. `gc`.
+ * @returns Each question without a recheck.
+ */
+export async function openQuestionsOn(
+  projectRoot: string,
+  subject: string,
+): Promise<OpenSubjectQuestion[]> {
+  return (await openQuestions(projectRoot)).flatMap((r) => {
+    const asked = askedOn(r);
+    return asked?.subject === subject ? [asked] : [];
+  });
+}
+
+/**
+ * Close an unanswered maintenance question that no longer needs an answer (T16299).
+ * The record stays, with the reason in its rationale. A question that parks a task,
+ * or that is already closed, is left alone, and an answer that lands meanwhile
+ * keeps its link and is still read by {@link ownerAnswerOption}.
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question's D-record id.
+ * @param reason - Why it needs no answer.
+ */
+export async function withdrawOwnerQuestion(
+  projectRoot: string,
+  decisionId: string,
+  reason: string,
+): Promise<void> {
+  const brain = await getBrainAccessor(projectRoot);
+  const asked = await brain.getDecision(decisionId);
+  if (
+    asked?.contextPhase !== OWNER_QUESTION_PHASE ||
+    asked.confirmationState !== 'proposed' ||
+    !asked.rationale.includes(UNPARKED_MARK)
+  )
+    return;
+  await brain.updateDecision(decisionId, {
+    confirmationState: 'superseded',
+    rationale: `${asked.rationale} ${WITHDRAWN}${new Date().toISOString()}: ${reason}.`,
+  });
 }
 
 const emptyAskToolInput = z.object({ questions: z.tuple([]).optional() }).nullish();
@@ -841,6 +902,34 @@ function questionText(row: BrainDecisionRow): string {
   return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
 }
 
+/** The subject, time and text of a question, from its D-record. */
+function askedOn(row: {
+  readonly id: string;
+  readonly decision: string;
+}): (OpenSubjectQuestion & { readonly subject: string }) | null {
+  const m = row.decision.match(/^Owner question on (\S+) \(([^)]*)\): ([\s\S]*)$/);
+  return m === null
+    ? null
+    : { decisionId: row.id, subject: m[1]!, askedAt: m[2]!, question: m[3]! };
+}
+
+/**
+ * What a fresh look adds to an open question before it is shown (T16299).
+ *
+ * @param projectRoot - Project root.
+ * @param row - The question's D-record.
+ * @returns Text to append, empty when nothing is checked, or null when nothing it asks about is left.
+ */
+async function recheckNote(
+  projectRoot: string,
+  row: { readonly id: string; readonly decision: string },
+): Promise<string | null> {
+  const asked = askedOn(row);
+  if (asked?.subject !== 'gc') return '';
+  const { recheckGcQuestion } = await import('../gc/scheduled.js');
+  return recheckGcQuestion(projectRoot, asked);
+}
+
 /** The option label in an answer's decision text. */
 function answerLabel(decision: string): string {
   return decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '');
@@ -918,10 +1007,14 @@ export async function showOwnerQuestion(
   const provenance =
     row !== null && chosen !== undefined ? parseAnswerProvenance(row.rationale, chosen) : null;
   const decidedBy = row?.decidedBy === 'council' ? null : (row?.decidedBy ?? null);
+  const note = asked.confirmationState === 'proposed' ? await recheckNote(projectRoot, asked) : '';
+  const withdrawnAt = asked.supersededBy ? -1 : asked.rationale.lastIndexOf(WITHDRAWN);
   return {
     id: asked.id,
     task: asked.contextTaskId ?? null,
-    question: questionText(asked),
+    question: questionText(asked) + (note ?? ' Checked now: none of them is left.'),
+    ...(asked.confirmationState === 'superseded' &&
+      withdrawnAt >= 0 && { withdrawn: asked.rationale.slice(withdrawnAt) }),
     options,
     ...(chosen === undefined
       ? open
@@ -937,25 +1030,86 @@ export async function showOwnerQuestion(
 }
 
 /**
- * Read only pending decision IDs for the passive lead board.
+ * Read only pending decision IDs for the passive lead board. A cleanup question with none of
+ * its worktrees left is not pending (T16299).
  * @param db - The existing project connection, without initializing the memory domain.
+ * @param projectRoot - Project root whose worktrees are looked at.
  * @returns Ordered IDs or null when the store cannot be read.
  * @remarks A null result prevents reuse of a lead cursor when question coverage is unknown.
  * @example
  * ```ts
- * const ids = openOwnerQuestionIds(db);
+ * const ids = await openOwnerQuestionIds(db, projectRoot);
  * ```
  */
-export function openOwnerQuestionIds(db: DatabaseSync) {
+export async function openOwnerQuestionIds(
+  db: DatabaseSync,
+  projectRoot: string,
+): Promise<string[] | null> {
   try {
-    return db
-      .prepare(`SELECT id FROM main.brain_decisions WHERE context_phase = ?
+    const rows = db
+      .prepare(`SELECT id, decision FROM main.brain_decisions WHERE context_phase = ?
       AND confirmation_state = 'proposed' AND decision_category != 'agent_dispatch'
       ${memoryEligibilityClause('decisions')} ORDER BY id`)
       .all(OWNER_QUESTION_PHASE)
-      .map((row) => String(row.id));
+      .map((row) => ({ id: String(row.id), decision: String(row.decision) }));
+    const notes = await Promise.all(rows.map((row) => recheckNote(projectRoot, row)));
+    return rows.flatMap((row, i) => (notes[i] === null ? [] : [row.id]));
   } catch {
     return null;
+  }
+}
+
+/** Decisions in force on the lead's roots (T16207). */
+export interface RootDecisions {
+  /** All of them, or null when the store cannot be read. */
+  count: number | null;
+  /** The newest three, uncut. */
+  newest: { id: string; text: string }[];
+  /** Lists every one of them. */
+  read: string;
+}
+
+/**
+ * The accepted decisions of these tasks that nothing replaced or withdrew, newest first (T16207).
+ * @param db - The existing project connection.
+ * @param taskIds - The lead's root tasks.
+ * @returns The newest and the count, null-counted when unreadable, undefined for none.
+ * @example
+ * ```ts
+ * const decisions = decisionsInForce(db, ['T003']);
+ * ```
+ */
+export function decisionsInForce(
+  db: DatabaseSync,
+  taskIds: readonly string[],
+): RootDecisions | undefined {
+  try {
+    // The memory store adds this column when it first opens. Before that nothing has expired.
+    const expires = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('brain_decisions', 'main') WHERE name = 'expired_at'",
+      )
+      .get();
+    // `place` is the position in `decision-find`, so that one command reaches the oldest too.
+    const rows = db
+      .prepare(`SELECT id, decision, place FROM (
+        SELECT id, decision, context_task_id, confirmation_state, created_at,
+          ${expires ? 'expired_at' : 'NULL'} AS expired_at,
+          ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS place
+        FROM main.brain_decisions WHERE decision_category != 'agent_dispatch'
+          ${memoryEligibilityClause('decisions')})
+        WHERE confirmation_state = 'accepted' AND expired_at IS NULL
+          AND context_task_id IN (SELECT value FROM json_each(?))
+        ORDER BY julianday(created_at) DESC, place`)
+      .all(JSON.stringify(taskIds));
+    if (!rows.length) return undefined;
+    return {
+      count: rows.length,
+      newest: rows.slice(0, 3).map((row) => ({ id: String(row.id), text: String(row.decision) })),
+      read: `cleo memory decision-find --limit ${Math.max(...rows.map((row) => Number(row.place)))}`,
+    };
+  } catch {
+    return { count: null, newest: [], read: 'cleo memory decision-find --limit 20' };
   }
 }
 
@@ -1100,19 +1254,28 @@ async function openQuestions(projectRoot: string) {
 }
 
 /**
- * Owner questions still open, newest first.
+ * Owner questions still open, newest first. A cleanup question says which of its worktrees
+ * are still there now, and is left out once none is (T16299).
  *
  * @param projectRoot - Project root.
  * @returns Each open question with its task and option labels.
  */
 export async function listOpenOwnerQuestions(projectRoot: string): Promise<OpenOwnerQuestion[]> {
-  return (await openQuestions(projectRoot)).map((r) => ({
-    decisionId: r.id,
-    taskId: r.contextTaskId ?? null,
-    question: questionText(r),
-    options: parseOptions(r).map((o) => o.label),
-    askedAt: r.createdAt,
-  }));
+  const rows = await openQuestions(projectRoot);
+  const notes = await Promise.all(rows.map((r) => recheckNote(projectRoot, r)));
+  return rows.flatMap((r, i) => {
+    const note = notes[i];
+    if (note === null) return [];
+    return [
+      {
+        decisionId: r.id,
+        taskId: r.contextTaskId ?? null,
+        question: questionText(r) + note,
+        options: parseOptions(r).map((o) => o.label),
+        askedAt: r.createdAt,
+      },
+    ];
+  });
 }
 
 /**

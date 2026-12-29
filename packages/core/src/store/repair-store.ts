@@ -65,6 +65,7 @@ import {
   writeStoreDamageNotice,
   writeStoreRestoreIntentMarker,
 } from './restore-marker.js';
+import { markStoreCopy } from './worktree-build-guard.js';
 
 /** The project's store, or undefined outside a project, where only the global store applies. */
 async function projectStorePath(projectRoot: string): Promise<string | undefined> {
@@ -533,6 +534,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
       phase('diagnose');
       if (receipt.freshness?.length) receipt.diagnostics.push(current.detail);
       const staged = join(work, 'merged.db');
+      markStoreCopy(staged, target); // T16107
       const divergentSources = new Set(
         receipt.freshness
           ?.filter((f) => f.kind === 'snapshot' && f.authoritative !== false)

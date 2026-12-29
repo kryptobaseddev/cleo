@@ -92,6 +92,7 @@ import type { TrainPr } from '../tasks/merge-train.js';
 import {
   cutChanges,
   decisionsChangedSince,
+  decisionsInForce,
   OWNER_DECISION_LABEL,
   openOwnerQuestionIds,
 } from '../tasks/owner-ask.js';
@@ -1122,7 +1123,7 @@ export async function readResumeLead(
     const terse = {
       ...warned,
       guidance: undefined,
-      leadTransfer: { ...leadTransfer, reason: 'No takeover.', next: warning },
+      leadTransfer: { ...leadTransfer, reason: briefReason(leadTransfer), next: warning },
       roots: page.roots.map((row) => ({ ...row, title: undefined })),
     };
     return fitLeadAddition(page, pageLimit, warned, { ...warned, guidance: undefined }, terse);
@@ -1503,16 +1504,32 @@ async function readLeadBoard(
     import('./resume-governed.js'),
   ]);
   const registry = listBackgroundJobs(projectRoot);
-  const [input, all, lead, holds, { harnessJobs: jobs }, governed] = await Promise.all([
-    leadInputs(projectRoot, mbx, prs, previousObservation),
-    listLeadDirectives(projectRoot),
-    readLeadAgent(projectRoot),
-    readRecordedHolds(projectRoot)
-      .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
-      .catch(() => null),
-    registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
-    readGovernedRuns(projectRoot, registry),
-  ]);
+  const [input, all, lead, holds, { harnessJobs: jobs, registeredJobs }, governed] =
+    await Promise.all([
+      leadInputs(projectRoot, mbx, prs, previousObservation),
+      listLeadDirectives(projectRoot),
+      readLeadAgent(projectRoot),
+      readRecordedHolds(projectRoot)
+        .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
+        .catch(() => null),
+      registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
+      readGovernedRuns(projectRoot, registry),
+    ]);
+  const rules = all.filter((d) => d.state === 'current').map((d) => d.text);
+  const endHolds = holds?.holds.flatMap((row) => [row.note ?? '', ...(row.blockers ?? [])]) ?? [];
+  // Any standing STOP or HOLD, whatever it is about, and any other instruction that may name the seat.
+  const seatBarred =
+    !holds ||
+    !!holds.nextCursor ||
+    holds.holds.some((row) => row.unreadable) ||
+    !input.taskHolds ||
+    input.taskHolds.barsSeat ||
+    [
+      ...rules,
+      ...endHolds,
+      ...(input.saved ? [input.saved.savedNextAction, ...input.saved.blockers] : []),
+    ].some((said) => isSessionHold(said) || seatWords.test(said));
+  input.seatFree = freeSeatNotice(input.observation, input.claimable, seatBarred);
   const attachHolds = (source: LeadSnapshot): ResumeLeadBoard => {
     const board = withSessionHolds(source, holds);
     if (!input.live || board.prCheck.state !== 'live' || !board.prCheck.headsOmitted) return board;
@@ -1534,7 +1551,7 @@ async function readLeadBoard(
       withheldRead: undefined,
       // prCheck.headsOmitted already names the gap.
       omittedFields: undefined,
-      leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
+      leadTransfer: { ...board.leadTransfer, reason: briefReason(board.leadTransfer) },
     };
     if (Buffer.byteLength(JSON.stringify(pinned)) <= limit) return pinned;
     // The job count replaces these pointers on a full board.
@@ -1670,7 +1687,7 @@ async function readLeadBoard(
           next: undefined,
           mcp: undefined,
           omittedFields: undefined,
-          leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
+          leadTransfer: { ...board.leadTransfer, reason: briefReason(board.leadTransfer) },
         };
         if (fits(concise)) return concise;
       }
@@ -1699,7 +1716,7 @@ async function readLeadBoard(
       mcp: undefined,
       recheckCursor,
       changedSinceSave: { count: changed.count, items: [] },
-      leadTransfer: { ...page.leadTransfer, reason: 'No takeover.' },
+      leadTransfer: { ...page.leadTransfer, reason: briefReason(page.leadTransfer) },
     };
     if (Buffer.byteLength(JSON.stringify(last)) <= limit) return last;
     // Without the count the page is incomplete, so it gives no cursor to confirm.
@@ -1801,18 +1818,22 @@ async function readLeadBoard(
     const gap = { ...linked, reviewChildTasks: 'incomplete' as const, recheckCursor: null };
     if (fits(gap)) return gap;
     // Keep the refusal and the incumbent record. The shorter reason pays for the gap.
-    return { ...gap, leadTransfer: { ...gap.leadTransfer, reason: 'No takeover.' } };
+    return { ...gap, leadTransfer: { ...gap.leadTransfer, reason: briefReason(gap.leadTransfer) } };
   }
   return {
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
     changes: input.changes,
+    decisions: input.decisions,
+    unmet: input.unmet,
+    moved: input.moved,
     anchors: input.a,
     cloud: input.cloud,
     governed: governed?.summary,
     plain,
     pages: input.pages,
     taskHolds: input.taskHolds,
+    seatBarred,
     labels: input.labels,
     provisional: input.provisional,
     unlessOpen: input.unlessOpen,
@@ -1821,6 +1842,7 @@ async function readLeadBoard(
     check: input.check,
     holds,
     jobs,
+    registeredJobs,
     waitSeat: input.waitSeat,
   };
 }
@@ -2049,12 +2071,57 @@ const resolveLeadHolds =
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
+/** Words that may speak of who leads. They match too much on purpose: a doubt keeps the sentence away. */
+const seatWords =
+  /\blead(?:s|ers?|ership|ing)?\b|\bseats?\b|take[\s-]?over|tak(?:e|es|en|ing) over|hand[\s-]?over|transfer|claim|incumbent|succe(?:ssor|ssion)/iu;
+
+/** What only a free seat's notice starts with. */
+const SEAT_FREE = 'The lead seat is free';
+
+/**
+ * Say that the lead seat is free and how to take it (T16193). Only for a lease AgentMBX
+ * proves lost by a released or dead program. A lead that gave its mailbox back and still
+ * runs is not proof, and neither is any other state. A worker is never told.
+ *
+ * @param seat - The lead as AgentMBX reports it.
+ * @param claimable - The lead mode lets another agent claim it. AgentMBX refuses any other claim.
+ * @param barred - A hold stands or an instruction may forbid a new lead, or some are unread.
+ * @returns The sentence with its one command, or undefined.
+ */
+function freeSeatNotice(
+  seat: ObservedSeat,
+  claimable: boolean | undefined,
+  barred: boolean,
+): string | undefined {
+  const { CLEO_AGENT_ROLE: role } = process.env;
+  if (!claimable || barred || role === 'worker' || role === 'subagent') return;
+  if (seat.state !== 'stale' || seat.evidence !== 'lease-lost') return;
+  if (!unboundLeadNotice(seat) || !seat.head || !claimableSeat(seat.head.agent, seat.epoch)) return;
+  const claim = { action: 'claim', name: seat.head.agent, expected_epoch: seat.epoch };
+  return `${SEAT_FREE}: no running program holds it. To take it, call mbx_identity ${JSON.stringify(claim)}`;
+}
+
+/**
+ * The sentence that says the lead seat is free, or undefined for any other notice (T16193).
+ * @internal
+ */
+export const freeSeatOf = (notice: unknown): string | undefined =>
+  typeof notice === 'string' && notice.startsWith(SEAT_FREE) ? notice : undefined;
+
+/** The short reason of a board that must save bytes. It never contradicts a free seat's notice. */
+const briefReason = ({ notice }: { notice?: string }) =>
+  freeSeatOf(notice) ? 'Read-only.' : 'No takeover.';
+
+type ObservedSeat =
+  | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
+  | { state: 'skipped' };
+
+/** Whether `mbx_identity` accepts the name and the epoch. */
+const claimableSeat = (agent: string, epoch: number) =>
+  epoch <= 2 ** 31 && /^[a-z0-9][a-z0-9-]{1,39}$/.test(agent);
+
 /** A released mailbox does not prove that its conversation ended or authorize succession. */
-function unboundLeadNotice(
-  seat:
-    | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
-    | { state: 'skipped' },
-) {
+function unboundLeadNotice(seat: ObservedSeat) {
   if (seat.state !== 'stale') return;
   const { head, liveness, evidence, epoch } = seat;
   if (
@@ -2070,7 +2137,7 @@ function unboundLeadNotice(
     evidence === 'lease-lost' && (liveness.state === 'dead' || liveness.state === 'pid-reused');
   if (liveness.state !== 'released' && !gone) return;
   const notice = 'Lead mailbox unbound. Unread unknown. Read-only. Check mbx_whoami.';
-  if (epoch > 2 ** 31 || !/^[a-z0-9][a-z0-9-]{1,39}$/.test(head.agent)) return notice;
+  if (!claimableSeat(head.agent, epoch)) return notice;
   return (
     notice +
     ` Only the authorized lead, if unbound and holds clear, may reclaim via mbx_identity with name "${head.agent}" and expected_epoch ${epoch}.`
@@ -2430,10 +2497,15 @@ async function leadInputs(
       : undefined;
   const seat = mbx
     ? await observeLeadSeat(projectRoot, projectId)
-    : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
+    : {
+        incumbent: { state: 'skipped' as const },
+        held: false,
+        waitSeat: null,
+        claimable: undefined,
+      };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   // A dead seat can no longer attest a native wait. Pending decisions survive it.
-  const questions = openOwnerQuestionIds(db);
+  const questions = await openOwnerQuestionIds(db, projectRoot);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
   const [live, cloud] = await Promise.all([
     prs
@@ -2449,6 +2521,11 @@ async function leadInputs(
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
   ]);
+  const unmet = live?.nodes.length
+    ? await import('../tasks/review-verdict.js')
+        .then(({ unmetVerdictsOn }) => unmetVerdictsOn(projectRoot, db, live.nodes))
+        .catch(() => null)
+    : [];
   const notice = unboundLeadNotice(seat.incumbent);
   const rootIds = [a.source, ...a.roots].flatMap((r) => (r?.task ? [r.task.id] : []));
   const ambiguous =
@@ -2471,6 +2548,11 @@ async function leadInputs(
       newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined, true),
     pages,
     questions,
+    unmet,
+    decisions: decisionsInForce(
+      db,
+      a.roots.flatMap(({ task }) => (task ? [task.id] : [])),
+    ),
     changes:
       found.handoff &&
       decisionsChangedSince(
@@ -2481,6 +2563,9 @@ async function leadInputs(
     target,
     observation: seat.incumbent,
     notice,
+    claimable: seat.claimable,
+    /** Replaces `notice` once every hold is read (T16193). */
+    seatFree: undefined as string | undefined,
     copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
     waitSeat,
     live,
@@ -2641,12 +2726,14 @@ async function projectLeadSnapshot(
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
       authorized: false as const,
-      ...(input.notice && { notice: input.notice }),
-      reason: verifiedLive
-        ? 'You cannot assume the role. The live incumbent continues.'
-        : unchecked
-          ? 'You cannot assume the lead role. AgentMBX was unchecked.'
-          : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
+      ...((input.seatFree || input.notice) && { notice: input.seatFree ?? input.notice }),
+      reason: input.seatFree
+        ? 'This read does not take the seat. See notice.'
+        : verifiedLive
+          ? 'You cannot assume the role. The live incumbent continues.'
+          : unchecked
+            ? 'You cannot assume the lead role. AgentMBX was unchecked.'
+            : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
       next: holds
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
         : unseen
@@ -3008,6 +3095,8 @@ async function projectLeadSnapshot(
     const snapshot = JSON.stringify([
       a.sha256,
       input.questions,
+      ...(input.decisions ? [input.decisions] : []),
+      ...(input.unmet?.length === 0 ? [] : [input.unmet]),
       live,
       visible.map((r) => r.task?.status),
       ...(queueReference ? [notes.get(continuation)] : []),
@@ -3403,6 +3492,8 @@ interface LeadTaskHolds {
   since?: ResumeRetiredHolds;
   /** Tasks whose notes could not all be read, and the sentence that says so. */
   unreadable?: { tasks: string[]; text: string };
+  /** A STOP or HOLD stands on any task of the project, or some notes are unreadable. */
+  barsSeat: boolean;
 }
 
 /**
@@ -3557,6 +3648,7 @@ async function leadTaskHolds(
   return {
     standing,
     retired,
+    barsSeat: [...all, ...outside].some((row) => row.unreadable || row.standing.length > 0),
     ...(held.length && { held: quote(held) }),
     ...(unresolved.length && { unresolvedHolds: { check: HOLD_CHECK, ...quote(unresolved) } }),
     ...(outsideLine && { outside: outsideLine }),
@@ -3673,15 +3765,30 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * `settleCount` puts their count into the fit, where optional text gives way to it.
  */
 async function fitHeldWork(
-  projectRoot: string,
+  held: HeldWork,
   uncut: LeadViewSource,
   liveLead: string | undefined,
   ownerWait: ResumeLeadCheckpointAge['ownerWait'],
   fitLeadView: (source: LeadViewSource) => ResumeLeadView,
   settleCount = !!uncut.brief,
 ) {
-  const { readHeldWork, previewHeldWork, leadDecidesLine } = await import('./orphan-recovery.js');
-  const all = await readHeldWork(projectRoot);
+  const { previewHeldWork, rankHolders, leadDecidesLine } = await import('./orphan-recovery.js');
+  const all = { ...held };
+  if (all.unknownHolders) {
+    // What T16207 adds takes only spare bytes, later: running holders, lapse times, their count.
+    const { lapsedTasks: _, ...unknown } = all.unknownHolders;
+    const quiet = unknown.holders.filter((row) => !row.running);
+    const named = new Set(quiet.flatMap(({ tasks }) => tasks).map(({ id }) => id));
+    const holders = rankHolders(quiet, named).map((row) => ({
+      ...row,
+      tasks: row.tasks.map((task) =>
+        task.takeOver ? { id: task.id, takeOver: task.takeOver } : task,
+      ),
+    }));
+    all.unknownHolders = holders.length
+      ? { ...unknown, count: holders.length, holders }
+      : undefined;
+  }
   if (liveLead) markLiveLead(all, leadDecidesLine(liveLead));
   const { crashedSessions, unknownHolders } = all;
   const fit = (source: LeadViewSource) => ({ source, floor: fitLeadView(source) });
@@ -3800,6 +3907,7 @@ export function liveLeadName(
  * @param read - The lead board and its sources.
  * @param prs - Whether that read asked GitHub.
  * @param incumbent - The recorded lead, read separately.
+ * @param readHeld - Reads crashed sessions and holders of unknown liveness.
  * @param notice - Read-only when another session leads or the lead mailbox is unbound.
  * @param recovery - What the caller reconciled first, if anything.
  * @returns The view, or null when the continuation root has no typed handoff.
@@ -3809,6 +3917,7 @@ async function leadResumeView(
   read: Awaited<ReturnType<typeof readLeadWithWait>>,
   prs: boolean,
   incumbent: ResumeLeadBoard['incumbent'],
+  readHeld: () => Promise<HeldWork>,
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
@@ -4259,7 +4368,7 @@ async function leadResumeView(
   };
   const finish = async (settleCount?: true): Promise<ResumeLeadView> => {
     const { source, floor, unknownHolders } = await fitHeldWork(
-      projectRoot,
+      await readHeld(),
       uncut,
       liveLeadName(incumbent, !!notice),
       read.wait,
@@ -4345,13 +4454,75 @@ function withRetiredHolds(view: ResumeLeadView, since?: ResumeRetiredHolds): Res
   return { ...fitted, budget: { bytes, limitBytes } };
 }
 
+/** The facts that are at least counted, each with the command that lists it (T16207). */
+function countedFacts({
+  root,
+  live,
+  unmet,
+  moved,
+  decisions,
+}: Pick<Awaited<ReturnType<typeof readLeadBoard>>, 'live' | 'unmet' | 'moved' | 'decisions'> & {
+  root: string;
+}): Pick<ResumeLeadView, 'unmetVerdicts' | 'movedHeads' | 'decisions'> {
+  const verdicts = 'cleo review check <pr> --task <task> --ac <ac>';
+  return {
+    ...(unmet?.length !== 0 && {
+      unmetVerdicts: { count: unmet?.length ?? null, items: [], read: verdicts },
+    }),
+    ...(moved.length &&
+      live && {
+        movedHeads: {
+          count: moved.length,
+          items: [],
+          read: headRead(root, live, 0),
+          shows: 'live heads only',
+        },
+      }),
+    ...(decisions && { decisions: { count: decisions.count, items: [], read: decisions.read } }),
+  };
+}
+
+/** The view, then with ever fewer rows that rank below a count. No hold, action or root note goes. */
+function leanerViews(
+  view: Omit<ResumeLeadView, 'budget'>,
+  headsPage = 'cleo session board --lead --prs --no-mbx',
+): Omit<ResumeLeadView, 'budget'>[] {
+  const { cloud: _, ...local } = view;
+  const inFlight = view.inFlight.map(({ note: _note, ...row }) => row);
+  const untitled = inFlight.map(({ title: _title, ...row }) => row);
+  const pages = [view, local, { ...local, inFlight }, { ...local, inFlight: untitled }];
+  const leave = (
+    page: (typeof pages)[number],
+    section: ResumeLeadOmission['section'],
+    rows: number,
+    read: string,
+  ) => {
+    const before = page.omitted?.find((row) => row.section === section);
+    const rest = page.omitted?.filter((row) => row !== before) ?? [];
+    const count = before ? before.count && before.count + rows : rows;
+    pages.push({
+      ...page,
+      omitted: [...rest, { section, count, read: before?.read ?? read }],
+    });
+  };
+  const last = () => pages.at(-1) ?? view;
+  const { harnessJobs, ...jobless } = last();
+  if (harnessJobs) leave(jobless, 'jobs', harnessJobs.items.length, harnessJobs.cli);
+  const { heads, ...prs } = last().prs;
+  // A view that hides a head cannot be rechecked by its cursor.
+  if (heads?.length) leave({ ...last(), prs, cursor: null }, 'prHeads', heads.length, headsPage);
+  if (untitled.length)
+    leave({ ...last(), inFlight: [] }, 'tasks', untitled.length, `${view.more.board} --limit 500`);
+  return pages;
+}
+
 function finishLeadView(
   view: ResumeLeadView,
   { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
 ): ResumeLeadView {
   const { budget, ...body } = view;
   const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
-  let fitted = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
+  let fitted: typeof body = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
 
   // Finish only the latest pinned warning, after workers, PR heads and sync have taken their space.
   for (const item of body.omitted ?? []) {
@@ -4373,8 +4544,152 @@ function finishLeadView(
       break;
     }
   }
+  return { ...fitted, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(fitted)) } };
+}
+
+/**
+ * Add what T16207 names to a finished view. Only spare bytes and folded lower rows pay for it:
+ * the action, status, holds, blockers and notes stay as they are, whatever the size.
+ */
+async function addLeadFacts(
+  root: string,
+  view: ResumeLeadView,
+  {
+    live,
+    cloud,
+    unmet,
+    moved,
+    decisions,
+    jobs,
+    registeredJobs,
+  }: Awaited<ReturnType<typeof readLeadWithWait>>,
+  { unknownHolders: held }: HeldWork,
+  liveLead: string | undefined,
+): Promise<ResumeLeadView> {
+  const { budget, ...settled } = view;
+  let fitted: typeof settled = settled;
+  // Verdicts, heads and decisions each have their count. Their rows take spare bytes in this
+  // order, so decisions are the first to give way (T16207).
+  const spare = 8192 - 48 - (cloud.ageReserve ?? 0);
+  // A count the fit had no room for is paid by the rows that rank below it, never by a hold.
+  const headsPage = live ? headRead(root, live, 0) : undefined;
+  if (held?.lapsedTasks) {
+    const { previewHeldWork, rankHolders, leadDecidesLine } = await import('./orphan-recovery.js');
+    const { count, lapsedTasks } = held;
+    const shown = fitted.unknownHolders;
+    const unknownHolders = {
+      ...held,
+      ...(liveLead && { leadDecides: leadDecidesLine(liveLead) }),
+      holders: rankHolders(held.holders, new Set(fitted.inFlight.map(({ id }) => id))),
+    };
+    const counted = { holders: [], read: 'cleo briefing', ...shown, count, lapsedTasks };
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...[3, 1]
+        .filter((rows) => rows >= (shown?.holders.length ?? 0))
+        .map((rows) => ({ ...settled, ...previewHeldWork({ unknownHolders }, rows) })),
+      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unknownHolders: counted })),
+    );
+  }
+  const facts = countedFacts({ root, live, unmet, moved, decisions });
+  for (const key of ['unmetVerdicts', 'movedHeads', 'decisions'] as const) {
+    if (!facts[key]) continue;
+    const pages = leanerViews(fitted, headsPage);
+    const last = pages.at(-1) ?? fitted;
+    const { count, read } = facts[key];
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...pages.map((page) => ({ ...page, [key]: facts[key] })),
+      ...(key === 'decisions' && read
+        ? [{ ...last, omitted: [...(last.omitted ?? []), { section: key, count, read }] }]
+        : []),
+    );
+  }
+  // Folded rows can leave the room that the owner wait had been missing.
+  if (fitted !== settled && !fitted.checkpoint.ownerWait)
+    fitted = fitLeadAddition(fitted, spare, {
+      ...fitted,
+      checkpoint: { ...fitted.checkpoint, ownerWait: { state: 'unknown' as const } },
+    });
+  const { unmetVerdicts, movedHeads } = fitted;
+  // No command lists the saved heads of every source, so a PR without a row keeps its own here.
+  const someMoved = (shown: number) => ({
+    ...movedHeads,
+    count: moved.length,
+    items: moved.slice(0, shown),
+    shows: 'live heads; saved ones are in rest',
+    rest: Object.fromEntries(
+      moved.slice(shown).map(({ number, recorded }) => [number, recorded.slice(0, 7)]),
+    ),
+  });
+  if (movedHeads)
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, movedHeads: someMoved(0) })),
+    );
+  if (unmetVerdicts && unmet) {
+    const items = unmet.map((row) => ({
+      ...row,
+      read: `cleo review check ${row.pr} --task ${row.task} --ac ${row.acs.join()}`,
+    }));
+    // A PR without a row keeps what the read needs. Without --ac it leaves out what the PR does not claim.
+    const some = (shown: number) => {
+      const rest: Record<string, number[]> = {};
+      for (const { task, acs, pr } of unmet.slice(shown)) {
+        const key = `${task} ${acs.join()}`;
+        rest[key] = [...(rest[key] ?? []), pr];
+      }
+      return { ...unmetVerdicts, items: items.slice(0, shown), rest };
+    };
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      { ...fitted, unmetVerdicts: { count: items.length, items } },
+      ...items.slice(1).map((_, i) => ({
+        ...fitted,
+        unmetVerdicts: some(items.length - 1 - i),
+      })),
+      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unmetVerdicts: some(0) })),
+    );
+  }
+  if (movedHeads)
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      { ...fitted, movedHeads: { count: moved.length, items: moved } },
+      ...moved.slice(1).map((_, i) => ({
+        ...fitted,
+        movedHeads: someMoved(moved.length - 1 - i),
+      })),
+    );
+  const { counts, cli } = registeredJobs ?? {};
+  // Jobs without a target have no row, so their states are at least counted (T16207).
+  if (counts && cli && Object.values(counts).reduce((a, b) => a + b) > (jobs?.items.length ?? 0))
+    fitted = fitLeadAddition(fitted, spare, { ...fitted, registeredJobs: { counts, cli } });
+  if (decisions?.newest.length) {
+    const { firstLine } = await import('./resume-lead-view.js');
+    const items = decisions.newest.map(({ id, text }) => {
+      const kept = firstLine(text, 240);
+      return { id, text: kept, ...(kept !== text && { read: `cleo memory decision-get ${id}` }) };
+    });
+    const { count, read } = decisions;
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...items.map((_, i) => {
+        const shown = items.slice(0, items.length - i);
+        const rest = shown.length !== count;
+        return { ...fitted, decisions: { count, items: shown, ...(rest && { read }) } };
+      }),
+      { ...fitted, decisions: { count, items: [], read } },
+    );
+  }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return { ...fitted, budget: { ...budget, bytes } };
+  const grown = bytes > budget.bytes && bytes + 48 > budget.limitBytes;
+  return { ...fitted, budget: { bytes, limitBytes: grown ? 8192 : budget.limitBytes } };
 }
 
 /**
@@ -4420,6 +4735,7 @@ async function readLeadContinuity(
         incumbent: { check: 'AgentMBX' as const, state: 'skipped' as const },
         held: false,
         waitSeat: null,
+        claimable: undefined,
       };
   // A live incumbent elsewhere or a lost lead mailbox makes this read-only. The seat selects
   // the view, never whether there is one: that lead decides who adopts crashed work.
@@ -4441,9 +4757,29 @@ async function readLeadContinuity(
     if (typeof result !== 'symbol') recovery = result;
   }
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
-  const bare = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
+  const { readHeldWork } = await import('./orphan-recovery.js');
+  let held: Promise<HeldWork> | undefined;
+  const readHeld = () => (held ??= readHeldWork(projectRoot));
+  const bare = await leadResumeView(
+    projectRoot,
+    read,
+    prs,
+    incumbent,
+    readHeld,
+    freeSeatNotice(incumbent, seat.claimable, read.seatBarred) ?? notice,
+    recovery,
+  );
   if (!bare) return bare;
-  const view = withRetiredHolds(bare, read.taskHolds?.since);
+  const view = expandLeadView(withRetiredHolds(bare, read.taskHolds?.since), read);
+  const lead = liveLeadName(incumbent, !!notice);
+  return addLeadFacts(projectRoot, view, read, await readHeld(), lead);
+}
+
+/** Add worker counts and child tasks, then finish the view. */
+function expandLeadView(
+  view: ResumeLeadView,
+  read: Awaited<ReturnType<typeof readLeadWithWait>>,
+): ResumeLeadView {
   if (!read.governed && !read.reviewChildTasks) return finishLeadView(view, read);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
@@ -4603,7 +4939,10 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
   const value = note && noteValue(note);
   if (!isHandoffValue(value))
     return derived(reason, page ? readNote(continuation, page.beforeNote) : undefined);
-  const view = await leadResumeView(projectRoot, read, false, read.board.incumbent);
+  const { readHeldWork } = await import('./orphan-recovery.js');
+  const view = await leadResumeView(projectRoot, read, false, read.board.incumbent, () =>
+    readHeldWork(projectRoot),
+  );
   if (!view || !page || !note)
     return unavailable(
       reason + ` No current lead checkpoint could be read from ${continuation}.`,
@@ -4695,6 +5034,19 @@ async function readCheckpointBindings(
       }
     }
   }
+  // A PR that only a blocker names has no saved head. Its last receipt before the save has one.
+  const unsaved = [...heads].flatMap(([number, head]) => (head ? [] : [number]));
+  const until = Date.parse(found.savedAt ?? checkpoint?.at ?? '');
+  if (unsaved.length && Number.isFinite(until)) {
+    const { prLinkHistory, tasksLinkedToPrs } = await import('../tasks/pr-link.js');
+    const tasks = tasksLinkedToPrs(nativeDb(projectRoot), unsaved);
+    const receipts = tasks.length ? [...(await prLinkHistory(projectRoot, tasks))] : [];
+    receipts.sort((x, y) => x.recordedAt.localeCompare(y.recordedAt));
+    // The save has whole seconds.
+    for (const { prNumber, headSha, recordedAt } of receipts)
+      if (headSha && unsaved.includes(prNumber) && Date.parse(recordedAt) < until + 1000)
+        heads.set(prNumber, headSha);
+  }
   // A derived age still has to carry an outstanding owner question on the lead board.
   const ownerWait =
     !checkpoint && !found.handoff && waitSeat !== undefined
@@ -4736,6 +5088,7 @@ function checkpointEvidence(
 ) {
   const current = new Map(live?.nodes.map(({ number, headRefOid }) => [number, headRefOid]));
   const changes: NonNullable<ResumeCheckpointFreshness['prChanges']> = {};
+  const moved: NonNullable<ResumeLeadView['movedHeads']>['items'] = [];
   for (const [number, head] of heads) {
     const state = live?.states[number];
     const reason =
@@ -4749,6 +5102,9 @@ function checkpointEvidence(
     if (!reason) continue;
     changes[reason] ??= [];
     changes[reason].push(number);
+    const liveHead = current.get(number);
+    if (reason === 'headMoved' && head && liveHead)
+      moved.push({ number, recorded: head, live: liveHead });
   }
   const incomplete = live?.checksTimedOut || (!found.handoff && checkpoint?.intent?.noteOmitted);
   const check: ResumeCheckpointFreshness = {
@@ -4771,7 +5127,7 @@ function checkpointEvidence(
     if (check.freshness === 'stale' && preview.handoffState === 'current')
       preview.handoffState = 'drifted';
   }
-  const result = { check: heads.size ? check : undefined };
+  const result = { check: heads.size ? check : undefined, moved };
   // Do not scan all workers, jobs and links on every briefing. The named read gathers
   // them once, from their own records, without trusting the caller as a lead.
   const missing = !found.handoff && !checkpoint?.intent;

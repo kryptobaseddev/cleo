@@ -112,7 +112,8 @@ const BRAIN_DDL = `
     confidence REAL,
     actionable INTEGER DEFAULT 0,
     application TEXT,
-    applicable_types TEXT,
+    applicable_types_json TEXT,
+    memory_type TEXT,
     memory_tier TEXT,
     quality_score REAL,
     verified INTEGER DEFAULT 0,
@@ -418,6 +419,7 @@ describe('POST /api/memory/learning-store', () => {
         insight: 'SQLite WAL requires sidecar journaling discipline',
         source: 'T5158',
         confidence: 0.6,
+        applicableTypes: ['storage'],
       };
       const res1 = await learningPOST(
         asEv<typeof learningPOST>(event(ctx, 'http://localhost/x', 'POST', body)),
@@ -428,6 +430,14 @@ describe('POST /api/memory/learning-store', () => {
       };
       expect(b1.success).toBe(true);
       expect(b1.data?.deduplicated).toBe(false);
+
+      const list = await learningsGET(
+        asEv<typeof learningsGET>(event(ctx, 'http://localhost/api/memory/learnings?q=storage')),
+      );
+      expect(await list.json()).toMatchObject({
+        filtered: 1,
+        learnings: [{ insight: body.insight, applicableTypes: ['storage'] }],
+      });
 
       const res2 = await learningPOST(
         asEv<typeof learningPOST>(
@@ -501,6 +511,32 @@ describe('POST /api/memory/verify', () => {
 });
 
 describe('GET /api/memory/patterns', () => {
+  it('filters and sorts before paging and returns the pattern beyond the first 50', async () => {
+    const { ctx, dir } = makeTmpCtx();
+    try {
+      const db = new SqliteCtor(ctx.brainDbPath);
+      try {
+        const insert = db.prepare(
+          "INSERT INTO brain_patterns (id,pattern,type,impact,mitigation,quality_score,citation_count,memory_tier) VALUES (?, 'Orchard', 'workflow', 'high', 'Rotate bins', ?, ?, 'long')",
+        );
+        for (let i = 0; i < 52; i++) insert.run('P-' + i, i / 100, i);
+      } finally {
+        db.close();
+      }
+      const url =
+        'http://localhost/api/memory/patterns?type=workflow&tier=long&q=rotate&min_quality=0.01&sort=citation_desc&offset=50';
+      const res = await patternsGET(asEv<typeof patternsGET>(event(ctx, url)));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        total: 52,
+        filtered: 51,
+        patterns: [{ id: 'P-1', mitigation: 'Rotate bins', qualityScore: 0.01 }],
+      });
+    } finally {
+      cleanupCtx(dir);
+    }
+  });
+
   it('returns an empty list for a fresh brain', async () => {
     const { ctx, dir } = makeTmpCtx();
     try {
@@ -517,6 +553,37 @@ describe('GET /api/memory/patterns', () => {
 });
 
 describe('GET /api/memory/learnings', () => {
+  it('selects low confidence separately and hides invalidated entries until requested', async () => {
+    const { ctx, dir } = makeTmpCtx();
+    try {
+      const db = new SqliteCtor(ctx.brainDbPath);
+      try {
+        const insert = db.prepare(
+          "INSERT INTO brain_learnings (id,insight,confidence,actionable,application,applicable_types_json,invalid_at) VALUES (?, 'Harvest', ?, 1, 'Rotate bins', ?, ?)",
+        );
+        insert.run('L-1', 0.39, '["orchard"]', null);
+        insert.run('L-2', 0.4, '[]', null);
+        insert.run('L-3', 0.1, '[]', '2026-01-01');
+      } finally {
+        db.close();
+      }
+      const url = 'http://localhost/api/memory/learnings?confidence=low&actionable=1';
+      const res = await learningsGET(asEv<typeof learningsGET>(event(ctx, url)));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        total: 3,
+        filtered: 1,
+        learnings: [{ id: 'L-1', application: 'Rotate bins', applicableTypes: ['orchard'] }],
+      });
+      const history = await learningsGET(
+        asEv<typeof learningsGET>(event(ctx, url + '&status=invalidated')),
+      );
+      expect(await history.json()).toMatchObject({ filtered: 1, learnings: [{ id: 'L-3' }] });
+    } finally {
+      cleanupCtx(dir);
+    }
+  });
+
   it('returns an empty list for a fresh brain', async () => {
     const { ctx, dir } = makeTmpCtx();
     try {
