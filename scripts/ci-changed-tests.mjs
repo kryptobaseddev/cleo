@@ -11,8 +11,8 @@
  *
  *   node scripts/ci-changed-tests.mjs <base-ref> <head-ref>
  *
- * Runs in a checkout of the head. Writes `args=<test files>` to
- * `$GITHUB_OUTPUT`, empty when no test is near the change, and fails when git
+ * Runs in a checkout of the head. Writes `args=<test files>` (empty when no
+ * test is near the change) and their `count` to `$GITHUB_OUTPUT`, and fails when git
  * cannot read the change. Not seen: a change that a test reaches only through a
  * barrel or a second module. The pull request's own CI covers those.
  *
@@ -85,7 +85,10 @@ function main() {
       : `${files.length} test files near the change:\n${files.join('\n')}`,
   );
   if (process.env.GITHUB_OUTPUT)
-    appendFileSync(process.env.GITHUB_OUTPUT, `args=${testFileArgs(files)}\n`);
+    appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `args=${testFileArgs(files)}\ncount=${files.length}\n`,
+    );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

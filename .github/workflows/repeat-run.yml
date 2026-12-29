@@ -11,8 +11,10 @@
 #
 # Dispatch: gh workflow run repeat-run.yml --ref <branch> -f test=<repo-relative test file> -f runs=50
 #
-# Or, before a branch joins a group of branches (T16448): run the tests nearest
-# to one commit once, on one Linux machine. A draft pull request runs lint only.
+# Or, before a branch joins a group of branches (T16448, T16451): run the tests
+# nearest to one commit, the module budgets and the type check once, on one Linux
+# machine, and store the result on that commit as the status "Member tests".
+# scripts/train-join.mjs refuses a member without it. A draft runs lint only.
 #   gh workflow run repeat-run.yml --ref <branch with this file> -f commit=<branch or sha> [-f base=<branch or sha>]
 # `commit` needs no pull request. This mode is no ci-run evidence: its title
 # differs, and it uploads no report.
@@ -104,6 +106,9 @@ jobs:
     if: inputs.commit != ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      sha: ${{ steps.select.outputs.sha }}
+      count: ${{ steps.select.outputs.count }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,6 +125,7 @@ jobs:
           BASE: ${{ inputs.base }}
         run: |
           mv .selection "$RUNNER_TEMP/selection"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git fetch --quiet origin "$BASE"
           node "$RUNNER_TEMP/selection/scripts/ci-changed-tests.mjs" FETCH_HEAD HEAD
       - uses: actions/setup-node@v4
@@ -132,11 +138,40 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build
         run: pnpm run build
+      # Before the type check: `tsc -b` overwrites the built CLI.
+      - name: Module budgets of the built CLI (gate 39)
+        run: node scripts/check-cli-startup-graph.mjs
       - uses: ./.github/actions/install-ripgrep
+        if: ${{ !cancelled() }}
       - run: pnpm --filter @cleocode/studio exec svelte-kit sync
+        if: ${{ !cancelled() }}
       - name: Run the tests
-        if: steps.select.outputs.args != ''
+        if: ${{ !cancelled() && steps.select.outputs.args != '' }}
         env:
           TESTS: ${{ steps.select.outputs.args }}
         # shellcheck disable=SC2086 # word splitting is intended: a list of test files
         run: pnpm exec vitest run $TESTS
+      - name: Type check
+        if: ${{ !cancelled() }}
+        run: pnpm run typecheck
+
+  # A job of its own, so that the tested code never holds a token that can write.
+  report-changed-tests:
+    name: Report on the commit
+    needs: changed-tests
+    if: always() && needs.changed-tests.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.changed-tests.outputs.sha }}
+          COUNT: ${{ needs.changed-tests.outputs.count }}
+          STATE: ${{ needs.changed-tests.result == 'success' && 'success' || 'failure' }}
+          BASE: ${{ inputs.base }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$STATE" -f context='Member tests' \
+            -f description="$COUNT test files, module budgets and types against $BASE" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
