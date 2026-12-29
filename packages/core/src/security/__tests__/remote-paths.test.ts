@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OPERATIONS } from '@cleocode/contracts/dispatch/operations-registry';
+import { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   REMOTE_NAME_PARAMS,
@@ -177,6 +178,7 @@ describe('file paths of a caller that is not at the terminal (T16144)', () => {
         domain: 'check',
         operation: 'gate.set',
         remote,
+        parseEvidence: parseEvidenceString,
       })?.['evidence'];
     const outside = join(base, 'outside.md');
     for (const path of ['../outside.md', outside, 'link.md', 'up/outside.md'])
@@ -197,6 +199,10 @@ describe('file paths of a caller that is not at the terminal (T16144)', () => {
     ])
       expect(evidence(text)).toBe(text);
     expect(evidence(`test-run:${outside}`, false)).toBe(`test-run:${outside}`);
+    // Without the parser nothing was checked, so nothing passes.
+    expect(() => sanitizeParams({ evidence: 'note:done' }, root, { remote: true })).toThrow(
+      /cannot be checked/,
+    );
   });
 
   it('takes only task ids in the items of a fanout', () => {

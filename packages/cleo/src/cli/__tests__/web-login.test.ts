@@ -65,7 +65,7 @@ describe('cleo web and the sign-in to Studio (T16144)', () => {
   });
 
   it.skipIf(process.platform === 'win32')('keeps the login key out of the process list', () => {
-    spawn.mockReturnValue({ unref: () => undefined });
+    spawn.mockReturnValue({ on: () => undefined, unref: () => undefined });
     const printed = openStudio('http://127.0.0.1:3456');
     const page = join(home, 'studio-login.html');
     expect(spawn).toHaveBeenCalledOnce();
@@ -340,7 +340,7 @@ describe('cleo web and the sign-in to Studio (T16144)', () => {
   });
 
   it('starts a daemon for plain cleo web inside a project only', async () => {
-    spawn.mockReturnValue({ unref: () => undefined }); // the browser
+    spawn.mockReturnValue({ on: () => undefined, unref: () => undefined }); // the browser
     spawnGateway.mockReset().mockResolvedValue({ reachable: true, spawned: true });
     for (const name of ['CLEO_ROOT', 'CLEO_PROJECT_ROOT', 'CLEO_DIR']) vi.stubEnv(name, undefined);
     const cwd = vi.spyOn(process, 'cwd').mockReturnValue(home);

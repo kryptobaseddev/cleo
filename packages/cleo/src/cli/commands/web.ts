@@ -96,13 +96,19 @@ export function buildStudioUrl(port: number, host: string): string {
  * @param url - The URL to open.
  */
 export function openBrowser(url: string): void {
+  const start = (command: string, args: string[]): void => {
+    const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+    // A missing opener is reported here, not thrown, and would end the process.
+    child.on('error', () => undefined);
+    child.unref();
+  };
   try {
     if (process.platform === 'linux') {
-      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+      start('xdg-open', [url]);
     } else if (process.platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+      start('open', [url]);
     } else if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+      start('cmd', ['/c', 'start', '', url]);
     }
     // Other platforms (FreeBSD, etc.) — no opener; the printed URL suffices.
   } catch {

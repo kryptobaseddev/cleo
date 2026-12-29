@@ -13,7 +13,7 @@
  */
 
 import { lstatSync, realpathSync } from 'node:fs';
-import { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
+import type { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
 import { DOCS_LIFECYCLE_STATUSES } from '@cleocode/contracts/operations/docs-lifecycle.js';
 import {
   LIFECYCLE_STAGE_STATUSES,
@@ -497,13 +497,19 @@ export function ensureArray(value: unknown, separator = ','): unknown[] | undefi
  * Refuses evidence of a remote caller that names a file outside the project.
  * The text itself stays as written: a record keeps the paths relative.
  */
-function containEvidence(value: unknown, projectRoot: string | undefined): void {
+function containEvidence(
+  value: unknown,
+  projectRoot: string | undefined,
+  parse: typeof parseEvidenceString | undefined,
+): void {
   if (typeof value !== 'string')
     // @sync-invariant none:input-shape not evidence text; refused before any write
     throw new SecurityError('evidence must be text', 'E_INVALID_INPUT', 'evidence');
+  // @sync-invariant none:input-shape nothing to read the evidence with; refused before any write
+  if (!parse) throw new SecurityError('evidence cannot be checked', 'E_INVALID_INPUT', 'evidence');
   let atoms: ReturnType<typeof parseEvidenceString>;
   try {
-    atoms = parseEvidenceString(value);
+    atoms = parse(value);
   } catch {
     return; // The handler reads it with the same parser and says what is wrong.
   }
@@ -517,12 +523,20 @@ function containEvidence(value: unknown, projectRoot: string | undefined): void 
 }
 
 /**
- * Sanitize all params in a request before routing
+ * Sanitize all params in a request before routing.
+ *
+ * `parseEvidence` is needed for a remote caller with `evidence`, which is refused without it. It is passed in
+ * because its module loads zod, and this one is loaded by every command.
  */
 export function sanitizeParams(
   params: Record<string, unknown> | undefined,
   projectRoot?: string,
-  context?: { domain?: string; operation?: string; remote?: boolean },
+  context?: {
+    domain?: string;
+    operation?: string;
+    remote?: boolean;
+    parseEvidence?: typeof parseEvidenceString;
+  },
 ): Record<string, unknown> | undefined {
   if (!params) {
     return params;
@@ -585,7 +599,7 @@ export function sanitizeParams(
       throw new SecurityError(message, 'E_INVALID_PATH', key);
     }
     if (context?.remote === true && key === 'evidence') {
-      containEvidence(value, projectRoot);
+      containEvidence(value, projectRoot, context.parseEvidence);
       continue;
     }
     if (

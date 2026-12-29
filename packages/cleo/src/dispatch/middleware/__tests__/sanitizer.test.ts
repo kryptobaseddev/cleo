@@ -26,12 +26,16 @@ describe('createSanitizer', () => {
   });
   afterEach(() => rmSync(base, { recursive: true, force: true }));
 
-  async function send(source: DispatchRequest['source'], file: string) {
+  async function send(
+    source: DispatchRequest['source'],
+    file: string,
+    params: Record<string, unknown> = { file, allowExternal: true },
+  ) {
     const request: DispatchRequest = {
       gateway: 'mutate',
       domain: 'docs',
       operation: 'add',
-      params: { file, allowExternal: true },
+      params,
       source,
       requestId: 'req-1',
     };
@@ -69,6 +73,15 @@ describe('createSanitizer', () => {
     const taken = await send(source, 'inside.md');
     expect(taken.next).toHaveBeenCalledOnce();
     expect(taken.file).toBe(join(root, 'inside.md'));
+  });
+
+  it.each(remote)('reads the files in the evidence of a caller over %s', async (source) => {
+    const refused = await send(source, '', { evidence: 'note:done;test-run:../outside.md' });
+    expect(refused.response.success).toBe(false);
+    expect(refused.response.error?.message).toMatch(/outside project root/);
+    expect(refused.next).not.toHaveBeenCalled();
+    const taken = await send(source, '', { evidence: 'test-run:inside.md' });
+    expect(taken.next).toHaveBeenCalledOnce();
   });
 
   it('lets the terminal name a file anywhere', async () => {
