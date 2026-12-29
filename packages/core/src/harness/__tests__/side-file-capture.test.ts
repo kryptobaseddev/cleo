@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { HookJsonValue, SaveStateInput } from '@cleocode/contracts';
+import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { captureSideFiles, refusalText, sideFileMode } from '../side-file-capture.js';
 
@@ -38,9 +38,18 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const save = async (input: SaveStateInput) => {
+const save = async (input: SaveStateInput): Promise<SaveStateResult> => {
   saved.push(input);
-  return { id: `id${saved.length}`, agent: input.agent ?? '', read: 'cleo save --show', notes: [] };
+  return {
+    id: `id${saved.length}`,
+    agent: input.agent ?? '',
+    read: 'cleo save --show',
+    revision: 1,
+    digest: '',
+    changed: true,
+    masked: input.text.includes('sk-ant-'),
+    notes: [],
+  };
 };
 
 const capture = (
@@ -86,6 +95,9 @@ describe('captureSideFiles', () => {
         text: 'where I am',
         agent: 'claude-code:s1',
         source: `file:${join(repo, 'RESUME.md')}`,
+        kind: 'resume',
+        origin: { harness: 'claude-code', path: join(repo, 'RESUME.md') },
+        timeoutMs: 2000,
       },
     ]);
     expect(refused).toEqual([
@@ -102,7 +114,7 @@ describe('captureSideFiles', () => {
     expect(saved).toHaveLength(1);
     expect(await capture(resume(), { mode: 'off' })).toEqual([]);
     expect(saved).toHaveLength(1);
-    expect(sideFileMode({ CLEO_SIDE_FILES: 'nonsense' })).toBe(sideFileMode({}));
+    expect(sideFileMode({ CLEO_SIDE_FILES: 'nonsense' })).toBe('enforce');
   });
 
   it('stores the file an edit or an append leads to', async () => {
@@ -149,7 +161,7 @@ describe('captureSideFiles', () => {
   it('mirrors a plan the harness demands', async () => {
     const plan = join(home, '.claude', 'plans', 'x.md');
     expect(await capture({ file_path: plan, content: 'step one' })).toEqual([]);
-    expect(saved).toMatchObject([{ text: 'step one', source: `file:${plan}` }]);
+    expect(saved).toMatchObject([{ text: 'step one', source: `file:${plan}`, kind: 'harness' }]);
   });
 
   it('does not refuse a tracked file or one the person named', async () => {

@@ -28,7 +28,6 @@ import {
 import { basename, dirname, extname, join, relative } from 'node:path';
 import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
-import { redactJsonText } from '@cleocode/utils';
 import {
   classifySideFile,
   isHarnessFile,
@@ -44,8 +43,8 @@ import { applyTextEdits, type ToolWrite, toolWrites } from './side-file-writes.j
  */
 export type SideFileMode = 'enforce' | 'observe' | 'off';
 
-/** Off until captured text is kept out of today's sync (T16577); then `enforce`. */
-export const DEFAULT_SIDE_FILE_MODE: SideFileMode = 'off';
+/** Clear files are refused from the start; `CLEO_SIDE_FILES` changes it. */
+export const DEFAULT_SIDE_FILE_MODE: SideFileMode = 'enforce';
 
 /** How long storing one file may take before the write goes through. */
 export const SIDE_FILE_SAVE_MS = 2000;
@@ -234,9 +233,13 @@ export async function captureSideFiles(
             text,
             agent: env.CLEO_AGENT_ID?.trim() || `${call.provider}:${call.sessionId}`,
             source: `file:${path}`,
+            // The harness's own files are not what `cleo resume` starts from.
+            kind: verdict.action === 'mirror' ? 'harness' : (verdict.kind ?? undefined),
+            origin: { harness: call.provider, path },
+            timeoutMs: SIDE_FILE_SAVE_MS,
           });
           // A masked copy is not the whole text, so the file must be written too.
-          if (redactJsonText(text) !== text) why = 'stored-masked';
+          if (saved.masked) why = 'stored-masked';
           else if (mode === 'enforce' && verdict.action === 'refuse') {
             why = 'refused';
             refused.push({ path, kind: verdict.kind, id: saved.id, read: saved.read });
