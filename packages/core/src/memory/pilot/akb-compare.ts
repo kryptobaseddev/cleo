@@ -71,6 +71,12 @@ const DEPTH = 3;
 const FIRST = 10;
 /** How many AKB is asked for: it also finds nodes, notes and documents, which are left out. */
 const ASKED = 200;
+/** The most UTF-16 units that AKB shows of a text. */
+const SNIPPET = 240;
+
+/** What the pinned engine shows of a text: all of it, or its start, no character halved, and a sign. */
+const snippetOf = (text: string): string =>
+  text.length > SNIPPET ? `${text.slice(0, SNIPPET - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : text;
 
 const KINDS = ['carried', 'replaced', 'ended', 'deleted', 'private'] as const;
 
@@ -235,13 +241,11 @@ async function akbGraph(
 }
 
 /** The entries of the file: all by key, and the graph ids that memories and nodes have. */
-function entriesOf({ entries }: Holdings, scope: MemoryStoreScope) {
+function entriesOf({ entries }: Holdings<string | undefined>, scope: MemoryStoreScope) {
   const prefix = `${memorySpace(scope)}/`;
   const all = [...entries].map(([path, stored]) => {
     const key = path.startsWith(prefix) ? path.slice(prefix.length) : path;
-    const row = heldRow(stored);
-    const name = row && graphName(row);
-    return { key, kind: stored.kind, from: stored.periods[0]?.[0], name };
+    return { key, kind: stored.kind, from: stored.periods[0]?.[0], name: stored.kept };
   });
   const named = all.flatMap(({ name, ...entry }) =>
     name === undefined ? [] : [{ ...entry, name }],
@@ -333,7 +337,8 @@ export interface MemoryAkbCompareOptions extends Omit<MemoryAkbExportOptions, 'd
  * @param options - The store, its export and the questions.
  * @returns Where the answers differ, by graph id and never by content. Only fetch,
  *   neighbours and trace must match, and a search with the saved index the one without.
- *   A search in AKB against one in SQLite is described, not judged.
+ *   What a search in AKB finds must be open to the reader and apply now. Its order
+ *   against that of SQLite is described, not judged.
  * @throws When the pilot is off, or the store or the file is not one it may read.
  * @example
  * ```ts
@@ -376,13 +381,18 @@ export async function compareMemoryAkb({
       const { db } = snapshot;
       // One moment for the plan, the proof and every answer.
       db.exec('BEGIN');
+      const moment = new Date().toISOString();
       const rows: MemoryCarriedRow[] = [];
       const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row), db);
       const plan = planAkbEntries(rows, scope);
       const proof = await proveMemoryAkb(reader, scope, { report, plan });
       const { memories, kindOf } = plannedRows(plan);
       const byKey = new Map(plan.entries.map((entry) => [entry.key, entry]));
-      const held = entriesOf(await readHoldings(reader), scope);
+      const holdings = await readHoldings(reader, (_name, data) => {
+        const row = heldRow({ data });
+        return row && graphName(row);
+      });
+      const held = entriesOf(holdings, scope);
       const unplanned = held.all.filter(({ key }) => !byKey.has(key));
       // A memory and its node have one graph id.
       const disclosed = [...new Set(unplanned.map(({ key, name }) => name ?? key))];
@@ -482,6 +492,14 @@ export async function compareMemoryAkb({
         const planned = hit.space === space ? byKey.get(hit.key) : undefined;
         return planned !== undefined && planned.audience !== 'restricted';
       };
+      /** Whether what was found applied at the moment of the snapshot, and is shown in its own words. */
+      const applies = ({ key, kind, title, snippet }: AkbSearchHit): boolean => {
+        const planned = byKey.get(key);
+        if (!planned || planned.from > moment) return false;
+        if (planned.to !== null && planned.to <= moment) return false;
+        if (kind !== planned.kind || title !== planned.title) return false;
+        return snippet === snippetOf(String(planned.data.text));
+      };
       const labelOf = (hit: AkbSearchHit): string =>
         hit.space === space ? (held.names.get(hit.key) ?? hit.key) : `${hit.space}/${hit.key}`;
       const find: MemoryFindComparison[] = [];
@@ -499,7 +517,9 @@ export async function compareMemoryAkb({
         );
         index[indexed.use]++;
         // The raw answers: a node, a tie or the eleventh hit counts as much as the first.
-        const forbidden = [...without, ...indexed.hits].filter((hit) => !mayFind(hit));
+        const raw = [...without, ...indexed.hits];
+        const forbidden = raw.filter((hit) => !mayFind(hit));
+        const old = raw.filter((hit) => mayFind(hit) && !applies(hit));
         const [plain, byIndex] = [without, indexed.hits].map((hits) => ({
           order: hits.map((hit) => [hit.space, hit.key]),
           scores: hits.map(({ score }) => score),
@@ -519,6 +539,7 @@ export async function compareMemoryAkb({
             }),
           extras: akb.filter((name) => !sqlite.includes(name)),
           disclosed: [...new Set(forbidden.map(labelOf))],
+          outdated: [...new Set(old.map(labelOf))],
           staysInSqlite,
         });
       }
@@ -572,7 +593,7 @@ export async function compareMemoryAkb({
       const ok =
         proof.ok &&
         disclosed.length === 0 &&
-        find.every((one) => one.disclosed.length === 0) &&
+        find.every((one) => one.disclosed.length + one.outdated.length === 0) &&
         index.differing.length === 0 &&
         unproven.length === 0 &&
         judged.every((one) => faults(one) === 0);

@@ -126,6 +126,12 @@ export interface TerminalKeySource {
    * for a name it does not know, so that answer would prove nothing.
    */
   readonly mailboxCli?: string;
+  /**
+   * The variable that names the ROOT conversation (T16228). A native subagent has its own
+   * {@link envVar} and shares this one, so equal values mark the conversation's own agent.
+   * Absent when the harness exports nothing that tells the two apart.
+   */
+  readonly rootEnvVar?: string;
 }
 
 /**
@@ -157,6 +163,8 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
     resumable: true,
     programs: ['codex'],
     mailboxCli: 'codex',
+    // "The shared root-session identity": codex-rs/core/src/exec_env.rs, inject_session_env.
+    rootEnvVar: 'CODEX_SESSION_ID',
   },
   {
     envVar: 'GEMINI_SESSION_ID',

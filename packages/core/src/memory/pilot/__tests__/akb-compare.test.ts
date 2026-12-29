@@ -22,13 +22,18 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type {
   MemoryAnswerTallies,
   MemoryComparison,
   MemoryQuestions,
 } from '@cleocode/contracts/memory/akb-compare.js';
-import type { AkbPilotEngine, AkbReader } from '@cleocode/contracts/memory/akb-engine.js';
+import type {
+  AkbPilotEngine,
+  AkbReader,
+  AkbSearchHit,
+} from '@cleocode/contracts/memory/akb-engine.js';
 import type { MemoryAkbEntry, MemoryCarriedRow } from '@cleocode/contracts/memory/akb-export.js';
 import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -190,7 +195,9 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(state()).toEqual(before);
 
     expect(found).toMatchObject({ ok: true, unproven: [], disclosed: [], proof: { ok: true } });
-    expect(found.find.flatMap(({ disclosed }) => disclosed)).toEqual([]);
+    expect(found.find.flatMap(({ disclosed, outdated }) => [...disclosed, ...outdated])).toEqual(
+      [],
+    );
     for (const tallies of [found.fetch, found.fetchThroughPlan, found.neighbours, found.trace]) {
       expect(faultsOf(tallies)).toEqual({});
     }
@@ -316,6 +323,125 @@ it('fails when a search finds what is closed to its reader, or lies in another s
   }
   expect(elsewhere).toHaveLength(1);
   expect(result.find[0]?.disclosed).toEqual([...elsewhere, closed.key]);
+}, 120_000);
+
+it('fails when both searches find what was replaced, or old words under a current key', async () => {
+  const rows: MemoryCarriedRow[] = [];
+  exportMemoryTables(paths.project, 'project', (row) => rows.push(row));
+  const { entries } = planAkbEntries(rows, scopeOf('project'));
+  // Open to the same readers as what replaced it, so only its time closes it.
+  const replaced = entries.find(({ row, audience, successor }) => {
+    return row.table === 'brain_decisions' && audience !== 'restricted' && successor !== undefined;
+  });
+  const seen = idOf('project', 'brain_observations:current');
+  const current = entries.find(({ row, id }) => {
+    return row.table === 'brain_observations' && id.join() === seen;
+  });
+  if (!replaced?.to || !current) throw new Error('the plan lacks a replaced or a current row');
+  const words = String(replaced.data.text);
+  // Short enough for AKB to show all of it, so its words are not what fails.
+  expect(words.length).toBeLessThan(240);
+
+  const [first, second] = questionsFor('project').find;
+  // Its own kind, title and words, so that only its time is wrong.
+  const { key, kind, title } = replaced;
+  during.search = async (ask, actor, query, opts) => {
+    const hits = await ask(actor, query, opts);
+    const [hit] = hits;
+    if (query === first && hit) return [...hits, { ...hit, key, kind, title, snippet: words }];
+    if (query !== second) return hits;
+    return hits.map((one) => (one.key === current.key ? { ...one, snippet: words } : one));
+  };
+  const found = await compare('project');
+  // Both searches agree, and nothing else is wrong.
+  expect(found).toMatchObject({
+    ok: false,
+    unproven: [],
+    disclosed: [],
+    index: { differing: [], rescored: [] },
+    proof: { ok: true },
+  });
+  expect(found.find.flatMap(({ disclosed }) => disclosed)).toEqual([]);
+  expect(found.find.map(({ outdated }) => outdated)).toEqual([
+    [`decision:${replaced.id.join()}`],
+    [`observation:${seen}`],
+    [],
+    [],
+  ]);
+}, 120_000);
+
+it.each<[what: string, change: (hit: AkbSearchHit) => Partial<AkbSearchHit>]>([
+  ['nothing but the sign of a cut', () => ({ snippet: '…' })],
+  ['a short text that was cut', ({ snippet }) => ({ snippet: `${snippet[0]}…` })],
+  ['another title', () => ({ title: 'Memory of another kind' })],
+  ['another kind', () => ({ kind: 'memory_decision' })],
+])(
+  'fails when both searches show %s',
+  async (_what, change) => {
+    const [, second] = questionsFor('project').find;
+    const seen = `observation:${idOf('project', 'brain_observations:current')}`;
+    const words = textOf('project', 'brain_observations:current', 'narrative');
+    let changed = 0;
+    during.search = async (ask, actor, query, opts) => {
+      const hits = await ask(actor, query, opts);
+      if (query !== second) return hits;
+      return hits.map((hit) => {
+        if (hit.kind !== 'memory_observation' || !hit.snippet.endsWith(words)) return hit;
+        changed++;
+        return { ...hit, ...change(hit) };
+      });
+    };
+    const found = await compare('project');
+    // Once in each search, which agree.
+    expect(changed).toBe(2);
+    expect(found).toMatchObject({ ok: false, index: { differing: [] }, proof: { ok: true } });
+    expect(found.find.map(({ outdated }) => outdated)).toEqual([[], [seen], [], []]);
+  },
+  120_000,
+);
+
+it('passes a long text that AKB cuts beside a character of two units', async () => {
+  const storePath = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
+  for (const suffix of ['', '-wal']) {
+    const from = `${paths.project}${suffix}`;
+    if (existsSync(from)) copyFileSync(from, `${storePath}${suffix}`);
+  }
+  const db = new DatabaseSync(storePath);
+  try {
+    const add = db.prepare(
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at)
+         VALUES (?, 'discovery', 'Lighthouse', ?, '2026-03-01 00:00:00')`,
+    );
+    // One unit apart, so the cut halves a character in one of the two.
+    add.run('O-border-one', `lighthouse ${'\u{1F600}'.repeat(200)}`);
+    add.run('O-border-two', `lighthouse  ${'\u{1F600}'.repeat(200)}`);
+  } finally {
+    db.close();
+  }
+  const file = join(home, 'akb-pilot', 'border.akb');
+  const scope = scopeOf('project');
+  await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: DEVICE });
+  const snippets = new Map<string, string>();
+  during.search = async (ask, ...asked) => {
+    const hits = await ask(...asked);
+    for (const { key, snippet } of hits) snippets.set(key, snippet);
+    return hits;
+  };
+  const questions = questionsFor('project');
+  const found = await compareMemoryAkb({
+    backend: 'akb',
+    storePath,
+    scope,
+    file,
+    questions: { ...questions, find: [...questions.find, 'lighthouse'] },
+  });
+  const last = found.find.at(-1);
+  const names = [...(last?.overlap.map(({ name }) => name) ?? []), ...(last?.extras ?? [])];
+  expect(names.sort()).toEqual(['observation:O-border-one', 'observation:O-border-two']);
+  const cut = [...snippets.values()].filter((snippet) => /^lighthouse/i.test(snippet));
+  expect(cut.map(({ length }) => length).sort()).toEqual([239, 240]);
+  expect(found.find.flatMap(({ outdated }) => outdated)).toEqual([]);
+  expect(found.ok).toBe(true);
 }, 120_000);
 
 it('does not pass when nothing is asked or no row is compared', async () => {

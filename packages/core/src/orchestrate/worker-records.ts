@@ -203,6 +203,28 @@ function parseWorkerMetadata(row: AgentInstanceRow): WorkerMetadata | null {
   return meta as WorkerMetadata;
 }
 
+/** Silence after which an agent-registry row proves nothing about a running worker. */
+const REGISTRY_SILENCE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether an open row came from the agent registry (`registerAgent`), not from
+ * {@link recordWorker}, and has been silent for a day. A worker record always
+ * names its task, so a row with neither a task nor any worker field is none, and
+ * belongs to no checkout. Unparseable metadata still counts as unreadable custody.
+ */
+function isSilentRegistryRow(row: AgentInstanceRow): boolean {
+  if (row.taskId !== null) return false;
+  if (!(Date.now() - Date.parse(row.lastHeartbeat) >= REGISTRY_SILENCE_MS)) return false;
+  const text = row.metadataJson ?? '{}';
+  if (!text.trimStart().startsWith('{')) return false;
+  try {
+    const keys = Object.keys(JSON.parse(text) as Partial<WorkerMetadata>);
+    return !keys.some((key) => ['kind', 'instanceId', 'worktree', 'execution'].includes(key));
+  } catch {
+    return false;
+  }
+}
+
 /** Project an agent instance row onto a {@link WorkerRecord}. */
 function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerRecord {
   return {
@@ -1043,11 +1065,15 @@ export async function settleOrcaWorkerResource(
  * @param cwd - Project root.
  * @param strict - True refuses incomplete ownership before cleanup. A passive
  *   reader may instead collect unreadable record IDs on a read-only snapshot.
+ * @param concerns - With strict true: whether an unreadable row that names a
+ *   task could own what the caller cleans up. False skips the row; a row that
+ *   names no task is always refused.
  * @returns All worker records, open and stopped.
  */
 export async function listWorkerRecords(
   cwd?: string,
   strict: boolean | ((recordId: string) => void) = false,
+  concerns?: (row: Pick<AgentInstanceRow, 'taskId' | 'metadataJson'>) => boolean,
 ): Promise<WorkerRecord[]> {
   // A passive board must see committed WAL rows without starting migrations or recovery.
   let snapshot: CleoDbSnapshotHandle | undefined;
@@ -1075,6 +1101,7 @@ export async function listWorkerRecords(
     } catch (error) {
       // Only a passive census can skip a corrupt row. Cleanup and custody reads
       // must still refuse the entire operation, including for stopped records.
+      if (strict === true && row.taskId && concerns?.(row) === false) continue;
       if (typeof strict !== 'function') throw error;
       strict(row.id);
       continue;
@@ -1082,12 +1109,15 @@ export async function listWorkerRecords(
     if (
       strict &&
       row.stoppedAt === null &&
-      (!meta || typeof meta.worktree !== 'string' || !isAbsolute(meta.worktree))
+      (meta
+        ? typeof meta.worktree !== 'string' || !isAbsolute(meta.worktree)
+        : !isSilentRegistryRow(row))
     ) {
       if (typeof strict === 'function') {
         strict(row.id);
         continue;
       }
+      if (row.taskId && concerns?.(row) === false) continue;
       // @sync-invariant none:local-only unreadable local worker ownership forbids worktree cleanup
       throw unreadableWorkerError(row, 'unreadable metadata or a non-absolute worktree path');
     }

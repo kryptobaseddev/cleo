@@ -37,7 +37,9 @@
  * labels.
  *
  * Writes to `$GITHUB_OUTPUT`: `darwin`, `build_os` (a JSON array of runner
- * labels), `test_matrix` (a JSON array of `{os, shard, total, node}`) and
+ * labels), `test_matrix` and `macos_test_matrix` (JSON arrays of
+ * `{os, shard, total, node}`, one per OS, so that ci.yml can limit how many
+ * macOS shards run at once, T16231) and
  * `node_versions` (the Node versions Type Check runs on) and `add_macos_label`
  * (whether the `changes` job adds {@link MACOS_LABEL}, see {@link macosDecision}).
  * Always exits 0; a detection error on a pull request counts as
@@ -66,7 +68,7 @@ export const LINUX_SHARDS = 8;
 
 /**
  * T12768: macOS run 51714927069 spent 304 minutes in Vitest. Ten shards
- * give two waves on five runners and room for setup under 40 minutes.
+ * leave room for setup under 40 minutes each. Three run at once (T16231).
  */
 export const MACOS_SHARDS = 10;
 
@@ -239,18 +241,18 @@ export function detectDarwin(paths, patch) {
  * @param {string} event - `github.event_name`.
  * @param {boolean} runMacos - Whether a pull request runs the macOS legs
  *   ({@link macosDecision}).
- * @returns {{ buildOs: string[], testMatrix: Array<{ os: string, shard: number, total: number, node: string }> }}
+ * @returns {{ buildOs: string[], testMatrix: Array<{ os: string, shard: number, total: number, node: string }>, macosTestMatrix: Array<{ os: string, shard: number, total: number, node: string }> }}
  */
 export function platformMatrix(event, runMacos) {
   const macos = event === 'merge_group' || (event === 'pull_request' && runMacos);
   const buildOs = macos ? ['ubuntu-latest', 'macos-latest'] : ['ubuntu-latest'];
   const shards = (os, total, node) =>
     Array.from({ length: total }, (_, i) => ({ os, shard: i + 1, total, node }));
-  const testMatrix = [
-    ...nodeVersions(event).flatMap((node) => shards('ubuntu-latest', LINUX_SHARDS, node)),
-    ...(macos ? shards('macos-latest', MACOS_SHARDS, NODE_FLOOR) : []),
-  ];
-  return { buildOs, testMatrix };
+  const testMatrix = nodeVersions(event).flatMap((node) =>
+    shards('ubuntu-latest', LINUX_SHARDS, node),
+  );
+  const macosTestMatrix = macos ? shards('macos-latest', MACOS_SHARDS, NODE_FLOOR) : [];
+  return { buildOs, testMatrix, macosTestMatrix };
 }
 
 function git(/** @type {string[]} */ args) {
@@ -280,11 +282,12 @@ function main() {
   }
   const labelled = event === 'pull_request' && hasMacosLabel(process.env.PR_LABELS);
   const decision = macosDecision(event, detection.darwin, labelled);
-  const { buildOs, testMatrix } = platformMatrix(event, decision.runMacos);
+  const { buildOs, testMatrix, macosTestMatrix } = platformMatrix(event, decision.runMacos);
   const lines = [
     `darwin=${detection.darwin}`,
     `build_os=${JSON.stringify(buildOs)}`,
     `test_matrix=${JSON.stringify(testMatrix)}`,
+    `macos_test_matrix=${JSON.stringify(macosTestMatrix)}`,
     `node_versions=${JSON.stringify(nodeVersions(event, 'typecheck'))}`,
     `add_macos_label=${decision.addLabel}`,
   ];
