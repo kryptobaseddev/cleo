@@ -1423,6 +1423,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'resolved',
     source: 'T15642 standing directives (design lead-continuity-crash-proof-design §3.2)',
     note: 'append-only lead intent; rows merge as a union, so a directive written on one device is never lost to another',
+    rowRouting: {
+      column: 'kind',
+      routes: { state: 'portable-personal' },
+      reason:
+        'T16577: a saved agent state is session text, so it goes with sessions and handoffs. Directives and their retirements stay shared',
+    },
   },
   tasks_rpc_grant_usage: {
     class: 'portable-project',

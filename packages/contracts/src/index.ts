@@ -2726,6 +2726,15 @@ export type {
   StoredRefUid,
   SymmetricEdge,
 } from './row-identity.js';
+// === Saved agent state (T16577) ===
+export type {
+  SavedState,
+  SavedStateLinks,
+  SavedStatePart,
+  SaveStateInput,
+  SaveStatePart,
+  SaveStateResult,
+} from './saved-state.js';
 // === Scaffold + Diagnostic Result Types (SG-ARCH-SOLID T9831 / E-CONTRACTS-FOUNDATION T9832) ===
 export type {
   CheckResult,
