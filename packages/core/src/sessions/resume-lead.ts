@@ -419,7 +419,8 @@ export function ambiguousDirection(
 // Keep ambiguous numbers out of the action. Only ordinary prose can contain unbound identifiers.
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
-  const named = /(?:#|\b(?:prs?|pulls?(?: requests?)?)(?: no\.?)?)[\s:/(_-]*$/i;
+  const named =
+    /(?:#|\b(?:gh(?:[-_]+prs?)?|prs?|pulls?(?:[\s_-]*requests?)?)(?:[\s_-]*(?:no\.?|number))?)[\s:/(_-]*$/i;
   const command = /\bgh\s+pr\b[^;\n|&]*$/i;
   const text = action.replace(
     /\b[TD]\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
@@ -433,12 +434,13 @@ function checkpointConflict(action: string, pr?: number): string | undefined {
   );
   for (const word of text.matchAll(/[#\w-]+/g)) {
     const token = word[0];
-    if (!/\d/.test(token)) continue;
+    const firstDigit = token.search(/\d/);
+    if (firstDigit < 0) continue;
     const before = text.slice(0, word.index);
     const identifier =
       /^[a-z]/i.test(token) &&
       !token.includes('#') &&
-      !/^(?:prs?|pulls?)[-_]?\d/i.test(token) &&
+      !named.test(token.slice(0, firstDigit)) &&
       !named.test(before);
     if (identifier) {
       if (command.test(before)) return `${prefix} Ambiguous command argument "${token}".`;
