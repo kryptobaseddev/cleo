@@ -1543,6 +1543,9 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
         disclosure._capped.trimmedCount = disclosure._capped.trimmed.length;
       }
     }
+    // The rows below can carry a hold, so the last plan line goes first.
+    if (over()) showPlans([]);
+    if (over()) Reflect.deleteProperty(summary, 'plans');
     const jobs = summary['registeredJobs'];
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
       jobs['preview'] = [];
@@ -1556,8 +1559,6 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       const group = summary[key];
       if (isRecord(group) && jsonBytes(minimal) > capBytes) group[rows] = [];
     }
-    if (over()) showPlans([]);
-    if (over()) Reflect.deleteProperty(summary, 'plans');
     if (original && isRecord(anchors)) {
       fitResumeCore(minimal, anchors, options.fullView, over);
       restoreNewerRootReads(anchors, original, over);
