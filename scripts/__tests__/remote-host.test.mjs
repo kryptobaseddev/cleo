@@ -97,6 +97,56 @@ describe.skipIf(process.platform !== 'linux')('the VM of a finished private job'
     expect(words.slice(7, 12)).toEqual([needed, 'timeout', '-k', '600', limit]);
   });
 
+  // Each part of a run is checked every 5 seconds.
+  describe('a run', { timeout: 60_000 }, () => {
+    const calls = () => readFileSync(at('calls'), 'utf8');
+    beforeEach(() => {
+      rmSync(join(job, 'manifest.json'));
+      appendFileSync(at('host.env'), 'VM_IMAGE=image\n');
+      writeFileSync(join(job, 'cmd.sh'), 'true\n');
+      // The VM boots for two answers, then is ready. The file "dead" names the first call that fails.
+      writeFileSync(
+        at('bin', 'incus'),
+        `#!/bin/sh
+echo "$@" >> "$STUB/calls"
+[ ! -f "$STUB/dead" ] || { echo "$@" | grep -q "$(cat "$STUB/dead")" && exit 255; }
+case "$*" in
+  list*) cat "$STUB/list" ;;
+  delete*) : > "$STUB/list" ;;
+  *is-system-running) n=$(grep -c is-system-running "$STUB/calls"); [ "$n" -gt 2 ] && echo running || echo starting ;;
+esac
+exit 0
+`,
+      );
+      writeFileSync(at('bin', 'git'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      writeFileSync(at('bin', 'jq'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    });
+
+    it('gives its first command only after the boot has ended', () => {
+      expect(host('__run', ID, VM, '1').status).toBe(0);
+      expect(calls().match(/is-system-running/g)).toHaveLength(3);
+      expect(calls().indexOf('mkdir')).toBeGreaterThan(calls().lastIndexOf('is-system-running'));
+    });
+
+    it.each([
+      '^start ',
+      'mkdir',
+      'file push',
+      'vm.sh prepare',
+    ])('leaves no result when "%s" fails, so that the job starts again', (command) => {
+      writeFileSync(at('dead'), command);
+      expect(host('__run', ID, VM, '1').status).toBe(76);
+      expect(existsSync(join(job, 'manifest.json'))).toBe(false);
+      expect(existsSync(at('vms', ID))).toBe(false);
+    });
+
+    it('keeps the failure of a step', () => {
+      writeFileSync(at('dead'), 'vm.sh steps');
+      expect(host('__run', ID, VM, '1').status).toBe(255);
+      expect(existsSync(join(job, 'manifest.json'))).toBe(true);
+    });
+  });
+
   it('says REMOVED once the VM is gone', () => {
     expect(host('release', ID)).toMatchObject({ status: 0, stdout: 'REMOVED\n' });
     expect(kept()).toEqual([false, true, false]);

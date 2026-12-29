@@ -21,6 +21,8 @@ CACHE=$ROOT/cache
 VMS=$ROOT/vms
 RAM=${CLEO_REMOTE_RAM:-/run/cleo-remote}
 PRIVATE_LOG_MINUTES=120 PRIVATE_START_MINUTES=15
+NOT_STARTED=76 # exit code inside this host: the machine failed or had to stop before a test or command of the job ran
+READY_SECONDS=180
 ADMIT_MIN_AVAIL_GIB=0 ADMIT_MAX_CI_VMS=-1 WATCHDOG_MIN_AVAIL_GIB=0 QEMU_OOM_SCORE_ADJ=0 MAX_AGENT_VMS=1
 set -a # slots.py reads the limits from the environment
 # shellcheck disable=SC1091
@@ -160,6 +162,8 @@ cmd_queued() {
     flock "$AGENT_LOCK" bash "$DIR/host.sh" __admit "$ID" "${job[@]}"
   fi
   rc=$?
+  # slots.py has tried again already.
+  if [ "$rc" = "$NOT_STARTED" ]; then echo "NOT_STARTED: no test or command of this job ran"; rc=5; manifest "$vm" true "$rc" "$t0"; fi
   [ -f "$DIR/manifest.json" ] || manifest "$vm" unknown "$rc" "$t0"
   rm -rf "$DIR/private.git"
   return "$rc"
@@ -195,7 +199,7 @@ native_key() {
 }
 
 cmd_run() {
-  local vm=$1 t0=$2 exec_pid="" result=99 deleted=unknown evicted=0
+  local vm=$1 t0=$2 exec_pid="" result=99 deleted=unknown evicted=0 steps=0
   exec 9>>"$DIR/alive"; flock -s 9
   mkdir -p "$VMS" && echo "$vm" > "$VMS/$ID" && sync "$VMS/$ID" || { echo "no VM record"; exit 4; }
   echo "HOST_START $(stamp) job=$ID sha=$SHA vm=$vm"
@@ -215,6 +219,12 @@ cmd_run() {
       if drop_vm "$ID"; then deleted=true; break; fi
     done
     [ "$deleted" = true ] || echo "VM_DELETE_FAILED $vm"
+    # Nothing of the job ran and its VM is gone: no result yet, the job gets another VM.
+    if [ "$steps" = 0 ] && [ "$deleted" = true ] && [[ "$result" =~ ^(4|75|255)$ ]]; then
+      echo "HOST_END $(stamp) exit=$result vmDeleted=true: not started"
+      rm -rf "$DIR/running" "$DIR/results"
+      exit "$NOT_STARTED"
+    fi
     rm -rf "$DIR/private.git"
     echo "HOST_END $(stamp) exit=$result vmDeleted=$deleted"
     manifest "$vm" "$deleted" "$result" "$t0"
@@ -244,8 +254,7 @@ cmd_run() {
   fi
   timeout -k 5 300 incus start "$vm" </dev/null || { echo BOOT_FAILED; result=4; exit 4; }
   echo "$vm $(stamp)" > "$DIR/running"
-  for _ in $(seq 1 90); do incus exec "$vm" -- true </dev/null >/dev/null 2>&1 && break; sleep 2; done
-  incus exec "$vm" -- shutdown -h +60 </dev/null >/dev/null 2>&1 || { echo "BOOT_FAILED (no answer)"; result=4; exit 4; }
+  vm_ready "$vm" && incus exec "$vm" -- shutdown -h +60 </dev/null >/dev/null 2>&1 || { echo "BOOT_FAILED (not ready)"; result=4; exit 4; }
   echo "PHASE boot=$(( $(date +%s) - tb ))s"
   if [ "$QEMU_OOM_SCORE_ADJ" -ne 0 ]; then
     local qemu; qemu=$(incus info "$vm" </dev/null | awk '/^PID:/ { print $2 }')
@@ -255,17 +264,31 @@ cmd_run() {
     fi
   fi
 
-  incus exec "$vm" -- mkdir -p /root/job /root/results </dev/null
+  incus exec "$vm" -- mkdir -p /root/job /root/results </dev/null || { result=4; exit 4; }
   for f in spec.env vm.sh test.txt cmd.sh; do
-    [ ! -f "$DIR/$f" ] || incus file push --quiet "$DIR/$f" "$vm/root/job/$f" </dev/null
+    [ ! -f "$DIR/$f" ] || incus file push --quiet "$DIR/$f" "$vm/root/job/$f" </dev/null || { result=4; exit 4; }
   done
   [ "$public" = 1 ] || source=/mnt/private.git
   # The build output leaves the VM before a test or command of the job can touch it.
   phase prepare
   if [ "$public" = 1 ]; then store build.tgz "$CACHE/build/$SHA.tgz"; fi
   if [ "$main" = 1 ]; then store native.tgz "$CACHE/native/$native.tgz"; fi
+  steps=1
   phase steps
   exit "$result"
+}
+
+# Waits until the VM has finished booting. Its agent answers earlier, also during the first boot, which ends in
+# a restart, and a VM that got its first command then has switched itself off.
+vm_ready() {
+  local end=$(( $(date +%s) + READY_SECONDS ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    case "$(timeout -k 5 15 incus exec "$1" -- systemctl is-system-running </dev/null 2>/dev/null)" in
+      running|degraded) return 0 ;;
+    esac
+    sleep 2
+  done
+  return 1
 }
 
 # phase <name>: one part of vm.sh; a failure or a stop ends the job. Uses the variables of cmd_run.

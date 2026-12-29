@@ -2,7 +2,7 @@
  * CLEO's own VM slots on a runner host (T16289): CI goes first, and a slot is free again when its job dies.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -100,6 +100,12 @@ describe('order of waiting jobs', () => {
     expect(keys.map(([job]) => job)).toEqual(['y', 'quick', 'old']);
   });
 
+  it('puts a job whose machine failed before everything else', () => {
+    const again = call('order', 'x', { at: 9000, short: false, again: true }, ['y'], 0);
+    const listed = call('order', 'y', { at: 1, short: true }, ['y'], 0);
+    expect(again[0]).toBeLessThan(listed[0]);
+  });
+
   it('opens a new block with the job that came first', () => {
     const long = call('order', 'long', { at: 100, short: false }, [], null);
     const quick = call('order', 'quick', { at: 5000, short: true }, [], null);
@@ -149,7 +155,8 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
       TOTAL_LIMIT_GIB: '57',
       START_FREE_GIB: '0',
     };
-    const command = ['sh', '-c', `touch ${join(root, job)}; exec sleep ${seconds}`];
+    const script = more.SCRIPT ?? `touch ${join(root, job)}; exec sleep ${seconds}`;
+    const command = ['sh', '-c', script];
     const child = spawn(
       'python3',
       ['-I', join(DIR, 'slots.py'), 'run', job, `vm-${job}`, '0', '0', String(minutes), ...command],
@@ -193,6 +200,21 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
     expect(existsSync(join(root, 'long'))).toBe(false);
     writeFileSync(join(root, 'slots', '0.json'), slot(now - 660));
     await started('long');
+  });
+
+  it('starts a job whose machine failed again before a waiting one, at most three times', {
+    timeout: 60_000,
+  }, async () => {
+    const log = join(root, 'log');
+    const wait = `while [ ! -e ${join(root, 'go')} ]; do sleep 0.1; done`;
+    const failing = run('bad', 0, { SCRIPT: `echo bad >> ${log}; ${wait}; exit 76` });
+    await expect.poll(() => existsSync(log), { timeout: 15_000 }).toBe(true);
+    const other = run('good', 0, { SCRIPT: `echo good >> ${log}` });
+    await expect.poll(() => existsSync(join(root, 'slots', 'good.ticket'))).toBe(true);
+    writeFileSync(join(root, 'go'), '');
+    expect(await failing.exit).toBe(76);
+    expect(await other.exit).toBe(0);
+    expect(readFileSync(log, 'utf8')).toBe('bad\nbad\nbad\ngood\n');
   });
 
   it('starts nothing while the host is kept free', { timeout: 60_000 }, async () => {

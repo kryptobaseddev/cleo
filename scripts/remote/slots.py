@@ -23,6 +23,8 @@ import subprocess
 import sys
 import time
 
+NOT_STARTED = 76  # host.sh: the VM failed, or had to make room, before a test or command of the job ran
+ATTEMPTS = 3
 SHORT_JOB_HEAD_START = 7200  # seconds: a short job may pass a long one, but not for ever
 
 
@@ -72,10 +74,11 @@ def must_stop(vm, vms, ours, starts, available, conf):
 
 
 def order(job, ticket, first, left=0):
-    """Sort key: the operator's list, then short jobs, then arrival. A new block (left is None) opens with the
+    """Sort key: jobs whose VM failed, the operator's list, then short jobs, then arrival. A new block (left is None) opens with the
     job that came first: behind a short one, a job that needs most of a block would never fit."""
     head_start = SHORT_JOB_HEAD_START if ticket["short"] and left is not None else 0
-    return (first.index(job) if job in first else len(first), ticket["at"] - head_start)
+    place = -1 if ticket.get("again") else first.index(job) if job in first else len(first)
+    return (place, ticket["at"] - head_start)
 
 
 def fits(ticket, left):
@@ -195,12 +198,18 @@ class Slots:
 
     def run(self, job, vm, mem, short, minutes, command):
         path = self.root / f"{job}.ticket"
-        with self.guard():
+        at = time.time()
+
+        def queue(again):
             ticket = path.open("w+")  # one that a killed process left is replaced
-            json.dump({"at": time.time(), "short": short, "minutes": minutes}, ticket)
+            json.dump({"at": at, "short": short, "minutes": minutes, "again": again}, ticket)
             ticket.flush()
             fcntl.flock(ticket, fcntl.LOCK_EX)
-        child, stopped, last = None, 0, None
+            return ticket
+
+        with self.guard():
+            ticket = queue(False)
+        child, stopped = None, 0
 
         def stop(signum, _frame):
             nonlocal stopped
@@ -210,26 +219,35 @@ class Slots:
 
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, stop)
-        slot = None
-        while not stopped and not slot:
-            slot, why = self.take(path, vm, mem, minutes)
-            if not slot:
-                if why != last:
-                    print("WAIT", why, flush=True)
-                last = why
-                time.sleep(3)
-        path.unlink(missing_ok=True)
-        ticket.close()
-        if stopped:
-            return 128 + stopped
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, pass_fds=(slot.fileno(),))
-        if stopped:
-            child.terminate()
-        code = child.wait()
-        slot.close()
-        with self.guard():
-            self.last_end()  # notes it
-        return code
+        for attempt in range(1, ATTEMPTS + 1):
+            slot = last = None
+            while not stopped and not slot:
+                slot, why = self.take(path, vm, mem, minutes)
+                if not slot:
+                    if why != last:
+                        print("WAIT", why, flush=True)
+                    last = why
+                    time.sleep(3)
+            path.unlink(missing_ok=True)
+            ticket.close()
+            if stopped:
+                if slot:
+                    slot.close()
+                return 128 + stopped
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, pass_fds=(slot.fileno(),))
+            if stopped:
+                child.terminate()
+            code = child.wait()
+            child = None
+            again = code == NOT_STARTED and not stopped and attempt < ATTEMPTS
+            with self.guard():
+                if again:
+                    ticket = queue(True)  # before the slot is free, so that nobody passes
+                slot.close()
+                self.last_end()  # notes it
+            if not again:
+                return code
+            print(f"AGAIN attempt {attempt + 1} of {ATTEMPTS}", flush=True)
 
 
 def main(argv):
