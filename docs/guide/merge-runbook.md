@@ -353,6 +353,20 @@ instead of building again: only when its stamp names this commit and a release
 build, and the canary's version appears nowhere in it. Versions, CHANGELOG and
 every check after the build are done anew.
 
+**Prove a commit before its release.** Tag the main commit you intend to release
+as soon as it is on main; there is no need to wait for its CI:
+
+```bash
+git push origin <sha>:refs/tags/v2026.X.Y-rc.candidate.1   # X.Y: the next stable version
+```
+
+`release.yml` builds that commit, publishes it under `candidate`, runs steps 2 and
+3 and keeps the receipt. It creates no GitHub Release. The stable tag on exactly
+that commit then skips steps 1 to 3 like after a canary. The candidate says nothing about
+CI: the stable run still refuses a commit whose CI on main is not green. Release runs go
+one at a time, so a stable tag pushed while the candidate runs waits for it. After a
+failed candidate, re-run its failed jobs or go on: without a receipt the stable run does the full round.
+
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs
 then verify `2026.X.Y` under `latest` as before. Prereleases (`-beta`, `-dev`)

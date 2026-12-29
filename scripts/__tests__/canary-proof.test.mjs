@@ -31,6 +31,14 @@ describe('provenCanary (T16253)', () => {
     expect(proof([RUN])).toEqual({ version: V, runId: 7 });
   });
 
+  it('takes a candidate tagged beside the CI of the same commit', () => {
+    const version = '2026.12.26-rc.candidate.1';
+    const run = { ...RUN, head_branch: `v${version}` };
+    expect(proof([run], { 7: { ...REPORT, version } })).toEqual({ version, runId: 7 });
+    expect(proof([{ ...run, conclusion: null }], { 7: { ...REPORT, version } })).toBeNull();
+    expect(proof([{ ...run, head_branch: 'v2026.12.26-rc.1' }])).toBeNull();
+  });
+
   it('passes over an unproven canary to an older proven one', () => {
     const newer = { ...RUN, id: 8, head_branch: 'v2026.12.21-canary.4', conclusion: 'failure' };
     expect(proof([newer, RUN])).toEqual({ version: V, runId: 7 });
