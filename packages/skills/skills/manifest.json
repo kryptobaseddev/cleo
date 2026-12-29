@@ -404,7 +404,7 @@
     },
     {
       "name": "ct-contribution",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "description": "Guided workflow for multi-agent consensus contributions. Use when user says \"/contribution\", \"contribution protocol\", \"submit contribution\", \"consensus workflow\", \"multi-agent decision\", \"create contribution\", \"contribution start\", \"contribution submit\", \"detect conflicts\", \"weighted consensus\", \"decision tracking\", \"conflict resolution\".",
       "path": "skills/ct-contribution",
       "tier": 1,
