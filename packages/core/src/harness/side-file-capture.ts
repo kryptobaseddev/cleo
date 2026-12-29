@@ -138,7 +138,7 @@ function isAskedFor(call: SideFileCaller, path: string, env: Env): boolean {
 }
 
 /** Decide one write; git and the person's messages are asked only when it matters. */
-export function decide(
+export function judge(
   write: Pick<ToolWrite, 'text' | 'generated'>,
   path: string,
   call: SideFileCaller,
@@ -312,7 +312,7 @@ export async function captureSideFiles(
     let why = 'stored';
     try {
       path = isHarnessFile(path, env) ? path : realPath(path);
-      verdict = decide(write, path, call, env);
+      verdict = judge(write, path, call, env);
       if (verdict.action === 'pass') continue;
       set ??= await resolveSideFileMode(env, call.project);
       if (set.mode === 'off') {

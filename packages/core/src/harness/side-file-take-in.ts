@@ -20,7 +20,7 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { classifySideFile, isSecretFile } from './side-file.js';
 import {
   countFile,
-  decide,
+  judge,
   note,
   noteOff,
   type RefusedSideFile,
@@ -141,7 +141,7 @@ export async function takeInSideFiles(
   leave(files.slice(MAX_FILES));
   for (const [at, path] of files.slice(0, MAX_FILES).entries()) {
     const text = readText(path);
-    const verdict = decide({ text, generated: false }, path, turn, env);
+    const verdict = judge({ text, generated: false }, path, turn, env);
     const wanted = verdict.action === 'refuse' || verdict.action === 'mirror';
     let result = 'closed';
     if (wanted && text !== null && text.trim() !== '') {
@@ -192,7 +192,7 @@ export async function sideFilesInCommit(
   for (const path of paths.map(realPath)) {
     if (isSecretFile(path)) continue;
     const text = readText(path);
-    const verdict = decide({ text, generated: false }, path, call, env, true);
+    const verdict = judge({ text, generated: false }, path, call, env, true);
     if (verdict.action !== 'refuse' || text === null || text.trim() === '') continue;
     const { mode, by } = await resolveSideFileMode(env, project);
     if (mode === 'off') {
