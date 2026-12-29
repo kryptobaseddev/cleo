@@ -14,7 +14,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   CreateWorktreeFailure,
@@ -837,7 +837,9 @@ async function provisionUnderLock(
 
       if (parentProjectId && parentProjectId !== worktreeProjectId) {
         // Identity mismatch — the worktree doesn't belong to this project.
-        // `createWorktree` unwinds it under the task lock (T16591).
+        // `createWorktree` unwinds it under the task lock (T16591). The wrong copy goes
+        // first: it is CLEO's own, would count as unsaved work, and a retry must not trust it.
+        rmSync(worktreeProjectInfoPath, { force: true });
         throw Object.assign(
           new Error(
             `E_WT_IDENTITY_MISMATCH: worktree projectId "${worktreeProjectId}" ` +

@@ -631,6 +631,45 @@ describe('createWorktree — per-task lock (T12506)', () => {
     expect(readFileSync(join(path, 'work.txt'), 'utf-8')).toBe('work\n');
   });
 
+  it.each([
+    false,
+    true,
+  ])('a project-id mismatch goes through the same cleanup (hold: %s) (T16591)', async (hold) => {
+    setHold(hold);
+    writeFileSync(
+      join(projectRoot, '.cleo', 'project-info.json'),
+      JSON.stringify({ projectId: 'proj-parent' }),
+    );
+    const copy = join(
+      resolveNoindexWorktreeRoot(projectRoot),
+      'T7018',
+      '.cleo',
+      'project-info.json',
+    );
+    // Swap the worktree's copy between the check's two reads.
+    const swap = (): void => {
+      if (existsSync(copy)) writeFileSync(copy, JSON.stringify({ projectId: 'proj-other' }));
+      else afterLegacyRead.run = swap;
+    };
+    afterLegacyRead.marker = 'proj-parent';
+    afterLegacyRead.skip = 0;
+    afterLegacyRead.run = swap;
+    const { path, err } = await failProvision('T7018');
+    afterLegacyRead.run = null;
+
+    expect(err).toMatchObject({
+      code: 'E_WT_IDENTITY_MISMATCH',
+      worktreeProjectId: 'proj-other',
+      cleanup: { worktreeRemoved: !hold },
+    });
+    expect(existsSync(path)).toBe(hold);
+    // A kept worktree does not keep the wrong identity, and a removal is listed.
+    expect(existsSync(copy)).toBe(false);
+    const listed = join(projectRoot, WORKTREE_AUTO_REMOVED_FILE);
+    expect(existsSync(listed)).toBe(!hold);
+    if (!hold) expect(readFileSync(listed, 'utf-8')).toContain('"taskId":"T7018"');
+  });
+
   it('a failed provision removes exactly the worktree it created, never an older checkout of the task (T14407)', async () => {
     writeFileSync(join(projectRoot, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
     git(['add', 'pnpm-lock.yaml'], projectRoot);
