@@ -73,6 +73,8 @@ describe('lead startup host', () => {
     const read = (value: object) =>
       createLeadStartup(async () => ok({ ...full, goal: value }))(project);
     expect((await read(goal)).board?.goal).toEqual(goal);
+    const quiet = { ...goal, status: 'running', stalledSince: 11 };
+    expect((await read(quiet)).board?.goal).toEqual(quiet);
     const marker = { status: 'withheld', read: 'cleo goal status' };
     const crowded = await read(marker);
     expect(crowded.board?.goal).toEqual(marker);

@@ -94,6 +94,7 @@ const goal: z.ZodType<ResumeGoal> = z
       counts: z.record(z.string(), count),
       byCriterion: z.record(z.string().min(1), z.string().min(1)).optional(),
       updatedAt: count,
+      stalledSince: count.optional(),
       next: z
         .object({
           id: z.string().min(1),

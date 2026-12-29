@@ -193,6 +193,44 @@ describe('goal status in-process (T15534)', () => {
     });
   }, 30_000);
 
+  it('T16503 a goal whose host has gone is named in goal status, briefing and the lead board', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal();
+    const env = runtime('exports');
+    const started = await goalStatus({ projectRoot: root, env });
+    expect(started).toMatchObject({
+      data: { driver: { driven: 'unknown', lastTurnAt: null, quietSince: expect.any(Number) } },
+    });
+    await runGoalTick(STOP, { projectRoot: root, provider: PROVIDER, timeoutMs: 20_000, env });
+    const driven = await goalStatus({ projectRoot: root, env });
+    if (!driven.success) throw new Error(driven.error.message);
+    const turnAt = driven.data.driver?.lastTurnAt;
+    expect(driven.data.driver).toMatchObject({ driven: 'yes', hook: 'delivered' });
+    expect(turnAt).toEqual(expect.any(Number));
+    expect(await readResumeGoal(root, env)).not.toHaveProperty('stalledSince');
+
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000);
+    try {
+      expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
+        data: {
+          live: { status: 'running' },
+          driver: {
+            driven: 'unknown',
+            lastTurnAt: turnAt,
+            line: expect.stringContaining('ship-a is quiet'),
+            fix: expect.stringContaining('claude --resume s1'),
+          },
+        },
+      });
+      expect(await readResumeGoal(root, env)).toMatchObject({
+        status: 'running',
+        stalledSince: turnAt,
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 30_000);
+
   it('T16204 never presents a partial criterion list as the full run', async () => {
     const { readResumeGoal } = await import('../runtime.js');
     liveGoal(
