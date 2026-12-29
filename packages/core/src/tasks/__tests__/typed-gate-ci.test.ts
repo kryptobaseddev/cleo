@@ -304,7 +304,15 @@ describe('typed test gate proven by merged CI (T14484)', () => {
     const [OLD, NEW, HEAD] = ['b', 'c', 'd'].map((c) => c.repeat(40)) as [string, string, string];
     const prove = async (
       byCommit: Record<string, CiTestResults | undefined>,
-      extra: { touched?: null | string; event?: string; own?: 'results' | 'unreadable' } = {},
+      extra: {
+        touched?: null | string;
+        event?: string;
+        own?: 'results' | 'unreadable';
+        /** Conclusion of the only test job on HEAD. */
+        head?: string;
+        /** HEAD's results cannot be downloaded. */
+        headUnread?: boolean;
+      } = {},
     ) => {
       const shas = [SHA, OLD, NEW, HEAD];
       const asked: string[] = [];
@@ -320,7 +328,12 @@ describe('typed test gate proven by merged CI (T14484)', () => {
               ok: true,
               checks: [
                 {
-                  ...job(1, 'Unit Tests (ubuntu-latest, shard 1)', 'success', shas.indexOf(sha)),
+                  ...job(
+                    1,
+                    'Unit Tests (ubuntu-latest, shard 1)',
+                    sha === HEAD ? (extra.head ?? 'success') : 'success',
+                    shas.indexOf(sha),
+                  ),
                   headSha: sha,
                   event: sha === SHA ? 'push' : (extra.event ?? 'push'),
                 },
@@ -330,6 +343,7 @@ describe('typed test gate proven by merged CI (T14484)', () => {
           fetchTestResults: async (runId) => {
             const results = byCommit[shas[runId]!];
             if (runId === 0 && extra.own === 'unreadable') return { ok: false, reason: 'HTTP 502' };
+            if (runId === 3 && extra.headUnread) return { ok: false, reason: 'HTTP 502' };
             return results
               ? { ok: true, artifacts: [{ name: 'test-timings-ubuntu-latest-24-1', results }] }
               : { ok: false, reason: 'no valid artifacts found to download' };
@@ -369,6 +383,23 @@ describe('typed test gate proven by merged CI (T14484)', () => {
           ),
         ]);
       }
+    });
+
+    it('never looks past a red test job or unreadable results for an older green run', async () => {
+      const older = { [NEW]: { 'a.test.ts': pass(3) } };
+      const failed = { 'a.test.ts': { status: 'failed', passed: 2, failed: 1 } };
+      for (const [out, why] of [
+        [await prove({ ...older, [HEAD]: failed }, { head: 'failure' }), 'shard 1): failure'],
+        [await prove(older, { head: 'timed_out' }), 'shard 1): timed_out'],
+        [await prove(older, { headUnread: true }), 'test results failed (HTTP 502)'],
+      ] as const) {
+        expect(out.proven.size).toBe(0);
+        expect(out.problems).toEqual([expect.stringContaining(why)]);
+        expect(out.problems[0]).toContain('later main commit dddddddddddd does not prove');
+        expect(out.asked).toEqual([SHA, HEAD]);
+      }
+      // A cancelled job says nothing about the tests, so the next commit decides.
+      expect((await prove(older, { head: 'cancelled' })).proven.size).toBe(1);
     });
 
     it('proves nothing once the test file changed, or without a push run on main', async () => {

@@ -176,7 +176,8 @@ A merge commit whose run kept no results, for example one from before the step
 existed, is judged by the newest of the last three `main` commits that kept
 some. That commit contains the merge, and the receipt names it. A test file that
 is missing, skipped or failed there, or that changed since the merge, proves
-nothing; then run the gate once with the command the sweep prints. When a
+nothing. Neither does a later commit with a red test job or with results that
+could not be read, and no older commit is asked in its place; then run the gate once with the command the sweep prints. When a
 gate is not proven, the waiting reason names what is missing.
 
 ---
