@@ -27,13 +27,16 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { NexusLoginResult } from '@cleocode/contracts';
 import {
   CleoError,
+  ExitCode,
   getWorkflowTemplatesDir as getCoreWorkflowTemplatesDir,
   type InitOptions,
   initErrorCodeName,
   initProject,
   pushWarning,
+  resolveInitTarget,
   scaffoldWorkflows,
   type WorkflowName,
 } from '@cleocode/core';
@@ -250,6 +253,14 @@ export const initCommand = defineCommand({
         here: !!args.here,
       };
 
+      // T16373: before a project id is made, ask Cleo Nexus or only this
+      // computer, and pull the project when Nexus already holds it.
+      const setup = await setUpNexusBeforeInit(initOpts);
+      if (setup.pulled) {
+        cliOutput(setup.pulled, { command: 'init' });
+        return;
+      }
+
       const result = await initProject(initOpts);
 
       // T11727 — first-run credential nudge. When the credential pool is empty
@@ -258,6 +269,10 @@ export const initCommand = defineCommand({
       // prompt that launches the wizard inline; non-TTY / --json paths only
       // surface the nextStep and never prompt.
       const nextSteps = [...(result.nextSteps ?? [])];
+      const nexus = setup.login
+        ? await (await import('../lib/nexus-setup-cli.js')).linkNewNexusProject(setup.login)
+        : null;
+      if (setup.suggest) nextSteps.push({ ...NEXUS_NEXT_STEP });
       // The nudge is fully contained: a declined, failed, or interrupted login
       // must never fail a SUCCESSFUL init — the init envelope below is always
       // emitted and the exit code stays 0 (T11725 takeover review).
@@ -278,6 +293,7 @@ export const initCommand = defineCommand({
           // Phase 5 — greenfield/brownfield classification + LAFS nextSteps
           ...(result.classification ? { classification: result.classification } : {}),
           ...(nextSteps.length > 0 ? { nextSteps } : {}),
+          ...(nexus ? { nexus: { state: nexus.result.state, summary: nexus.line } } : {}),
           stewardUnit,
         },
         { command: 'init' },
@@ -299,6 +315,68 @@ export const initCommand = defineCommand({
     }
   },
 });
+
+/** The nextStep of an init that did not sign in to Cleo Nexus (T16373). */
+export const NEXUS_NEXT_STEP = {
+  action: 'Back up this project and sync it between your computers with Cleo Nexus',
+  command: 'cleo login nexus',
+} as const;
+
+/**
+ * The part of the first setup that runs before `cleo init` creates anything
+ * (T16373). Only for a directory without a store: a forced, mapping or repeated
+ * init is not a first setup.
+ *
+ * @param opts - The init options.
+ * @returns The sign-in for a new project, the output of a pulled one, or whether to name
+ *   `cleo login nexus` as a next step.
+ * @throws {CleoError} When Cleo Nexus could not be asked or the project could not be pulled;
+ *   nothing was created then.
+ */
+export async function setUpNexusBeforeInit(opts: InitOptions): Promise<{
+  login?: NexusLoginResult;
+  pulled?: Record<string, unknown>;
+  suggest: boolean;
+}> {
+  const target = resolveInitTarget({ here: opts.here });
+  if (
+    opts.force ||
+    opts.mapCodebase ||
+    !target.isCwd ||
+    target.gitBoundary?.kind === 'worktree' ||
+    existsSync(join(target.cleoDir, 'cleo.db')) ||
+    existsSync(join(target.cleoDir, 'tasks.db'))
+  ) {
+    return { suggest: false };
+  }
+  const { askNexusSetup, nexusSetupLine, pullNexusProject } = await import(
+    '../lib/nexus-setup-cli.js'
+  );
+  const { state, login } = await askNexusSetup();
+  if (login === null) return { suggest: state === 'later' };
+  const found = opts.newIdentity ? null : await pullNexusProject(login, target.projectRoot);
+  if (found === null) return { login, suggest: false };
+  const summary = nexusSetupLine(login, found);
+  if (found.state !== 'restored') {
+    throw new CleoError(ExitCode.GENERAL_ERROR, `${summary} Nothing was created here.`, {
+      fix: `${found.nextCommand ?? 'cleo login nexus'} (or \`cleo init\` to start a new project on this computer)`,
+    });
+  }
+  process.stderr.write(`${summary}\n`); // json-stream-hygiene-allowed: TTY-gated setup UX
+  return {
+    suggest: false,
+    pulled: {
+      initialized: true,
+      directory: target.cleoDir,
+      created: [],
+      skipped: [],
+      nexus: { state: found.state, summary },
+      nextSteps: [
+        { action: "Install CLEO's Git hooks and instruction files here", command: 'cleo upgrade' },
+      ],
+    },
+  };
+}
 
 /**
  * The first-run credential nextStep appended when the pool is empty (T11727).

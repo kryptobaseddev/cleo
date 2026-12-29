@@ -10,6 +10,7 @@
  * @task T13102
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,6 +29,7 @@ import {
   NEXUS_FIRST_RUN_QUESTION,
   NEXUS_FIRST_RUN_RESTORE_QUESTION,
   type NexusFirstRunOptions,
+  pullExistingNexusProject,
   runNexusFirstRun,
   W_NEXUS_FIRST_RUN_BACKUP,
   W_NEXUS_FIRST_RUN_LINK,
@@ -810,5 +812,152 @@ describe('login leaves the linked project syncing (T13549)', () => {
       readAutoSync: async () => undefined,
     });
     expect(defaults.enableSync).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('first setup pulls the project Cleo Nexus already holds (T16373)', () => {
+  const ADDRESS = 'github.com/owner/repo';
+  const OTHER = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a77';
+
+  /** `outside` as a repository with an origin and no CLEO project in it. */
+  function repository(): string {
+    delete process.env['CLEO_DIR'];
+    execFileSync('git', ['init', '-q', outside]);
+    execFileSync('git', [
+      '-C',
+      outside,
+      'remote',
+      'add',
+      'origin',
+      'git@github.com:Owner/Repo.git',
+    ]);
+    return outside;
+  }
+
+  function pull(
+    s: ReturnType<typeof stubs>,
+    root: string,
+    choose: Parameters<typeof pullExistingNexusProject>[1],
+  ) {
+    return pullExistingNexusProject(
+      {
+        apiUrl: API,
+        projectRoot: root,
+        consent: 'yes',
+        deviceId: DEVICE,
+        link: s.link,
+        push: s.push,
+        restore: s.restore,
+        cloudBackup: s.cloudBackup,
+        listProjects: s.listProjects,
+        enableSync: s.enableSync,
+        readAutoSync: s.readAutoSync,
+      },
+      choose,
+    );
+  }
+
+  const listed = (projects: NexusNamedProject[], incomplete = false) => ({
+    apiUrl: API,
+    projects,
+    incomplete,
+    warnings: [],
+  });
+
+  it('a clone is found by its project id and pulled without a choice, never forced', async () => {
+    const s = stubs();
+    s.cloudBackup.mockResolvedValue(true);
+    const choose = vi.fn(async () => null);
+    const r = await pull(s, projectRoot, choose);
+    expect(r).toMatchObject({ state: 'restored', syncOn: true, restore: { tables: 4 } });
+    expect(s.restore.mock.calls[0]?.[0]).toMatchObject({
+      projectId: PROJECT_ID,
+      into: projectRoot,
+    });
+    expect(s.restore.mock.calls[0]?.[0]).not.toHaveProperty('force');
+    expect(choose).not.toHaveBeenCalled();
+    expect(s.push).not.toHaveBeenCalled();
+  });
+
+  it('matches of the Git address are shown, and the chosen one is pulled', async () => {
+    const s = stubs();
+    const one = named({ gitAddress: ADDRESS });
+    const two = named({ projectId: OTHER, name: 'second', gitAddress: 'GitHub.com/Owner/Repo' });
+    s.listProjects.mockResolvedValue(
+      listed([
+        one,
+        two,
+        named({ projectId: 'elsewhere', gitAddress: 'github.com/owner/other' }),
+        named({ projectId: 'no-address' }),
+        named({ projectId: 'no-backup', gitAddress: ADDRESS, restoreCommand: null }),
+      ]),
+    );
+    const choose = vi.fn(async () => two);
+    const root = repository();
+    expect((await pull(s, root, choose))?.state).toBe('restored');
+    expect(choose).toHaveBeenCalledWith([one, two], false);
+    expect(s.restore.mock.calls[0]?.[0]).toMatchObject({ projectId: OTHER, into: root });
+  });
+
+  it('a single match is not taken by itself: "none of these" pulls nothing', async () => {
+    const s = stubs();
+    s.listProjects.mockResolvedValue(listed([named({ gitAddress: ADDRESS })]));
+    const choose = vi.fn(async () => null);
+    expect(await pull(s, repository(), choose)).toBeNull();
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(s.restore).not.toHaveBeenCalled();
+  });
+
+  it('no match is a new project; a list cut short asks first', async () => {
+    const s = stubs();
+    const choose = vi.fn(async () => null);
+    const root = repository();
+    expect(await pull(s, root, choose)).toBeNull();
+    expect(choose).not.toHaveBeenCalled();
+    s.listProjects.mockResolvedValue(listed([], true));
+    expect(await pull(s, root, choose)).toBeNull();
+    expect(choose).toHaveBeenCalledWith([], true);
+  });
+
+  it('a folder inside the repository is never matched by its address', async () => {
+    const s = stubs();
+    const folder = join(repository(), 'src');
+    mkdirSync(folder);
+    expect(await pull(s, folder, async () => null)).toBeNull();
+    expect(s.listProjects).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'cloudBackup',
+    'listProjects',
+  ] as const)('a failed lookup (%s) pulls, links and sends nothing', async (which) => {
+    const s = stubs();
+    s[which].mockRejectedValue(new NexusAccountError('E_NEXUS_UNREACHABLE', 'no answer'));
+    const root = which === 'cloudBackup' ? projectRoot : repository();
+    const r = await pull(s, root, async () => null);
+    expect(r?.state).toBe('link-failed');
+    expect(r?.warnings[0]?.message).toContain('E_NEXUS_UNREACHABLE');
+    for (const step of [s.restore, s.link, s.push]) expect(step).not.toHaveBeenCalled();
+  });
+
+  it('a store with other content is refused with both ways forward', async () => {
+    const s = stubs();
+    s.cloudBackup.mockResolvedValue(true);
+    s.restore.mockRejectedValue(
+      new NexusAccountError('E_NEXUS_VAULT_LOCAL_CHANGES', '3 rows were never synced'),
+    );
+    const r = await pull(s, projectRoot, async () => null);
+    expect(r?.state).toBe('restore-failed');
+    expect(r?.choices).toHaveLength(2);
+    expect(s.enableSync).not.toHaveBeenCalled();
+  });
+
+  it('a pulled project on hold says that sync is off', async () => {
+    const s = stubs();
+    s.cloudBackup.mockResolvedValue(true);
+    const held = { code: 'W_SYNC_HELD', message: 'on hold' };
+    s.enableSync.mockResolvedValue({ warnings: [held] });
+    const r = await pull(s, projectRoot, async () => null);
+    expect(r).toMatchObject({ state: 'restored', syncOn: false, warnings: [held] });
   });
 });

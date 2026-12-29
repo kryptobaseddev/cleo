@@ -81,6 +81,8 @@ export interface NexusNamedProject {
   label: string | null;
   /** The owning organization's name, when the server sent it. */
   organizationName: string | null;
+  /** The Git address the project was linked with (`host/owner/repo`); absent when the server holds none. */
+  gitAddress?: string;
   /** The newest sync over every replica, when the server sent it. */
   lastSyncAt: string | null;
   /**
@@ -163,6 +165,11 @@ export interface NexusFirstRunResult {
    * option as `{ command, effect }`; empty otherwise.
    */
   choices: NexusFirstRunChoice[];
+  /**
+   * Whether the run left the project syncing; absent when it did not get to the step that turns
+   * sync on (nothing linked, or automatic sync is switched off here).
+   */
+  syncOn?: boolean;
   /** Non-fatal problems met on the way (secret-free). */
   warnings: CloudWarning[];
 }

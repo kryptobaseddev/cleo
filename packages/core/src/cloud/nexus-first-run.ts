@@ -32,6 +32,7 @@
  * @epic T12322
  */
 
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import type {
   CloudPushResult,
@@ -43,6 +44,7 @@ import type {
   NexusProjectLinkResult,
 } from '@cleocode/contracts';
 import { nexusCloudProjectDetailSchema } from '@cleocode/contracts/nexus-cloud.js';
+import { findGitRemoteUrl, sharedGitAddress } from '../nexus/identity.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
 import { connectNexusCloud, currentNexusCloudProject } from './nexus-cloud.js';
 import { isNexusDeviceEnabled } from './nexus-device.js';
@@ -452,6 +454,26 @@ async function listProjectsStep(
   }
 }
 
+/** Cleo Nexus could not say whether it holds the project: nothing is linked, sent or registered. */
+function lookupFailed(
+  apiUrl: string,
+  projectRoot: string,
+  link: NexusProjectLink | null,
+  err: unknown,
+): NexusFirstRunResult {
+  return nexusFirstRunResult('link-failed', {
+    projectRoot,
+    link,
+    nextCommand: `cleo login nexus${nexusApiUrlFlag(apiUrl)}`,
+    warnings: [
+      {
+        code: W_NEXUS_FIRST_RUN_LINK,
+        message: `nothing was linked or sent: Cleo Nexus could not say whether it already holds this project (${describeFailure(err)})`,
+      },
+    ],
+  });
+}
+
 /** Inside an unlinked project: restore the cloud's backup, or link and back up; asking first. */
 async function offerInProject(
   opts: NexusFirstRunOptions,
@@ -467,17 +489,7 @@ async function offerInProject(
       projectId,
     });
   } catch (err) {
-    return nexusFirstRunResult('link-failed', {
-      projectRoot: project.root,
-      link: project.link,
-      nextCommand: `cleo login nexus${nexusApiUrlFlag(vault.apiUrl)}`,
-      warnings: [
-        {
-          code: W_NEXUS_FIRST_RUN_LINK,
-          message: `nothing was linked or sent: Cleo Nexus could not say whether it already holds this project (${describeFailure(err)})`,
-        },
-      ],
-    });
+    return lookupFailed(vault.apiUrl, project.root, project.link, err);
   }
   const question = restore ? NEXUS_FIRST_RUN_RESTORE_QUESTION : NEXUS_FIRST_RUN_QUESTION;
   // A restore replaces what this copy holds, so an empty answer means no (review LOW-3).
@@ -493,6 +505,94 @@ async function offerInProject(
     offer: restore ? 'restore' : 'link-and-backup',
     nextCommand: restore ? commands.restore(projectId, project.root) : commands.linkAndBackUp,
   });
+}
+
+/** The vault options of a run, without what only the first run reads. */
+function vaultOf(opts: NexusFirstRunOptions): NexusVaultOptions & { apiUrl: string } {
+  const {
+    consent,
+    confirm,
+    deviceId,
+    readOnly,
+    onStep,
+    link,
+    push,
+    restore,
+    cloudBackup,
+    heldWarning,
+    listProjects,
+    enableSync,
+    readAutoSync,
+    ...rest
+  } = opts;
+  return { ...rest, apiUrl: resolveNexusApiUrl(opts.apiUrl) };
+}
+
+/**
+ * Shows the projects that carry this repository's Git address and resolves to the one to use, or
+ * `null` for none of them. `incomplete`: the account's list was cut short, so one may be missing.
+ */
+export type NexusProjectChooser = (
+  matches: readonly NexusNamedProject[],
+  incomplete: boolean,
+) => Promise<NexusNamedProject | null>;
+
+/**
+ * The first setup of a directory (T16373): pull the project Cleo Nexus already holds for it. It is
+ * found by the project id this copy declares, else by the repository's Git address, where `choose`
+ * decides: a match is never taken by itself. The restore is never forced, so a store with other
+ * content is refused and left as it is.
+ *
+ * @param opts - The first run's options, the directory, and the chooser.
+ * @returns How the pull ended, or `null` when there is no project to pull (it is a new one).
+ */
+export async function pullExistingNexusProject(
+  opts: NexusFirstRunOptions & { projectRoot: string },
+  choose: NexusProjectChooser,
+): Promise<NexusFirstRunResult | null> {
+  const vault = vaultOf(opts);
+  const { projectRoot } = opts;
+  const project = currentNexusCloudProject(vault.apiUrl, projectRoot);
+  const link = project?.link ?? null;
+  if (attachedHere(link, opts.deviceId ?? null)) return null;
+  let found: string | null = null;
+  try {
+    const declared = link?.remoteProjectId ?? project?.projectId ?? null;
+    if (
+      declared !== null &&
+      (await (opts.cloudBackup ?? hasUnsyncedNexusBackup)({
+        ...vault,
+        projectRoot,
+        projectId: declared,
+      }))
+    ) {
+      found = declared;
+    } else if (link === null) {
+      // Only a repository's own root: a folder inside one, or a linked worktree, is not the project.
+      if (!statSync(path.join(projectRoot, '.git'), { throwIfNoEntry: false })?.isDirectory()) {
+        return null;
+      }
+      const address = sharedGitAddress(await findGitRemoteUrl(projectRoot));
+      if (address === null) return null;
+      const listed = await (opts.listProjects ?? listNexusNamedProjects)({
+        ...vault,
+        deviceId: opts.deviceId ?? null,
+      });
+      const matches = listed.projects.filter(
+        (p) =>
+          p.gitAddress?.toLowerCase() === address &&
+          p.restoreCommand !== null &&
+          p.projectId !== declared,
+      );
+      if (matches.length > 0 || listed.incomplete) {
+        found = (await choose(matches, listed.incomplete))?.projectId ?? null;
+      }
+    }
+  } catch (err) {
+    return lookupFailed(vault.apiUrl, projectRoot, link, err);
+  }
+  if (found === null) return null;
+  return withSyncOn(opts, vault, await restoreHere(opts, vault, projectRoot, found));
 }
 
 /**
@@ -514,24 +614,9 @@ export async function runNexusFirstRun(opts: NexusFirstRunOptions): Promise<Nexu
       reason: 'device credentials are off (CLEO_NEXUS_DEVICE=0); linking and backups need them',
     });
   }
-  const {
-    consent,
-    confirm,
-    deviceId,
-    readOnly,
-    onStep,
-    link,
-    push,
-    restore,
-    cloudBackup,
-    heldWarning,
-    listProjects,
-    enableSync,
-    readAutoSync,
-    ...rest
-  } = opts;
-  const apiUrl = resolveNexusApiUrl(opts.apiUrl);
-  const vault = { ...rest, apiUrl };
+  const vault = vaultOf(opts);
+  const { apiUrl } = vault;
+  const deviceId = opts.deviceId;
   const project = currentNexusCloudProject(apiUrl, opts.projectRoot);
   if (project === null) return listProjectsStep(opts, vault);
   const result = attachedHere(project.link, deviceId ?? null)
@@ -574,6 +659,7 @@ async function withSyncOn(
   }
   const enable = opts.enableSync ?? enableSyncPush;
   const warnings = [...result.warnings];
+  let syncOn = false;
   for (const scope of ['project', 'global'] as const) {
     try {
       // A store the operator disabled, or a project on hold, stays off and the login envelope says
@@ -582,6 +668,7 @@ async function withSyncOn(
         await enable({ ...vault, projectRoot, scope, keepDisabled: true }),
       );
       warnings.push(...kept.filter((k) => !result.warnings.some((w) => w.message === k.message)));
+      if (scope === 'project') syncOn = kept.length === 0;
     } catch (err) {
       warnings.push({
         code: W_NEXUS_FIRST_RUN_SYNC,
@@ -589,5 +676,5 @@ async function withSyncOn(
       });
     }
   }
-  return { ...result, warnings };
+  return { ...result, warnings, syncOn };
 }

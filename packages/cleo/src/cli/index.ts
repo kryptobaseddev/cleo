@@ -301,6 +301,9 @@ async function runCli(argv: string[]): Promise<void> {
   // human sees their first frame adds latency with no benefit.
   // ---------------------------------------------------------------------------
   if (argv.length === 0 && process.stdout.isTTY === true) {
+    // T16373: until it is answered once, ask Cleo Nexus or only this computer.
+    const { runNexusSetupAtStart } = await import('./lib/nexus-setup-cli.js');
+    await runNexusSetupAtStart();
     // Lazy import keeps the cockpit + gateway-auto-start off ALL other paths.
     const { runCockpit } = await import('./lib/tui/cockpit.js');
     // Read the project config tolerantly — if we can't read it, default to
