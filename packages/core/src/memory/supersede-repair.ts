@@ -28,9 +28,14 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  ObservationLinkChange,
+  ObservationLinkChoice,
+} from '@cleocode/contracts/knowledge-health';
+import type {
   DecisionSupersedeLinkRepair,
   ObservationSupersedeLink,
 } from '../store/memory-accessor.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 /** Minimal decision row shape read by the supersede-repair scanner. */
 export interface DecisionSupersedeRow {
@@ -685,6 +690,121 @@ export function scanBrokenObservationLinks(
   return [...successors]
     .filter(([id]) => leadsNowhere(id))
     .map(([id, supersededBy]) => ({ id, supersededBy }));
+}
+
+/** What to check before a missing successor is taken for lost (T16390). */
+export const MISSING_SUCCESSOR_ADVICE =
+  'It may not have synced yet: cleo cloud status shows whether sync is behind.';
+
+/**
+ * Read what the caller chose for each broken link (T16390).
+ *
+ * @param text - `<id>=restore`, `<id>=end` or `<id>=<successor id>`, separated by commas.
+ * @returns One choice per observation, or why the text is refused.
+ * @example
+ * ```ts
+ * parseObservationLinkChoices('O-lost=restore,O-loop=O-newer');
+ * ```
+ */
+export function parseObservationLinkChoices(
+  text: string,
+): { ok: true; choices: ObservationLinkChoice[] } | { ok: false; reason: string } {
+  const choices: ObservationLinkChoice[] = [];
+  for (const part of text.split(',')) {
+    const [id, choice, ...rest] = part.split('=').map((word) => word.trim());
+    if (!id || !choice || rest.length > 0)
+      return {
+        ok: false,
+        reason: `"${part}" is not <id>=restore, <id>=end or <id>=<successor id>.`,
+      };
+    if (choices.some((one) => one.id === id)) return { ok: false, reason: `${id} is named twice.` };
+    choices.push(
+      choice === 'restore' || choice === 'end'
+        ? { id, choice }
+        : { id, choice: 'replace', successorId: choice },
+    );
+  }
+  return { ok: true, choices };
+}
+
+/**
+ * Plan the repair of hidden observations whose own link is broken: it names a missing row,
+ * or it leads back to the row itself (T16390). The caller chooses for each; nothing is guessed.
+ *
+ * All or nothing: one row whose replacement exists refuses the whole plan, so a valid
+ * replacement is never undone. That includes a row whose successor is itself broken: the
+ * successor must be repaired first.
+ *
+ * @param db - Open project or global database handle.
+ * @param choices - What becomes of each observation.
+ * @param at - End date for a row that stays hidden and has none.
+ * @returns The exact columns before and after, or why nothing may change.
+ * @example
+ * ```ts
+ * const plan = planObservationLinkRepairs(db, [{ id: 'O-lost', choice: 'restore' }], now);
+ * ```
+ */
+export function planObservationLinkRepairs(
+  db: DatabaseSync,
+  choices: readonly ObservationLinkChoice[],
+  at: string,
+): { ok: true; changes: ObservationLinkChange[] } | { ok: false; reason: string } {
+  const read = db.prepare(
+    'SELECT superseded_by, invalid_at FROM main.brain_observations WHERE id = ?',
+  );
+  const stateOf = (id: string) => {
+    const row = read.get(id);
+    if (!row) return undefined;
+    const { superseded_by: next, invalid_at: end } = row;
+    return {
+      supersededBy: next === null ? null : String(next),
+      invalidAt: end === null ? null : String(end),
+    };
+  };
+  const isCurrent = db.prepare(
+    `SELECT 1 FROM main.brain_observations WHERE id = ?${memoryEligibilityClause('brain_observations')}`,
+  );
+  /** Whether the row is on a loop, whose every member exists. */
+  const isOnLoop = (id: string, successor: string): boolean => {
+    const seen = new Set<string>();
+    for (let next: string | null | undefined = successor; next != null && !seen.has(next); ) {
+      if (next === id) return true;
+      seen.add(next);
+      next = stateOf(next)?.supersededBy;
+    }
+    return false;
+  };
+  const changes: ObservationLinkChange[] = [];
+  for (const one of choices) {
+    const { id } = one;
+    const before = stateOf(id);
+    if (!before) return { ok: false, reason: `${id} is not an observation of this store.` };
+    const { supersededBy } = before;
+    if (supersededBy === null) return { ok: false, reason: `${id} names no successor.` };
+    const missing = !stateOf(supersededBy);
+    if (!missing && !isOnLoop(id, supersededBy))
+      return {
+        ok: false,
+        reason: `${id} was replaced by ${supersededBy}, which exists. If ${supersededBy} is itself broken, repair that one.`,
+      };
+    if (one.choice === 'replace' && (one.successorId === id || !isCurrent.get(one.successorId)))
+      return {
+        ok: false,
+        reason: `${one.successorId} cannot replace ${id}: it is not a current observation of this store.`,
+      };
+    changes.push({
+      id,
+      before,
+      after: {
+        supersededBy: one.choice === 'replace' ? one.successorId : null,
+        invalidAt: one.choice === 'restore' ? null : (before.invalidAt ?? at),
+      },
+      ...(missing
+        ? { warning: `${supersededBy} is missing here. ${MISSING_SUCCESSOR_ADVICE}` }
+        : {}),
+    });
+  }
+  return { ok: true, changes };
 }
 
 /** Observation columns that decide whether a session summary holds content of its own. */
