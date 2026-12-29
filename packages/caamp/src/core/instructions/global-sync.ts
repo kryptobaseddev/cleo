@@ -24,10 +24,12 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import {
+  CAAMP_MARKER_END,
+  CAAMP_MARKER_START,
   CAAMP_SOURCE_STAMP_PATTERN_SOURCE,
   GLOBAL_INSTRUCTION_HUB_REFERENCE,
   type GlobalInstructionFileStatus,
@@ -46,8 +48,10 @@ import { resolveGlobalInstructionPath } from './injector.js';
 import {
   applyWrite,
   closeReceipt,
+  LeaveAloneError,
   openReceipt,
   type PlannedWrite,
+  readExact,
   readOrNull,
 } from './instruction-receipts.js';
 import {
@@ -103,8 +107,9 @@ export interface SyncGlobalInstructionsOptions extends GlobalInstructionOptions 
   userRequested?: boolean;
   /**
    * When the user agreed at setup that CLEO keeps its own blocks current
-   * (D11314): lets an install or `cleo upgrade` refresh them. A file whose
-   * owner has no CLEO block in it is then left alone. @defaultValue none
+   * (D11314): lets an install or `cleo upgrade` refresh them. It covers only
+   * what is there: no file is created, and a file or harness config without a
+   * CLEO block or entry is left alone. @defaultValue none
    */
   consentAt?: string;
   /**
@@ -118,6 +123,8 @@ export interface SyncGlobalInstructionsOptions extends GlobalInstructionOptions 
 /** One global instruction file and the form its harness takes. */
 interface GlobalTarget {
   path: string;
+  /** The file behind it, symlinks resolved. */
+  real: string;
   providers: string[];
   form: InstructionDeliveryForm;
   /** Reference resolved into an embedded block. */
@@ -133,16 +140,27 @@ function instructionConfigPath(provider: Provider): string | null {
   return existsSync(`${json}c`) ? `${json}c` : json;
 }
 
+/** The file behind a path, symlinks resolved, also when it does not exist yet. */
+async function realFile(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    const dir = dirname(path);
+    return join(await realpath(dir).catch(() => dir), basename(path));
+  }
+}
+
 /**
- * Group providers by their global instruction file. Providers that share a
- * file but take different forms get the embedded one, which each can read.
+ * Group providers by the real file behind their global instruction path.
+ * Providers that share a file but take different forms get the embedded one,
+ * which each can read.
  *
  * @returns One target per file, plus the providers with no global file.
  */
-function groupGlobalTargets(
+async function groupGlobalTargets(
   providers: Provider[],
   hubReference: string,
-): { targets: GlobalTarget[]; skipped: string[] } {
+): Promise<{ targets: GlobalTarget[]; skipped: string[] }> {
   const targets = new Map<string, GlobalTarget>();
   const skipped: string[] = [];
   for (const provider of providers) {
@@ -155,9 +173,10 @@ function groupGlobalTargets(
     let form = provider.instructionDelivery ?? 'embed';
     if (form === 'config-list' && configPath === null) form = 'embed';
     const reference = provider.readsGlobalHub ? `@${TEMPLATE_PATH}` : hubReference;
-    const known = targets.get(path);
+    const real = await realFile(path);
+    const known = targets.get(real);
     if (known === undefined) {
-      targets.set(path, { path, providers: [provider.id], form, reference, configPath });
+      targets.set(real, { path, real, providers: [provider.id], form, reference, configPath });
       continue;
     }
     known.providers.push(provider.id);
@@ -173,6 +192,8 @@ interface DeliverySources {
   deliveries: Map<string, InstructionDelivery>;
   /** Files a `config-list` harness must list. */
   listed: string[];
+  /** Real paths of every source: read, never written. */
+  files: Set<string>;
   /** Current text of every source, to tell delivered text from an owner's. */
   texts: string[];
 }
@@ -192,6 +213,7 @@ async function resolveSources(
     deliveries,
     // A hub that embeds the protocol itself is the only file to list.
     listed: [hubReference.slice(1), ...((hub?.sources.length ?? 0) > 1 ? [TEMPLATE_PATH] : [])],
+    files: new Set(await Promise.all([...paths].map(realFile))),
     texts: await Promise.all([...paths].map((path) => readFile(path, 'utf8'))),
   };
 }
@@ -235,7 +257,12 @@ function planBlock(before: string | null, body: string | null, texts: string[]):
 
   const movedOut: string[] = [];
   for (const block of blocks) {
-    const { foreign, doubt } = examineBlock(block.content, texts);
+    // Not block.content: that is trimmed, and moved text keeps its indentation.
+    const inner = healed
+      .slice(block.startIndex, block.endIndex)
+      .replace(CAAMP_MARKER_START, '')
+      .replace(CAAMP_MARKER_END, '');
+    const { foreign, doubt } = examineBlock(inner, texts);
     if (doubt !== null) return { after: before, action: 'needs-review', movedOut: [], doubt };
     movedOut.push(...foreign);
   }
@@ -295,10 +322,10 @@ function planConfig(before: string | null, listed: string[]): string | null {
 
 /** Read a file for planning; a torn read must not look like an empty file. */
 async function readTarget(path: string): Promise<{ path: string; text: string | null }> {
-  if (!existsSync(path)) return { path, text: null };
+  if (!existsSync(path)) return { path, text: await readExact(path) };
   // Write through a symlink (dotfiles, shared account homes), never over it.
   const real = await realpath(path);
-  const text = await readOrNull(real);
+  const text = await readExact(real);
   if (text === '') assertNotTornRead(real, text, (await stat(real)).size);
   return { path: real, text };
 }
@@ -316,13 +343,39 @@ async function planTarget(
   };
   const writes: PlannedWrite[] = [];
   const { path, text } = await readTarget(target.path);
-  if (options.userRequested !== true && text !== null && parseBlocks(text).length === 0) {
-    entry.reason = 'the file has no managed block; only a command you run adds one';
+  const isSource = sources.files.has(target.real);
+  if (isSource && target.form !== 'config-list') {
+    // Its block is what every other harness is written from: never touch it.
+    entry.reason = 'the file is a link to the CLEO hub itself';
+    if (target.form === 'embed') {
+      entry.action = 'needs-review';
+      entry.reason +=
+        ', which holds a reference this harness does not follow; give the harness a file of its own';
+    }
     return { entry, writes };
   }
+  const config =
+    target.form === 'config-list' && target.configPath !== null
+      ? await readTarget(target.configPath)
+      : null;
+  if (options.consentAt && options.userRequested !== true) {
+    // The consent covers what CLEO already put there, nothing new.
+    const listed = listedInstructions(config?.text ?? null) ?? [];
+    const present =
+      (text !== null && parseBlocks(text).length > 0) ||
+      listed.some((file) => sources.listed.includes(file));
+    if (!present) {
+      entry.reason = 'no CLEO block here; only a command you run adds one';
+      return { entry, writes };
+    }
+  }
   const stripped =
-    options.keepLegacyBlocks === true ? text : (text?.replace(LEGACY_CLEO_BLOCK, '') ?? null);
-  const block = planBlock(stripped, desiredBody(target, sources), sources.texts);
+    options.keepLegacyBlocks === true || isSource
+      ? text
+      : (text?.replace(LEGACY_CLEO_BLOCK, '') ?? null);
+  const block = isSource
+    ? { after: text, action: 'intact' as const, movedOut: [], doubt: null }
+    : planBlock(stripped, desiredBody(target, sources), sources.texts);
   entry.action = block.action;
   if (block.doubt !== null) {
     entry.reason = `${block.doubt}; move your text below the block, then run the command again`;
@@ -330,8 +383,7 @@ async function planTarget(
   }
   if (block.movedOut.length > 0) entry.movedOut = block.movedOut;
 
-  if (target.form === 'config-list' && target.configPath !== null) {
-    const config = await readTarget(target.configPath);
+  if (config !== null) {
     const after = planConfig(config.text, sources.listed);
     if (after === null) {
       entry.action = 'needs-review';
@@ -345,7 +397,10 @@ async function planTarget(
   }
   if (block.after !== text) {
     if (entry.action === 'intact') entry.action = 'updated';
-    writes.push({ path, before: text, after: block.after, movedOut: block.movedOut });
+    // Removing the file behind a link would leave the owner's link dangling.
+    const linked = (await lstat(target.path).catch(() => null))?.isSymbolicLink() === true;
+    const after = block.after ?? (linked ? '' : null);
+    if (after !== text) writes.push({ path, before: text, after, movedOut: block.movedOut });
   }
   return { entry, writes };
 }
@@ -363,9 +418,11 @@ async function planTarget(
  *    before a byte is written: a partial delivery must never replace a usable one.
  * 2. Plans every file in the form its harness can read: one `@` link, entries
  *    in the harness config, or an embedded, stamped copy.
- * 3. Text inside a block that is not CLEO's moves below it unchanged; when that
+ * 3. Never writes the hub or another source, also when a harness file is a link
+ *    to it, nor a file that is not UTF-8 or a link whose target is missing.
+ * 4. Text inside a block that is not CLEO's moves below it unchanged; when that
  *    cannot be decided the file is `needs-review` and stays as it is.
- * 4. Stores the backups and the receipt, then writes. Text outside the block is
+ * 5. Stores the backups and the receipt, then writes. Text outside the block is
  *    kept byte for byte. {@link undoGlobalInstructions} takes the run back.
  *
  * Providers without an absolute global path are skipped and reported (T12379).
@@ -386,7 +443,7 @@ export async function syncGlobalInstructions(
   options: SyncGlobalInstructionsOptions = {},
 ): Promise<GlobalInstructionSyncResult> {
   const hubReference = options.hubReference ?? GLOBAL_INSTRUCTION_HUB_REFERENCE;
-  const { targets, skipped } = groupGlobalTargets(
+  const { targets, skipped } = await groupGlobalTargets(
     options.providers ?? getInstalledProviders(),
     hubReference,
   );
@@ -426,7 +483,13 @@ export async function syncGlobalInstructions(
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       const { path, providers } = target;
-      planned.push({ entry: { path, providers, action: 'failed', error }, writes: [] });
+      planned.push({
+        entry:
+          err instanceof LeaveAloneError
+            ? { path, providers, action: 'needs-review', reason: error }
+            : { path, providers, action: 'failed', error },
+        writes: [],
+      });
     }
   }
   result.files = planned.map(({ entry }) => entry);
@@ -498,6 +561,8 @@ async function unembeddedFormState(
   sources: DeliverySources,
 ): Promise<GlobalInstructionFileStatus['state'] | null> {
   if (target.form === 'embed') return null;
+  const isSource = sources.files.has(target.real);
+  if (isSource && target.form === 'link') return 'current';
   const blocks = content === null ? [] : parseBlocks(content);
   if (target.form === 'link') {
     if (blocks.length === 0) return content === null ? 'absent' : 'no-block';
@@ -505,7 +570,7 @@ async function unembeddedFormState(
       ? 'current'
       : 'stale';
   }
-  if (blocks.length > 0) return 'stale';
+  if (blocks.length > 0 && !isSource) return 'stale';
   const config = target.configPath === null ? null : await readOrNull(target.configPath);
   const listed = listedInstructions(config) ?? [];
   if (sources.listed.every((path) => listed.includes(path))) return 'current';
@@ -547,7 +612,7 @@ export async function checkGlobalInstructionStaleness(
   options: GlobalInstructionOptions = {},
 ): Promise<GlobalInstructionStalenessReport> {
   const hubReference = options.hubReference ?? GLOBAL_INSTRUCTION_HUB_REFERENCE;
-  const { targets } = groupGlobalTargets(
+  const { targets } = await groupGlobalTargets(
     options.providers ?? getInstalledProviders(),
     hubReference,
   );

@@ -181,7 +181,8 @@ export function createHarnessSection(): WizardSectionRunner {
       if (options.nonInteractive !== true && readInstructionConsent() === null) {
         const keep = await io.confirm(
           'May CLEO keep its own marked block in your global instruction files (CLAUDE.md, AGENTS.md, ...) ' +
-            'current after each update? It backs up each file and never touches your own text.',
+            'current after each update? For OpenCode it moves the block to the "instructions" list of ' +
+            'its config. It backs up each file, creates none and never touches your own text.',
           false,
         );
         if (keep) {

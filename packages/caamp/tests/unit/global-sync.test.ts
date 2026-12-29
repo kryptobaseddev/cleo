@@ -307,11 +307,12 @@ describe('refresh of an old embedded copy (T16507)', () => {
   it('writes a receipt with backups; undo restores, and keeps a file changed since', async () => {
     const claude = await seedOld();
     const before = await readFile(claude, 'utf8');
+    const codex = join(home, '.codex', 'AGENTS.md');
+    await writeFile(codex, `${link}\n`);
     const result = await syncGlobalInstructions({
       providers: providers('claude-code', 'codex'),
       consentAt: CONSENT,
     });
-    const codex = join(home, '.codex', 'AGENTS.md');
     const receipt = JSON.parse(
       await readFile(
         join(home, 'cleo-home', 'audit', 'global-instructions', result.receiptId ?? '', 'receipt.json'),
@@ -371,5 +372,132 @@ describe('refresh of an old embedded copy (T16507)', () => {
     const content = await readFile(join(home, '.kimi-code', 'AGENTS.md'), 'utf8');
     expect(content).toContain('Version: 2.75.0');
     expect(content).not.toContain('# Owner rule');
+  });
+
+  it('never writes the hub when a harness file is a link to it', async () => {
+    await installHub('2.75.0', NEW_RULE);
+    const hub = join(home, '.agents', 'AGENTS.md');
+    const before = await readFile(hub, 'utf8');
+    await symlink(hub, join(home, '.claude', 'CLAUDE.md'));
+    await symlink(hub, join(home, '.codex', 'AGENTS.md'));
+
+    const claude = await syncGlobalInstructions({
+      providers: providers('claude-code'),
+      consentAt: CONSENT,
+    });
+    expect(claude.files[0]?.action).toBe('intact');
+    const state = await checkGlobalInstructionStaleness({ providers: providers('claude-code') });
+    expect(state.needsSync).toEqual([]);
+
+    // Codex does not follow the hub's reference, so it must be named, not written.
+    const codex = await syncGlobalInstructions({
+      providers: providers('claude-code', 'codex'),
+      userRequested: true,
+    });
+    expect(codex.files.map((file) => file.action)).toEqual(['needs-review']);
+    expect(await readFile(hub, 'utf8')).toBe(before);
+  });
+
+  it('gives harnesses that share one real file the form each can read, once', async () => {
+    const claude = await seedOld();
+    const agents = join(home, '.config', 'opencode', 'AGENTS.md');
+    await mkdir(join(home, '.config', 'opencode'), { recursive: true });
+    await symlink(claude, join(home, '.codex', 'AGENTS.md'));
+    await symlink(claude, agents);
+    const targets = providers('claude-code', 'codex', 'opencode');
+
+    const result = await syncGlobalInstructions({ providers: targets, userRequested: true });
+    expect(result.files.map((file) => [file.action, file.providers])).toEqual([
+      ['updated', ['claude-code', 'codex', 'opencode']],
+    ]);
+    const content = await readFile(claude, 'utf8');
+    expect(content).toContain('Version: 2.75.0');
+    expect(content.endsWith('# Mine, below\n')).toBe(true);
+    const again = await syncGlobalInstructions({ providers: targets, userRequested: true });
+    expect(again.files.map((file) => file.action)).toEqual(['intact']);
+    expect(await readFile(claude, 'utf8')).toBe(content);
+  });
+
+  it("keeps the owner's own references, however similar to CLEO's", async () => {
+    const refs = '@~/work/team/AGENTS.md\n@~/work/CLEO-INJECTION.md\n@AGENTS.md';
+    const section = '# Team rules\n\n@~/work/other/AGENTS.md\n- Ask Sam first.';
+    const claude = await seedOld((block) =>
+      block.replace('<!-- CAAMP:END -->', `\n${section}\n<!-- CAAMP:END -->`)
+        .replace('<!-- CAAMP:START -->', `<!-- CAAMP:START -->\n${refs}\n`),
+    );
+    const result = await syncGlobalInstructions({
+      providers: providers('claude-code'),
+      consentAt: CONSENT,
+    });
+    expect(result.files[0]?.movedOut).toEqual([refs, section]);
+    expect(await readFile(claude, 'utf8')).toBe(
+      `# Mine, above\n\n${link}\n\n${refs}\n\n${section}\n\n# Mine, below\n`,
+    );
+  });
+
+  it('keeps a rule that is only the beginning of a longer one in the hub', async () => {
+    const claude = await seedOld((block) =>
+      block.replace('<!-- CAAMP:START -->', '<!-- CAAMP:START -->\n  - Agents decide\n'),
+    );
+    await installHub('2.75.0', '# Owner rule\n\n  - Agents decide routine choices.');
+    const result = await syncGlobalInstructions({
+      providers: providers('claude-code'),
+      consentAt: CONSENT,
+    });
+    expect(result.files[0]?.movedOut).toEqual(['  - Agents decide']);
+    expect(await readFile(claude, 'utf8')).toContain('\n  - Agents decide\n');
+  });
+
+  it('leaves a file that is not UTF-8 alone and names it; a byte order mark survives', async () => {
+    const claude = await seedOld();
+    const text = await readFile(claude, 'utf8');
+    const latin1 = Buffer.from(text.replace('# Mine, above', '# Caf\u00e9'), 'latin1');
+    const utf16 = Buffer.from(`\ufeff${text}`, 'utf16le');
+    for (const bytes of [latin1, utf16]) {
+      await writeFile(claude, bytes);
+      const result = await syncGlobalInstructions({
+        providers: providers('claude-code'),
+        userRequested: true,
+      });
+      expect(result.files[0]).toMatchObject({ path: claude, action: 'needs-review' });
+      expect(result.files[0]?.reason).toContain('not a UTF-8 text file');
+      expect((await readFile(claude)).equals(bytes)).toBe(true);
+    }
+
+    const marked = Buffer.from(`\ufeff${text}`, 'utf8');
+    await writeFile(claude, marked);
+    await syncGlobalInstructions({ providers: providers('claude-code'), userRequested: true });
+    expect((await readFile(claude)).subarray(0, 3).equals(marked.subarray(0, 3))).toBe(true);
+    await undoGlobalInstructions('last');
+    expect((await readFile(claude)).equals(marked)).toBe(true);
+  });
+
+  it('leaves a link alone whose target is missing right now', async () => {
+    await installHub('2.75.0', NEW_RULE);
+    const claude = join(home, '.claude', 'CLAUDE.md');
+    await symlink(join(home, 'unmounted', 'claude.md'), claude);
+    const result = await syncGlobalInstructions({
+      providers: providers('claude-code'),
+      userRequested: true,
+    });
+    expect(result.files[0]?.action).toBe('needs-review');
+    expect(result.files[0]?.reason).toContain('target is missing');
+    expect((await lstat(claude)).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(home, 'unmounted'))).toBe(false);
+  });
+
+  it('under a consent creates no file and no config entry', async () => {
+    await installHub('2.75.0', NEW_RULE);
+    const config = join(home, '.config', 'opencode', 'opencode.json');
+    await mkdir(join(home, '.config', 'opencode'), { recursive: true });
+    await writeFile(config, '{}\n');
+    const result = await syncGlobalInstructions({
+      providers: providers('claude-code', 'codex', 'kimi', 'opencode'),
+      consentAt: CONSENT,
+    });
+    expect(result.files.every((file) => file.action === 'intact')).toBe(true);
+    expect(result.receiptId).toBeUndefined();
+    expect(existsSync(join(home, '.codex', 'AGENTS.md'))).toBe(false);
+    expect(await readFile(config, 'utf8')).toBe('{}\n');
   });
 });

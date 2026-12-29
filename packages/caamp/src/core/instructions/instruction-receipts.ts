@@ -11,9 +11,9 @@
  * @task T16507
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type {
   GlobalInstructionReceipt,
@@ -53,6 +53,43 @@ async function saveReceipt(receipt: GlobalInstructionReceipt): Promise<void> {
 /** The file's text, or null when it does not exist. */
 export async function readOrNull(path: string): Promise<string | null> {
   return existsSync(path) ? readFile(path, 'utf8') : null;
+}
+
+/** A file CLEO must not write; the message says why, for the user. */
+export class LeaveAloneError extends Error {
+  override name = 'LeaveAloneError';
+}
+
+/**
+ * The file's exact text for a rewrite, or null when nothing is there.
+ *
+ * @throws {@link LeaveAloneError} When writing would lose something: bytes that
+ *   are not UTF-8 text, or a link whose target is missing right now.
+ */
+export async function readExact(path: string): Promise<string | null> {
+  if (!existsSync(path)) {
+    const link = await lstat(path).catch(() => null);
+    if (link === null) return null;
+    throw new LeaveAloneError('a link whose target is missing right now; left alone');
+  }
+  try {
+    // ignoreBOM keeps a byte order mark in the text, so it is written back.
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      await readFile(path),
+    );
+    if (!text.includes('\0')) return text;
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+  }
+  throw new LeaveAloneError('not a UTF-8 text file; left alone');
+}
+
+/** sha256 of the bytes on disk, or null when there is no file. */
+async function digestOnDisk(path: string): Promise<string | null> {
+  if (!existsSync(path)) return null;
+  return createHash('sha256')
+    .update(await readFile(path))
+    .digest('hex');
 }
 
 /** Replace, create or remove a file, keeping the mode of an existing one. */
@@ -112,7 +149,7 @@ export async function closeReceipt(receipt: GlobalInstructionReceipt): Promise<v
  */
 export async function applyWrite(write: PlannedWrite): Promise<void> {
   await withFileLock(write.path, async () => {
-    if ((await readOrNull(write.path)) !== write.before) {
+    if ((await readExact(write.path)) !== write.before) {
       throw new Error('the file changed while it was being refreshed; run the command again');
     }
     await put(write.path, write.after);
@@ -148,15 +185,21 @@ export async function undoGlobalInstructions(
     await readFile(join(root, chosen, 'receipt.json'), 'utf8'),
   ) as GlobalInstructionReceipt;
 
+  // Every backup is checked before the first file changes.
+  const backups = new Map<string, string | null>();
+  for (const file of receipt.files) {
+    const backup = file.backup === null ? null : await readExact(file.backup);
+    if (file.backup !== null && (backup === null || sha256(backup) !== file.beforeSha256)) {
+      throw new Error(`the backup ${file.backup} does not match its receipt; nothing restored`);
+    }
+    backups.set(file.path, backup);
+  }
+
   const files: GlobalInstructionUndoFile[] = [];
   for (const file of [...receipt.files].reverse()) {
-    const backup = file.backup === null ? null : await readFile(file.backup, 'utf8');
-    if (backup !== null && sha256(backup) !== file.beforeSha256) {
-      throw new Error(`the backup ${file.backup} does not match its receipt`);
-    }
+    const backup = backups.get(file.path) ?? null;
     const action = await withFileLock(file.path, async () => {
-      const current = await readOrNull(file.path);
-      const digest = current === null ? null : sha256(current);
+      const digest = await digestOnDisk(file.path);
       if (digest === file.beforeSha256) return 'intact' as const;
       if (digest !== file.afterSha256) return 'kept' as const;
       await put(file.path, backup);

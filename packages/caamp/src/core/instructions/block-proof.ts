@@ -14,17 +14,32 @@
  */
 
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   CAAMP_BODY_STAMP_PATTERN_SOURCE,
   CAAMP_MARKER_END,
   CAAMP_MARKER_START,
   CAAMP_SOURCE_STAMP_PATTERN_SOURCE,
 } from '@cleocode/contracts/caamp-markers';
+import { getCleoHome } from '@cleocode/paths';
 import { generateInjectionContent } from './templates.js';
 
-/** References CLEO itself has written into a block, whatever directory they point at. */
-const OWN_REFERENCE =
-  /^@(?:\S*\/)?(?:CLEO-INJECTION\.md|\.agents\/AGENTS\.md|\.cleo\/(?:memory-bridge\.md|project-context\.json)|AGENTS\.md)$/;
+/**
+ * Whether a line is a reference CLEO itself wrote: exactly the hub or the
+ * installed template. Any other `@path`, however similar, is the owner's.
+ */
+function isOwnReference(line: string): boolean {
+  if (!line.startsWith('@')) return false;
+  const home = homedir();
+  const path = line.startsWith('@~/') ? join(home, line.slice(3)) : line.slice(1);
+  return [
+    join(home, '.agents', 'AGENTS.md'),
+    ...[join(home, '.cleo'), join(home, '.local', 'share', 'cleo'), getCleoHome()].map((dir) =>
+      join(dir, 'templates', 'CLEO-INJECTION.md'),
+    ),
+  ].includes(path);
+}
 
 /** The reference line the hub carries for the protocol template. */
 const HUB_TEMPLATE_LINES = [
@@ -92,7 +107,19 @@ function sections(text: string): string[] {
     if (!fence && /^#{1,6} /.test(line)) out.push([]);
     out[out.length - 1]?.push(line);
   }
-  return out.map((lines) => lines.join('\n').trim()).filter((section) => section !== '');
+  // Blank lines go; the indentation of the first line and trailing spaces stay.
+  return out
+    .map((lines) => {
+      const from = lines.findIndex((line) => line.trim() !== '');
+      const to = lines.findLastIndex((line) => line.trim() !== '');
+      return from === -1 ? '' : lines.slice(from, to + 1).join('\n');
+    })
+    .filter((section) => section !== '');
+}
+
+/** Whether a source holds this text as whole lines; a longer line is another rule. */
+function holdsLines(source: string, text: string): boolean {
+  return `\n${source}\n`.includes(`\n${text}\n`);
 }
 
 /**
@@ -147,15 +174,21 @@ export function examineBlock(content: string, currentSources: string[]): BlockOw
     if (sha256(body) === stamp[1]) return { foreign: [], doubt: null };
   }
 
-  const { rest, brokenLeaf } = dropProvenSources(body);
+  const bodyStamp = new RegExp(CAAMP_BODY_STAMP_PATTERN_SOURCE);
+  const { rest, brokenLeaf } = dropProvenSources(
+    content
+      .split('\n')
+      .filter((line) => !bodyStamp.test(line))
+      .join('\n'),
+  );
   const unproven = sections(
     rest
       .split('\n')
-      .filter((line) => !OWN_REFERENCE.test(line.trim()))
+      .filter((line) => !isOwnReference(line.trim()))
       .join('\n')
       .replace(generateInjectionContent(), ''),
     // Text the new form delivers anyway is not lost.
-  ).filter((section) => !currentSources.some((source) => source.includes(section)));
+  ).filter((section) => !currentSources.some((source) => holdsLines(source, section)));
   if (unproven.length === 0) return { foreign: [], doubt: null };
 
   if (brokenLeaf) {

@@ -65,8 +65,8 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       type: 'string',
       description:
         'on: every install and cleo upgrade refreshes the block CLEO owns in your global ' +
-        'instruction files, with a backup and a receipt; text outside the block is never ' +
-        'touched. off: stop that',
+        'instruction files (for OpenCode its entries in the config list), with a backup and a ' +
+        'receipt; it creates no file and never touches text outside the block. off: stop that',
     },
     json: { type: 'boolean', description: 'Output as JSON' },
     human: { type: 'boolean', description: 'Force human-readable output' },
@@ -91,10 +91,20 @@ export const doctorGlobalDeliveryCommand = defineCommand({
     if (typeof args.undo === 'string') {
       try {
         const { undoGlobalInstructions } = await import('@cleocode/caamp');
-        cliOutput(await undoGlobalInstructions(args.undo), {
-          command: 'doctor',
-          operation: 'doctor.global-delivery.run',
-        });
+        const undone = await undoGlobalInstructions(args.undo);
+        const keepCurrentSince = readInstructionConsent();
+        const note =
+          keepCurrentSince === null
+            ? {}
+            : {
+                note:
+                  'The next install refreshes these files again. To stop that: ' +
+                  'cleo doctor global-delivery --keep-current off',
+              };
+        cliOutput(
+          { ...undone, keepCurrentSince, ...note },
+          { command: 'doctor', operation: 'doctor.global-delivery.run' },
+        );
       } catch (err) {
         cliError(
           err instanceof Error ? err.message : String(err),
