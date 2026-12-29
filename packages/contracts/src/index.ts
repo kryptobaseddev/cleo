@@ -1348,6 +1348,14 @@ export type {
   SearchBrainCompactParams,
   SearchBrainCompactResult,
 } from './memory/search.js';
+// === AKB memory pilot: where each table lives (T16114) ===
+export type {
+  MemoryDateForm,
+  MemoryRebuild,
+  MemoryRowsThatStay,
+  MemoryTableHome,
+  MemoryTablePlan,
+} from './memory/table-plan.js';
 export type {
   BrainAnchor,
   TimelineBrainParams,

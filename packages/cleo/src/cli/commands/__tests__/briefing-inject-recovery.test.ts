@@ -9,6 +9,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readInjectionSection } from '@cleocode/core/injection';
+import { drainWarnings } from '@cleocode/core/output';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -34,6 +36,7 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
     root = mkdtempSync(join(tmpdir(), 'cleo-briefing-inject-'));
     mkdirSync(join(root, '.cleo'), { recursive: true });
     vi.stubEnv('CLEO_ROOT', root);
+    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
   });
 
   afterEach(() => {
@@ -46,6 +49,7 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
       rawArgs: ['inject', '--section', 'lastSession', '--scope', 'global'],
     });
     expect(outputs).toHaveLength(1);
+    expect(outputs[0]).not.toHaveProperty('reference');
     expect(outputs[0]).toMatchObject({
       section: 'lastSession',
       truncated: false,
@@ -59,6 +63,7 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
       rawArgs: ['inject', '--section', 'projectHandoff', '--full'],
     });
     expect(outputs).toHaveLength(1);
+    expect(outputs[0]).not.toHaveProperty('reference');
     expect(outputs[0]).toMatchObject({
       section: 'projectHandoff',
       content: null,
@@ -77,6 +82,33 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
     await runCommand(briefingCommand, { rawArgs: ['inject', '--section', 'house-rules'] });
     expect(outputs).toEqual([
       { section: 'house-rules', source: reference, content: 'project body' },
+    ]);
+  });
+
+  it('keeps the canonical adapter content and reports the actual reference route', async () => {
+    const section = 'task-creation';
+    vi.stubEnv('CLEO_AKB_REFERENCE', '0');
+    const { source, content } = readInjectionSection(section);
+    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
+    const { reference } = readInjectionSection(section);
+    expect(reference).toBeDefined();
+    drainWarnings();
+    await runCommand(briefingCommand, {
+      rawArgs: ['inject', '--section', section, '--format', 'adapter:compact-json'],
+    });
+    const warnings = drainWarnings();
+    if (reference?.via === 'canonical') {
+      expect(warnings).toContainEqual(
+        expect.objectContaining({
+          code: 'W_AKB_REFERENCE_FALLBACK',
+          context: { reason: reference.reason },
+        }),
+      );
+    } else {
+      expect(warnings).toBeUndefined();
+    }
+    expect(outputs).toEqual([
+      { section, source, content: JSON.stringify({ section, content }), reference },
     ]);
   });
 });
