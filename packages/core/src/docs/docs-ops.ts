@@ -308,6 +308,8 @@ export interface DocsProjectSearchHit {
   readonly score: number;
   /** Best-effort plaintext snippet centred on the first query-term match. */
   readonly snippet: string;
+  /** The slug of the current doc, when this hit is an earlier version of it (T16616). */
+  readonly revisionOf?: string;
 }
 
 /**
@@ -389,8 +391,9 @@ interface ProjectSearchOptions {
 }
 
 /**
- * Rank the exact current slug first, then literal whole-word matches in published
- * text, then similar documents using `llmtxt/similarity.rankBySimilarity`.
+ * Rank the exact current slug or title first, then literal whole-word matches in published
+ * text, then similar documents using `llmtxt/similarity.rankBySimilarity`. Earlier versions
+ * and retired docs come after every current one (T16616).
  *
  * Unlike {@link searchDocs}, which is scoped to a single owner and ranks by
  * blob name only, this function builds the full set of project docs (via
@@ -488,7 +491,14 @@ async function searchProjectText(
   const limit = opts.limit ?? 10;
   const store = createAttachmentStore();
   const { namedTextDoc, countOwnedDocs } = await import('./lineage.js');
-  const named = await namedTextDoc(root, query, snapshot);
+  const { foldDocName, isOlderDoc, olderRevisions } = await import('./older-revisions.js');
+  const { markdownTitle } = await import('./duplicate-check.js');
+  const wanted = foldDocName(query);
+  // The words of a slug name its doc as well as the slug does.
+  const names = [query.trim(), wanted.replaceAll(' ', '-')];
+  const named =
+    (await namedTextDoc(root, names[0] ?? '', snapshot)) ??
+    (await namedTextDoc(root, names[1] ?? '', snapshot));
   const loadRows = () =>
     store.listAllInProject(root, { type: opts.type, ownerId: opts.ownerId }, snapshot);
   const scopedRows = snapshot || opts.ownerId !== undefined ? await loadRows() : undefined;
@@ -538,6 +548,8 @@ async function searchProjectText(
   type Candidate = {
     row: (typeof deduped)[number];
     content: string;
+    revisionOf?: string;
+    older: boolean;
   };
   const candidates: Candidate[] = [];
   // Literal words and phrases can fall below the similarity cutoff in long bodies.
@@ -550,8 +562,12 @@ async function searchProjectText(
   const { readVerifiedBlobBytes } = await import('../store/blob-keep.js');
   const peerDir = snapshot ? resolveCleoDir(root) : undefined;
   const literal = new Set<number>();
+  const titled = new Set<number>();
+  const { getDb } = await import('../store/sqlite.js');
+  const revisions = await olderRevisions(snapshot ?? (await getDb(root)));
   for (const row of deduped) {
-    if (row.metadata.id === named?.ref.ownRow.id || (named && row.slug === query.trim())) continue;
+    if (row.metadata.id === named?.ref.ownRow.id) continue;
+    if (named && row.slug !== null && names.includes(row.slug)) continue;
     const mime =
       row.metadata.attachment.kind === 'blob'
         ? row.metadata.attachment.mime
@@ -565,11 +581,15 @@ async function searchProjectText(
         : (await store.get(row.metadata.sha256, root))?.bytes;
       if (!bytes) continue;
       const text = bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC);
-      if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text)) {
-        literal.add(candidates.length);
-      }
-      candidates.push({ row, content: text });
-      if (literal.size + exact.length >= limit) break;
+      const revisionOf = revisions.get(row.metadata.id);
+      const older = isOlderDoc({ lifecycleStatus: row.lifecycleStatus, revisionOf });
+      const exactTitle =
+        !older && wanted !== '' && foldDocName(markdownTitle(text) ?? '') === wanted;
+      // Enough literal matches: only a doc with this very title can still outrank them.
+      if (!exactTitle && literal.size + titled.size + exact.length >= limit) continue;
+      if (exactTitle) titled.add(candidates.length);
+      else if (word && row.slug && !older && word.test(text)) literal.add(candidates.length);
+      candidates.push({ row, content: text, revisionOf, older });
     } catch {
       // Skip unreadable blobs — they should not crash the whole search.
     }
@@ -586,13 +606,19 @@ async function searchProjectText(
   // Preserve the viewer's similarity scores within each priority group.
   const ranked: SimilarityRankResult[] = [];
   const remainder: SimilarityRankResult[] = [];
+  const older: SimilarityRankResult[] = [];
   for (const hit of similar) {
+    if (titled.has(hit.index)) continue;
     if (literal.delete(hit.index)) ranked.push(hit);
-    else if (remainder.length < limit) remainder.push(hit);
+    else {
+      const group = candidates[hit.index]?.older ? older : remainder;
+      if (group.length < limit) group.push(hit);
+    }
   }
   for (const index of literal) ranked.push({ index, score: 0 });
 
-  const ordered = ranked.concat(remainder);
+  const byTitle = [...titled].map((index): SimilarityRankResult => ({ index, score: 1 }));
+  const ordered = [...byTitle, ...ranked, ...remainder, ...older];
   const hits: DocsProjectSearchHit[] = ordered.slice(0, limit).map((r) => {
     const c = candidates[r.index];
     return {
@@ -604,6 +630,7 @@ async function searchProjectText(
       name: c.row.slug ?? c.row.metadata.id,
       score: r.score,
       snippet: buildSnippet(c.content, query),
+      ...(c.revisionOf !== undefined ? { revisionOf: c.revisionOf } : {}),
     };
   });
 

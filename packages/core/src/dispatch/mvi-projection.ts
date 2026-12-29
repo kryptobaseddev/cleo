@@ -156,6 +156,8 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'kind',
     'relationCounts',
     'notePage',
+    // T16616: the plan a task search found on the task.
+    'plan',
   ]),
   epic: new Set(['id', 'title', 'status', 'priority', 'parentId', 'type', 'kind', 'childRollup']),
   saga: new Set(['id', 'title', 'status', 'priority', 'type', 'label', 'childRollup']),
@@ -170,6 +172,12 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'createdAt',
     'refCount',
     'description',
+    // T16616: what a list row is called, who owns it and whether it is current.
+    'title',
+    'ownerId',
+    'status',
+    'older',
+    'revisionOf',
     // T13684: the base an edit must declare (docs.update baseVersionUid).
     'headVersionUid',
   ]),

@@ -940,7 +940,8 @@ describe('projectMvi', () => {
     expect(out['type']).toBe('changeset');
     // T13684: the base an edit must declare survives the default projection.
     expect(out['headVersionUid']).toBe('ver_head');
-    expect(out['ownerId']).toBeUndefined();
+    // T16616: a list row says whose doc it is.
+    expect(out['ownerId']).toBe('T9922');
     expect(out['ownerType']).toBeUndefined();
     expect(out['labels']).toBeUndefined();
   });
