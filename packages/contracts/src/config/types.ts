@@ -11,6 +11,7 @@
 
 import type { HeavyCommandHookMode } from '../heavy-command-hook.js';
 import type { LeanConfig } from '../lean.js';
+import type { MemoryBackendName } from '../memory/backend.js';
 import type { ModelTransport } from '../operations/llm.js';
 import type { OrchestrateOrcaConfig } from '../orca-execution.js';
 import type { ProjectWorkerPolicy } from './worker-policy.js';
@@ -427,6 +428,13 @@ export interface BrainConfig {
    * @defaultValue { maxPerRun: 500 }
    */
   sweeper?: BrainSweeperConfig;
+  /**
+   * Second memory backend for the AKB pilot (T16115). Read it with core's
+   * `readMemoryBackendSetting`, which checks the value.
+   *
+   * @defaultValue 'sqlite'
+   */
+  backend?: MemoryBackendName;
 }
 
 /**

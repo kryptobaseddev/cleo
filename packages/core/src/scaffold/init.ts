@@ -1,6 +1,7 @@
 /**
  * Low-level scaffolding primitives: file-existence checks, CLEO block
- * stripping, .gitignore cleanup, and git-identity helpers.
+ * stripping, protocol section parsing, .gitignore cleanup, and git-identity
+ * helpers.
  */
 
 import { execFile } from 'node:child_process';
@@ -87,4 +88,50 @@ export async function hasGitIdentity(
   } catch {
     return false;
   }
+}
+
+/**
+ * File name of the on-demand protocol reference shipped beside
+ * `CLEO-INJECTION.md` in the package `templates/` directory.
+ *
+ * `CLEO-INJECTION.md` is the always-loaded core that every session and
+ * tier-1 spawn prompt carries. Reference sections (task creation, sagas,
+ * nexus, orchestration, docs, evidence detail, …) live in this file, which is
+ * never `@`-referenced — agents print one section on demand with
+ * `cleo briefing inject --section <name>`, and tier-2 spawn prompts embed it.
+ *
+ * @task T12580
+ */
+export const CLEO_REFERENCE_TEMPLATE = 'CLEO-REFERENCE.md';
+
+/**
+ * Extract a named section delimited by
+ * `<!-- CLEO-INJECTION:section=NAME -->` … `<!-- /CLEO-INJECTION:section=NAME -->`.
+ *
+ * @param content - Template text (core or reference).
+ * @param sectionName - Section anchor name.
+ * @returns The trimmed content between the anchors, or null when absent.
+ */
+export function extractInjectionSection(content: string, sectionName: string): string | null {
+  const openTag = `<!-- CLEO-INJECTION:section=${sectionName} -->`;
+  const closeTag = `<!-- /CLEO-INJECTION:section=${sectionName} -->`;
+  const start = content.indexOf(openTag);
+  if (start === -1) return null;
+  const contentStart = start + openTag.length;
+  const end = content.indexOf(closeTag, contentStart);
+  if (end === -1) return null;
+  return content.slice(contentStart, end).trim();
+}
+
+/**
+ * List every section anchor name declared in a template, in document order.
+ *
+ * @param content - Template text (core or reference).
+ * @returns Section names; duplicates are dropped.
+ */
+export function listInjectionSections(content: string): string[] {
+  const names = [...content.matchAll(/<!-- CLEO-INJECTION:section=([a-z0-9-]+) -->/g)].map(
+    (m) => m[1] as string,
+  );
+  return [...new Set(names)];
 }

@@ -22,7 +22,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { AcRow, TableScope } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
-import { acItemToText, buildAcRowId, evidenceBoundSourceKey } from '../../tasks/ac-identity.js';
+import {
+  acItemToText,
+  buildAcRowId,
+  evidenceBoundSourceKey,
+  staleIdHolder,
+} from '../../tasks/ac-identity.js';
 import { acceptanceOfRows, childOfText, storedAcceptance } from '../converters.js';
 import {
   type DisplayIdAliasReason,
@@ -958,8 +963,19 @@ export function foreignKeyHolder(
   const live = db
     .prepare(`SELECT ${q(UID_COLUMN)} AS uid FROM main.${q(op.t)} WHERE ${q(col)} = ?`)
     .get(key) as { uid: string | null } | undefined;
-  const uid = live?.uid ?? claims?.get(keyClaim(op.t, key)) ?? null;
+  const holder = live?.uid && givesUpId(db, op, key) ? undefined : live?.uid;
+  const uid = holder ?? claims?.get(keyClaim(op.t, key)) ?? null;
   return uid === op.u ? null : uid;
+}
+
+/** Whether the criterion that holds `key` gives it up to the one `op` inserts (T16294). */
+function givesUpId(db: DatabaseSync, op: LedgerOp, key: string): boolean {
+  if (op.t !== CRITERIA || op.o !== 'I' || typeof op.a?.task_id !== 'string') return false;
+  const { task_id: owner, kind, text, source_key: source } = op.a;
+  const task = db.prepare('SELECT id FROM main.tasks_tasks WHERE uid = ?').get(owner) as
+    | { id: string }
+    | undefined;
+  return staleIdHolder(db, op.u, key, { task: task?.id, kind, text, source }) !== null;
 }
 
 /** Map key of a claim on `key` in `table`. */
