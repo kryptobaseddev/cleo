@@ -2,8 +2,8 @@
  * Save the present state of any agent in one step, and read it back (T16577).
  *
  * A save is one append-only row of `tasks_saved_records`. The next save of the same agent and
- * source names the row it replaces, so the history stays. The table is local only until readable
- * sync is released. Nothing here needs a session or refuses a text for its form.
+ * source names the row it replaces, so the history stays and two devices merge as a union.
+ * Nothing here needs a session or refuses a text for its form.
  *
  * @task T16577
  * @epic T16576
@@ -13,7 +13,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute } from 'node:path';
 import type {
+  ResumeSavedStates,
   SavedState,
+  SavedStateLine,
   SavedStateLinks,
   SavedStateOrigin,
   SavedStatePart,
@@ -22,18 +24,25 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
-import { containsSecret, redactJsonText } from '@cleocode/utils';
+import { containsSecret, redactWrittenText } from '@cleocode/utils';
 import { and, desc, eq, inArray, isNotNull, like, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
-import { getProjectDisplayName, getProjectRoot } from '../project-scope.js';
+import {
+  computeStableProjectHash,
+  getProjectDisplayName,
+  getProjectRoot,
+  projectRootAbove,
+} from '../project-scope.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { bindTasksDomain, getDb } from '../store/sqlite.js';
 import * as schema from '../store/tasks-schema.js';
 
 /** Kind of a record saved with `cleo save` or caught by a hook. */
 export const SAVED_STATE_KIND = 'state';
+/** Kind of a plan or memory file a harness keeps itself. It is a copy, never an agent's state. */
+export const MIRRORED_FILE_KIND = 'harness';
 /** Source of a state saved with the command. */
 export const SAVE_COMMAND_SOURCE = 'save';
 /** Name of an agent that could not be told. Its saves never replace each other. */
@@ -76,7 +85,7 @@ export function savedStateLinks(text: string): SavedStateLinks {
 }
 
 function toState(row: Row, current: boolean): SavedState {
-  const { linksJson, partsJson, originJson, supersedes, ...rest } = row;
+  const { linksJson, partsJson, originJson, supersedes, uid: _uid, ...rest } = row;
   return {
     ...rest,
     links: JSON.parse(linksJson),
@@ -92,23 +101,22 @@ const replacedIds = (db: Pick<Db, 'select'>) =>
   db.select({ id: saved.supersedes }).from(saved).where(isNotNull(saved.supersedes));
 
 /**
- * Saved states of a project, newest first.
+ * Saved records of a project, of every kind, newest first.
  *
  * @param project - Any directory of the project.
  * @param options - `agent`: only this agent's. `history`: replaced ones too.
- * @returns The states, each whole.
+ * @returns The records, each whole.
  */
 export async function listSavedStates(
   project: string,
   options: { agent?: string; history?: boolean } = {},
 ): Promise<SavedState[]> {
-  const db = await getDb(getProjectRoot(project));
+  const db = await getDb(storeRoot(project));
   const rows = db
     .select()
     .from(saved)
     .where(
       and(
-        eq(saved.kind, SAVED_STATE_KIND),
         options.agent === undefined ? undefined : eq(saved.agent, options.agent),
         options.history ? undefined : notInArray(saved.id, replacedIds(db)),
       ),
@@ -128,7 +136,7 @@ export async function listSavedStates(
  */
 export async function readSavedState(project: string, id: string): Promise<SavedState | null> {
   if (!id) return null;
-  const db = await getDb(getProjectRoot(project));
+  const db = await getDb(storeRoot(project));
   const [row, another] = db
     .select()
     .from(saved)
@@ -140,14 +148,21 @@ export async function readSavedState(project: string, id: string): Promise<Saved
   return toState(row, !later);
 }
 
-/** Who saves: the given name, `CLEO_AGENT_ID`, the bound session, else nobody known. */
+/**
+ * Who saves or asks: the given name, `CLEO_AGENT_ID`, the name in the session record, the session
+ * id, else nobody known. A name outlives the session, so the next one finds the state again.
+ */
 async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessionId'>) {
-  const name = input.agent?.trim() || process.env['CLEO_AGENT_ID']?.trim();
+  let name = input.agent?.trim() || process.env['CLEO_AGENT_ID']?.trim();
   let sessionId = input.sessionId ?? null;
-  if (!sessionId) {
+  if (!name || !sessionId) {
     try {
-      const { resolveBoundSessionId } = await import('../store/session-store.js');
-      sessionId = await resolveBoundSessionId(root);
+      const { getSession, resolveBoundSession } = await import('../store/session-store.js');
+      const session = sessionId
+        ? await getSession(sessionId, root)
+        : (await resolveBoundSession(root))?.session;
+      sessionId ??= session?.id ?? null;
+      name ||= session?.agentIdentifier?.trim() || session?.agentHandle?.trim();
     } catch {
       // A caller without a clear session still saves.
     }
@@ -155,14 +170,38 @@ async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessi
   return { agent: name || sessionId || UNNAMED_AGENT, sessionId };
 }
 
-/** The store of an existing project. A save never creates one. */
+/** Whether a store file belongs to the project a directory lies in, whatever the environment pins. */
+function isStoreOf(store: string, project: string): boolean {
+  const owners = [dirname(store), dirname(dirname(store))].map((path) => realpathSync(path));
+  const isOwner = (path: string) => existsSync(path) && owners.includes(realpathSync(path));
+  try {
+    return isOwner(project) || isOwner(projectRootAbove(project));
+  } catch {
+    // The directory lies in no project at all.
+    return false;
+  }
+}
+
+/** The store of an existing project. A save never creates one, and never lands in another's. */
 function storeRoot(project: string): string {
   const root = getProjectRoot(project);
-  if (!existsSync(resolveDualScopeDbPath('project', root))) {
+  const store = resolveDualScopeDbPath('project', root);
+  if (!existsSync(store)) {
     // @sync-invariant none:input-shape a directory without a store has nowhere to keep the state
     throw new CleoError(ExitCode.NOT_FOUND, `No CLEO project at ${project}`, {
       fix: 'Run it inside a CLEO project, or name one.',
     });
+  }
+  // A worktree scope, CLEO_ROOT, CLEO_PROJECT_ROOT and CLEO_DIR win over the path.
+  if (!isStoreOf(store, project)) {
+    // @sync-invariant none:input-shape the state must never land in another project's store
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `This process is bound to the store ${store}, not to the project at ${project}`,
+      {
+        fix: 'Unset CLEO_ROOT, CLEO_PROJECT_ROOT and CLEO_DIR, or name the project they point to.',
+      },
+    );
   }
   return root;
 }
@@ -193,7 +232,7 @@ function timeLeft(deadline: number): number {
 /** Write one row and wait until it is on disk. */
 async function writeState(root: string, entry: Entry) {
   const { db, native } = await bindTasksDomain(root);
-  const text = redactJsonText(entry.text);
+  const text = redactWrittenText(entry.text);
   const digest = createHash('sha256').update(text).digest('hex');
   const links = savedStateLinks(text);
   const wanted = unique([...(entry.task ? [entry.task] : []), ...links.tasks]);
@@ -250,7 +289,6 @@ async function writeState(root: string, entry: Entry) {
         };
         if (
           last?.digest === digest &&
-          last.linksJson === said.linksJson &&
           last.partsJson === said.partsJson &&
           last.taskId === said.taskId
         )
@@ -299,19 +337,22 @@ async function otherRoot(project: string): Promise<string> {
 /** Store one part in its own project. What cannot go there is kept whole in the main save. */
 async function writePart(
   part: { project: string; text: string; task?: string },
+  /** Identity of the saving project. Two projects may share a display name. */
   from: string,
   entry: Entry,
 ): Promise<SavedStatePart> {
   try {
-    const { id } = await writeState(await otherRoot(part.project), {
+    const { id, masked } = await writeState(await otherRoot(part.project), {
       ...entry,
       source: `from:${from}:${entry.source}`,
       text: part.text,
       task: part.task,
     });
-    return { project: part.project, id, read: savedStateRead(id) };
+    return { project: part.project, id, read: savedStateRead(id), ...(masked && { masked }) };
   } catch (error) {
-    return { project: part.project, text: redactJsonText(part.text), error: messageOf(error) };
+    const text = redactWrittenText(part.text);
+    const masked = text !== part.text;
+    return { project: part.project, text, error: messageOf(error), ...(masked && { masked }) };
   }
 }
 
@@ -326,6 +367,77 @@ export function firstLineOf(text: string): string {
   const line = whole.split(/\r?\n/, 1)[0] ?? '';
   const shown = Array.from(line).slice(0, 160).join('');
   return shown === whole ? shown : `${shown}…`;
+}
+
+/** Characters of the asking agent's own state that `cleo resume` prints. */
+const RESUME_OWN_CHARS = 6000;
+/** Other states that `cleo resume` lists. */
+const RESUME_OTHERS = 12;
+
+/** Whether the caller holds the lead's seat. A helper in the lead's session has another name. */
+async function holdsLeadSeat(root: string, sessionId: string | null, name: string | undefined) {
+  if (!sessionId) return false;
+  const { leadSeatAgent, leadSeatSession } = await import('./role-guard.js');
+  if ((await leadSeatSession(root)) !== sessionId) return false;
+  const lead = await leadSeatAgent(root, sessionId);
+  return !lead || !name || lead === name;
+}
+
+/**
+ * The saved states a new session starts with: the asking agent's own whole or by its start. The
+ * lead also gets one line for every other one, its helpers' included; any other caller gets lines
+ * for its own files only, and the count of the rest. Files a harness keeps itself are left out.
+ *
+ * @param project - Any directory of the project.
+ * @param options - `brief`: one line of the own state and the count of the rest. `agent`: who
+ *   asks, when it is not the caller of the command.
+ * @returns The states, or undefined when nothing was ever saved.
+ * @throws CleoError when the environment binds this process to the store of another project.
+ */
+export async function savedStatesForResume(
+  project: string,
+  options: { brief?: boolean; agent?: string; sessionId?: string } = {},
+): Promise<ResumeSavedStates | undefined> {
+  const root = getProjectRoot(project);
+  if (!existsSync(resolveDualScopeDbPath('project', root))) return undefined;
+  // The project as it was named: the root above is already the one the environment is bound to.
+  const all = (await listSavedStates(project)).filter((state) => state.kind !== MIRRORED_FILE_KIND);
+  if (!all.length) return undefined;
+  const { agent, sessionId } = await author(root, options);
+  const mine = all.filter(
+    (state) => state.agent !== UNNAMED_AGENT && [agent, sessionId].includes(state.agent),
+  );
+  const own = mine.find((state) => state.source === SAVE_COMMAND_SOURCE) ?? mine[0];
+  const name = agent === sessionId ? undefined : agent;
+  const seen = options.brief
+    ? []
+    : (await holdsLeadSeat(root, sessionId, name))
+      ? [...mine, ...all.filter((state) => !mine.includes(state))]
+      : mine;
+  const others = seen.filter((state) => state !== own).slice(0, RESUME_OTHERS);
+  const rest = all.length - others.length - (own ? 1 : 0);
+  const line = (state: SavedState): SavedStateLine => ({
+    agent: state.agent,
+    ...(state.source !== SAVE_COMMAND_SOURCE && { source: state.source }),
+    createdAt: state.createdAt,
+    text: firstLineOf(state.text),
+    read: savedStateRead(state.id),
+  });
+  const chars = own ? Array.from(own.text) : [];
+  const clipped = chars.length > RESUME_OWN_CHARS;
+  return {
+    ...(own && {
+      own: {
+        ...line(own),
+        ...(!options.brief && {
+          text: clipped ? `${chars.slice(0, RESUME_OWN_CHARS).join('')}…` : own.text,
+          ...(clipped && { clipped }),
+        }),
+      },
+    }),
+    ...(others.length && { others: others.map(line) }),
+    ...(rest && { more: { count: rest, read: 'cleo save --list' } }),
+  };
 }
 
 /**
@@ -355,8 +467,8 @@ export function parseSaveInput(raw: string): Pick<SaveStateInput, 'text' | 'task
  *
  * @param input - The text, the project and who saves.
  * @returns The record id and the command that prints it.
- * @throws CleoError when there is nothing to save or no project to save it in, and the store's
- *   own error when it cannot be written. Nothing was saved then.
+ * @throws CleoError when there is nothing to save, no project to save it in, or the environment
+ *   binds this process to the store of another project, and the store's own error when it cannot be written. Nothing was saved then.
  * @example
  * ```ts
  * const { id, read } = await saveState({ project: process.cwd(), text: 'Next: merge #12' });
@@ -390,11 +502,15 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
     task: input.task?.trim() || undefined,
   };
   const placed: SavedStatePart[] = [];
-  for (const part of parts) placed.push(await writePart(part, getProjectDisplayName(root), entry));
+  const project = getProjectDisplayName(root);
+  const from = readDeclaredProjectIdentity(root)?.projectId ?? computeStableProjectHash(root);
+  for (const part of parts) placed.push(await writePart(part, from, entry));
   const { unknown, replaced, ...written } = await writeState(root, { ...entry, parts: placed });
   return {
     ...written,
+    project,
     agent: who.agent,
+    masked: written.masked || placed.some((part) => part.masked),
     read: savedStateRead(written.id),
     ...(replaced && { replaced }),
     ...(placed.length && { parts: placed }),
@@ -404,6 +520,9 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
         : []),
       ...(written.masked ? ['A credential in the text was masked.'] : []),
       ...(unknown.length ? [`Not tasks of this project: ${unknown.join(', ')}.`] : []),
+      ...placed
+        .filter((part) => part.masked)
+        .map((part) => `A credential in the part for ${part.project} was masked.`),
       ...placed
         .filter((part) => part.error)
         .map((part) => `Kept here instead of in ${part.project}: ${part.error}`),

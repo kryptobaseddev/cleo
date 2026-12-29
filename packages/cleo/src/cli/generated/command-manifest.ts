@@ -1228,7 +1228,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'resumeCommand',
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
+      "Your last saved state first (cleo save). Then the lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
   {

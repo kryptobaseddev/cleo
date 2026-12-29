@@ -36,7 +36,7 @@ export const saveCommand = defineCommand({
       type: 'positional',
       required: false,
       description:
-        'The state, in any form. Omit it to read stdin. A JSON object {"text","task","parts":[{"project","text","task"}]} also puts parts into other projects',
+        'The state, in any form. Omit it or give - to read stdin. A JSON object {"text","task","parts":[{"project","text","task"}]} also puts parts into other projects',
     },
     task: { type: 'string', description: 'Task the state is mainly about' },
     agent: {
@@ -85,7 +85,19 @@ export const saveCommand = defineCommand({
       );
       return;
     }
-    const input = core.parseSaveInput(args.text ?? (await readStdin()));
+    // Words after the text would be lost while the answer says saved.
+    const stray = args._[0] === args.text ? args._.slice(1) : args._;
+    if (stray.length) {
+      refuse(
+        `Nothing was saved: ${stray.length} more argument(s) after the text, from ${JSON.stringify(stray[0])}`,
+        6,
+        'E_VALIDATION',
+        'Put the whole text in quotes, or pipe it: cleo save - < file',
+      );
+      return;
+    }
+    const typed = args.text === '-' ? undefined : args.text;
+    const input = core.parseSaveInput(typed ?? (await readStdin()));
     if (!input.text.trim() && !input.parts?.length) {
       refuse(
         'There is no text to save',

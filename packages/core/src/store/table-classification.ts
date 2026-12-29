@@ -1358,10 +1358,10 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     note: 'the identity recipe version this store derived its uids with, and the sync layer marker; per-store state',
   },
   tasks_saved_records: {
-    class: 'local-only',
+    class: 'portable-personal',
     status: 'resolved',
     source: 'T16577 saved agent state; lead ruling 2026-12-29',
-    note: 'nothing an agent saves or a hook captures leaves the device before readable sync is released; it then becomes portable-personal, like sessions',
+    note: 'append-only text agents save or a hook captures, private like sessions; rows merge as a union',
   },
   tasks_session_handoff_entries: {
     class: 'portable-personal',
