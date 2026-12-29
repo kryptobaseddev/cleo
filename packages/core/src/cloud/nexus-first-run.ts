@@ -40,6 +40,7 @@ import type {
   CloudWarning,
   NexusFirstRunResult,
   NexusFirstRunState,
+  NexusNamedProject,
   NexusProjectLink,
   NexusProjectLinkResult,
 } from '@cleocode/contracts';
