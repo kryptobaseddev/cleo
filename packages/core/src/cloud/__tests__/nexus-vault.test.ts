@@ -8071,7 +8071,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const UNREAD = 'W_NEXUS_VAULT_JOURNAL_UNREAD';
 
     /** Device A with sync on and one edit B has not seen. */
-    async function syncingA(): Promise<void> {
+    async function syncingA(): Promise<Machine> {
       const { m: a, dbPath: aDb } = await journalMachine();
       await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
       await on(a, async () => {
@@ -8081,6 +8081,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         (await storeOf(aDb)).exec("UPDATE tasks_tasks SET title = 'from A' WHERE id = 'T1'");
       });
       await on(a, () => pushSyncStream(vopts(a, { allowUnreleased: true })));
+      return a;
     }
 
     beforeEach(() => {
@@ -8126,6 +8127,48 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       const { b, bDb, warnings } = await restoreJoin(undefined, true, async () => true);
       expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
       expect(warnings.map((w) => w.code)).not.toContain(UNREAD);
+    });
+
+    it('after a plain sign-out of the only device a new one restores the current state and is asked nothing (T16325)', async () => {
+      const a = await syncingA();
+      // `cleo logout` ends the credential; the account keeps the device and its live certificate.
+      const signedOut = fake.devices.get(a.deviceId);
+      if (!signedOut) throw new Error('fixture: no device A');
+      signedOut.token = 'signed-out';
+      const { b, bDb, warnings } = await restoreJoin(undefined, true, () =>
+        Promise.reject(new Error('asked')),
+      );
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
+      expect(warnings.map((w) => w.code)).not.toContain(UNREAD);
+      expect(fake.revocations).toEqual([]);
+    });
+
+    it('a pull stops when another command changed the stored trust while it read, and goes on after it (T16325)', async () => {
+      await syncingA();
+      vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
+      const { b, bDb } = await restoreJoin();
+      await on(b, () =>
+        enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true, keepDisabled: false })),
+      );
+      const trust = b.state.trust(API, USER);
+      const between: FetchLike = async (input, init) => {
+        const page = await fake.fetch(input, init);
+        if (init?.method !== 'POST' && new URL(input).pathname.endsWith('/segments')) {
+          b.state.saveTrust(API, USER, { ...trust, keyVersion: trust.keyVersion + 1 });
+        }
+        return page;
+      };
+      const cursor = () => on(b, async () => readStreamCursor(await storeOf(bDb), STREAM));
+      const before = await cursor();
+      const err = await failure(
+        on(b, () => pullSyncStream(vopts(b, { scope: 'project', fetch: between }))),
+      );
+      expect(err.code).toBe('E_NEXUS_BUSY');
+      expect(await cursor()).toEqual(before);
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'title T1' });
+      b.state.saveTrust(API, USER, trust);
+      await on(b, () => pullSyncStream(vopts(b, { scope: 'project' })));
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
     });
 
     it('a restore that cannot read what is newer says that the copy is behind and what to do (T16325)', async () => {
