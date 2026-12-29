@@ -1185,6 +1185,10 @@ export const SYNC_CATALOG: SyncCatalog = {
     "tasks_audit_log": {
       "sync": "rows",
       "class": "portable-project",
+      "rowRouting": {
+        "column": "domain",
+        "routes": {"tasks":"portable-project","session":"portable-personal","memory":"portable-personal","check":"portable-project","pipeline":"portable-project","orchestrate":"portable-personal","tools":"portable-personal","admin":"portable-personal","nexus":"portable-personal","sticky":"portable-personal","intelligence":"portable-personal","diagnostics":"portable-personal","docs":"portable-project","playbook":"portable-project","sentient":"portable-project","release":"portable-project","llm":"portable-personal","provenance":"portable-project","upgrade":"portable-project","worktree":"portable-personal","focus":"portable-personal","attention":"portable-personal","selfimprove":"portable-personal","service":"portable-personal","account":"portable-personal","provider":"portable-personal","model":"portable-personal","profile":"portable-personal"}
+      },
       "identity": {
         "kind": "natural",
         "key": ["id"]
