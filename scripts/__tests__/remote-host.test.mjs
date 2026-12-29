@@ -145,7 +145,10 @@ exit 0
       writeFileSync(at('dead'), 'nothing');
       writeFileSync(
         at('bin', 'incus'),
-        readFileSync(at('bin', 'incus'), 'utf8').replace('exit 0', 'case "$*" in *"vm.sh prepare"*) sleep 3 ;; esac'),
+        readFileSync(at('bin', 'incus'), 'utf8').replace(
+          'exit 0',
+          'case "$*" in *"vm.sh prepare"*) sleep 3 ;; esac',
+        ),
       );
       expect(host('__run', ID, VM, '1').status).toBe(77);
       expect(existsSync(join(job, 'manifest.json'))).toBe(false);
