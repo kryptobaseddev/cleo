@@ -1620,10 +1620,23 @@ const supersedeRollbackCommand = defineCommand({
     const s = await import('@cleocode/core/memory/observation-supersede');
     try {
       const result = await s.rollbackObservationSupersede(getProjectRoot(), String(args.receipt));
-      cliOutput({ receipt: String(args.receipt), ...result }, output);
+      const data = { receipt: String(args.receipt), ...result };
+      if (result.skipped?.length) {
+        cliError(
+          `Only partly taken back: ${result.restored} row(s) restored; ${result.skipped.join(', ')} changed since the repair and stay as they are.`,
+          6,
+          { name: 'E_SUPERSEDE_PARTIAL' },
+          { operation: output.operation },
+          { data },
+        );
+        process.exitCode = 6;
+        return;
+      }
+      cliOutput(data, output);
     } catch (err) {
       const code = err instanceof s.ObservationSupersedeError ? err.code : 'E_SUPERSEDE';
       cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+      process.exitCode = 6;
     }
   },
 });

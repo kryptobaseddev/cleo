@@ -791,6 +791,8 @@ export interface ObservationLinkChange {
   before: ObservationLinkState;
   /** Its columns after the repair. */
   after: ObservationLinkState;
+  /** Set when its successor is missing, which can mean that it has not synced yet. */
+  warning?: string;
 }
 
 /** Outcome of a preview or an applied repair of broken observation links (T16390). */

@@ -92,7 +92,7 @@ export class ObservationSupersedeError extends Error {
    * @param message - Human-readable explanation.
    */
   constructor(
-    readonly code: 'E_SUPERSEDE_RECEIPT' | 'E_SUPERSEDE_LINKS',
+    readonly code: 'E_SUPERSEDE_RECEIPT' | 'E_SUPERSEDE_LINKS' | 'E_SUPERSEDE_ROLLBACK',
     message: string,
   ) {
     super(message);
@@ -200,6 +200,8 @@ function inStore<T>(
  *
  * @param projectRoot - Project whose store, or whose backups folder for the global store, is used.
  * @param options - The store, the choices, and `actor` to apply; without it nothing is written.
+ *   While received changes wait to be applied, an apply brings a row whose successor is
+ *   missing back only with `confirmMissing`: that successor may be among them.
  * @returns Every changed row before and after, and the receipt of an apply.
  * @throws ObservationSupersedeError when a row is not broken or a successor is not current.
  * @example
@@ -213,10 +215,12 @@ export async function repairObservationLinks(
     store: ObservationLinkRepairResult['store'];
     choices: readonly ObservationLinkChoice[];
     actor?: string;
+    confirmMissing?: boolean;
   },
 ): Promise<ObservationLinkRepairResult> {
   const { store, choices, actor } = options;
   const { planObservationLinkRepairs } = await import('./supersede-repair.js');
+  const { unappliedCount } = await import('../store/sync/inbox.js');
   const repairedAt = new Date().toISOString();
   const planOn = (db: DatabaseSync): ObservationLinkChange[] => {
     const plan = planObservationLinkRepairs(db, choices, repairedAt);
@@ -241,6 +245,16 @@ export async function repairObservationLinks(
   const receiptPath = defaultSupersedeReceiptPath(projectRoot, 'links', repairedAt);
   const receipt = await inStore(store, projectRoot, (db) => {
     const changes = planOn(db);
+    const early = changes.filter(
+      ({ warning, after }) => warning && after.supersededBy === null && after.invalidAt === null,
+    );
+    const waiting = early.length > 0 && !options.confirmMissing ? unappliedCount(db) : 0;
+    if (waiting > 0)
+      // @sync-invariant none:local-only a restore waits for received changes unless the caller confirms it
+      throw new ObservationSupersedeError(
+        'E_SUPERSEDE_LINKS',
+        `${waiting} received sync change(s) are not applied yet, and the missing successor of ${early.map(({ id }) => id).join(', ')} may be among them. Nothing was changed. Run cleo cloud status, sync, then try again; or add --confirm-missing to restore anyway.`,
+      );
     const started: ObservationLinkReceipt = {
       version: 1,
       kind: 'links',
@@ -326,7 +340,8 @@ function readReceipt(path: string): ObservationSupersedeReceipt | ObservationLin
  * @param projectRoot - Project whose brain the run changed.
  * @param receiptPath - The receipt the run wrote.
  * @returns Rows restored, created rows deleted, and for a link repair the rows left alone.
- * @throws ObservationSupersedeError when the receipt is unreadable or malformed.
+ * @throws ObservationSupersedeError when the receipt is unreadable or malformed, or when a
+ *   link repair has no row left to take back.
  * @example
  * ```ts
  * await rollbackObservationSupersede(root, '.cleo/backups/brain-supersede/dedup-….json');
@@ -347,6 +362,12 @@ export async function rollbackObservationSupersede(
       writeObservationLinksNative(db, undo),
     );
     const skipped = undo.map(({ id }) => id).filter((id) => !restored.includes(id));
+    if (restored.length === 0)
+      // @sync-invariant none:local-only an undo that finds no row as the repair left it changed nothing
+      throw new ObservationSupersedeError(
+        'E_SUPERSEDE_ROLLBACK',
+        `Nothing was taken back: no row still is as the repair left it (${skipped.join(', ')}).`,
+      );
     return { restored: restored.length, deleted: 0, skipped };
   }
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');

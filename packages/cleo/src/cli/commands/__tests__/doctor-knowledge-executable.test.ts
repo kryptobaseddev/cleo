@@ -44,17 +44,17 @@ afterEach(async () => {
   removeTempDirSync(root);
 });
 
+function run(args: string[]) {
+  return spawnSync(process.execPath, ['--no-warnings', cli, ...args], {
+    cwd: root,
+    env: { ...process.env, CLEO_ROOT: root },
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+}
+
 function invoke(flags: string[]) {
-  return spawnSync(
-    process.execPath,
-    ['--no-warnings', cli, 'doctor', 'knowledge', '--json', '--budget-ms', '10000', ...flags],
-    {
-      cwd: root,
-      env: { ...process.env, CLEO_ROOT: root },
-      encoding: 'utf8',
-      timeout: 30000,
-    },
-  );
+  return run(['doctor', 'knowledge', '--json', '--budget-ms', '10000', ...flags]);
 }
 
 describe('doctor knowledge executable dispatch', () => {
@@ -93,6 +93,7 @@ describe('doctor knowledge executable dispatch', () => {
       ['--links', 'O-stub=end', '--jobs', '--actor', 'cli-test'],
       ['--links', 'O-stub=end', '--scope', 'all'],
       ['--dry-run', '--scope', 'global'],
+      ['--dry-run', '--confirm-missing'],
     ]) {
       const result = invoke(flags);
       expect(result.status, result.stderr + result.stdout).toBe(6);
@@ -103,6 +104,52 @@ describe('doctor knowledge executable dispatch', () => {
         ?.prepare("SELECT invalid_at FROM main.brain_observations WHERE id='O-stub'")
         .get()?.invalid_at,
     ).toBeNull();
+  });
+
+  it('previews, applies and takes back the repair of a hidden observation (T16390)', () => {
+    const db = getBrainNativeDb(root)!;
+    db.exec(`INSERT INTO main.brain_observations (id, type, title, narrative, superseded_by) VALUES
+      ('O-lost', 'discovery', 'Lost', 'Content', 'O-gone'),
+      ('O-self', 'discovery', 'Self', 'Content', 'O-self')`);
+    const successors = () =>
+      db
+        .prepare(
+          "SELECT superseded_by FROM main.brain_observations WHERE id IN ('O-lost', 'O-self') ORDER BY id",
+        )
+        .all()
+        .map((row) => row.superseded_by);
+    const succeed = (result: ReturnType<typeof run>) => {
+      expect(result.status, result.stderr + result.stdout).toBe(0);
+      return JSON.parse(result.stdout).data;
+    };
+    const links = ['--links', 'O-lost=restore,O-self=restore'];
+    const apply = [...links, '--fix', '--actor', 'cli-test'];
+
+    const preview = succeed(invoke(links));
+    expect(preview).toMatchObject({ dryRun: true, changes: [{ id: 'O-lost' }, { id: 'O-self' }] });
+    expect(preview.changes[0].warning).toContain('cleo cloud status');
+    expect(successors()).toEqual(['O-gone', 'O-self']);
+
+    const { receipt } = succeed(invoke(apply));
+    expect(successors()).toEqual([null, null]);
+    const undo = (path: string) => run(['memory', 'supersede-rollback', path, '--json']);
+    expect(succeed(undo(receipt))).toMatchObject({ restored: 2, skipped: [] });
+    expect(successors()).toEqual(['O-gone', 'O-self']);
+    const again = undo(receipt);
+    expect(again.status, again.stderr + again.stdout).toBe(6);
+    expect(again.stdout).toContain('E_SUPERSEDE_ROLLBACK');
+
+    // A row changed since keeps the undo from reading as a success.
+    const second = succeed(invoke(apply)).receipt;
+    db.exec("UPDATE main.brain_observations SET superseded_by = 'O-stub' WHERE id = 'O-lost'");
+    const partly = undo(second);
+    expect(partly.status, partly.stderr + partly.stdout).toBe(6);
+    expect(JSON.parse(partly.stdout)).toMatchObject({
+      success: false,
+      data: { restored: 1, skipped: ['O-lost'] },
+      error: { codeName: 'E_SUPERSEDE_PARTIAL', message: expect.stringContaining('O-lost') },
+    });
+    expect(successors()).toEqual(['O-stub', 'O-self']);
   });
 
   it('discovers all durable proposal identities through bounded standalone pages and exact inspection actions', () => {

@@ -3101,7 +3101,7 @@ async function assessKnowledge(
         id: `supersede-broken-observation-links:${store === 'global' ? store : coverage.projectId}`,
         projectId: coverage.projectId,
         affectedRecordIds: links.map((link) => link.id),
-        description: `Observations in the ${store} store hidden as replaced, whose replacements loop or end in a missing row: ${links.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}.`,
+        description: `Observations in the ${store} store hidden as replaced, whose replacements loop or end in a missing row: ${links.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}. Where the replacement is missing: ${repairModule.MISSING_SUCCESSOR_ADVICE}`,
         evidence: [
           {
             id: 'brain_observations',

@@ -71,7 +71,13 @@ export const doctorKnowledgeSubcommand = defineCommand({
       description:
         'Preview your choice for each observation whose successor is missing or loops: ' +
         '<id>=restore (bring back), <id>=end (keep hidden with an end date) or <id>=<successor id>, ' +
-        'separated by commas. --fix applies all or none; cleo memory supersede-rollback undoes it',
+        'separated by commas. --fix applies all or none; cleo memory supersede-rollback undoes it. ' +
+        'A missing successor may not have synced yet: check cleo cloud status first',
+    },
+    'confirm-missing': {
+      type: 'boolean',
+      description:
+        'With --links: restore although the successor is missing and received sync changes still wait',
     },
     scope: { type: 'string', description: 'Store of --links: project (default) or global' },
     'proposal-id': {
@@ -162,8 +168,11 @@ export const doctorKnowledgeSubcommand = defineCommand({
           'E_REPAIR_INPUT',
           '--proposal-id must identify the immutable prepared input or new rollback.',
         );
-      if (args.scope !== undefined && args.links === undefined)
-        throw new KnowledgeRepairError('E_REPAIR_INPUT', '--scope requires --links.');
+      if ((args.scope !== undefined || args['confirm-missing']) && args.links === undefined)
+        throw new KnowledgeRepairError(
+          'E_REPAIR_INPUT',
+          '--scope and --confirm-missing require --links.',
+        );
       if (args.links !== undefined) {
         const store = args.scope ?? 'project';
         if (store !== 'project' && store !== 'global')
@@ -171,7 +180,7 @@ export const doctorKnowledgeSubcommand = defineCommand({
         if (actions.filter(Boolean).length > (args.fix ? 1 : 0) || args.task || args.decision)
           throw new KnowledgeRepairError(
             'E_REPAIR_INPUT',
-            '--links combines only with --scope, --fix, --actor and --dry-run.',
+            '--links combines only with --scope, --confirm-missing, --fix, --actor and --dry-run.',
           );
         const { parseObservationLinkChoices } = await import(
           '@cleocode/core/memory/supersede-repair'
@@ -186,6 +195,7 @@ export const doctorKnowledgeSubcommand = defineCommand({
             store,
             choices: parsed.choices,
             actor: lifecycle ? args.actor : undefined,
+            confirmMissing: args['confirm-missing'],
           }),
           { command: 'doctor', operation: 'doctor.knowledge' },
         );

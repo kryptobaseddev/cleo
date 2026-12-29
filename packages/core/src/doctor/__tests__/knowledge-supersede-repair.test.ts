@@ -700,6 +700,55 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     });
     replace.run('O-self', 'O-self');
     expect(rows()).toEqual(before);
+    await expect(rollbackObservationSupersede(root, applied.receipt!)).rejects.toThrow(
+      'Nothing was taken back: no row still is as the repair left it (O-self, O-lost, O-ring-a, O-ring-b)',
+    );
+    expect(rows()).toEqual(before);
+  });
+
+  it('repairs a loop of three, and refuses once the missing successor has arrived (T16390)', async () => {
+    const db = getBrainNativeDb(root)!;
+    for (const id of ['O-1', 'O-2', 'O-3', 'O-lost'])
+      insertObservation(id, id, `Content of ${id}`, { type: 'discovery' });
+    const replace = db.prepare('UPDATE main.brain_observations SET superseded_by = ? WHERE id = ?');
+    for (const [id, next] of [
+      ['O-1', 'O-2'],
+      ['O-2', 'O-3'],
+      ['O-3', 'O-1'],
+      ['O-lost', 'O-late'],
+    ] as const)
+      replace.run(next, id);
+    const repair = (id: string, actor?: string) =>
+      repairObservationLinks(root, {
+        store: 'project',
+        choices: [{ id, choice: 'restore' }],
+        actor,
+      });
+
+    // Bringing one back opens the loop: the other two are replaced by it again.
+    expect((await repair('O-3', 'tester')).changes[0]?.warning).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT superseded_by FROM main.brain_observations WHERE id LIKE 'O-_' ORDER BY id",
+        )
+        .all(),
+    ).toEqual([{ superseded_by: 'O-2' }, { superseded_by: 'O-3' }, { superseded_by: null }]);
+    await expect(repair('O-1', 'tester')).rejects.toThrow('O-1 was replaced by O-2, which exists');
+
+    const { health } = await assess();
+    const finding = health.findings.find((f) => f.id.includes('broken-observation-links'));
+    expect(finding).toMatchObject({ affectedRecordIds: ['O-lost'] });
+    expect(finding?.description).toContain('cleo cloud status');
+    const { changes } = await repair('O-lost');
+    expect(changes[0]?.warning).toContain('O-late is missing here. It may not have synced yet');
+    insertObservation('O-late', 'O-late', 'Arrived', { type: 'discovery' });
+    await expect(repair('O-lost', 'tester')).rejects.toThrow(
+      'O-lost was replaced by O-late, which exists',
+    );
+    expect(
+      db.prepare("SELECT superseded_by FROM main.brain_observations WHERE id = 'O-lost'").get(),
+    ).toEqual({ superseded_by: 'O-late' });
   });
 
   it('refuses choices it cannot read (T16390)', () => {

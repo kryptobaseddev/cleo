@@ -692,6 +692,10 @@ export function scanBrokenObservationLinks(
     .map(([id, supersededBy]) => ({ id, supersededBy }));
 }
 
+/** What to check before a missing successor is taken for lost (T16390). */
+export const MISSING_SUCCESSOR_ADVICE =
+  'It may not have synced yet: cleo cloud status shows whether sync is behind.';
+
 /**
  * Read what the caller chose for each broken link (T16390).
  *
@@ -760,9 +764,8 @@ export function planObservationLinkRepairs(
   const isCurrent = db.prepare(
     `SELECT 1 FROM main.brain_observations WHERE id = ?${memoryEligibilityClause('brain_observations')}`,
   );
-  /** Whether the row's own link is at fault: its successor is missing, or it is on a loop. */
-  const isBroken = (id: string, successor: string): boolean => {
-    if (!stateOf(successor)) return true;
+  /** Whether the row is on a loop, whose every member exists. */
+  const isOnLoop = (id: string, successor: string): boolean => {
     const seen = new Set<string>();
     for (let next: string | null | undefined = successor; next != null && !seen.has(next); ) {
       if (next === id) return true;
@@ -778,7 +781,8 @@ export function planObservationLinkRepairs(
     if (!before) return { ok: false, reason: `${id} is not an observation of this store.` };
     const { supersededBy } = before;
     if (supersededBy === null) return { ok: false, reason: `${id} names no successor.` };
-    if (!isBroken(id, supersededBy))
+    const missing = !stateOf(supersededBy);
+    if (!missing && !isOnLoop(id, supersededBy))
       return {
         ok: false,
         reason: `${id} was replaced by ${supersededBy}, which exists. If ${supersededBy} is itself broken, repair that one.`,
@@ -795,6 +799,9 @@ export function planObservationLinkRepairs(
         supersededBy: one.choice === 'replace' ? one.successorId : null,
         invalidAt: one.choice === 'restore' ? null : (before.invalidAt ?? at),
       },
+      ...(missing
+        ? { warning: `${supersededBy} is missing here. ${MISSING_SUCCESSOR_ADVICE}` }
+        : {}),
     });
   }
   return { ok: true, changes };
