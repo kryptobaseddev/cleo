@@ -20,6 +20,7 @@ import { execFile, spawn } from 'node:child_process';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
+import type { CheckResult } from '@cleocode/contracts/scaffold-diagnostics';
 import { boundedExecOptions } from '@cleocode/paths';
 
 /** Folders whose `du` size is below this are only counted in the totals. */
@@ -27,6 +28,15 @@ export const SCRATCH_REPORT_MIN_BYTES = 512 * 1024 * 1024;
 
 /** A folder changed more recently than this is never called dead. */
 export const SCRATCH_DEAD_AFTER_MS = 24 * 60 * 60 * 1000;
+
+/** Wall-clock budget of the scratch lines in `cleo doctor`, in ms. */
+const SCRATCH_DOCTOR_BUDGET_MS = 5_000;
+
+/** The scratch line in `cleo doctor` is a warning from here on, or when the read is partial. */
+export const SCRATCH_WARN_BYTES = 10 * 1024 * 1024 * 1024;
+
+/** Largest folders `cleo doctor` names, one line each. */
+const SCRATCH_DOCTOR_FOLDERS = 3;
 
 /** Sizes of one folder, or of all of them together. `null`: this system cannot tell. */
 export interface ScratchSizes {
@@ -76,7 +86,7 @@ export interface ScratchState {
 /** Work that exists only in one checkout. */
 export interface ScratchUnsaved {
   readonly checkout: string;
-  /** Commits of HEAD and the branches on no remote and on no ref of the project's main checkout. */
+  /** Commits of HEAD, the branches, tags and other refs on no remote and on no ref of the project's main checkout. */
   readonly commits: number;
   readonly stashes: number;
   /** Uncommitted and untracked paths. */
@@ -215,20 +225,29 @@ export function parseSnapshots(out: string): string[] {
 /**
  * The first command with an open file or working directory in each folder.
  *
- * @param out - `lsof -Fpcn` output.
+ * @param out - `lsof -FpcnR` output.
  * @param folders - Canonical folder paths.
+ * @param self - The reader's own pid: its child processes, such as the walk, are no users.
  * @returns Folder path to command (with pid).
  */
-export function openFolders(out: string, folders: readonly string[]): Map<string, string> {
+export function openFolders(
+  out: string,
+  folders: readonly string[],
+  self: number = process.pid,
+): Map<string, string> {
   const known = new Set(folders);
   const depths = [...new Set(folders.map((f) => f.split(sep).length))];
   const open = new Map<string, string>();
   let pid = '';
   let command = '';
+  let own = false;
   for (const line of out.split('\n')) {
-    if (line[0] === 'p') pid = line.slice(1);
+    if (line[0] === 'p') {
+      pid = line.slice(1);
+      own = false;
+    } else if (line[0] === 'R') own = line.slice(1) === String(self);
     else if (line[0] === 'c') command = line.slice(1);
-    else if (line.startsWith(`n${sep}`)) {
+    else if (!own && line.startsWith(`n${sep}`)) {
       const parts = line.slice(1).split(sep);
       for (const depth of depths) {
         const folder = parts.slice(0, depth).join(sep);
@@ -331,7 +350,10 @@ export async function unsavedWork(
     'rev-list',
     '--ignore-missing',
     'HEAD',
-    '--branches',
+    // The stash is counted by itself; a remote's own refs are no work of this checkout.
+    '--exclude=refs/stash',
+    '--exclude=refs/remotes/*',
+    '--glob=refs/*',
     ...(offMachine ? ['--not', '--remotes'] : []),
   ]);
   // No commit yet: HEAD does not resolve, and there is nothing to lose but files.
@@ -532,7 +554,7 @@ export async function collectScratch(opts: CollectScratchOptions): Promise<Scrat
   const timeout = stopAt - started;
   const [walk, lsof, snapshots, vouching] = await Promise.all([
     walkScratch(paths, started + (left * 2) / 3, stopAt),
-    read('lsof', ['-nP', '-w', '-Fpcn', ...(uid === undefined ? [] : ['-u', String(uid)])], {
+    read('lsof', ['-nP', '-w', '-R', '-FpcnR', ...(uid === undefined ? [] : ['-u', String(uid)])], {
       timeout,
     }),
     process.platform === 'darwin'
@@ -588,6 +610,78 @@ export async function collectScratch(opts: CollectScratchOptions): Promise<Scrat
     partial: walk.partial,
     notReached: paths.length - walk.folders.filter((f) => !f.partial || f.duBytes > 0).length,
   };
+}
+
+/** A size for people. */
+export function formatSize(bytes: number): string {
+  const mib = bytes / (1024 * 1024);
+  return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib.toFixed(1)} MiB`;
+}
+
+/**
+ * The scratch lines of `cleo doctor`: the total, then the folders that free most.
+ * Each leads with what frees now; the `du` size is named as no free space.
+ *
+ * @param report - What {@link collectScratch} found; `null` when it could not size them.
+ * @returns One check per line, none when there is no scratch folder.
+ */
+export function scratchChecks(report: ScratchReport | null): CheckResult[] {
+  const more = 'cleo gc --report --budget-ms 300000';
+  const line = (
+    id: string,
+    message: string,
+    status: CheckResult['status'] = 'info',
+    fix: string | null = null,
+  ): CheckResult => ({ id, category: 'global', status, message, details: {}, fix });
+  if (report === null)
+    return [line('agent_scratch', 'Agent scratch: could not be sized (perl is missing or failed)')];
+  const { total, folders, notReached } = report;
+  const partial = report.partial || notReached > 0;
+  if (total.duBytes === 0 && !partial) return [];
+  const frees = (s: ScratchSizes, atLeast: boolean): string =>
+    s.freesNow === null
+      ? 'what frees now is unknown on this system'
+      : `frees now ${atLeast ? 'at least ' : ''}${formatSize(s.freesNow)}`;
+  const du = (s: ScratchSizes, atLeast: boolean): string =>
+    `${atLeast ? 'at least ' : ''}${formatSize(s.duBytes)} by du is not free space`;
+  const unread = folders.reduce((n, f) => n + f.unreadable, 0);
+  const notes = [
+    ...(partial ? [`partial: time ran out, ${notReached} folders not reached`] : []),
+    ...(unread > 0 ? [`${unread} entries could not be read`] : []),
+  ];
+  // What was not reached may be the large part, so a partial read is never "ok".
+  const look = partial || (total.freesNow !== null && total.freesNow >= SCRATCH_WARN_BYTES);
+  return [
+    line(
+      'agent_scratch',
+      [`Agent scratch: ${frees(total, partial)}`, du(total, partial), ...notes].join('; '),
+      look ? 'warning' : 'info',
+      look ? more : null,
+    ),
+    ...[...folders]
+      .sort((a, b) => (b.freesNow ?? b.duBytes) - (a.freesNow ?? a.duBytes))
+      .slice(0, SCRATCH_DOCTOR_FOLDERS)
+      .map((f, i) =>
+        line(
+          `agent_scratch_${i + 1}`,
+          `${f.path}: ${frees(f, f.partial)}; ${du(f, f.partial)}; ${f.state}: ${f.reason}`,
+        ),
+      ),
+  ];
+}
+
+/**
+ * Read the agent scratch folders for `cleo doctor`, within a few seconds.
+ *
+ * @param projectRoot - The current project's root.
+ * @returns See {@link scratchChecks}.
+ * @task T16368
+ */
+export async function checkAgentScratch(projectRoot: string): Promise<CheckResult[]> {
+  const now = Date.now();
+  return scratchChecks(
+    await collectScratch({ projectRoot, deadline: now + SCRATCH_DOCTOR_BUDGET_MS, now }),
+  );
 }
 
 /** `<session>` of `.../<session>/scratchpad/<helper>`. */

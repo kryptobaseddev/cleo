@@ -1663,6 +1663,12 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(syncSealerDoctorCheck(projectRoot));
   // T14876: CLEO-owned processes that look stuck, with a stop command (read-only).
   checks.push(await stuckProcessesDoctorCheck(projectRoot));
+  // T16368: large agent scratch folders (read-only, a few seconds at most). Off in
+  // tests: it reads the whole machine.
+  if (!process.env['VITEST']) {
+    const { checkAgentScratch } = await import('../gc/scratch.js');
+    checks.push(...(await checkAgentScratch(projectRoot)).map(mapCheckResult));
+  }
 
   // Agent definition presence check
   const agentDefPath = join(getAgentsHome(), 'agents', 'cleo-subagent');

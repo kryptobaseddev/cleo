@@ -41,7 +41,7 @@ import type { SessionEndStaleResult } from '@cleocode/contracts';
 import type { SystemHealthReport } from '../doctor/system-health.js';
 import type { CensusRecord } from '../hygiene/census.js';
 import { CLEO_TEMP_PREFIXES } from './cleanup.js';
-import type { ScratchEntry, ScratchReport, ScratchSizes } from './scratch.js';
+import { formatSize, type ScratchEntry, type ScratchReport, type ScratchSizes } from './scratch.js';
 
 /** Default wall-clock budget of {@link collectGcReport}, in ms. */
 export const GC_REPORT_BUDGET_MS = 20_000;
@@ -206,12 +206,6 @@ export interface GcMachineState {
 
 const MIB = 1024 * 1024;
 
-function size(bytes: number): string {
-  return bytes >= 1024 * MIB
-    ? `${(bytes / (1024 * MIB)).toFixed(1)} GiB`
-    : `${(bytes / MIB).toFixed(1)} MiB`;
-}
-
 function hours(ms: number): string {
   return `${Math.round((ms / 3_600_000) * 10) / 10}h`;
 }
@@ -258,12 +252,12 @@ function scratchDetail(f: ScratchEntry, snapshots: readonly string[] | null): st
   const parts = [
     f.freesNow === null
       ? 'what deleting it frees is unknown on this system'
-      : `frees now ${size(f.freesNow)}; shared between copies here ${size(f.sharedHere ?? 0)}; ${held} ${size(f.heldElsewhere ?? 0)}`,
-    `${size(f.duBytes)} by du, which counts every copy in full`,
+      : `frees now ${formatSize(f.freesNow)}; shared between copies here ${formatSize(f.sharedHere ?? 0)}; ${held} ${formatSize(f.heldElsewhere ?? 0)}`,
+    `${formatSize(f.duBytes)} by du, which counts every copy in full`,
     `${f.state}: ${f.reason}`,
   ];
   if (f.stores.count > 0)
-    parts.push(`${f.stores.count} store copies, ${size(f.stores.bytes)} by du`);
+    parts.push(`${f.stores.count} store copies, ${formatSize(f.stores.bytes)} by du`);
   if (f.keyFiles.count > 0)
     parts.push(`contains ${f.keyFiles.count} key or login files: ${f.keyFiles.names.join(', ')}`);
   if (f.checkouts > 0)
@@ -291,7 +285,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
         partial: census.partial,
         sizeAgeSec: censusAge,
         count: p.worktrees,
-        detail: `${p.worktrees} worktrees, ${size(p.apparentBytes)} (${age})`,
+        detail: `${p.worktrees} worktrees, ${formatSize(p.apparentBytes)} (${age})`,
         remedy:
           p.project === null
             ? {
@@ -315,7 +309,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
         partial: census.partial,
         sizeAgeSec: censusAge,
         count: 1,
-        detail: `${census.pnpmStore.path}, ${size(census.pnpmStore.apparentBytes)} (${age})`,
+        detail: `${census.pnpmStore.path}, ${formatSize(census.pnpmStore.apparentBytes)} (${age})`,
         remedy: {
           dryRun: 'pnpm store status',
           apply: 'pnpm store prune',
@@ -344,7 +338,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
         partial: g.entries.some((e) => e.partial),
         sizeAgeSec: Math.max(...g.entries.map((e) => e.sizeAgeSec)),
         count: g.entries.length,
-        detail: `${g.entries.length} dirs in ${root.root}, ${size(bytes)}, oldest ${hours(s.now - oldest)} old`,
+        detail: `${g.entries.length} dirs in ${root.root}, ${formatSize(bytes)}, oldest ${hours(s.now - oldest)} old`,
         remedy: removable
           ? {
               dryRun: 'cleo gc temp --dry-run',
@@ -388,7 +382,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
       partial: c.partial,
       sizeAgeSec: c.sizeAgeSec,
       count: 1,
-      detail: `${c.path}, ${size(c.bytes)}${c.partial ? ' (at least)' : ''}`,
+      detail: `${c.path}, ${formatSize(c.bytes)}${c.partial ? ' (at least)' : ''}`,
       remedy: c.remedy,
       needsOwnerChoice: false,
     });
@@ -502,7 +496,7 @@ function staleItems(s: GcMachineState): GcReportItem[] {
       partial: census?.partial ?? false,
       sizeAgeSec: censusAge,
       count: 1,
-      detail: `${r.path}, ${size(r.apparentBytes)}, ${r.category}${r.keepReason ? `: ${r.keepReason}` : ''}`,
+      detail: `${r.path}, ${formatSize(r.apparentBytes)}, ${r.category}${r.keepReason ? `: ${r.keepReason}` : ''}`,
       remedy: {
         dryRun: 'cleo worktree prune --orphaned --dry-run',
         apply: redundant ? 'cleo worktree prune --orphaned --yes' : null,
