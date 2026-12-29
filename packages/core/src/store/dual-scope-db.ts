@@ -1092,8 +1092,6 @@ async function migrateScopeSchema(
   sync: { readonly mode: StoreSyncMode; readonly dbPath: string },
   execution?: OperationExecutionContext,
 ): Promise<void> {
-  // Only this pass needs the sealer behind the hooks: a store at head never loads it (T16413).
-  const { syncMigrationHooks } = await import('./sync/migration-hooks.js');
   execution?.assertActive();
   // S2 ruling (c): before any write, refuse a store that requires a newer
   // writer (sync capture on under a newer build).
@@ -1109,6 +1107,11 @@ async function migrateScopeSchema(
     );
   }
   execution?.assertActive();
+  // The runner calls no hook on a lineage at head, so only a pending migration loads the
+  // sealer behind them (T16413).
+  const syncHooks = lineageAtHead(nativeDb, migrationsFolder)
+    ? {}
+    : (await import('./sync/migration-hooks.js')).syncMigrationHooks(nativeDb, scope);
   migrateBracketed(
     db,
     nativeDb,
@@ -1118,7 +1121,7 @@ async function migrateScopeSchema(
     resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
     scope === 'project'
       ? {
-          ...syncMigrationHooks(nativeDb, scope),
+          ...syncHooks,
           // T14268: a project store is snapshotted before its first pending
           // migration, inside this cold-open lease (one snapshot per upgrade).
           beforePendingMigrations: (d, pending) => {
@@ -1131,7 +1134,7 @@ async function migrateScopeSchema(
             }
           },
         }
-      : syncMigrationHooks(nativeDb, scope),
+      : syncHooks,
   );
   // NEW-6: the handle leaves the schema pass in its configured FK mode.
   assertHandleForeignKeys(nativeDb);
