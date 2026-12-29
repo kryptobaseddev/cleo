@@ -500,6 +500,11 @@ export interface DocsLineage {
    * doc's own slug when it is current. Read this one instead.
    */
   readonly currentSlug: string;
+  /**
+   * Slug of the removed doc the chain ends in (T16409): {@link currentSlug} was
+   * replaced by it and stays `superseded`, so no doc is current. Absent otherwise.
+   */
+  readonly successorRemoved?: string;
   /** Task ids the doc serves: its task owners and the tasks its body names. */
   readonly servesTasks: readonly string[];
   /**

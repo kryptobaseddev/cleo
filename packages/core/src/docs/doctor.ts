@@ -162,6 +162,7 @@ import type { DocsDriftItem, DocsPublicationRecord } from './docs-ops.js';
 import { DOCS_VERSIONING_AUDIT_FILE } from './docs-update.js';
 import { assertCheckoutOfProject } from './modernize/guard.js';
 import { deleteDocsPublication, readDocsPublications } from './publications-store.js';
+import type { DocRef } from './slug-rename.js';
 import { readDerivedDocWikilinks, rebuildDocsWikilinks, type WikilinkEdge } from './wikilinks.js';
 
 /**
@@ -1102,6 +1103,12 @@ async function scanPublicationLedger(
     })();
     return slugsByHead;
   };
+  /** The slug of the doc that replaced `ref`, or null when it has none or it was removed (T16409). */
+  const successorOf = async (ref: DocRef): Promise<string | null> => {
+    const { supersededBy } = await supersessionSlugs(projectRoot, ref);
+    if (supersededBy === null) return null;
+    return (await resolveDocRef(projectRoot, supersededBy, { quiet: true }))?.slug ?? null;
+  };
   const archiveTarget = async (record: DocsPublicationRecord): Promise<ArchiveTarget> => {
     const slugs = new Set<string>();
     const supersededSlugs = new Set<string>();
@@ -1119,7 +1126,7 @@ async function scanPublicationLedger(
       const [gone] = [...supersededSlugs].sort();
       if (gone === undefined) return null;
       const ref = await resolveDocRef(projectRoot, gone, { quiet: true }).catch(() => null);
-      const successor = ref ? (await supersessionSlugs(projectRoot, ref)).supersededBy : null;
+      const successor = ref ? await successorOf(ref) : null;
       return { kind: 'superseded', slug: gone, successor };
     }
     if (others.length > 0) return { kind: 'ambiguous', slugs: [slug, ...others] };
@@ -1136,7 +1143,7 @@ async function scanPublicationLedger(
     const ref = await resolveDocRef(projectRoot, named, { quiet: true }).catch(() => null);
     if (ref === null) return { kind: 'unknown', slug: named };
     const slug = ref.slug;
-    const { supersededBy } = await supersessionSlugs(projectRoot, ref);
+    const supersededBy = await successorOf(ref);
     const lifecycle = ref.meta.lifecycleStatus ?? ref.ownRow.lifecycleStatus;
     if (lifecycle === 'superseded' || supersededBy !== null) {
       return { kind: 'superseded', slug, successor: supersededBy };

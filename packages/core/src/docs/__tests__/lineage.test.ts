@@ -14,9 +14,10 @@ import type { SearchBrainCompactResult } from '@cleocode/contracts/memory/search
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { writeBlobStoreBytesSync } from '../../store/blob-keep.js';
-import { closeDb } from '../../store/sqlite.js';
+import { closeDb, getNativeDb } from '../../store/sqlite.js';
 import { createDocsReadModel } from '../docs-read-model.js';
 import { buildDocsFetchResult } from '../fetch-result.js';
+import { runLegacyDocMigration } from '../legacy-doc-migration.js';
 import {
   attachCurrentDocs,
   currentDocsForTask,
@@ -118,6 +119,29 @@ describe('T14110 — doc lineage', () => {
       servesTasks: ['T100', 'T200'],
     });
     expect(await readDocLineage(projectRoot, 'no-such-doc')).toBeNull();
+  });
+
+  it('removing a successor without version history works after docs migrate; no doc is current then (T16409)', async () => {
+    await seed('old-guide', '# Old guide\n', 'T300');
+    await seed('guide', '# Guide\n', 'T300');
+    await supersedeDoc(projectRoot, { oldSlug: 'old-guide', newSlug: 'guide' });
+    const store = createAttachmentStore();
+    const guide = (await store.findBySlug('guide', projectRoot))?.metadata.id ?? '';
+    await expect(store.deref(guide, 'task', 'T300', projectRoot)).rejects.toMatchObject({
+      codeName: 'E_DOC_LINEAGE_UNRECORDED',
+      fix: 'cleo docs migrate',
+    });
+    expect(await currentDocsForTask(projectRoot, 'T300')).toEqual(['guide']);
+
+    const native = getNativeDb(projectRoot);
+    if (!native) throw new Error('expected a native handle');
+    await runLegacyDocMigration({ projectRoot, db: native, cwd: projectRoot });
+    expect(await store.deref(guide, 'task', 'T300', projectRoot)).toEqual({ status: 'removed' });
+    expect(await readDocLineage(projectRoot, 'old-guide')).toMatchObject({
+      lifecycleStatus: 'superseded',
+      successorRemoved: 'guide',
+    });
+    expect(await currentDocsForTask(projectRoot, 'T300')).toEqual([]);
   });
 
   it('docs fetch of a superseded doc points at the current doc', async () => {
