@@ -2011,9 +2011,28 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     );
   }, 60_000);
 
-  /** Land one docs PR per entry of `counts` (#224, then #226), each naming that many tasks. */
-  async function landPrsNaming(counts: readonly number[]) {
+  /**
+   * Land one docs PR per entry of `counts` (#224, then #226), each naming that many tasks.
+   * `behind`: main moved on before #224 merged, so its head is not the tree that landed.
+   */
+  async function landPrsNaming(counts: readonly number[], behind = false) {
     const repo = initHubGitRepo();
+    if (behind) {
+      const commit = (name: string) => {
+        writeFileSync(join(root, name), `# ${name}\n`);
+        git(root, ['add', name]);
+        git(root, ['commit', '-m', `docs: add ${name}`]);
+        return git(root, ['rev-parse', 'HEAD']);
+      };
+      git(root, ['checkout', '-b', 'docs/late']);
+      const head = commit('docs/late.md');
+      git(root, ['checkout', 'main']);
+      const base = commit('docs/meanwhile.md');
+      git(root, ['merge', '--no-ff', 'docs/late', '-m', 'Merge pull request #224']);
+      const merge = git(root, ['rev-parse', 'HEAD']);
+      git(root, ['update-ref', 'refs/remotes/origin/main', merge]);
+      repo.pr224 = { base, head, merge };
+    }
     writeFileSync(join(env.cleoDir, 'project-context.json'), JSON.stringify(ROBLOX_CONTEXT));
     writeFileSync(
       join(env.cleoDir, 'config.json'),
@@ -2028,7 +2047,11 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
       }),
     );
     const cases = [
-      { number: 224, ...repo.pr224, path: 'docs/architecture/ohio-extraction.md' },
+      {
+        number: 224,
+        ...repo.pr224,
+        path: behind ? 'docs/late.md' : 'docs/architecture/ohio-extraction.md',
+      },
       { number: 226, ...repo.pr226, path: 'docs/design/economy.md' },
     ].flatMap((c, i) => {
       const tasks = counts[i];
@@ -2122,7 +2145,56 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
       const result = await sweepMergedClosures(root, { force: true, prNumbers: [prNumber] }, deps);
       return { result, calls: readFileSync(log, 'utf-8').trim().split('\n') };
     };
-    return { repo, named, fixture, fixturePath, sweep };
+    /** #224's head is green; the run on its merge commit is still going. */
+    const mergeRunGoing = () => {
+      const { head, merge } = repo.pr224;
+      const listed: Record<string, unknown> = {
+        databaseId: 77,
+        status: 'in_progress',
+        conclusion: null,
+      };
+      const going: Array<Record<string, unknown>> = [listed];
+      const check = (sha: string, id: number, state: Record<string, unknown>) => {
+        const run = {
+          id,
+          name: 'check',
+          head_sha: sha,
+          app: { slug: 'github-actions', id: 15368 },
+          check_suite: { id: id + 1 },
+          ...state,
+        };
+        const workflowRun = {
+          id: id + 2,
+          name: 'ci',
+          path: HEAVY_WORKFLOW,
+          event: sha === head ? 'pull_request' : 'push',
+          head_branch: sha === head ? 'docs/pr-224' : 'main',
+          head_sha: sha,
+          check_suite_id: id + 1,
+          run_attempt: 1,
+          repository: { default_branch: 'main' },
+          ...state,
+        };
+        fixture.checkRunsBySha[sha] = [...(fixture.checkRunsBySha[sha] ?? []), run];
+        fixture.workflowRunsBySha[sha] = [...(fixture.workflowRunsBySha[sha] ?? []), workflowRun];
+        return [run, workflowRun];
+      };
+      check(head, 71000, { status: 'completed', conclusion: 'success' });
+      going.push(...check(merge, 72000, { status: 'in_progress', conclusion: null }));
+      fixture.ciRunsBySha[merge] = [listed];
+      Object.assign(fixture.prPayloads[224] ?? {}, {
+        statusCheckRollup: [
+          { name: 'check', workflowName: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        ],
+      });
+      return {
+        finish: () => {
+          for (const run of going)
+            Object.assign(run, { status: 'completed', conclusion: 'success' });
+        },
+      };
+    };
+    return { repo, named, fixture, fixturePath, sweep, mergeRunGoing };
   }
 
   it('asks GitHub no more for a PR with 30 tasks than for one with a single task, and closes them all (T16533)', async () => {
@@ -2136,19 +2208,26 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
   }, 180_000);
 
   it('asks once whether the run of the merge commit is finished; until then all 29 tasks wait (T16533)', async () => {
-    const { repo, named, fixture, sweep } = await landPrsNaming([29]);
-    const run = { databaseId: 77, status: 'in_progress', conclusion: '' };
-    fixture.ciRunsBySha[repo.pr224.merge] = [run];
+    const { named, sweep, mergeRunGoing } = await landPrsNaming([29], true);
+    const run = mergeRunGoing();
     const going = await sweep(224);
     expect(going.result.closed).toEqual([]);
     expect(going.result.waiting).toBe(29);
     expect(going.result.prs[0]?.outcomes[0]?.reason).toContain('nothing closes until it finishes');
     expect(going.calls.filter((c) => c.startsWith('["run","list"'))).toHaveLength(1);
     expect(going.calls.length, going.calls.join('\n')).toBeLessThanOrEqual(6);
-    Object.assign(run, { status: 'completed', conclusion: 'success' });
+    run.finish();
     const finished = await sweep(224);
     expect(finished.result.closed, JSON.stringify(finished.result.prs, null, 2)).toEqual(named[0]);
   }, 180_000);
+
+  it('a head that was tested green on the very tree that landed closes while that run is going (T16533)', async () => {
+    const { named, sweep, mergeRunGoing } = await landPrsNaming([2]);
+    mergeRunGoing();
+    const { result, calls } = await sweep(224);
+    expect(result.closed, JSON.stringify(result.prs, null, 2)).toEqual(named[0]);
+    expect(calls.filter((c) => c.startsWith('["run","list"'))).toEqual([]);
+  }, 60_000);
 
   it('a check that turned red two minutes after it was read keeps the task open (T16533)', async () => {
     const { repo, named, fixture, fixturePath, sweep } = await landPrsNaming([1]);

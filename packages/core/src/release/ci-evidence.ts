@@ -3310,6 +3310,28 @@ function defaultIsAncestor(ancestor: string, descendant: string, cwd: string): b
   return gitRead(cwd, ['merge-base', '--is-ancestor', ancestor, descendant]) !== null;
 }
 
+/**
+ * Whether the PR head's own checks ran on exactly the tree that landed (the T12634 rule of
+ * {@link resolveCiEvidenceAtom}): equal trees, and the merge's first parent was already in the
+ * head. Local git only; false when git cannot tell.
+ *
+ * @param headSha - The PR's final head.
+ * @param mergeSha - Its merge commit.
+ * @param cwd - The checkout.
+ * @returns True when the head's green checks stand for the merge commit.
+ * @task T16533
+ */
+export function headTestedLandedTree(headSha: string, mergeSha: string, cwd: string): boolean {
+  const tree = defaultTreeOf(mergeSha, cwd);
+  const parent = defaultFirstParentOf(mergeSha, cwd);
+  return (
+    tree !== null &&
+    parent !== null &&
+    defaultTreeOf(headSha, cwd) === tree &&
+    defaultIsAncestor(parent, headSha, cwd)
+  );
+}
+
 function defaultOnDefaultBranch(sha: string, cwd: string): { ref: string | null; landed: boolean } {
   // T15353: a local-only repository (zero remotes) checks ancestry on its local
   // default branch without calling `gh`. Repos with any remote keep the forge

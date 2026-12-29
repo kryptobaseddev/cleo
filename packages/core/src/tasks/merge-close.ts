@@ -1729,15 +1729,39 @@ async function mergeRunOf(
   return { check, workflow, run: await deps.mergeCiRun(root, sha, workflow) };
 }
 
+/** How the reason of a wait for an unfinished run ends. */
+const UNTIL_GREEN = 'nothing closes until it finishes green';
+
 /** Why nothing closes yet when `run` has not finished, else null. T14874: it names the run. */
 function unfinishedRunReason(workflow: string, sha: string, run: MergeCiRun): string | null {
   if (run.status === 'completed') return null;
-  return `${workflow} on merge commit ${sha.slice(0, 12)} is ${run.status} (run ${run.url ?? run.runId}); nothing closes until it finishes green`;
+  return `${workflow} on merge commit ${sha.slice(0, 12)} is ${run.status} (run ${run.url ?? run.runId}); ${UNTIL_GREEN}`;
 }
 
 /**
- * Why every task a merged PR still owes waits (T16533): the merge commit's own CI run has not
- * finished. Asked once per PR, before any other request for it; a PR that owes nothing costs none.
+ * Whether a task still lacks a gate that merged CI is to prove; any other task never waits for a
+ * run. It is sorted by its own record: reading its merged PRs would cost requests per task.
+ */
+async function owesCiGates(storeRoot: string, task: Task): Promise<boolean> {
+  const {
+    classifyEvidenceTask,
+    loadVerificationGatePolicy,
+    missingRequiredGates,
+    requiredGatesFor,
+  } = await import('./verification-policy.js');
+  const required = requiredGatesFor(
+    await loadVerificationGatePolicy(storeRoot),
+    classifyEvidenceTask({ task }),
+  );
+  return missingRequiredGates(task.verification?.gates, required).some(
+    (gate) => gate === 'testsPassed' || gate === 'qaPassed',
+  );
+}
+
+/**
+ * Why the tasks of a merged PR that need its CI wait (T16533): the run of the merge commit has
+ * not finished. Asked once per PR, and only when a task needs it: green checks of a head that is
+ * the very tree that landed stand without that run.
  */
 async function mergeRunWait(
   storeRoot: string,
@@ -1746,17 +1770,21 @@ async function mergeRunWait(
   directives: readonly MergeDirective[],
   deps: MergeCloseDeps,
 ): Promise<string | null> {
-  if (pr.mergedAt === '' || pr.mergeCommitSha === null) return null;
+  const { mergeCommitSha: sha, headRefOid: head } = pr;
+  if (pr.mergedAt === '' || sha === null) return null;
+  const { headTestedLandedTree } = await import('../release/ci-evidence.js');
+  if (head !== null && headTestedLandedTree(head, sha, root)) return null;
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   for (const d of directives) {
+    if (d.kind === 'refs') continue;
     const task = await accessor.loadSingleTask(d.taskId);
     if (!task || task.status === 'done' || task.status === 'cancelled') continue;
-    const prior = await priorBindings(storeRoot, d.taskId, pr.number, pr.mergeCommitSha);
-    if (d.kind === 'refs' ? prior.applied : prior.closedByPr) continue;
-    const found = await mergeRunOf(storeRoot, root, pr.mergeCommitSha, deps);
+    if ((await priorBindings(storeRoot, d.taskId, pr.number, sha)).closedByPr) continue;
+    if (!(await owesCiGates(storeRoot, task))) continue;
+    const found = await mergeRunOf(storeRoot, root, sha, deps);
     if (!found?.run || 'error' in found.run) return null;
-    return unfinishedRunReason(found.workflow, pr.mergeCommitSha, found.run);
+    return unfinishedRunReason(found.workflow, sha, found.run);
   }
   return null;
 }
@@ -1847,7 +1875,6 @@ async function applyDirective(
       action: 'refused',
       reason: `${taskId} has no ${unknown.join(', ')} (its criteria are ${own.join(', ') || 'none'}).`,
     };
-  if (runWait !== null) return { ...base, action: 'waiting', reason: runWait, ciWait: true };
   // A dry run before merge checks the lines against the store; CI and the
   // recorded evidence are judged once the PR has merged.
   const open = pr.mergedAt === '';
@@ -1922,6 +1949,8 @@ async function applyDirective(
     };
   if (open)
     return { ...base, action: 'closed', reason: 'would close once it merges with green CI' };
+  if (runWait !== null && (await owesCiGates(storeRoot, task)))
+    return { ...base, action: 'waiting', reason: runWait, ciWait: true };
   // T14484: with evidence.ciSatisfies on, a typed test gate whose test file the
   // merge commit's green CI ran stands on that run; no local run is owed.
   const { readCiSatisfies } = await import('../release/ci-evidence.js');
@@ -2096,17 +2125,12 @@ async function applyMergedPrs(
     if (dryRun && deps.cleanupMerged && pr.mergedAt !== '')
       mergePreview ??= (await import('@cleocode/worktree')).createWorktreeDependentsScan();
     let { receipt, checksStatus } = await judgeMergedPrDetailed(pr, required);
-    const runWait =
-      receipt.errors.length > 0
-        ? null
-        : await mergeRunWait(storeRoot, root, pr, receipt.directives, deps);
     // D11295 (T15241): when a merged PR's head rollup failed ONLY because
     // required heavy checks were absent (never failed, cancelled, or pending),
     // consult the pinned scope gate; only an explicit verified `not-applicable`
     // manifest clears the missing-check refusal for docs-only PRs (including
     // historical `workflow_dispatch` backfills).
     if (
-      runWait === null &&
       pr.mergedAt !== '' &&
       !receipt.ciGreen &&
       checksStatus === 'missing' &&
@@ -2146,6 +2170,11 @@ async function applyMergedPrs(
       result.prs.push(entry);
       continue;
     }
+    // Only checks green on the head itself lead on to the merge commit's run.
+    let runWait =
+      checksStatus === null && receipt.errors.length === 0
+        ? await mergeRunWait(storeRoot, root, pr, receipt.directives, deps)
+        : null;
     // T14252 (SHADOW, D11224): every merged PR's attribution receipt, keyed by
     // (PR, merge sha), whether or not it names a task; listed beside the
     // outcome, never read by it. At most MERGE_ATTRIBUTION_PER_SWEEP lookups,
@@ -2216,6 +2245,8 @@ async function applyMergedPrs(
       );
       entry.outcomes.push(outcome);
       if (ciWait === true) silent.add(outcome);
+      // The evidence itself asked for a run that is still going: the other tasks need not ask.
+      if (ciWait === true && outcome.reason?.endsWith(UNTIL_GREEN)) runWait = outcome.reason;
       if (reran === true) result.reran++;
       if (outcome.action === 'waiting') result.waiting++;
       if (outcome.action === 'closed') result.closed.push(outcome.taskId);

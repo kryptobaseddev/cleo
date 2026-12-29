@@ -3440,6 +3440,16 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(viewed).toEqual(waiting);
   }, 120_000);
 
+  it('while the merge run is going a Refs: line binds and only the closing waits (T16533)', async () => {
+    const [bound, closing] = [await seedTask(['one']), await seedTask(['one'])];
+    const { deps, calls, world } = fakeDeps([pr(83, `Refs: ${bound} AC1\nCloses: ${closing} AC1`)]);
+    world.mergeRun = { runId: 78, status: 'in_progress', conclusion: null };
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.bound).toEqual([bound]);
+    expect(waitingOn(result)).toContain('nothing closes until it finishes green');
+    expect(calls.record).toEqual([]);
+  });
+
   it('a PR with many tasks goes on where the time ran out, before older waiting PRs (T16543)', async () => {
     const ids: string[] = [];
     for (let i = 0; i < 5; i++) ids.push(await seedTask(['only criterion']));
