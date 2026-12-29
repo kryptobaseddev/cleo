@@ -17,8 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { readWorktreePorcelain } from '@cleocode/worktree';
-import { isLocalOnlyGitRepo } from '../git/base-ref.js';
-import { discoveryEnv } from '../git/work-tree.js';
+import { discoveryEnv, isLocalOnlyGitRepo } from '../git/work-tree.js';
 
 /** The kinds of unsaved work this sweep reports. */
 export type UnsavedKind =

@@ -33,7 +33,7 @@ import {
   locateTaskWorktree,
   WORKTREE_LIFECYCLE_AUDIT_FILE,
 } from '@cleocode/worktree';
-import { isLocalOnlyGitRepo } from '../git/base-ref.js';
+import { isLocalOnlyGitRepo } from '../git/work-tree.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { pruneWorktree, resolveAgentWorktreeRoot } from './branch-lock.js';

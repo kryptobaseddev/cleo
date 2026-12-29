@@ -12,7 +12,7 @@
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { isLocalOnlyGitRepo } from '../git/base-ref.js';
+import { isLocalOnlyGitRepo } from '../git/work-tree.js';
 
 /** The shortest reason `--local-only` accepts. */
 export const LOCAL_ONLY_MIN_REASON = 10;

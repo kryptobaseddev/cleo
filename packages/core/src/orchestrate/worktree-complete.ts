@@ -42,7 +42,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WorktreeLifecycleState } from '@cleocode/contracts';
-import { isLocalOnlyGitRepo } from '../git/base-ref.js';
+import { isLocalOnlyGitRepo } from '../git/work-tree.js';
 import {
   completeAgentWorktreeIntegration,
   type WorktreeIntegrationResult,

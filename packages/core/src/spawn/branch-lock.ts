@@ -43,7 +43,7 @@ import {
   prependPathEntry,
   resolveWorktreeRootForHash,
 } from '@cleocode/paths';
-import { isLocalOnlyGitRepo } from '../git/base-ref.js';
+import { isLocalOnlyGitRepo } from '../git/work-tree.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import {
   type LocalOnlySpawn,
