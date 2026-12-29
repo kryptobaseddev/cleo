@@ -17,6 +17,8 @@
  * A merge commit whose run kept no per-file results is judged by the newest
  * later main commit that did (T16394): it contains the merge, and the proof
  * names it. A gate whose test file changed in between is not proven that way.
+ * A later commit with a red test job, or whose results could not be read, ends
+ * the search: an older green run never stands in for it.
  *
  * @task T14484
  */
@@ -271,6 +273,9 @@ function packageDir(repoRoot: string, name: string): string | null {
   return null;
 }
 
+/** Conclusions that do not say a test job failed. */
+const NOT_RED: ReadonlySet<string> = new Set(['success', 'skipped', 'cancelled', 'neutral']);
+
 /** The per-file results the green test jobs of one commit uploaded, and why there are none. */
 async function readCommitResults(
   sha: string,
@@ -282,21 +287,21 @@ async function readCommitResults(
   results: { job: string; files: CiTestResults }[];
   /** A green test job ran, and no run kept per-file results. */
   noResults: boolean;
+  /** Why no older commit may stand in for this one: a red test job, or results that could not be read. */
+  stop?: string;
   problems: string[];
 }> {
   const results: { job: string; files: CiTestResults }[] = [];
   const problems: string[] = [];
   const fetched = await (deps.fetchChecks ?? defaultFetchChecks)(sha, repoRoot);
-  if (!fetched.ok) return { results, noResults: false, problems: [fetched.reason] };
-  const green = globs
+  if (!fetched.ok)
+    return { results, noResults: false, stop: fetched.reason, problems: [fetched.reason] };
+  const jobs = globs
     .flatMap((glob) => matchingJobRuns(glob, fetched.checks))
-    .filter(
-      (c) =>
-        c.headSha === sha &&
-        c.conclusion === 'success' &&
-        c.runId !== undefined &&
-        (event === undefined || c.event === event),
-    );
+    .filter((c) => c.headSha === sha && (event === undefined || c.event === event));
+  const green = jobs.filter((c) => c.conclusion === 'success' && c.runId !== undefined);
+  const red = jobs.find((c) => c.conclusion !== null && !NOT_RED.has(c.conclusion));
+  let stop = red && `job ${red.name}: ${red.conclusion}`;
   if (green.length === 0)
     problems.push(`no green job matches ${globs.join(', ')} on ${sha.slice(0, 12)}`);
   let noResults = green.length > 0;
@@ -304,7 +309,9 @@ async function readCommitResults(
     const got = await (deps.fetchTestResults ?? defaultFetchTestResults)(runId, repoRoot);
     if (!got.ok && !NO_ARTIFACT.test(got.reason)) {
       noResults = false;
-      problems.push(`downloading run ${runId}'s test results failed (${got.reason})`);
+      const why = `downloading run ${runId}'s test results failed (${got.reason})`;
+      problems.push(why);
+      stop ??= why;
       continue;
     }
     const artifacts = got.ok ? got.artifacts : [];
@@ -324,13 +331,15 @@ async function readCommitResults(
       owned = true;
       results.push({ job: job.name, files: artifact.results });
     }
-    if (!owned)
-      problems.push(
+    if (!owned) {
+      const why =
         `artifact ${artifacts[0]!.name} of run ${runId} belongs to no green test job; set "job" in ` +
-          `its test-timings.json to the exact name of the job that ran the tests (${CI_RESULTS_GUIDE})`,
-      );
+        `its test-timings.json to the exact name of the job that ran the tests (${CI_RESULTS_GUIDE})`;
+      problems.push(why);
+      stop ??= why;
+    }
   }
-  return { results, noResults, problems };
+  return { results, noResults, ...(stop ? { stop } : {}), problems };
 }
 
 /** Collaborators for {@link proveTypedGatesByCi}; defaults read GitHub through `gh`. */
@@ -363,7 +372,8 @@ export interface TypedGateCiResult {
  * own job (`evidence.ciChecks.jobs.tests`, the push list) completed with
  * success on the merge commit. A failed shard's artifact proves nothing. When the
  * merge commit's run kept no results at all, the newest of the last few main
- * commits that kept some decides instead, for test files unchanged since the merge.
+ * commits that kept some decides instead, for test files unchanged since the merge;
+ * one with a red test job or unreadable results on the way there proves nothing.
  *
  * @param task - The task as stored.
  * @param storeRoot - CLEO store root (reads `.cleo/project-context.json`).
@@ -420,7 +430,14 @@ export async function proveTypedGatesByCi(
       LATER_COMMIT_LIMIT,
       repoRoot,
     )) {
-      const { results } = await readCommitResults(sha, globs, repoRoot, deps, 'push');
+      const { results, stop } = await readCommitResults(sha, globs, repoRoot, deps, 'push');
+      if (stop !== undefined) {
+        unproven(
+          `merge ${mergeSha.slice(0, 12)} has no per-file test results, and the later main commit ` +
+            `${sha.slice(0, 12)} does not prove them: ${stop}`,
+        );
+        return { proven, problems };
+      }
       if (results.length === 0) continue;
       judged = { sha, results };
       break;
