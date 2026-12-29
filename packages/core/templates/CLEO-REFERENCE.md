@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.76.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.77.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -71,6 +71,8 @@ You steer; workers edit.
 Review each finding by scope, evidence, repair class, proposed operation, prerequisites, verification and recovery. Automatic repairs must be bounded and reversible. The calling agent supplies sourced resolutions for ambiguous findings; owner decisions stay explicit. No background LLM is required for repair.
 
 `cleo doctor knowledge --dry-run`, then `--prepare FILE --actor AGENT`. Discover retained work with `--jobs --actor AGENT`, `--limit` and returned JSON `--cursor`; follow exact `inspectArgv`, not latest-job guesses. Retain partial diagnostics. Use `--apply JOB`, `--inspect JOB`, `--cancel JOB`, or `--resume JOB` with the original explicit `--actor AGENT --proposal-id PROPOSAL`; never borrow stored actor attribution. Verify receipts and paged lifecycle evidence (`--limit`/`--offset`); retain diagnostic failures and `prepared`/`attemptFailure` recovery details. Cancellation is a request, not rollback. Each invocation shares a default 2000ms budget (`--budget-ms`); a later explicit attempt is fresh, without renewing an active deadline or preempting synchronous SQLite. Resume preserves prior outcomes and uncertain expired attempts; live owners remain fenced. Stale source requires reassessment. After rollback, apply/resume return `E_REPAIR_ROLLED_BACK` with original and rollback receipts in `recoveryState`, not current repaired effects. Use `--rollback RECEIPT --actor AGENT --proposal-id NEW_ID`; inspect both receipts. Versioned quarantine recovery restores only `invalid_at`, preserving validated paired citation usage; protected edits conflict. Legacy receipts require exact images. Prepared rollback still guards the full current image. `cleo doctor repair` remains database recovery.
+
+`--resolve FILE` applies reviewed input through the same lifecycle. `--fix --actor AGENT` applies every automatic repair, each with its own receipt, and lists the skipped ones in `withheld`. Briefing and focus never repair; they report `pendingRepairs` with that command. Never copy a stored actor to get past `E_REPAIR_ACTOR`.
 <!-- /CLEO-INJECTION:section=knowledge-repair -->
 
 <!-- CLEO-INJECTION:section=projection -->
@@ -122,11 +124,11 @@ On `handoff.success=true`, quote `handoff.data.savedNextAction` and every entry 
 | Preview batch before inserting | `cleo add-batch --file tasks.json --parent <epicId> --dry-run` |
 | Batch from stdin | `echo '[...]' \| cleo add-batch --file - --parent <epicId>` |
 
-Acceptance input normalizes identically across add, update, batch and saga creation: string arrays in JSON parameters; for `--acceptance`, a JSON-array string or the documented pipe-delimited form. Array entries preserve literal pipes and quoted unions. Strings are trimmed and blank strings omitted; nonstring entries or malformed explicit JSON arrays reject the whole mutation. An explicit `[]` on update requests a clear; omitted acceptance stays unchanged. Normalized criteria still obey policy and immutability, including `--reason` for locked changes. A criterion that belongs to another task moves, never waived: `cleo req move <id> AC<n> --to <task>` gives it to the target as its next `AC<n>`, keeping its uid and history (the source records a move, and the lock treats it as moved, not weakened) with an `ac_moved` audit row on both tasks; it is refused for a done target and for a criterion with recorded evidence (T14200). Invalid stored criteria are diagnostic failures; never split historical records without original-input provenance and a guarded repair receipt.
+Acceptance input normalizes identically across add, update, batch and saga creation: string arrays in JSON parameters; for `--acceptance`, a JSON-array string or the documented pipe-delimited form. Array entries preserve literal pipes and quoted unions. Strings are trimmed and blank strings omitted; nonstring entries or malformed explicit JSON arrays reject the whole mutation, as do typed gate JSON strings (fix: `cleo req add`). An explicit `[]` on update requests a clear; omitted acceptance stays unchanged. Normalized criteria still obey policy and immutability, including `--reason` for locked changes. A criterion that belongs to another task moves, never waived: `cleo req move <id> AC<n> --to <task>` gives it to the target as its next `AC<n>`, keeping its uid and history (the source records a move, and the lock treats it as moved, not weakened) with an `ac_moved` audit row on both tasks; it is refused for a done target and for a criterion with recorded evidence (T14200). Invalid stored criteria are diagnostic failures; never split historical records without original-input provenance and a guarded repair receipt.
 
 Explicit `critical` priority on add/update requires a dependency or a nonempty `--depends-waiver`; updates check the resulting dependency set. CLI flags, JSON params, and SDK calls share this policy. Explicit severity changes use the project's signing identity: a nonempty `ownerPubkeys` allowlist restricts signers; an absent or empty list keeps the existing opt-in policy. Unreadable or malformed authority is an explicit configuration failure. Committed severity, duplicate-bypass, and dependency-waiver evidence lives in the task transaction audit. Historical filesystem attestations alone do not prove a task committed. Dry-run creates no committed attestation; failed writes leave no committed receipt.
 
-`cleo add-batch` inserts all tasks in a single transaction — ANY failure rolls back ALL inserts. Use `--dry-run` first; the projected mutation envelope reports `/data/count` and `/data/wouldCreate` as the predicted create count while `/data/insertedCount` remains `0`. See `ct-cleo` skill section "Decomposing an epic into N tasks" for the JSON schema and rollback semantic.
+`cleo add-batch` inserts all tasks in a single transaction — ANY failure rolls back ALL inserts. Use `--dry-run` first; the projected mutation envelope reports `/data/count` and `/data/wouldCreate` as the predicted create count while `/data/insertedCount` remains `0`.
 
 ### Sagas — PM-Core V2 containment (ADR-088 supersedes ADR-073)
 
@@ -205,7 +207,7 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 | `blockedBy` | **Free-text reason** why a task is blocked (e.g. "waiting for API key") | `cleo update --blocked-by "reason"` / `--clear-blocked-by` |
 | `relates` | **Semantic, non-blocking** linkage (`blocks`, `related`, `duplicates`, `absorbs`, `fixes`, `extends`, `supersedes`) | `cleo relates add <from> <to> <type> <reason>` |
 
-**Rule:** `relates` never blocks; `blocked-by` takes a reason, not a task ID. Details: `ct-cleo` → "Task Relationship Systems".
+**Rule:** `relates` never blocks; `blocked-by` takes a reason, not a task ID. Details, storage and examples: the `ct-cleo` skill's `references/task-model.md`.
 
 **Ranking inputs (D11161):** agents may change `priority`, `severity`, `kind` and `depends` directly. Every change records actor, session, reason and before/after. Say why with `cleo update <id> --priority high --reason "<why>"`. `cleo history ranking <id>` shows who changed what; `cleo history revert <entryId>` undoes one change.
 <!-- /CLEO-INJECTION:section=task-relationships -->
@@ -278,13 +280,15 @@ Store = **`.cleo/cleo.db`**; task rows are in PREFIXED tables (`tasks_tasks`, �
 
 Small legacy DBs beside large snapshots do not prove corruption. `cleo doctor superseded-store` identifies the live store by row counts; `briefing`/`focus` already read it. Use `cleo backup inspect <snapshot> --record-id <id>` for read-only historical evidence; scoped absence or unknown provenance is not recovery authority.
 
+`E_DB_CORRUPT` names `cleo doctor repair-store`: run it yourself, tell the owner what its message says may be missing, and once that is checked clear `W_DB_POSSIBLE_LOSS` with `--acknowledge-loss`. Keep its quarantine receipt and inspect unreadable ranges and unmerged rows before claiming full recovery.
+
 ### New, restored or migrated computer
 
 Also when a known repo says "Not inside a CLEO project", a registry path is unreachable, nexus reports `ENOENT`, or an error names no fix. Run these and report:
 
 1. `cleo doctor global-delivery`: hub, instruction files and skills resolve; `--repair` relinks.
-2. `cleo doctor projects`: dry run; `--apply`, `--rollback <id>`.
-3. `cleo doctor project-identity` and `cleo doctor --all-projects`.
+2. `cleo doctor projects`: dry run; `--apply` rebinds only on nonce proof and writes a receipt; `--rollback <id>`.
+3. `cleo doctor project-identity` (`--resolve --dry-run`, then `--resolve`, is the only id migration) and `cleo doctor --all-projects`.
 4. `cleo nexus projects clean --orphans --dry-run`: `--dry-run` is mandatory, without it moved projects are deleted. Never delete rows of projects that may have moved.
 5. `cleo doctor credentials`: credentials keyed by an old path.
 <!-- /CLEO-INJECTION:section=data-location -->
@@ -306,7 +310,7 @@ Also when a known repo says "Not inside a CLEO project", a registry path is unre
 | Detected communities / execution flows | `cleo nexus clusters` / `flows` |
 | Refresh the index | `cleo nexus analyze` |
 
-**FIRST CALL IS `cleo nexus status`.** Check `nodeCount`, `lastIndexedAt`, `staleFileCount`/`fileCount`. Queries report `_nexus.freshness` and auto-refresh ≤25 stale files; beyond that they warn `W_NEXUS_INDEX_STALE`. `analyze` is incremental (`--full` rebuilds). For stale coverage, refresh or inspect source with `git grep` and disclose that basis. Impact/context `E_NOT_FOUND` includes index size, median age and a repair command; inspect these first.
+**FIRST CALL IS `cleo nexus status`.** Check `nodeCount`, `lastIndexedAt`, `staleFileCount`/`fileCount`. Queries report `_nexus.freshness` and auto-refresh ≤25 stale files within a 60 s budget (`nexus.autoRefresh.maxFiles`/`budgetMs`/`enabled`); beyond that they answer from the stale index and warn `W_NEXUS_INDEX_STALE`. `unknown` freshness is never fresh. `analyze` is incremental and reports `mode` and `reason`; it parses everything when there is no parse cache, the extractor build changed or over 30% of files changed (`--full` rebuilds). For stale coverage, refresh or inspect source with `git grep` and disclose that basis. Impact/context `E_NOT_FOUND` includes index size, median age and a repair command; inspect these first.
 
 **Project resolution**: `--project-id` > `--path` > `cwd`.
 Identity is the portable `project_id` (`.cleo/project.json`, legacy `.cleo/project-id`); a path is a per-device hint.
@@ -467,7 +471,7 @@ Anti-patterns: completing without running tests · self-attesting without progra
 
 Name the acceptance criteria each result proves with `satisfies:`, e.g. `cleo verify T1234 --gate testsPassed --evidence "tool:test-affected;satisfies:T1234#AC1"` (no-PR work; a PR's criteria are bound by its `Closes:` line and the reviewer's verdicts).
 
-A merged PR closes the tasks its body names (`Closes: T#### AC1,AC2`; `Refs:` binds ACs without closing) once `CI` is green on its exact head and a non-author reviewer recorded `met` for each AC on that head (`cleo review verdict`). The merge sweep then records `pr:<n>;files:<changed paths>` and `ci:<n>` with those `satisfies:` links; the PR text never waives an AC (ADR-099). Preview with `cleo done --from-merge <pr> --dry-run`. For a hand-recorded `implemented`, pair `pr:<number>` with `files:<changed-paths>`; CLEO checks task linkage, complete changed-file coverage, and the actual merge commit's bytes. Documentation and research tasks may use appropriate documentary artifacts. The receipt retains criterion hashes, artifact paths, and result references. A valid child completion leaves any parent with unproven criteria open.
+A merged PR closes the tasks its body names (`Closes: T#### AC1,AC2`; `Refs:` binds ACs without closing) once `CI` is green on its exact head and a non-author reviewer recorded `met` for each AC on that head (`cleo review verdict`). The merge sweep then records `pr:<n>;files:<changed paths>` and `ci:<n>` with those `satisfies:` links; the PR text never waives an AC (ADR-099). When the merge's own main run failed or was cancelled for a reason that is not the PR's, the sweep waits and closes once the default branch's head is green (D11241); a failure that is the PR's is refused with the `cleo verify` commands that close the task. Preview with `cleo done --from-merge <pr> --dry-run`. For a hand-recorded `implemented`, pair `pr:<number>` with `files:<changed-paths>`; CLEO checks task linkage, complete changed-file coverage, and the actual merge commit's bytes. Documentation and research tasks may use appropriate documentary artifacts. The receipt retains criterion hashes, artifact paths, and result references. A valid child completion leaves any parent with unproven criteria open.
 
 | Exit | Code | Fix |
 |:----:|------|-----|

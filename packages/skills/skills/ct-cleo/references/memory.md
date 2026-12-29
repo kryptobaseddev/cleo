@@ -85,3 +85,29 @@ Before stating facts about the codebase or project:
 | `cleo memory timeline` | 200-500 | Context |
 
 Stay within LAFS MVI budget: start minimal, escalate only when needed.
+
+## BRAIN Decision-Store — Durable Architecture Decisions
+
+Architectural decisions belong in the BRAIN decision-store, not in adrs markdown
+blobs or agent-outputs ledgers. Use `cleo memory` commands to create, find, and
+cite decisions by durable BRAIN decision IDs.
+
+| Need | Command |
+|------|---------|
+| Store a decision | `cleo memory decision-store --decision "..." --rationale "..."` |
+| Search decisions | `cleo memory decision-find --query <term>` |
+| Find by type | `cleo memory find <term> --type decision` (`--compact`, `--limit`; default 10 hits) |
+| Fetch full record | `cleo memory fetch <decisionId>` |
+| Find by epic | `cleo memory decision-find "<epicId>"` (no epic filter — query text, then verify `source_table`/`source_rowid`) |
+| Check status and recorder | `cleo memory decision-get <id>` → `confirmationState`, `supersededBy`, `recorder` (`agentId` is a same-user convention, not an attestation, T15383) |
+
+**Why BRAIN decisions over markdown ledgers:**
+- Decisions are durable, queryable, and have source provenance (`source_table`, `source_rowid`)
+- Decision IDs disambiguate overloaded D0xx/AGT-* identifiers via provenance tracking
+- Replace a decision with `--supersedes <id>`: an accepted one stays current until its successor is accepted too. Correct a lesson with `cleo memory lesson-replace <id> "<why>" --title "<rule>"`, or drop it with `cleo memory lesson-retire <id> --reason "..."`
+- Memory link pattern: cite a BRAIN decision ID in task descriptions, then `cleo memory fetch <id>` for full context
+
+**Migration rule:** When you encounter a decision ONLY in a markdown ledger
+(`.cleo/adrs/`, `.cleo/agent-outputs/`), store it in the BRAIN with
+`cleo memory decision-store --decision "..." --rationale "..."` and cite the
+BRAIN ID going forward.

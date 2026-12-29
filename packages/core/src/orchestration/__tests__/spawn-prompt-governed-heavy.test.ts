@@ -7,8 +7,8 @@
  * evidence. Every surface an agent reads now carries the same recipe:
  *
  *   1. `CLEO-INJECTION.md`, injected into every session (Rules);
- *   2. the `ct-cleo` skill (Evidence must prove task criteria) and the
- *      `ct-orchestrator` skill (Evidence-Based Completion);
+ *   2. the `ct-orchestrator` skill (Evidence-Based Completion); the `ct-cleo`
+ *      skill sends its reader to surface 1 instead of repeating it (T16547);
  *   3. the spawn prompt at every tier (Quality Gates), whose commands
  *      gate 23 checks.
  *
@@ -82,8 +82,10 @@ describe('the governed heavy-work recipe reaches every agent surface (T13134)', 
     expect(INJECTION).toMatch(/`tool:test-affected` or `ci:<pr>`, never a whole suite/);
   });
 
-  it('the ct-cleo and ct-orchestrator skills carry it', () => {
-    expect(missing(CT_CLEO)).toEqual([]);
+  it('ct-orchestrator carries it and ct-cleo sends its reader to the text that does', () => {
+    expect(CT_CLEO).toMatch(
+      /CLEO-INJECTION\.md`, already loaded in your session\. If it is not, read it first/,
+    );
     expect(missing(CT_ORCHESTRATOR)).toEqual([]);
   });
 

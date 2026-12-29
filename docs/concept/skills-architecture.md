@@ -78,8 +78,8 @@ installed returns `null`.
   changed covered path requires a change to the skill, whose `metadata.version`
   must rise above the branch point (bump the minor so parallel PRs carry the
   same line) and above the newest stable release tag cut since.
-- **Gate 33** (`check-ct-cleo-thin.mjs`): `ct-cleo` stays a thin pointer and may
-  not grow past its baseline.
+- **Gate 33** (`check-ct-cleo-thin.mjs`): `ct-cleo` stays a thin pointer: at most
+  8,000 bytes, and no more lines than its baseline.
 
 ## 5. Machine layout
 

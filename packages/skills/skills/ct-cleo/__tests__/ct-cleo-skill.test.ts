@@ -4,15 +4,16 @@
  * Asserts that all required protocol markers are present in the skill file,
  * protecting against content drift as the file evolves.
  *
- * After T9148 (ct-cleo thin-pointer collapse), the SKILL.md became a ~31-line
- * pointer to CLEO-INJECTION.md rather than a 615-line embedded protocol.
- * These tests validate the thin-pointer structure's required elements.
+ * SKILL.md points at the protocol instead of repeating it (T9148, T16547). A
+ * rule that lives in CLEO-REFERENCE.md or in one of the skill's own
+ * references/ files is checked there, and SKILL.md must name that place.
  *
  * @task T808
+ * @task T16547
  * @skill-version SKILL-14
  */
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -32,6 +33,15 @@ const skillPath = join(skillRoot, 'SKILL.md');
 /** Read once — all assertions operate on this string */
 const skillContent = readFileSync(skillPath, 'utf-8');
 
+/** Relationships, hierarchy, criteria, sagas and WorkGraph (moved by T16547) */
+const taskModel = readFileSync(join(skillRoot, 'references', 'task-model.md'), 'utf-8');
+
+/** The sections `cleo briefing inject --section <name>` prints */
+const protocolReference = readFileSync(
+  resolve(skillRoot, '../../../core/templates/CLEO-REFERENCE.md'),
+  'utf-8',
+);
+
 // ---------------------------------------------------------------------------
 // Required structural elements (post-T9148 thin-pointer design)
 // ---------------------------------------------------------------------------
@@ -45,8 +55,27 @@ describe('ct-cleo SKILL.md — thin-pointer structure (post-T9148)', () => {
     expect(skillContent).toContain('CLEO-INJECTION.md');
   });
 
-  it('lists supported sections or emit command', () => {
-    expect(skillContent).toContain('cleo briefing');
+  it('names every protocol section and every file in references/', () => {
+    expect(skillContent).toContain('cleo briefing inject --section <name>');
+    const sections = [
+      ...protocolReference.matchAll(/^<!-- CLEO-INJECTION:section=([a-z][a-z0-9-]*) -->$/gm),
+    ].map((m) => m[1]);
+    expect(sections.length).toBeGreaterThan(15);
+    for (const name of sections) expect(skillContent, name).toContain(`\`${name}\``);
+    for (const name of readdirSync(join(skillRoot, 'references')))
+      expect(skillContent, name).toContain(`\`references/${name}\``);
+  });
+
+  it('keeps the parts that moved out of it reachable (T16547)', () => {
+    const reference = (name: string): string =>
+      readFileSync(join(skillRoot, 'references', name), 'utf-8');
+    for (const text of ['handoffState=held', 'E_SESSION_UNBOUND', 'cleo session job hold <id>'])
+      expect(reference('session-protocol.md')).toContain(text);
+    for (const text of ['cleo memory decision-store', 'cleo memory lesson-replace'])
+      expect(reference('memory.md')).toContain(text);
+    expect(reference('decide.md')).toContain('cleo decide config --provider');
+    for (const text of ['--acknowledge-loss', 'E_REPAIR_ACTOR', 'nexus.autoRefresh.maxFiles'])
+      expect(protocolReference).toContain(text);
   });
 });
 
@@ -73,29 +102,15 @@ describe('ct-cleo SKILL.md — command correctness', () => {
     expect(skillContent).toContain('cleo orchestrate spawn');
   });
 
-  it('documents add-batch input as a top-level JSON array', () => {
-    expect(skillContent).toContain('The top-level JSON MUST be an array of task objects');
-    expect(skillContent).toContain('not an object wrapper like `{ "tasks": [...] }`');
-  });
-
-  it('uses mutation projection field paths instead of legacy full-record paths', () => {
-    expect(skillContent).toContain('/data/created/0');
-    expect(skillContent).toContain('/data/updated/0');
-    expect(skillContent).toContain('/data/deleted/0');
+  it('leaves batch input, receipts and docs paths to the protocol reference', () => {
+    expect(protocolReference).toContain('file is a top-level JSON array of task objects');
+    for (const pointer of ['created/0', 'updated/0', 'deleted/0', 'wouldCreate'])
+      expect(protocolReference).toContain(`/data/${pointer}`);
+    expect(protocolReference).toContain('`/data/insertedCount` remains `0`');
+    expect(protocolReference).toContain('never arbitrary external absolute paths');
+    expect(protocolReference).toContain('cleo docs list-types');
+    expect(protocolReference).toContain('DocKindRegistry');
     expect(skillContent).not.toContain('--field /data/task/id');
-  });
-
-  it('documents add-batch dry-run count semantics', () => {
-    expect(skillContent).toContain('/data/wouldCreate');
-    expect(skillContent).toContain('/data/insertedCount');
-    expect(skillContent).toContain('`0` for dry-run');
-  });
-
-  it('documents docs path policy and runtime doc kind discovery', () => {
-    expect(skillContent).toContain('Docs path policy and strict preflight');
-    expect(skillContent).toContain('Do not pass arbitrary external absolute paths');
-    expect(skillContent).toContain('cleo docs list-types');
-    expect(skillContent).toContain('DocKindRegistry');
   });
 });
 
@@ -154,65 +169,65 @@ describe('ct-cleo SKILL.md — phase coverage via emittable sections', () => {
 // PM-Core V2 doctrine coverage (T10645)
 // ---------------------------------------------------------------------------
 
-describe('ct-cleo SKILL.md — PM-Core V2 doctrine (T10645)', () => {
+describe('ct-cleo references/task-model.md — PM-Core V2 doctrine (T10645)', () => {
   it('documents PM-Core V2 task hierarchy with type=saga canonical', () => {
-    expect(skillContent).toContain('PM-Core V2');
-    expect(skillContent).toContain('ADR-088');
+    expect(taskModel).toContain('PM-Core V2');
+    expect(taskModel).toContain('ADR-088');
     // Table shows `saga` as the type value in the hierarchy table
-    expect(skillContent).toMatch(/`saga`/);
-    expect(skillContent).toContain('parent_id');
+    expect(taskModel).toMatch(/`saga`/);
+    expect(taskModel).toContain('parent_id');
   });
 
   it('documents I1 containment invariant (parent_id is only containment edge)', () => {
-    expect(skillContent).toContain('containment edge');
-    expect(skillContent).toContain('I1');
+    expect(taskModel).toContain('containment edge');
+    expect(taskModel).toContain('I1');
   });
 
   it('documents I3 non-containment invariant (task_relations is secondary only)', () => {
-    expect(skillContent).toContain('I3');
-    expect(skillContent).toContain('MUST NOT satisfy containment');
+    expect(taskModel).toContain('I3');
+    expect(taskModel).toContain('MUST NOT satisfy containment');
   });
 
   it('documents Saga operations via parent_id containment', () => {
-    expect(skillContent).toContain('cleo orchestrate ready <sagaId>');
-    expect(skillContent).toContain('cleo orchestrate waves <sagaId>');
-    expect(skillContent).toContain('cleo saga rollup <sagaId>');
+    expect(taskModel).toContain('cleo orchestrate ready <sagaId>');
+    expect(taskModel).toContain('cleo orchestrate waves <sagaId>');
+    expect(taskModel).toContain('cleo saga rollup <sagaId>');
   });
 
   it('does NOT present task_relations.groups as active hierarchy guidance', () => {
     // Migration context references (e.g. "T10638 migration removes legacy groups")
     // are acceptable; active guidance must not recommend groups for hierarchy.
     // Must contain explicit anti-groups guidance.
-    expect(skillContent).toMatch(/not.*task_relations\.groups|Do not use.*task_relations\.groups/);
-    expect(skillContent).not.toMatch(/^[^#]*use.*task_relations\.groups.*for hierarchy/);
+    expect(taskModel).toMatch(/not.*task_relations\.groups|Do not use.*task_relations\.groups/);
+    expect(taskModel).not.toMatch(/^[^#]*use.*task_relations\.groups.*for hierarchy/);
   });
 
   it('documents Task Context subsystem (T10629/T10630/T10631)', () => {
-    expect(skillContent).toContain('Task Context');
-    expect(skillContent).toContain('T10629');
-    expect(skillContent).toContain('cleo context');
+    expect(taskModel).toContain('Task Context');
+    expect(taskModel).toContain('T10629');
+    expect(taskModel).toContain('cleo context');
   });
 
   it('documents WorkGraph scaffold subsystem (T10632/T10633/T10634)', () => {
-    expect(skillContent).toContain('WorkGraph');
-    expect(skillContent).toContain('T10632');
-    expect(skillContent).toContain('cleo workgraph validate');
-    expect(skillContent).toContain('cleo workgraph apply');
+    expect(taskModel).toContain('WorkGraph');
+    expect(taskModel).toContain('T10632');
+    expect(taskModel).toContain('cleo workgraph validate');
+    expect(taskModel).toContain('cleo workgraph apply');
   });
 
   it('documents Completion Criteria with typed ACs (child_task / text / evidence_bound)', () => {
-    expect(skillContent).toContain('child_task');
-    expect(skillContent).toContain('evidence_bound');
-    expect(skillContent).toContain('typed acceptance criteria');
-    expect(skillContent).toContain('T10639');
+    expect(taskModel).toContain('child_task');
+    expect(taskModel).toContain('evidence_bound');
+    expect(taskModel).toContain('typed acceptance criteria');
+    expect(taskModel).toContain('T10639');
   });
 
   it('indicates T10638 migration removed legacy groups hierarchy reads', () => {
-    expect(skillContent).toContain('T10638');
+    expect(taskModel).toContain('T10638');
   });
 
   it('documents epic-level fallback for saga orchestrate', () => {
-    expect(skillContent).toContain('cleo saga members');
-    expect(skillContent).toMatch(/[Ee]pic-level/);
+    expect(taskModel).toContain('cleo saga members');
+    expect(taskModel).toMatch(/[Ee]pic-level/);
   });
 });

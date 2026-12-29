@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.76.0 | `cleo <command> [args]` | flags: `cleo <command> --help`
+Version: 2.77.0 | `cleo <command> [args]` | flags: `cleo <command> --help`
 
 Your role, once: `cleo briefing inject --section card-worker`, `card-reviewer` or `card-lead`.
 

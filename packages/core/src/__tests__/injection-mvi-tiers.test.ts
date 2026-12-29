@@ -365,6 +365,15 @@ describe('CLEO-INJECTION CLI-only template', () => {
       expect(count).toBeGreaterThan(500);
     });
 
+    it('ct-cleo SKILL.md stays within 2,000 tokens (T16547)', () => {
+      const skill = readFileSync(
+        join(corePackageRoot, '..', 'skills', 'skills', 'ct-cleo', 'SKILL.md'),
+        'utf-8',
+      );
+      // 9,744 on 2026-12-29. Detail belongs in CLEO-REFERENCE.md or the skill's references/.
+      expect(tokens(skill)).toBeLessThanOrEqual(2000);
+    });
+
     it.each(['card-worker', 'card-reviewer', 'card-lead'])('%s stays within 350 tokens', (card) => {
       const open = `<!-- CLEO-INJECTION:section=${card} -->`;
       const body = reference.slice(
