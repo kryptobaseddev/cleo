@@ -53,6 +53,17 @@ function canonicalPath(path: string): string {
   }
 }
 
+/** How to save kept work: without a remote the disposal proof accepts a local merge (T15353 AC5). */
+function howToSave(gitRoot: string): string {
+  try {
+    if (gitSync(['remote'], gitRoot) === '')
+      return 'Commit it and merge it into the local default branch';
+  } catch {
+    // Unknown remotes: keep the text for a repository that has one.
+  }
+  return 'Commit and push it';
+}
+
 /** What one destroy call acts on, or why it refuses. */
 type DestroyTarget =
   | {
@@ -211,7 +222,7 @@ export async function destroyWorktree(
       ? (disposal.keptReason ?? '')
       : disposal.keptReason?.startsWith('in use:')
         ? `Worktree kept: ${disposal.keptReason}. Stop what uses it, then retry.`
-        : `Worktree kept: ${disposal.keptReason ?? 'not proven preserved'}. Commit and push it, or pass --force to archive it and remove it.`;
+        : `Worktree kept: ${disposal.keptReason ?? 'not proven preserved'}. ${howToSave(gitRoot)}, or pass --force to archive it and remove it.`;
     appendWorktreeAuditLog(projectRoot, {
       action: 'destroy',
       xdgPath: worktreePath,

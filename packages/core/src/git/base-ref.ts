@@ -21,6 +21,9 @@
 import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { discoveryEnv } from './work-tree.js';
 
+// Lives in the smaller module, so a startup path that asks only this skips this one (gate 39).
+export { isLocalOnlyGitRepo } from './work-tree.js';
+
 /** Safe git branch name: prevents ref traversal or option injection (T15381). */
 const SAFE_BRANCH_NAME = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 
@@ -411,25 +414,6 @@ export function resolveDefaultBranchRef(root: string): ResolvedDefaultBranchRef 
     };
   }
   return null;
-}
-
-/**
- * Whether `root` is a local-only git repository (inside a git work tree with
- * zero configured remotes and zero remote-tracking refs, T15353).
- *
- * Fails closed: returns `false` outside git, when git fails, or when any
- * remote or remote-tracking ref exists.
- *
- * @param root - Directory to inspect.
- * @returns True only for a git repository with no remotes.
- * @task T15353
- */
-export function isLocalOnlyGitRepo(root: string): boolean {
-  if (git(root, ['rev-parse', '--is-inside-work-tree']) !== 'true') return false;
-  const remotes = git(root, ['remote']);
-  if (remotes === null || remotes !== '') return false;
-  const remoteRefs = git(root, ['for-each-ref', '--count=1', 'refs/remotes']);
-  return remoteRefs === '';
 }
 
 /**

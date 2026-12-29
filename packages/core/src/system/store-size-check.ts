@@ -18,6 +18,7 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getTableName } from 'drizzle-orm';
 import { planSessionPayloadArchive } from '../sessions/session-payload-archive.js';
+import { automaticCopyUsage } from '../store/backup-sidecar.js';
 import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import * as schema from '../store/tasks-schema.js';
 import type { DoctorCheck, HealthCheck } from './health.js';
@@ -43,7 +44,7 @@ export const STORE_ARCHIVE_FIX =
   'Run: cleo session archive (add --vacuum to shrink the file; undo with cleo session archive-restore <file>)';
 
 /**
- * Report the project store's size and whether session payloads should be archived.
+ * Report the project store's size, the size of its automatic copies (T16331) and whether session payloads should be archived.
  *
  * @param projectRoot - the project to check.
  * @param thresholds - overrides for {@link DEFAULT_STORE_SIZE_THRESHOLDS}.
@@ -82,8 +83,11 @@ export async function checkStoreSize(
     const plan = planSessionPayloadArchive(native);
     const archivableBytes = plan.reduce((sum, c) => sum + Number(c.bytes), 0);
     const payloadBytes = Number(sessions.bytes) + Number(entries.bytes);
+    const copies = automaticCopyUsage(join(projectRoot, '.cleo', 'backups', 'sqlite'));
     const details = {
       fileBytes,
+      automaticCopies: copies.files,
+      automaticCopyBytes: copies.bytes,
       sessionRows: Number(sessions.rows),
       sessionPayloadBytes: Number(sessions.bytes),
       handoffEntryRows: Number(entries.rows),
@@ -93,7 +97,8 @@ export async function checkStoreSize(
     };
     const summary =
       `cleo.db ${mb(fileBytes)} MB; ${details.sessionRows} sessions and ${details.handoffEntryRows} ` +
-      `handoff entries hold ${mb(payloadBytes)} MB of payloads`;
+      `handoff entries hold ${mb(payloadBytes)} MB of payloads; ` +
+      `automatic copies: ${copies.files} (${mb(copies.bytes)} MB)`;
     const bloated = fileBytes > limits.fileBytes || payloadBytes > limits.sessionPayloadBytes;
     if (!bloated) return { check: 'store_size', status: 'ok', message: summary, details };
     if (plan.length === 0) {

@@ -15,6 +15,7 @@ import { acceptanceGateSchema } from '@cleocode/contracts/acceptance-gate-schema
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import { acceptanceOfRows } from '../store/converters.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
@@ -87,7 +88,9 @@ async function loadTask(accessor: DataAccessor, taskId: string) {
       fix: `Run 'cleo find "${taskId}"' to verify the task ID`,
     });
   }
-  return task;
+  // The rows decide: a list written back from a text that lacks one would delete it (T16188).
+  const acceptance = acceptanceOfRows(task.acceptance ?? [], await accessor.getAcRows(taskId));
+  return { ...task, acceptance: [...acceptance] };
 }
 
 async function persistAcceptanceProjection(

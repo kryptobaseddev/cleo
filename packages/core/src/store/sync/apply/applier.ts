@@ -87,11 +87,13 @@ import {
   keyClaim,
   outdated,
   parkedCriteria,
+  rebuildAcceptanceText,
   remintLostKeyCollisions,
   repointOwnDecisionText,
   seatCriteria,
   settleLostUidCollisions,
   stagedOps,
+  tasksOfCriteria,
   underHeldKeys,
   underLaterKeys,
   uniteDerivedNodes,
@@ -2705,6 +2707,10 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   let proven = 0;
   let provenUpTo = 0;
   const heldTxns = new Set<string>();
+  const criteriaOf = new Set<string>(); // tasks whose criteria or text this call wrote
+  const wrote = (ops: readonly LedgerOp[]): void => {
+    for (const uid of tasksOfCriteria(db, ops)) criteriaOf.add(uid);
+  };
   const deadline = opts.budgetMs === undefined ? Number.POSITIVE_INFINITY : now() + opts.budgetMs;
   let deferred = 0;
   // Write-lock time since other writers last had a turn: short frames back to back starve them too.
@@ -2816,6 +2822,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
               },
               st,
             );
+            if (result.applied) wrote(st.txn.ops);
             if (result.decided) decided.add(result.decided);
             for (const t of result.heldTxns ?? []) heldTxns.add(t);
             if (result.status !== null) last.set(id, result.status);
@@ -2838,6 +2845,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
             for (const t of replayTxns(c0, { ...rebase, replay, own: null }, rw)) {
               heldTxns.add(t);
             }
+            for (const l of rebase.rewind) wrote(l.ops);
           }
           return taken;
         });
@@ -2871,14 +2879,23 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   // the next apply (T13431). What places then can take a criterion's place
   // (T16060) or show the next collision of its transaction (T16251), so again
   // until nothing is lost: each move goes above every key and place known here.
-  while (
-    deferred === 0 &&
-    (settleLostUidCollisions(db, opts).length > 0 ||
-      remintLostKeyCollisions(db, opts).length > 0 ||
-      uniteDerivedNodes(db, opts, new Date(now()).toISOString()) > 0)
-  ) {
+  const settle = (): boolean => {
+    if (settleLostUidCollisions(db, opts).length > 0) return true;
+    const moved = remintLostKeyCollisions(db, opts);
+    for (const m of moved)
+      if (m.table === CRITERIA) wrote([{ o: 'U', t: CRITERIA, u: m.uid, h: '' }]);
+    return moved.length > 0 || uniteDerivedNodes(db, opts, new Date(now()).toISOString()) > 0;
+  };
+  while (deferred === 0 && settle()) {
     opts.seal?.();
     settlePasses();
+  }
+  if (criteriaOf.size > 0) {
+    withApplyFrame(db, opts.scope, null, (api) =>
+      rebuildAcceptanceText(db, criteriaOf, (uid, text) =>
+        api.writeFields('tasks_tasks', uid, { acceptance_json: text }),
+      ),
+    );
   }
   // Forget the moves only once their frames committed: a busy or failed frame
   // keeps them for the next apply on this handle (re-pointing is idempotent).

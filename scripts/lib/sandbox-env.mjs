@@ -103,24 +103,32 @@ export function sandboxEnvironment(root, extraRoots = {}) {
  * sandboxed cleo starts.
  *
  * @param {string} root - Sandbox directory.
- * @param {{naming?: string, timeoutMs?: number}} [opts] - `naming`: count only
- *   processes whose line also contains this text.
+ * @param {{naming?: string, timeoutMs?: number, requirePs?: boolean}} [opts] - `naming`: count only
+ *   processes whose line also contains this text. Set `requirePs` to fail closed on inspection errors.
  * @returns {boolean} False when one is still running at the timeout. True when
- *   none is, or when `ps` is unavailable.
+ *   none is, or when `ps` is unavailable and optional.
  */
-export function waitForSandboxProcesses(root, { naming = '', timeoutMs = 120_000 } = {}) {
+export function waitForSandboxProcesses(
+  root,
+  { naming = '', timeoutMs = 120_000, requirePs = false } = {},
+) {
   const args =
     process.platform === 'darwin'
       ? ['-axEww', '-o', 'pid=,command=']
       : ['axeww', '-o', 'pid=,args='];
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const ps = spawnSync('ps', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-    if (ps.error || ps.status !== 0) return true;
+    const ps = spawnSync('ps', args, {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      ...(requirePs ? { timeout: Math.max(1, deadline - Date.now()) } : {}),
+    });
+    if (ps.error || ps.status !== 0 || !ps.stdout.trim()) return !requirePs;
     if (!ps.stdout.split('\n').some((line) => line.includes(root) && line.includes(naming))) {
       return true;
     }
-    if (Date.now() >= deadline) return false;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(100, remaining));
   }
 }

@@ -66,6 +66,14 @@ describe('cloud status sync clause (T13271)', () => {
     ).toContain('; 1 held by a rebase;');
   });
 
+  it('names who turned sync off on purpose (T16333)', () => {
+    const none = { count: 0, oldestAt: null, long: [], warnDays: 7 };
+    const disabled = { at: '2026-12-28', by: 'agent-a', sessionId: 'ses-1', reason: 'backlog' };
+    expect(syncStreamClause({ ...stream(none), disabled })).toContain(
+      'turned off on purpose by agent-a (session ses-1) at 2026-12-28: backlog;',
+    );
+  });
+
   it('says nothing about holds when there are none', () => {
     expect(
       syncStreamClause(stream({ count: 0, oldestAt: null, long: [], warnDays: 7 })),
