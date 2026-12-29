@@ -43,6 +43,7 @@ describe('relevance', () => {
     memory('learning:L-6', 'token'),
   ];
   const both = relevantTo(memories, ['queue', 'cache']);
+  const none = new Map();
 
   it('goes by the words put in, in any form, and only by what is current', () => {
     expect([...both.full]).toEqual(['decision:D-1', 'observation:O-2']);
@@ -54,37 +55,69 @@ describe('relevance', () => {
 
   it('scores the first ten answers alone', () => {
     const answers = ['learning:L-6', 'pattern:P-3', 'observation:O-2', 'decision:D-5'];
-    expect(scoreOf(answers, both)).toEqual({ relevant: 1, first: 3, part: 1, without: 2 });
+    const nothing = { relevant: 0, first: null, part: 0, without: 0, lost: [] };
+    expect(scoreOf(answers, both, none)).toEqual({
+      ...nothing,
+      relevant: 1,
+      first: 3,
+      part: 1,
+      without: 2,
+    });
     const late = [...Array(10).fill('learning:L-6'), 'decision:D-1'];
-    expect(scoreOf(late, both)).toEqual({ relevant: 0, first: null, part: 0, without: 10 });
-    expect(scoreOf([], both)).toEqual({ relevant: 0, first: null, part: 0, without: 0 });
+    expect(scoreOf(late, both, none)).toEqual({ ...nothing, without: 10 });
+    expect(scoreOf([], both, none)).toEqual(nothing);
+  });
+
+  it('counts a withheld one only as a lost place, relevant or not', () => {
+    const withheld = new Map([
+      ['decision:D-1', 'held back: synthetic'],
+      ['pattern:P-3', 'closed: synthetic'],
+    ]);
+    const answers = ['decision:D-1', 'pattern:P-3', 'observation:O-2', 'learning:L-6'];
+    expect(scoreOf(answers, both, withheld)).toEqual({
+      relevant: 1,
+      first: 3,
+      part: 0,
+      without: 1,
+      lost: ['decision:D-1', 'pattern:P-3'],
+    });
+    // Only the withheld one is missing on the other side, so nothing is worse there.
+    const sides = [answers, ['observation:O-2']].map((names) => ({
+      names,
+      score: scoreOf(names, both, withheld),
+    }));
+    const { regressions, gains } = summaryOf([{ query: 'same', sides, only: [[], []] }]);
+    expect([regressions, gains]).toEqual([[], []]);
   });
 
   it('names a regression, the reverse and a side that finds nothing', () => {
-    const row = (query, cleo, akb, withheld = []) => ({
+    const row = (query, cleo, akb, withheld = none) => ({
       query,
-      sides: [cleo, akb].map((names) => ({ names, score: scoreOf(names, both) })),
+      sides: [cleo, akb].map((names) => ({ names, score: scoreOf(names, both, withheld) })),
       only: [
         cleo.filter((name) => !akb.includes(name)),
         akb.filter((name) => !cleo.includes(name)),
       ],
-      withheld,
     });
     const [one, two] = both.full;
     expect(
       summaryOf([
-        row('worse', [one, two], [two], [one]),
-        row('better', [], [one]),
+        row('worse', [one, two], [two]),
+        row('better', ['pattern:P-3'], [one], new Map([['pattern:P-3', 'closed: synthetic']])),
+        row('silent', [], [one]),
         row('alike', [one], [two]),
         row('nothing', [one], []),
       ]),
     ).toEqual({
       regressions: [
-        `"worse" CLEO 2, AKB 1 (only CLEO: ${one}; AKB holds back on purpose: ${one})`,
+        `"worse" CLEO 2, AKB 1 (only CLEO: ${one})`,
         `"nothing" CLEO 1, AKB 0 (only CLEO: ${one})`,
       ],
-      gains: [`"better" CLEO 0, AKB 1 (only AKB: ${one})`],
-      silent: [['"better"'], ['"nothing"']],
+      gains: [
+        `"better" CLEO 0, AKB 1 (only AKB: ${one}; places lost to withheld ones: CLEO 1, AKB 0)`,
+        `"silent" CLEO 0, AKB 1 (only AKB: ${one})`,
+      ],
+      silent: [['"silent"'], ['"nothing"']],
     });
   });
 });

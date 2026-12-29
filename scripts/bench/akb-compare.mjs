@@ -17,8 +17,10 @@
  * asked for, in any form. One that holds only some of them is counted as partly relevant.
  * Where a learning comes from is no subject of it, though CLEO also searches that column.
  * A question for which AKB has fewer relevant memories in its first ten than CLEO is named
- * as a regression, also when AKB holds them back on purpose. The questions of --held-back
- * are for a last check: change neither side, nor these lists, after seeing their answers.
+ * as a regression. What the export plan holds back or closes to ordinary readers is withheld
+ * on purpose: it counts as found for neither side, is named with its reason, and where it
+ * takes one of a side's ten places the report says so. The questions of --held-back are for
+ * a last check: change neither side, nor these lists, after seeing their answers.
  *
  * No ranking fails the script: there is no threshold. It fails when the comparison is
  * not ok, which is about wrong answers and not about order. Times stand apart, as they
@@ -124,6 +126,8 @@ const PROBES = {
   ledgr: { project: [0, 10, 0], global: [0, 10, 0] },
   'checkpont flush': { project: [0, 10, 0], global: [0, 10, 0] },
 };
+/** What transcript extraction leaves for a reason, by which the plan knows its rows. */
+const UNSAID = 'See justification';
 const SOURCES = ['owner', 'task-outcome', 'agent', 'speculative'];
 const QUALITIES = [0.9, 0.7, 0.7, 0.5, null, 0.1];
 /** The tables a search reads, by the type of their graph ids, with the columns of CLEO's text index. */
@@ -207,7 +211,7 @@ function fill(path, count) {
       decision: {
         type: 'technical',
         decision: head,
-        rationale: unsaid ? 'See justification' : body,
+        rationale: unsaid ? UNSAID : body,
         confidence: 'high',
       },
       pattern: { type: 'workflow', pattern: head, context: body },
@@ -278,11 +282,16 @@ export function relevantTo(memories, subjects) {
  *
  * @param {string[]} answers - Graph ids in their order.
  * @param {{full: Set<string>, part: Set<string>}} relevant - As relevantTo gives it.
- * @returns {{relevant: number, first: number | null, part: number, without: number}} How many are
- *   relevant, the place of the first of these, how many are partly relevant, and how many not at all.
+ * @param {Map<string, string>} withheld - What the plan withholds on purpose, relevant or not, with the reason.
+ * @returns {{relevant: number, first: number | null, part: number, without: number, lost: string[]}} How many
+ *   are relevant, the place of the first of these, how many are partly relevant and how many not at
+ *   all. "lost" names the withheld ones, which take a place and count for nothing else.
  */
-export function scoreOf(answers, { full, part }) {
-  const ten = answers.slice(0, FIRST);
+export function scoreOf(answers, { full, part }, withheld) {
+  const all = answers.slice(0, FIRST);
+  const lost = all.filter((name) => withheld.has(name));
+  // They keep their places, so that the first relevant one stands where a reader finds it.
+  const ten = all.map((name) => (withheld.has(name) ? null : name));
   const relevant = ten.filter((name) => full.has(name)).length;
   const partly = ten.filter((name) => part.has(name)).length;
   const at = ten.findIndex((name) => full.has(name));
@@ -290,7 +299,8 @@ export function scoreOf(answers, { full, part }) {
     relevant,
     first: at < 0 ? null : at + 1,
     part: partly,
-    without: ten.length - relevant - partly,
+    without: ten.length - relevant - partly - lost.length,
+    lost,
   };
 }
 
@@ -298,20 +308,25 @@ export function scoreOf(answers, { full, part }) {
  * What stands out in the scores of a store: where one side finds fewer relevant memories than
  * the other, by question, and where a side finds nothing.
  *
- * @param {{query: string, sides: {names: string[], score: {relevant: number}}[], only: string[][], withheld: string[]}[]} rows -
+ * @param {{query: string, sides: {names: string[], score: {relevant: number, lost: string[]}}[], only: string[][]}[]} rows -
  *   One for each question, with CLEO first and AKB second. "only" has the relevant ones that the
- *   other side lacks, and "withheld" those of CLEO that the export does not show.
+ *   other side lacks, without any that are withheld.
  * @returns {{regressions: string[], gains: string[], silent: string[][]}} The first two with counts and ids.
  */
 export function summaryOf(rows) {
   const summary = { regressions: [], gains: [], silent: [[], []] };
-  for (const { query, sides, withheld, only } of rows) {
+  for (const { query, sides, only } of rows) {
     const [cleo, akb] = sides.map(({ score }) => score.relevant);
     const said = `"${query}" CLEO ${cleo}, AKB ${akb}`;
+    const lost = sides.map(({ score }) => score.lost.length);
+    const places = lost.some((one) => one > 0)
+      ? `; places lost to withheld ones: CLEO ${lost[0]}, AKB ${lost[1]}`
+      : '';
     if (akb < cleo) {
-      const why = withheld.length > 0 ? `; AKB holds back on purpose: ${withheld.join(' ')}` : '';
-      summary.regressions.push(`${said} (only CLEO: ${only[0].join(' ')}${why})`);
-    } else if (akb > cleo) summary.gains.push(`${said} (only AKB: ${only[1].join(' ')})`);
+      summary.regressions.push(`${said} (only CLEO: ${only[0].join(' ')}${places})`);
+    } else if (akb > cleo) {
+      summary.gains.push(`${said} (only AKB: ${only[1].join(' ')}${places})`);
+    }
     for (const [side, { names }] of sides.entries()) {
       if (names.length === 0) summary.silent[side].push(`"${query}"`);
     }
@@ -579,6 +594,19 @@ async function explain(scope, storePath, file, found, sets) {
         stays: staysInSqlite.length,
       });
     }
+    // From the plan alone, before any answer. A row that is held back has no entry.
+    const reasons = new Map(plan.held.map(({ row, reason }) => [graphName(row), reason]));
+    const withheld = new Map();
+    for (const [name, { type, row }] of sources) {
+      if (!compared.includes(type)) continue;
+      const entry = entries.get(name);
+      if (!entry) withheld.set(name, `held back: ${reasons.get(name) ?? 'NO REASON GIVEN'}`);
+      else if (entry.audience === 'restricted') {
+        // The plan names no reason for these. The generator makes only this one for a current row.
+        const extracted = row.rationale === UNSAID;
+        withheld.set(name, `closed: ${extracted ? 'reads as extracted' : 'NO REASON KNOWN'}`);
+      }
+    }
     const relevance = {};
     for (const [set, asked] of Object.entries(sets)) {
       relevance[set] = [];
@@ -588,16 +616,22 @@ async function explain(scope, storePath, file, found, sets) {
           hits.slice(0, FIRST).map(({ name }) => name),
         );
         const only = lists.map((names, side) =>
-          names.filter((name) => relevant.full.has(name) && !lists[1 - side].includes(name)),
+          names.filter(
+            (name) =>
+              relevant.full.has(name) && !withheld.has(name) && !lists[1 - side].includes(name),
+          ),
         );
         relevance[set].push({
           query,
           all: full.length,
-          sides: lists.map((names) => ({ names, score: scoreOf(names, relevant) })),
+          withheld: full
+            .filter((name) => withheld.has(name))
+            .map((name) => [name, withheld.get(name)]),
+          sides: lists.map((names) => ({ names, score: scoreOf(names, relevant, withheld) })),
           only,
-          withheld: only[0].filter(
-            (name) => (entries.get(name)?.audience ?? 'restricted') === 'restricted',
-          ),
+          lost: [...new Set(lists.flat())]
+            .filter((name) => withheld.has(name))
+            .map((name) => [name, withheld.get(name)]),
         });
       }
     }
@@ -768,6 +802,15 @@ function revisions(fixed) {
 AKB ${pin.version}, commit ${pin.commit}, SHA-256 of the engine file ${digest.digest('hex')}.`;
 }
 
+/** Withheld memories of all questions, one line for each reason, each id once. */
+function byReason(lists) {
+  const found = new Map();
+  for (const [name, reason] of lists.flat()) {
+    found.set(reason, (found.get(reason) ?? new Set()).add(name));
+  }
+  return [...found].map(([reason, names]) => `${reason}: ${names.size} (${[...names].join(' ')})`);
+}
+
 function printRelevance(title, rows) {
   const { regressions, gains, silent } = summaryOf(rows);
   const list = (what) => (what.length > 0 ? what.map((one) => `\n- ${one}`).join('') : ' none');
@@ -780,18 +823,23 @@ The reverse, fewer in the first ten of CLEO: ${gains.length} of ${rows.length}.$
 
 Found nothing at all: CLEO ${silent[0].join(', ') || 'never'}; AKB ${silent[1].join(', ') || 'never'}.
 
-"relevant" is in the first ten, of those in the store. "first" is the place of the first of them. "partly" has some of the subjects asked for, "without" none, or is not current.
+Withheld on purpose, so found by neither side and no regression. Relevant ones, by reason:${list(byReason(rows.map((one) => one.withheld)))}
 
-| question | in the store | CLEO relevant | first | partly | without | AKB relevant | first | partly | without |
-| --- |${' ---: |'.repeat(9)}`);
-  for (const { query, all, sides } of rows) {
+Places in the first ten lost to withheld ones, relevant or not:${list(byReason(rows.map((one) => one.lost)))}
+
+"relevant" is in the first ten. "with" and "without withheld" count the relevant ones in the store. "first" is the place of the first of them. "partly" has some of the subjects asked for, "none" has none or is not current. "lost" is a place that a withheld one takes.
+
+| question | with withheld | without withheld | CLEO relevant | first | partly | none | lost | AKB relevant | first | partly | none | lost |
+| --- |${' ---: |'.repeat(12)}`);
+  for (const { query, all, withheld, sides } of rows) {
     const cells = sides.flatMap(({ score }) => [
       score.relevant,
       score.first ?? '-',
       score.part,
       score.without,
+      score.lost.length,
     ]);
-    console.log(`| ${[query, all, ...cells].join(' | ')} |`);
+    console.log(`| ${[query, all, all - withheld.length, ...cells].join(' | ')} |`);
   }
 }
 
