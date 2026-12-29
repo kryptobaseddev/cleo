@@ -35,6 +35,7 @@ import type { CloudVaultSnapshot } from './nexus-vault.js';
  *   (or the cloud already held this exact state).
  * - `link-failed`: linking failed; nothing was pushed.
  * - `backup-failed`: the project is linked, but the backup failed.
+ * - `on-hold`: the project is linked, but it is on hold in Cleo Nexus, so no backup was sent.
  * - `restored`: the cloud held a backup this copy never synced; it was restored here and linked.
  * - `restore-failed`: restoring that backup failed (for example, local rows it would overwrite).
  * - `offered`: a non-interactive run inside an unlinked project; nothing was done and
@@ -48,6 +49,7 @@ export const NEXUS_FIRST_RUN_STATES = [
   'backed-up',
   'link-failed',
   'backup-failed',
+  'on-hold',
   'restored',
   'restore-failed',
   'offered',

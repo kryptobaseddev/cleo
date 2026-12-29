@@ -2250,13 +2250,21 @@ const unconfirmedHold = (): SyncHold => ({
   checkedAt: new Date().toISOString(),
 });
 
+/** The mark of a hold Cleo Nexus reported. */
+const serverHold = (answer: NexusSyncHold): SyncHold => ({
+  source: 'server',
+  reason: safeNexusProjectName(answer.reason),
+  since: answer.since,
+  checkedAt: new Date().toISOString(),
+});
+
 /**
  * What Cleo Nexus says about a hold on the project: `null` when it never had one, `undefined` when
  * Nexus did not say (an older server, no answer, or a project this account cannot see, for which the
  * server's `null` means nothing).
  */
 async function askSyncHold(
-  conn: NexusVaultConnection,
+  conn: Pick<NexusVaultConnection, 'find'>,
   projectId: string,
 ): Promise<NexusSyncHold | null | undefined> {
   try {
@@ -2268,6 +2276,24 @@ async function askSyncHold(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether Cleo Nexus reports the project as held, for the first run, which sends a first backup
+ * before it turns sync on. No answer is no hold here: the project has no backup from anyone yet.
+ *
+ * @param conn - A connection to Cleo Nexus.
+ * @param projectId - The server's project id.
+ * @returns The warning to show, or `null`.
+ */
+export async function syncHeldWarning(
+  conn: Pick<NexusVaultConnection, 'find'>,
+  projectId: string,
+): Promise<CloudWarning | null> {
+  const answer = await askSyncHold(conn, projectId);
+  return answer?.held === true
+    ? { code: W_SYNC_HELD, message: syncHoldLine(serverHold(answer)) }
+    : null;
 }
 
 async function enableSyncPushImpl(
@@ -2325,7 +2351,7 @@ async function enableSyncPushImpl(
     return keptOff({ code: W_SYNC_DISABLED_KEPT, message: SYNC_DISABLED_KEPT_MESSAGE });
   }
   if (opts.keepDisabled !== true) {
-    // The hold is named before sync goes on (T16381): the person decides knowing it.
+    // An enable by hand goes through; its result names the hold first (T16381).
     const disabled = readSyncDisabled(db);
     if (disabled !== null) {
       warnings.unshift({ code: W_SYNC_HELD, message: describeSyncDisabled(disabled) });
@@ -2347,12 +2373,7 @@ async function enableSyncPushImpl(
   if (t.projectId !== null && !readSyncFlags(db)['sync.push']) {
     const answer = await askSyncHold(conn, t.projectId);
     if (answer?.held === true) {
-      setSyncHold(db, {
-        source: 'server',
-        reason: safeNexusProjectName(answer.reason),
-        since: answer.since,
-        checkedAt: new Date().toISOString(),
-      });
+      setSyncHold(db, serverHold(answer));
     } else if (answer !== undefined) {
       clearSyncHold(db);
     }

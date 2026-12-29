@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import type {
   CloudPushResult,
   CloudRestoreResult,
+  CloudWarning,
   NexusNamedProject,
   NexusProjectLink,
   NexusProjectLinkResult,
@@ -184,6 +185,7 @@ function stubs() {
       restoreResult(),
     ),
     cloudBackup: vi.fn(async () => false),
+    heldWarning: vi.fn(async (_q: unknown): Promise<CloudWarning | null> => null),
     listProjects: vi.fn(
       async (): Promise<NexusNamedProjectsResult> => ({
         apiUrl: API,
@@ -210,6 +212,7 @@ function run(
     push: s.push,
     restore: s.restore,
     cloudBackup: s.cloudBackup,
+    heldWarning: s.heldWarning,
     listProjects: s.listProjects,
     confirm: s.confirm,
     enableSync: s.enableSync,
@@ -253,6 +256,25 @@ describe('guided first run inside an unlinked project', () => {
     expect(r.backup).toEqual({ status: 'pushed', snapshot: pushResult().snapshot });
     expect(r.link?.remoteProjectId).toBe(PROJECT_ID);
     expect(r.nextCommand).toBeNull();
+  });
+
+  it.each([
+    'yes',
+    'unattended',
+    'prompt',
+  ] as const)('a project on hold is linked with consent %s, but no backup is sent (T16381)', async (consent) => {
+    const s = stubs();
+    const held = { code: 'W_SYNC_HELD', message: 'on hold' };
+    s.heldWarning.mockResolvedValueOnce(held);
+    s.enableSync.mockResolvedValue({ warnings: [held] });
+    const r = await run(s, { consent });
+    expect(r).toMatchObject({ state: 'on-hold', backup: null, nextCommand: 'cleo login nexus' });
+    expect(r.link?.remoteProjectId).toBe(PROJECT_ID);
+    expect(r.warnings).toEqual([held]);
+    expect(s.heldWarning).toHaveBeenCalledWith(
+      expect.objectContaining({ projectRoot, projectId: PROJECT_ID }),
+    );
+    expect(s.push).not.toHaveBeenCalled();
   });
 
   it('a terminal is asked once and a yes links and backs up', async () => {

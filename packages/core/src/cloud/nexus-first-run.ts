@@ -10,7 +10,8 @@
  *   project key created at registration comes with it) and then takes the
  *   first encrypted backup through {@link pushNexusVault}. With `prompt` (a
  *   terminal) it asks first. With `never` (a non-interactive run: an agent)
- *   it never asks and reports the exact next command.
+ *   it never asks and reports the exact next command. A project on hold in
+ *   Cleo Nexus is linked only: no backup is sent, whatever the consent (T16381).
  * - **Inside an unlinked project the cloud already backs up**, from another
  *   device, and this copy never synced (a fresh clone on a new machine: the
  *   project id is tracked in git): a backup would be refused as behind, so
@@ -59,6 +60,7 @@ import {
   type NexusVaultRestoreOptions,
   pushNexusVault,
   restoreNexusVault,
+  syncHeldWarning,
 } from './nexus-vault.js';
 import type { NexusVaultOptions } from './nexus-vault-keys.js';
 import { NexusVaultState } from './nexus-vault-state.js';
@@ -135,6 +137,8 @@ export interface NexusFirstRunOptions extends NexusVaultOptions {
   restore?: (opts: NexusVaultRestoreOptions) => Promise<CloudRestoreResult>;
   /** Unsynced-backup check (tests); defaults to {@link hasUnsyncedNexusBackup}. */
   cloudBackup?: (query: NexusCloudBackupQuery) => Promise<boolean>;
+  /** The warning of a project on hold (tests); defaults to asking Cleo Nexus. */
+  heldWarning?: (query: NexusCloudBackupQuery) => Promise<CloudWarning | null>;
   /** Project list (tests); defaults to {@link listNexusNamedProjects}. */
   listProjects?: (opts: NexusNamedProjectsOptions) => Promise<NexusNamedProjectsResult>;
   /** Sync enable (tests); defaults to {@link enableSyncPush}. */
@@ -323,6 +327,22 @@ async function linkAndBackUp(
       ],
     });
   }
+  const held = await (
+    opts.heldWarning ??
+    ((q) =>
+      connectNexusCloud(q).then(
+        (conn) => syncHeldWarning(conn, q.projectId),
+        () => null,
+      ))
+  )({ ...vault, projectRoot, projectId: linked.link.remoteProjectId });
+  if (held !== null) {
+    return nexusFirstRunResult('on-hold', {
+      ...base,
+      link: linked.link,
+      nextCommand: `cleo login nexus${nexusApiUrlFlag(vault.apiUrl)}`,
+      warnings: [...warnings, held],
+    });
+  }
   opts.onStep?.('backup');
   let pushed: CloudPushResult;
   try {
@@ -506,6 +526,7 @@ export async function runNexusFirstRun(opts: NexusFirstRunOptions): Promise<Nexu
     push,
     restore,
     cloudBackup,
+    heldWarning,
     listProjects,
     enableSync,
     readAutoSync,
@@ -522,7 +543,7 @@ export async function runNexusFirstRun(opts: NexusFirstRunOptions): Promise<Nexu
 }
 
 /**
- * After a link that holds (backed up, restored or already linked), turn sync
+ * After a link that holds (backed up, on hold, restored or already linked), turn sync
  * on for the project and the account's home stream, so login leaves the
  * project syncing with no enable step (T13549). Skipped when consent is
  * `never` (CI and redirected stderr only print), and by the opt-outs
@@ -536,6 +557,7 @@ async function withSyncOn(
 ): Promise<NexusFirstRunResult> {
   const linked =
     result.state === 'backed-up' ||
+    result.state === 'on-hold' ||
     result.state === 'restored' ||
     result.state === 'already-linked';
   if (!linked || result.projectRoot === null || opts.consent === 'never') return result;

@@ -186,6 +186,8 @@ export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunRe
       return `${signedIn} Linking this project failed (see warnings). Next: ${r.nextCommand}`;
     case 'backup-failed':
       return `${signedIn} Project ${name} is linked, but the backup failed (see warnings). Next: ${r.nextCommand}`;
+    case 'on-hold':
+      return `${signedIn} Project ${name} is linked, but it is on hold in Cleo Nexus, so no backup was sent (see warnings). When the hold ends: ${r.nextCommand}`;
     case 'offered':
       return r.offer === 'restore'
         ? `${signedIn} Cleo Nexus holds a backup of this project that this copy never synced. To restore it here: ${r.nextCommand}`

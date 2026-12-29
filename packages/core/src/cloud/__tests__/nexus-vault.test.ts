@@ -5027,6 +5027,31 @@ describe('guided first run against the fake server (T13102)', () => {
     expect(fake.projectKeys.get(REMOTE_PROJECT)).toHaveLength(1);
   });
 
+  it.each([
+    'yes',
+    'unattended',
+  ] as const)('a project on hold with no backup yet gets none from a sign-in with consent %s (T16381)', async (consent) => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A });
+    fake.syncHold = { held: true, reason: 'first-upload', since: NOW };
+    seedProject(a, 5);
+    const result = await on(a, () =>
+      runNexusFirstRun({
+        ...vopts(a),
+        consent,
+        deviceId: DEVICE_A,
+        link: linkStep(a),
+        enableSync: async () => ({}),
+      }),
+    );
+    expect(result.state).toBe('on-hold');
+    expect(result.warnings.map((w) => w.message)).toEqual([
+      `Sync of this project is on hold in Cleo Nexus since ${NOW.slice(0, 10)}: first upload review.`,
+    ]);
+    expect(fake.streams.get(STREAM)).toMatchObject({ headCheckpointId: null, checkpoints: [] });
+    expect(fake.writes.filter((w) => /segments|checkpoints|blobs/.test(w))).toEqual([]);
+  });
+
   it('on a machine with no linked project, login lists the project by name with the restore command, writing nothing', async () => {
     const { b } = await firstRunOnA();
     nameOnServer('Demo Board');
