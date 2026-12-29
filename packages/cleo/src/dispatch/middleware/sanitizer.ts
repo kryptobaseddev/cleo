@@ -30,6 +30,7 @@ export function createSanitizer(getProjectRoot?: () => string): Middleware {
         req.params = legacySanitizeParams(req.params, root, {
           domain: req.domain,
           operation: req.operation,
+          remote: req.source !== 'cli',
         });
       } catch (error) {
         // T14867 AC3: a refused `tasks.add` (invalid status/priority, title over
