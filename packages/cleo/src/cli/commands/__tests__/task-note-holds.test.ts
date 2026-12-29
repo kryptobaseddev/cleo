@@ -532,6 +532,45 @@ describe('T16361 current instruction pages', () => {
     return data;
   };
 
+  it('shows buried STOPs up front and names every page of their full text', async () => {
+    const prose = 'The customer summary is drafted and its owner has read it. '.repeat(75);
+    const stops = Array.from({ length: 5 }, (_, i) => `STOP: no merge of v2.1 until signoff ${i}.`);
+    const notes = stops.map((stop) => `${prose}Done. ${stop} ${prose}`);
+    await seedTasks(env.accessor, [{ id: 'T002', title: 'Second root', notes }]);
+    await save('T001');
+    let result = await page('rules');
+    expect(result.excerpts).toEqual(
+      stops.map((excerpt) => ({
+        taskId: 'T002',
+        excerpt,
+        read: 'cleo session directive list --task T002',
+      })),
+    );
+    const recovered: string[] = [];
+    let fragment = '';
+    for (;;) {
+      for (const item of result.items) {
+        fragment += item.text ?? item.fragment;
+        if (item.part === item.parts) {
+          recovered.push(fragment);
+          fragment = '';
+        }
+      }
+      if (!result.nextCursor) break;
+      expect(result.warning).toContain('all pages');
+      expect(result.omitted).toEqual({
+        section: 'holds',
+        count: stops.length - recovered.length,
+        read: `cleo session board --cursor ${result.nextCursor}`,
+      });
+      expect(recovered.length).toBeLessThan(stops.length);
+      result = await page(result.nextCursor);
+    }
+    expect(result.omitted).toBeUndefined();
+    expect(fragment).toBe('');
+    expect(recovered).toEqual(notes);
+  }, 60_000);
+
   it('keeps current text and provenance, refuses changed pages and never authorizes work', async () => {
     await seedTree();
     await note('T005', 'STOP: obsolete');

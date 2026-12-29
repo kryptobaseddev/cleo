@@ -601,7 +601,7 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     source.status !== 'unconfirmed'
       ? guarded.reason
       : source.checkpoint.pr?.state === 'merged'
-        ? 'Checkpoint PR merged.'
+        ? 'PR merged.'
         : source.prs.savedQueue === 'differs'
           ? 'PR queue changed.'
           : guarded.reason;
@@ -759,7 +759,7 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     : [];
   const named = said
     .map((line) => ({ ...source, newCheckpoint: line }))
-    .find((item) => size(build(item, kept)) + 48 <= limit);
+    .find((item) => size(build(item, kept)) + budgetBytes <= limit);
   if (named) source = named;
   addHolds(true);
   return withJobs(kept, limit);

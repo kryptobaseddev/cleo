@@ -16,7 +16,7 @@ import { and, asc, eq, inArray, like } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { HOLD_CHECK_BRIEF, holdsWarning } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
-import { DIRECTIVE_BUDGET_BYTES, isSessionHold } from '../sessions/handoff.js';
+import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, isSessionHold } from '../sessions/handoff.js';
 import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
 import { getTaskAccessor } from './data-accessor.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
@@ -428,7 +428,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
     'sha256',
     // Bump the version if fragment boundaries change. Offsets count fragments.
     JSON.stringify([
-      'rules-v1',
+      'rules-v2',
       projectRoot,
       project,
       current,
@@ -446,13 +446,29 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
     return unknown.length || coverageUnknown ? null : { ...scope, unchanged: true as const };
 
   const items: ReturnType<typeof instructionParts>[number][] = [];
+  const excerpts = [];
   let bytes = 0;
+  let remaining = current.length;
   let index = 0;
   let nextCursor: string | undefined;
   rows: for (const row of current) {
     for (const item of instructionParts(row)) {
       if (index++ < offset) continue;
       const cost = Buffer.byteLength(JSON.stringify(item)) + 1;
+      // Keep room for the first full item. Previews never advance the cursor.
+      if (!token && index === 1 && Buffer.byteLength(JSON.stringify(current)) > 7500) {
+        for (const { taskId, text } of current) {
+          for (const hold of holdExcerpts(text)) {
+            const excerpt = hold.split(/(?<=[.!?])\s/u, 1)[0];
+            const read = 'cleo session directive list' + (taskId ? ` --task ${taskId}` : '');
+            const preview = { taskId, excerpt, read };
+            const size = Buffer.byteLength(JSON.stringify(preview)) + 1;
+            if (bytes + cost + size > 7500) continue;
+            excerpts.push(preview);
+            bytes += size;
+          }
+        }
+      }
       if (bytes + cost > 7500) {
         nextCursor = at(index - 1);
         break rows;
@@ -460,18 +476,28 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
       items.push(item);
       bytes += cost;
     }
+    remaining--;
   }
   if (token && !items.length) return null;
   const partial = !!nextCursor || !!unknown.length || coverageUnknown;
   return {
     ...scope,
     partial,
+    ...(excerpts.length && { excerpts }),
     items,
     outside: outsideCount,
     history: 'cleo session directive list',
     ...(unknown.length && { unreadableTasks: unknown.length }),
     ...(coverageUnknown && { coverageUnknown: true }),
-    ...(nextCursor && { nextCursor }),
+    ...(nextCursor && {
+      nextCursor,
+      warning: 'Read all pages before acting. Excerpts can omit conditions.',
+      omitted: {
+        section: 'holds',
+        count: remaining,
+        read: `cleo session board --cursor ${nextCursor}`,
+      },
+    }),
     ...(!partial && { recheckCursor: at('check') }),
   };
 }
