@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { macosEvidence } from '../macos-main-fresh.mjs';
+import { machineFailure, macosEvidence, wait } from '../macos-main-fresh.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const NOW = Date.parse('2026-12-29T12:00:00Z');
@@ -44,6 +44,88 @@ describe('macosEvidence', () => {
 
   it('waits for a run on this source that waits or runs', () => {
     expect(evidence(run(null, 0), run('failure', 9))).toEqual(['wait', 0]);
+  });
+});
+
+describe('wait', () => {
+  const job = (name, conclusion, step) => ({
+    databaseId: name,
+    name,
+    status: 'completed',
+    conclusion,
+    steps: step ? [{ name: step, conclusion: 'failure' }] : [],
+  });
+  const view = (conclusion, attempt, ...jobs) => ({
+    status: conclusion ? 'completed' : 'in_progress',
+    conclusion,
+    attempt,
+    jobs,
+  });
+  /** gh with the looks a run shows one after the other, and annotations per job. */
+  async function waited(looks, annotations = {}) {
+    const calls = [];
+    const code = await wait(
+      '7',
+      (...args) => {
+        calls.push(args.join(' '));
+        if (args[1] === 'view') {
+          const seen = looks.shift();
+          if (seen === 'offline') throw new Error('HTTP 502');
+          return JSON.stringify(seen);
+        }
+        if (args[0] !== 'api') return '';
+        const name = /check-runs\/(.+)\/annotations/.exec(args[1])[1];
+        return JSON.stringify(
+          (annotations[name] ?? []).map((message) => ({ annotation_level: 'failure', message })),
+        );
+      },
+      async () => {},
+    );
+    return { code, reruns: calls.filter((c) => c === 'run rerun 7 --failed').length };
+  }
+  const lost = 'The hosted runner lost communication with the server. Anything in your workflow…';
+
+  it('runs the jobs a machine or the network failed once more', async () => {
+    const red = view(
+      'failure',
+      1,
+      job('a', 'failure', 'Run actions/checkout@v4'),
+      job('b', 'failure'),
+    );
+    // The second look still shows the first attempt.
+    const looks = [
+      view(null, 1),
+      'offline',
+      red,
+      red,
+      view(null, 2),
+      view('success', 2, job('a', 'success')),
+    ];
+    expect(await waited(looks, { b: [lost] })).toEqual({ code: 0, reruns: 1 });
+  });
+
+  it('stops on a second failure', async () => {
+    const red = (attempt) => view('failure', attempt, job('b', 'failure'));
+    expect(await waited([red(1), red(2)], { b: [lost] })).toEqual({ code: 1, reruns: 1 });
+  });
+
+  it('stops at once when one job failed on the code, or when the run was cancelled', async () => {
+    const tests = job('a', 'failure', 'Run unit tests (shard 1/10)');
+    const mixed = view('failure', 1, tests, job('b', 'failure'));
+    expect(await waited([mixed], { b: [lost] })).toEqual({ code: 1, reruns: 0 });
+    expect(await waited([view('cancelled', 1)])).toEqual({ code: 1, reruns: 0 });
+  });
+
+  it('knows a step that only fetches from one that tests or builds', () => {
+    const failedAt = (step) => machineFailure(job('a', 'failure', step), []);
+    expect(failedAt('Run pnpm install --frozen-lockfile')).toBe(true);
+    expect(failedAt('Build packages (required for cross-package imports)')).toBe(false);
+    const upload = { name: 'Upload macOS test timings', conclusion: 'failure' };
+    const fetched = job('a', 'failure', 'Run actions/cache@v4');
+    expect(machineFailure({ steps: [...fetched.steps, upload] }, [])).toBe(true);
+    expect(machineFailure(job('a', 'failure'), ['Process completed with exit code 1.'])).toBe(
+      false,
+    );
   });
 });
 

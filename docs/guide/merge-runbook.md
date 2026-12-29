@@ -100,7 +100,8 @@ on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
 shards once a night at 07:41 UTC. A push does not start this workflow. A stable
 release needs a green run not older than 24 hours with no Mac-relevant change
 after it; `release.yml` starts one when there is none and publishes only after it
-is green. To save that wait, start it right after the last merge:
+is green; its log and `cleo release cut` name the run and its state. Jobs that
+only a machine or the network failed run once more by themselves. To save that wait, start it right after the last merge:
 `gh workflow run macos-main.yml --ref main`. When it is red, fix it or run its
 failed jobs again (`gh run rerun <id> --failed`), then the failed jobs of the
 release run. A failure on `main` opens or updates the `macos-regression` issue.

@@ -10,9 +10,10 @@
  *
  * - without an argument, first: it finds that run, or one that still waits or
  *   runs, or starts one, and writes `run=<id>` for the caller to wait for
- *   (empty when the suite is already green). It fails when the run that speaks
- *   for this commit is red.
- * - `--wait <id>`: exits 0 when that run ends green.
+ *   (empty when the suite is already green).
+ * - `--wait <id>`: names the run and its state every three minutes and exits 0
+ *   when it ends green. Jobs that only a machine or the network failed run once
+ *   more by themselves; any other red run fails the release.
  *
  * Usage: node scripts/macos-main-fresh.mjs [--wait <id>]   (`gh` with actions: write)
  *
@@ -87,12 +88,6 @@ async function find() {
   const runs = macRuns();
   const { state, run } = macosEvidence(runs, Date.now(), covers);
   let id = run?.databaseId;
-  if (state === 'red') {
-    console.log(
-      `::error::The full macOS suite is red for this commit (run ${id}). Fix it, or run its failed jobs again (gh run rerun ${id} --failed), then the failed jobs of this one.`,
-    );
-    return 1;
-  }
   if (state === 'start') {
     gh('workflow', 'run', 'macos-main.yml', '--ref', 'main');
     const known = new Set(runs.map((r) => r.databaseId));
@@ -105,21 +100,100 @@ async function find() {
       return 1;
     }
   }
-  console.log(`::notice::Full macOS suite on main: ${state}, run ${id}`);
+  console.log(`::notice::Full macOS suite on main: ${state}, ${runUrl(id)}`);
   if (process.env.GITHUB_OUTPUT)
     appendFileSync(process.env.GITHUB_OUTPUT, `run=${state === 'green' ? '' : id}\n`);
   return 0;
 }
 
-/** Wait until the run ends; the job's timeout is the limit. */
-async function wait(/** @type {string} */ id) {
-  for (;;) {
-    const { status, conclusion } = JSON.parse(gh('run', 'view', id, '--json', 'status,conclusion'));
-    if (status === 'completed') {
-      console.log(`Full macOS suite, run ${id}: ${conclusion}`);
-      return conclusion === 'success' ? 0 : 1;
+/** The page of a run. */
+const runUrl = (/** @type {string | number | undefined} */ id) =>
+  `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${id}`;
+
+/** Steps that only fetch something: when one fails, the network or GitHub did. */
+const FETCH_STEP =
+  /^(Set up job|Run actions\/|Run pnpm\/action-setup|Run Swatinem\/rust-cache|Run pnpm install|Install ripgrep)/;
+
+/** GitHub's own words for a machine that went away. */
+const MACHINE_GONE =
+  /^The (self-)?hosted runner\b.*\blost communication with the server|^The runner has received a shutdown signal/;
+
+/**
+ * Whether a job failed because a machine or the network did, not on the code.
+ *
+ * @param {{ steps: readonly { name: string, conclusion: string | null }[] }} job - A failed job.
+ * @param {readonly string[]} annotations - Its failure messages.
+ * @returns {boolean}
+ */
+export function machineFailure(job, annotations) {
+  if (annotations.some((message) => MACHINE_GONE.test(message))) return true;
+  // The first one: a later step that always runs fails after it, for want of its files.
+  const failed = job.steps.find((step) => step.conclusion === 'failure');
+  return failed !== undefined && FETCH_STEP.test(failed.name);
+}
+
+/**
+ * Wait until the run ends, naming it and its state at every look. When only
+ * machines or the network failed, its failed jobs run once more. The job's
+ * timeout is the limit.
+ *
+ * @param {string} id - The run.
+ * @param {(...args: string[]) => string} [run] - Calls gh; tests replace it.
+ * @param {() => Promise<unknown>} [pause] - Between two looks.
+ * @returns {Promise<number>} Exit code.
+ */
+export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
+  let again = false;
+  const look = () => {
+    try {
+      return JSON.parse(run('run', 'view', id, '--json', 'status,conclusion,attempt,jobs'));
+    } catch (err) {
+      console.log(`Could not read ${runUrl(id)}, looking again: ${String(err).slice(0, 200)}`);
+      return null;
     }
-    await sleep(POLL_MS);
+  };
+  for (;;) {
+    const seen = look();
+    if (seen === null) {
+      await pause();
+      continue;
+    }
+    const { status, conclusion, attempt, jobs } = seen;
+    const failed = jobs.filter((/** @type {any} */ j) =>
+      ['failure', 'cancelled', 'timed_out'].includes(j.conclusion),
+    );
+    const names = failed.map((/** @type {any} */ j) => j.name).join(', ');
+    const ended = jobs.filter((/** @type {any} */ j) => j.status === 'completed').length;
+    console.log(
+      `${new Date().toISOString()} Full macOS suite ${runUrl(id)}: ${conclusion || status}, attempt ${attempt}, ${ended} of ${jobs.length} jobs ended${names && `, failed: ${names}`}`,
+    );
+    // Right after the rerun is asked for, GitHub may still show the first attempt.
+    if (status === 'completed' && !(again && attempt === 1)) {
+      if (conclusion === 'success') return 0;
+      const machines =
+        attempt === 1 &&
+        failed.length > 0 &&
+        failed.every((/** @type {any} */ job) =>
+          machineFailure(
+            job,
+            JSON.parse(run('api', `repos/{owner}/{repo}/check-runs/${job.databaseId}/annotations`))
+              .filter((/** @type {any} */ a) => a.annotation_level === 'failure')
+              .map((/** @type {any} */ a) => a.message),
+          ),
+        );
+      if (!machines) {
+        console.log(
+          `::error::The full macOS suite ended with ${conclusion} (${runUrl(id)}): ${names}. Fix it, or run its failed jobs again (gh run rerun ${id} --failed), then the failed jobs of this one.`,
+        );
+        return 1;
+      }
+      console.log(
+        `::warning::Only a machine or the network failed (${names}); running those jobs once more.`,
+      );
+      run('run', 'rerun', id, '--failed');
+      again = true;
+    }
+    await pause();
   }
 }
 
