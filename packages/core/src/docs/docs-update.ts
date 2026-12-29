@@ -47,6 +47,7 @@ import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import { attachmentRefs, docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
 import { writeFileAtomic } from '../tools/fs.js';
+import { DOCS_REVISION_LOG } from './audit-paths.js';
 import {
   deriveDocLinks,
   extractWikilinkTargets,
@@ -81,7 +82,7 @@ export const DOCS_UPDATE_SQUASH_WINDOW_MS = 5 * 60 * 1000;
  *
  * @task T10161
  */
-export const DOCS_VERSIONING_AUDIT_FILE = '.cleo/audit/docs-versioning.jsonl';
+export const DOCS_VERSIONING_AUDIT_FILE = `.cleo/${DOCS_REVISION_LOG}`;
 
 /** Allowed lifecycle statuses from the docs.update operation contract SSoT. */
 const ALLOWED_STATUSES: readonly DocsLifecycleStatus[] = DOCS_LIFECYCLE_STATUSES;

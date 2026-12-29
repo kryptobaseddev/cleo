@@ -74,6 +74,7 @@ import {
   DOCS_BYTES_SIDECAR_LABEL,
   docsBytesMetaWarnings,
   docsDbsOpenElsewhere,
+  docsHistoryConflicts,
   hasDocsBytes,
   liveDocsDbLabels,
   readRestoreMetadata,
@@ -615,7 +616,10 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     if (scope === 'project') {
       captureWarnings.push(...docsBytesMetaWarnings(dirname(source.path), id, meta));
     }
-    if (storeMissing || storeFailed) {
+    const conflicts =
+      scope === 'project' ? docsHistoryConflicts(cleoDir, dirname(source.path), id) : [];
+    captureWarnings.push(...conflicts);
+    if (storeMissing || storeFailed || conflicts.length > 0) {
       return {
         scope,
         target,
