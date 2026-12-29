@@ -324,9 +324,9 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/conflicts.ts': {
     _sync_conflict: {
-      count: 4,
+      count: 5,
       reason:
-        "conflict log (local-only): one row per conflict an apply recorded, written in the apply frame's transaction, and marked resolved by `cleo cloud conflicts resolve` (T12344) or when the held collision it records settles (T13397), or held again so a write an older release refused gets one more turn (T16168)",
+        "conflict log (local-only): one row per conflict an apply recorded, written in the apply frame's transaction, and marked resolved by `cleo cloud conflicts resolve` (T12344) or when the held collision it records settles (T13397), or held again so a write an older release refused gets one more turn (T16168); a readable stream's conflicts as the server has them (T16536)",
     },
   },
   'packages/core/src/store/sync/field-leave.ts': {
@@ -447,6 +447,21 @@ export const EXEMPT = {
     _sync_meta: {
       count: 1,
       reason: `${SYNC_BOOKKEEPING}; the copy reconcile clears sync.reconcile_due once it commits, which lets push resume (§1.5 N7, T13335)`,
+    },
+  },
+  'packages/core/src/store/sync/readable-pull.ts': {
+    _sync_readable_page: {
+      count: 1,
+      reason: 'staged pages (local-only): the one place a pulled page is stored (T16536)',
+    },
+    _sync_readable_outbox: {
+      count: 1,
+      reason: 'upload outbox (local-only): the outcome the server gave an own transaction (T16536)',
+    },
+    _sync_readable_aside: {
+      count: 2,
+      reason:
+        'rows kept aside (local-only): put when not written whole, dropped when they are (T16536)',
     },
   },
   'packages/core/src/store/sync/readable-stream.ts': {

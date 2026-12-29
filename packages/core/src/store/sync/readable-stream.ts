@@ -326,6 +326,47 @@ export function joinReadableStreams(
 }
 
 /**
+ * Move a stream's pull on, in the transaction that applied its staged pages.
+ * The pages go with it.
+ *
+ * @param db - The store.
+ * @param stream - The stream.
+ * @param to - The server's `next` and the highest replicaSeq whose outcome is stored.
+ * @param now - The `updated_at` stamp.
+ * @throws {ReadableStepError} When the stream is not pulled now.
+ */
+export function finishPull(
+  db: DatabaseSync,
+  stream: string,
+  to: { readonly cursor: string; readonly confirmedSeq: number | null },
+  now: Date = new Date(),
+): void {
+  write(db, () => {
+    const s = pullingStream(db, stream);
+    replaceStream(db, s, { ...s, pullCursor: to.cursor, confirmedSeq: to.confirmedSeq }, now, true);
+  });
+}
+
+/**
+ * The stream, when its pages may be stored and applied now. Read-only.
+ *
+ * @param db - The store.
+ * @param stream - The stream.
+ * @returns The stream.
+ * @throws {ReadableStepError} When the server is not in charge of it, it is stopped, or it rejoins.
+ */
+export function pullingStream(db: DatabaseSync, stream: string): ReadableStream {
+  const s = readReadableStreams(db).find((k) => k.stream === stream) ?? untouched(stream);
+  need(
+    (s.state === 'open' || s.state === 'push-stopped') && s.epoch === s.serverEpoch,
+    stream,
+    'pull',
+    `the state is ${s.state}`,
+  );
+  return s;
+}
+
+/**
  * Set or clear why this device cannot go on. The state and all data stay.
  *
  * @param db - The store.

@@ -337,7 +337,7 @@ type TxnPlan =
     }
   | { readonly kind: 'refused-schema'; readonly reason: string };
 
-const rowKey = (t: string, u: string): string => `${t}\u0000${u}`;
+export const rowKey = (t: string, u: string): string => `${t}\u0000${u}`;
 const keyText = (k: InboxKey): string => `${k.stream}:${k.seq}:${k.txnIdx}`;
 
 /**
@@ -481,7 +481,7 @@ function notYet(op: LedgerOp, def: CaptureTableDef): string | null {
 }
 
 /** Whether a row with `uid` exists in `table`. */
-function rowExists(api: ApplyApi, table: string, uid: string): boolean {
+export function rowExists(api: ApplyApi, table: string, uid: string): boolean {
   return api.readRow(table, uid) !== null;
 }
 
@@ -781,7 +781,7 @@ function valuesOf(next: RowState, cols: readonly string[]): Record<string, Ledge
  * and the local keys the op left out derived from their stored uids (T15944).
  * One whose row is not here stays out, so the table's own guard decides.
  */
-function localValues(
+export function localValues(
   db: DatabaseSync,
   def: CaptureTableDef,
   next: RowState,
@@ -964,7 +964,7 @@ const SQLITE_CONSTRAINT = 19;
  * corruption, read-only, a schema error) is not the op's fault: it fails the
  * pass, to be retried, and never voids a remote op (T13239).
  */
-function isGuardRefusal(err: unknown): err is Error {
+export function isGuardRefusal(err: unknown): err is Error {
   return (
     err instanceof Error &&
     'errcode' in err &&
@@ -1055,7 +1055,7 @@ interface KeyTrade {
 class KeyTradeRefused extends Error {}
 
 /** The trade of these ops; `removes` is the op kind that takes its row away (I when rewinding). */
-function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
+export function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
   const owed = new Map<string, OwedWrite>();
   for (const op of ops) {
     const key = rowKey(op.t, op.u);
@@ -1069,7 +1069,7 @@ function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
 }
 
 /** Park the siblings holding a UNIQUE key `values` gives the row `uid`; returns the rows parked. */
-function parkKeyHolders(
+export function parkKeyHolders(
   c: OpContext,
   trade: KeyTrade | undefined,
   def: CaptureTableDef,
@@ -1116,7 +1116,7 @@ function rowStateIn(c: OpContext, def: CaptureTableDef, uid: string): RowState {
 }
 
 /** Close one op's part of the trade: its row is parked no more once it moved or went. */
-function settleTrade(c: OpContext, trade: KeyTrade | undefined, op: LedgerOp): void {
+export function settleTrade(c: OpContext, trade: KeyTrade | undefined, op: LedgerOp): void {
   if (!trade) return;
   const key = rowKey(op.t, op.u);
   const owed = trade.owed.get(key);
@@ -1537,7 +1537,7 @@ function displayKeyMove(
  * children on it, never on the winner that takes the old key. Writes go
  * through the write API, so each is an apply intent, not a local change.
  */
-function followDisplayKey(
+export function followDisplayKey(
   c: OpContext,
   table: string,
   uid: string,
@@ -2204,8 +2204,32 @@ export interface RewoundUnsent {
   ) => boolean;
   /** The uid the stream still knows a locally re-keyed row by, else `uid` itself. */
   readonly streamUid: (table: string, uid: string) => string;
-  /** Replay them, once the caller brought the rows to the merged state; `wrote` names the rows it changed. */
-  readonly replay: (wrote: readonly TouchedRow[]) => void;
+  /** The uid a row the stream knows by `uid` has here: another one once it was re-keyed. */
+  readonly localUid: (table: string, uid: string) => string;
+  /** Whether a transaction that is not decided writes the row. */
+  readonly touches: (table: string, uid: string) => boolean;
+  /** The ops of every transaction that was rewound. */
+  readonly ops: readonly LedgerOp[];
+  /** What the caller's own writes run with. */
+  readonly context: OpContext;
+  /**
+   * Close the decided transactions, once the caller wrote the rows: an insert
+   * gets back what only this device knows of its row, and a refused op is held.
+   * Returns those with a refused op that could not be rewound: their value stands.
+   */
+  readonly settle: () => string[];
+  /**
+   * Replay the others, once the caller brought the rows to the merged state;
+   * `wrote` names the rows it changed. Returns the transactions left held.
+   */
+  readonly replay: (wrote: readonly TouchedRow[]) => string[];
+}
+
+/** What a server decided on an own transaction (T16536). */
+export interface DecidedTxn {
+  readonly seq: number;
+  /** Why an op was refused, by its index. */
+  readonly refused: ReadonlyMap<number, string>;
 }
 
 /**
@@ -2215,7 +2239,8 @@ export interface RewoundUnsent {
  * every receiver will, and the echoes decide as after any pull.
  *
  * A transaction without row undo or on a row `o.stays` names is not rewound,
- * and neither is any earlier one that meets its rows.
+ * and neither is any earlier one that meets its rows. One in `o.decided` is
+ * rewound too but not replayed: the rows the caller writes hold its result.
  *
  * @param db - The store, inside the apply frame.
  * @param api - The frame's API.
@@ -2232,8 +2257,10 @@ export function rewindUnsent(
     readonly replica: string;
     readonly nowIso: string;
     readonly stays: (table: string, uid: string) => boolean;
+    readonly decided?: ReadonlyMap<string, DecidedTxn>;
   },
 ): RewoundUnsent {
+  const decided = o.decided ?? new Map<string, DecidedTxn>();
   const defCache = new Map<string, CaptureTableDef | null>();
   const defs = (table: string): CaptureTableDef | null => {
     if (!defCache.has(table)) defCache.set(table, captureTableDef(db, o.scope, table) ?? null);
@@ -2254,7 +2281,7 @@ export function rewindUnsent(
     if (stays) {
       for (const k of rows) kept.add(k);
       for (const op of l.ops) {
-        if (op.o === 'K') continue;
+        if (op.o === 'K' || decided.has(l.txn)) continue;
         const k = rowKey(op.t, op.u);
         const cols = keptCols.get(k);
         if (op.o !== 'U') keptCols.set(k, null);
@@ -2278,7 +2305,13 @@ export function rewindUnsent(
       return [rowKey(table, now), uid] as const;
     }),
   );
-  const plan: RebasePlan = { rewind, replay: rewind, own: null, locals };
+  const replay = rewind.filter((l) => !decided.has(l.txn));
+  const plan: RebasePlan = { rewind, replay, own: null, locals };
+  const undecided = new Set(
+    locals.flatMap((l) =>
+      decided.has(l.txn) ? [] : touchedRows(l.ops).map((r) => rowKey(r.table, r.uid)),
+    ),
+  );
   const c: OpContext = {
     db,
     api,
@@ -2318,10 +2351,61 @@ export function rewindUnsent(
       return holder !== undefined && holder !== uid;
     },
     streamUid: (table, uid) => known.get(rowKey(table, uid)) ?? uid,
+    localUid: (table, uid) => streamUids.get(rowKey(table, uid)) ?? uid,
+    touches: (table, uid) => undecided.has(rowKey(table, uid)),
+    ops: rewind.flatMap((l) => l.ops),
+    context: c,
+    settle: () => {
+      const done = locals.flatMap((l) => {
+        const at = decided.get(l.txn);
+        return at ? [{ l, ...at }] : [];
+      });
+      if (done.length === 0) return [];
+      const rewound = new Set(rewind);
+      withTriggersSuspended(db, ['capture', 'side-effect'], 'forward', () => {
+        for (const { l, refused } of done) {
+          if (!rewound.has(l)) continue;
+          l.ops.forEach((op, i) => {
+            const exists = rowExists(api, op.t, op.u);
+            const reason = refused.get(i);
+            if (reason === undefined) {
+              restoreKept(c, op, exists ? 'applied' : 'skipped', rw.kept);
+              return;
+            }
+            holdOp(db, {
+              txn: l.txn,
+              idx: i,
+              op,
+              exists,
+              reason,
+              afterMeta: rw.after.get(opKey(l.txn, i)) ?? null,
+              kept: rw.kept.get(rowKey(op.t, op.u)) ?? null,
+              nowIso: o.nowIso,
+            });
+          });
+        }
+      });
+      settleSequenced(
+        db,
+        recordSequenced(
+          db,
+          done.map(({ l, seq, refused }) => ({
+            local: l,
+            at: {
+              stream: o.stream,
+              seq,
+              nowIso: o.nowIso,
+              outcome: refused.size > 0 ? ('void' as const) : ('applied' as const),
+            },
+          })),
+        ),
+      );
+      return done.filter((d) => d.refused.size > 0 && !rewound.has(d.l)).map((d) => d.l.txn);
+    },
     replay: (wrote) => {
       // The echo of an unsent transaction on one of these rows is decided at its stream position.
       recordForeignTouches(db, wrote, capturePosition(db));
-      replayTxns(c, plan, rw);
+      return replayTxns(c, plan, rw);
     },
   };
 }
