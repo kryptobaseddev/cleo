@@ -122,6 +122,7 @@ describe('redactWrittenText (T16577)', () => {
     ['password: "ab"cd next', 'password: [REDACTED] next'],
     ['password: "a\\"b c" next', 'password: [REDACTED] next'],
     ['password: "open next', 'password: [REDACTED] next'],
+    ['password: *star next', 'password: [REDACTED] next'],
     // One that closes the text around it does.
     ['use `password: hunter2`.', 'use `password: [REDACTED]`.'],
     [
@@ -138,6 +139,8 @@ describe('redactWrittenText (T16577)', () => {
     'password:\nnext line',
     'passwordless: yes',
     'the label "password:" is',
+    '**Password:**\nnext line',
+    '**Password:** ',
     'log {"password":"","user":"bob"}',
   ])('keeps %s', (text) => expect(redactWrittenText(text)).toBe(text));
 
