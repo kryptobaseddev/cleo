@@ -764,7 +764,8 @@ jobs:
   macos-give-way:
     name: Give way to the release's Mac builds
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    continue-on-error: true
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: write
@@ -796,19 +797,20 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - name: Continue the suite that gave way
-        env:
-          PRERELEASE: ${{ contains(inputs.version || github.ref_name, '-') }}
-        run: node scripts/macos-main-fresh.mjs --resume
       - name: Find or start the run
         id: macos
-        if: "!contains(inputs.version || github.ref_name, '-') && !contains(needs.*.result, 'failure')"
+        if: "!contains(inputs.version || github.ref_name, '-') && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')"
         run: node scripts/macos-main-fresh.mjs
       - name: Wait for it
         if: steps.macos.outputs.run != ''
         env:
           RUN: ${{ steps.macos.outputs.run }}
         run: node scripts/macos-main-fresh.mjs --wait "$RUN"
+      # A release that waits for no suite still puts back the one it stopped.
+      - name: Continue the suite that gave way
+        if: steps.macos.outcome == 'skipped'
+        continue-on-error: true
+        run: node scripts/macos-main-fresh.mjs --resume
 
   # The only job that needs the native binaries, and the only one with side
   # effects (GitHub Release + npm). It waits for build-verify AND both native

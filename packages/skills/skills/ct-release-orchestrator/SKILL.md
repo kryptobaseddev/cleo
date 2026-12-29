@@ -7,7 +7,7 @@ adrRefs:
   - ADR-063
   - ADR-065
 metadata:
-  version: 3.19.0
+  version: 3.20.0
   tier: on-demand
   install: harness
   covers:

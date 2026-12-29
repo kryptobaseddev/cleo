@@ -19,8 +19,8 @@
  * A release comes before the full suite, by three more calls:
  *
  * - `--give-way` (release.yml): while the release still builds, cancels a full run when a Mac
- *   job of the release waits for a machine.
- * - `--resume` (release.yml, after those builds): runs the cancelled jobs again; the green ones stay.
+ *   job of the release waits for a machine. `--wait` then runs its cancelled jobs again.
+ * - `--resume` (release.yml): the same for a release that waits for no full run.
  * - `--after-release` (macos-main.yml, first job): a new run waits for those builds.
  *
  * Usage: node scripts/macos-main-fresh.mjs [--wait <id> | --give-way | --resume | --after-release]
@@ -43,7 +43,7 @@ export const MAX_AGE_HOURS = 24;
 const POLL_MS = 180_000;
 
 /**
- * @typedef {{ databaseId: number, status: string, conclusion: string | null, startedAt: string, headSha: string }} MacRun
+ * @typedef {{ databaseId: number, status: string, conclusion: string | null, startedAt: string, updatedAt?: string, headSha: string }} MacRun
  */
 
 /**
@@ -56,9 +56,11 @@ const POLL_MS = 180_000;
  * @param {string} head - The release commit.
  * @param {(sha: string) => boolean} covers - Whether that commit is the release commit or an
  *   older one, with no Mac-relevant change between the two.
+ * @param {number} [since] - Start of this release. A run cancelled after it gave way to the
+ *   release and goes on when nothing else speaks for the commit.
  * @returns {{ state: 'green' | 'red' | 'wait' | 'start', run?: MacRun }}
  */
-export function macosEvidence(runs, now, head, covers) {
+export function macosEvidence(runs, now, head, covers, since = Number.POSITIVE_INFINITY) {
   const counting = runs.filter(
     (run) =>
       // A cancelled run says nothing.
@@ -67,11 +69,16 @@ export function macosEvidence(runs, now, head, covers) {
       (run.status !== 'completed' || now - Date.parse(run.startedAt) <= MAX_AGE_HOURS * 3_600_000),
   );
   const run = counting.find((r) => r.headSha === head) ?? counting.find((r) => covers(r.headSha));
-  if (!run) return { state: 'start' };
-  if (run.status !== 'completed') return { state: 'wait', run };
-  if (run.conclusion === 'success') return { state: 'green', run };
-  return run.headSha === head ? { state: 'red', run } : { state: 'start' };
+  if (run && run.status !== 'completed') return { state: 'wait', run };
+  if (run?.conclusion === 'success') return { state: 'green', run };
+  if (run?.headSha === head) return { state: 'red', run };
+  const gaveWay = runs.find((r) => stoppedSince(r, since) && covers(r.headSha));
+  return gaveWay ? { state: 'wait', run: gaveWay } : { state: 'start' };
 }
+
+/** Whether a run was cancelled at or after that time. */
+const stoppedSince = (/** @type {MacRun} */ run, /** @type {number} */ since) =>
+  run.conclusion === 'cancelled' && Date.parse(run.updatedAt ?? '') >= since;
 
 const gh = (/** @type {string[]} */ ...args) =>
   execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000 }).trim();
@@ -83,7 +90,7 @@ const macRuns = (/** @type {typeof gh} */ run, /** @type {string} */ ref) =>
       JSON.parse(
         run(
           ...['run', 'list', '--workflow', 'macos-main.yml', '--branch', branch, '--limit', '20'],
-          ...['--json', 'databaseId,status,conclusion,startedAt,headSha'],
+          ...['--json', 'databaseId,status,conclusion,startedAt,updatedAt,headSha'],
         ),
       ),
     )
@@ -135,6 +142,7 @@ const covers = (/** @type {string} */ head) => (/** @type {string} */ sha) => {
  * @param {typeof gh} [run] - Calls gh; tests replace it.
  * @param {(sha: string) => boolean} [speaksFor] - See {@link macosEvidence}.
  * @param {() => Promise<unknown>} [pause] - Between two looks for the new run.
+ * @param {number} [since] - See {@link macosEvidence}.
  * @returns {Promise<number>} Exit code.
  */
 export async function find(
@@ -143,9 +151,10 @@ export async function find(
   run = gh,
   speaksFor = covers(head),
   pause = () => sleep(5_000),
+  since = undefined,
 ) {
   const runs = macRuns(run, ref);
-  const evidence = macosEvidence(runs, Date.now(), head, speaksFor);
+  const evidence = macosEvidence(runs, Date.now(), head, speaksFor, since);
   const { state } = evidence;
   let found = evidence.run;
   if (state === 'start') {
@@ -202,9 +211,9 @@ export function machineFailure(job, annotations) {
 }
 
 /**
- * Wait until the run ends, naming it and its state at every look. When only
- * machines or the network failed, its failed jobs run once more. The job's
- * timeout is the limit.
+ * Wait until the run ends, naming it and its state at every look. A run that
+ * gave way to the release goes on, once. When only machines or the network
+ * failed, its failed jobs run once more. The job's timeout is the limit.
  *
  * @param {string} id - The run.
  * @param {(...args: string[]) => string} [run] - Calls gh; tests replace it.
@@ -212,7 +221,10 @@ export function machineFailure(job, annotations) {
  * @returns {Promise<number>} Exit code.
  */
 export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
-  let again = false;
+  let resumed = false;
+  let repaired = false;
+  // The attempt a rerun was asked for: GitHub may go on showing it for a while.
+  let left = 0;
   const look = () => {
     try {
       return JSON.parse(run('run', 'view', id, '--json', 'status,conclusion,attempt,jobs'));
@@ -236,11 +248,18 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
     console.log(
       `${new Date().toISOString()} Full macOS suite ${runUrl(id)}: ${conclusion || status}, attempt ${attempt}, ${ended} of ${jobs.length} jobs ended${names && `, failed: ${names}`}`,
     );
-    // Right after the rerun is asked for, GitHub may still show the first attempt.
-    if (status === 'completed' && !(again && attempt === 1)) {
+    if (status === 'completed' && attempt > left) {
       if (conclusion === 'success') return 0;
+      if (conclusion === 'cancelled' && !resumed) {
+        console.log('::notice::It gave way to the builds of a release; continuing it.');
+        run('run', 'rerun', id, '--failed');
+        resumed = true;
+        left = attempt;
+        await pause();
+        continue;
+      }
       const machines =
-        attempt === 1 &&
+        !repaired &&
         failed.length > 0 &&
         failed.every((/** @type {any} */ job) =>
           machineFailure(
@@ -260,7 +279,8 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
         `::warning::Only a machine or the network failed (${names}); running those jobs once more.`,
       );
       run('run', 'rerun', id, '--failed');
-      again = true;
+      repaired = true;
+      left = attempt;
     }
     await pause();
   }
@@ -277,17 +297,21 @@ const jobsOf = (/** @type {typeof gh} */ run, /** @type {string | number} */ id)
 const builds = (/** @type {readonly { name: string }[]} */ jobs) =>
   jobs.length > 0 && !jobs.some((job) => job.name === SUITE_JOB);
 
-/** The newest full runs on any branch. */
+/** The newest runs of macos-main.yml, on any branch. @returns {MacRun[]} */
 const allMacRuns = (/** @type {typeof gh} */ run) =>
   JSON.parse(
     run(
       ...['run', 'list', '--workflow', 'macos-main.yml', '--limit', '10'],
-      ...['--json', 'databaseId,status,conclusion,headSha,updatedAt'],
+      ...['--json', 'databaseId,status,conclusion,startedAt,updatedAt,headSha'],
     ),
   );
 
+const onMac = (/** @type {{ labels: string[] }} */ job) =>
+  job.labels.some((label) => label.startsWith('macos'));
+
 /**
- * While this release builds, cancel the full runs once one of its Mac jobs waits for a machine.
+ * While this release builds, cancel the full run that holds Mac machines once a Mac job of the
+ * release waits for one. Every job waits for a moment, so only the second look in a row counts.
  *
  * @param {string} release - The id of this release run.
  * @param {typeof gh} [run] - Calls gh; tests replace it.
@@ -295,19 +319,25 @@ const allMacRuns = (/** @type {typeof gh} */ run) =>
  * @returns {Promise<number>} Exit code; always 0, the job's timeout is the limit.
  */
 export async function giveWay(release, run = gh, pause = () => sleep(60_000)) {
+  let before = new Set();
+  const stopped = new Set();
   for (;;) {
     try {
       const jobs = jobsOf(run, release);
       if (jobs.length > 0 && !builds(jobs)) return 0;
-      const waiting = jobs.filter(
-        (job) => job.status === 'queued' && job.labels.some((label) => label.startsWith('macos')),
-      );
-      if (waiting.length > 0)
-        for (const mac of allMacRuns(run).filter((r) => r.status !== 'completed')) {
+      const waiting = jobs.filter((job) => job.status === 'queued' && onMac(job));
+      const blocked = waiting.filter((job) => before.has(job.name)).map((job) => job.name);
+      before = new Set(waiting.map((job) => job.name));
+      if (blocked.length > 0)
+        for (const { databaseId, status } of allMacRuns(run)) {
+          if (status === 'completed' || stopped.has(databaseId)) continue;
+          if (!jobsOf(run, databaseId).some((j) => j.status === 'in_progress' && onMac(j)))
+            continue;
           console.log(
-            `::notice::${waiting.map((job) => job.name).join(', ')} waits for a Mac; stopping ${runUrl(mac.databaseId)}. It goes on after the builds.`,
+            `::notice::${blocked.join(', ')} waits for a Mac; stopping ${runUrl(databaseId)}. It goes on after the builds.`,
           );
-          run('run', 'cancel', String(mac.databaseId));
+          run('run', 'cancel', String(databaseId));
+          stopped.add(databaseId);
         }
     } catch (err) {
       console.log(`Looking again: ${String(err).slice(0, 200)}`);
@@ -317,36 +347,18 @@ export async function giveWay(release, run = gh, pause = () => sleep(60_000)) {
 }
 
 /**
- * Continue the full run that {@link giveWay} cancelled, when there is one.
+ * Continue the full run that gave way, for a release that does not wait for one. Does not wait
+ * for its result either.
  *
- * @param {string} release - The id of this release run.
- * @param {(sha: string) => boolean} speaksFor - Whether to continue a run on that commit. A stable
- *   release takes only one that counts for it: any other would keep its own run waiting.
+ * @param {number} since - Start of this release.
  * @param {typeof gh} [run] - Calls gh; tests replace it.
- * @param {() => Promise<unknown>} [pause] - Between two looks at a run that is still stopping.
- * @returns {Promise<number>} Exit code; always 0, `find` starts a run when none counts.
+ * @returns {number} Exit code.
  */
-export async function resume(release, speaksFor, run = gh, pause = () => sleep(30_000)) {
-  try {
-    const { startedAt } = JSON.parse(run('run', 'view', release, '--json', 'startedAt'));
-    for (let i = 0; i < 6; i++) {
-      const stopped = allMacRuns(run).find(
-        (/** @type {any} */ r) =>
-          r.conclusion === 'cancelled' && Date.parse(r.updatedAt) >= Date.parse(startedAt),
-      );
-      if (!stopped) return 0;
-      if (!speaksFor(stopped.headSha)) return 0;
-      try {
-        run('run', 'rerun', String(stopped.databaseId), '--failed');
-        console.log(`::notice::Continuing ${runUrl(stopped.databaseId)}`);
-        return 0;
-      } catch (err) {
-        console.log(`Not yet: ${String(err).slice(0, 200)}`);
-        await pause();
-      }
-    }
-  } catch (err) {
-    console.log(`::warning::Could not continue the full macOS suite: ${String(err).slice(0, 200)}`);
+export function resume(since, run = gh) {
+  const stopped = allMacRuns(run).find((r) => stoppedSince(r, since));
+  if (stopped) {
+    run('run', 'rerun', String(stopped.databaseId), '--failed');
+    console.log(`::notice::Continuing ${runUrl(stopped.databaseId)}`);
   }
   return 0;
 }
@@ -385,14 +397,22 @@ if (isMain(import.meta.url)) {
   const [flag, id] = process.argv.slice(2);
   const tag = process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : undefined;
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  const release = process.env.GITHUB_RUN_ID ?? '';
+  const release = process.env.GITHUB_RUN_ID;
+  const started = () =>
+    release
+      ? Date.parse(gh('run', 'view', release, '--json', 'startedAt', '--jq', '.startedAt'))
+      : undefined;
   if (flag === '--wait') process.exitCode = await wait(id);
-  else if (flag === '--give-way') process.exitCode = await giveWay(release);
+  else if (flag === '--give-way') process.exitCode = await giveWay(release ?? id);
   else if (flag === '--after-release') process.exitCode = await afterRelease();
-  else if (flag === '--resume')
-    process.exitCode = await resume(
-      release,
-      process.env.PRERELEASE === 'true' ? () => true : covers(head),
+  else if (flag === '--resume') process.exitCode = resume(started() ?? Number.POSITIVE_INFINITY);
+  else
+    process.exitCode = await find(
+      tag ?? 'main',
+      head,
+      gh,
+      covers(head),
+      () => sleep(5_000),
+      started(),
     );
-  else process.exitCode = await find(tag ?? 'main', head);
 }
