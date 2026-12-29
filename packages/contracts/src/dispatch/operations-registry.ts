@@ -10200,6 +10200,14 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: 'base-version-uid' },
       },
       {
+        name: 'ifMatch',
+        type: 'string' as const,
+        required: false,
+        description:
+          'Only replace a document if the current version UID or SHA-256 matches. A stale edit returns E_DOC_CHANGED with the current head and digest.',
+        cli: { flag: 'if-match' },
+      },
+      {
         name: 'message',
         type: 'string' as const,
         required: false,

@@ -140,6 +140,14 @@ export interface ProjectDocUpdateInput {
   readonly changeSummary?: string;
 }
 
+/** Whole-document checks and registry writes that must share the section transaction. */
+interface ConditionalDocCommit {
+  /** Check the expected head and return the parent if the original row needed adoption. */
+  beforeProjection(): Promise<string | null>;
+  /** Check the projected text and bind the registry row before committing. */
+  writeRegistry(result: ProjectDocUpdateResult): Promise<void>;
+}
+
 /** Outcome of {@link projectDocUpdateThroughSections}. */
 export interface ProjectDocUpdateResult {
   /** The doc's immutable uid (`conduit_attachments.uid`). */
@@ -333,8 +341,9 @@ function writeMergedBlob(
 export async function projectDocUpdateThroughSections(
   projectRoot: string,
   input: ProjectDocUpdateInput,
+  commit?: ConditionalDocCommit,
 ): Promise<ProjectDocUpdateResult> {
-  return projectDocUpdate(projectRoot, input, false);
+  return projectDocUpdate(projectRoot, input, false, commit);
 }
 
 /** Input for {@link projectDocCreate}. */
@@ -556,6 +565,7 @@ async function projectDocUpdate(
   projectRoot: string,
   input: ProjectDocUpdateInput,
   preview: boolean,
+  commit?: ConditionalDocCommit,
 ): Promise<ProjectDocUpdateResult> {
   const existingUid = await resolveConduitDocUid(projectRoot, input.slug);
   const contentBuffer = Buffer.from(input.content, 'utf-8');
@@ -619,6 +629,7 @@ async function projectDocUpdate(
 
   try {
     return await withConduitDocWriteTransaction(projectRoot, async () => {
+      const adoptedParent = await commit?.beforeProjection();
       const { uid: docUid, adopted } =
         existingUid !== null
           ? { uid: existingUid, adopted: false }
@@ -698,7 +709,7 @@ async function projectDocUpdate(
       const parentVersionUid =
         input.parentVersionUid !== undefined
           ? input.parentVersionUid
-          : (previousHead?.headVersionUid ?? null);
+          : (adoptedParent ?? previousHead?.headVersionUid ?? null);
       const version = await appendConduitAttachmentVersion(projectRoot, {
         attachmentUid: docUid,
         parentVersionUid,
@@ -789,6 +800,7 @@ async function projectDocUpdate(
       };
       // @sync-invariant none:input-shape a preview rolls its own transaction back by design; nothing is written
       if (preview) throw new PreviewRollback(result);
+      await commit?.writeRegistry(result);
       return result;
     });
   } catch (err) {

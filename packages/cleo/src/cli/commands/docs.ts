@@ -1496,6 +1496,7 @@ const updateCommand = defineCommand({
         ...(typeof args['base-version-uid'] === 'string'
           ? { baseVersionUid: args['base-version-uid'] }
           : {}),
+        ...(typeof args['if-match'] === 'string' ? { ifMatch: args['if-match'] } : {}),
       },
       { command: 'docs update' },
     );

@@ -379,7 +379,7 @@ export const POST = async ({ url, request, locals, getClientAddress }: DocsEvent
       } else {
         const current = await openRecord(p, 'doc', slug, '');
         if (
-          !current ||
+          !current?.sha256 ||
           current.id !== slug ||
           request.headers.get('if-match') !== entityTag(current)
         )
@@ -388,8 +388,10 @@ export const POST = async ({ url, request, locals, getClientAddress }: DocsEvent
           slug,
           content,
           baseVersionUid: current.version ?? undefined,
+          ifMatch: current.sha256,
         });
-        if (!update.ok) error(409, update.error.message);
+        if (!update.ok)
+          error(update.error.code === 'E_DOC_CHANGED' ? 412 : 409, update.error.message);
         if (update.result.sectionConflicts?.length)
           error(409, 'Section conflict. Review the current document.');
       }
