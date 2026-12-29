@@ -898,7 +898,10 @@ export async function composeSpawnPayload(
     projectRoot,
     sessionId,
   });
-  const localOnly = localOnlyFor(options.localOnly, options.worktreePath ?? projectRoot);
+  // The verdict-only pre-check asks git nothing (T14552); its prompt is not for dispatch.
+  const localOnly = options.verdictOnly
+    ? options.localOnly
+    : localOnlyFor(options.localOnly, options.worktreePath ?? projectRoot);
   const promptResult = buildSpawnPrompt({
     task,
     protocol,
