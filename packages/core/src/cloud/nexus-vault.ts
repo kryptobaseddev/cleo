@@ -982,7 +982,7 @@ function changesToKeep(
  * This device's local-only change journal, emptied in every vault snapshot
  * (T13042): capture, undo and quarantined images, and apply intents (T12757),
  * hold values the snapshot strips, and a restore takes these tables from the
- * live store anyway. Saved agent state is emptied for the same reason.
+ * live store anyway.
  */
 /**
  * The merge state a journal checkpoint carries for the rows it holds (journal
@@ -999,7 +999,7 @@ const JOURNAL_SNAPSHOT_CARRIED: ReadonlySet<string> = new Set([
   '_sync_inbox',
 ]);
 
-const VAULT_CLEARED_TABLES = [
+const VAULT_CLEARED_JOURNAL_TABLES = [
   '_sync_capture',
   '_sync_undo',
   // The undo's row values (T12535): a rewound delete's secret columns.
@@ -1014,8 +1014,6 @@ const VAULT_CLEARED_TABLES = [
   // Its floor goes with it: a floor without its seen rows would refuse
   // every transaction below it (T13318).
   '_sync_seen_floor',
-  // What agents saved stays on the device until readable sync is released (T16577).
-  'tasks_saved_records',
 ];
 
 /** The account key a global snapshot seals its credential cells under (T13530). */
@@ -1053,7 +1051,7 @@ async function exportVaultBundle(
       : {}),
     ...(t.scope === 'project' && tracked.size > 0 ? { gitTrackedFiles: tracked } : {}),
     stripColumns: vaultStripColumns(tableScopeOf(t)),
-    clearTables: VAULT_CLEARED_TABLES,
+    clearTables: VAULT_CLEARED_JOURNAL_TABLES,
     ...(t.scope === 'global' && seal !== null
       ? {
           sealCredentials: async (snapshotPath: string) => {

@@ -689,6 +689,14 @@ export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[
       task: 'T15642',
     },
     {
+      // T16577: `supersedes` holds another record's UUID, as in `tasks_lead_records`.
+      table: 'tasks_saved_records',
+      kind: 'natural',
+      key: ['id'],
+      refs: [{ column: 'task_id', table: TASKS }],
+      task: 'T16577',
+    },
+    {
       table: 'tasks_rpc_grant_usage',
       kind: 'natural',
       key: ['jti'],

@@ -75,6 +75,13 @@ const HEX_SECRET_RE = /\b(?:key|token|secret|password|passwd|pwd)=([0-9a-f]{32,}
 const JSON_PASSWORD_RE =
   /"(?:password|passwd|secret|token|apiKey|api_key|authToken|auth_token)"\s*:\s*"[^"]{4,}"/gi;
 
+/** AWS access key id: `AKIA` (long-lived) or `ASIA` (temporary) and 16 characters. */
+const AWS_KEY_ID_RE = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g;
+
+/** PEM or PGP private key block. One cut off before its end line loses the key lines it has. */
+const PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:\s*[A-Za-z0-9+/=]{16,})*)/g;
+
 /**
  * Environment variable assignment containing a secret value, e.g.
  * `ANTHROPIC_API_KEY=sk-ant-…` or `TOKEN="abc123"`. The variable name is
@@ -104,6 +111,8 @@ const SIMPLE_PATTERNS: readonly RegExp[] = [
   BEARER_RE,
   HEX_SECRET_RE,
   JSON_PASSWORD_RE,
+  AWS_KEY_ID_RE,
+  PRIVATE_KEY_RE,
 ];
 
 /** Every pattern, used by {@link containsSecret} for cheap detection. */
@@ -350,6 +359,42 @@ export function redactJsonText(text: string): string {
   }
   const scrubbed = redactSecretFields(parsed);
   return scrubbed === parsed ? text : JSON.stringify(scrubbed);
+}
+
+/**
+ * One character of an unquoted word. A quotation mark belongs to it (`hun"ter2`), unless it closes
+ * what stands around the word: only closing punctuation, or the next JSON field, follows it.
+ */
+const WORD_CHAR = String.raw`(?!["'\x60](?:[)\]},;:.!?]*(?:\s|$)|[)\]}]*,["{[]))\S`;
+
+/**
+ * A password written down in prose or YAML: `password: x`, `dbPassword=x`, `**Passphrase:** "x y"`.
+ * In order: the label; not a masked or empty value; a quoted text (its marks may be escaped, and
+ * a word may go on right after it), or a word.
+ */
+const WRITTEN_PASSWORD_RE = new RegExp(
+  String.raw`(pass(?:word|wd|phrase)["'*\x60]*[ \t]*[:=]\**[ \t]*)` +
+    String.raw`(?!["'\x60]?\[REDACTED\]|(["'\x60])\2(?:[\s,;)\]}]|$))` +
+    String.raw`(?:(\\?["'\x60])(?:(?!\3)(?:\\.|[^\\\n]))+\3(?:\w(?:${WORD_CHAR})*)?|(?:${WORD_CHAR})+)`,
+  'gi',
+);
+
+/**
+ * Redact a text an agent wrote for others to read: {@link redactJsonText}, and the word or the
+ * quoted text after a password label. Audit text must not use it: there `password: reset link
+ * sent` would lose a word for good (T13859).
+ *
+ * @param text - Any text.
+ * @returns The scrubbed text.
+ *
+ * @example
+ * ```ts
+ * redactWrittenText('password: hunter2'); // → 'password: [REDACTED]'
+ * ```
+ * @task T16577
+ */
+export function redactWrittenText(text: string): string {
+  return redactJsonText(text).replace(WRITTEN_PASSWORD_RE, `$1${REDACTED}`);
 }
 
 // ---------------------------------------------------------------------------

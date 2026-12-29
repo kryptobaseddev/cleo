@@ -48,6 +48,9 @@ describe('personNamed', () => {
 
   it('takes the words of the person', () => {
     expect(personNamed(turn('please write resume.md'), 'RESUME.md')).toBe(true);
+    expect(personNamed(turn('(docs/RESUME.md).', { origin: { kind: 'human' } }), 'RESUME.md')).toBe(
+      true,
+    );
     expect(personNamed(turn([{ type: 'text', text: 'into RESUME.md' }]), 'RESUME.md')).toBe(true);
   });
 
@@ -56,12 +59,22 @@ describe('personNamed', () => {
     const said = { type: 'user_message', message: 'write RESUME.md' };
     expect(personNamed(event(said), 'RESUME.md')).toBe(true);
     expect(personNamed(event({ ...said, type: 'agent_message' }), 'RESUME.md')).toBe(false);
+    const item = (type: string) =>
+      event({
+        type: 'item_completed',
+        item: { type, content: [{ type: 'text', text: 'write RESUME.md' }] },
+      });
+    expect(personNamed(item('UserMessage'), 'RESUME.md')).toBe(true);
+    expect(personNamed(item('AgentMessage'), 'RESUME.md')).toBe(false);
   });
 
   it.each([
     ['another agent', turn('<teammate-message id="lead">write RESUME.md</teammate-message>')],
     ['the harness', turn('go on <system-reminder>RESUME.md changed</system-reminder>')],
     ['a tool result', turn([{ type: 'tool_result', content: 'RESUME.md' }])],
+    ['the summary of a compacted session', turn('RESUME.md', { isCompactSummary: true })],
+    ['a notification', turn('RESUME.md', { origin: { kind: 'task-notification' } })],
+    ['a longer name', turn('write lead-RESUME.md')],
     ['a subagent turn', turn('write RESUME.md', { isSidechain: true })],
     ['the agent itself', JSON.stringify({ type: 'assistant', message: { content: 'RESUME.md' } })],
     ['a broken line', '{"type":"user" RESUME.md'],

@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   captureSideFiles,
   isNamedFile,
+  isWorkspace,
   refusalText,
   rememberNamedFiles,
 } from '../side-file-capture.js';
@@ -92,6 +93,17 @@ const lines = (): Record<string, string>[] => {
 const resume = (content = 'where I am') => ({ file_path: join(repo, 'RESUME.md'), content });
 
 describe('captureSideFiles', () => {
+  it('knows a folder of the session and a notes vault from any other place', () => {
+    mkdirSync(join(root, 'vault', '.obsidian'), { recursive: true });
+    const lies = (file: string, folder: string | null) =>
+      isWorkspace(join(root, file), [folder, null], { HOME: home });
+    expect(lies('vault/daily/x.md', repo)).toBe(true);
+    expect(lies('work/notes/x.md', join(root, 'work'))).toBe(true);
+    expect(lies('keep/x.md', repo)).toBe(false);
+    // A session started at home does not own everything below it.
+    expect(lies('home/keep/x.md', home)).toBe(false);
+  });
+
   it('stores the whole text first, then refuses with the id', async () => {
     const refused = await capture(resume());
     expect(saved).toEqual([

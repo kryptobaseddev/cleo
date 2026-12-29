@@ -58,9 +58,51 @@ describe('classifySideFile', () => {
     // A name that tells, in a place or form where it can be the product.
     ['docs/project-plan.md', 'tracking-name'],
     ['resume.md', 'tracking-name'],
+    ['site/receipt.html', 'tracking-name'],
     ['status.json', 'tracking-name'],
   ])('only counts %s', (file, reason) => {
     expect(verdict(file)).toMatchObject({ action: 'count', reason });
+  });
+
+  it.each([
+    '/home/a/lead-keep/checkout-reproof-e102d976.md',
+    '/home/a/.local/share/reviews/pr-41.md',
+    '/home/a/kept/lead-v2026.12.28.md',
+    '/work/lead-keep/findings.txt',
+  ])('refuses the sentences an agent keeps in %s', (file) => {
+    const text = `# Run\n\n${SENTENCE}\n`;
+    expect(verdict(file, { text })).toEqual({
+      action: 'refuse',
+      reason: 'agent-notes',
+      kind: null,
+    });
+    // Asked for, not seen, a copy or output, no sentences, or work of its own.
+    expect(verdict(file, { text, named: true }).action).toBe('pass');
+    expect(verdict(file).action).toBe('count');
+    expect(verdict(file, { text, generated: true }).action).toBe('pass');
+    expect(verdict(file, { text: 'fix: T1 a short line' }).action).toBe('count');
+    expect(verdict(file, { text, workspace: true }).action).toBe('count');
+  });
+
+  it.each([
+    '/private/tmp/claude/scratchpad/pr-41.md',
+    '/var/folders/x/T/run.md',
+    '/home/a/work/scratch/message.txt',
+    '/home/a/Downloads/audit.md',
+    '/home/a/Documents/letter.md',
+    '/home/a/.claude/rules/style.md',
+    '/home/a/site/docs/adr/adr-037.md',
+    '/home/a/work/operations/runbooks/monthly-limit/APPROVAL.md',
+    '/home/a/lead-keep/answers.json',
+    '/home/a/lead-keep/page.html',
+    '/home/a/lead-keep/probe.test.ts.txt',
+    '/home/a/evidence/case-7-private.txt',
+    '/home/a/draft/.cleo/council-runs/1/phase0.md',
+    '/home/a/.orca/bots/cleanup/MEMORY.md',
+    '/home/a/.Trash/keep/RESUME.md',
+    'findings.md',
+  ])('only counts sentences in %s, or lets them pass', (file) => {
+    expect(verdict(file, { text: SENTENCE }).action).not.toBe('refuse');
   });
 
   it('counts a tracked tracking file instead of blocking its edits', () => {
@@ -158,6 +200,7 @@ const STATUS_FILES: readonly (readonly [string, string])[] = [
   ['SESSION-HANDOFF-2026-05-08-v2026.5.51.md', 'handoff'],
   ['T1566-HANDOFF-2026-05-01.md', 'handoff'],
   ['lead-handover.md', 'handoff'],
+  ['owner-answers-0344.md', 'waiting'],
   ['/tmp/cache/open-items.md', 'todo'],
   ['/home/a/.cleo/worktrees/p/T1/STATUS.md', 'status'],
 ];
@@ -172,6 +215,7 @@ const OTHER_FILES: readonly string[] = [
   'docs/guide/todo-app-tutorial.md',
   'docs/spec/order-status.md',
   'docs/plan/waiting-room.md',
+  'owner-manual.md',
   'packages/skills/skills/ct-orchestrator/references/orchestrator-handoffs.md',
   // Source and tests.
   'packages/core/src/goal/status.ts',

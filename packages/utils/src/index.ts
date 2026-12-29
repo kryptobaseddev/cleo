@@ -21,4 +21,5 @@ export {
   redactJsonText,
   redactSecretFields,
   redactWithFlag,
+  redactWrittenText,
 } from './redact.js';
