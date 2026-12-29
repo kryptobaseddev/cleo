@@ -57,6 +57,8 @@ import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
 import { getDb, getDbPath } from '../store/sqlite.js';
 import { claimFromColumns, isLiveClaim } from '../store/task-claim.js';
 import { assertStorePathIsNotWorktreeResident } from '../store/worktree-isolation-guard.js';
+import type { MbxReleaseProof } from './agentmbx.js';
+import type { MailboxAttempt } from './lead-records.js';
 
 /**
  * A fresh adapter instance id, assigned before spawn so the record and the
@@ -73,6 +75,25 @@ export function newWorkerInstanceId(providerId: string): string {
 
 /** A `tasks_agent_instances` row. */
 type AgentInstanceRow = typeof tasksAgentInstances.$inferSelect;
+
+/** What became of a stopped worker's mailbox (T16364). */
+export interface WorkerMailboxEnd {
+  /**
+   * `released`: AgentMBX proved the release. `free`: nobody holds it. `held`: another session
+   * holds it and it was left alone. `unconfirmed`: not known yet.
+   */
+  state: 'released' | 'free' | 'held' | 'unconfirmed';
+  /** Why it is held or unconfirmed, or why the lead was not told. */
+  reason?: string;
+  /** Messages still in it; they stay there until the lead moves them. */
+  unread?: number;
+  /** Message that told the lead about them. */
+  noticeId?: string;
+  /** The claim being released, saved before the release is sent. */
+  claim?: { cli: string; session: string; proof: MbxReleaseProof; attempt?: MailboxAttempt };
+  /** How often it was checked; see {@link isWorkerMailboxOpen}. */
+  checks: number;
+}
 
 /** A persisted record of one spawned worker process. */
 export interface WorkerRecord extends OrcaWorkerSettlement {
@@ -94,6 +115,10 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   worktree: string;
   /** AgentMBX mailbox of the spawning lead, when known. */
   leadMailbox: string | null;
+  /** The worker's own AgentMBX mailbox, when its spawn named one (T16364). */
+  mailbox?: string | null;
+  /** What became of that mailbox after the worker stopped. */
+  mailboxEnd?: WorkerMailboxEnd;
   /** CLEO session the worker was spawned under. */
   sessionId: string | null;
   /** ISO time the worker was spawned. */
@@ -119,6 +144,7 @@ export type NewWorkerRecord = Omit<
   | 'stoppedAt'
   | 'report'
   | 'exitStatus'
+  | 'mailboxEnd'
   | keyof OrcaWorkerSettlement
 >;
 
@@ -132,6 +158,8 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   pgid: number | null;
   worktree: string;
   leadMailbox?: string | null;
+  mailbox?: string | null;
+  mailboxEnd?: WorkerMailboxEnd;
   exitStatus?: WorkerExitStatus;
   execution?: OrcaAttempt;
   /** Grant this exact dispatch may release. Absent on legacy records and leads. */
@@ -237,6 +265,8 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     pgid: meta.pgid ?? null,
     worktree: meta.worktree,
     leadMailbox: meta.leadMailbox ?? null,
+    ...(meta.mailbox ? { mailbox: meta.mailbox } : {}),
+    ...(meta.mailboxEnd ? { mailboxEnd: meta.mailboxEnd } : {}),
     sessionId: row.sessionId,
     startedAt: row.startedAt,
     lastHeartbeat: row.lastHeartbeat,
@@ -290,6 +320,7 @@ export async function recordWorker(
     pgid: worker.pgid,
     worktree: worker.worktree,
     leadMailbox: worker.leadMailbox,
+    ...(worker.mailbox ? { mailbox: worker.mailbox } : {}),
     ...(worker.execution ? { execution: orcaAttemptSchema.parse(worker.execution) } : {}),
   };
   if (
@@ -1183,6 +1214,7 @@ async function updateWorkerSpawn(
     pgid: spawned.pgid,
     worktree: record.worktree,
     leadMailbox: record.leadMailbox,
+    ...(record.mailbox ? { mailbox: record.mailbox } : {}),
   };
   const db = await getDb(cwd);
   await db
@@ -1316,8 +1348,83 @@ async function closeWorker(
   if (workerGone) {
     const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
     await retireSpawnedWorkerSession(cwd, closed.sessionId);
+    await settleWorkerMailbox(closed, cwd);
   }
   return closed;
+}
+
+/** Checks after which an open mailbox end is left as it is, so a status read never repeats it forever. */
+const MAILBOX_END_CHECKS = 5;
+
+/**
+ * Whether a stopped worker's mailbox still needs work: it is not settled, or its lead was not told
+ * about the mail in it. An Orca worker counts once its resources are released and no retry took
+ * over its mailbox.
+ *
+ * @param record - The worker.
+ * @returns `true` when another check may settle it.
+ * @task T16364
+ */
+export function isWorkerMailboxOpen(record: WorkerRecord): boolean {
+  const end = record.mailboxEnd;
+  if (!record.mailbox || record.stoppedAt === null || record.retiredAt) return false;
+  if (record.execution && !record.resourceRelease) return false;
+  if (!end) return true;
+  if (end.checks >= MAILBOX_END_CHECKS) return false;
+  const settled = end.state === 'released' || end.state === 'free';
+  return !settled || Boolean(end.unread && !end.noticeId && record.leadMailbox);
+}
+
+/**
+ * Store a step of a stopped worker's mailbox cleanup when nobody else stored one since.
+ *
+ * @param recordId - The worker record.
+ * @param expected - The end as last read.
+ * @param next - The end to store.
+ * @param cwd - Project root.
+ * @returns `false` when the stored end is no longer `expected`; nothing is written then.
+ * @task T16364
+ */
+export async function saveWorkerMailboxEnd(
+  recordId: string,
+  expected: WorkerMailboxEnd | undefined,
+  next: WorkerMailboxEnd,
+  cwd: string,
+): Promise<boolean> {
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx) => {
+      const mine = eq(tasksAgentInstances.id, recordId);
+      const row = tx.select().from(tasksAgentInstances).where(mine).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!meta || JSON.stringify(meta.mailboxEnd) !== JSON.stringify(expected)) return false;
+      const metadataJson = JSON.stringify({ ...meta, mailboxEnd: next });
+      tx.update(tasksAgentInstances).set({ metadataJson }).where(mine).run();
+      return true;
+    },
+    { behavior: 'immediate' },
+  );
+}
+
+/**
+ * Settle the mailbox of a stopped worker (T16364). Never throws: mail must not fail an exit or a
+ * status read, and the next check continues where this one stopped.
+ *
+ * @param record - The stopped worker.
+ * @param cwd - Project root.
+ * @task T16364
+ */
+export async function settleWorkerMailbox(record: WorkerRecord, cwd: string): Promise<void> {
+  if (!isWorkerMailboxOpen(record)) return;
+  try {
+    const { endWorkerMailbox } = await import('./worker-mailbox.js');
+    await endWorkerMailbox(record, cwd);
+  } catch (err) {
+    getLogger('engine:orchestrate').warn(
+      { taskId: record.taskId, mailbox: record.mailbox, err: String(err) },
+      'mailbox of a finished worker not settled',
+    );
+  }
 }
 
 /** Send the existing lifecycle hook after the relevant durable exit CAS wins. */
@@ -1424,7 +1531,8 @@ function isProcessAlive(pid: number): boolean {
  * A record with no pid waits for its exit hook ({@link settleWorkerAtSpawn}
  * closes at spawn any record that has neither). The status is derived from
  * the task ({@link deriveWorkerExitStatus}): a crashed worker whose task is
- * still active reports `partial`.
+ * still active reports `partial`. A stopped worker whose mailbox is not settled
+ * yet is checked again here ({@link settleWorkerMailbox}).
  *
  * @param cwd - Project root.
  * @param isAlive - Liveness probe (injectable for tests).
@@ -1436,6 +1544,7 @@ export async function reconcileWorkerExits(
 ): Promise<WorkerRecord[]> {
   const closed: WorkerRecord[] = [];
   for (const record of await listWorkerRecords(cwd)) {
+    await settleWorkerMailbox(record, cwd);
     if (record.execution || record.stoppedAt !== null || record.pid === null || isAlive(record.pid))
       continue;
     const done = await closeWorker(record, undefined, cwd, true);

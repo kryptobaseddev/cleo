@@ -108,6 +108,8 @@ export const orcaLaunchSchema = z.object({
   prompt: identifier,
   harness: z.enum(['claude-code', 'codex', 'opencode', 'grok', 'kimi']),
   leadMailbox: identifier.nullable(),
+  /** The worker's own AgentMBX mailbox, when the spawn named one (T16364). */
+  mailbox: identifier.optional(),
   model: identifier.optional(),
   effort: identifier.optional(),
   accountId: identifier.optional(),

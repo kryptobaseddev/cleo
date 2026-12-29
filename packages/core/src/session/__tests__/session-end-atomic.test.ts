@@ -1245,6 +1245,29 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual([]);
   });
 
+  it('releases the mailbox its spawn named for a worker in that same harness (T16364)', async () => {
+    exec('DELETE FROM session_terminal_bindings');
+    const { recordWorker } = await import('../../orchestrate/worker-records.js');
+    await recordWorker(
+      {
+        taskId: 'T001',
+        instanceId: 'inst-1',
+        agentId: 'agent-t001',
+        provider: 'claude-code',
+        pid: null,
+        pgid: null,
+        worktree: root,
+        leadMailbox: null,
+        mailbox: MAILBOX,
+        sessionId: SID,
+      },
+      root,
+    );
+    const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
+  });
+
   it('leaves a mailbox alone when its harness session belongs to another active session', async () => {
     exec('DELETE FROM session_terminal_bindings');
     await setAgent('ses_20261224000001_abcdef', 'teammate');

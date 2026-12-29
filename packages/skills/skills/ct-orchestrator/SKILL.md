@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.50.0
+  version: 4.51.0
   tier: core
   install: harness
   covers:
@@ -377,6 +377,14 @@ status` probes each open record's pid. A worker with neither a hook nor a pid ge
 `worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
 names another caller's session closes nothing. Flag off: the old
 behaviour (stop event at spawn).
+
+**Mailbox of a finished worker (T16364)**: the record names the worker's own `mailbox`. After the
+stored exit (for an Orca worker, once its resources are released) CLEO gives the mailbox back with
+AgentMBX's lease proof, at most once, and records it under `workers[].mailboxEnd`: `released`,
+`free` (nobody holds it), `held` (a session CLEO cannot tie to the worker; left alone, `reason`
+names it) or `unconfirmed`. `cleo orchestrate status` checks an open one again, five times at most.
+Unread mail stays there: your mailbox gets one message with the count, and you move the mail from
+your own session with `agentmbx identity forward <worker mailbox> <your mailbox>`.
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
 

@@ -369,6 +369,7 @@ describe('Orca AC1 routing across product worker entry points', () => {
     });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBe('fixture-lead');
+    expect(record?.mailbox).toBe('fixture-app-t001');
     expect(record?.execution?.launch.prompt).toContain('claim exactly `fixture-app-t001`');
     expect(record?.execution?.launch.prompt).toContain(
       tier === 0

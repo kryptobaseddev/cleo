@@ -49,6 +49,7 @@ import {
   createAgentMbxClient,
   isMbxReleaseProof,
   type MbxReleaseProof,
+  type MbxSession,
 } from './agentmbx.js';
 import { leadRecordsDir } from './lead-records-dir.js';
 
@@ -62,13 +63,22 @@ export interface LeadProcess {
 }
 
 /** The reaper records the attempt before dispatch. A lost response cannot authorize another release. */
-interface MailboxAttempt {
+export interface MailboxAttempt {
+  /** Lease the release was sent for. */
   proof: MbxReleaseProof;
+  /** AgentMBX's id for the release: a later cleanup looks its receipt up by it. */
   receiptId?: string;
+  /** The receipt proved the release. */
   confirmed?: true;
 }
 
-function parseAttempt(value: unknown): MailboxAttempt | null {
+/**
+ * Read a saved release attempt.
+ *
+ * @param value - The stored JSON value.
+ * @returns The attempt, or `null` when it is malformed, which blocks further releases.
+ */
+export function parseAttempt(value: unknown): MailboxAttempt | null {
   if (!value || typeof value !== 'object') return null;
   const proof: unknown = Reflect.get(value, 'proof');
   const id: unknown = Reflect.get(value, 'receiptId');
@@ -478,11 +488,53 @@ export async function releaseLeadMailbox(
   client: AgentMbxClient,
 ): Promise<Pick<ReapedLead, 'mailboxReleased' | 'mailboxWarning'>> {
   if (!record.mailbox) return { mailboxReleased: false };
+  return releaseClaimedMailbox(
+    {
+      mailbox: record.mailbox,
+      session: { cli: record.providerCli, session: record.providerSessionId },
+      proof: record.mailboxProof,
+      attempt: record.mailboxAttempt,
+    },
+    projectRoot,
+    client,
+    async (expected, next) => saveAttempt(projectRoot, record, expected, next),
+  );
+}
+
+/** One claim a cleanup may give back: this mailbox, held by this session under this lease. */
+export interface ClaimedMailbox {
+  /** Mailbox name. */
+  readonly mailbox: string;
+  /** The provider session that claimed it. */
+  readonly session: Required<MbxSession>;
+  /** Lease pinned while the holder was verified; absent when none was, `null` when unreadable. */
+  readonly proof?: MbxReleaseProof | null;
+  /** Saved earlier attempt; `null` when unreadable, which blocks a release. */
+  readonly attempt?: MailboxAttempt | null;
+}
+
+/**
+ * Release exactly one claim, at most once. The attempt is saved before the release is sent, so a
+ * lost answer is looked up by its receipt; another holder or another lease is never touched.
+ *
+ * @param record - The claim and its saved attempt.
+ * @param projectRoot - Project root.
+ * @param client - AgentMBX adapter.
+ * @param save - Compare-and-set of the attempt; `false` when the record changed.
+ * @returns Whether it was released, with a warning when that stays unproven.
+ * @task T16364
+ */
+export async function releaseClaimedMailbox(
+  record: ClaimedMailbox,
+  projectRoot: string,
+  client: AgentMbxClient,
+  save: (expected: MailboxAttempt | undefined, next: MailboxAttempt) => Promise<boolean>,
+): Promise<Pick<ReapedLead, 'mailboxReleased' | 'mailboxWarning'>> {
   const holder = await client.holder(record.mailbox, projectRoot, 'release');
   if (!holder.ok) return { mailboxReleased: false, mailboxWarning: holder.warning };
   const keep = (mailboxWarning: string) => ({ mailboxReleased: false, mailboxWarning });
-  const session = { cli: record.providerCli, session: record.providerSessionId };
-  const prior = record.mailboxAttempt;
+  const { session, attempt: prior } = record;
+  const changed = 'The record changed during mailbox cleanup.';
   let retryId: string | undefined;
   if (prior === null) return keep('The saved mailbox release proof is unreadable.');
   if (
@@ -506,8 +558,7 @@ export async function releaseLeadMailbox(
     if (found.value === 'pending') return keep('Mailbox release is pending.');
     if (found.value === 'proven') {
       if (holder.value) return keep('A mailbox is held after the confirmed release.');
-      if (!saveAttempt(projectRoot, record, prior, { ...prior, confirmed: true }))
-        return keep('Lead record changed during mailbox cleanup.');
+      if (!(await save(prior, { ...prior, confirmed: true }))) return keep(changed);
       return { mailboxReleased: true };
     }
     if (!holder.value) return keep('The mailbox is free without a confirmed release receipt.');
@@ -517,14 +568,13 @@ export async function releaseLeadMailbox(
   const proof = holder.value.releaseProof;
   if (
     !isMbxReleaseProof(proof) ||
-    !sameClaim(record.mailboxProof === undefined ? prior?.proof : record.mailboxProof, proof) ||
+    !sameClaim(record.proof === undefined ? prior?.proof : record.proof, proof) ||
     (prior && !sameClaim(prior.proof, proof))
   )
     return keep('The original mailbox generation and seat epoch could not be confirmed.');
-  const changed = 'Lead record changed during mailbox cleanup.';
   const requestId = retryId ?? (proof.callerRequestId ? randomUUID() : undefined);
   const attempt = { proof, ...(requestId && { receiptId: requestId }) };
-  if (!saveAttempt(projectRoot, record, prior, attempt)) return keep(changed);
+  if (!(await save(prior, attempt))) return keep(changed);
   const release = await client.release(
     session,
     record.mailbox,
@@ -540,7 +590,7 @@ export async function releaseLeadMailbox(
           ? { receiptId: requestId }
           : release.receiptId && { receiptId: release.receiptId }),
       };
-  if (!saveAttempt(projectRoot, record, attempt, result)) return keep(changed);
+  if (!(await save(attempt, result))) return keep(changed);
   return release.ok ? { mailboxReleased: true } : keep(release.warning);
 }
 

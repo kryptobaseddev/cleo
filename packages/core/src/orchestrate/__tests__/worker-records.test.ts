@@ -30,6 +30,8 @@ vi.mock('../agentmbx.js', async (importOriginal) => {
   return {
     ...actual,
     createAgentMbxClient: () => client,
+    planWorkerMailbox: (...[task, project]: Parameters<typeof actual.planWorkerMailbox>) =>
+      actual.planWorkerMailbox(task, { ...project, root: '/work/fixture-app' }, runMbxFixture),
     resolveLeadMailbox: (root: string, explicit?: string) =>
       actual.resolveLeadMailbox(root, explicit, client),
   };
@@ -381,6 +383,7 @@ describe('durable worker records (T14359)', () => {
       pgid: worker.child?.pid,
       worktree: worktreeDir.path,
       leadMailbox: 'fixture-lead',
+      mailbox: 'fixture-app-t001',
       stoppedAt: null,
     });
 

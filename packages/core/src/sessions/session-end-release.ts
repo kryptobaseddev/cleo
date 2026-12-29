@@ -95,8 +95,13 @@ function harnessOf(key: string, own: boolean): Harness | null {
     : { cli: source?.origin ?? envVar, session, own, unmapped: true };
 }
 
-/** The provider binding key of an AgentMBX holder, or null for a harness CLEO has no key for. */
-function providerKeyOf(holder: { cli: string; session: string }): string | null {
+/**
+ * The provider binding key of an AgentMBX holder, or null for a harness CLEO has no key for.
+ *
+ * @param holder - Harness and session AgentMBX names as the holder.
+ * @returns The key {@link readProviderBinding} takes.
+ */
+export function providerKeyOf(holder: { cli: string; session: string }): string | null {
   const source = TERMINAL_KEY_SOURCES.find((row) => row.mailboxCli === holder.cli);
   return source ? `env:${source.envVar}=${holder.session}` : null;
 }
@@ -208,8 +213,16 @@ export async function releaseSessionMailbox(
       (other) =>
         other.id !== session.id && (other.agentHandle === name || other.agentIdentifier === name),
     );
+    // T16364: a worker holds the mailbox its spawn named, not one with its session's name.
+    const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+    const own =
+      names.has(name) ||
+      (await listWorkerRecords(projectRoot, () => undefined)).some(
+        (worker) =>
+          worker.mailbox === name && worker.sessionId === session.id && worker.stoppedAt === null,
+      );
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!names.has(name) || namesake) throw unresolved(name, holder);
+    if (!own || namesake) throw unresolved(name, holder);
     claims.push({ name, cli: holder.cli, session: holder.session });
   };
 
