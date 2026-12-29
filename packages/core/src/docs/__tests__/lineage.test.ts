@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import type { BlobAttachment } from '@cleocode/contracts';
 import type { SearchBrainCompactResult } from '@cleocode/contracts/memory/search.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { drainWarnings } from '../../output.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { writeBlobStoreBytesSync } from '../../store/blob-keep.js';
 import { closeDb, getNativeDb } from '../../store/sqlite.js';
@@ -123,18 +124,12 @@ describe('T14110 — doc lineage', () => {
     expect(await readDocLineage(projectRoot, 'no-such-doc')).toBeNull();
   });
 
-  it('removing a successor without version history works after docs migrate; no doc is current then (T16409)', async () => {
+  it('after a successor is removed no doc is current, and the replaced one names it (T16409)', async () => {
     await seed('old-guide', '# Old guide\n', 'T300');
     await seed('guide', '# Guide\n', 'T300');
     await supersedeDoc(projectRoot, { oldSlug: 'old-guide', newSlug: 'guide' });
     const store = createAttachmentStore();
     const guide = (await store.findBySlug('guide', projectRoot))?.metadata.id ?? '';
-    await expect(store.deref(guide, 'task', 'T300', projectRoot)).rejects.toMatchObject({
-      codeName: 'E_DOC_LINEAGE_UNRECORDED',
-      fix: 'cleo docs migrate',
-    });
-    expect(await currentDocsForTask(projectRoot, 'T300')).toEqual(['guide']);
-
     const native = getNativeDb(projectRoot);
     if (!native) throw new Error('expected a native handle');
     await runLegacyDocMigration({ projectRoot, db: native, cwd: projectRoot });
@@ -150,32 +145,34 @@ describe('T14110 — doc lineage', () => {
     });
   });
 
-  it('removing a successor whose content is gone names a way forward that works (T16409)', async () => {
+  it('removing a successor without version history keeps the replaced doc superseded (T16409)', async () => {
     await seed('old-guide', '# Old guide\n', 'T300');
     await seed('guide', '# Guide\n', 'T300');
-    await seed('handbook', '# Handbook\n', 'T300');
     await supersedeDoc(projectRoot, { oldSlug: 'old-guide', newSlug: 'guide' });
-    for (const tree of ['blobs', 'attachments'])
-      rmSync(join(projectRoot, '.cleo', tree), { recursive: true, force: true });
-    const native = getNativeDb(projectRoot);
-    if (!native) throw new Error('expected a native handle');
-    await runLegacyDocMigration({ projectRoot, db: native, cwd: projectRoot });
-
     const store = createAttachmentStore();
     const guide = (await store.findBySlug('guide', projectRoot))?.metadata.id ?? '';
-    await expect(store.deref(guide, 'task', 'T300', projectRoot)).rejects.toMatchObject({
-      codeName: 'E_DOC_LINEAGE_UNRECORDED',
-      message: expect.stringContaining('cannot record that history'),
-      fix: 'cleo docs update old-guide --status superseded --superseded-by NEW_SLUG',
+    drainWarnings();
+    expect(await store.deref(guide, 'task', 'T300', projectRoot)).toEqual({ status: 'removed' });
+    const lost = drainWarnings()?.find((w) => w.code === 'W_DOC_SUCCESSOR_UNNAMED');
+    expect(lost?.message).toContain("superseded by the removed 'guide'");
+    expect(await readDocLineage(projectRoot, 'old-guide')).toMatchObject({
+      lifecycleStatus: 'superseded',
+      supersededBy: null,
+      noCurrentDoc: true,
     });
-    const renamed = await updateDocBySlug(projectRoot, {
+    expect(await currentDocsForTask(projectRoot, 'T300')).toEqual([]);
+
+    // The step the warning names works.
+    await seed('handbook', '# Handbook\n', 'T300');
+    const named = await updateDocBySlug(projectRoot, {
       slug: 'old-guide',
       status: 'superseded',
       supersededBy: 'handbook',
     });
-    expect(renamed.ok, JSON.stringify(renamed)).toBe(true);
-    expect(await store.deref(guide, 'task', 'T300', projectRoot)).toEqual({ status: 'removed' });
-    expect((await readDocLineage(projectRoot, 'old-guide'))?.currentSlug).toBe('handbook');
+    expect(named.ok, JSON.stringify(named)).toBe(true);
+    const lineage = await readDocLineage(projectRoot, 'old-guide');
+    expect(lineage).toMatchObject({ currentSlug: 'handbook' });
+    expect(lineage).not.toHaveProperty('noCurrentDoc');
   });
 
   it('docs fetch of a superseded doc points at the current doc', async () => {

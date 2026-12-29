@@ -254,6 +254,7 @@ async function removeByCli(ref: string) {
   return JSON.parse(line ?? '{}') as {
     success?: boolean;
     data?: { removed?: boolean };
+    meta?: { warnings?: Array<{ code: string }> };
     error?: { codeName?: string; message?: string };
   };
 }
@@ -354,7 +355,7 @@ it('docs remove for one of two owners keeps the supersession until the last one 
   expect(await lineageOf('courier')).toMatchObject({ successorRemoved: 'printer' });
 });
 
-it('docs remove is refused by name when the replaced document could not name it (T16409)', async () => {
+it('docs remove goes through without version history; the replaced document stays superseded (T16409)', async () => {
   // Rows written straight to the registry have no version history yet.
   const store = createAttachmentStore();
   for (const [slug, content] of CHAIN.slice(0, 2)) {
@@ -369,20 +370,18 @@ it('docs remove is refused by name when the replaced document could not name it 
   }
   await new DocsHandler().mutate('supersede', { oldSlug: 'courier', newSlug: 'printer' });
   const native = getNativeDb(env.tempDir)!;
-  const state = () =>
-    JSON.stringify([
-      native.prepare('SELECT * FROM docs_attachments ORDER BY id').all(),
-      native.prepare('SELECT * FROM docs_attachment_refs').all(),
-      native.prepare('SELECT * FROM conduit_attachments').all(),
-    ]);
-  const before = state();
-  const printer = native
-    .prepare("SELECT id, superseded_by FROM docs_attachments WHERE slug = 'printer'")
-    .get() as { id: string };
+  // Foreign keys on, as in production: this is the delete that answered E_INTERNAL.
+  expect(native.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+  const printer = (await store.findBySlug('printer', env.tempDir))?.metadata.id ?? '';
 
-  const reply = await removeByCli(printer.id);
-  expect(reply.success).toBe(false);
-  expect(reply.error?.codeName).toBe('E_DOC_LINEAGE_UNRECORDED');
-  expect(reply.error?.message).toContain("this document replaced 'courier'");
-  expect(state()).toBe(before);
+  const reply = await removeByCli(printer);
+  expect(reply.success, JSON.stringify(reply)).toBe(true);
+  expect(reply.data?.removed).toBe(true);
+  expect(reply.meta?.warnings?.map((w) => w.code)).toContain('W_DOC_SUCCESSOR_UNNAMED');
+  expect(await lineageOf('courier')).toMatchObject({
+    lifecycleStatus: 'superseded',
+    supersededBy: null,
+    noCurrentDoc: true,
+  });
+  expect(native.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });

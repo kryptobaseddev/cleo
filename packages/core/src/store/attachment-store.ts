@@ -407,8 +407,6 @@ export interface AttachmentStore {
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
    *   - `{ status: 'removed' }` when the blob was purged (refCount → 0); a doc it replaced
    *     stays superseded (T16409)
-   * @throws {CleoError} `E_DOC_LINEAGE_UNRECORDED` when a doc it replaced could not name it
-   *   afterwards; nothing is removed (T16409)
    */
   deref(
     attachmentId: string,

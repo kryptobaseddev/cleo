@@ -174,6 +174,9 @@ export async function readDocLineage(
     predecessors: await predecessorsOf(projectRoot, ref, links.supersedes),
     currentSlug: current.slug,
     ...(successorRemoved !== undefined ? { successorRemoved } : {}),
+    ...((current.meta.lifecycleStatus ?? current.ownRow.lifecycleStatus) === 'superseded'
+      ? { noCurrentDoc: true as const }
+      : {}),
     servesTasks: [...servesTasks].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))),
   };
 }
@@ -194,7 +197,7 @@ export async function currentDocsForTask(projectRoot: string, taskId: string): P
     const slug = (await store.getExtras(meta.id, projectRoot))?.slug;
     if (!slug) continue;
     const lineage = await readDocLineage(projectRoot, slug);
-    if (lineage?.successorRemoved) continue;
+    if (lineage?.noCurrentDoc) continue;
     const current = lineage?.currentSlug ?? slug;
     if (!out.includes(current)) out.push(current);
   }
@@ -217,7 +220,7 @@ export async function currentDocsForDecision(
   const out: string[] = [];
   for (const link of await listAdrLinksForDecision(projectRoot, decisionId)) {
     const lineage = await readDocLineage(projectRoot, link.adrSlug);
-    if (lineage?.successorRemoved) continue;
+    if (lineage?.noCurrentDoc) continue;
     const current = lineage?.currentSlug ?? link.adrSlug;
     if (!out.includes(current)) out.push(current);
   }

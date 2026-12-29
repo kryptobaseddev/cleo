@@ -31,12 +31,8 @@ import { and, eq, ne, or } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
 import { shellQuote } from '../lib/shell-quote.js';
-import {
-  findConduitDocMigration,
-  mirrorConduitDocMeta,
-  resolveConduitDocUid,
-  resolveRegistryRowDocSlug,
-} from '../store/conduit-doc-history.js';
+import { pushWarning } from '../output.js';
+import { mirrorConduitDocMeta, resolveRegistryRowDocSlug } from '../store/conduit-doc-history.js';
 import { docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
 
@@ -207,8 +203,9 @@ export async function preserveIncomingSupersessionOnReuse(
  *
  * A row naming it names its neighbour on that side instead: with A replaced by B replaced by
  * C, removing B leaves A replaced by C. A doc whose successor was the last of the chain stays
- * superseded with no successor row; its identity row keeps naming the removed doc. When the
- * removed row is only a version of a doc that lives on, the pointers move to that doc's row.
+ * superseded with no successor row; its identity row keeps naming the removed doc, and when one
+ * of the two has no identity a warning says that the name is lost. When the removed row is only
+ * a version of a doc that lives on, the pointers move to that doc's row.
  *
  * Call inside the caller's transaction, before the delete; a throw must roll it back.
  *
@@ -216,8 +213,6 @@ export async function preserveIncomingSupersessionOnReuse(
  * @param projectRoot - Absolute project root.
  * @param rowId - The row being deleted.
  * @returns Whether any pointer changed.
- * @throws {CleoError} `E_DOC_LINEAGE_UNRECORDED` when a replaced doc could not say which doc
- *   replaced it, because one of the two has no identity yet.
  * @task T16409
  */
 // @sync-side-effect docs.supersession.follows-slug the rows naming a deleted row name its neighbour in the chain, and a superseded doc stays superseded, in the transaction that deletes it (T16409)
@@ -261,26 +256,12 @@ export async function releaseSupersessionOfRemovedRow(
     const { resolveDocRef } = await import('./slug-rename.js');
     const ref = await resolveDocRef(projectRoot, row.slug, { quiet: true });
     if (ref?.meta.supersededByUid) continue;
-    // `docs migrate` runs once per doc: a doc with a receipt and still no identity (no
-    // readable bytes) never gets one.
-    let migratable = slug !== null;
-    let unrecorded = 0;
-    for (const name of [row.slug, slug]) {
-      if (name === null || (await resolveConduitDocUid(projectRoot, name)) !== null) continue;
-      unrecorded += 1;
-      if ((await findConduitDocMigration(projectRoot, name)) !== null) migratable = false;
-    }
-    const recordable = migratable && unrecorded > 0;
-    const rename = `cleo docs update ${shellQuote(row.slug)} --status superseded --superseded-by NEW_SLUG`;
-    // @sync-invariant docs.supersession.follows-slug a removal that would leave a superseded doc unable to name its successor is refused and rolled back
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `Nothing removed: this document replaced '${row.slug}', and without a version history for both, '${row.slug}' could not say afterwards what replaced it.` +
-        (recordable
-          ? ''
-          : ` \`cleo docs migrate\` cannot record that history, for instance because the content is no longer stored. Name another document as the replacement of '${row.slug}' (\`${rename}\`), or remove '${row.slug}' first; then repeat this removal.`),
-      { codeName: 'E_DOC_LINEAGE_UNRECORDED', fix: recordable ? 'cleo docs migrate' : rename },
-    );
+    // The delete is safe and the doc stays superseded, so the removal goes through; only the name is lost.
+    pushWarning({
+      // @sync-invariant none:input-shape the warning only says that a name cannot be shown later; it rejects nothing
+      code: 'W_DOC_SUCCESSOR_UNNAMED',
+      message: `'${row.slug}' stays superseded by the removed ${slug ? `'${slug}'` : 'document'}, but one of the two has no version history, so '${row.slug}' cannot name it later. Name another replacement with \`cleo docs update ${shellQuote(row.slug)} --status superseded --superseded-by NEW_SLUG\`.`,
+    });
   }
   return true;
 }

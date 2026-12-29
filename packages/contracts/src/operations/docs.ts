@@ -505,6 +505,11 @@ export interface DocsLineage {
    * replaced by it and stays `superseded`, so no doc is current. Absent otherwise.
    */
   readonly successorRemoved?: string;
+  /**
+   * True when {@link currentSlug} is itself `superseded`, so no doc is current
+   * (T16409): its successor was removed, or none was ever named. Absent otherwise.
+   */
+  readonly noCurrentDoc?: true;
   /** Task ids the doc serves: its task owners and the tasks its body names. */
   readonly servesTasks: readonly string[];
   /**

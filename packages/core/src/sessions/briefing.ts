@@ -192,6 +192,8 @@ export interface BriefingDocRef {
   replaces?: string;
   /** Slug of the removed doc that had replaced this one, so no doc is current (T16409). */
   successorRemoved?: string;
+  /** True when this doc is superseded and no doc is current in its place (T16409). */
+  noCurrentDoc?: true;
 }
 
 /**
@@ -2204,6 +2206,7 @@ async function computeDocsContext(
           base.slug = lineage.currentSlug;
         }
         if (lineage?.successorRemoved) base.successorRemoved = lineage.successorRemoved;
+        if (lineage?.noCurrentDoc) base.noCurrentDoc = true;
       } catch {
         // lineage unavailable — keep the doc as attached
       }
