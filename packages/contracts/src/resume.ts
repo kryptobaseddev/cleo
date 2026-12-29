@@ -1257,7 +1257,14 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
     heads?: { number: number; headRefOid: string }[];
   };
   /** The recorded lead. An observation, never the reader's authority. */
-  incumbent: { state: string; agent?: string; host?: string };
+  incumbent: {
+    state: string;
+    agent?: string;
+    host?: string;
+    /** Only when `unverified`: AgentMBX lost sight of the holder, who may still run (T16196). */
+    reason?: string;
+    lastConfirmed?: string | null;
+  };
   /** This read never transfers the role. */
   transferAuthorized: false;
   /** Session recovery this call performed, when it changed, kept or failed anything (CLI `cleo resume` only). */
@@ -1550,6 +1557,8 @@ export interface ResumeProjectAnchors {
   rootNotes?: {
     /** Pass each params object directly to this tool. The continuation has its own fetch. */
     mcp: 'cleo_tasks_show';
+    /** Older or undated reads left out of a capped briefing. The full view lists them all. */
+    omitted?: number;
     items: {
       /** Compare to notePage.total and refresh the board after a concurrent append. */
       total: number;

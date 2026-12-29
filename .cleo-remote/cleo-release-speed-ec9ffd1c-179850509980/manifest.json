@@ -1,0 +1,36 @@
+{
+  "schema": "cleo-remote-run/v1",
+  "job": "cleo-release-speed-ec9ffd1c-179850509980",
+  "sha": "ec9ffd1c5657e745286cbaa09e3338439ef0b87f",
+  "commitVerifiedInVm": false,
+  "trackedChangesAfterRun": [],
+  "frozenLock": false,
+  "requestedBy": "release-speed",
+  "requested": [
+    "cmd",
+    "build"
+  ],
+  "testFiles": [],
+  "cmdSha256": "942d460204281bd0cc692f4cc42e15c929f4967575ba5f2e0f24fe352c3c64bf",
+  "steps": {},
+  "vitest": null,
+  "vitestReportSha256": null,
+  "phases": [],
+  "fatal": null,
+  "runner": {
+    "host.sh": "b7cd81686374cdca1d9f3c1b2a0a5fdfff9f29c273d8b739934f7a07cf4c3706",
+    "slots.py": "360c713b720411b3bca17ba0350a757bf863cee8349671addab13c5d8da8e96c",
+    "vm.sh": "3583e158e3ddb98531ecc5fc2734d364de63bce07389853344cf07550acc4f0b",
+    "manifest.py": "819e71c4438843155bbc4b2f60b4928d0e9953641d0080a0ff58ec67a4bad69e"
+  },
+  "vm": {
+    "name": "agent-rv-cleo-release-speed-ec9ffd1c-179850509980-1798505103",
+    "memGiB": "12",
+    "cpus": "4",
+    "deleted": false
+  },
+  "commitRemoved": false,
+  "exitCode": 143,
+  "startedAt": "2026-12-29T00:45:03Z",
+  "endedAt": "2026-12-29T01:01:54Z"
+}

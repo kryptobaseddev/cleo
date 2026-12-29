@@ -735,6 +735,7 @@ export async function memoryDecisionStore(
         type: row.type,
         decision: row.decision,
         createdAt: row.createdAt,
+        ...(row.originLinks ? { originLinks: row.originLinks } : {}),
         ...(await supersedeOutcome(row.id, (id) => accessor.getDecision(id))),
       },
     };

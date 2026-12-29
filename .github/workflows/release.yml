@@ -76,6 +76,7 @@ jobs:
       dist_tag: ${{ steps.version.outputs.dist_tag }}
       rc_version: ${{ steps.version.outputs.rc_version }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      proven_canary: ${{ steps.canary_proof.outputs.version }}
 
     steps:
       - name: Checkout code
@@ -165,6 +166,51 @@ jobs:
             echo "CalVer OK (stable): $VERSION"
           fi
 
+      # T16253: a canary of this very commit that installed from npm and passed
+      # the soak already proved what the candidate round would prove again, and
+      # its build is a build of this source.
+      - name: Look for a proven canary of this commit
+        id: canary_proof
+        if: steps.version.outputs.rc_version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/canary-proof.mjs "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # T16253: take that build instead of making it again. Its tracked files
+      # (canary versions, canary CHANGELOG section) are put back to this
+      # commit's; the steps below write this release's. Every check after the
+      # build still runs. Anything unexpected: wipe it and build as before.
+      - name: Reuse the proven canary's build
+        id: canary_build
+        if: steps.canary_proof.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANARY: ${{ steps.canary_proof.outputs.version }}
+          RUN_ID: ${{ steps.canary_proof.outputs.run_id }}
+        run: |
+          reuse() {
+            timeout 180 gh run download "$RUN_ID" --name release-build-output --dir "$RUNNER_TEMP/canary-build" || return 1
+            tar -xzf "$RUNNER_TEMP/canary-build/build-output.tgz" || return 1
+            git checkout --quiet -- . || return 1
+            [[ -d packages/cleo/studio-dist/client ]] || return 1
+            node -e '
+              const stamp = JSON.parse(require("node:fs").readFileSync("packages/core/dist/build-provenance.json", "utf8"));
+              process.exit(stamp.release === true && stamp.gitHead === process.argv[1] ? 0 : 1);
+            ' "$(git rev-parse HEAD)" || return 1
+            # The build output carries no version today; if it ever does, build.
+            local found=0
+            grep -rqF -- "$CANARY" packages/*/dist packages/cleo/studio-dist || found=$?
+            [[ $found -eq 1 ]]
+          }
+          if reuse; then
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing the build of $CANARY (run $RUN_ID), made from this commit."
+          else
+            git checkout --quiet -- .
+            git clean -fdxq packages crates
+            echo "::notice::The build of $CANARY (run $RUN_ID) could not be reused; building."
+          fi
+
       # Sync all package.json versions from the tag.
       #
       # The git tag is the canonical source of truth for the release version.
@@ -211,6 +257,7 @@ jobs:
       # which produced an empty @cleocode/playbooks tarball in v2026.4.94
       # (fixed in v2026.4.95). Nuking both guarantees a fresh emit.
       - name: Clean dist + tsbuildinfo (prevent stale cache)
+        if: steps.canary_build.outputs.reused != 'true'
         run: |
           pnpm -r exec -- sh -c 'rm -rf dist tsconfig.tsbuildinfo' 2>/dev/null || true
           echo "All dist directories + tsbuildinfo files wiped"
@@ -218,6 +265,7 @@ jobs:
       # T16107: only this build is stamped as a release. Any other build
       # refuses to change the schema of a store outside a temp folder.
       - name: Build
+        if: steps.canary_build.outputs.reused != 'true'
         env:
           CLEO_RELEASE_BUILD: '1'
         run: pnpm run build
@@ -259,6 +307,7 @@ jobs:
       #      packages/cleo/studio-dist/ (the existing staging mechanism from
       #      T11979/#1074).
       - name: Build Studio bundle and stage into packages/cleo
+        if: steps.canary_build.outputs.reused != 'true'
         run: |
           set -euo pipefail
 
@@ -968,15 +1017,6 @@ jobs:
       # waves run in order. Before the stable CLI reaches latest, its earlier
       # waves must be installable, not merely accepted by npm.
 
-      # T16253: a canary of this very commit that installed from npm and passed
-      # the soak already proved what the candidate round would prove again.
-      - name: Look for a proven canary of this commit
-        id: canary_proof
-        if: needs.build-verify.outputs.rc_version != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "version=$(node scripts/canary-proof.mjs "$(git rev-parse HEAD)")" >> "$GITHUB_OUTPUT"
-
       # npm Trusted Publishing via OIDC — no NPM_TOKEN secret needed.
       # Requires: each @cleocode/* package on npmjs.com configured with
       # GitHub Actions trusted publishing (Settings → Publishing access).
@@ -984,7 +1024,7 @@ jobs:
         env:
           TAG: ${{ needs.build-verify.outputs.dist_tag }}
           RC_VERSION: ${{ needs.build-verify.outputs.rc_version }}
-          PROVEN_CANARY: ${{ steps.canary_proof.outputs.version }}
+          PROVEN_CANARY: ${{ needs.build-verify.outputs.proven_canary }}
         run: |
           # `publish_release <version> <dist-tag>` publishes every package at
           # that version under that tag through OIDC, in dependency waves. It

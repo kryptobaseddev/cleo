@@ -972,6 +972,17 @@ export interface MemoryLessonRetireResult {
   retiredAt: string;
 }
 
+/** What a memory entry can be linked to. */
+export type MemoryOriginKind = 'session' | 'task' | 'epic' | 'document';
+
+/** What was linked to a stored entry, and what was not and why. */
+export interface MemoryOriginReport {
+  /** Origins the entry is now linked to; empty when nothing was linked. */
+  linked: Array<{ kind: MemoryOriginKind; id: string }>;
+  /** Origins that were not linked, each with its reason. */
+  notLinked: Array<{ kind: MemoryOriginKind; id?: string; reason: string }>;
+}
+
 // --------------------------------------------------------------------------
 // memory.pattern.store → store a pattern
 // --------------------------------------------------------------------------
@@ -996,6 +1007,8 @@ export interface MemoryPatternStoreParams {
   successRate?: number;
   /** Origin tag (e.g. `auto`, `agent`). Routes source confidence. */
   source?: string;
+  /** Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored. */
+  linkedDoc?: string;
 }
 /** Result of `memory.pattern.store`. */
 export interface MemoryPatternStoreResult {
@@ -1005,6 +1018,8 @@ export interface MemoryPatternStoreResult {
   deduplicated: boolean;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
+  /** What the entry was linked to, and what was not and why. */
+  originLinks: MemoryOriginReport;
 }
 
 // --------------------------------------------------------------------------
@@ -1025,6 +1040,8 @@ export interface MemoryLearningStoreParams {
   application?: string;
   /** Types/domains this learning applies to. */
   applicableTypes?: string[];
+  /** Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored. */
+  linkedDoc?: string;
 }
 /** Result of `memory.learning.store`. */
 export interface MemoryLearningStoreResult {
@@ -1034,6 +1051,8 @@ export interface MemoryLearningStoreResult {
   deduplicated: boolean;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
+  /** What the entry was linked to, and what was not and why. */
+  originLinks: MemoryOriginReport;
 }
 
 // --------------------------------------------------------------------------

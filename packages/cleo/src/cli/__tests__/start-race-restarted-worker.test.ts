@@ -34,15 +34,13 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
 
   it.each([
     ['a write in the same conversation', 'race-worker', 'cleo update T7000 --note restarted'],
-    ['a write in a new conversation', 'race-restarted', 'cleo update T7000 --note restarted'],
     [
-      'a write in a new conversation, with its agent name',
+      'a resume and a write in a new conversation, with its agent name',
       'race-restarted',
-      'cleo update T7000 --note restarted',
+      'cleo session resume $CLEO_SESSION_ID && cleo update T7000 --note restarted',
       'worker',
     ],
     ['a resume in a new conversation', 'race-restarted', 'cleo session resume $CLEO_SESSION_ID'],
-    ['a write without a conversation', undefined, 'cleo update T7000 --note restarted'],
     ['a resume without a conversation', undefined, 'cleo session resume $CLEO_SESSION_ID'],
   ])(
     'T15922: records the process of a killed worker that restarted by its session id alone, by %s',
@@ -79,6 +77,14 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       const read = await shell('cleo show T7000', caller);
       expect(read.code, read.label).toBe(0);
       expect(bindings()).toEqual(before);
+      // T16276: only its own conversation continues by the id alone; anyone else may have inherited it.
+      if (conversationId !== 'race-worker') {
+        const refused = await shell('cleo update T7000 --note inherited', caller);
+        expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+        expect(refused.body.error.fix, refused.label).toContain(`'cleo session resume ${worker}'`);
+        expect(notes()).not.toContain('inherited');
+        expect(bindings()).toEqual(before);
+      }
 
       // One command in the new process, then a long silent build.
       const restarted = shell(
@@ -110,16 +116,13 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         writeFileSync(join(root, 'stop'), '');
         const done = await restarted;
         expect(done.code, done.label).toBe(137);
-        // Said once, by the write that continues the session in another conversation.
-        const said = done.label.split(`CLEO_SESSION_ID names session ${worker} (agent 'worker'`);
-        const continued = conversationId === 'race-restarted' && act.startsWith('cleo update');
-        expect(said.length - 1, done.label).toBe(continued ? 1 : 0);
       }
       expect(notes()).toContain('still');
       expect(await isSessionProvenGone(worker, root)).toBe(true);
       // Restarts replace the dead process instead of piling up rows.
       const rows = bindings().length;
-      const again = await shell('cleo update T7000 --note again', caller);
+      const resume = conversationId ? '' : 'cleo session resume $CLEO_SESSION_ID >&2 && ';
+      const again = await shell(`${resume}cleo update T7000 --note again`, caller);
       expect(again.code, again.label).toBe(0);
       expect(bindings()).toHaveLength(rows);
       // With the last process gone too, the lease is free.

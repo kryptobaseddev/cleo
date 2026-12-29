@@ -352,6 +352,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
   it.each([
     334, 400,
   ])('T15799 recovers the pre-T15589 handoff at /128 naming PR #%i', async (pr) => {
+    await anchorRoots('T4009', 'T4010', 'T5001', 'T5002');
     const context = 'Watch v1/example. Lane 1 has 5 outstanding reviews. See T5001.';
     const action = `Review PR #${pr}.`;
     const text = `${context} ${action}`;
@@ -433,6 +434,11 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       expect(view).not.toHaveProperty('savedNextAction');
       expect(board.handoff.success).toBe(false);
       expect(board.handoff).not.toHaveProperty('data');
+      // T16283: of two visible corrections, point to the newest regardless of declaration order.
+      note('T5002', '2026-12-20 10:00:00 UTC: Check PR #400 next.');
+      const fresh = await read();
+      expect(fresh?.statusReason).toContain('cleo show T5001 --recent-notes 1 --before-note 2');
+      expect(fresh?.ambiguousDirection).not.toHaveProperty('confirmCommand');
     }
     expect(board.roots[0]?.note).toBe(checkpoint);
     await expect(
