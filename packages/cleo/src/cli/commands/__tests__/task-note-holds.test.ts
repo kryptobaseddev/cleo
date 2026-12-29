@@ -301,7 +301,7 @@ describe('a crowded plain briefing (T16129)', () => {
     `${start} ${'until the count of the storage room is written down '.repeat(12)}`.slice(0, 480);
   const LEAD_HOLD = long('STOP: do not merge PR #317 before the owner says so,');
   const RULE = long('Never merge with --admin,');
-  const READ = 'cleo session directive list';
+  const READ = 'cleo session board --cursor rules';
 
   it.each(
     [3, 6, 12, 20, 40].flatMap((others) =>

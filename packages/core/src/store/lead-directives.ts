@@ -14,7 +14,7 @@ import type { LeadDirective, LeadOutsideHolds, ResumeDirectives } from '@cleocod
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, asc, eq, inArray, like } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
-import { holdsWarning } from '../dispatch/mvi-projection.js';
+import { HOLD_CHECK_BRIEF, holdsWarning } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
 import { DIRECTIVE_BUDGET_BYTES, isSessionHold } from '../sessions/handoff.js';
 import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
@@ -212,7 +212,6 @@ export function fitDirectives(
   const missing = rows.filter((d) => !shown.has(d));
   const holds = missing.filter((d) => isSessionHold(d.text));
   const others = holds.filter((d) => foreign.includes(d)).length;
-  const read = 'cleo session directive list' as const;
   return {
     current: rows.filter((d) => shown.has(d)).map(row),
     ...(missing.length && {
@@ -220,9 +219,9 @@ export function fitDirectives(
         holds: holds.length,
         others: missing.length - holds.length,
         ...(others && { foreign: others }),
-        read,
+        read: HOLD_CHECK_BRIEF,
         ...(holds.length && {
-          warning: holdsWarning(holds.length, read, others),
+          warning: holdsWarning(holds.length, HOLD_CHECK_BRIEF, others),
         }),
       },
     }),

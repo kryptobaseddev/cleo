@@ -2859,7 +2859,7 @@ async function projectLeadSnapshot(
         fix: holds
           ? resolveLeadHolds
           : unseen
-            ? 'cleo session directive list'
+            ? HOLD_CHECK_BRIEF
             : history
               ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
               : refreshLeadSources,

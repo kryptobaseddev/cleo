@@ -15,6 +15,7 @@
  */
 import { hash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { HOLD_CHECK_BRIEF } from '../dispatch/mvi-projection.js';
 import { subtreeWithClause } from '../tasks/hierarchy.js';
 import { holdExcerpts, isSessionHold, splitNote } from './handoff.js';
 import {
@@ -25,8 +26,8 @@ import {
 } from './handoff-note.js';
 import { isoOf } from './resume-intent.js';
 
-/** Read current directives and standing task holds without the retired history. */
-export const HOLD_CHECK_BRIEF = 'cleo session board --cursor rules';
+export { HOLD_CHECK_BRIEF };
+
 /** The line that stands with every unretired hold the saved action does not name. */
 export const HOLD_CHECK = `Not retired. Check all pages before acting. ${HOLD_CHECK_BRIEF}`;
 

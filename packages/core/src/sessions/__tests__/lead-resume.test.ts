@@ -1126,9 +1126,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(shown).toBeGreaterThan(15);
     expect(board).toMatchObject({
       handoffState: 'partial',
-      handoff: { success: false, error: { fix: 'cleo session directive list' } },
+      handoff: { success: false, error: { fix: 'cleo session board --cursor rules' } },
       leadTransfer: { next: expect.stringContaining('directives.omitted.read') },
-      directives: { omitted: { holds: 70 - shown, read: 'cleo session directive list' } },
+      directives: { omitted: { holds: 70 - shown, read: 'cleo session board --cursor rules' } },
       recheckCursor: null,
     });
     const view = await read();
