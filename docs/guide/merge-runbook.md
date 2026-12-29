@@ -195,7 +195,8 @@ cleo review verdict <pr> --task T#### --ac AC2 --met --reason "..." --packet <pa
   --commit <main commit> --files packages/core/src/x.test.ts
 ```
 
-The waiting reason prints this command with the commit and files. The verdict
+The waiting reason prints this command with the commit and files. Nobody who
+changed the file since the PR's base can accept it. The verdict
 counts until the file changes again on `main`. No proof comes from a later
 commit with a red test job or with results that could not be read, and no older
 commit is asked in its place; then run the gate once with the command the sweep

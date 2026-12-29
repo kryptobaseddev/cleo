@@ -125,9 +125,10 @@ export interface ReviewVerdict {
   /**
    * The test files, as they are on this later `main` commit, that the reviewer judged to test the
    * criterion still (T15622). It lets a green `main` run with the same files prove the criterion's
-   * typed test gate, although they changed after the merge.
+   * typed test gate, although they changed after the merge. `commitsWithoutAuthor` lists the commits
+   * that changed the files since the PR's base and name no session or agent.
    */
-  laterTest?: { commit: string; files: string[] };
+  laterTest?: { commit: string; files: string[]; commitsWithoutAuthor?: string[] };
   /** ISO-8601 time it was recorded. */
   createdAt: string;
   /**

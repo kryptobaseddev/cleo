@@ -174,7 +174,14 @@ const verdictCommand = defineCommand({
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
     const receipt = args.shadow === true || pr === LOCAL_REVIEW ? {} : await refreshPr(root, pr);
-    cliOutput({ ...verdict, ...receipt }, { command: 'review', operation: 'review.verdict' });
+    const unnamed = verdict.laterTest?.commitsWithoutAuthor;
+    const note = unnamed && {
+      note: `These commits changed the test and name no CLEO session or agent: ${unnamed.join(', ')}. Check with git show -s that you are not their author.`,
+    };
+    cliOutput(
+      { ...verdict, ...note, ...receipt },
+      { command: 'review', operation: 'review.verdict' },
+    );
   },
 });
 
