@@ -141,7 +141,7 @@ export const expectDrifted = async () => {
 export const link = (
   taskId = 'T9002',
   headSha: string | null = head,
-  ciState: 'success' | 'failure' = 'success',
+  ciState: 'success' | 'failure' | 'pending' = 'success',
 ) =>
   linkTaskPr(
     root,
