@@ -114,7 +114,8 @@ async function predecessorsOf(
   return [...out].sort();
 }
 
-async function resolveCurrentDoc(projectRoot: string | NodeSQLiteDatabase, slug: string) {
+/** Resolve a doc, its two neighbours, and where its `superseded_by` chain ends. */
+export async function resolveCurrentDoc(projectRoot: string | NodeSQLiteDatabase, slug: string) {
   // T14288: slug (live or an alias) → the doc's identity → its head and metadata.
   const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
   const ref = await resolveDocRef(projectRoot, slug);

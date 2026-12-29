@@ -11,5 +11,6 @@ into force by itself: inside a chain it is then replaced by the next document, a
 chain `cleo docs fetch` names the removed one in `lineage.successorRemoved`. Such a document is no
 longer offered as a task's or decision's current document, and the briefing marks it. When either
 document has no version history yet, the removal is refused with `E_DOC_LINEAGE_UNRECORDED` and
-names `cleo docs migrate` as the way forward; nothing changes. Removing the replaced document itself
+names `cleo docs migrate` as the way forward, or, when that cannot help because the content is gone,
+naming another replacement or removing the replaced document first; nothing changes. Removing the replaced document itself
 failed the same way and now works too; its successor stays in force.

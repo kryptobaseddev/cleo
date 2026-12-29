@@ -326,6 +326,34 @@ it('docs remove of a replaced document leaves its successor in force (T16409)', 
   expect(left?.lifecycleStatus).not.toBe('superseded');
 });
 
+it('docs remove of the start of a chain of three keeps the other two linked (T16409)', async () => {
+  const [courier] = await addChain(3);
+  expect((await removeByCli(courier ?? '')).success).toBe(true);
+  expect(await lineageOf('printer')).toMatchObject({
+    lifecycleStatus: 'superseded',
+    supersedes: null,
+    predecessors: [],
+    currentSlug: 'garden',
+  });
+  expect(await lineageOf('garden')).toMatchObject({ supersedes: 'printer', supersededBy: null });
+});
+
+it('docs remove for one of two owners keeps the supersession until the last one goes (T16409)', async () => {
+  const [, printer] = await addChain(2);
+  const docs = new DocsHandler();
+  const shared = await docs.mutate('add', { ownerId: 'T200', content: CHAIN[1][1] });
+  expect((shared.data as { attachmentId: string }).attachmentId).toBe(printer);
+
+  expect((await removeByCli(printer ?? '')).data?.removed).toBe(false);
+  const kept = await lineageOf('courier');
+  expect(kept).toMatchObject({ supersededBy: 'printer', currentSlug: 'printer' });
+  expect(kept).not.toHaveProperty('successorRemoved');
+
+  const last = await docs.mutate('remove', { attachmentRef: printer, from: 'T200' });
+  expect(last.data, JSON.stringify(last)).toMatchObject({ removed: true });
+  expect(await lineageOf('courier')).toMatchObject({ successorRemoved: 'printer' });
+});
+
 it('docs remove is refused by name when the replaced document could not name it (T16409)', async () => {
   // Rows written straight to the registry have no version history yet.
   const store = createAttachmentStore();

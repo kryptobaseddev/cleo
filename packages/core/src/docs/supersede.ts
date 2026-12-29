@@ -30,7 +30,13 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, eq, ne, or } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
-import { mirrorConduitDocMeta, resolveRegistryRowDocSlug } from '../store/conduit-doc-history.js';
+import { shellQuote } from '../lib/shell-quote.js';
+import {
+  findConduitDocMigration,
+  mirrorConduitDocMeta,
+  resolveConduitDocUid,
+  resolveRegistryRowDocSlug,
+} from '../store/conduit-doc-history.js';
 import { docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
 
@@ -255,11 +261,25 @@ export async function releaseSupersessionOfRemovedRow(
     const { resolveDocRef } = await import('./slug-rename.js');
     const ref = await resolveDocRef(projectRoot, row.slug, { quiet: true });
     if (ref?.meta.supersededByUid) continue;
+    // `docs migrate` runs once per doc: a doc with a receipt and still no identity (no
+    // readable bytes) never gets one.
+    let migratable = slug !== null;
+    let unrecorded = 0;
+    for (const name of [row.slug, slug]) {
+      if (name === null || (await resolveConduitDocUid(projectRoot, name)) !== null) continue;
+      unrecorded += 1;
+      if ((await findConduitDocMigration(projectRoot, name)) !== null) migratable = false;
+    }
+    const recordable = migratable && unrecorded > 0;
+    const rename = `cleo docs update ${shellQuote(row.slug)} --status superseded --superseded-by NEW_SLUG`;
     // @sync-invariant docs.supersession.follows-slug a removal that would leave a superseded doc unable to name its successor is refused and rolled back
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      `Nothing removed: this document replaced '${row.slug}', and without a version history for both, '${row.slug}' could not say afterwards what replaced it.`,
-      { codeName: 'E_DOC_LINEAGE_UNRECORDED', fix: 'cleo docs migrate' },
+      `Nothing removed: this document replaced '${row.slug}', and without a version history for both, '${row.slug}' could not say afterwards what replaced it.` +
+        (recordable
+          ? ''
+          : ` \`cleo docs migrate\` cannot record that history, for instance because the content is no longer stored. Name another document as the replacement of '${row.slug}' (\`${rename}\`), or remove '${row.slug}' first; then repeat this removal.`),
+      { codeName: 'E_DOC_LINEAGE_UNRECORDED', fix: recordable ? 'cleo docs migrate' : rename },
     );
   }
   return true;
