@@ -1,0 +1,25 @@
+name: nexus-readyz
+
+# Asks the public Cleo Nexus API whether it is ready. A failed run emails whoever last changed the schedule.
+# Scheduled runs can start late or be skipped, so this finds outages of a quarter of an hour or more.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nexus-readyz
+  cancel-in-progress: false
+
+jobs:
+  readyz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: The API answers and is ready
+        run: >-
+          curl --fail --silent --show-error --output /dev/null
+          --max-time 20 --retry 3 --retry-delay 20 --retry-all-errors
+          https://api.cleocode.dev/readyz
