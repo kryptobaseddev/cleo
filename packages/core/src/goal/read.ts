@@ -34,12 +34,27 @@ function refusal(
   });
 }
 
-/** {@link goalStatus} without the cause of a failure. */
+/** {@link goalStatus} without the cause of a failure or anything of a `goal.yaml` a host may not read. */
 async function readStatus(
   opts: Parameters<typeof goalStatus>[0],
 ): Promise<EngineResult<GoalStatusReport>> {
   const status = await goalStatus(opts);
-  return status.success ? status : refusal(status.error.code, status.error.exitCode);
+  if (!status.success) return refusal(status.error.code, status.error.exitCode);
+  const root = opts?.projectRoot ?? getProjectRoot();
+  const goals: GoalDraftEntry[] = [];
+  try {
+    for (const { slug, title, tasks, problem } of status.data.goals) {
+      const shown = !problem && (await isStoredDraft(root, slug));
+      goals.push(
+        shown
+          ? { slug, title, tasks }
+          : { slug, title: null, tasks: [], problem: 'goal.yaml cannot be read' },
+      );
+    }
+  } catch {
+    return refusal();
+  }
+  return engineSuccess({ ...status.data, goals });
 }
 
 /**
@@ -61,11 +76,8 @@ export async function hostedGoalStatus(
 ): Promise<EngineResult<GoalStatusResult>> {
   const status = await readStatus(opts);
   if (!status.success) return status;
-  const { live, ...rest } = status.data;
-  const report = {
-    ...rest,
-    goals: rest.goals.map((g) => (g.problem ? { ...g, problem: 'goal.yaml cannot be read' } : g)),
-  };
+  const { runtime, install, live, goals, continuationWarning } = status.data;
+  const report = { runtime, install, goals, continuationWarning };
   if (!live) return engineSuccess({ ...report, live });
   return engineSuccess({
     ...report,
