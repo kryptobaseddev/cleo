@@ -271,7 +271,9 @@ export interface MergeSweepHooks {
   reconcile?: MergeSweepReconcile;
   /**
    * Worktrees, branches and nested copies merged work left behind, removed
-   * per applied PR (T14142). Off unless `CLEO_MERGE_SWEEP_CLEANUP=1`.
+   * per applied PR (T14142). On by default; `CLEO_MERGE_SWEEP_CLEANUP=0` turns
+   * off this merge-sweep step only, and CI never runs it. Closing a task still
+   * removes its worktree; `worktree.holdRemoval` stops every automatic removal.
    */
   cleanup?: MergedCleanupResult[];
   /**

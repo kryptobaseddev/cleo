@@ -409,6 +409,7 @@ async function sessionBoardOp(
         ...(board.headsRead && { headsRead: board.headsRead, omittedFields: board.omittedFields }),
         actionPrStatus: board.actionPrStatus,
         ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
+        ...(board.removedWorktrees && { removedWorktrees: board.removedWorktrees }),
       },
     };
   }

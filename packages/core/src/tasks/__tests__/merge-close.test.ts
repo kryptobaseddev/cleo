@@ -1964,7 +1964,7 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(result.hooks?.lifecycle?.[0]).toMatchObject({
       taskId: id,
       sessionsEnded: ['ses-' + id],
-      cleanupSkipped: expect.stringContaining('cleanup is off'),
+      cleanupSkipped: expect.stringMatching(/cleanup is off .*merge sweep only.*holdRemoval/),
     });
     expect(result.hooks?.lifecycle?.[0]?.worktree).toBeUndefined();
   });

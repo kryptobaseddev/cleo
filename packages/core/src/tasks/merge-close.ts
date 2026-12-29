@@ -2216,7 +2216,8 @@ async function retireMergedTasks(
         pending.push(`cleanup: ${cleanup.skippedReason}`);
       }
     } else {
-      cleanupSkipped = 'merge-sweep cleanup is off (CLEO_MERGE_SWEEP_CLEANUP=0, or CI)';
+      cleanupSkipped =
+        'merge-sweep cleanup is off (CLEO_MERGE_SWEEP_CLEANUP=0, or CI). That covers the merge sweep only; worktree.holdRemoval stops every automatic worktree removal';
     }
     const item = cleanup?.worktrees.find((w) => w.taskId === taskId);
     if (item && !item.removed) pending.push(`worktree kept: ${item.reason}`);
@@ -3546,6 +3547,7 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   canCleanup() {
     // T14803 (charter 4b, 2026-12-10): on by default now that unsaved work is
     // rescued first; opt out with CLEO_MERGE_SWEEP_CLEANUP=0. Never in CI.
+    // The merge sweep only: worktree.holdRemoval stops every automatic removal.
     return process.env['CLEO_MERGE_SWEEP_CLEANUP'] !== '0' && process.env['CI'] !== 'true';
   },
   async endTaskSessions(storeRoot, taskIds, dryRun) {
