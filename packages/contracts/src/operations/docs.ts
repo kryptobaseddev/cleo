@@ -811,6 +811,11 @@ export interface DocsAddResult {
   ownerId: string;
   /** Inferred owner type. */
   ownerType: AttachmentOwnerType;
+  /**
+   * Present when the bytes already were a document: `name` is the added file's name, `of` the
+   * name the document is stored and listed under for this owner (T16544).
+   */
+  alias?: { name: string; of: string };
   /** URL if `kind === 'url'` (otherwise omitted). */
   url?: string;
   /** Current attachment backend in use. */

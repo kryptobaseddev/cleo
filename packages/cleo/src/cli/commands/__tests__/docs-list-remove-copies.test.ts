@@ -4,9 +4,13 @@
  *
  * @task T16544
  */
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DocsListResult, DocsRemoveResult } from '@cleocode/contracts/operations/docs';
+import type {
+  DocsAddResult,
+  DocsListResult,
+  DocsRemoveResult,
+} from '@cleocode/contracts/operations/docs';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { CleoBlobStore } from '@cleocode/core/store/llmtxt-blob-adapter';
 import { getNativeTasksDb } from '@cleocode/core/store/sqlite';
@@ -153,6 +157,49 @@ it('remove hands the earlier versions to an owner who joined later (T16544)', as
   await remove(current, 'T200');
   expect(await listed('--project')).toEqual([]);
   expect(await store.getMetadata(first.attachmentId, env.tempDir)).toBeNull();
+});
+
+/** `cleo docs add <owner> <file>` with a file of this name and content. */
+function addFile(owner: string, name: string, content: string) {
+  const path = join(env.tempDir, name);
+  writeFileSync(path, content);
+  return docs<DocsAddResult>('add', owner, path);
+}
+
+it.each([
+  ['a document with a slug', () => add('T100', 'courier', COURIER), 'courier'],
+  ['a plain file', () => addFile('T100', 'first.md', COURIER), 'first.md'],
+])('the bytes of %s added to a second task under another name are listed once', async (_, addFirst, own) => {
+  const { attachmentId } = await addFirst();
+  const second = await addFile('T200', 'other-name.md', COURIER);
+  expect(second).toMatchObject({ attachmentId, alias: { name: 'other-name.md', of: own } });
+
+  const once = [own === 'courier' ? 'courier' : attachmentId];
+  expect(await listed('--project')).toEqual(once);
+  expect(await listed('--task', 'T100')).toEqual(once);
+  expect(await listed('--task', 'T200')).toEqual(once);
+
+  await remove(attachmentId, 'T200');
+  expect(await listed('--task', 'T200')).toEqual([]);
+  expect(await listed('--task', 'T100')).toEqual(once);
+  expect(await listed('--project')).toEqual(once);
+
+  await remove(attachmentId, 'T100');
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await listed('--project')).toEqual([]);
+});
+
+it('adding known bytes does not replace another text the task has under that name', async () => {
+  await add('T100', 'courier', COURIER);
+  await mirrorOnly('T200', 'courier', '# Another courier text\n');
+  await addFile('T200', 'other-name.md', COURIER);
+
+  expect(await listed('--task', 'T200')).toHaveLength(2);
+  const blobs = new CleoBlobStore({ projectRoot: env.tempDir });
+  await blobs.open();
+  const kept = await blobs.get('T200', 'courier');
+  await blobs.close();
+  expect(Buffer.from(kept?.data ?? []).toString()).toBe('# Another courier text\n');
 });
 
 it('the last removal of a document that went back to earlier bytes leaves no version', async () => {

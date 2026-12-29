@@ -18,6 +18,7 @@ import {
   type DerefResult,
 } from '../store/attachment-store.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
+import { blobList } from '../store/blob-ops.js';
 import { listConduitDocAliases, listConduitVersionDocs } from '../store/conduit-doc-history.js';
 import { extractBlobName } from './docs-read-model.js';
 
@@ -35,6 +36,8 @@ export interface DocumentCopies {
   isVersionRow(ownerId: string, attachmentId: string): boolean;
   /** The owner's rows that are versions of the document at this row, and of no other it has. */
   versionRowsOf(ownerId: string, attachmentId: string): string[];
+  /** The document's own name at this registry row: its slug, else the file it was added from. */
+  nameOf(attachmentId: string): string | null;
   /** Whether some document's version history records these bytes. */
   recorded(sha256: string): boolean;
 }
@@ -113,8 +116,42 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
         .filter((row) => row.owner === owner && row.docs.every((doc) => doc === docUid))
         .map((row) => row.id);
     },
+    nameOf: (attachmentId) => {
+      const row = metaById.get(attachmentId);
+      return refByRow.get(attachmentId)?.slug ?? (row ? extractBlobName(row) : null);
+    },
     recorded: (sha256) => docsByHash.has(sha256),
   };
+}
+
+/**
+ * The name for the mirror entry of a file just added. Bytes that already were a document get
+ * that document's own name, so that list and remove know the entry as its copy; the name of
+ * this file is then only an alias. Never a name under which the owner has another text.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param ownerId - The owner the file was added to.
+ * @param attachmentId - The registry row that holds the bytes.
+ * @param sha256 - Content hash of the bytes.
+ * @param fileName - Name of the added file.
+ * @returns The name.
+ * @task T16544
+ */
+export async function mirrorNameOf(
+  projectRoot: string,
+  ownerId: string,
+  attachmentId: string,
+  sha256: string,
+  fileName: string,
+): Promise<string> {
+  const copies = await readDocumentCopies(projectRoot);
+  if (copies.isCopyOf(attachmentId, fileName, sha256)) return fileName;
+  const start = sha256.slice(0, 12);
+  const own = copies.nameOf(attachmentId) ?? start;
+  const taken = (await blobList(ownerId, projectRoot)).some(
+    (entry) => entry.name === own && entry.sha256 !== sha256,
+  );
+  return taken ? start : own;
 }
 
 /** What {@link removeDocument} did. */
