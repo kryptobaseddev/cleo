@@ -79,7 +79,8 @@ function selectContent(
     if (
       content.standing !== 'replaced' ||
       candidates?.length !== 1 ||
-      !successor ||
+      !successor?.authorityUid ||
+      !successor.decisionId ||
       successor.field !== pin.field ||
       successor.authorityUid === pin.authorityUid
     )

@@ -135,6 +135,9 @@ describe('approved Docs inclusions', () => {
     expect(followTo(before, { ...after, receipt: sibling }, [sibling])?.[0]?.decisionId).toBe('D5');
     expect(followTo(null, after, [next])).toBeNull();
     expect(followTo(before, null, [next])).toBeNull();
+    const incomplete = { ...next };
+    Reflect.deleteProperty(incomplete, 'authorityUid');
+    expect(followTo(before, null, [incomplete])).toBeNull();
     expect(followTo(before, after, [next, next])).toBeNull();
     const other = { ...next, project: 'coast' };
     expect(followTo(before, { ...after, receipt: other }, [other])).toBeNull();
