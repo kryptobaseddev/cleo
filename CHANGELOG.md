@@ -1,5 +1,68 @@
 # Changelog
 
+## [2026.12.27] (2026-12-29)
+
+### What is new
+
+- **An agent is either persistent or ephemeral.** A lead or a named role stays; a worker started for one task ends with it. A lead starts a persistent agent with `cleo orchestrate spawn-execute <taskId> --role <name>`. `cleo orchestrate status` now lists only running workers and the last run of each role, and counts the rest.
+- **The lead gets one message when a worker ends,** with its result, or that it ended without a report. A message whose arrival is not confirmed is called unconfirmed.
+- **The claim of a finished worker is released,** also when CLEO stopped at the wrong moment. Old worker records are cleaned up by themselves; open ones stay.
+- **The local gateway, Studio and `cleo tui` now sign in to each other.** They do it for you, but the order of the update matters: see below.
+- **A Codex worker can be resumed under another Codex home.**
+- **Releases are faster:** unchanged native builds come from the cache.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- **If you use Studio, `cleo tui` or `cleo daemon serve`, update in this order:**
+  1. `cleo web stop`.
+  2. End the gateway: Ctrl+C where `cleo daemon serve` runs. If CLEO started it in the background, find it with `pgrep -fl "daemon serve"` and end that process with `kill`.
+  3. Quit `cleo tui`, then install.
+  4. `cleo daemon serve` in your project, then `cleo web start`, and open the address it prints. Then start `cleo tui`.
+
+  An old Studio beside a new gateway can report a change as saved that was not.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project.
+- Studio asks the browser to sign in: run `cleo web open`. A sign-in lasts 12 hours, or until Studio restarts.
+- Your own scripts that call the gateway send the header `Authorization: Bearer <content of gateway.token>`. The file is in the CLEO home folder and changes with every start of the gateway.
+- Studio works on the computer it runs on: a reverse proxy no longer works, and an ssh tunnel needs the same port on both sides.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Known
+
+- `cleo web restart` started in another folder can show another project. Use `cleo web stop` and `cleo web start` in the folder of your project.
+- While a sync applies a large backlog, do not work in that project. A change made in that moment can show its older value until the next sync.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+
+### Added
+
+- Closed worker records are pruned by age and count _(provenance: [T14400](https://github.com/kryptobaseddev/cleo/search?q=T14400&type=commits))_
+- The lead gets one message when a worker ends, and an unconfirmed one is called unconfirmed _(provenance: [T16372](https://github.com/kryptobaseddev/cleo/search?q=T16372&type=commits))_
+- Every agent is persistent or ephemeral, and finished workers leave the current lists _(provenance: [T16374](https://github.com/kryptobaseddev/cleo/search?q=T16374&type=commits))_
+- A draft that changes a session read runs the Continuity Gate reads; a red Type Check stops a pull request run _(provenance: [T16428](https://github.com/kryptobaseddev/cleo/search?q=T16428&type=commits))_
+
+### Changed
+
+- A main commit can be published and tested as a release candidate while its CI still runs _(provenance: [T16253](https://github.com/kryptobaseddev/cleo/search?q=T16253&type=commits))_
+- The Continuity Gate runs its scenarios in three parallel CI jobs _(provenance: [T16424](https://github.com/kryptobaseddev/cleo/search?q=T16424&type=commits))_
+- Find historical stop and hold instructions without paging through empty batches of routine sessions. _(provenance: [T16435](https://github.com/kryptobaseddev/cleo/search?q=T16435&type=commits))_
+- repeat-run.yml can run the changed and nearest tests of one branch or commit once on a Linux runner, with the module budgets and the type check, and scripts/train-join.mjs refuses a member of a group whose own run is missing or red. _(provenance: [T16448](https://github.com/kryptobaseddev/cleo/search?q=T16448&type=commits), [T16451](https://github.com/kryptobaseddev/cleo/search?q=T16451&type=commits))_
+- A release with unchanged Rust source takes the verified builds of the warm client and the supervisor from the cache instead of waiting for a Mac, rests on a full macOS suite of the last 24 hours, and an automatic canary waits for joint pull requests. _(provenance: [T16450](https://github.com/kryptobaseddev/cleo/search?q=T16450&type=commits))_
+
+### Fixed
+
+- Upgrade in this order: 1. cleo web stop. 2. End the running gateway daemon: Ctrl+C where cleo daemon serve runs, or, if cleo web or cleo tui started it in the background, find it with pgrep -fl "daemon serve" and end that PID with kill (cleo daemon stop is for the cleanup daemon). 3. Quit cleo tui and update CLEO. 4. Run cleo daemon serve in your project. 5. Run cleo web start and open the address it prints. 6. Start cleo tui. Why the order matters: an old Studio beside a new daemon can report a change as saved that was not saved, and an old cleo tui can report a worker as started that was not. What changes: requests to the local gateway carry the token that the daemon writes to gateway.token in CLEO home at every start; Studio and cleo tui send it for you. Studio asks the browser to sign in: run cleo web open, or open the address from cleo web start within a minute; a sign-in lasts 12 hours, or until Studio restarts. A daemon works on one project: with another project selected, Studio saves changes itself and starts no worker, and cleo tui says which project the daemon serves. When the daemon does not accept a change, Studio and cleo tui show its reason. cleo web stop, restart, status and open act only on the Studio that CLEO started, and otherwise name the PID and what to do. Through the gateway, files and folders are named inside the project, in evidence too, and refs name a commit; use the command line for anything else. Studio answers only under the address it prints: an ssh tunnel must use the same port on both sides, a reverse proxy does not work, and an ORIGIN of your own is ignored. Studio and cleo tui no longer reach a daemon on another machine, because its token stays there; run them on that machine. cleo web start --host takes the address you will open; 0.0.0.0 is refused. A browser sends the Studio sign-in to every port of the same host, so run no server there that you do not trust. Your own scripts send the header Authorization: Bearer <content of gateway.token>, and read the file again after a restart of the daemon; GET /v1/health needs no token. _(provenance: [T16144](https://github.com/kryptobaseddev/cleo/search?q=T16144&type=commits))_
+- The claim of a finished worker is released even if CLEO died between its stop and the release _(provenance: [T16371](https://github.com/kryptobaseddev/cleo/search?q=T16371&type=commits))_
+- A lead in a shell without an agent session id is told that its lead state is not saved even when AgentMBX did not answer the first check. Until now one unanswered check kept CLEO silent for ten minutes. _(provenance: [T16398](https://github.com/kryptobaseddev/cleo/search?q=T16398&type=commits))_
+- The tests and the command of a remote run have a systemd user session, so the packed install smoke can run there _(provenance: [T16417](https://github.com/kryptobaseddev/cleo/search?q=T16417&type=commits))_
+- A Codex worker can be resumed under another Codex home. The servers CLEO switches off in a worktree carry a placeholder transport, so Codex accepts the file even when that home does not define them. _(provenance: [T16432](https://github.com/kryptobaseddev/cleo/search?q=T16432&type=commits))_
+- The release Mac smoke records a full build queue as deferred instead of failing on it _(provenance: [T16434](https://github.com/kryptobaseddev/cleo/search?q=T16434&type=commits))_
+- A skipped automatic lead checkpoint now gives the command to check an explicit save before retrying. _(provenance: [T16442](https://github.com/kryptobaseddev/cleo/search?q=T16442&type=commits))_
+
 ## [2026.12.26] (2026-12-29)
 
 ### What is new
