@@ -146,7 +146,13 @@ import {
   joinStream,
   readGenesisCut,
 } from '../store/sync/genesis.js';
-import { clearSyncHold, readSyncHold, setSyncHold, syncHoldLine } from '../store/sync/hold.js';
+import {
+  clearSyncHold,
+  readSyncHold,
+  setSyncHold,
+  syncHoldLine,
+  unconfirmedHold,
+} from '../store/sync/hold.js';
 import { inboxCounts, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
 import {
   type PullStreamReport,
@@ -225,7 +231,7 @@ import {
 } from './manifest-check.js';
 import { canonicalGlobalReplicaBinder } from './nexus-attach.js';
 import { NexusAccountError } from './nexus-auth.js';
-import { nexusQueryPath } from './nexus-cloud.js';
+import { connectNexusCloud, nexusQueryPath } from './nexus-cloud.js';
 import { nexusApiErrorToAccountError } from './nexus-enrol.js';
 import { readNexusProjectLink } from './nexus-link.js';
 import { safeNexusProjectName } from './nexus-project-names.js';
@@ -2242,14 +2248,6 @@ export function keptOffWarnings(r: { warnings?: readonly CloudWarning[] }): Clou
   );
 }
 
-/** The mark of a store that could not learn whether its project is on hold. */
-const unconfirmedHold = (): SyncHold => ({
-  source: 'unconfirmed',
-  reason: null,
-  since: null,
-  checkedAt: new Date().toISOString(),
-});
-
 /** The mark of a hold Cleo Nexus reported. */
 const serverHold = (answer: NexusSyncHold): SyncHold => ({
   source: 'server',
@@ -2260,40 +2258,42 @@ const serverHold = (answer: NexusSyncHold): SyncHold => ({
 
 /**
  * What Cleo Nexus says about a hold on the project: `null` when it never had one, `undefined` when
- * Nexus did not say (an older server, no answer, or a project this account cannot see, for which the
- * server's `null` means nothing).
+ * the server answers but does not know holds (an older one), `'unanswered'` when it could not be
+ * asked or does not show this account the project (its `null` then means nothing).
  */
 async function askSyncHold(
   conn: Pick<NexusVaultConnection, 'find'>,
   projectId: string,
-): Promise<NexusSyncHold | null | undefined> {
+): Promise<NexusSyncHold | null | undefined | 'unanswered'> {
   try {
     const status = await conn.find(
       nexusQueryPath('/v1/status', { projectId }),
       nexusCloudStatusSchema,
     );
-    return status?.project?.registered === true ? status.project.syncHold : undefined;
+    if (status === null) return undefined;
+    return status.project?.registered === true ? status.project.syncHold : 'unanswered';
   } catch {
-    return undefined;
+    return 'unanswered';
   }
 }
 
 /**
- * Whether Cleo Nexus reports the project as held, for the first run, which sends a first backup
- * before it turns sync on. No answer is no hold here: the project has no backup from anyone yet.
+ * Whether a hold forbids the first backup of a sign-in, which is sent before sync turns on: Cleo
+ * Nexus reports one, or gave no answer. A server that does not know holds forbids nothing.
  *
- * @param conn - A connection to Cleo Nexus.
- * @param projectId - The server's project id.
+ * @param query - API origin, the server's project id, stores and test overrides.
  * @returns The warning to show, or `null`.
  */
 export async function syncHeldWarning(
-  conn: Pick<NexusVaultConnection, 'find'>,
-  projectId: string,
+  query: NexusVaultOptions & { projectId: string },
 ): Promise<CloudWarning | null> {
-  const answer = await askSyncHold(conn, projectId);
-  return answer?.held === true
-    ? { code: W_SYNC_HELD, message: syncHoldLine(serverHold(answer)) }
-    : null;
+  const answer = await connectNexusCloud(query).then(
+    (conn) => askSyncHold(conn, query.projectId),
+    () => 'unanswered' as const,
+  );
+  if (answer !== 'unanswered' && answer?.held !== true) return null;
+  const hold = answer === 'unanswered' ? unconfirmedHold() : serverHold(answer);
+  return { code: W_SYNC_HELD, message: syncHoldLine(hold) };
 }
 
 async function enableSyncPushImpl(
@@ -2302,8 +2302,10 @@ async function enableSyncPushImpl(
     allowUnreleased?: boolean;
     /** Automatic callers (login, cloud restore): do not turn back on a store the operator disabled. */
     keepDisabled?: boolean;
-    /** A restore just placed this store: without an answer about a hold it stays off (T16381). */
+    /** A restore just placed this store: it stays off on a server that does not know holds (T16381). */
     afterRestore?: boolean;
+    /** An enable by hand: called with the hold before anything turns on (T16381). */
+    onHeld?: (warning: CloudWarning) => void;
   } = {},
 ): Promise<CloudSyncPushEnableResult> {
   if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) {
@@ -2351,10 +2353,12 @@ async function enableSyncPushImpl(
     return keptOff({ code: W_SYNC_DISABLED_KEPT, message: SYNC_DISABLED_KEPT_MESSAGE });
   }
   if (opts.keepDisabled !== true) {
-    // An enable by hand goes through; its result names the hold first (T16381).
+    // An enable by hand goes through; the hold is named before it does (T16381).
     const disabled = readSyncDisabled(db);
     if (disabled !== null) {
-      warnings.unshift({ code: W_SYNC_HELD, message: describeSyncDisabled(disabled) });
+      const warning = { code: W_SYNC_HELD, message: describeSyncDisabled(disabled) };
+      opts.onHeld?.(warning);
+      warnings.unshift(warning);
     }
     clearSyncDisabled(db);
   }
@@ -2372,19 +2376,22 @@ async function enableSyncPushImpl(
   let holdUnknown = false;
   if (t.projectId !== null && !readSyncFlags(db)['sync.push']) {
     const answer = await askSyncHold(conn, t.projectId);
-    if (answer?.held === true) {
+    if (answer === undefined || answer === 'unanswered') {
+      holdUnknown = true;
+      // Any automatic path needs an answer; a restore also a server that knows holds.
+      const stayOff =
+        opts.keepDisabled === true && (answer === 'unanswered' || opts.afterRestore === true);
+      if (stayOff && readSyncHold(db) === null) setSyncHold(db, unconfirmedHold());
+    } else if (answer?.held === true) {
       setSyncHold(db, serverHold(answer));
-    } else if (answer !== undefined) {
+    } else {
       clearSyncHold(db);
-    }
-    holdUnknown = answer === undefined;
-    if (holdUnknown && opts.afterRestore === true && readSyncHold(db) === null) {
-      setSyncHold(db, unconfirmedHold());
     }
     const hold = readSyncHold(db);
     if (hold !== null) {
       const warning = { code: W_SYNC_HELD, message: syncHoldLine(hold) };
       if (opts.keepDisabled === true) return keptOff(warning);
+      opts.onHeld?.(warning);
       warnings.unshift(warning);
       clearSyncHold(db);
     }
@@ -5045,6 +5052,7 @@ export function enableSyncPush(
     allowUnreleased?: boolean;
     keepDisabled?: boolean;
     afterRestore?: boolean;
+    onHeld?: (warning: CloudWarning) => void;
   } = {},
 ): Promise<CloudSyncPushEnableResult> {
   return mapped(() => enableSyncPushImpl(opts));

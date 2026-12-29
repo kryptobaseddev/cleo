@@ -42,6 +42,7 @@ const defaults = vi.hoisted(() => ({
   link: vi.fn(),
   push: vi.fn(),
   enableSync: vi.fn(async () => ({})),
+  heldWarning: vi.fn(async () => null),
 }));
 vi.mock('../nexus-link.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../nexus-link.js')>();
@@ -49,7 +50,12 @@ vi.mock('../nexus-link.js', async (importOriginal) => {
 });
 vi.mock('../nexus-vault.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../nexus-vault.js')>();
-  return { ...mod, pushNexusVault: defaults.push, enableSyncPush: defaults.enableSync };
+  return {
+    ...mod,
+    pushNexusVault: defaults.push,
+    enableSyncPush: defaults.enableSync,
+    syncHeldWarning: defaults.heldWarning,
+  };
 });
 
 const API = 'https://api.nexus.test';

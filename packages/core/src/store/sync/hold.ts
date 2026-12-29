@@ -25,17 +25,36 @@ const HOLD_REASONS: ReadonlyMap<string, string> = new Map([
 ]);
 
 /**
+ * The mark of a store that could not learn whether its project is on hold.
+ *
+ * @returns The hold.
+ */
+export const unconfirmedHold = (): SyncHold => ({
+  source: 'unconfirmed',
+  reason: null,
+  since: null,
+  checkedAt: new Date().toISOString(),
+});
+
+/**
  * The hold this store remembers. Read-only.
  *
  * @param db - The store.
- * @returns The hold, or `null` when there is none.
+ * @returns The hold, or `null` when there is none. A mark that cannot be read counts as unconfirmed.
  */
 export function readSyncHold(db: DatabaseSync): SyncHold | null {
   if (!hasTable(db, '_sync_meta')) return null;
   const row = db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(SYNC_HOLD_KEY) as
     | { value: string }
     | undefined;
-  return row === undefined ? null : (JSON.parse(row.value) as SyncHold);
+  if (row === undefined) return null;
+  try {
+    const hold = JSON.parse(row.value) as SyncHold | null;
+    if (hold?.source === 'server' || hold?.source === 'unconfirmed') return hold;
+  } catch {
+    // Damaged: fall through.
+  }
+  return unconfirmedHold();
 }
 
 /**

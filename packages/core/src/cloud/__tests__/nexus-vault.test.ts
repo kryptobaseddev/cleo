@@ -5027,29 +5027,71 @@ describe('guided first run against the fake server (T13102)', () => {
     expect(fake.projectKeys.get(REMOTE_PROJECT)).toHaveLength(1);
   });
 
-  it.each([
-    'yes',
-    'unattended',
-  ] as const)('a project on hold with no backup yet gets none from a sign-in with consent %s (T16381)', async (consent) => {
+  const HOLD_LINE = `Sync of this project is on hold in Cleo Nexus since ${NOW.slice(0, 10)}: first upload review.`;
+  const NO_ANSWER_LINE =
+    'Sync is off for this project: Cleo Nexus has not confirmed that it is released. Changes stay on this computer.';
+  /** What Cleo Nexus says about a hold, and the line of a sign-in that sends no backup (or none). */
+  const HOLD_ANSWERS: Array<[string, () => void, string | null]> = [
+    [
+      'held',
+      () => {
+        fake.syncHold = { held: true, reason: 'first-upload', since: NOW };
+      },
+      HOLD_LINE,
+    ],
+    ['not reachable', () => fake.stopStatus(), NO_ANSWER_LINE],
+    ['not visible', () => fake.hideProject(REMOTE_PROJECT), NO_ANSWER_LINE],
+    ['answered without the field', () => {}, null],
+    [
+      'answered by a server without the status route',
+      () => {
+        fake.statusRoute = false;
+      },
+      null,
+    ],
+    [
+      'never held',
+      () => {
+        fake.syncHold = null;
+      },
+      null,
+    ],
+  ];
+  it.each(
+    HOLD_ANSWERS.flatMap(([label, arrange, line]) =>
+      (['yes', 'unattended'] as const).map((consent) => ({ label, consent, arrange, line })),
+    ),
+  )('a first sign-in with the hold $label and consent $consent asks before the first backup (T16381)', async ({
+    consent,
+    arrange,
+    line,
+  }) => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A });
-    fake.syncHold = { held: true, reason: 'first-upload', since: NOW };
     seedProject(a, 5);
     const result = await on(a, () =>
       runNexusFirstRun({
         ...vopts(a),
         consent,
         deviceId: DEVICE_A,
-        link: linkStep(a),
+        cloudBackup: async () => false,
+        link: async () => {
+          arrange();
+          return linkStep(a)();
+        },
         enableSync: async () => ({}),
       }),
     );
+    const uploads = fake.writes.filter((w) => /segments|checkpoints|blobs/.test(w));
+    if (line === null) {
+      expect(result.state).toBe('backed-up');
+      expect(uploads.length).toBeGreaterThan(0);
+      return;
+    }
     expect(result.state).toBe('on-hold');
-    expect(result.warnings.map((w) => w.message)).toEqual([
-      `Sync of this project is on hold in Cleo Nexus since ${NOW.slice(0, 10)}: first upload review.`,
-    ]);
-    expect(fake.streams.get(STREAM)).toMatchObject({ headCheckpointId: null, checkpoints: [] });
-    expect(fake.writes.filter((w) => /segments|checkpoints|blobs/.test(w))).toEqual([]);
+    expect(result.link?.remoteProjectId).toBe(REMOTE_PROJECT);
+    expect(result.warnings.map((w) => w.message)).toEqual([line]);
+    expect(uploads).toEqual([]);
   });
 
   it('on a machine with no linked project, login lists the project by name with the restore command, writing nothing', async () => {
@@ -6238,6 +6280,20 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const explicit = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
     expect(explicit.status).toBe('enabled');
     expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+  });
+
+  it.each([
+    ['not reachable', () => fake.stopStatus(), 'kept-off'],
+    ['not visible', () => fake.hideProject(REMOTE_PROJECT), 'kept-off'],
+    ['answered without the field', () => {}, 'enabled'],
+  ])('a later sign-in with the hold %s: only an answer starts a store without another snapshot (T16381)', async (_label, arrange, status) => {
+    const { m } = await journalMachine('a', { bare: true });
+    arrange();
+    const auto = await on(m, () =>
+      enableSyncPush(vopts(m, { allowUnreleased: true, keepDisabled: true })),
+    );
+    expect(auto.status).toBe(status);
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(status === 'enabled' ? 1 : 0);
   });
 
   it('T14911: a store disabled with a pending cut is kept off: no resumed push, pull stays off', async () => {
@@ -8368,10 +8424,20 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       await syncingA();
       fake.syncHold = HELD;
       const { b, bDb } = await restoreJoin();
+      let flagsWhenNamed: boolean[] = [];
+      const onHeld = vi.fn(() => {
+        flagsWhenNamed = [
+          isSyncFlagOn(openB, 'sync.push', {}),
+          isSyncFlagOn(openB, 'sync.pull', {}),
+        ];
+      });
+      const openB = await on(b, () => storeOf(bDb));
       const byHand = await on(b, () =>
-        enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true })),
+        enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true, onHeld })),
       );
       expect(byHand.status).toBe('joined');
+      expect(onHeld).toHaveBeenCalledWith({ code: 'W_SYNC_HELD', message: HELD_LINE });
+      expect(flagsWhenNamed).toEqual([false, false]);
       expect(byHand.warnings[0]).toEqual({ code: 'W_SYNC_HELD', message: HELD_LINE });
       expect(await flagsOf(b, bDb)).toEqual([true, true]);
     });

@@ -34,6 +34,21 @@ describe('sync hold (T16381)', () => {
     }
   });
 
+  it.each([
+    '{"source":',
+    'null',
+    '{}',
+  ])('reads a damaged mark (%s) as an unconfirmed hold', (value) => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      setSyncHold(db, HELD, { schemaRoot: SCHEMA_ROOT });
+      db.prepare("UPDATE _sync_meta SET value = ? WHERE key = 'sync.hold'").run(value);
+      expect(readSyncHold(db)).toMatchObject({ source: 'unconfirmed', reason: null, since: null });
+    } finally {
+      db.close();
+    }
+  });
+
   it('never travels in a snapshot: it is not a file-state key', () => {
     const rule = fileStateKeyRule('project', '_sync_meta');
     expect(rule !== null && isFileStateKey(rule, 'sync.hold')).toBe(false);

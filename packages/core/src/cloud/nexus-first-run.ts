@@ -11,7 +11,8 @@
  *   first encrypted backup through {@link pushNexusVault}. With `prompt` (a
  *   terminal) it asks first. With `never` (a non-interactive run: an agent)
  *   it never asks and reports the exact next command. A project on hold in
- *   Cleo Nexus is linked only: no backup is sent, whatever the consent (T16381).
+ *   Cleo Nexus, or one it gives no answer about, is linked only: no backup is
+ *   sent, whatever the consent (T16381).
  * - **Inside an unlinked project the cloud already backs up**, from another
  *   device, and this copy never synced (a fresh clone on a new machine: the
  *   project id is tracked in git): a backup would be refused as behind, so
@@ -137,7 +138,7 @@ export interface NexusFirstRunOptions extends NexusVaultOptions {
   restore?: (opts: NexusVaultRestoreOptions) => Promise<CloudRestoreResult>;
   /** Unsynced-backup check (tests); defaults to {@link hasUnsyncedNexusBackup}. */
   cloudBackup?: (query: NexusCloudBackupQuery) => Promise<boolean>;
-  /** The warning of a project on hold (tests); defaults to asking Cleo Nexus. */
+  /** Whether a hold forbids the first backup (tests); defaults to {@link syncHeldWarning}. */
   heldWarning?: (query: NexusCloudBackupQuery) => Promise<CloudWarning | null>;
   /** Project list (tests); defaults to {@link listNexusNamedProjects}. */
   listProjects?: (opts: NexusNamedProjectsOptions) => Promise<NexusNamedProjectsResult>;
@@ -327,14 +328,11 @@ async function linkAndBackUp(
       ],
     });
   }
-  const held = await (
-    opts.heldWarning ??
-    ((q) =>
-      connectNexusCloud(q).then(
-        (conn) => syncHeldWarning(conn, q.projectId),
-        () => null,
-      ))
-  )({ ...vault, projectRoot, projectId: linked.link.remoteProjectId });
+  const held = await (opts.heldWarning ?? syncHeldWarning)({
+    ...vault,
+    projectRoot,
+    projectId: linked.link.remoteProjectId,
+  });
   if (held !== null) {
     return nexusFirstRunResult('on-hold', {
       ...base,
