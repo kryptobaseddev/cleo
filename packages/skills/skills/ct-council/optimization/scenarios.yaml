@@ -20,25 +20,25 @@ scenarios:
     number: 1
     title: Narrow binary, dense evidence
     dimension: Control run
-    shape: "Binary decision, 5-7 path:line / sha citations, no llmtxt:"
+    shape: "Binary decision, 5-7 path:line or commit citations only"
     learn: Baseline cost / wall-clock / gate-pass distribution all subsequent runs compare against.
     briefing: |
       Pick a real, current cleocode (or active-project) decision with a clean binary shape:
         - 'Should we X or stay with Y?'
         - 'Is Z ready to ship?'
-      Evidence pack: 5-7 items, all path:line or sha citations from the live codebase. NO llmtxt:.
+      Evidence pack: 5-7 items, all path:line or sha citations from the live codebase.
       This run sets the campaign's baseline gate-pass distribution and token cost.
 
   - id: external-doc-heavy
     number: 2
     title: External-doc heavy
-    dimension: "Live llmtxt: integration"
-    shape: "Binary, ≥3 of 7 evidence items as llmtxt:<slug>"
-    learn: Does the wrapper survive real subagent distribution under auth/rate-limit conditions?
+    dimension: "Local document evidence"
+    shape: "Binary, at least three of seven items from Cleo Docs"
+    learn: Can each advisor verify the same local revision without a network connection?
     briefing: |
-      Pick a question that genuinely depends on external docs (libraries, APIs, specs).
-      Evidence pack: ≥3 items as `llmtxt:<slug>` with concise inline rationale; 1-3 local citations.
-      If `llmtxt_ref.py` cannot fetch (auth/network), inline rationales are the ground-truth fallback.
+      Pick a question that depends on API specifications in the selected project.
+      Include at least three `cleo-doc:<project>/<slug>@<sha256>` items and one to three code citations.
+      Treat missing or changed evidence as unverified. A rationale cannot replace source text.
 
   - id: three-way
     number: 3
@@ -90,7 +90,7 @@ scenarios:
       Run the council with NO cleocode-specific evidence. Watch for:
         - Persona files referencing 'CLEO' / 'BRAIN' / 'NEXUS' (cleocode-isms)
         - Validator failures on conventions that don't apply outside cleocode
-        - llmtxt_ref / cleo CLI references that don't exist in the foreign repo
+        - Cleo Docs or CLI references that don't exist in the foreign repo
 
   - id: mini
     number: 7

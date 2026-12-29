@@ -227,112 +227,27 @@ class TestValidatorReportFormat(unittest.TestCase):
         self.assertIn("violations", data)
 
 
-class TestLlmtxtRefParsing(unittest.TestCase):
-    """llmtxt_ref.py parsing + cache-path logic — no network."""
+class TestLocalDocumentEvidence(unittest.TestCase):
+    def test_council_uses_project_docs_without_a_hosted_lookup(self):
+        root = SCRIPTS_DIR.parent
+        self.assertFalse((SCRIPTS_DIR / "llmtxt_ref.py").exists())
+        for path in ("SKILL.md", "references/evidence-pack.md", "scripts/run_council.py",
+                     "optimization/scenarios.yaml", "optimization/HARDENING-PLAYBOOK.md"):
+            instructions = (root / path).read_text(encoding="utf-8")
+            for retired in ("llmtxt_ref.py", "api.llmtxt.my", "LLMTXT_API_KEY"):
+                self.assertNotIn(retired, instructions, path)
+        self.assertIn("cleo docs fetch", (root / "SKILL.md").read_text(encoding="utf-8"))
 
-    def test_parse_ref_slug_only(self):
-        from llmtxt_ref import parse_ref
-        slug, version = parse_ref("my-doc")
-        self.assertEqual(slug, "my-doc")
-        self.assertIsNone(version)
-
-    def test_parse_ref_with_version(self):
-        from llmtxt_ref import parse_ref
-        slug, version = parse_ref("my-doc@v2")
-        self.assertEqual(slug, "my-doc")
-        self.assertEqual(version, "v2")
-
-    def test_parse_ref_single_char_slug(self):
-        from llmtxt_ref import parse_ref
-        slug, version = parse_ref("a")
-        self.assertEqual(slug, "a")
-        self.assertIsNone(version)
-
-    def test_parse_ref_rejects_uppercase(self):
-        from llmtxt_ref import parse_ref
-        with self.assertRaises(ValueError):
-            parse_ref("Invalid")
-
-    def test_parse_ref_rejects_leading_dash(self):
-        from llmtxt_ref import parse_ref
-        with self.assertRaises(ValueError):
-            parse_ref("-leading")
-
-    def test_parse_ref_rejects_trailing_dash(self):
-        from llmtxt_ref import parse_ref
-        with self.assertRaises(ValueError):
-            parse_ref("trailing-")
-
-    def test_parse_ref_rejects_empty_version(self):
-        from llmtxt_ref import parse_ref
-        with self.assertRaises(ValueError):
-            parse_ref("slug@")
-
-    def test_cache_path_no_version(self):
-        from llmtxt_ref import cache_path
-        p = cache_path("my-doc", None)
-        self.assertTrue(str(p).endswith("my-doc/_latest.md"))
-
-    def test_cache_path_with_version(self):
-        from llmtxt_ref import cache_path
-        p = cache_path("my-doc", "v2")
-        self.assertTrue(str(p).endswith("my-doc/v2.md"))
-
-    def test_cache_path_sanitizes_version(self):
-        """Version string is sanitized for filename safety but slug is preserved."""
-        from llmtxt_ref import cache_path
-        p = cache_path("my-doc", "v2/weird")
-        self.assertTrue("my-doc" in str(p))
-        self.assertTrue("v2_weird.md" in str(p))
-
-
-class TestLlmtxtCacheFreshness(unittest.TestCase):
-    """cache_is_fresh logic — immutable vs mutable behavior."""
-
-    def test_missing_file_is_not_fresh(self):
-        from llmtxt_ref import cache_is_fresh
-        self.assertFalse(cache_is_fresh(Path("/tmp/nonexistent-xyz-abc.md"), immutable=True))
-
-    def test_immutable_file_is_always_fresh(self):
-        import tempfile
-        from llmtxt_ref import cache_is_fresh
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".md") as f:
-            f.write(b"cached")
-            tmp = Path(f.name)
-        try:
-            self.assertTrue(cache_is_fresh(tmp, immutable=True))
-        finally:
-            tmp.unlink()
-
-    def test_mutable_file_respects_ttl(self):
-        import os
-        import tempfile
-        import time
-        from llmtxt_ref import cache_is_fresh, LATEST_TTL_SECONDS
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".md") as f:
-            f.write(b"cached")
-            tmp = Path(f.name)
-        try:
-            # Set mtime to (TTL + 5) seconds ago — should read as stale.
-            stale_time = time.time() - (LATEST_TTL_SECONDS + 5)
-            os.utime(tmp, (stale_time, stale_time))
-            self.assertFalse(cache_is_fresh(tmp, immutable=False))
-        finally:
-            tmp.unlink()
-
-
-class TestLlmtxtFormatting(unittest.TestCase):
-    def test_format_includes_evidence_pack_header(self):
-        from llmtxt_ref import format_for_evidence_pack
-        formatted = format_for_evidence_pack("my-doc", "v2", "# Overview\n\nBody")
-        self.assertIn("<!-- evidence-pack item: `llmtxt:my-doc@v2` -->", formatted)
-        self.assertIn("# Overview", formatted)
-
-    def test_format_without_version(self):
-        from llmtxt_ref import format_for_evidence_pack
-        formatted = format_for_evidence_pack("my-doc", None, "body")
-        self.assertIn("`llmtxt:my-doc`", formatted)
-        self.assertNotIn("@", formatted.split("-->")[0])
+    def test_project_and_digest_citation_is_accepted(self):
+        citation = "cleo-doc:sample/guide@" + "a" * 64
+        v = Validator(
+            "## Evidence pack\n\n"
+            + f"1. `{citation}` — reviewed project guide.\n"
+            + "2. `src/a.ts:L1` — implementation.\n"
+            + "3. `src/a.test.ts:L5` — regression.\n"
+        )
+        v.check_evidence_pack()
+        self.assertEqual(v.violations, [])
 
 
 class TestLlmtxtEvidencePackItem(unittest.TestCase):

@@ -72,11 +72,11 @@ _FALLBACK_SCENARIOS: list[dict] = [
         "number": 1,
         "title": "Narrow binary, dense evidence",
         "dimension": "Control run",
-        "shape": "Binary decision, 5-7 path:line / sha citations, no llmtxt:",
+        "shape": "Binary decision, 5-7 path:line or commit citations only",
         "learn": "Baseline cost / wall-clock / gate-pass distribution all subsequent runs compare against.",
         "briefing": (
             "Pick a binary decision in the active project.\n"
-            "Evidence: 5-7 path:line or sha citations from the live codebase. No llmtxt:.\n"
+            "Evidence: 5-7 path:line or sha citations from the live codebase.\n"
             "This run sets the campaign's baseline cost + gate-pass distribution.\n"
         ),
     },

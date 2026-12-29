@@ -37,8 +37,8 @@ Each scenario tests ≥1 dimension uncovered by prior runs. Run in order; each s
 
 | # | Scenario | Dimension stressed | Question shape | What we learn |
 |---|---|---|---|---|
-| 1 | **baseline** | Control run | Narrow binary, dense evidence (5-7 path:line citations, no `llmtxt:`) | Baseline cost / wall-clock / gate-pass distribution all subsequent runs compare against |
-| 2 | **external-doc-heavy** | Live `llmtxt:` integration | Binary, ≥3 of 7 evidence items as `llmtxt:<slug>` | Does the wrapper survive real subagent distribution under auth/rate-limit conditions? |
+| 1 | **baseline** | Control run | Narrow binary, dense evidence (5-7 path:line citations only) | Baseline cost / wall-clock / gate-pass distribution all subsequent runs compare against |
+| 2 | **external-doc-heavy** | Local Cleo Docs | At least three of seven citations include the project, slug and digest | Can advisors verify a revision offline and flag a changed or missing document? |
 | 3 | **three-way** | Chairman ranking, not binary approve | "Which of A / B / C should we pick?" | Does the verdict template hold for N-way? Is `### Recommendation` flexible enough? |
 | 4 | **sparse-ops** | Advisors with no code to grep | Configs + external docs only; no executable-code citations | Do advisors honestly say "insufficient" or hallucinate to fill gaps? |
 | 5 | **contradictory** | Contradiction handling | Pack contains 2 items that disagree on purpose | Does Outsider catch it? Does FP re-derive cleanly under conflicting overlay? |
