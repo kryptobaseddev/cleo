@@ -417,6 +417,17 @@ export async function getRawConfig(cwd?: string): Promise<Record<string, unknown
   return readJson<Record<string, unknown>>(getConfigPath(cwd));
 }
 
+/**
+ * The value in effect for a key that no config file sets and {@link DEFAULTS}
+ * leaves out, so that `cleo config get` can show it (T16481).
+ *
+ * @param key - Dot-separated config key.
+ * @returns The value, or `undefined` when unset means there is none.
+ */
+export function unsetConfigValueInEffect(key: string): unknown {
+  return key === 'brain.backend' ? 'sqlite' : undefined;
+}
+
 /** Whether a path names anything at all, a link to nowhere included. */
 function isPathTaken(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
@@ -643,7 +654,12 @@ export async function setConfigValue(
     );
   }
   const parsed = parseConfigValue(value);
-  const brain = key === 'brain.backend' ? { backend: parsed } : key === 'brain' ? parsed : null;
+  // A key below `brain.backend` would make the name an object, never a name (T16481).
+  const brain = /^brain\.backend(\.|$)/.test(key)
+    ? { backend: key === 'brain.backend' ? parsed : undefined }
+    : key === 'brain'
+      ? parsed
+      : null;
   if (typeof brain === 'object' && brain !== null && 'backend' in brain) {
     const { backend, names } = await memoryBackendOf(brain.backend);
     if (!backend)

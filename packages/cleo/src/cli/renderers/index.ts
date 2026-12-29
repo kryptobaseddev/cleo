@@ -945,6 +945,8 @@ export interface CliErrorOptions {
  * @param details - Optional structured details (codeName, fix, alternatives, …).
  * @param meta    - Optional partial meta to merge into the error envelope.
  * @param options - Where the envelope goes; see {@link CliErrorOptions}.
+ * @returns The code that was printed when it is numeric, for the caller to exit
+ *   with: a damaged store is reported as 3 whatever `code` was given (T16481).
  *
  * @task T4666
  * @task T4813
@@ -957,7 +959,7 @@ export function cliError(
   details?: CliErrorDetails,
   meta?: Partial<CliMeta>,
   options?: CliErrorOptions,
-): void {
+): number | undefined {
   if (
     details?.name !== 'E_STORE_IN_USE' &&
     /E_DB_CORRUPT|SQLITE_CORRUPT|database.*malformed|malformed.*(?:database|schema)/i.test(message)
@@ -970,6 +972,7 @@ export function cliError(
     const fix = typeof given === 'string' && given.includes(repair) ? given : repair;
     details = { ...details, name: 'E_DB_CORRUPT', fix };
   }
+  const printed = typeof code === 'number' ? code : undefined;
   const ctx = getFormatContext();
   const outputMode = getOutputMode();
 
@@ -978,7 +981,7 @@ export function cliError(
   // would normally go to stdout) so the silent contract is preserved.
   if (outputMode === 'silent') {
     process.stderr.write(`Error: ${message}${code ? ` (${code})` : ''}\n`);
-    return;
+    return printed;
   }
 
   // T14867: every error says whether an unchanged retry can work and the exact
@@ -996,7 +999,7 @@ export function cliError(
       process.stderr.write(`Fix: ${recovery.fix}\n`);
     }
     showPushedWarningsToHumans();
-    return;
+    return printed;
   }
 
   // JSON envelope always goes to stdout for consistent machine-readable output.
@@ -1054,11 +1057,12 @@ export function cliError(
   if (options?.writeJson) {
     options.writeJson(JSON.stringify(envelope) + '\n');
     takeWarningReceipt()?.();
-    return;
+    return printed;
   }
   if (options?.stderr === true) {
     writeEnvelope(process.stderr, JSON.stringify(envelope));
-    return;
+    return printed;
   }
   writeEnvelope(process.stdout, JSON.stringify(envelope));
+  return printed;
 }
