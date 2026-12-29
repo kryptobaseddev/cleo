@@ -11,7 +11,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
-  copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -72,14 +71,12 @@ function script(path: string, body: string): void {
 function runtime(kind: 'exports' | 'older', tick?: string): NodeJS.ProcessEnv {
   const pkg = join(aux, kind, 'node_modules', '@cleocode', 'goal');
   const bin = join(aux, kind, 'bin');
-  mkdirSync(join(pkg, 'dist'), { recursive: true });
+  // The whole folder: how the package splits its files is its own business.
+  cpSync(DIST, join(pkg, 'dist'), { recursive: true });
   mkdirSync(bin);
   const manifest = JSON.parse(readFileSync(join(DIST, '..', 'package.json'), 'utf8'));
   if (kind === 'older') delete manifest.exports;
   writeFileSync(join(pkg, 'package.json'), JSON.stringify(manifest));
-  for (const file of ['status.js', 'tick.js', 'cli.js']) {
-    copyFileSync(join(DIST, file), join(pkg, 'dist', file));
-  }
   if (tick !== undefined) writeFileSync(join(pkg, 'dist', 'tick.js'), tick);
   const cli = join(pkg, 'dist', 'cli.js');
   if (kind === 'exports') script(cli, '#!/bin/sh\necho spawned >&2; exit 9\n');
