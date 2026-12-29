@@ -30,6 +30,7 @@ import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { MemoryHandler } from '../../../dispatch/domains/memory.js';
 import * as exits from '../../lib/settle-then-exit.js';
 import { memoryCommand } from '../memory.js';
 
@@ -565,6 +566,23 @@ describe('origin of a CLI memory write (T16078)', () => {
       const envelope = await run(storeArgs('A named origin must exist', '--linked-task', task));
       expect(envelope).toMatchObject({ success: false, error: { codeName } });
       expect(db.prepare('SELECT id FROM main.brain_learnings').all()).toEqual([]);
+    });
+  });
+
+  it('refuses a decision linked to an unknown task by CLI and gateway, and stores nothing (T16190)', async () => {
+    vi.spyOn(exits, 'settleThenExit').mockRejectedValue(new Error('exit after refusal'));
+    const decision = 'Keep one store';
+    const rationale = 'One file to back up';
+    const named = ['--decision', decision, '--rationale', rationale, '--linked-task', 'T999'];
+    await scoped(async () => {
+      expect(await run(['decision-store', ...named])).toMatchObject({
+        success: false,
+        error: { codeName: 'E_NOT_FOUND' },
+      });
+      expect(
+        await new MemoryHandler().mutate('decision.store', { decision, rationale, taskId: 'T999' }),
+      ).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+      expect(db.prepare('SELECT id FROM main.brain_decisions').all()).toEqual([]);
     });
   });
 

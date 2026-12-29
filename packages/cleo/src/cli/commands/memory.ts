@@ -741,7 +741,8 @@ const decisionStoreCommand = defineCommand({
     },
     'linked-task': {
       type: 'string',
-      description: 'Task ID to associate with this decision',
+      description:
+        'Task ID to associate with this decision; an unknown one is refused and nothing is stored',
     },
     'adr-path': {
       type: 'string',

@@ -704,6 +704,11 @@ export async function memoryDecisionStore(
       };
     }
     const root = resolveRoot(projectRoot);
+    if (params.taskId !== undefined) {
+      // T16190: a task the caller names is refused here; storeDecision only reports it.
+      const { requireOriginTask } = await import('./origin-links.js');
+      await requireOriginTask(root, params.taskId);
+    }
     // Route through storeDecision() so quality scoring and graph auto-population
     // (upsertGraphNode) run on every insert — fixes T545 regression where
     // engine-compat bypassed decisions.ts and wrote directly to the accessor,
