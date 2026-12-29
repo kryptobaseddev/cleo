@@ -68,12 +68,13 @@ const FALLBACK_TEMPLATES: IssueTemplate[] = [
 
 /**
  * Extract a YAML field value from template content.
- * Handles simple top-level scalar fields only (not nested).
+ * Handles simple top-level scalar fields only (not nested). A quoted value is
+ * kept as written: the space that ends `"[Bug]: "` belongs to the title.
  */
 function extractYamlField(content: string, field: string): string {
-  const regex = new RegExp(`^${field}:\\s*["']?(.+?)["']?\\s*$`, 'm');
+  const regex = new RegExp(`^${field}:[ \\t]*(?:"(.*)"|'(.*)'|(.+?))\\s*$`, 'm');
   const match = content.match(regex);
-  return match?.[1]?.trim() ?? '';
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? '';
 }
 
 /**
