@@ -529,8 +529,18 @@ export function assertDoctorStoreIntegrity(): void {
   } catch (error) {
     if (!isMissingProjectError(error)) throw error;
   }
+  // A busy global store must not hide confirmed damage in the project.
+  let busy: CleoError | undefined;
   for (const target of targets) {
-    const result = inspectStoreCopy(target, undefined, copyDoctorView);
+    let result: StoreIntegrityInspection;
+    try {
+      result = inspectStoreCopy(target, undefined, copyDoctorView);
+    } catch (error) {
+      if (!(error instanceof CleoError && error.code === ExitCode.CONCURRENT_MODIFICATION))
+        throw error;
+      busy ??= error;
+      continue;
+    }
     if (!result.healthy)
       // @sync-invariant none:local-only doctor reports store damage without opening a live writer
       throw heldStoreDamage(target) ?? storeCorruptError(target, new Error(result.detail));
@@ -538,6 +548,7 @@ export function assertDoctorStoreIntegrity(): void {
       // @sync-invariant none:local-only an informational local rollback notice; no replicated write
       pushWarning({ code: 'W_STORE_RESTORE_INTENT', message: result.detail, context: { target } });
   }
+  if (busy) throw busy;
 }
 
 /** Capture the exact pre-existing backup images superseded by an explicit snapshot-only restore. */
@@ -716,7 +727,7 @@ function copyDoctorView(target: string, file: string): void {
   // @sync-invariant none:local-only the diagnostic could not establish a stable view
   throw new CleoError(
     ExitCode.CONCURRENT_MODIFICATION,
-    `Store changed during inspection: ${target}`,
+    `Could not capture a stable copy of ${target}. A large store can take longer to copy between writes.`,
     {
       codeName: 'E_CONCURRENT_MODIFICATION',
       fix: 'Retry cleo doctor after the current writes finish.',

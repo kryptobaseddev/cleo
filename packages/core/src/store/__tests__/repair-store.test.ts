@@ -493,19 +493,41 @@ it('plain doctor diagnoses global damage without auto-repair or original changes
   expect(existsSync(join(global, '..', 'quarantine'))).toBe(false);
 });
 
-it('T15982 reports persistent churn as retryable without recommending repair', async () => {
+it.each([
+  'project',
+  'global',
+  'global with damaged project',
+])('T15982 reports persistent churn only in the absence of damage (%s)', async (scenario) => {
+  const busy = scenario === 'project' ? live : resolveDualScopeDbPath('global');
+  if (busy !== live) {
+    _resetDualScopeDbCache();
+    mkdirSync(join(busy, '..'), { recursive: true });
+    const db = new DatabaseSync(busy);
+    db.exec('CREATE TABLE busy_fixture (id INTEGER PRIMARY KEY)');
+    db.close();
+  }
+  const damaged = scenario === 'global with damaged project';
+  if (damaged) damageIndex();
   const fs = await import('node:fs');
   const copy = fs.copyFileSync;
   let changes = 0;
   vi.spyOn(fs, 'copyFileSync').mockImplementation((from, to, flags) => {
     copy(from, to, flags);
-    if (from === live) utimesSync(live, 1000, 1000 + ++changes);
+    if (from === busy) utimesSync(busy, 1000, 1000 + ++changes);
   });
   expect(() => assertDoctorStoreIntegrity()).toThrowError(
-    expect.objectContaining({
-      codeName: 'E_CONCURRENT_MODIFICATION',
-      fix: expect.stringContaining('Retry cleo doctor'),
-    }),
+    expect.objectContaining(
+      damaged
+        ? {
+            codeName: 'E_DB_CORRUPT',
+            message: expect.stringContaining(live),
+          }
+        : {
+            codeName: 'E_CONCURRENT_MODIFICATION',
+            message: expect.stringContaining(busy),
+            fix: expect.stringContaining('Retry cleo doctor'),
+          },
+    ),
   );
   expect(changes).toBeGreaterThan(1);
 });
