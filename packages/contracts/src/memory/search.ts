@@ -177,6 +177,18 @@ export interface SearchBrainCompactResult {
     flag: '--include-partial';
     parameter: 'includePartial';
   };
+  /**
+   * `memory find` only: how many of the question's words the best returned hit
+   * holds in its stored text (T16268). Common words and words under three letters
+   * are not counted. Absent without hits, or when the texts could not be read.
+   */
+  wordsCovered?: { best: number; of: number };
+  /**
+   * `memory find` only: no returned hit holds enough of the question's words, so
+   * the hits are likely about something else (T16268). Its absence proves nothing:
+   * words cannot tell a missing detail or a missing source.
+   */
+  likelyNoAnswer?: true;
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */

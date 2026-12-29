@@ -9,8 +9,9 @@
  * counted in the order of its sections. It measures and judges no threshold.
  *
  * Prints JSON lines: the run (commit, digests), one line for each question and surface,
- * and one for each surface, part and kind. `coverage` is the share of the question's own
- * words that the first hit's stored text holds. The scores are those of the search.
+ * and one for each surface, part and kind. `coverage` is how many of the question's words
+ * the first hit's stored text holds, counted by the product's own function. `said` is what
+ * the reply of `find` says of its best hit. The scores are those of the search.
  *
  * Uses no network and no vectors: the search is full text and graph. Everything lies in
  * one temporary folder that is removed at the end. Exits with 1 when it could not measure.
@@ -39,24 +40,8 @@ export function readSet() {
   return { ...JSON.parse(text), digest: sha256(text) };
 }
 
-/** Words that only frame a question. Our own list, so a change of the product's cannot move a baseline. */
-const FRAME = new Set(
-  `a an and are as at be been by can could did do does for from had has have how i in into is it its
-  may my of on or our should so that the their there they this to up was we were what when where
-  which who why will with without would you your`.split(/\s+/),
-);
-const wordsOf = (text) => [...new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])];
-
-/** Which words of a question a text holds. As in the search, a word may go on: sensor, sensors. */
-export function coverage(query, text) {
-  const asked = wordsOf(query).filter((word) => !FRAME.has(word));
-  const held = wordsOf(text);
-  const found = asked.filter((word) => held.some((other) => other.startsWith(word)));
-  return { found: found.length, of: asked.length };
-}
-
 /** One answer as a line. `hits` are in the order in which a reader meets them. */
-export function lineOf(surface, question, hits, textOf) {
+export function lineOf(surface, question, hits, coverageOf) {
   const placeOf = (ids) => {
     const place = hits.findIndex(({ id }) => ids.includes(id));
     return place < 0 ? null : place + 1;
@@ -75,7 +60,7 @@ export function lineOf(surface, question, hits, textOf) {
           rrf: first.rrfScore ?? null,
           bm25: first.bm25Score ?? null,
           relevance: first.relevance ?? null,
-          coverage: coverage(question.query, textOf(first.id)),
+          coverage: coverageOf(question.query, first.id),
         }
       : null,
   };
@@ -94,10 +79,14 @@ export function summarize(lines) {
       kind,
       with_answer: answered.length,
       found: answered.filter(({ place }) => place !== null).length,
+      found_but_said_no_answer: answered.filter(
+        ({ place, said_no_answer }) => place !== null && said_no_answer,
+      ).length,
       found_first: answered.filter(({ place }) => place === 1).length,
       places: answered.map(({ place }) => place),
       without_answer: empty.length,
       without_answer_but_hits: empty.filter(({ hits }) => hits > 0).length,
+      said_no_answer: group.filter(({ said_no_answer }) => said_no_answer).length,
       with_trap: group.filter(({ trap }) => trap.length > 0).length,
       trap_shown: group.filter(({ trap_place }) => trap_place !== null).length,
       first_rrf: group.map(({ first }) => first?.rrf ?? null),
@@ -203,18 +192,24 @@ async function measure(project) {
   };
 
   const { memoryFind } = await load('memory/engine-compat');
+  const { countWordsHeld, questionWords } = await load('memory/brain-search');
   const { computeBriefingRecoverySection } = await load('sessions/briefing');
   const texts = new Map(set.entries.map((entry) => [entry.id, `${entry.title} ${bodyOf(entry)}`]));
-  const textOf = (id) => {
+  const coverageOf = (query, id) => {
     assert(texts.has(id), `a hit is not of the set: ${id}`);
-    return texts.get(id);
+    const words = questionWords(query);
+    return { found: countWordsHeld(words, texts.get(id)), of: words.length };
   };
   const lines = [];
   for (const question of set.questions) {
     const { success, data, error } = await memoryFind({ query: question.query, ...FIND }, project);
     assert(success, error?.message);
     assert.equal(data.unavailableScopes, undefined, 'a store could not be searched');
-    lines.push(lineOf('find', question, data.results, textOf));
+    lines.push({
+      ...lineOf('find', question, data.results, coverageOf),
+      said: data.wordsCovered ?? null,
+      said_no_answer: data.likelyNoAnswer === true,
+    });
   }
   const briefings = new Map();
   for (const question of set.questions) {
@@ -231,7 +226,7 @@ async function measure(project) {
       assert(hits.length > 0, `the briefing for ${scope} has no memory`);
       briefings.set(scope, hits);
     }
-    lines.push(lineOf('briefing', question, briefings.get(scope), textOf));
+    lines.push(lineOf('briefing', question, briefings.get(scope), coverageOf));
   }
   const plain = lines.filter(
     ({ surface, kind }) => surface === 'find' && kind === 'related_same_words',

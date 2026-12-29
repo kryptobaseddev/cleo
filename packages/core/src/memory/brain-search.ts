@@ -1019,6 +1019,28 @@ export function isQuestionFiller(word: string): boolean {
   );
 }
 
+const LETTERS_AND_DIGITS = /[\p{L}\p{N}]+/gu;
+
+/**
+ * The words of a query that a text can be compared by (T16268): framing, words
+ * under three letters and the type name "lesson" say nothing about the subject.
+ * A regular plural loses its s, as a full-text search also accepts the singular.
+ */
+export function questionWords(query: string): string[] {
+  const words = (query.toLowerCase().match(LETTERS_AND_DIGITS) ?? [])
+    .filter((word) => word.length >= 3 && !/^lessons?$/.test(word) && !isQuestionFiller(word))
+    .map((word) =>
+      /^[a-z]{4,}s$/.test(word) && !/(ss|us|is|ies)$/.test(word) ? word.slice(0, -1) : word,
+    );
+  return [...new Set(words)];
+}
+
+/** How many of {@link questionWords} a text holds. As in the search, a word may go on. */
+export function countWordsHeld(words: readonly string[], text: string): number {
+  const held = text.toLowerCase().match(LETTERS_AND_DIGITS) ?? [];
+  return words.filter((word) => held.some((other) => other.startsWith(word))).length;
+}
+
 /**
  * Build the AND and OR MATCH expressions for a natural-language query.
  *

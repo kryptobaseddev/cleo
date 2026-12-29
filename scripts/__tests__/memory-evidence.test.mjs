@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { coverage, lineOf, readSet, summarize } from '../bench/memory-evidence.mjs';
+import { countWordsHeld, questionWords } from '../../packages/core/src/memory/brain-search.ts';
+import { lineOf, readSet, summarize } from '../bench/memory-evidence.mjs';
+
+const coverage = (query, text) => {
+  const words = questionWords(query);
+  return { found: countWordsHeld(words, text), of: words.length };
+};
 
 /** Changes only with the set. Say here why it changed, and never after a look at held-out scores. */
 const FROZEN = '5fb7ddf78084f93990eccf2aaf148cddeb737197fa3cefc1ee71fdb04624bbe2';
@@ -65,7 +71,8 @@ describe('T16268 AC1: the frozen set', () => {
 describe('T16268 AC2: what a run reports', () => {
   const text = (id) => ({ a: 'The gate is high', b: 'Gates and sensors' })[id];
   const question = { part: 'tuning', kind: 'citations', query: 'How high is the gate?' };
-  const ask = (right, trap, hits) => lineOf('find', { ...question, right, trap }, hits, text);
+  const ask = (right, trap, hits) =>
+    lineOf('find', { ...question, right, trap }, hits, (query, id) => coverage(query, text(id)));
 
   it('gives the place of the right entry, and the scores and coverage of the first hit', () => {
     const hits = [{ id: 'b', rrfScore: 0.02, bm25Score: 1, relevance: 1 }, { id: 'a' }];
@@ -80,9 +87,9 @@ describe('T16268 AC2: what a run reports', () => {
 
   it('counts lost answers and hits without an answer apart', () => {
     const lines = [
-      ask(['a'], [], [{ id: 'a' }]),
+      { ...ask(['a'], [], [{ id: 'a' }]), said_no_answer: true },
       ask(['a'], [], [{ id: 'b' }]),
-      ask([], ['b'], [{ id: 'b' }]),
+      { ...ask([], ['b'], [{ id: 'b' }]), said_no_answer: true },
       ask([], [], []),
     ];
     expect(summarize(lines)).toEqual([
@@ -92,10 +99,12 @@ describe('T16268 AC2: what a run reports', () => {
         kind: 'citations',
         with_answer: 2,
         found: 1,
+        found_but_said_no_answer: 1,
         found_first: 1,
         places: [1, null],
         without_answer: 2,
         without_answer_but_hits: 1,
+        said_no_answer: 2,
         with_trap: 1,
         trap_shown: 1,
         first_rrf: [null, null, null, null],

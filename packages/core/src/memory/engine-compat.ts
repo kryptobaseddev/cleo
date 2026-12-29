@@ -56,7 +56,12 @@ import {
   searchBrainCompact,
   timelineBrain,
 } from './brain-retrieval.js';
-import { isMemoryQuestion, isQuestionFiller } from './brain-search.js';
+import {
+  countWordsHeld,
+  isMemoryQuestion,
+  isQuestionFiller,
+  questionWords,
+} from './brain-search.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -904,6 +909,78 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
   );
 }
 
+/**
+ * Below this share of the question's words in the best hit, `memory find` says
+ * that it likely has no answer (T16268). On the tuning half of
+ * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
+ * more and the best of the unrelated ones 3/5. This lies between, so a question
+ * of three words may miss one. Tune it on that half only.
+ */
+const ANSWER_WORD_SHARE = 2 / 3;
+
+/** The columns that the search reads, of all four memory tables. */
+const SEARCHED_FIELDS = [
+  'decision',
+  'rationale',
+  'pattern',
+  'context',
+  'insight',
+  'source',
+  'title',
+  'narrative',
+];
+
+/**
+ * How many of the question's words the best of the returned hits holds in its
+ * stored text (T16268). A single word gets the count but no verdict: it is often
+ * a task or a name that a link leads from, and the linked text need not repeat it.
+ * Words cannot tell another wording, a missing detail or a missing source.
+ *
+ * @param root - The project root.
+ * @param query - The find query.
+ * @param hits - The hits returned, before they are compacted.
+ * @returns The fields for the reply; none when there is nothing to compare or a
+ *   text cannot be read, because then nothing is known.
+ * @task T16268
+ */
+async function wordEvidence(
+  root: string,
+  query: string,
+  hits: BrainCompactHit[],
+): Promise<Pick<SearchBrainCompactResult, 'wordsCovered' | 'likelyNoAnswer'>> {
+  const words = questionWords(query);
+  if (!words.length || !hits.length) return {};
+  const idsOf = (wanted: (hit: BrainCompactHit) => boolean) =>
+    hits.filter(wanted).map((hit) => hit.id);
+  try {
+    const { getBrainDb } = await import('../store/memory-sqlite.js');
+    const project = idsOf((hit) => hit.type !== 'doc' && hit.scope !== 'global');
+    // The open handle makes this a plain read that is not logged as a fetch.
+    const { results } = await fetchBrainEntries(root, { ids: project }, await getBrainDb(root));
+    const global = await fetchGlobalBrain(idsOf((hit) => hit.scope === 'global'));
+    let best = 0;
+    for (const { id, data } of [...results, ...global]) {
+      const fields = new Map<string, unknown>(Object.entries(Object(data)));
+      const text = [id, ...SEARCHED_FIELDS.map((name) => fields.get(name) ?? '')].join(' ');
+      best = Math.max(best, countWordsHeld(words, text));
+    }
+    const docs = idsOf((hit) => hit.type === 'doc');
+    if (docs.length) {
+      const { bestDocWordCount } = await import('../docs/docs-fts.js');
+      best = Math.max(best, await bestDocWordCount(root, docs, words));
+    }
+    return {
+      wordsCovered: { best, of: words.length },
+      ...(words.length > 1 && best / words.length < ANSWER_WORD_SHARE
+        ? { likelyNoAnswer: true as const }
+        : {}),
+    };
+  } catch {
+    // The hits stand on their own: no count is better than no answer.
+    return {};
+  }
+}
+
 /** A query word naming the lesson type itself (`lesson`, `lessons`). */
 const LESSON_WORD = /^lessons?$/i;
 
@@ -1087,6 +1164,7 @@ export async function memoryFind(
       return {
         success: true,
         data: {
+          ...(await wordEvidence(root, params.query, result.results)),
           ...result,
           results: params.compact ? compactFindHits(result.results) : result.results,
           ...(unavailable.size
@@ -1231,6 +1309,7 @@ export async function memoryFind(
         projectHits.length * 50,
       );
     }
+    const evidence = await wordEvidence(root, params.query, result.results);
     // Compact hits retain ranked docs but never carry attachments. Resolving
     // discarded attachments also emits a warning for every legacy document.
     if (params.compact) {
@@ -1245,7 +1324,11 @@ export async function memoryFind(
     }
     return {
       success: true,
-      data: { ...result, ...(await logGlobalRetrieval(root, 'find', result.results)) },
+      data: {
+        ...evidence,
+        ...result,
+        ...(await logGlobalRetrieval(root, 'find', result.results)),
+      },
     };
   } catch (error) {
     // @sync-invariant none:local-only a failed memory read, no mutation
