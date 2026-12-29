@@ -23,7 +23,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EvidenceValidationContext, ReviewVerdict, Task } from '@cleocode/contracts';
@@ -1352,6 +1352,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const fixture = JSON.parse(fs.readFileSync(${JSON.stringify(fixturePath)}, 'utf-8'));
 const args = process.argv.slice(2);
+fs.appendFileSync(path.join(__dirname, 'calls.log'), JSON.stringify(args) + '\\n');
 
 if (args[0] === '--version') {
   console.log('gh version 2.60.0-test');
@@ -2007,6 +2008,122 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
       impl179Pr?.kind === 'pr' ? impl179Pr.scopeManifest : null,
     );
   }, 60_000);
+
+  it('asks GitHub no more for a PR with 30 tasks than for one with a single task, and closes them all (T16533)', async () => {
+    const repo = initHubGitRepo();
+    writeFileSync(join(env.cleoDir, 'project-context.json'), JSON.stringify(ROBLOX_CONTEXT));
+    writeFileSync(
+      join(env.cleoDir, 'config.json'),
+      JSON.stringify({
+        verification: {
+          enabled: true,
+          requiredGates: ['implemented', 'testsPassed', 'qaPassed'],
+          requiredGatesByKind: { documentation: ['implemented', 'testsPassed', 'qaPassed'] },
+        },
+        lifecycle: { mode: 'advisory' },
+        session: { autoStart: false, multiSession: false },
+      }),
+    );
+    const cases = [
+      { number: 224, ...repo.pr224, path: 'docs/architecture/ohio-extraction.md', tasks: 1 },
+      { number: 226, ...repo.pr226, path: 'docs/design/economy.md', tasks: 30 },
+    ];
+    const fixture = {
+      repo: 'kryptobaseddev/ohio-extraction',
+      mergedPrs: [] as MergedPrRecord[],
+      prPayloads: {} as FakeGhFixture['prPayloads'],
+      checkRunsBySha: {} as FakeGhFixture['checkRunsBySha'],
+      workflowRunsBySha: {} as FakeGhFixture['workflowRunsBySha'],
+      backfillRuns: [],
+      artifactsByRunId: {} as FakeGhFixture['artifactsByRunId'],
+    };
+    const named: string[][] = [];
+    for (const { number, base, head, merge, path, tasks } of cases) {
+      const ids: string[] = [];
+      for (let i = 0; i < tasks; i++)
+        ids.push(
+          await seedDocsTaskAndVerdict({
+            title: `Document part ${i} of #${number}`,
+            docPath: path,
+            prNumber: number,
+            headSha: head,
+          }),
+        );
+      named.push(ids);
+      const body = ids.map((id) => `Closes: ${id} AC1`).join('\n');
+      const suite = { id: 50000 + number };
+      const run = { status: 'completed', conclusion: 'success', head_sha: merge };
+      fixture.mergedPrs.push({
+        number,
+        body,
+        mergedAt: '2030-01-01T12:00:00Z',
+        headRefOid: head,
+        mergeCommitSha: merge,
+        statusCheckRollup: [],
+      });
+      fixture.prPayloads[number] = makePrPayload({
+        prNumber: number,
+        headSha: head,
+        mergeSha: merge,
+        title: 'docs: many parts',
+        body,
+        changedPaths: [path],
+      });
+      fixture.checkRunsBySha[merge] = [
+        {
+          ...run,
+          id: 9000 + number,
+          name: 'CI Scope Gate',
+          app: { slug: 'github-actions', id: 15368 },
+          check_suite: suite,
+        },
+      ];
+      fixture.workflowRunsBySha[merge] = [
+        {
+          ...run,
+          id: 1000 * number,
+          name: 'CI Scope Gate',
+          path: SCOPE_WORKFLOW,
+          event: 'push',
+          head_branch: 'main',
+          check_suite_id: suite.id,
+          run_attempt: 1,
+          repository: { default_branch: 'main' },
+        },
+      ];
+      const manifest = makeManifest({
+        prNumber: number,
+        baseSha: base,
+        headSha: head,
+        mergeSha: merge,
+        workflowDefinitionSha: repo.wfDefSha,
+        changedPaths: [path],
+      });
+      fixture.artifactsByRunId[1000 * number] = {
+        artifact: 'ci-scope-manifest',
+        content: toBytes(manifest).toString('utf-8'),
+      };
+    }
+    const { binDir } = installGhShim(fixture);
+    shimBins.push(binDir);
+    process.env['PATH'] = `${binDir}:${origPath ?? '/usr/bin:/bin'}`;
+
+    const log = join(binDir, 'calls.log');
+    const asked: string[][] = [];
+    for (const [i, { number }] of cases.entries()) {
+      writeFileSync(log, '');
+      const result = await sweepMergedClosures(
+        root,
+        { force: true, prNumbers: [number] },
+        defaultMergeCloseDeps,
+      );
+      // The same tasks close with and without the shared answers; only the calls differ.
+      expect(result.closed, JSON.stringify(result.prs, null, 2)).toEqual(named[i]);
+      asked.push(readFileSync(log, 'utf-8').trim().split('\n'));
+    }
+    const [one, thirty] = asked;
+    expect(thirty?.length, thirty?.join('\n')).toBe(one?.length);
+  }, 180_000);
 
   it('preserves merge job workflowName so failed or pending jobs under required "CI" or "CI / Unit Tests" never turn into N/A under default implemented-only docs policy (AC3)', async () => {
     const repo = initHubGitRepo();

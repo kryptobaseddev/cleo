@@ -39,7 +39,7 @@ import {
   type CiScopeTriggerEvent,
   ciScopeManifestSchema,
 } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { discoveryEnv, isGitWorkTree } from '../git/work-tree.js';
 import { allocateScratch, releaseScratch } from '../paths.js';
 import { isDocumentArtifact } from '../tasks/gate-notes.js';
@@ -931,7 +931,7 @@ function ghApiJson(
   const repo = repoSlugForGh(cwd);
   const path = endpoint.replace('{repo}', repo ?? '{owner}/{repo}');
   try {
-    const stdout = execFileSync(
+    const stdout = execQuerySync(
       'gh',
       ['api', path],
       boundedExecOptions({

@@ -805,7 +805,11 @@ type QueryAnswer = string | Error | Promise<string | null>;
 interface QueryScope {
   answers: Map<string, QueryAnswer>;
   ghOnly: boolean;
+  /** What {@link forgetGhAnswers} already dropped once. */
+  forgotten: Set<string>;
 }
+/** A run or job that has not finished, in any shape `gh` prints it. */
+const UNFINISHED_RUN = /"status":\s*"(?:queued|in_progress|pending|waiting|requested)"/i;
 let queryScope: AsyncLocalStorage<QueryScope> | undefined;
 
 function sharedAnswers(file: 'git' | 'gh'): Map<string, QueryAnswer> | undefined {
@@ -817,7 +821,7 @@ function sharedAnswers(file: 'git' | 'gh'): Map<string, QueryAnswer> | undefined
  * Share read-only Git and GitHub answers for one command, including nested plans.
  * @remarks Outside this scope even a warm process reads the checkout afresh.
  * With `only: 'gh'` (an operation that also writes, T16533) every Git read stays
- * fresh and a failed `gh` read is asked again.
+ * fresh, and a `gh` read that failed or names an unfinished run is asked again.
  *
  * @typeParam T - Result of the operation.
  * @param read - Plan, resume or merge sweep operation.
@@ -833,7 +837,7 @@ export function withQueryCache<T>(read: () => Promise<T>, opts: { only?: 'gh' } 
   const ghOnly = opts.only === 'gh';
   const outer = queryScope.getStore();
   if (outer && (outer.ghOnly || !ghOnly)) return read();
-  return queryScope.run({ answers: new Map(), ghOnly }, read);
+  return queryScope.run({ answers: new Map(), ghOnly, forgotten: new Set() }, read);
 }
 
 function queryKey(
@@ -912,7 +916,7 @@ export function execQuerySync(
     return hit;
   try {
     const out = execFileSync(file, args, options);
-    cache.set(key, out);
+    if (!queryScope?.getStore()?.ghOnly || !UNFINISHED_RUN.test(out)) cache.set(key, out);
     return out;
   } catch (error) {
     if (error instanceof Error && !queryScope?.getStore()?.ghOnly) {
@@ -991,4 +995,22 @@ export async function settleGitReads(): Promise<void> {
  */
 export function clearQueryCache(): void {
   sharedAnswers('git')?.clear();
+}
+
+/**
+ * Drop the shared `gh` answers whose request names `text`, once per scope, so that a
+ * deliberate second question reaches GitHub (T16533).
+ *
+ * @param text - Part of the request, e.g. a commit SHA.
+ * @example
+ * ```ts
+ * forgetGhAnswers(sha);
+ * ```
+ */
+export function forgetGhAnswers(text: string): void {
+  const scope = queryScope?.getStore();
+  if (!scope || scope.forgotten.has(text)) return;
+  scope.forgotten.add(text);
+  for (const key of scope.answers.keys())
+    if (key.startsWith('["gh"') && key.includes(text)) scope.answers.delete(key);
 }

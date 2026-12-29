@@ -3,7 +3,13 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { execGitSync, execQuerySync, prependPathEntry, withQueryCache } from '@cleocode/paths';
+import {
+  execGitSync,
+  execQuerySync,
+  forgetGhAnswers,
+  prependPathEntry,
+  withQueryCache,
+} from '@cleocode/paths';
 import { getGitRoot } from '@cleocode/worktree';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { collectCheckoutEvidence, projectPathFingerprint } from '../../nexus/identity.js';
@@ -208,6 +214,43 @@ it.skipIf(process.platform === 'win32')(
       },
       { only: 'gh' },
     );
+  },
+);
+
+it.skipIf(process.platform === 'win32')(
+  'only: gh asks again while a run is going and once more on request, and keeps nothing after (T16533)',
+  async () => {
+    const ask = () => execQuerySync('gh', ['api', 'runs/abc'], { cwd: root, encoding: 'utf-8' });
+    const answer = (status: string) =>
+      writeFileSync(join(root, 'gh'), `#!/bin/sh\necho '{"status":"${status}"}'\n`, {
+        mode: 0o755,
+      });
+    const count = () => queries().filter((q) => q === 'gh api runs/abc').length;
+    vi.stubEnv('PATH', prependPathEntry(root, process.env['PATH']));
+    await withQueryCache(
+      async () => {
+        vi.clearAllMocks();
+        for (const going of ['queued', 'IN_PROGRESS', 'pending', 'waiting', 'requested']) {
+          answer(going);
+          expect(ask()).toContain(going);
+        }
+        expect(count()).toBe(5);
+        // A finished run and a changed file ("modified") are both final.
+        answer('modified');
+        ask();
+        answer('completed');
+        expect(ask()).toContain('modified');
+        expect(count()).toBe(6);
+        forgetGhAnswers('abc');
+        expect(ask()).toContain('completed');
+        forgetGhAnswers('abc');
+        ask();
+        expect(count()).toBe(7);
+      },
+      { only: 'gh' },
+    );
+    await withQueryCache(async () => ask(), { only: 'gh' });
+    expect(count()).toBe(8);
   },
 );
 

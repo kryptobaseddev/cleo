@@ -70,7 +70,7 @@ import { join } from 'node:path';
 import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/project-context.js';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync, forgetGhAnswers } from '@cleocode/paths';
 import { similarityScore } from '../docs/slug-similarity.js';
 import { resolveDefaultBranch } from '../git/base-ref.js';
 import { isGitWorkTree } from '../git/work-tree.js';
@@ -3590,6 +3590,8 @@ export function refetchIncompleteIdentity(
   return async (sha, cwd) => {
     const first = await fetchChecks(sha, cwd);
     if (!first.ok || !hasIncompleteIdentity(first.checks, required, pins)) return first;
+    // T16533: within a sweep the second question must reach GitHub, not the shared answer.
+    forgetGhAnswers(sha);
     return fetchChecks(sha, cwd);
   };
 }
