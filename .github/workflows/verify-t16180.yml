@@ -1,0 +1,43 @@
+name: Targeted check T16180
+on:
+  push:
+    branches: [verify/t16180]
+permissions:
+  contents: read
+concurrency:
+  group: verify-t16180
+  cancel-in-progress: true
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.16.0' }
+      - uses: pnpm/action-setup@v4
+        with: { version: '10.30.0', run_install: false }
+      - run: |
+          cargo build --release -p worktree-napi
+          cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @cleocode/cant run build:napi
+      - run: pnpm run build
+      - name: generate
+        working-directory: packages/core
+        run: CLEO_TEST_UPDATE_SYNC_CATALOG=1 pnpm vitest run src/store/__tests__/sync-catalog-gate.test.ts
+      - name: check
+        if: always()
+        working-directory: packages/core
+        run: pnpm vitest run src/store/__tests__/sync-catalog-gate.test.ts src/store/sync/merge/__tests__/shared.test.ts
+      - if: always()
+        run: pnpm exec biome check packages/core/src/store
+      - if: always()
+        run: pnpm exec tsc -b packages/core
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: catalog
+          path: packages/core/src/store/sync/merge/sync-catalog.generated.ts
+          retention-days: 3
