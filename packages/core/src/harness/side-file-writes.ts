@@ -91,7 +91,8 @@ export function toolWrites(
   if (command !== undefined)
     return command.trimStart().startsWith('*** Begin Patch')
       ? patchWrites(command, cwd)
-      : shellWrites(command, cwd, env);
+      : // OpenCode and Kimi name the directory of one command in the call itself.
+        shellWrites(command, resolve(cwd, text(input, 'workdir', 'cwd') ?? ''), env);
   const file = text(input, 'file_path', 'filePath', 'path');
   if (file === undefined) return [];
   const path = resolve(cwd, file);

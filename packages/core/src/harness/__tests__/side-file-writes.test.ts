@@ -1,5 +1,6 @@
 /** Which files a tool call writes, and with what text (T16578). */
 
+import type { HookJsonValue } from '@cleocode/contracts';
 import { describe, expect, it } from 'vitest';
 import { applyTextEdits, toolWrites } from '../side-file-writes.js';
 
@@ -23,7 +24,8 @@ describe('toolWrites, file tools', () => {
       'MultiEdit',
       { file_path: 'a.md', edits: [{ old_string: 'a', new_string: 'b', replace_all: true }] },
     ],
-    ['Kimi', { path: 'a.md', edit: { old: 'a', new: 'b', replace_all: true } }],
+    ['Kimi', { path: 'a.md', old_string: 'a', new_string: 'b', replace_all: true }],
+    ['OpenCode 2', { path: 'a.md', oldString: 'a', newString: 'b', replaceAll: true }],
   ])('reads an edit of %s', (_name, input) => {
     expect(toolWrites(input, '/repo', ENV)).toEqual([
       { path: '/repo/a.md', text: null, ...plain, edits: [{ old: 'a', next: 'b', all: true }] },
@@ -114,8 +116,95 @@ describe('toolWrites, shell', () => {
     ]);
   });
 
+  it("reads the text of sh -c, and stays in that shell's folder", () => {
+    expect(
+      shell('bash -lc \'cd sub && echo hi > RESUME.md\' && /bin/sh -c "echo b > $HOME/b.md"'),
+    ).toEqual([
+      { path: '/repo/sub/RESUME.md', text: 'hi\n', ...plain },
+      { path: '/home/a/b.md', text: 'b\n', ...plain },
+    ]);
+    expect(shell("zsh -c 'cat > a.md <<E\nstep\nE' && echo x > c.md")).toMatchObject([
+      { path: '/repo/a.md', text: 'step\n' },
+      { path: '/repo/c.md' },
+    ]);
+    expect(shell('sh -c "$SCRIPT"; sh script.sh; sh -c')).toEqual([]);
+  });
+
   it('gives up on a line that is not valid shell', () => {
     expect(shell("echo 'open > a.md")).toEqual([]);
+  });
+});
+
+/**
+ * The whole event of each harness, with invented content. The shapes are taken
+ * from the published source of the installed versions, not recorded in a session:
+ * Codex `pre-tool-use.command.input.schema.json` and `apply_patch_tests.rs`,
+ * Kimi `docs/en/customization/hooks.md` and its tool schemas, OpenCode
+ * `core/src/tool/plugin`.
+ */
+type HookEvent = { readonly cwd: string; readonly [field: string]: HookJsonValue };
+const PATCH = '*** Begin Patch\n*** Add File: RESUME.md\n+where I am\n*** End Patch';
+const CODEX = {
+  cwd: '/repo',
+  hook_event_name: 'PreToolUse',
+  model: 'some-model',
+  permission_mode: 'default',
+  session_id: 's1',
+  tool_use_id: 'call-1',
+  transcript_path: null,
+  turn_id: 't1',
+};
+const KIMI = {
+  hook_event_name: 'PreToolUse',
+  session_id: 'session_1',
+  session_title: 'Fix the page',
+  client_type: 'kimi_code_cli',
+  cwd: '/repo',
+  agent_id: 'main',
+  tool_call_id: 'call-1',
+};
+const OPENCODE = {
+  cwd: '/repo',
+  sessionID: 'ses_1',
+  agent: 'build',
+  messageID: 'msg_1',
+  id: 'call-1',
+};
+const LINE = "cat > RESUME.md <<'E'\nwhere I am\nE";
+
+describe('toolWrites, whole events', () => {
+  it.each<[string, HookEvent]>([
+    ['Codex 0.180.0 patch', { ...CODEX, tool_name: 'apply_patch', tool_input: { command: PATCH } }],
+    ['Codex 0.180.0 shell', { ...CODEX, tool_name: 'Bash', tool_input: { command: LINE } }],
+    [
+      'Kimi 2.11.1 write',
+      {
+        ...KIMI,
+        tool_name: 'Write',
+        tool_input: { path: 'RESUME.md', content: 'where I am\n', mode: 'overwrite' },
+      },
+    ],
+    [
+      'Kimi 2.11.1 shell',
+      { ...KIMI, cwd: '/', tool_name: 'Bash', tool_input: { command: LINE, cwd: '/repo' } },
+    ],
+  ])('reads %s', (_name, event) => {
+    expect(toolWrites(event.tool_input, event.cwd, ENV)).toEqual([
+      { path: '/repo/RESUME.md', text: 'where I am\n', ...plain },
+    ]);
+  });
+
+  it.each<[string, HookEvent]>([
+    [
+      'write',
+      { ...OPENCODE, tool: 'write', input: { path: 'RESUME.md', content: 'where I am\n' } },
+    ],
+    ['patch', { ...OPENCODE, tool: 'patch', input: { patchText: PATCH } }],
+    ['shell', { ...OPENCODE, tool: 'shell', input: { command: LINE, workdir: '.' } }],
+  ])('reads OpenCode 2.6.7 %s', (_name, event) => {
+    expect(toolWrites(event.input, event.cwd, ENV)).toEqual([
+      { path: '/repo/RESUME.md', text: 'where I am\n', ...plain },
+    ]);
   });
 });
 

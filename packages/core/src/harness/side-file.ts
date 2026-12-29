@@ -192,7 +192,8 @@ export function sideFileKind(path: string, root: string | null): SideFileKind | 
 
 /**
  * Folders in which a harness keeps its own plans and memory. The harness needs
- * these files, so they are mirrored and never refused (T16621).
+ * these files, so they are mirrored and never refused (T16621). Read from Codex
+ * 0.180.0 and OpenCode 2.6.7 (`~/.opencode/plan`) and 1.19.6 (its data folder).
  *
  * @param env - environment (`HOME` and each harness's own folder variable).
  * @returns absolute folders.
@@ -203,12 +204,11 @@ function harnessFolders(env: Readonly<Record<string, string | undefined>>): stri
     own || (home ? join(home, name) : undefined);
   const claude = at(env.CLAUDE_CONFIG_DIR, '.claude');
   const codex = at(env.CODEX_HOME, '.codex');
-  const kimi = at(undefined, '.kimi');
   const opencode = at(env.XDG_DATA_HOME, join('.local', 'share'));
   return [
     ...(claude ? [join(claude, 'plans')] : []),
-    ...(codex ? [join(codex, 'plans'), join(codex, 'memories')] : []),
-    ...(kimi ? [join(kimi, 'plans')] : []),
+    ...(codex ? [join(codex, 'memories')] : []),
+    ...(home ? [join(home, '.opencode', 'plan')] : []),
     ...(opencode ? [join(opencode, 'opencode', 'plans')] : []),
   ];
 }
@@ -225,8 +225,11 @@ export function isHarnessFile(
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
   const place = path.split(sep).join('/');
-  // Claude Code: <config>/projects/<project>/memory/. OpenCode: <project>/.opencode/plans/.
+  // Claude Code: <config>/projects/<project>/memory/. OpenCode 1: <project>/.opencode/plans/.
   if (/\/projects\/[^/]+\/memory\//.test(place) || /\/\.opencode\/plans\//.test(place)) return true;
+  // Kimi 2.11.1: <home>/sessions/.../agents/<agent>/plans/, and <home>/plans/ for older ones.
+  const kimi = env.KIMI_CODE_HOME || (env.HOME ? join(env.HOME, '.kimi-code') : undefined);
+  if (kimi && path.startsWith(kimi + sep) && place.includes('/plans/')) return true;
   return harnessFolders(env).some((folder) => path.startsWith(folder + sep));
 }
 

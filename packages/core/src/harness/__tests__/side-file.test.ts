@@ -104,7 +104,9 @@ describe('classifySideFile', () => {
     '/home/a/.claude/plans/calm-river.md',
     '/home/a/.claude/projects/-repo/memory/MEMORY.md',
     '/home/a/.codex/memories/notes.md',
-    '/home/a/.kimi/plans/plan.md',
+    '/home/a/.kimi-code/sessions/wd_repo_1/session_1/agents/main/plans/calm-river.md',
+    '/home/a/.opencode/plan/plan.md',
+    '/home/a/.local/share/opencode/plans/1-plan.md',
     '.opencode/plans/plan.md',
   ])('mirrors %s, which the harness demands', (file) => {
     expect(verdict(file)).toMatchObject({ action: 'mirror', reason: 'harness' });
@@ -114,6 +116,9 @@ describe('classifySideFile', () => {
     const env = { CLAUDE_CONFIG_DIR: '/profiles/one' };
     expect(verdict('/profiles/one/plans/x.md', { env }).action).toBe('mirror');
     expect(verdict('/profiles/two/plans/x.md', { env }).action).toBe('count');
+    const kimi = { KIMI_CODE_HOME: '/profiles/kimi' };
+    expect(verdict('/profiles/kimi/plans/x.md', { env: kimi }).action).toBe('mirror');
+    expect(verdict('/profiles/kimi/notes/x.md', { env: kimi }).action).toBe('count');
   });
 
   it.each([

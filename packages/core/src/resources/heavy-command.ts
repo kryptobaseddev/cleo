@@ -615,13 +615,16 @@ const SCRIPT_WRITE =
 
 const SCRIPT_RUNNER = /^(?:python[\d.]*|node|bun|deno|ruby)$/;
 
+const SHELL = /^(?:ba|da|k|z)?sh$/;
+
 /**
  * The files a command line writes: redirections, `tee`, `cp`, `mv`, and paths a
- * Python or Node one-liner opens for writing. Variables set earlier in the line
- * and in `env` are followed; a path that needs anything else is left out.
+ * Python or Node one-liner opens for writing, also inside `sh -c '...'`.
+ * Variables set earlier in the line and in `env` are followed; a path that needs
+ * anything else is left out.
  *
  * Reads the line only: nothing is run and no file is opened. What it cannot see
- * (`sh -c`, scripts on disk) is left to the check at stop.
+ * (scripts on disk, a `sh -c` text built at run time) is left to the check at stop.
  *
  * @param command - the command line.
  * @param cwd - the directory it starts in.
@@ -738,6 +741,13 @@ function writesOf(
             generated: false,
           });
         }
+      }
+      if (SHELL.test(name)) {
+        const flag = args.findIndex((word) => /^-[a-z]*c[a-z]*$/.test(word.value));
+        const script = flag < 0 ? undefined : args[flag + 1];
+        const line = script?.expands ? fill(script) : script?.value;
+        const inner = line ? lexShell(line, 0, 'top') : null;
+        if (inner?.error === null) out.push(...writesOf(inner, cwd, vars));
       }
       if (SCRIPT_RUNNER.test(name)) {
         const script = body?.text ?? args.map((word) => word.value).join('\n');
