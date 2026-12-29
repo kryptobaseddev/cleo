@@ -34,6 +34,7 @@ import {
   conversationKey,
   harnessAbove,
   isBindingProcessLive,
+  isScriptOf,
   movedOn,
   resolveTerminalKeys,
   unreadAncestor,
@@ -190,9 +191,17 @@ async function conflicts(root: string, target?: string, quiet = false) {
   // T15970: a slow `ps` hides the caller's harness, and both copies share the provider key.
   const unreadPid = target && !harness ? unreadAncestor() : null;
   const isUnread = (key: string) => unreadPid !== null && bindingProcess(key)?.pid === unreadPid;
-  // A detached script of the recorded conversation is its holder's, whatever name it exports: no copy.
+  const holdingKey = holdingProcess(
+    bound.map((row) => row.key),
+    keys,
+  );
+  // A script that the holder runs, or a detached one of the recorded conversation, whatever name it
+  // exports, is its holder's: no copy.
   const script =
-    target !== undefined && unreadPid === null && (await isDetachedScript(target, root, keys));
+    target !== undefined &&
+    unreadPid === null &&
+    ((holdingKey !== undefined && isScriptOf(holdingKey, keys, target)) ||
+      (await isDetachedScript(target, root, keys)));
   // The pid of the unread process is known. If the session is bound to it in this conversation,
   // this is the holder. Where no `ps` can run, the conversation alone has to do: a second copy is
   // not seen there. Either way the caller gets the key a working `ps` would give it.
@@ -226,12 +235,7 @@ async function conflicts(root: string, target?: string, quiet = false) {
   // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another
   // process was recorded first: then the caller's named row is a refused copy's (T15997).
   const processOf = (key: string | undefined) => key?.split(/[#|]/)[0];
-  const holding = processOf(
-    holdingProcess(
-      bound.map((row) => row.key),
-      keys,
-    ),
-  );
+  const holding = processOf(holdingKey);
   const beside =
     target && caller?.kind === 'harness' && holding && processOf(caller.key) !== holding;
   const named = new Set(

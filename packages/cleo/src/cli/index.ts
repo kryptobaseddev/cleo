@@ -67,7 +67,7 @@ import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
 import { resolveOutputMode, setOutputMode } from './output-context.js';
 import { setProjectionOptOut } from './projection-context.js';
-import { resolveSubCommandForHelp } from './resolve-subcommand.js';
+import { resolveSubCommandForHelp, usageLine } from './resolve-subcommand.js';
 import { setSummaryMode } from './summary-context.js';
 
 // Node version guard — first executable statement. Runs before any command
@@ -766,9 +766,12 @@ async function runMainWithLafsEnvelope(
         // `console.log` (stdout), which would corrupt the JSON envelope below.
         // The envelope's `fix` field tells humans how to recover; agents key
         // off `codeName`. Help is one `cleo <cmd> --help` away.
-        cliError(stripAnsi(cittyCliError.message), 1, {
+        const message = stripAnsi(cittyCliError.message);
+        const usage =
+          cittyCliError.code === 'EARG' ? await usageLine(cmd, rawArgs, message) : undefined;
+        cliError(message, 1, {
           name: cittyErrorCodeName(cittyCliError.code),
-          fix: cittyErrorFix(cittyCliError.code),
+          fix: cittyErrorFix(cittyCliError.code, usage),
         });
         await settleThenExit(1);
       }

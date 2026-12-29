@@ -204,6 +204,21 @@ describe('OrchestrateHandler.mutate("spawn") — T10430 atomicityScope wiring', 
     expect(callArgs?.[6]).toBeUndefined();
   });
 
+  it('hands orchestrateSpawn the writer of the worker MCP profile, its last argument (T15081)', async () => {
+    const engine = await import('../../lib/engine.js');
+    const spawnSpy = vi.mocked(engine.orchestrateSpawn);
+    spawnSpy.mockResolvedValue({
+      success: true,
+      data: { taskId: 'T10430', prompt: 'spawn prompt', atomicity: { allowed: true } },
+    });
+
+    await handler.mutate('spawn', { taskId: 'T10430' });
+
+    const writer = spawnSpy.mock.calls[0]?.[15];
+    // Grok has no worktree-level selection: the real writer answers without touching a file.
+    expect(await writer?.('grok', '/nonexistent', ['mbx'])).toMatchObject({ applied: false });
+  });
+
   it('forwards --lead-mbx as the tenth positional arg of orchestrateSpawn (T13943)', async () => {
     const engine = await import('../../lib/engine.js');
     const spawnSpy = vi.mocked(engine.orchestrateSpawn);
