@@ -1135,9 +1135,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       );
     }
 
-    const { MAX_DOC_UPLOAD_BYTES, MAX_DOC_TEXT_BYTES, readDocUpload, isDocText } = await import(
-      '@cleocode/core/store/blob-keep'
-    );
+    const { MAX_DOC_UPLOAD_BYTES, MAX_DOC_TEXT_BYTES, readDocUpload, encodeDocUpload, isDocText } =
+      await import('@cleocode/core/store/blob-keep');
     let source: Buffer | number | undefined;
     if (filePath) {
       try {
@@ -1151,8 +1150,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         );
       }
     } else if (hasContent) {
-      const size = Buffer.byteLength(inlineContent);
-      source = size > MAX_DOC_UPLOAD_BYTES ? size : Buffer.from(inlineContent);
+      source = encodeDocUpload(inlineContent);
     }
     if (typeof source === 'number') {
       return lafsError(

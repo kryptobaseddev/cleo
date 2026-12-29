@@ -58,7 +58,7 @@
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -93,6 +93,11 @@ vi.mock('../section-write-path.js', async (importOriginal) => {
   };
 });
 
+import {
+  MAX_DOC_TEXT_BYTES,
+  MAX_DOC_UPLOAD_BYTES,
+  readVerifiedBlobBytes,
+} from '../../store/blob-keep.js';
 import {
   getConduitAttachmentVersion,
   getConduitDocHead,
@@ -546,6 +551,64 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
       );
       expect(finalHeadText).toContain(MARKER_A);
       expect(finalHeadText).toContain(MARKER_B);
+    } finally {
+      closeDb();
+      delete process.env['CLEO_DIR'];
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('T15963: refuses oversized updates and stores large text whole without section edits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cleo-docs-size-'));
+    const dir = join(root, '.cleo');
+    process.env['CLEO_DIR'] = dir;
+    closeDb();
+    try {
+      await seedLegacyDoc(root, SLUG);
+      expect((await updateDocBySlug(root, { slug: SLUG, content: BASE_DOC })).ok).toBe(true);
+      const uid = await resolveConduitDocUid(root, SLUG);
+      if (!uid) throw Error('missing identity');
+      const head = await getConduitDocHead(root, uid);
+      if (!head) throw Error('missing head');
+      const file = join(root, 'update.md');
+      writeFileSync(file, '');
+      const sizeBytes = MAX_DOC_UPLOAD_BYTES + 1;
+      await truncate(file, sizeBytes);
+      expect(await updateDocBySlug(root, { slug: SLUG, file })).toMatchObject({
+        ok: false,
+        error: {
+          code: 'E_DOC_TOO_LARGE',
+          details: { sizeBytes, limitBytes: MAX_DOC_UPLOAD_BYTES },
+          fix: expect.any(String),
+        },
+      });
+      const content = '# Fruit\r\n\r\n## Huge\r\n' + '梨'.repeat(Math.ceil(MAX_DOC_TEXT_BYTES / 3));
+      writeFileSync(file, content);
+      for (const input of [{ content }, { file }]) {
+        expect(
+          await updateDocBySlug(root, {
+            slug: SLUG,
+            ...input,
+            baseVersionUid: head.headVersionUid,
+          }),
+        ).toMatchObject({
+          ok: false,
+          error: {
+            code: 'E_DOC_BASE_UNSUPPORTED',
+            message: expect.stringContaining('too large to merge'),
+          },
+        });
+      }
+      expect(await getConduitDocHead(root, uid)).toEqual(head);
+      expect(await listConduitAttachmentVersions(root, uid)).toHaveLength(1);
+      expect((await updateDocBySlug(root, { slug: SLUG, file })).ok).toBe(true);
+      const next = await getConduitDocHead(root, uid);
+      if (!next) throw Error('missing replacement head');
+      const version = await getConduitAttachmentVersion(root, next.headVersionUid);
+      const hash = createHash('sha256').update(content).digest('hex');
+      expect(version).toMatchObject({ contentHash: hash, parentVersionUid: head.headVersionUid });
+      expect(readVerifiedBlobBytes(dir, hash)?.equals(Buffer.from(content))).toBe(true);
+      expect(await readSectionCrdtState(root, uid, 'h-huge')).toBeNull();
     } finally {
       closeDb();
       delete process.env['CLEO_DIR'];

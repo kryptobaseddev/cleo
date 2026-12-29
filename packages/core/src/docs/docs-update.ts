@@ -38,8 +38,11 @@ import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
 import {
+  encodeDocUpload,
   fileBytesMatchSha256,
   MAX_DOC_TEXT_BYTES,
+  MAX_DOC_UPLOAD_BYTES,
+  readDocUpload,
   readVerifiedBlobBytes,
   utf8TextOf,
 } from '../store/blob-keep.js';
@@ -117,6 +120,7 @@ export type DocsUpdateError = (
   | { code: 'E_DOC_SCHEMA_MISMATCH'; message: string; details?: Record<string, unknown> }
   | { code: 'E_INVALID_STATUS'; message: string }
   | { code: 'E_FILE_ERROR'; message: string }
+  | { code: 'E_DOC_TOO_LARGE'; message: string; details: { sizeBytes: number; limitBytes: number } }
   | {
       /**
        * A declared `baseVersionUid` does not resolve to this doc's conduit
@@ -561,13 +565,12 @@ export async function updateDocBySlug(
   // UTF-8 content as-is. The dispatch handler resolves relative paths to
   // absolute before invoking this function (worktree-routing discipline).
   // A status-only update reads nothing: the bytes stay as stored.
-  let buf: Buffer | null = null;
+  let buf: Buffer | number | null = null;
   if (statusOnly) {
     // lifecycle-only: resolved against the stored row below
   } else if (hasFile) {
-    const { readFile } = await import('node:fs/promises');
     try {
-      buf = await readFile(params.file as string);
+      buf = await readDocUpload(params.file as string);
     } catch (cause) {
       return {
         ok: false,
@@ -579,20 +582,36 @@ export async function updateDocBySlug(
       };
     }
   } else {
-    buf = Buffer.from(params.content as string, 'utf-8');
+    buf = encodeDocUpload(params.content as string);
+  }
+  if (typeof buf === 'number') {
+    return {
+      ok: false,
+      error: {
+        // @sync-invariant none:input-shape reject oversize replacements before opening the writer
+        code: 'E_DOC_TOO_LARGE',
+        message: `Document is ${buf} bytes. The local upload limit is ${MAX_DOC_UPLOAD_BYTES} bytes.`,
+        details: { sizeBytes: buf, limitBytes: MAX_DOC_UPLOAD_BYTES },
+        fix: 'Split the input into smaller documents and link them from an index.',
+      },
+    };
   }
   // The text the base and the section projection work on: inline content, or
   // a file whose bytes are UTF-8 text (T13688 — `--file` must honour the base
   // exactly as `--content` does, never silently drop it).
-  const text = hasContent ? (params.content as string) : buf !== null ? utf8TextOf(buf) : null;
-  if (hasFile && text === null && params.baseVersionUid !== undefined) {
+  const tooLarge = buf !== null && buf.length > MAX_DOC_TEXT_BYTES;
+  const text =
+    buf === null || tooLarge ? null : hasContent ? (params.content as string) : utf8TextOf(buf);
+  if (buf !== null && text === null && params.baseVersionUid !== undefined) {
     return {
       ok: false,
       error: {
         // @sync-invariant none:input-shape a base cannot anchor a section merge of non-text bytes; refused before any write
         code: 'E_DOC_BASE_UNSUPPORTED',
-        message: `--base-version-uid needs a UTF-8 text body; '${params.file}' is not text — omit the base to replace the bytes whole`,
-        fix: `cleo docs update ${shellQuote(requestedSlug)} --file ${shellQuote(params.file as string)}`,
+        message: tooLarge
+          ? `Document is too large to merge with --base-version-uid (limit ${MAX_DOC_TEXT_BYTES} bytes). Omit the base to replace the bytes whole.`
+          : `--base-version-uid needs a UTF-8 text body; '${params.file}' is not text — omit the base to replace the bytes whole`,
+        fix: `cleo docs update ${shellQuote(requestedSlug)} ${hasFile ? '--file ' + shellQuote(params.file as string) : '--content -'}`,
       },
     };
   }
@@ -762,7 +781,9 @@ export async function updateDocBySlug(
         ? await getConduitAttachmentVersion(projectRoot, ref.headVersionUid)
         : null;
     const headBytes = head && readVerifiedBlobBytes(resolveCleoDir(projectRoot), head.contentHash);
-    const baseText = utf8TextOf(baseBytes);
+    const oversized =
+      baseBytes.length > MAX_DOC_TEXT_BYTES || (headBytes?.length ?? 0) > MAX_DOC_TEXT_BYTES;
+    const baseText = oversized ? null : utf8TextOf(baseBytes);
     if (baseText !== null && (!headBytes || utf8TextOf(headBytes) !== null)) {
       baseSections = splitDocIntoSections(baseText);
     } else if (params.baseVersionUid !== ref.headVersionUid) {
@@ -771,9 +792,10 @@ export async function updateDocBySlug(
         error: {
           // @sync-invariant none:input-shape a stale base cannot be merged when it or the head is not text; refused before any write
           code: 'E_DOC_BASE_UNSUPPORTED',
-          message:
-            `base version '${params.baseVersionUid}' is behind the current version of '${slug}', and the ${baseText === null ? 'base' : 'current version'} is not text, so the edit cannot be merged; nothing was written. ` +
-            'Re-fetch the doc, then retry with its metadata.headVersionUid as the base to replace the current version whole',
+          message: oversized
+            ? 'The base or current version is too large to merge. Fetch the current version before replacing it whole.'
+            : `base version '${params.baseVersionUid}' is behind the current version of '${slug}', and the ${baseText === null ? 'base' : 'current version'} is not text, so the edit cannot be merged; nothing was written. ` +
+              'Re-fetch the doc, then retry with its metadata.headVersionUid as the base to replace the current version whole',
           fix: `cleo docs fetch ${shellQuote(slug)}`,
         },
       };
@@ -938,7 +960,7 @@ export async function updateDocBySlug(
   // The body schema is checked on new bytes; a lifecycle-only change keeps
   // the stored body, which was checked when it was written.
   if (buf !== null && oldRow.type !== null && oldRow.type !== undefined) {
-    const check = validateDocBody(oldRow.type, buf.toString('utf-8'));
+    const check = validateDocBody(oldRow.type, buf);
     if (!check.ok) {
       const missingList = check.missing.join(', ');
       if (params.strict === true) {
@@ -1388,7 +1410,8 @@ export async function updateDocBySlug(
       await recordBinary(projectRoot, {
         slug,
         authorAgentId: attachedBy,
-        bytes: draftBytes,
+        contentHash: newSha256,
+        size: draftBytes.length,
         replacedSha256: previousSha256,
         ...(params.message !== undefined ? { changeSummary: params.message } : {}),
       });

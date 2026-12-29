@@ -445,23 +445,27 @@ async function appendWholeVersion(
 function stageWholeBytes(projectRoot: string, bytes: Buffer) {
   const contentHash = createHash('sha256').update(bytes).digest('hex');
   writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, bytes);
+  return wholeVersionFields(contentHash, bytes.length);
+}
+
+function wholeVersionFields(contentHash: string, size: number) {
   return {
     storageKey: `sha256:${contentHash}`,
     contentHash,
-    originalSize: bytes.length,
-    compressedSize: bytes.length,
+    originalSize: size,
+    compressedSize: size,
     tokens: 0,
   };
 }
 
 /**
- * Record the version and head of an update whose bytes are not text (T16080). It has no
+ * Record the version and head of a binary or large update (T16080, T15963). It has no
  * sections to merge, so the bytes land whole, on top of the bytes they replaced.
  *
  * Runs inside the caller's write transaction, so the row and its version land together.
  *
  * @param projectRoot - Absolute path to the CLEO project root.
- * @param input - The doc's slug (it already has an identity), author, new bytes and the
+ * @param input - The doc's slug (it already has an identity), author, staged content hash, size and the
  *   content hash of the row they replaced.
  * @task T16080
  */
@@ -470,7 +474,8 @@ export async function recordBinaryDocUpdate(
   input: {
     readonly slug: string;
     readonly authorAgentId: string;
-    readonly bytes: Buffer;
+    readonly contentHash: string;
+    readonly size: number;
     readonly replacedSha256: string;
     readonly changeSummary?: string;
   },
@@ -499,11 +504,12 @@ export async function recordBinaryDocUpdate(
       }));
     parentVersionUid = prior?.uid ?? null;
   }
-  const version = await appendWholeVersion(projectRoot, {
+  // updateDocBySlug already verified and stored these bytes before taking the writer lock.
+  const version = await appendConduitAttachmentVersion(projectRoot, {
     attachmentUid,
     parentVersionUid,
     authorAgentId,
-    bytes: input.bytes,
+    ...wholeVersionFields(input.contentHash, input.size),
     changeType: 'patch',
     ...(input.changeSummary !== undefined ? { changeSummary: input.changeSummary } : {}),
   });
