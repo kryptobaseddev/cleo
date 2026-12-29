@@ -38,7 +38,7 @@ import {
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
 import { completeGenesis, cutGenesis } from '../genesis.js';
-import { accountRebaseRows, holdOp } from '../held.js';
+import { accountRebaseRows, holdOp, listHeldOps } from '../held.js';
 import { encodeHlc } from '../hlc.js';
 import {
   type PulledStreamSegment,
@@ -120,8 +120,8 @@ async function open(name: string, device: string): Promise<Replica> {
 }
 
 /** A, past its genesis on the stream: it pushes, and keeps undo. */
-async function author(): Promise<Replica> {
-  const a = await open('a', DEV_A);
+async function author(name = 'a'): Promise<Replica> {
+  const a = await open(name, DEV_A);
   expect(
     cutGenesis(a.db, {
       scope: 'project',
@@ -333,6 +333,49 @@ async function offlineWork() {
   return { a, b, stream, old, late };
 }
 
+/** As a rebase leaves T2's insert when it cannot replay it: rewound and held, with the link it kept. */
+function holdT2(a: Replica): void {
+  const { txn, idx, body } = a.db
+    .prepare(
+      "SELECT txn, idx, body FROM _sync_op WHERE json_extract(body, '$.u') = 'uid-T2' AND json_extract(body, '$.o') = 'I'",
+    )
+    .get() as { txn: string; idx: number; body: string };
+  a.db.exec('BEGIN IMMEDIATE');
+  withTriggersSuspended(a.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
+    const afterMeta = readRowMetaFull(a.db, 'tasks_tasks', 'uid-T2') ?? null;
+    a.db.exec("DELETE FROM tasks_tasks WHERE id = 'T2'");
+    accountRebaseRows(a.db, 'tasks_tasks', -1);
+    holdOp(a.db, {
+      txn,
+      idx,
+      op: LedgerOp.parse(JSON.parse(body)),
+      exists: false,
+      reason: 'refused',
+      afterMeta,
+      kept: {
+        local: null,
+        descendants: {
+          rows: [
+            {
+              table: 'tasks_external_task_links',
+              values: {
+                id: 'L1',
+                task_id: 'T2',
+                provider_id: 'gh',
+                external_id: '42',
+                link_type: 'manual',
+              },
+            },
+          ],
+          cleared: [],
+        },
+      },
+      nowIso: new Date(++clock).toISOString(),
+    });
+  });
+  a.db.exec('COMMIT');
+}
+
 describe('a store that moved sends its work under the new id and retires the old one (T13278, T16418)', () => {
   it('B applies what the successor sends, and a late segment of the old id as history', async () => {
     const { a, b, stream, old, late } = await offlineWork();
@@ -493,29 +536,7 @@ describe('a store that moved sends its work under the new id and retires the old
     const late = a.db
       .prepare("SELECT sealed, replica_seq AS rs FROM _sync_segment WHERE state = 'sealed'")
       .get() as { sealed: Uint8Array; rs: number };
-    // As a rebase leaves an insert it could not replay: rewound and held.
-    const { txn, idx, body } = a.db
-      .prepare(
-        "SELECT txn, idx, body FROM _sync_op WHERE json_extract(body, '$.u') = 'uid-T2' AND json_extract(body, '$.o') = 'I'",
-      )
-      .get() as { txn: string; idx: number; body: string };
-    a.db.exec('BEGIN IMMEDIATE');
-    withTriggersSuspended(a.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
-      const afterMeta = readRowMetaFull(a.db, 'tasks_tasks', 'uid-T2') ?? null;
-      a.db.exec("DELETE FROM tasks_tasks WHERE id = 'T2'");
-      accountRebaseRows(a.db, 'tasks_tasks', -1);
-      holdOp(a.db, {
-        txn,
-        idx,
-        op: LedgerOp.parse(JSON.parse(body)),
-        exists: false,
-        reason: 'refused',
-        afterMeta,
-        kept: null,
-        nowIso: new Date(++clock).toISOString(),
-      });
-    });
-    a.db.exec('COMMIT');
+    holdT2(a);
     const { report } = await moveStore(a, stream);
     expect(report).toMatchObject({ resent: 1, frame: { deletes: 0 } });
     await push(a, stream);
@@ -524,6 +545,34 @@ describe('a store that moved sends its work under the new id and retires the old
     await pullStream(b.db, pullOpts(b, stream));
     expect(title(b.db, 'T2')).toBe('title T2');
     expect(title(a.db, 'T2')).toBe('title T2');
+  });
+
+  it('a held insert it had sent is settled by the comparison: here when the stream has it, else still held (T16338)', async () => {
+    const heldNow = (a: Replica) => ({
+      meta: n(a.db, 'SELECT count(*) AS n FROM _sync_row_meta WHERE held = 1'),
+      ledger: n(a.db, "SELECT held AS n FROM _sync_ledger WHERE tbl = 'tasks_tasks'"),
+      holds: listHeldOps(a.db).map((x) => [x.uid, x.reason]),
+      links: n(a.db, "SELECT count(*) AS n FROM tasks_external_task_links WHERE task_id = 'T2'"),
+    });
+    for (const onStream of [true, false]) {
+      const a = await author(onStream ? 'a' : 'a-refused');
+      const stream = fakeStream();
+      write(a.db, addTask('T1'));
+      await push(a, stream);
+      await pullStream(a.db, pullOpts(a, stream));
+      write(a.db, addTask('T2'));
+      expect((await push(a, stream)).pushed).toBe(1);
+      // The merged state then does not know the row, as when the stream refused it.
+      if (!onStream) stream.segments.pop();
+      holdT2(a);
+      await moveStore(a, stream);
+      expect(title(a.db, 'T2')).toBe(onStream ? 'title T2' : undefined);
+      expect(heldNow(a)).toEqual(
+        onStream
+          ? { meta: 0, ledger: 0, holds: [], links: 1 }
+          : { meta: 1, ledger: 1, holds: [['uid-T2', 'refused']], links: 0 },
+      );
+    }
   });
 
   it('a row whose unsent insert was sealed, removed before the store moved, is gone everywhere, also when that insert lands late (T15709)', async () => {

@@ -20,7 +20,14 @@
  * A held transaction's echo never takes the own-echo fast path, so its echo
  * is always decided in a rebase, whose rewind lifts the hold.
  *
+ * A transaction sent under a replica this store no longer is has no echo of
+ * its own (T16338). Its hold is lifted when the transaction arrives as
+ * history, or when the copy reconcile finds it decided (`liftHolds` in
+ * `apply/applier.ts`). {@link settleStaleHolds} repairs a store whose hold
+ * records an older CLEO deleted at a full undo budget.
+ *
  * @task T13193
+ * @task T16338
  * @module store/sync/held
  */
 
@@ -268,6 +275,143 @@ export function txnHasHold(db: DatabaseSync, txn: string): boolean {
   );
 }
 
+/** Rows marked held that no hold names: an older CLEO deleted the record (T16338). */
+const STALE_HOLDS_SQL = `SELECT m.tbl, m.uid, m.deleted FROM _sync_row_meta m
+  WHERE m.held = 1 AND NOT EXISTS (
+    SELECT 1 FROM _sync_row_undo u WHERE u.tbl = m.tbl AND u.uid = m.uid AND u.held_at IS NOT NULL)`;
+
+type StaleHold = { tbl: string; uid: string; deleted: number };
+
+/** Whether the store has the row now. */
+function rowIsHere(db: DatabaseSync, tbl: string, uid: string): boolean {
+  return db.prepare(`SELECT 1 FROM "${tbl}" WHERE uid = ?`).get(uid) !== undefined;
+}
+
+/** The newest insert of a row in this store's journal. */
+function ownInsert(
+  db: DatabaseSync,
+  tbl: string,
+  uid: string,
+): { txn: string; idx: number } | undefined {
+  return db
+    .prepare(
+      `SELECT o.txn, o.idx FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        WHERE o.tbl = ? AND o.uid = ? AND o.o = 'I' ORDER BY t.local_seq DESC LIMIT 1`,
+    )
+    .get(tbl, uid) as { txn: string; idx: number } | undefined;
+}
+
+/** Whether a transaction came back on the stream; its record may have been pruned (T13318). */
+function wasSeen(db: DatabaseSync, txn: string): boolean {
+  if (
+    hasTable(db, '_sync_seen_txn') &&
+    db.prepare('SELECT 1 FROM _sync_seen_txn WHERE txn = ? LIMIT 1').get(txn) !== undefined
+  ) {
+    return true;
+  }
+  if (!hasTable(db, '_sync_seen_floor')) return false;
+  const at = txn.lastIndexOf(':');
+  return (
+    db
+      .prepare('SELECT 1 FROM _sync_seen_floor WHERE origin = ? AND pruned_upto >= ? LIMIT 1')
+      .get(txn.slice(0, at), Number(txn.slice(at + 1))) !== undefined
+  );
+}
+
+/** A row marked held that is missing here, with nothing on record that says why. */
+export interface UnexplainedHold {
+  readonly table: string;
+  readonly uid: string;
+}
+
+/**
+ * The marks {@link settleStaleHolds} leaves: the row is missing, no delete of
+ * it arrived, and the journal has no insert of it. Without the mark the repair
+ * would send its delete to every device. Read-only.
+ *
+ * @param db - The store.
+ * @returns The rows; none when the journal has no row undo.
+ * @task T16338
+ */
+export function unexplainedHolds(db: DatabaseSync): UnexplainedHold[] {
+  if (!hasTable(db, '_sync_row_undo')) return [];
+  return (db.prepare(STALE_HOLDS_SQL).all() as StaleHold[])
+    .filter((s) => s.deleted !== 1 && !rowIsHere(db, s.tbl, s.uid) && !ownInsert(db, s.tbl, s.uid))
+    .map((s) => ({ table: s.tbl, uid: s.uid }));
+}
+
+/**
+ * How many rows are marked held with no hold on record. Read-only.
+ *
+ * @param db - The store.
+ * @returns The count; 0 when the journal has no row undo.
+ * @task T16338
+ */
+export function countStaleHolds(db: DatabaseSync): number {
+  if (!hasTable(db, '_sync_row_undo')) return 0;
+  return (db.prepare(STALE_HOLDS_SQL).all() as StaleHold[]).length;
+}
+
+/**
+ * Settle every row marked held with no hold on record (T16338). Until CLEO
+ * stopped changing the replica at a full undo budget, that change deleted the
+ * records, and the mark kept the repair away from the row for good.
+ *
+ * - The row is here, or a delete arrived: the mark goes, so the repair compares it.
+ * - The row is missing and the journal has no insert of it: the mark stays
+ *   ({@link unexplainedHolds}).
+ * - The row is missing and its insert is on the stream: the stream refused it,
+ *   and its meta goes, as after a refused echo.
+ * - The row is missing and its insert never came back: it is held again under
+ *   its old transaction, so status, doctor and `cleo show` name it.
+ *
+ * The counter of each table touched then follows the holds on record.
+ *
+ * @param db - The store, inside a transaction.
+ * @param nowIso - The time of a hold recorded again.
+ * @returns The tables touched; the caller marks them suspect.
+ * @task T16338
+ */
+export function settleStaleHolds(db: DatabaseSync, nowIso: string): string[] {
+  if (!hasTable(db, '_sync_row_undo')) return [];
+  const stale = db.prepare(STALE_HOLDS_SQL).all() as StaleHold[];
+  const hold = db.prepare(
+    `INSERT INTO _sync_row_undo (txn, idx, tbl, uid, held_at, held_reason, held_effect)
+     VALUES (?, ?, ?, ?, ?, ?, 1)
+     ON CONFLICT (txn, idx) DO UPDATE SET held_at = excluded.held_at,
+       held_reason = excluded.held_reason, held_effect = excluded.held_effect`,
+  );
+  const tables = new Set<string>();
+  for (const { tbl, uid, deleted } of stale) {
+    if (deleted === 1 || rowIsHere(db, tbl, uid)) {
+      const meta = readRowMetaFull(db, tbl, uid);
+      if (meta) restoreRowMeta(db, tbl, uid, { ...meta, held: 0 });
+    } else {
+      const op = ownInsert(db, tbl, uid);
+      if (!op) continue;
+      if (wasSeen(db, op.txn)) restoreRowMeta(db, tbl, uid, null);
+      else hold.run(op.txn, op.idx, tbl, uid, nowIso, LOST_REASON);
+    }
+    tables.add(tbl);
+  }
+  for (const tbl of tables) {
+    const ledgerRow = db.prepare('SELECT held FROM _sync_ledger WHERE tbl = ?').get(tbl) as
+      | { held: number }
+      | undefined;
+    const { n } = db
+      .prepare(
+        'SELECT coalesce(sum(held_effect), 0) AS n FROM _sync_row_undo WHERE tbl = ? AND held_at IS NOT NULL',
+      )
+      .get(tbl) as { n: number };
+    const by = Number(n) - Number(ledgerRow?.held ?? 0);
+    adjustLedger(db, tbl, by, by);
+  }
+  return [...tables];
+}
+
+/** The reason of a hold recorded again. */
+const LOST_REASON = 'an older CLEO deleted the reason when it gave this store a new replica id';
+
 /** A held insert, as `cleo show` reports it. */
 export interface HeldInsert {
   readonly table: string;
@@ -278,6 +422,8 @@ export interface HeldInsert {
   readonly reason: string;
   /** The values the insert would write (its sealed after-image, references as uids). */
   readonly values: Readonly<Record<string, LedgerWireValue>>;
+  /** Written under a replica this store no longer is: this store does not send it again (T16338). */
+  readonly retired: boolean;
 }
 
 /**
@@ -374,8 +520,9 @@ export function findHeldInsert(
   if (!hasTable(db, '_sync_row_undo')) return null;
   const rows = db
     .prepare(
-      `SELECT u.txn, u.uid, u.held_at, u.held_reason, o.body FROM _sync_row_undo u
+      `SELECT u.txn, u.uid, u.held_at, u.held_reason, o.body, t.state FROM _sync_row_undo u
          JOIN _sync_op o ON o.txn = u.txn AND o.idx = u.idx
+         JOIN _sync_txn t ON t.txn = u.txn
         WHERE u.tbl = ? AND u.held_at IS NOT NULL AND u.held_effect = 1`,
     )
     .all(table) as Array<{
@@ -384,6 +531,7 @@ export function findHeldInsert(
     held_at: string;
     held_reason: string | null;
     body: string;
+    state: string;
   }>;
   for (const r of rows) {
     const op = ledger().LedgerOp.parse(JSON.parse(r.body));
@@ -399,6 +547,7 @@ export function findHeldInsert(
       heldAt: r.held_at,
       reason: r.held_reason ?? '',
       values,
+      retired: r.state === 'inherited',
     };
   }
   return null;
@@ -464,9 +613,15 @@ export class SyncHeldError extends CleoError {
   constructor(id: string, held: HeldInsert) {
     super(
       ExitCode.NOT_FOUND,
-      `${id} is held by a sync rebase: ${held.reason || 'the stream refused its replay'}. It is sent; the stream applies or voids it.`,
+      `${id} is held by a sync rebase: ${held.reason || 'the stream refused its replay'}. ${
+        held.retired
+          ? 'It was written under an earlier replica id of this store and is not sent again.'
+          : 'It is sent; the stream applies or voids it.'
+      }`,
       {
-        fix: `Resolve what blocks it (cleo cloud conflicts), or wait for its echo to be decided`,
+        fix: held.retired
+          ? 'Sync once (cleo cloud sync). If it is still held, add it again with the values in details.values'
+          : `Resolve what blocks it (cleo cloud conflicts), or wait for its echo to be decided`,
         details: {
           field: 'id',
           actual: id,

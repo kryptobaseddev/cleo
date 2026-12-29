@@ -1312,6 +1312,7 @@ CREATE TABLE _sync_undo (             -- local-only
 - When the held transaction's own echo is decided, one of two things happens:
   - it is **applied** (rare: the parent was re-created), and `held` is cleared;
   - it is **voided**, the conflict appears, the undo row is kept until the conflict resolves, and the op stays revivable.
+- **After a replica change (T16338).** A held op not sent yet goes out again under the new replica and is held as before. One sent under the old replica has no own echo any more: its hold ends when that transaction arrives as history, or when the copy reconcile finds the row in the merged state. An insert the merged state does not know stays held, with its reason. `cleo doctor sync-journal --repair` first settles rows marked held with no hold on record, which an older CLEO left behind, and then compares their tables.
 
 **Rule 6: a voided own transaction stays rewound (compensation).** If the own transaction was in scope, it is already rewound. Otherwise it is rewound now from the undo log, restoring every column. The Rule 2 fallback and its refusal apply when the undo row is missing.
 

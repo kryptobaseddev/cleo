@@ -41,7 +41,7 @@ import {
   repairFkOrphans,
 } from '../../fk-orphans.js';
 import { setSyncFlag } from '../../flags.js';
-import { HELD_WARN_DAYS, listHeldOps, SyncHeldError } from '../../held.js';
+import { countStaleHolds, HELD_WARN_DAYS, listHeldOps, SyncHeldError } from '../../held.js';
 import { stageTxns } from '../../inbox.js';
 import { planRepair, repairSuspectTables } from '../../repair.js';
 import { sealPending } from '../../sealer.js';
@@ -717,6 +717,153 @@ describe('held rows (§3.5 Rule 5)', () => {
     expect(sync(a)).toMatchObject({ rebased: 1, void: 1 });
     expect(outcome(a, lk)).toBe('void');
     expect(listHeldOps(a.db)).toEqual([]);
+    expect(ledgerBalanced(a)).toBe(0);
+  });
+
+  /** A holds the insert of K under X; A then takes a new replica id, so K's transaction is not its own any more. */
+  async function heldThenRebound() {
+    const [a, b, c] = await threeReplicas();
+    publish(a, write(a, "UPDATE tasks_tasks SET type = 'epic' WHERE uid = 'x'"));
+    for (const r of [a, b, c]) sync(r);
+    const lk = write(
+      a,
+      `${addTask('T905', 'k', 'X')}; INSERT INTO tasks_external_task_links (id, task_id, provider_id, external_id, link_type) VALUES ('L1', 'T905', 'gh', '42', 'manual')`,
+    );
+    publish(b, write(b, "UPDATE tasks_tasks SET type = 'task' WHERE uid = 'x'"));
+    sync(a);
+    expect(listHeldOps(a.db)).toEqual([expect.objectContaining({ txn: lk, uid: 'k' })]);
+    const a2: Replica = { ...a, id: '0192dddd-7f00-7000-8000-00000000000d' };
+    return { a, a2, b, c, lk };
+  }
+  const links = (r: Replica) =>
+    n(r.db, "SELECT count(*) AS n FROM tasks_external_task_links WHERE task_id = 'T905'");
+  const repairNow = (r: Replica, dryRun = false) =>
+    repairSuspectTables(r.db, {
+      scope: 'project',
+      replica: r.id,
+      env: {},
+      allowUnreleased: true,
+      dryRun,
+      now: () => ++clock,
+    });
+  /** What an older CLEO's replica change at a full undo budget did to the undo log. */
+  const dropUndoAsOlder = (r: Replica) => {
+    r.db.exec("UPDATE _sync_txn SET state = 'inherited' WHERE state IN ('sealed', 'segmented')");
+    r.db.exec('DELETE FROM _sync_undo; DELETE FROM _sync_row_undo');
+  };
+
+  it('a held insert sent under an earlier replica id stays held until it lands, then nothing holds it (T16338)', async () => {
+    const { a, a2, c, lk } = await heldThenRebound();
+    sync(c);
+    publish(c, write(c, "UPDATE tasks_tasks SET type = 'epic' WHERE uid = 'x'"));
+    sync(a2);
+    expect(listHeldOps(a2.db)).toEqual([
+      expect.objectContaining({ txn: lk, uid: 'k', reason: expect.stringMatching(/\S/) }),
+    ]);
+    const err = await showTask('T905', join(dir, 'aaaa')).catch((e: Error) => e);
+    expect((err as SyncHeldError).held).toMatchObject({ uid: 'k', retired: true });
+
+    publish(a, lk);
+    sync(a2);
+    expect(row(a2, 'k')).toBeDefined();
+    expect(links(a2), 'what only this device had is lost').toBe(1);
+    expect(listHeldOps(a2.db)).toEqual([]);
+    expect(heldMeta(a2, 'k')).toBe(0);
+    expect(ledgerBalanced(a2)).toBe(0);
+    expect(planRepair(a2.db, 'project', 'tasks_tasks')).toMatchObject({ held: 0, updates: [] });
+    sync(c);
+    converged([a2, c]);
+  });
+
+  it('a held insert of an earlier replica id the stream refuses is a conflict, no longer a hold (T16338)', async () => {
+    const { a, a2, lk } = await heldThenRebound();
+    publish(a, lk);
+    sync(a2);
+    expect(row(a2, 'k')).toBeUndefined();
+    expect(listHeldOps(a2.db)).toEqual([]);
+    expect(heldMeta(a2, 'k')).toBeUndefined();
+    expect(ledgerBalanced(a2)).toBe(0);
+    expect(n(a2.db, "SELECT count(*) AS n FROM _sync_conflict WHERE uid = 'k'")).toBe(1);
+  });
+
+  it('an insert whose hold an older CLEO deleted is found, held again and still lands (T16338)', async () => {
+    const { a, a2, c, lk } = await heldThenRebound();
+    dropUndoAsOlder(a2);
+    expect(listHeldOps(a2.db)).toEqual([]);
+    expect(repairNow(a2, true)).toMatchObject({ staleHolds: 1, tables: [] });
+    expect(countStaleHolds(a2.db), 'a dry run wrote').toBe(1);
+
+    expect(repairNow(a2)).toMatchObject({
+      staleHolds: 1,
+      tables: [{ table: 'tasks_tasks', cleared: true, counts: { deletes: 0, held: 1 } }],
+    });
+    expect(listHeldOps(a2.db)).toEqual([
+      expect.objectContaining({
+        txn: lk,
+        uid: 'k',
+        effect: 1,
+        reason: expect.stringMatching(/older CLEO/),
+      }),
+    ]);
+    const err = await showTask('T905', join(dir, 'aaaa')).catch((e: Error) => e);
+    expect((err as SyncHeldError).held.values).toMatchObject({ id: 'T905' });
+    expect(ledgerBalanced(a2)).toBe(1);
+    expect(repairNow(a2)).toMatchObject({ staleHolds: 0 });
+
+    sync(c);
+    publish(c, write(c, "UPDATE tasks_tasks SET type = 'epic' WHERE uid = 'x'"));
+    publish(a, lk);
+    sync(a2);
+    expect(row(a2, 'k')).toBeDefined();
+    expect(heldMeta(a2, 'k')).toBe(0);
+    expect(ledgerBalanced(a2)).toBe(0);
+  });
+
+  it('a missing row marked held with no insert on record keeps the mark, and no delete is sent (T16338)', async () => {
+    const { a2, lk } = await heldThenRebound();
+    dropUndoAsOlder(a2);
+    a2.db.prepare('DELETE FROM _sync_op WHERE txn = ?').run(lk);
+    const left = { staleHolds: 1, unexplainedHolds: [{ table: 'tasks_tasks', uid: 'k' }] };
+    expect(repairNow(a2, true)).toMatchObject(left);
+    for (let i = 0; i < 2; i++) {
+      expect(repairNow(a2)).toMatchObject({ ...left, tables: [], sealed: { ops: 0 } });
+      expect(heldMeta(a2, 'k')).toBe(1);
+    }
+    expect(planRepair(a2.db, 'project', 'tasks_tasks')).toMatchObject({ held: 1, deletes: [] });
+  });
+
+  it('a refused insert whose seen record was pruned is not held again (T16338)', async () => {
+    const { a2, lk } = await heldThenRebound();
+    dropUndoAsOlder(a2);
+    const at = lk.lastIndexOf(':');
+    const seq = Number(lk.slice(at + 1));
+    a2.db
+      .prepare(
+        `INSERT INTO _sync_seen_floor (stream, origin, staged_upto, pruned_upto) VALUES ('s', ?, ?, ?)
+         ON CONFLICT (stream, origin) DO UPDATE SET pruned_upto = excluded.pruned_upto`,
+      )
+      .run(lk.slice(0, at), seq + 1, seq);
+    expect(repairNow(a2)).toMatchObject({ staleHolds: 1, unexplainedHolds: [] });
+    expect(listHeldOps(a2.db)).toEqual([]);
+    expect(heldMeta(a2, 'k')).toBeUndefined();
+    expect(ledgerBalanced(a2)).toBe(0);
+    expect(countStaleHolds(a2.db)).toBe(0);
+  });
+
+  it('a row an older CLEO left marked held after its insert landed is compared by the repair again (T16338)', async () => {
+    const [a] = await threeReplicas();
+    // The mark and both counters as that CLEO left them, and a write no trigger saw.
+    a.db.exec(`UPDATE _sync_row_meta SET held = 1 WHERE uid = 'x';
+      UPDATE _sync_ledger SET live = live + 1, held = held + 1 WHERE tbl = 'tasks_tasks';
+      INSERT INTO cleo_trigger_suspend VALUES ('capture');
+      UPDATE tasks_tasks SET title = 'unseen' WHERE uid = 'x';
+      DELETE FROM cleo_trigger_suspend;`);
+    expect(planRepair(a.db, 'project', 'tasks_tasks')).toMatchObject({ held: 1, updates: [] });
+    expect(repairNow(a)).toMatchObject({
+      staleHolds: 1,
+      tables: [{ table: 'tasks_tasks', cleared: true, counts: { updates: 1, held: 0 } }],
+    });
+    expect(heldMeta(a, 'x')).toBe(0);
     expect(ledgerBalanced(a)).toBe(0);
   });
 
