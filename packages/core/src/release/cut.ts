@@ -700,7 +700,7 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
   if (remoteTag.length > 0) {
     return engineError(E_INVALID_STATE, `Tag ${version} already exists on origin`, {
       exitCode: ExitCode.VALIDATION_ERROR,
-      fix: `Pick the next version, or re-run the release workflow for ${version}: gh workflow run release.yml -f version=${bare}`,
+      fix: `Pick the next version, or re-run the release workflow for ${version}: gh workflow run release.yml --ref ${version} -f version=${bare}`,
       details: { tag: version },
     });
   }

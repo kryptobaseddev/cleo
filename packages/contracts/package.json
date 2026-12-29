@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/contracts",
-  "version": "2026.12.25",
+  "version": "2026.12.26",
   "description": "Domain types, interfaces, and contracts for the CLEO ecosystem",
   "type": "module",
   "main": "./dist/index.js",
@@ -45,6 +45,10 @@
     "./ledger": {
       "types": "./dist/ledger/index.d.ts",
       "import": "./dist/ledger/index.js"
+    },
+    "./readable-sync": {
+      "types": "./dist/readable-sync/index.d.ts",
+      "import": "./dist/readable-sync/index.js"
     },
     "./config.js": {
       "types": "./dist/config/index.d.ts",
