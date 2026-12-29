@@ -39,7 +39,9 @@
  * @epic T9499 — Phase 6 cleanup epic
  */
 
+import type { ReleaseRecordInput } from '@cleocode/contracts';
 import { release } from '@cleocode/core';
+import { getProjectRoot } from '@cleocode/core/paths.js';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
@@ -783,6 +785,50 @@ const authorizeCommand = defineCommand({
   },
 });
 
+/**
+ * cleo release record — what a project needs to run a release and to undo it,
+ * for any project, also one that publishes no package.
+ *
+ * @task T16551
+ */
+const recordCommand = defineCommand({
+  meta: {
+    name: 'record',
+    description:
+      'Record what running and undoing a release takes, for any project: live version, targets, commit, build file, approval, smoke result, restart, rollback, data checks, follow-ups. --live marks it as the live release and needs its rollback. Runs nothing itself. No secrets',
+  },
+  args: {
+    version: { type: 'positional', description: 'Release version', required: true },
+    data: {
+      type: 'string',
+      description:
+        'JSON with any of: liveVersion, targets[], commit, buildFile, publishedAt, approval{by,how}, smoke, restart, rollback{command,target} or {none}, dataChecks[], followUps[] (task ids or text), extra{} for fields of your own. A given field replaces the stored one, null clears it',
+    },
+    live: {
+      type: 'boolean',
+      description: 'It is live now. cleo resume and the lead board then show it',
+    },
+  },
+  async run({ args }) {
+    let data: ReleaseRecordInput | null = null;
+    try {
+      data = JSON.parse(args.data ?? '{}');
+    } catch {
+      // reported below, together with JSON that is no object
+    }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      cliError('--data must be a JSON object', 6, { name: 'E_VALIDATION' });
+      process.exitCode = 6;
+      return;
+    }
+    const { recordRelease } = await import('@cleocode/core/release/release-record.js');
+    cliOutput(await recordRelease(getProjectRoot(), args.version, data, args.live === true), {
+      command: 'release',
+      operation: 'release.record',
+    });
+  },
+});
+
 export const releaseCommand = defineCommand({
   meta: {
     name: 'release',
@@ -802,6 +848,7 @@ export const releaseCommand = defineCommand({
     open: openCommand,
     reconcile: reconcileCommand,
     rollback: rollbackCommand,
+    record: recordCommand,
     // End-to-end smoke walker — see docs/reference/verb-matrix.md.
     'ship-e2e-smoke': shipE2eSmokeCommand,
     // Read-only helpers — not deprecated.

@@ -35,6 +35,10 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import type {
+  ReleaseOperations,
+  ReleaseRollbackPlan,
+} from '@cleocode/contracts/release/release-record.js';
 import { boundedExecOptions, execGitSync } from '@cleocode/paths';
 import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { createPage } from '../pagination.js';
@@ -52,6 +56,7 @@ import {
   getPushMode,
   loadReleaseConfig,
 } from './release-config.js';
+import { parseReleaseOperations } from './release-record.js';
 import { normalizeVersion } from './version.js';
 import { resolveVersionBumpTargets } from './version-bump.js';
 
@@ -203,6 +208,10 @@ export interface ReleaseManifest {
    * @task T9686
    */
   source?: 'new' | 'legacy';
+  /** When it was published, for a release recorded by hand or by the pipeline. */
+  publishedAt?: string;
+  /** What running and undoing the release takes (`cleo release record`, T16551). */
+  operations?: ReleaseOperations;
 }
 
 export interface ReleaseListOptions {
@@ -376,6 +385,10 @@ function releasesRowToManifest(row: schema.ReleaseRow): ReleaseManifest {
   if (row.previousVersion) manifest.previousVersion = row.previousVersion;
   if (row.mergeCommitSha) manifest.commitSha = row.mergeCommitSha;
   if (row.gitTag) manifest.gitTag = row.gitTag;
+  if (row.operationsJson) {
+    manifest.operations = parseReleaseOperations(row.operationsJson);
+    if (row.publishedAt) manifest.publishedAt = row.publishedAt;
+  }
   return manifest;
 }
 
@@ -1040,6 +1053,8 @@ export async function rollbackRelease(
   previousStatus: string;
   status: string;
   reason: string;
+  /** The recorded way back (T16551). This command only marks the release; it never runs it. */
+  rollback?: ReleaseRollbackPlan;
 }> {
   if (!version) {
     throw new Error('version is required');
@@ -1059,6 +1074,7 @@ export async function rollbackRelease(
   }
 
   const previousStatus = rows[0]!.status;
+  const { rollback } = parseReleaseOperations(rows[0]!.operationsJson);
   await db
     .update(schema.releases)
     .set({ status: 'rolled_back' })
@@ -1070,6 +1086,7 @@ export async function rollbackRelease(
     previousStatus,
     status: 'rolled_back',
     reason: reason ?? 'No reason provided',
+    ...(rollback && { rollback }),
   };
 }
 

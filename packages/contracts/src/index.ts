@@ -2592,6 +2592,13 @@ export {
   TASK_KIND,
   TaskKindSchema,
 } from './release/plan.js';
+// === Release Record (T16551) ===
+export type {
+  LiveRelease,
+  ReleaseOperations,
+  ReleaseRecordInput,
+  ReleaseRollbackPlan,
+} from './release/release-record.js';
 // === Release ship-e2e-smoke (T10103) ===
 export type {
   ShipE2eSmokeFinalState,

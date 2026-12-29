@@ -275,6 +275,8 @@ export const tasksReleases = sqliteTable(
     pushedAt: text('pushed_at'),
     /** Row uid (T12914): a UUIDv8 over the version (`id` is device-local), filled at open or by the uid trigger. */
     uid: text('uid'),
+    /** JSON of what running and undoing the release takes (T16551): `ReleaseOperations` in contracts. */
+    operationsJson: text('operations_json'),
   },
   (table) => [
     uniqueIndex('uq_tasks_releases_uid').on(table.uid),
