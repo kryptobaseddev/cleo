@@ -97,6 +97,10 @@ beforeEach(async () => {
   }
   const { _resetPlatformPathsCache } = await import('../system/platform-paths.js');
   _resetPlatformPathsCache();
+  // The registry keeps the paths of the home it was first read in.
+  const { resetDetectionCache, resetRegistry } = await import('@cleocode/caamp');
+  resetRegistry();
+  resetDetectionCache();
 
   mkdirSync(join(home, '.claude'), { recursive: true });
   writeFileSync(join(home, '.claude', 'CLAUDE.md'), USER_CLAUDE);
@@ -110,6 +114,9 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   const { _resetPlatformPathsCache } = await import('../system/platform-paths.js');
   _resetPlatformPathsCache();
+  const { resetDetectionCache, resetRegistry } = await import('@cleocode/caamp');
+  resetRegistry();
+  resetDetectionCache();
 });
 
 describe('bootstrapGlobalCleo (npm postinstall, self-update) — T13409', () => {
