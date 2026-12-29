@@ -2111,8 +2111,10 @@ async function retireMergedTasks(
           workersSignalled = signalled;
         })
         .catch(failed('worker stop'));
+    // T16366: a worker that may still run keeps its session, lease and worktree.
+    const workerStays = pending.length > 0;
     let sessionsEnded: string[] = [];
-    if (deps.endTaskSessions)
+    if (deps.endTaskSessions && !workerStays)
       await deps
         .endTaskSessions(storeRoot, [taskId], dryRun)
         .then((ended) => {
@@ -2121,7 +2123,9 @@ async function retireMergedTasks(
         .catch(failed('session end'));
     let cleanup: MergedCleanupResult | null = null;
     let cleanupSkipped: string | undefined;
-    if (cleanupOn && deps.cleanupMerged) {
+    if (workerStays) {
+      cleanupSkipped = "the task's worker may still run";
+    } else if (cleanupOn && deps.cleanupMerged) {
       cleanup = await deps
         .cleanupMerged(storeRoot, [taskId], dryRun, mergePreview)
         .catch((err: Error) => {
@@ -3412,7 +3416,11 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const signalled: number[] = [];
     for (const taskId of taskIds) {
       // T15063: a failure propagates, so the sweep keeps no receipt and retries.
-      signalled.push(...(await endTaskWorker(taskId, storeRoot, {}, { dryRun })).signalled);
+      const ended = await endTaskWorker(taskId, storeRoot, {}, { dryRun });
+      signalled.push(...ended.signalled);
+      // T16366: its session and worktree stay too, so the sweep retries like after a failure.
+      if (ended.putOff.length > 0)
+        throw new Error(`the worker of ${taskId} still runs; its end is put off`); // @sync-invariant none:local-only the sweep's retry signal, caught in retireMergedTasks; nothing is written
     }
     return signalled;
   },

@@ -146,6 +146,8 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   lastHeartbeat?: string;
   /** ISO time of observed exit or atomic retirement of a resource-free Orca predecessor. */
   stoppedAt: string | null;
+  /** Its task was closed while it ran: it has until then to store its report (T16366). */
+  endDueAt?: string;
   /** Recorded exit status when a local worker closed via `markWorkerExited` or sweep. */
   exitStatus?: WorkerExitStatus;
   /** The worker's final result: stored before it exits, else derived at its observed end. */
@@ -164,6 +166,7 @@ export type NewWorkerRecord = Omit<
   | 'lastHeartbeat'
   | 'stoppedAt'
   | 'report'
+  | 'endDueAt'
   | 'exitStatus'
   | 'result'
   | 'mailboxEnd'
@@ -184,6 +187,7 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   mailboxEnd?: WorkerMailboxEnd;
   /** The worker's session was dealt with after its stop ({@link endWorkerSession}). */
   sessionHandled?: true;
+  endDueAt?: string;
   exitStatus?: WorkerExitStatus;
   result?: WorkerResult;
   execution?: OrcaAttempt;
@@ -297,6 +301,7 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     startedAt: row.startedAt,
     lastHeartbeat: row.lastHeartbeat,
     stoppedAt: row.stoppedAt,
+    ...(meta.endDueAt ? { endDueAt: meta.endDueAt } : {}),
     ...(meta.exitStatus !== undefined ? { exitStatus: meta.exitStatus } : {}),
     ...(meta.result ? { result: meta.result } : {}),
     ...(meta.execution ? { execution: meta.execution } : {}),
@@ -1307,6 +1312,35 @@ async function updateWorkerSpawn(
   return { ...record, ...spawned };
 }
 
+/**
+ * Set when a running worker is ended although it stored no report, or take that time back.
+ *
+ * @param recordId - The worker record.
+ * @param dueAt - ISO time, or `null` to let the worker run on.
+ * @param cwd - Project root.
+ * @returns `false` when a time is already set, or the record is closed; nothing is written then.
+ * @task T16366
+ */
+export async function saveWorkerEndDue(
+  recordId: string,
+  dueAt: string | null,
+  cwd: string,
+): Promise<boolean> {
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx) => {
+      const open = and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt));
+      const row = tx.select().from(tasksAgentInstances).where(open).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!meta || (dueAt !== null && meta.endDueAt)) return false;
+      const metadataJson = JSON.stringify({ ...meta, endDueAt: dueAt ?? undefined });
+      tx.update(tasksAgentInstances).set({ metadataJson }).where(open).run();
+      return true;
+    },
+    { behavior: 'immediate' },
+  );
+}
+
 /** Line of a worker's start text that names the command. Only a worker with a record gets it. */
 export const WORKER_RESULT_LINE =
   '**Store your result:** as your very last step, when you will do no more work, run `cleo orchestrate worker-exit --report "<Return Format Contract block>"` once, also when partial or blocked. The first report is final: nothing you do after it is recorded.';
@@ -1742,6 +1776,12 @@ export async function reconcileWorkerExits(
 ): Promise<WorkerRecord[]> {
   const closed: WorkerRecord[] = [];
   const records = await listWorkerRecords(cwd);
+  if (records.some((r) => r.endDueAt && r.stoppedAt === null && r.pid && isAlive(r.pid))) {
+    const { endDueWorkers } = await import('./worker-finish.js');
+    await endDueWorkers(cwd).catch((err) => {
+      getLogger('engine:orchestrate').warn({ err: String(err) }, 'due worker end failed');
+    });
+  }
   for (const record of records) {
     await finishWorkerSession(record, records, cwd, isAlive);
     await settleWorkerMailbox(record, cwd);
