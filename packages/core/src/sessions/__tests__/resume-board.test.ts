@@ -2873,7 +2873,7 @@ describe('project anchors beyond recent sessions', () => {
       const link = (
         taskId = 'T9002',
         headSha: string | null = head,
-        ciState: 'success' | 'failure' = 'success',
+        ciState: 'success' | 'failure' | 'pending' = 'success',
       ) =>
         linkTaskPr(
           root,
@@ -4570,6 +4570,86 @@ describe('project anchors beyond recent sessions', () => {
               },
             });
             expect(gh).toHaveBeenCalledTimes(1);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T16464 separates saved CI and merge policy from live checks on a held or crowded return', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          writeFileSync(
+            join(root, '.cleo', 'project-context.json'),
+            JSON.stringify({ release: { prRequiredWorkflows: ['test'] } }),
+          );
+          const data = JSON.parse(listing());
+          const target = data.data.repository.pullRequests.nodes[1];
+          const check = { context: 'test', state: 'SUCCESS' };
+          const policy = { context: 'cleo/merge-close', state: 'PENDING' };
+          const contexts = { totalCount: 2, nodes: [check, policy] as unknown[] };
+          target.commits = { nodes: [{ commit: { oid: head, statusCheckRollup: { contexts } } }] };
+          const gh = vi
+            .spyOn(train, 'runMergeTrainGh')
+            .mockImplementation(async () => JSON.stringify(data));
+          try {
+            await link('T9002', head, 'pending');
+            queue(...rows);
+            await save();
+            gh.mockClear();
+            const expected = {
+              number: 430,
+              saved: 'pending',
+              live: 'success',
+              mergeClose: 'PENDING',
+            };
+            const board = await live();
+            expect(board.prCheck).toMatchObject({ targetCi: expected });
+            const view = () => computeLeadContinuity(root, { mbx: false, prs: true });
+            const current = await view();
+            expect(current?.prs).toMatchObject({ targetCi: expected });
+            expect(current?.blockers).toContain('PR #430 CI: pending');
+            const offline = await computeLeadContinuity(root, { mbx: false, prs: false });
+            expect(offline?.prs).toMatchObject({
+              state: 'unchecked',
+              targetCi: { live: 'unknown', read: expect.stringContaining('430') },
+            });
+            expect(gh).toHaveBeenCalledTimes(2);
+            note(
+              'T9003',
+              ...Array.from(
+                { length: 61 },
+                (_, i) => 'STOP until review ' + i + ' ' + 'x'.repeat(200),
+              ),
+            );
+            const dense = await view();
+            expect(dense?.prs).toMatchObject({ targetCi: expected });
+            expect(dense?.transferAuthorized).toBe(false);
+            expect(dense?.status).toBe('unconfirmed');
+            expect(Buffer.byteLength(JSON.stringify(dense))).toBeLessThanOrEqual(8192);
+            check.state = 'FAILURE';
+            expect((await view())?.prs).toMatchObject({
+              targetCi: { ...expected, live: 'failure' },
+            });
+            target.headRefOid = other;
+            const moved = await view();
+            expect(moved?.prs).toMatchObject({
+              targetCi: { saved: 'pending', live: 'unknown', read: expect.stringContaining('430') },
+            });
+            expect(moved?.prs).not.toHaveProperty('targetCi.mergeClose');
+            target.headRefOid = head;
+            contexts.nodes[0] = {
+              name: 'test',
+              status: 'COMPLETED',
+              conclusion: 'SKIPPED',
+              databaseId: 1,
+              checkSuite: null,
+            };
+            expect((await view())?.prs.targetCi?.live).toBe('unknown');
+            contexts.totalCount++;
+            expect((await view())?.prs.targetCi?.live).toBe('unknown');
+            target.commits = undefined;
+            expect((await view())?.prs.targetCi?.live).toBe('unknown');
+            expect(gh).toHaveBeenCalledTimes(8);
           } finally {
             gh.mockRestore();
           }

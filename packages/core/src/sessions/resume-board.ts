@@ -944,6 +944,44 @@ type LeadHeads = NonNullable<
   Awaited<ReturnType<typeof import('./resume-lead.js').readLeadPrHeads>>
 >;
 
+// linkedCheckpointNote appends this blocker. Keep it verbatim even when the same head turns green.
+function checkpointCi(
+  saved: ResumeLeadCheckpoint | undefined,
+  heads: LeadHeads | null | undefined,
+): ResumeLeadView['prs']['targetCi'] {
+  if (!saved || 'kind' in saved) return;
+  const number = saved.prNumber;
+  const blocker = saved.blockers.at(-1);
+  const prior = (['pending', 'failure', 'none'] as const).find(
+    (s) => blocker === `PR #${number} CI: ${s}`,
+  );
+  if (!prior) return;
+  if (
+    !heads?.ci ||
+    heads.ci.unknown.includes(number) ||
+    !heads.nodes.some((row) => row.number === number && row.headRefOid === saved.revisionSha)
+  ) {
+    return {
+      number,
+      saved: prior,
+      live: 'unknown',
+      read: `gh pr view ${number} --json headRefOid,statusCheckRollup --jq '[.headRefOid, (.statusCheckRollup | map([.name // .context, .conclusion // .state // .status])[:100])]'`,
+    };
+  }
+  // latestChecks puts every observed head in exactly one bucket.
+  const { ci } = heads;
+  return {
+    number,
+    saved: prior,
+    live: ci.failed.includes(number)
+      ? 'failure'
+      : ci.pending.includes(number)
+        ? 'pending'
+        : 'success',
+    mergeClose: ci.mergeClose?.[number],
+  };
+}
+
 // Bind every page to the same checkout, repository and complete ordered listing.
 function headCursor(root: string, live: LeadHeads, offset: number) {
   const stamp = hash('sha256', JSON.stringify([root, live.id, live.nodes, offset]), 'base64url');
@@ -2751,13 +2789,15 @@ async function projectLeadSnapshot(
     unchecked || (observation.state === 'unknown' && observation.reason === 'unavailable')
       ? { check: 'AgentMBX' as const, ...observation }
       : observation;
+  const targetCi = checkpointCi(input.saved || undefined, live);
   const prCheck =
     live === undefined
-      ? { state: 'unchecked' as const, check: '--prs / prs=true' }
+      ? { state: 'unchecked' as const, check: '--prs / prs=true', targetCi }
       : live === null
-        ? { state: 'unavailable' as const }
+        ? { state: 'unavailable' as const, targetCi }
         : {
             state: 'live' as const,
+            targetCi,
             open: live.nodes.length,
             savedQueue: 'unknown' as ReturnType<typeof compareLeadQueue>,
             headsOmitted: true as true | undefined,
@@ -4364,6 +4404,7 @@ async function leadResumeView(
     ...(rootsWithoutNote.length > 0 && { rootsWithoutNote }),
     prs: {
       state: prCheck.state,
+      targetCi: checkpointCi(saved, live),
       ...(prCheck.state === 'live' && { open: prCheck.open, savedQueue: prCheck.savedQueue }),
       ...(!('kind' in saved) && saved.savedPrQueue && { savedPrQueue: saved.savedPrQueue }),
       ...(live && {
