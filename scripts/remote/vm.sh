@@ -15,7 +15,8 @@ fatal() { echo "$1" | tee "$OUT/fatal.txt"; exit 6; }
 as_runner() {
   runuser -u runner -- env -i HOME=/home/runner USER=runner LOGNAME=runner SHELL=/bin/bash LANG=C.UTF-8 CI=true \
     PATH="/cache/node-$NODE/bin:/cache/tools-$PNPM/bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store ${HEAP:+NODE_OPTIONS=$HEAP} bash -c "cd '$W' && $1"
+    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store ${HEAP:+NODE_OPTIONS=$HEAP} \
+    ${SESSION:+XDG_RUNTIME_DIR=$SESSION} bash -c "cd '$W' && $1"
 }
 step() { # step <name> <shell>
   local t rc; t=$(date +%s)
@@ -36,10 +37,25 @@ versions() {
   [[ "$NODE" =~ ^[0-9.]+$ && "$PNPM" =~ ^[0-9.]+$ ]] || fatal "no exact node or pnpm version"
 }
 
+# A systemd user manager for "runner", as on CI's runners: the packed smoke puts its commands into user scopes.
+user_session() {
+  local dir; dir=/run/user/$(id -u runner)
+  loginctl enable-linger runner
+  for _ in $(seq 1 30); do
+    if [ -S "$dir/bus" ]; then SESSION=$dir; return; fi
+    sleep 1
+  done
+  echo "NO_USER_SESSION: systemd-run --user does not work in this run"
+}
+
 prepare() {
 # Node sizes its heap by the machine: give tsc and the builds what they get on CI's 16 GiB runner.
 HEAP=--max-old-space-size=4096
 id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
+# CI's runner has /tmp on disk. In memory, every file there counts against the memory limit of the scope that writes it.
+if [ "$(stat -f -c %T /tmp)" = tmpfs ]; then
+  umount -l /tmp && chmod 1777 /tmp && echo "/tmp was in memory, now on disk" | tee -a "$OUT/phases.txt"
+fi
 if [ -d /cache-ro ]; then
   mkdir -p /cache /var/cache-layer/new /var/cache-layer/work
   mount -t overlay overlay -o lowerdir=/cache-ro,upperdir=/var/cache-layer/new,workdir=/var/cache-layer/work /cache || fatal "no cache layer"
@@ -118,6 +134,7 @@ fi
 
 steps() {
 versions
+user_session
 if [ -s "$JOB/test.txt" ]; then
   must studio-types "pnpm --filter @cleocode/studio exec svelte-kit sync"
   files=$(tr '\n' ' ' < "$JOB/test.txt")
