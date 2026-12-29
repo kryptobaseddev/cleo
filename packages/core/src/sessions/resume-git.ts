@@ -27,10 +27,10 @@ function key(row: ResumeGitBranch): string {
 }
 
 /** Resolve task branches independently of ref history, status and divergence probes. */
-export async function readResumeCheckouts(root: string) {
+export async function readResumeCheckouts(root: string, deadline = Infinity) {
   const result = await runBoundedGit(WORKTREE_LIST_ARGS, {
     cwd: root,
-    deadline: Date.now() + 2000,
+    deadline: Math.min(deadline, Date.now() + 2000),
   });
   if (result.code !== 0 || result.overflowed || result.timedOut)
     // @sync-invariant none:local-only an unavailable checkout list cannot change a claim
@@ -51,10 +51,10 @@ export async function readResumeCheckouts(root: string) {
 const REF_NAMESPACES = ['refs/heads', 'refs/remotes'] as const;
 
 /** Read local and remote branch refs independently so callers can overlap it with store queries. */
-export async function readResumeRefs(root: string): Promise<string | null> {
+export async function readResumeRefs(root: string, deadline = Infinity): Promise<string | null> {
   const result = await runBoundedGit(
     ['for-each-ref', '--format=%(refname) %(objectname) %(symref) %(upstream)', ...REF_NAMESPACES],
-    { cwd: root, deadline: Date.now() + 2000 },
+    { cwd: root, deadline: Math.min(deadline, Date.now() + 2000) },
   );
   return result.code === 0 && !result.overflowed && !result.timedOut ? result.stdout : null;
 }

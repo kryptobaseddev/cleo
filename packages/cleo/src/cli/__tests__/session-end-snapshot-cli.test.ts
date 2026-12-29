@@ -310,7 +310,8 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(idle()).toBe(true);
 
     // One queued worker at a time (T12508 spawn marker): 1 or 2 workers ran,
-    // not 5, and each one that ran either snapshotted or was covered.
+    // not 5, and each one that ran either snapshotted, was covered, or found
+    // the first one's copy younger than the minimum age (T16331).
     const lines = workerLines().slice(before);
     expect(lines.length).toBeGreaterThanOrEqual(1);
     expect(lines.length).toBeLessThanOrEqual(2);
@@ -318,7 +319,9 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(snapshotted.length).toBeGreaterThanOrEqual(1);
     expect(snapshotted.length).toBeLessThanOrEqual(2);
     for (const l of lines) {
-      if (!l.result?.snapshotted.includes('tasks')) expect(l.result?.skipped).toBe('covered');
+      if (!l.result?.snapshotted.includes('tasks')) {
+        expect(['covered', 'recent-copy']).toContain(l.result?.skipped);
+      }
     }
   }, 180_000);
 

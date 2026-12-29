@@ -66,6 +66,14 @@ describe('cloud status sync clause (T13271)', () => {
     ).toContain('; 1 held by a rebase;');
   });
 
+  it('names who turned sync off on purpose (T16333)', () => {
+    const none = { count: 0, oldestAt: null, long: [], warnDays: 7 };
+    const disabled = { at: '2026-12-28', by: 'agent-a', sessionId: 'ses-1', reason: 'backlog' };
+    expect(syncStreamClause({ ...stream(none), disabled })).toContain(
+      'turned off on purpose by agent-a (session ses-1) at 2026-12-28: backlog;',
+    );
+  });
+
   it('says nothing about holds when there are none', () => {
     expect(
       syncStreamClause(stream({ count: 0, oldestAt: null, long: [], warnDays: 7 })),
@@ -115,12 +123,13 @@ describe('cloud status sync clause: the stream position (T13370)', () => {
       stream: 'home:u1',
       genesisCut: 12,
       genesisPending: false,
+      unsealedOps: 1,
       unsentOps: { known: true, value: 3 },
       lastPulledSeq: { known: true, value: 40 },
     });
     expect(line).toContain('Sync (global home:u1)');
     expect(line).toContain('cut at 12');
-    expect(line).toContain('3 unsent');
+    expect(line).toContain('3 unsent, 1 of them unsealed');
     expect(line).toContain('pulled to 40');
     expect(line).not.toContain('server fields unknown');
   });
@@ -156,6 +165,16 @@ describe('cloud status sync clause: live server facts (T13717)', () => {
     expect(line).toContain('lag 0 op(s)');
     expect(line).toContain('1 device(s) synced');
     expect(line).not.toMatch(/T12343|S4|server fields unknown|server head not read/);
+  });
+
+  it('names received changes that wait and the error of a failed apply (T16195)', () => {
+    const line = syncStreamClause({
+      ...stream(none),
+      incoming: { waiting: 4, staged: 3, pending: 1, heldSkew: 0, refusedSchema: 0 },
+      applyError: { at: '2026-12-28T00:00:00.000Z', message: 'boom' },
+    });
+    expect(line).toContain('4 received, not applied');
+    expect(line).toContain('last apply FAILED at 2026-12-28T00:00:00.000Z: boom');
   });
 
   it('says the server head was not read when the journal is live but the server was not asked', () => {

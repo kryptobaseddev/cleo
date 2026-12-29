@@ -21,10 +21,10 @@ import {
   MBX_NAME,
   type MbxReleaseProof,
 } from '../orchestrate/agentmbx.js';
-import type { LeadRecord } from '../orchestrate/lead-records.js';
 import { hasLeadRecords } from '../orchestrate/lead-records-dir.js';
 import {
   getSession,
+  isSessionProvenGone,
   listSessionBindings,
   listSessions,
   readProviderBinding,
@@ -62,17 +62,33 @@ export interface SessionMailboxClaim {
   absent?: true;
 }
 
+/** A mailbox an ended session left held, until its holder gives it up (T16186). */
+export interface OpenMailbox {
+  sessionId: string;
+  name: string;
+  cli: string;
+  session: string;
+}
+
 /** Inputs of {@link releaseSessionMailbox} beyond the session. */
 export interface SessionMailboxOptions {
   /** Claims an interrupted end of this session saved. */
   pending?: readonly SessionMailboxClaim[];
   /** Persist the claims before a release, and the proof after it. */
   save: (claims: readonly SessionMailboxClaim[]) => Promise<void>;
+  /** Record the mailboxes this end leaves held, before it reports them `open`. */
+  saveOpen: (open: readonly OpenMailbox[]) => Promise<void>;
   /** AgentMBX adapter. Default: the real client. */
   port?: MailboxReleasePort;
   /** The caller's environment. Default `process.env`. */
   env?: NodeJS.ProcessEnv;
 }
+
+/** What an end reads of its session. */
+type ReleasingSession = Pick<
+  Session,
+  'id' | 'agentHandle' | 'agentIdentifier' | 'parentSessionId' | 'spawnedBySessionId'
+>;
 
 /** A provider session this CLEO session may hold a mailbox through. */
 interface Harness {
@@ -101,16 +117,78 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
   return source ? `env:${source.envVar}=${holder.session}` : null;
 }
 
+/** The project's lead records: those of this session, and those of others. */
+async function leadRecords(projectRoot: string, sessionId: string) {
+  const all = hasLeadRecords(projectRoot)
+    ? (await import('../orchestrate/lead-records.js')).listLeadRecords(projectRoot)
+    : [];
+  const own = all.filter((lead) => lead.cleoSessionId === sessionId);
+  return { own, others: all.filter((lead) => !own.includes(lead)) };
+}
+
+/**
+ * Why a session's agent name does not show that the mailbox and the office seat of that name are
+ * its own (T16349): a helper often inherits the lead's `CLEO_AGENT_ID`.
+ *
+ * @param projectRoot - Project root.
+ * @param session - The session being ended.
+ * @returns The reason, or null when a lead record names this session or nothing else that may
+ *   still run carries the name.
+ */
+export async function contestedAgentName(
+  projectRoot: string,
+  session: ReleasingSession,
+): Promise<string | null> {
+  const names = [session.agentHandle, session.agentIdentifier].flatMap((name) =>
+    name ? [name.toLowerCase()] : [],
+  );
+  const leads = await leadRecords(projectRoot, session.id);
+  if (names.length === 0 || leads.own.length > 0) return null;
+  const same = (name: string | null | undefined): boolean =>
+    !!name && names.includes(name.toLowerCase());
+  const { leadSeatAgent, leadSeatSession } = await import('./role-guard.js');
+  const seat = await leadSeatSession(projectRoot);
+  const seatIsSame = !!seat && same(await leadSeatAgent(projectRoot, seat));
+  const carries = (other: Session): boolean =>
+    same(other.agentHandle) || same(other.agentIdentifier) || (seatIsSame && other.id === seat);
+  const why = (id: string): string =>
+    `session ${id} has the same agent name, so what that name holds was left alone: a mailbox or office seat stays held`;
+  const lead = leads.others.find((one) => same(one.mailbox));
+  if (lead) return why(lead.cleoSessionId);
+  for (const other of await listSessions({ active: true }, projectRoot))
+    if (
+      other.id !== session.id &&
+      carries(other) &&
+      !(await isSessionProvenGone(other.id, projectRoot))
+    )
+      return why(other.id);
+  // An ancestor counts after its end too: its conversation may still hold the mailbox.
+  const seen = new Set([session.id]);
+  const above = [session.parentSessionId, session.spawnedBySessionId];
+  for (const id of above) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const ancestor = await getSession(id, projectRoot);
+    if (!ancestor) continue;
+    if (carries(ancestor)) return why(id);
+    above.push(ancestor.parentSessionId, ancestor.spawnedBySessionId);
+  }
+  return null;
+}
+
 /**
  * Release every mailbox a session holds, and prove each is free.
  *
- * Whose mailbox it is comes from what the store recorded about the session:
- * its lead record, the harness sessions bound to it, and its agent name. The
- * caller's own harness counts only when `CLEO_SESSION_ID` names this session.
- * Teammates share one harness session, so a mailbox reached through a shared
- * one is released only when it carries this session's agent name. One that
- * another active session owns is left alone; one nobody can place is refused,
- * and so is a harness AgentMBX has no name for: whether it holds one is unknown.
+ * Only a mailbox on record for this session is ever released: the one in its
+ * lead record, the one that carries its agent name, or one that an interrupted
+ * end saved (T16349). Agents share a conversation, so holding a mailbox through
+ * the same one proves nothing: any other mailbox there is left alone, and a
+ * session with no such record ends without reading AgentMBX at all. The agent
+ * name is no such record while it is contested ({@link contestedAgentName}).
+ * The harness sessions bound to it only lead to the holder. The caller's own
+ * counts only when `CLEO_SESSION_ID` names this session. A recorded mailbox
+ * nobody can place is refused, and so is a harness AgentMBX has no name for:
+ * whether it holds one is unknown.
  *
  * A mailbox counts as released only on a verified AgentMBX receipt for that
  * claim. One an interrupted end left behind that is now free, or held by a
@@ -119,6 +197,9 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
  * Every status read must say "unbound" outright, and even that proves nothing
  * about a claim whose release was started: a retry with no proof, AgentMBX
  * disabled included, is refused.
+ * One exception ends the session with its mailbox still held, as `open`: no
+ * release was started, and AgentMBX names this very conversation as the holder
+ * but cannot verify its process, as from a sandbox, or calls it idle (T16186).
  *
  * @param projectRoot - Project root.
  * @param session - The session being ended.
@@ -128,8 +209,8 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
  */
 export async function releaseSessionMailbox(
   projectRoot: string,
-  session: Pick<Session, 'id' | 'agentHandle' | 'agentIdentifier'>,
-  { pending = [], save, port, env = process.env }: SessionMailboxOptions,
+  session: ReleasingSession,
+  { pending = [], save, saveOpen, port, env = process.env }: SessionMailboxOptions,
 ): Promise<SessionEndMailbox> {
   const client = port ?? createAgentMbxClient();
   const rerun = `cleo session end --session ${session.id}`;
@@ -171,24 +252,24 @@ export async function releaseSessionMailbox(
     ),
   );
   const harnesses: Harness[] = [];
-  const leads: LeadRecord[] = [];
-  if (hasLeadRecords(projectRoot)) {
-    const { listLeadRecords } = await import('../orchestrate/lead-records.js');
-    for (const lead of listLeadRecords(projectRoot)) {
-      if (lead.cleoSessionId !== session.id) continue;
-      leads.push(lead);
-      harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
-    }
-  }
+  const { own: leads } = await leadRecords(projectRoot, session.id);
+  for (const lead of leads)
+    harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
+  const contested = await contestedAgentName(projectRoot, session);
+  if (contested) names.clear();
+  const recorded = new Set([...names, ...leads.flatMap((lead) => lead.mailbox ?? [])]);
+  if (recorded.size === 0 && claims.length === 0)
+    return {
+      state: 'unchecked',
+      reason: contested ?? 'no mailbox is on record for this session',
+    };
   for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
     const harness = harnessOf(key, kind === 'provider');
     if (harness) harnesses.push(harness);
   }
-  if (resolveSessionIdFromEnv(env) === session.id) {
-    const caller = resolveTerminalKeys({ env }).find((key) => key.kind === 'provider');
-    const harness = caller && harnessOf(caller.key, false);
-    if (harness) harnesses.push(harness);
-  }
+  const callerKey = resolveTerminalKeys({ env }).find((key) => key.kind === 'provider');
+  const caller = callerKey ? harnessOf(callerKey.key, false) : null;
+  if (caller && resolveSessionIdFromEnv(env) === session.id) harnesses.push(caller);
   harnesses.sort((a, b) => Number(b.own) - Number(a.own));
 
   const foreign: string[] = [];
@@ -204,12 +285,8 @@ export async function releaseSessionMailbox(
         return;
       }
     }
-    const namesake = (await listSessions({ active: true }, projectRoot)).some(
-      (other) =>
-        other.id !== session.id && (other.agentHandle === name || other.agentIdentifier === name),
-    );
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!names.has(name) || namesake) throw unresolved(name, holder);
+    if (!names.has(name)) throw unresolved(name, holder);
     claims.push({ name, cli: holder.cli, session: holder.session });
   };
 
@@ -236,6 +313,10 @@ export async function releaseSessionMailbox(
       throw refuse(`AgentMBX reports ${cli} session ${id} as ${state}, not as unbound`);
     }
     if (name === null || claimed(name)) continue;
+    if (!recorded.has(name)) {
+      foreign.push(`${name} is not on record as this session's mailbox`);
+      continue;
+    }
     if (own) claims.push({ name, ...holder });
     else await place(name, holder);
   }
@@ -260,8 +341,27 @@ export async function releaseSessionMailbox(
 
   // Saved before the first release: a rerun must know which mailbox to prove
   // free, because the harness no longer names it once a release took effect.
+  const open: OpenMailbox[] = [];
+  const why = new Set<string>();
   for (const claim of claims.slice(pending.length)) {
     const held = await client.holder(claim.name, projectRoot, 'release');
+    const unverified = held.ok ? undefined : held.unverifiedHolder;
+    if (
+      unverified &&
+      [claim, caller].every(
+        (one) => one?.cli === unverified.cli && one.session === unverified.session,
+      )
+    ) {
+      const { name, cli, session: harness } = claim;
+      open.push({ sessionId: session.id, name, cli, session: harness });
+      why.add(
+        unverified.state === 'idle'
+          ? 'has seen no mailbox activity from it for a while'
+          : 'cannot verify it from here',
+      );
+      claims.splice(claims.indexOf(claim), 1);
+      continue;
+    }
     // @sync-invariant none:local-only a missing lease proof must prevent submission
     if (!held.ok) throw refuse(held.warning);
     if (
@@ -397,7 +497,40 @@ export async function releaseSessionMailbox(
     claims[index] = { name, cli, session: id, proof, receipt: true, released: true };
     await save(claims);
   }
-  return { state: 'released', name: [...new Set(claims.map((claim) => claim.name))].join(', ') };
+  const released = [...new Set(claims.map((claim) => claim.name))].join(', ');
+  if (open.length === 0) return { state: 'released', name: released };
+  await saveOpen(open);
+  return {
+    state: 'open',
+    name: open.map(({ name }) => name).join(', '),
+    reason: `AgentMBX names this conversation as the holder but ${[...why].join(' and ')}${released && `; released ${released}`}`,
+  };
+}
+
+/**
+ * The open mailboxes that are still held as recorded. One that is free, or that
+ * another session holds by now, is settled; a new holder is only ever read.
+ *
+ * @param projectRoot - Project root.
+ * @param open - What earlier ends recorded.
+ * @param port - AgentMBX adapter. Default: the real client.
+ * @returns The entries to keep.
+ * @task T16186
+ */
+export async function stillOpenMailboxes(
+  projectRoot: string,
+  open: readonly OpenMailbox[],
+  port: Pick<MailboxReleasePort, 'holder'> = createAgentMbxClient(),
+): Promise<OpenMailbox[]> {
+  const kept: OpenMailbox[] = [];
+  for (const entry of open) {
+    const read = await port.holder(entry.name, projectRoot, 'release');
+    const now = read.ok ? read.value : read.unverifiedHolder;
+    // An unreadable answer settles nothing.
+    if (now === undefined || (now?.cli === entry.cli && now.session === entry.session))
+      kept.push(entry);
+  }
+  return kept;
 }
 
 /** The project office, open, or null outside a project. */

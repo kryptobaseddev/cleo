@@ -1,23 +1,13 @@
 /**
  * Memory verify write endpoint (T990 Wave 1D).
  *
- * @remarks T9616 follow-up: There is no public `verifyMemoryEntry` operation
- * in the CORE public API (`packages/core/src/memory/public-api.ts`). The CLI
- * `cleo memory verify` command reaches into `memory/brain-retrieval.ts`
- * internally. Once a public `verifyMemoryEntry(id, projectRoot)` op is
- * promoted, this handler should be migrated. See `cleo docs fetch e-core-first-arch` Task 2.
- *
  * POST /api/memory/verify
  *   body: { id: string, agent?: string }
  *   → LAFS envelope { success, data: { id, table, verified, promotedAt } }
  *
- * Flips the `verified` flag on the target memory entry to 1, and
- * records the verification timestamp. Routes the update to the correct
- * brain_* table via the id prefix:
- *   - O- → brain_observations
- *   - D- → brain_decisions
- *   - P- → brain_patterns
- *   - L- → brain_learnings
+ * Marks an entry of any kind as verified through core's `verifyMemoryEntry`, as
+ * `cleo memory verify` does, in the selected project's store. An unknown or
+ * invalidated entry answers 404, a project without a store 503.
  *
  * Ground-truth promotion is owner/cleo-prime only; this endpoint
  * inherits the Studio's localhost-only auth posture and does NOT
@@ -28,8 +18,15 @@
  * @wave 1D
  */
 
+import { getErrorDefinition } from '@cleocode/core/error-catalog';
+import { cleoErrorToEngineResult } from '@cleocode/core/errors-to-engine';
+import { toIsoUtc } from '@cleocode/core/memory/brain-dates.js';
+import {
+  type VerifyMemoryEntryResult,
+  verifyMemoryEntry,
+} from '@cleocode/core/memory/public-api.js';
 import { json } from '@sveltejs/kit';
-import { getBrainDb } from '$lib/server/db/connections.js';
+import { dbExists, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import { err, isParseError, ok, parseJsonBody, requireString } from '../_lafs.js';
 import type { RequestHandler } from './$types';
 
@@ -38,16 +35,8 @@ export interface VerifyData {
   id: string;
   table: string;
   verified: number;
-  promotedAt: string;
-}
-
-/** Route id-prefix → table. */
-function tableFromId(id: string): string | null {
-  if (id.startsWith('O-')) return 'brain_observations';
-  if (id.startsWith('D-')) return 'brain_decisions';
-  if (id.startsWith('P-')) return 'brain_patterns';
-  if (id.startsWith('L-')) return 'brain_learnings';
-  return null;
+  /** Null when the entry was verified before. */
+  promotedAt: string | null;
 }
 
 export const POST: RequestHandler = async ({ locals, request }) => {
@@ -61,35 +50,26 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     return json(err('E_VALIDATION', idR.message), { status: 400 });
   }
 
-  const table = tableFromId(idR.value);
-  if (!table) {
-    return json(err('E_VALIDATION', 'Unknown id prefix — must be O- / D- / P- / L-'), {
-      status: 400,
-    });
-  }
-
-  const db = getBrainDb(locals.projectCtx);
-  if (!db) {
-    return json(err('E_BRAIN_UNAVAILABLE', 'brain.db is unavailable for this project'), {
+  const { projectPath, brainDbPath } = locals.projectCtx;
+  if (!dbExists(brainDbPath)) {
+    return json(err('E_BRAIN_UNAVAILABLE', 'The memory store is unavailable for this project'), {
       status: 503,
     });
   }
 
-  try {
-    const exists = db.prepare(`SELECT id FROM ${table} WHERE id = ?`).get(idR.value) as
-      | { id: string }
-      | undefined;
-    if (!exists) {
-      return json(err('E_NOT_FOUND', `No ${table} row with id ${idR.value}`), { status: 404 });
-    }
-
-    db.prepare(`UPDATE ${table} SET verified = 1 WHERE id = ?`).run(idR.value);
-
-    const promotedAt = new Date().toISOString();
-
-    return json(ok<VerifyData>({ id: idR.value, table, verified: 1, promotedAt }));
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Update failed';
-    return json(err('E_BRAIN_WRITE', msg), { status: 500 });
+  // The scope keeps an ambient CLEO_DIR from redirecting the write to another project.
+  const result = await withStudioProjectScope(projectPath, () =>
+    verifyMemoryEntry(projectPath, idR.value),
+  ).catch((e: unknown) => cleoErrorToEngineResult<VerifyMemoryEntryResult>(e, 'E_BRAIN_WRITE'));
+  if (!result.success) {
+    const { code, message, exitCode } = result.error;
+    return json(err(code, message), {
+      status: getErrorDefinition(exitCode ?? 1)?.httpStatus ?? 500,
+    });
   }
+
+  const { id, table, verifiedAt } = result.data;
+  return json(
+    ok<VerifyData>({ id, table, verified: 1, promotedAt: verifiedAt && toIsoUtc(verifiedAt) }),
+  );
 };

@@ -13,6 +13,7 @@
 import type { WorktreeRecoverySummary } from '../doctor.js';
 import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
+import type { SessionJournalMemorySummary } from '../session-journal.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,8 @@ export interface SessionStatusResult {
   session?: Session | null;
   /** Current task work state from `meta.focus_state`. */
   taskWork?: import('../task.js').TaskWorkState | null;
+  /** What the end of the selected session did with its memory items, when known (T16269). */
+  memory?: SessionJournalMemorySummary;
 }
 
 // session.list
@@ -686,6 +689,15 @@ export interface SessionEndParams {
   /** With `stale`: end the selected sessions. Without it the call is a dry run. */
   apply?: boolean;
 }
+/** The instructions one end carries to the next session. */
+export type SessionEndInputs = Pick<SessionEndParams, 'note' | 'nextAction' | 'continuation'>;
+/** What `session.end` saves before it commits, so an end killed in between keeps its note. */
+export interface SessionEndSaved {
+  /** The instructions as given. */
+  inputs: SessionEndInputs;
+  /** When they were given, ISO-8601. Absent on an end saved before T16277. */
+  savedAt?: string;
+}
 /**
  * Why a session idle past the `stale` age was still kept (T14708): the
  * caller's own; a live claim lease; a live worker pid or agent lease; an
@@ -726,11 +738,13 @@ export interface SessionEndStaleResult {
  * What a session end did with the harness's AgentMBX mailbox (T15648).
  * `unchecked` means nothing was released; `reason` says why. `unresolved` fails
  * the end: a release was started and the mailbox is gone, but no receipt proves
- * it, so each later end looks the receipt up again.
+ * it, so each later end looks the receipt up again. `open` ends the session but
+ * leaves the mailbox held: AgentMBX names the calling conversation as its holder
+ * and cannot verify it, so only that conversation can give it up (T16186).
  */
 export interface SessionEndMailbox {
-  state: 'released' | 'not-held' | 'unchecked' | 'unresolved';
-  /** The mailbox released (several are comma-separated), or left unproven when `unchecked`. */
+  state: 'released' | 'not-held' | 'unchecked' | 'unresolved' | 'open';
+  /** The mailbox released (several are comma-separated), or left held or unproven. */
   name?: string;
   reason?: string;
   /** AgentMBX's id for the release still to be proven, when it returned one. */
@@ -790,6 +804,11 @@ export interface SessionEndResult {
   rearm?: SessionEndRearmJob[];
   /** Follow-up work that failed after the end committed (T15648). */
   warnings?: string[];
+  /**
+   * What became of the session's memory items (T15626); the session journal keeps
+   * the same counts. Absent when there was nothing to store.
+   */
+  memory?: SessionJournalMemorySummary;
   /**
    * A summarization prompt built from this session's debrief data.
    * Populated when `brain.summarization.enabled` is true.

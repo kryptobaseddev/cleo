@@ -13,12 +13,12 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join, parse } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { WarningCollector, withWarningCollector } from '@cleocode/lafs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeSourceLoader } from '../../__tests__/source-loader.js';
 import { drainWarnings } from '../../output.js';
 import { resolveProjectByCwd } from '../../paths.js';
 import { snapshotAfterSessionEnd } from '../../sessions/session-end-snapshot.js';
@@ -128,35 +128,7 @@ let loaderRoot: string;
 let loader: string;
 beforeAll(() => {
   loaderRoot = mkdtempSync(join(tmpdir(), 'cleo-repair-child-'));
-  loader = join(loaderRoot, 'loader.mjs');
-  // The installed compiler loads current source in the killed child without a build.
-  writeFileSync(
-    loader,
-    `
-    import { registerHooks } from 'node:module';
-    import { pathToFileURL } from 'node:url';
-    import ts from ${JSON.stringify(createRequire(import.meta.url).resolve('typescript'))};
-    import { readFileSync } from 'node:fs';
-    let workspaceResolve = () => null;
-    registerHooks({
-      resolve(specifier, context, next) {
-        const mapped = workspaceResolve(specifier);
-        if (mapped) return next(pathToFileURL(mapped).href, context);
-        try { return next(specifier, context); }
-        catch (error) {
-          if ((specifier.startsWith('.') || specifier.startsWith('file:')) && specifier.endsWith('.js')) return next(specifier.slice(0,-3)+'.ts', context);
-          throw error;
-        }
-      },
-      load(url, context, next) {
-        if (url.endsWith('.ts')) return {format:'module', shortCircuit:true, source:ts.transpileModule(readFileSync(new URL(url),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText};
-        return next(url, context);
-      }
-    });
-    const {cleoWorkspaceSubpathAliases} = await import(${JSON.stringify(new URL('../../../../../vitest-workspace-resolver.ts', import.meta.url).href)});
-    workspaceResolve = cleoWorkspaceSubpathAliases()[0].customResolver;
-  `,
-  );
+  loader = writeSourceLoader(loaderRoot);
 });
 afterAll(() => {
   rmSync(loaderRoot, { recursive: true, force: true });
@@ -520,6 +492,103 @@ it('plain doctor diagnoses global damage without auto-repair or original changes
   expect(repairFileHash(global)).toBe(before);
   expect(existsSync(join(global, '..', 'quarantine'))).toBe(false);
 });
+
+it.each([
+  'project',
+  'global',
+  'global with damaged project',
+])('T15982 reports persistent churn only in the absence of damage (%s)', async (scenario) => {
+  const busy = scenario === 'project' ? live : resolveDualScopeDbPath('global');
+  if (busy !== live) {
+    _resetDualScopeDbCache();
+    mkdirSync(join(busy, '..'), { recursive: true });
+    const db = new DatabaseSync(busy);
+    db.exec('CREATE TABLE busy_fixture (id INTEGER PRIMARY KEY)');
+    db.close();
+  }
+  const damaged = scenario === 'global with damaged project';
+  if (damaged) damageIndex();
+  const fs = await import('node:fs');
+  const copy = fs.copyFileSync;
+  let changes = 0;
+  vi.spyOn(fs, 'copyFileSync').mockImplementation((from, to, flags) => {
+    copy(from, to, flags);
+    if (from === busy) utimesSync(busy, 1000, 1000 + ++changes);
+  });
+  expect(() => assertDoctorStoreIntegrity()).toThrowError(
+    expect.objectContaining(
+      damaged
+        ? {
+            codeName: 'E_DB_CORRUPT',
+            message: expect.stringContaining(live),
+          }
+        : {
+            codeName: 'E_CONCURRENT_MODIFICATION',
+            message: expect.stringContaining(busy),
+            fix: expect.stringContaining('Retry cleo doctor'),
+          },
+    ),
+  );
+  expect(changes).toBeGreaterThan(1);
+});
+
+it.each([
+  false,
+  true,
+])('T15982 plain doctor checks a store during commits and checkpoints (damaged=%s)', async (damaged) => {
+  if (damaged) damageIndex();
+  const writer = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+      const update = db.prepare("UPDATE damage_marker SET body=? WHERE id=1");
+      let count = 0;
+      const timer = setInterval(() => {
+        update.run(String(++count));
+        if (count % 4 === 0) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        if (count === 4) process.stdout.write('ready');
+      }, 5);
+      setTimeout(() => { clearInterval(timer); db.close() }, 120000);
+    `,
+      live,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  const closed = new Promise<NodeJS.Signals | null>((resolve) =>
+    writer.once('close', (_, signal) => resolve(signal)),
+  );
+  let stderr = '';
+  writer.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      writer.once('error', reject);
+      writer.once('close', () => reject(new Error(stderr)));
+      writer.stdout.once('data', () => resolve());
+    });
+    if (damaged) {
+      expect(() => assertDoctorStoreIntegrity()).toThrowError(
+        expect.objectContaining({
+          codeName: 'E_DB_CORRUPT',
+          cause: expect.objectContaining({
+            message: expect.stringMatching(/malformed|repair_value|btree/i),
+          }),
+        }),
+      );
+    } else {
+      for (let i = 0; i < 50; i++) assertDoctorStoreIntegrity();
+    }
+    expect(writer.exitCode, stderr).toBeNull();
+  } finally {
+    writer.kill();
+    expect(await closed, stderr).toBe('SIGTERM');
+  }
+}, 90_000);
 
 function damageIndex(name = 'repair_value'): void {
   const db = new DatabaseSync(live);

@@ -69,7 +69,13 @@ function strand(d: Device, table = 'tasks_tasks'): void {
   d.db.exec('COMMIT');
 }
 
-describe('a store an earlier release left stuck recovers on its next syncs (T16060)', () => {
+// Both numbers given out in different seconds, and in the same one (T16251).
+describe.each([
+  ['different seconds', false],
+  ['the same second', true],
+] as const)('a store an earlier release left stuck recovers, %s (T16060)', (_name, same) => {
+  const at = same ? Date.now() : undefined;
+
   it('a pull that failed on a taken place applies everything on the next sync', async () => {
     const [a, b] = [await device('a'), await device('b')];
     const add = (uid: string, ordinal: number): string =>
@@ -117,12 +123,12 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
 
   it('own tasks held on both devices come back, one under a new number', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];
-    const fa = await addChild(a, 'alpha');
-    const fb = await addChild(b, 'beta');
+    const fa = await addChild(a, 'alpha', 'T002', at);
+    const fb = await addChild(b, 'beta', 'T002', at);
     for (const d of [a, b]) push(d);
     for (const d of [a, b]) strand(d);
     for (const d of [a, b]) expect(state(d).tasks).toEqual([]);
-    for (let round = 0; round < 4; round++) for (const d of [a, b]) sync(d);
+    quiet([a, b]);
     settled([a, b], ['alpha', 'beta'], fa < fb ? 'alpha' : 'beta');
   });
 
@@ -132,14 +138,14 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
       'decision',
       (name: string, i: number) =>
         `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, created_at)
-           VALUES ('D001', 'technical', '${name}', 'why', 'high', '2026-09-01 09:00:0${i}')`,
+           VALUES ('D001', 'technical', '${name}', 'why', 'high', '2026-09-01 09:00:0${same ? 0 : i}')`,
     ],
     [
       'brain_sticky_notes',
       'content',
       (name: string, i: number) =>
         `INSERT INTO brain_sticky_notes (id, content, created_at)
-           VALUES ('SN-001', '${name}', '2026-09-01 09:00:0${i}')`,
+           VALUES ('SN-001', '${name}', '2026-09-01 09:00:0${same ? 0 : i}')`,
     ],
   ] as const) {
     it(`${table}: own rows held on both devices come back, one under a new number`, async () => {
@@ -162,8 +168,8 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
 
   it('briefing and show name the held task, then its new number', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];
-    const fa = await addChild(a, 'alpha');
-    const fb = await addChild(b, 'beta');
+    const fa = await addChild(a, 'alpha', 'T002', at);
+    const fb = await addChild(b, 'beta', 'T002', at);
     const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
     writeFileSync(join(lose.root, '.cleo', 'nexus-link.json'), '{"version":1,"links":{}}');
     const briefed = async (): Promise<string[]> =>
@@ -181,7 +187,7 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
       held: { values: { title } },
     });
 
-    for (let round = 0; round < 4; round++) for (const d of [win, lose]) sync(d);
+    quiet([win, lose]);
     const moved = all(lose, `SELECT id FROM tasks_tasks WHERE title = '${title}'`)[0]?.id as string;
     expect(moved).not.toBe('T002');
     expect(await briefed()).toEqual([
@@ -202,8 +208,8 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
 
   it('briefing and show name the own task while the other one has its number', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];
-    const fa = await addChild(a, 'alpha');
-    const fb = await addChild(b, 'beta');
+    const fa = await addChild(a, 'alpha', 'T002', at);
+    const fb = await addChild(b, 'beta', 'T002', at);
     const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
     writeFileSync(join(lose.root, '.cleo', 'nexus-link.json'), '{"version":1,"links":{}}');
     const cite = (doc: string): void =>
@@ -226,29 +232,32 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     strand(lose);
     stop("INSERT ON tasks_tasks WHEN NEW.id LIKE '%~held'");
     pull(lose);
-    drainWarnings();
-    expect((await showTask('T002', lose.root)).title).not.toBe(title);
-    expect(
-      (drainWarnings() ?? []).filter((w) => w.code === 'W_TASK_HELD').map((w) => w.message),
-    ).toEqual([
-      `This device also made a task T002, "${title}". Sync holds it until it gets a new number; nothing is lost. Run cleo cloud sync.`,
-    ]);
-    // Written while the other task is T002 here: it means that one.
-    setClock(Date.now() + 1);
-    cite('after');
-    // Placed, but the sync was cut off before the new number.
-    stop("UPDATE OF id ON tasks_tasks WHEN OLD.id LIKE '%~held'");
-    push(lose);
-    expect(() => pull(lose)).toThrow('cut off');
-    expect(
-      ((await computeBriefing(lose.root)).warnings ?? []).filter((l) =>
-        l.startsWith('W_SYNC_NUMBERS'),
-      ),
-    ).toEqual([
-      `W_SYNC_NUMBERS: T002 "${title}" from this device is held by sync (another device has its number, it gets a new one); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`,
-    ]);
+    // In the same second the two settle in another order, and this state never shows.
+    if (!same) {
+      drainWarnings();
+      expect((await showTask('T002', lose.root)).title).not.toBe(title);
+      expect(
+        (drainWarnings() ?? []).filter((w) => w.code === 'W_TASK_HELD').map((w) => w.message),
+      ).toEqual([
+        `This device also made a task T002, "${title}". Sync holds it until it gets a new number; nothing is lost. Run cleo cloud sync.`,
+      ]);
+      // Written while the other task is T002 here: it means that one.
+      setClock(Date.now() + 1);
+      cite('after');
+      // Placed, but the sync was cut off before the new number.
+      stop("UPDATE OF id ON tasks_tasks WHEN OLD.id LIKE '%~held'");
+      push(lose);
+      expect(() => pull(lose)).toThrow('cut off');
+      expect(
+        ((await computeBriefing(lose.root)).warnings ?? []).filter((l) =>
+          l.startsWith('W_SYNC_NUMBERS'),
+        ),
+      ).toEqual([
+        `W_SYNC_NUMBERS: T002 "${title}" from this device is held by sync (another device has its number, it gets a new one); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`,
+      ]);
+    }
     stop('');
-    for (let round = 0; round < 4; round++) for (const d of [win, lose]) sync(d);
+    quiet([win, lose]);
     settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
     for (const d of [a, b]) {
       expect(
@@ -259,17 +268,14 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
             WHERE e.edge_type = 'cites' ORDER BY e.from_id`,
         ),
         'an edge names the other task',
-      ).toEqual([
-        { doc: 'doc:after', own: 0 },
-        { doc: 'doc:before', own: 1 },
-      ]);
+      ).toEqual([...(same ? [] : [{ doc: 'doc:after', own: 0 }]), { doc: 'doc:before', own: 1 }]);
     }
   });
 
   it('a re-mint sealed with a criterion moving from no task never empties it', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];
-    const fa = await addChild(a, 'alpha');
-    const fb = await addChild(b, 'beta');
+    const fa = await addChild(a, 'alpha', 'T002', at);
+    const fb = await addChild(b, 'beta', 'T002', at);
     const [win, lose] = fa < fb ? [a, b] : [b, a];
     push(win);
     push(lose);
@@ -299,7 +305,7 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
         throw new Error('cut off');
       }),
     ).toThrow('cut off');
-    for (let round = 0; round < 4; round++) for (const d of [lose, win]) sync(d);
+    quiet([lose, win]);
     settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
   });
 });

@@ -447,7 +447,19 @@ export const OPERATIONS: OperationDef[] = [
         name: 'role',
         type: 'string',
         required: false,
-        description: 'Optional assignee/role lane filter',
+        description: 'Optional task kind filter (stored role, e.g. work or bug)',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Tasks per page (default 20, maximum 500)',
+      },
+      {
+        name: 'cursor',
+        type: 'string',
+        required: false,
+        description: 'Use pageInfo.nextCursor with the same root and role',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -5311,6 +5323,14 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'context parameter',
       },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
+      },
     ] satisfies ParamDef[],
   },
   {
@@ -5336,6 +5356,14 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: true,
         description: 'source parameter',
+      },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
       },
     ] satisfies ParamDef[],
   },
@@ -9429,6 +9457,12 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string' as const,
         required: false,
         description: 'Optional owner scope',
+      },
+      {
+        name: 'project',
+        type: 'string' as const,
+        required: false,
+        description: 'Registered local project name or ID for read-only CLI search',
       },
       { name: 'limit', type: 'number' as const, required: false, description: 'Maximum matches' },
       {
