@@ -107,7 +107,8 @@ Columns: OC = OpenCode, Or = Orca, OCG = OpenCode-Goal, T3 = T3 Code, Pi = Pi (f
 5. `caamp/src/core/instructions/injector.ts:1114`, `caamp/src/core/registry/types.ts:165`. Only Claude Code and OpenCode have a project-level definition format. P hosts have a folder path only.
 6. `caamp/src/core/skills/installer.ts:543`, with `pathSkills` and `pathProjectSkills` in the registry.
 7. `caamp/src/core/mcp/installer.ts:108`. Orca gets servers from its plugin manifest instead (`adapters/orca-plugin/orca-plugin.json`). Pi declares none.
-8. `adapters/src/providers/shared/heavy-command-hook-delivery.ts:77`, `cleo/src/cli/hook-entry.ts:99`. Codex needs a user-global file that init and upgrade never write. Kimi needs a manual entry in its global config.9. `cleo/src/cli/stop-dispatch-entry.ts:51`. T15415 adds Kimi. The OCG cell is the goal tick the dispatcher runs.
+8. `adapters/src/providers/shared/heavy-command-hook-delivery.ts:77`, `cleo/src/cli/hook-entry.ts:99`. Codex needs a user-global file that init and upgrade never write. Kimi needs a manual entry in its global config.
+9. `cleo/src/cli/stop-dispatch-entry.ts:51`. T15415 adds Kimi. The OCG cell is the goal tick the dispatcher runs.
 10. `cleo/src/cli/ask-enforce-entry.ts:44`. OpenCode and Kimi have an answer format but no installed hook. The generated OpenCode plugin (`heavy-command-hook-install.ts:1414` onward) handles tool events only, not `session.idle`.
 11. `cleo/src/cli/stop-dispatch-entry.ts:61`, `cleo/src/cli/subagent-start-entry.ts:21`.
 12. Install: `adapters/src/project-hook-delivery.ts`. Run: `cleo/src/cli/project-hook-entry.ts`, the `cleo hook run` entry an installed hook calls, and the `cleo hook check` entry (`cleo/src/cli/commands/hook.ts:136` and `:157`). Translation: `adapters/src/project-hook-native.ts:41`. Types: `contracts/src/project-hook-delivery.ts`.

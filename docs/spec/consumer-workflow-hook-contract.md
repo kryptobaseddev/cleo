@@ -173,7 +173,6 @@ Live branch protection on `main` requires only the `CI` check, with `strict=fals
 | Release workflow templates and renderer | `@cleocode/core` | Template changes ship through a changeset; rendered drift is detectable with `cleo upgrade workflows --check`. `release-prepare`/`release-publish` are public contracts bound to a release verb; `release-fanout`/`release-rollback` are shipped but their job layout is not a stable compatibility promise. |
 | Release CLI verbs (`plan`, `open`, `reconcile`, `rollback`) and `upgrade workflows` | `@cleocode/cleo` (dispatch) over `@cleocode/core` (engine) | Public command contract. No LLM call may block success on any release surface. |
 | Project git hooks (`commit-msg`, `pre-push`) | `@cleocode/core` | Installed only through `installCleoHooks`; user hooks without the CLEO sentinel are never overwritten without `force`. |
-| Provider PreCompact hooks | `@cleocode/adapters` | Best-effort and idempotent; a failure does not fail `cleo init`. |
 | cleocode `.github/workflows/*.yml` and root `simple-git-hooks` | cleocode maintainers | Dogfood-only. No consumer support or compatibility promise. |
 
 ## Evidence sources
