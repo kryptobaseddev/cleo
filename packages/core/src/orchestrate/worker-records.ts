@@ -32,6 +32,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { AgentSuiteOwnership, TaskClaim, TaskStatus, WorkerReport } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -45,7 +46,7 @@ import {
   orcaWorkerReportSchema,
   orcaWorkerSettlementSchema,
 } from '@cleocode/contracts/orca-execution.js';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { generateAgentId } from '../agents/registry.js';
 import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
@@ -458,6 +459,14 @@ export async function recordWorker(
       throw new Error('Orca retry reservation lost; no new launch is authorized.', { cause: err });
     }
   }
+  if (cwd !== undefined)
+    await pruneWorkerRecords(cwd).catch((err) => {
+      // Old records may wait for the next start; this one must not fail for them.
+      getLogger('engine:orchestrate').warn(
+        { err: String(err) },
+        'closed worker records not pruned',
+      );
+    });
   return toWorkerRecord(row, metadata);
 }
 
@@ -1770,6 +1779,96 @@ export async function markWorkerExited(
   const closed = await closeWorker(record, status, cwd, true);
   if (closed) await settleWorkerNotice(closed, cwd);
   return closed ? { record: closed, emitted: true } : { record, emitted: false };
+}
+
+/** How many closed worker records a project keeps, and for how long (T14400). */
+export const WORKER_RECORD_LIMITS = {
+  /** Older closed records go. */
+  maxAgeDays: 30,
+  /** Of the younger ones, only the newest this many stay, once they are a day old. */
+  keep: 500,
+  /** Most records one call removes. */
+  batch: 200,
+} as const;
+
+/**
+ * Whether a closed record still holds something nobody else has, whatever its age.
+ *
+ * @param taskClosed - Whether its task is done, cancelled or gone.
+ */
+function isWorkerRecordNeeded(record: WorkerRecord, taskClosed: boolean): boolean {
+  if (record.stoppedAt === null) return true;
+  // Unread mail, or a mailbox whose mail was never counted.
+  if (record.mailbox && record.mailboxEnd?.unread !== 0) return true;
+  // An open task may still retry an Orca worker from its record.
+  if (record.execution && !taskClosed) return true;
+  if (record.reportDelivery && record.reportDelivery.state !== 'delivered') return true;
+  // Its digest proves that the report file in the checkout is stored, so the checkout may go.
+  return Boolean(record.report) && existsSync(record.worktree);
+}
+
+/**
+ * Remove closed worker records nobody needs any more (T14400): those past the age limit, and those
+ * beyond the count limit whose result has reached the lead. Bounded, so a large backlog goes over
+ * several calls. Every new worker record runs it.
+ *
+ * @param cwd - Project root.
+ * @param limits - Overrides of {@link WORKER_RECORD_LIMITS}.
+ * @returns The ids of the removed records.
+ * @example
+ * ```ts
+ * const removed = await pruneWorkerRecords(projectRoot);
+ * ```
+ * @task T14400
+ */
+export async function pruneWorkerRecords(
+  cwd: string,
+  limits: { maxAgeDays?: number; keep?: number; batch?: number } = {},
+): Promise<string[]> {
+  const { maxAgeDays, keep, batch } = { ...WORKER_RECORD_LIMITS, ...limits };
+  const day = 24 * 60 * 60 * 1000;
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx) => {
+      const closed = tx
+        .select({ row: tasksAgentInstances, status: tasksTasks.status })
+        .from(tasksAgentInstances)
+        .leftJoin(tasksTasks, eq(tasksTasks.id, tasksAgentInstances.taskId))
+        .where(
+          and(
+            eq(tasksAgentInstances.agentType, 'executor'),
+            isNotNull(tasksAgentInstances.stoppedAt),
+          ),
+        )
+        .orderBy(desc(tasksAgentInstances.stoppedAt))
+        .all();
+      const removable: string[] = [];
+      let kept = 0;
+      for (const { row, status } of closed) {
+        let record: WorkerRecord;
+        try {
+          const meta = parseWorkerMetadata(row);
+          if (!meta) continue;
+          record = toWorkerRecord(row, meta);
+        } catch {
+          // An unreadable record is evidence for a repair, never garbage.
+          continue;
+        }
+        const age = Date.now() - Date.parse(row.stoppedAt ?? '');
+        const arrived = record.result && record.leadNotice?.state !== 'unconfirmed';
+        const old = age > maxAgeDays * day || (kept >= keep && age > day && arrived);
+        const taskClosed = status === null || ['done', 'cancelled', 'archived'].includes(status);
+        if (old && !isWorkerRecordNeeded(record, taskClosed)) removable.push(row.id);
+        else kept += 1;
+      }
+      // Oldest first, so a backlog shrinks from its end.
+      const removed = removable.slice(-batch);
+      if (removed.length > 0)
+        tx.delete(tasksAgentInstances).where(inArray(tasksAgentInstances.id, removed)).run();
+      return removed;
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /**
