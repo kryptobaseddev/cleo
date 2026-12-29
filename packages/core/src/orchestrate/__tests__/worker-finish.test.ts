@@ -157,6 +157,30 @@ describe('endTaskWorker (T14805)', () => {
     expect(exited).toEqual(['i1']);
   });
 
+  it('leaves a worker that closes its own task alone when ps fails, with no time limit (T16366)', async () => {
+    const putOffEnd = vi.fn(async () => undefined);
+    const { deps, signals, exited } = fakes({
+      runningWorkers: async () => [
+        {
+          recordId: 'r1',
+          instanceId: 'i1',
+          pid: 4001,
+          pgid: 4001,
+          startedAt: STARTED,
+          sessionId: 'ses_worker',
+        },
+      ],
+      callerSession: () => 'ses_worker',
+      processStartMs: () => 'unknown',
+      putOffEnd,
+    });
+    const res = await endTaskWorker('T1', '/proj', deps);
+    expect(res).toMatchObject({ leftRunning: [4001], putOff: [] });
+    expect(putOffEnd).not.toHaveBeenCalled();
+    expect(signals).toEqual([]);
+    expect(exited).toEqual([]);
+  });
+
   it('signals nothing when ps cannot say whether the process is the caller (T16366)', async () => {
     const { deps, signals, exited } = fakes({ isCallerOrAncestor: () => 'unknown' });
     const res = await endTaskWorker('T1', '/proj', deps);
@@ -442,10 +466,12 @@ describe('a group whose leader exited (T14805, T16366)', () => {
     isCallerOrAncestor: () => false,
     otherTaskProcesses: () => new Set<number>(),
     callerPgid: () => 100,
+    groupMembers: () => [{ pid: 7002, startedMs: STARTED_MS + 5000 }],
+    now: () => STARTED_MS + 60_000,
     leaseProcesses: () => [{ pid: 7001, pgid: 7001, procStartedAtMs: STARTED_MS }],
   } satisfies Partial<EndWorkerDeps>;
 
-  it('reports the group but never signals it: no start time proves whose it is', async () => {
+  it('still signals the group while it has live members', async () => {
     const signals: Array<[number, string]> = [];
     const res = await endTaskWorker('T1', '/proj', {
       ...base,
@@ -455,12 +481,64 @@ describe('a group whose leader exited (T14805, T16366)', () => {
         return true;
       },
     });
-    expect(signals).toEqual([]);
-    expect(res.signalled).toEqual([]);
+    expect(signals).toEqual([[-7001, 'SIGTERM']]);
+    expect(res.signalled).toEqual([7001]);
+    expect(res.leftRunning).toEqual([]);
+  });
+
+  const ended = { pid: 7001, pgid: 7001, startedAt: STARTED, instanceId: 'i1' };
+  const at = (seconds: number) => ({ pid: 7002, startedMs: STARTED_MS + seconds * 1000 });
+
+  it('ends what a stopped worker left behind, and does not close its record again', async () => {
+    const signal = vi.fn(() => true);
+    const res = await endTaskWorker('T1', '/proj', {
+      ...base,
+      runningWorkers: async () => [
+        { ...ended, stoppedAt: new Date(STARTED_MS + 10_000).toISOString() },
+      ],
+      leaseProcesses: () => [],
+      groupAlive: () => true,
+      signal,
+    });
+    expect(signal).toHaveBeenCalledExactlyOnceWith(-7001, 'SIGTERM');
+    expect(res.workersEnded).toEqual([]);
+  });
+
+  it.each([
+    ['the number was used again after the worker ended', [at(5), at(30)]],
+    ['a member is older than the worker', [at(5), at(-3600)]],
+    ['a member has no start time', [at(5), { pid: 7003, startedMs: null }]],
+  ])('signals nothing and reports the group when %s', async (_why, members) => {
+    const signal = vi.fn(() => true);
+    const res = await endTaskWorker('T1', '/proj', {
+      ...base,
+      runningWorkers: async () => [
+        { ...ended, stoppedAt: new Date(STARTED_MS + 10_000).toISOString() },
+      ],
+      groupAlive: () => true,
+      groupMembers: () => members,
+      signal,
+    });
+    expect(signal).not.toHaveBeenCalled();
     expect(res.leftRunning).toEqual([7001]);
   });
 
-  it('reports nothing once the group is empty', async () => {
+  it('signals nothing and keeps the lease when ps cannot list the group', async () => {
+    const signal = vi.fn(() => true);
+    const releaseLeases = vi.fn(() => 1);
+    const res = await endTaskWorker('T1', '/proj', {
+      ...base,
+      groupAlive: () => true,
+      groupMembers: () => 'unknown',
+      signal,
+      releaseLeases,
+    });
+    expect(signal).not.toHaveBeenCalled();
+    expect(releaseLeases).not.toHaveBeenCalled();
+    expect(res.putOff).toEqual([{ target: 7001, reason: 'unknown' }]);
+  });
+
+  it('signals nothing once the group is empty', async () => {
     const signals: Array<[number, string]> = [];
     const res = await endTaskWorker('T1', '/proj', {
       ...base,
@@ -494,11 +572,20 @@ describe('a group whose leader exited (T14805, T16366)', () => {
         return true;
       },
     });
+    await endTaskWorker('T1', '/proj', {
+      ...base,
+      groupAlive: () => true,
+      otherTaskProcesses: () => new Set([7002]), // a leased member
+      signal: (t, s) => {
+        signals.push([t, s]);
+        return true;
+      },
+    });
     expect(signals).toEqual([]);
   });
 
   it.skipIf(process.platform === 'win32')(
-    'leaves the surviving child of a real worker whose leader already exited',
+    'ends the surviving child of a real worker whose leader already exited',
     async () => {
       const home = mkdtempSync(join(tmpdir(), 'cleo-home-'));
       const proj = mkdtempSync(join(tmpdir(), 'lane-proj-'));
@@ -556,9 +643,10 @@ describe('a group whose leader exited (T14805, T16366)', () => {
           runningWorkers: async () => [],
           markExited: async () => undefined,
         });
-        expect(res.signalled).toEqual([]);
-        expect(res.leftRunning).toEqual([leader.pid]);
-        expect(alive(childPid)).toBe(true);
+        expect(res.signalled).toEqual([leader.pid]);
+        for (let i = 0; i < 100 && alive(childPid); i++)
+          await new Promise((r) => setTimeout(r, 50));
+        expect(alive(childPid)).toBe(false);
       } finally {
         try {
           if (Number.isInteger(childPid) && childPid > 1) process.kill(childPid, 'SIGKILL');
