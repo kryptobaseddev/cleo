@@ -37,7 +37,7 @@
         "mode": {
           "type": "string",
           "enum": ["enforce", "observe", "off"],
-          "description": "enforce (default) stores the text and refuses the clear files, observe stores and lets them through, off looks at nothing. CLEO_SIDE_FILES overrides it."
+          "description": "enforce (default) stores the text and refuses the clear files, observe stores and lets them through, off stores and refuses nothing. CLEO_SIDE_FILES overrides it."
         }
       }
     },
