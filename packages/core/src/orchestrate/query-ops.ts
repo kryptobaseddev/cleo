@@ -15,6 +15,7 @@ import type {
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  OrchestrateSessionWorker,
   Task,
   TaskStatus,
 } from '@cleocode/contracts';
@@ -182,9 +183,10 @@ export async function loadTasks(projectRoot?: string): Promise<Task[]> {
  * @returns The worker records, and every dead lead record the reap found,
  *   removed or kept (T14513), so a cleanup is never silent.
  */
-async function loadWorkerRecords(
-  root: string,
-): Promise<{ workers: WorkerRecord[]; reapedLeads: ReapedLead[] }> {
+async function loadWorkerRecords(root: string): Promise<{
+  workers: Array<WorkerRecord | OrchestrateSessionWorker>;
+  reapedLeads: ReapedLead[];
+}> {
   let reapedLeads: ReapedLead[] = [];
   try {
     await reconcileWorkerExits(root);
@@ -198,10 +200,26 @@ async function loadWorkerRecords(
         return [];
       });
     }
-    return { workers: await listWorkerRecords(root), reapedLeads };
+    const records = await listWorkerRecords(root);
+    return { workers: [...records, ...(await loadSessionWorkers(root, records))], reapedLeads };
   } catch (err) {
     getLogger('engine:orchestrate').warn({ err: String(err) }, 'worker records unavailable');
     return { workers: [], reapedLeads };
+  }
+}
+
+/** Live workers without a record (T15823); none, with a warning, when they cannot be read. */
+async function loadSessionWorkers(
+  root: string,
+  records: readonly WorkerRecord[],
+): Promise<OrchestrateSessionWorker[]> {
+  try {
+    const { listSessionWorkers } = await import('./session-workers.js');
+    const recorded = records.flatMap((r) => (r.sessionId ? [r.sessionId] : []));
+    return await listSessionWorkers(root, new Set(recorded));
+  } catch (err) {
+    getLogger('engine:orchestrate').warn({ err: String(err) }, 'session workers unavailable');
+    return [];
   }
 }
 
@@ -216,7 +234,8 @@ function reapReport(reapedLeads: ReapedLead[]): { reapedLeads?: ReapedLead[] } {
  * @param epicId - Optional epic id to scope status to a single epic.
  * @param projectRoot - Optional project root path.
  * @returns Engine result with status data, plus `workers`: the durable worker
- *   records (T14359), after emitting SubagentStop for any that have exited, and
+ *   records (T14359), after emitting SubagentStop for any that have exited, then the live
+ *   workers known only by their session (T15823), and
  *   `reapedLeads` when a dead lead record was found, removed or kept (T14513).
  * @task T4478
  */

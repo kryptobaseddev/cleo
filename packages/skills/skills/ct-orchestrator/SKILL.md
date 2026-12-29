@@ -374,7 +374,9 @@ gemini a shell around the CLI runs it, with `--status failed` when the CLI fails
 `partial`, never `complete`. For a worker that crashed first, `cleo orchestrate
 status` probes each open record's pid. A worker with neither a hook nor a pid gets
 `SubagentStop` at spawn. It fires exactly once whichever path closes the record, and
-`cleo orchestrate status` lists the records under `workers`. Without `--instance`,
+`cleo orchestrate status` lists the records under `workers`, followed by live workers that
+have no record, such as one a harness started (T15823): `source: session`, with the task of
+their worktree's branch, session and parent session. Without `--instance`,
 `worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
 names another caller's session closes nothing.
 

@@ -119,6 +119,35 @@ export interface OrchestrateOverallStatus {
 /** Result of `orchestrate.status` — union of epic-scoped and overall. @task T963 */
 export type OrchestrateStatusResult = OrchestrateEpicStatus | OrchestrateOverallStatus;
 
+/**
+ * A worker that `orchestrate.status` lists from its live session because no worker
+ * record exists: a harness started it, or a spawn that keeps no record.
+ *
+ * @task T15823
+ */
+export interface OrchestrateSessionWorker {
+  /** Always `session`; a stored worker record has a `recordId` instead. */
+  readonly source: 'session';
+  /** Who started it: `cleo` for a CLEO spawn, else `harness`. */
+  readonly startedBy: 'cleo' | 'harness';
+  /** Task its worktree belongs to. The session's own focus is not changed. */
+  readonly taskId: string;
+  /** Live CLEO session of the worker. */
+  readonly sessionId: string;
+  /** Session that started it, or `null` when unknown. */
+  readonly parentSessionId: string | null;
+  /** Agent name of the session, or `null` when it has none. */
+  readonly agentId: string | null;
+  /** Provider of the session, or `null` when it is not recorded. */
+  readonly provider: string | null;
+  /** Linked worktree the session is bound to. */
+  readonly worktree: string;
+  /** ISO time the session started. */
+  readonly startedAt: string;
+  /** Always `null`: only live sessions are listed. */
+  readonly stoppedAt: null;
+}
+
 // orchestrate.next
 /** Parameters for `orchestrate.next`. @task T963 */
 export interface OrchestrateNextParams {
