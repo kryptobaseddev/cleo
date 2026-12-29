@@ -54,6 +54,20 @@ describe('capEnvelopeData (T15046)', () => {
     expect(data.nextTasks).toHaveLength(2000);
   });
 
+  it.each([
+    ['one large value', { nextTasks: ['x'.repeat(40_000)] }],
+    ['many tiny ones', Object.fromEntries(Array.from({ length: 1500 }, (_, i) => [`z${i}`, i]))],
+  ])('T16411: keeps the session notes of a briefing whole beside %s', (_, filler) => {
+    const sessionNotes = { authority: 'historical', writtenBy: 'agent', notes: ['n'.repeat(190)] };
+    const result = capEnvelopeData(
+      { lastSession: null, sessionNotes, ...filler },
+      { fullView: FULL_VIEW },
+    );
+    expect(result.capped).toBe(true);
+    expect(result.bytes).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
+    expect(result.data).toMatchObject({ sessionNotes });
+  });
+
   it('cuts unprotected fields before protected ones', () => {
     const data = {
       id: 'x',

@@ -687,10 +687,9 @@ describe('installer wiring', () => {
     expect(existsSync(join(home, 'AGENTS.md'))).toBe(false);
   });
 
-  it("T13257: Cursor at $HOME skips its hooks (~/.cursor/hooks.json is Cursor's user-global hooks) and rule files", async () => {
+  it("T13257: Cursor at $HOME writes no hooks (~/.cursor/hooks.json is Cursor's user-global hooks) and skips its rule files", async () => {
     const home = process.env.HOME as string;
     const r = await new CursorInstallProvider().install({ projectDir: home });
-    expect(r.details?.hookTemplates).toBe('skipped');
     expect(r.details?.instructionFiles).toBe('skipped');
     expect(existsSync(join(home, '.cursor', 'hooks.json'))).toBe(false);
     expect(existsSync(join(home, '.cursor', 'hooks'))).toBe(false);

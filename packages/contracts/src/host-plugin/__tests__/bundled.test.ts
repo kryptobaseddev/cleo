@@ -37,10 +37,12 @@ describe('bundled host manifests', () => {
 
     const opencode = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'opencode');
     expect(opencode?.capabilities.hooks.features).not.toContain('prompt-submit');
+    expect(opencode?.capabilities.hooks.features).not.toContain('pre-compact');
     expect(opencode?.capabilities.spawn.features).not.toContain('mcp-profile');
     expect(opencode?.capabilities.spawn.features).not.toContain('model-choice');
 
     const claude = BUNDLED_HOST_MANIFESTS.find((manifest) => manifest.hostId === 'claude-code');
+    expect(claude?.capabilities.hooks.features).not.toContain('pre-compact');
     expect(claude?.capabilities.spawn.features).toContain('lead-tool-strip');
     expect(claude?.capabilities.spawn.features).not.toContain('model-choice');
 

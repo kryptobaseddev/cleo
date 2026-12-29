@@ -2420,10 +2420,7 @@ function makeMemorySubcommand(opts: {
 /**
  * cleo memory precompact-flush — T1004.
  *
- * Thin wrapper around `precompactFlush()` that unblocks the bash-shim
- * `precompact-safestop.sh` hook path. This is the CRITICAL runtime bug
- * fix called out in T1013: without this command, the shim's
- * `cleo memory precompact-flush` invocation resolves to E_NO_HANDLER.
+ * Thin wrapper around `precompactFlush()`.
  */
 const precompactFlushCommand = makeMemorySubcommand({
   name: 'precompact-flush',

@@ -14,11 +14,11 @@ Capabilities below are the flags each adapter class declares in its `adapter.ts`
 
 | Provider | Install writes | Hooks | Spawn |
 |----------|----------------|-------|-------|
-| **claude-code** | `CLAUDE.md` references; PreCompact shim and heavy-command `PreToolUse` hook in the project's `.claude/` | Yes; also context monitor, statusline, provider paths, TodoWrite task sync | Starts the `claude` CLI as a child process. Lead spawns are supported (`leadToolStrip: 'enforced'`) |
-| **opencode** | `AGENTS.md` references; PreCompact shim + `.opencode/plugins/cleo-precompact.js`; heavy-command plugin `.opencode/plugins/cleo-heavy-command.js` | Yes | Starts the `opencode` CLI as a child process |
-| **cursor** | `AGENTS.md`, `.cursor/rules/cleo.mdc` and legacy `.cursorrules`; PreCompact shim wired into `.cursor/hooks.json` | Declared `true` in `adapter.ts`, `false` in `manifest.json` | None: `spawn()` throws |
+| **claude-code** | `CLAUDE.md` references; heavy-command `PreToolUse` hook in the project's `.claude/` | Yes; also context monitor, statusline, provider paths, TodoWrite task sync | Starts the `claude` CLI as a child process. Lead spawns are supported (`leadToolStrip: 'enforced'`) |
+| **opencode** | `AGENTS.md` references; heavy-command plugin `.opencode/plugins/cleo-heavy-command.js` | Yes | Starts the `opencode` CLI as a child process |
+| **cursor** | `AGENTS.md`, `.cursor/rules/cleo.mdc` and legacy `.cursorrules` | Declared `true` in `adapter.ts`, `false` in `manifest.json` | None: `spawn()` throws |
 | **codex** | `AGENTS.md` references; heavy-command `PreToolUse` hook in `.codex/hooks.json` | Yes (`SessionStart`, `UserPromptSubmit`, `Stop`) | Declared unsupported (see note) |
-| **gemini-cli** | `GEMINI.md` references. A PreCompact shim ships, but the install path does not wire it yet | Yes | Declared unsupported (see note) |
+| **gemini-cli** | `GEMINI.md` references | Yes | Declared unsupported (see note) |
 | **kimi** | `AGENTS.md` references | No | Declared unsupported (see note) |
 | **claude-sdk** | Nothing (no-op install) | No | Programmatic Claude run through the Vercel AI SDK; lead spawns supported (`leadToolStrip: 'enforced'`). The claude-code adapter switches to it when `provider.claude.mode` is `sdk` |
 | **openai-sdk** | `AGENTS.md` references and a `.openai/` stub | No | Programmatic run through the Vercel AI SDK; needs `OPENAI_API_KEY` |
@@ -40,7 +40,7 @@ pnpm add @cleocode/adapters
 
 | Subpath | Contents |
 |---------|----------|
-| `@cleocode/adapters` | Adapter classes and providers for claude-code, claude-sdk, codex, cursor, gemini-cli, kimi and opencode; `createClaudeCodeAdapter`, `createCodexAdapter`, `createCursorAdapter`, `createGeminiCliAdapter`, `createKimiAdapter`, `createOpenCodeAdapter`, `createClaudeSDKAdapter`; the CANT/NEXUS prompt-context builders; the PreCompact template installer; the heavy-command hook delivery API; `discoverProviders`, `getProviderManifests` |
+| `@cleocode/adapters` | Adapter classes and providers for claude-code, claude-sdk, codex, cursor, gemini-cli, kimi and opencode; `createClaudeCodeAdapter`, `createCodexAdapter`, `createCursorAdapter`, `createGeminiCliAdapter`, `createKimiAdapter`, `createOpenCodeAdapter`, `createClaudeSDKAdapter`; the CANT/NEXUS prompt-context builders; the heavy-command hook delivery API; `discoverProviders`, `getProviderManifests` |
 | `@cleocode/adapters/manifests` | `getProviderManifests()` without loading provider code |
 | `@cleocode/adapters/heavy-command-hook` | Project-level heavy-command hook delivery (T13124) |
 | `@cleocode/adapters/project-hook-delivery`, `/project-hook-native` | Project-local delivery of shared checks and the provider payload adapters for them (T13344) |

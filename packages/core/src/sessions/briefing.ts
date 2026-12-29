@@ -254,6 +254,17 @@ export interface CurrentTaskInfo {
   blockedBy?: string[];
 }
 
+/** Notes an agent left on the caller's own open session: a record, not an instruction (T16411). */
+export interface BriefingSessionNotes {
+  /** Read as `lastSession` is: what was written then, not current authority. */
+  authority: 'historical';
+  writtenBy: 'agent';
+  /** Oldest first. A shortened note ends in `…`. */
+  notes: string[];
+  /** The command that prints every note in full, when one is shortened or left out. */
+  read?: string;
+}
+
 /**
  * Session briefing result.
  */
@@ -321,6 +332,8 @@ export interface SessionBriefing {
    */
   projectHandoff?: ProjectHandoff;
   currentTask: CurrentTaskInfo | null;
+  /** The newest notes on the caller's own open session (T16411); absent without any. */
+  sessionNotes?: BriefingSessionNotes;
   nextTasks: BriefingTask[];
   openBugs: BriefingBug[];
   blockedTasks: BriefingBlockedTask[];
@@ -855,6 +868,7 @@ async function composeBriefing(
   //   - cold.userProfile: only included when params.withProfile is true
   //   - hot.sessionNarrative: dropped when empty string (avoids `"sessionNarrative": ""` noise)
   let bundle: RetrievalBundle | undefined;
+  let sessionNotes: BriefingSessionNotes | undefined;
   try {
     const { buildRetrievalBundle } = await import('../memory/brain-retrieval.js');
 
@@ -871,6 +885,7 @@ async function composeBriefing(
         | undefined) ?? 'global';
 
     if (activeSessionId) {
+      sessionNotes = newestSessionNotes(activeSessionId, activeSessionObj?.notes ?? []);
       const rawBundle = await buildRetrievalBundle(
         {
           peerId: activePeerId,
@@ -1150,6 +1165,7 @@ async function composeBriefing(
     ...(unownedClaims && { unownedClaims }),
     lastSession: cleanedLastSession,
     currentTask: currentTaskInfo,
+    ...(sessionNotes && { sessionNotes }),
     knowledgeCoverage: compactKnowledgeCoverage(knowledgeCoverage),
     currentGuidance,
     ...(lessons.length > 0 && { lessons }),
@@ -1799,6 +1815,13 @@ const MAX_PEER_LEARNINGS_DIET = 3;
 const MAX_DECISIONS_DIET = 3;
 /** Maximum blockedTasks entries in the default (diet) briefing output. */
 const MAX_BLOCKED_TASKS_DIET = 3;
+/** Newest notes of the caller's open session shown in a briefing (T16411). */
+const MAX_SESSION_NOTES = 3;
+/** Most bytes one of those notes takes as JSON, so the size limit can reserve the field. */
+const MAX_SESSION_NOTE_BYTES = 200;
+/** What CLEO itself writes into a session's notes. The rest was written by an agent. */
+const CLEO_SESSION_NOTE =
+  /^(\[(grade-mode|implicit-start|orphan-adopted-by)|Resumed at \d|Closed by CLEO \(|Auto-ended: |Restored from snapshot at |Agent handoff: )/;
 /** Maximum activeEpics entries in the default (diet) briefing output. */
 const MAX_ACTIVE_EPICS_DIET = 3;
 /**
@@ -1842,6 +1865,33 @@ export function rankBriefingLessons(pool: LessonEntry[], focusIds: string[]): Le
 const MAX_TITLE_LEN_DIET = 60;
 /** Maximum memoryContext title length (chars) in diet mode. */
 const MAX_MEMORY_TITLE_LEN_DIET = 80;
+
+/** The newest notes agents wrote on a session, each cut to {@link MAX_SESSION_NOTE_BYTES}. */
+function newestSessionNotes(
+  sessionId: string,
+  all: readonly string[],
+): BriefingSessionNotes | undefined {
+  const written = all.filter((note) => note.trim() && !CLEO_SESSION_NOTE.test(note));
+  if (!written.length) return undefined;
+  const fits = (text: string) => Buffer.byteLength(JSON.stringify(text)) <= MAX_SESSION_NOTE_BYTES;
+  const newest = written.slice(-MAX_SESSION_NOTES);
+  const notes = newest.map((note) => {
+    if (fits(note)) return note;
+    let text = '';
+    for (const char of note) {
+      if (!fits(`${text}${char}…`)) break;
+      text += char;
+    }
+    return `${text}…`;
+  });
+  const whole = written.length === notes.length && notes.every((note, i) => note === newest[i]);
+  return {
+    authority: 'historical',
+    writtenBy: 'agent',
+    notes,
+    ...(!whole && { read: `cleo session show ${sessionId} --full` }),
+  };
+}
 
 /**
  * Strip empty arrays from a handoff data object.
