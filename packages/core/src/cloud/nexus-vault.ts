@@ -3329,6 +3329,25 @@ const syncStreamResult = (
   ...fields,
 });
 
+/**
+ * What a stream that synced still leaves to do here (T16336): `synced` says the
+ * transfer reached the head, not that every received change is in the store.
+ *
+ * @param streams - The stream results of one sync.
+ * @returns One warning per stream with held changes or open conflicts.
+ */
+export function unsettledWarnings(streams: readonly CloudSyncStreamResult[]): CloudWarning[] {
+  return streams.flatMap((st) => {
+    const open = st.openConflicts ?? 0;
+    if (st.status !== 'synced' || (st.held === 0 && open === 0)) return [];
+    const scope = st.scope === 'global' ? ' --scope global' : '';
+    return {
+      code: 'W_NEXUS_SYNC_UNSETTLED',
+      message: `${st.streamId ?? st.scope} is not settled: ${st.held} received transaction(s) not applied, ${open} open conflict(s) in this store; see \`cleo cloud status\` and \`cleo cloud conflicts${scope}\``,
+    };
+  });
+}
+
 /** Codes meaning this machine has no store on the stream of a scope. */
 const NOT_ATTACHED_CODES: ReadonlySet<string> = new Set([
   'E_NEXUS_VAULT_NOT_LINKED',
@@ -3489,6 +3508,7 @@ async function syncOneStream(
       (apply?.refusedSchema ?? 0) +
       (apply?.deferred ?? 0),
     conflicts: apply?.conflict ?? 0,
+    openConflicts: await openConflictsOf(session.t),
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
     ...(apply?.numbers ? { numbers: apply.numbers } : {}),
@@ -3503,6 +3523,18 @@ async function syncOneStream(
       .catch(() => undefined);
   }
   return result;
+}
+
+/** Open conflicts of the target's stream in this store. */
+async function openConflictsOf(t: VaultTarget): Promise<number> {
+  const { openDualScopeDbAtPath, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
+  const { conflictCounts } = await import('../store/sync/conflicts.js');
+  const db = getDualScopeNativeDb(
+    t.scope === 'global'
+      ? await openDualScopeDbAtPath('global', t.dbPath)
+      : await openDualScopeDbAtPath('project', t.dbPath),
+  );
+  return hasTable(db, '_sync_conflict') ? conflictCounts(db, t.streamId).open : 0;
 }
 
 async function cloudSyncImpl(
@@ -3522,7 +3554,11 @@ async function cloudSyncImpl(
       syncDisabledRemedy(),
     );
   }
-  return { apiUrl: conn.apiUrl, streams, warnings: [...conn.warnings] };
+  return {
+    apiUrl: conn.apiUrl,
+    streams,
+    warnings: [...conn.warnings, ...unsettledWarnings(streams)],
+  };
 }
 
 /** The keyed hash of an empty table (a table the parent lists that this store no longer has). */

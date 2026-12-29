@@ -170,6 +170,7 @@ import {
   restoreNexusVault,
   serverRetirementsFor,
   syncDisabledRemedy,
+  unsettledWarnings,
   verifyNexusVault,
 } from '../nexus-vault.js';
 import {
@@ -6586,6 +6587,32 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('C-1: a synced stream with held changes or open conflicts carries a warning, also when an earlier sync left them (T16336)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const unsettled = (r: { warnings: { code: string; message: string }[] }) =>
+      r.warnings.filter((w) => w.code === 'W_NEXUS_SYNC_UNSETTLED').map((w) => w.message);
+    const clean = await sync();
+    expect(clean.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    expect(unsettled(clean)).toEqual([]);
+    await on(m, async () => {
+      (await storeOf(dbPath))
+        .prepare(
+          `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, resolution, op_hlc, origin, created_at)
+             VALUES (?, 1, 0, 0, 'divergent', 'tasks_tasks', 'uid-C1', '["title"]', 'local', 'h', 'r', '2026-12-28T00:00:00.000Z')`,
+        )
+        .run(STREAM);
+    });
+    const left = await sync();
+    expect(left.streams[0]).toMatchObject({ status: 'synced', conflicts: 0, openConflicts: 1 });
+    expect(unsettled(left)).toEqual([expect.stringContaining('1 open conflict(s)')]);
+    const stream = { ...left.streams[0]!, held: 2, openConflicts: 0 };
+    expect(unsettledWarnings([stream])[0]?.message).toContain('2 received transaction(s)');
+    expect(unsettledWarnings([{ ...stream, status: 'refused' }])).toEqual([]);
   });
 
   it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {
