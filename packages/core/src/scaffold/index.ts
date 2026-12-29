@@ -38,7 +38,7 @@ export {
 // ensure-skills.ts
 export { ensureProjectContext } from './ensure-skills.js';
 // ensure-templates.ts
-export { ensureGlobalIdentity, ensureGlobalTemplates } from './ensure-templates.js';
+export { ensureGlobalTemplates } from './ensure-templates.js';
 // global-scaffold.ts
 export {
   ensureCleoOsHub,
@@ -83,6 +83,5 @@ export {
 // telemetry.ts
 export {
   checkGlobalHome,
-  checkGlobalIdentity,
   checkGlobalTemplates,
 } from './telemetry.js';

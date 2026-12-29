@@ -169,9 +169,7 @@ async function registeredProjectPaths(globalDbPath: string): Promise<string[]> {
  */
 export async function defaultStewardChecks(): Promise<StewardCheck[]> {
   const { checkGlobalSchemas, ensureGlobalSchemas } = await import('../schema-management.js');
-  const { checkGlobalIdentity, checkGlobalTemplates, ensureGlobalTemplates } = await import(
-    '../scaffold.js'
-  );
+  const { checkGlobalTemplates, ensureGlobalTemplates } = await import('../scaffold.js');
   const { checkGlobalInstructionDelivery } = await import('../injection.js');
   const { getCleoSchemasDir, resolveCleoDir } = await import('../paths.js');
   const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
@@ -222,14 +220,6 @@ export async function defaultStewardChecks(): Promise<StewardCheck[]> {
       },
       apply: async () => {
         await ensureGlobalTemplates();
-      },
-    },
-    {
-      id: 'global_identity',
-      repair: 'report',
-      detect: async () => {
-        const { status, message, fix } = checkGlobalIdentity();
-        return status === 'passed' ? null : { message, fix: fix ?? 'cleo upgrade' };
       },
     },
     {
