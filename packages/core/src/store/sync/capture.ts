@@ -54,7 +54,12 @@ import {
   UID_COLUMN,
 } from '../row-identity-registry.js';
 import { prefetchTableColumns, tableColumns } from '../sqlite-native.js';
-import { classifyTable, retiredSyncColumns } from '../table-classification.js';
+import {
+  classifyTable,
+  retiredSyncColumns,
+  type StripRules,
+  stripRulesOf,
+} from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
 import {
@@ -65,7 +70,6 @@ import {
   streamStarted,
   syncSchemaPending,
 } from './schema.js';
-import { type StripRules, stripRulesOf } from './strip-values.js';
 import {
   canonicalizeStoreTimestamps,
   settledTimestampCanon,

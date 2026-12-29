@@ -578,3 +578,12 @@ export function withStagedTextWritable<T>(db: DatabaseSync, fn: () => T): T {
     db.exec("DELETE FROM main.cleo_trigger_suspend WHERE scope = 'guard'");
   }
 }
+
+/**
+ * `cleo doctor sync-triggers --repair` for a scope's store (T15146).
+ *
+ * @param scope - The store's scope.
+ */
+export function syncTriggersRepairCommand(scope: TableScope): string {
+  return `cleo doctor sync-triggers --repair${scope === 'global' ? ' --scope global' : ''}`;
+}
