@@ -10,13 +10,16 @@
  *   unfinished scheduled `macOS (main)` run is cancelled. When all bundles are
  *   cached the release needs no macOS runner and nothing is cancelled.
  * - `scheduled` (macos-main.yml, at its start): writes `wait=true` when a
- *   release run has an unfinished macOS job; the scheduled run then ends.
+ *   release run has an unfinished macOS job, or the CI run of a joint or release
+ *   branch is unfinished (T16425); the scheduled run then ends.
+ * - `tip` (macos-main.yml, when the Mac build got its runner, hours later at
+ *   times): cancels its own run when main has moved on (T16425).
  *
  * Never fails its job. If GitHub does not answer, the release cancels and the
  * scheduled run starts.
  *
- * Usage: `node scripts/release-macos-priority.mjs <release|scheduled>`
- * Env: `GITHUB_REPOSITORY`, `GH_TOKEN`, `GITHUB_OUTPUT`.
+ * Usage: `node scripts/release-macos-priority.mjs <release|scheduled|tip>`
+ * Env: `GITHUB_REPOSITORY`, `GH_TOKEN`, `GITHUB_OUTPUT`, `GITHUB_SHA`, `GITHUB_RUN_ID`.
  *
  * @task T16152
  */
@@ -76,7 +79,9 @@ export function makeRoom({ repo, gh = runGh, hash = computeNativeSourceHash }) {
   for (const run of unfinished(api, 'macos-main.yml', '&event=schedule')) {
     try {
       gh(['run', 'cancel', String(run.id), '--repo', repo]);
-      lines.push(`Cancelled the scheduled macOS run ${run.id}; the next one starts within 6 hours.`);
+      lines.push(
+        `Cancelled the scheduled macOS run ${run.id}; the next one starts within 6 hours.`,
+      );
     } catch (err) {
       lines.push(`Could not cancel the scheduled macOS run ${run.id}: ${firstLine(err)}`);
     }
@@ -100,6 +105,37 @@ export function releaseUsingMacos({ repo, gh = runGh }) {
   return release?.id ?? null;
 }
 
+/**
+ * The CI run of a joint or release branch that is not finished, if any. Its macOS jobs are
+ * listed only once the run knows its shards, so the whole run counts.
+ *
+ * @param {{ repo: string, gh?: (args: string[]) => string }} input
+ * @returns {number | null} run id
+ */
+export function trainRunning({ repo, gh = runGh }) {
+  const api = (path) => JSON.parse(gh(['api', `repos/${repo}/${path}`]));
+  for (const status of ['queued', 'in_progress']) {
+    const run = unfinished(api, 'ci.yml', `&status=${status}`).find(({ head_branch: branch }) =>
+      /^(train|release)\//.test(branch),
+    );
+    if (run) return run.id;
+  }
+  return null;
+}
+
+/**
+ * Cancel this scheduled run when its commit is no longer the tip of main.
+ *
+ * @param {{ repo: string, sha: string, run: string, gh?: (args: string[]) => string }} input
+ * @returns {string | null} the tip that replaced it
+ */
+export function endIfStale({ repo, sha, run, gh = runGh }) {
+  const tip = JSON.parse(gh(['api', `repos/${repo}/commits/main`])).sha;
+  if (tip === sha) return null;
+  gh(['run', 'cancel', run, '--repo', repo]);
+  return tip;
+}
+
 /** @param {unknown} err */
 const firstLine = (err) => (err instanceof Error ? err.message : String(err)).split('\n')[0];
 
@@ -111,9 +147,15 @@ function main(caller) {
       console.log(makeRoom({ repo }).join('\n'));
       return;
     }
-    const id = releaseUsingMacos({ repo });
+    if (caller === 'tip') {
+      const { GITHUB_SHA: sha = '', GITHUB_RUN_ID: run = '' } = process.env;
+      const tip = endIfStale({ repo, sha, run });
+      if (tip) console.log(`::notice::main is at ${tip} now; this scheduled run of ${sha} ends.`);
+      return;
+    }
+    const id = releaseUsingMacos({ repo }) ?? trainRunning({ repo });
     if (id === null) return;
-    console.log(`::notice::Release run ${id} needs the macOS runners; this scheduled run ends.`);
+    console.log(`::notice::Run ${id} needs the macOS runners; this scheduled run ends.`);
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'wait=true\n');
   } catch (err) {
     console.log(`::warning::macOS priority not checked: ${firstLine(err)}`);

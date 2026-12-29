@@ -4,13 +4,20 @@
  * every native bundle is already in main's cache.
  */
 
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { NATIVE_SOURCE_SETS } from '../native-source-hash.mjs';
-import { BUNDLE_KEYS, makeRoom, releaseUsingMacos } from '../release-macos-priority.mjs';
+import {
+  BUNDLE_KEYS,
+  endIfStale,
+  makeRoom,
+  releaseUsingMacos,
+  trainRunning,
+} from '../release-macos-priority.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const text = (name) => readFileSync(path.join(REPO_ROOT, '.github/workflows', name), 'utf8');
@@ -34,6 +41,7 @@ function fakeGh({ cached = [], runs = {}, jobs = {}, fail = [] }) {
     if (workflow) return JSON.stringify({ workflow_runs: runs[workflow] ?? [] });
     const run = /actions\/runs\/(\d+)\/jobs/.exec(line)?.[1];
     if (run) return JSON.stringify({ jobs: jobs[run] ?? [] });
+    if (line.endsWith('/commits/main')) return JSON.stringify({ sha: 'new' });
     throw new Error(`unexpected: ${line}`);
   };
   return { gh, cancelled: () => calls.filter((c) => c.startsWith('run cancel')), calls };
@@ -98,6 +106,37 @@ describe('a scheduled run lets a release go first (T16152)', () => {
   });
 });
 
+describe('a scheduled run and the joint branches (T16425)', () => {
+  const running = (...runs) =>
+    trainRunning({ repo: REPO, gh: fakeGh({ runs: { 'ci.yml': runs } }).gh });
+
+  it('waits for an unfinished CI run of a joint or release branch, and for no other', () => {
+    expect(running({ id: 7, status: 'queued', head_branch: 'train/v1-a' })).toBe(7);
+    expect(running({ id: 8, status: 'in_progress', head_branch: 'release/v1' })).toBe(8);
+    expect(running({ id: 9, status: 'completed', head_branch: 'train/v1-a' })).toBeNull();
+    expect(running({ id: 9, status: 'queued', head_branch: 'task/T1-train/x' })).toBeNull();
+  });
+
+  it('ends itself when main has left its commit, and only then', () => {
+    const fake = fakeGh({});
+    expect(endIfStale({ repo: REPO, sha: 'new', run: '5', gh: fake.gh })).toBeNull();
+    expect(fake.cancelled()).toEqual([]);
+    expect(endIfStale({ repo: REPO, sha: 'old', run: '5', gh: fake.gh })).toBe('new');
+    expect(fake.cancelled()).toEqual(['run cancel 5 --repo o/r']);
+  });
+
+  it.each(['scheduled', 'tip'])('goes on when GitHub does not answer (%s)', (caller) => {
+    const run = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/release-macos-priority.mjs'), caller],
+      { encoding: 'utf8', env: { PATH: '', GITHUB_REPOSITORY: REPO } },
+    );
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toContain('::warning::macOS priority not checked');
+    expect(run.stdout).not.toContain('::notice::');
+  });
+});
+
 describe('workflow contract (T16152)', () => {
   const release = parseYaml(text('release.yml'));
   const macos = parseYaml(text('macos-main.yml'));
@@ -122,6 +161,12 @@ describe('workflow contract (T16152)', () => {
     expect(check.run).toBe('node scripts/release-macos-priority.mjs scheduled');
     expect(macos.jobs.build.needs).toEqual(['release-first']);
     expect(macos.jobs.build.if).toBe("needs.release-first.outputs.wait != 'true'");
+    // Before anything is installed; a cancelled run files no regression issue (T16425).
+    const tip = macos.jobs.build.steps[1];
+    expect(tip.run).toBe('node scripts/release-macos-priority.mjs tip');
+    expect(tip.if).toBe("github.event_name == 'schedule'");
+    expect(macos.jobs.build.permissions.actions).toBe('write');
+    expect(macos.jobs['file-regression'].if).toMatch(/^failure\(\)/);
   });
 
   it('knows the cache key of every native bundle the release uses', () => {

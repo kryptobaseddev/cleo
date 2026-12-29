@@ -25,7 +25,8 @@ permissions:
 
 jobs:
   # T16152: a scheduled run ends here while a release still needs the macOS
-  # runners; release.yml cancels one that is already running.
+  # runners; release.yml cancels one that is already running. T16425: the same
+  # while the CI run of a joint or release branch is unfinished.
   release-first:
     name: Let a release go first
     runs-on: ubuntu-latest
@@ -51,10 +52,16 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: read
-      actions: read
+      actions: write # end this run
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      # T16425: this job can wait hours for its runner. Test the newest main or nothing.
+      - name: End a scheduled run whose commit main has left
+        if: github.event_name == 'schedule'
+        run: node scripts/release-macos-priority.mjs tip
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24.16.0'
