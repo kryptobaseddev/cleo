@@ -783,6 +783,7 @@ const removeCommand = defineCommand({
     from: {
       type: 'string',
       description: 'Owner entity ID to remove the attachment ref from (required)',
+      required: true,
     },
     ...docsOutputArgs,
   },
