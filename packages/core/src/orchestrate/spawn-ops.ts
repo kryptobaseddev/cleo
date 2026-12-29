@@ -150,7 +150,12 @@ import {
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { bindWorktreeToSession, resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
-import { harnessOfMbxCli, resolveLeadMailbox, workerMailboxName } from './agentmbx.js';
+import {
+  harnessOfMbxCli,
+  resolveLeadMailbox,
+  workerMailboxName,
+  workerMailReport,
+} from './agentmbx.js';
 import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
 import { openAgentRegistryDbForComposer } from './plan.js';
 import {
@@ -1600,6 +1605,8 @@ export async function orchestrateSpawnExecute(
             atomicity: payload.atomicity,
             // T15081 — the MCP servers the Orca worker loads.
             ...(workerMcp ? { workerMcp } : {}),
+            // T16360 — "ready" is Orca's word for the terminal, not for mail.
+            workerMail: await workerMailReport(taskId),
             execution: {
               runtimeId: execution.context.runtimeId,
               runId: execution.runId,
@@ -2003,6 +2010,10 @@ export async function orchestrateSpawnExecute(
         ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
         // T15065 — the MCP servers a worker spawn loaded.
         ...(result.workerMcp ? { workerMcp: result.workerMcp } : {}),
+        // T16360 — whether the running worker can be reached by mail.
+        ...(opts.lead === undefined && keepExecLock
+          ? { workerMail: await workerMailReport(taskId) }
+          : {}),
         // T14363 — a detached lead's temp dir, for its lead record.
         ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
         ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),

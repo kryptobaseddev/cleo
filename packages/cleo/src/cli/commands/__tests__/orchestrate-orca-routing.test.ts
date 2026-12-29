@@ -352,7 +352,11 @@ describe('Orca AC1 routing across product worker entry points', () => {
       leadMbx: 'fixture-lead',
       tier,
     });
-    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    expect(result).toMatchObject({
+      success: true,
+      // T16360: a ready terminal is no mailbox; AgentMBX is off in tests.
+      data: { backend: 'orca', workerMail: { address: null, state: 'unavailable' } },
+    });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBe('fixture-lead');
     expect(record?.execution?.launch.prompt).toContain(

@@ -28,6 +28,7 @@ import type {
   CloudFleetHost,
   CloudFleetResult,
   LeadMailbox,
+  WorkerMailReport,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { TaskV1Meta } from '@cleocode/contracts/task-v1.js';
@@ -194,7 +195,10 @@ export interface AgentMbxClient {
   ): Promise<MbxOutcome<MbxIdentityStatus>>;
   /** The identity a provider session holds. */
   status(session: MbxSession): Promise<MbxOutcome<MbxIdentityStatus>>;
-  /** Live holder of a registered mailbox in this project, or null. */
+  /**
+   * Live holder of a registered mailbox in this project, or null. `name` may be the
+   * full address on this machine (`name@host`); another host is a warning.
+   */
   holder(
     name: string,
     projectRoot: string,
@@ -1180,7 +1184,8 @@ export function createAgentMbxClient(
       return r.ok ? { ok: true, value: parseIdentity(asRecord(parseJson(r.value))) } : r;
     },
     async holder(name, projectRoot, purpose) {
-      if (!MBX_NAME.test(name))
+      const { mailbox, host } = splitMailboxAddress(name);
+      if (!MBX_NAME.test(mailbox) || host === '')
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
       const project = resolve(projectRoot);
       const release = purpose === 'release';
@@ -1190,12 +1195,12 @@ export function createAgentMbxClient(
           'list',
           '--project',
           project,
-          ...(release ? ['--release-for', name] : []),
+          ...(release ? ['--release-for', mailbox] : []),
           '--json',
         ],
         {
           verb: 'identity.list',
-          args: { project, ...(release && { release_for: name }) },
+          args: { project, ...(release && { release_for: mailbox }) },
         },
       );
       if (!r.ok) return r;
@@ -1206,7 +1211,12 @@ export function createAgentMbxClient(
         warning: 'AgentMBX returned incomplete mailbox holder evidence.',
       } as const;
       if (!Array.isArray(rows) || rows.some((row) => !str(asRecord(row), 'name'))) return invalid;
-      const matches = rows.map(asRecord).filter((row) => str(row, 'name') === name);
+      if (host !== undefined && str(inventory, 'host') !== host)
+        return {
+          ok: false,
+          warning: `${name} is not on this machine (${str(inventory, 'host') || 'host unknown'})`,
+        };
+      const matches = rows.map(asRecord).filter((row) => str(row, 'name') === mailbox);
       if (!matches.length) {
         // A project filter can omit a registered identity. Never release a global match.
         if (purpose === 'release') {
@@ -1220,7 +1230,7 @@ export function createAgentMbxClient(
             !Array.isArray(identities) ||
             identities.some((item) => {
               const agent = str(asRecord(item), 'name');
-              return !agent || agent === name;
+              return !agent || agent === mailbox;
             })
           )
             return invalid;
@@ -1575,6 +1585,44 @@ export function leadMailboxName(projectName: string, projectId: string, epicId?:
   return `${(slug || 'project').slice(0, 40 - suffix.length)}${suffix}`;
 }
 
+/** Split `name@host`; `host` is absent for a bare name. */
+function splitMailboxAddress(address: string): { mailbox: string; host?: string } {
+  const at = address.indexOf('@');
+  return at < 0
+    ? { mailbox: address }
+    : { mailbox: address.slice(0, at), host: address.slice(at + 1) };
+}
+
+/**
+ * What a worker's start receipt says about mail (T16360). A worker takes its mailbox
+ * only when it first uses mail, so the receipt names no address and says how to reach it.
+ *
+ * @param taskId - Task the worker runs.
+ * @param client - AgentMBX adapter.
+ * @returns The report; never throws.
+ */
+export async function workerMailReport(
+  taskId: string,
+  client: AgentMbxClient = createAgentMbxClient(),
+): Promise<WorkerMailReport> {
+  const up = await client.available().catch(() => false);
+  const note = `put it on the task: cleo update ${taskId} --note "<message>"`;
+  return up
+    ? {
+        address: null,
+        state: 'not_registered',
+        reason:
+          'The worker registers its mailbox itself when it first uses mail; agentId is no address.',
+        reach: `Reply to the first message the worker sends. Until then ${note}`,
+      }
+    : {
+        address: null,
+        state: 'unavailable',
+        reason: 'AgentMBX does not answer on this machine.',
+        reach: `No mail reaches the worker; ${note}`,
+      };
+}
+
 /** Why a client-isolation guard refused a send. */
 export const E_CLIENT_ISOLATION = 'E_CLIENT_ISOLATION';
 
@@ -1748,30 +1796,31 @@ export async function ensureLeadMailbox(
  * environment; manual callers can name a held mailbox with `--lead-mbx`.
  *
  * @param projectRoot - Project root.
- * @param explicit - Mailbox given on the command line.
+ * @param explicit - Mailbox given on the command line: a bare name, or `name@host` for this machine.
  * @param client - AgentMBX adapter.
- * @returns A valid mailbox name, or `undefined`.
+ * @returns A valid bare mailbox name, or `undefined`.
  */
 export async function resolveLeadMailbox(
   projectRoot: string,
   explicit?: string,
   client: AgentMbxClient = createAgentMbxClient(),
 ): Promise<string | undefined> {
-  if (explicit && !MBX_NAME.test(explicit)) {
+  const given = explicit === undefined ? undefined : splitMailboxAddress(explicit);
+  if (explicit && given && (!MBX_NAME.test(given.mailbox) || given.host === '')) {
     // @sync-invariant none:input-shape explicit report destinations must be registerable mailbox names
     throw new CleoError(ExitCode.VALIDATION_ERROR, 'Invalid AgentMBX mailbox name', {
       codeName: 'E_LEAD_MAILBOX_INVALID',
-      fix: 'Use a 2–40 character lowercase mailbox name containing only letters, digits and hyphens, starting with a letter or digit.',
+      fix: 'Use a 2–40 character lowercase mailbox name containing only letters, digits and hyphens, starting with a letter or digit, or its full address on this machine (name@host).',
     });
   }
   const orchestrate = (await loadConfig(projectRoot)).orchestrate;
   const name =
-    explicit ??
+    given?.mailbox ??
     (orchestrate?.leadWorker?.v1 === true
       ? (process.env['CLEO_LEAD_MAILBOX'] ?? orchestrate.leadMailbox?.name)
       : undefined);
   if (!name || !MBX_NAME.test(name)) return undefined;
-  const holder = await client.holder(name, projectRoot);
+  const holder = await client.holder(explicit ?? name, projectRoot);
   const status = holder.ok && holder.value ? await client.status(holder.value) : null;
   if (status?.ok && status.value.name === name && status.value.state === 'bound') return name;
   const check =

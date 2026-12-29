@@ -990,6 +990,22 @@ export interface WorkerMcpReport {
 }
 
 /**
+ * Whether a started worker can be reached by mail, on its start receipt (`data.workerMail`).
+ *
+ * @task T16360
+ */
+export interface WorkerMailReport {
+  /** AgentMBX address that accepts mail for the worker, or `null` when none does yet. */
+  readonly address: string | null;
+  /** `not_registered`: the worker has no mailbox yet. `unavailable`: AgentMBX does not answer. */
+  readonly state: 'not_registered' | 'unavailable';
+  /** Why there is no address. */
+  readonly reason: string;
+  /** How to reach the worker instead. */
+  readonly reach: string;
+}
+
+/**
  * Tool policy applied to a lead spawn under the lead/worker split.
  *
  * @task T14356
