@@ -142,6 +142,11 @@ larger plan or larger runners (both paid) help.
   commit and task, so a rerun records nothing twice. A PR merged with red `CI`,
   no task lines, malformed lines or missing verdicts closes nothing, and its
   receipt says why.
+- Each recorded verdict asks for a refresh of its PR's status. One refresh per PR waits
+  for a running sweep, at most 5 minutes, and covers every verdict recorded until it gets
+  its turn. When GitHub's request limit is used up, a sweep ends at once and names the
+  reset time in `.cleo/logs/merge-close-refresh.jsonl`; the next sweep after it refreshes
+  the status.
 
 ### Let CI prove typed test gates
 
