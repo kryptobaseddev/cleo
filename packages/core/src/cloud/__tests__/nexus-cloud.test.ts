@@ -114,8 +114,26 @@ interface Call {
 
 type Handler = (url: URL) => Response | Promise<Response>;
 
-/** A routing mock: `routes[pathname]` answers; anything else is the server's 404. */
-function mockServer(routes: Record<string, Handler>): { fetch: FetchLike; calls: Call[] } {
+/** `GET /v1/account/me` as Cleo Nexus answers it: the only place that names the home stream's head (T16462). */
+function accountMe(
+  homeStream: { streamId: string; headSeq: number; headCheckpointId: string | null } | null,
+): Response {
+  return ok({
+    user: { ...whoami.user, emailVerified: true },
+    homeStream,
+    devices: 1,
+    projects: 1,
+    organizations: [{ ...whoami.organizations[0], members: 1 }],
+    encryption: { configured: true, keyVersion: 1 },
+  });
+}
+
+/**
+ * A routing mock: `routes[pathname]` answers; anything else is the server's 404.
+ * An account without a `/v1/account/me` route has no home stream yet.
+ */
+function mockServer(given: Record<string, Handler>): { fetch: FetchLike; calls: Call[] } {
+  const routes: Record<string, Handler> = { '/v1/account/me': () => accountMe(null), ...given };
   const calls: Call[] = [];
   const fetch: FetchLike = async (input, init) => {
     const url = new URL(input);
@@ -918,7 +936,7 @@ describe('cloud status (E3, §4.4)', () => {
     };
   }
 
-  const homeHead = { streamId: `home:${USER}`, headSeq: 1 };
+  const homeHead = { streamId: `home:${USER}`, headSeq: 1, headCheckpointId: 'home-1' };
   it.each([
     'capture',
     'seal',
@@ -930,7 +948,8 @@ describe('cloud status (E3, §4.4)', () => {
     const { status, homeRow } = await readyStores(disabled);
     const server = mockServer({
       '/v1/status': () => ok(status),
-      '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+      '/v1/account/home/replicas': () => ok({ replicas: [homeRow] }),
+      '/v1/account/me': () => accountMe(homeHead),
     });
     const result = await getNexusCloudStatus(opts(server.fetch));
     expect(result.connectionVerdict).toBe('ok');
@@ -954,7 +973,8 @@ describe('cloud status (E3, §4.4)', () => {
     const rows = [homeRow];
     const server = mockServer({
       '/v1/status': () => ok(status),
-      '/v1/account/home/replicas': () => ok({ replicas: rows, stream: homeHead }),
+      '/v1/account/home/replicas': () => ok({ replicas: rows }),
+      '/v1/account/me': () => accountMe(homeHead),
     });
     const result = await getNexusCloudStatus(opts(server.fetch));
     expect(result.summary.replicationReady).toEqual({ project: true, global: true });
@@ -985,29 +1005,38 @@ describe('cloud status (E3, §4.4)', () => {
     const { status, homeRow } = await readyStores();
     const read = (
       stream: typeof remote.stream | typeof status.stream | null,
-      homeStream: (typeof homeHead & { headCheckpointId?: string | null }) | null,
+      homeStream: Parameters<typeof accountMe>[0],
     ) =>
       getNexusCloudStatus(
         opts(
           mockServer({
             '/v1/status': () => ok({ ...status, stream }),
-            '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeStream }),
+            '/v1/account/home/replicas': () => ok({ replicas: [homeRow] }),
+            '/v1/account/me': () => accountMe(homeStream),
           }).fetch,
         ),
       );
     const missing = await read(null, null);
     expect(missing.summary.replicationReasons).toEqual({
       project: ['genesis-missing'],
-      global: ['genesis-unverified'],
+      global: ['genesis-missing'],
     });
     const reset = await read(remote.stream, { ...homeHead, headCheckpointId: null });
     expect(reset.summary.recovery.project.state).toBe('missing-checkpoint');
     expect(reset.summary.recovery.global.state).toBe('missing-checkpoint');
+    // Data on the server and no verified start (T16462 AC3).
     expect(reset.summary.replicationReasons).toEqual({
       project: ['genesis-missing'],
-      global: ['genesis-missing'],
+      global: ['genesis-unverified'],
     });
-    const zero = await read({ ...remote.stream, headSeq: 0 }, { ...homeHead, headSeq: 0 });
+    const zero = await read(
+      { ...remote.stream, headSeq: 0 },
+      {
+        ...homeHead,
+        headSeq: 0,
+        headCheckpointId: null,
+      },
+    );
     expect(zero.summary.replicationReady).toEqual({ project: false, global: false });
     const confirmed = await read(
       { ...status.stream, headSeq: 0 },
@@ -1016,13 +1045,65 @@ describe('cloud status (E3, §4.4)', () => {
     expect(confirmed.summary.replicationReady).toEqual({ project: true, global: true });
   });
 
+  it('T16462 reads the home head from the account, and says plainly when it was never sent', async () => {
+    const { status, homeRow } = await readyStores();
+    const project = {
+      ...status,
+      stream: { ...status.stream, headSeq: 0 },
+      replica: { ...status.replica, lastSyncAt: NOW },
+    };
+    const read = (me: Handler) =>
+      getNexusCloudStatus(
+        opts(
+          mockServer({
+            '/v1/status': () => ok(project),
+            '/v1/account/home/replicas': () => ok({ replicas: [homeRow] }),
+            '/v1/account/me': me,
+          }).fetch,
+        ),
+      );
+    const codes = (r: Awaited<ReturnType<typeof read>>) => r.warnings.map((x) => x.code);
+
+    const sent = await read(() => accountMe(homeHead));
+    expect(sent.verdict).toBe('ok');
+    expect(sent.global?.stream).toEqual(homeHead);
+    expect(sent.summary.replicationReady).toEqual({ project: true, global: true });
+    expect(codes(sent)).not.toContain('W_NEXUS_REPLICATION_NOT_READY');
+
+    // A head that could not be read proves nothing either way.
+    const unread = await read(() => fail(403, 'E_FORBIDDEN'));
+    expect(unread.global).toMatchObject({ supported: true, attached: true });
+    expect(unread.global?.stream).toBeUndefined();
+    expect(unread.summary.replicationReasons.global).toEqual(['genesis-unverified']);
+    expect(codes(unread)).toContain('W_NEXUS_GLOBAL_UNREADABLE');
+
+    // Never sent: this store has no cut and the server holds nothing.
+    const db = getDualScopeNativeDb(await openDualScopeDbAtPath('global', join(home, 'cleo.db')));
+    db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(`${GENESIS_CUT_KEY_PREFIX}home:${USER}`);
+    _resetDualScopeDbCache('global');
+    for (const empty of [null, { ...homeHead, headSeq: 0, headCheckpointId: null }]) {
+      const never = await read(() => accountMe(empty));
+      expect(never.verdict).toBe('ok');
+      expect(never.summary.replicationReasons).toEqual({ project: [], global: ['never-sent'] });
+      expect(never.summary.recovery.global.state).toBe('missing-checkpoint');
+      expect(codes(never)).not.toContain('W_NEXUS_REPLICATION_NOT_READY');
+      expect(never.warnings.find((x) => x.code === 'W_NEXUS_GLOBAL_NEVER_SENT')?.message).toContain(
+        'cleo sync enable push --scope global',
+      );
+    }
+    // Another device sent it: this store has not joined, which is not "never sent".
+    const joined = await read(() => accountMe(homeHead));
+    expect(joined.summary.replicationReasons.global).toEqual(['genesis-missing']);
+  });
+
   it('T15624 a pending reconcile blocks the rebound project alone', async () => {
     const { status, homeRow } = await readyStores('reconcile');
     const result = await getNexusCloudStatus(
       opts(
         mockServer({
           '/v1/status': () => ok(status),
-          '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+          '/v1/account/home/replicas': () => ok({ replicas: [homeRow] }),
+          '/v1/account/me': () => accountMe(homeHead),
         }).fetch,
       ),
     );
@@ -1036,7 +1117,8 @@ describe('cloud status (E3, §4.4)', () => {
     const { status, homeRow } = await readyStores();
     const server = mockServer({
       '/v1/status': () => ok(status),
-      '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+      '/v1/account/home/replicas': () => ok({ replicas: [homeRow] }),
+      '/v1/account/me': () => accountMe(homeHead),
     });
     for (const flag of ['capture', 'seal', 'push', 'pull'] as const) {
       const name = `CLEO_SYNC_${flag.toUpperCase()}`;
@@ -1059,8 +1141,8 @@ describe('cloud status (E3, §4.4)', () => {
       '/v1/account/home/replicas': () =>
         ok({
           replicas: [{ ...homeRow, lastSyncAt: NOW }],
-          stream: { ...homeHead, headSeq: 0, headCheckpointId: 'home-genesis' },
         }),
+      '/v1/account/me': () => accountMe({ ...homeHead, headSeq: 0 }),
     });
     const read = () => getNexusCloudStatus(opts(server.fetch));
     const first = await read();
@@ -1105,7 +1187,8 @@ describe('cloud status (E3, §4.4)', () => {
         opts(
           mockServer({
             '/v1/status': () => ok(server),
-            '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+            '/v1/account/home/replicas': () => ok({ replicas: [homeRow] }),
+            '/v1/account/me': () => accountMe(homeHead),
           }).fetch,
         ),
       );
@@ -1446,8 +1529,9 @@ describe('cloud status (E3, §4.4)', () => {
           replicas: [
             { replicaId: GLOBAL_REPLICA, deviceId: DEVICE, presenceAt: NOW, lastSyncAt: synced },
           ],
-          stream: { streamId: 'home:u1', headSeq: 3 },
         }),
+      '/v1/account/me': () =>
+        accountMe({ streamId: 'home:u1', headSeq: 3, headCheckpointId: 'home-3' }),
     });
     const result = await getNexusCloudStatus({ ...opts(server.fetch), now: () => new Date(NOW) });
     const project = result.sync?.streams.find((s) => s.scope === 'project');
@@ -1462,8 +1546,12 @@ describe('cloud status (E3, §4.4)', () => {
         { deviceId: OTHER_DEVICE, lastSyncAt: null },
       ],
     });
-    // The home list's stream head and device syncs reach the global store.
-    expect(result.global?.stream).toEqual({ streamId: 'home:u1', headSeq: 3 });
+    // The account's home stream head and the home list's device syncs reach the global store.
+    expect(result.global?.stream).toEqual({
+      streamId: 'home:u1',
+      headSeq: 3,
+      headCheckpointId: 'home-3',
+    });
     expect(result.global?.deviceSync).toEqual([{ deviceId: DEVICE, lastSyncAt: synced }]);
     expect(result.summary.sync).toMatchObject({
       globalAttached: true,

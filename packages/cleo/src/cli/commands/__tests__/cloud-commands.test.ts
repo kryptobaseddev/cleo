@@ -431,7 +431,7 @@ describe('retired replica labels (T13109)', () => {
   ];
 
   it("status names this store's retired replicas and their successors", () => {
-    const line = cloudStatusSummary({
+    const status: Parameters<typeof cloudStatusSummary>[0] = {
       verdict: 'attention',
       connectionVerdict: 'ok',
       summary: {
@@ -472,7 +472,8 @@ describe('retired replica labels (T13109)', () => {
       },
       remote: null,
       warnings: [],
-    });
+    };
+    const line = cloudStatusSummary(status);
     expect(line).toContain('connection ok');
     expect(line).toContain('project recovery blocked');
     expect(line).toContain('global recovery no-confirmed-sync');
@@ -481,6 +482,18 @@ describe('retired replica labels (T13109)', () => {
     expect(line).toContain(
       'Replica r-3 bound to local device local-owner in /old home (home mismatch)',
     );
+
+    // T16462: a global store nobody sent is not reported as blocked.
+    const never = cloudStatusSummary({
+      ...status,
+      summary: {
+        ...status.summary,
+        replicationReady: { project: true, global: false },
+        replicationReasons: { project: [], global: ['never-sent'] },
+      },
+    });
+    expect(never).toContain('global store never sent');
+    expect(never).not.toContain('Replication not ready');
   });
 
   it('status lists the devices holding the project with this machine and presence (T13290)', () => {
