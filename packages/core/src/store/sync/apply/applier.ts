@@ -164,6 +164,7 @@ import {
   unsequencedFrame,
   unsequencedLocalTxns,
 } from '../sequencing.js';
+import { localizedOp, ownOp, sharedOp, sharedValue } from '../strip-values.js';
 import { canonicalStoreTimestamp } from '../timestamp-canon.js';
 import { withTriggersSuspended } from '../trigger-classes.js';
 import {
@@ -438,6 +439,37 @@ function journalGroups(
   return a === null ? op : { ...op, a };
 }
 
+/**
+ * A received op whose JSON values hold the parts this device keeps to itself
+ * (T16407), so the merge sees no change where only those are missing: a done
+ * task's evidence stays as it is.
+ */
+function withLocalParts(op: LedgerOp, before: RowState, def: CaptureTableDef): LedgerOp {
+  return localizedOp(op, def.strip, (col) => before.fields[col]?.value);
+}
+
+/**
+ * An own echo's ops with the values that never travelled (T16407), from the
+ * ops this device sealed.
+ */
+function asSealed(
+  db: DatabaseSync,
+  st: StagedTxn,
+  ops: readonly LedgerOp[],
+  defs: (table: string) => CaptureTableDef | null,
+): LedgerOp[] {
+  return ops.map((op, i) => {
+    const strip = defs(op.t)?.strip;
+    if (!strip) return op;
+    const row = db
+      .prepare('SELECT body FROM _sync_op WHERE txn = ? AND idx = ?')
+      .get(st.txn.txn, st.opIdx?.[i] ?? i) as { body: string } | undefined;
+    const sealed = row ? (JSON.parse(row.body) as LedgerOp) : null;
+    if (sealed?.t !== op.t || sealed.u !== op.u || sealed.o !== op.o) return op;
+    return ownOp(op, strip, sealed);
+  });
+}
+
 /** Why this slice cannot apply `op` yet, or null. */
 function notYet(op: LedgerOp, def: CaptureTableDef): string | null {
   if (OPENED_SECRETS.has(op)) return null;
@@ -710,7 +742,11 @@ function planTxn(
     }
     const out = applyOp(
       before,
-      journalGroups(ownEcho(op, st, localReplica), st, before, def.columns),
+      withLocalParts(
+        journalGroups(ownEcho(op, st, localReplica), st, before, def.columns),
+        before,
+        def,
+      ),
       {
         table: spec,
         actorOp: st.txn.actor?.op ?? null,
@@ -825,7 +861,14 @@ function effect(
         ? out.written
         : out.written.filter((c) => (groups.find((g) => g.includes(c)) ?? [c]).some(differs));
       api.writeFields(op.t, op.u, localValues(db, def, out.next, changed, d.refKeys));
-      api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
+      // The hash stays until the sealer hashes what was written: an update that
+      // changes no value here fires no capture, so none would follow (T16407).
+      api.setMergedRowMeta(op.t, op.u, {
+        ...meta,
+        fieldHlc: liveHlcs(),
+        tombstone: null,
+        chash: api.rowMeta(op.t, op.u)?.chash ?? null,
+      });
       break;
     }
     case 'delete':
@@ -1329,7 +1372,13 @@ export function applyOne(
     op,
     applyOp(
       before,
-      c.replay ? op : journalGroups(ownEcho(op, c.st, c.replica), c.st, before, def.columns),
+      c.replay
+        ? op
+        : withLocalParts(
+            journalGroups(ownEcho(op, c.st, c.replica), c.st, before, def.columns),
+            before,
+            def,
+          ),
       {
         table: mergeSpecFor(op.t, def.columns),
         actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
@@ -1626,6 +1675,9 @@ function adoptNaturalRows(
  * longer has are dropped the same way, from I, U and D images alike: a store
  * that dropped a column never gains it back, so refusing an older peer's op
  * would hold the stream forever. Any other unknown column is still refused.
+ *
+ * Values an older build still sent although they belong to one device (T16407,
+ * `strip`) are dropped too, a JSON part from inside its column.
  */
 function withoutLocalColumns(
   st: StagedTxn,
@@ -1640,8 +1692,9 @@ function withoutLocalValues(
   all: readonly LedgerOp[],
   defs: (table: string) => CaptureTableDef | null,
 ): LedgerOp[] {
-  return all.map((op): LedgerOp => {
-    const def = defs(op.t);
+  return all.map((received): LedgerOp => {
+    const def = defs(received.t);
+    const op = sharedOp(received, def?.strip);
     const local = new Set([
       ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
       ...(def?.retired ?? []),
@@ -2374,9 +2427,10 @@ function mergeTakesWhole(
   st: StagedTxn,
   next: { readonly txn: string; readonly localSeq: number },
   idx: number,
-  op: LedgerOp,
+  own: LedgerOp,
 ): boolean {
-  const def = at.defs(op.t);
+  const def = at.defs(own.t);
+  const op = sharedOp(own, def?.strip);
   const undo = readRowUndo(db, next.txn, idx);
   if (!def || op.o === 'K' || (!undo && op.o !== 'I')) return false;
   const spec = mergeSpecFor(op.t, def.columns);
@@ -2416,7 +2470,8 @@ function mergeTakesWhole(
       const leave = undo?.state?.leaves[col];
       const frontier = undo?.state?.frontiers[col];
       fields[col] = {
-        value: was[col] ?? null, // read by no rule unless it is in `was`
+        // Read by no rule unless it is in `was`; as a receiver holds it (T16407).
+        value: sharedValue(def.strip?.get(col), was[col] ?? null),
         hlc,
         ...(leave !== undefined ? { leave } : {}),
         ...(frontier !== undefined ? { frontier } : {}),
@@ -2629,7 +2684,10 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     staged.replicaId === opts.replica
       ? {
           ...staged,
-          txn: { ...staged.txn, ops: [...x.rw.ownOps(staged.txn.txn, staged.txn.ops)] },
+          txn: {
+            ...staged.txn,
+            ops: asSealed(db, staged, x.rw.ownOps(staged.txn.txn, staged.txn.ops), defs),
+          },
         }
       : staged;
   const stop = (status: InboxStatus, reason: string | null, holds: readonly string[] = []) => {

@@ -1035,7 +1035,7 @@ interface VaultCredentialSeal {
 
 /**
  * Export the store the way the vault snapshots it: no plaintext secrets, no
- * `strip` columns (T13007), no local change journal (T13042), and for the
+ * `strip` columns (T13007) or JSON parts (T16407), no local change journal (T13042), and for the
  * global store without machine-local state or the config home (T12968). A
  * global snapshot carries its credential cells sealed under the account key
  * when `seal` is given, so a device that restores it can use them (T13530).
@@ -1049,7 +1049,11 @@ async function exportVaultBundle(
   inspect?: (snapshotPath: string) => Promise<void>,
 ): Promise<void> {
   await exportPortableBundle({
-    ...(inspect ? { inspectSnapshot: inspect } : {}),
+    inspectSnapshot: async (snapshotPath) => {
+      await inspect?.(snapshotPath);
+      const { stripSnapshot } = await import('../store/sync/strip-snapshot.js');
+      stripSnapshot(snapshotPath, tableScopeOf(t));
+    },
     // Only the unresolved receive rows travel: a journal checkpoint's pending
     // transactions, never the whole history (T12999).
     keepRows: { _sync_inbox: { column: 'status', values: UNRESOLVED_INBOX_STATUSES } },
@@ -1284,6 +1288,7 @@ async function localManifest(
     scope: tableScopeOf(t),
     hashKey,
     root,
+    liveAgainst: like ?? null,
     countLocalRows: like !== undefined && vaultManifestFormat(like, hashKey) === 2,
   }).manifest;
   for (const rel of scan.sqlite) {

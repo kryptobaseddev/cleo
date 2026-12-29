@@ -814,7 +814,7 @@ export function clearSnapshotColumns(
  * `_sync_capture` (strip columns are captured whole), undoing the clearing
  * inside the bundle.
  */
-function inSnapshotWriteBracket(db: _DatabaseSyncType, fn: () => void): void {
+export function inSnapshotWriteBracket(db: _DatabaseSyncType, fn: () => void): void {
   const suspendable =
     db
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")

@@ -44,6 +44,7 @@ export {
   type SyncReferenceKind,
   type SyncRowsTable,
   type SyncSecretTable,
+  type SyncStripPart,
   type SyncUniqueKey,
   type SyncUnsentTable,
   syncCatalogTable,

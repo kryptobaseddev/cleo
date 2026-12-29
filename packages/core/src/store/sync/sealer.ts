@@ -100,6 +100,7 @@ import { compressFieldHlcs, nextFhlc, type RowMetaRow, upsertRowMeta } from './r
 import { hasTable, isAnnouncedOldUid, isAnnouncedRekey } from './schema.js';
 import { canonicalJson, decodeEnc, type WireValue } from './sealer-values.js';
 import { snapshotRowUndo, undoEnabled } from './sequencing.js';
+import { sharedValue } from './strip-values.js';
 import { markSuspect } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
 
@@ -1044,6 +1045,11 @@ export function rowChash(
 export interface SealerRowView {
   /** The row's content hash ({@link rowChash}). */
   chash(def: CaptureTableDef, uid: string): string | null;
+  /**
+   * Whether the row still has the content `chash` was taken from. A hash from
+   * before T16407 covers the values that never leave the device too.
+   */
+  holds(def: CaptureTableDef, uid: string, chash: string | null): boolean;
   /** A natural row's key with refs as uids (canonical JSON), from its local key `rk`. */
   naturalKeyJson(def: CaptureTableDef, rk: string): string;
   /** The live row's birth_fp, or undefined. */
@@ -1062,6 +1068,7 @@ export function sealerRowView(db: DatabaseSync, scope: TableScope): SealerRowVie
   const ctx = new TableContext(db, scope);
   return {
     chash: (def, uid) => chashOf(ctx, def, uid),
+    holds: (def, uid, chash) => holdsChash(ctx, def, uid, chash),
     naturalKeyJson: (def, rk) => canonicalJson(naturalKey(ctx, def, rk)),
     liveBirthFp: (table, uid) => ctx.liveBirthFp(table, uid),
     naturalUid: (def, rk) =>
@@ -1069,12 +1076,28 @@ export function sealerRowView(db: DatabaseSync, scope: TableScope): SealerRowVie
   };
 }
 
+/** {@link SealerRowView.holds}. */
+function holdsChash(
+  ctx: TableContext,
+  def: CaptureTableDef,
+  uid: string,
+  chash: string | null,
+): boolean {
+  if (chashOf(ctx, def, uid) === chash) return true;
+  return def.strip !== undefined && chashOf(ctx, { ...def, strip: undefined }, uid) === chash;
+}
+
 function chashOf(ctx: TableContext, def: CaptureTableDef, uid: string): string | null {
   const spec = rowIdentitySpec(ctx.scope, def.table);
   const localKey = new Set(spec?.kind === 'minted' ? spec.key : []);
   const sources = ctx.refSources(def.table);
   const cols = def.columns.filter(
-    (c) => !def.secret.has(c) && !OP_IDENTITY.has(c) && !localKey.has(c) && !sources.has(c),
+    (c) =>
+      !def.secret.has(c) &&
+      !OP_IDENTITY.has(c) &&
+      !localKey.has(c) &&
+      !sources.has(c) &&
+      def.strip?.get(c) !== null,
   );
   if (cols.length === 0) return null;
   const stamps = ctx.timestamps(def.table);
@@ -1091,7 +1114,7 @@ function chashOf(ctx: TableContext, def: CaptureTableDef, uid: string): string |
     const v =
       ref && local !== null
         ? ctx.uidOf(ref.table, ref.key, local)
-        : wireTimestamp(stamps, col, local);
+        : wireTimestamp(stamps, col, sharedValue(def.strip?.get(col), local));
     if (v !== null) wire[col] = v;
   }
   return createHash('sha256').update(canonicalJson(wire)).digest('hex');
@@ -2153,7 +2176,7 @@ export function chashBaselineSnapshot(
     if (!def) continue;
     for (const m of liveMeta(db, tbl)) {
       if (liveCapture?.get(tbl, m.uid)) continue;
-      if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(tbl, m.uid));
+      if (holdsChash(ctx, def, m.uid, m.chash)) inBaseline.add(metaKey(tbl, m.uid));
       else divergent.add(tbl);
     }
   }
