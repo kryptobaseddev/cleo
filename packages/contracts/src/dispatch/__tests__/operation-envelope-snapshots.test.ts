@@ -121,6 +121,14 @@ describe('operation envelope registry snapshots (T10615)', () => {
               "type": "string",
             },
             {
+              "cli": {
+                "flag": "if-match",
+              },
+              "name": "ifMatch",
+              "required": false,
+              "type": "string",
+            },
+            {
               "cli": undefined,
               "name": "message",
               "required": false,
