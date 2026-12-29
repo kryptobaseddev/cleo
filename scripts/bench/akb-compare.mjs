@@ -343,14 +343,17 @@ export function scoreOf(answers, { full, part }, withheld) {
  * What stands out in the scores of a store: where one side finds fewer relevant memories than
  * the other, by question, and where a side finds nothing.
  *
- * @param {{query: string, sides: {names: string[], score: {relevant: number, lost: string[]}}[], only: string[][]}[]} rows -
+ * @param {{query: string, sides: {names: string[], score: {relevant: number, own: number, lost: string[]}}[], only: string[][], withheld: string[][]}[]} rows -
  *   One for each question, with CLEO first and AKB second. "only" has the relevant ones that the
- *   other side lacks, without any that are withheld.
- * @returns {{regressions: string[], gains: string[], silent: string[][]}} The first two with counts and ids.
+ *   other side lacks, without any that are withheld. "withheld" has the relevant ones that a side
+ *   withholds, each with the reason.
+ * @returns {{regressions: string[], gains: string[], onPurpose: string[][], silent: string[][]}}
+ *   The first two with counts and ids. "onPurpose" has, for CLEO and for AKB, the questions on
+ *   which that side has fewer only because of what is withheld: by "own" and not by "relevant".
  */
 export function summaryOf(rows) {
-  const summary = { regressions: [], gains: [], silent: [[], []] };
-  for (const { query, sides, only } of rows) {
+  const summary = { regressions: [], gains: [], onPurpose: [[], []], silent: [[], []] };
+  for (const { query, sides, only, withheld } of rows) {
     const [cleo, akb] = sides.map(({ score }) => score.relevant);
     const said = `"${query}" CLEO ${cleo}, AKB ${akb}`;
     const lost = sides.map(({ score }) => score.lost.length);
@@ -363,7 +366,17 @@ export function summaryOf(rows) {
     } else if (akb > cleo) {
       summary.gains.push(`${said} (only AKB: ${only[1].join(' ')}${places})`);
     }
-    for (const [side, { names }] of sides.entries()) {
+    for (const [side, { names, score }] of sides.entries()) {
+      const other = sides[1 - side];
+      if (score.own < other.score.own && score.relevant >= other.score.relevant) {
+        const why = withheld
+          .filter(([name]) => other.names.includes(name) && !names.includes(name))
+          .map(([name, reason]) => `${name}, ${reason}`);
+        const own = sides.map((one) => one.score.own);
+        summary.onPurpose[side].push(
+          `"${query}" CLEO ${own[0]}, AKB ${own[1]} (${why.join('; ')})`,
+        );
+      }
       if (names.length === 0) summary.silent[side].push(`"${query}"`);
     }
   }
@@ -859,7 +872,7 @@ function byReason(lists) {
 }
 
 function printRelevance(title, rows) {
-  const { regressions, gains, silent } = summaryOf(rows);
+  const { regressions, gains, onPurpose, silent } = summaryOf(rows);
   const list = (what) => (what.length > 0 ? what.map((one) => `\n- ${one}`).join('') : ' none');
   console.log(`
 #### ${title}
@@ -867,6 +880,10 @@ function printRelevance(title, rows) {
 Regressions, fewer relevant memories in the first ten of AKB than of CLEO: ${regressions.length} of ${rows.length}.${list(regressions)}
 
 The reverse, fewer in the first ten of CLEO: ${gains.length} of ${rows.length}.${list(gains)}
+
+Fewer in the first ten of AKB only because of entries withheld on purpose, with those counted: ${onPurpose[1].length} of ${rows.length}.${list(onPurpose[1])}
+
+The reverse, fewer in the first ten of CLEO only because of them: ${onPurpose[0].length} of ${rows.length}.${list(onPurpose[0])}
 
 Found nothing at all: CLEO ${silent[0].join(', ') || 'never'}; AKB ${silent[1].join(', ') || 'never'}.
 

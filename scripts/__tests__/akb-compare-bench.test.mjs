@@ -95,8 +95,35 @@ describe('relevance', () => {
       names,
       score: scoreOf(names, both, withheld),
     }));
-    const { regressions, gains } = summaryOf([{ query: 'same', sides, only: [[], []] }]);
+    const { regressions, gains } = summaryOf([
+      { query: 'same', sides, only: [[], []], withheld: [] },
+    ]);
     expect([regressions, gains]).toEqual([[], []]);
+  });
+
+  it('names apart where a side has fewer only through withheld ones, in both directions', () => {
+    const [one, two] = both.full;
+    const withheld = new Map([[one, 'AKB lacks it: synthetic']]);
+    const row = (query, cleo, akb) => ({
+      query,
+      sides: [cleo, akb].map((names) => ({ names, score: scoreOf(names, both, withheld) })),
+      only: [[], []],
+      withheld: [...withheld],
+    });
+    const { regressions, gains, onPurpose } = summaryOf([
+      row('flush', [one, two], [two]),
+      row('segment', [two], [two, one]),
+      row('equal', [one], [one]),
+      // A real regression stays in its own list alone.
+      row('worse', [one, two], []),
+    ]);
+    expect(onPurpose).toEqual([
+      [`"segment" CLEO 1, AKB 2 (${one}, AKB lacks it: synthetic)`],
+      [`"flush" CLEO 2, AKB 1 (${one}, AKB lacks it: synthetic)`],
+    ]);
+    expect(regressions).toHaveLength(1);
+    expect(regressions[0]).toContain('"worse" CLEO 1, AKB 0');
+    expect(gains).toEqual([]);
   });
 
   it('withholds what either side leaves out for a known reason, and names every other gap', () => {
@@ -154,6 +181,7 @@ describe('relevance', () => {
         cleo.filter((name) => !akb.includes(name)),
         akb.filter((name) => !cleo.includes(name)),
       ],
+      withheld: [...withheld].filter(([name]) => both.full.has(name)),
     });
     const [one, two] = both.full;
     expect(
@@ -173,6 +201,7 @@ describe('relevance', () => {
         `"better" CLEO 0, AKB 1 (only AKB: ${one}; places lost to withheld ones: CLEO 1, AKB 0, which can explain it)`,
         `"silent" CLEO 0, AKB 1 (only AKB: ${one})`,
       ],
+      onPurpose: [[], []],
       silent: [['"silent"'], ['"nothing"']],
     });
   });
