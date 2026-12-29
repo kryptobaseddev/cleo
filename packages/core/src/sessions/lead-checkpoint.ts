@@ -1642,7 +1642,8 @@ async function remindLead(
  * @param projectRoot - Project root.
  * @param sessionId - Session doing the work.
  * @param options - `external`: a turn end, which also probes PRs and mail; `force`: ignore throttles.
- * @returns What happened. `not-lead` and `seat-held` leave the checkpoint untouched.
+ * @returns What happened. `not-lead` and `seat-held` leave the checkpoint untouched, as does
+ *   `unanswered`: a `command` whose AgentMBX check timed out.
  */
 export async function refreshLeadCrashCheckpoint(
   projectRoot: string,
@@ -1657,7 +1658,9 @@ export async function refreshLeadCrashCheckpoint(
     nowMs?: number;
     reader?: LeadCheckpointExternalReader;
   } = {},
-): Promise<'not-lead' | 'seat-held' | 'throttled' | 'refreshed' | 'superseded' | 'locked'> {
+): Promise<
+  'not-lead' | 'seat-held' | 'unanswered' | 'throttled' | 'refreshed' | 'superseded' | 'locked'
+> {
   const nowMs = options.nowMs ?? Date.now();
   const accessor = await getTaskAccessor(projectRoot);
   // The compare-and-set needs the raw value: parsing may reorder its keys.
@@ -1727,7 +1730,7 @@ export async function refreshLeadCrashCheckpoint(
           await bindingNotice(projectRoot, session, seat),
         );
     }
-    return seat.reason;
+    return options.command && seat.timedOut ? 'unanswered' : seat.reason;
   }
 
   if (options.command)

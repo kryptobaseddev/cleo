@@ -7,8 +7,34 @@ permissions:
   contents: read
 
 jobs:
+  # T16450: a build of unchanged source is taken from the Actions cache, so a
+  # release does not wait for a Mac. Same contract as worktree-napi-prebuild.yml:
+  # only a run that is not a pull request saves, after all five builds passed.
+  source:
+    name: source hash
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.hash.outputs.key }}
+      hit: ${{ steps.probe.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: hash
+        run: |
+          set -euo pipefail
+          hash="$(node scripts/native-source-hash.mjs warm)"
+          echo "key=warm-bundle-v1-$hash" >> "$GITHUB_OUTPUT"
+      - id: probe
+        uses: actions/cache/restore@v4
+        with:
+          path: warm-bundle
+          key: ${{ steps.hash.outputs.key }}
+          lookup-only: true
+
   build:
     name: ${{ matrix.platform }}
+    needs: source
+    if: needs.source.outputs.hit != 'true'
     timeout-minutes: 15
     strategy:
       matrix:
@@ -47,4 +73,46 @@ jobs:
         with:
           name: warm-${{ matrix.platform }}
           path: target/${{ matrix.target }}/release/cleo-warm${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+  save:
+    name: keep the builds
+    needs: [source, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: warm-*
+          path: warm-bundle
+      - run: |
+          set -euo pipefail
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+            test -n "$(find "warm-bundle/warm-$platform" -name 'cleo-warm*' -size +0)"
+          done
+      - uses: actions/cache/save@v4
+        with:
+          path: warm-bundle
+          key: ${{ needs.source.outputs.key }}
+
+  reuse:
+    name: ${{ matrix.platform }} (unchanged)
+    needs: source
+    if: needs.source.outputs.hit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        platform: [darwin-arm64, darwin-x64, linux-arm64, linux-x64, win32-x64]
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: warm-bundle
+          key: ${{ needs.source.outputs.key }}
+          fail-on-cache-miss: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warm-${{ matrix.platform }}
+          path: warm-bundle/warm-${{ matrix.platform }}/cleo-warm*
           if-no-files-found: error

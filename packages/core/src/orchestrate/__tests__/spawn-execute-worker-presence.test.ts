@@ -191,7 +191,17 @@ describe('orchestrateSpawnExecute — worker mailbox in the Nexus hub directory 
     expect(init?.headers['x-nexus-host-signature']).toBe(SECRET_SIGNATURE);
     expect(init?.headers).not.toHaveProperty('authorization');
     expect(JSON.parse(init?.body ?? '{}')).toEqual({
-      agents: [{ name: 'fixture-app-t001', harness: 'codex', status: 'online', ttl_seconds: 180 }],
+      agents: [
+        {
+          name: 'fixture-app-t001',
+          harness: 'codex',
+          status: 'online',
+          lifetime: 'ephemeral',
+          role: 'worker',
+          task: 'T001',
+          ttl_seconds: 180,
+        },
+      ],
     });
 
     const prompt = adapterSpawn.mock.calls[0]?.[0].prompt ?? '';

@@ -1,3 +1,7 @@
+<!-- Open this PR as a draft and keep it one (T16451). A draft runs lint only. Its proof is the entry check:
+     gh workflow run repeat-run.yml -f commit=<head sha> -f base=main
+     Only joint branches (train/…) and PRs the lead names as exceptions leave draft and get the full run. -->
+
 ## Target branch
 
 <!-- Check one -->

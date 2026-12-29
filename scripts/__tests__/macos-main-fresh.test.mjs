@@ -1,46 +1,246 @@
-/** When release preparation starts the full macOS suite on main (T16445). */
-import { readFileSync } from 'node:fs';
+/** The full macOS suite a release rests on (T16445, T16450). */
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { macosRunNeeded } from '../macos-main-fresh.mjs';
+import { find, machineFailure, macosEvidence, sameOrOlder, wait } from '../macos-main-fresh.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const NOW = Date.parse('2026-12-29T12:00:00Z');
-const run = (conclusion, hoursAgo, status = 'completed') => ({
-  status,
+const run = (conclusion, hoursAgo, headSha = 'same') => ({
+  databaseId: hoursAgo,
+  status: conclusion === null ? 'queued' : 'completed',
   conclusion,
-  createdAt: new Date(NOW - hoursAgo * 3_600_000).toISOString(),
+  startedAt: new Date(NOW - hoursAgo * 3_600_000).toISOString(),
+  headSha,
+});
+const evidence = (...runs) => {
+  const found = macosEvidence(runs, NOW, 'release', (sha) => sha === 'release' || sha === 'same');
+  return [found.state, found.run?.databaseId];
+};
+
+describe('macosEvidence', () => {
+  it('is green after a green run of the last 24 hours, cancelled runs aside', () => {
+    expect(evidence(run('success', 23))).toEqual(['green', 23]);
+    expect(evidence(run('cancelled', 1), run('success', 23))).toEqual(['green', 23]);
+  });
+
+  it('is red after a red run on this very commit, whatever another commit shows', () => {
+    const red = run('failure', 2, 'release');
+    expect(evidence(red, run('success', 8))).toEqual(['red', 2]);
+    expect(evidence(run('success', 1), red)).toEqual(['red', 2]);
+  });
+
+  it('starts one after a red run on an older commit, which a later one may have fixed', () => {
+    expect(evidence(run('failure', 2), run('success', 8))).toEqual(['start', undefined]);
+  });
+
+  it('starts one after an old or no finished run', () => {
+    for (const runs of [[run('success', 25)], [run('failure', 25)], [run('cancelled', 1)], []]) {
+      expect(evidence(...runs)).toEqual(['start', undefined]);
+    }
+  });
+
+  it('does not count a run that a Mac-relevant change follows', () => {
+    expect(evidence(run('success', 2, 'older'))).toEqual(['start', undefined]);
+    expect(evidence(run('failure', 2, 'older'), run('success', 3))).toEqual(['green', 3]);
+    expect(evidence(run(null, 1, 'older'))).toEqual(['start', undefined]);
+  });
+
+  it('waits for a run on this source that waits or runs', () => {
+    expect(evidence(run(null, 0), run('failure', 9))).toEqual(['wait', 0]);
+  });
 });
 
-describe('macosRunNeeded', () => {
-  it('is not needed after a green run of the last 24 hours, cancelled runs aside', () => {
-    expect(macosRunNeeded([run('success', 23)], NOW).needed).toBe(false);
-    expect(macosRunNeeded([run('cancelled', 1), run('success', 23)], NOW).needed).toBe(false);
+describe('sameOrOlder', () => {
+  const says = (status) => sameOrOlder('run', 'release', () => status);
+
+  it('counts the release commit and older ones only', () => {
+    expect(sameOrOlder('release', 'release')).toBe(true);
+    expect(says('ahead')).toBe(true);
+    expect(says('behind')).toBe(false);
+    expect(says('diverged')).toBe(false);
   });
 
-  it('is needed after a red, an old or no finished run', () => {
-    expect(macosRunNeeded([run('failure', 2), run('success', 8)], NOW).needed).toBe(true);
-    expect(macosRunNeeded([run('success', 25)], NOW).needed).toBe(true);
-    expect(macosRunNeeded([run('cancelled', 1)], NOW).needed).toBe(true);
-    expect(macosRunNeeded([], NOW).needed).toBe(true);
-  });
-
-  it('is not needed while a run waits or runs', () => {
-    expect(macosRunNeeded([run(null, 0, 'queued'), run('failure', 9)], NOW).needed).toBe(false);
+  it('does not count a commit GitHub cannot compare', () => {
+    expect(
+      sameOrOlder('run', 'release', () => {
+        throw new Error('HTTP 404');
+      }),
+    ).toBe(false);
   });
 });
 
-describe('release-prepare.yml', () => {
-  it('asks once, before the preflight, with a token that may start a workflow', () => {
-    const wf = parseYaml(
-      readFileSync(path.join(REPO_ROOT, '.github/workflows/release-prepare.yml'), 'utf8'),
+describe('find', () => {
+  /** gh with runs per branch; `started` appears on the ref that is asked for, after the start. */
+  async function found(ref, branches, started, speaksFor = (sha) => sha === 'release') {
+    const starts = [];
+    const code = await find(
+      ref,
+      'release',
+      (...args) => {
+        if (args[0] === 'workflow') {
+          starts.push(args.at(-1));
+          branches = { ...branches, [args.at(-1)]: [started, ...(branches[args.at(-1)] ?? [])] };
+          return '';
+        }
+        return JSON.stringify(branches[args[args.indexOf('--branch') + 1]] ?? []);
+      },
+      speaksFor,
+      async () => {},
     );
-    const steps = wf.jobs['dispatch-preconditions'].steps;
-    const step = steps.find((s) => s.run === 'node scripts/macos-main-fresh.mjs');
+    return { code, starts };
+  }
+  const at = (conclusion, headSha, databaseId, hoursAgo = 0) => ({
+    databaseId,
+    status: conclusion ? 'completed' : 'queued',
+    conclusion,
+    startedAt: new Date(Date.now() - hoursAgo * 3_600_000).toISOString(),
+    headSha,
+  });
+  const tag = 'v2026.12.27';
+
+  it('starts the suite on the release tag, not on what main gained since', async () => {
+    const main = [at('success', 'newer', 1, 1)];
+    expect(await found(tag, { main }, at(null, 'release', 2))).toEqual({ code: 0, starts: [tag] });
+  });
+
+  it('accepts a run on main or on that tag', async () => {
+    const run = at('success', 'release', 1, 1);
+    expect(await found(tag, { main: [run] })).toEqual({ code: 0, starts: [] });
+    expect(await found(tag, { [tag]: [run] })).toEqual({ code: 0, starts: [] });
+  });
+
+  it('does not publish a version whose own run is red, however green main is now', async () => {
+    const branches = {
+      [tag]: [at('failure', 'release', 1, 2)],
+      main: [at('success', 'fixed', 2, 1)],
+    };
+    const output = path.join(mkdtempSync(path.join(tmpdir(), 'mac-suite-')), 'out');
+    vi.stubEnv('GITHUB_OUTPUT', output);
+    try {
+      expect(await found(tag, branches)).toEqual({ code: 0, starts: [] });
+      // The release waits for the red run, not for nothing.
+      expect(readFileSync(output, 'utf8')).toBe('run=1\n');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('stops when the run it started tests another source', async () => {
+    expect(await found('main', {}, at(null, 'newer', 2))).toEqual({ code: 1, starts: ['main'] });
+  });
+});
+
+describe('wait', () => {
+  const job = (name, conclusion, step) => ({
+    databaseId: name,
+    name,
+    status: 'completed',
+    conclusion,
+    steps: step ? [{ name: step, conclusion: 'failure' }] : [],
+  });
+  const view = (conclusion, attempt, ...jobs) => ({
+    status: conclusion ? 'completed' : 'in_progress',
+    conclusion,
+    attempt,
+    jobs,
+  });
+  /** gh with the looks a run shows one after the other, and annotations per job. */
+  async function waited(looks, annotations = {}) {
+    const calls = [];
+    const code = await wait(
+      '7',
+      (...args) => {
+        calls.push(args.join(' '));
+        if (args[1] === 'view') {
+          const seen = looks.shift();
+          if (seen === 'offline') throw new Error('HTTP 502');
+          return JSON.stringify(seen);
+        }
+        if (args[0] !== 'api') return '';
+        const name = /check-runs\/(.+)\/annotations/.exec(args[1])[1];
+        return JSON.stringify(
+          (annotations[name] ?? []).map((message) => ({ annotation_level: 'failure', message })),
+        );
+      },
+      async () => {},
+    );
+    return { code, reruns: calls.filter((c) => c === 'run rerun 7 --failed').length };
+  }
+  const lost = 'The hosted runner lost communication with the server. Anything in your workflow…';
+
+  it('runs the jobs a machine or the network failed once more', async () => {
+    const red = view(
+      'failure',
+      1,
+      job('a', 'failure', 'Run actions/checkout@v4'),
+      job('b', 'failure'),
+    );
+    // The second look still shows the first attempt.
+    const looks = [
+      view(null, 1),
+      'offline',
+      red,
+      red,
+      view(null, 2),
+      view('success', 2, job('a', 'success')),
+    ];
+    expect(await waited(looks, { b: [lost] })).toEqual({ code: 0, reruns: 1 });
+  });
+
+  it('stops on a second failure', async () => {
+    const red = (attempt) => view('failure', attempt, job('b', 'failure'));
+    expect(await waited([red(1), red(2)], { b: [lost] })).toEqual({ code: 1, reruns: 1 });
+  });
+
+  it('stops at once when one job failed on the code, or when the run was cancelled', async () => {
+    const tests = job('a', 'failure', 'Run unit tests (shard 1/10)');
+    const mixed = view('failure', 1, tests, job('b', 'failure'));
+    expect(await waited([mixed], { b: [lost] })).toEqual({ code: 1, reruns: 0 });
+    expect(await waited([view('cancelled', 1)])).toEqual({ code: 1, reruns: 0 });
+  });
+
+  it('knows a step that only fetches from one that tests or builds', () => {
+    const failedAt = (step) => machineFailure(job('a', 'failure', step), []);
+    expect(failedAt('Run pnpm install --frozen-lockfile')).toBe(true);
+    expect(failedAt('Build packages (required for cross-package imports)')).toBe(false);
+    const upload = { name: 'Upload macOS test timings', conclusion: 'failure' };
+    const fetched = job('a', 'failure', 'Run actions/cache@v4');
+    expect(machineFailure({ steps: [...fetched.steps, upload] }, [])).toBe(true);
+    expect(machineFailure(job('a', 'failure'), ['Process completed with exit code 1.'])).toBe(
+      false,
+    );
+  });
+});
+
+describe('the workflows', () => {
+  const load = (name) =>
+    parseYaml(readFileSync(path.join(REPO_ROOT, '.github/workflows', name), 'utf8'));
+  const find = (job) => job.steps.find((s) => s.run === 'node scripts/macos-main-fresh.mjs');
+
+  it('release.yml publishes only after the run it found or started is green', () => {
+    const { publish, 'macos-main': job } = load('release.yml').jobs;
+    expect(publish.needs).toContain('macos-main');
+    // The default condition: a failed or cancelled job before it stops the publish.
+    expect(publish.if).toBeUndefined();
+    // A skipped job would skip the jobs after `publish`, so a canary skips the steps.
+    expect(job.if).toBeUndefined();
+    expect(job.permissions.actions).toBe('write');
+    const first = find(job);
+    expect(first.if).toBe("!contains(inputs.version || github.ref_name, '-')");
+    const wait = job.steps.find((s) => s.run?.includes('--wait'));
+    expect(wait.if).toBe(`steps.${first.id}.outputs.run != ''`);
+    for (const step of job.steps) expect(step['continue-on-error']).toBeUndefined();
+  });
+
+  it('release-prepare.yml starts the run early and does not wait for it', () => {
+    const { jobs, permissions } = load('release-prepare.yml');
+    const step = find(jobs['dispatch-preconditions']);
     expect(step.env.GH_TOKEN).toContain('github.token');
     expect(step['continue-on-error']).toBe(true);
-    expect(wf.permissions.actions).toBe('write');
+    expect(permissions.actions).toBe('write');
   });
 });

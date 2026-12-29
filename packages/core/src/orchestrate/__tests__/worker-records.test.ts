@@ -184,6 +184,38 @@ describe('durable worker records (T14359)', () => {
     expect(stopCalls(spy)).toHaveLength(1);
   });
 
+  it('a persistent role is a label: same session role and environment as a worker (T16374)', async () => {
+    await env.accessor.upsertSingleSession({
+      id: 'ses_20261109000002_bbbbbb',
+      name: 'earlier worker',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    const { setSessionSpawnedBy } = await import('../../store/session-store.js');
+    expect(await setSessionSpawnedBy('ses_20261109000002_bbbbbb', SES_A, env.tempDir)).toBe(true);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    let agentRole: string | undefined;
+    worker.beforeReturn = async (ctx) => {
+      agentRole = (ctx.options?.env as Record<string, string> | undefined)?.CLEO_AGENT_ROLE;
+    };
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    const result = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+      autoComplete: false,
+      role: 'docs',
+    });
+    expect(result, JSON.stringify(result)).toMatchObject({
+      success: true,
+      data: { role: 'worker' },
+    });
+    expect(agentRole).toBe('worker');
+    const { listWorkerRecords } = await import('../worker-records.js');
+    expect(await listWorkerRecords(env.tempDir)).toMatchObject([
+      { taskId: 'T001', lifetime: 'persistent', role: 'docs', mailbox: 'fixture-app-docs' },
+    ]);
+  });
+
   it('a worker spawn carries the MCP profile from its task labels (T15065)', async () => {
     await seedTasks(env.accessor, [
       {
