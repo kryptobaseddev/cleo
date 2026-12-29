@@ -827,16 +827,15 @@ describe('freeze (option a): older builds can no longer write the bare docs tabl
     await reopen();
     const db = tasksNative();
     expect(freezeTriggers(db)).toHaveLength(6);
-    // Docs writers (twin only).
-    const mine = await createAttachmentStore().put(
-      Buffer.from('new doc'),
-      blob(7),
-      'task',
-      'T500',
-      'agent',
-      projectDir,
-      { slug: 'new-doc', type: 'note' },
-    );
+    // Docs writers (twin only). The removed doc replaced no other: 'spec-a' has no
+    // version history here, so removing its successor is refused (T16409).
+    const put = (slug: string) =>
+      createAttachmentStore().put(Buffer.from(slug), blob(7), 'task', 'T500', 'agent', projectDir, {
+        slug,
+        type: 'note',
+      });
+    await put('new-doc');
+    const mine = await put('removed-doc');
     await supersedeDoc(projectDir, { oldSlug: 'spec-a', newSlug: 'new-doc' });
     await createAttachmentStore().deref(mine.id, 'task', 'T500', projectDir);
     // Repair.
