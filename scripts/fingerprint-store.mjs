@@ -375,15 +375,17 @@ function canon(v) {
  * Remove one registry JSONPath (`$`, `.key`, `.*`, `[*]`) from a parsed value.
  * The last segment names what is removed.
  */
-function removeJsonPath(node, segments) {
+function removeJsonPath(node, segments, absoluteOnly = false) {
   if (node === null || typeof node !== 'object' || segments.length === 0) return;
   const [seg, ...rest] = segments;
   const keys = seg === '*' ? Object.keys(node) : Object.hasOwn(node, seg) ? [seg] : [];
   for (const k of keys) {
     if (rest.length === 0) {
+      // A relative path travels, so it is compared; an absolute one is this device's (T16407).
+      if (absoluteOnly && !/^(?:[\\/]|[A-Za-z]:[\\/])/.test(String(node[k]))) continue;
       if (Array.isArray(node)) node[k] = null;
       else delete node[k];
-    } else removeJsonPath(node[k], rest);
+    } else removeJsonPath(node[k], rest, absoluteOnly);
   }
 }
 
@@ -460,7 +462,7 @@ for (const t of tables) {
     }
     const jsonStrips = overrides
       .filter((o) => o.jsonPath)
-      .map((o) => [o.column, parseJsonPath(o.jsonPath)]);
+      .map((o) => [o.column, parseJsonPath(o.jsonPath), o.absoluteOnly === true]);
     const cols = q(`PRAGMA table_info(${ident(t)})`)
       .map((c) => c.name)
       .filter((c) => !excluded.has(c))
@@ -477,11 +479,11 @@ for (const t of tables) {
     stmt.setReadBigInts(true);
     const hashes = [];
     for (const row of stmt.iterate()) {
-      for (const [col, segments] of jsonStrips) {
+      for (const [col, segments, absoluteOnly] of jsonStrips) {
         if (typeof row[col] !== 'string') continue;
         try {
           const parsed = JSON.parse(row[col]);
-          removeJsonPath(parsed, segments);
+          removeJsonPath(parsed, segments, absoluteOnly);
           row[col] = JSON.stringify(parsed);
         } catch {
           // Not JSON: nothing to strip.

@@ -27,6 +27,7 @@ import { getNexusDb } from '../nexus-sqlite.js';
 import { openSkillsDb } from '../skills-db.js';
 import { getDb } from '../sqlite.js';
 import { SYNC_CATALOG, syncCatalogTable } from '../sync/merge/sync-catalog.js';
+import { stripRulesOf } from '../sync/strip-values.js';
 import { deriveSyncCatalog, renderSyncCatalog } from '../sync/sync-catalog-derive.js';
 import { DOCS_UNIQUE_INDEXES } from '../twin-collapse.js';
 
@@ -99,6 +100,43 @@ describe('sync catalog', () => {
     } finally {
       stores.project.exec('ROLLBACK TO t16180; RELEASE t16180');
     }
+  });
+
+  it('says of every value the device leaves out that it does not travel (T16407)', () => {
+    const seen: string[] = [];
+    const derived = deriveSyncCatalog(stores);
+    for (const scope of ['project', 'global'] as const) {
+      for (const [table, entry] of Object.entries(derived[scope])) {
+        if (entry.sync !== 'rows') continue;
+        for (const [column, parts] of stripRulesOf(scope, table) ?? []) {
+          seen.push(`${scope}.${table}.${column}`);
+          const fact = entry.columns[column];
+          if (parts === null) expect(fact).toMatchObject({ class: 'strip', onWire: false });
+          else {
+            expect(fact?.onWire).toBeUndefined();
+            expect(fact?.strip?.map((p) => p.absoluteOnly === true)).toEqual(
+              parts.map((p) => p.absoluteOnly),
+            );
+          }
+        }
+      }
+    }
+    expect(seen).toEqual(
+      expect.arrayContaining([
+        'project.brain_observations.tree_id',
+        'project.tasks_tasks.verification_json',
+      ]),
+    );
+    expect(derived.project.tasks_tasks).toMatchObject({
+      columns: {
+        verification_json: {
+          strip: expect.arrayContaining([
+            { path: '$.evidence.*.atoms[*].files[*].resolvedPath' },
+            { path: '$.gateResults[*].binding.invocation.cwd', absoluteOnly: true },
+          ]),
+        },
+      },
+    });
   });
 
   it.skipIf(UPDATE)('looks a table up by scope and name', () => {

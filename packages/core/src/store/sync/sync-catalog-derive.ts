@@ -109,6 +109,7 @@ function columnsOf(
   def: CaptureTableDef,
   spec: RowIdentitySpec,
   info: readonly ColumnRow[],
+  report: Report,
 ): Record<string, SyncColumn> {
   const cls = classifyTable(scope, def.table);
   const overrides = cls.kind === 'entry' ? (cls.entry.columns ?? []) : [];
@@ -119,15 +120,22 @@ function columnsOf(
   ]);
   return Object.fromEntries(
     info.map((c) => {
-      const override = overrides.find((o) => o.column === c.name);
+      const own = overrides.filter((o) => o.column === c.name);
+      const whole = own.find((o) => o.jsonPath === undefined);
+      const strip = own.flatMap(({ class: partClass, jsonPath: path, absoluteOnly }) => {
+        if (path === undefined) return [];
+        if (partClass !== 'strip')
+          report(`${c.name} ${path}: only a strip part has a catalog form`);
+        return [{ path, ...(absoluteOnly ? { absoluteOnly } : {}) }];
+      });
       const column: SyncColumn = {
         type: c.type,
         ...(c.notnull ? { notNull: true } : {}),
         ...(c.dflt_value === null ? {} : { default: c.dflt_value }),
-        ...(override ? { class: override.class } : {}),
-        ...(override?.jsonPath ? { jsonPath: override.jsonPath } : {}),
+        ...(whole ? { class: whole.class } : {}),
+        ...(strip.length > 0 ? { strip } : {}),
         ...(def.timestamps.has(c.name) ? { timestamp: true } : {}),
-        ...(unsent.has(c.name) ? { onWire: false } : {}),
+        ...(unsent.has(c.name) || whole?.class === 'strip' ? { onWire: false } : {}),
       };
       return [c.name, column];
     }),
@@ -335,7 +343,7 @@ function rowsTable(
     ...(rowRouting ? { rowRouting: { column: rowRouting.column, routes: rowRouting.routes } } : {}),
     identity: identityOf(spec),
     ...(def.appendOnly ? { appendOnly: true } : {}),
-    columns: columnsOf(scope, def, spec, info),
+    columns: columnsOf(scope, def, spec, info, report),
     ...(def.retired ? { retired: [...def.retired].sort() } : {}),
     references,
     foreignKeys: foreignKeysOf(db, spec.table),
