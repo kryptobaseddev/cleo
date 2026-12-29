@@ -80,6 +80,7 @@ import { withLockSync } from '../store/lock.js';
 import { probePidLiveness } from '../store/pid-alive.js';
 import { createTaskCommandContext } from './command-context.js';
 import type { ComponentLanding } from './component-pr.js';
+import { SWEEP_STATE_FILE } from './unclosed-merges.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
 export const MERGE_CLOSE_AUDIT_ACTION = 'merge_close';
@@ -164,9 +165,6 @@ export const MACOS_REGRESSION_LABEL = 'macos-regression';
 
 /** The external-link provider that records which task an issue became. */
 const ISSUE_LINK_PROVIDER = 'github-issue';
-
-/** The throttle and high-water file, under `.cleo/`. */
-const SWEEP_STATE_FILE = 'merge-sweep.json';
 
 /** Attribution receipts (T14252) one sweep looks up or computes, at most. */
 export const MERGE_ATTRIBUTION_PER_SWEEP = 20;
@@ -2888,6 +2886,31 @@ function normalizeWaiting(raw: SweepState['waiting'], at: string): Record<string
   return raw;
 }
 
+/**
+ * Bring the waiting list up to date with a run for named PRs (T16543): a PR it closed leaves the
+ * list, one that still waits keeps its place with the lines it waits on.
+ */
+function settleWaiting(storeRoot: string, result: MergeSweepResult): void {
+  const state = readSweepState(storeRoot);
+  if (state.waiting === undefined || Array.isArray(state.waiting)) return;
+  const waiting = { ...state.waiting };
+  let changed = false;
+  for (const { prNumber, outcomes } of result.prs) {
+    const entry = waiting[String(prNumber)];
+    if (entry === undefined) continue;
+    const waits = outcomes.filter((o) => o.action === 'waiting');
+    if (waits.length === 0) delete waiting[String(prNumber)];
+    else
+      waiting[String(prNumber)] = {
+        ...entry,
+        lines: waits.map((o) => ({ taskId: o.taskId, acs: o.acs })),
+        reason: waits[0]?.reason ?? entry.reason,
+      };
+    changed = true;
+  }
+  if (changed) writeSweepState(storeRoot, { ...state, waiting });
+}
+
 /** The entry with its backoff doubled (capped) and its next re-judgement scheduled. */
 function backedOff(
   entry: WaitingEntry,
@@ -3117,6 +3140,7 @@ async function runSweep(
   // Writes need a bound session; a daemon sweep has none of its own.
   const hooks = dryRun ? await work() : await withSweepSession(storeRoot, work);
   if (Object.keys(hooks).length > 0) result.hooks = hooks;
+  if (!dryRun && targeted) settleWaiting(storeRoot, result);
   if (!targeted) await ageOutWaiting(storeRoot, root, agedOut, deps, dryRun, result);
   if (!dryRun && !targeted) {
     const byNumber = new Map(prs.map((pr) => [pr.number, pr]));

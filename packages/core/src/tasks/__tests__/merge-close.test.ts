@@ -2476,6 +2476,30 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
     expect(after.waiting).toEqual({});
   });
 
+  it('a run for one PR brings its waiting entry up to date, then drops it (T16543)', async () => {
+    const id = await seedTask(['only criterion']);
+    const other = await seedTask(['only criterion']);
+    const { deps, world } = fakeDeps([pr(48, `Closes: ${id} AC1`), pr(49, `Closes: ${other} AC1`)]);
+    world.recordRefusal = ciRefusal;
+    world.mergeRun = { runId: 81, status: 'in_progress', conclusion: null };
+    await sweepMergedClosures(root, { force: true }, deps);
+    const file = join(root, '.cleo', 'merge-sweep.json');
+    const waiting = () => JSON.parse(readFileSync(file, 'utf-8')).waiting;
+    expect(Object.keys(waiting())).toEqual(['48', '49']);
+    // As a sweep leaves a PR it had no time for.
+    const state = JSON.parse(readFileSync(file, 'utf-8'));
+    state.waiting['48'].lines = [];
+    writeFileSync(file, JSON.stringify(state));
+    await sweepMergedClosures(root, { prNumbers: [48] }, deps);
+    expect(waiting()['48'].lines).toEqual([{ taskId: id, acs: ['AC1'] }]);
+    world.recordRefusal = null;
+    await sweepMergedClosures(root, { prNumbers: [48], dryRun: true }, deps);
+    expect(Object.keys(waiting())).toEqual(['48', '49']);
+    const closed = await sweepMergedClosures(root, { prNumbers: [48] }, deps);
+    expect(closed.closed).toEqual([id]);
+    expect(Object.keys(waiting())).toEqual(['49']);
+  });
+
   it('reruns a merge commit at most once, ever', async () => {
     const id = await seedTask(['only criterion']);
     const { deps, calls, world } = fakeDeps([pr(41, `Closes: ${id} AC1`)]);

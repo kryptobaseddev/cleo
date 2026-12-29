@@ -1026,6 +1026,16 @@ async function composeBriefing(
       `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // T16543: merged PRs whose tasks are still open.
+  try {
+    const { unclosedMerges } = await import('../tasks/unclosed-merges.js');
+    const merges = await unclosedMerges(projectRoot);
+    if (merges) warnings.push(merges.full);
+  } catch (error) {
+    warnings.push(
+      `Merged PR check unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   // T16060: numbers two devices both gave out, and rows a sync holds.
   try {
     // The file name inline: its module would load for every project, linked or not (gate 39).
