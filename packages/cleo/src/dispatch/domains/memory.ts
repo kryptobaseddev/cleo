@@ -1731,6 +1731,17 @@ export class MemoryHandler implements DomainHandler {
               startTime,
             );
           }
+          if (params?.['taskId'] !== undefined && typeof params['taskId'] !== 'string') {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a malformed task is refused before any write (T16190)
+              'E_INVALID_INPUT',
+              'taskId must be a string',
+              startTime,
+            );
+          }
           const confirmationStateRaw = paramString(params, 'confirmationState');
           const decidedByRaw = paramString(params, 'decidedBy');
           const result = await memoryDecisionStore(
