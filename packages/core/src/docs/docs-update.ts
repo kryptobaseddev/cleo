@@ -754,7 +754,9 @@ export async function updateDocBySlug(
   }
 
   const previousAttachmentId = oldRow.id;
-  const previousSha256 = oldRow.sha256;
+  // T16109: the head's content. A doc that went back to earlier bytes keeps its row,
+  // so the row can still hold bytes the head has left.
+  const previousSha256 = ref.sha256;
   const incomingSha256 = buf === null ? previousSha256 : sha256Of(buf);
 
   // T13842: the row written below is what `docs fetch` reads, so it must hold
