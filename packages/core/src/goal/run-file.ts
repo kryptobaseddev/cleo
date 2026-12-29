@@ -5,6 +5,7 @@
  * @task T16589
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalContract, GoalRunCopy, GoalStatus } from '@cleocode/contracts';
@@ -29,6 +30,19 @@ const runFile = z.object({
 });
 /** One run as its run.json records it. */
 export type RunFile = z.infer<typeof runFile>;
+
+/**
+ * The id of a stored goal. Every folder has rows of its own, so the copy of one
+ * checkout never touches that of another.
+ *
+ * @param slug - The goal.
+ * @param state - Its run id, or `draft-…` for one that never ran.
+ * @param folder - Real path of the goal folder.
+ * @returns The row id.
+ */
+export function goalRowId(slug: string, state: string, folder: string): string {
+  return `${slug}:${state}:${createHash('sha256').update(folder).digest('hex').slice(0, 12)}`;
+}
 
 /**
  * Read a run.json.

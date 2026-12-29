@@ -3,7 +3,8 @@
  *
  * The rule: a shorter, emptied or unreadable file never replaces a better stored
  * one. The store keeps what it has, and beside it the version on disk when that
- * holds something the stored one does not.
+ * holds something the stored one does not. Files the runtime calls damaged are only
+ * ever put beside the stored ones.
  *
  * @module @cleocode/core/goal/copy-merge
  * @task T16589
@@ -64,6 +65,7 @@ function relation(
  * @param before - The files the store holds.
  * @param now - The files on disk.
  * @param options - `readable`: the contract in goal.yaml can be read;
+ *   `damaged`: the runtime calls the goal on disk damaged;
  *   `bodyOf`: the stored bytes of a listed path; `sha256`: the hash.
  * @returns The new list, the bytes to write and what the store kept.
  */
@@ -72,11 +74,12 @@ export function mergeFiles(
   now: ReadonlyMap<string, ReadFile>,
   options: {
     readonly readable: boolean;
+    readonly damaged: boolean;
     readonly bodyOf: (path: string) => Buffer;
     readonly sha256: (bytes: Uint8Array) => string;
   },
 ): MergedFiles {
-  const { readable, bodyOf, sha256 } = options;
+  const { readable, damaged, bodyOf, sha256 } = options;
   const files = new Map(before.map((file) => [file.path, file]));
   const writes: ReadFile[] = [];
   const kept: string[] = [];
@@ -85,13 +88,14 @@ export function mergeFiles(
     writes.push(file);
   };
   for (const [path, file] of now) {
-    const versions = [
-      ...before.filter((held) => held.path === path),
-      ...before.filter((held) => held.variantOf === path),
-    ];
-    let settled = versions.length === 0;
-    if (settled) write(file);
-    for (const held of versions) {
+    const main = before.filter((held) => held.path === path);
+    const beside = before.filter((held) => held.variantOf === path);
+    const same = main.some(
+      (held) => held.sha256 === file.listed.sha256 && held.symlink === file.listed.symlink,
+    );
+    let settled = same || (!damaged && main.length === 0);
+    if (settled && !same) write(file);
+    for (const held of settled ? [] : damaged ? beside : [...main, ...beside]) {
       const how = relation(file, held, () => bodyOf(held.path), readable, sha256);
       if (how === 'differs') continue;
       if (how === 'contained' || held.variantOf) kept.push(path);

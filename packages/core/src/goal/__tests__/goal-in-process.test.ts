@@ -278,7 +278,7 @@ describe('goal status in-process (T15534)', () => {
     expect((await computeResumeSummary(root, false)).goal).toMatchObject({
       status: 'running',
       goal: 'ship-a',
-      title: 'Ship A',
+      line: expect.stringContaining('OWNER GOAL Ship A | ship-a | 0/1 | '),
       proven: 0,
       total: 1,
     });

@@ -32,6 +32,7 @@ import { copyGoalsNow, goalCopyLock } from '../copy-stamp.js';
 import { currentGoal, listOpenGoals } from '../current.js';
 import { noteSession } from '../harness-goal.js';
 import { resumeGoal } from '../resume.js';
+import { goalRowId } from '../run-file.js';
 import { readResumeGoal } from '../runtime.js';
 import { getActiveGoal, getGoalById, listGoals } from '../store.js';
 
@@ -65,13 +66,13 @@ const RUN = {
   criteria: { C1: { status: 'pass' }, C2: { status: 'unknown' } },
   progress: { note: 'half way', next: 'Measure the cart', at: 1, turn: 4 },
 };
-const ID = 'ship-a:aaaaaaaaaaaa';
+const SECOND = 'bbbbbbbbbbbb';
 /** A caller without a session or an agent id. */
 const NOBODY = { sessionId: null, agentId: null };
 
 /**
  * A stand-in for the runtime: `export --json --slug` as open-goal 0.14 answers it,
- * and the agreed head, `import <file>` and `takeover`, which open-goal has not released yet.
+ * and the head, `import <file>` and `takeover` of 0.15, which is not released yet.
  */
 const RUNTIME = `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path');
@@ -99,8 +100,9 @@ if (verb === 'export') {
       }
     };
     walk('');
-    const endedBy = process.env.GOAL_ENDED_BY;
-    const head = endedBy ? { endedBy, endReason: 'why it ended', dir } : undefined;
+    const endedBy = process.env.GOAL_ENDED_BY ?? null, damage = process.env.GOAL_DAMAGE ?? null;
+    const ran = primary['run.json'] !== null;
+    const head = ran ? { endedBy, endReason: endedBy && 'why it ended', damage, dir } : undefined;
     goals.push({ slug, rootKind, dir, primary, files, head });
   }
   process.stdout.write(JSON.stringify({ schemaVersion: 1, format: 'cleo-goal-export', scope: { slug }, roots: [], goals }));
@@ -140,6 +142,8 @@ if (verb === 'export') {
 
 let root: string;
 let goal: string;
+/** The row of the goal folder in the main checkout. */
+let ID: string;
 let bin: string;
 
 const put = (path: string, body: string | Buffer): void => {
@@ -158,8 +162,9 @@ const folder = (): Record<string, string> =>
         createHash('sha256').update(readFileSync(path)).digest('hex'),
       ]),
   );
-const stored = async () => {
-  const row = await getGoalById(ID, root);
+const rowId = (runId = RUN.runId, folder = goal): string => goalRowId('ship-a', runId, folder);
+const stored = async (id = ID) => {
+  const row = await getGoalById(id, root);
   if (!row) throw new Error('no stored goal');
   return row;
 };
@@ -200,6 +205,7 @@ beforeEach(() => {
   vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH}`);
   vi.stubEnv('GOAL_TRACE', join(bin, 'trace'));
   goal = join(root, '.cleo', 'goals', 'ship-a');
+  ID = rowId();
   put('goal.yaml', YAML);
   putRun();
   put('ledger.jsonl', `${'x'.repeat(99)}\n`.repeat(1500));
@@ -255,7 +261,7 @@ describe('goal copy (T16589)', () => {
     expect(await getActiveGoal(root, NOBODY)).toBeNull();
     expect(await isGoalStored(root, 'ship-a', 'aaaaaaaaaaaa', 3)).toBe(true);
     expect(await isGoalStored(root, 'ship-a', 'aaaaaaaaaaaa', 4)).toBe(false);
-    expect(await isGoalStored(root, 'ship-a', 'bbbbbbbbbbbb', 1)).toBe(false);
+    expect(await isGoalStored(root, 'ship-a', SECOND, 1)).toBe(false);
   });
 
   it('asks the runtime nothing for an unchanged goal, and rewrites only the end of a grown ledger', async () => {
@@ -312,7 +318,7 @@ describe('goal copy (T16589)', () => {
     });
     rmSync(archive, { recursive: true });
     put('goal.yaml', YAML);
-    putRun({ runId: 'bbbbbbbbbbbb', createdAt: RUN.createdAt + 1 });
+    putRun({ runId: SECOND, createdAt: RUN.createdAt + 1 });
     await copyGoals(root);
     rmSync(goal, { recursive: true });
     expect(await restoreGoal(ID, root)).toMatchObject({
@@ -342,10 +348,10 @@ describe('goal copy (T16589)', () => {
     expect((await stored()).files.map((file) => file.path)).toContain(
       'evidence/aaaaaaaaaaaa/shot.bin',
     );
-    putRun({ runId: 'bbbbbbbbbbbb', revision: 1 });
+    putRun({ runId: SECOND, revision: 1 });
     await copyGoals(root);
     expect((await stored()).run?.engineRevision).toBe(4);
-    expect((await getGoalById('ship-a:bbbbbbbbbbbb', root))?.run?.engineRevision).toBe(1);
+    expect((await getGoalById(rowId(SECOND), root))?.run?.engineRevision).toBe(1);
   });
 
   it('keeps the owner text, title, criteria and tasks when no contract can be read', async () => {
@@ -436,33 +442,37 @@ describe('goal copy (T16589)', () => {
     mkdirSync(dirname(archive), { recursive: true });
     renameSync(goal, archive);
     put('goal.yaml', YAML);
-    putRun({ runId: 'bbbbbbbbbbbb', revision: 1, createdAt: RUN.createdAt + 1 });
+    putRun({ runId: SECOND, revision: 1, createdAt: RUN.createdAt + 1 });
     await copyGoals(root);
     writeFileSync(join(archive, 'run.json'), JSON.stringify({ ...RUN, revision: 5 }));
     await copyGoals(root);
     expect((await stored()).status).toBe('abandoned');
-    expect((await stored()).run?.engineRevision).toBe(5);
-    expect((await getGoalById('ship-a:bbbbbbbbbbbb', root))?.status).toBe('active');
+    expect(await stored(rowId(RUN.runId, archive))).toMatchObject({
+      status: 'abandoned',
+      run: { engineRevision: 5 },
+    });
+    expect((await getGoalById(rowId(SECOND), root))?.status).toBe('active');
   });
 
   it('lets two checkouts drive a run each, and ends the earlier one once it is archived', async () => {
     const { linked, there } = moveToWorktree();
+    const theirs = rowId(RUN.runId, there);
     try {
       await copyGoals(linked);
       put('goal.yaml', YAML);
-      putRun({ runId: 'bbbbbbbbbbbb', createdAt: RUN.createdAt + 1 });
+      putRun({ runId: SECOND, createdAt: RUN.createdAt + 1 });
       await copyGoals(root);
-      expect((await stored()).status).toBe('active');
-      expect((await listOpenGoals(root)).map((row) => row.root).sort()).toEqual(
-        [linked, root].sort(),
-      );
+      expect((await stored(theirs)).status).toBe('active');
+      expect((await listOpenGoals(root)).map((row) => row.folder)).toEqual([goal, there]);
       const archive = join(linked, '.cleo', 'goals-archive', 'ship-a');
       mkdirSync(dirname(archive), { recursive: true });
       renameSync(there, archive);
+      // Seen in the other checkout's archive before it is copied again.
+      expect((await listOpenGoals(root)).map((row) => row.runId)).toEqual([SECOND]);
       await copyGoals(linked);
-      expect((await stored()).status).toBe('abandoned');
-      expect((await getGoalById('ship-a:bbbbbbbbbbbb', root))?.status).toBe('active');
-      expect((await listOpenGoals(root)).map((row) => row.runId)).toEqual(['bbbbbbbbbbbb']);
+      expect((await stored(theirs)).status).toBe('abandoned');
+      expect((await stored(rowId(SECOND))).status).toBe('active');
+      expect((await listOpenGoals(root)).map((row) => row.runId)).toEqual([SECOND]);
     } finally {
       closeDb();
       rmSync(linked, { recursive: true, force: true });
@@ -472,39 +482,91 @@ describe('goal copy (T16589)', () => {
   it('orders no run that has no start time', async () => {
     putRun({ createdAt: undefined });
     await copyGoals(root);
-    putRun({ runId: 'bbbbbbbbbbbb' });
+    putRun({ runId: SECOND });
     await copyGoals(root);
     expect((await stored()).status).toBe('active');
   });
 
-  it('follows the longer ledger of two checkouts, and keeps both when they differ', async () => {
+  it('keeps a row per checkout of one run, each with its own bytes, and shows the longer first', async () => {
     put('ledger.jsonl', 'one\n');
     const { linked, there } = moveToWorktree();
+    const theirs = rowId(RUN.runId, there);
     try {
       await copyGoals(linked);
       put('goal.yaml', YAML);
-      putRun();
+      const mine = JSON.stringify({ ...RUN, turn: 5 });
+      put('run.json', mine);
       put('ledger.jsonl', 'one\ntwo\n');
       await copyGoals(root);
-      expect((await stored()).goalKind).toMatchObject({ root });
-      writeFileSync(join(there, 'ledger.jsonl'), 'one\nother\n');
-      const [result] = (await copyGoals(linked)) ?? [];
-      expect(result).toMatchObject({ state: 'stored', kept: ['ledger.jsonl'] });
-      expect(result?.problem).toContain(`the same goal is also in ${goal}`);
-      const row = await stored();
-      expect(row.goalKind).toMatchObject({ root });
-      expect(row.files.filter((file) => file.variantOf === 'ledger.jsonl')).toHaveLength(1);
-      expect(row.files.find((file) => file.path === 'ledger.jsonl')?.bytes).toBe(8);
+      const ledger = async (id: string) =>
+        (await stored(id)).files.filter((file) => file.path.startsWith('ledger'));
+      expect(await ledger(ID)).toMatchObject([{ bytes: 8 }]);
+      expect(await ledger(theirs)).toMatchObject([{ bytes: 4 }]);
+      const updatedAt = RUN.updatedAt;
+      expect(await listOpenGoals(root)).toMatchObject([
+        { folder: goal, revision: 3, updatedAt },
+        { folder: there, revision: 3, updatedAt },
+      ]);
+      expect(await currentGoal(root)).toMatchObject({
+        line: expect.stringContaining('1 other open goal, this one in two checkouts'),
+      });
+      // Both folders are lost, and either row gives its own state back.
+      for (const [id, run] of [
+        [ID, mine],
+        [theirs, JSON.stringify(RUN)],
+      ] as const) {
+        for (const folder of [goal, there]) rmSync(folder, { recursive: true, force: true });
+        expect(await restoreGoal(id, root)).toMatchObject({ success: true, data: { dir: goal } });
+        expect(readFileSync(join(goal, 'run.json'), 'utf8')).toBe(run);
+      }
     } finally {
       closeDb();
       rmSync(linked, { recursive: true, force: true });
     }
   });
 
+  it('keeps files the runtime calls damaged beside the good copy, and gives the good one back', async () => {
+    await copyGoals(root);
+    const before = folder();
+    const damage = 'run.json cannot be read as a run';
+    vi.stubEnv('GOAL_DAMAGE', damage);
+    put('run.json', '{');
+    put('ledger.jsonl', 'broken\n');
+    const [result] = (await copyGoals(root)) ?? [];
+    expect(result).toMatchObject({ id: ID, state: 'stored' });
+    expect(result?.problem).toContain(damage);
+    // Also at a later revision, when the run itself can be read.
+    putRun({ revision: 9, turn: 9 });
+    await copyGoals(root);
+    expect(await stored()).toMatchObject({ turnsUsed: 4, run: { engineRevision: 3 } });
+    expect(await copyGoalsNow(root)).toContain(damage);
+    rmSync(goal, { recursive: true });
+    expect(await restoreGoal(ID, root)).toMatchObject({
+      data: { otherVersions: ['ledger.jsonl', 'run.json'] },
+    });
+    expect(folder()).toEqual(before);
+  });
+
+  it('hands nothing over when only damaged files were ever stored', async () => {
+    vi.stubEnv('GOAL_DAMAGE', 'ledger.jsonl does not hold the start of the run');
+    expect(await copyGoals(root)).toMatchObject([{ state: 'stored' }]);
+    renameSync(goal, `${goal}-aside`);
+    expect(await restoreGoal(ID, root)).toMatchObject({ error: { code: 'E_GOAL_COPY_DAMAGED' } });
+    renameSync(`${goal}-aside`, goal);
+    // A good export of the same run becomes the copy.
+    vi.stubEnv('GOAL_DAMAGE', undefined);
+    putRun({ revision: 4 });
+    await copyGoals(root);
+    const before = folder();
+    rmSync(goal, { recursive: true });
+    expect(await restoreGoal(ID, root)).toMatchObject({ success: true });
+    expect(folder()).toEqual(before);
+  });
+
   it('writes no stored run into a folder that holds another run or another contract', async () => {
     await copyGoals(root);
     const refused = { success: false, error: { code: 'E_GOAL_FOLDER_TAKEN' } };
-    putRun({ runId: 'bbbbbbbbbbbb' });
+    putRun({ runId: SECOND });
     expect(await restoreGoal(ID, root)).toMatchObject(refused);
     rmSync(join(goal, 'run.json'));
     put('goal.yaml', YAML.replace('Ship A', 'Something else'));
@@ -515,15 +577,26 @@ describe('goal copy (T16589)', () => {
 
   it('restores into the main checkout, and not while a worktree still has the goal', async () => {
     const { linked, there } = moveToWorktree();
+    const theirs = rowId(RUN.runId, there);
+    const refused = (what: string) => ({
+      success: false,
+      error: { code: 'E_GOAL_FOLDER_TAKEN', message: expect.stringContaining(`${there} ${what}`) },
+    });
     try {
       expect((await copyGoals(linked))?.[0]?.state).toBe('stored');
-      expect((await stored()).goalKind).toMatchObject({ root: linked });
-      expect(await restoreGoal(ID, root)).toMatchObject({
-        success: false,
-        error: { code: 'E_GOAL_FOLDER_TAKEN', message: expect.stringContaining(there) },
-      });
+      expect((await stored(theirs)).goalKind).toMatchObject({ root: linked });
+      expect(await restoreGoal(theirs, root)).toMatchObject(refused('still has this goal'));
+      // A newer run that no copy has seen yet: the stored one was replaced.
+      writeFileSync(join(there, 'run.json'), JSON.stringify({ ...RUN, runId: SECOND }));
+      expect(await restoreGoal(theirs, root)).toMatchObject(refused('still has another run'));
+      expect(await listOpenGoals(root)).toMatchObject([{ runId: SECOND, folder: there }]);
+      expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_TAKEOVER_ELSEWHERE' } });
+      expect(calls()).toEqual(['export']);
       rmSync(there, { recursive: true });
-      expect(await restoreGoal(ID, linked)).toMatchObject({ success: true, data: { dir: goal } });
+      expect(await restoreGoal(theirs, linked)).toMatchObject({
+        success: true,
+        data: { dir: goal },
+      });
       expect(existsSync(there)).toBe(false);
       expect(existsSync(join(goal, 'run.json'))).toBe(true);
     } finally {
@@ -625,13 +698,18 @@ describe('the current goal on resume and briefing (T16589)', () => {
     );
   };
 
+  const lineOf = async (): Promise<string> => {
+    const shown = await currentGoal(root);
+    if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
+    return shown.line;
+  };
+
   it('names the goal, its counts, its next step and its holder, stored or not', async () => {
     const shown = {
       status: 'running',
       selection: 'latest-live',
       goal: 'ship-a',
-      title: 'Ship A',
-      harness: 'claude',
+      line: 'OWNER GOAL Ship A | ship-a | 1/2 | claude | cleo goal status',
       proven: 1,
       total: 2,
       counts: { pass: 1, unknown: 1 },
@@ -640,7 +718,6 @@ describe('the current goal on resume and briefing (T16589)', () => {
     expect(await currentGoal(root)).toMatchObject(shown);
     await copyGoals(root);
     expect(await currentGoal(root)).toMatchObject(shown);
-    expect(await currentGoal(root)).not.toHaveProperty('state');
   });
 
   it.each([
@@ -651,26 +728,22 @@ describe('the current goal on resume and briefing (T16589)', () => {
     expect(await currentGoal(root)).toMatchObject({
       status,
       goal: 'ship-a',
-      state: 'its run is used up, nobody drives it',
-      continue: 'cleo goal resume ship-a',
+      line: 'OWNER GOAL Ship A | ship-a | 1/2 | its run is used up, nobody drives it | cleo goal resume ship-a',
     });
   });
 
-  it('puts the goal with the newest activity first, and counts the others', async () => {
-    other({ status: 'budget_limited', updatedAt: RUN.updatedAt - 1 });
-    expect(await currentGoal(root)).toMatchObject({
-      goal: 'ship-a',
-      others: '1 other open goal, run used up: cleo goal status --open',
-    });
+  it('puts the goal the owner set last first, and counts the others', async () => {
+    other({ status: 'budget_limited', createdAt: RUN.createdAt - 1, updatedAt: RUN.updatedAt + 9 });
+    const others = '1 other open goal: cleo goal status --open';
+    expect(await lineOf()).toBe(
+      `OWNER GOAL Ship A | ship-a | 1/2 | claude | cleo goal status | ${others}`,
+    );
     expect((await listOpenGoals(root)).map((row) => [row.goal, row.status])).toEqual([
       ['ship-a', 'running'],
       ['lead-continuity', 'budget_limited'],
     ]);
-    other({ updatedAt: RUN.updatedAt + 1 });
-    expect(await currentGoal(root)).toMatchObject({
-      goal: 'lead-continuity',
-      others: '1 other open goal: cleo goal status --open',
-    });
+    other({ createdAt: RUN.createdAt + 1 });
+    expect(await currentGoal(root)).toMatchObject({ goal: 'lead-continuity' });
   });
 
   it('never shows a goal that is met, given up by the owner or replaced', async () => {
@@ -691,9 +764,9 @@ describe('the current goal on resume and briefing (T16589)', () => {
     renameSync(goal, archive);
     expect(await currentGoal(root)).toBeNull();
     put('goal.yaml', YAML);
-    putRun({ runId: 'bbbbbbbbbbbb', createdAt: RUN.createdAt + 1 });
+    putRun({ runId: SECOND, createdAt: RUN.createdAt + 1 });
     await copyGoals(root);
-    expect((await listOpenGoals(root)).map((row) => row.runId)).toEqual(['bbbbbbbbbbbb']);
+    expect((await listOpenGoals(root)).map((row) => row.runId)).toEqual([SECOND]);
   });
 
   it.each([
@@ -707,8 +780,7 @@ describe('the current goal on resume and briefing (T16589)', () => {
     putRun({ status: 'aborted' });
     const shown = {
       status: 'aborted',
-      state: 'its run was aborted, nobody drives it',
-      continue: 'cleo goal start ship-a; to end it: cleo-goal archive ship-a',
+      line: 'OWNER GOAL Ship A | ship-a | 1/2 | its run was aborted, nobody drives it | cleo goal start ship-a; to end it: cleo-goal archive ship-a',
     };
     expect(await currentGoal(root)).toMatchObject(shown);
     await copyGoals(root);
@@ -722,7 +794,7 @@ describe('the current goal on resume and briefing (T16589)', () => {
     expect(await stored()).toMatchObject({ status: 'paused' });
     expect(await currentGoal(root)).toMatchObject({
       status: 'unrecognized',
-      state: 'its run is hibernating, nobody drives it',
+      line: expect.stringContaining('| its run is hibernating, nobody drives it |'),
     });
   });
 
@@ -732,30 +804,41 @@ describe('the current goal on resume and briefing (T16589)', () => {
     putRun();
     expect(await currentGoal(root)).toMatchObject({
       status: 'paused',
-      state: 'its files are behind: revision 3, stored 9',
+      selection: 'latest-open',
+      line: expect.stringContaining('| its files are behind: revision 3, stored 9 |'),
     });
+    putRun({ revision: 9, status: 'complete' });
+    await copyGoals(root);
+    putRun();
+    expect(await currentGoal(root)).toBeNull();
   });
 
-  it('says that a restore was interrupted, and gives the same command again', async () => {
+  it('says that a restore was interrupted, and gives the command that finishes it', async () => {
     await copyGoals(root);
-    rmSync(goal, { recursive: true });
-    mkdirSync(join(root, '.cleo', '.goal-import-ship-a-1-2'));
-    expect(await currentGoal(root)).toMatchObject({
-      state: 'a restore was interrupted, nobody drives it',
-      continue: 'cleo goal resume ship-a',
+    // A folder an import once replaced, and a stage beside a goal that is there, mean nothing.
+    mkdirSync(join(root, '.cleo', 'goals-archive', '.replaced', '1', 'ship-a'), {
+      recursive: true,
     });
+    const stage = join(root, '.cleo', '.goal-import-ready-canonical-1-2-ship-a');
+    mkdirSync(stage);
+    expect(await lineOf()).toContain('| claude |');
+    rmSync(goal, { recursive: true });
+    const finish = 'cleo-goal import --finish ship-a';
+    expect(await lineOf()).toContain(`| a restore was interrupted, nobody drives it | ${finish}`);
+    expect(await resumeGoal(root)).toMatchObject({
+      error: { code: 'E_GOAL_RESTORE_INTERRUPTED', fix: finish },
+    });
+    rmSync(stage, { recursive: true });
+    expect(await lineOf()).toContain('| stored, files missing, nobody drives it |');
   });
 
   it('says when the store has the text of a goal but not its files', async () => {
     await copyGoals(root);
     (await getDb(root)).delete(tasksGoalFile).run();
     rmSync(goal, { recursive: true });
-    const shown = await currentGoal(root);
-    expect(shown).toMatchObject({
-      title: 'Ship A',
-      state: 'readable here, its files are on another device or in a backup',
-    });
-    expect(shown).not.toHaveProperty('continue');
+    expect(await lineOf()).toBe(
+      'OWNER GOAL Ship A | ship-a | 1/2 | readable here, its files are on another device or in a backup | cleo goal status',
+    );
     expect(await listOpenGoals(root)).toMatchObject([{ state: expect.stringContaining('backup') }]);
     expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_GOAL_FILES_NOT_HERE' } });
   });
@@ -763,7 +846,7 @@ describe('the current goal on resume and briefing (T16589)', () => {
   it('says when a project has goals but no runtime', async () => {
     const none = { PATH: '' };
     const state = expect.stringContaining('cleo-goal is not on PATH');
-    expect(await currentGoal(root, none)).toMatchObject({ goal: 'ship-a', state });
+    expect(await currentGoal(root, none)).toMatchObject({ goal: 'ship-a', line: state });
     rmSync(join(goal, 'run.json'));
     expect(await readResumeGoal(root, none)).toMatchObject({ status: 'unknown', state });
   });
@@ -774,38 +857,87 @@ describe('the current goal on resume and briefing (T16589)', () => {
     expect(await currentGoal(root)).toMatchObject({
       status: 'files-missing',
       selection: 'latest-open',
-      state: 'stored, files missing, nobody drives it',
-      continue: 'cleo goal resume ship-a',
-      title: 'Ship A',
+      line: 'OWNER GOAL Ship A | ship-a | 1/2 | stored, files missing, nobody drives it | cleo goal resume ship-a',
       proven: 1,
       total: 2,
     });
   });
 
-  it('leaves a long title or step out whole instead of cutting it', async () => {
+  it('shortens a long title, leaves a long step out whole, and never drops the line', async () => {
     putRun({
-      title: 'Ä'.repeat(300),
+      title: `${'Ä'.repeat(300)}\n`,
       progress: { note: 'n', next: 'y'.repeat(300), at: 1, turn: 4 },
     });
+    const line = `OWNER GOAL ${'Ä'.repeat(30)}… | ship-a | 1/2 | claude | cleo goal status`;
     const shown = await currentGoal(root);
-    expect(shown).toMatchObject({ goal: 'ship-a', proven: 1 });
-    expect(shown).not.toHaveProperty('title');
+    expect(shown).toMatchObject({ goal: 'ship-a', proven: 1, line });
     expect(shown).not.toHaveProperty('step');
-    expect(Buffer.byteLength(JSON.stringify(shown))).toBeLessThanOrEqual(384);
+    expect(Buffer.byteLength(JSON.stringify({ ...shown, line: undefined }))).toBeLessThanOrEqual(
+      384,
+    );
+    const criteria = Object.fromEntries(
+      Array.from({ length: 60 }, (_, i) => [`C${i}`, { status: `state-${i}` }]),
+    );
+    putRun({ criteria });
+    expect(await currentGoal(root)).toMatchObject({
+      status: 'withheld',
+      line: expect.stringContaining('| ship-a | 0/60 |'),
+    });
   });
 
-  it('shows a goal that lives in another worktree with the state of its files', async () => {
+  it('shows a goal of another worktree with the state of its files, and is resumed there only', async () => {
     const { linked, there } = moveToWorktree();
     try {
       await copyGoals(linked);
       writeFileSync(join(there, 'run.json'), JSON.stringify({ ...RUN, revision: 4, turn: 9 }));
-      expect(await listOpenGoals(root)).toMatchObject([{ status: 'running', root: linked }]);
-      // It is taken over where it is.
+      expect(await listOpenGoals(root)).toMatchObject([
+        { status: 'running', folder: there, revision: 4 },
+      ]);
       expect(await resumeGoal(root)).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_TAKEOVER_ELSEWHERE',
+          message: expect.stringContaining(linked),
+          fix: `Start a session there: cd ${linked} && cleo goal resume ship-a`,
+        },
+      });
+      expect(calls()).toEqual(['export']);
+      expect(await resumeGoal(linked)).toMatchObject({
         success: true,
         data: { dir: there, restored: false },
       });
       expect(existsSync(goal)).toBe(false);
+    } finally {
+      closeDb();
+      rmSync(linked, { recursive: true, force: true });
+    }
+  });
+
+  it('drives a goal in one of two checkouts only when its folder is named and the other is quiet', async () => {
+    const { linked, there } = moveToWorktree();
+    try {
+      await copyGoals(linked);
+      put('goal.yaml', YAML);
+      putRun();
+      expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
+        error: {
+          code: 'E_GOAL_AMBIGUOUS',
+          message: expect.stringMatching(
+            /ship-a in .*\(revision 3, last active 2023.*ship-a in .*\(revision 3/,
+          ),
+          fix: expect.stringContaining('--folder '),
+        },
+      });
+      const active = JSON.stringify({ ...RUN, updatedAt: Date.now() });
+      writeFileSync(join(there, 'run.json'), active);
+      const named = { slug: 'ship-a', folder: goal };
+      const refused = await resumeGoal(root, named);
+      expect(refused).toMatchObject({ error: { code: 'E_GOAL_ACTIVE_ELSEWHERE' } });
+      if (!refused.success)
+        for (const each of [goal, there]) expect(refused.error.message).toContain(each);
+      expect(calls()).not.toContain('takeover');
+      writeFileSync(join(there, 'run.json'), JSON.stringify(RUN));
+      expect(await resumeGoal(root, named)).toMatchObject({ success: true, data: { dir: goal } });
     } finally {
       closeDb();
       rmSync(linked, { recursive: true, force: true });
@@ -895,14 +1027,16 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     expect(await currentGoal(root)).toMatchObject({
       status: 'running',
       goal: 'claude:11111111',
-      title: OWNER_TEXT,
-      state: 'judged by claude itself; not stored: cleo goal store',
-      continue: `claude --resume ${SESSION}`,
+      line: expect.stringMatching(
+        new RegExp(
+          `^OWNER GOAL Make the shop fast: .*… \\| claude:11111111 \\| 0/0 \\| judged by claude itself; not stored: cleo goal store \\| claude --resume ${SESSION}$`,
+        ),
+      ),
       read: 'cleo goal status --open',
     });
     await copyGoals(root);
     expect(await currentGoal(root)).toMatchObject({
-      state: 'judged by claude itself',
+      line: expect.stringContaining('| judged by claude itself |'),
     });
     expect(await listOpenGoals(root)).toMatchObject([{ title: OWNER_TEXT }]);
     // cleo-goal cannot take it over.
@@ -984,7 +1118,7 @@ describe('cleo goal resume (T16589)', () => {
     const second = join(root, '.cleo', 'goals', 'ship-b');
     mkdirSync(second, { recursive: true });
     writeFileSync(join(second, 'goal.yaml'), YAML.replace('ship-a', 'ship-b'));
-    writeFileSync(join(second, 'run.json'), JSON.stringify({ ...RUN, runId: 'bbbbbbbbbbbb' }));
+    writeFileSync(join(second, 'run.json'), JSON.stringify({ ...RUN, runId: SECOND }));
     expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_GOAL_AMBIGUOUS' } });
     putRun({ status: 'complete' });
     expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({

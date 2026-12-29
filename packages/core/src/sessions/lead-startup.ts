@@ -2,7 +2,11 @@
  * Passive startup evidence retained by a host, independently of model tool selection.
  * @task T15596
  */
-import { GOAL_RUN_STATES, RESUME_GOAL_BYTES } from '@cleocode/contracts/goal-runtime.js';
+import {
+  GOAL_RUN_STATES,
+  RESUME_GOAL_BYTES,
+  RESUME_GOAL_LINE_BYTES,
+} from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal, ResumeLeadRead } from '@cleocode/contracts/resume.js';
 import type { ResolvedProject } from '@cleocode/paths';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -85,6 +89,7 @@ const goal: z.ZodType<ResumeGoal> = z
     z.object({ status: z.literal('none') }),
     z.object({
       status: z.enum(['unknown', 'withheld']),
+      line: z.string().optional(),
       state: z.string().optional(),
       read: goalRead,
     }),
@@ -92,12 +97,8 @@ const goal: z.ZodType<ResumeGoal> = z
       status: z.enum([...GOAL_RUN_STATES, 'files-missing', 'unrecognized']),
       selection: z.enum(['latest-live', 'latest-open', 'latest-finished']).optional(),
       goal: z.string().min(1),
-      title: z.string().optional(),
-      state: z.string().optional(),
-      continue: z.string().optional(),
-      harness: z.string().optional(),
+      line: z.string().optional(),
       step: z.string().optional(),
-      others: z.string().optional(),
       runId: z.string().min(1),
       proven: count,
       total: count,
@@ -116,7 +117,9 @@ const goal: z.ZodType<ResumeGoal> = z
     }),
   ])
   .refine((row) => {
-    if (Buffer.byteLength(JSON.stringify(row)) > RESUME_GOAL_BYTES) return false;
+    const { line, ...facts } = { line: undefined, ...row };
+    if (Buffer.byteLength(JSON.stringify(facts)) > RESUME_GOAL_BYTES) return false;
+    if (line && Buffer.byteLength(line) > RESUME_GOAL_LINE_BYTES) return false;
     if (!('counts' in row)) return true;
     if ((row.counts['pass'] ?? 0) !== row.proven) return false;
     if (Object.values(row.counts).reduce((a, b) => a + b, 0) !== row.total) return false;

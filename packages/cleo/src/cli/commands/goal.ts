@@ -351,7 +351,7 @@ const storeCommand = defineCommand({
 });
 
 /**
- * `cleo goal resume [<slug>] [--from <session>]` — continue an open goal in this
+ * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>]` — continue an open goal in this
  * harness session. The runtime decides about the take-over, and its refusal is
  * passed on unchanged.
  *
@@ -365,6 +365,7 @@ const resumeCommand = defineCommand({
   },
   args: {
     slug: { type: 'positional', description: 'Goal (default: the only open one)', required: false },
+    folder: { type: 'string', description: 'Its folder, when two checkouts have this goal' },
     from: {
       type: 'string',
       description:
@@ -375,6 +376,7 @@ const resumeCommand = defineCommand({
     const { resumeGoal } = await import('@cleocode/core/goal/resume.js');
     const result = await resumeGoal(getProjectRoot(), {
       ...(typeof args.slug === 'string' && args.slug && { slug: args.slug }),
+      ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
       ...(typeof args.from === 'string' && args.from && { from: args.from }),
     });
     if (!result.success) {
