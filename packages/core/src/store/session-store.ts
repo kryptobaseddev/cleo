@@ -88,19 +88,20 @@ import { runHeartbeatWrite } from './with-retry.js';
 
 /**
  * Page the partial index in a single snapshot. A candidate can be ordinary
- * prose or a retired instruction. Only unresolved sources consume a slot.
+ * prose or a retired instruction. Only rows accepted by inspect consume a slot.
  * Keep one batch of sessions in memory and stop at the first overflow match.
  */
 export async function readSessionHoldCandidates<T>(
   projectRoot: string,
   limit: number,
   inspect: (session: Session) => T[],
+  startBefore?: { endedAt: string; id: string },
 ): Promise<T[]> {
   const db = await getDb(projectRoot);
   const t = schema.sessions;
   return db.transaction((tx) => {
     const matches: T[] = [];
-    let before: { endedAt: string; id: string } | undefined;
+    let before = startBefore;
     while (matches.length < limit) {
       const seek = before ? sql`AND (ended_at, id) < (${before.endedAt}, ${before.id})` : sql``;
       const ids = sql`(SELECT id FROM main.tasks_sessions INDEXED BY idx_tasks_sessions_hold_candidates
