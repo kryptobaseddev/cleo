@@ -83,9 +83,12 @@ function seat(state: 'none' | 'live' | 'expired') {
         }
       : null,
   };
-  writeFileSync(join(root, 'agentmbx'), `#!/bin/sh\necho '${JSON.stringify(body)}'\n`, {
-    mode: 0o700,
-  });
+  const mailboxes = `[ "$1 $2" = 'identity list' ] && echo '{"identities":[]}' && exit`;
+  writeFileSync(
+    join(root, 'agentmbx'),
+    `#!/bin/sh\n${mailboxes}\necho '${JSON.stringify(body)}'\n`,
+    { mode: 0o700 },
+  );
 }
 
 /** Add an active session last seen ten minutes ago, its bindings and its claims. */

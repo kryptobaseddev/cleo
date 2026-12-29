@@ -501,6 +501,20 @@ describe('worktree census (T14275)', () => {
       },
     ]);
 
+    // T16296: while removal is held nothing goes, the briefing says why, and the first
+    // census after the hold announces again before it removes.
+    const config = join(a, '.cleo', 'config.json');
+    const saved = existsSync(config) ? readFileSync(config) : null;
+    mkdirSync(join(a, '.cleo'), { recursive: true });
+    writeFileSync(config, JSON.stringify({ worktree: { holdRemoval: true } }));
+    expect((await daily()).rows.filter((r) => r.removed)).toEqual([]);
+    expect(existsSync(listed)).toBe(false);
+    expect(censusBriefingLine(recordDir, a)).toContain('worktree.holdRemoval is on');
+    if (saved === null) rmSync(config);
+    else writeFileSync(config, saved);
+    expect((await daily()).rows.filter((r) => r.removed)).toEqual([]);
+    expect(existsSync(paths.T1!)).toBe(true);
+
     // Finished after the announcement: announced now, not removed.
     TASKS.set('T3', 'done');
     const second = await daily();
