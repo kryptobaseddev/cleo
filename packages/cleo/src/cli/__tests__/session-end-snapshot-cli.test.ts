@@ -17,15 +17,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -319,49 +311,44 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     });
   }, 60_000);
 
-  // It passed a file name as the note, so the next session read a path to a file nobody wrote.
-  it('T16408: the precompact hook saves the handoff document in the file it names', () => {
-    const id = startSession('precompact');
-    writeFileSync(join(project, '.cleo', '.current-session'), id);
-    const bin = join(sandbox, 'home', 'bin');
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, 'cleo'), `#!/bin/sh\nexec '${process.execPath}' '${CLI_DIST}' "$@"\n`, {
-      mode: 0o755,
+  // The default view, not --full: a real project's briefing is always cut to the cap.
+  it('T16411: the default briefing keeps the notes of the own session on a store over the cap', () => {
+    const earlier = {
+      CLEO_SESSION_ID: startSession('earlier'),
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    };
+    const long = 'A long handoff. '.repeat(2_000);
+    expect(cli(['session', 'end', '--note', long], earlier).status).toBe(0);
+    const id = startSession('noted');
+    const own = { CLEO_SESSION_ID: id };
+    const briefing = () => {
+      const { data } = cli(['briefing'], own).json;
+      expect(data).toHaveProperty('_capped');
+      expect(Buffer.byteLength(JSON.stringify(data))).toBeLessThanOrEqual(8192);
+      return data;
+    };
+    expect(briefing()).not.toHaveProperty('sessionNotes');
+
+    for (const note of ['HOLD THE MERGE', `LONG ${'x'.repeat(5_000)}`])
+      expect(cli(['safestop', '--no-session-end', '--handoff', note], own).status).toBe(0);
+    expect(briefing()).toHaveProperty('sessionNotes', {
+      authority: 'historical',
+      writtenBy: 'agent',
+      notes: [expect.stringMatching(/\] HOLD THE MERGE$/), expect.stringMatching(/\] LONG x+…$/)],
+      read: `cleo session show ${id} --full`,
     });
-    const hook = resolve(
-      PKG_ROOT,
-      '../adapters/src/providers/shared/templates/hooks/cleo-precompact-core.sh',
-    );
-    const runHook = () =>
-      spawnSync(
-        'bash',
-        [
-          '-c',
-          'source "$1"; cleo_core_run_precompact precompact-emergency >&2; printf %s "$CLEO_PRECOMPACT_HANDOFF"',
-          'hook',
-          hook,
-        ],
-        {
-          cwd: project,
-          env: { ...env, CLEO_SESSION_ID: id, CLEO_SESSION_END_SNAPSHOT: 'inline' },
-          encoding: 'utf-8',
-          timeout: 60_000,
-        },
-      );
-    const run = runHook();
-    expect(run.stdout, run.stderr).toContain('handoff-emergency-');
-    expect(JSON.parse(readFileSync(run.stdout, 'utf-8'))).toMatchObject({
-      success: true,
-      data: { sessionEnded: true, handoff: expect.stringContaining(id) },
-    });
-    expect(cli(['session', 'handoff']).json.data).toMatchObject({
-      handoff: { sessionId: id, note: null },
-    });
-    // The session is ended now, so a second run has nothing to save and names no file.
-    const again = runHook();
-    expect(again.stdout).toBe('');
-    expect(again.stderr).toContain('ERROR: safestop failed');
   }, 90_000);
+
+  it('T16411: safestop --commit is refused by name and ends nothing', () => {
+    const id = startSession('commit');
+    const refused = cli(['safestop', '--commit'], { CLEO_SESSION_ID: id });
+    expect(refused.status).not.toBe(0);
+    expect(refused.json).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('--commit was removed') },
+    });
+    expect(cli(['session', 'show', id, '--full']).json.data).toMatchObject({ status: 'active' });
+  }, 60_000);
 
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');

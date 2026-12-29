@@ -43,7 +43,7 @@ beforeEach(() => {
   db.exec(`
     CREATE TABLE brain_observations (
       id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT, narrative TEXT, content_hash TEXT,
-      created_at TEXT, invalid_at TEXT, citation_count INTEGER DEFAULT 0, quality_score REAL,
+      created_at TEXT, invalid_at TEXT, superseded_by TEXT, citation_count INTEGER DEFAULT 0, quality_score REAL,
       stability_score REAL, verified INTEGER DEFAULT 0, memory_tier TEXT
     );
     CREATE TABLE brain_promotion_log (

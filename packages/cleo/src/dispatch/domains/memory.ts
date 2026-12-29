@@ -827,6 +827,7 @@ export class MemoryHandler implements DomainHandler {
               { name: 'brain_learnings', labelCol: 'insight' },
             ] as const;
 
+            const { memoryEligibilityClause } = await import('@cleocode/core/memory/eligibility');
             const allPending: Array<PendingRow & { table: string }> = [];
 
             for (const t of tables) {
@@ -841,8 +842,7 @@ export class MemoryHandler implements DomainHandler {
                             created_at
                      FROM ${t.name}
                      WHERE verified = 0
-                       AND citation_count >= ?
-                       AND invalid_at IS NULL
+                       AND citation_count >= ?${memoryEligibilityClause(t.name)}
                      ORDER BY citation_count DESC
                      LIMIT ?`,
                   )
@@ -920,7 +920,9 @@ export class MemoryHandler implements DomainHandler {
             }
 
             // T13946: auto rows (Doc attached, task stubs) are not digest material.
-            const { autoRowExclusionClause } = await import('@cleocode/core/memory/eligibility');
+            const { autoRowExclusionClause, memoryEligibilityClause } = await import(
+              '@cleocode/core/memory/eligibility'
+            );
             let rows: DigestRow[] = [];
             try {
               const rawRows = nativeDb
@@ -933,7 +935,7 @@ export class MemoryHandler implements DomainHandler {
                           memory_tier,
                           created_at
                    FROM brain_observations
-                   WHERE invalid_at IS NULL${autoRowExclusionClause('observations')}
+                   WHERE 1=1${memoryEligibilityClause('observations')}${autoRowExclusionClause('observations')}
                    ORDER BY citation_count DESC, quality_score DESC
                    LIMIT ?`,
                 )
@@ -1035,7 +1037,8 @@ export class MemoryHandler implements DomainHandler {
               created_at: string;
             }
 
-            const clauses: string[] = ['invalid_at IS NULL'];
+            const { memoryEligibilityClause } = await import('@cleocode/core/memory/eligibility');
+            const clauses: string[] = [`1=1${memoryEligibilityClause('observations')}`];
             const bindArgs: (string | number)[] = [];
 
             if (sinceIso) {
@@ -1170,14 +1173,14 @@ export class MemoryHandler implements DomainHandler {
               created_at: string;
             }
 
+            const { memoryEligibilityClause } = await import('@cleocode/core/memory/eligibility');
             // T12817: no swallowing catch — a failing query is an error envelope,
             // never a silent empty list (the `text` column never existed).
             const rawRows = nativeDb
               .prepare(
                 `SELECT id, title, narrative AS text, source_session_id, memory_tier, created_at
                  FROM brain_observations
-                 WHERE type = 'diary'
-                   AND invalid_at IS NULL
+                 WHERE type = 'diary'${memoryEligibilityClause('observations')}
                  ORDER BY created_at DESC
                  LIMIT ?`,
               )
@@ -1245,7 +1248,8 @@ export class MemoryHandler implements DomainHandler {
               created_at: string;
             }
 
-            const clauses: string[] = ['invalid_at IS NULL'];
+            const { memoryEligibilityClause } = await import('@cleocode/core/memory/eligibility');
+            const clauses: string[] = [`1=1${memoryEligibilityClause('observations')}`];
             const bindArgs: (string | number)[] = [];
 
             if (cursorParam) {
@@ -1383,6 +1387,7 @@ export class MemoryHandler implements DomainHandler {
               verified: number;
             }
 
+            const { memoryEligibilityClause } = await import('@cleocode/core/memory/eligibility');
             let foundTable = '';
             let typedRow: TypedRow | undefined;
 
@@ -1392,7 +1397,7 @@ export class MemoryHandler implements DomainHandler {
                   .prepare(
                     `SELECT id, citation_count, quality_score, memory_tier, tier_promoted_at, verified
                      FROM ${t.name}
-                     WHERE id = ? AND invalid_at IS NULL
+                     WHERE id = ?${memoryEligibilityClause(t.name)}
                      LIMIT 1`,
                   )
                   .get(entryId) as TypedRow | undefined;
@@ -1412,7 +1417,7 @@ export class MemoryHandler implements DomainHandler {
                 'memory',
                 operation,
                 'E_NOT_FOUND',
-                `Entry '${entryId}' not found in any brain table (or is invalidated)`,
+                `Entry '${entryId}' not found in any brain table (or is invalidated or replaced)`,
                 startTime,
               );
             }

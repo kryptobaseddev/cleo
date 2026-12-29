@@ -22,7 +22,7 @@ vi.mock('../../store/memory-sqlite.js', () => ({
 
 import { runTierPromotion } from '../brain-lifecycle.js';
 
-const LIFECYCLE = `memory_tier TEXT, invalid_at TEXT, citation_count INTEGER DEFAULT 0,
+const LIFECYCLE = `memory_tier TEXT, invalid_at TEXT, superseded_by TEXT, citation_count INTEGER DEFAULT 0,
   quality_score REAL, verified INTEGER DEFAULT 0, updated_at TEXT,
   tier_promoted_at TEXT, tier_promotion_reason TEXT`;
 
@@ -33,7 +33,7 @@ function makeDb(): DatabaseSync {
     CREATE TABLE brain_patterns (id TEXT PRIMARY KEY, pattern TEXT, extracted_at TEXT, ${LIFECYCLE});
     CREATE TABLE brain_observations (id TEXT PRIMARY KEY, title TEXT, narrative TEXT, created_at TEXT, ${LIFECYCLE});
     CREATE TABLE brain_learnings (id TEXT PRIMARY KEY, insight TEXT, created_at TEXT, ${LIFECYCLE});
-    CREATE TABLE brain_decisions (id TEXT PRIMARY KEY, decision TEXT, created_at TEXT, ${LIFECYCLE});
+    CREATE TABLE brain_decisions (id TEXT PRIMARY KEY, decision TEXT, created_at TEXT, confirmation_state TEXT, ${LIFECYCLE});
   `);
   return db;
 }
@@ -90,5 +90,19 @@ describe('runTierPromotion skips auto rows (T13947)', () => {
     expect(tier('brain_patterns', 'P-trace')).toBe('medium');
     expect(tier('brain_patterns', 'P-real')).toBe('long');
     expect(tier('brain_observations', 'O-real')).toBe('medium');
+  });
+
+  it('never promotes a replaced observation, short or medium (T14732)', async () => {
+    const db = makeDb();
+    nativeDb.current = db;
+    const insert = db.prepare(
+      `INSERT INTO brain_observations (id, title, narrative, created_at, memory_tier, citation_count, superseded_by)
+       VALUES (?, 'Worktree incident', 'cancel destroys it', ?, ?, 9, ?)`,
+    );
+    insert.run('O-current', tenDaysAgo, 'short', null);
+    insert.run('O-short', tenDaysAgo, 'short', 'O-current');
+    insert.run('O-medium', tenDaysAgo, 'medium', 'O-current');
+    const { promoted } = await runTierPromotion('/fake/project');
+    expect(new Set(promoted.map((entry) => entry.id))).toEqual(new Set(['O-current']));
   });
 });
