@@ -870,6 +870,8 @@ describe('entries of missing worktree folders (T16400)', () => {
     mkdirSync(join(repo, '.cleo'), { recursive: true });
     writeFileSync(config, JSON.stringify({ worktree: { holdRemoval: true } }));
     expect(pruneWorktrees({ projectRoot: repo }).gitPruneRan).toBe(false);
+    // A linked worktree without its own config is held by the main checkout's.
+    expect(pruneWorktrees({ projectRoot: worktree('T84') }).gitPruneRan).toBe(false);
     expect(entries()).toContain(missing);
     rmSync(config);
     expect(pruneWorktrees({ projectRoot: repo }).gitPruneRan).toBe(true);

@@ -534,13 +534,17 @@ export function isWorkerMcpClaudeSettings(text: string): boolean {
 /**
  * Why `worktree.holdRemoval` keeps this project's worktrees and branches, or `null` when it
  * does not (T16296). The project's config and the global one are read; either one holds, and
- * one that exists but cannot be read holds too, since it may say so.
+ * one that exists but cannot be read holds too, since it may say so. A linked worktree is also
+ * held by its main checkout, whose config it may not have (T16400).
  *
- * @param projectRoot - The main checkout.
+ * @param projectRoot - The main checkout, or a linked worktree of it.
  * @returns The reason, naming the file, or `null`.
  */
 export function worktreeRemovalHeld(projectRoot: string): string | null {
-  for (const file of [join(projectRoot, '.cleo', 'config.json'), getGlobalConfigPath()]) {
+  const owner = linkedWorktreeOwner(projectRoot);
+  const roots = owner === null ? [projectRoot] : [projectRoot, owner];
+  const files = roots.map((root) => join(root, '.cleo', 'config.json'));
+  for (const file of [...files, getGlobalConfigPath()]) {
     try {
       const config: { worktree?: { holdRemoval?: unknown } } | null = JSON.parse(
         readFileSync(file, 'utf8'),
