@@ -20,11 +20,12 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type {
   AkbImportRecord,
@@ -49,6 +50,7 @@ import { AKB_RULES, MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
 import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
+import { alterRows, readAll, type Tables } from './altered-reader.js';
 import { bundleChild } from './bundle-child.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
@@ -139,11 +141,11 @@ function sourceOf(store: string): Source {
 async function proveFile(
   file: string,
   source: Source,
-  meddle: (reader: AkbReader) => void = () => {},
+  meddle: (reader: AkbReader) => unknown = () => {},
 ): Promise<MemoryProofReport> {
   const reader = await loadAkbEngine('akb').openStore(file);
   try {
-    meddle(reader);
+    await meddle(reader);
     return await proveMemoryAkb(reader, scopeOf('project'), source);
   } finally {
     await reader.close();
@@ -340,7 +342,7 @@ describe('the proof', () => {
   async function prove(
     source: Source,
     entries: readonly MemoryAkbEntry[],
-    meddle?: (reader: AkbReader) => void,
+    meddle?: (reader: AkbReader) => unknown,
   ): Promise<MemoryProofReport> {
     const engine = loadAkbEngine('akb');
     const file = join(pilot, 'tampered.akb');
@@ -421,17 +423,9 @@ describe('the proof', () => {
     expect(proof.extra).toMatchObject([{ table: held.table }]);
   }, 120_000);
 
-  type Tables = Awaited<ReturnType<AkbReader['dump']>>['tables'];
   /** Prove a true file, of which the proof is shown something else. */
   function proveAltered(source: Source, alter: (tables: Tables) => void) {
-    return prove(source, source.plan.entries, (reader) => {
-      const dump = reader.dump.bind(reader);
-      vi.spyOn(reader, 'dump').mockImplementation(async () => {
-        const copy = await dump();
-        alter(copy.tables);
-        return copy;
-      });
-    });
+    return prove(source, source.plan.entries, (reader) => alterRows(reader, alter));
   }
 
   it('names a tag, a pin and an override that no export sets', async () => {
@@ -491,6 +485,197 @@ describe('the proof', () => {
       ]),
     );
   }, 120_000);
+
+  it('names every other part of an entry or a change that is not as it was planned', async () => {
+    const source = sourceOf(copyOf('project'));
+    const plain = source.plan.entries.filter(
+      ({ row, to }) => row.table === 'brain_page_nodes' && to === null,
+    );
+    const [title, kind, end, twice, heir, text, held, undone, opened, more, gone] = plain;
+    if (!title || !kind || !end || !twice || !heir || !text || !held) throw new Error('too few');
+    if (!undone || !opened || !more || !gone) throw new Error('too few');
+    const proof = await proveAltered(source, (tables) => {
+      const idFor = ({ key }: MemoryAkbEntry) =>
+        tables['akb_entry']?.find((entry) => entry['key'] === key)?.['id'] ?? null;
+      const change = (
+        table: string,
+        entry: MemoryAkbEntry,
+        by: Record<string, string | number>,
+      ) => {
+        const found = tables[table]?.find((row) => {
+          if (table !== 'akb_changeset') return row['entry_id'] === idFor(entry);
+          return JSON.parse(String(row['ops']))[0].key === entry.key;
+        });
+        if (!found) throw new Error(`${table} has no row for ${entry.key}`);
+        return Object.assign(found, by);
+      };
+      const opOf = (entry: MemoryAkbEntry) =>
+        JSON.parse(String(change('akb_changeset', entry, {})['ops']))[0];
+
+      change('akb_revision', title, { title: 'another title' });
+      const named = tables['akb_entry']?.find(({ key }) => key === kind.key);
+      Object.assign(named ?? {}, { kind: 'memory_other' });
+      change('akb_publication', end, { valid_to: '2031-01-01T00:00:00.000Z' });
+      tables['akb_publication']?.push({ ...change('akb_publication', twice, {}), id: 'second' });
+      tables['akb_successor']?.push({
+        entry_id: idFor(heir),
+        successor_id: idFor(title),
+        published_seq: 1,
+        retired_seq: null,
+      });
+      change('akb_revision', text, { data: JSON.stringify({ ...text.data, text: 'other words' }) });
+      change('akb_revision', held, { data: JSON.stringify({ ...held.data, origin: 'no row' }) });
+      change('akb_changeset', undone, { undone_seq: 9 });
+      const ops = JSON.stringify([{ ...opOf(opened), audience: 'public' }]);
+      change('akb_changeset', opened, { ops });
+      change('akb_changeset', more, { ops: JSON.stringify([opOf(more), opOf(more)]) });
+      tables['akb_publication'] = (tables['akb_publication'] ?? []).filter(
+        (row) => row['entry_id'] !== idFor(gone),
+      );
+      tables['akb_unheard_of'] = [{ id: 'x' }, { id: 'y' }];
+    });
+
+    const reasons = new Map(proof.changed.map(({ key, reason }) => [key.join(), reason]));
+    expect(Object.fromEntries(reasons)).toEqual({
+      [title.id.join()]: 'is another kind',
+      [kind.id.join()]: 'is another kind',
+      [end.id.join()]: 'applies at another time',
+      [twice.id.join()]: 'applies at another time',
+      [heir.id.join()]: 'leads to another successor',
+      [text.id.join()]: "the entry's text was changed",
+      [held.id.join()]: 'every column was changed',
+    });
+    expect(proof.missing).toEqual([
+      { table: gone.row.table, key: gone.id, reason: 'is not published' },
+    ]);
+    // Of the title, the text, the held row and the three changed changes, and of what is gone.
+    expect(proof.extra.map(({ table }) => table)).toEqual([
+      ...Array(7).fill('akb_changeset'),
+      'akb_unheard_of',
+    ]);
+    expect(proof.extra.at(-1)?.reason).toBe('holds 2 rows that no export writes');
+  }, 120_000);
+
+  it('names the one closed row that AKB would show, and a kind that shows its source row', async () => {
+    const source = sourceOf(copyOf('project'));
+    const { entries } = source.plan;
+    // The last one is no first of its class, which more is asked of.
+    const closed = entries.filter(({ kind, audience, to }) => {
+      return kind === 'memory_tie' && audience === 'restricted' && to === null;
+    });
+    const leaked = closed.at(-1);
+    if (!leaked || closed.length < 2) throw new Error('the plan closes too few ties');
+    const one = await prove(source, entries, (reader) => {
+      const get = reader.get.bind(reader);
+      reader.get = (actor, key, opts) =>
+        get(key === leaked.key ? { ...actor, audience: 'restricted' } : actor, key, opts);
+    });
+    expect(one).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(one.changed).toEqual([
+      { table: leaked.row.table, key: leaked.id, reason: 'can be read by personal readers' },
+    ]);
+
+    const kind = await prove(source, entries, (reader) => {
+      const get = reader.get.bind(reader);
+      reader.get = async (actor, key, opts) => {
+        const entry = await get(actor, key, opts);
+        if (entry?.kind !== 'memory_node') return entry;
+        return { ...entry, data: { ...entry.data, origin: 'synthetic' } };
+      };
+    });
+    expect(kind).toMatchObject({ ok: false, missing: [], extra: [] });
+    for (const { table, reason } of kind.changed) {
+      expect(table).toBe('brain_page_nodes');
+      expect(reason).toMatch(/^shows its source row to \w+ readers$/);
+    }
+    expect(kind.changed.length).toBeGreaterThan(0);
+  }, 120_000);
+
+  it('names an open entry in the middle of its kind that only AKB tells otherwise', async () => {
+    const source = sourceOf(copyOf('project'));
+    const { entries } = source.plan;
+    const open = entries.filter(({ kind, audience, to }) => {
+      return kind === 'memory_node' && audience !== 'restricted' && to === null;
+    });
+    const [text, state, end, gone] = open.slice(Math.floor(open.length / 2));
+    if (open.length < 9 || !text || !state || !end || !gone) throw new Error('too few open nodes');
+    const proof = await prove(source, entries, (reader) => {
+      const get = reader.get.bind(reader);
+      reader.get = async (actor, key, opts) => {
+        const entry = await get(actor, key, opts);
+        if (!entry || key === gone.key) return null;
+        if (key === text.key) return { ...entry, data: { ...entry.data, text: 'other words' } };
+        if (key === state.key) return { ...entry, data: { ...entry.data, standing: 'other' } };
+        if (key !== end.key) return entry;
+        return { ...entry, valid: { ...entry.valid, to: '2031-01-01T00:00:00.000Z' } };
+      };
+    });
+    expect(proof).toMatchObject({ ok: false, missing: [], extra: [] });
+    const reasons = proof.changed.map(({ key, reason }) => [key.join(), reason]);
+    expect(Object.fromEntries(reasons)).toEqual({
+      ...Object.fromEntries(
+        [text, state, end].map(({ id, audience }) => [
+          id.join(),
+          `is told otherwise to ${audience} readers`,
+        ]),
+      ),
+      [gone.id.join()]: `cannot be read by ${gone.audience} readers`,
+    });
+  }, 120_000);
+
+  it('asks AKB for every entry as of the last change, and never loads the store', async () => {
+    const source = sourceOf(copyOf('project'));
+    const { entries } = source.plan;
+    expect(entries.length).toBeGreaterThan(200);
+    const asked: Array<Parameters<AkbReader['get']>> = [];
+    let last: number | undefined;
+    const all = vi.spyOn(StatementSync.prototype, 'all');
+    try {
+      const proof = await prove(source, entries, async (reader) => {
+        last = (await reader.checkpoint())?.seq;
+        // It recomputes the hashes of the whole history at once, which is AKB's own affair.
+        vi.spyOn(reader, 'verifyIntegrity').mockResolvedValue([]);
+        const get = reader.get.bind(reader);
+        reader.get = (actor, key, opts) => {
+          asked.push([actor, key, opts]);
+          return get(actor, key, opts);
+        };
+        all.mockClear();
+      });
+      expect(proof.ok).toBe(true);
+      const sizes = all.mock.results.map(({ value }) => (Array.isArray(value) ? value.length : 0));
+      expect(Math.max(...sizes)).toBe(200);
+    } finally {
+      all.mockRestore();
+    }
+    expect(last).toBeGreaterThan(0);
+    expect(asked.every(([, , opts]) => opts?.known === last && opts?.at !== undefined)).toBe(true);
+    expect(new Set(asked.map(([, key]) => key))).toEqual(new Set(entries.map(({ key }) => key)));
+    // Who is kept out of an open entry is tried with a few only.
+    expect(asked.length).toBeLessThan(2 * entries.length);
+  }, 120_000);
+
+  it('fails for a history that does not fit its hashes, and for a file written to meanwhile', async () => {
+    const source = sourceOf(copyOf('project'));
+    const broken = await prove(source, source.plan.entries, (reader) =>
+      vi.spyOn(reader, 'verifyIntegrity').mockResolvedValue(['event 1']),
+    );
+    expect(broken).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(broken.changed).toEqual([
+      { table: 'akb_event', key: [], reason: '1 hashes of the AKB history do not fit' },
+    ]);
+
+    const file = join(pilot, 'tampered.akb');
+    const written = await proveFile(file, source, () => utimesSync(file, 1, 1));
+    expect(written).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(written.changed).toEqual([
+      {
+        table: 'akb_event',
+        key: [],
+        reason: 'the file was replaced or written to since it was opened',
+      },
+    ]);
+  }, 120_000);
 });
 
 it('carries one row that replaced two hundred', async () => {
@@ -507,7 +692,7 @@ it('carries one row that replaced two hundred', async () => {
   expect(report.proof.ok).toBe(true);
   const reader = await loadAkbEngine('akb').openStore(file);
   try {
-    const { tables } = await reader.dump();
+    const tables = await readAll(reader);
     const byId = new Map(tables['akb_entry']?.map(({ id, key }) => [id, key]));
     const counts = new Map<unknown, number>();
     for (const { successor_id: id } of tables['akb_successor'] ?? []) {
