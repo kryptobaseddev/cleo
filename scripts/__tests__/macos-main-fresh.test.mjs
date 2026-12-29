@@ -112,7 +112,8 @@ describe('find', () => {
           return '';
         }
         const at = args.indexOf('--branch');
-        return JSON.stringify(at < 0 ? Object.values(branches).flat() : branches[args[at + 1]]);
+        const runs = at < 0 ? Object.values(branches).flat() : (branches[args[at + 1]] ?? []);
+        return JSON.stringify(runs);
       },
       speaksFor,
       async () => {},
@@ -168,6 +169,28 @@ describe('find', () => {
       expect(log.mock.calls.flat().join('\n')).toContain('gh run rerun 2 --failed');
     } finally {
       log.mockRestore();
+    }
+  });
+
+  it('does not take an old run of the branch for the one it started (T16537)', async () => {
+    const old = at('success', 'release', 1, 30);
+    const looks = [[old], [old], [at(null, 'release', 2), old]];
+    // The newest runs of all branches do not reach back to the old one.
+    const gh = (...args) =>
+      args[0] === 'workflow' ? '' : JSON.stringify(args.includes('--branch') ? looks.shift() : []);
+    const output = path.join(mkdtempSync(path.join(tmpdir(), 'mac-suite-')), 'out');
+    vi.stubEnv('GITHUB_OUTPUT', output);
+    try {
+      const code = await find(
+        'main',
+        'release',
+        gh,
+        (sha) => sha === 'release',
+        async () => {},
+      );
+      expect([code, readFileSync(output, 'utf8')]).toEqual([0, 'run=2\n']);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
@@ -315,6 +338,31 @@ describe('a release and the full suite', () => {
     expect(machines(offline)).toBe(3);
   });
 
+  it('continues every run that gave way, but none that a newer push replaced (T16537)', () => {
+    const since = Date.parse('2026-12-29T13:00:00Z');
+    const stopped = (databaseId, headBranch) => ({
+      databaseId,
+      headBranch,
+      conclusion: 'cancelled',
+      updatedAt: '2026-12-29T13:05:00Z',
+    });
+    const resumed = (...runs) => {
+      const { run, calls } = answers([], runs);
+      resume(since, run);
+      return calls;
+    };
+    const newer = { databaseId: 8, headBranch: 'train/a', status: 'in_progress', conclusion: '' };
+    // Running 7 again would cancel 8.
+    expect(resumed(newer, stopped(7, 'train/a'))).toEqual([]);
+    expect(resumed(stopped(9, 'train/b'), stopped(7, 'train/a'))).toEqual([
+      'run rerun 9 --failed',
+      'run rerun 7 --failed',
+    ]);
+    const start = (...runs) => macosEvidence(runs, Date.now(), 'release', () => true, since).state;
+    expect(start(stopped(7, 'train/a'))).toBe('wait');
+    expect(start({ ...stopped(8, 'train/a'), updatedAt: '' }, stopped(7, 'train/a'))).toBe('start');
+  });
+
   it('continues the run that gave way, and no other cancelled run', () => {
     const since = Date.parse('2026-12-29T13:00:00Z');
     const resumed = (updatedAt) => {
@@ -396,6 +444,9 @@ describe('the workflows', () => {
     // The branch's own commit, not GitHub's merge of it with main.
     expect(job.steps[0].with.ref).toContain('github.event.pull_request.head.sha');
     expect(ci.needs).toContain('macos-suite-start');
+    // A failed checkout or a job that ran out of time does not turn CI red either.
+    const [, advisory] = /ADVISORY_JOBS='([^']+)'/.exec(ci.steps[0].run);
+    expect(advisory.split(/\s+/)).toContain('macos-suite-start');
   });
 
   it('release-prepare.yml starts the run early and does not wait for it', () => {

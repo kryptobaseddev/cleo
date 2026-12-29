@@ -2433,7 +2433,9 @@ jobs:
 
   # T16537: the full macOS suite a release needs starts here, on the joint
   # branch, so that it is done before the tag. Nothing waits for it, and none
-  # starts while a green run of the last 24 hours speaks for this commit.
+  # starts while a run already speaks for this commit: a green one of the last
+  # 24 hours, one that still runs, or a red one on this very commit. Advisory in
+  # the `ci` job: a lost start must not turn the merge bar red.
   macos-suite-start:
     name: Start the full macOS suite of a joint branch
     needs: [ unit-tests ]
@@ -3172,6 +3174,7 @@ jobs:
           # T14257 (D11225): the two budget jobs are main health, never a
           # required result: a breach warns here and stays red on its own job.
           ADVISORY_JOBS='forge-ts-check
+          macos-suite-start
           flaky-quarantine-budget
           core-bundle-budget'
           names_with() {   # names_with <result>

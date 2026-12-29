@@ -54,7 +54,7 @@ const PRODUCT = ['packages', 'crates'];
 const POLL_MS = 180_000;
 
 /**
- * @typedef {{ databaseId: number, status: string, conclusion: string | null, startedAt: string, updatedAt?: string, headSha: string }} MacRun
+ * @typedef {{ databaseId: number, status: string, conclusion: string | null, startedAt: string, updatedAt?: string, headBranch?: string, headSha: string }} MacRun
  */
 
 /**
@@ -83,13 +83,21 @@ export function macosEvidence(runs, now, head, covers, since = Number.POSITIVE_I
   if (run && run.status !== 'completed') return { state: 'wait', run };
   if (run?.conclusion === 'success') return { state: 'green', run };
   if (run?.headSha === head) return { state: 'red', run };
-  const gaveWay = runs.find((r) => stoppedSince(r, since) && covers(r.headSha));
-  return gaveWay ? { state: 'wait', run: gaveWay } : { state: 'start' };
+  const stopped = gaveWay(runs, since).find((r) => covers(r.headSha));
+  return stopped ? { state: 'wait', run: stopped } : { state: 'start' };
 }
 
-/** Whether a run was cancelled at or after that time. */
-const stoppedSince = (/** @type {MacRun} */ run, /** @type {number} */ since) =>
-  run.conclusion === 'cancelled' && Date.parse(run.updatedAt ?? '') >= since;
+/**
+ * The runs cancelled at or after that time to give way to a release. One whose branch has a newer
+ * run was replaced by it; running it again would cancel the newer one (T16537).
+ */
+const gaveWay = (/** @type {readonly MacRun[]} */ runs, /** @type {number} */ since) =>
+  runs.filter(
+    (run) =>
+      run.conclusion === 'cancelled' &&
+      Date.parse(run.updatedAt ?? '') >= since &&
+      !runs.some((r) => r.headBranch === run.headBranch && r.databaseId > run.databaseId),
+  );
 
 const gh = (/** @type {string[]} */ ...args) =>
   execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000 }).trim();
@@ -100,7 +108,7 @@ const macRuns = (/** @type {typeof gh} */ run, /** @type {string[]} */ ...branch
     run(
       ...['run', 'list', '--workflow', 'macos-main.yml', '--limit', '40'],
       ...branch.flatMap((name) => ['--branch', name]),
-      ...['--json', 'databaseId,status,conclusion,startedAt,updatedAt,headSha'],
+      ...['--json', 'databaseId,status,conclusion,startedAt,updatedAt,headBranch,headSha'],
     ),
   ).sort(
     (/** @type {MacRun} */ a, /** @type {MacRun} */ b) =>
@@ -169,8 +177,9 @@ export async function find(
   const { state } = evidence;
   let found = evidence.run;
   if (state === 'start') {
+    // The same question as after the start: `runs` may lack older runs of this branch.
+    const known = new Set(macRuns(run, ref).map((r) => r.databaseId));
     run('workflow', 'run', 'macos-main.yml', '--ref', ref);
-    const known = new Set(runs.map((r) => r.databaseId));
     for (let i = 0; found === undefined && i < 12; i++) {
       await pause();
       found = macRuns(run, ref).find((r) => !known.has(r.databaseId));
@@ -194,8 +203,8 @@ export async function find(
     );
   // After a green one release.yml waits for nothing and continues it (--resume).
   if (since !== undefined && state !== 'green')
-    for (const r of runs)
-      if (stoppedSince(r, since) && r.databaseId !== found?.databaseId)
+    for (const r of gaveWay(runs, since))
+      if (r.databaseId !== found?.databaseId)
         console.log(
           `::warning::${runUrl(r.databaseId)} was stopped for this release and stays stopped, because it does not count for it. To continue it: gh run rerun ${r.databaseId} --failed`,
         );
@@ -380,18 +389,17 @@ export async function giveWay(release, run = gh, pause = () => sleep(60_000)) {
 }
 
 /**
- * Continue the full run that gave way, for a release that does not wait for one. Does not wait
- * for its result either.
+ * Continue every full run that gave way, for a release that does not wait for one. Does not wait
+ * for their results either.
  *
  * @param {number} since - Start of this release.
  * @param {typeof gh} [run] - Calls gh; tests replace it.
  * @returns {number} Exit code.
  */
 export function resume(since, run = gh) {
-  const stopped = macRuns(run).find((r) => stoppedSince(r, since));
-  if (stopped) {
-    run('run', 'rerun', String(stopped.databaseId), '--failed');
-    console.log(`::notice::Continuing ${runUrl(stopped.databaseId)}`);
+  for (const { databaseId } of gaveWay(macRuns(run), since)) {
+    run('run', 'rerun', String(databaseId), '--failed');
+    console.log(`::notice::Continuing ${runUrl(databaseId)}`);
   }
   return 0;
 }
