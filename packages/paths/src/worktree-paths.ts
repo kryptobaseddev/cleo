@@ -18,7 +18,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { getCleoHome, getGlobalConfigPath } from './cleo-paths.js';
@@ -44,26 +44,44 @@ function joinSegments(base: string, ...parts: string[]): string {
 }
 
 /**
- * The main checkout that owns the linked git worktree at `dir`, or null
- * (T14126). Only the `<main>/.git/worktrees/<name>` gitlink layout counts: a
- * submodule (`.git/modules/<name>`) or a bare repository's worktree has no
- * main checkout to name, and resolves as itself.
+ * The main checkout that owns the linked git worktree at `dir`, or null when `dir`
+ * is not a linked worktree (T14126). Only the `<main>/.git/worktrees/<name>` gitlink
+ * layout counts: a submodule (`.git/modules/<name>`) or a bare repository's worktree
+ * has no main checkout to name, and resolves as itself.
  *
  * @param dir - Real path of a directory that may be a linked worktree.
  * @returns The owning checkout's real path, or null.
+ * @throws When `dir` is linked, or may be, but its repository cannot be found (T16400).
  */
+function findMainCheckout(dir: string): string | null {
+  const link = join(dir, '.git');
+  const stat = statSync(link, { throwIfNoEntry: false });
+  if (stat === undefined || stat.isDirectory()) return null;
+  const target = /^gitdir:\s*(.+)$/m.exec(readFileSync(link, 'utf-8'))?.[1];
+  if (!target) throw new Error(`${link} names no repository`);
+  const gitdir = resolve(dir, target.trim());
+  if (basename(dirname(gitdir)) !== 'worktrees') return null;
+  const commonDir = dirname(dirname(gitdir));
+  if (basename(commonDir) === '.git') return realpathSync(dirname(commonDir));
+  statSync(commonDir); // a bare repository that is there has no main checkout
+  return null;
+}
+
+/** {@link findMainCheckout}, with null also when the main checkout cannot be found. */
 function linkedWorktreeOwner(dir: string): string | null {
   try {
-    // A directory `.git` (a main checkout) throws EISDIR here: not linked.
-    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(join(dir, '.git'), 'utf-8'));
-    if (!match?.[1]) return null;
-    const gitdir = resolve(dir, match[1].trim());
-    if (basename(dirname(gitdir)) !== 'worktrees') return null;
-    const commonDir = dirname(dirname(gitdir));
-    if (basename(commonDir) !== '.git') return null;
-    return realpathSync(dirname(commonDir));
+    return findMainCheckout(dir);
   } catch {
     return null;
+  }
+}
+
+/** `path` with its symlinks resolved, or as given when it is not there. */
+function realPathOr(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
   }
 }
 
@@ -92,13 +110,8 @@ function linkedWorktreeOwner(dir: string): string | null {
 export function computeProjectHash(projectRoot: string): string {
   // T11023: Normalize via realpath to handle cross-mount divergence.
   // realpathSync throws on nonexistent paths — fall back to raw path.
-  let normalized: string;
-  try {
-    normalized = realpathSync(projectRoot);
-  } catch {
-    normalized = projectRoot;
-  }
-  normalized = linkedWorktreeOwner(normalized) ?? normalized;
+  const real = realPathOr(projectRoot);
+  const normalized = linkedWorktreeOwner(real) ?? real;
   return createHash('sha256').update(normalized).digest('hex').slice(0, PROJECT_HASH_LENGTH);
 }
 
@@ -535,15 +548,25 @@ export function isWorkerMcpClaudeSettings(text: string): boolean {
  * Why `worktree.holdRemoval` keeps this project's worktrees and branches, or `null` when it
  * does not (T16296). The project's config and the global one are read; either one holds, and
  * one that exists but cannot be read holds too, since it may say so. A linked worktree is also
- * held by its main checkout, whose config it may not have (T16400).
+ * held by its main checkout, whose config it may not have, and when that checkout cannot be
+ * found (T16400).
  *
  * @param projectRoot - The main checkout, or a linked worktree of it.
- * @returns The reason, naming the file, or `null`.
+ * @returns The reason, naming the file or folder, or `null`.
  */
 export function worktreeRemovalHeld(projectRoot: string): string | null {
-  const owner = linkedWorktreeOwner(projectRoot);
-  const roots = owner === null ? [projectRoot] : [projectRoot, owner];
-  const files = roots.map((root) => join(root, '.cleo', 'config.json'));
+  const root = realPathOr(projectRoot);
+  const roots = [root];
+  try {
+    const owner = findMainCheckout(root);
+    if (owner !== null) {
+      statSync(join(owner, '.git'));
+      roots.push(owner);
+    }
+  } catch {
+    return `the main checkout of ${root} could not be found, so worktree.holdRemoval may be on`;
+  }
+  const files = roots.map((dir) => join(dir, '.cleo', 'config.json'));
   for (const file of [...files, getGlobalConfigPath()]) {
     try {
       const config: { worktree?: { holdRemoval?: unknown } } | null = JSON.parse(
