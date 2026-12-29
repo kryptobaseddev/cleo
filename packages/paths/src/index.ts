@@ -160,8 +160,10 @@ export {
   WORKER_MCP_CODEX_IGNORE,
   WORKER_MCP_CODEX_MARKER,
   WORKER_MCP_PROFILE_FILES,
+  WORKTREE_LIFECYCLE_AUDIT_FILE,
   WORKTREE_ROOT_MARKER,
   type WorktreeRootMarker,
   workerMcpClaudeSettings,
   worktreeOwnerFromPath,
+  worktreeRemovalHeld,
 } from './worktree-paths.js';

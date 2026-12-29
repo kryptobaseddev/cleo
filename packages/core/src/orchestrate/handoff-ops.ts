@@ -301,10 +301,7 @@ export async function orchestrateHandoff(
   }
 
   steps.sessionEnd.status = 'completed';
-  steps.sessionEnd.message = [
-    `Ended session ${endedSessionId}`,
-    ...(endResult.data?.warnings ?? []),
-  ].join('. ');
+  steps.sessionEnd.message = `Ended session ${endedSessionId}`;
 
   if (hasInstructions) {
     const verified = await confirmHandoff(root, endedSessionId, params).catch(() => false);

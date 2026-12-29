@@ -52,6 +52,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statfsSync,
   statSync,
   writeFileSync,
@@ -67,6 +68,7 @@ import {
   computeProjectHash,
   getCleoHome,
   getCleoWorktreesRoot,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
 import { gitDefaultBranchRefs } from '../git/work-tree.js';
 import { killProcessGroup } from '../resources/safe-signal.js';
@@ -1326,6 +1328,12 @@ export async function runDailyCensus(
   deadline: number,
   overrides: Pick<WorktreeCensusOptions, 'projects' | 'pnpmStore'> = {},
 ): ReturnType<typeof runWorktreeCensus> {
+  if (projectRoot !== undefined && worktreeRemovalHeld(projectRoot) !== null) {
+    // Held (T16296): report only, and forget the announcements, so that the first
+    // census after the hold ends announces again before anything is removed.
+    rmSync(announcedFile(dir, projectRoot), { force: true });
+    return runWorktreeCensus({ recordDir: dir, deadline, ...overrides });
+  }
   const before = projectRoot === undefined ? [] : readAnnounced(announcedFile(dir, projectRoot));
   const result = await runWorktreeCensus({
     apply: projectRoot !== undefined,
@@ -1474,14 +1482,20 @@ export function readLatestCensus(dir = censusDir()): CensusRecord | null {
 /**
  * The briefing's one census line (T14275): how many worktrees the last complete census
  * kept and their apparent size, and which ones the next daily census removes
- * (T16236), or `null` when there is neither.
+ * (T16236), or `null` when there is neither. While `worktree.holdRemoval` is on it says so
+ * instead of naming removals that will not happen (T16296).
  *
  * @param dir - The census directory (tests).
+ * @param projectRoot - The project the briefing is for.
  * @returns e.g. "12 worktrees (3.4 GB) kept: run `cleo hygiene census --report`".
  * @task T14275
  */
-export function censusBriefingLine(dir = censusDir()): string | null {
-  const removals = announcedRemovalsLine(dir);
+export function censusBriefingLine(dir = censusDir(), projectRoot?: string): string | null {
+  const held = projectRoot === undefined ? null : worktreeRemovalHeld(projectRoot);
+  const removals =
+    held === null
+      ? announcedRemovalsLine(dir)
+      : `no worktree or branch is removed automatically: ${held}`;
   const record = readLatestCensus(dir);
   if (record === null || record.kept.length === 0) return removals;
   const keptPaths = new Set(record.kept.map((k) => k.path));

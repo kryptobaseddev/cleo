@@ -103,6 +103,19 @@ A cache miss builds the native addon for Darwin ARM64 on macOS. Before
 tagging, run `node scripts/release-mac-smoke.mjs` on the owner's Mac to
 check the release commit against copies of real stores.
 
+**A failed run on main ends itself (T16270).** Main runs one CI run at a time. When a required job
+fails, the run stops, so the next commit starts. The first failed unit shard stops the other shards;
+any other required job is handled by `Stop a failed main run`, which starts when its group of jobs has
+finished and force-cancels the run. Such a run ends as `cancelled` with the failed job visible in it.
+PR, nightly and rerun runs finish in full, so rerun it (`gh run rerun <id>`) to see every failure.
+
+**Main and release jobs wait in the same line as PR jobs.** GitHub has no job priority: every
+standard runner, `ubuntu-slim` included, counts against one limit for the account (20 jobs on the
+Free plan, 40 on Pro, 5 of them macOS). Each `needs:` hop joins that line again, so the cheapest way
+around is fewer hops at the end of a run. That is why `CI` does not wait for `Flaky Test Quarantine`:
+run 52374835540 queued for the two one after the other, 5.8 of its 32.6 minutes. Beyond that, only a
+larger plan or larger runners (both paid) help.
+
 ## How a merged PR closes its tasks (merge sweep, T14101)
 
 - On merge, `merge-close.yml` runs `cleo done --from-merge <pr> --receipt
