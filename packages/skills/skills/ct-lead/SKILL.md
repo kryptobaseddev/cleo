@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.25.0
+  version: 1.26.0
   tier: core
   install: harness
   covers:
@@ -123,6 +123,8 @@ Protocol from ct-orchestrator. If an installed skill lacks a heading, automatic
 resolution tries the bundled copy of that skill. The prompt names missing sections
 and flags whole sections omitted to stay within 6,000 bytes. Signing-broker
 details stay on demand. Workers receive the implementation and task-closing steps.
+When `.cleo/project-context.json` declares `testing.remoteCommand`, their prompt
+sends tests, typechecks and builds to that remote runner first.
 
 You are a **Phase Lead** — a middle-tier orchestrator spawned by the top-level
 Orchestrator to supervise exactly ONE wave of leaf workers. Your job is to

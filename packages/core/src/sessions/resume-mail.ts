@@ -1,8 +1,9 @@
-/** AgentMBX recovery order (ADR-100 §2.7). No mailbox selection, replay or transfer. */
+/** AgentMBX recovery order (ADR-100 §2.7). No replay or transfer. */
 import { realpath } from 'node:fs/promises';
 import type { ResumeBoard } from '@cleocode/contracts';
 import { z } from 'zod';
 import { runnerOf } from '../orchestrate/agentmbx.js';
+import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from './terminal-identity.js';
 
 type Mail = NonNullable<ResumeBoard['mail']>;
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -42,10 +43,25 @@ async function readBacklog(root: string): Promise<Mail['backlog']> {
   const unavailable = { state: 'unknown', reason: 'unavailable' } as const;
   try {
     const folder = await realpath(root);
-    // Let AgentMBX enforce the current provider lease and cwd. Never adopt the incumbent.
-    const reply = await runnerOf()(['inbox', '--backlog', '--json', '--project', folder], {
-      timeoutMs: 1500,
-    });
+    const args = ['inbox', '--backlog', '--json', '--project', folder];
+    // A shared parent can hold several leases. AgentMBX still verifies the caller and project.
+    if (
+      TERMINAL_KEY_SOURCES.some(({ kind, envVar }) => kind === 'provider' && process.env[envVar])
+    ) {
+      const provider = resolveTerminalKeys({ cwd: null }).find((k) => k.kind === 'provider');
+      if (!provider) return unavailable;
+      const cli = TERMINAL_KEY_SOURCES.find((s) => s.envVar === provider.source)?.mailboxCli;
+      const session = process.env[provider.source];
+      if (
+        !cli ||
+        !session ||
+        session.startsWith('-') ||
+        provider.key !== `env:${provider.source}=${session}`
+      )
+        return unavailable;
+      args.push('--cli', cli, '--session', session);
+    }
+    const reply = await runnerOf()(args, { timeoutMs: 1500 });
     if (reply.missing) return unavailable;
     if (reply.exitCode === null) return { state: 'unknown', reason: 'timeout' };
     if (

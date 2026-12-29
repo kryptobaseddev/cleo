@@ -693,7 +693,7 @@ export async function projectDocumentVersion(
         code: 'W_DOC_REPLACED_VERSION_UNKNOWN',
         message:
           `the store does not record which version the current bytes of doc '${ref.slug}' replaced, so that version is not marked as replaced in the graph ` +
-          '(updates of binary files, and updates made before version history, are not recorded).',
+          '(updates made before version history, and earlier updates of binary files, are not recorded).',
       });
     const { brain } = await resolveCleoConfig({ scope: 'merged', projectRoot });
     const embeds = !(
@@ -741,4 +741,97 @@ export async function projectDocumentVersion(
       `doc '${slug}' is saved, but its graph node and links are incomplete: ${[...failures].join(' | ')}. ` +
       'Run the same command again to finish them.',
   });
+}
+
+/**
+ * Take an owner's links to a removed document out of the graph, after the store dropped the
+ * owner's ref (T16080): the `documents` edge and the `embeds` edge `docs add` paired with it.
+ *
+ * @param cwd - Project root, or undefined for the current project.
+ * @param owner - The owner whose ref was removed.
+ * @param contents - The content hashes the removed ref stood for; links of no other content go.
+ * @returns Whether links were removed. A failure never throws, since the removal is
+ *   already saved: it is a `W_DOC_GRAPH_PROJECTION_FAILED` warning on the reply.
+ * @remarks A link stays while the owner still holds the content, by its own ref or as the
+ * current bytes of a doc it owns. The content's node always stays: nodes sync, and another
+ * device may have linked it to another owner before it receives a delete, which would take
+ * the node from under that link.
+ * @example
+ * ```ts
+ * await removeDocumentLinks(root, { ownerType: 'task', ownerId: 'T123' }, [sha256]);
+ * ```
+ * @task T16080
+ */
+export async function removeDocumentLinks(
+  cwd: string | undefined,
+  owner: { readonly ownerType: string; readonly ownerId: string },
+  contents: readonly string[],
+): Promise<boolean> {
+  const ownerNode = `${owner.ownerType}:${owner.ownerId}`;
+  const prefix = 'llmtxt:';
+  try {
+    const accessor = await getBrainAccessor(cwd);
+    const edges: Awaited<ReturnType<typeof accessor.getPageEdges>> = [];
+    for (const sha256 of contents)
+      edges.push(...(await accessor.getPageEdges(`${prefix}${sha256}`)));
+    const links = new Map<string, typeof edges>();
+    for (const edge of edges) {
+      const isDocuments =
+        edge.edgeType === 'documents' &&
+        edge.provenance === DOCUMENTS_EDGE_PROVENANCE &&
+        edge.toId === ownerNode;
+      const isEmbeds =
+        edge.edgeType === 'embeds' &&
+        edge.provenance === 'auto:docs-add' &&
+        edge.fromId === ownerNode;
+      const nodeId = isDocuments ? edge.fromId : isEmbeds ? edge.toId : '';
+      if (!nodeId.startsWith(prefix)) continue;
+      const sha256 = nodeId.slice(prefix.length);
+      links.set(sha256, [...(links.get(sha256) ?? []), edge]);
+    }
+    if (links.size === 0) return false;
+
+    const db = await getDb(cwd);
+    const store = createAttachmentStore();
+    const owns = async (attachmentId: string): Promise<boolean> =>
+      (await store.listRefs(attachmentId, cwd)).some(
+        (ref) => ref.ownerType === owner.ownerType && ref.ownerId === owner.ownerId,
+      );
+    const stale: typeof edges = [];
+    for (const [sha256, linked] of links) {
+      const row = await db
+        .select({ id: docsAttachments.id })
+        .from(docsAttachments)
+        .where(eq(docsAttachments.sha256, sha256))
+        .get();
+      let held = row !== undefined && (await owns(row.id));
+      const docs = held
+        ? []
+        : await db
+            .selectDistinct({ slug: conduitAttachments.slug })
+            .from(conduitAttachmentVersions)
+            .innerJoin(
+              conduitAttachments,
+              eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+            )
+            .where(eq(conduitAttachmentVersions.contentHash, sha256))
+            .all();
+      for (const { slug } of docs) {
+        const doc = await resolveDocRef(db, slug, { quiet: true });
+        if (doc?.sha256 === sha256 && (await owns(doc.ownRow.id))) held = true;
+      }
+      if (!held) stale.push(...linked);
+    }
+    for (const edge of stale) await accessor.removePageEdge(edge.fromId, edge.toId, edge.edgeType);
+    return stale.length > 0;
+  } catch (error) {
+    pushWarning({
+      // @sync-invariant none:input-shape the warning only reports graph links that were not removed; the removal is committed and nothing is rejected
+      code: 'W_DOC_GRAPH_PROJECTION_FAILED',
+      message:
+        `the attachment is removed from '${owner.ownerId}', but its graph links to that owner remain: ${boundedErrorMessage(error)}. ` +
+        'Run the same command again to remove them; it then answers E_NOT_FOUND and says they are gone.',
+    });
+    return false;
+  }
 }

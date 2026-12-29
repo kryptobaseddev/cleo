@@ -5312,6 +5312,14 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'context parameter',
       },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
+      },
     ] satisfies ParamDef[],
   },
   {
@@ -5337,6 +5345,14 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: true,
         description: 'source parameter',
+      },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
       },
     ] satisfies ParamDef[],
   },

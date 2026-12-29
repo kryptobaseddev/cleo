@@ -13,6 +13,8 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type { LedgerValue } from '@cleocode/contracts/ledger';
 
 /**
  * Canonical text used for AC hashing/idempotency. It deliberately ignores
@@ -43,4 +45,56 @@ export function buildAcRowId(taskId: string, canonicalIdentity: string): string 
   return `${chars.slice(0, 8).join('')}-${chars.slice(8, 12).join('')}-${chars
     .slice(12, 16)
     .join('')}-${chars.slice(16, 20).join('')}-${chars.slice(20, 32).join('')}`;
+}
+
+// Under sync (T16294): an edit gives a criterion a new derived id, but its op
+// names no id, since the id is the row's local key. Every device derives it again.
+
+/** What a criterion's id is derived from; `task` is the task's display id. */
+export interface CriterionContent {
+  readonly task: LedgerValue | undefined;
+  readonly kind: LedgerValue | undefined;
+  readonly text: LedgerValue | undefined;
+  readonly source: LedgerValue | undefined;
+}
+
+/** A stored criterion. */
+export type StoredCriterion = {
+  readonly uid: string | null;
+  readonly id: string;
+  readonly task: string;
+  readonly kind: string;
+  readonly text: string;
+  readonly source: string | null;
+};
+
+/** Reads a {@link StoredCriterion}; a WHERE clause follows. */
+export const CRITERION_SQL = `SELECT uid, id, task_id AS task, kind, text, source_key AS source FROM main.tasks_task_acceptance_criteria`;
+
+/** The id its content gives a criterion. */
+export function criterionId(c: CriterionContent): string {
+  return buildAcRowId(String(c.task), String((c.kind === 'text' ? c.text : c.source) ?? ''));
+}
+
+/**
+ * The criterion that still holds `id` although its content no longer gives it,
+ * while the content of the criterion `uid` does: a device that applied the edit
+ * before it derived ids kept the old one.
+ *
+ * @param db - The store.
+ * @param uid - The criterion that takes `id`.
+ * @param id - The id it takes.
+ * @param content - Its content.
+ * @returns The holder that must give the id up, or null.
+ */
+export function staleIdHolder(
+  db: DatabaseSync,
+  uid: string,
+  id: string,
+  content: CriterionContent,
+): (StoredCriterion & { readonly uid: string }) | null {
+  if (criterionId(content) !== id) return null;
+  const holder = db.prepare(`${CRITERION_SQL} WHERE id = ?`).get(id) as StoredCriterion | undefined;
+  if (!holder?.uid || holder.uid === uid || criterionId(holder) === id) return null;
+  return { ...holder, uid: holder.uid };
 }

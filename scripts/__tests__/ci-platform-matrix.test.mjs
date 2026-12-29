@@ -342,7 +342,8 @@ describe('ci.yml wiring (T13143)', () => {
       `${build.if} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
     );
     const waiting = Object.entries(ci.jobs).filter(([, job]) => job.needs?.includes('build-macos'));
-    expect(waiting.map(([id]) => id)).toEqual(['unit-tests-macos', 'ci']);
+    // T16270: stop-failed-main-late waits for every late job so that it can stop a failed main run.
+    expect(waiting.map(([id]) => id)).toEqual(['unit-tests-macos', 'stop-failed-main-late', 'ci']);
     // T15793: Linux verifies the shared build. Only the selected macOS leg
     // still needs an independent cold build.
     const verify = ci.jobs['build-verify'];

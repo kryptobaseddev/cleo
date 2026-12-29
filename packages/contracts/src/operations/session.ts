@@ -13,6 +13,7 @@
 import type { WorktreeRecoverySummary } from '../doctor.js';
 import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
+import type { SessionJournalMemorySummary } from '../session-journal.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,8 @@ export interface SessionStatusResult {
   session?: Session | null;
   /** Current task work state from `meta.focus_state`. */
   taskWork?: import('../task.js').TaskWorkState | null;
+  /** What the end of the selected session did with its memory items, when known (T16269). */
+  memory?: SessionJournalMemorySummary;
 }
 
 // session.list
@@ -691,6 +694,15 @@ export interface SessionEndParams {
   /** With `stale`: end the selected sessions. Without it the call is a dry run. */
   apply?: boolean;
 }
+/** The instructions one end carries to the next session. */
+export type SessionEndInputs = Pick<SessionEndParams, 'note' | 'nextAction' | 'continuation'>;
+/** What `session.end` saves before it commits, so an end killed in between keeps its note. */
+export interface SessionEndSaved {
+  /** The instructions as given. */
+  inputs: SessionEndInputs;
+  /** When they were given, ISO-8601. Absent on an end saved before T16277. */
+  savedAt?: string;
+}
 /**
  * Why a session idle past the `stale` age was still kept (T14708): the
  * caller's own; a live claim lease; a live worker pid or agent lease; an
@@ -795,6 +807,11 @@ export interface SessionEndResult {
   rearm?: SessionEndRearmJob[];
   /** Follow-up work that failed after the end committed (T15648). */
   warnings?: string[];
+  /**
+   * What became of the session's memory items (T15626); the session journal keeps
+   * the same counts. Absent when there was nothing to store.
+   */
+  memory?: SessionJournalMemorySummary;
   /**
    * A summarization prompt built from this session's debrief data.
    * Populated when `brain.summarization.enabled` is true.

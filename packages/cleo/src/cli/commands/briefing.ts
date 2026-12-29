@@ -19,6 +19,8 @@
 import { pushWarning } from '@cleocode/core/output';
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { getFieldContext } from '../field-context.js';
+import { isQuiet } from '../format-context.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -155,10 +157,26 @@ const briefingInjectCommand = defineCommand({
       }
       output = renderForAdapter(sectionName, lookup.content, adapterName as AdapterFormat);
     }
+    const { reference } = lookup;
+    if (reference?.via === 'canonical') {
+      const code = 'W_AKB_REFERENCE_FALLBACK';
+      const message = `Using CLEO-REFERENCE.md because the AKB read failed (${reference.reason}).`;
+      if (getFieldContext().field) {
+        // --field prints the raw value, so no envelope carries the warning.
+        if (!isQuiet()) process.stderr.write(`${code} ${message}\n`); // json-stream-hygiene-allowed: --field has no envelope
+      } else {
+        pushWarning({ code, message, context: { reason: reference.reason } });
+      }
+    }
     // ADR-086: one LAFS envelope on stdout, through the render SSoT. The
     // section text is `data.content`; `--field /data/content` extracts it raw.
     cliOutput(
-      { section: sectionName, source: lookup.source, content: output },
+      {
+        section: sectionName,
+        source: lookup.source,
+        content: output,
+        ...(reference && { reference }),
+      },
       { command: 'briefing-inject', operation: 'briefing.inject' },
     );
   },
