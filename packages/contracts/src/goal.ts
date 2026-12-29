@@ -178,7 +178,7 @@ export interface GoalRunCopy {
   readonly next: string | null;
   /**
    * Who ended the run, as the runtime's export says; `null` while it is open or when
-   * the runtime does not say. `session-gone` is no one's decision: the goal stays open.
+   * the runtime does not say. Only `owner` gives a goal up; else an aborted goal stays open.
    */
   readonly endedBy: string | null;
   /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */

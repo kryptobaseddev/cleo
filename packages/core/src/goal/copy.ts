@@ -52,7 +52,16 @@ import {
   goalFolders,
   saveCopiedStamps,
 } from './copy-stamp.js';
-import { contractOf, endsGoal, holdsGoal, parseRun, type RunFile, runCopy } from './run-file.js';
+import { archiveDirectories } from './draft-paths.js';
+import {
+  contractOf,
+  endsGoal,
+  holdsGoal,
+  parseRun,
+  type RunFile,
+  readRun,
+  runCopy,
+} from './run-file.js';
 import { exportGoal, importGoal } from './runtime.js';
 
 /** Bytes per stored part: a growing ledger rewrites at most this much per change. */
@@ -252,7 +261,9 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
         .where(eq(tasksGoal.idempotencyKey, id))
         .get();
       const storedKind = stored?.goalKind.kind === 'contract' ? stored.goalKind : null;
-      const copy = runCopy(run, contract, stored?.run ?? null, goal.head?.endedBy ?? null);
+      const knownEnd = stored?.run?.status === run?.status ? stored?.run?.endedBy : null;
+      const endedBy = goal.head?.endedBy ?? knownEnd ?? null;
+      const copy = runCopy(run, contract, stored?.run ?? null, endedBy);
       const refused = (state: GoalCopyResult['state'], problem: string): GoalCopyResult => ({
         slug,
         id,
@@ -291,14 +302,37 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
         kept: merged.kept,
         ...(problems.length > 0 && { problem: problems.join('; ') }),
       };
-      if (stored && merged.writes.length === 0 && (!moved || twin))
+      const sameEnd = endedBy === (stored?.run?.endedBy ?? null);
+      if (stored && merged.writes.length === 0 && (twin || (!moved && sameEnd)))
         return { ...result, state: 'unchanged' };
-      // Of two copies in two checkouts, only the one that went further is followed.
-      if (twin && copy.engineRevision <= storedRevision)
-        return refused('elsewhere', `the store follows the same goal in ${followed}`);
+      const now = new Date().toISOString();
+      // Of two copies in two checkouts, only the one that went further is followed:
+      // the higher revision, else the ledger that goes on where the other one ends.
+      const further =
+        copy.engineRevision > storedRevision ||
+        merged.writes.some(({ listed }) => listed.path === 'ledger.jsonl');
+      if (stored && twin && !further) {
+        // Where the ledgers differ, neither is the longer one. The store keeps both and says so.
+        const apart = merged.writes.filter(({ listed }) => listed.variantOf === 'ledger.jsonl');
+        if (apart.length === 0)
+          return refused('elsewhere', `the store follows the same goal in ${followed}`);
+        for (const file of apart) writeParts(tx, id, file);
+        tx.update(tasksGoal)
+          .set({
+            files: merged.files.filter(
+              (file) =>
+                stored.files?.some(({ path }) => path === file.path) ||
+                file.variantOf === 'ledger.jsonl',
+            ),
+            revision: stored.revision + 1,
+            updatedAt: now,
+          })
+          .where(eq(tasksGoal.idempotencyKey, id))
+          .run();
+        return { ...result, state: 'stored' };
+      }
 
       for (const file of merged.writes) writeParts(tx, id, file);
-      const now = new Date().toISOString();
       const status = goalStatusOf(copy);
       const goalKind: GoalKind = {
         kind: 'contract',
@@ -339,8 +373,9 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
 }
 
 /**
- * Only the run that started last is the goal's current one. An archived run may be
- * copied after it, so the engine's own start time decides, not the time of the copy.
+ * End the runs a later one replaced. Checkouts share the store, and each can drive a
+ * run of its own, so a run is replaced only when its folder no longer holds it or is
+ * an archive. The engine's start time decides which is later, not the time of the copy.
  */
 // @sync-invariant none:local-only a goal's rows stay on this device, with the runs they replace
 function endReplacedRuns(
@@ -357,11 +392,19 @@ function endReplacedRuns(
     })
     .from(tasksGoal)
     .all()
-    .filter(({ goalKind: kind }) => kind.kind === 'contract' && kind.slug === slug && kind.runId)
-    .sort((a, b) => (b.run?.startedAt ?? 0) - (a.run?.startedAt ?? 0));
+    .flatMap(({ goalKind: kind, run, ...row }) =>
+      kind.kind === 'contract' && kind.slug === slug && kind.runId && run?.startedAt
+        ? [{ ...row, kind, startedAt: run.startedAt }]
+        : [],
+    );
+  const last = Math.max(...runs.map(({ startedAt }) => startedAt));
   const replaced = runs
-    .slice(1)
-    .filter(({ status }) => status === 'active' || status === 'paused')
+    .filter(
+      ({ status, startedAt, kind }) =>
+        (status === 'active' || status === 'paused') &&
+        startedAt < last &&
+        (kind.rootKind.endsWith('archive') || !holdsGoal(join(kind.root, kind.dir), kind.runId)),
+    )
     .map(({ id }) => id);
   if (replaced.length === 0) return;
   tx.update(tasksGoal)
@@ -459,7 +502,14 @@ export async function copyGoals(
         for (const goal of exported) {
           const shadowed = live && goal.rootKind === 'legacy' && !goal.primary['run.json'];
           const result: GoalCopyResult = shadowed
-            ? { slug, id: null, state: 'shadowed', notStored: [], kept: [] }
+            ? {
+                slug,
+                id: null,
+                state: 'shadowed',
+                notStored: [],
+                kept: [],
+                problem: `the draft in ${goal.dir} is not copied: the runtime reads the one in the current store`,
+              }
             : await copyExported(root, goal);
           results.push(result);
           const folder = mine.find(({ dir }) => dir === goal.dir);
@@ -526,22 +576,45 @@ export interface GoalRestoreResult {
 }
 
 /**
- * Why a goal must not be written into `folder`, or `null`: another run or another
- * contract is there, and an old run beside a new contract would drive the wrong goal.
+ * Why a goal must not be written into `folder`, or `null`: another run, another
+ * contract or work the store does not hold is there. An old run beside a new
+ * contract would drive the wrong goal.
  */
-function occupied(folder: string, runId: string | null, contractHash: string | undefined) {
+function occupied(
+  folder: string,
+  runId: string | null,
+  revision: number,
+  contractHash: string | undefined,
+): string | null {
   const contract = join(folder, 'goal.yaml');
-  if (existsSync(join(folder, 'run.json')))
-    return holdsGoal(folder, runId) ? null : 'another run is there';
+  if (existsSync(join(folder, 'run.json'))) {
+    const there = readRun(folder);
+    if (!there || there.runId !== runId) return 'another run is there';
+    const onDisk = there.revision ?? 0;
+    return revision > onDisk
+      ? null
+      : `it is at revision ${onDisk} there, and the store holds revision ${revision}`;
+  }
   if (!existsSync(contract) || sha256(readFileSync(contract)) === contractHash) return null;
   return 'another contract is there';
+}
+
+/** The archive folder that holds a run, in any checkout CLEO knows of it. */
+async function archivedIn(roots: readonly string[], slug: string, runId: string) {
+  for (const root of new Set(roots)) {
+    if (!existsSync(root)) continue;
+    for (const archive of await archiveDirectories(root))
+      if (holdsGoal(join(archive, slug), runId)) return join(archive, slug);
+  }
+  return null;
 }
 
 /**
  * Give a stored goal back to the runtime, which writes its files and refuses to
  * replace a newer run. It goes into the project's main checkout, never into a
- * worktree. Nothing is handed over when another checkout still has the goal, when
- * another goal is in the folder, or when a stored file does not match its hash.
+ * worktree. Nothing is handed over when the run has ended or is archived, when
+ * another checkout still has the goal, when the folder holds another goal or newer
+ * work, or when a stored file does not match its hash.
  *
  * @param id - The stored goal's id.
  * @param projectRoot - Project root (default: resolved).
@@ -557,6 +630,8 @@ export async function restoreGoal(
     const goal = tx
       .select({
         goalKind: jsonbText<GoalKind>(sql`${tasksGoal.goalKind}`),
+        status: tasksGoal.status,
+        run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
         files: jsonbText<GoalFileCopy[] | null>(sql`${tasksGoal.files}`),
       })
       .from(tasksGoal)
@@ -579,10 +654,18 @@ export async function restoreGoal(
   const folder = join(target, dir);
   const followed = join(read.goal.goalKind.root, dir);
   const contractHash = read.goal.files.find((file) => file.path === 'goal.yaml')?.sha256;
-  const refusal =
-    followed !== folder && holdsGoal(followed, runId)
-      ? `${followed} still has this goal`
-      : occupied(folder, runId, contractHash);
+  const { run, status, goalKind } = read.goal;
+  const over = run && ['complete', 'aborted', 'superseded'].includes(run.status);
+  const archived = runId && (await archivedIn([target, goalKind.root, root], slug, runId));
+  const refusal = over
+    ? `its run is ${run.status}; only an unfinished run can go on`
+    : status !== 'active' && status !== 'paused'
+      ? 'a later run replaced it'
+      : archived || rootKind.endsWith('archive')
+        ? `it is archived in ${archived || followed}`
+        : followed !== folder && holdsGoal(followed, runId)
+          ? `${followed} still has this goal`
+          : occupied(folder, runId, run?.engineRevision ?? 0, contractHash);
   if (refusal) {
     // @sync-invariant none:local-only two goal folders on this device; nothing is written
     return engineError('E_GOAL_FOLDER_TAKEN', `${id} was not restored to ${folder}: ${refusal}`, {

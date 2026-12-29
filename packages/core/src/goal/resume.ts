@@ -49,7 +49,10 @@ export async function resumeGoal(
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
   const { slug, from } = options;
-  const open = (await openGoals(root)).filter((goal) => !slug || goal.slug === slug);
+  const named = (await openGoals(root)).filter((goal) => !slug || goal.slug === slug);
+  // Two checkouts can each drive a run of the same goal: the caller's own one is meant.
+  const own = slug ? named.filter((goal) => goal.root === root) : [];
+  const open = own.length > 0 ? own : named;
   const [goal] = open;
   if (!goal) {
     // @sync-invariant none:input-shape no such open goal; nothing is written
@@ -62,8 +65,11 @@ export async function resumeGoal(
     // @sync-invariant none:input-shape the caller names one goal; nothing is written
     return engineError(
       'E_GOAL_AMBIGUOUS',
-      `Several goals are open: ${open.map((each) => each.slug).join(', ')}`,
-      { exitCode: ExitCode.VALIDATION_ERROR, fix: 'cleo goal resume <slug>' },
+      `Several goals are open: ${open.map((each) => `${each.slug} in ${each.root}`).join(', ')}`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: 'Name one: cleo goal resume <slug>. For the same name in two checkouts, run it in the right one.',
+      },
     );
   }
   const folder = join(goal.root, goal.dir);
@@ -71,9 +77,20 @@ export async function resumeGoal(
   const refusal =
     goal.files === 'unreadable'
       ? `${folder}/run.json cannot be read; the store still holds revision ${storedRevision}`
-      : !goal.files && storedRevision !== null && storedRevision > goal.run.engineRevision
-        ? `the store holds revision ${storedRevision} of ${goal.slug}, but ${folder} is at ${goal.run.engineRevision}`
+      : goal.files === 'behind'
+        ? `the store holds revision ${storedRevision} of ${goal.slug}, but ${folder} is at ${goal.diskRevision}`
         : null;
+  if (goal.files === 'not-here') {
+    // @sync-invariant none:local-only the bytes never reached this device; nothing is written
+    return engineError(
+      'E_GOAL_FILES_NOT_HERE',
+      `Nothing was taken over: this store has the text of ${goal.slug} but not its files`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `Continue on the device that has ${folder}, or restore a backup taken there: cleo restore backup --help`,
+      },
+    );
+  }
   if (refusal) {
     // @sync-invariant none:local-only the files on this device are behind the store; nothing is written
     return engineError('E_GOAL_FOLDER_BEHIND', `Nothing was taken over: ${refusal}`, {

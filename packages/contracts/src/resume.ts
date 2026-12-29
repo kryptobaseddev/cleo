@@ -1734,16 +1734,19 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
  */
 export type ResumeGoal =
   | { status: 'none' }
-  | { status: 'unknown' | 'withheld'; read: 'cleo goal status' }
+  | { status: 'unknown' | 'withheld'; state?: string; read: 'cleo goal status' }
   | {
-      /** `files-missing`: only the stored copy is left, so no state of the run is live. */
-      status: Exclude<GoalRuntimeRunStatus, 'none'> | 'files-missing';
+      /**
+       * `files-missing`: only the stored copy is left, so no state of the run is live.
+       * `unrecognized`: this CLEO does not know the state; `state` names it.
+       */
+      status: Exclude<GoalRuntimeRunStatus, 'none'> | 'files-missing' | 'unrecognized';
       /** `latest-open`: the goal is open and nobody drives it. */
       selection?: 'latest-live' | 'latest-open' | 'latest-finished';
       /** The goal's id. */
       goal: string;
       title?: string;
-      /** Set when nobody drives the goal: why. */
+      /** Set when nobody drives the goal, or its files are not the ones stored: why. */
       state?: string;
       /** The command that continues it then. */
       continue?: string;

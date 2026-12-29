@@ -505,6 +505,9 @@ function runGoalJson<T>(
   return readGoalReply<T>(r, bin, args, cwd, timeout);
 }
 
+/** First runtime that imports goals and takes them over. */
+const GOAL_TRANSFER_VERSION = '0.15.0';
+
 /** Longest one goal's export or import may take. */
 const GOAL_TRANSFER_MS = 30_000;
 
@@ -556,7 +559,7 @@ export function importGoal(
   // Exit 2 is the runtime's usage page: it has no import yet.
   const said =
     r.status === 2
-      ? `${bin} cannot import a goal yet`
+      ? `${bin} cannot import a goal yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
   // @sync-invariant none:local-only the runtime refused to write goal files; no cleo.db write
   return engineError('E_GOAL_IMPORT_REFUSED', said, {
@@ -564,6 +567,9 @@ export function importGoal(
     fix: `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`,
   });
 }
+
+/** Said beside a goal when the runtime does not resolve. */
+export const GOAL_RUNTIME_ABSENT = 'cleo-goal is not on PATH, nothing drives or stores it';
 
 /** The runtime's answer to a take-over: the hand-over, or who holds the goal and why it stays there. */
 export type GoalTakeover =
@@ -607,7 +613,7 @@ export function takeoverGoal(
   // Without an answer of its own, exit 2 is the runtime's usage page: it has no take-over yet.
   const said =
     r.status === 2
-      ? `${bin} cannot take a goal over yet`
+      ? `${bin} cannot take a goal over yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
   // @sync-invariant none:local-only the runtime did not change the run; no cleo.db write
   return engineError('E_GOAL_TAKEOVER_FAILED', said, {
@@ -914,7 +920,7 @@ export async function readResumeGoal(
     const open = await currentGoal(realpathSync(projectRoot), env);
     if (open) return open;
     const bin = resolveGoalBin(env);
-    if (!bin) return unavailable;
+    if (!bin) return { ...unavailable, state: GOAL_RUNTIME_ABSENT };
     const deadline = Date.now() + 500;
     const api = await within(
       importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),

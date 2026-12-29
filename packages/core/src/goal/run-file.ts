@@ -67,14 +67,15 @@ export function holdsGoal(folder: string, runId: string | null): boolean {
 }
 
 /**
- * Whether a run ended its goal: met, given up or replaced. A run that is used up,
- * that failed, or whose session was deleted leaves the goal open.
+ * Whether a run ended its goal: met, given up by the owner or replaced. An aborted
+ * run whose end is not known to be the owner's leaves the goal open, as does every
+ * state CLEO does not know.
  *
  * @param run - The run.
  * @returns `true` when the goal is history.
  */
 export function endsGoal(run: Pick<GoalRunCopy, 'status' | 'endedBy'>): boolean {
-  if (run.status === 'aborted') return run.endedBy !== 'session-gone';
+  if (run.status === 'aborted') return run.endedBy === 'owner';
   return run.status === 'complete' || run.status === 'superseded';
 }
 
