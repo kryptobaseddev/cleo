@@ -1,0 +1,99 @@
+/**
+ * `cleo save` in a fresh shell without a session (T16577). Runs the BUILT CLI in a sandbox
+ * project, skipped when it is not built.
+ *
+ * @task T16577
+ */
+
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const CLI = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'dist/cli/index.js');
+const BINDING = ['CLAUDE_CODE_SESSION_ID', 'TMUX_PANE', 'CLAUDECODE'];
+
+let sandbox: string;
+let project: string;
+let env: NodeJS.ProcessEnv;
+
+function cleo(args: string[], options: { input?: string; agent?: string } = {}) {
+  const run = spawnSync(process.execPath, [CLI, ...args], {
+    cwd: project,
+    env: { ...env, ...(options.agent && { CLEO_AGENT_ID: options.agent }) },
+    encoding: 'utf8',
+    input: options.input ?? '',
+    timeout: 60_000,
+  });
+  return { status: run.status, json: JSON.parse(run.stdout), stderr: run.stderr };
+}
+
+describe.skipIf(!existsSync(CLI))('cleo save', () => {
+  beforeAll(() => {
+    sandbox = mkdtempSync(join(tmpdir(), 'cleo-t16577-cli-'));
+    project = join(sandbox, 'project');
+    const home = join(sandbox, 'home');
+    mkdirSync(project);
+    mkdirSync(home);
+    env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !/^(CLEO_|VITEST)/.test(key) && !BINDING.includes(key),
+      ),
+    );
+    Object.assign(env, {
+      HOME: home,
+      CLEO_HOME: join(home, '.cleo'),
+      CLEO_STEWARD_UNIT_DISABLE: '1',
+      XDG_DATA_HOME: join(home, '.local', 'share'),
+      XDG_CONFIG_HOME: join(home, '.config'),
+      CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+    });
+    spawnSync('git', ['init', '-q', '.'], { cwd: project });
+    expect(cleo(['init', '--quiet']).json.success).toBe(true);
+  }, 120_000);
+
+  afterAll(() => {
+    if (sandbox) rmSync(sandbox, { recursive: true, force: true });
+  });
+
+  it('keeps text from the argument or stdin, and gives it back by id', () => {
+    const typed = cleo(['save', 'PR #12 waits, number 7 too'], { agent: 'helper' });
+    expect(typed.status, typed.stderr).toBe(0);
+    const text = '# State\n\nnext: "x" `y` $(z)\n';
+    const piped = cleo(['save'], { agent: 'helper', input: text });
+    expect(piped.json.data).toMatchObject({ agent: 'helper', replaced: typed.json.data.id });
+    const shown = cleo(['save', '--show', piped.json.data.id]);
+    expect(shown.json.data.text).toBe(text);
+    expect(cleo(['save', '--list', '--agent', 'helper']).json.data.count).toBe(1);
+    expect(cleo(['save', '--list', '--history', '--agent', 'helper']).json.data.count).toBe(2);
+  }, 120_000);
+
+  it('is there after a hard stop right behind the answer', async () => {
+    const child = spawn(process.execPath, [CLI, 'save', 'before the stop'], {
+      cwd: project,
+      env: { ...env, CLEO_AGENT_ID: 'stopped' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const id = await new Promise<string>((done, fail) => {
+      let answer = '';
+      child.on('error', fail);
+      child.on('close', () => fail(new Error(`no answer: ${answer}`)));
+      child.stdout.on('data', (chunk) => {
+        answer += chunk;
+        if (!answer.includes('\n')) return;
+        child.kill('SIGKILL');
+        done(JSON.parse(answer).data.id);
+      });
+    });
+    expect(cleo(['save', '--show', id]).json.data.text).toBe('before the stop');
+  }, 120_000);
+
+  it('refuses nothing to save and an unknown id, and says what to do', () => {
+    const empty = cleo(['save']);
+    expect(empty.status).toBe(6);
+    expect(empty.json.success).toBe(false);
+    expect(cleo(['save', '--show', 'nope']).status).toBe(4);
+  }, 60_000);
+});

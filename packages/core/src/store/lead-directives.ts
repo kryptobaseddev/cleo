@@ -51,8 +51,6 @@ function readAll(db: Reader): LeadDirective[] {
   const rows = db
     .select()
     .from(schema.leadRecords)
-    // Saved agent states (T16577) share the table and can be long.
-    .where(inArray(schema.leadRecords.kind, ['directive', 'retire']))
     .orderBy(asc(schema.leadRecords.createdAt), asc(schema.leadRecords.id))
     .all();
   return rows

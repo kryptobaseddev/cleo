@@ -1,0 +1,109 @@
+/**
+ * `cleo save`: one command keeps the whole present state of any agent (T16577).
+ *
+ * Thin glue over `@cleocode/core/sessions/save-state.js`. It calls core directly, so no session
+ * is asked for and nothing is refused for its form.
+ *
+ * @task T16577
+ */
+
+import { defineCommand } from '../lib/define-cli-command.js';
+import { cliError, cliOutput } from '../renderers/index.js';
+
+/** Whole stdin, or nothing at a terminal. */
+async function readStdin(): Promise<string> {
+  if (process.stdin.isTTY) return '';
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function refuse(message: string, code: number, name: string, fix: string): void {
+  // @sync-invariant none:input-shape nothing was written
+  cliError(message, code, { name, fix });
+  process.exitCode = code;
+}
+
+/** `cleo save` root command. */
+export const saveCommand = defineCommand({
+  meta: {
+    name: 'save',
+    description:
+      'Save your whole present state in one step: what runs, what is next, what binds you. Any text, no session needed. The next save replaces it and keeps the history',
+  },
+  args: {
+    text: {
+      type: 'positional',
+      required: false,
+      description:
+        'The state, in any form. Omit it to read stdin. A JSON object {"text","task","parts":[{"project","text","task"}]} also puts parts into other projects',
+    },
+    task: { type: 'string', description: 'Task the state is mainly about' },
+    agent: {
+      type: 'string',
+      description: 'Who saves (default: CLEO_AGENT_ID, then the bound session)',
+    },
+    show: { type: 'string', description: 'Print one saved state whole, by its id' },
+    list: {
+      type: 'boolean',
+      description: 'List the current state of every agent, newest first. With --agent only its own',
+    },
+    history: { type: 'boolean', description: 'With --list, the replaced ones too' },
+  },
+  async run({ args }) {
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    const core = await import('@cleocode/core/sessions/save-state.js');
+    const project = getProjectRoot();
+    const out = { command: 'save', operation: 'state.save' };
+    if (args.show !== undefined) {
+      const state = await core.readSavedState(project, args.show);
+      if (state) cliOutput(state, out);
+      else
+        refuse(
+          `No single saved state ${args.show} in this project`,
+          4,
+          'E_NOT_FOUND',
+          'cleo save --list --history',
+        );
+      return;
+    }
+    if (args.list || args.history) {
+      const states = await core.listSavedStates(project, {
+        agent: args.agent,
+        history: args.history,
+      });
+      cliOutput(
+        {
+          count: states.length,
+          states: states.map(({ text, links: _links, parts: _parts, ...state }) => ({
+            ...state,
+            text: core.firstLineOf(text),
+            read: core.savedStateRead(state.id),
+          })),
+        },
+        out,
+      );
+      return;
+    }
+    const input = core.parseSaveInput(args.text ?? (await readStdin()));
+    if (!input.text.trim() && !input.parts?.length) {
+      refuse(
+        'There is no text to save',
+        6,
+        'E_VALIDATION',
+        'cleo save "<what runs, what is next, what binds you>"',
+      );
+      return;
+    }
+    const saved = await core.saveState({
+      ...input,
+      project,
+      agent: args.agent,
+      task: args.task ?? input.task,
+    });
+    cliOutput(saved, {
+      ...out,
+      message: `Saved the state of ${saved.agent}. Read it with: ${saved.read}`,
+    });
+  },
+});
