@@ -186,6 +186,7 @@ export async function purgeBrainNoise(projectRoot: string): Promise<PurgeResult>
     const ids = decisionsToDelete.map((r) => r.id);
     // In one transaction: a deleted number is never given out again (T16505).
     const nativeDb = getBrainNativeDb(projectRoot);
+    // @sync-invariant none:local-only a store that is not open cannot be written at all
     if (!nativeDb) throw new Error('purgeBrainNoise: the brain store is not open');
     inSavepoint(nativeDb, 'decision_purge', () => {
       rememberDeletedNumbers(nativeDb, 'brain_decisions', ids);

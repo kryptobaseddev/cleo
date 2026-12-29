@@ -1589,6 +1589,7 @@ export class BrainDataAccessor {
     // ON DELETE CASCADE removes junction rows, but PRAGMA foreign_keys may be
     // off on some handles — delete explicitly to guarantee no orphans.
     const nativeDb = this.db.$client;
+    // @sync-invariant none:local-only a handle without its connection cannot write at all
     if (!nativeDb) throw new Error('deleteStickyNote: the brain handle has no connection');
     inSavepoint(nativeDb, 'sticky_delete', () => {
       rememberDeletedNumbers(nativeDb, 'brain_sticky_notes', [id]);
