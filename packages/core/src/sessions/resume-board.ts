@@ -81,7 +81,7 @@ import type {
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
-import { holdsWarning } from '../dispatch/mvi-projection.js';
+import { compactCrashTasks, holdsWarning } from '../dispatch/mvi-projection.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -4864,6 +4864,17 @@ async function addLeadFacts(
         { ...page, projectLesson: reference },
       ]),
     );
+    // Page extra tasks before losing the lesson. Keep all session IDs, notes and holds.
+    const crashed = fitted.crashedSessions;
+    if (fitted.projectLesson === undefined && crashed?.sessions.length && crashed.read) {
+      const crashedSessions = { ...crashed, sessions: compactCrashTasks(crashed.sessions) };
+      fitted = fitLeadAddition(
+        fitted,
+        spare,
+        { ...fitted, crashedSessions, projectLesson },
+        { ...fitted, crashedSessions, projectLesson: reference },
+      );
+    }
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
   const grown = bytes > budget.bytes && bytes + 48 > budget.limitBytes;

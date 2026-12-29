@@ -1595,6 +1595,52 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect((await readLeadStartup(root))?.resume).toBeNull();
   });
 
+  it('T16527 keeps the lesson lookup alongside a crowded crash preview', async () => {
+    const sessions = Array.from({ length: 4 }, (_, i) => ({
+      sessionId: `ses_interrupted_${i}`,
+      tasks: Array.from({ length: 18 }, (_, j) => `T${20000 + i * 18 + j}`),
+      adopt: `cleo session adopt ses_interrupted_${i}`,
+    }));
+    const all = { count: 4, sessions, read: 'cleo briefing inject --section resume --full' };
+    const orphans = await import('../orphan-recovery.js');
+    vi.spyOn(orphans, 'readHeldWork').mockResolvedValue({ crashedSessions: all });
+    for (let i = 0; i < 15; i++)
+      await captureSessionHolds(root, `ses_${i}`, {
+        note: `STOP: worker ${i}, leave the labels alone, ${'ask for the latest review '.repeat(16)}`,
+      });
+    const before = (await read())!;
+    const id = 'O-6cab47f2-d5c9-4fed-ae96-1433c7037332';
+    await (await getBrainAccessor(root)).addObservation({
+      id,
+      type: 'lesson',
+      title: 'Check the saved head before merging',
+      narrative: 'Private incident detail',
+      sourceType: 'manual',
+      createdAt: AT,
+    });
+    const view = (await read())!;
+    expect(view.projectLesson?._next.fetch).toBe(`cleo memory fetch ${id}`);
+    const hook = await readLeadStartup(root);
+    expect(hook?.resume?.projectLesson?._next.fetch).toBe(view.projectLesson!._next.fetch);
+    expect(hook?.transferAuthorized).toBe(false);
+    const recalled = await (await getBrainAccessor(root)).getObservation(
+      hook!.resume!.projectLesson!.id,
+    );
+    expect(recalled?.title).toBe('Check the saved head before merging');
+    expect(view.crashedSessions).toMatchObject({ count: 4, read: all.read });
+    expect(view.crashedSessions?.sessions.map((s) => s.sessionId)).toEqual(
+      sessions.map((s) => s.sessionId),
+    );
+    for (const row of view.crashedSessions!.sessions)
+      expect(row.tasks.length + (row.moreTasks ?? 0)).toBe(18);
+    expect(view.holds).toEqual(before.holds);
+    expect(view.blockers).toEqual(before.blockers);
+    expect(view.savedNextAction).toBe(ACTION);
+    expect(view.transferAuthorized).toBe(false);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    expect(JSON.stringify(view)).not.toContain('Private incident detail');
+  });
+
   it('T16323: rechecks the current project lesson without exposing its incident', async () => {
     const brain = await getBrainAccessor(root);
     const before = (await read())!;
@@ -1617,6 +1663,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(JSON.stringify(view)).not.toContain(lesson.narrative);
     expect(view.cursor).toMatch(/^lead\./);
     expect(view.cursor).not.toBe(before.cursor);
+    expect(leadViewIncomplete(view)).not.toContain('project lesson');
     expect((await readResumeLead(root, false, true)).recheckCursor).toBe(view.cursor);
 
     const replacement = { ...lesson, id: 'O-new', title: 'Verify both heads before merging' };
@@ -1632,6 +1679,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     await brain.addObservation({ ...lesson, id: 'O-unsafe && false' });
     const unavailable = (await read())!;
     expect(unavailable.projectLesson).toBeNull();
+    expect(leadViewIncomplete(unavailable)).toContain('project lesson');
     expect(unavailable.savedNextAction).toBe(ACTION);
     expect(JSON.stringify(unavailable)).not.toContain('O-unsafe');
   });
@@ -1731,6 +1779,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const full = (await read())!;
     expect(full.projectLesson?._next.fetch).toBe(`cleo memory fetch ${lessonId}`);
     expect(full.projectLesson?.rule).toBeNull();
+    expect(leadViewIncomplete(full)).toContain('project lesson');
     expect(full.holds).toEqual(beforeLesson.holds);
     expect(full.incumbent).toEqual(beforeLesson.incumbent);
     expect(full.transferAuthorized).toBe(beforeLesson.transferAuthorized);

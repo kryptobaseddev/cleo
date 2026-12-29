@@ -16,6 +16,61 @@ function bytes(value: unknown): number {
 const FULL_VIEW = 'cleo briefing --full';
 
 describe('capEnvelopeData (T15046)', () => {
+  it('T16485 shortens interrupted notes before dropping the crashed sessions', () => {
+    const sessions = Array.from({ length: 5 }, (_, i) => ({
+      sessionId: `ses_interrupted_${i}`,
+      tasks: [`T${1000 + i}`],
+      note: 'HOLD: ' + '🟠'.repeat(394),
+      noteHolds: 1,
+    }));
+    const read = 'cleo briefing inject --section resume --full';
+    const resume = {
+      projectAnchors: { roots: [] },
+      totals: {},
+      open: {},
+      next: [],
+      crashedSessions: { count: sessions.length, sessions, read },
+    };
+    const data = { resume, lastSession: { sessionId: 'ses_previous' } };
+    const result = capEnvelopeData(data, { fullView: FULL_VIEW });
+    expect(result.capped).toBe(true);
+    expect(bytes(result.data)).toBeLessThanOrEqual(8192);
+    const shown = (result.data as typeof data).resume.crashedSessions;
+    expect(shown).toMatchObject({ count: sessions.length, read });
+    expect(shown.sessions).toEqual(
+      sessions.map((row) => ({ ...row, note: expect.stringMatching(/^HOLD: 🟠+…$/u) })),
+    );
+    expect(Array.from(sessions[0]!.note)).toHaveLength(400);
+    const busy = sessions.map((row) => ({
+      ...row,
+      tasks: Array.from({ length: 20 }, (_, n) => `T${20000 + n}`),
+      moreTasks: 7,
+    }));
+    const small = capEnvelopeData(
+      {
+        resume: { ...resume, crashedSessions: { count: 8, sessions: busy, read } },
+        lastSession: data.lastSession,
+      },
+      { fullView: FULL_VIEW, capBytes: 1400 },
+    );
+    expect(bytes(small.data)).toBeLessThanOrEqual(1400);
+    expect(small.data).toMatchObject({
+      resume: {
+        crashedSessions: {
+          count: 8,
+          read,
+          sessions: busy.map(({ sessionId }) => ({
+            sessionId,
+            note: '…',
+            noteHolds: 1,
+            tasks: ['T20000'],
+            moreTasks: 26,
+          })),
+        },
+      },
+    });
+  });
+
   it('returns a payload under the cap unchanged', () => {
     const data = { id: 'ses_1', nextTasks: [{ id: 'T1', title: 'small' }] };
     const result = capEnvelopeData(data, { fullView: FULL_VIEW });

@@ -791,6 +791,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.goal?.status === 'unknown' || view.goal?.status === 'withheld') gaps.add('goal');
   if (view.decisions?.count === null) gaps.add('decisions');
+  if (view.projectLesson === null || view.projectLesson?.rule === null) gaps.add('project lesson');
   if (view.unmetVerdicts?.count === null) gaps.add('review verdicts');
   if (view.changedSinceSave?.count === null) gaps.add('decision changes');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
