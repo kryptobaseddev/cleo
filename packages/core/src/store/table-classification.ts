@@ -75,6 +75,7 @@
  */
 
 import type {
+  ColumnOverride,
   PendingTableClassification,
   RetiredSyncColumn,
   TableClass,
@@ -1621,6 +1622,181 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
   },
 };
 
+/**
+ * The project store's free text that other devices and Cleo Nexus receive with
+ * every home directory as `~` (T16413). The gate test
+ * `home-path-columns.test.ts` fails for a synced text column that is neither
+ * here nor named there with the reason why it travels as it is.
+ *
+ * The global store is one person's own and has no list.
+ */
+const HOME_PATH_TEXT: Readonly<Record<string, readonly string[]>> = {
+  brain_attention: ['content'],
+  brain_backfill_runs: ['rollback_snapshot_json', 'source'],
+  brain_consolidation_events: ['step_results_json'],
+  brain_decisions: [
+    'decision',
+    'rationale',
+    'outcome',
+    'alternatives_json',
+    'tier_promotion_reason',
+    'adr_path',
+  ],
+  brain_learnings: ['insight', 'source', 'application', 'tier_promotion_reason'],
+  brain_modulators: ['description'],
+  brain_observations: [
+    'title',
+    'subtitle',
+    'narrative',
+    'facts_json',
+    'concepts_json',
+    'project',
+    'files_read_json',
+    'files_modified_json',
+    'tier_promotion_reason',
+    'attachments_json',
+    'origin',
+    'provenance_chain',
+  ],
+  brain_page_edges: ['provenance'],
+  brain_page_nodes: ['label', 'metadata_json'],
+  brain_patterns: [
+    'pattern',
+    'context',
+    'impact',
+    'anti_pattern',
+    'mitigation',
+    'examples_json',
+    'tier_promotion_reason',
+  ],
+  brain_promotion_log: ['rationale_json'],
+  brain_retrieval_log: ['query'],
+  brain_session_narrative: ['narrative'],
+  brain_sticky_notes: ['content', 'converted_to_json'],
+  brain_transcript_events: ['content'],
+  conduit_attachment_approvals: ['comment'],
+  conduit_attachment_versions: ['change_summary'],
+  conduit_attachments: ['title', 'summary'],
+  conduit_doc_heads: ['last_conflict_json'],
+  conduit_doc_migration_ledger: ['reason'],
+  conduit_doc_slug_aliases: ['reason'],
+  docs_attachments: ['attachment_json', 'summary'],
+  tasks_audit_log: ['details_json', 'before_json', 'after_json', 'error_message'],
+  tasks_commits: ['message', 'subject'],
+  tasks_goal_wait: ['abandonment_reason'],
+  tasks_lead_records: ['body_json'],
+  tasks_lifecycle_evidence: ['uri', 'description'],
+  tasks_lifecycle_gate_results: ['details', 'reason'],
+  tasks_lifecycle_stages: [
+    'block_reason',
+    'skip_reason',
+    'notes_json',
+    'metadata_json',
+    'output_file',
+    'provenance_chain_json',
+  ],
+  tasks_playbook_approvals: ['reason'],
+  tasks_playbook_runs: ['bindings', 'error_context'],
+  tasks_pull_requests: ['title', 'body'],
+  tasks_release_artifacts: ['url', 'metadata'],
+  tasks_release_changes: ['summary', 'description'],
+  tasks_release_changesets: ['summary', 'notes', 'breaking'],
+  tasks_releases: ['failure_reason', 'tasks_json', 'changelog', 'notes'],
+  tasks_rpc_grant_usage: ['response_json'],
+  tasks_session_handoff_entries: ['handoff_json'],
+  tasks_sessions: [
+    'name',
+    'scope_json',
+    'notes_json',
+    'handoff_json',
+    'debrief_json',
+    'stats_json',
+  ],
+  tasks_task_acceptance_criteria_history: ['previous_text', 'reason'],
+  tasks_task_operation_results: ['response_json'],
+  tasks_task_relations: ['reason'],
+  tasks_tasks: [
+    'description',
+    'files_json',
+    'notes_json',
+    'origin',
+    'cancellation_reason',
+    'verification_json',
+    'waiting_for',
+  ],
+  tasks_token_usage: ['metadata_json'],
+};
+
+/**
+ * The project store's text that travels with its home directories as written
+ * (T16413): a stored hash covers the exact text. Rewritten, another device
+ * would read the criterion as changed and its evidence as void, and a patch
+ * would not build the document. The path of a publication is part of its row's
+ * identity: rewritten, it would name another row. The sync catalog marks these columns, so that a
+ * readable stream can refuse them until the person has edited the text.
+ */
+export const HOME_PATH_KEPT: Readonly<Record<string, readonly string[]>> = {
+  conduit_attachment_versions: ['patch_text'],
+  docs_publications: ['published_path'],
+  tasks_task_acceptance_criteria: ['text'],
+  tasks_tasks: ['acceptance_json', 'title'],
+};
+
+/** Parts that hold one whole path of the device (T16413), kept as its last segment. */
+const PATH_PARTS: Readonly<Record<string, ReadonlyArray<readonly [column: string, path: string]>>> =
+  {
+    conduit_doc_migration_ledger: [['legacy_path', '$']],
+    docs_attachments: [['attachment_json', '$.path']],
+    tasks_audit_log: [
+      ['details_json', '$.file'],
+      ['details_json', '$.worktreePath'],
+      ['details_json', '$.toPath'],
+    ],
+    tasks_session_handoff_entries: [['handoff_json', '$.continuation.worktrees[*]']],
+    tasks_sessions: [['handoff_json', '$.continuation.worktrees[*]']],
+  };
+
+/** `tables` with the columns of {@link HOME_PATH_TEXT} and {@link PATH_PARTS}. */
+function withPathRules(
+  tables: Readonly<Record<string, TableRegistryEntry>>,
+): Readonly<Record<string, TableRegistryEntry>> {
+  const rules = (table: string): ColumnOverride[] => [
+    ...(table === 'tasks_audit_log'
+      ? [
+          {
+            column: 'details_json',
+            class: 'strip' as const,
+            jsonPath: '$.atoms[*].files[*].resolvedPath',
+            reason: 'T16413: an absolute path on the verifying device, as in verification_json',
+          },
+        ]
+      : []),
+    ...(PATH_PARTS[table] ?? []).map(([column, jsonPath]) => ({
+      column,
+      class: 'strip' as const,
+      jsonPath,
+      absoluteOnly: true as const,
+      reason: 'T16413: an absolute path here names a directory of the device that wrote it',
+    })),
+    ...(HOME_PATH_TEXT[table] ?? []).map((column) => ({
+      column,
+      class: 'strip' as const,
+      jsonPath: '$',
+      homePaths: true as const,
+      reason: "T16413: free text can hold a home directory, which names the device's user",
+    })),
+  ];
+  return Object.fromEntries(
+    Object.entries(tables).map(([table, entry]) => {
+      const more = rules(table);
+      return [
+        table,
+        more.length === 0 ? entry : { ...entry, columns: [...(entry.columns ?? []), ...more] },
+      ];
+    }),
+  );
+}
+
 const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
   _store_generation: {
     class: 'local-only',
@@ -2537,7 +2713,7 @@ const GLOBAL_PENDING: readonly PendingTableClassification[] = [];
  */
 export const PROJECT_TABLE_REGISTRY: TableScopeRegistry = {
   scope: 'project',
-  tables: PROJECT_TABLES,
+  tables: withPathRules(PROJECT_TABLES),
   patterns: PROJECT_PATTERNS,
   pending: PROJECT_PENDING,
 };

@@ -128,6 +128,7 @@ describe('@cleocode/core/sync/merge', () => {
       'lifecycle/stages.ts',
       'store/schema/column-transforms.ts',
       'store/sync/hlc.ts',
+      'store/sync/home-paths.ts',
       'store/sync/merge/engine.ts',
       'store/sync/merge/index.ts',
       'store/sync/merge/rules.ts',
