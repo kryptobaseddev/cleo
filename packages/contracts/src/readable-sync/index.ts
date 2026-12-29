@@ -437,17 +437,16 @@ export const PushStop = z.discriminatedUnion('status', [
   z.object({ replicaSeq: Sequence, status: z.literal('wait'), serverVersion: z.number() }),
   /** A clock is too far ahead: correct it and sign again. */
   z.object({ replicaSeq: Sequence, status: z.literal('sign-again'), serverTimeMs: z.number() }),
-  /** Not provably from this device, or it holds what may not travel or was removed for good. */
+  /**
+   * Not provably from this device (`not-canonical`, `bad-signature`), or it holds
+   * what may not travel (`forbidden-table`, `forbidden-column`) or was removed for
+   * good (`removed-content`). Text, so that a newer reason does not cost the
+   * results before it. The same body is refused again: do not repeat it.
+   */
   z.object({
     replicaSeq: Sequence,
     status: z.literal('rejected'),
-    reason: z.enum([
-      'not-canonical',
-      'bad-signature',
-      'forbidden-table',
-      'forbidden-column',
-      'removed-content',
-    ]),
+    reason: z.string().min(1),
     table: z.string().optional(),
     uid: z.string().optional(),
     column: z.string().optional(),

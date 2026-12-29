@@ -329,10 +329,13 @@ describe('push', () => {
       { status: 'rejected', reason: 'forbidden-table', table: 'x' },
       { status: 'rejected', reason: 'forbidden-column', table: 'x', column: 'y' },
       { status: 'rejected', reason: 'removed-content', table: 'x', uid: 'u1', column: 'y' },
+      { status: 'rejected', reason: 'a-later-reason' },
     ]) {
       const stopped = { replicaSeq: 6, ...stop };
       const server = answers({ headSeq: 45, results: [taken(5)], stopped });
-      expect((await server.stream.push(from, txns)).stopped).toEqual(stopped);
+      const answer = await server.stream.push(from, txns);
+      expect(answer.stopped).toEqual(stopped);
+      expect(answer.results).toHaveLength(1);
     }
   });
 
