@@ -1806,7 +1806,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'workgraph',
     description: 'PM-Core V2 WorkGraph operations — validate, apply, plan, structure, status',
-    dispatches: [],
+    dispatches: ['tasks.completion.evaluate', 'tasks.frontier', 'tasks.rollup'],
     load: async () => (await import('../commands/workgraph.js')).workgraphCommand as CommandDef,
   },
   {

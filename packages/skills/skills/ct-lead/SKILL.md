@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.27.0
+  version: 1.29.0
   tier: core
   install: harness
   covers:
@@ -157,7 +157,7 @@ above are enforced by your tool list, not by your discipline (T14363):
 | One command tool | `mcp__cleo-lead__cleo_run` runs one argv (never a shell string) when it matches the lead allow-list: read, plan, dispatch and review verbs of `cleo` and `gh`. Anything else, including pipes and redirection, is refused before a process starts |
 | Your mailbox | Run `mbx_whoami` first, even if a startup hint says the session is unbound. Keep the exact epic mailbox if already held. If another name is bound or the check fails, stop and report it. Wait for a pending identity to resume. Only if `agent: null` and nothing is pending, claim the prompted name through `mbx_identity` or register it with role `lead` if absent. Never pre-claim a provider or take over a live holder. The runner refuses dispatch until `agentmbx status` confirms your exact session holds that name with role `lead`, and rechecks on each dispatch. On exit, require a matching release receipt. A detached co-user can leave the mailbox held. An unconfirmed release keeps the record until the reaper can verify the mailbox is clear. Check `mailboxWarning` and `mailboxReleased` separately. A lead record keeps one lead per epic while your `claude` process or the `cleo` CLI lives (each recorded with its start time, so a reused pid never counts) (`E_LEAD_RUNNING` for a second one); different epics have independent mailboxes. Dead leads are reaped by the next `cleo orchestrate lead` or `status`, with cleanup reported under `reaped`/`reapedLeads`. Unproven cleanup keeps the record with `keptReason` and refuses a replacement with `E_LEAD_RECORD_KEPT`. `data.lead.mailbox` reports a verified holder or pending bootstrap |
 | Background dispatch | `cleo orchestrate fanout` / `spawn-execute` start workers in the background. Each worker gets its own worktree (a provisioning failure refuses the spawn, never the project root), a durable worker record, and your mailbox in its prompt |
-| Report contract | A worker returns the Return Format Contract: `conclusion:`, `blocker:` and one `proof:` line per item, 100 words at most. A report with no proof is not a completion; detail belongs in the PR body |
+| Report contract | A worker returns the Return Format Contract: `conclusion:`, `blocker:` and one `proof:` line per item, 100 words at most. A report with no proof is not a completion; detail belongs in the PR body. A local-only worker (`--local-only`, or a repository without a git remote) opens no PR: its detail is in the commit message, you integrate its branch, and the task closes after a non-author's `cleo review verdict local` |
 
 Commands the allow-list does not hold (for example `cleo manifest append`)
 are out of reach: put that content in your returned contract instead.
