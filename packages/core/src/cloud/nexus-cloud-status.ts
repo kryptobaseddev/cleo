@@ -508,15 +508,12 @@ export async function readStoreSyncStream(
     import('../store/sync/disable.js'),
     import('../store/sync/readable-stream.js'),
   ]);
-  const readable = readReadableStreams(db).map(
-    ({ stream: name, state, stop, blocked, comparison }) => ({
-      stream: name,
-      state,
-      stop,
-      blocked,
-      comparison,
-    }),
-  );
+  const readable = readReadableStreams(db).map(({ stream: name, state, blocked, comparison }) => ({
+    stream: name,
+    state,
+    blocked,
+    comparison,
+  }));
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
   const backlog = localBacklog(db);

@@ -3529,7 +3529,6 @@ export type {
   NexusStatusCheckId,
   ReadableSyncComparison,
   ReadableSyncState,
-  ReadableSyncStop,
 } from './nexus-cloud.js';
 export {
   CLOUD_STATUS_VERDICTS,

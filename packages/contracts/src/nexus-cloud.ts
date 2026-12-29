@@ -814,11 +814,21 @@ export interface CloudSyncDisabled {
   readonly reason: string | null;
 }
 
-/** Where a stream stands in readable sync (T15185). The server decides only in `open` and `rejoining`. */
-export type ReadableSyncState = 'old' | 'trial' | 'closing' | 'open' | 'rejoining';
-
-/** What the server stopped on a readable stream: pushes, or everything. Local work goes on. */
-export type ReadableSyncStop = 'push-stopped' | 'stopped';
+/**
+ * Where a stream stands in readable sync on this device (T15185). `old`,
+ * `trial`, `closing`: the encrypted path is in charge. `open`, `push-stopped`,
+ * `stopped`: the server is. `rejoining`: pushes wait for a new replica id.
+ * `before-switch`: the server was restored to before the switch; the device waits.
+ */
+export type ReadableSyncState =
+  | 'old'
+  | 'trial'
+  | 'closing'
+  | 'open'
+  | 'push-stopped'
+  | 'stopped'
+  | 'rejoining'
+  | 'before-switch';
 
 /** The last comparison of a readable upload with the cloud (T15185). */
 export interface ReadableSyncComparison {
@@ -846,8 +856,6 @@ export interface ReadableSyncComparison {
 export interface CloudStatusReadableStream {
   readonly stream: string;
   readonly state: ReadableSyncState;
-  /** What the server stopped, or `null`. */
-  readonly stop: ReadableSyncStop | null;
   /** Why this device cannot go on, or `null`. */
   readonly blocked: string | null;
   /** The last comparison, or `null` before the first. */

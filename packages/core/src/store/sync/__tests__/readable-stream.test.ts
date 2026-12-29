@@ -1,17 +1,18 @@
 /**
- * Readable sync, the device's side (T15185): the allowed steps, what a kill
- * leaves in every state, and that a failed comparison changes nothing for
- * local work. Synthetic stores only; no network.
+ * Readable sync, the device's side (T15185): what each step may do, what a
+ * stop at any write or a lost answer leaves, and that a failed comparison
+ * changes nothing for local work. Synthetic stores only; no network.
  *
  * @task T15185
  */
 
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { ReadableSyncComparison, ReadableSyncState } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { VAULT_CLEARED_JOURNAL_TABLES } from '../../../cloud/nexus-vault.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -19,77 +20,59 @@ import {
 } from '../../dual-scope-db.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
+import { dropSyncMachinery } from '../machinery.js';
 import {
-  markReadableStream,
-  type ReadableStep,
+  beginReplicaChange,
+  blockReadableStream,
+  checkReadableStore,
+  finishReplicaChange,
+  HANDSHAKE_FROM,
+  type HandshakeFacts,
+  type HandshakeIntent,
+  intendHandshake,
+  joinReadableStreams,
+  ReadableCopyError,
   ReadableStepError,
+  readReadableStore,
   readReadableStreams,
-  takeReadableStep,
+  recordComparison,
+  settleForReplicaChange,
+  takeServerState,
 } from '../readable-stream.js';
+import { activeReplica, rebindReplica, type SyncOpenOptions } from '../replica.js';
 import { sealPending } from '../sealer.js';
+import { readMinWriterVersion } from '../writer-version.js';
 
 const SHARED = 'project:p1';
 const PERSONAL = 'personal:p1:u1';
 const BOTH = [SHARED, PERSONAL];
-const REPLICA = '01929a3e-7f00-7000-8000-000000000001';
+
+type State = ReadableSyncState;
+const STATES: readonly State[] = [
+  'old',
+  'trial',
+  'closing',
+  'open',
+  'push-stopped',
+  'stopped',
+  'rejoining',
+  'before-switch',
+];
 
 const compared = (
   status: ReadableSyncComparison['status'],
   closedAt: number | null,
   found: Partial<ReadableSyncComparison> = {},
-): ReadableStep => ({
-  kind: 'compare',
-  comparison: {
-    status,
-    maySwitch: status === 'verified' && closedAt !== null,
-    closedAt,
-    differences: [],
-    missingFiles: [],
-    ...found,
-  },
+): ReadableSyncComparison => ({
+  status,
+  maySwitch: status === 'verified' && closedAt !== null,
+  closedAt,
+  differences: [],
+  missingFiles: [],
+  ...found,
 });
-const ROW_DIFFERS = {
-  differences: [{ stream: SHARED, table: 'tasks_tasks', what: 'rows' }],
-};
-const FILE_MISSING = {
-  missingFiles: [{ stream: SHARED, table: 'docs_attachments', count: 1 }],
-};
-
-const trial: ReadableStep = { kind: 'trial', epoch: 'e1', replicaId: 'r1', handshakeId: 'h1' };
-const close: ReadableStep = { kind: 'close', closedAt: 9 };
-const rejoin: ReadableStep = { kind: 'rejoin', epoch: 'e2' };
-const TO_CLOSING = [trial, compared('verified', null), close];
-const TO_OPEN = [...TO_CLOSING, compared('verified', 9), { kind: 'switch' } as const];
-/** The steps that lead to each state. */
-const PATH: Record<ReadableSyncState, readonly ReadableStep[]> = {
-  old: [...TO_CLOSING, { kind: 'reopen' }],
-  trial: [trial, compared('verified', null)],
-  closing: [...TO_CLOSING, compared('verified', 9)],
-  open: TO_OPEN,
-  rejoining: [...TO_OPEN, rejoin],
-};
-const STATES = Object.keys(PATH) as ReadableSyncState[];
-
-/** Every step, valid in itself, and the only states it may start from. */
-const STEPS: ReadonlyArray<
-  readonly [ReadableStep, Partial<Record<ReadableSyncState, ReadableSyncState>>]
-> = [
-  [
-    { ...trial, handshakeId: 'h2' },
-    { old: 'trial', trial: 'trial' },
-  ],
-  [compared('mismatch', null), { trial: 'trial' }],
-  [compared('mismatch', 9), { closing: 'closing' }],
-  [close, { trial: 'closing' }],
-  [{ kind: 'switch' }, { closing: 'open' }],
-  [{ kind: 'reopen' }, { closing: 'old' }],
-  [
-    { kind: 'join', epoch: 'e1', replicaId: 'r1', cursor: 'c' },
-    { old: 'open', trial: 'open' },
-  ],
-  [rejoin, { open: 'rejoining', rejoining: 'rejoining' }],
-  [{ kind: 'rejoined', replicaId: 'r2' }, { rejoining: 'open' }],
-];
+const ROW_DIFFERS = { differences: [{ stream: SHARED, table: 'tasks_tasks', what: 'rows' }] };
+const FILE_MISSING = { missingFiles: [{ stream: SHARED, table: 'docs_attachments', count: 1 }] };
 
 let dir: string;
 let dbPath: string;
@@ -124,12 +107,6 @@ async function restart(): Promise<DatabaseSync> {
   return store();
 }
 
-const walk = (db: DatabaseSync, steps: readonly ReadableStep[], streams = [SHARED]): void => {
-  for (const s of steps) takeReadableStep(db, streams, s);
-};
-const stateOf = (db: DatabaseSync): string | undefined =>
-  readReadableStreams(db).find((s) => s.stream === SHARED)?.state;
-
 function addTask(db: DatabaseSync, id: string): void {
   db.exec('BEGIN IMMEDIATE');
   const frame = openCaptureFrame(db, 'write', 'test');
@@ -145,7 +122,7 @@ let clock = 1_790_000_000_000;
 const seal = (db: DatabaseSync) =>
   sealPending(db, {
     scope: 'project',
-    replica: REPLICA,
+    replica: activeReplica(db, 'project')?.replicaId ?? '',
     now: () => ++clock,
     env: {},
     allowUnreleased: true,
@@ -166,7 +143,12 @@ function everythingElse(db: DatabaseSync): string {
   return JSON.stringify(
     names
       .filter((t) => !t.name.startsWith('_sync_readable_'))
-      .map((t) => [t.name, db.prepare(`SELECT * FROM "${t.name}"`).all()]),
+      .map((t) => {
+        const rows = db.prepare(`SELECT * FROM "${t.name}"`);
+        rows.setReadBigInts(true);
+        return [t.name, rows.all()];
+      }),
+    (_k, v) => (typeof v === 'bigint' ? String(v) : v),
   );
 }
 
@@ -184,105 +166,327 @@ function killed<T>(read: (db: DatabaseSync) => T): T {
   }
 }
 
-describe('the steps (T15185)', () => {
-  it.each(
-    STATES,
-  )('from %s: the listed steps only; any other throws and writes nothing', async (state) => {
-    const db = await store();
-    for (const [step, to] of STEPS) {
-      db.exec('BEGIN');
-      walk(db, PATH[state]);
-      expect(stateOf(db)).toBe(state);
-      const before = readReadableStreams(db);
-      const want = to[state];
-      if (want === undefined) {
-        expect(() => takeReadableStep(db, [SHARED], step), step.kind).toThrow(ReadableStepError);
-        expect(readReadableStreams(db)).toEqual(before);
-      } else {
-        expect(takeReadableStep(db, [SHARED], step)[0]?.state, step.kind).toBe(want);
+const open = (): SyncOpenOptions => ({ dbPath, scope: 'project', mode: 'live' });
+const mine = (db: DatabaseSync): string => activeReplica(db, 'project')?.replicaId ?? '';
+const stateOf = (db: DatabaseSync, stream = SHARED): State | undefined =>
+  readReadableStreams(db).find((s) => s.stream === stream)?.state;
+const all = (db: DatabaseSync) => ({
+  store: readReadableStore(db),
+  streams: readReadableStreams(db),
+});
+
+/** What the server says; `running` and `last` are about `replicaId`. */
+function says(
+  state: HandshakeFacts['state'],
+  o: { epoch?: string; running?: [string, string]; status?: string; last?: string } = {},
+): HandshakeFacts {
+  const [handshakeId, replicaId] = o.running ?? [];
+  return {
+    epoch: o.epoch ?? 'e1',
+    state,
+    closedAt: state === 'old' ? null : 9,
+    running:
+      handshakeId === undefined || replicaId === undefined
+        ? null
+        : {
+            handshakeId,
+            replicaId,
+            status: o.status ?? (state === 'closing' ? 'closing' : 'trial'),
+          },
+    replica: { status: o.last ?? null },
+  };
+}
+
+/** Bring a fresh store's streams to `state`, as the later steps will: ask, answer, take over. */
+function reach(db: DatabaseSync, state: State, streams: readonly string[] = [SHARED]): void {
+  checkReadableStore(db, open());
+  takeServerState(db, streams, says('old'));
+  if (state === 'old') return;
+  intendHandshake(db, streams, 'trial', open());
+  takeServerState(db, streams, says('old', { running: ['h1', mine(db)] }));
+  recordComparison(db, streams, 'h1', compared('verified', null));
+  if (state === 'trial') return;
+  intendHandshake(db, streams, 'close', open());
+  takeServerState(db, streams, says('closing', { running: ['h1', mine(db)] }));
+  recordComparison(db, streams, 'h1', compared('verified', 9));
+  if (state === 'closing') return;
+  intendHandshake(db, streams, 'switch', open());
+  takeServerState(db, streams, says('open', { last: 'switched' }));
+  if (state === 'open') return;
+  if (state === 'rejoining') takeServerState(db, streams, says('open', { epoch: 'e2' }));
+  else if (state === 'before-switch') takeServerState(db, streams, says('old', { epoch: 'e2' }));
+  else takeServerState(db, streams, says(state));
+}
+
+/**
+ * Run `step` with a stop at its 1st, 2nd, … write until it gets through. After
+ * each stop, and in the file as a kill leaves it, everything is as before.
+ *
+ * @returns How many writes it has.
+ */
+function stopAtEachWrite(db: DatabaseSync, step: () => unknown): number {
+  const before = all(db);
+  const run = StatementSync.prototype.run;
+  for (let at = 1; ; at++) {
+    let n = 0;
+    const spy = vi.spyOn(StatementSync.prototype, 'run').mockImplementation(function (
+      this: StatementSync,
+      ...args: Parameters<StatementSync['run']>
+    ) {
+      n += 1;
+      if (n === at) {
+        expect(killed(all)).toEqual(before);
+        throw new Error('stopped here');
       }
-      db.exec('ROLLBACK');
+      return run.apply(this, args);
+    });
+    let stopped = false;
+    try {
+      step();
+    } catch (err) {
+      expect(String(err)).toContain('stopped here');
+      stopped = true;
+    } finally {
+      spy.mockRestore();
+    }
+    if (!stopped) {
+      expect(killed(all)).toEqual(all(db));
+      return at - 1;
+    }
+    expect(db.isTransaction).toBe(false);
+    expect(all(db)).toEqual(before);
+  }
+}
+
+describe('the server decides (T15185)', () => {
+  it.each(STATES)('from %s: only the listed handshake calls may be made', async (state) => {
+    const db = await store();
+    reach(db, state);
+    const before = all(db);
+    for (const intent of Object.keys(HANDSHAKE_FROM) as HandshakeIntent[]) {
+      db.exec('SAVEPOINT t');
+      const ask = () => intendHandshake(db, [SHARED], intent, open());
+      // The comparison that allows a switch does not allow a second close.
+      if (HANDSHAKE_FROM[intent].includes(state)) expect(ask()[0]?.intent, intent).toBe(intent);
+      else expect(ask, intent).toThrow(ReadableStepError);
+      expect(stateOf(db)).toBe(state);
+      db.exec('ROLLBACK TO t; RELEASE t');
+      expect(all(db)).toEqual(before);
     }
   });
 
-  it('closes and switches only on a matching comparison, and switches only on one since the close', async () => {
+  /** From, what the server says, and the state afterwards. `me` is this store, `x` another. */
+  const TOLD: ReadonlyArray<readonly [State, string, (me: string) => HandshakeFacts, State]> = [
+    ['old', 'nothing runs', () => says('old'), 'old'],
+    ['old', 'my trial runs', (me) => says('old', { running: ['h1', me] }), 'trial'],
+    ['old', 'another trial runs', () => says('old', { running: ['h9', 'x'] }), 'old'],
+    [
+      'old',
+      'my close came through late',
+      (me) => says('closing', { running: ['h1', me] }),
+      'closing',
+    ],
+    ['old', 'another device switched', () => says('open'), 'old'],
+    ['trial', 'it was replaced', () => says('old', { running: ['h9', 'x'] }), 'old'],
+    ['trial', 'it ran out', () => says('old', { last: 'expired' }), 'old'],
+    ['trial', 'it closed', (me) => says('closing', { running: ['h1', me] }), 'closing'],
+    ['closing', 'it still runs', (me) => says('closing', { running: ['h1', me] }), 'closing'],
+    ['closing', 'it ran out', () => says('old', { last: 'expired' }), 'old'],
+    ['closing', 'it switched', () => says('open', { last: 'switched' }), 'open'],
+    ['closing', 'it switched and stopped', () => says('stopped', { last: 'switched' }), 'stopped'],
+    [
+      'closing',
+      'it ran out, another device switched',
+      () => says('open', { last: 'expired' }),
+      'old',
+    ],
+    ['open', 'pushes stopped', () => says('push-stopped'), 'push-stopped'],
+    ['open', 'a new epoch', () => says('open', { epoch: 'e2' }), 'rejoining'],
+    ['open', 'restored to before the switch', () => says('old', { epoch: 'e2' }), 'before-switch'],
+    ['push-stopped', 'all stopped', () => says('stopped'), 'stopped'],
+    ['stopped', 'it goes on', () => says('open'), 'open'],
+    ['stopped', 'a new epoch', () => says('open', { epoch: 'e2' }), 'rejoining'],
+    ['rejoining', 'still open', () => says('open', { epoch: 'e2' }), 'rejoining'],
+    ['rejoining', 'restored again', () => says('closing', { epoch: 'e3' }), 'before-switch'],
+    ['before-switch', 'nothing runs', () => says('old', { epoch: 'e2' }), 'before-switch'],
+    [
+      'before-switch',
+      'my new trial runs',
+      (me) => says('old', { epoch: 'e2', running: ['h2', me] }),
+      'trial',
+    ],
+    [
+      'before-switch',
+      'another device switched again',
+      () => says('open', { epoch: 'e2' }),
+      'rejoining',
+    ],
+  ];
+  it.each(TOLD)('%s, %s', async (from, _what, facts, to) => {
     const db = await store();
-    walk(db, [trial]);
-    expect(() => walk(db, [close])).toThrow(/did not match/);
-    walk(db, [compared('incomplete', null)]);
-    expect(() => walk(db, [close])).toThrow(/did not match/);
-    walk(db, [compared('verified', null), close]);
-    expect(() => walk(db, [{ kind: 'switch' }])).toThrow(/since the close/);
-    expect(() => walk(db, [compared('verified', null)])).toThrow(/another closing point/);
-    walk(db, [compared('verified', 9, { maySwitch: false })]);
-    expect(() => walk(db, [{ kind: 'switch' }])).toThrow(/since the close/);
-    expect(stateOf(db)).toBe('closing');
+    reach(db, from);
+    stopAtEachWrite(db, () => {
+      expect(takeServerState(db, [SHARED], facts(mine(db)), new Date(1))[0]?.state).toBe(to);
+    });
+    expect(stateOf(await restart())).toBe(to);
   });
 
-  it('takes a step for both streams or for none', async () => {
+  it('a stream that was open never returns to the encrypted path, and reopens only through a rejoin', async () => {
     const db = await store();
-    walk(db, TO_CLOSING, BOTH);
-    walk(db, [compared('verified', 9)]);
-    expect(() => walk(db, [{ kind: 'switch' }], BOTH)).toThrow(ReadableStepError);
-    expect(readReadableStreams(db).map((s) => s.state)).toEqual(['closing', 'closing']);
-    walk(db, [compared('verified', 9)], [PERSONAL]);
-    walk(db, [{ kind: 'switch' }], BOTH);
+    reach(db, 'before-switch');
+    intendHandshake(db, [SHARED], 'trial', open());
+    takeServerState(db, [SHARED], says('old', { epoch: 'e2', running: ['h2', mine(db)] }));
+    takeServerState(db, [SHARED], says('old', { epoch: 'e2', last: 'expired' }));
+    expect(stateOf(db)).toBe('before-switch');
+    takeServerState(db, [SHARED], says('closing', { epoch: 'e2', running: ['h3', mine(db)] }));
+    takeServerState(db, [SHARED], says('open', { epoch: 'e2', last: 'switched' }));
+    expect(readReadableStreams(db)[0]).toMatchObject({
+      state: 'rejoining',
+      epoch: 'e1',
+      serverEpoch: 'e2',
+    });
+  });
+
+  it('after a lost answer no further call is made before the server was asked', async () => {
+    let db = await store();
+    reach(db, 'closing');
+    expect(
+      stopAtEachWrite(db, () => intendHandshake(db, [SHARED], 'switch', open())),
+    ).toBeGreaterThan(0);
+    db = await restart();
+    expect(readReadableStreams(db)[0]).toMatchObject({ state: 'closing', intent: 'switch' });
+    expect(() => intendHandshake(db, [SHARED], 'reopen', open())).toThrow(/ask the server first/);
+    takeServerState(db, [SHARED], says('open', { last: 'switched' }));
+    expect(readReadableStreams(db)[0]).toMatchObject({ state: 'open', intent: null, epoch: 'e1' });
+  });
+
+  it('asks to close and to switch only after a matching comparison, for a switch one since the close', async () => {
+    const db = await store();
+    reach(db, 'trial');
+    for (const c of [null, compared('mismatch', null), compared('incomplete', null)]) {
+      recordComparison(db, [SHARED], 'h1', c);
+      expect(() => intendHandshake(db, [SHARED], 'close', open())).toThrow(/did not match/);
+    }
+    recordComparison(db, [SHARED], 'h1', compared('verified', null));
+    takeServerState(db, [SHARED], says('closing', { running: ['h1', mine(db)] }));
+    expect(() => intendHandshake(db, [SHARED], 'switch', open())).toThrow(/since the close/);
+    expect(() => recordComparison(db, [SHARED], 'h1', compared('verified', null))).toThrow(
+      /closing point/,
+    );
+    expect(() => recordComparison(db, [SHARED], 'h0', compared('verified', 9))).toThrow(
+      /another handshake/,
+    );
+    recordComparison(db, [SHARED], 'h1', compared('verified', 9, { maySwitch: false }));
+    expect(() => intendHandshake(db, [SHARED], 'switch', open())).toThrow(/since the close/);
+  });
+
+  it('the streams of one handshake move together or not at all', async () => {
+    const db = await store();
+    reach(db, 'closing', BOTH);
+    const switched = says('open', { last: 'switched' });
+    expect(() => takeServerState(db, [SHARED], switched)).toThrow(/same handshake/);
+    expect(() => intendHandshake(db, [PERSONAL], 'switch', open())).toThrow(/same handshake/);
+    expect(stopAtEachWrite(db, () => takeServerState(db, BOTH, switched))).toBeGreaterThan(2);
     expect(readReadableStreams(db).map((s) => s.state)).toEqual(['open', 'open']);
   });
 
-  it('marks change neither the state nor each other', async () => {
+  it('a stream another device switched opens with the base; an older CLEO may write no more', async () => {
     const db = await store();
-    walk(db, TO_OPEN);
-    markReadableStream(db, SHARED, { blocked: 'server update needed' });
-    const s = markReadableStream(db, SHARED, { stop: 'push-stopped' });
-    expect(s).toMatchObject({
+    reach(db, 'old');
+    db.exec("DELETE FROM _sync_meta WHERE key = 'min_writer_version'");
+    const at = { epoch: 'e1', state: 'open', cursor: 'c' } as const;
+    expect(stopAtEachWrite(db, () => joinReadableStreams(db, [SHARED], at))).toBeGreaterThan(1);
+    expect(readReadableStreams(db)[0]).toMatchObject({
       state: 'open',
-      stop: 'push-stopped',
-      blocked: 'server update needed',
+      epoch: 'e1',
+      pullCursor: 'c',
     });
-    expect(markReadableStream(db, SHARED, { blocked: null })).toMatchObject({
-      state: 'open',
-      stop: 'push-stopped',
-      blocked: null,
-    });
+    expect(readMinWriterVersion(db)).toBeDefined();
+    expect(() => joinReadableStreams(db, [SHARED], at)).toThrow(ReadableStepError);
   });
 });
 
-describe('a kill and a restart (T15185)', () => {
-  it.each(STATES)('in %s: a step is there whole or not at all', async (state) => {
+describe('the replica id belongs to the store (T15185)', () => {
+  it.each(STATES)('in %s: a copied file makes no call before its id changed', async (state) => {
+    reach(await store(), state);
+    const before = all(await restart());
+    _resetDualScopeDbCache();
+    const original = `${dbPath}.original`;
+    renameSync(dbPath, original);
+    copyFileSync(original, dbPath);
     const db = await store();
-    walk(db, PATH[state]);
-    const before = readReadableStreams(db);
-    const [step] = STEPS.filter(([, to]) => to[state] !== undefined).at(
-      -1,
-    ) as (typeof STEPS)[number];
+    expect(() => checkReadableStore(db, open())).toThrow(ReadableCopyError);
+    for (const i of Object.keys(HANDSHAKE_FROM) as HandshakeIntent[]) {
+      expect(() => intendHandshake(db, [SHARED], i, open())).toThrow(ReadableCopyError);
+    }
+    expect(all(db)).toEqual(before);
+    beginReplicaChange(db, mine(db));
+    expect(checkReadableStore(db, open())).toBe(mine(db));
+  });
 
-    db.exec('BEGIN IMMEDIATE');
-    takeReadableStep(db, [SHARED], step);
-    expect(killed(readReadableStreams)).toEqual(before);
-    db.exec('COMMIT');
-    const after = readReadableStreams(db);
-    expect(after).not.toEqual(before);
-    expect(killed(readReadableStreams)).toEqual(after);
-    expect(readReadableStreams(await restart())).toEqual(after);
+  it('changes for both streams in one step, after both are settled, with a stop at every write', async () => {
+    let db = await store();
+    reach(db, 'open', BOTH);
+    const old = mine(db);
+    expect(() => beginReplicaChange(db, old)).toThrow(/new id/);
+    rebindReplica(db, open());
+    const id = mine(db);
+    expect(id).not.toBe(old);
+    expect(() => settleForReplicaChange(db, SHARED)).toThrow(/no replica change/);
+    expect(() => finishReplicaChange(db)).toThrow(/none is under way/);
+    expect(stopAtEachWrite(db, () => beginReplicaChange(db, id))).toBe(3);
+    expect(readReadableStreams(db).map((s) => s.state)).toEqual(['rejoining', 'rejoining']);
+    stopAtEachWrite(db, () => settleForReplicaChange(db, SHARED));
+    db = await restart();
+    expect(beginReplicaChange(db, id)).toEqual({
+      replicaId: old,
+      nextReplicaId: id,
+      settled: [SHARED],
+    });
+    expect(() => finishReplicaChange(db)).toThrow(`not settled: ${PERSONAL}`);
+    settleForReplicaChange(db, PERSONAL);
+    stopAtEachWrite(db, () => finishReplicaChange(db));
+    expect(readReadableStore(db)).toEqual({ replicaId: id, nextReplicaId: null, settled: [] });
+    expect(readReadableStreams(db).map((s) => s.state)).toEqual(['open', 'open']);
+  });
+
+  it('a member who may not push goes on pulling under the new epoch and keeps the old one for pushing', async () => {
+    const db = await store();
+    reach(db, 'rejoining');
+    db.exec("UPDATE _sync_readable_stream SET pull_cursor = 'c2'");
+    takeServerState(db, [SHARED], says('open', { epoch: 'e2' }));
+    expect(readReadableStreams(db)[0]).toMatchObject({
+      state: 'rejoining',
+      epoch: 'e1',
+      serverEpoch: 'e2',
+      pullCursor: 'c2',
+    });
+    beginReplicaChange(db, 'r2');
+    settleForReplicaChange(db, SHARED);
+    finishReplicaChange(db);
+    expect(readReadableStreams(db)[0]).toMatchObject({
+      state: 'open',
+      epoch: 'e2',
+      pullCursor: 'c2',
+    });
   });
 });
 
 describe('local work (T15185 AC4, AC5)', () => {
   it.each([
-    ['a row', ROW_DIFFERS, 'trial'],
-    ['a file', FILE_MISSING, 'trial'],
-    ['a row', ROW_DIFFERS, 'closing'],
-    ['a file', FILE_MISSING, 'closing'],
-  ] as const)('a failed comparison of %s (%o) in %s leaves reads, writes and unsent work as they were', async (_what, found, state) => {
+    ['a row', 'trial', ROW_DIFFERS],
+    ['a file', 'trial', FILE_MISSING],
+    ['a row', 'closing', ROW_DIFFERS],
+    ['a file', 'closing', FILE_MISSING],
+  ] as const)('a failed comparison of %s in %s leaves reads, writes and unsent work as they were', async (_what, state, found) => {
     let db = await store();
     addTask(db, 'T1');
     seal(db);
     addTask(db, 'T2');
-    walk(db, state === 'trial' ? [trial] : TO_CLOSING);
+    reach(db, state);
     const before = everythingElse(db);
     const failed = compared('mismatch', state === 'trial' ? null : 9, found);
-    walk(db, [failed]);
+    stopAtEachWrite(db, () => recordComparison(db, [SHARED], 'h1', failed));
     expect(everythingElse(db)).toBe(before);
 
     db = await restart();
@@ -295,69 +499,82 @@ describe('local work (T15185 AC4, AC5)', () => {
     expect(sealed(db)).toBeGreaterThan(unsent);
   });
 
-  it('no step and no mark writes anything but its own tables, and local writes go on in every state', async () => {
+  it.each(
+    STATES,
+  )('on the way to %s nothing but its own tables is written, and local writes go on', async (state) => {
     const db = await store();
     addTask(db, 'T0');
-    // The first step installs nothing more: the journal schema is already there.
-    for (const state of STATES) {
-      const before = everythingElse(db);
-      db.exec('DELETE FROM _sync_readable_stream');
-      walk(db, PATH[state]);
-      markReadableStream(db, SHARED, { stop: 'stopped', blocked: 'x' });
-      expect(everythingElse(db), state).toBe(before);
-      const n = sealed(db);
-      addTask(db, `T-${state}`);
-      seal(db);
-      expect(sealed(db), state).toBeGreaterThan(n);
-    }
-    expect(tasks(db)).toBe(1 + STATES.length);
+    checkReadableStore(db, open());
+    const before = everythingElse(db);
+    reach(db, state);
+    blockReadableStream(db, SHARED, 'server update needed');
+    expect(readReadableStreams(db)[0]).toMatchObject({ state, blocked: 'server update needed' });
+    expect(everythingElse(db)).toBe(before);
+    const n = sealed(db);
+    addTask(db, 'T1');
+    seal(db);
+    expect(sealed(db)).toBeGreaterThan(n);
+    expect(tasks(db)).toBe(2);
   });
 });
 
-describe('what goes with a step (T15185)', () => {
+describe('what a step makes void, and what stays (T15185)', () => {
   const rows = (db: DatabaseSync, table: string): number =>
     count(db, `SELECT count(*) AS n FROM _sync_readable_${table}`);
-
-  it('upload progress goes with its handshake; pages with their epoch; numbers with their replica; the outbox and set-aside rows stay', async () => {
-    const db = await store();
-    walk(db, TO_CLOSING);
+  const fill = (db: DatabaseSync, r: string): void =>
     db.exec(`
-      INSERT INTO _sync_readable_upload VALUES ('h1', 0, 'x', NULL);
-      INSERT INTO _sync_readable_upload_row VALUES ('h1', '${SHARED}', 't', 'u', 'd', 0);
-      INSERT INTO _sync_readable_outbox VALUES ('${SHARED}', 'r1', 0, 'r1:1', 0, 1, '{}', 'x', NULL, 'now');
+      INSERT INTO _sync_readable_upload VALUES ('h1', 'e1', 0, 'x', NULL);
+      INSERT INTO _sync_readable_upload_item VALUES ('h1', 'e1', '${SHARED}', 'row', 't', 'u', 'd', 0);
+      INSERT INTO _sync_readable_outbox VALUES ('${SHARED}', '${r}', 0, 'r:1', 0, 1, '{}', 'x', NULL, 'now');
       INSERT INTO _sync_readable_aside VALUES ('${SHARED}', 't', 'u', '{}', 'unknown column', 'now');
       INSERT INTO _sync_readable_page VALUES ('${SHARED}', 0, '{}');
-      INSERT INTO _sync_readable_numbers VALUES ('${SHARED}', 'r1', 'tasks_tasks', 500, 699, 500);
+      INSERT INTO _sync_readable_numbers VALUES ('${SHARED}', '${r}', 'tasks_tasks', 500, 699, 500);
     `);
-    walk(db, [compared('verified', 9)]);
-    expect([rows(db, 'upload'), rows(db, 'upload_row')]).toEqual([1, 1]);
-    walk(db, [{ kind: 'switch' }]);
-    expect([rows(db, 'upload'), rows(db, 'upload_row')]).toEqual([0, 0]);
 
-    db.exec("UPDATE _sync_readable_stream SET pull_cursor = 'c', confirmed_seq = 4");
-    // A copied store: same epoch, so its cursor and pages still count.
-    walk(db, [{ kind: 'rejoin', epoch: 'e1' }]);
-    expect(rows(db, 'page')).toBe(1);
-    expect(readReadableStreams(db)[0]).toMatchObject({ pullCursor: 'c', epoch: 'e1' });
-    walk(db, [rejoin]);
-    expect(rows(db, 'page')).toBe(0);
-    // The old epoch stays its own until the rejoin ends.
-    expect(readReadableStreams(db)[0]).toMatchObject({
-      pullCursor: null,
-      epoch: 'e1',
-      rejoinEpoch: 'e2',
-    });
-    expect(rows(db, 'numbers')).toBe(1);
-    expect(() => walk(db, [{ kind: 'rejoined', replicaId: 'r1' }])).toThrow(/new replica id/);
-    walk(db, [{ kind: 'rejoined', replicaId: 'r2' }]);
-    expect(rows(db, 'numbers')).toBe(0);
-    expect([rows(db, 'outbox'), rows(db, 'aside')]).toEqual([1, 1]);
-    expect(readReadableStreams(db)[0]).toMatchObject({
-      state: 'open',
-      epoch: 'e2',
-      rejoinEpoch: null,
-      replicaId: 'r2',
-      confirmedSeq: null,
-    });
+  it('uploads go with their handshake or epoch, pages with their epoch, numbers with their replica; outbox and set-aside rows stay', async () => {
+    const db = await store();
+    reach(db, 'closing');
+    fill(db, mine(db));
+    takeServerState(db, [SHARED], says('closing', { running: ['h1', mine(db)] }));
+    expect([rows(db, 'upload'), rows(db, 'upload_item')]).toEqual([1, 1]);
+    takeServerState(db, [SHARED], says('open', { last: 'switched' }));
+    expect([rows(db, 'upload'), rows(db, 'upload_item'), rows(db, 'page')]).toEqual([0, 0, 1]);
+    takeServerState(db, [SHARED], says('open', { epoch: 'e2' }));
+    expect([rows(db, 'page'), rows(db, 'numbers')]).toEqual([0, 1]);
+    beginReplicaChange(db, 'r2');
+    settleForReplicaChange(db, SHARED);
+    finishReplicaChange(db);
+    expect([rows(db, 'numbers'), rows(db, 'outbox'), rows(db, 'aside')]).toEqual([0, 1, 1]);
+  });
+
+  it('the sync tables are not dropped while they hold the only copy of something, or a stream was open', async () => {
+    const db = await store();
+    reach(db, 'trial');
+    fill(db, mine(db));
+    const drop = () => dropSyncMachinery(db);
+    expect(drop).toThrow(/1 change\(s\) the server has not decided; 1 row\(s\) set aside/);
+    db.exec('DELETE FROM _sync_readable_outbox');
+    expect(drop).toThrow(/1 row\(s\) set aside/);
+    addTask(db, 'T1');
+    expect(rows(db, 'aside')).toBe(1);
+    db.exec('DELETE FROM _sync_readable_aside; SAVEPOINT t');
+    expect(drop().tables).toContain('_sync_readable_stream');
+    db.exec('ROLLBACK TO t; RELEASE t');
+    takeServerState(db, [SHARED], says('closing', { running: ['h1', mine(db)] }));
+    takeServerState(db, [SHARED], says('open', { last: 'switched' }));
+    expect(drop).toThrow(/project:p1 is open/);
+  });
+
+  it('a vault snapshot empties every readable-sync table; a new one has to be listed', async () => {
+    const db = await store();
+    const names = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_sync\\_readable%' ESCAPE '\\' ORDER BY name",
+      )
+      .all() as Array<{ name: string }>;
+    expect(names).toHaveLength(8);
+    expect(
+      names.map((n) => n.name).filter((n) => !VAULT_CLEARED_JOURNAL_TABLES.includes(n)),
+    ).toEqual([]);
   });
 });

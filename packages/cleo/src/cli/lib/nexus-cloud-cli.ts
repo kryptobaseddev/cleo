@@ -221,14 +221,13 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
   return ` Sync (${st.scope}${st.stream ? ` ${st.stream}` : ''}): ${parts.join('; ')}.`;
 }
 
-/** One stream's readable-sync state, its marks and the tables its last comparison found different (T15185). */
+/** One stream's readable-sync state, why it is blocked and the tables its last comparison found different (T15185). */
 function readableStreamClause(r: CloudStatusReadableStream): string {
   const c = r.comparison;
   const tables = new Set(
     [...(c?.differences ?? []), ...(c?.missingFiles ?? [])].map((d) => d.table),
   );
   const notes = [
-    ...(r.stop === null ? [] : [r.stop]),
     ...(r.blocked === null ? [] : [`blocked: ${r.blocked}`]),
     ...(c === null
       ? []

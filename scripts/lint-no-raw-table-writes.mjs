@@ -460,6 +460,10 @@ export const EXEMPT = {
     },
   },
   'packages/core/src/store/sync/readable-stream.ts': {
+    _sync_readable_store: {
+      count: 1,
+      reason: 'readable sync state (local-only): the one writer of the store record (T15185)',
+    },
     _sync_readable_stream: {
       count: 1,
       reason: "readable sync state (local-only): the one writer of a stream's state (T15185)",
@@ -472,7 +476,7 @@ export const EXEMPT = {
       count: 1,
       reason: 'upload progress (local-only): that of a finished handshake goes (T15185)',
     },
-    _sync_readable_upload_row: {
+    _sync_readable_upload_item: {
       count: 1,
       reason: 'upload progress (local-only): that of a finished handshake goes (T15185)',
     },

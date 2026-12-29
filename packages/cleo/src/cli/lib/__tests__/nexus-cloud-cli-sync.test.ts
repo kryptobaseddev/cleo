@@ -185,7 +185,6 @@ describe('cloud status sync clause: live server facts (T13717)', () => {
         {
           stream: 'project:p1',
           state: 'trial',
-          stop: null,
           blocked: 'server update needed',
           comparison: {
             status: 'mismatch',

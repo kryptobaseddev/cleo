@@ -248,11 +248,17 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'journal spec t12342-t12343-journal-design §1.5 Retirement, §3.5 D5 (T13278)',
     note: "replicas a stream's retire transactions retired: successor, last replicaSeq, and the stream seq of the retire, so a late segment applies as history and the fold horizon and remint authority leave them out. Rebuilt from the stream by every receiver. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T13278)",
   },
+  _sync_readable_store: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'the replica id readable sync knows this store by, and a change of it under way. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
   _sync_readable_stream: {
     class: 'local-only',
     status: 'optional-transient',
     source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
-    note: 'per stream where this device stands in readable sync: state, marks, epoch, handshake, pull cursor and last comparison. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+    note: 'per stream where this device stands in readable sync: state, epochs, handshake, pull cursor and last comparison. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
   },
   _sync_readable_outbox: {
     class: 'local-only',
@@ -278,11 +284,11 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
     note: 'the pages of a running handshake and whether the server stored them. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
   },
-  _sync_readable_upload_row: {
+  _sync_readable_upload_item: {
     class: 'local-only',
     status: 'optional-transient',
     source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
-    note: 'per row the digest a running handshake last sent, so only changed rows go up again. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+    note: 'per row, conflict, cutoff and file the digest a running handshake last sent, so only what changed goes up again. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
   },
   _sync_readable_numbers: {
     class: 'local-only',
@@ -1710,11 +1716,17 @@ const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'journal spec t12342-t12343-journal-design §1.5 Retirement, §3.5 D5 (T13278)',
     note: "replicas a stream's retire transactions retired: successor, last replicaSeq, and the stream seq of the retire, so a late segment applies as history and the fold horizon and remint authority leave them out. Rebuilt from the stream by every receiver. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T13278)",
   },
+  _sync_readable_store: {
+    class: 'local-only',
+    status: 'optional-transient',
+    source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
+    note: 'the replica id readable sync knows this store by, and a change of it under way. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+  },
   _sync_readable_stream: {
     class: 'local-only',
     status: 'optional-transient',
     source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
-    note: 'per stream where this device stands in readable sync: state, marks, epoch, handshake, pull cursor and last comparison. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+    note: 'per stream where this device stands in readable sync: state, epochs, handshake, pull cursor and last comparison. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
   },
   _sync_readable_outbox: {
     class: 'local-only',
@@ -1740,11 +1752,11 @@ const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
     note: 'the pages of a running handshake and whether the server stored them. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
   },
-  _sync_readable_upload_row: {
+  _sync_readable_upload_item: {
     class: 'local-only',
     status: 'optional-transient',
     source: 'cleo-nexus doc cloud-source-of-truth §6.6 (T15185)',
-    note: 'per row the digest a running handshake last sent, so only changed rows go up again. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
+    note: 'per row, conflict, cutoff and file the digest a running handshake last sent, so only what changed goes up again. This device only. Created lazily by store/sync/schema.ts when a sync.* flag is first enabled (T15185)',
   },
   _sync_readable_numbers: {
     class: 'local-only',

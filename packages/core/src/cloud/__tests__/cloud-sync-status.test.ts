@@ -26,7 +26,7 @@ import {
 } from '../../store/sync/capture.js';
 import { markSyncDisabled } from '../../store/sync/disable.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
-import { takeReadableStep } from '../../store/sync/readable-stream.js';
+import { intendHandshake } from '../../store/sync/readable-stream.js';
 import { sealPending } from '../../store/sync/sealer.js';
 import { readCloudSyncStatus, withServerFacts } from '../nexus-cloud-status.js';
 
@@ -168,14 +168,10 @@ describe('cloud status sync block (T12998)', () => {
   it('readable sync: state, marks and last comparison of a stream that has one; absent otherwise (T15185)', async () => {
     await store(true);
     expect((await projectBlock()).project).not.toHaveProperty('readable');
-    takeReadableStep(await store(true), ['project:p1'], {
-      kind: 'trial',
-      epoch: 'e1',
-      replicaId: REPLICA,
-      handshakeId: 'h1',
-    });
+    const db = await store(true);
+    intendHandshake(db, ['project:p1'], 'trial', { dbPath, scope: 'project', mode: 'live' });
     expect((await projectBlock()).project?.readable).toEqual([
-      { stream: 'project:p1', state: 'trial', stop: null, blocked: null, comparison: null },
+      { stream: 'project:p1', state: 'old', blocked: null, comparison: null },
     ]);
   });
 
