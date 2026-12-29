@@ -211,9 +211,9 @@ import {
   vaultStripColumns,
 } from '../store/vault-manifest.js';
 import { foreignWriterLeases, storeOpenElsewhere } from '../store/writer-lease.js';
-import { autoSyncSuppressedBy } from './auto-sync.js';
+import { autoSyncSuppressedBy, OFFLINE_BEFORE_SYNC } from './auto-sync.js';
 import { deriveKey, uuidv7 } from './crypto.js';
-import { NexusError } from './http.js';
+import { type FetchLike, NexusError } from './http.js';
 import { cursorFromCheckpoint, initialPullCursor, Journal, type PullCursor } from './journal.js';
 import {
   type JournalTallies,
@@ -3737,12 +3737,44 @@ async function openConflictsOf(t: VaultTarget): Promise<number> {
   return hasTable(db, '_sync_conflict') ? conflictCounts(db, t.streamId).open : 0;
 }
 
+/** Transport codes of a host without a network: no route, or no name lookup. */
+const OFFLINE_CODES = new Set(['ENETUNREACH', 'ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN']);
+
 async function cloudSyncImpl(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
 ): Promise<CloudSyncResult> {
-  // One connection and one account-key unlock for every stream (LOW-2 on #1962).
-  const conn = await connectNexusVault(opts);
-  const key = await unlockNexusAccountKey(conn);
+  // HTTP maps all transport failures to the same account error. Only mark
+  // offline when every preflight attempt was a GET that found no network route
+  // or no address for the host, which is how a missing network usually shows.
+  // A response, a possible write, or an ambiguous failure rules this out.
+  const base = opts.fetch ?? globalThis.fetch;
+  let offline: boolean | undefined;
+  const fetch: FetchLike = async (input, init) => {
+    try {
+      const response = await base(input, init);
+      offline = false;
+      return response;
+    } catch (err) {
+      const cause = err instanceof TypeError ? err.cause : null;
+      if (offline !== false)
+        offline =
+          init?.method === 'GET' &&
+          cause instanceof Error &&
+          !(cause instanceof AggregateError) &&
+          'code' in cause &&
+          OFFLINE_CODES.has(String(cause.code));
+      throw err;
+    }
+  };
+  const conn = await connectNexusVault({ ...opts, fetch });
+  let key: NexusAccountKey;
+  try {
+    key = await unlockNexusAccountKey(conn);
+  } catch (err) {
+    if (offline && err instanceof NexusAccountError && err.code === 'E_NEXUS_UNREACHABLE')
+      err.cause = OFFLINE_BEFORE_SYNC;
+    throw err;
+  }
   const scopes: CloudVaultScope[] = opts.scope ? [opts.scope] : ['project', 'global'];
   const streams: CloudSyncStreamResult[] = [];
   for (const scope of scopes) streams.push(await syncOneStream({ conn, key }, opts, scope));

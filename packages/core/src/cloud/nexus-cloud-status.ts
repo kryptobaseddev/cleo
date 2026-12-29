@@ -1308,17 +1308,30 @@ export async function getNexusCloudStatus(
   // T12998: the local sync journal, read on every path (signed in or not,
   // online or offline). The current project's store only when it is the
   // project asked about.
-  const sync = await readCloudSyncStatus(
-    isLocal && project !== null ? project.root : null,
+  const projectStreamId =
     isLocal && project?.link
       ? project.link.streamId || projectStream(project.link.remoteProjectId)
-      : null,
+      : null;
+  const sync = await readCloudSyncStatus(
+    isLocal && project !== null ? project.root : null,
+    projectStreamId,
     warnings,
   );
   const withSync = sync === undefined ? {} : { sync };
   // T13468: a failed automatic sync shows here once, until one succeeds.
   const { autoSyncWarning } = await import('./auto-sync.js');
-  const autoSync = autoSyncWarning();
+  // A replica mismatch still has a link. A disabled store has no current
+  // automatic attempt to report, even if it failed before it was turned off.
+  const active: string[] = [];
+  for (const store of sync?.streams ?? []) {
+    const enabled = (['push', 'pull'] as const).some(
+      (key) => store.flags[key] && !store.suppressed?.includes(key),
+    );
+    if (!enabled) continue;
+    if (store.scope === 'global') active.push('global');
+    else if (projectStreamId) active.push(projectStreamId);
+  }
+  const autoSync = autoSyncWarning(undefined, active, apiUrl);
   if (autoSync) warnings.push(autoSync);
   // T13602: say so when a test runner or CI suppresses the background sync.
   const { autoSyncSuppressedWarning } = await import('./auto-sync-command.js');
