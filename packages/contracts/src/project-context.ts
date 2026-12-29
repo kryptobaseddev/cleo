@@ -235,6 +235,11 @@ export interface ProjectContext {
      */
     affectedCommand?: string;
     /**
+     * Command that runs tests, the type check or a build of a commit on another
+     * machine; spawn prompts tell workers to use it first (T16289).
+     */
+    remoteCommand?: string;
+    /**
      * `false` makes `tool:test` always run the full suite instead of the
      * affected scope (T12959).
      */

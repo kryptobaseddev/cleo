@@ -1,0 +1,158 @@
+/**
+ * CLEO's own VM slots on a runner host (T16289): CI goes first, and a slot is free again when its job dies.
+ */
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const DIR = join(import.meta.dirname, '..', 'remote');
+const CONF = { total: 57, start_free: 20, max_ci: 3, min_available: 4 };
+const ci = (n, limit = 12) => ({ name: `ci-${n}`, limit, used: 1 });
+
+function call(name, ...args) {
+  const code = `import json,sys; sys.path.insert(0, sys.argv[1]); sys.dont_write_bytecode = True
+import slots; print(json.dumps(getattr(slots, sys.argv[2])(*json.loads(sys.argv[3]))))`;
+  return JSON.parse(
+    execFileSync('python3', ['-I', '-c', code, DIR, name, JSON.stringify(args)], {
+      encoding: 'utf8',
+    }),
+  );
+}
+
+describe('start of a VM', () => {
+  it('starts beside a quiet CI', () => {
+    expect(call('refusal', [ci(1), ci(2, 3)], {}, 12, 50, false, CONF)).toBe('');
+  });
+
+  it('waits when the limits of all VMs would pass the total', () => {
+    const ours = { a: 12, b: 12 };
+    expect(call('refusal', [ci(1), ci(2)], ours, 12, 58, false, CONF)).toContain('57 GiB');
+  });
+
+  it('counts memory that a running VM of ours has not used yet', () => {
+    const vms = [{ name: 'a', limit: 12, used: 2 }];
+    expect(call('refusal', vms, { a: 12 }, 12, 41, false, CONF)).toContain('19 GiB');
+    expect(call('refusal', vms, { a: 12 }, 12, 42, false, CONF)).toBe('');
+  });
+
+  it('waits for a busy CI and for a job of the shared slot', () => {
+    expect(
+      call(
+        'refusal',
+        [1, 2, 3, 4].map((n) => ci(n, 3)),
+        {},
+        12,
+        58,
+        false,
+        CONF,
+      ),
+    ).toContain('CI is busy');
+    expect(call('refusal', [], {}, 12, 58, true, CONF)).toContain('shared agent slot');
+  });
+});
+
+describe('order of waiting jobs', () => {
+  it('takes the listed jobs first, then short ones, then the oldest', () => {
+    const first = ['x', 'y'];
+    const jobs = {
+      old: { at: 100, short: false },
+      quick: { at: 5000, short: true },
+      y: { at: 9000, short: false },
+    };
+    const keys = Object.entries(jobs).map(([job, ticket]) => [
+      job,
+      call('order', job, ticket, first),
+    ]);
+    keys.sort(([, a], [, b]) => a[0] - b[0] || a[1] - b[1]);
+    expect(keys.map(([job]) => job)).toEqual(['y', 'quick', 'old']);
+  });
+});
+
+describe('making room for CI', () => {
+  const ours = { a: 12, b: 12 };
+  const starts = { a: 1, b: 2 };
+  it('stops only the newest VM, and only under pressure', () => {
+    const busy = [ci(1), ci(2), ci(3)];
+    expect(call('must_stop', 'b', busy, ours, starts, 30, CONF)).toBe(true);
+    expect(call('must_stop', 'a', busy, ours, starts, 30, CONF)).toBe(false);
+    expect(call('must_stop', 'b', [ci(1)], ours, starts, 30, CONF)).toBe(false);
+    expect(call('must_stop', 'b', [ci(1)], ours, starts, 3, CONF)).toBe(true);
+  });
+});
+
+// The free memory comes from /proc.
+describe.skipIf(process.platform !== 'linux')('a slot', () => {
+  let root;
+  const children = [];
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'remote-slots-'));
+    mkdirSync(join(root, 'bin'));
+    writeFileSync(join(root, 'bin', 'incus'), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
+  });
+  afterEach(() => {
+    for (const child of children.splice(0)) child.kill('SIGKILL');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function run(job, seconds, more = {}) {
+    const env = {
+      ...more,
+      PATH: `${join(root, 'bin')}:${process.env.PATH}`,
+      OWN_SLOTS: '1',
+      OWN_SLOT_DIR: join(root, 'slots'),
+      AGENT_LOCK: join(root, 'shared.lock'),
+      TOTAL_LIMIT_GIB: '57',
+      START_FREE_GIB: '0',
+    };
+    const command = ['sh', '-c', `touch ${join(root, job)}; exec sleep ${seconds}`];
+    const child = spawn(
+      'python3',
+      ['-I', join(DIR, 'slots.py'), 'run', job, `vm-${job}`, '0', '0', '25', ...command],
+      { env },
+    );
+    children.push(child);
+    return { child, exit: new Promise((resolve) => child.on('exit', resolve)) };
+  }
+  const started = (job) =>
+    expect.poll(() => existsSync(join(root, job)), { timeout: 15_000 }).toBe(true);
+
+  it('runs jobs back to back in a block, then leaves the host to others', {
+    timeout: 60_000,
+  }, async () => {
+    const gap = { GAP_MINUTES: '10', BLOCK_MINUTES: '60' };
+    const minutesAgo = (n) => Date.now() / 1000 - n * 60;
+    expect(await run('one', 0, gap).exit).toBe(0);
+    expect(await run('two', 0, gap).exit).toBe(0);
+    // 20 minutes left are too few for a job that needs 25.
+    writeFileSync(join(root, 'slots', 'block'), String(minutesAgo(40)));
+    run('three', 0, gap);
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    expect(existsSync(join(root, 'three'))).toBe(false);
+    const last = { vm: 'vm-two', mem: 0, at: minutesAgo(12), end: minutesAgo(11) };
+    writeFileSync(join(root, 'slots', '0.json'), JSON.stringify(last));
+    await started('three');
+  });
+
+  it('starts nothing while the host is kept free', { timeout: 60_000 }, async () => {
+    mkdirSync(join(root, 'slots'));
+    writeFileSync(join(root, 'slots', 'hold'), '');
+    run('one', 0);
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    expect(existsSync(join(root, 'one'))).toBe(false);
+    rmSync(join(root, 'slots', 'hold'));
+    await started('one');
+  });
+
+  it('runs one job at a time and passes on after a stop', { timeout: 60_000 }, async () => {
+    const first = run('one', 300);
+    await started('one');
+    const second = run('two', 0);
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    expect(existsSync(join(root, 'two'))).toBe(false);
+    first.child.kill('SIGTERM');
+    await started('two');
+    expect(await second.exit).toBe(0);
+  });
+});

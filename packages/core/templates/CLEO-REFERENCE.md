@@ -48,7 +48,7 @@ On `handoff.success=true`, quote `handoff.data.savedNextAction` and every entry 
 <!-- CLEO-INJECTION:section=task-creation -->
 ## Task Creation (ADR-066)
 
-`--acceptance` required for ALL tasks. `cleo bug`/`--role` removed — use `cleo add --kind bug --severity Px --acceptance "..."`. Axes: `--type {epic|task|subtask}`, `--kind {work|research|experiment|bug|spike|release}`, `--severity {P0-P3}` (orthogonal to `--priority`; triggers Ed25519 attestation).
+`--acceptance` required for ALL tasks. `cleo bug`/`--role` removed — use `cleo add --kind bug --priority high --acceptance "..."`. Axes: `--type {epic|task|subtask}`, `--kind {work|research|experiment|bug|spike|release}`, `--severity {P0-P3}` (orthogonal to `--priority`; signed: only a lead or worker started by `cleo orchestrate`, or the enrolled owner, can set it).
 
 | Goal | Command |
 |------|---------|
