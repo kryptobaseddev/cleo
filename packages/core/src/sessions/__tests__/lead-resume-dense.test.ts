@@ -591,7 +591,7 @@ it('counts the worktrees CLEO removed, however full the board is, and displaces 
     reason: 'done',
   });
   const log = join(root, WORKTREE_AUTO_REMOVED_FILE);
-  for (const size of [40, 420, 12_000]) {
+  for (const size of [40, 380, 420, 500, 12_000]) {
     fill(size, 'Δ');
     await save();
     await rm(log, { force: true });
@@ -602,7 +602,9 @@ it('counts the worktrees CLEO removed, however full the board is, and displaces 
     await writeFile(log, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n{"torn`);
     const page = await board();
     // The one from two days ago is out of the window; the save above is minutes old.
-    expect(page.removedWorktrees, String(size)).toMatchObject({ count: 4 });
+    expect(page.removedWorktrees, `${size}: ${bytes(before)} bytes before`).toMatchObject({
+      count: 4,
+    });
     expect(page.removedWorktrees?.newest).toEqual(
       rows.slice(-3).reverse().slice(0, page.removedWorktrees?.newest.length),
     );
