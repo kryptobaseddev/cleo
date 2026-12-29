@@ -20,6 +20,7 @@ import type {
   PlaybookDefinition,
   PlaybookDeterministicNode,
 } from '@cleocode/contracts';
+import { storedApprovalToken } from '@cleocode/core/store/schema/schema-utils.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approveGate, rejectGate } from '../approval.js';
 import { parsePlaybook } from '../parser.js';
@@ -141,11 +142,15 @@ describe('W4-10 / T930: playbook runtime state machine', () => {
   let db: DatabaseSync;
 
   beforeEach(() => {
+    vi.stubEnv('CLEO_PLAYBOOK_SECRET', 'unit-test-secret');
     db = new DatabaseSync(':memory:');
     db.exec('PRAGMA foreign_keys=ON');
     applyPlaybookTwinSchema(db);
   });
-  afterEach(() => db.close());
+  afterEach(() => {
+    db.close();
+    vi.unstubAllEnvs();
+  });
 
   // 1 ------------------------------------------------------------------------
   it('success path: linear agentic playbook completes with merged context', async () => {
@@ -256,7 +261,7 @@ describe('W4-10 / T930: playbook runtime state machine', () => {
     const approvals = listPlaybookApprovals(db, result.runId);
     expect(approvals).toHaveLength(1);
     expect(approvals[0]?.status).toBe('pending');
-    expect(approvals[0]?.token).toBe(result.approvalToken);
+    expect(approvals[0]?.token).toBe(storedApprovalToken(result.approvalToken ?? ''));
     expect(approvals[0]?.nodeId).toBe('gate');
 
     const run = getPlaybookRun(db, result.runId);
@@ -320,7 +325,7 @@ describe('W4-10 / T930: playbook runtime state machine', () => {
     );
     expect(trace).toMatchObject({ status: 'approved', autoPassed: true });
     await expect(
-      resumePlaybook({ db, playbook, approvalToken: trace?.token ?? '', dispatcher }),
+      resumePlaybook({ db, playbook, approvalId: trace?.approvalId, dispatcher }),
     ).rejects.toThrowError(expect.objectContaining({ codeName: 'E_APPROVAL_RESUME_TRACE' }));
   });
 
@@ -342,9 +347,9 @@ describe('W4-10 / T930: playbook runtime state machine', () => {
     });
     const legacyToken = 'a'.repeat(32);
     db.prepare('UPDATE tasks_playbook_approvals SET token = ?, status = ? WHERE token = ?').run(
-      legacyToken,
+      storedApprovalToken(legacyToken),
       'approved',
-      first.approvalToken ?? '',
+      storedApprovalToken(first.approvalToken ?? ''),
     );
     await expect(
       resumePlaybook({ db, playbook, approvalToken: legacyToken, dispatcher }),
@@ -447,6 +452,102 @@ describe('W4-10 / T930: playbook runtime state machine', () => {
     ).rejects.toThrowError(expect.objectContaining({ codeName: 'E_APPROVAL_ALREADY_CONSUMED' }));
   });
 
+  it('an approval that arrived by sync is shown but does not continue the run (T16404)', async () => {
+    const playbook: PlaybookDefinition = {
+      version: '1.0',
+      name: 'two-computers',
+      nodes: [approvalNode('gate'), agenticNode('ship')],
+      edges: [{ from: 'gate', to: 'ship' }],
+    };
+    const dispatcher = makeRecordingDispatcher(() => ({ status: 'success', output: {} }));
+    const other = new DatabaseSync(':memory:');
+    try {
+      applyPlaybookTwinSchema(other);
+      const first = await executePlaybook({
+        db,
+        playbook,
+        playbookHash: 'two-computers',
+        initialContext: { taskId: 'T1' },
+        dispatcher,
+      });
+      const token = first.approvalToken ?? '';
+      /** What sync does with both tables: the rows of one store replace the other's. */
+      const copy = (from: DatabaseSync, to: DatabaseSync): void => {
+        for (const table of ['tasks_playbook_runs', 'tasks_playbook_approvals']) {
+          to.exec(`DELETE FROM ${table}`);
+          for (const row of from.prepare(`SELECT * FROM ${table}`).all()) {
+            const cols = Object.keys(row);
+            to.prepare(
+              `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+            ).run(...Object.values(row));
+          }
+        }
+      };
+      copy(db, other);
+      const seen = listPlaybookApprovals(other, first.runId)[0];
+      expect(seen).toMatchObject({ status: 'pending', nodeId: 'gate' });
+      expect(() =>
+        approveGate(other, token, 'other', undefined, 'secret-of-the-other-computer'),
+      ).toThrowError(expect.objectContaining({ codeName: 'E_APPROVAL_NOT_LOCAL' }));
+      // A build without that check, or a changed row, still says approved there.
+      other.exec("UPDATE tasks_playbook_approvals SET status = 'approved', approver = 'other'");
+      copy(other, db);
+      expect(listPlaybookApprovals(db, first.runId)[0]).toMatchObject({
+        status: 'approved',
+        approver: 'other',
+      });
+      for (const by of [{ approvalToken: token }, { approvalId: seen?.approvalId }]) {
+        await expect(resumePlaybook({ db, playbook, dispatcher, ...by })).rejects.toThrowError(
+          expect.objectContaining({ codeName: 'E_APPROVAL_NOT_LOCAL' }),
+        );
+      }
+      expect(dispatcher.calls).toEqual([]);
+      expect(getPlaybookRun(db, first.runId)?.status).toBe('paused');
+      // The owner confirms it here, and the row survives the way there and back.
+      approveGate(db, token, 'owner');
+      copy(db, other);
+      copy(other, db);
+      const done = await resumePlaybook({ db, playbook, dispatcher, approvalToken: token });
+      expect(done.terminalStatus).toBe('completed');
+    } finally {
+      other.close();
+    }
+  });
+
+  it('a run that changed after the approval does not continue (T16404)', async () => {
+    const playbook: PlaybookDefinition = {
+      version: '1.0',
+      name: 'changed-run',
+      nodes: [approvalNode('gate'), agenticNode('ship')],
+      edges: [{ from: 'gate', to: 'ship' }],
+    };
+    const dispatcher = makeRecordingDispatcher(() => ({ status: 'success', output: {} }));
+    const first = await executePlaybook({
+      db,
+      playbook,
+      playbookHash: 'changed-run',
+      initialContext: { taskId: 'T1' },
+      dispatcher,
+    });
+    const token = first.approvalToken ?? '';
+    approveGate(db, token, 'owner');
+    // What a sync does that brings another device's bindings.
+    const set = (taskId: string) =>
+      db
+        .prepare('UPDATE tasks_playbook_runs SET bindings = ? WHERE run_id = ?')
+        .run(JSON.stringify({ taskId }), first.runId);
+    set('T2');
+    await expect(
+      resumePlaybook({ db, playbook, dispatcher, approvalToken: token }),
+    ).rejects.toThrowError(/E_PLAYBOOK_RESUME_BLOCKED.*changed after/);
+    expect(dispatcher.calls).toEqual([]);
+    expect(getPlaybookRun(db, first.runId)?.status).toBe('paused');
+    // The approval is not used up: what was approved still runs.
+    set('T1');
+    const done = await resumePlaybook({ db, playbook, dispatcher, approvalToken: token });
+    expect(done.terminalStatus).toBe('completed');
+  });
+
   it('ignores an invalid installation key until an approval node is reached, including on resume', async () => {
     const home = mkdtempSync(join(tmpdir(), 'playbook-lazy-key-'));
     vi.stubEnv('CLEO_HOME', home);
@@ -476,12 +577,13 @@ describe('W4-10 / T930: playbook runtime state machine', () => {
         dispatcher,
         approvalSecret: 'unit-test-secret',
       });
-      approveGate(db, first.approvalToken ?? '', 'owner');
+      approveGate(db, first.approvalToken ?? '', 'owner', undefined, 'unit-test-secret');
       const resumed = await resumePlaybook({
         db,
         playbook,
         approvalToken: first.approvalToken ?? '',
         dispatcher,
+        approvalSecret: 'unit-test-secret',
       });
       expect(resumed.terminalStatus).toBe('completed');
       await expect(

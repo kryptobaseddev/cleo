@@ -1185,7 +1185,7 @@ async function migrateScopeSchema(
     const { scrubAuditSecrets } = await import('./sync/audit-scrub.js');
     const scrub = scrubAuditSecrets(nativeDb);
     if (scrub.status === 'done' && Object.keys(scrub.rewritten).length > 0) {
-      log.info({ scope, rewritten: scrub.rewritten }, 'audit secrets scrubbed (T13857)');
+      log.info({ scope, rewritten: scrub.rewritten }, 'stored secrets scrubbed (T13857, T16404)');
     }
   }
   // §1.5 (T13336): the replica bind of a canonical open. With every sync.*

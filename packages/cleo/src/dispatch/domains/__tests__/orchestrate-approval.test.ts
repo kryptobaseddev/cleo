@@ -15,6 +15,7 @@ import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { OWNER_SESSION_MARK } from '@cleocode/core/security/owner-override-auth';
 import { createTestDb, type TestDbEnv } from '@cleocode/core/store/__tests__/test-db-helper';
+import { storedApprovalToken } from '@cleocode/core/store/schema/schema-utils.js';
 import { createSession, setSessionOwnerAuthToken } from '@cleocode/core/store/session-store';
 import {
   createApprovalGate,
@@ -85,7 +86,7 @@ function seedPendingGate(
   const run = createPlaybookRun(db, {
     playbookName: opts.runId ?? 'test-playbook',
     playbookHash: 'deadbeef',
-    initialBindings: {},
+    initialBindings: { foo: 'bar' },
   });
   const approval = createApprovalGate(db, {
     runId: run.runId,
@@ -133,6 +134,7 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
     applyMigration(db, playbookTwinSql());
 
     __playbookRuntimeOverrides.db = db;
+    __playbookRuntimeOverrides.approvalSecret = 'unit-test-secret';
     handler = new OrchestrateHandler();
     gateway = createGatewayHandler({
       handlers: new Map([
@@ -144,6 +146,7 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
   afterEach(async () => {
     db.close();
     delete __playbookRuntimeOverrides.db;
+    delete __playbookRuntimeOverrides.approvalSecret;
     Object.defineProperty(process.stdin, 'isTTY', { value: tty.stdin, configurable: true });
     Object.defineProperty(process.stderr, 'isTTY', { value: tty.stderr, configurable: true });
     await env.cleanup();
@@ -196,6 +199,26 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
     expect(JSON.stringify((await handler.query('pending', {}, 'cli')).data)).not.toContain(token);
   });
 
+  it('orchestrate.pending — shows a gate of another computer without a token (T16404)', async () => {
+    seedPendingGate(db);
+    __playbookRuntimeOverrides.approvalSecret = 'another-computer';
+    const { approvals } = (await handler.query('pending', {}, 'cli')).data as {
+      approvals: Array<Record<string, unknown>>;
+    };
+    expect(approvals).toEqual([expect.objectContaining({ status: 'pending' })]);
+    expect(approvals[0]).not.toHaveProperty('token');
+  });
+
+  it('orchestrate.approve — confirms an approval that arrived by sync (T16404)', async () => {
+    const { token } = seedPendingGate(db);
+    db.exec("UPDATE tasks_playbook_approvals SET status = 'approved', approver = 'other'");
+    const first = await handler.mutate('approve', { resumeToken: token, approver: 'owner' }, 'cli');
+    expect(first).toMatchObject({ success: true, data: { status: 'approved', approver: 'owner' } });
+    expect(first.data).not.toHaveProperty('idempotent');
+    const again = await handler.mutate('approve', { resumeToken: token }, 'cli');
+    expect(again).toMatchObject({ success: true, data: { idempotent: true } });
+  });
+
   it.each([
     'approve',
     'reject',
@@ -214,7 +237,7 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
       meta: { source: 'http' },
     });
     expect(getPendingApprovals(db)).toEqual([
-      expect.objectContaining({ token, status: 'pending' }),
+      expect.objectContaining({ token: storedApprovalToken(token), status: 'pending' }),
     ]);
   });
 
@@ -274,7 +297,7 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
       },
     });
     expect(getPendingApprovals(db)).toEqual([
-      expect.objectContaining({ token, status: 'pending' }),
+      expect.objectContaining({ token: storedApprovalToken(token), status: 'pending' }),
     ]);
   });
 
@@ -314,7 +337,10 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
   it('the owner can reject a legacy pending gate, but cannot approve it', async () => {
     const { token } = seedPendingGate(db);
     const legacy = 'a'.repeat(32);
-    db.prepare('UPDATE tasks_playbook_approvals SET token = ? WHERE token = ?').run(legacy, token);
+    db.prepare('UPDATE tasks_playbook_approvals SET token = ? WHERE token = ?').run(
+      storedApprovalToken(legacy),
+      storedApprovalToken(token),
+    );
     expect(
       await handler.mutate('approve', { resumeToken: legacy, reason: 'reviewed' }, 'cli'),
     ).toMatchObject({
@@ -327,7 +353,7 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
     expect(getPendingApprovals(db)).toHaveLength(1);
     expect(
       await handler.mutate('reject', { resumeToken: legacy, reason: 'clear legacy gate' }, 'cli'),
-    ).toMatchObject({ success: true, data: { status: 'rejected', token: legacy } });
+    ).toMatchObject({ success: true, data: { status: 'rejected' } });
     expect(getPendingApprovals(db)).toEqual([]);
   });
 
@@ -348,8 +374,10 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
         { resumeToken: traceToken, reason: 'clear resume trace' },
         'cli',
       ),
-    ).toMatchObject({ success: true, data: { token: traceToken, status: 'rejected' } });
-    expect(getPendingApprovals(db)).toEqual([expect.objectContaining({ token })]);
+    ).toMatchObject({ success: true, data: { status: 'rejected' } });
+    expect(getPendingApprovals(db)).toEqual([
+      expect.objectContaining({ token: storedApprovalToken(token) }),
+    ]);
   });
 
   // -------------------------------------------------------------------------
@@ -369,15 +397,23 @@ describe('T935 OrchestrateHandler — HITL approval gate operations', () => {
       'cli',
     );
     expect(result.success).toBe(true);
-    const data = result.data as { status: string; approver?: string; reason?: string };
+    const data = result.data as {
+      approvalId: string;
+      status: string;
+      approver?: string;
+      reason?: string;
+    };
+    const { approvalId } = data;
     expect(data.status).toBe('approved');
     expect(data.approver).toBe('owner');
     expect(data.reason).toBe('ship it');
 
     // Audit trail: the row in playbook_approvals is now approved.
     const row = db
-      .prepare('SELECT status, approver, reason FROM tasks_playbook_approvals WHERE token = ?')
-      .get(token) as { status: string; approver: string; reason: string } | undefined;
+      .prepare(
+        'SELECT status, approver, reason FROM tasks_playbook_approvals WHERE approval_id = ?',
+      )
+      .get(approvalId) as { status: string; approver: string; reason: string } | undefined;
     expect(row?.status).toBe('approved');
     expect(row?.approver).toBe('owner');
     expect(row?.reason).toBe('ship it');

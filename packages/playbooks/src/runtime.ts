@@ -57,15 +57,24 @@ import type {
 // T1944 (M4): `defaultVariableResolver` is the canonical T1238 mustache engine,
 // re-used here (DRY) to resolve `PlaybookAgenticNode.inputs` `{{path}}`
 // templates at the dispatch boundary rather than re-implementing substitution.
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { defaultResolver as defaultVariableResolver } from '@cleocode/core/agents/variable-substitution';
 import {
   getEnsuresSchema,
   listEnsuresSchemaNames,
 } from '@cleocode/core/dispatch/contracts/ensures-schema';
-import { assertCurrentApprovalToken, createApprovalGate } from './approval.js';
+import { CleoError } from '@cleocode/core/errors';
+import {
+  assertCurrentApprovalToken,
+  createApprovalGate,
+  E_APPROVAL_NOT_LOCAL,
+  isApprovedHere,
+  revealApprovalToken,
+} from './approval.js';
 import {
   consumePlaybookApproval,
   createPlaybookRun,
+  getPlaybookApproval,
   getPlaybookApprovalByToken,
   getPlaybookRun,
   updatePlaybookRun,
@@ -258,7 +267,9 @@ export interface ResumePlaybookOptions {
   db: DatabaseSync;
   playbook: PlaybookDefinition;
   /** The token previously returned in {@link ExecutePlaybookResult.approvalToken}. */
-  approvalToken: string;
+  approvalToken?: string;
+  /** The gate itself, for a caller that found it in the store, which holds no token (T16404). */
+  approvalId?: string;
   dispatcher: AgentDispatcher;
   deterministicRunner?: DeterministicRunner;
   approvalSecret?: string;
@@ -1345,21 +1356,26 @@ export async function executePlaybook(
  * Resume a paused playbook run using a HITL approval token. The runtime
  * validates that a current-version token maps to an `approved`
  * {@link PlaybookApproval} row for the paused node, consumes that approval
- * atomically, and continues from its single successor. Legacy decisions
+ * atomically, and continues from its single successor. An approval given on
+ * another computer is refused (`E_APPROVAL_NOT_LOCAL`). Legacy decisions
  * require a fresh run; resume audit traces never authorize execution.
  *
  * @throws Error stamped with {@link E_PLAYBOOK_RESUME_BLOCKED} if the token
  *   is unknown, the gate is still `pending`, the gate was `rejected`, the
- *   run is not `paused`, or the approval node has no successor.
+ *   run is not `paused` or its bindings changed since the approval, or the
+ *   approval node has no successor.
  * @throws A typed refusal with `E_APPROVAL_ALREADY_CONSUMED` for a replay.
  */
 export async function resumePlaybook(
   options: ResumePlaybookOptions,
 ): Promise<ExecutePlaybookResult> {
-  const approval = getPlaybookApprovalByToken(options.db, options.approvalToken);
+  const approval =
+    options.approvalId === undefined
+      ? getPlaybookApprovalByToken(options.db, options.approvalToken ?? '')
+      : getPlaybookApproval(options.db, options.approvalId);
   if (approval === null) {
     throw new Error(
-      `${E_PLAYBOOK_RESUME_BLOCKED}: no approval gate for token ${options.approvalToken}`,
+      `${E_PLAYBOOK_RESUME_BLOCKED}: no approval gate for ${options.approvalId ?? `token ${options.approvalToken}`}`,
     );
   }
   assertCurrentApprovalToken(approval.token);
@@ -1385,10 +1401,28 @@ export async function resumePlaybook(
   }
 
   // approval.status === 'approved' past this point.
+  if (!isApprovedHere(approval, options.approvalSecret)) {
+    // @sync-invariant none:local-only a synced approval stays readable; only this computer's own approval runs steps here
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Gate ${approval.approvalId} was not approved on this computer.`,
+      {
+        codeName: E_APPROVAL_NOT_LOCAL,
+        fix: 'An approval from another computer, or from before this version, does not continue a run. The owner can confirm it here: cleo orchestrate approve <resumeToken>, with the token cleo playbook run printed.',
+      },
+    );
+  }
   const run = getPlaybookRun(options.db, approval.runId);
   if (run === null) {
     throw new Error(
       `${E_PLAYBOOK_RESUME_BLOCKED}: run ${approval.runId} no longer exists (deleted?)`,
+    );
+  }
+  // The token covers the run's bindings: a change that arrived by sync since is not approved.
+  if (revealApprovalToken(options.db, approval, options.approvalSecret) === null) {
+    // @sync-invariant none:local-only the synced run stays readable; only what was approved runs here
+    throw new Error(
+      `${E_PLAYBOOK_RESUME_BLOCKED}: run ${approval.runId} changed after gate ${approval.approvalId} was approved — start a new run`,
     );
   }
 
@@ -1420,7 +1454,7 @@ export async function resumePlaybook(
   };
 
   const successor = resolveNextNodeId(approvalNode.id, edgeIndex, context);
-  consumePlaybookApproval(options.db, approval.token);
+  consumePlaybookApproval(options.db, approval.approvalId);
   if (successor === null) {
     // Approval at the tail of the graph completes the run immediately.
     const completedAt = now().toISOString();

@@ -13,6 +13,7 @@
  * @saga T11242
  */
 
+import { createHash } from 'node:crypto';
 import { customType, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 import { COLUMN_TRANSFORMS } from './column-transforms.js';
 
@@ -94,3 +95,30 @@ export const redactedText = (table: string, name: string) => {
     toDriver: transform,
   })(name);
 };
+
+/** A token already in its stored form, or the placeholder an unencrypted bundle leaves. */
+const STORED_APPROVAL_TOKEN =
+  /^(?:(?:resume:)?(?:v2|legacy)-sha256:[0-9a-f]{64}(?::.*)?|redacted:\d+)$/;
+
+/**
+ * What `tasks_playbook_approvals.token` holds for a playbook approval token
+ * (T16404): its hash, never the token. A stored value is returned unchanged, so
+ * a lookup must refuse one before it compares.
+ *
+ * A receipt (`resume:<token>`) keeps its prefix, and the suffix an older
+ * receipt has, so the one-use check still finds it.
+ *
+ * @param token - A token, a receipt or a stored value.
+ * @returns `v2-sha256:<hash>` for a current token, `legacy-sha256:<hash>` for any other.
+ * @task T16404
+ */
+export function storedApprovalToken(token: string): string {
+  if (STORED_APPROVAL_TOKEN.test(token)) return token;
+  const receipt = token.startsWith('resume:') ? 'resume:' : '';
+  const gate = token.slice(receipt.length);
+  const [, current, suffix = ''] = /^(v2:[0-9a-f]{32})((?::.*)?)$/.exec(gate) ?? [];
+  const hash = createHash('sha256')
+    .update(current ?? gate)
+    .digest('hex');
+  return `${receipt}${current === undefined ? 'legacy' : 'v2'}-sha256:${hash}${suffix}`;
+}

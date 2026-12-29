@@ -204,7 +204,7 @@ before the store consolidated into `cleo.db`.
 | `approval_id` | text PK | UUID |
 | `run_id` | text | the run (no foreign-key constraint) |
 | `node_id` | text | approval node id in the playbook |
-| `token` | text UNIQUE | HMAC resume token |
+| `token` | text UNIQUE | hash of the resume token, then a mark once approved on this computer |
 | `requested_at` | text | ISO-8601 |
 | `approved_at` | text | ISO-8601 on approve/reject |
 | `approver` | text | who acted |
@@ -225,8 +225,9 @@ The secret comes from `getPlaybookSecret(env)`:
    `machine-key` in CLEO home. The credential machinery creates that key once,
    exclusively, with permission and length checks. There is no public fallback.
 
-`approveGate` / `rejectGate` look the gate up by its exact stored token and only
-move a `pending` gate: an unknown token fails with `E_APPROVAL_NOT_FOUND`, an
+The table holds only the token's SHA-256 hash, because the row syncs. The hash is
+not accepted as a token. `approveGate` / `rejectGate` look the gate up by the hash
+of the token given and only move a `pending` gate: an unknown token fails with `E_APPROVAL_NOT_FOUND`, an
 already-decided gate with `E_APPROVAL_ALREADY_DECIDED`.
 
 Legacy tokens are refused for approval and resume, including gates approved
@@ -234,12 +235,18 @@ before the upgrade, with `E_APPROVAL_TOKEN_LEGACY`: request a fresh gate with
 `cleo playbook run <name>`. Existing legacy rows remain intact; restarting a
 playbook executes its earlier steps again, so the owner must review those steps
 before restarting it. The owner can reject a pending legacy gate with
-`cleo orchestrate reject <resumeToken> --reason "clear legacy gate"` to remove it
+`cleo orchestrate reject <approvalId> --reason "clear legacy gate"` to remove it
 from pending approvals. A `resume:...` row is an audit trace, never an approval
 token. The owner can clear an old pending trace with
-`cleo orchestrate reject <resumeToken> --reason "clear resume trace"`;
+`cleo orchestrate reject <approvalId> --reason "clear resume trace"`;
 approval or resume of a trace refuses with `E_APPROVAL_RESUME_TRACE`. New traces
 are recorded as already approved and never appear in pending approvals.
+
+Only the computer that asked for a gate can approve it and continue the run
+(`E_APPROVAL_NOT_LOCAL`). An approval that arrives by sync is shown but continues
+nothing; the owner confirms it with `cleo orchestrate approve <resumeToken>` on
+the computer that runs the playbook. The same step confirms a gate approved
+before this rule.
 
 An approval authorizes one resume. The runtime verifies the paused node and
 commits a consumption receipt under SQLite's writer lock before executing any
@@ -256,7 +263,7 @@ inherit the serving process's owner authority. Setting an approver label or
 `CLEO_OWNER_OVERRIDE` does not grant authority. `cleo orchestrate pending` and
 `cleo playbook run|resume` disclose tokens only to that owner; other callers see
 pending metadata and paused run results without tokens. The installation key is
-read only when execution reaches an approval node. The SDK's synchronous database
+read only when execution reaches an approval node, or to show or decide a gate. The SDK's synchronous database
 primitives are trusted in-process APIs; dispatch enforces caller authority.
 An omitted or unknown caller source never grants owner authority.
 
@@ -267,6 +274,7 @@ An omitted or unknown caller source never grants owner authority.
 | `E_APPROVAL_NOT_FOUND` | No approval row matches the token |
 | `E_APPROVAL_ALREADY_DECIDED` | The approval is already `approved` or `rejected` |
 | `E_APPROVAL_ALREADY_CONSUMED` | The approval has already authorized a resume or is no longer the paused gate |
+| `E_APPROVAL_NOT_LOCAL` | The gate was asked, or approved, on another computer |
 | `E_APPROVAL_TOKEN_LEGACY` | Re-request the gate using a fresh playbook run |
 | `E_APPROVAL_RESUME_TRACE` | Audit traces cannot approve or resume; the owner can reject an old pending trace |
 | `E_OVERRIDE_NOT_OWNER` | The caller has no owner-marked session or own terminal |

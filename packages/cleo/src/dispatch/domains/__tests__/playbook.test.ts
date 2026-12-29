@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { PlaybookRunResult } from '@cleocode/contracts/operations/playbook';
 import { actAsOwner } from '@cleocode/core/security/__tests__/owner-session';
 import { createTestDb, type TestDbEnv } from '@cleocode/core/store/__tests__/test-db-helper';
+import { storedApprovalToken } from '@cleocode/core/store/schema/schema-utils.js';
 import { createSession } from '@cleocode/core/store/session-store';
 import type { AgentDispatcher, AgentDispatchInput, AgentDispatchResult } from '@cleocode/playbooks';
 import {
@@ -24,6 +25,7 @@ import {
   createApprovalGate,
   createPlaybookApproval,
   listPlaybookApprovals,
+  revealApprovalToken,
 } from '@cleocode/playbooks';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { routeUnary } from '@cleocode/runtime/gateway/http';
@@ -170,6 +172,7 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
     vi.stubEnv('CLEO_DIR', env.cleoDir);
     vi.stubEnv('CLEO_ROOT', env.tempDir);
     vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    vi.stubEnv('CLEO_PLAYBOOK_SECRET', 'unit-test-secret');
     restoreOwner = await actAsOwner(env.tempDir);
     db = new DatabaseSync(':memory:');
     db.exec('PRAGMA foreign_keys=ON');
@@ -280,8 +283,8 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
     // Legacy gates stored the same HMAC without a version prefix.
     const legacyToken = token.slice(3);
     db.prepare('UPDATE tasks_playbook_approvals SET token = ? WHERE token = ?').run(
-      legacyToken,
-      token,
+      storedApprovalToken(legacyToken),
+      storedApprovalToken(token),
     );
     expect(() => approveGate(db, legacyToken, 'test-approver')).toThrowError(
       expect.objectContaining({
@@ -290,7 +293,7 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
       }),
     );
     expect(listPlaybookApprovals(db, data.runId as string)).toEqual([
-      expect.objectContaining({ token: legacyToken, status: 'pending' }),
+      expect.objectContaining({ token: storedApprovalToken(legacyToken), status: 'pending' }),
     ]);
   });
 
@@ -315,7 +318,7 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
     expect(approvals).toEqual([
       expect.objectContaining({
         status: 'pending',
-        token: expect.stringMatching(/^v2:[0-9a-f]{32}$/),
+        token: expect.stringMatching(/^v2-sha256:[0-9a-f]{64}$/),
       }),
     ]);
   });
@@ -440,14 +443,28 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
     expect(resumeData.terminalStatus).toBe('completed');
   });
 
+  it('playbook.resume refuses an approval another computer gave (T16404)', async () => {
+    const first = await handler.mutate('run', { name: 'approval-smoke' }, 'cli');
+    const { runId } = first.data as PlaybookRunResult;
+    db.exec("UPDATE tasks_playbook_approvals SET status = 'approved', approver = 'other'");
+    expect(await handler.mutate('resume', { runId }, 'cli')).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_APPROVAL_NOT_LOCAL',
+        fix: expect.stringContaining('cleo orchestrate approve'),
+      },
+    });
+    expect(await handler.query('status', { runId })).toMatchObject({ data: { status: 'paused' } });
+  });
+
   it('playbook.resume refuses a gate approved under the legacy token rule and preserves the run', async () => {
     const first = await handler.mutate('run', { name: 'approval-smoke' }, 'cli');
     const { runId, approvalToken } = first.data as PlaybookRunResult;
     if (approvalToken === undefined) throw new Error('expected approval token');
     db.prepare('UPDATE tasks_playbook_approvals SET token = ?, status = ? WHERE token = ?').run(
-      'a'.repeat(32),
+      storedApprovalToken('a'.repeat(32)),
       'approved',
-      approvalToken,
+      storedApprovalToken(approvalToken),
     );
     expect(await handler.mutate('resume', { runId }, 'cli')).toMatchObject({
       success: false,
@@ -498,7 +515,7 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
     expect(body.data).not.toHaveProperty('approvalToken');
     const second = listPlaybookApprovals(db, runId).find((row) => row.nodeId === 'second');
     if (second === undefined) throw new Error('expected second approval gate');
-    approveGate(db, second.token, 'owner');
+    approveGate(db, revealApprovalToken(db, second) ?? '', 'owner');
     expect(await handler.mutate('resume', { runId }, 'cli')).toMatchObject({
       success: true,
       data: { terminalStatus: 'completed' },
@@ -514,8 +531,8 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
     const { runId, approvalToken } = first.data as PlaybookRunResult;
     if (approvalToken === undefined) throw new Error('expected approval token');
     db.prepare('UPDATE tasks_playbook_approvals SET token = ? WHERE token = ?').run(
-      'b'.repeat(32),
-      approvalToken,
+      storedApprovalToken('b'.repeat(32)),
+      storedApprovalToken(approvalToken),
     );
     const result = await handler.mutate('resume', { runId }, 'cli');
     expect(result).toMatchObject({

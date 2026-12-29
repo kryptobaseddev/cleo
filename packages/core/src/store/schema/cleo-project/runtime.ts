@@ -287,7 +287,7 @@ export const tasksPlaybookApprovals = sqliteTable(
     runId: text('run_id').notNull(),
     /** Node id awaiting approval. */
     nodeId: text('node_id').notNull(),
-    /** HMAC resume token (unique). */
+    /** Hash of the HMAC resume token (unique), never the token (T16404). */
     token: text('token').notNull().unique(),
     /** ISO-8601 UTC request instant (canonical TEXT, §4). */
     requestedAt: text('requested_at').notNull().default(sql`(datetime('now'))`),

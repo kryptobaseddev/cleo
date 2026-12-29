@@ -24,6 +24,7 @@ import { bindConduitDomain } from '../conduit-sqlite.js';
 import { _resetDualScopeDbCache, openDualScopeDb } from '../dual-scope-db.js';
 import { getBrainDb } from '../memory-sqlite.js';
 import { getNexusDb } from '../nexus-sqlite.js';
+import { storedApprovalToken } from '../schema/schema-utils.js';
 import { openSkillsDb } from '../skills-db.js';
 import { getDb } from '../sqlite.js';
 import { SYNC_CATALOG, syncCatalogTable } from '../sync/merge/sync-catalog.js';
@@ -98,6 +99,39 @@ describe('sync catalog', () => {
       expect(derive).toThrow(/project\.t16180_new: it has no class/);
     } finally {
       stores.project.exec('ROLLBACK TO t16180; RELEASE t16180');
+    }
+  });
+
+  /** A secret column whose row travels: what the store keeps instead of the secret (T16404). */
+  const STORED_AS_HASH: Readonly<Record<string, (secret: string) => string>> = {
+    'tasks_playbook_approvals.token': storedApprovalToken,
+  };
+
+  it.skipIf(UPDATE)('sends no secret column of a row, or only its hash (T16404)', () => {
+    const travels = Object.values(SYNC_CATALOG).flatMap((tables) =>
+      Object.entries(tables).flatMap(([table, t]) =>
+        t.sync === 'rows'
+          ? Object.entries(t.columns)
+              .filter(([, c]) => c.class === 'portable-secret' && c.onWire !== false)
+              .map(([column]) => `${table}.${column}`)
+          : [],
+      ),
+    );
+    expect(
+      travels.sort(),
+      'a secret column travels with its row: keep it off the wire, or store its hash',
+    ).toEqual(Object.keys(STORED_AS_HASH).sort());
+    for (const secret of [
+      `v2:${'0a'.repeat(16)}`,
+      'b'.repeat(32),
+      `resume:v2:${'c'.repeat(32)}:1`,
+    ]) {
+      for (const [column, stored] of Object.entries(STORED_AS_HASH)) {
+        const value = stored(secret);
+        expect(value, column).not.toContain(/[0-9a-f]{32}/.exec(secret)?.[0]);
+        expect(value, column).toMatch(/sha256:[0-9a-f]{64}/);
+        expect(stored(value), column).toBe(value);
+      }
     }
   });
 
