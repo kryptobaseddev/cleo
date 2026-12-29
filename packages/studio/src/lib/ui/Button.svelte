@@ -51,6 +51,8 @@
     /** Target / rel for anchor rendering. */
     target?: string;
     rel?: string;
+    /** Supplementary action guidance, including why an action is disabled. */
+    title?: string;
     /** ARIA label override for icon-heavy buttons. */
     'aria-label'?: string;
     /** Default slot — button label or icon+label composition. */
@@ -73,6 +75,7 @@
     onclick,
     target,
     rel,
+    title,
     'aria-label': ariaLabel,
     children,
     iconLeft,
@@ -93,6 +96,7 @@
     {rel}
     aria-disabled={disabled ? 'true' : undefined}
     aria-busy={loading ? 'true' : undefined}
+    {title}
     aria-label={ariaLabel}
     onclick={disabled ? undefined : onclick}
     tabindex={disabled ? -1 : undefined}
@@ -116,6 +120,7 @@
     {type}
     {disabled}
     aria-busy={loading ? 'true' : undefined}
+    {title}
     aria-label={ariaLabel}
     {onclick}
   >

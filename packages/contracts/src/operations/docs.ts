@@ -94,6 +94,16 @@ export const DOCS_TYPE_VALUES: ReadonlyArray<BuiltinDocKind> =
  */
 export type DocsType = BuiltinDocKind;
 
+/** Stable identity of a document revision when its history is available. */
+export interface DocsRevisionIdentity {
+  /** Immutable document UID shared across renames. Distinct documents can have equal bytes. */
+  readonly docUid?: string;
+  /** Immutable revision UID, distinct even when a later save restores identical bytes. */
+  readonly versionUid?: string;
+  /** Recorded predecessor UID, null at the root. Omitted for unversioned content. */
+  readonly parentVersionUid?: string | null;
+}
+
 /**
  * Flattened wire-format attachment row returned by docs query operations.
  *
@@ -109,7 +119,7 @@ export type DocsType = BuiltinDocKind;
  * @see {@link import('../attachment.js').AttachmentMetadata} — the full domain
  *   registry row stored in the `attachments` table of the project `cleo.db`.
  */
-export interface DocsAttachmentRow {
+export interface DocsAttachmentRow extends DocsRevisionIdentity {
   /** Attachment identifier (UUID-like string). */
   id: string;
   /**
@@ -915,6 +925,8 @@ export interface DocsUpdateParams {
    * @task T13674
    */
   baseVersionUid?: string;
+  /** Only replace a document if the current version UID or SHA-256 matches. A stale edit returns E_DOC_CHANGED with the current head and digest. With baseVersionUid both must match. */
+  ifMatch?: string;
   /** Optional one-line summary describing the change (recorded in the audit log). */
   message?: string;
   /**

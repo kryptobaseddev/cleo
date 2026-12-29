@@ -11,7 +11,9 @@
  * @task T14329
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -24,6 +26,7 @@ import { getDocsWikilinks, rebuildDocsWikilinks } from '@cleocode/core/docs/wiki
 import { backfillAdrIndex } from '@cleocode/core/migration/manual/T10165-backfill-adr-index';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
+import { MAX_DOC_TEXT_BYTES, MAX_DOC_UPLOAD_BYTES } from '@cleocode/core/store/blob-keep';
 import { resolveConduitDocUid } from '@cleocode/core/store/conduit-doc-history';
 import { yieldedDocSlug } from '@cleocode/core/store/row-identity';
 import { closeAllDatabases, getNativeDb } from '@cleocode/core/store/sqlite';
@@ -114,6 +117,69 @@ describe('docs.add records a head version for every doc it adds (T14329)', () =>
       expect(result.headVersionUid, slug).toBeDefined();
       expect(await fetchedHead(slug), slug).toBe(result.headVersionUid);
     }
+  });
+
+  it('rejects an oversized file before reserving its slug or allocating the declared size', async () => {
+    const file = join(tempDir, 'large.bin');
+    const slug = 'oversize-probe';
+    await writeFile(file, '');
+    await truncate(file, MAX_DOC_UPLOAD_BYTES + 1);
+    const response = await new DocsHandler().mutate('add', {
+      ownerId: 'T14329',
+      slug,
+      type: 'note',
+      file,
+    });
+    expect(response.error?.code).toBe('E_DOC_TOO_LARGE');
+    expect(response.error?.message).toContain(String(MAX_DOC_UPLOAD_BYTES));
+    expect(response.error?.fix).toBeTruthy();
+    expect((await add({ slug, content: '# Smaller' })).headVersionUid).toBeTruthy();
+  });
+
+  it('round-trips a typed 110 MB binary under a misleading text extension', {
+    timeout: 120_000,
+  }, async () => {
+    const file = join(tempDir, 'archive.md');
+    const slug = 'binary-archive';
+    const prefix = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0xff, 0x00]);
+    const size = 110_880_491;
+    await writeFile(file, prefix);
+    await truncate(file, size);
+    const digest = async (path: string) => {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(path)) hash.update(chunk);
+      return hash.digest('hex');
+    };
+    const expected = await digest(file);
+    const stored = await add({ file, slug, type: 'note' });
+    expect(stored.headVersionUid).toBeTruthy();
+    expect(stored.sha256).toBe(expected);
+    const result = await new DocsHandler().query('fetch', { attachmentRef: slug });
+    expect(result.success).toBe(true);
+    const fetched = result.data as DocsFetchResult;
+    expect(fetched.metadata.headVersionUid).toBe(stored.headVersionUid);
+    expect(fetched.inlined).toBe(false);
+    expect(fetched.sizeBytes).toBe(size);
+    if (!fetched.path) throw new Error('no stored bytes');
+    expect(await digest(fetched.path)).toBe(expected);
+  });
+
+  it('gives an HTML page with a large embedded image a whole-file head and detects an exact duplicate', async () => {
+    const file = join(tempDir, 'page.html');
+    const slug = 'sample-gallery';
+    const text = '<img src="data:image/png;base64,' + 'YWJj'.repeat(MAX_DOC_TEXT_BYTES / 4) + '">';
+    await writeFile(file, text);
+    const stored = await add({ slug, file, type: 'note' });
+    expect(stored.sha256).toBe(createHash('sha256').update(text).digest('hex'));
+    expect(stored.headVersionUid).toBeTruthy();
+    expect(await fetchedHead(slug)).toBe(stored.headVersionUid);
+    const duplicate = await new DocsHandler().mutate('add', {
+      ownerId: 'T14329',
+      slug: 'another-gallery',
+      type: 'note',
+      file,
+    });
+    expect(duplicate.error?.code).toBe('E_DOC_DUPLICATE');
   });
 
   it('a slug-less attachment carries no head (it is not addressable as a doc)', async () => {

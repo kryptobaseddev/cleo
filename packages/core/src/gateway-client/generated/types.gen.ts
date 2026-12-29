@@ -15765,6 +15765,10 @@ export type MutateDocsUpdateData = {
          */
         baseVersionUid?: string;
         /**
+         * Only replace a document if the current version UID or SHA-256 matches. A stale edit returns E_DOC_CHANGED with the current head and digest.
+         */
+        ifMatch?: string;
+        /**
          * One-line summary describing the change (recorded in the audit log)
          */
         message?: string;

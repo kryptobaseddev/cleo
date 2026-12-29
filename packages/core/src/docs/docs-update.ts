@@ -37,7 +37,15 @@ import { and, eq } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { fileBytesMatchSha256, readVerifiedBlobBytes, utf8TextOf } from '../store/blob-keep.js';
+import {
+  encodeDocUpload,
+  fileBytesMatchSha256,
+  MAX_DOC_TEXT_BYTES,
+  MAX_DOC_UPLOAD_BYTES,
+  readDocUpload,
+  readVerifiedBlobBytes,
+  utf8TextOf,
+} from '../store/blob-keep.js';
 import {
   conduitAttachments,
   conduitAttachmentVersions,
@@ -54,7 +62,11 @@ import {
   linksJsonOrNull,
 } from './derive-links.js';
 import { textAttachmentMime } from './docs-fts.js';
-import type { DocUpdatePreview, ProjectDocUpdateInput } from './section-write-path.js';
+import type {
+  DocUpdatePreview,
+  ProjectDocUpdateInput,
+  ProjectDocUpdateResult,
+} from './section-write-path.js';
 import {
   preserveIncomingSupersessionOnReuse,
   rehomeSupersessionEdges,
@@ -99,10 +111,16 @@ export const DOCS_UPDATE_LIFECYCLE_STATUS_LIST = ALLOWED_STATUSES.join('|');
  */
 export type DocsUpdateError = (
   | { code: 'E_NOT_FOUND'; message: string }
+  | {
+      code: 'E_DOC_CHANGED';
+      message: string;
+      details: { headVersionUid: string | null; sha256: string | null };
+    }
   | { code: 'E_INVALID_INPUT'; message: string }
   | { code: 'E_DOC_SCHEMA_MISMATCH'; message: string; details?: Record<string, unknown> }
   | { code: 'E_INVALID_STATUS'; message: string }
   | { code: 'E_FILE_ERROR'; message: string }
+  | { code: 'E_DOC_TOO_LARGE'; message: string; details: { sizeBytes: number; limitBytes: number } }
   | {
       /**
        * A declared `baseVersionUid` does not resolve to this doc's conduit
@@ -453,6 +471,7 @@ function strictRerunFlags(params: DocsUpdateParams): string {
   if (params.baseVersionUid !== undefined) {
     flags.push('--base-version-uid', shellQuote(params.baseVersionUid));
   }
+  if (params.ifMatch !== undefined) flags.push('--if-match', shellQuote(params.ifMatch));
   if (params.status !== undefined) flags.push('--status', shellQuote(String(params.status)));
   if (params.supersededBy !== undefined) {
     flags.push('--superseded-by', shellQuote(params.supersededBy));
@@ -464,6 +483,9 @@ function strictRerunFlags(params: DocsUpdateParams): string {
   if (params.dryRun === true) flags.push('--dry-run');
   return flags.map((f) => ` ${f}`).join('');
 }
+
+/** Roll the transaction back before reporting the fresh head to a conditional writer. */
+class DocChanged extends Error {}
 
 /**
  * Update the attachment identified by `slug` to carry new bytes.
@@ -543,13 +565,12 @@ export async function updateDocBySlug(
   // UTF-8 content as-is. The dispatch handler resolves relative paths to
   // absolute before invoking this function (worktree-routing discipline).
   // A status-only update reads nothing: the bytes stay as stored.
-  let buf: Buffer | null = null;
+  let buf: Buffer | number | null = null;
   if (statusOnly) {
     // lifecycle-only: resolved against the stored row below
   } else if (hasFile) {
-    const { readFile } = await import('node:fs/promises');
     try {
-      buf = await readFile(params.file as string);
+      buf = await readDocUpload(params.file as string);
     } catch (cause) {
       return {
         ok: false,
@@ -561,20 +582,36 @@ export async function updateDocBySlug(
       };
     }
   } else {
-    buf = Buffer.from(params.content as string, 'utf-8');
+    buf = encodeDocUpload(params.content as string);
+  }
+  if (typeof buf === 'number') {
+    return {
+      ok: false,
+      error: {
+        // @sync-invariant none:input-shape reject oversize replacements before opening the writer
+        code: 'E_DOC_TOO_LARGE',
+        message: `Document is ${buf} bytes. The local upload limit is ${MAX_DOC_UPLOAD_BYTES} bytes.`,
+        details: { sizeBytes: buf, limitBytes: MAX_DOC_UPLOAD_BYTES },
+        fix: 'Split the input into smaller documents and link them from an index.',
+      },
+    };
   }
   // The text the base and the section projection work on: inline content, or
   // a file whose bytes are UTF-8 text (T13688 — `--file` must honour the base
   // exactly as `--content` does, never silently drop it).
-  const text = hasContent ? (params.content as string) : buf !== null ? utf8TextOf(buf) : null;
-  if (hasFile && text === null && params.baseVersionUid !== undefined) {
+  const tooLarge = buf !== null && buf.length > MAX_DOC_TEXT_BYTES;
+  const text =
+    buf === null || tooLarge ? null : hasContent ? (params.content as string) : utf8TextOf(buf);
+  if (buf !== null && text === null && params.baseVersionUid !== undefined) {
     return {
       ok: false,
       error: {
         // @sync-invariant none:input-shape a base cannot anchor a section merge of non-text bytes; refused before any write
         code: 'E_DOC_BASE_UNSUPPORTED',
-        message: `--base-version-uid needs a UTF-8 text body; '${params.file}' is not text — omit the base to replace the bytes whole`,
-        fix: `cleo docs update ${shellQuote(requestedSlug)} --file ${shellQuote(params.file as string)}`,
+        message: tooLarge
+          ? `Document is too large to merge with --base-version-uid (limit ${MAX_DOC_TEXT_BYTES} bytes). Omit the base to replace the bytes whole.`
+          : `--base-version-uid needs a UTF-8 text body; '${params.file}' is not text — omit the base to replace the bytes whole`,
+        fix: `cleo docs update ${shellQuote(requestedSlug)} ${hasFile ? '--file ' + shellQuote(params.file as string) : '--content -'}`,
       },
     };
   }
@@ -630,9 +667,63 @@ export async function updateDocBySlug(
     };
   }
   const slug = ref.slug;
+  const guarded = params.ifMatch !== undefined;
+  const stale = async (): Promise<UpdateDocBySlugResult> => {
+    const current = await resolveDocRef(db, requestedSlug, { quiet: true });
+    return {
+      ok: false,
+      error: {
+        // @sync-invariant none:input-shape a stale conditional edit cannot advance the document
+        code: 'E_DOC_CHANGED',
+        message:
+          'Document changed. Your draft was not applied. Fetch the current revision before retrying.',
+        details: {
+          headVersionUid: current?.headVersionUid ?? null,
+          sha256: current?.sha256 ?? null,
+        },
+        fix: `cleo docs fetch ${shellQuote(requestedSlug)}`,
+      },
+    };
+  };
+  if (guarded && statusOnly) {
+    return {
+      ok: false,
+      error: {
+        // @sync-invariant none:input-shape a conditional content write requires a body
+        code: 'E_INVALID_INPUT',
+        message: '--if-match requires a file or content.',
+        fix: `cleo docs fetch ${shellQuote(requestedSlug)}`,
+      },
+    };
+  }
+  if (
+    guarded &&
+    (typeof params.ifMatch !== 'string' ||
+      (params.ifMatch !== ref.headVersionUid && params.ifMatch !== ref.sha256) ||
+      (params.baseVersionUid !== undefined && params.baseVersionUid !== ref.headVersionUid))
+  )
+    return stale();
   // The row the update re-homes: the live slug's row. Its content is the head's
   // (T13842) unless sync moved the head, when the metadata still lives there.
   const oldRow = ref.ownRow;
+
+  // Compare on the same writer handle under BEGIN IMMEDIATE, including legacy rows without a UID.
+  const requireCurrent = async () => {
+    const current = await resolveDocRef(db, requestedSlug, { quiet: true });
+    if (
+      !current ||
+      current.slug !== slug ||
+      current.docUid !== ref.docUid ||
+      current.headVersionUid !== ref.headVersionUid ||
+      current.sha256 !== ref.sha256 ||
+      current.ownRow.id !== oldRow.id ||
+      current.ownRow.docVersion !== oldRow.docVersion ||
+      current.meta.lifecycleStatus !== ref.meta.lifecycleStatus
+    ) {
+      // @sync-invariant none:input-shape changed after the caller read or while staging the draft
+      throw new DocChanged();
+    }
+  };
 
   // T13674: resolve the declared base BEFORE any write. The base is the
   // conduit version the edit was authored against (the fetch envelope's
@@ -690,7 +781,9 @@ export async function updateDocBySlug(
         ? await getConduitAttachmentVersion(projectRoot, ref.headVersionUid)
         : null;
     const headBytes = head && readVerifiedBlobBytes(resolveCleoDir(projectRoot), head.contentHash);
-    const baseText = utf8TextOf(baseBytes);
+    const oversized =
+      baseBytes.length > MAX_DOC_TEXT_BYTES || (headBytes?.length ?? 0) > MAX_DOC_TEXT_BYTES;
+    const baseText = oversized ? null : utf8TextOf(baseBytes);
     if (baseText !== null && (!headBytes || utf8TextOf(headBytes) !== null)) {
       baseSections = splitDocIntoSections(baseText);
     } else if (params.baseVersionUid !== ref.headVersionUid) {
@@ -699,9 +792,10 @@ export async function updateDocBySlug(
         error: {
           // @sync-invariant none:input-shape a stale base cannot be merged when it or the head is not text; refused before any write
           code: 'E_DOC_BASE_UNSUPPORTED',
-          message:
-            `base version '${params.baseVersionUid}' is behind the current version of '${slug}', and the ${baseText === null ? 'base' : 'current version'} is not text, so the edit cannot be merged; nothing was written. ` +
-            'Re-fetch the doc, then retry with its metadata.headVersionUid as the base to replace the current version whole',
+          message: oversized
+            ? 'The base or current version is too large to merge. Fetch the current version before replacing it whole.'
+            : `base version '${params.baseVersionUid}' is behind the current version of '${slug}', and the ${baseText === null ? 'base' : 'current version'} is not text, so the edit cannot be merged; nothing was written. ` +
+              'Re-fetch the doc, then retry with its metadata.headVersionUid as the base to replace the current version whole',
           fix: `cleo docs fetch ${shellQuote(slug)}`,
         },
       };
@@ -754,7 +848,7 @@ export async function updateDocBySlug(
   }
 
   const previousAttachmentId = oldRow.id;
-  const previousSha256 = oldRow.sha256;
+  const previousSha256 = guarded ? ref.sha256 : oldRow.sha256;
   const incomingSha256 = buf === null ? previousSha256 : sha256Of(buf);
 
   // T13842: the row written below is what `docs fetch` reads, so it must hold
@@ -766,7 +860,15 @@ export async function updateDocBySlug(
   // over an old row. Text bodies only (T13688); binary files stay whole-doc.
   // A failed preview writes the incoming bytes and leaves the head unchanged.
   let projectionInput: ProjectDocUpdateInput | null = null;
-  if (
+  if (guarded && text !== null && incomingSha256 !== previousSha256) {
+    // A conditional replacement cannot merge into a different head. Commit the projection once.
+    projectionInput = {
+      slug,
+      authorAgentId: attachedBy,
+      content: text,
+      ...(params.message !== undefined ? { changeSummary: params.message } : {}),
+    };
+  } else if (
     text !== null &&
     buf !== null &&
     params.dryRun !== true &&
@@ -858,7 +960,7 @@ export async function updateDocBySlug(
   // The body schema is checked on new bytes; a lifecycle-only change keeps
   // the stored body, which was checked when it was written.
   if (buf !== null && oldRow.type !== null && oldRow.type !== undefined) {
-    const check = validateDocBody(oldRow.type, buf.toString('utf-8'));
+    const check = validateDocBody(oldRow.type, buf);
     if (!check.ok) {
       const missingList = check.missing.join(', ');
       if (params.strict === true) {
@@ -926,20 +1028,39 @@ export async function updateDocBySlug(
     const supersedes =
       successor !== null &&
       (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId);
-    if (successor !== null) {
-      if (supersedes) {
-        await supersedeDoc(projectRoot, { oldSlug: slug, newSlug: successor.slug });
-      }
-    } else if (oldRow.lifecycleStatus !== status) {
-      // Only touch lifecycle_status if it actually changes.
+    const setLifecycle = async () => {
+      if (oldRow.lifecycleStatus === status) return;
       await db
         .update(docsAttachments)
         .set({ lifecycleStatus: status })
         .where(eq(docsAttachments.id, oldRow.id))
         .run();
-      // T14288: the doc's identity row carries its lifecycle too.
       const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
       await mirrorConduitDocMeta(projectRoot, { rowId: oldRow.id });
+    };
+    if (guarded) {
+      const { withConduitDocWriteTransaction } = await import('../store/conduit-doc-history.js');
+      const { scheduleTaskBackground } = await import('../store/sqlite-data-accessor.js');
+      const handle = getNativeTasksDb(projectRoot);
+      if (!handle) return stale();
+      try {
+        await scheduleTaskBackground(handle, () =>
+          withConduitDocWriteTransaction(projectRoot, async () => {
+            await requireCurrent();
+            await setLifecycle();
+          }),
+        );
+      } catch (err) {
+        if (err instanceof DocChanged) return stale();
+        // @sync-invariant none:local-only pass on storage failures after rollback
+        throw err;
+      }
+    } else if (successor !== null) {
+      if (supersedes) {
+        await supersedeDoc(projectRoot, { oldSlug: slug, newSlug: successor.slug });
+      }
+    } else {
+      await setLifecycle();
     }
     // T16080: running the same command again finishes a graph projection that
     // failed. `supersedeDoc` above projects its own link.
@@ -948,7 +1069,9 @@ export async function updateDocBySlug(
       await projectDocumentVersion(projectRoot, successor?.slug ?? slug, attachedBy);
     }
     const { readDocHeadVersionUid } = await import('./fetch-result.js');
-    const noopHead = await readDocHeadVersionUid(projectRoot, slug);
+    const noopHead = guarded
+      ? (ref.headVersionUid ?? undefined)
+      : await readDocHeadVersionUid(projectRoot, slug);
     const auditPath = join(projectRoot, DOCS_VERSIONING_AUDIT_FILE);
     const squashed = writeOrSquashAudit({
       auditPath,
@@ -1103,7 +1226,7 @@ export async function updateDocBySlug(
     }
   }
 
-  const nativeDb = getNativeTasksDb();
+  const nativeDb = getNativeTasksDb(projectRoot);
   if (!nativeDb) {
     return {
       ok: false,
@@ -1115,57 +1238,55 @@ export async function updateDocBySlug(
     };
   }
 
-  // Refs to migrate. We pull them BEFORE the transaction so a failure
-  // does not partially drain the table.
-  const oldRefs = await db
-    .select()
-    .from(attachmentRefs)
-    .where(eq(attachmentRefs.attachmentId, oldRow.id))
-    .all();
-
-  // T14288 AC2: the new bytes may already be ANOTHER doc's content (two docs
-  // whose heads are identical). Moving this slug onto that row would take it
-  // from the other doc. A text doc resolves through its identity and head
-  // (the projection below lands the head on these bytes), so it keeps its own
-  // registry row and slug, and the shared content row stays the other doc's.
-  // A binary doc (no projection) keeps the move; its head moves with the row below.
-  const sharedRow = await db
-    .select()
-    .from(docsAttachments)
-    .where(eq(docsAttachments.sha256, newSha256))
-    .get();
-  // Returning to shared historical bytes keeps the live identity row too:
-  // re-slugging those bytes could redirect another doc's stale incoming edges.
-  const ownHistory =
-    projectionInput !== null && sharedRow !== undefined
-      ? await db
-          .select({ uid: conduitAttachmentVersions.uid })
-          .from(conduitAttachmentVersions)
-          .innerJoin(
-            conduitAttachments,
-            eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
-          )
-          .where(
-            and(
-              eq(conduitAttachments.slug, slug),
-              eq(conduitAttachmentVersions.contentHash, newSha256),
-            ),
-          )
-          .get()
-      : undefined;
-  const keepsOwnRow =
-    projectionInput !== null &&
-    sharedRow !== undefined &&
-    (ownHistory !== undefined || (sharedRow.slug !== null && sharedRow.slug !== slug));
-
-  // T16080: bytes that are not text have no section projection, so their version and
-  // head are recorded with the row. Loaded first: the transaction must not wait on I/O.
+  const { withConduitDocWriteTransaction, mirrorConduitDocMeta } = await import(
+    '../store/conduit-doc-history.js'
+  );
   const recordBinary =
     text === null ? (await import('./section-write-path.js')).recordBinaryDocUpdate : null;
+  const draftBytes = buf;
+  let newAttachmentId = oldRow.id;
+  const writeRows = async () => {
+    // Read owners and shared content under the same lock as the slug move.
+    const oldRefs = await db
+      .select()
+      .from(attachmentRefs)
+      .where(eq(attachmentRefs.attachmentId, oldRow.id))
+      .all();
 
-  let newAttachmentId: string;
-  try {
-    nativeDb.prepare('BEGIN IMMEDIATE').run();
+    // T14288 AC2: the new bytes may already be ANOTHER doc's content (two docs
+    // whose heads are identical). Moving this slug onto that row would take it
+    // from the other doc. A text doc resolves through its identity and head
+    // (the projection below lands the head on these bytes), so it keeps its own
+    // registry row and slug, and the shared content row stays the other doc's.
+    // Binary revisions also have a head and must not take a different doc's slug.
+    const sharedRow = await db
+      .select()
+      .from(docsAttachments)
+      .where(eq(docsAttachments.sha256, newSha256))
+      .get();
+    // Returning to shared historical bytes keeps the live identity row too:
+    // re-slugging those bytes could redirect another doc's stale incoming edges.
+    const ownHistory =
+      (projectionInput !== null || recordBinary !== null) && sharedRow !== undefined
+        ? await db
+            .select({ uid: conduitAttachmentVersions.uid })
+            .from(conduitAttachmentVersions)
+            .innerJoin(
+              conduitAttachments,
+              eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+            )
+            .where(
+              and(
+                eq(conduitAttachments.slug, slug),
+                eq(conduitAttachmentVersions.contentHash, newSha256),
+              ),
+            )
+            .get()
+        : undefined;
+    const keepsOwnRow =
+      (projectionInput !== null || recordBinary !== null) &&
+      sharedRow !== undefined &&
+      (ownHistory !== undefined || (sharedRow.slug !== null && sharedRow.slug !== slug));
 
     if (keepsOwnRow && sharedRow) {
       newAttachmentId = sharedRow.id;
@@ -1181,15 +1302,9 @@ export async function updateDocBySlug(
         })
         .where(eq(docsAttachments.id, oldRow.id))
         .run();
-      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
       await mirrorConduitDocMeta(projectRoot, { rowId: oldRow.id });
-      nativeDb.prepare('COMMIT').run();
     } else {
-      const existingNewRow = await db
-        .select()
-        .from(docsAttachments)
-        .where(eq(docsAttachments.sha256, newSha256))
-        .get();
+      const existingNewRow = sharedRow;
       if (existingNewRow && existingNewRow.slug !== slug) {
         await preserveIncomingSupersessionOnReuse(db, projectRoot, existingNewRow.id, slug);
       }
@@ -1287,30 +1402,67 @@ export async function updateDocBySlug(
       // same transaction (a first update adopts the doc later, in the
       // projection, with this metadata). T14565: so do the identity rows of
       // the docs whose pointer just moved.
-      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
       await mirrorConduitDocMeta(projectRoot, { rowId: newAttachmentId });
       for (const rowId of repointed) await mirrorConduitDocMeta(projectRoot, { rowId });
-
-      if (recordBinary !== null) {
-        await recordPriorVersionOnAdopt(projectRoot, slug, oldRow, attachedBy);
-        await recordBinary(projectRoot, {
-          slug,
-          authorAgentId: attachedBy,
-          bytes: buf,
-          replacedSha256: previousSha256,
-          ...(params.message !== undefined ? { changeSummary: params.message } : {}),
-        });
-      }
-
-      nativeDb.prepare('COMMIT').run();
     }
-  } catch (err) {
+    if (recordBinary !== null) {
+      await recordPriorVersionOnAdopt(projectRoot, slug, oldRow, attachedBy);
+      await recordBinary(projectRoot, {
+        slug,
+        authorAgentId: attachedBy,
+        contentHash: newSha256,
+        size: draftBytes.length,
+        replacedSha256: previousSha256,
+        ...(params.message !== undefined ? { changeSummary: params.message } : {}),
+      });
+    }
+  };
+
+  let binaryHead: string | undefined;
+  let committed: ProjectDocUpdateResult | undefined;
+  if (guarded) {
+    const { scheduleTaskBackground } = await import('../store/sqlite-data-accessor.js');
+    const { projectDocUpdateThroughSections } = await import('./section-write-path.js');
     try {
-      nativeDb.prepare('ROLLBACK').run();
-    } catch {
-      /* Auto-rolled back by SQLite on most errors. */
+      committed = await scheduleTaskBackground(nativeDb, async () => {
+        if (projectionInput === null) {
+          await withConduitDocWriteTransaction(projectRoot, async () => {
+            await requireCurrent();
+            await writeRows();
+            const saved = await resolveDocRef(db, slug, { quiet: true });
+            if (!saved?.headVersionUid || saved.sha256 !== newSha256) {
+              // @sync-invariant none:input-shape a conditional binary replacement must advance the expected document
+              throw new DocChanged();
+            }
+            binaryHead = saved.headVersionUid;
+          });
+          return undefined;
+        }
+        return projectDocUpdateThroughSections(projectRoot, projectionInput, {
+          async beforeProjection() {
+            await requireCurrent();
+            return recordPriorVersionOnAdopt(projectRoot, slug, oldRow, attachedBy);
+          },
+          async writeRegistry(projected) {
+            if (
+              !projected.head.advanced ||
+              projected.conflicts.length ||
+              projected.version.contentHash !== newSha256
+            ) {
+              // @sync-invariant none:input-shape conditional replacement cannot silently commit different bytes
+              throw new DocChanged();
+            }
+            await writeRows();
+          },
+        });
+      });
+    } catch (err) {
+      if (err instanceof DocChanged) return stale();
+      // @sync-invariant none:local-only storage failures propagate after transaction rollback
+      throw err;
     }
-    throw err;
+  } else {
+    await withConduitDocWriteTransaction(projectRoot, writeRows);
   }
 
   // Audit log entry (best-effort).
@@ -1361,7 +1513,8 @@ export async function updateDocBySlug(
   if (projectionInput !== null) {
     try {
       const { projectDocUpdateThroughSections } = await import('./section-write-path.js');
-      const projection = await projectDocUpdateThroughSections(projectRoot, projectionInput);
+      const projection =
+        committed ?? (await projectDocUpdateThroughSections(projectRoot, projectionInput));
       const committedText = projection.head.advanced
         ? projection.mergedText
         : await readVersionText(projectRoot, projection.head.head.headVersionUid);
@@ -1450,7 +1603,10 @@ export async function updateDocBySlug(
   await projectDocumentVersion(projectRoot, slug, attachedBy);
 
   const { readDocHeadVersionUid } = await import('./fetch-result.js');
-  const headVersionUid = await readDocHeadVersionUid(projectRoot, slug);
+  const headVersionUid =
+    committed?.head.head.headVersionUid ??
+    binaryHead ??
+    (await readDocHeadVersionUid(projectRoot, slug));
   return {
     ok: true,
     result: {
@@ -1526,7 +1682,9 @@ export async function recordNewDocIdentity(
   input: { slug: string; authorAgentId: string; bytes: Buffer },
 ): Promise<{ docUid: string; headVersionUid: string }> {
   const { projectDocCreate } = await import('./section-write-path.js');
-  return projectDocCreate(projectRoot, { ...input, text: utf8TextOf(input.bytes) });
+  // Oversized HTML and other large text retain a byte-exact head without building a Loro document.
+  const text = input.bytes.length <= MAX_DOC_TEXT_BYTES ? utf8TextOf(input.bytes) : null;
+  return projectDocCreate(projectRoot, { ...input, text });
 }
 
 /**

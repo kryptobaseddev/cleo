@@ -361,7 +361,7 @@
     "packages/cleo/src/dispatch/domains/check.ts :: E_NOT_FOUND": 2,
     "packages/cleo/src/dispatch/domains/check.ts :: E_NOT_INITIALIZED": 2,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_DOC_SCHEMA_MISMATCH": 2,
-    "packages/cleo/src/dispatch/domains/docs.ts :: E_FILE_ERROR": 3,
+    "packages/cleo/src/dispatch/domains/docs.ts :: E_FILE_ERROR": 1,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_INVALID_INPUT": 18,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_INVALID_SLUG": 1,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_INVALID_TYPE": 2,

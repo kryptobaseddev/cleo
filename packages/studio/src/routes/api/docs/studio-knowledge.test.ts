@@ -6,8 +6,14 @@ import { join } from 'node:path';
 import { type Actor, Akb, sqlite } from '@cleocode/akb-core';
 import { buildGitDocs, type GitDocs } from '@cleocode/akb-core/git';
 import type { BlobAttachment } from '@cleocode/contracts';
-import type { KnowledgeRecord, KnowledgeSearch } from '@cleocode/contracts/docs-library.js';
+import type {
+  DocChanges,
+  KnowledgeRecord,
+  KnowledgeSearch,
+} from '@cleocode/contracts/docs-library.js';
 import { syncDocsFts } from '@cleocode/core/docs/docs-fts';
+import { recordNewDocIdentity, updateDocBySlug } from '@cleocode/core/docs/docs-update';
+import { renameDocSlug } from '@cleocode/core/docs/slug-rename';
 import { ensureFts5Tables, rebuildFts5Index } from '@cleocode/core/memory/brain-search';
 import { observeBrain } from '@cleocode/core/memory/retrieval/observe';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
@@ -18,8 +24,16 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getTasksDbPath, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
 import * as registry from '$lib/server/project-context.js';
-import { renderPage } from '../../docs/render.js';
-import { GET, POST } from './+server.js';
+import { linked, noteHref, noteParts, urlFor } from '../../docs/links.js';
+import {
+  hasSymbol,
+  noteBlocks,
+  queryText,
+  refreshDocsList,
+  renderPage,
+  sameWidgets,
+} from '../../docs/render.js';
+import { DELETE, GET, POST } from './+server.js';
 
 let root: string;
 let projects: ReturnType<typeof registry.listRegisteredProjects>;
@@ -172,6 +186,107 @@ it('keeps identical slugs distinct, reads live heads and rejects stale or wrong-
   });
 });
 
+it('keeps inline Markdown edits lossless outside the selected block and isolates agent widgets', () => {
+  const widget = '```cleo-html\r\n<button>Run</button>\r\n```';
+  const source = '# Orchard 🍐\r\n\r\nWeigh each bin.\r\n\r\n' + widget + '\r\n';
+  const blocks = noteBlocks(source);
+  expect(blocks.map((b) => source.slice(b.start, b.end))).toEqual([
+    '# Orchard 🍐',
+    'Weigh each bin.',
+    widget,
+  ]);
+  const { start, end } = blocks[1];
+  const next = source.slice(0, start) + 'Check the scale.' + source.slice(end);
+  expect(next).toEqual(source.replace('Weigh each bin.', 'Check the scale.'));
+  expect(sameWidgets(source, next)).toBe(true);
+  expect(sameWidgets(source, source.replace('Run', 'Change'))).toBe(false);
+  expect(sameWidgets('', source)).toBe(false);
+  expect(renderPage('    <CleoQuery q="example" />', false, false).query).toBe('');
+  expect(queryText('<CleoQuery q="orchard" />')).toBe('orchard');
+  expect(queryText('```\n<CleoQuery q="orchard" />\n```')).toBe('');
+});
+
+it('resolves inline references in their own project and avoids email and URL fragments', () => {
+  expect(noteHref('alpha', 'beta/guide#First steps')).toBe(
+    '/docs?project=beta&source=doc&id=guide#First%20steps',
+  );
+  expect(noteHref('alpha', '#Harvest')).toBe('#Harvest');
+  const header = '---\r\nexample: "#orchard @picker"\r\n---\r\n';
+  const source = header + '\r\n# Title\r\n\r\n\\#orchard `@picker`\r\n';
+  expect(hasSymbol(source, '#orchard')).toBe(false);
+  expect(hasSymbol(source, '@picker')).toBe(false);
+  expect(noteBlocks(source).map((b) => source.slice(b.start, b.end))).toEqual([
+    header.trimEnd(),
+    '# Title',
+    '\\#orchard `@picker`',
+  ]);
+  const text = 'a@example.com https://example.com/#skip #orchard @picker [[beta/guide]]';
+  expect(noteParts(text).filter((_, i) => i % 2)).toEqual([
+    '#orchard',
+    '@picker',
+    '[[beta/guide]]',
+  ]);
+  expect(urlFor(linked('alpha', 'beta/guide'))).toBe('/docs?project=beta&source=doc&id=guide');
+  expect(linked('alpha', 'memory:O-8')).toMatchObject({
+    project: 'alpha',
+    source: 'memory',
+    id: 'O-8',
+  });
+});
+
+it('matches Markdown tags and mentions only in prose, not repeated words or fenced examples', async () => {
+  const { projectPath } = projects[0];
+  await withStudioProjectScope(projectPath, async () => {
+    for (const [slug, content] of [
+      ['prose', 'A **#orchard** note for @picker.'],
+      ['example', 'Orchard picker.\n\n```md\n#orchard @picker\n```'],
+    ]) {
+      const bytes = Buffer.from(content);
+      await createAttachmentStore().put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
+        slug,
+        type: 'note',
+      });
+    }
+  });
+  for (const q of ['#orchard', '@picker']) {
+    const result: KnowledgeSearch = await (
+      await GET(event('project=alpha&source=doc&q=' + encodeURIComponent(q)))
+    ).json();
+    expect(result.issues).toEqual([]);
+    expect(result.hits.map((h) => h.id)).toEqual(['prose']);
+  }
+});
+
+it('refuses a stale removal, another project, a different task or a shared note', async () => {
+  const { projectPath } = projects[0];
+  const store = createAttachmentStore();
+  const bytes = Buffer.from('# Packing note');
+  await withStudioProjectScope(projectPath, async () => {
+    await store.put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
+      slug: 'packing',
+      type: 'note',
+    });
+  });
+  const url = 'project=alpha&id=packing';
+  const read = await GET(event(url));
+  expect((await read.json()).taskOwner).toBe('T100');
+  const options = { method: 'DELETE', headers: { 'if-match': read.headers.get('etag')! } };
+  await expect(DELETE(event(url + '&owner=T100', { method: 'DELETE' }))).rejects.toMatchObject({
+    status: 412,
+  });
+  await expect(DELETE(event(url.replace('alpha', 'beta'), options))).rejects.toMatchObject({
+    status: 403,
+  });
+  await expect(DELETE(event(url + '&owner=T777', options))).rejects.toMatchObject({ status: 409 });
+  await withStudioProjectScope(projectPath, async () => {
+    const note = await store.findBySlug('packing', projectPath);
+    await store.ref(note!.metadata.id, 'task', 'T777', 'test', projectPath);
+  });
+  const shared = await GET(event(url));
+  expect((await shared.json()).taskOwner).toBeUndefined();
+  await expect(DELETE(event(url + '&owner=T100', options))).rejects.toMatchObject({ status: 412 });
+});
+
 it('finds identical heads across projects and refuses a reassigned project path', async () => {
   const bytes = Buffer.from(
     '# Reference\n\n[[memory:O-9]] [[beta/manual]] [[project:orchard/crop.size@1]]',
@@ -205,6 +320,91 @@ it('finds identical heads across projects and refuses a reassigned project path'
     JSON.stringify({ projectId: 'another' }),
   );
   await expect(GET(event('project=alpha&id=manual'))).rejects.toMatchObject({ status: 409 });
+});
+
+it('resumes only committed changes for one registered project without reading back bodies', async () => {
+  const path = projects[0].projectPath;
+  const slug = 'garden-notes';
+  const poll = async (cursor = '') => {
+    const response = await GET(
+      event('project=alpha&changes=1' + (cursor ? '&cursor=' + cursor : '')),
+    );
+    expect(response.status).toBe(200);
+    const data: DocChanges = await response.json();
+    if (data.state !== 'baseline' && data.state !== 'delta') throw new Error(data.state);
+    return data;
+  };
+  await withStudioProjectScope(path, async () => {
+    const store = createAttachmentStore();
+    const { native } = await bindTasksDomain(path);
+    native.exec('BEGIN IMMEDIATE');
+    try {
+      expect((await GET(event('project=alpha&changes=1'))).status).toBe(503);
+    } finally {
+      native.exec('ROLLBACK');
+    }
+    const bytes = Buffer.from('# Garden\n\nprivate-body-sentinel');
+    await store.put(bytes, blob(bytes), 'task', 'T100', 'test', path, { slug, type: 'note' });
+    const registered = await poll();
+    expect(registered.state).toBe('baseline');
+    expect(refreshDocsList(registered)).toBe(true);
+    const list: KnowledgeSearch = await (await GET(event('project=alpha&source=doc'))).json();
+    expect(list.hits.some((hit) => hit.id === slug)).toBe(true);
+    const { docUid } = await recordNewDocIdentity(path, { slug, bytes, authorAgentId: 'test' });
+    const identified = await poll(registered.cursor);
+    expect(identified.changes).toMatchObject([{ kind: 'updated', slug, docUid }]);
+    const first = await poll();
+    expect(first.state).toBe('baseline');
+    const same = await poll(first.cursor);
+    expect(same).toEqual({ ...first, state: 'delta' });
+    expect(refreshDocsList(same)).toBe(false);
+
+    native.exec('BEGIN IMMEDIATE');
+    try {
+      const busy = await GET(event('project=alpha&changes=1&cursor=' + first.cursor));
+      expect(busy.status).toBe(503);
+    } finally {
+      native.exec('ROLLBACK');
+    }
+    expect((await poll(first.cursor)).changes).toEqual([]);
+    const update = await updateDocBySlug(path, { slug, content: '# New\n\nprivate-body-sentinel' });
+    if (!update.ok) throw new Error(update.error.message);
+    const changed = await poll(first.cursor);
+    expect(changed.changes).toMatchObject([
+      { kind: 'updated', slug, docUid, sha256: update.result.sha256 },
+    ]);
+    expect(JSON.stringify(changed)).not.toContain('private-body-sentinel');
+    await renameDocSlug(path, {
+      oldSlug: slug,
+      newSlug: 'pear-guide',
+      reason: 'rename',
+      authorAgentId: 'test',
+    });
+    const renamed = await poll(changed.cursor);
+    expect(renamed.changes).toMatchObject([
+      { kind: 'renamed', docUid, previousSlug: slug, slug: 'pear-guide' },
+    ]);
+    const resumed = await poll(first.cursor);
+    expect(resumed.changes).toMatchObject([
+      { kind: 'renamed', docUid, sha256: update.result.sha256 },
+    ]);
+    const current = await store.findBySlug('pear-guide', path);
+    if (!current) throw new Error('renamed record missing');
+    await store.deref(current.metadata.id, 'task', 'T100', path);
+    expect((await poll(renamed.cursor)).changes).toEqual([
+      { kind: 'removed', docUid, slug: 'pear-guide' },
+    ]);
+    const invalid = await GET(event('project=alpha&changes=1&cursor=garbled'));
+    expect(invalid.status).toBe(410);
+    expect(await invalid.json()).toEqual({ state: 'reset' });
+    await expect(GET(event('changes=1'))).rejects.toMatchObject({ status: 400 });
+    await withStudioProjectScope(projects[1].projectPath, () =>
+      bindTasksDomain(projects[1].projectPath),
+    );
+    const foreign = await GET(event('project=beta&changes=1&cursor=' + first.cursor));
+    expect(foreign.status).toBe(410);
+    expect(await foreign.json()).toEqual({ state: 'reset' });
+  });
 });
 
 it('retrieves memory in the project that supplied the search hit', async () => {
@@ -517,4 +717,35 @@ it('keeps script consent separate from Markdown and never evaluates query exampl
   expect(active.query).toBe('orchard');
   expect(active.srcdoc).toContain("script-src 'unsafe-inline'");
   expect(renderPage('<button>Run</button>', true, false).interactive).toBe(true);
+});
+
+it('renders only declared relative assets and keeps script consent separate from the stored Page', () => {
+  const css = 'data:text/css;base64,Ym9keXtjb2xvcjpyZWR9';
+  const asset = 'data:application/json;base64,WzEyXQ==';
+  const html =
+    '<link rel="stylesheet" href="./style.css"><button>Read</button><script>fetch("./data/rows.json")</script>';
+  const source =
+    '<!--cleo-assets-v1 ' +
+    JSON.stringify({ 'style.css': css, 'data/rows.json': asset }) +
+    '-->' +
+    html;
+  const preview = renderPage(source, true, false);
+  expect(preview.srcdoc).toContain(css);
+  expect(preview.srcdoc).toContain("script-src 'none'");
+  expect(preview.srcdoc).not.toContain('window.fetch =');
+  const active = renderPage(source, true, true);
+  expect(active.srcdoc).toContain("connect-src 'none'");
+  expect(active.srcdoc).toContain("form-action 'none'");
+  expect(active.srcdoc).toContain('window.fetch =');
+  expect(active.srcdoc).toContain(asset);
+  expect(active.query).toBe('');
+  for (const unsafe of [
+    source.replace('data/rows', '../rows'),
+    source.replace(css, 'https://outside.invalid/asset'),
+    source.replace(asset, '</script><script>bad()'),
+  ]) {
+    const frame = renderPage(unsafe, true, true);
+    expect(frame.srcdoc).toContain('Invalid Cleo Page assets');
+    expect(frame.srcdoc).not.toContain('<button>');
+  }
 });

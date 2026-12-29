@@ -1801,6 +1801,9 @@ jobs:
           # D11216: the shared artifact quota is full; a report read in the run's
           # own UI needs a day, not the 90-day default.
           retention-days: 1
+      - name: "Docs viewer (T15962): verify isolated Pages and offline export with Chrome"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        run: node scripts/docs-viewer-smoke.mjs
       # T14410: the vitest suites no unit project collects (they need a live
       # credential or a KVM host). Each skips, or returns early, when its
       # credential or host is absent; running them here makes a broken import

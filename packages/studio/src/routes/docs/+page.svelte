@@ -1,15 +1,20 @@
 <script lang="ts">
   import type {
+    DocChanges,
     KnowledgeRecord,
     KnowledgeRef,
     KnowledgeSearch,
   } from '@cleocode/contracts/docs-library.js';
   import { beforeNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { getProjectNavigation, switchDocsHref } from '$lib/navigation.js';
+  import { activateProject, getProjectNavigation, switchDocsHref } from '$lib/navigation.js';
+  import Confirm from '$lib/ui/Confirm.svelte';
+  import { urlFor } from './links.js';
   import type { PageData } from './$types';
   import Editor from './Editor.svelte';
+  import { sameWidgets } from './render.js';
   import Preview from './Preview.svelte';
+  import { refreshDocsList } from './render.js';
 
   let { data }: { data: PageData } = $props();
   const sources = ['doc', 'page', 'memory', 'akb'] as const;
@@ -48,19 +53,28 @@
     }
     return rows;
   });
-  const editable = $derived(record?.source === 'page' || record?.source === 'doc');
+  const editable = $derived(record?.source === 'doc' && !record.html);
+  const writable = $derived(!navigation.switching && !!project && data.activeProjectId === project);
+  let confirmation: Confirm;
+  let editor: Editor;
 
-  function urlFor(ref: KnowledgeRef, full = false) {
-    const params = new URLSearchParams({ project: ref.project, source: ref.source, id: ref.id });
-    if (ref.citation) params.set('citation', ref.citation);
-    if (ref.artifactDigest) params.set('artifactDigest', ref.artifactDigest);
-    if (full) params.set('view', 'page');
-    return '/docs?' + params;
-  }
-
-  beforeNavigate(({ cancel }) => {
-    if (saving || (dirty && !window.confirm('Discard unsaved changes?'))) cancel();
+  beforeNavigate(({ cancel, willUnload, to }) => {
+    if (saving) return cancel();
+    if (!dirty || willUnload) return;
+    cancel();
+    if (to) void cancelEdit(to.url);
   });
+
+  function search(term: string) {
+    if (standalone) {
+      window.open('/docs?' + new URLSearchParams({ project, q: term }), '_blank', 'noopener');
+      return;
+    }
+    query = term;
+    scope = project;
+    source = '';
+    offset = 0;
+  }
 
   $effect(() => {
     navigation.editing = editing || saving;
@@ -122,22 +136,72 @@
     tag = '';
     editing = creating = changed = false;
     error = '';
-    if (!selected) return;
+    const selection = selected;
+    const target = selection ? page.url.searchParams.get('project') : scope;
+    if (!selection && !target) return;
+    const watch =
+      target && (!selection || !['memory', 'akb'].includes(page.url.searchParams.get('source') || ''));
+    let cursor = '';
+    let firstRead = true;
+    let recheck = 0;
     let loading = false;
     async function load() {
       if (loading || saving || creating || document.hidden) return;
       loading = true;
       const prior = record;
       try {
+        const now = Date.now();
+        if (watch && target && (!selection || !firstRead)) {
+          const params = new URLSearchParams({ project: target, changes: '1' });
+          if (cursor) params.set('cursor', cursor);
+          const check = await fetch('/api/docs?' + params, { signal: controller.signal });
+          if (controller.signal.aborted || saving || creating) return;
+          if (check.status === 503) return;
+          if (check.status === 410) {
+            cursor = '';
+            refresh++;
+          } else if (check.ok) {
+            const batch: DocChanges = await check.json();
+            if (controller.signal.aborted || saving || creating) return;
+            if (batch.state === 'delta' || batch.state === 'baseline') {
+              cursor = batch.cursor;
+              if (refreshDocsList(batch)) refresh++;
+              // Revalidate links and file availability even if the text heads stayed identical.
+              else if (batch.state === 'delta' && now < recheck) return;
+            }
+          } else if ([403, 404, 409].includes(check.status)) {
+            cursor = '';
+            result = undefined;
+            if (editing) changed = true;
+            else record = undefined;
+            throw new Error('Project access is no longer available.');
+          }
+        }
+        firstRead = false;
+        if (!selection) return;
         const response = await fetch('/api/docs' + search, {
           headers: tag ? { 'if-none-match': tag } : {},
           signal: controller.signal,
         });
-        if (response.status === 304) return;
+        if (controller.signal.aborted || saving || creating || record !== prior) return;
+        if (response.status === 304) {
+          if (!editing) error = '';
+          recheck = now + 60000;
+          return;
+        }
+        if ([403, 404, 409, 410].includes(response.status)) {
+          if (editing) changed = true;
+          else {
+            record = undefined;
+            tag = '';
+          }
+          if (prior) refresh++;
+        }
         if (!response.ok)
           throw new Error('Could not open this record. Check its source and project.');
         const next: KnowledgeRecord = await response.json();
         if (controller.signal.aborted || saving || record !== prior) return;
+        recheck = now + 60000;
         if (editing) {
           changed = true;
           return;
@@ -145,8 +209,10 @@
         error = '';
         tag = response.headers.get('etag') ?? '';
         record = next;
+        draft = next.content;
         if (scope && scope !== next.project) scope = next.project;
       } catch (cause) {
+        recheck = 0;
         if (!controller.signal.aborted && prior?.source === 'akb' && record === prior) {
           record = undefined;
           tag = '';
@@ -160,6 +226,8 @@
     }
     void Promise.resolve().then(load);
     const timer = setInterval(load, 8000);
+    window.addEventListener('online', load, { signal: controller.signal });
+    document.addEventListener('visibilitychange', load, { signal: controller.signal });
     return () => {
       controller.abort();
       clearInterval(timer);
@@ -216,30 +284,123 @@
     setTimeout(() => URL.revokeObjectURL(file), 1000);
   }
 
-  function begin(createPage = false) {
+  function begin() {
     if (!data.activeProjectId) return;
     creating = editing = true;
     slug = owner = error = '';
-    draft = createPage
-      ? `# Project dashboard
-
-<CleoQuery q="release" />
-
-` +
-        '```cleo-html\n<button onclick="this.textContent = new Date().toLocaleTimeString()">Show local time</button>\n```\n'
-      : '# Untitled\n\n';
-    if (createPage) slug = 'dashboard-page';
+    draft = '# Untitled\n\n';
   }
 
-  function cancelEdit() {
-    if (dirty && !window.confirm('Discard unsaved changes?')) return;
+  async function cancelEdit(destination?: URL) {
+    if (
+      dirty &&
+      !(await confirmation.ask(
+        'Discard changes?',
+        'Your saved version stays intact. Unsaved edits will be lost.',
+        'Discard changes',
+        true,
+      ))
+    )
+      return;
     editing = creating = false;
+    draft = record?.content ?? '';
     error = '';
-    if (changed) window.location.reload();
+    if (destination) await goto(destination);
+    else if (changed) window.location.reload();
+  }
+
+  async function switchForEdit() {
+    const id = project;
+    if (
+      !id ||
+      editing ||
+      navigation.switching ||
+      !(await confirmation.ask(
+        'Switch active project?',
+        'Make ' + names.get(id) + ' active in Studio and reopen this note for editing?',
+        'Switch project',
+      ))
+    )
+      return;
+    if (id !== project) return;
+    navigation.switching = true;
+    try {
+      if (await activateProject(id)) window.location.reload();
+      else error = 'Could not activate this project.';
+    } catch {
+      error = 'Could not confirm the switch. Reload before trying again.';
+    } finally {
+      navigation.switching = false;
+    }
+  }
+
+  async function removeNote() {
+    const current = record;
+    const expected = tag;
+    if (!current?.taskOwner || !writable || saving) return;
+    if (
+      !(await confirmation.ask(
+        'Remove note from ' + current.taskOwner + '?',
+        'Remove “' +
+          current.id +
+          '” from ' +
+          names.get(project) +
+          '? This removes its last task reference. The note may become unavailable. Download a copy first if you need it.',
+        'Remove note',
+        true,
+      ))
+    )
+      return;
+    if (record !== current || expected !== tag || !writable) {
+      error = 'The note changed. Review the latest version before removing it.';
+      return;
+    }
+    saving = true;
+    error = '';
+    try {
+      const params = new URLSearchParams({ project, id: current.id, owner: current.taskOwner });
+      const response = await fetch('/api/docs?' + params, {
+        method: 'DELETE',
+        headers: { 'if-match': expected },
+      });
+      if (!response.ok)
+        throw new Error((await response.json()).message || 'Could not confirm removal.');
+      record = undefined;
+      saving = false;
+      refresh++;
+      await goto('/docs?' + new URLSearchParams({ project }), { replaceState: true });
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Could not confirm removal.';
+    } finally {
+      saving = false;
+    }
   }
 
   async function save() {
-    if (!dirty || saving) return;
+    if (!dirty || saving || !writable) return;
+    if (
+      (creating && slug.endsWith('-page')) ||
+      /^\s*(?:<!doctype html|<html\b)/i.test(draft) ||
+      !sameWidgets(creating ? '' : (record?.content ?? ''), draft)
+    ) {
+      error =
+        'Interactive HTML belongs in an agent-authored Page. Link it here with [[slug-page]].';
+      return;
+    }
+    if (
+      !(await confirmation.ask(
+        creating ? 'Create document?' : 'Save changes?',
+        'Save “' +
+          (creating ? slug : record?.id) +
+          '” as a draft in ' +
+          names.get(project) +
+          '?' +
+          (duplicates.length ? ' An identical copy already exists.' : ''),
+        'Accept',
+      ))
+    )
+      return;
+    if (!writable || saving || !dirty) return;
     saving = true;
     error = '';
     try {
@@ -293,6 +454,8 @@
   </a>
 {/snippet}
 
+<Confirm bind:this={confirmation} />
+
 <div class="library" class:standalone>
   {#if !standalone}
     <aside>
@@ -326,9 +489,14 @@
         </select>
       </div>
       <div class="filters">
-        <button disabled={editing || navigation.switching || !data.activeProjectId} onclick={() => begin()}>+ Doc</button>
-        <button disabled={editing || navigation.switching || !data.activeProjectId} onclick={() => begin(true)}
-          >+ Page</button
+        <button disabled={editing || navigation.switching || !data.activeProjectId} onclick={begin}
+          >+ Doc</button
+        >
+        <button
+          onclick={() => {
+            source = 'page';
+            offset = 0;
+          }}>Browse Pages</button
         >
       </div>
       {#if !data.activeProjectId}<small>Select a project in the header to write.</small>{/if}
@@ -378,23 +546,36 @@
         <div class="actions">
           {#if editing}
             <button onclick={download}>Download draft</button>
-            <button disabled={saving} onclick={cancelEdit}>Cancel</button>
+            <button disabled={saving} onclick={() => cancelEdit()}>Cancel</button>
             <button
               class="primary"
-              disabled={saving || !dirty || !draft.trim() || (creating && (!slug || !owner))}
+              disabled={!writable ||
+                saving ||
+                !dirty ||
+                !draft.trim() ||
+                (creating && (!slug || !owner))}
               onclick={save}>{saving ? 'Saving…' : 'Save draft'}</button
             >
           {:else if record}
             <a href={urlFor(record, !standalone)}>{standalone ? 'Library' : 'Expand'}</a>
             {#if editable}
-              <button
-                class="primary"
-                disabled={navigation.switching || data.activeProjectId !== project}
-                onclick={() => {
-                  draft = record?.content ?? '';
-                  editing = true;
-                }}>Edit</button
-              >
+              <button onclick={download}>Download</button>
+              {#if record.taskOwner && writable}
+                <button class="danger" disabled={saving} onclick={removeNote}>Remove note</button>
+              {/if}
+              {#if project === data.activeProjectId}
+                <button
+                  class="primary"
+                  disabled={!writable || saving}
+                  onclick={() => editor.editFirst()}>Edit document</button
+                >
+              {:else}
+                <button class="primary" disabled={navigation.switching} onclick={switchForEdit}
+                  >Switch project to edit</button
+                >
+              {/if}
+            {:else if record.source === 'page'}
+              <small>Agent-authored Page</small>
             {/if}
           {/if}
         </div>
@@ -409,33 +590,37 @@
             maxlength="64"
           />
         </div>
-        <small
-          >Use a -page suffix for Pages. The project checks for duplicates before creation.</small
-        >
+        <small>Save a Markdown note in the active project. Agents create interactive Pages.</small>
       {:else if editable && project !== data.activeProjectId}
-        <small>Select {names.get(project)} in the header to edit this document.</small>
+        <small
+          >This document belongs to {names.get(project)}. Switch to that project to make changes.</small
+        >
       {/if}
       {#if editing}
-        <small
-          >Markdown · [[slug]] · [[project-id/slug]] · [[memory:ID]] · &lt;CleoQuery q="term" /&gt;
-          · cleo-html fences. Saving makes a draft.</small
-        >
+        <small>[[document]] · #tag · @mention · &lt;CleoQuery q="term" /&gt;</small>
         {#if dirty && duplicates.length}
           <p class="warning" role="status">
             This draft already exists. Review the connections below before saving.
           </p>
         {/if}
       {/if}
-      <div class="canvas" class:editing>
-        {#if editing}<Editor bind:content={draft} {saving} />{/if}
+      <div class="canvas">
         {#if editable || creating}
-          <div class="preview">
-            <Preview
-              htmlPage={!creating && record?.html}
-              content={editing ? draft : (record?.content ?? '')}
+          {#key creating}
+            <Editor
+              bind:this={editor}
+              bind:content={draft}
+              bind:editing
+              {saving}
+              {writable}
               {project}
               {card}
+              {search}
             />
+          {/key}
+        {:else if record?.source === 'page'}
+          <div class="preview">
+            <Preview htmlPage={record.html} content={record.content} {project} {card} />
           </div>
         {:else if record}
           <div>
@@ -535,11 +720,18 @@
         <div class="examples">
           <div>
             <b>Docs</b>
-            <p>Write Markdown. Connect related work with <code>[[slug]]</code>.</p>
+            <p>
+              Click a paragraph to edit it. Link notes with <code>[[slug]]</code>, search
+              <code>#tags</code>
+              and follow <code>@mentions</code>.
+            </p>
           </div>
           <div>
             <b>Pages</b>
-            <p>Combine live queries and interactive HTML in a project document.</p>
+            <p>
+              Agents publish HTML and live queries through Cleo Docs. Open a Page to explore its
+              data and run trusted interactions.
+            </p>
           </div>
         </div>
       </div>
@@ -692,9 +884,11 @@
     min-height: 48dvh;
     flex: 1;
   }
-  .editing {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.5rem;
+  .danger {
+    color: var(--danger);
+  }
+  .actions {
+    flex-wrap: wrap;
   }
   .preview {
     display: flex;
@@ -772,7 +966,6 @@
 
   @media (max-width: 880px) {
     .library,
-    .editing,
     .examples {
       grid-template-columns: minmax(0, 1fr);
     }
