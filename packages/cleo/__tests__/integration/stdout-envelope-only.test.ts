@@ -465,6 +465,8 @@ describe.skipIf(!HAS_BUNDLE)('mutation exit and persistence contract (T12258)', 
       for (const form of [
         ['--field', '/data/created/0'],
         ['--output', 'id'],
+        ['--field=/data/created/0'],
+        ['--output=id'],
       ]) {
         // An empty waiver is still refused, with the same rule and exit code as in the report.
         const refused = shellVariable([...reported('Refused epic', ' '), ...form]);
@@ -481,7 +483,7 @@ describe.skipIf(!HAS_BUNDLE)('mutation exit and persistence contract (T12258)', 
           `${title}\n`,
         );
       }
-    }, 60_000);
+    }, 120_000);
 
     it('returns update and delete IDs with fresh-process postconditions', () => {
       const taskId = createFixtureEpic('Mutation ID receipt epic');
