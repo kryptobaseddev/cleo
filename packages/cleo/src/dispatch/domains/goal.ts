@@ -32,7 +32,7 @@ export class GoalHandler implements DomainHandler {
               'query',
               'goal',
               operation,
-              'E_INVALID_INPUT',
+              'E_INVALID_INPUT', // @sync-invariant none:input-shape a read with a malformed slug; nothing is written
               'Expected a goal slug',
               startTime,
             );
