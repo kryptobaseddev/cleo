@@ -264,6 +264,39 @@ export interface OwnedSpawnWorktree {
   lockToken: string;
 }
 
+/** A worktree a spawn leaves in place, as error details name it (T16591). */
+interface KeptSpawnWorktree {
+  path: string;
+  branch: string;
+}
+
+/** What a caller does about a worktree a failed spawn left in place (T16591). */
+function keptWorktreeAdvice(taskId: string): string {
+  return `A retry of the spawn re-attaches it as it is, without running its setup (hooks, install) again. To start fresh, look at it first, then run \`cleo worktree destroy ${taskId}\`.`;
+}
+
+/** Name the worktree a failed spawn leaves in place in its error (T16591 AC1). */
+function nameKeptWorktree(
+  result: EngineResult,
+  taskId: string,
+  kept: KeptSpawnWorktree | undefined,
+): EngineResult {
+  if (result.success || !kept) return result;
+  const { details, fix } = result.error;
+  const note = `Worktree kept: ${kept.path} (branch ${kept.branch}). ${keptWorktreeAdvice(taskId)}`;
+  return {
+    ...result,
+    error: {
+      ...result.error,
+      details: {
+        ...(typeof details === 'object' && details !== null ? details : {}),
+        worktree: kept,
+      },
+      fix: fix ? `${fix} ${note}` : note,
+    },
+  };
+}
+
 /**
  * Map a {@link SpawnResult} status onto the `SubagentStop` payload vocabulary.
  *
@@ -1071,6 +1104,8 @@ export async function orchestrateSpawnExecute(
   // unless the adapter left the agent running (then the agent owns it).
   let execLock: { projectHash: string; token: string } | undefined;
   let keepExecLock = false;
+  /** T16591 — the worktree this spawn provisioned, named when the spawn fails. */
+  let execWorktree: KeptSpawnWorktree | undefined;
   /** T12502 — the task claim + session this spawn took; undone unless dispatched. */
   let execClaim: SpawnSessionClaimed | undefined;
   let dispatched = false;
@@ -1432,6 +1467,7 @@ export async function orchestrateSpawnExecute(
     if (isolationResolution.kind === 'isolated') {
       const { worktreeResult, isolation } = isolationResolution.result;
       agentWorkingDirectory = isolation.cwd;
+      execWorktree = { path: worktreeResult.path, branch: worktreeResult.branch };
       // T15383: strip any inherited signing secrets from isolation.env before
       // applying only this child's scrubbed + freshly minted signing env.
       const cleanIsolationEnv: Record<string, string> = {};
@@ -1528,7 +1564,8 @@ export async function orchestrateSpawnExecute(
       );
     }
 
-    if (!payload.atomicity.allowed) return atomicityRefusal(taskId, payload);
+    if (!payload.atomicity.allowed)
+      return nameKeptWorktree(atomicityRefusal(taskId, payload), taskId, execWorktree);
     const composedPrompt = templateSubstitution.resolvedBody
       ? `${templateSubstitution.resolvedBody}\n\n${payload.prompt}`
       : payload.prompt;
@@ -2010,6 +2047,8 @@ export async function orchestrateSpawnExecute(
         status: result.status,
         providerId: adapter.providerId,
         taskId,
+        // T16591: the worktree an adapter-reported failure leaves in place.
+        ...(result.status === 'failed' && execWorktree ? { worktree: execWorktree } : {}),
         // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
         lane: execLane,
         timing: result.timing,
@@ -2060,7 +2099,7 @@ export async function orchestrateSpawnExecute(
   } catch (error) {
     // T14359 — the spawn threw, so the pre-spawn record's worker never ran.
     if (pendingWorker) await abandonWorkerRecord(pendingWorker, cwd).catch(() => undefined);
-    return spawnExecutionError(error);
+    return nameKeptWorktree(spawnExecutionError(error), taskId, execWorktree);
   } finally {
     if (execLock && !keepExecLock) {
       releaseWorktreeTaskLock(execLock.projectHash, taskId, execLock.token);
@@ -2216,6 +2255,8 @@ export async function orchestrateSpawn(
    */
   const partialState: { worktreePath?: string; worktreeBranch?: string; rootResolved?: string } =
     {};
+  /** T16591 — the worktree this spawn works in, re-attached ones included. */
+  let attached: KeptSpawnWorktree | undefined;
 
   /**
    * T12506 — the per-task worktree lock this invocation holds. If the spawn
@@ -2290,6 +2331,29 @@ export async function orchestrateSpawn(
       }
     }
 
+    // Provisioning is not cancelled by the budget: it may still finish, or have
+    // stopped halfway, so the caller is told where to look (T16591).
+    let expected: KeptSpawnWorktree | undefined;
+    if (step === 'provision-worktree' && partialState.rootResolved) {
+      const { computeProjectHash, resolveTaskWorktreePath } = await import('@cleocode/paths');
+      const hash = computeProjectHash(partialState.rootResolved);
+      expected = { path: resolveTaskWorktreePath(hash, taskId), branch: `task/${taskId}` };
+    }
+    let fix: string;
+    if (cleanup?.worktreeRemoved) {
+      fix = 'Auto-cleanup removed the partial worktree — safe to retry the spawn directly.';
+    } else if (cleanup?.notOwned) {
+      fix = `Nothing was removed: the worktree for ${taskId} may belong to a newer spawn. Check \`cleo worktree list\` before retrying.`;
+    } else if (cleanup) {
+      fix = `${cleanup.error ?? 'The worktree was kept.'} ${keptWorktreeAdvice(taskId)}`;
+    } else if (expected) {
+      fix = `Provisioning may still be running or may have left a worktree at ${expected.path} (branch ${expected.branch}). Check \`cleo worktree list\` before retrying.`;
+    } else if (attached) {
+      fix = `Worktree kept: ${attached.path} (branch ${attached.branch}). ${keptWorktreeAdvice(taskId)}`;
+    } else {
+      fix = 'This spawn created no worktree — safe to retry the spawn directly.';
+    }
+
     return engineError(
       'E_TIMEOUT',
       `Spawn pipeline exceeded ${SPAWN_BUDGET_MS}ms budget at step '${step}'`,
@@ -2301,12 +2365,10 @@ export async function orchestrateSpawn(
           elapsedMs: Date.now() - spawnStartedAt,
           partial,
           ...(cleanup ? { cleanup } : {}),
+          ...(expected ? { expectedWorktree: expected } : {}),
+          ...(attached && !cleanup?.worktreeRemoved ? { worktree: attached } : {}),
         },
-        fix: cleanup?.notOwned
-          ? `Nothing was removed: the worktree for ${taskId} may belong to a newer spawn. Check \`cleo worktree list\` before retrying.`
-          : cleanup && !cleanup.worktreeRemoved
-            ? `${cleanup.error ?? 'The worktree was kept.'} A retry of the spawn re-attaches it as it is. To start fresh, look at it first, then run \`cleo worktree destroy ${taskId}\`.`
-            : 'Auto-cleanup removed the partial worktree — safe to retry the spawn directly.',
+        fix,
       },
     );
   };
@@ -2551,6 +2613,7 @@ export async function orchestrateSpawn(
         });
         auditWorktreeLockReclaim(root, taskId, worktreePath, resumeLock);
         spawnLock = { projectHash: projectHashForResume, token: resumeLock.record.token };
+        attached = { path: worktreePath, branch: worktreeBranch };
       } catch (lockErr) {
         if (isWorktreeLockedError(lockErr)) {
           return engineError(lockErr.code, lockErr.message, {
@@ -2648,6 +2711,7 @@ export async function orchestrateSpawn(
         sdkWorktreeResult = isolationResolution.result;
         worktreePath = sdkWorktreeResult.path;
         worktreeBranch = sdkWorktreeResult.branch;
+        attached = { path: worktreePath, branch: worktreeBranch };
         // T9545 — record for the timeout supervisor so auto-cleanup can target
         // this exact worktree if a later pipeline step blows the budget.
         // T12506 — only a worktree THIS spawn created is ours to clean up; a
@@ -2685,6 +2749,8 @@ export async function orchestrateSpawn(
         const cleanup = failedProvisionCleanup(wtErr);
         if (cleanup === undefined) {
           const refusalCode = (wtErr as { code?: unknown } | null)?.code;
+          // T16591: the budget ran out while provisioning; what it left is unknown.
+          if (refusalCode === 'E_TIMEOUT') return await buildTimeoutEnvelope('provision-worktree');
           const code =
             typeof refusalCode === 'string' && refusalCode.startsWith('E_')
               ? refusalCode
@@ -2712,9 +2778,7 @@ export async function orchestrateSpawn(
         return engineError('E_WORKTREE_PROVISION_FAILED', message, {
           details: { taskId, cause: message, cleanup: cleanupNote },
           fix: `Check git repository state, branch availability, and disk space. Run \`git worktree list\` and \`git branch --list task/${taskId}\` to diagnose.${
-            cleanup.worktreeRemoved
-              ? ''
-              : ` A retry re-attaches the kept worktree without running its setup (hooks, install) again; to start fresh, look at it first, then run \`cleo worktree destroy ${taskId}\`.`
+            cleanup.worktreeRemoved ? '' : ` ${keptWorktreeAdvice(taskId)}`
           }`,
         });
       }
@@ -2779,7 +2843,8 @@ export async function orchestrateSpawn(
     // can react programmatically. The full verdict is attached to
     // `error.details.atomicity` so diagnostics are preserved. The pre-check
     // above already refused these; this guards a task edited in between.
-    if (!payload.atomicity.allowed) return atomicityRefusal(taskId, payload);
+    if (!payload.atomicity.allowed)
+      return nameKeptWorktree(atomicityRefusal(taskId, payload), taskId, attached);
 
     // T1140: The worktree section is now emitted by buildSpawnPrompt (inside
     // composeSpawnForTask above) as `## Worktree Setup (REQUIRED)`. The prompt
@@ -2901,7 +2966,8 @@ export async function orchestrateSpawn(
     // The custody read opens the store before any pipeline step, so a store
     // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
     // it must not surface as a bare numeric code with its fix dropped.
-    if (err instanceof CleoError) return cleoErrorToEngineResult(err);
+    if (err instanceof CleoError)
+      return nameKeptWorktree(cleoErrorToEngineResult(err), taskId, attached);
     const code = (err as { code?: string }).code ?? 'E_GENERAL';
     // T9545 — when our budget supervisor aborts a step, the helper throws
     // an Error with `code === 'E_TIMEOUT'`. Surface a structured envelope
@@ -2915,7 +2981,11 @@ export async function orchestrateSpawn(
       const step = (stepMatch?.[1] ?? 'budget-exceeded') as SpawnPipelineStep;
       return await buildTimeoutEnvelope(step);
     }
-    return engineError(code, (err as Error).message, { fix: codedError(err)?.fix });
+    return nameKeptWorktree(
+      engineError(code, (err as Error).message, { fix: codedError(err)?.fix }),
+      taskId,
+      attached,
+    );
   } finally {
     // T9545 — always release the budget timer so the Node event loop can exit.
     clearTimeout(budgetTimer);

@@ -765,6 +765,63 @@ describe('orchestrateSpawn — worktree lock safety (T12506 review)', () => {
     expect(result.error?.fix).toContain(error);
   });
 
+  it('a timeout while provisioning names the worktree it may have left (T16591)', async () => {
+    reset();
+    // The supervisor gives up on a step; createWorktree goes on in the background.
+    spawnWorktreeMock.mockRejectedValue(
+      Object.assign(new Error(`E_TIMEOUT: step 'provision-worktree' aborted`), {
+        code: 'E_TIMEOUT',
+      }),
+    );
+    const result = await orchestrateSpawn('T9999');
+    expect(result.error?.code).toBe('E_TIMEOUT');
+    expect(result.error?.details).toMatchObject({
+      step: 'provision-worktree',
+      expectedWorktree: { path: expect.stringMatching(/T9999$/), branch: 'task/T9999' },
+    });
+    expect(result.error?.fix).toContain('may still be running or may have left a worktree at');
+    expect(result.error?.fix).toContain('(branch task/T9999)');
+    expect(result.error?.fix).not.toContain('removed');
+    expect(disposeOwnedWorktreeMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a compose error', () => Promise.reject(new Error('composer broke')), 'E_GENERAL'],
+    ['the second atomicity check', () => Promise.resolve(atomicityRefusal), 'E_ATOMICITY_NO_SCOPE'],
+  ])('%s after provisioning names the worktree it leaves (T16591)', async (_name, compose, code) => {
+    reset();
+    spawnWorktreeMock.mockResolvedValue(wtResult());
+    composeSpawnPayloadMock
+      .mockResolvedValueOnce({ ...atomicityRefusal, atomicity: { allowed: true } })
+      .mockImplementationOnce(compose);
+    const result = await orchestrateSpawn('T9999');
+    expect(result.error?.code).toBe(code);
+    expect(result.error?.details).toMatchObject({
+      worktree: { path: '/tmp/wt/T9999', branch: 'task/T9999' },
+    });
+    expect(result.error?.fix).toContain('Worktree kept: /tmp/wt/T9999 (branch task/T9999)');
+  });
+
+  it('a timeout with a re-attached worktree says it was kept, not removed (T16591)', async () => {
+    reset();
+    spawnWorktreeMock.mockResolvedValue(wtResult({ reused: true }));
+    composeSpawnPayloadMock
+      .mockResolvedValueOnce({ ...atomicityRefusal, atomicity: { allowed: true } })
+      .mockRejectedValueOnce(
+        Object.assign(new Error(`E_TIMEOUT: step 'compose-prompt' aborted`), {
+          code: 'E_TIMEOUT',
+        }),
+      );
+    const result = await orchestrateSpawn('T9999');
+    expect(result.error?.code).toBe('E_TIMEOUT');
+    expect(disposeOwnedWorktreeMock).not.toHaveBeenCalled();
+    expect(result.error?.details).toMatchObject({
+      worktree: { path: '/tmp/wt/T9999', branch: 'task/T9999' },
+    });
+    expect(result.error?.fix).toContain('Worktree kept: /tmp/wt/T9999 (branch task/T9999)');
+    expect(result.error?.fix).not.toContain('removed');
+  });
+
   it('T14126: a --resume packet carries every isolation variable its prompt exports', async () => {
     reset();
     composeSpawnPayloadMock.mockImplementation(

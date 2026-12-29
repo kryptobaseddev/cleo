@@ -845,7 +845,7 @@ async function provisionUnderLock(
             `E_WT_IDENTITY_MISMATCH: worktree projectId "${worktreeProjectId}" ` +
               `does not match parent projectId "${parentProjectId}". ` +
               `The worktree .cleo/project-info.json is corrupt or copied from a different project. ` +
-              `In the parent project run cleo doctor project-identity --resolve --dry-run, then cleo doctor project-identity --resolve, and create the worktree again.`,
+              `In the parent project run cleo doctor project-identity --resolve --dry-run, then cleo doctor project-identity --resolve. If this worktree was kept, look at it and run cleo worktree destroy ${taskId}. Then create it again.`,
           ),
           {
             code: 'E_WT_IDENTITY_MISMATCH',
