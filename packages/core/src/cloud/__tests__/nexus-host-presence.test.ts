@@ -143,9 +143,9 @@ describe('lifetime, role and task (T16374)', () => {
 
   it('posts them, and leaves out a role or task Nexus would refuse', () => {
     expect(buildHostPresenceBody([worker]).agents).toEqual([{ ...worker, ttl_seconds: 180 }]);
-    expect(
-      buildHostPresenceBody([{ ...worker, role: 'a\nb', task: 'proj-1' }]).agents,
-    ).toEqual([{ ...plain, lifetime: 'ephemeral' }]);
+    expect(buildHostPresenceBody([{ ...worker, role: 'a\nb', task: 'proj-1' }]).agents).toEqual([
+      { ...plain, lifetime: 'ephemeral' },
+    ]);
   });
 
   it('repeats a refused post once without them, and never a second time', async () => {

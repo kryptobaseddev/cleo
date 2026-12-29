@@ -62,7 +62,8 @@ export async function refuseNamedRole(
   // shortcut: two starts at the same moment both pass; the mailbox claim then lets one hold the name.
   // Upgrade when roles run without AgentMBX.
   const running = (await listWorkerRecords(projectRoot)).find(
-    (worker) => worker.lifetime === 'persistent' && worker.role === role && worker.stoppedAt === null,
+    (worker) =>
+      worker.lifetime === 'persistent' && worker.role === role && worker.stoppedAt === null,
   );
   if (running)
     // @sync-invariant none:local-only a role is one agent at a time
