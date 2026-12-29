@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.36.0
+version: 3.37.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.36.0
+  version: 3.37.0
   tier: core
   install: harness
   covers:
@@ -174,6 +174,9 @@ tool allow-list, so its lead is reported as not installed (T14374).
 template's digest in `seed_sha256`. That digest is the only proof `cleo agent doctor --repair`
 accepts before it refreshes an installed seed that no longer parses; an edited file is reported,
 never overwritten, and a replaced file is kept as `<file>.bak-<instant>` (T14654).
+At a terminal, the first `cleo init` asks once whether to use Cleo Nexus or only this computer
+(T16373). An agent's or CI run is never asked: its next steps name `cleo login nexus`.
+
 On a project with no tasks, `cleo init`'s next steps start with the root saga
 (`cleo saga create --title ... --acceptance ...`), the only node allowed without a parent; the
 first `cleo add` refusal names the same command (T14186).

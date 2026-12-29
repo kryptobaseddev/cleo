@@ -211,6 +211,8 @@ export interface NexusLocalReplicaRead {
    * means "unknown", not "unbound", so the caller must not conclude not-linked.
    */
   readonly unreadable: boolean;
+  /** `true` when `cleo sync disable` turned this store's sync off (T16373). */
+  readonly offByHand?: boolean;
   /** `W_NEXUS_REPLICA_UNREADABLE` when `unreadable`. */
   readonly warning: CloudWarning | null;
 }
@@ -247,12 +249,16 @@ function unreadableStore(reason: string): NexusLocalReplicaRead {
 export async function readNexusLocalReplicaId(projectRoot: string): Promise<NexusLocalReplicaRead> {
   // The project store path, as resolveDualScopeDbPath('project', root) builds it.
   const path = join(resolveCleoDir(projectRoot), 'cleo.db');
-  const { activeReplica, projectReplicaBinding } = await import('../store/sync/replica.js');
+  const [{ activeReplica, projectReplicaBinding }, { isSyncDisabledByOperator }] =
+    await Promise.all([import('../store/sync/replica.js'), import('../store/sync/disable.js')]);
   const read = await readStoreSnapshot(path, (db) => {
     const row = activeReplica(db, 'project');
-    return row
-      ? { replicaId: row.replicaId, replicaBinding: projectReplicaBinding(db, row, path) }
-      : { replicaId: null };
+    return {
+      ...(row
+        ? { replicaId: row.replicaId, replicaBinding: projectReplicaBinding(db, row, path) }
+        : { replicaId: null }),
+      ...(isSyncDisabledByOperator(db) ? { offByHand: true } : {}),
+    };
   });
   if (read.kind === 'absent') return { replicaId: null, unreadable: false, warning: null };
   if (read.kind === 'unreadable') return unreadableStore(read.reason);

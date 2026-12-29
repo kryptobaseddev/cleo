@@ -178,6 +178,7 @@ function namedProject(
 ): NexusNamedProject {
   const fromName = safeNexusProjectName(decrypted);
   const label = safeNexusProjectName(item.label);
+  const gitAddress = safeNexusProjectName(item.remoteUrl);
   const [name, nameSource]: [string, NexusProjectNameSource] = fromName
     ? [fromName, 'encrypted-name']
     : label
@@ -189,6 +190,7 @@ function namedProject(
     nameSource,
     label,
     organizationName: safeNexusProjectName(item.organizationName),
+    ...(gitAddress ? { gitAddress } : {}),
     lastSyncAt: item.lastSyncAt ?? null,
     hasBackup: item.headCheckpointId === undefined ? null : item.headCheckpointId !== null,
     onThisDevice: deviceId !== null && item.replicas.some((r) => r.deviceId === deviceId),

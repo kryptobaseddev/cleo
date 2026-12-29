@@ -120,6 +120,7 @@ interface Item {
   organizationName?: string;
   encryptedName?: string | null;
   headCheckpointId?: string | null;
+  remoteUrl?: string;
   replicaDevices?: string[];
 }
 
@@ -128,7 +129,7 @@ function listItem(i: Item): Record<string, unknown> {
     projectId: i.projectId,
     label: i.label,
     encryptedName: i.encryptedName ?? null,
-    remoteUrl: null,
+    remoteUrl: i.remoteUrl ?? null,
     organizationId: ORG,
     organizationName: i.organizationName ?? 'Personal',
     createdByUserId: USER,
@@ -258,6 +259,16 @@ describe('display names', () => {
     const r = await listNexusNamedProjects(opts(s.fetch, { openName: lockedOpener }));
     expect(r.projects[0]?.name).toBe('evil]0;title');
   });
+});
+
+it('carries the Git address the server holds, and no field without one (T16373)', async () => {
+  const s = server([
+    { projectId: P1, label: 'a', remoteUrl: 'github.com/owner/repo' },
+    { projectId: P2, label: 'b' },
+  ]);
+  const r = await listNexusNamedProjects(opts(s.fetch, { openName: lockedOpener }));
+  expect(r.projects[0]?.gitAddress).toBe('github.com/owner/repo');
+  expect(r.projects[1]).not.toHaveProperty('gitAddress');
 });
 
 describe('restore commands', () => {

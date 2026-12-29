@@ -35,6 +35,8 @@ import type { CloudVaultSnapshot } from './nexus-vault.js';
  *   (or the cloud already held this exact state).
  * - `link-failed`: linking failed; nothing was pushed.
  * - `backup-failed`: the project is linked, but the backup failed.
+ * - `on-hold`: the project is linked, but no backup was sent: it is on hold in Cleo Nexus, or
+ *   Cleo Nexus did not confirm that it is not.
  * - `restored`: the cloud held a backup this copy never synced; it was restored here and linked.
  * - `restore-failed`: restoring that backup failed (for example, local rows it would overwrite).
  * - `offered`: a non-interactive run inside an unlinked project; nothing was done and
@@ -48,6 +50,7 @@ export const NEXUS_FIRST_RUN_STATES = [
   'backed-up',
   'link-failed',
   'backup-failed',
+  'on-hold',
   'restored',
   'restore-failed',
   'offered',
@@ -78,6 +81,8 @@ export interface NexusNamedProject {
   label: string | null;
   /** The owning organization's name, when the server sent it. */
   organizationName: string | null;
+  /** The Git address the project was linked with (`host/owner/repo`); absent when the server holds none. */
+  gitAddress?: string;
   /** The newest sync over every replica, when the server sent it. */
   lastSyncAt: string | null;
   /**
@@ -160,6 +165,11 @@ export interface NexusFirstRunResult {
    * option as `{ command, effect }`; empty otherwise.
    */
   choices: NexusFirstRunChoice[];
+  /**
+   * Whether the run left the project syncing; absent when it did not get to the step that turns
+   * sync on (nothing linked, or automatic sync is switched off here).
+   */
+  syncOn?: boolean;
   /** Non-fatal problems met on the way (secret-free). */
   warnings: CloudWarning[];
 }

@@ -10,12 +10,14 @@
  * @task T13102
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
   CloudPushResult,
   CloudRestoreResult,
+  CloudWarning,
   NexusNamedProject,
   NexusProjectLink,
   NexusProjectLinkResult,
@@ -27,6 +29,7 @@ import {
   NEXUS_FIRST_RUN_QUESTION,
   NEXUS_FIRST_RUN_RESTORE_QUESTION,
   type NexusFirstRunOptions,
+  pullExistingNexusProject,
   runNexusFirstRun,
   W_NEXUS_FIRST_RUN_BACKUP,
   W_NEXUS_FIRST_RUN_LINK,
@@ -41,6 +44,7 @@ const defaults = vi.hoisted(() => ({
   link: vi.fn(),
   push: vi.fn(),
   enableSync: vi.fn(async () => ({})),
+  heldWarning: vi.fn(async () => null),
 }));
 vi.mock('../nexus-link.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../nexus-link.js')>();
@@ -48,7 +52,12 @@ vi.mock('../nexus-link.js', async (importOriginal) => {
 });
 vi.mock('../nexus-vault.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../nexus-vault.js')>();
-  return { ...mod, pushNexusVault: defaults.push, enableSyncPush: defaults.enableSync };
+  return {
+    ...mod,
+    pushNexusVault: defaults.push,
+    enableSyncPush: defaults.enableSync,
+    syncHeldWarning: defaults.heldWarning,
+  };
 });
 
 const API = 'https://api.nexus.test';
@@ -184,6 +193,7 @@ function stubs() {
       restoreResult(),
     ),
     cloudBackup: vi.fn(async () => false),
+    heldWarning: vi.fn(async (_q: unknown): Promise<CloudWarning | null> => null),
     listProjects: vi.fn(
       async (): Promise<NexusNamedProjectsResult> => ({
         apiUrl: API,
@@ -210,6 +220,7 @@ function run(
     push: s.push,
     restore: s.restore,
     cloudBackup: s.cloudBackup,
+    heldWarning: s.heldWarning,
     listProjects: s.listProjects,
     confirm: s.confirm,
     enableSync: s.enableSync,
@@ -253,6 +264,25 @@ describe('guided first run inside an unlinked project', () => {
     expect(r.backup).toEqual({ status: 'pushed', snapshot: pushResult().snapshot });
     expect(r.link?.remoteProjectId).toBe(PROJECT_ID);
     expect(r.nextCommand).toBeNull();
+  });
+
+  it.each([
+    'yes',
+    'unattended',
+    'prompt',
+  ] as const)('a project on hold is linked with consent %s, but no backup is sent (T16381)', async (consent) => {
+    const s = stubs();
+    const held = { code: 'W_SYNC_HELD', message: 'on hold' };
+    s.heldWarning.mockResolvedValueOnce(held);
+    s.enableSync.mockResolvedValue({ warnings: [held] });
+    const r = await run(s, { consent });
+    expect(r).toMatchObject({ state: 'on-hold', backup: null, nextCommand: 'cleo login nexus' });
+    expect(r.link?.remoteProjectId).toBe(PROJECT_ID);
+    expect(r.warnings).toEqual([held]);
+    expect(s.heldWarning).toHaveBeenCalledWith(
+      expect.objectContaining({ projectRoot, projectId: PROJECT_ID }),
+    );
+    expect(s.push).not.toHaveBeenCalled();
   });
 
   it('a terminal is asked once and a yes links and backs up', async () => {
@@ -309,6 +339,7 @@ describe('guided first run inside an unlinked project', () => {
       apiUrl: API,
       projectRoot,
       consent: 'prompt',
+      cloudBackup: async () => false,
       link: s.link,
       push: s.push,
     });
@@ -414,10 +445,44 @@ describe('guided first run inside an unlinked project', () => {
     expect(r.backup?.status).toBe('up-to-date');
   });
 
+  it.each([
+    'yes',
+    'unattended',
+    'prompt',
+  ] as const)('a lookup that fails is not "no backup": %s links and sends nothing (T16373)', async (consent) => {
+    const s = stubs();
+    s.cloudBackup.mockRejectedValueOnce(
+      new NexusAccountError('E_NEXUS_UNREACHABLE', 'no answer from the API'),
+    );
+    const r = await run(s, { consent });
+    expect(r.state).toBe('link-failed');
+    expect(r.nextCommand).toBe('cleo login nexus');
+    expect(r.warnings).toEqual([
+      {
+        code: W_NEXUS_FIRST_RUN_LINK,
+        message: expect.stringContaining('E_NEXUS_UNREACHABLE: no answer from the API'),
+      },
+    ]);
+    for (const step of [s.confirm, s.link, s.push, s.restore, s.enableSync]) {
+      expect(step).not.toHaveBeenCalled();
+    }
+  });
+
+  it('the questions say that the Git address is sent (T16373)', () => {
+    for (const q of [NEXUS_FIRST_RUN_QUESTION, NEXUS_FIRST_RUN_RESTORE_QUESTION]) {
+      expect(q).toContain('Git address (like github.com/owner/repo)');
+    }
+  });
+
   it('without stubs it links with linkProjectToNexus and pushes with pushNexusVault', async () => {
     defaults.link.mockResolvedValueOnce(linkResult());
     defaults.push.mockResolvedValueOnce(pushResult());
-    const r = await runNexusFirstRun({ apiUrl: API, projectRoot, consent: 'yes' });
+    const r = await runNexusFirstRun({
+      apiUrl: API,
+      projectRoot,
+      consent: 'yes',
+      cloudBackup: async () => false,
+    });
     expect(r.state).toBe('backed-up');
     expect(defaults.link).toHaveBeenCalledWith(
       expect.objectContaining({ apiUrl: API, projectRoot }),
@@ -743,8 +808,159 @@ describe('login leaves the linked project syncing (T13549)', () => {
       apiUrl: API,
       projectRoot,
       consent: 'yes',
+      cloudBackup: async () => false,
       readAutoSync: async () => undefined,
     });
     expect(defaults.enableSync).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('first setup pulls the project Cleo Nexus already holds (T16373)', () => {
+  const ADDRESS = 'github.com/owner/repo';
+  const OTHER = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a77';
+
+  /** `outside` as a repository with an origin and no CLEO project in it. */
+  function repository(): string {
+    delete process.env['CLEO_DIR'];
+    execFileSync('git', ['init', '-q', outside]);
+    execFileSync('git', [
+      '-C',
+      outside,
+      'remote',
+      'add',
+      'origin',
+      'git@github.com:Owner/Repo.git',
+    ]);
+    return outside;
+  }
+
+  function pull(
+    s: ReturnType<typeof stubs>,
+    root: string,
+    choose: Parameters<typeof pullExistingNexusProject>[1],
+  ) {
+    return pullExistingNexusProject(
+      {
+        apiUrl: API,
+        projectRoot: root,
+        consent: 'yes',
+        deviceId: DEVICE,
+        link: s.link,
+        push: s.push,
+        restore: s.restore,
+        cloudBackup: s.cloudBackup,
+        listProjects: s.listProjects,
+        enableSync: s.enableSync,
+        readAutoSync: s.readAutoSync,
+      },
+      choose,
+    );
+  }
+
+  const listed = (projects: NexusNamedProject[], incomplete = false) => ({
+    apiUrl: API,
+    projects,
+    incomplete,
+    warnings: [],
+  });
+
+  it('a clone is found by its project id and pulled without a choice, never forced', async () => {
+    const s = stubs();
+    s.cloudBackup.mockResolvedValue(true);
+    const choose = vi.fn(async () => null);
+    const r = await pull(s, projectRoot, choose);
+    expect(r).toMatchObject({ state: 'restored', syncOn: true, restore: { tables: 4 } });
+    expect(s.restore.mock.calls[0]?.[0]).toMatchObject({
+      projectId: PROJECT_ID,
+      into: projectRoot,
+    });
+    expect(s.restore.mock.calls[0]?.[0]).not.toHaveProperty('force');
+    expect(choose).not.toHaveBeenCalled();
+    expect(s.push).not.toHaveBeenCalled();
+  });
+
+  it('matches of the Git address are shown, and the chosen one is pulled', async () => {
+    const s = stubs();
+    const one = named({ gitAddress: ADDRESS });
+    const two = named({ projectId: OTHER, name: 'second', gitAddress: 'GitHub.com/Owner/Repo' });
+    s.listProjects.mockResolvedValue(
+      listed([
+        one,
+        two,
+        named({ projectId: 'elsewhere', gitAddress: 'github.com/owner/other' }),
+        named({ projectId: 'no-address' }),
+        named({ projectId: 'no-backup', gitAddress: ADDRESS, restoreCommand: null }),
+      ]),
+    );
+    const choose = vi.fn(async () => two);
+    const root = repository();
+    expect((await pull(s, root, choose))?.state).toBe('restored');
+    expect(choose).toHaveBeenCalledWith([one, two], false);
+    expect(s.restore.mock.calls[0]?.[0]).toMatchObject({ projectId: OTHER, into: root });
+  });
+
+  it('a single match is not taken by itself: "none of these" pulls nothing', async () => {
+    const s = stubs();
+    s.listProjects.mockResolvedValue(listed([named({ gitAddress: ADDRESS })]));
+    const choose = vi.fn(async () => null);
+    expect(await pull(s, repository(), choose)).toBeNull();
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(s.restore).not.toHaveBeenCalled();
+  });
+
+  it('no match is a new project; a list cut short asks first', async () => {
+    const s = stubs();
+    const choose = vi.fn(async () => null);
+    const root = repository();
+    expect(await pull(s, root, choose)).toBeNull();
+    expect(choose).not.toHaveBeenCalled();
+    s.listProjects.mockResolvedValue(listed([], true));
+    expect(await pull(s, root, choose)).toBeNull();
+    expect(choose).toHaveBeenCalledWith([], true);
+  });
+
+  it('a folder inside the repository is never matched by its address', async () => {
+    const s = stubs();
+    const folder = join(repository(), 'src');
+    mkdirSync(folder);
+    expect(await pull(s, folder, async () => null)).toBeNull();
+    expect(s.listProjects).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'cloudBackup',
+    'listProjects',
+  ] as const)('a failed lookup (%s) pulls, links and sends nothing', async (which) => {
+    const s = stubs();
+    s[which].mockRejectedValue(new NexusAccountError('E_NEXUS_UNREACHABLE', 'no answer'));
+    const root = which === 'cloudBackup' ? projectRoot : repository();
+    const r = await pull(s, root, async () => null);
+    expect(r?.state).toBe('link-failed');
+    expect(r?.warnings[0]?.message).toContain('E_NEXUS_UNREACHABLE');
+    for (const step of [s.restore, s.link, s.push]) expect(step).not.toHaveBeenCalled();
+  });
+
+  it('a store with other content is refused with both ways forward', async () => {
+    const s = stubs();
+    s.cloudBackup.mockResolvedValue(true);
+    s.restore.mockRejectedValue(
+      new NexusAccountError('E_NEXUS_VAULT_LOCAL_CHANGES', '3 rows were never synced'),
+    );
+    const r = await pull(s, projectRoot, async () => null);
+    expect(r?.state).toBe('restore-failed');
+    expect(r?.choices).toHaveLength(2);
+    expect(s.enableSync).not.toHaveBeenCalled();
+  });
+
+  it('a pulled project on hold says that sync is off', async () => {
+    const s = stubs();
+    s.cloudBackup.mockResolvedValue(true);
+    const held = { code: 'W_SYNC_HELD', message: 'on hold' };
+    // As enableSyncPush answers: a hold is a project's, never the global store's.
+    s.enableSync.mockImplementation(async (o: unknown) =>
+      (o as { scope: string }).scope === 'project' ? { warnings: [held] } : {},
+    );
+    const r = await pull(s, projectRoot, async () => null);
+    expect(r).toMatchObject({ state: 'restored', syncOn: false, warnings: [held] });
   });
 });

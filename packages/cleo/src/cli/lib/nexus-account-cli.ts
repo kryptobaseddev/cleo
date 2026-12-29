@@ -146,11 +146,13 @@ export function emitNexusResult(
  *
  * @param args - Parsed citty args (`--api-url`, `--no-browser`).
  * @param openBrowser - Browser opener (the one `cleo llm login` uses).
+ * @param signal - Stops the wait for the browser.
  * @returns The secret-free login result.
  */
 export async function runNexusLogin(
   args: Readonly<Record<string, unknown>>,
   openBrowser: (url: string) => void,
+  signal?: AbortSignal,
 ): Promise<NexusLoginResult> {
   const { loginToNexus } = await import(
     /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-auth.js'
@@ -169,6 +171,7 @@ export async function runNexusLogin(
       if (!noBrowser) openBrowser(code.verificationUriComplete ?? code.verificationUri);
     },
     onPending: writeDeviceCodePending,
+    ...(signal ? { signal } : {}),
   };
   const readOnly = args['read-only'] === true;
   const name = typeof args['name'] === 'string' && args['name'] !== '' ? args['name'] : undefined;

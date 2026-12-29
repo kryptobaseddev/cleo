@@ -114,7 +114,12 @@ export async function runCloudPush(args: Args): Promise<void> {
 export async function runSyncEnablePush(args: Args): Promise<void> {
   await runCloudRead<CloudSyncPushEnableResult>(
     'sync.enable.push',
-    async () => (await vaultModule()).enableSyncPush(common(args, 'sync.enable.push')),
+    async () =>
+      (await vaultModule()).enableSyncPush({
+        ...common(args, 'sync.enable.push'),
+        onHeld: (w) =>
+          process.stderr.write(`Turning sync on by hand. ${terminalSafe(w.message)}\n`),
+      }),
     (r) =>
       r.status === 'already'
         ? `Push is already on for ${r.streamId} (genesis cut at capture ${r.cut}).`

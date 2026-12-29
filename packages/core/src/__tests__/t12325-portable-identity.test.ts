@@ -29,6 +29,7 @@ import {
   resolveProjectByCwd,
 } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sharedGitAddress } from '../nexus/identity.js';
 import { registerProjectOnEncounter } from '../paths.js';
 import { ensureGitignore, ensureProjectInfo } from '../scaffold/ensure-config.js';
 import {
@@ -290,5 +291,35 @@ describe('write-once: the tracked file is never rewritten', () => {
       'github.com/acme/widget',
     );
     expect(normalizeRemoteUrl('ssh://git@host:2222/acme/widget.git')).toBe('host:2222/acme/widget');
+  });
+
+  it.each([
+    'git@github.com:Acme/Widget.git',
+    'github.com:acme/widget',
+    'https://github.com/acme/widget/',
+    'https://me:secret@github.com:443/acme/widget.git?token=secret#x',
+    'ssh://git@github.com:2222/acme/widget.git',
+  ])('shares only host/owner/repo of %s (T16373)', (url) => {
+    expect(sharedGitAddress(url)).toBe('github.com/acme/widget');
+  });
+
+  it.each([
+    null,
+    '',
+    '/Users/me/projects/widget',
+    '../widget',
+    'C:\\repos\\widget',
+    'C:/repos/widget',
+    'file:///Users/me/widget.git',
+    'file://host.example/me/widget.git',
+    'work:acme/widget.git',
+    'git@host.example:/srv/git/widget.git',
+    'ssh://me@host.example/home/me/widget.git',
+    'ssh://me@host.example/~me/widget.git',
+    'https://github.com/acme',
+    'https://github.com/acme/..',
+    `https://github.com/acme/${'w'.repeat(500)}`,
+  ])('shares nothing for %s (T16373)', (url) => {
+    expect(sharedGitAddress(url)).toBeNull();
   });
 });

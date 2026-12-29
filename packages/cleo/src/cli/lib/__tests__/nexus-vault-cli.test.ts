@@ -181,7 +181,11 @@ describe('flags reach the core calls', () => {
       replicaSeqFloor: null,
     });
     await runSyncEnablePush({ 'api-url': API, scope: 'global' });
-    expect(opts(enableSyncPush)).toEqual({ apiUrl: API, scope: 'global' });
+    expect(opts(enableSyncPush)).toEqual({
+      apiUrl: API,
+      scope: 'global',
+      onHeld: expect.any(Function),
+    });
     expect(written()).toContain('cp-1');
   });
 
