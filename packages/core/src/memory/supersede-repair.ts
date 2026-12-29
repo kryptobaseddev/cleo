@@ -30,11 +30,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import type {
   ObservationLinkChange,
   ObservationLinkChoice,
+  ObservationLinkChoices,
 } from '@cleocode/contracts/knowledge-health';
 import type {
   DecisionSupersedeLinkRepair,
   ObservationSupersedeLink,
 } from '../store/memory-accessor.js';
+import { canonicalStoreTimestamp } from '../store/sync/timestamp-canon.js';
 import { memoryEligibilityClause } from './eligibility.js';
 
 /** Minimal decision row shape read by the supersede-repair scanner. */
@@ -692,6 +694,44 @@ export function scanBrokenObservationLinks(
     .map(([id, supersededBy]) => ({ id, supersededBy }));
 }
 
+/**
+ * List observations that have a valid successor but no end date (T16458). They are hidden
+ * here, but another device can show them. Broken links are left to
+ * {@link scanBrokenObservationLinks}.
+ *
+ * The date is the creation of the successor, or of the row itself if that is later, in the
+ * form sync sends: two devices that hold the same rows find the same date.
+ *
+ * @param db - Open project or global database handle.
+ * @returns The rows sorted by id; `endDate` is null when a creation date cannot be read.
+ * @example
+ * ```ts
+ * const undated = scanUndatedObservationLinks(db);
+ * ```
+ */
+export function scanUndatedObservationLinks(
+  db: DatabaseSync,
+): Array<{ id: string; supersededBy: string; endDate: string | null }> {
+  const broken = new Set(scanBrokenObservationLinks(db).map(({ id }) => id));
+  return db
+    .prepare(
+      `SELECT o.id, o.superseded_by, o.created_at AS own, s.created_at AS successor
+         FROM main.brain_observations o JOIN main.brain_observations s ON s.id = o.superseded_by
+        WHERE o.invalid_at IS NULL ORDER BY o.id`,
+    )
+    .all()
+    .map((row) => {
+      const own = canonicalStoreTimestamp(String(row.own));
+      const successor = canonicalStoreTimestamp(String(row.successor));
+      return {
+        id: String(row.id),
+        supersededBy: String(row.superseded_by),
+        endDate: own && successor && (own > successor ? own : successor),
+      };
+    })
+    .filter(({ id }) => !broken.has(id));
+}
+
 /** What to check before a missing successor is taken for lost (T16390). */
 export const MISSING_SUCCESSOR_ADVICE =
   'It may not have synced yet: cleo cloud status shows whether sync is behind.';
@@ -699,8 +739,9 @@ export const MISSING_SUCCESSOR_ADVICE =
 /**
  * Read what the caller chose for each broken link (T16390).
  *
- * @param text - `<id>=restore`, `<id>=end` or `<id>=<successor id>`, separated by commas.
- * @returns One choice per observation, or why the text is refused.
+ * @param text - `<id>=restore`, `<id>=end` or `<id>=<successor id>`, separated by commas;
+ *   or `all=end-date` alone.
+ * @returns One choice per observation or `end-date`, or why the text is refused.
  * @example
  * ```ts
  * parseObservationLinkChoices('O-lost=restore,O-loop=O-newer');
@@ -708,7 +749,8 @@ export const MISSING_SUCCESSOR_ADVICE =
  */
 export function parseObservationLinkChoices(
   text: string,
-): { ok: true; choices: ObservationLinkChoice[] } | { ok: false; reason: string } {
+): { ok: true; choices: ObservationLinkChoices } | { ok: false; reason: string } {
+  if (text.trim() === 'all=end-date') return { ok: true, choices: 'end-date' };
   const choices: ObservationLinkChoice[] = [];
   for (const part of text.split(',')) {
     const [id, choice, ...rest] = part.split('=').map((word) => word.trim());
@@ -735,8 +777,11 @@ export function parseObservationLinkChoices(
  * replacement is never undone. That includes a row whose successor is itself broken: the
  * successor must be repaired first.
  *
+ * `end-date` instead gives every row of {@link scanUndatedObservationLinks} its date and
+ * leaves the successors alone.
+ *
  * @param db - Open project or global database handle.
- * @param choices - What becomes of each observation.
+ * @param choices - What becomes of each observation, or `end-date`.
  * @param at - End date for a row that stays hidden and has none.
  * @returns The exact columns before and after, or why nothing may change.
  * @example
@@ -746,9 +791,28 @@ export function parseObservationLinkChoices(
  */
 export function planObservationLinkRepairs(
   db: DatabaseSync,
-  choices: readonly ObservationLinkChoice[],
+  choices: ObservationLinkChoices,
   at: string,
 ): { ok: true; changes: ObservationLinkChange[] } | { ok: false; reason: string } {
+  if (choices === 'end-date') {
+    const dated = scanUndatedObservationLinks(db).flatMap(({ id, supersededBy, endDate }) =>
+      endDate === null
+        ? []
+        : [
+            {
+              id,
+              before: { supersededBy, invalidAt: null },
+              after: { supersededBy, invalidAt: endDate },
+            },
+          ],
+    );
+    return dated.length > 0
+      ? { ok: true, changes: dated }
+      : {
+          ok: false,
+          reason: 'No observation of this store lacks only an end date that stored dates can give.',
+        };
+  }
   const read = db.prepare(
     'SELECT superseded_by, invalid_at FROM main.brain_observations WHERE id = ?',
   );

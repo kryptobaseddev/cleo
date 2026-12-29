@@ -751,6 +751,63 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     ).toEqual({ superseded_by: 'O-late' });
   });
 
+  it.each([
+    'project',
+    'global',
+  ] as const)('dates replaced observations of the %s store from stored data, and takes it back (T16458)', async (store) => {
+    const db =
+      store === 'project'
+        ? getBrainNativeDb(root)!
+        : getDualScopeNativeDb(await openDualScopeDb('global'));
+    const add = db.prepare(
+      `INSERT INTO main.brain_observations (id, type, title, narrative, created_at, superseded_by, invalid_at)
+       VALUES (?, 'discovery', ?, 'Content', ?, ?, ?)`,
+    );
+    const ended = '2026-05-01T00:00:00.000Z';
+    for (const [id, created, next, end] of [
+      ['O-now', '2026-03-02 10:00:00', null, null],
+      ['O-old', '2026-03-01 10:00:00', 'O-now', null],
+      ['O-late', '2026-03-03T10:00:00.5Z', 'O-now', null],
+      ['O-dated', '2026-03-01 10:00:00', 'O-now', ended],
+      ['O-odd', 'long ago', 'O-now', null],
+      ['O-lost', '2026-03-01 10:00:00', 'O-gone', null],
+    ] as const)
+      add.run(id, id, created, next, end);
+    const rows = () => db.prepare('SELECT * FROM main.brain_observations ORDER BY id').all();
+    const before = rows();
+    const undated = async () =>
+      (await assess()).health.findings.find((f) => f.id.startsWith('supersede-undated-'));
+
+    const finding = await undated();
+    expect(finding?.affectedRecordIds).toEqual(['O-late', 'O-odd', 'O-old']);
+    expect(finding?.description).toContain(`3 observation(s) of the ${store} store`);
+    expect(finding?.description).toContain('another device may show them as current');
+    expect(finding?.description).toContain('1 of them cannot be dated');
+
+    const parsed = parseObservationLinkChoices('all=end-date');
+    if (!parsed.ok) throw new Error(parsed.reason);
+    const repair = (actor?: string) =>
+      repairObservationLinks(root, { store, choices: parsed.choices, actor });
+    expect((await repair()).changes.map(({ id, after }) => [id, after])).toEqual([
+      ['O-late', { supersededBy: 'O-now', invalidAt: '2026-03-03T10:00:00.500Z' }],
+      ['O-old', { supersededBy: 'O-now', invalidAt: '2026-03-02T10:00:00.000Z' }],
+    ]);
+    expect(rows()).toEqual(before);
+
+    const { receipt } = await repair('tester');
+    const dates: Record<string, string> = {
+      'O-late': '2026-03-03T10:00:00.500Z',
+      'O-old': '2026-03-02T10:00:00.000Z',
+    };
+    expect(rows()).toEqual(
+      before.map((row) => ({ ...row, invalid_at: dates[String(row.id)] ?? row.invalid_at })),
+    );
+    expect((await undated())?.affectedRecordIds).toEqual(['O-odd']);
+    await expect(repair('tester')).rejects.toThrow('No observation of this store lacks only');
+    await rollbackObservationSupersede(root, receipt!);
+    expect(rows()).toEqual(before);
+  });
+
   it('refuses choices it cannot read (T16390)', () => {
     for (const text of ['', 'O-1', 'O-1=', '=end', 'O-1=end=O-2', 'O-1=end,O-1=restore'])
       expect(parseObservationLinkChoices(text), text).toMatchObject({ ok: false });

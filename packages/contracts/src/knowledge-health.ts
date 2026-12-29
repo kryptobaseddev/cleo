@@ -775,6 +775,13 @@ export type ObservationLinkChoice =
   | { id: string; choice: 'restore' | 'end' }
   | { id: string; choice: 'replace'; successorId: string };
 
+/**
+ * What a link repair does: one choice per named row, or `end-date` for every row that has a
+ * valid successor and no end date (T16458). Those are unambiguous, and the date comes from
+ * stored data, so every device writes the same.
+ */
+export type ObservationLinkChoices = readonly ObservationLinkChoice[] | 'end-date';
+
 /** The two columns that hide an observation. */
 export interface ObservationLinkState {
   /** The successor it names. */

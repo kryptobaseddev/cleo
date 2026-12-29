@@ -72,6 +72,9 @@ import { getDb, getNativeDb } from '../store/sqlite.js';
 /** Look-alike decision pairs listed one by one; the full count is always reported. */
 const MAX_LISTED_SIMILARITY_PAIRS = 100;
 
+/** Replaced observations without an end date named in a finding, which gives the full count. */
+const MAX_LISTED_UNDATED = 25;
+
 /** Supersede-repair scanners and planners, loaded only when an assessment or repair runs. */
 type SupersedeRepairModule = typeof SupersedeRepair;
 
@@ -80,29 +83,41 @@ function loadSupersedeRepair(): Promise<SupersedeRepairModule> {
   return import('../memory/supersede-repair.js');
 }
 
-/** Broken observation links of the global store, or why they could not be read. */
-interface MainBrainBrokenLinks {
+/** Observation links of one store that need a repair. */
+interface ObservationLinkScan {
   links: ReturnType<SupersedeRepairModule['scanBrokenObservationLinks']>;
+  undated: ReturnType<SupersedeRepairModule['scanUndatedObservationLinks']>;
+}
+
+/** Those of the global store, or why they could not be read. */
+interface MainBrainLinkScan extends ObservationLinkScan {
   unread?: string;
 }
 
+/** Scan one store for broken links (T14732) and for replaced rows without an end date (T16458). */
+const scanObservationLinks = (
+  repair: SupersedeRepairModule,
+  db: DatabaseSync,
+): ObservationLinkScan => ({
+  links: repair.scanBrokenObservationLinks(db),
+  undated: repair.scanUndatedObservationLinks(db),
+});
+
 /** Scan the global store through a read-only snapshot; it is never created, migrated or written. */
-async function readMainBrainBrokenLinks(
-  scan: SupersedeRepairModule['scanBrokenObservationLinks'],
-): Promise<MainBrainBrokenLinks> {
+async function readMainBrainLinks(repair: SupersedeRepairModule): Promise<MainBrainLinkScan> {
   const path = resolveDualScopeDbPath('global');
-  if (!existsSync(path)) return { links: [] };
+  if (!existsSync(path)) return { links: [], undated: [] };
   try {
     const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
     const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
     try {
-      return { links: scan(snapshot.db) };
+      return scanObservationLinks(repair, snapshot.db);
     } finally {
       snapshot.close();
     }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    return { links: [], unread: `Global observations were not checked: ${reason}` };
+    return { links: [], undated: [], unread: `Global observations were not checked: ${reason}` };
   }
 }
 
@@ -2732,14 +2747,16 @@ async function assessKnowledge(
         : []),
     ];
     const emptySessionSummaries = repairModule.scanEmptySessionSummaryDuplicates(db);
-    const mainBrain: MainBrainBrokenLinks = repairsOnly
-      ? { links: [] }
-      : await readMainBrainBrokenLinks(repairModule.scanBrokenObservationLinks);
+    const mainBrain: MainBrainLinkScan = repairsOnly
+      ? { links: [], undated: [] }
+      : await readMainBrainLinks(repairModule);
     if (mainBrain.unread) partialScans.push(mainBrain.unread);
-    const brokenObservationLinks = [
-      { store: 'project', links: repairModule.scanBrokenObservationLinks(db) },
-      { store: 'global', links: mainBrain.links },
-    ].filter((entry) => entry.links.length > 0);
+    const observationLinks = [
+      { store: 'project', ...scanObservationLinks(repairModule, db) },
+      { store: 'global', links: mainBrain.links, undated: mainBrain.undated },
+    ];
+    const brokenObservationLinks = observationLinks.filter((entry) => entry.links.length > 0);
+    const undatedObservationLinks = observationLinks.filter((entry) => entry.undated.length > 0);
     const semanticReasons: string[] = [
       ...brokenLinks.map((item) => item.reason),
       ...questionableLinks.map((item) => item.reason),
@@ -2761,6 +2778,10 @@ async function assessKnowledge(
       ...brokenObservationLinks.map(
         ({ store, links }) =>
           `${links.length} ${store} observation(s) are hidden as replaced, but their replacements loop or end in a missing row.`,
+      ),
+      ...undatedObservationLinks.map(
+        ({ store, undated }) =>
+          `${undated.length} ${store} observation(s) are replaced but have no end date.`,
       ),
     ];
     result.health.semantics = {
@@ -3116,6 +3137,31 @@ async function assessKnowledge(
         proposedAction: null,
         verification: [
           `Read each row with cleo memory fetch <id>, choose for each, and preview: cleo doctor knowledge --scope ${store} --links "<id>=restore,<id>=end,<id>=<successor id>". Add --fix --actor <name> to apply.`,
+        ],
+        recovery: null,
+      });
+    }
+    for (const { store, undated } of undatedObservationLinks) {
+      const undatable = undated.filter((row) => row.endDate === null).length;
+      result.health.findings.push({
+        id: `supersede-undated-observations:${store === 'global' ? store : coverage.projectId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: undated.slice(0, MAX_LISTED_UNDATED).map((row) => row.id),
+        description: `${undated.length} observation(s) of the ${store} store are replaced but have no end date${undated.length > MAX_LISTED_UNDATED ? ` (the first ${MAX_LISTED_UNDATED} are listed)` : ''}. They are hidden here, but another device may show them as current: an older CLEO release looks only at the end date${store === 'global' ? ', and sync drops a link to a missing row' : ''}.${undatable > 0 ? ` ${undatable} of them cannot be dated: a creation date cannot be read.` : ''}`,
+        evidence: [
+          {
+            id: 'brain_observations',
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'project',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          `Preview: cleo doctor knowledge --scope ${store} --links "all=end-date". Each row gets the date its successor was created, or its own if later, so every device writes the same. Add --fix --actor <name> to apply.`,
         ],
         recovery: null,
       });

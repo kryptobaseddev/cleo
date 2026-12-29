@@ -17,7 +17,8 @@
  *   and deletes the rows the run created (`cleo memory supersede-rollback`).
  *
  * {@link repairObservationLinks} repairs the rows whose successor is missing or loops
- * (T16390), in either store, and leaves a receipt that the same rollback reads.
+ * (T16390) or that lack only an end date (T16458), in either store, and leaves a receipt that
+ * the same rollback reads.
  *
  * Modelled on the receipted repairs of `cleo doctor knowledge` and the
  * auto-row quarantine receipt (memory/auto-row-quarantine.ts).
@@ -33,7 +34,7 @@ import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   ObservationLinkChange,
-  ObservationLinkChoice,
+  ObservationLinkChoices,
   ObservationLinkRepairResult,
 } from '@cleocode/contracts/knowledge-health';
 import { z } from 'zod';
@@ -213,7 +214,7 @@ export async function repairObservationLinks(
   projectRoot: string,
   options: {
     store: ObservationLinkRepairResult['store'];
-    choices: readonly ObservationLinkChoice[];
+    choices: ObservationLinkChoices;
     actor?: string;
     confirmMissing?: boolean;
   },

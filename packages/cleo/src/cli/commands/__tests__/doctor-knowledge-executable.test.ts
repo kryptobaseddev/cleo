@@ -122,6 +122,14 @@ describe('doctor knowledge executable dispatch', () => {
       expect(result.status, result.stderr + result.stdout).toBe(0);
       return JSON.parse(result.stdout).data;
     };
+    db.exec(`INSERT INTO main.brain_observations (id, type, title, narrative, superseded_by, created_at) VALUES
+      ('O-old', 'discovery', 'Old', 'Content', 'O-new', '2026-03-01 10:00:00'),
+      ('O-new', 'discovery', 'New', 'Content', NULL, '2026-03-02 10:00:00')`);
+    expect(succeed(invoke(['--links', 'all=end-date']))).toMatchObject({
+      dryRun: true,
+      changes: [{ id: 'O-old', after: { invalidAt: '2026-03-02T10:00:00.000Z' } }],
+    });
+
     const links = ['--links', 'O-lost=restore,O-self=restore'];
     const apply = [...links, '--fix', '--actor', 'cli-test'];
 

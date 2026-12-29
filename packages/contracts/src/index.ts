@@ -1051,6 +1051,7 @@ export type {
   KnowledgeWithheldRepair,
   ObservationLinkChange,
   ObservationLinkChoice,
+  ObservationLinkChoices,
   ObservationLinkRepairResult,
   ObservationLinkState,
   TaskKnowledgeEvidence,
