@@ -805,15 +805,17 @@ async function keepLiveDocs(
     rmSync(join(sqliteDir, `${DOCS_BYTES_SIDECAR_LABEL}.${keepId}`), { force: true });
     // @sync-invariant none:local-only a refusal that names the raw copies; nothing is replaced
     if (err instanceof CleoError) throw namingRaw(err, raw);
-    const failed = restoreError(
-      ExitCode.FILE_ERROR,
-      'E_RESTORE_KEEP_FAILED',
-      `the live docs databases could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
-      `make room for a copy of them in ${sqliteDir} and stop what may write to them, then run the restore again`,
-      err,
-    );
     // @sync-invariant none:local-only the safety copy of a local docs database failed; nothing is replaced
-    throw namingRaw(failed, raw);
+    throw namingRaw(
+      restoreError(
+        ExitCode.FILE_ERROR,
+        'E_RESTORE_KEEP_FAILED',
+        `the live docs databases could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
+        `make room for a copy of them in ${sqliteDir} and stop what may write to them, then run the restore again`,
+        err,
+      ),
+      raw,
+    );
   }
 }
 
