@@ -40,9 +40,10 @@ import type { ReconstructionResult, VersionDiffSummary, VersionEntry } from 'llm
 import type { SimilarityRankResult } from 'llmtxt/similarity';
 import { CleoError } from '../errors.js';
 import { discoveryEnv, gitDefaultBranchRefs, gitToplevel } from '../git/work-tree.js';
-import { getProjectRoot } from '../paths.js';
+import { getProjectRoot, resolveCleoDir, worktreeScope } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
+import type { NodeSQLiteDatabase } from '../store/sqlite.js';
 import { canonicalizePath } from '../tools/fs.js';
 import { readDocsPublications, upsertDocsPublication } from './publications-store.js';
 
@@ -379,6 +380,14 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
   return `${prefix}${flat.slice(start, end)}${suffix}`;
 }
 
+interface ProjectSearchOptions {
+  type?: string;
+  limit?: number;
+  ownerId?: string;
+  projectRoot?: string;
+  project?: string;
+}
+
 /**
  * Rank the exact current slug first, then literal whole-word matches in published
  * text, then similar documents using `llmtxt/similarity.rankBySimilarity`.
@@ -393,7 +402,7 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
  * not pollute the n-gram fingerprint.
  *
  * @param query - Free-text search query.
- * @param opts  - Optional `type` filter, `limit`, and `projectRoot` override.
+ * @param opts  - Filter by owner and type before ranking. An explicit project selects a registered read-only store.
  * @returns Hits with a snippet and similarity score. A literal hit below the
  * similarity cutoff reports zero and still precedes approximate matches.
  *
@@ -410,7 +419,58 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
  */
 export async function searchAllProjectDocs(
   query: string,
-  opts?: { type?: string; limit?: number; projectRoot?: string },
+  opts: ProjectSearchOptions = {},
+): Promise<DocsProjectSearchResult> {
+  const root = opts.projectRoot ?? getProjectRoot();
+  if (opts.project === undefined) return searchProjectText(root, query, opts);
+
+  const { nexusGetProject } = await import('../nexus/registry.js');
+  const { requireNexusProjectId } = await import('../nexus/identity.js');
+  const project = await nexusGetProject(root, { name: opts.project });
+  if (
+    !project?.tasksDbPath ||
+    project.remote ||
+    requireNexusProjectId(project.path) !== project.projectId
+  ) {
+    // @sync-invariant none:local-only refuse a stale registry entry before opening a peer
+    throw new CleoError(ExitCode.NOT_FOUND, `No matching local project for '${opts.project}'.`, {
+      fix: 'Choose a registered project by its unique ID.',
+    });
+  }
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const { loadNodeSqliteDrizzle } = await import('../store/drizzle-node-sqlite.js');
+  const { tasksSchemaAtHead } = await import('../store/sqlite.js');
+  const { lineageAtHead } = await import('../store/migration-runner.js');
+  const { resolveCorePackageMigrationsFolder } = await import(
+    '../store/resolve-migrations-folder.js'
+  );
+  const snapshot = openCleoDbSnapshot(project.tasksDbPath, { readOnly: true, applyPragmas: false });
+  try {
+    snapshot.db.exec('BEGIN');
+    if (
+      !lineageAtHead(snapshot.db, resolveCorePackageMigrationsFolder('drizzle-cleo-project')) ||
+      !tasksSchemaAtHead(snapshot.db)
+    ) {
+      // @sync-invariant none:local-only a query cannot upgrade another project's store
+      throw new CleoError(ExitCode.CONFIG_ERROR, 'Selected project needs a store upgrade.', {
+        fix: 'Open the selected project and run cleo upgrade there.',
+      });
+    }
+    const db = loadNodeSqliteDrizzle()({ client: snapshot.db });
+    return await worktreeScope.run(
+      { ...worktreeScope.getStore(), worktreeRoot: project.path, projectHash: project.hash },
+      () => searchProjectText(project.path, query, opts, db),
+    );
+  } finally {
+    snapshot.close();
+  }
+}
+
+async function searchProjectText(
+  root: string,
+  query: string,
+  opts: ProjectSearchOptions,
+  snapshot?: NodeSQLiteDatabase,
 ): Promise<DocsProjectSearchResult> {
   let rankBySimilarity: (
     q: string,
@@ -425,13 +485,18 @@ export async function searchAllProjectDocs(
     throwUnavailable('llmtxt/similarity', cause);
   }
 
-  const root = opts?.projectRoot ?? getProjectRoot();
-  const limit = opts?.limit ?? 10;
+  const limit = opts.limit ?? 10;
   const store = createAttachmentStore();
-
   const { namedTextDoc, countOwnedDocs } = await import('./lineage.js');
-  const named = await namedTextDoc(root, query);
-  const owner = named && (await store.listRefs(named.ref.ownRow.id, root))[0];
+  const named = await namedTextDoc(root, query, snapshot);
+  const loadRows = () =>
+    store.listAllInProject(root, { type: opts.type, ownerId: opts.ownerId }, snapshot);
+  const scopedRows = snapshot || opts.ownerId !== undefined ? await loadRows() : undefined;
+  const owner =
+    named &&
+    (scopedRows
+      ? scopedRows.find((row) => row.metadata.id === named.ref.ownRow.id)
+      : (await store.listRefs(named.ref.ownRow.id, root))[0]);
   const exact: DocsProjectSearchHit[] = [];
   if (
     named &&
@@ -448,12 +513,12 @@ export async function searchAllProjectDocs(
       score: 1,
       snippet: buildSnippet(named.bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC), query),
     });
-    if (limit === 1) {
+    if (limit === 1 && !scopedRows) {
       return { query, totalDocs: await countOwnedDocs(root, opts?.type), hits: exact };
     }
   }
 
-  const rows = await store.listAllInProject(root, opts?.type ? { type: opts.type } : undefined);
+  const rows = scopedRows ?? (await loadRows());
 
   // Dedupe by attachment id so a doc referenced by N owners is ranked once.
   const seen = new Map<string, (typeof rows)[number]>();
@@ -462,6 +527,8 @@ export async function searchAllProjectDocs(
   }
   const deduped = Array.from(seen.values());
 
+  if (exact.length >= limit)
+    return { query, totalDocs: deduped.length, hits: exact.slice(0, limit) };
   if (deduped.length === 0 || query.trim().length === 0) {
     return { query, totalDocs: deduped.length, hits: [] };
   }
@@ -473,13 +540,15 @@ export async function searchAllProjectDocs(
     content: string;
   };
   const candidates: Candidate[] = [];
-  // A single word in a long body can fall below the n-gram cutoff. Only letters
-  // and numbers enter the pattern, using the same word boundaries as docs FTS.
-  const term = query.trim();
+  // Literal words and phrases can fall below the similarity cutoff in long bodies.
+  // Only letters, numbers and a single separator per word enter the pattern.
+  const term = query.trim().replace(/\s+/gu, ' ');
   const word =
-    term.length <= 256 && /^[\p{L}\p{N}]+$/u.test(term)
-      ? new RegExp(`(?<![\\p{L}\\p{N}])${term}(?![\\p{L}\\p{N}])`, 'iu')
+    term.length <= 256 && /^[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*$/u.test(term)
+      ? new RegExp(`(?<![\\p{L}\\p{N}])${term.replaceAll(' ', '\\s+')}(?![\\p{L}\\p{N}])`, 'iu')
       : null;
+  const { readVerifiedBlobBytes } = await import('../store/blob-keep.js');
+  const peerDir = snapshot ? resolveCleoDir(root) : undefined;
   const literal = new Set<number>();
   for (const row of deduped) {
     if (row.metadata.id === named?.ref.ownRow.id || (named && row.slug === query.trim())) continue;
@@ -491,9 +560,11 @@ export async function searchAllProjectDocs(
           : null;
     if (!isTextMime(mime)) continue;
     try {
-      const fetched = await store.get(row.metadata.sha256, root);
-      if (!fetched) continue;
-      const text = fetched.bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC);
+      const bytes = peerDir
+        ? readVerifiedBlobBytes(peerDir, row.metadata.sha256)
+        : (await store.get(row.metadata.sha256, root))?.bytes;
+      if (!bytes) continue;
+      const text = bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC);
       if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text)) {
         literal.add(candidates.length);
       }

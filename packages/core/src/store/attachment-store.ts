@@ -293,7 +293,7 @@ export interface AttachmentStore {
   } | null>;
 
   /**
-   * List ALL attachments in the project DB, optionally filtered by `type`.
+   * List attachment bindings filtered by owner and type, optionally on a caller-owned snapshot.
    *
    * Returns one row per `attachment_refs` entry so callers see how the
    * attachment was bound to its owner. Use this for `cleo docs list --project`.
@@ -305,7 +305,8 @@ export interface AttachmentStore {
    */
   listAllInProject(
     cwd?: string,
-    filter?: { type?: string },
+    filter?: { type?: string; ownerId?: string },
+    snapshot?: DrizzleDb,
   ): Promise<
     Array<{
       metadata: AttachmentMetadata;
@@ -1010,52 +1011,35 @@ export function createAttachmentStore(): AttachmentStore {
       };
     },
 
-    async listAllInProject(cwd, filter) {
-      const db = await getDb(cwd);
-      // One row per attachment_refs binding, joined to attachments. We
-      // intentionally surface duplicates when one blob is referenced by
-      // multiple owners — callers wanting deduplication can collapse by id.
-      const rows = await db
+    async listAllInProject(cwd, filter, snapshot) {
+      const db = snapshot ?? (await getDb(cwd));
+      // Filter bindings before deduplication. One attachment can have several owners.
+      const rows = db
         .select({
-          attachmentId: attachmentRefs.attachmentId,
+          row: attachments,
           ownerType: attachmentRefs.ownerType,
           ownerId: attachmentRefs.ownerId,
         })
         .from(attachmentRefs)
+        .innerJoin(attachments, eq(attachments.id, attachmentRefs.attachmentId))
+        .where(
+          and(
+            filter?.type === undefined ? undefined : eq(attachments.type, filter.type),
+            filter?.ownerId === undefined ? undefined : eq(attachmentRefs.ownerId, filter.ownerId),
+          ),
+        )
         .all();
 
-      if (rows.length === 0) return [];
-
-      const out: Array<{
-        metadata: AttachmentMetadata;
-        slug: string | null;
-        type: string | null;
-        ownerType: AttachmentRef['ownerType'];
-        ownerId: string;
-        summary: string | null;
-        lifecycleStatus: AttachmentLifecycleStatus;
-        displayAlias: number | null;
-      }> = [];
-      for (const refRow of rows) {
-        const row = await db
-          .select()
-          .from(attachments)
-          .where(eq(attachments.id, refRow.attachmentId))
-          .get();
-        if (!row) continue;
-        if (filter?.type !== undefined && row.type !== filter.type) continue;
-        out.push({
-          metadata: rowToMetadata(row),
-          slug: row.slug ?? null,
-          type: row.type ?? null,
-          ownerType: refRow.ownerType,
-          ownerId: refRow.ownerId,
-          summary: row.summary ?? null,
-          lifecycleStatus: row.lifecycleStatus,
-          displayAlias: row.displayAlias ?? null,
-        });
-      }
-      return out;
+      return rows.map(({ row, ownerId, ownerType }) => ({
+        metadata: rowToMetadata(row),
+        slug: row.slug ?? null,
+        type: row.type ?? null,
+        ownerType,
+        ownerId,
+        summary: row.summary ?? null,
+        lifecycleStatus: row.lifecycleStatus,
+        displayAlias: row.displayAlias ?? null,
+      }));
     },
 
     async listOwnerIds(ownerType, cwd) {
