@@ -381,8 +381,9 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
     (entry): entry is [string, SyncRowsTable] => entry[1].sync === 'rows' && hasTable(db, entry[0]),
   );
   const classOf = (table: SyncRowsTable, routed: unknown): TableClass => {
-    const routes = table.rowRouting?.routes ?? {};
-    const own = typeof routed === 'string' && Object.hasOwn(routes, routed) ? routes[routed] : null;
+    if (typeof routed !== 'string' || !table.rowRouting) return table.class;
+    const { routes, otherwise } = table.rowRouting;
+    const own = Object.hasOwn(routes, routed) ? routes[routed] : otherwise;
     return own ?? table.class;
   };
   const authorOf = readRowAuthors(

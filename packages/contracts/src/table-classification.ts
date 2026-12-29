@@ -128,8 +128,10 @@ export interface ColumnOverride {
 export interface RowRouting {
   /** Physical column whose value routes the row. */
   readonly column: string;
-  /** Column value → class for that row. Values not listed use the table class. */
+  /** Column value → class for that row. A row without a value has the table class. */
   readonly routes: Readonly<Record<string, TableClass>>;
+  /** Class of a row whose value is not listed; without it the table class. */
+  readonly otherwise?: TableClass;
   /** Why rows of this table are routed individually. */
   readonly reason: string;
 }

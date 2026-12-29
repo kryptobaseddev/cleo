@@ -1243,9 +1243,20 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
         provider: 'portable-personal',
         model: 'portable-personal',
         profile: 'portable-personal',
+        // Removed domains: old rows still carry them.
+        conduit: 'portable-personal',
+        issues: 'portable-personal',
+        lifecycle: 'portable-personal',
+        providers: 'portable-personal',
+        research: 'portable-personal',
+        sharing: 'portable-personal',
+        skills: 'portable-personal',
+        system: 'portable-personal',
+        validate: 'portable-personal',
       },
+      otherwise: 'portable-personal',
       reason:
-        'cloud-source-of-truth §6.5: an audit row repeats the parameters of its command, so it has the class of what the command writes. A domain is shared only when all its commands write shared rows. Rows without a domain are task history (T16087)',
+        'cloud-source-of-truth §6.5: an audit row repeats the parameters of its command, so it has the class of what the command writes. A domain is shared only when all its commands write shared rows; a removed or unknown one is personal. Rows without a domain are task history (T16087)',
     },
   },
   tasks_background_jobs: {
