@@ -292,7 +292,7 @@ export function useSharedConversation(): void {
   beforeEach(async () => {
     await addTask('T7000');
     await addTask('T7001');
-    for (const program of ['claude', 'codex', 'kimi', 'agy', 'plainsh'])
+    for (const program of 'claude codex kimi agy gemini cursor-agent opencode plainsh'.split(' '))
       symlinkSync('/bin/bash', join(root, program));
     mkdirSync(join(root, 'bin'));
     writeFileSync(join(root, 'bin/cleo'), `#!/bin/sh\nexec '${process.execPath}' '${CLI}' "$@"\n`, {
@@ -322,3 +322,33 @@ export async function startUnder19(caller: NodeJS.ProcessEnv = named) {
   ]);
   return String(holder('T7001'));
 }
+
+/** What a refused caller must leave as it was. */
+export const kept = () =>
+  [
+    'SELECT * FROM session_terminal_bindings ORDER BY rowid',
+    'SELECT id, status, claimed_by_session, lease_expires_at, notes_json FROM tasks_tasks ORDER BY id',
+    'SELECT id, status, ended_at FROM tasks_sessions ORDER BY id',
+    "SELECT value FROM tasks_schema_meta WHERE key = 'lead_checkpoint'",
+  ].map(query);
+
+/** The tasks of `work`, with T7001 as the declared continuation, so that it takes a checkpoint. */
+export const prepareWork = async () => {
+  await addTask('T7002');
+  await addTask('T7003');
+  writeFileSync(
+    join(root, '.cleo', 'project.json'),
+    formatProjectManifest({
+      schemaVersion: 1,
+      id: PROJECT,
+      name: 'Start race',
+      resumeAnchors: {
+        schemaVersion: 1,
+        projectId: PROJECT,
+        rootTaskIds: ['T7001', 'T7003'],
+        continuation: { kind: 'task', id: 'T7001' },
+        source: { kind: 'task', id: 'T7003' },
+      },
+    }),
+  );
+};
