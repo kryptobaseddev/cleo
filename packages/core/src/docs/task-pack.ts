@@ -4,7 +4,7 @@
  * loading, implicit extraction or calls into the active store while reading.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, type FileHandle, link, open, unlink } from 'node:fs/promises';
+import { constants, copyFile, type FileHandle, link, open, unlink } from 'node:fs/promises';
 import { constants as codec, zstdDecompressSync } from 'node:zlib';
 import { z } from 'zod';
 import { createAttachmentStore } from '../store/attachment-store.js';
@@ -142,7 +142,16 @@ export async function writeTaskPack(root: string, task: string, path: string) {
     await output.writeFile(suffix);
     await output.sync();
     await output.close();
-    await link(temporary, path);
+    try {
+      await link(temporary, path);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      // Match backup publication on filesystems without hard links. Never replace the target.
+      // @sync-invariant none:local-only only retry unavailable hard links on the private export destination
+      if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EXDEV' && code !== 'ENOSYS')
+        throw err;
+      await copyFile(temporary, path, constants.COPYFILE_EXCL);
+    }
     return {
       task,
       path,

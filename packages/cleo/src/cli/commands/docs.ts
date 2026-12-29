@@ -928,8 +928,9 @@ export const _llmOutputCommand = defineCommand({
   },
   async run({ args }) {
     const forId = String(args.for);
-    const projectRoot = getProjectRoot();
     try {
+      // An offline pack travels without a project registry or checkout.
+      const projectRoot = args.mode === 'pack' && args.in ? process.cwd() : getProjectRoot();
       if (args.mode === 'pack') {
         if (
           !!args.in === !!args.out ||

@@ -1,10 +1,15 @@
 import { createHash } from 'node:crypto';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { link, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { readTaskPack, writeTaskPack } from '../task-pack.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, link: vi.fn(fs.link) };
+});
 
 let env: TestDbEnv;
 let path: string;
@@ -82,6 +87,18 @@ it('retrieves exact selected bytes and verifies indexed hits without inflating u
     expect(result.hits.map((h) => h.slug).sort()).toEqual(expected.sort());
   }
   expect((await readTaskPack(path, task, undefined, 'Harvest at dusk')).decoded).toBe(1);
+});
+
+it('can save where hard links are unavailable without clobbering an existing file', async () => {
+  await put('guide', '# Test');
+  const unsupported = Object.assign(new Error('links unsupported'), { code: 'ENOTSUP' });
+  vi.mocked(link).mockRejectedValueOnce(unsupported);
+  await writeTaskPack(env.tempDir, task, path);
+  const original = await readFile(path);
+  vi.mocked(link).mockRejectedValueOnce(unsupported);
+  await expect(writeTaskPack(env.tempDir, task, path)).rejects.toMatchObject({ code: 'EEXIST' });
+  expect(await readFile(path)).toEqual(original);
+  expect((await readTaskPack(path, task, 'guide')).hits).toMatchObject([{ content: '# Test' }]);
 });
 
 it('fails closed on a damaged frame, directory or truncated file and leaves no pack on empty export', async () => {
