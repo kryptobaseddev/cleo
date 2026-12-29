@@ -30,3 +30,5 @@ two columns separately.
 - With more than 2000 decisions and observations in the project, the default
   doctor run skips this check. `cleo doctor knowledge --budget-ms 30000` runs it.
 - Task proposals from cited observations no longer use retired rows.
+- The AKB memory pilot (off by default) also exports a row with an empty successor as
+  replaced. Export files made before are outdated and refused; export again.
