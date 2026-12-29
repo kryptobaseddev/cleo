@@ -54,7 +54,7 @@ on:
         required: false
         default: 'main'
       joined:
-        description: 'With commit: a joined tree. Budgets, docs rot and types only; its tests are left to the CI of the group'
+        description: 'With commit: a joined tree. Budgets, installed package, docs rot and types only; its tests are left to the CI of the group'
         type: boolean
         required: false
         default: false
@@ -152,6 +152,11 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git fetch --quiet origin "$BASE"
           echo "base=$(git merge-base FETCH_HEAD HEAD)" >> "$GITHUB_OUTPUT"
+          # No unit test runs the installed package (T16475).
+          if [ "$JOINED" = true ] || ! git diff --quiet FETCH_HEAD...HEAD -- \
+            scripts/packed-install-smoke.mjs packages/cleo/scripts packages/studio; then
+            echo 'packed=true' >> "$GITHUB_OUTPUT"
+          fi
           if [ "$JOINED" != true ]; then
             node "$RUNNER_TEMP/selection/scripts/ci-changed-tests.mjs" FETCH_HEAD HEAD origin/main
           fi
@@ -175,6 +180,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @cleocode/cant run build:napi
       - name: Build
+        env:
+          CLEO_BUILD_AKB_REFERENCE: ${{ steps.select.outputs.packed && '1' || '0' }}
         run: pnpm run build
       # Before the type check: `tsc -b` overwrites the built CLI.
       - name: Module budgets of the built CLI (gate 39)
@@ -191,6 +198,20 @@ jobs:
         if: ${{ !cancelled() }}
       - run: pnpm --filter @cleocode/studio exec svelte-kit sync
         if: ${{ !cancelled() }}
+      # As ci.yml's packed-artifact job, on the build above.
+      - name: Installed package with Studio
+        if: ${{ !cancelled() && steps.select.outputs.packed }}
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          export CLEO_PACKED_EVIDENCE_DIR="$RUNNER_TEMP/cleo-packed-evidence"
+          pnpm --filter @cleocode/brain run build
+          pnpm --filter @cleocode/studio run build
+          node packages/cleo/scripts/copy-studio-dist.mjs
+          mkdir -p packages/worktree/native
+          cp crates/worktree-napi/index.cjs packages/worktree/native/worktree-napi.cjs
+          cp crates/worktree-napi/worktree-napi.linux-x64-gnu.node packages/worktree/native/
+          node scripts/packed-install-smoke.mjs
       - name: Run the tests
         if: ${{ !cancelled() && steps.select.outputs.args != '' }}
         env:
@@ -227,7 +248,7 @@ jobs:
           description="$COUNT of $NEAR near test files ($NOT_RUN more never run in CI), module budgets, docs rot, types, base $BASE"
           if [ "$JOINED" = true ]; then
             context='Joined tree'
-            description='Module budgets, docs rot and types of a joined tree; no tests ran'
+            description='Module budgets, docs rot, installed package and types of a joined tree; no tests ran'
           fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$STATE" -f context="$context" \
             -f description="$description" \
