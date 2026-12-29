@@ -525,14 +525,14 @@ function writeLog(rec: CleoRpcListenerLogRecord): void {
 /**
  * The host's live local mailboxes for a presence post (T14884), through the
  * agentmbx adapter (never `~/.agentmbx` or `mbx.db` directly). A failed read
- * throws, so the loop backs off instead of posting an empty list.
+ * throws with its cause, so the loop logs it and posts no empty list.
  *
  * @returns Name, harness and status of each held or idle mailbox.
  */
 export async function hostPresenceAgents(): Promise<HostPresenceAgent[]> {
   const { listLiveMailboxes } = await import('@cleocode/core/orchestrate/agentmbx');
   const live = await listLiveMailboxes();
-  if (!live.ok) throw new Error(live.warning);
+  if (!live.ok) throw new Error(live.warning, { cause: live.cause });
   return live.value;
 }
 
