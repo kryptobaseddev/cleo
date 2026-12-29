@@ -52,6 +52,7 @@ import {
   heavyCommandHookObject,
   hookFileVisibleToGit,
   installQuestionObservers,
+  installStatusFileHook,
   isHeavyHookObject,
   isSessionEndHookObject,
   isStopDispatchHookObject,
@@ -452,8 +453,12 @@ async function syncProvider(
     if (provider === 'claude-code') {
       await syncStopDispatch(projectDir);
       // T15705: a failure here is reported; without the observers a waiting question goes unseen.
-      const added = await updateJsonConfigFile(projectClaudeSettingsPath(projectDir), (settings) =>
-        installQuestionObservers(hookMap(settings)),
+      const added = await updateJsonConfigFile(
+        projectClaudeSettingsPath(projectDir),
+        (settings) => {
+          const observed = installQuestionObservers(hookMap(settings));
+          return installStatusFileHook(hookMap(settings)) || observed;
+        },
       );
       if (added && result === 'unchanged') return { provider, status: 'updated', target };
     }
@@ -589,6 +594,8 @@ function staleCompanion(
   // The installer itself decides, on a copy.
   if (provider === 'claude-code' && installQuestionObservers(structuredClone(hooks)))
     return 'its owner-question hooks are missing or outdated';
+  if (provider === 'claude-code' && installStatusFileHook(structuredClone(hooks)))
+    return 'its status-file hint is missing or outdated';
   return null;
 }
 

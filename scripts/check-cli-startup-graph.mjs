@@ -655,6 +655,20 @@ export const PROBES = Object.freeze([
     maxRssMb: 120,
   },
   {
+    // T16511: Claude Code runs `cleo hook status-file` after a write to a
+    // status-like file. It reads one path and opens no store.
+    name: 'hook-status-file',
+    entry: 'bin',
+    args: ['hook', 'status-file', '--provider', 'claude-code'],
+    input:
+      '{"session_id":"probe","cwd":"{project}","hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{"file_path":"{project}/open-items.md"}}',
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    expectExit: 0,
+    maxModules: 30,
+    maxRssMb: 120,
+  },
+  {
     // T15623: `bin/cleo.js` answers a plain `cleo goal status` itself; with no
     // goal it opens no store, loads no barrel and never parses YAML.
     name: 'goal-status-no-goal',

@@ -889,6 +889,50 @@ export function installQuestionObservers(hooks: Record<string, unknown>): boolea
   return changed;
 }
 
+/** The command CLEO's status-file hint runs (T16511); also its marker. */
+export const STATUS_FILE_HOOK_ID = 'cleo hook status-file';
+
+const STATUS_WORDS =
+  '(waiting|to[^a-z0-9"/]*do|open[^a-z0-9"/]*(item|task)|hand[^a-z0-9"/]*(off|over)|status)';
+
+/**
+ * Written files that are worth starting `cleo` for: a superset of core's
+ * `statusFileKind`. It matches the raw payload, where a `"file_path"` inside
+ * the written text is escaped and so cannot match.
+ */
+const STATUS_FILE_PAYLOAD = `"file_path"[[:space:]]*:[[:space:]]*"([^"]*/)?([^"/]*${STATUS_WORDS}[^"/]*[.](md|markdown|txt)|[^"/.]*${STATUS_WORDS}[^"/.]*)"`;
+
+/**
+ * CLEO's status-file hint (T16511), Claude Code only, after each file write.
+ * Every other file ends in the shell, without starting Node. Like the
+ * SubagentStart hook it forwards only a JSON answer and always exits 0.
+ */
+export const NATIVE_STATUS_FILE_COMMAND = `in="$(cat)"; printf '%s' "$in" | grep -Eiq '${STATUS_FILE_PAYLOAD}' || exit 0; command -v cleo >/dev/null 2>&1 || exit 0; out="$(printf '%s' "$in" | ${STATUS_FILE_HOOK_ID} --provider claude-code 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0 ${CLEO_HOOK_MARKER}`;
+
+/**
+ * Add or refresh the status-file hint in a settings `hooks` map (T16511).
+ *
+ * @param hooks - the settings `hooks` map, edited in place.
+ * @returns whether anything changed.
+ * @throws when `PostToolUse` is not an array.
+ */
+export function installStatusFileHook(hooks: Record<string, unknown>): boolean {
+  const desired = { type: 'command', command: NATIVE_STATUS_FILE_COMMAND, timeout: 5 };
+  const placed = placeHeavyHook(
+    hooks,
+    desired,
+    'PostToolUse',
+    (hook) =>
+      isPlainObject(hook) &&
+      typeof hook.command === 'string' &&
+      hook.command.includes(CLEO_HOOK_MARKER) &&
+      hook.command.includes(`${STATUS_FILE_HOOK_ID} `),
+  );
+  if (placed.found) return placed.changed;
+  appendHookEntry(hooks, 'PostToolUse', { matcher: 'Write|Edit|MultiEdit', hooks: [desired] });
+  return true;
+}
+
 /** Claude Code's per-machine settings file, relative to the project. */
 export const CLAUDE_LOCAL_SETTINGS = '.claude/settings.local.json';
 

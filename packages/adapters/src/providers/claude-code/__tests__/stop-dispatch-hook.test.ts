@@ -14,7 +14,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { askEnforceHookObject } from '../../shared/heavy-command-hook-install.js';
+import {
+  askEnforceHookObject,
+  NATIVE_STATUS_FILE_COMMAND,
+} from '../../shared/heavy-command-hook-install.js';
 import {
   ClaudeCodeHookProvider,
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
@@ -118,6 +121,68 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     expect(existsSync(called)).toBe(false);
     expect(submit('open')).toBe('');
     expect(existsSync(called)).toBe(true);
+  });
+
+  describe('the status-file hint in the shell (T16511)', () => {
+    const wrote = (file: string, content = '') => {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      const called = join(root, 'called');
+      rmSync(called, { force: true });
+      writeFileSync(
+        join(bin, 'cleo'),
+        '#!/bin/sh\ncat > "$HOME/called"\necho \'{"hookSpecificOutput":{}}\'\nexit 3\n',
+        { mode: 0o700 },
+      );
+      const input = JSON.stringify({ tool_input: { file_path: file, content } });
+      const run = spawnSync('/bin/sh', ['-c', NATIVE_STATUS_FILE_COMMAND], {
+        env: { PATH: bin + ':/usr/bin:/bin', HOME: root },
+        input,
+        encoding: 'utf8',
+      });
+      expect(run.status).toBe(0);
+      const passed = existsSync(called) ? readFileSync(called, 'utf-8') : null;
+      if (passed !== null) expect(passed).toBe(input);
+      return { started: passed !== null, stdout: run.stdout };
+    };
+
+    it.each([
+      '/r/open-items.md',
+      '/r/OPEN_ITEMS.md',
+      '/r/TODO',
+      '/r/to-do.txt',
+      '/r/STATUS.md',
+      '/r/waiting-on-owner.md',
+      '/r/SESSION-HANDOFF-2026-05-08-v2026.5.51.md',
+      '/r/hand over.md',
+    ])('starts cleo for %s and forwards its answer', (file) => {
+      expect(wrote(file, 'a "quoted" \\ line\n')).toEqual({
+        started: true,
+        stdout: '{"hookSpecificOutput":{}}\n',
+      });
+    });
+
+    it.each([
+      '/r/README.md',
+      '/r/src/status.ts',
+      '/r/status/index.md',
+      '/r/data/todo.json',
+    ])('does not start it for %s', (file) => {
+      expect(wrote(file, '{"file_path": "/r/STATUS.md"}')).toEqual({
+        started: false,
+        stdout: '',
+      });
+    });
+
+    it('adds less than 200 ms to an ordinary write', () => {
+      const text = 'x'.repeat(200_000);
+      const times = Array.from({ length: 11 }, () => {
+        const start = performance.now();
+        wrote('/r/README.md', text);
+        return performance.now() - start;
+      });
+      expect(times.sort((a, b) => a - b)[5]).toBeLessThan(200);
+    });
   });
 
   it('T15705 repairs partially installed observers and leaves unrelated prompts intact', async () => {
@@ -234,6 +299,7 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
       NATIVE_OBSERVE_HOOK_COMMAND,
       NATIVE_NEXUS_HOOK_COMMAND,
       NATIVE_OWNER_ANSWER_COMMAND,
+      NATIVE_STATUS_FILE_COMMAND,
     ]);
     // Idempotent once migrated.
     const bytes = readFileSync(join(projectDir, '.claude', 'settings.local.json'), 'utf-8');
