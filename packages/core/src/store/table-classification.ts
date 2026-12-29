@@ -2650,8 +2650,7 @@ export interface FileStateKeyRule {
  *   (`twin_collapse*`) say which bare rows were merged into their twins and
  *   which release froze them, and the freeze guards carry that release. Without
  *   them a restore refuses its own intact guards, and a reopened store merges
- *   the frozen history over the current rows again (T16056). `memory_link_edges`
- *   says the file's memory links have their graph edges (T16478).
+ *   the frozen history over the current rows again (T16056).
  *
  * Every table here is classified `local-only` (asserted by the classification
  * tests), so none of it syncs or is hashed by the manifest.
@@ -2664,11 +2663,7 @@ export const FILE_STATE_KEYS: Readonly<
 > = {
   project: {
     tasks_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
-    brain_schema_meta: {
-      exact: ['memory_link_edges'],
-      prefixes: ['twin_collapse'],
-      createIfAbsent: false,
-    },
+    brain_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
     tasks_row_identity_meta: {
       exact: ['row_identity_recipe', 'row_identity_synced', 'audit_secret_scrub_v1'],
       prefixes: ['timestamp_canon_'],

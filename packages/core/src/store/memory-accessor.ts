@@ -19,7 +19,7 @@ import { CleoError } from '../errors.js';
 import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { assertOperationWriteFence } from './background-jobs.js';
-import { getBrainDb, MEMORY_LINK_EDGES_KEY, memoryLinkEdgesFilled } from './memory-sqlite.js';
+import { getBrainDb } from './memory-sqlite.js';
 // TWIN COLLAPSE (T12535, slice 1): the sticky→tag junction reads and writes the
 // prefixed `brain_sticky_tags`, not the bare `sticky_tags` twin that
 // `memory-schema.ts` still declares for the legacy drizzle-brain lineage. The
@@ -183,9 +183,6 @@ function inSavepoint<T>(nativeDb: DatabaseSync, name: string, body: () => T): T 
   }
 }
 
-/** Marks the edges a memory link made, so removing the link leaves every other edge (T16478). */
-const MEMORY_LINK_EDGE_PROVENANCE = 'memory-link';
-
 /** Memory type, its table, and the column that labels its graph node. */
 const LINKABLE_MEMORY = [
   ['decision', 'decisions', 'decision'],
@@ -204,77 +201,106 @@ function linkEdgeTypeSql(linkType: string): string {
 }
 
 /**
- * Write the `<memory> -> task` graph edge of one memory link, or of all of
- * them, with the two nodes when absent (T16478). This is the only place that
- * turns `brain_memory_links` into edges. A link whose entry is missing or
- * withdrawn, or whose task is missing, gets none; an existing edge is kept.
+ * The nodes and edge memory links stand for, as selects per memory type
+ * (T16478). This is the only place that turns `brain_memory_links` into graph
+ * rows. A link whose entry is missing or withdrawn, or whose task is missing,
+ * stands for none.
  *
- * @param nativeDb - The project store; the caller owns the transaction.
- * @param link - The link to write; every stored link when omitted.
- * @example
- * ```ts
- * writeMemoryLinkEdges(db, { memoryType: 'decision', memoryId: 'D001', taskId: 'T1', linkType: 'applies_to' });
- * ```
+ * @param only - Condition on the link `l` that narrows which links count.
  */
-export function writeMemoryLinkEdges(
-  nativeDb: DatabaseSync,
-  link?: { memoryType: string; memoryId: string; taskId: string; linkType: string },
-): void {
-  for (const [type, table, label] of LINKABLE_MEMORY) {
-    if (link && link.memoryType !== type) continue;
-    const from = `FROM main.brain_memory_links AS l
+function linkGraphSelects([type, table, label]: (typeof LINKABLE_MEMORY)[number], only: string) {
+  const from = `FROM main.brain_memory_links AS l
       JOIN main.brain_${table} AS e ON e.id = l.memory_id
       JOIN main.tasks_tasks AS t ON t.id = l.task_id
-      WHERE l.memory_type = '${type}'${memoryEligibilityClause(table, 'e')}${
-        link ? ' AND l.memory_id = ? AND l.task_id = ? AND l.link_type = ?' : ''
-      }`;
-    const key = link ? [link.memoryId, link.taskId, link.linkType] : [];
-    const node = `INSERT INTO main.brain_page_nodes
-      (id, node_type, label, quality_score, last_activity_at, created_at, updated_at)`;
-    nativeDb
-      .prepare(
-        `${node} SELECT '${type}:' || e.id, '${type}', substr(e.${label}, 1, 200),
-           COALESCE(e.quality_score, 0.5), l.created_at, l.created_at, l.created_at
-         ${from} ON CONFLICT DO NOTHING`,
-      )
-      .run(...key);
-    nativeDb
-      .prepare(
-        `${node} SELECT 'task:' || t.id, 'task', substr(t.id || ': ' || t.title, 1, 200),
-           0.7, l.created_at, l.created_at, l.created_at
-         ${from} ON CONFLICT DO NOTHING`,
-      )
-      .run(...key);
-    nativeDb
-      .prepare(
-        `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
-         SELECT '${type}:' || e.id, 'task:' || t.id, ${linkEdgeTypeSql('l.link_type')}, 1.0,
-           '${MEMORY_LINK_EDGE_PROVENANCE}', l.created_at
-         ${from} ON CONFLICT DO NOTHING`,
-      )
-      .run(...key);
-  }
+      WHERE l.memory_type = '${type}'${memoryEligibilityClause(table, 'e')} AND ${only}`;
+  const node = (id: string, nodeType: string, text: string, quality: string) =>
+    `SELECT ${id} AS id, '${nodeType}' AS node_type, substr(${text}, 1, 200) AS label,
+        ${quality} AS quality_score, NULL AS content_hash, l.created_at AS last_activity_at,
+        NULL AS metadata_json, l.created_at AS created_at, l.created_at AS updated_at ${from}`;
+  return {
+    nodes: [
+      node(`'${type}:' || e.id`, type, `e.${label}`, 'COALESCE(e.quality_score, 0.5)'),
+      node("'task:' || t.id", 'task', "t.id || ': ' || t.title", '0.7'),
+    ],
+    edge: `SELECT '${type}:' || e.id AS from_id, 'task:' || t.id AS to_id,
+        ${linkEdgeTypeSql('l.link_type')} AS edge_type, 1.0 AS weight,
+        '${brainSchema.MEMORY_LINK_EDGE_PROVENANCE}' AS provenance, l.created_at AS created_at ${from}`,
+  };
 }
 
 /**
- * Give the links stored before T16478 their edges, once per store. The marker
- * commits with the edges, so an edge someone removes later stays removed.
+ * Write the `<memory> -> task` graph edge of one memory link, with the two
+ * nodes when absent (T16478). An existing edge is kept.
  *
- * @param nativeDb - The project store.
+ * @param nativeDb - The project store; the caller owns the transaction.
+ * @param link - The link to write.
  * @example
  * ```ts
- * if (!memoryLinkEdgesFilled(db)) fillMemoryLinkEdges(db);
+ * writeMemoryLinkEdge(db, { memoryType: 'decision', memoryId: 'D001', taskId: 'T1', linkType: 'applies_to' });
  * ```
  */
-export function fillMemoryLinkEdges(nativeDb: DatabaseSync): void {
-  // @sync-side-effect ref.soft-orphans stored links get the edges that show them, once (T16478)
-  inSavepoint(nativeDb, 'memory_link_fill', () => {
-    if (memoryLinkEdgesFilled(nativeDb)) return;
-    writeMemoryLinkEdges(nativeDb);
+export function writeMemoryLinkEdge(
+  nativeDb: DatabaseSync,
+  link: { memoryType: string; memoryId: string; taskId: string; linkType: string },
+): void {
+  const memory = LINKABLE_MEMORY.find(([type]) => type === link.memoryType);
+  if (!memory) return;
+  const { nodes, edge } = linkGraphSelects(
+    memory,
+    'l.memory_id = ? AND l.task_id = ? AND l.link_type = ?',
+  );
+  const key = [link.memoryId, link.taskId, link.linkType];
+  for (const node of nodes) {
     nativeDb
-      .prepare('INSERT INTO main.brain_schema_meta (key, value) VALUES (?, ?)')
-      .run(MEMORY_LINK_EDGES_KEY, '1');
-  });
+      .prepare(
+        `INSERT INTO main.brain_page_nodes (id, node_type, label, quality_score, content_hash,
+           last_activity_at, metadata_json, created_at, updated_at)
+         ${node} ON CONFLICT DO NOTHING`,
+      )
+      .run(...key);
+  }
+  nativeDb
+    .prepare(
+      `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
+       ${edge} ON CONFLICT DO NOTHING`,
+    )
+    .run(...key);
+}
+
+/**
+ * Two CTEs that show the memory links without a stored edge, such as those an
+ * older release wrote, from their own rows (T16478): `link_edges` (`from_id`,
+ * `to_id`, `edge_type`, `weight`) and `link_nodes`, the nodes they need that
+ * are not stored. Graph readers add them to the stored tables; nothing is
+ * written.
+ *
+ * @returns SQL for a `WITH` list, with no bind parameters.
+ * @example
+ * ```ts
+ * db.prepare(`WITH ${edgelessLinksSql()} SELECT * FROM link_edges WHERE from_id = ?`);
+ * ```
+ */
+export function edgelessLinksSql(): string {
+  const selects = LINKABLE_MEMORY.map((memory) =>
+    linkGraphSelects(
+      memory,
+      `NOT EXISTS (SELECT 1 FROM main.brain_page_edges AS stored
+         WHERE stored.from_id = l.memory_type || ':' || l.memory_id
+           AND stored.to_id = 'task:' || l.task_id
+           AND stored.edge_type = ${linkEdgeTypeSql('l.link_type')})`,
+    ),
+  );
+  return `link_edges AS MATERIALIZED (
+      SELECT DISTINCT from_id, to_id, edge_type, weight
+      FROM (${selects.map((s) => s.edge).join(' UNION ALL ')})
+    ),
+    link_nodes AS MATERIALIZED (
+      SELECT id, node_type, label, quality_score, content_hash, last_activity_at, metadata_json,
+             MIN(created_at) AS created_at, updated_at
+      FROM (${selects.flatMap((s) => s.nodes).join(' UNION ALL ')})
+      WHERE id NOT IN (SELECT id FROM main.brain_page_nodes)
+      GROUP BY id
+    )`;
 }
 
 /**
@@ -1499,7 +1525,7 @@ export class BrainDataAccessor {
     // @sync-side-effect ref.soft-orphans a link and the edge that shows it commit together (T16478)
     inSavepoint(native, 'memory_link_add', () => {
       this.db.insert(brainSchema.brainMemoryLinks).values(row).run();
-      writeMemoryLinkEdges(native, row);
+      writeMemoryLinkEdge(native, row);
     });
   }
 
@@ -1552,7 +1578,7 @@ export class BrainDataAccessor {
           `task:${taskId}`,
           linkType,
           linkType,
-          MEMORY_LINK_EDGE_PROVENANCE,
+          brainSchema.MEMORY_LINK_EDGE_PROVENANCE,
         );
     });
   }

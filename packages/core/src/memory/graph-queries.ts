@@ -13,6 +13,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { edgelessLinksSql } from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import type {
   BrainEdgeType,
@@ -134,6 +135,21 @@ function mapEdge(raw: RawEdge): BrainPageEdgeRow {
   };
 }
 
+/**
+ * Select every node the CTE `found` names: the stored ones, and those only a
+ * memory link without an edge needs ({@link edgelessLinksSql}).
+ */
+function foundNodesSql(extra: string): string {
+  return ['brain_page_nodes', 'link_nodes']
+    .map(
+      (nodes) => `SELECT n.id, n.node_type, n.label, n.quality_score,
+           n.content_hash, n.last_activity_at, n.metadata_json,
+           n.created_at, n.updated_at, ${extra}
+    FROM found f JOIN ${nodes} n ON n.id = f.id`,
+    )
+    .join(' UNION ALL ');
+}
+
 // ---------------------------------------------------------------------------
 // traceBrainGraph — BFS traversal via recursive CTE
 // ---------------------------------------------------------------------------
@@ -168,51 +184,41 @@ export async function traceBrainGraph(
 
   if (!nativeDb) return [];
 
-  // Check whether the seed node exists
-  const seedCheck = typedGet<{ 1: number }>(
-    nativeDb.prepare('SELECT 1 FROM brain_page_nodes WHERE id = ?'),
-    nodeId,
-  );
-  if (!seedCheck) return [];
+  const step = (edges: 'brain_page_edges' | 'link_edges') => `
+      SELECT
+        CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END AS next_id,
+        c.depth + 1,
+        c.path || '|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END
+      FROM ${edges} e
+      JOIN connected c ON (e.from_id = c.id OR e.to_id = c.id)
+      WHERE c.depth < ?2
+        AND ${liveEdgeSql('e')}
+        AND ('|' || c.path || '|') NOT LIKE (
+          '%|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END || '|%'
+        )`;
 
   // Recursive CTE — bidirectional BFS with cycle detection via path string.
   // The path is '|'-delimited node IDs. We check membership with a LIKE guard.
   const rows = typedAll<RawNode & { depth: number }>(
     nativeDb.prepare(
       `
-    WITH RECURSIVE connected(id, depth, path) AS (
-      SELECT id, 0, id
-      FROM brain_page_nodes
-      WHERE id = ?
-
-      UNION ALL
-
-      SELECT
-        CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END AS next_id,
-        c.depth + 1,
-        c.path || '|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END
-      FROM brain_page_edges e
-      JOIN connected c ON (e.from_id = c.id OR e.to_id = c.id)
-      WHERE c.depth < ?
-        AND ${liveEdgeSql('e')}
-        AND ('|' || c.path || '|') NOT LIKE (
-          '%|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END || '|%'
-        )
-    )
-    SELECT DISTINCT n.id, n.node_type, n.label, n.quality_score,
-           n.content_hash, n.last_activity_at, n.metadata_json,
-           n.created_at, n.updated_at,
-           MIN(c.depth) AS depth
-    FROM connected c
-    JOIN brain_page_nodes n ON n.id = c.id
-    GROUP BY n.id
-    ORDER BY depth ASC, n.quality_score DESC
+    WITH RECURSIVE ${edgelessLinksSql()},
+    connected(id, depth, path) AS (
+      SELECT ?1, 0, ?1
+      UNION ALL ${step('brain_page_edges')}
+      UNION ALL ${step('link_edges')}
+    ),
+    found AS MATERIALIZED (SELECT id, MIN(depth) AS depth FROM connected GROUP BY id)
+    ${foundNodesSql('f.depth')}
+    ORDER BY depth ASC, quality_score DESC
     `,
     ),
     nodeId,
     maxDepth,
   );
 
+  // An unknown seed has no graph, even when an edge still names it.
+  if (!rows.some((r) => r.id === nodeId)) return [];
   return rows.map((r) => ({ ...mapNode(r), depth: r.depth }));
 }
 
@@ -246,38 +252,26 @@ export async function relatedBrainNodes(
 
   if (!nativeDb) return [];
 
-  const edgeFilter = edgeType ? 'AND e.edge_type = ?' : '';
+  const edgeFilter = edgeType ? 'AND e.edge_type = ?2' : '';
 
-  // Build params array for the union query
-  // Each half needs: nodeId [, edgeType]
-  const queryParams: string[] = edgeType ? [nodeId, edgeType, nodeId, edgeType] : [nodeId, nodeId];
-
-  // Two unions: outgoing (this node is from_id) and incoming (this node is to_id)
+  // Outgoing (this node is from_id) and incoming (this node is to_id), from the
+  // stored edges and from the memory links that have none.
+  const hops = ['brain_page_edges', 'link_edges'].flatMap((edges) => [
+    `SELECT e.to_id AS id, e.edge_type, e.weight, 'out' AS direction FROM ${edges} e
+     WHERE e.from_id = ?1 AND ${liveEdgeSql('e')} ${edgeFilter}`,
+    `SELECT e.from_id AS id, e.edge_type, e.weight, 'in' AS direction FROM ${edges} e
+     WHERE e.to_id = ?1 AND ${liveEdgeSql('e')} ${edgeFilter}`,
+  ]);
   const rows = typedAll<RawNode & { edge_type: string; weight: number; direction: string }>(
     nativeDb.prepare(
       `
-    SELECT n.id, n.node_type, n.label, n.quality_score,
-           n.content_hash, n.last_activity_at, n.metadata_json,
-           n.created_at, n.updated_at,
-           e.edge_type, e.weight, 'out' AS direction
-    FROM brain_page_edges e
-    JOIN brain_page_nodes n ON n.id = e.to_id
-    WHERE e.from_id = ? AND ${liveEdgeSql('e')} ${edgeFilter}
-
-    UNION
-
-    SELECT n.id, n.node_type, n.label, n.quality_score,
-           n.content_hash, n.last_activity_at, n.metadata_json,
-           n.created_at, n.updated_at,
-           e.edge_type, e.weight, 'in' AS direction
-    FROM brain_page_edges e
-    JOIN brain_page_nodes n ON n.id = e.from_id
-    WHERE e.to_id = ? AND ${liveEdgeSql('e')} ${edgeFilter}
-
+    WITH ${edgelessLinksSql()},
+    found AS MATERIALIZED (${hops.join(' UNION ALL ')})
+    ${foundNodesSql('f.edge_type, f.weight, f.direction')}
     ORDER BY weight DESC, quality_score DESC
     `,
     ),
-    ...queryParams,
+    ...(edgeType ? [nodeId, edgeType] : [nodeId]),
   );
 
   return rows.map((r) => ({

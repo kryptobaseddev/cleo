@@ -1388,6 +1388,13 @@ export const BRAIN_EDGE_TYPES = [
   'task_touches_symbol', // task → task_touches_symbol → nexus symbol (T1067, git-log driven)
 ] as const;
 
+/**
+ * Provenance of an edge that only a `brain_memory_links` row stands for
+ * (T16478). Removing the link removes it; any other writer of the same edge
+ * puts its own provenance in place, and the edge then outlives the link.
+ */
+export const MEMORY_LINK_EDGE_PROVENANCE = 'memory-link';
+
 /** Discriminated union of all supported brain graph edge types. */
 export type BrainEdgeType = (typeof BRAIN_EDGE_TYPES)[number];
 

@@ -61,7 +61,7 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { buildAcRowId } from '../tasks/ac-table.js';
 import { dropCycleClosingEdges, type SkippedDependencyEdge } from './dependency-cycles.js';
-import { writeMemoryLinkEdges } from './memory-accessor.js';
+import { writeMemoryLinkEdge } from './memory-accessor.js';
 import { parseStoreTimestamp } from './row-identity.js';
 
 // Parsing CLEO's mixed timestamp formats moved to row-identity.ts (T12341),
@@ -623,7 +623,7 @@ function runImport(
   }
 
   // Memory links: follow an imported memory or an imported task.
-  const importedLinks: NonNullable<Parameters<typeof writeMemoryLinkEdges>[1]>[] = [];
+  const importedLinks: Parameters<typeof writeMemoryLinkEdge>[1][] = [];
   if (hasTable(source, 'brain_memory_links') && hasTable(target, 'brain_memory_links')) {
     const importedMemory = new Set<string>();
     for (const table of [
@@ -793,7 +793,7 @@ function runImport(
     try {
       plan.apply();
       if (hasTable(target, 'brain_page_edges'))
-        for (const link of importedLinks) writeMemoryLinkEdges(target, link);
+        for (const link of importedLinks) writeMemoryLinkEdge(target, link);
       target.exec('COMMIT');
     } catch (error) {
       target.exec('ROLLBACK');

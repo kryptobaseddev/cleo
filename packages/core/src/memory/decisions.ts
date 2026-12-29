@@ -31,6 +31,7 @@ import {
 } from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import type { BrainDecisionRow, NewBrainDecisionRow } from '../store/schema/memory-schema.js';
+import { MEMORY_LINK_EDGE_PROVENANCE } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
 import { linkMemoryToTask } from './brain-links.js';
 import { autoCrossLinkDecision } from './decision-cross-link.js';
@@ -629,7 +630,8 @@ async function linkDecisionContext(
     if (!id) continue;
     try {
       // The column holds one task. Any other needs the link that task lookups read.
-      if (kind === 'task' && id !== row.contextTaskId) {
+      const linked = kind === 'task' && id !== row.contextTaskId;
+      if (linked) {
         await linkMemoryToTask(projectRoot, 'decision', row.id, id, 'applies_to');
       }
       await upsertGraphNode(
@@ -652,7 +654,7 @@ async function linkDecisionContext(
         toId,
         'applies_to',
         1.0,
-        'auto:store-decision',
+        linked ? MEMORY_LINK_EDGE_PROVENANCE : 'auto:store-decision',
         undefined,
         explicit,
       );

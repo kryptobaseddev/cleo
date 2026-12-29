@@ -42,6 +42,7 @@ import type {
   NewBrainPageNodeRow,
 } from '../store/schema/memory-schema.js';
 import * as brainSchema from '../store/schema/memory-schema.js';
+import { KEEP_EDGE_OR_TAKE_OVER_LINK } from './graph-auto-populate.js';
 
 // ============================================================================
 // Types
@@ -449,7 +450,10 @@ export async function backfillBrainGraph(projectRoot: string): Promise<BrainBack
   // ── Flush edges (INSERT OR IGNORE) ─────────────────────────────────────────
   for (let i = 0; i < pendingEdges.length; i += BATCH_SIZE) {
     const batch = pendingEdges.slice(i, i + BATCH_SIZE);
-    await db.insert(brainSchema.brainPageEdges).values(batch).onConflictDoNothing();
+    await db
+      .insert(brainSchema.brainPageEdges)
+      .values(batch)
+      .onConflictDoUpdate(KEEP_EDGE_OR_TAKE_OVER_LINK);
     edgesInserted += batch.length;
   }
 

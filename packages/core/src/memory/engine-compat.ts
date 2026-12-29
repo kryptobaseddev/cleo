@@ -47,7 +47,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { toIsoUtc } from './brain-dates.js';
-import { linkMemoryToTask, unlinkMemoryFromTask } from './brain-links.js';
+import { linkMemoryToTask, requireCurrentMemory, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
 import {
   fetchBrainEntries,
@@ -2348,19 +2348,14 @@ export async function memoryLink(
 
   try {
     const root = resolveRoot(projectRoot);
+    await requireCurrentMemory(root, entryType, params.entryId);
     await linkMemoryToTask(root, entryType, params.entryId, params.taskId, 'applies_to');
     return {
       success: true,
       data: { linked: true, taskId: params.taskId, entryId: params.entryId },
     };
   } catch (error) {
-    return {
-      success: false,
-      error: {
-        code: 'E_MEMORY_LINK',
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
+    return cleoErrorToEngineResult(error, 'E_MEMORY_LINK', String(error));
   }
 }
 
