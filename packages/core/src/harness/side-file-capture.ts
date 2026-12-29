@@ -35,16 +35,8 @@ import {
   type SideFileKind,
   type SideFileVerdict,
 } from './side-file.js';
+import { resolveSideFileMode, type SideFileSwitch, whoSwitches } from './side-file-setting.js';
 import { applyTextEdits, type ToolWrite, toolWrites } from './side-file-writes.js';
-
-/**
- * What the hook does with a file that is to be refused: `enforce` stores and
- * refuses, `observe` stores and lets it through, `off` looks at nothing.
- */
-export type SideFileMode = 'enforce' | 'observe' | 'off';
-
-/** Clear files are refused from the start; `CLEO_SIDE_FILES` changes it. */
-export const DEFAULT_SIDE_FILE_MODE: SideFileMode = 'enforce';
 
 /** How long storing one file may take before the write goes through. */
 export const SIDE_FILE_SAVE_MS = 2000;
@@ -54,12 +46,16 @@ const MAX_BYTES = 1024 * 1024;
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-/** One tool call, as an adapter hands it over. */
-export interface SideFileCall {
+/** The session a write belongs to. */
+export interface SideFileSession {
   /** Harness id, such as `claude-code`. */
   readonly provider: string;
   /** The harness's own session id. */
   readonly sessionId: string;
+}
+
+/** One tool call, as an adapter hands it over. */
+export interface SideFileCall extends SideFileSession {
   /** Input of the tool, unchanged. */
   readonly input: HookJsonValue | undefined;
   /** Directory the tool runs in. */
@@ -84,14 +80,6 @@ export type SaveSideFile = (input: SaveStateInput) => Promise<SaveStateResult>;
 
 const saveToCleo: SaveSideFile = async (input) =>
   (await import('../sessions/save-state.js')).saveState(input);
-
-/** The mode from `CLEO_SIDE_FILES`; an unknown value is ignored. */
-export function sideFileMode(env: Env): SideFileMode {
-  const value = env.CLEO_SIDE_FILES?.trim().toLowerCase();
-  return value === 'enforce' || value === 'observe' || value === 'off'
-    ? value
-    : DEFAULT_SIDE_FILE_MODE;
-}
 
 /** The path with links resolved as far as it exists. */
 function realPath(path: string): string {
@@ -182,18 +170,37 @@ async function saveInTime(save: SaveSideFile, input: SaveStateInput): Promise<Sa
   }
 }
 
+/** This session's file of counts, or `null` without a home. */
+function countFile(session: SideFileSession, env: Env): string | null {
+  if (!env.HOME) return null;
+  const name = `${session.provider}-${session.sessionId}`.replace(/[^\w-]/g, '_').slice(0, 160);
+  return join(env.HOME, '.cache', 'cleo', 'side-files', `${name}.jsonl`);
+}
+
 /** Add one line to this session's count. Never fails a write. */
-function note(call: SideFileCall, env: Env, line: Readonly<Record<string, string | null>>): void {
-  if (!env.HOME) return;
+function note(
+  session: SideFileSession,
+  env: Env,
+  line: Readonly<Record<string, string | null>>,
+): void {
+  const file = countFile(session, env);
+  if (file === null) return;
   try {
-    const dir = join(env.HOME, '.cache', 'cleo', 'side-files');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const name = `${call.provider}-${call.sessionId}`.replace(/[^\w-]/g, '_').slice(0, 160);
-    const entry = { at: new Date().toISOString(), provider: call.provider, ...line };
-    appendFileSync(join(dir, `${name}.jsonl`), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const entry = { at: new Date().toISOString(), provider: session.provider, ...line };
+    appendFileSync(file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   } catch {
     // Counting is not worth a failed tool call.
   }
+}
+
+/** Say once in a row that this session runs with the check off, by whom and by what. */
+function noteOff(session: SideFileSession, env: Env, by: string): void {
+  const file = countFile(session, env);
+  const last =
+    file && existsSync(file) ? readFileSync(file, 'utf-8').trimEnd().split('\n').pop() : '';
+  if (!last?.includes('"result":"off"'))
+    note(session, env, { who: whoSwitches(env), by, result: 'off' });
 }
 
 /**
@@ -210,8 +217,8 @@ export async function captureSideFiles(
   env: Env,
   save: SaveSideFile = saveToCleo,
 ): Promise<RefusedSideFile[]> {
-  const mode = sideFileMode(env);
-  if (mode === 'off') return [];
+  // Read at the first write that matters: most calls never need it.
+  let set: SideFileSwitch | undefined;
   const refused: RefusedSideFile[] = [];
   for (const write of toolWrites(call.input, call.cwd, env)) {
     if (isSecretFile(write.path)) continue;
@@ -222,6 +229,11 @@ export async function captureSideFiles(
       path = isHarnessFile(path, env) ? path : realPath(path);
       verdict = decide(write, path, call, env);
       if (verdict.action === 'pass') continue;
+      set ??= await resolveSideFileMode(env, call.project);
+      if (set.mode === 'off') {
+        noteOff(call, env, set.by);
+        return [];
+      }
       if (verdict.action === 'count') why = 'counted';
       else {
         const text = wholeText(write, path);
@@ -240,7 +252,7 @@ export async function captureSideFiles(
           });
           // A masked copy is not the whole text, so the file must be written too.
           if (saved.masked) why = 'stored-masked';
-          else if (mode === 'enforce' && verdict.action === 'refuse') {
+          else if (set.mode === 'enforce' && verdict.action === 'refuse') {
             why = 'refused';
             refused.push({ path, kind: verdict.kind, id: saved.id, read: saved.read });
           }

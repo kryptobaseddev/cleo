@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { captureSideFiles, refusalText, sideFileMode } from '../side-file-capture.js';
+import { captureSideFiles, refusalText } from '../side-file-capture.js';
 
 let root: string;
 let home: string;
@@ -70,7 +70,7 @@ const capture = (
       project: more.project === undefined ? repo : more.project,
       named: more.named ?? (() => false),
     },
-    { HOME: home, CLEO_SIDE_FILES: more.mode ?? 'enforce' },
+    { HOME: home, ...(more.mode !== undefined && { CLEO_SIDE_FILES: more.mode }) },
     more.save ?? save,
   );
 
@@ -109,12 +109,26 @@ describe('captureSideFiles', () => {
     expect(JSON.stringify(lines())).not.toContain(repo);
   });
 
-  it('stores but does not refuse in observe mode, and does nothing when off', async () => {
+  it('stores but does not refuse in observe mode', async () => {
     expect(await capture(resume(), { mode: 'observe' })).toEqual([]);
     expect(saved).toHaveLength(1);
+  });
+
+  it('does nothing when off, and says once who runs without it', async () => {
     expect(await capture(resume(), { mode: 'off' })).toEqual([]);
-    expect(saved).toHaveLength(1);
-    expect(sideFileMode({ CLEO_SIDE_FILES: 'nonsense' })).toBe('enforce');
+    expect(await capture(resume(), { mode: 'off' })).toEqual([]);
+    expect(saved).toEqual([]);
+    expect(lines()).toMatchObject([
+      { result: 'off', by: 'CLEO_SIDE_FILES', who: expect.any(String) },
+    ]);
+  });
+
+  it('takes the mode from the project, below the environment variable', async () => {
+    mkdirSync(join(repo, '.cleo'));
+    writeFileSync(join(repo, '.cleo', 'config.json'), '{"sideFiles":{"mode":"observe"}}');
+    expect(await capture(resume())).toEqual([]);
+    expect(await capture(resume(), { mode: 'nonsense' })).toEqual([]);
+    expect(await capture(resume(), { mode: 'enforce' })).toHaveLength(1);
   });
 
   it('stores the file an edit or an append leads to', async () => {

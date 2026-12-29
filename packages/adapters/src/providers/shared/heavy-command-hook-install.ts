@@ -911,7 +911,7 @@ const SIDE_FILE_PAYLOAD =
  * Every other call ends in the shell, without starting Node. It forwards only a
  * JSON answer and always exits 0, so a broken hook never blocks a tool.
  */
-export const NATIVE_SIDE_FILE_COMMAND = `in="$(cat)"; [ "$CLEO_SIDE_FILES" != off ] || exit 0; printf '%s' "$in" | grep -Eiq '${SIDE_FILE_PAYLOAD}' || exit 0; command -v cleo >/dev/null 2>&1 || exit 0; out="$(printf '%s' "$in" | ${SIDE_FILE_HOOK_ID} --provider claude-code 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0 ${CLEO_HOOK_MARKER}`;
+export const NATIVE_SIDE_FILE_COMMAND = `in="$(cat)"; printf '%s' "$in" | grep -Eiq '${SIDE_FILE_PAYLOAD}' || exit 0; command -v cleo >/dev/null 2>&1 || exit 0; out="$(printf '%s' "$in" | ${SIDE_FILE_HOOK_ID} --provider claude-code 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0 ${CLEO_HOOK_MARKER}`;
 
 /**
  * Add or refresh the side-file hook in a settings `hooks` map (T16578).

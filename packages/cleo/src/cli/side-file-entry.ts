@@ -76,10 +76,9 @@ export async function sideFileHook(
 ): Promise<string> {
   const raw = JSON.parse(stdin) as HookJsonValue;
   if (!isRecord(raw) || typeof raw.session_id !== 'string') return '';
-  const { captureSideFiles, refusalText, sideFileMode } = await import(
+  const { captureSideFiles, refusalText } = await import(
     '@cleocode/core/harness/side-file-capture.js'
   );
-  if (sideFileMode(env) === 'off') return '';
   const { heavyHookProjectRoot } = await import('@cleocode/core/resources/heavy-command.js');
   const dir = typeof raw.cwd === 'string' ? raw.cwd : cwd;
   const root = heavyHookProjectRoot(env.CLAUDE_PROJECT_DIR || dir);

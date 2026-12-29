@@ -338,6 +338,8 @@ export type {
   SessionSummaryInput,
   SharingConfig,
   SharingMode,
+  SideFileMode,
+  SideFilesConfig,
   SignalDockConfig,
   SignalDockMode,
   SystemBinding,

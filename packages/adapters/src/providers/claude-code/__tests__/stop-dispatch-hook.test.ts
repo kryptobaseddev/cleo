@@ -193,9 +193,9 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
       expect(shell(command).started).toBe(false);
     });
 
-    it('does nothing when it is turned off', () => {
+    it('leaves it to cleo to record that it is turned off', () => {
       const payload = { tool_input: { file_path: '/r/TODO.md' } };
-      expect(ran(payload, { CLEO_SIDE_FILES: 'off' }).started).toBe(false);
+      expect(ran(payload, { CLEO_SIDE_FILES: 'off' }).started).toBe(true);
     });
 
     it('adds less than 200 ms to an ordinary write', () => {
