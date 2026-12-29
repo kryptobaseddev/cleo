@@ -15,7 +15,7 @@ fatal() { echo "$1" | tee "$OUT/fatal.txt"; exit 6; }
 as_runner() {
   runuser -u runner -- env -i HOME=/home/runner USER=runner LOGNAME=runner SHELL=/bin/bash LANG=C.UTF-8 CI=true \
     PATH="/cache/node-$NODE/bin:/cache/tools-$PNPM/bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store bash -c "cd '$W' && $1"
+    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store ${HEAP:+NODE_OPTIONS=$HEAP} bash -c "cd '$W' && $1"
 }
 step() { # step <name> <shell>
   local t rc; t=$(date +%s)
@@ -37,6 +37,8 @@ versions() {
 }
 
 prepare() {
+# Node sizes its heap by the machine: give tsc and the builds what they get on CI's 16 GiB runner.
+HEAP=--max-old-space-size=4096
 id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
 if [ -d /cache-ro ]; then
   mkdir -p /cache /var/cache-layer/new /var/cache-layer/work
@@ -93,8 +95,7 @@ cmp -s "$W/node_modules/.pnpm/lock.yaml" "$W/pnpm-lock.yaml" && echo true > "$OU
 
 # 4. The requested steps. The type check runs from source, before any build output exists.
 if [ "$TYPECHECK" = 1 ]; then
-  # Node sizes its heap by the machine: give tsc what it gets on CI's 16 GiB runner.
-  step typecheck "NODE_OPTIONS=--max-old-space-size=4096 pnpm run typecheck"
+  step typecheck "pnpm run typecheck"
   as_runner "rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo"
 fi
 if [ "$need_build" = 1 ]; then
