@@ -5,7 +5,6 @@
  * - getRelated: 1-hop neighbour traversal (with and without edge-type filter)
  * - getImpact: BFS impact analysis (bidirectional and directional)
  * - getContext: 360-degree node context view
- * - materializeXfkEdges: XFKB-001..004 promotion to hard graph edges
  * - queryGraphNodes: sentience-layer node query + `msg` → `conduit_message` mapping
  * - validateEdgeTypes: canonical edge type validation
  * - listEdgeTypes: enumerate present edge types
@@ -266,127 +265,6 @@ describe('getContext', () => {
     expect(ctx?.neighbors.length).toBeGreaterThan(0);
     const neighbourIds = ctx?.neighbors.map((n) => n.node.id) ?? [];
     expect(neighbourIds).toContain('decision:D-001');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// materializeXfkEdges
-// ---------------------------------------------------------------------------
-
-describe('materializeXfkEdges', () => {
-  it('materializes brain_decisions.context_task_id as applies_to edges (XFKB-002)', async () => {
-    const { materializeXfkEdges } = await import('../brain-page-nodes.js');
-    const { getBrainDb } = await import('../../store/memory-sqlite.js');
-    const { brainDecisions } = await import('../../store/schema/memory-schema.js');
-
-    // Insert a decision with a context_task_id
-    const db = await getBrainDb(tempDir);
-    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    await db.insert(brainDecisions).values({
-      id: 'D-xfkb-test',
-      type: 'technical',
-      decision: 'Test decision for XFKB-002',
-      rationale: 'rationale text',
-      confidence: 'medium',
-      outcome: null,
-      contextTaskId: 'T500',
-      contextEpicId: null,
-      peerId: 'global',
-      qualityScore: 0.7,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    const result = await materializeXfkEdges(tempDir);
-
-    expect(result.decisionToTask).toBeGreaterThan(0);
-    expect(result.total).toBeGreaterThan(0);
-
-    // Verify the edge exists in brain_page_edges
-    const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
-    const nativeDb = getBrainNativeDb();
-    const edge = nativeDb
-      ?.prepare(
-        `SELECT * FROM brain_page_edges
-         WHERE from_id = 'decision:D-xfkb-test' AND to_id = 'task:T500'
-         AND edge_type = 'applies_to'`,
-      )
-      .get();
-    expect(edge).toBeDefined();
-  });
-
-  it('materializes brain_observations.source_session_id as produced_by edges (XFKB-004)', async () => {
-    const { materializeXfkEdges } = await import('../brain-page-nodes.js');
-    const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
-    const { brainObservations } = await import('../../store/schema/memory-schema.js');
-
-    // Insert an observation with a source_session_id using Drizzle ORM
-    const db = await getBrainDb(tempDir);
-    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    await db.insert(brainObservations).values({
-      id: 'O-xfkb-obs-01',
-      type: 'discovery',
-      title: 'XFKB obs',
-      narrative: 'narrative text',
-      sourceType: 'agent',
-      qualityScore: 0.6,
-      peerId: 'global',
-      sourceSessionId: 'ses_20260401_abc',
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    const result = await materializeXfkEdges(tempDir);
-
-    expect(result.observationToSession).toBeGreaterThan(0);
-
-    const nativeDb = getBrainNativeDb();
-    const edge = nativeDb
-      ?.prepare(
-        `SELECT * FROM brain_page_edges
-         WHERE from_id = 'observation:O-xfkb-obs-01' AND to_id = 'session:ses_20260401_abc'
-         AND edge_type = 'produced_by'`,
-      )
-      .get();
-    expect(edge).toBeDefined();
-  });
-
-  it('is idempotent — calling twice does not create duplicate edges', async () => {
-    const { materializeXfkEdges } = await import('../brain-page-nodes.js');
-    const { getBrainDb } = await import('../../store/memory-sqlite.js');
-    const { brainDecisions } = await import('../../store/schema/memory-schema.js');
-
-    const db = await getBrainDb(tempDir);
-    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    await db.insert(brainDecisions).values({
-      id: 'D-idem-test',
-      type: 'architecture',
-      decision: 'Idempotent test decision',
-      rationale: 'test rationale',
-      confidence: 'high',
-      outcome: null,
-      contextTaskId: 'T501',
-      contextEpicId: null,
-      peerId: 'global',
-      qualityScore: 0.8,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    await materializeXfkEdges(tempDir);
-    await materializeXfkEdges(tempDir); // Second call — must not error or duplicate
-
-    const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
-    const nativeDb = getBrainNativeDb();
-    const edges = nativeDb
-      ?.prepare(
-        `SELECT COUNT(*) AS cnt FROM brain_page_edges
-         WHERE from_id = 'decision:D-idem-test' AND to_id = 'task:T501'
-         AND edge_type = 'applies_to'`,
-      )
-      .get() as { cnt: number } | undefined;
-
-    expect(edges?.cnt).toBe(1);
   });
 });
 

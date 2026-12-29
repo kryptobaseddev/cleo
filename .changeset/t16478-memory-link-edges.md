@@ -1,0 +1,8 @@
+---
+id: t16478-memory-link-edges
+tasks: [T16478]
+kind: fix
+summary: `cleo memory trace` and `related` show the links `cleo memory link` stores
+---
+
+`cleo memory link` reported success, but no graph reader showed the link: it stored a row that nothing turned into a graph edge. A link and its edge are now stored together, by every command that links memory to a task, and removing the link removes that edge and no other. Links stored by an older release get their edges the next time a store is opened, once. A link to a missing or withdrawn entry gets none. The unused `materializeXfkEdges` is removed.

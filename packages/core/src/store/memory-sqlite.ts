@@ -477,14 +477,46 @@ export function establishBrainSchema(nativeDb: DatabaseSync, dbPath: string): No
   return drizzle;
 }
 
-/** Whether `brain_schema_meta` already holds its `schemaVersion` seed. */
-function brainSchemaVersionSeeded(nativeDb: DatabaseSync): boolean {
+/** Whether `brain_schema_meta` holds a key. */
+function brainMetaHas(nativeDb: DatabaseSync, key: string): boolean {
   return (
     tableExists(nativeDb, 'brain_schema_meta') &&
-    nativeDb
-      .prepare("SELECT 1 AS found FROM main.brain_schema_meta WHERE key = 'schemaVersion'")
-      .get() !== undefined
+    nativeDb.prepare('SELECT 1 AS found FROM main.brain_schema_meta WHERE key = ?').get(key) !==
+      undefined
   );
+}
+
+/** Whether `brain_schema_meta` already holds its `schemaVersion` seed. */
+function brainSchemaVersionSeeded(nativeDb: DatabaseSync): boolean {
+  return brainMetaHas(nativeDb, 'schemaVersion');
+}
+
+/** `brain_schema_meta` key set once the stored memory links have their graph edges (T16478). */
+export const MEMORY_LINK_EDGES_KEY = 'memory_link_edges';
+
+/**
+ * Whether this store's memory links were given their graph edges (T16478).
+ *
+ * @param nativeDb - The project `cleo.db` connection.
+ * @returns True once the one-time fill has committed.
+ * @example
+ * ```ts
+ * memoryLinkEdgesFilled(db); // false on a store last opened by an older release
+ * ```
+ */
+export function memoryLinkEdgesFilled(nativeDb: DatabaseSync): boolean {
+  return brainMetaHas(nativeDb, MEMORY_LINK_EDGES_KEY);
+}
+
+/** Run the one-time memory link fill. A failure is logged and the next open retries it. */
+async function fillStoredMemoryLinks(nativeDb: DatabaseSync): Promise<void> {
+  try {
+    // Lazy: needed once per store, and memory-accessor imports this module.
+    const { fillMemoryLinkEdges } = await import('./memory-accessor.js');
+    fillMemoryLinkEdges(nativeDb);
+  } catch (err) {
+    getLogger('brain-schema').warn({ err }, 'Stored memory links could not be added to the graph');
+  }
 }
 
 /**
@@ -492,7 +524,7 @@ function brainSchemaVersionSeeded(nativeDb: DatabaseSync): boolean {
  * (T14210), decided by reads from the same sources it uses: the consolidated
  * `cleo.db` path of {@link establishLegacyBrainSchema} (legacy-shaped brain
  * tables, every `drizzle-brain` migration journaled), the twin-collapse state
- * ({@link twinTablesCurrent}), the schema-version seed, and, when sqlite-vec
+ * ({@link twinTablesCurrent}), the schema-version seed, the memory link fill, and, when sqlite-vec
  * loads on this connection, the model-tagged embeddings table
  * {@link initializeBrainVec} keeps. A standalone `brain.db` or a store needing
  * its legacy rebuild answers false, as does any doubt: the bind then takes the
@@ -510,6 +542,7 @@ export function brainSchemaAtHead(nativeDb: DatabaseSync): boolean {
       lineageFullyJournaled(nativeDb, resolveBrainMigrationsFolder()) &&
       twinTablesCurrent(nativeDb) &&
       brainSchemaVersionSeeded(nativeDb) &&
+      memoryLinkEdgesFilled(nativeDb) &&
       // The same load establish runs; loading sqlite-vec again is a no-op.
       (!loadSqliteVecExtension(nativeDb) || brainEmbeddingsShape(nativeDb) === 'tagged')
     );
@@ -611,7 +644,10 @@ export async function bindBrainDomain(
         });
       }
 
-      return { drizzle, vecLoaded };
+      const handle = { drizzle, vecLoaded };
+      return memoryLinkEdgesFilled(nativeDb)
+        ? handle
+        : fillStoredMemoryLinks(nativeDb).then(() => handle);
     },
     brainSchemaAtHead,
   );

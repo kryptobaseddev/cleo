@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryUsageReceipt } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { LafsEnvelope } from '@cleocode/contracts/lafs';
+import { memoryUnlink } from '@cleocode/core/memory/engine-compat';
 import { getGlobalMemoryUsage } from '@cleocode/core/memory/quality-feedback';
 import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
 import {
@@ -552,6 +553,22 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(noWriteSnapshot(global)).toEqual(globalBefore);
     expect(noWriteSnapshot()).toEqual(before);
     expect(noWriteSnapshot(foreign)).toEqual(foreignBefore);
+  });
+
+  it('memory link is shown by trace and related from both sides (T16478)', async () => {
+    const task = 'task:T100';
+    const entry = 'observation:O-local';
+    const shown = async (verb: string, node: string) =>
+      JSON.stringify(JSON.parse(await runMemory([verb, node])).data);
+    expect(await shown('related', task)).not.toContain(entry);
+    await runMemory(['link', 'T100', 'O-local']);
+    for (const verb of ['trace', 'related']) {
+      expect(await shown(verb, task)).toContain(entry);
+      expect(await shown(verb, entry)).toContain(task);
+    }
+    await memoryUnlink({ entryId: 'O-local', taskId: 'T100' }, project);
+    expect(await shown('related', task)).not.toContain(entry);
+    expect(await shown('related', entry)).not.toContain(task);
   });
 
   it('retrieval and linking alone leave utility unreported', async () => {

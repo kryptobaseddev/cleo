@@ -11,7 +11,7 @@
  * @epic T029
  */
 
-import { and, eq, isNotNull, or } from 'drizzle-orm';
+import { eq, isNotNull, or } from 'drizzle-orm';
 import { getBrainDb } from './memory-sqlite.js';
 import * as brainSchema from './schema/memory-schema.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
@@ -291,19 +291,12 @@ export async function reconcileOrphanedRefs(cwd?: string): Promise<{
       .from(brainSchema.brainMemoryLinks)
       .all();
 
+    const { BrainDataAccessor } = await import('./memory-accessor.js');
+    const accessor = new BrainDataAccessor(brainDb);
     for (const link of allLinks) {
       const exists = await taskExistsInTasksDb(link.taskId, tasksDb);
       if (!exists) {
-        await brainDb
-          .delete(brainSchema.brainMemoryLinks)
-          .where(
-            and(
-              eq(brainSchema.brainMemoryLinks.memoryType, link.memoryType),
-              eq(brainSchema.brainMemoryLinks.memoryId, link.memoryId),
-              eq(brainSchema.brainMemoryLinks.taskId, link.taskId),
-              eq(brainSchema.brainMemoryLinks.linkType, link.linkType),
-            ),
-          );
+        await accessor.removeLink(link.memoryType, link.memoryId, link.taskId, link.linkType);
         result.linksRemoved++;
       }
     }
