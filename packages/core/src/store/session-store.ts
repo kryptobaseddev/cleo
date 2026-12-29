@@ -2331,10 +2331,11 @@ async function needsHandover(
     if (provider && conversations.includes(provider)) return false;
     if (!(await isLeftBehind(session.id, root, keys))) return false;
     if (!provider) return true;
-    // A lead with a session of its own here also goes on in its second one, by the id alone. A
-    // helper's own session is a child of the one whose id it inherited.
+    // The recorded lead also goes on in its second session, by the id alone. A session of its own
+    // without the seat proves nothing: a helper that inherited the id has one too.
     const own = await ownBesideNamed(session, root, keys);
-    if (own) return descendsFrom(own, session.id, root);
+    const { leadSeatSession } = await import('../sessions/role-guard.js');
+    if (own && own.id === (await leadSeatSession(root))) return false;
     return !(await isDetachedScript(session.id, root, keys));
   }
   if (conversations.length === 0 || !process) return false;
@@ -2347,20 +2348,6 @@ async function needsHandover(
     conversations.every((key) => key === provider) &&
     (await startingConversation(session, root)) !== provider
   );
-}
-
-/** Whether a session was started below another one, at any depth: a helper's helper too (T16315). */
-async function descendsFrom(session: Session, ancestor: string, root: string): Promise<boolean> {
-  const seen = new Set([session.id]);
-  const above = [session.parentSessionId, session.spawnedBySessionId];
-  for (const id of above) {
-    if (id === ancestor) return true;
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    const next = await getSession(id, root);
-    above.push(next?.parentSessionId, next?.spawnedBySessionId);
-  }
-  return false;
 }
 
 /**
@@ -4583,7 +4570,7 @@ export async function resolveBoundSession(
           const second =
             (await ownBesideNamed(byEnv, scope.worktreeRoot, keys)) &&
             (await isLeftBehind(envId, scope.worktreeRoot, keys))
-              ? `If ${envId} is your second session, put 'env -u CLEO_AGENT_ID' before this command. `
+              ? `If ${envId} is your second session, run 'env -u CLEO_AGENT_ID cleo session resume ${envId}' once, then put 'env -u CLEO_AGENT_ID' before this command. `
               : '';
           refuseUnbound(
             `${options.writeOperation} as ${envId}`,
