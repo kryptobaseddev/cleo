@@ -260,8 +260,7 @@ export function recordedHookFile(
       hookFile?: string;
     }>(line);
     if (entry?.runId !== runId) continue;
-    const same =
-      entry.harness === binding.harness && entry.harnessSessionId === binding.sessionId;
+    const same = entry.harness === binding.harness && entry.harnessSessionId === binding.sessionId;
     return same && typeof entry.hookFile === 'string' ? entry.hookFile : null;
   }
   return null;
