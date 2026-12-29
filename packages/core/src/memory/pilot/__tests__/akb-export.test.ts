@@ -1276,13 +1276,13 @@ it('finds the new text and not the replaced one, which its own time still has', 
   }
 }, 120_000);
 
-describe('the earlier file', () => {
-  const DONE = ['project.akb', 'project.akb.index.json'];
+describe.each(SCOPES)('the earlier file of the %s store', (scope) => {
+  const DONE = ['memory.akb', 'memory.akb.index.json'];
 
   it('stays until the new one is proven, and when the export fails', async () => {
-    const file = join(pilot, 'project.akb');
-    const store = copyOf('project');
-    await exportTo(file, 'project', store);
+    const file = join(pilot, 'memory.akb');
+    const store = copyOf(scope);
+    await exportTo(file, scope, store);
     const before = readFileSync(file);
 
     during.proof = () => {
@@ -1290,12 +1290,12 @@ describe('the earlier file', () => {
       expect(readFileSync(file).equals(before)).toBe(true);
       throw new Error('stopped before the rename');
     };
-    await expect(exportTo(file, 'project', store)).rejects.toThrow('stopped before the rename');
+    await expect(exportTo(file, scope, store)).rejects.toThrow('stopped before the rename');
     expect(readFileSync(file).equals(before)).toBe(true);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
 
     during.proof = () => {};
-    await exportTo(file, 'project', store);
+    await exportTo(file, scope, store);
     expect(readFileSync(file).equals(before)).toBe(false);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
@@ -1308,9 +1308,9 @@ describe('the earlier file', () => {
   ] as const)(
     '%s when the engine %s and the proof fails',
     async (earlier, fault) => {
-      const file = join(pilot, 'project.akb');
-      const store = copyOf('project');
-      if (earlier === 'stays') await exportTo(file, 'project', store);
+      const file = join(pilot, 'memory.akb');
+      const store = copyOf(scope);
+      if (earlier === 'stays') await exportTo(file, scope, store);
       const state = () => {
         const names = existsSync(pilot) ? readdirSync(pilot).sort() : [];
         return names.map((name) => ({
@@ -1322,8 +1322,8 @@ describe('the earlier file', () => {
       expect(before.map(({ name }) => name)).toEqual(earlier === 'stays' ? DONE : []);
 
       const table = 'brain_patterns';
-      const id = idOf('project', `${table}:crlf`);
-      const entry = sourceOf(store).plan.entries.find(({ row, id: key, kind }) => {
+      const id = idOf(scope, `${table}:crlf`);
+      const entry = sourceOf(store, scope).plan.entries.find(({ row, id: key, kind }) => {
         return row.table === table && key.join() === id && kind !== 'memory_tie';
       });
       let met = 0;
@@ -1336,7 +1336,7 @@ describe('the earlier file', () => {
       };
       const reason =
         fault === 'loses a row' ? 'is not in the file' : "the entry's text was changed";
-      await expect(exportTo(file, 'project', store)).rejects.toThrow(
+      await expect(exportTo(file, scope, store)).rejects.toThrow(
         `The new AKB file does not match its source: ${table} ${id} ${reason}`,
       );
       // Once for the preview of its batch and once for the batch.
@@ -1348,48 +1348,48 @@ describe('the earlier file', () => {
 
   // The other has looked at a name that was free and is not, so its predecessor would be wrong.
   it('is that of the first of two exports at once, and the other is refused', async () => {
-    const file = join(pilot, 'project.akb');
-    const store = copyOf('project');
-    const both = await Promise.allSettled([1, 2].map(() => exportTo(file, 'project', store)));
+    const file = join(pilot, 'memory.akb');
+    const store = copyOf(scope);
+    const both = await Promise.allSettled([1, 2].map(() => exportTo(file, scope, store)));
     const refused = both.flatMap((one) => (one.status === 'rejected' ? [one.reason] : []));
     expect(refused).toEqual([
       expect.objectContaining({
         message: `${file} is not replaced: it has changed since this export began`,
       }),
     ]);
-    expect((await proveFile(file, sourceOf(store))).ok).toBe(true);
+    expect((await proveFile(file, sourceOf(store, scope))).ok).toBe(true);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
 
   it('is replaced when only the index cannot be put beside it, which is reported', async () => {
-    const file = join(pilot, 'project.akb');
-    const store = copyOf('project');
+    const file = join(pilot, 'memory.akb');
+    const store = copyOf(scope);
     mkdirSync(`${file}.index.json`, { recursive: true });
-    const report = await exportTo(file, 'project', store);
+    const report = await exportTo(file, scope, store);
     expect(report).toMatchObject({ indexed: false, proof: { ok: true } });
-    expect((await proveFile(file, sourceOf(store))).ok).toBe(true);
+    expect((await proveFile(file, sourceOf(store, scope))).ok).toBe(true);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
 
   it('has what dead exports left removed, and nothing else', async () => {
-    const file = join(pilot, 'project.akb');
+    const file = join(pilot, 'memory.akb');
     const dead = spawnSync(process.execPath, ['-e', '0']).pid;
     const host = hostname().replace(/[^\w.-]/g, '_');
-    const left = `project.akb.${host}.${dead}-0123abcd.partial`;
+    const left = `memory.akb.${host}.${dead}-0123abcd.partial`;
     const others = [
-      `project.akb.${host}.${process.pid}-0123abcd.partial`,
+      `memory.akb.${host}.${process.pid}-0123abcd.partial`,
       // The process may still run on the other host.
-      `project.akb.not-${host}.${dead}-0123abcd.partial`,
-      `project.akb.${dead}-0123abcd.partial`,
+      `memory.akb.not-${host}.${dead}-0123abcd.partial`,
+      `memory.akb.${dead}-0123abcd.partial`,
       `other.akb.${host}.${dead}-0123abcd.partial`,
       `${left}.txt`,
-      'project.akb.partial',
+      'memory.akb.partial',
     ];
     mkdirSync(pilot);
     for (const name of [left, `${left}-wal`, `${left}-shm`, `${left}.index`, ...others]) {
       writeFileSync(join(pilot, name), 'left');
     }
-    await exportTo(file, 'project', copyOf('project'));
+    await exportTo(file, scope, copyOf(scope));
     expect(readdirSync(pilot).sort()).toEqual([...DONE, ...others].sort());
   }, 120_000);
 
@@ -1404,7 +1404,7 @@ describe('the earlier file', () => {
       import { syncBuiltinESMExports } from 'node:module';
       import { DatabaseSync } from 'node:sqlite';
       import { exportMemoryToAkb } from '../akb-export.ts';
-      const [, , storePath, file, call, nth] = process.argv;
+      const [, , storePath, file, given, call, nth] = process.argv;
       // The usual one, under which new files can be read by everyone.
       process.umask(0o022);
       let left = Number(nth);
@@ -1421,7 +1421,7 @@ describe('the earlier file', () => {
       fs.renameSync = deadly('renameSync', fs.renameSync);
       DatabaseSync.prototype.exec = deadly('exec', DatabaseSync.prototype.exec);
       syncBuiltinESMExports();
-      const scope = { scope: 'project', projectId: 'synthetic-one' };
+      const scope = JSON.parse(given);
       await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: '${DEVICE}' });
     `;
     let child: string;
@@ -1460,20 +1460,21 @@ describe('the earlier file', () => {
     ] as const)(
       '%s, a whole file is in place, only the owner can read what is left, and the next export works',
       async (_when, call, nth, stage, parts) => {
-        const file = join(pilot, 'project.akb');
+        const file = join(pilot, 'memory.akb');
         const secret = 'quokkasecret';
         const store = copyOf(
-          'project',
+          scope,
           `UPDATE brain_decisions SET decision = '${secret}'
-           WHERE id = '${idOf('project', 'brain_decisions:private')}';`,
+           WHERE id = '${idOf(scope, 'brain_decisions:private')}';`,
         );
-        const source = sourceOf(store);
-        await exportTo(file, 'project', store);
+        const source = sourceOf(store, scope);
+        await exportTo(file, scope, store);
         const before = readFileSync(file);
         // A folder that was there before the pilot, open to every user of the machine.
         chmodSync(pilot, 0o755);
 
-        const killed = spawnSync(process.execPath, [child, store, file, call, String(nth)], {
+        const asked = [child, store, file, JSON.stringify(scopeOf(scope)), call, String(nth)];
+        const killed = spawnSync(process.execPath, asked, {
           encoding: 'utf8',
           env: process.env,
           timeout: 60_000,
@@ -1498,7 +1499,7 @@ describe('the earlier file', () => {
           expect([name, readFileSync(join(pilot, name)).includes(secret)]).toEqual([name, false]);
         }
 
-        expect((await exportTo(file, 'project', store)).proof.ok).toBe(true);
+        expect((await exportTo(file, scope, store)).proof.ok).toBe(true);
         expect(readdirSync(pilot).sort()).toEqual(DONE);
       },
       120_000,
@@ -1506,11 +1507,11 @@ describe('the earlier file', () => {
   });
 
   it('is not replaced when it is something else', async () => {
-    const file = join(pilot, 'project.akb');
+    const file = join(pilot, 'memory.akb');
     mkdirSync(pilot);
-    copyFileSync(copyOf('global'), file);
+    copyFileSync(copyOf(scope), file);
     const before = readFileSync(file);
-    await expect(exportTo(file, 'project', copyOf('project'))).rejects.toThrow(/not an AKB store/);
+    await expect(exportTo(file, scope, copyOf(scope))).rejects.toThrow(/not an AKB store/);
     expect(readFileSync(file).equals(before)).toBe(true);
   });
 });

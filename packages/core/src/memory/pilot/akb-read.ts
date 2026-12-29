@@ -42,7 +42,10 @@
  * file, not an id of CLEO. Not supported: several keys in one call, further pages, the
  * timeline, and any answer from elsewhere when this one is withheld.
  *
+ * Why there was no answer is counted for the host alone, in the `refusals` that it gives (T16557).
+ *
  * @task T16300
+ * @task T16557
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
  * @module memory/pilot/akb-read
@@ -51,11 +54,13 @@
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import type { AkbActor } from '@cleocode/contracts/memory/akb-engine.js';
+import type { AkbActor, AkbPilotEngine } from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   CurrentMemoryExport,
   MemoryCaller,
   MemoryLink,
+  MemoryRefusalCounts,
+  MemoryRefusalReason,
 } from '@cleocode/contracts/memory/akb-read.js';
 import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import { CleoError } from '../../errors.js';
@@ -78,6 +83,17 @@ export interface CurrentMemoryExportOptions extends MemoryAkbExportOptions {
   readonly scope: Extract<MemoryStoreScope, { scope: 'project' }>;
   /** The host's answer to who is asking. None, or a throw, is a refusal. */
   readonly caller: () => MemoryCaller | undefined;
+  /** Where to count why no answer was given. What the caller is told stays the same. */
+  readonly refusals?: MemoryRefusalCounts;
+}
+
+/** Why there is no answer. It never leaves this file. */
+class Refusal extends Error {
+  readonly reason: MemoryRefusalReason;
+  constructor(reason: MemoryRefusalReason) {
+    super(reason);
+    this.reason = reason;
+  }
 }
 
 /** The one refusal. It says neither what was asked nor why. */
@@ -144,9 +160,33 @@ export async function openCurrentMemoryExport({
   file,
   device,
   caller: whoAsks,
+  refusals = {},
 }: CurrentMemoryExportOptions): Promise<CurrentMemoryExport> {
-  const engine = loadAkbEngine(backend);
-  refuseRealStore(storePath);
+  const count = (reason: MemoryRefusalReason): void => {
+    refusals[reason] = (refusals[reason] ?? 0) + 1;
+  };
+  /** Count why, and say no more than that there is no answer. An error of the engine may name an entry. */
+  const refused = (error: unknown): CleoError => {
+    count(error instanceof Refusal ? error.reason : 'read failed');
+    return withheld();
+  };
+  /** Do one step whose failure has one reason. */
+  const orRefuse = <T>(reason: MemoryRefusalReason, step: () => T): T => {
+    try {
+      return step();
+    } catch {
+      // @sync-invariant none:local-only a read is refused, and nothing is written
+      throw new Refusal(reason);
+    }
+  };
+  let engine: AkbPilotEngine;
+  try {
+    engine = loadAkbEngine(backend);
+    refuseRealStore(storePath);
+  } catch (error) {
+    count('not allowed here');
+    throw error;
+  }
   const opened: Array<{ close(): void | Promise<void> }> = [];
   const close = async (): Promise<void> => {
     await Promise.allSettled(opened.splice(0).map(async (one) => one.close()));
@@ -154,22 +194,30 @@ export async function openCurrentMemoryExport({
 
   try {
     const exported = identityOf(file, true);
-    const reader = await engine.openStore(file);
+    const reader = await engine.openStore(file).catch(() => {
+      // @sync-invariant none:local-only a read is refused, and nothing is written
+      throw new Refusal('unusable file');
+    });
     opened.push(reader);
     const origin = await readMemoryOrigin(reader);
-    // @sync-invariant none:local-only a read is refused, and nothing is written
-    if (origin?.scope !== memorySpace(scope) || origin.device !== device) throw withheld();
+    if (origin?.scope !== memorySpace(scope) || origin.device !== device) {
+      // @sync-invariant none:local-only a read is refused, and nothing is written
+      throw new Refusal('file from elsewhere');
+    }
 
     const parts = (): string[] =>
       ['', '-wal', '-shm'].map((part) => identityOf(storePath + part, false));
     const [store] = parts();
-    const probe = openCleoDbSnapshot(storePath);
+    const probe = orRefuse('unusable store', () => openCleoDbSnapshot(storePath));
     opened.push(probe);
-    const version = probe.db.prepare('PRAGMA data_version');
-    version.get();
+    const version = orRefuse('unusable store', () => {
+      const asked = probe.db.prepare('PRAGMA data_version');
+      asked.get();
+      return asked;
+    });
     let seen = parts();
     // @sync-invariant none:local-only a read is refused, and nothing is written
-    if (seen[0] !== store) throw withheld();
+    if (seen[0] !== store) throw new Refusal('unusable store');
 
     const sign = (): string => {
       const now = parts();
@@ -177,41 +225,49 @@ export async function openCurrentMemoryExport({
       const moved = version.get()?.['data_version'];
       if (!same || typeof moved !== 'number' || restoreMarkerBlocks(storePath)) {
         // @sync-invariant none:local-only a read is refused, and nothing is written
-        throw withheld();
+        throw new Refusal('unusable store');
       }
       seen = now;
       return [moved, ...['', '-wal'].map((part) => identityOf(storePath + part, true))].join(' ');
     };
 
     let judged: { readonly sign: string; readonly current: boolean } | undefined;
-    /** Whether the store still has the digest of the file. Synchronous, so nothing here runs between. */
-    const isCurrent = (): boolean => {
+    /** Refuse unless the store still has the digest of the file. Synchronous, so nothing here runs between. */
+    const requireCurrent = (): void => {
       for (let digests = 0; ; digests++) {
         // Read before the digest: a write that lands meanwhile moves it, and the next round sees that.
-        const now = sign();
-        if (judged?.sign === now) return judged.current;
-        if (digests === DIGESTS) return false;
+        const now = orRefuse('unusable store', sign);
+        if (judged?.sign === now) {
+          if (judged.current) return;
+          // @sync-invariant none:local-only a read is refused, and nothing is written
+          throw new Refusal('not current');
+        }
+        // @sync-invariant none:local-only a read is refused, and nothing is written
+        if (digests === DIGESTS) throw new Refusal('store never rests');
         // On a connection of its own, which has kept no page from before.
-        const report = exportMemoryTables(storePath, scope.scope);
+        const report = orRefuse('unusable store', () => exportMemoryTables(storePath, scope.scope));
         judged = { sign: now, current: memoryFileAnswers(origin, scope, report) };
       }
     };
     const check = (): MemoryCaller => {
       // The host's code runs here and may change anything, so all else is looked at after it.
-      const asked = whoAsks();
-      const caller = asked && { audience: asked.audience, history: asked.history === true };
-      if (
-        !caller ||
-        !['internal', 'personal'].includes(caller.audience) ||
-        opened.length === 0 ||
-        projectOf(storePath) !== scope.projectId ||
-        identityOf(file, true) !== exported ||
-        hasUnreadLog(file) ||
-        !isCurrent()
-      ) {
+      const caller = orRefuse('caller not known', () => {
+        const asked = whoAsks();
+        return asked && { audience: asked.audience, history: asked.history === true };
+      });
+      const requires = (holds: boolean, reason: MemoryRefusalReason): void => {
         // @sync-invariant none:local-only a read is refused, and nothing is written
-        throw withheld();
+        if (!holds) throw new Refusal(reason);
+      };
+      if (!caller || !['internal', 'personal'].includes(caller.audience)) {
+        // @sync-invariant none:local-only a read is refused, and nothing is written
+        throw new Refusal('caller not known');
       }
+      requires(opened.length > 0, 'reader closed');
+      const elsewhere = 'store of another project';
+      requires(orRefuse(elsewhere, () => projectOf(storePath)) === scope.projectId, elsewhere);
+      requires(identityOf(file, true) === exported && !hasUnreadLog(file), 'unusable file');
+      requireCurrent();
       return caller;
     };
     /** Read between two checks. Whatever goes wrong says no more than that there is no answer. */
@@ -223,11 +279,12 @@ export async function openCurrentMemoryExport({
         const found = await read(memoryReader(scope, before.audience), before);
         const after = check();
         if (after.audience === before.audience && after.history === before.history) return found;
-      } catch {
-        // An error of the engine may name an entry.
+        // @sync-invariant none:local-only a read is refused, and nothing is written
+        throw new Refusal('caller not known');
+      } catch (error) {
+        // @sync-invariant none:local-only a read is refused, and nothing is written
+        throw refused(error);
       }
-      // @sync-invariant none:local-only a read is refused, and nothing is written
-      throw withheld();
     };
     check();
 
@@ -266,8 +323,11 @@ export async function openCurrentMemoryExport({
           const past = history && Date.parse(asOf) <= Date.now();
           return { allowed: past, entry: past ? await reader.get(actor, key, { at: asOf }) : null };
         });
-        // @sync-invariant none:local-only a read is refused, and nothing is written
-        if (!allowed) throw historyRefused();
+        if (!allowed) {
+          count('history not open');
+          // @sync-invariant none:local-only a read is refused, and nothing is written
+          throw historyRefused();
+        }
         return entry;
       },
       // Without the saved index: nothing vouches for its bytes.
@@ -292,9 +352,9 @@ export async function openCurrentMemoryExport({
         }),
       close,
     };
-  } catch {
+  } catch (error) {
     await close();
     // @sync-invariant none:local-only a read is refused, and nothing is written
-    throw withheld();
+    throw refused(error);
   }
 }
