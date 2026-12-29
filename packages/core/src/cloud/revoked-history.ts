@@ -17,7 +17,13 @@ import type { Checkpoint, RevocationPins } from '@cleocode/contracts/cloud';
 import { ListCheckpointsResult } from '@cleocode/contracts/cloud';
 import { nexusProjectKeysSchema } from '@cleocode/contracts/nexus-vault.js';
 import { z } from 'zod';
-import { cursorFromCheckpoint, initialPullCursor, Journal, revocationPins } from './journal.js';
+import {
+  cursorFromCheckpoint,
+  initialPullCursor,
+  isClientRefusal,
+  Journal,
+  revocationPins,
+} from './journal.js';
 import { createDeviceRevocation, signerKeys, type TrustedSigners } from './keys.js';
 import { NexusAccountError } from './nexus-auth.js';
 import { listNexusCloudDevices, listNexusCloudProjects } from './nexus-cloud.js';
@@ -76,6 +82,59 @@ function pendingKeys(signers: TrustedSigners): { deviceId: string; publicKey: Ui
 
 /** Whether `signers`, read with `includePending`, holds a key whose history nobody accepted yet. */
 export const hasPendingKeys = (signers: TrustedSigners): boolean => pendingKeys(signers).length > 0;
+
+/**
+ * Whether a restore needs history nobody accepted yet: its snapshot, or a change after it that the restore
+ * applies, verifies only under a pending key. Decided by the key that made each signature, never by the
+ * device an object names. The restore itself then reads with recorded trust only, so a "no" here grants
+ * nothing: what the server shows later under a pending key is refused.
+ *
+ * @param journal - Reads the stream to restore.
+ * @param signers - The account's signers, read with `includePending`.
+ * @param checkpoint - The snapshot to restore, as the server lists it.
+ * @param headSeq - The stream's head when the restore also applies the changes after the snapshot, else `null`.
+ * @returns True when the person has to be asked first.
+ */
+export async function needsSignedOutHistory(
+  journal: Journal,
+  signers: TrustedSigners,
+  checkpoint: Checkpoint,
+  headSeq: number | null,
+): Promise<boolean> {
+  const recorded: TrustedSigners = new Map(
+    [...signers.keys()].map((id) => [id, signerKeys(signers, id).filter((k) => !k.pending)]),
+  );
+  const verifies = (trusted: TrustedSigners) => {
+    try {
+      journal.verifyCheckpoint(checkpoint, trusted);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!verifies(recorded)) return verifies(signers);
+  if (headSeq === null) return false;
+  let cursor = cursorFromCheckpoint(checkpoint);
+  while (cursor.after < headSeq) {
+    try {
+      const page = await journal.pull(cursor, recorded);
+      if (page.segments.length === 0) return false;
+      cursor = page.cursor;
+    } catch (err) {
+      // Not a refusal: the network or the server failed, which says nothing about a key.
+      if (!isClientRefusal(err)) throw err;
+      try {
+        await journal.pull(cursor, signers);
+        return true;
+      } catch (again) {
+        if (!isClientRefusal(again)) throw again;
+        // It verifies under no key of the account. The restore meets it again and says so.
+        return false;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Verify a stream from its newest trusted checkpoint to its head. Throws when any part does not verify, or
@@ -225,8 +284,7 @@ async function accountStreams(
  * @param conn - A vault connection.
  * @param account - The account key, read with `includePending`. Its signers never leave this function's checks.
  * @param opts - `confirm` asks the person; without it nothing is accepted. `onCheck` hears how many streams
- *   are read before that, which can take a while. `streamId` limits the question
- *   to devices that wrote to that stream (the pins still cover every stream).
+ *   are read before that, which can take a while.
  * @returns The devices whose history was accepted; empty when there was nothing to accept.
  * @throws {NexusAccountError} `E_NEXUS_SIGNED_OUT_HISTORY` when nobody could be asked, the answer was no,
  *   or a stream could not be verified.
@@ -237,10 +295,9 @@ export async function acceptSignedOutHistory(
   opts: NexusVaultOptions & {
     confirm?: ConfirmSignedOutHistory;
     onCheck?: (streams: number) => void;
-    streamId?: string;
   } = {},
 ): Promise<readonly SignedOutHistory[]> {
-  const { confirm, onCheck, streamId: only, ...cloud } = opts;
+  const { confirm, onCheck, ...cloud } = opts;
   const pending = pendingKeys(account.signers);
   if (pending.length === 0) return [];
 
@@ -271,7 +328,6 @@ export async function acceptSignedOutHistory(
           Object.values(s.cursor.replicas).some((r) => r.deviceId === deviceId),
       )
       .map((s) => s.streamId);
-  if (only !== undefined && !wrote.some((k) => streamsOf(k.deviceId).includes(only))) return [];
   if (wrote.length === 0) return [];
 
   const devices = new Map(
@@ -291,7 +347,7 @@ export async function acceptSignedOutHistory(
   if (confirm === undefined) {
     throw refusal(
       `this backup was written by a device that is signed out (${names}), and nobody confirmed yet that its history is yours`,
-      `run the command in a terminal to be asked, or add ${ACCEPT_SIGNED_OUT_FLAG} if you know the device`,
+      `run the command in a terminal to be asked; or, if you know the device, run \`cleo cloud devices ${ACCEPT_SIGNED_OUT_FLAG}\` and then this command again`,
     );
   }
   if (!(await confirm(found))) {

@@ -235,6 +235,7 @@ import {
   acceptSignedOutHistory,
   type ConfirmSignedOutHistory,
   hasPendingKeys,
+  needsSignedOutHistory,
 } from './revoked-history.js';
 import { homeStream, projectStream } from './streams.js';
 
@@ -634,8 +635,8 @@ export function syncDisabledRemedy(pushReleased = !UNRELEASED_FLAGS.has('sync.pu
   return `the change journal is off here and this CLEO cannot turn it on: ${SYNC_PUSH_UNRELEASED_CLAUSE}; \`cleo cloud pull\`, \`cleo cloud restore\` and \`cleo cloud verify\` keep working`;
 }
 
-/** What a store that reads only snapshots does about journal changes past the head (T13867). */
 const W_JOURNAL_UNREAD = 'W_NEXUS_VAULT_JOURNAL_UNREAD';
+/** What a store that reads only snapshots does about journal changes past the head (T13867). */
 const JOURNAL_UNREAD_REMEDY =
   'join the change journal with `cleo sync enable push` to receive them, or run `cleo cloud push` on a device that writes the journal (its push checkpoints the journal, T12999), then pull again';
 
@@ -3962,7 +3963,11 @@ async function pullVaultOnlyEntries(a: {
   }
 }
 
-async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<CloudRestoreResult> {
+/** @param seen - Receives the stream's head as the server gave it when the restore began. */
+async function restoreNexusVaultImpl(
+  opts: NexusVaultRestoreOptions,
+  seen: { headSeq: number },
+): Promise<CloudRestoreResult> {
   const conn = await connectNexusVault(opts);
   // Read-only: a restore never mints or escrows, and certifies only to accept a signed-out device's
   // history after a yes (T12974, T16325).
@@ -3992,18 +3997,9 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
   } else {
     t = await resolveTarget(conn, key.masterKey, opts, 'read');
   }
-  if (hasPendingKeys(key.signers)) {
-    await acceptSignedOutHistory(conn, key, {
-      ...opts,
-      confirm: opts.confirmSignedOut,
-      onCheck: opts.onSignedOutCheck,
-      streamId: t.streamId,
-    });
-    // From here on only recorded trust counts: a pending key is never used to restore.
-    key = await unlockNexusAccountKey(conn, { readOnly: true });
-  }
   const journal = journalFor(conn, t);
   const head = await streamHead(conn, t.streamId);
+  seen.headSeq = head.headSeq;
   const target = opts.checkpointId ?? head.headCheckpointId;
   if (!target) {
     throw vaultError(
@@ -4013,6 +4009,24 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
     );
   }
   const cps = await listCheckpoints(conn, t.streamId);
+  if (hasPendingKeys(key.signers)) {
+    const wanted = cps.find((c) => c.checkpointId === target);
+    // Only a restore of the newest snapshot goes on to the changes after it.
+    const readsOn =
+      opts.mode === 'restore' && target === head.headCheckpointId && isJournalSnapshot(wanted);
+    if (
+      wanted &&
+      (await needsSignedOutHistory(journal, key.signers, wanted, readsOn ? head.headSeq : null))
+    ) {
+      await acceptSignedOutHistory(conn, key, {
+        ...opts,
+        confirm: opts.confirmSignedOut,
+        onCheck: opts.onSignedOutCheck,
+      });
+    }
+    // From here on only recorded trust counts: a pending key is never used to restore.
+    key = await unlockNexusAccountKey(conn, { readOnly: true });
+  }
   // Only a snapshot whose signature verifies says what this store holds (T13007).
   const trusted = trustedCheckpoints(journal, cps, key.signers, null);
   const { state: synced, adopted } = syncedState(conn, t, trusted, head.headCheckpointId);
@@ -4962,7 +4976,8 @@ async function acquireCloudSyncLock(): Promise<() => Promise<void>> {
 export async function restoreNexusVault(
   opts: NexusVaultRestoreOptions & { allowUnreleased?: boolean },
 ): Promise<CloudRestoreResult> {
-  const result = await mapped(() => restoreNexusVaultImpl(opts));
+  const seen = { headSeq: 0 };
+  const result = await mapped(() => restoreNexusVaultImpl(opts, seen));
   if (opts.mode !== 'restore' || result.status !== 'restored') return result;
   const {
     mode,
@@ -4978,7 +4993,45 @@ export async function restoreNexusVault(
   const sync = await turnSyncOnAfterJoin(vault, result);
   const joined = { ...result, warnings: [...result.warnings, ...sync.warnings] };
   const behind = result.warnings.some((w) => w.code === W_JOURNAL_UNREAD);
-  return sync.on && behind ? readJournalAfterRestore(vault, joined) : joined;
+  return sync.on && behind ? readJournalAfterRestore(vault, joined, seen.headSeq) : joined;
+}
+
+/**
+ * Pull until the store holds the stream up to `headSeq` (T16325). The apply works in turns with a time
+ * budget, so this goes on as long as it gets further, and counts conflicts over all turns.
+ *
+ * @param pull - One turn: pull and apply.
+ * @param headSeq - The head the server gave before; a lower one in a pull does not make the store current.
+ * @returns The changes applied, and what is missing (`null`: nothing).
+ */
+export async function pullToHead(
+  pull: () => Promise<PullStreamReport>,
+  headSeq: number,
+): Promise<{ applied: number; problem: string | null }> {
+  let applied = 0;
+  let conflicts = 0;
+  for (;;) {
+    let turn: PullStreamReport;
+    try {
+      turn = await pull();
+    } catch (err) {
+      return { applied, problem: failureText(err) };
+    }
+    const a = turn.apply;
+    applied += a?.applied ?? 0;
+    conflicts += a?.conflict ?? 0;
+    if (turn.refused === null && a && a.deferred > 0 && a.applied > 0) continue;
+    const waiting =
+      (a?.pending ?? 0) + (a?.heldSkew ?? 0) + (a?.refusedSchema ?? 0) + (a?.deferred ?? 0);
+    const missing = Math.max(turn.head, headSeq) - turn.after;
+    const left = [
+      turn.refused ?? a?.blocked,
+      missing > 0 && `${missing} segment(s) not read`,
+      waiting > 0 && `${waiting} change(s) waiting`,
+      conflicts > 0 && `${conflicts} change(s) in conflict`,
+    ].filter((s) => typeof s === 'string');
+    return { applied, problem: left.length > 0 ? left.join('; ') : null };
+  }
 }
 
 /**
@@ -4988,39 +5041,22 @@ export async function restoreNexusVault(
  *
  * @param opts - The restore's connection options.
  * @param restored - The restore result, with its warning about unread segments.
+ * @param headSeq - The stream's head when the restore began.
  * @returns The result with that warning gone, or replaced by what is still missing and the next step.
  */
 async function readJournalAfterRestore(
   opts: NexusVaultCommandOptions,
   restored: CloudRestoreResult,
+  headSeq: number,
 ): Promise<CloudRestoreResult> {
   const projectRoot = restored.scope === 'project' ? restored.target : opts.projectRoot;
   const warnings = restored.warnings.filter((w) => w.code !== W_JOURNAL_UNREAD);
-  let applied = 0;
-  let problem: string | null;
-  try {
-    problem = await withCloudSyncLock(async () => {
-      for (;;) {
-        const pull = await mapped(() =>
-          pullSyncStreamImpl({ ...opts, projectRoot, scope: restored.scope }),
-        );
-        const a = pull.apply;
-        applied += a?.applied ?? 0;
-        // The apply has a time budget: go on as long as it gets further.
-        if (pull.refused === null && a && a.deferred > 0 && a.applied > 0) continue;
-        const held = (a?.pending ?? 0) + (a?.heldSkew ?? 0) + (a?.refusedSchema ?? 0);
-        const left = [
-          pull.refused ?? a?.blocked,
-          pull.after < pull.head && `${pull.head - pull.after} segment(s) not read`,
-          held + (a?.deferred ?? 0) > 0 && `${held + (a?.deferred ?? 0)} change(s) waiting`,
-          a && a.conflict > 0 && `${a.conflict} change(s) in conflict`,
-        ].filter((s) => typeof s === 'string');
-        return left.length > 0 ? left.join('; ') : null;
-      }
-    });
-  } catch (err) {
-    problem = failureText(err);
-  }
+  const { applied, problem } = await withCloudSyncLock(() =>
+    pullToHead(
+      () => mapped(() => pullSyncStreamImpl({ ...opts, projectRoot, scope: restored.scope })),
+      headSeq,
+    ),
+  ).catch((err: unknown) => ({ applied: 0, problem: failureText(err) }));
   if (problem !== null) {
     warnings.push({
       code: W_JOURNAL_UNREAD,
