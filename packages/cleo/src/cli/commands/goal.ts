@@ -31,6 +31,20 @@ import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { emitGoalStatus } from '../lib/emit-goal-status.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
 
+/** Parse `--generation`, refusing anything but a non-negative integer. */
+async function generationArg(value: unknown): Promise<number> {
+  const generation = Number(value);
+  if (!Number.isInteger(generation) || generation < 0) {
+    const { GoalWaitStoreError } = await import('@cleocode/core/goal/wait-store.js');
+    // @sync-invariant none:input-shape a malformed generation is refused before any store read
+    throw new GoalWaitStoreError(
+      'E_WAIT_INPUT_INVALID',
+      '--generation must be a non-negative integer.',
+    );
+  }
+  return generation;
+}
+
 function failGoalWait(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
   const coded =
@@ -264,18 +278,50 @@ const waitRecordCommand = defineCommand({
   },
   args: {
     descriptor: { type: 'string', description: 'Descriptor JSON or @file', required: true },
+    wait: { type: 'string', description: "Wait identity; replaces the descriptor's waitId" },
+    generation: {
+      type: 'string',
+      description: "Generation; replaces the descriptor's. Without either, the next one is taken",
+    },
   },
   async run({ args }) {
+    const { GoalWaitStoreError, nextGoalWaitGeneration, recordGoalWait } = await import(
+      '@cleocode/core/goal/wait-store.js'
+    );
+    const input = String(args.descriptor ?? '');
+    const named = typeof args.wait === 'string' ? { waitId: args.wait } : {};
     try {
       const projectRoot = getProjectRoot();
       const { readGoalWaitDescriptorInput } = await import('@cleocode/core/goal/wait-input.js');
-      const { recordGoalWait } = await import('@cleocode/core/goal/wait-store.js');
       const wait = await recordGoalWait(
-        readGoalWaitDescriptorInput(String(args.descriptor ?? ''), projectRoot),
+        {
+          ...readGoalWaitDescriptorInput(input, projectRoot),
+          ...named,
+          ...(args.generation === undefined
+            ? {}
+            : { generation: await generationArg(args.generation) }),
+        },
         projectRoot,
       );
-      cliOutput({ wait }, { command: 'goal wait record', operation: 'goal.wait.record' });
+      const nextGeneration = await nextGoalWaitGeneration(wait.holder, projectRoot);
+      cliOutput(
+        { wait, nextGeneration },
+        { command: 'goal wait record', operation: 'goal.wait.record' },
+      );
     } catch (error) {
+      if (error instanceof GoalWaitStoreError && error.nextGeneration !== undefined) {
+        const { joinCommandLine } = await import('@cleocode/core/tasks/command-line.js');
+        const { nextGeneration } = error;
+        const command = ['cleo', 'goal', 'wait', 'record', '--descriptor', input];
+        if (named.waitId) command.push('--wait', named.waitId);
+        command.push('--generation', String(nextGeneration));
+        cliError(error.message, error.code, {
+          fix: joinCommandLine(command),
+          details: { nextGeneration },
+        });
+        process.exitCode = 1;
+        return;
+      }
       failGoalWait(error);
     }
   },
@@ -287,18 +333,31 @@ const waitShowCommand = defineCommand({
     description: 'Show a durable external wait and its terminal outcome, when present.',
   },
   args: {
-    waitId: { type: 'positional', description: 'Stable wait identity', required: true },
+    waitId: { type: 'positional', description: 'Same as --wait', required: false },
+    wait: { type: 'string', description: 'Stable wait identity' },
   },
   async run({ args }) {
     try {
-      const { GoalWaitStoreError, getGoalWaitSnapshot } = await import(
+      const { GoalWaitStoreError, getGoalWaitSnapshot, nextGoalWaitGeneration } = await import(
         '@cleocode/core/goal/wait-store.js'
       );
-      const waitId = String(args.waitId ?? '');
-      const snapshot = await getGoalWaitSnapshot(waitId, getProjectRoot());
+      const projectRoot = getProjectRoot();
+      const waitId = String(args.wait ?? args.waitId ?? '');
+      if (!waitId)
+        // @sync-invariant none:input-shape no wait was named; nothing is read
+        throw new GoalWaitStoreError(
+          'E_WAIT_INPUT_INVALID',
+          'Name the wait to show.',
+          'cleo goal wait show --wait <waitId>',
+        );
+      const snapshot = await getGoalWaitSnapshot(waitId, projectRoot);
       if (!snapshot)
         throw new GoalWaitStoreError('E_WAIT_NOT_FOUND', `Goal wait ${waitId} does not exist.`);
-      cliOutput(snapshot, { command: 'goal wait show', operation: 'goal.wait.show' });
+      const nextGeneration = await nextGoalWaitGeneration(snapshot.wait.holder, projectRoot);
+      cliOutput(
+        { ...snapshot, nextGeneration },
+        { command: 'goal wait show', operation: 'goal.wait.show' },
+      );
     } catch (error) {
       failGoalWait(error);
     }
@@ -374,16 +433,8 @@ const waitResumeCommand = defineCommand({
   },
   async run({ args }) {
     try {
-      const { GoalWaitStoreError, resumeGoalWait } = await import(
-        '@cleocode/core/goal/wait-store.js'
-      );
-      const generation = Number(args.generation);
-      if (!Number.isInteger(generation) || generation < 0) {
-        throw new GoalWaitStoreError(
-          'E_WAIT_INPUT_INVALID',
-          '--generation must be a non-negative integer.',
-        );
-      }
+      const { resumeGoalWait } = await import('@cleocode/core/goal/wait-store.js');
+      const generation = await generationArg(args.generation);
       const result = await resumeGoalWait(
         { version: 1, waitId: String(args.wait ?? ''), generation },
         getProjectRoot(),
@@ -404,6 +455,7 @@ const waitResumeCommand = defineCommand({
           holder: result.holder,
           outcome: result.outcome,
           generation: result.generation,
+          nextGeneration: result.generation + 1,
         },
         { command: 'goal wait resume', operation: 'goal.wait.resume' },
       );
@@ -429,16 +481,8 @@ const waitCancelCommand = defineCommand({
   },
   async run({ args }) {
     try {
-      const { GoalWaitStoreError, cancelGoalWait } = await import(
-        '@cleocode/core/goal/wait-store.js'
-      );
-      const generation = Number(args.generation);
-      if (!Number.isInteger(generation) || generation < 0) {
-        throw new GoalWaitStoreError(
-          'E_WAIT_INPUT_INVALID',
-          '--generation must be a non-negative integer.',
-        );
-      }
+      const { cancelGoalWait } = await import('@cleocode/core/goal/wait-store.js');
+      const generation = await generationArg(args.generation);
       const result = await cancelGoalWait(
         {
           version: 1,

@@ -234,6 +234,28 @@ describe('goalStatus (T13821)', () => {
       expect(await status(extra)).not.toHaveProperty('continuationWarning');
   });
 
+  it('never calls an unfinished goal running without saying who drives it (T16503)', async () => {
+    const env = { PATH: bin };
+    fakeBin({ ...LIVE, bound: { harness: 'codex', at: 1700000000000, stops: 0, seen: false } });
+    expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
+      data: {
+        live: { status: 'running' },
+        driver: {
+          driven: 'unknown',
+          lastTurnAt: null,
+          quietSince: 1700000000000,
+          line: expect.stringContaining('No Stop from codex has arrived since 2023-11-14'),
+        },
+      },
+    });
+    fakeBin({ ...LIVE, status: 'waiting' });
+    expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
+      data: { driver: { driven: 'no', line: expect.stringContaining('ship-a is waiting') } },
+    });
+    fakeBin({ ...LIVE, status: 'complete' });
+    expect(await goalStatus({ projectRoot: root, env })).not.toHaveProperty('data.driver');
+  });
+
   it('refuses a status schema version it does not recognise', async () => {
     fakeBin({ ...LIVE, schemaVersion: 2 });
     const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });

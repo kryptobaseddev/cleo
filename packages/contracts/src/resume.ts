@@ -1723,6 +1723,8 @@ export type ResumeGoal =
       /** All criterion IDs and their states, or omitted as a unit. Match runId on the full read. */
       byCriterion?: Record<string, string>;
       updatedAt: number;
+      /** Set when a running goal had no finished turn for 30 minutes: since when (epoch ms). */
+      stalledSince?: number;
       /** First unproven criterion to inspect. Read the full status for long statements and holds. */
       next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
       read: 'cleo goal status';

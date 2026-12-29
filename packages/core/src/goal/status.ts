@@ -20,7 +20,8 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isWithin } from '../nexus/stored-roots.js';
 import { getProjectRoot } from '../paths.js';
 import { draftDirectories, readDraftFile } from './draft-paths.js';
-import { GOAL_INSTALL_COMMAND, readGoalStatus } from './runtime.js';
+import { goalDriver, recordedHookFile } from './driver.js';
+import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -163,6 +164,14 @@ export async function goalStatus(
         ? 'Codex skips a new or changed hook until a person trusts it: open /hooks in Codex and trust the "cleo hook stop" entry.'
         : 'This is normal until the first turn ends.';
     report.continuationWarning = `Continuation of goal ${run.goal} is unproven: no Stop from ${bound.harness} has arrived yet. ${next}`;
+  }
+  if (!ended) {
+    const turns = await readGoalTurns(root, run.goal, run.runId, opts.env);
+    report.driver = goalDriver(
+      run,
+      { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null },
+      recordedHookFile(root, run.runId),
+    );
   }
   return engineSuccess(report);
 }
