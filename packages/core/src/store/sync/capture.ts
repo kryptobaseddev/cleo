@@ -916,6 +916,12 @@ export type FrameKind =
   /** The rebind reconcile's re-emitted fields (§1.5 N7): sealed as `repair`, `via: 'rebind'` (T13278). */
   | 'rebind';
 
+/** The most operations of one synced transaction (T16436). A capture seals as one operation at most. */
+export const MAX_TXN_OPS = 50_000;
+
+/** Frames that may travel as several transactions, in seq order: they put rows right, one row at a time. */
+const SPLIT_KINDS: ReadonlySet<string> = new Set(['remint', 'rekey', 'repair', 'rebind']);
+
 /** Frames whose undo is dropped at once (D1). */
 const NO_UNDO_KINDS: ReadonlySet<string> = new Set(['apply', 'rebase']);
 
@@ -980,6 +986,39 @@ export function openCaptureFrame(
 }
 
 /**
+ * Give a frame's captures past each {@link MAX_TXN_OPS} a frame of their own,
+ * with their undo, so it seals as several transactions (T16436). In the
+ * transaction that wrote the frame.
+ *
+ * @param db - The store, inside a transaction.
+ * @param frame - A frame whose captures are labelled.
+ */
+export function splitCaptureFrame(db: DatabaseSync, frame: string): void {
+  const cut = db.prepare(
+    'SELECT seq FROM main._sync_capture WHERE frame = ? ORDER BY seq LIMIT 1 OFFSET ?',
+  );
+  for (let from = frame; ; ) {
+    const at = cut.get(from, MAX_TXN_OPS) as { seq: number } | undefined;
+    if (at === undefined) return;
+    const next = randomUUID();
+    db.prepare(
+      'INSERT INTO _sync_frame (frame, kind, actor, first_seq) SELECT ?, kind, actor, ? FROM _sync_frame WHERE frame = ?',
+    ).run(next, at.seq, from);
+    db.prepare('UPDATE _sync_capture SET frame = ? WHERE frame = ? AND seq >= ?').run(
+      next,
+      from,
+      at.seq,
+    );
+    db.prepare('UPDATE _sync_undo SET txn_local = ? WHERE txn_local = ? AND seq >= ?').run(
+      next,
+      from,
+      at.seq,
+    );
+    from = next;
+  }
+}
+
+/**
  * Before COMMIT: label the frame's captures and undo rows (one UPDATE each
  * over its seq range), drop the undo of an `apply` / `rebase` frame (D1), and
  * delete the frame's row when no capture carries it, so a read-only
@@ -991,9 +1030,15 @@ export function finishCaptureFrame(db: DatabaseSync, frame: string | null): void
   const st = statementsFor(db);
   const row = st.frameOf.get(frame) as { kind: string; first_seq: number } | undefined;
   if (row) {
-    st.labelCaptures.run(stamped.get(db) ?? null, frame, row.kind, row.first_seq);
+    const { changes } = st.labelCaptures.run(
+      stamped.get(db) ?? null,
+      frame,
+      row.kind,
+      row.first_seq,
+    );
     if (NO_UNDO_KINDS.has(row.kind)) st.dropUndo.run(row.first_seq);
     else st.labelUndo.run(frame, row.kind, row.first_seq);
+    if (changes > MAX_TXN_OPS && SPLIT_KINDS.has(row.kind)) splitCaptureFrame(db, frame);
   }
   st.dropEmpty.run(frame, frame);
 }

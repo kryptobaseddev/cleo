@@ -41,7 +41,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { LedgerOp } from '@cleocode/contracts/ledger';
 import { BIRTH_FP_COLUMN, UID_COLUMN } from '../row-identity-registry.js';
-import { type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
+import {
+  type CaptureTableDef,
+  captureTableDef,
+  repairImageSql,
+  splitCaptureFrame,
+} from './capture.js';
 import { parseHlc } from './hlc.js';
 import { forgetUnjournaledOrphan, keyValues, keyWhere } from './repair.js';
 import { readRowMetaFull } from './row-meta.js';
@@ -104,7 +109,7 @@ export interface Rekey {
 
 /** What {@link reconcileInPlace} did. */
 export interface ReconcileReport {
-  /** The `rebind` frame the re-emitted rows were captured in, or null when nothing was touched. */
+  /** The (first) `rebind` frame the re-emitted rows were captured in, or null when nothing was touched. */
   readonly frame: string | null;
   /** Rows re-emitted as I, U and D, and re-keys re-emitted. */
   readonly inserts: number;
@@ -533,6 +538,7 @@ export function emitRebindFrame(
     if (p.op === 'I') inserts += 1;
     else updates += 1;
   }
+  splitCaptureFrame(db, frame);
   return { frame, inserts, updates, deletes, rekeys: rekeys.length, captures, txns };
 }
 

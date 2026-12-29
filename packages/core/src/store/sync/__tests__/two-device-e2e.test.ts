@@ -27,6 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -392,6 +393,34 @@ describe('two devices editing one task converge (T13371)', () => {
       priority: 'high',
       acceptance_json: '["B: rescoped"]',
     });
+  });
+
+  it.each([
+    false,
+    true,
+  ])('a transaction in parts applies on B only when all are there (T16436), last part lost: %s', async (lost) => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const add = (id: string) =>
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('${id}', 't', 'task', 'pending', 'medium', 'uid-${id}', 'fp-${id}')`;
+    write(a.db, [add('T1'), add('T2'), add('T3')].join(';'));
+    await push(a, stream);
+    const [seg] = stream.segments;
+    if (!seg) throw new Error('fixture: nothing was pushed');
+    const [whole] = JSON.parse(inflateRawSync(seg.plaintext).toString('utf8')) as LedgerTxn[];
+    if (!whole) throw new Error('fixture: no transaction');
+    expect(whole.ops).toHaveLength(3);
+    const parts = [whole.ops.slice(0, 2), whole.ops.slice(2)].map((ops, i) =>
+      signTxn(KEYS['dev-a'], STREAM, { ...whole, sig: '', ops, part: [i + 1, 2] }),
+    );
+    const sent = lost ? parts.slice(0, 1) : parts;
+    const plaintext = deflateRawSync(Buffer.from(JSON.stringify(sent), 'utf8'));
+    stream.segments[0] = { ...seg, plaintext };
+    const report = await pull(b, stream);
+    expect(report).toMatchObject({ staged: sent.length, redelivered: 0 });
+    const ids = b.db.prepare('SELECT id FROM tasks_tasks ORDER BY id').all();
+    expect(ids.map((r) => r.id)).toEqual(lost ? [] : ['T1', 'T2', 'T3']);
+    expect((await pull(b, stream)).staged).toBe(0);
   });
 
   it('both replicas record the same conflicts for the divergent fields, and none for priority', async () => {

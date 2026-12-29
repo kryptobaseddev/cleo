@@ -356,9 +356,10 @@ export const EXEMPT = {
     },
   },
   'packages/core/src/store/sync/capture.ts': {
-    _sync_capture: { count: 5, reason: CAPTURE_MACHINERY }, // +1 T13399 re-key announcement capture
-    _sync_frame: { count: 2, reason: CAPTURE_MACHINERY },
-    _sync_undo: { count: 4, reason: CAPTURE_MACHINERY },
+    // +1 T13399 re-key announcement capture; +1 each T16436 a large frame is cut into several
+    _sync_capture: { count: 6, reason: CAPTURE_MACHINERY },
+    _sync_frame: { count: 3, reason: CAPTURE_MACHINERY },
+    _sync_undo: { count: 5, reason: CAPTURE_MACHINERY },
   },
   'packages/core/src/store/sync/clock-store.ts': {
     _sync_clock: { count: 1, reason: SYNC_BOOKKEEPING },
