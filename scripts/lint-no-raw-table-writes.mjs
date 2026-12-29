@@ -485,6 +485,17 @@ export const EXEMPT = {
       reason: 'number blocks (local-only): those of an earlier replica id go (T15185)',
     },
   },
+  'packages/core/src/store/sync/upload-progress.ts': {
+    _sync_readable_upload: {
+      count: 2,
+      reason: 'upload progress (local-only): a page before it is sent, and its answer (T16504)',
+    },
+    _sync_readable_upload_item: {
+      count: 5,
+      reason:
+        'upload progress (local-only): the digest last sent of each row, conflict and file, and what has to go up again (T16504)',
+    },
+  },
   'packages/core/src/store/sync/retire.ts': {
     _sync_txn: {
       count: 1,
