@@ -22,6 +22,7 @@
  */
 
 import type { BackupRecoverResult, DbRecoveredRowCounts } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { backupCommand } from '../backup.js';
 
@@ -202,6 +203,16 @@ describe('cleo backup recover brain — the project store (T10318 backward compa
 
   afterEach(() => {
     process.exitCode = undefined;
+  });
+
+  it('does not report success after an incomplete project recovery (T15975)', async () => {
+    mockRecoverProjectStore.mockResolvedValue({
+      restored: true,
+      partial: true,
+      warnings: ['Board recovery unverified'],
+    });
+    await runRecoverBrain({});
+    expect(process.exitCode).toBe(ExitCode.CHECKSUM_MISMATCH);
   });
 
   it('a dry run plans the live store recovery without the legacy decoy path', async () => {

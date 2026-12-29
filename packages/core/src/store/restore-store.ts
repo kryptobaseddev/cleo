@@ -87,6 +87,11 @@ import {
   repairFileHash,
 } from './open-cleo-db.js';
 import { writeRestoreMarker, writeStoreRestoreIntentMarker } from './restore-marker.js';
+import {
+  planSnapshotProject,
+  projectRestoreWarning,
+  publishSnapshotProject,
+} from './snapshot-project.js';
 import { assertRestoreTargetConfirmed } from './worktree-isolation-guard.js';
 import { foreignWriterLeases, storeOpenElsewhere } from './writer-lease.js';
 
@@ -252,7 +257,8 @@ function hasSqliteHeader(file: string): boolean {
 function verifySnapshot(
   file: string,
   scope: 'project' | 'global' = 'project',
-): StoreRestoreVerification {
+  destination?: string,
+): { verification: StoreRestoreVerification; project?: ReturnType<typeof planSnapshotProject> } {
   const sizeBytes = statSync(file).size;
   if (sizeBytes === 0 || !hasSqliteHeader(file)) {
     // @sync-invariant none:input-shape not a SQLite database
@@ -300,7 +306,12 @@ function verifySnapshot(
     const tasks = has('tasks_tasks')
       ? (db.prepare('SELECT count(*) AS n FROM tasks_tasks').get() as { n: number }).n
       : 0;
-    return { integrity, tasks, sizeBytes };
+    return {
+      verification: { integrity, tasks, sizeBytes },
+      ...(scope === 'project' && destination
+        ? { project: planSnapshotProject(db, destination) }
+        : {}),
+    };
   } catch (err) {
     if (err instanceof CleoError) throw err;
     // @sync-invariant none:input-shape the snapshot cannot be read as a database
@@ -603,13 +614,24 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   }
   assertSelfContained(source.path);
   if (opts.dryRun === true) {
+    const { verification, project } = verifySnapshot(source.path, scope, cleoDir);
+    const warnings =
+      project?.report.state === 'unverified'
+        ? [projectRestoreWarning('snapshot has no verified project.json')]
+        : [];
+    if (project?.document)
+      warnings.push(
+        'The pinned continuation document is checked after the store and docs are placed.',
+      );
     return {
       dryRun: true,
       scope,
       restored: false,
       target,
       source,
-      verification: verifySnapshot(source.path, scope),
+      verification,
+      ...(project ? { projectManifest: project.report } : {}),
+      ...(warnings.length ? { warnings } : {}),
       kept: null,
       removedSidecars: [],
       undo: null,
@@ -627,7 +649,8 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   const staged = `${target}.restore-${process.pid}-${Date.now()}`;
   copyDurable(source.path, staged);
   try {
-    const verification = verifySnapshot(staged, scope);
+    const { verification, project } = verifySnapshot(staged, scope, cleoDir);
+    const projectWarnings: string[] = [];
     await assertQuiescent(target, opts.assumeStoppedIfUnverifiable === true, scope);
     const now = opts.now ?? new Date();
     const sqliteDir = join(cleoDir, 'backups', 'sqlite');
@@ -677,6 +700,15 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
           renameSync(staged, target);
           writeStoreRestoreIntentMarker({ ...intentMarker, state: 'committed' });
           assertNoStraySidecars(target, kept);
+          if (project) {
+            try {
+              publishSnapshotProject(cleoDir, project);
+            } catch (err) {
+              projectWarnings.push(
+                projectRestoreWarning(err instanceof Error ? err.message : String(err)),
+              );
+            }
+          }
           return { kept, removed };
         } finally {
           release();
@@ -684,13 +716,30 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       },
     );
     // The placed file is the verified copy; check it reads in place.
-    const after = verifySnapshot(target, scope);
+    const { verification: after } = verifySnapshot(target, scope);
     getLogger('store-restore').warn(
       { target, source: source.path, kept: placed.kept?.path ?? null, tasks: after.tasks },
       `${scope} store restored from a snapshot (T13240)`,
     );
     const docsBytes = docsFrom !== null ? restoreDocsBytes(cleoDir, sqliteDir, docsFrom) : null;
+    if (project?.document) {
+      try {
+        const { resolveDocRef } = await import('../docs/slug-rename.js');
+        const doc = await resolveDocRef(opts.projectRoot, project.document.slug, { quiet: true });
+        if (doc?.sha256 !== project.document.sha256)
+          projectWarnings.push(
+            projectRestoreWarning(
+              'missing or changed continuation document ' + project.document.slug,
+            ),
+          );
+      } catch {
+        projectWarnings.push(
+          projectRestoreWarning('cannot read continuation document ' + project.document.slug),
+        );
+      }
+    }
     const warnings = [
+      ...projectWarnings,
       ...(scope === 'project' && source.backupId !== null
         ? docsBytesMetaWarnings(sqliteDir, source.backupId)
         : []),
@@ -707,6 +756,15 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       source,
       verification,
       kept: placed.kept,
+      ...(project
+        ? {
+            projectManifest: projectWarnings.length
+              ? { state: 'unverified' as const }
+              : project.report.state === 'would-restore'
+                ? { ...project.report, state: 'restored' as const }
+                : project.report,
+          }
+        : {}),
       removedSidecars: placed.removed,
       undo: placed.kept
         ? `cleo restore backup${scope === 'global' ? ' --scope global' : ''} --id ${placed.kept.backupId}`
@@ -714,7 +772,11 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
           ? `cleo restore backup --id ${keepId}`
           : null,
       ...(docsBytes !== null ? { docsBytes } : {}),
-      ...(warnings.length > 0 ? { partial: true, warnings } : {}),
+      ...(warnings.length > 0
+        ? { partial: true, warnings }
+        : project?.report.state === 'unverified'
+          ? { warnings: [projectRestoreWarning('snapshot has no verified project.json')] }
+          : {}),
     };
   } finally {
     // Verifying a WAL-mode copy can leave its own sidecars beside it.

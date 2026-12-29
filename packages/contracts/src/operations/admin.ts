@@ -98,6 +98,8 @@ export type AdminSpawnStatus = 'yes' | 'stub' | 'no';
  * A single backup entry (from backup list).
  */
 export interface AdminBackupEntry {
+  /** Capture status only. Restore verifies the embedded bytes and references. */
+  projectManifest?: { status: 'included' | 'absent' | 'invalid'; sha256?: string };
   /** Unique backup identifier (timestamped). */
   backupId: string;
   /** Backup category (`snapshot`, `safety`, `migration`). */

@@ -209,17 +209,8 @@ const backupSubCommand = defineCommand({
           cwd: process.cwd(),
         });
         if (result.partial === true) {
-          // T13709: the store was placed but docs bytes were not: never a clean success.
-          cliError(
-            `E_RESTORE_PARTIAL: restored only in part: ${(result.warnings ?? []).join('; ')}`,
-            ExitCode.CHECKSUM_MISMATCH,
-            {
-              name: 'E_RESTORE_PARTIAL',
-              details: result,
-              fix: `cleo docs doctor --repair can backfill missing bytes${result.undo ? `; undo with ${result.undo}` : ''}`,
-            },
-          );
-          process.exit(ExitCode.CHECKSUM_MISMATCH);
+          const { reportPartialRestore } = await import('./backup-recover.js');
+          return reportPartialRestore(result, 'admin.backup.restore-store');
         }
         cliOutput(result, {
           command: 'restore',
