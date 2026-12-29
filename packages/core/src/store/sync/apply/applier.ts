@@ -191,7 +191,8 @@ export interface ApplyStagedOptions {
   readonly now?: () => number;
   /**
    * Seal this replica's pending captures first (§3.2 step 1), so the row
-   * meta the merge reads covers every local write.
+   * meta the merge reads covers every local write. Called again before a page
+   * when another writer wrote since (T16452).
    */
   readonly seal?: () => void;
   /** At most this many passes; defaults to 16. */
@@ -208,7 +209,8 @@ export interface ApplyStagedOptions {
   /**
    * Start no new page once this many ms have passed (T15192): what is left
    * stays staged for the next apply, counted in {@link ApplyReport.deferred}.
-   * Every pass still applies at least one page. Unbounded by default.
+   * Every pass still applies at least one page, unless a local write cannot be
+   * sealed first (T16452). Unbounded by default.
    */
   readonly budgetMs?: number;
   /**
@@ -302,7 +304,10 @@ export interface ApplyReport {
   readonly undoBudget: UndoBudget | null;
   /** Why nothing was applied (PAC-15 apply preconditions), when so. */
   readonly blocked?: string;
-  /** Staged transactions left for the next apply once {@link ApplyStagedOptions.budgetMs} ran out (T15192). */
+  /**
+   * Staged transactions left for the next apply: {@link ApplyStagedOptions.budgetMs}
+   * ran out (T15192), or a local write made meanwhile could not be sealed (T16452).
+   */
   readonly deferred: number;
   /** New numbers since the call began and rows waiting for one; absent when none (T16060). */
   readonly numbers?: CloudNumberReport;
@@ -2148,6 +2153,9 @@ export const WRITER_TURN_AFTER_MS = 100;
  */
 export const WRITER_TURN_MS = 150;
 
+/** How often one page waits for the seal of a local write before the rest is left for the next apply (T16452). */
+const PAGE_RESEALS_MAX = 3;
+
 /** Block this thread for `ms` without holding any lock (the apply is synchronous). */
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -2708,7 +2716,31 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     return { ...st, opIdx, txn: { ...st.txn, ops: st.txn.ops.filter((_, i) => only.has(i)) } };
   };
   inheritRetiredTxns(db, opts.scope, opts.replica);
-  opts.seal?.();
+  // T16452: a write made between two pages is a capture no page sees, so the
+  // merge would write an older value over it. Whatever was captured after
+  // `sealedTo` is sealed before the next page; what the seal below leaves is
+  // stuck for another reason, and never stops an apply.
+  const watched = opts.seal !== undefined && hasTable(db, '_sync_capture');
+  let sealedTo = watched ? capturePosition(db) : 0;
+  const sealAll = (): void => {
+    opts.seal?.();
+    if (!watched) return;
+    const live = db.prepare("SELECT count(*) AS n FROM _sync_capture WHERE state = 'live'");
+    const left = (): number => Number((live.get() as { n: number }).n);
+    // One seal takes a bounded batch: go on while it takes any.
+    for (let n = left(); n > 0; ) {
+      opts.seal?.();
+      const rest = left();
+      if (rest >= n) return;
+      n = rest;
+    }
+  };
+  const unsealedWrite = watched
+    ? db.prepare(
+        "SELECT 1 FROM _sync_capture WHERE seq > ? AND state = 'live' AND kind IS NOT 'apply' LIMIT 1",
+      )
+    : null;
+  sealAll();
   const sequencingOn = hasTable(db, '_sync_sequenced');
   const defCache = new Map<string, CaptureTableDef | null>();
   const defs = (table: string): CaptureTableDef | null => {
@@ -2749,6 +2781,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       let next = 0;
       let at = 0;
       let started = false;
+      let reseals = 0;
       while (at < staged.length || next < windows.length) {
         if (started && now() >= deadline) {
           deferred = staged.length - at + (windows[next - 1]?.remaining ?? 0);
@@ -2768,6 +2801,8 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
         const page = takePage(staged, at, opts.pageOps ?? REBASE_PAGE_OPS, opts.replica);
         const pageStart = now();
         const done = withApplyFrame(db, opts.scope, page[0]?.actor ?? null, (api, selectActor) => {
+          // Under the write lock: no other write can follow before this page commits.
+          if (unsealedWrite?.get(sealedTo) !== undefined) return 0;
           const pageIso = new Date(pageStart).toISOString();
           if (sequencingOn && held.size === 0 && heldReplicas.size === 0) {
             const run = sequenceProven(db, staged.slice(at), opts, {
@@ -2781,6 +2816,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
               proven += run.done.length;
               for (const st of run.done) last.set(keyText(st.key), 'applied');
               progress = true;
+              if (watched) sealedTo = capturePosition(db);
               return run.done.length;
             }
           }
@@ -2874,8 +2910,19 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
             }
             for (const l of rebase.rewind) wrote(l.ops);
           }
+          if (watched) sealedTo = capturePosition(db);
           return taken;
         });
+        if (done === 0) {
+          if (reseals === PAGE_RESEALS_MAX) {
+            deferred = staged.length - at + (windows[next - 1]?.remaining ?? 0);
+            break;
+          }
+          reseals += 1;
+          sealAll();
+          continue;
+        }
+        reseals = 0;
         at += done;
         // T15192: back-to-back frames starved writers waiting in busy_timeout, since
         // the next frame took the lock back at once. Leave it free for their turn.
