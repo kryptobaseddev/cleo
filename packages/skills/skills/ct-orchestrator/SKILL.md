@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.55.0
+  version: 4.56.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-27
+  lastReviewed: 2026-12-29
   stability: stable
 ---
 
@@ -312,6 +312,8 @@ Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the 
 
 `spawn-execute` names a mailbox for each worker, `<project alias>-t1586`, and `<project alias>-t1586-2` for the next worker of the same task; a name is never given twice, so no worker gets another one's mail. The start text tells the worker to claim exactly that name. Once the worker runs, a start message from the lead's mailbox opens it. The receipt says under `data.workerMail` whether mail reaches the worker (T16360): `registered_unclaimed` with an `address` once AgentMBX took that message, else `address: null` with `not_registered` (no live lead mailbox, or AgentMBX refused; `reason` says which) or `unavailable` (AgentMBX does not answer), and `reach` names the way instead. Mail never fails a start. `agentId` is a CLEO session name, never a mail address, and `execution.state: ready` speaks of the terminal, not of mail.
 
+Such a worker is ephemeral. As a lead or orchestrator you can start a persistent agent with a name and mailbox it keeps instead: `cleo orchestrate spawn-execute T1586 --role docs` (T16374). Who is who, what the kind means and what is listed: `references/agent-hierarchy.md`.
+
 On a host with a Nexus presence enrolment (`CLEO_RPC_ENROLMENT_ID` and `CLEO_RPC_HOST_KEY_FILE`, the env of `cleo cloud listen --enrolment`), `cleo orchestrate spawn-execute` also posts the worker's mailbox to the hub directory with the spawned harness and status `online`, signed with the host key; the listener's 60-second presence keeps it listed while the worker holds the mailbox. The post is best effort: without the env it makes no call, and a failure is logged with its reason and never fails the spawn (T14884).
 
 A spawn refused before an agent runs keeps the refusal's own code, message and `fix` on both `spawn` and `spawn-execute`. That includes a store refusal raised while the custody read opens the project store: `E_STORE_RESTORING` while another process replaces it, or `E_WORKTREE_BUILD_SCHEMA` when the worktree build would migrate a store it does not own. Report those codes verbatim and follow the `fix`; they are never a generic spawn failure (T14490).
@@ -375,7 +377,8 @@ gemini a shell around the CLI runs it, with `--status failed` when the CLI fails
 `partial`, never `complete`. For a worker that crashed first, `cleo orchestrate
 status` probes each open record's pid. A worker with neither a hook nor a pid gets
 `SubagentStop` at spawn. It fires exactly once whichever path closes the record, and
-`cleo orchestrate status` lists the records under `workers`. Without `--instance`,
+`cleo orchestrate status` lists the current records under `workers`; a finished worker is found with
+`cleo orchestrate status <taskId>` (T16374). Without `--instance`,
 `worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
 names another caller's session closes nothing.
 
@@ -385,7 +388,7 @@ text says so. That stores status, conclusion, blocker, proof and manifest id on 
 still runs, so a crash afterwards loses nothing. A report without proof, or a complete one without a
 completed manifest entry of the task, is refused with a fix. The first report is final. A worker that
 ends without one gets a result from its task, marked `source: "derived"`: nobody reported it, so check
-the work. Read it without mail in `cleo orchestrate status` under `workers[].result`.
+the work. Read it without mail in `cleo orchestrate status <taskId>` under `workers[].result`.
 A record closed at spawn (no hook, no pid) shows no `result` until the worker
 reports.
 
@@ -406,7 +409,8 @@ that mailbox gets one message with its status, conclusion, blocker and proof, or
 without a report. The worker does not mail the same report. `workers[].leadNotice` says `delivered`,
 `unconfirmed` (with `reason`; it may have arrived) or `skipped` (the start itself failed).
 `cleo orchestrate status` repeats an unconfirmed one with the same key, five times at most. A
-missing message is no proof that a worker still runs: read `workers[].result`. A report Orca
+missing message is no proof that a worker still runs: read `workers[].result` with
+`cleo orchestrate status <taskId>`. A report Orca
 relays has its own delivery, see `reportDelivery`.
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
@@ -694,7 +698,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 | `cleo orchestrate ready T1575` | Parallel-safe tasks in current wave |
 | `cleo orchestrate spawn T1586 --json` | Generate resolved spawn prompt |
 | `cleo orchestrate next T1575` | Suggest next task |
-| `cleo orchestrate status T1575` | Epic status plus durable worker records (`workers`); omit the ID for overall project status, or use `--epic T1575` (a positional and a different `--epic` is refused) |
+| `cleo orchestrate status T1575` | Epic status plus current worker records (`workers`); a task ID lists every worker of that task; omit the ID for overall project status, or use `--epic T1575` (a positional and a different `--epic` is refused) |
 | `cleo saga rollup <sagaId>` | Cross-Epic status aggregation when orchestrating a multi-Epic Saga (ADR-073) |
 | `cleo saga members <sagaId>` | Member Epics of a Saga (parent_id containment — NOT `task_relations.groups`) |
 | `cleo find "query"` | Search tasks |
@@ -809,6 +813,7 @@ before the verify call — audited to `.cleo/audit/force-bypass.jsonl`.
 
 | Topic | File |
 |-------|------|
+| Agent hierarchy, persistent and ephemeral agents | `references/agent-hierarchy.md` |
 | Spawn workflow & skill dispatch | `references/orchestrator-spawning.md` |
 | Protocol compliance & retry | `references/orchestrator-compliance.md` |
 | Token injection system | `references/orchestrator-tokens.md` |
