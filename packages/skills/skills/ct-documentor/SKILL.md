@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.52.0
+version: 3.53.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.52.0
+  version: 3.53.0
   tier: core
   install: harness
   covers:
@@ -761,14 +761,16 @@ mismatch as an exit code rather than a silently-printed warning that
 non-TTY callers ignore. The escape hatch is `--allow-similar` together
 with `--new-because "<why>"`; the reason is ALWAYS logged.
 
-### Publish to a git-tracked path (when the doc must live on disk)
+### Export a requested Markdown revision
+
+Keep the source in Cleo Docs. For an explicitly requested local copy, select the slug and its owner.
 
 ```bash
-cleo docs publish --for T1234 --to docs/feature-x.md
+cleo docs publish feature-x --for T1234 --to exports/feature-x.md --dry-run
+cleo docs publish feature-x --for T1234 --to exports/feature-x.md
 ```
 
-Atomic tmp-then-rename. The published file ships in the next commit; the
-SSoT blob remains canonical and continues to track future versions.
+The generated header records the slug, document UID, version UID and SHA-256 of the exact body. Use `cleo docs status` to detect changes. Edit the source in Cleo Docs. An unchanged export leaves the file in place. To copy raw attachment bytes use its ID or SHA-256. An owner alone selects the latest upload and can select a different document. Local export grants no public access.
 
 `--to` must resolve under the project root or inside a registered worktree at
 the project's canonical CLEO location (`<cleoHome>/worktrees/<hash>/<name>`,

@@ -303,6 +303,35 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
   // ═════════════════════════════════════════════════════════════════════════
 
   describe('docs publish', () => {
+    it('exports the positional slug even when the owner uploaded another document later', async () => {
+      const body = '# Selected\n\nOriginal note.\n';
+      const selected = await addDocFile(projectRoot, 'T99999', body, { slug: 'selected-note' });
+      await addDocFile(projectRoot, 'T99999', '# Later\n\nA different subject.', {
+        slug: 'later-doc',
+      });
+      const path = 'exports/current.md';
+      const publish = (slug: string) =>
+        runCli(['docs', 'publish', slug, '--for', 'T99999', '--to', path, '--json'], projectRoot);
+      expect(publish('missing-note').status).not.toBe(0);
+      expect(existsSync(join(projectRoot, path))).toBe(false);
+      const result = publish('selected-note');
+      expect(result.status).toBe(0);
+      expect(parseEnvelope(result.stdout).data).toMatchObject({
+        slug: 'selected-note',
+        blobSha256: selected.sha256,
+      });
+      const text = await readFile(join(projectRoot, path), 'utf8');
+      expect(text).toMatch(/^---\ngenerated-from: selected-note@[^\n]+\n/);
+      expect(text.endsWith(`sha256: ${selected.sha256}\ndo-not-edit: true\n---\n${body}`)).toBe(
+        true,
+      );
+      expect(parseEnvelope(publish('selected-note').stdout).data).toMatchObject({
+        unchanged: true,
+      });
+      const status = runCli(['docs', 'status', '--json'], projectRoot);
+      expect(parseEnvelope(status.stdout).data).toMatchObject({ allInSync: true });
+    });
+
     it('publishes through dispatch with exact bytes and records an in-sync publication', async () => {
       const doc = await addDocFile(projectRoot, 'T99999', '# Publishable Doc\n\nHello publish!');
 

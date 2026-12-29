@@ -1242,6 +1242,10 @@ export interface DocsPublishResult {
   readonly blobName: string;
   /** Owner entity ID whose blob was published. */
   readonly ownerId: string;
+  /** An identical generated export already exists at this destination. */
+  readonly unchanged?: true;
+  /** Canonical slug for an export pinned to an immutable revision. */
+  readonly slug?: string;
   /** Set when nothing was written: the checks passed and this is what would be (T13919). */
   readonly dryRun?: true;
 }
@@ -1379,65 +1383,89 @@ async function validatedPublicationPath(
   return linked ? { refused: 'non-canonical-worktree', worktree: linked } : { refused: 'outside' };
 }
 
-/**
- * Atomically publish an attachment from the docs SSoT to a git-tracked path.
- *
- * Reads the named blob from the store and writes it to `toPath` using a
- * tmp-then-rename atomic pattern with `fsync` before close. When `attachmentId`
- * is omitted the most recently uploaded blob (latest by `uploadedAt`) is used.
- *
- * Path-escape guard: when `toPath` is relative it is joined under
- * `projectRoot`; absolute paths must resolve within `projectRoot` or a
- * Git-registered canonical task worktree of the same repository. Symlink
- * escapes remain blocked, including for new destination files. Otherwise,
- * writes require an explicit override: the caller passes `allowOutsideRoot: true`. This prevents an
- * attacker-controlled blob name from being published to an arbitrary path
- * via traversal sequences.
- *
- * Idempotency: writing the same bytes twice produces the same file SHA and
- * leaves the destination byte-identical (tmp-then-rename overwrites in-place).
- *
- * @param opts - Required `ownerId` and `toPath`, optional `attachmentId`,
- *               `projectRoot`, and `allowOutsideRoot`.
- * @returns Published path, SHA-256 digest of written bytes, byte count,
- *          blob name + sha256, and the owner ID.
- *
- * @throws {Error} when no matching attachment is found for the owner.
- * @throws {Error} when the blob store cannot supply the bytes.
- * @throws {Error} when the resolved publish path escapes `projectRoot`
- *                 and `allowOutsideRoot` is not set.
- *
- * @epic T9626 (W0)
- * @task T9701 (ST-PUB-2a)
- *
- * @example
- * ```ts
- * const out = await publishDocs({ ownerId: 'T123', toPath: 'docs/spec.md' });
- * console.log(`Published ${out.bytes} bytes to ${out.publishedPath}`);
- * ```
- */
-export async function publishDocs(opts: {
-  ownerId: string;
-  attachmentId?: string;
-  toPath: string;
-  projectRoot?: string;
-  /** When true, allow writing to paths outside `projectRoot`. Default: `false`. */
-  allowOutsideRoot?: boolean;
-  /**
-   * Run every check a real publish runs (owner, attachment, bytes, path
-   * containment) and return what would be written, writing nothing — not
-   * even the destination directory (T13919, T12583).
-   */
-  dryRun?: boolean;
-  /**
-   * The caller's working directory, passed by the CLI dispatch layer. When it
-   * is a worktree at the project's canonical CLEO location, a relative
-   * `toPath` resolves under that worktree, not the project root (T14135).
-   * Omitted, a relative `toPath` resolves under the project root.
-   */
-  cwd?: string;
-}): Promise<DocsPublishResult> {
-  const root = opts.projectRoot ?? getProjectRoot();
+/** Reserved publication name prefix for generated files keyed by immutable document UID. */
+export const DOC_EXPORT_PREFIX = 'cleo-doc:';
+
+/** Resolve an export only while its immutable head, body and owner still agree. */
+async function exportHead(root: string, ownerId: string, slug: string) {
+  const { dbForDocRead, getConduitAttachmentVersion, getConduitDocHead } = await import(
+    '../store/conduit-doc-history.js'
+  );
+  const { resolveDocRef } = await import('./slug-rename.js');
+  const ref = await resolveDocRef(await dbForDocRead(root), slug, { quiet: true });
+  if (!ref) return null;
+  const { docUid, headVersionUid, sha256 } = ref;
+  const owners = await createAttachmentStore().listRefs(ref.ownRow.id, root);
+  if (
+    !docUid ||
+    !headVersionUid ||
+    ref.ownRow.slug !== ref.slug ||
+    !owners.some((owner) => owner.ownerId === ownerId) ||
+    !/^[a-f0-9]{64}$/.test(sha256) ||
+    ![docUid, headVersionUid, ref.slug].every((part) => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part))
+  )
+    return null;
+  const version = await getConduitAttachmentVersion(root, headVersionUid);
+  const head = await getConduitDocHead(root, docUid);
+  if (
+    version?.attachmentUid !== docUid ||
+    version.contentHash !== sha256 ||
+    head?.headVersionUid !== headVersionUid ||
+    head.conflictCount !== 0
+  )
+    return null;
+  const header = Buffer.from(
+    `---\ngenerated-from: ${ref.slug}@${headVersionUid}\ndocument-uid: ${docUid}\nsha256: ${sha256}\ndo-not-edit: true\n---\n`,
+  );
+  return { name: DOC_EXPORT_PREFIX + docUid, sha256, header, slug: ref.slug };
+}
+
+/** Resolve a generated ledger entry by identity, including after a slug change. */
+export async function ledgerHead(root: string, ownerId: string, name: string) {
+  const { findConduitAttachmentByUid } = await import('../store/conduit-doc-history.js');
+  const uid = name.slice(DOC_EXPORT_PREFIX.length);
+  const identity = uid ? await findConduitAttachmentByUid(root, uid) : null;
+  if (!identity?.slug) return null;
+  const resolved = await exportHead(root, ownerId, identity.slug);
+  return resolved?.name === name ? resolved : null;
+}
+
+/** A positional reference never falls back to a same-named manifest entry or the latest upload. */
+async function explicitPublication(root: string, ownerId: string, key: string) {
+  const { readVerifiedBlobBytes } = await import('../store/blob-keep.js');
+  const store = createAttachmentStore();
+  const pin = await exportHead(root, ownerId, key);
+  const attachment = await store.getMetadata(key, root);
+  if (pin && attachment) {
+    // @sync-invariant none:input-shape ambiguous local export selector
+    throw new Error(
+      'The document slug also identifies an attachment. Select the attachment explicitly.',
+    );
+  }
+  const target =
+    pin ??
+    (attachment && (await store.listRefs(attachment.id, root)).some((r) => r.ownerId === ownerId)
+      ? { name: attachment.id, sha256: attachment.sha256 }
+      : null);
+  if (!target || !/^[a-f0-9]{64}$/.test(target.sha256)) {
+    // @sync-invariant none:input-shape unresolved, conflicted or unowned export
+    throw new Error(
+      'No unambiguous, owned document revision or attachment to publish. Check the owner and resolve pending changes.',
+    );
+  }
+  const body = readVerifiedBlobBytes(resolveCleoDir(root), target.sha256);
+  if (body === null) {
+    // @sync-invariant none:local-only the selected revision must be available and hash verified
+    throw new Error('The selected revision has no verified local body.');
+  }
+  return { target, bytes: pin ? Buffer.concat([pin.header, body]) : body, pin };
+}
+
+/** Preserve raw attachment, SHA and owner-only export behavior. */
+async function attachmentPublication(
+  root: string,
+  opts: Pick<Parameters<typeof publishDocs>[0], 'ownerId' | 'attachmentId'>,
+) {
   const blobs = await blobList(opts.ownerId, root).catch(() => []);
   const store = createAttachmentStore();
   // T14288: a slug (live or alias) resolves through the doc's identity to its
@@ -1538,6 +1566,79 @@ export async function publishDocs(opts: {
     );
   }
 
+  return { target, bytes, pin: null };
+}
+
+/**
+ * Atomically export an explicitly requested document or attachment to a local file.
+ *
+ * A positional slug emits frontmatter bound to the verified head. Attachment
+ * references retain their original bytes. With no selector the legacy owner
+ * export chooses the most recent upload.
+ *
+ * Path-escape guard: when `toPath` is relative it is joined under
+ * `projectRoot`; absolute paths must resolve within `projectRoot` or a
+ * Git-registered canonical task worktree of the same repository. Symlink
+ * escapes remain blocked, including for new destination files. Otherwise,
+ * writes require an explicit override: the caller passes `allowOutsideRoot: true`. This prevents an
+ * attacker-controlled blob name from being published to an arbitrary path
+ * via traversal sequences.
+ *
+ * Idempotency: writing the same bytes twice produces the same file SHA and
+ * leaves the destination byte-identical (tmp-then-rename overwrites in-place).
+ *
+ * @param opts - Required `ownerId` and `toPath`, optional `attachmentId`,
+ *               `projectRoot`, and `allowOutsideRoot`.
+ * @returns Published path, SHA-256 digest of written bytes, byte count,
+ *          blob name + sha256, and the owner ID.
+ *
+ * @throws {Error} when no matching attachment is found for the owner.
+ * @throws {Error} when the blob store cannot supply the bytes.
+ * @throws {Error} when the resolved publish path escapes `projectRoot`
+ *                 and `allowOutsideRoot` is not set.
+ *
+ * @epic T9626 (W0)
+ * @task T9701 (ST-PUB-2a)
+ *
+ * @example
+ * ```ts
+ * const out = await publishDocs({ ownerId: 'T123', toPath: 'docs/spec.md' });
+ * console.log(`Published ${out.bytes} bytes to ${out.publishedPath}`);
+ * ```
+ */
+export async function publishDocs(opts: {
+  ownerId: string;
+  /** Explicit slug, attachment ID or digest from the positional argument. */
+  slugOrId?: string;
+  attachmentId?: string;
+  toPath: string;
+  projectRoot?: string;
+  /** When true, allow writing to paths outside `projectRoot`. Default: `false`. */
+  allowOutsideRoot?: boolean;
+  /**
+   * Run every check a real publish runs (owner, attachment, bytes, path
+   * containment) and return what would be written, writing nothing — not
+   * even the destination directory (T13919, T12583).
+   */
+  dryRun?: boolean;
+  /**
+   * The caller's working directory, passed by the CLI dispatch layer. When it
+   * is a worktree at the project's canonical CLEO location, a relative
+   * `toPath` resolves under that worktree, not the project root (T14135).
+   * Omitted, a relative `toPath` resolves under the project root.
+   */
+  cwd?: string;
+}): Promise<DocsPublishResult> {
+  const root = opts.projectRoot ?? getProjectRoot();
+  if (opts.slugOrId !== undefined && opts.attachmentId !== undefined) {
+    // @sync-invariant none:input-shape conflicting local export selectors
+    throw new Error('Use either a positional document reference or --attachment.');
+  }
+  const { target, bytes, pin } =
+    opts.slugOrId !== undefined
+      ? await explicitPublication(root, opts.ownerId, opts.slugOrId)
+      : await attachmentPublication(root, opts);
+
   // Resolve to absolute, then enforce project-root containment unless opted out.
   // T14135: run from a canonical CLEO worktree, a relative --to lands in it.
   const worktreeDir =
@@ -1593,18 +1694,32 @@ export async function publishDocs(opts: {
     publicationOrigin = validated.origin;
   }
 
-  if (opts.dryRun === true) {
-    return {
-      publishedPath,
-      relativePath: relative(publicationOrigin, publishedPath),
-      sha256: createHash('sha256').update(bytes).digest('hex'),
-      bytes: bytes.byteLength,
-      blobSha256: target.sha256,
-      blobName: target.name,
-      ownerId: opts.ownerId,
-      dryRun: true,
-    };
+  const receipt: DocsPublishResult = {
+    publishedPath,
+    relativePath: relative(publicationOrigin, publishedPath),
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    bytes: bytes.byteLength,
+    blobSha256: target.sha256,
+    blobName: target.name,
+    ownerId: opts.ownerId,
+    ...(pin ? { slug: pin.slug } : {}),
+  };
+  if (pin) {
+    const { readFile, stat } = await import('node:fs/promises');
+    const existing = await stat(publishedPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      // @sync-invariant none:local-only destination check failed
+      throw error;
+    });
+    if (
+      existing?.isFile() &&
+      existing.size === bytes.byteLength &&
+      (await readFile(publishedPath)).equals(bytes)
+    ) {
+      return { ...receipt, unchanged: true, ...(opts.dryRun ? { dryRun: true } : {}) };
+    }
   }
+  if (opts.dryRun === true) return { ...receipt, dryRun: true };
 
   // Tmp name carries pid + random suffix so concurrent publishes never collide.
   const tmpPath = `${publishedPath}.cleo-publish-tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
@@ -1614,7 +1729,7 @@ export async function publishDocs(opts: {
   const { open, rename, unlink } = await import('node:fs/promises');
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(tmpPath, 'w', 0o644);
+    handle = await open(tmpPath, 'wx', pin ? 0o600 : 0o644);
     await handle.writeFile(bytes);
     // Flush page cache + metadata so a crash between rename and reboot does
     // not surface a zero-byte file under the destination path.
@@ -1624,6 +1739,12 @@ export async function publishDocs(opts: {
   }
 
   try {
+    if (pin && !(await exportHead(root, opts.ownerId, pin.slug))?.header.equals(pin.header)) {
+      // @sync-invariant none:local-only check head and owner again before exposing generated bytes
+      throw new Error(
+        'Document revision or ownership changed during publication. Retry the export.',
+      );
+    }
     await rename(tmpPath, publishedPath);
   } catch (err) {
     // Cross-device rename is the most common cause; surface a clear error
@@ -1634,18 +1755,7 @@ export async function publishDocs(opts: {
     throw err;
   }
 
-  const sha256 = createHash('sha256').update(bytes).digest('hex');
-  const relativePath = relative(publicationOrigin, publishedPath);
-
-  return {
-    publishedPath,
-    relativePath,
-    sha256,
-    bytes: bytes.byteLength,
-    blobSha256: target.sha256,
-    blobName: target.name,
-    ownerId: opts.ownerId,
-  };
+  return receipt;
 }
 
 // ─── docs-publications ledger (T9703 prep — used by status drift detector) ────
@@ -1709,6 +1819,17 @@ export async function recordPublication(opts: {
   projectRoot?: string;
 }): Promise<void> {
   const root = opts.projectRoot ?? getProjectRoot();
+  if (
+    opts.blobName.startsWith(DOC_EXPORT_PREFIX) &&
+    (await readPublicationsLedger(root)).some(
+      (row) =>
+        row.ownerId === opts.ownerId &&
+        row.blobName === opts.blobName &&
+        row.publishedPath === opts.publishedPath &&
+        row.lastBlobSha === opts.lastBlobSha,
+    )
+  )
+    return;
   await upsertDocsPublication(root, {
     ownerId: opts.ownerId,
     blobName: opts.blobName,
@@ -1814,6 +1935,17 @@ export async function syncFromGit(opts: {
     throw err;
   }
 
+  if (
+    bytes.subarray(0, 64).toString().startsWith('---\ngenerated-from:') ||
+    (await readPublicationsLedger(root)).some(
+      (entry) => entry.blobName.startsWith(DOC_EXPORT_PREFIX) && entry.publishedPath === sourceRel,
+    )
+  ) {
+    // @sync-invariant none:input-shape generated exports cannot be ingested as document sources
+    throw new Error(
+      'Generated Docs exports are read-only. Propose a change to the original document.',
+    );
+  }
   const blobName = opts.blobName ?? sourceAbs.split(/[\\/]/).pop() ?? 'doc';
   const newSha = createHash('sha256').update(bytes).digest('hex');
 
@@ -1978,7 +2110,12 @@ export async function statusDocs(opts?: {
   for (const row of ledger) {
     const filePath = resolvePublishedMirror(root, checkout, row.publishedPath);
 
-    const headBlobSha = await getBlobSha(row.ownerId, row.blobName, row.lastBlobSha);
+    const generated = row.blobName.startsWith(DOC_EXPORT_PREFIX);
+    const pin = generated ? await ledgerHead(root, row.ownerId, row.blobName) : null;
+    const headBlobSha = generated
+      ? (pin?.sha256 ?? row.lastBlobSha)
+      : await getBlobSha(row.ownerId, row.blobName, row.lastBlobSha);
+    let validHeader = !generated;
 
     let fileSha: string | null = null;
     let exists = false;
@@ -1992,7 +2129,9 @@ export async function statusDocs(opts?: {
     if (exists) {
       try {
         const data = await readFile(filePath);
-        fileSha = createHash('sha256').update(data).digest('hex');
+        if (pin) validHeader = data.subarray(0, pin.header.length).equals(pin.header);
+        const body = pin && validHeader ? data.subarray(pin.header.length) : data;
+        fileSha = createHash('sha256').update(body).digest('hex');
       } catch {
         fileSha = null;
       }
@@ -2001,7 +2140,7 @@ export async function statusDocs(opts?: {
     let drift: DocsDriftItem['drift'];
     let source: string | undefined;
     if (!exists || fileSha === null) {
-      const elsewhere = await locateUnpulledMirror(root, row.publishedPath);
+      const elsewhere = generated ? null : await locateUnpulledMirror(root, row.publishedPath);
       if (elsewhere === null) {
         drift = 'deleted';
       } else if (elsewhere.kind === 'default-branch') {
@@ -2012,7 +2151,11 @@ export async function statusDocs(opts?: {
         source = elsewhere.source;
         drift = 'pending-merge';
       }
-    } else if (fileSha === headBlobSha) {
+    } else if (
+      validHeader &&
+      fileSha === headBlobSha &&
+      (!generated || row.lastBlobSha === headBlobSha)
+    ) {
       drift = 'in-sync';
     } else {
       drift = 'modified';

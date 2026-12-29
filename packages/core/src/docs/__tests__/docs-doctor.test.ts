@@ -1141,6 +1141,31 @@ describe('runDocsDoctor — publication-ledger-drift (T14117)', () => {
     expect(readFileSync(PRUNE_AUDIT(), 'utf-8').trim().split('\n')).toHaveLength(1);
   });
 
+  it('previews and prunes only the superseded ledger row beside a verified generated export', async () => {
+    await seedSlugless('# Previous\n');
+    await seedSlug('chosen-doc', '# Current\n');
+    const path = 'docs/chosen.md';
+    await publish('previous.md', path, sha('# Previous\n'));
+    const { publishDocs } = await import('../docs-ops.js');
+    const exported = await publishDocs({
+      projectRoot: tempDir,
+      ownerId: 'T9999',
+      slugOrId: 'chosen-doc',
+      toPath: path,
+    });
+    await publish(exported.blobName, path, exported.blobSha256);
+    const only = ['publication-ledger-drift'];
+    const preview = await doctor({ only });
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    expect(preview.report.repairs).toMatchObject([{ action: 'prune-publication', applied: false }]);
+    expect(await ledgerBlobNames()).toHaveLength(2);
+    const applied = await doctor({ only, apply: true, receipt: makeReceipt() });
+    expect(applied.ok).toBe(true);
+    expect(await ledgerBlobNames()).toEqual([exported.blobName]);
+    expect(sha(readFileSync(exported.publishedPath, 'utf8'))).toBe(exported.sha256);
+  });
+
   it('keeps a row held only by a slugless attachment when the live row has another owner (T14108)', async () => {
     await seedSlugless('# old\n');
     await seedSlug('current', '# current\n');

@@ -8,7 +8,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -20,13 +20,20 @@ vi.mock('../../store/blob-ops.js', async () => ({
 }));
 
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { createAttachmentStore } from '../../store/attachment-store.js';
 import * as blobOps from '../../store/blob-ops.js';
 import { getDb, getNativeDb } from '../../store/sqlite.js';
 import { docsAttachments } from '../../store/tasks-schema.js';
-import { publishDocs } from '../docs-ops.js';
+import {
+  listPublications,
+  publishDocs,
+  recordPublication,
+  statusDocs,
+  syncFromGit,
+} from '../docs-ops.js';
 import { updateDocBySlug } from '../docs-update.js';
 import { runLegacyDocMigration } from '../legacy-doc-migration.js';
-import { renameDocSlug } from '../slug-rename.js';
+import { renameDocSlug, resolveDocRef } from '../slug-rename.js';
 
 let env: TestDbEnv;
 
@@ -50,6 +57,73 @@ afterEach(async () => {
 });
 
 describe('publish resolves a slug through the doc identity (T14288 AC1)', () => {
+  it('pins a generated export to the owned head and detects edited bytes or provenance', async () => {
+    const projectRoot = env.tempDir;
+    const ownerId = 'T123';
+    const slug = 'export-test';
+    const body = Buffer.from('---\ntitle: A source\n---\n# Example\r\n\n☀');
+    const store = createAttachmentStore();
+    const attachment = await store.put(
+      body,
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: body.length },
+      'task',
+      ownerId,
+      'test',
+      projectRoot,
+      { slug, type: 'note' },
+    );
+    const ref = await resolveDocRef(projectRoot, slug);
+    const options = { projectRoot, ownerId, slugOrId: slug, toPath: 'generated/document.md' };
+    const dry = await publishDocs({ ...options, dryRun: true });
+    expect(existsSync(dirname(dry.publishedPath))).toBe(false);
+    await expect(publishDocs({ ...options, ownerId: 'T999' })).rejects.toThrow();
+    await expect(publishDocs({ ...options, slugOrId: 'missing-doc' })).rejects.toThrow();
+    await expect(publishDocs({ ...options, attachmentId: attachment.id })).rejects.toThrow();
+    expect(existsSync(dry.publishedPath)).toBe(false);
+    const output = await publishDocs(options);
+    const record = {
+      projectRoot,
+      ownerId,
+      blobName: output.blobName,
+      publishedPath: output.relativePath,
+      lastBlobSha: output.blobSha256,
+    };
+    await recordPublication(record);
+    const firstLedger = await listPublications({ projectRoot });
+    expect(firstLedger).toHaveLength(1);
+    const bytes = readFileSync(output.publishedPath);
+    const prefix = Buffer.from(
+      `---\ngenerated-from: ${slug}@${ref?.headVersionUid}\ndocument-uid: ${ref?.docUid}\nsha256: ${sha(body)}\ndo-not-edit: true\n---\n`,
+    );
+    expect(bytes).toEqual(Buffer.concat([prefix, body]));
+    expect(sha(bytes)).toBe(dry.sha256);
+    expect(output.blobSha256).toBe(sha(body));
+    expect((await statusDocs({ projectRoot })).allInSync).toBe(true);
+    const inode = statSync(output.publishedPath).ino;
+    expect((await publishDocs(options)).unchanged).toBe(true);
+    await recordPublication(record);
+    expect(await listPublications({ projectRoot })).toEqual(firstLedger);
+    expect(statSync(output.publishedPath).ino).toBe(inode);
+    for (const edit of [
+      Buffer.concat([bytes, Buffer.from('!')]),
+      body,
+      Buffer.from(bytes.toString().replace(slug, 'another')),
+    ]) {
+      writeFileSync(output.publishedPath, edit);
+      expect((await statusDocs({ projectRoot })).items[0]?.drift).toBe('modified');
+      await expect(
+        syncFromGit({ projectRoot, ownerId, fromPath: output.publishedPath }),
+      ).rejects.toThrow('read-only');
+    }
+    expect((await updateDocBySlug(projectRoot, { slug, content: '# Later\n' })).ok).toBe(true);
+    const next = await publishDocs(options);
+    expect(next.blobName).toBe(output.blobName);
+    expect(next.blobSha256).toBe(sha(Buffer.from('# Later\n')));
+    await recordPublication({ ...record, lastBlobSha: next.blobSha256 });
+    expect(await listPublications({ projectRoot })).toHaveLength(1);
+    expect((await statusDocs({ projectRoot })).allInSync).toBe(true);
+  });
+
   it('publishes the head, not the owner blob named after the slug, also through an alias', async () => {
     const v1 = Buffer.from('# Pub\n\nthe first text.\n');
     const v1Hash = sha(v1);
