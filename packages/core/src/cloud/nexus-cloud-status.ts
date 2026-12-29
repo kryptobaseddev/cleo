@@ -486,27 +486,29 @@ export async function readStoreSyncStream(
   const [
     { killSwitchVar, readSyncFlags },
     { hasTable },
-    { sealBacklog },
+    { localBacklog },
     { suspectTables },
     { holdsReport },
     { undoBudget },
     { seenTxnReport },
     { activeReplica, reconcileDue },
     { conflictCounts },
+    { readSyncDisabled },
   ] = await Promise.all([
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
-    import('../store/sync/seal-backlog.js'),
+    import('../store/sync/apply-intent.js'),
     import('../store/sync/structural.js'),
     import('../store/sync/held.js'),
     import('../store/sync/sequencing.js'),
     import('../store/sync/pull.js'),
     import('../store/sync/replica.js'),
     import('../store/sync/conflicts.js'),
+    import('../store/sync/disable.js'),
   ]);
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
-  const backlog = sealBacklog(db);
+  const backlog = localBacklog(db);
   const replica = activeReplica(db, scope)?.replicaId ?? null;
   let lastSealedSeq: number | null = null;
   if (hasTable(db, '_sync_txn')) {
@@ -550,6 +552,7 @@ export async function readStoreSyncStream(
       pull: flags['sync.pull'],
       strict: flags['sync.strict'],
     },
+    disabled: readSyncDisabled(db),
     unsealedOps: backlog.live,
     oldestUnsealedAtMs: backlog.oldestAtMs,
     lastSealedSeq,
