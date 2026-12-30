@@ -854,6 +854,19 @@ export function createAttachmentStore(): AttachmentStore {
               .set({ refCount: sql`ref_count + 1` })
               .where(eq(attachments.id, attachmentId))
               .run();
+          } else if (refExisting.attachedBy === HANDED_OVER) {
+            // The owner now adds the file itself, so its name is this owner's too (T16544).
+            await db
+              .update(attachmentRefs)
+              .set({ attachedBy: attachedBy ?? null })
+              .where(
+                and(
+                  eq(attachmentRefs.attachmentId, attachmentId),
+                  eq(attachmentRefs.ownerType, ownerTypeChecked),
+                  eq(attachmentRefs.ownerId, ownerId),
+                ),
+              )
+              .run();
           }
 
           // Write file BEFORE committing the transaction (T11997: tmp+rename ordering).

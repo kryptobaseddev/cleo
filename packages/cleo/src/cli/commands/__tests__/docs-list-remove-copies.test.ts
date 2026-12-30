@@ -310,6 +310,20 @@ it.each([
   expect(JSON.stringify(await docs('fetch', 'notes'))).toContain('Late parcels wait.');
 });
 
+it('a handed-over version that its new owner adds itself is a copy of the document again', async () => {
+  await addFile('T100', 'notes.md', COURIER, '--slug', 'courier', '--type', 'note');
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  await createAttachmentStore().ref(current, 'task', 'T200', 'test', env.tempDir);
+  await remove(current, 'T100');
+
+  await addFile('T200', 'notes.md', COURIER);
+  expect(await listed('--task', 'T200')).toEqual(['courier']);
+  await remove(current, 'T200');
+  expect(await listed('--task', 'T200')).toEqual([]);
+  expect(await listed('--project')).toEqual([]);
+});
+
 it('the text of a removed document added again as a file is listed', async () => {
   const courier = await add('T100', 'courier', COURIER);
   await remove(courier.attachmentId, 'T100');
