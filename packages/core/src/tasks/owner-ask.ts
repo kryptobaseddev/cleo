@@ -746,21 +746,30 @@ export async function answerOwner(
   if (taskId !== null) {
     // A late answer still belongs in history. Only its own block can be released.
     const { getTaskAccessor } = await import('../store/data-accessor.js');
-    const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+    const accessor = await getTaskAccessor(projectRoot);
+    let task = await accessor.loadSingleTask(taskId);
     if (task?.status === 'blocked' && task.blockedBy === ownerDecisionBlock(asked.id)) {
       const { updateTask } = await import('./update.js');
+      // Another open question on the task takes the block over (T16696).
+      const other = (await openQuestions(projectRoot)).find((q) => q.contextTaskId === taskId);
       await updateTask(
         {
           taskId,
           expectedUpdatedAt: task.updatedAt ?? undefined,
-          status: 'pending',
-          removeLabels: [OWNER_DECISION_LABEL],
-          clearBlockedBy: true,
+          ...(other
+            ? { blockedBy: ownerDecisionBlock(other.id) }
+            : {
+                status: 'pending' as const,
+                removeLabels: [OWNER_DECISION_LABEL],
+                clearBlockedBy: true,
+              }),
         },
         projectRoot,
       );
-      resumed = taskId;
-    } else if (task?.status === 'blocked') {
+      if (other) task = await accessor.loadSingleTask(taskId);
+      else resumed = taskId;
+    }
+    if (resumed === null && task?.status === 'blocked') {
       stillBlocked = {
         taskId,
         blockedBy: task.blockedBy ?? null,
