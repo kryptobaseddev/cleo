@@ -211,7 +211,8 @@ export function refusedInserts(db: DatabaseSync, stream: string): RefusedInsert[
   // Oldest first: an insert refused twice counts as its newest conflict says.
   const out = new Map<string, RefusedInsert>();
   for (const c of listConflicts(db, { stream })) {
-    if (c.kind !== 'guard' || c.resolution !== 'op-voided') continue;
+    // Below 0: a row a reconcile lets wait (T16721), no transaction of the stream.
+    if (c.seq < 0 || c.kind !== 'guard' || c.resolution !== 'op-voided') continue;
     const at = find.get(stream, c.seq, c.txnIdx) as InboxRef | undefined;
     if (at === undefined || conflictIncomingOp(db, c).op?.o !== 'I') continue;
     const { table, uid, seq } = c;

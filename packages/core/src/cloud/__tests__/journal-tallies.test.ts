@@ -9,7 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Checkpoint } from '@cleocode/contracts/cloud';
+import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { describe, expect, it } from 'vitest';
+import { recordConflicts } from '../../store/sync/conflicts.js';
+import { encodeHlc } from '../../store/sync/hlc.js';
 import { ensureProjectReplica, rebindReplica } from '../../store/sync/replica.js';
 import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
 import {
@@ -17,6 +20,7 @@ import {
   journalTallies,
   ownReplicaIds,
   type RefusedInsert,
+  refusedInserts,
   settleShortfalls,
   voidedLineage,
   type WindowTxn,
@@ -24,6 +28,7 @@ import {
 import type { DeclaredTxn } from '../manifest-check.js';
 
 const STREAM = 'project:p';
+const REPLICA = '11111111-1111-4111-8111-111111111111';
 const ref = (replicaId: string, replicaSeq: number) => ({ replicaId, replicaSeq, txn: 0 });
 
 /** An inbox holding `entries` (seq, replica, status). */
@@ -207,6 +212,71 @@ describe('journalTallies (T12999)', () => {
       voided: [made('y', 1)],
       line: [voids([made('y', 1)], [], [null, 10]), voids([], [made('x', 1)], [10, 20])],
     });
+  });
+
+  it('reads refused inserts with their transaction, and no row that only waits here (T16727)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'refused-inserts-'));
+    const dbPath = join(dir, 'cleo.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      const registry = new ReplicaRegistry(join(dir, 'registry.json'), 'host-1');
+      ensureProjectReplica(db, { dbPath, mode: 'test', registry });
+      const hlc = encodeHlc({ phys: 1_800_000_000_000, ctr: 0, replica: REPLICA });
+      const op = (o: 'I' | 'U', u: string) => ({ t: 'tasks', u, o, h: hlc, a: { title: u } });
+      const add = (seq: number, replicaSeq: number, ops: LedgerTxn['ops'], opIdx: number) => {
+        const txn: LedgerTxn = {
+          v: 1,
+          txn: `${REPLICA}:${replicaSeq}`,
+          hlc,
+          project: 'p',
+          scope: 'project',
+          via: 'accessor',
+          kind: 'write',
+          actor: null,
+          ops,
+          sig: 's',
+        };
+        db.prepare(
+          `INSERT INTO _sync_inbox (stream, seq, txn_idx, replica_id, replica_seq, device_id,
+             schema_version, txn_json, hlc, status, staged_at)
+           VALUES (?, ?, 0, ?, ?, 'd', 1, ?, ?, 'conflict', 'now')`,
+        ).run(STREAM, seq, REPLICA, replicaSeq, JSON.stringify(txn), hlc);
+        const o = ops[opIdx];
+        if (!o) throw new Error('fixture');
+        recordConflicts(
+          db,
+          { stream: STREAM, seq, txnIdx: 0, opIdx },
+          [
+            {
+              kind: 'guard',
+              table: o.t,
+              uid: o.u,
+              columns: ['title'],
+              resolution: 'op-voided',
+              opHlc: hlc,
+            },
+          ],
+          REPLICA,
+          'now',
+        );
+      };
+      add(3, 0, [op('I', 'first'), op('I', 'second')], 1);
+      add(4, 1, [op('U', 'changed')], 0);
+      add(-1, -1, [op('I', 'waits')], 0);
+      expect(refusedInserts(db, STREAM)).toEqual([
+        {
+          ref: { replicaId: REPLICA, replicaSeq: 0, txn: 0 },
+          table: 'tasks',
+          uid: 'second',
+          seq: 3,
+          settled: false,
+          row: 'none',
+        },
+      ]);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('a store knows its earlier ids after a new enrolment; a copy and a restored store are not it (T16727)', () => {
