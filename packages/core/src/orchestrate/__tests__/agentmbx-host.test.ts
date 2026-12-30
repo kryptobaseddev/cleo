@@ -20,6 +20,7 @@ import {
   adoptHostAgentMbx,
   chooseAgentMbxModule,
   type HostStepRunner,
+  isHomeRedirected,
   locateAgentMbxInstall,
   npmGlobalInstallPrefix,
   npmPrefixOfBin,
@@ -619,7 +620,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
   const DIR = '/g/lib/node_modules/@cleocode/cleo/node_modules/agentmbx';
   const LAUNCHER = '/home/me/.local/share/agentmbx/bin/agentmbx';
   const TABLE = [
-    'app: warning: could not refresh /Applications/AgentMBX.app',
+    'app: installed AgentMBX.app 0.5.131 from the signed release',
     'CLI     RESULT     WHAT        FILE',
     'claude  added      mcp server  ~/.claude.json',
     'claude  updated    hooks       ~/.claude/settings.json',
@@ -634,8 +635,9 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       has?: string | null;
       dir?: string | null;
       version?: string;
-      daemon?: { reachable: boolean; version: string | null } | null;
+      daemon?: Awaited<ReturnType<AgentMbxModuleIo['bundledDaemon']>>;
       yes?: boolean;
+      initCode?: number;
       exitCode?: number | null;
       stdout?: string;
       leaves?: string | null;
@@ -660,6 +662,8 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       },
       stepRunner: async (argv) => {
         ran.push([...argv]);
+        if (argv[2] === 'init')
+          return { exitCode: o.initCode ?? 0, stdout: '', stderr: 'no space' };
         bin = o.leaves === undefined ? LAUNCHER : o.leaves;
         const exitCode = o.exitCode === undefined ? 0 : o.exitCode;
         return { exitCode, stdout: o.stdout ?? TABLE, stderr: '' };
@@ -671,9 +675,14 @@ describe('setUpBundledAgentMbx (T16649)', () => {
   it('sets up the bundled copy once, without an owner key, and names the changed agents', async () => {
     const { result, ran, asked } = await setUp();
     expect(asked).toBe(1);
-    expect(ran).toEqual([[process.execPath, `${DIR}/bin/agentmbx.js`, ...AGENTMBX_SETUP_ARGS]]);
+    const entry = [process.execPath, `${DIR}/bin/agentmbx.js`];
+    // First this computer only: the set-up alone would listen in the local network.
+    expect(ran).toEqual([
+      [...entry, 'init', '--bind', '127.0.0.1'],
+      [...entry, ...AGENTMBX_SETUP_ARGS],
+    ]);
     // Without these a system dialog or a passphrase prompt appears.
-    expect(ran[0]).toEqual(expect.arrayContaining(['--yes', '--no-owner', '--policy', 'ask']));
+    expect(ran[1]).toEqual(expect.arrayContaining(['--yes', '--no-owner', '--policy', 'ask']));
     expect(result).toEqual({
       state: 'done',
       installed: true,
@@ -681,6 +690,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       reason: null,
       restart: ['Claude Code', 'Codex'],
       command: expect.stringMatching(/agentmbx$/),
+      app: '~/Applications/AgentMBX.app',
       undo: expect.stringMatching(
         /agentmbx" setup --uninstall --yes && ".*agentmbx" daemon uninstall$/,
       ),
@@ -706,6 +716,16 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     ['one outside the tested range', { version: '0.6.0' }, 'brings no agentmbx'],
     ['a copy npx deletes again', { dir: '/h/.npm/_npx/1/node_modules/agentmbx' }, 'temporary'],
     ['a copy that does not start', { daemon: null }, 'does not start'],
+    [
+      'an install outside the PATH whose daemon is stopped',
+      { daemon: { reachable: false, version: null, others: ['/opt/x/bin/agentmbx'] } },
+      '/opt/x/bin/agentmbx',
+    ],
+    [
+      'the mail of an install whose daemon is stopped or busy',
+      { daemon: { reachable: false, version: null, others: [], store: '/h/mbx.db' } },
+      '/h/mbx.db',
+    ],
     ['a daemon without its command', { daemon: { reachable: true, version: '0.5.131' } }, 'runs'],
   ])('with %s runs nothing, asks nothing and says what to do', async (_, o, reason) => {
     const { result, ran, asked } = await setUp(o);
@@ -718,8 +738,20 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     });
   });
 
+  it('knows a redirected home, also through a link or without an account entry', () => {
+    const same = ['/h', '/h'] as const;
+    expect(isHomeRedirected(() => [same, same])).toBe(false);
+    expect(isHomeRedirected(() => [['/tmp/trial', '/h/cleo'], same])).toBe(true);
+    expect(isHomeRedirected(() => [same, ['/tmp/trial', '/h']])).toBe(true);
+    expect(
+      isHomeRedirected(() => {
+        throw new Error('no entry');
+      }),
+    ).toBe(false);
+  });
+
   it('names why a set-up failed, and one next step that works', async () => {
-    const stdout = `${TABLE}\ndaemon: install failed (no systemd); run 'agentmbx daemon install' later`;
+    const stdout = `app: warning: could not refresh the app\n${TABLE}\ndaemon: install failed (no systemd); run 'agentmbx daemon install' later`;
     const partly = await setUp({ exitCode: 1, stdout });
     expect(partly.result).toMatchObject({
       state: 'failed',
@@ -733,7 +765,10 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       state: 'failed',
       installed: false,
       reason: expect.stringContaining('no answer in time'),
-      fix: 'cleo login nexus',
+      fix: expect.stringMatching(/init --bind 127\.0\.0\.1 && .* setup --yes/),
     });
+    const closed = await setUp({ initCode: 1 });
+    expect(closed.ran).toHaveLength(1);
+    expect(closed.result).toMatchObject({ state: 'failed', installed: false, reason: 'no space' });
   });
 });

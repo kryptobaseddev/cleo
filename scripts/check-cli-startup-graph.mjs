@@ -653,6 +653,21 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     expectExit: 0,
+    // T16578: the look for side files at the end of a turn, `harness/side-file*` and what it reads with.
+    maxModules: 45,
+    maxRssMb: 120,
+  },
+  {
+    // T16578: Claude Code runs `cleo hook side-file` before a text file is
+    // written. A file that is only counted opens no store.
+    name: 'hook-side-file',
+    entry: 'bin',
+    args: ['hook', 'side-file', '--provider', 'claude-code'],
+    input:
+      '{"session_id":"probe","cwd":"{project}","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"{project}/findings.md","content":"x"}}',
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    expectExit: 0,
     maxModules: 30,
     maxRssMb: 120,
   },
@@ -668,7 +683,8 @@ export const PROBES = Object.freeze([
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     require: [HARNESS_GOAL],
     expectExit: 0,
-    maxModules: 30,
+    // T16578: with the look for side files, as in the probe above.
+    maxModules: 45,
     maxRssMb: 120,
   },
   {

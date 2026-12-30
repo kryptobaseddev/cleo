@@ -338,6 +338,8 @@ export type {
   SessionSummaryInput,
   SharingConfig,
   SharingMode,
+  SideFileMode,
+  SideFilesConfig,
   SignalDockConfig,
   SignalDockMode,
   SystemBinding,
@@ -859,6 +861,7 @@ export type {
   GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
+  GoalDecisionClass,
   GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
@@ -888,9 +891,11 @@ export {
   GOAL_CHECK_KINDS,
   GOAL_CLEO_GATES,
   GOAL_CONTRACT_SCHEMA,
+  GOAL_CORE_DIRECTION,
   GOAL_DELEGABLE_ACTS,
   GOAL_HOST_CHECK_KINDS,
   GOAL_PRIORITIES,
+  GOAL_ROUTINE_DECISIONS,
 } from './goal-contract.js';
 // === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
 export type {
@@ -2674,6 +2679,7 @@ export type {
   ImplicitSessionStart,
   LeadDirective,
   LeadOutsideHolds,
+  OpenPlans,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2733,6 +2739,18 @@ export type {
   StoredRefUid,
   SymmetricEdge,
 } from './row-identity.js';
+// === Saved agent state (T16577) ===
+export type {
+  ResumeSavedStates,
+  SavedState,
+  SavedStateLine,
+  SavedStateLinks,
+  SavedStateOrigin,
+  SavedStatePart,
+  SaveStateInput,
+  SaveStatePart,
+  SaveStateResult,
+} from './saved-state.js';
 // === Scaffold + Diagnostic Result Types (SG-ARCH-SOLID T9831 / E-CONTRACTS-FOUNDATION T9832) ===
 export type {
   CheckResult,

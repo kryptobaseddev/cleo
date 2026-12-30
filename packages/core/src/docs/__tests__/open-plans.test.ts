@@ -1,0 +1,133 @@
+/**
+ * The open plans of a project and of a task, one line each (T16615).
+ *
+ * @task T16615
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  bindTestSession,
+  createTestDb,
+  seedTasks,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
+import { createAttachmentStore } from '../../store/attachment-store.js';
+import { closeBrainDb } from '../../store/memory-sqlite.js';
+import { askOwner } from '../../tasks/owner-ask.js';
+import { updateDocBySlug } from '../docs-update.js';
+import { readOpenPlans } from '../open-plans.js';
+
+const ASKER = 'ses_20261229000000_a5a5a5';
+
+let env: TestDbEnv;
+
+async function plan(owner: string, body: string, slug?: string): Promise<string> {
+  const bytes = Buffer.from(body, 'utf-8');
+  const meta = await createAttachmentStore().put(
+    bytes,
+    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.byteLength },
+    'task',
+    owner,
+    'test',
+    env.tempDir,
+    { ...(slug && { slug }), type: 'plan' },
+  );
+  return meta.id;
+}
+
+beforeEach(async () => {
+  env = await createTestDb();
+  vi.stubEnv('CLEO_DIR', env.cleoDir);
+  await bindTestSession(env, ASKER);
+  await seedTasks(env.accessor, [
+    { id: 'T001', title: 'Open work' },
+    { id: 'T002', title: 'More open work' },
+    { id: 'T003', title: 'Finished work', status: 'done', completedAt: '2026-12-01T00:00:00Z' },
+  ]);
+});
+
+afterEach(async () => {
+  closeBrainDb();
+  vi.unstubAllEnvs();
+  await env.cleanup();
+});
+
+describe('readOpenPlans (T16615)', () => {
+  it('gives nothing without a plan', async () => {
+    expect(await readOpenPlans(env.tempDir)).toBeUndefined();
+    expect(await readOpenPlans(env.tempDir, 'T001')).toBeUndefined();
+  });
+
+  it('names the current plan with title, state and the command that opens it, never an old revision', async () => {
+    await plan('T001', '# First title\n\nOne.\n', 'reader-plan');
+    const update = await updateDocBySlug(env.tempDir, {
+      slug: 'reader-plan',
+      content: '# Second title\n\nTwo.\n',
+    });
+    expect(update.ok, JSON.stringify(update)).toBe(true);
+    const line = 'Second title (T001, draft): cleo docs fetch reader-plan';
+    expect(await readOpenPlans(env.tempDir, 'T001')).toEqual({
+      count: 1,
+      waitingOnOwner: 0,
+      lines: [line],
+      read: 'cleo docs list --task T001 --type plan',
+    });
+    expect((await readOpenPlans(env.tempDir))?.lines).toEqual([line]);
+  });
+
+  it('opens a plan without a slug by its id', async () => {
+    const id = await plan('T001', 'No heading here.\n');
+    expect((await readOpenPlans(env.tempDir, 'T001'))?.lines).toEqual([
+      `Plan (T001, draft): cleo docs fetch ${id}`,
+    ]);
+  });
+
+  it('leaves out a superseded plan and, for the project, the plan of a finished task', async () => {
+    await plan('T001', '# Old\n', 'old-plan');
+    await plan('T001', '# New\n', 'new-plan');
+    await plan('T003', '# Done\n', 'done-plan');
+    const superseded = await updateDocBySlug(env.tempDir, {
+      slug: 'old-plan',
+      status: 'superseded',
+      supersededBy: 'new-plan',
+    });
+    expect(superseded.ok, JSON.stringify(superseded)).toBe(true);
+    const project = await readOpenPlans(env.tempDir);
+    expect(project?.count).toBe(1);
+    expect(project?.lines[0]).toContain('new-plan');
+    // Asked for by name, the finished task still shows its plan.
+    expect((await readOpenPlans(env.tempDir, 'T003'))?.lines[0]).toContain('done-plan');
+  });
+
+  it('shows the plans that wait for the owner first and as such', async () => {
+    await plan('T002', '# Asked\n', 'asked-plan');
+    await plan('T001', '# Proposed\n', 'proposed-plan');
+    for (const n of [1, 2, 3]) await plan('T001', `# Draft ${n}\n`, `draft-plan-${n}`);
+    const proposed = await updateDocBySlug(env.tempDir, {
+      slug: 'proposed-plan',
+      status: 'proposed',
+    });
+    expect(proposed.ok, JSON.stringify(proposed)).toBe(true);
+    const { decisionId } = await askOwner(
+      env.tempDir,
+      'T002',
+      {
+        question: 'Start this plan?',
+        options: [
+          { label: 'Yes', description: 'Work starts now.' },
+          { label: 'No', description: 'The plan waits.' },
+        ],
+        recommended: 'Yes',
+      },
+      { CLEO_SESSION_ID: ASKER },
+    );
+    const plans = await readOpenPlans(env.tempDir);
+    expect(plans).toMatchObject({ count: 5, waitingOnOwner: 2 });
+    expect(plans?.lines).toHaveLength(3);
+    expect(plans?.lines.slice(0, 2).sort()).toEqual([
+      `Asked (T002, draft, waits for the owner, cleo ask show ${decisionId}): cleo docs fetch asked-plan`,
+      'Proposed (T001, proposed, waits for the owner): cleo docs fetch proposed-plan',
+    ]);
+    expect(plans?.lines[2]).not.toContain('waits for the owner');
+  });
+});

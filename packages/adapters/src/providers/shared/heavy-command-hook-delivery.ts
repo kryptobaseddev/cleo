@@ -52,8 +52,10 @@ import {
   heavyCommandHookObject,
   hookFileVisibleToGit,
   installQuestionObservers,
+  installSideFileHook,
   isHeavyHookObject,
   isSessionEndHookObject,
+  isSideFileHookObject,
   isStopDispatchHookObject,
   isSubagentStartHookObject,
   isUserHomeDir,
@@ -63,9 +65,11 @@ import {
   opencodeHeavyCommandPluginSource,
   planCodexGlobalHooks,
   planCodexProjectHookMigration,
+  SIDE_FILE_HOOK_ID,
   STOP_DISPATCH_HOOK_ID,
   STOP_DISPATCH_HOOK_TIMEOUT_SEC,
   sessionEndHookObject,
+  sideFileHookObject,
   stopDispatchHookObject,
   subagentStartHookObject,
   syncClaudeCodeHeavyCommandHook,
@@ -99,9 +103,13 @@ const CODEX_MIGRATION_REMEDY = `preview with: cleo doctor heavy-command-hook --d
 
 /** Kimi has no auto-loaded project hook config for heavy-command delivery. */
 const KIMI_REASON =
-  'Kimi reads hooks only from its global ~/.kimi/config.toml, and CLEO never writes user-global configs';
-const KIMI_REMEDY =
-  'add a [[hooks]] entry for PreToolUse that runs `cleo hook heavy-command --provider kimi` to ~/.kimi/config.toml yourself';
+  'Kimi reads hooks only from its global config.toml, and CLEO never writes user-global configs';
+const KIMI_REMEDY = [
+  'add these [[hooks]] entries (event, matcher, command) to it yourself:',
+  '(PreToolUse, "Bash", "cleo hook heavy-command --provider kimi"),',
+  `(PreToolUse, "Write|Edit|Bash", "${SIDE_FILE_HOOK_ID} --provider kimi"),`,
+  `(UserPromptSubmit, none, "${SIDE_FILE_HOOK_ID} --provider kimi")`,
+].join(' ');
 
 function homeOf(env: Env): string {
   return env.HOME || homedir();
@@ -114,7 +122,7 @@ function homeOf(env: Env): string {
  *
  * @param provider - the harness.
  * @param projectDir - the project root.
- * @param env - environment (for Kimi's home directory).
+ * @param env - environment (for Kimi's home directory, `KIMI_CODE_HOME` or `~/.kimi-code`).
  * @returns the absolute path.
  */
 export function heavyHookTarget(
@@ -130,7 +138,7 @@ export function heavyHookTarget(
     case 'opencode':
       return join(projectDir, OPENCODE_PLUGIN_FILE);
     case 'kimi':
-      return join(homeOf(env), '.kimi', 'config.toml');
+      return join(env.KIMI_CODE_HOME || join(homeOf(env), '.kimi-code'), 'config.toml');
   }
 }
 
@@ -192,7 +200,10 @@ export function detectHeavyHookProvider(
             ]
           : [
               [() => findOnPath('kimi', { env }) !== null, '`kimi` is on PATH'],
-              [() => existsSync(join(home, '.kimi')), '~/.kimi exists'],
+              [
+                () => existsSync(env.KIMI_CODE_HOME || join(home, '.kimi-code')),
+                '~/.kimi-code exists',
+              ],
             ];
   for (const [test, why] of signals) {
     if (typeof test === 'boolean' ? test : test()) return { detected: true, why };
@@ -452,8 +463,12 @@ async function syncProvider(
     if (provider === 'claude-code') {
       await syncStopDispatch(projectDir);
       // T15705: a failure here is reported; without the observers a waiting question goes unseen.
-      const added = await updateJsonConfigFile(projectClaudeSettingsPath(projectDir), (settings) =>
-        installQuestionObservers(hookMap(settings)),
+      const added = await updateJsonConfigFile(
+        projectClaudeSettingsPath(projectDir),
+        (settings) => {
+          const observed = installQuestionObservers(hookMap(settings));
+          return installSideFileHook(hookMap(settings)) || observed;
+        },
       );
       if (added && result === 'unchanged') return { provider, status: 'updated', target };
     }
@@ -566,7 +581,8 @@ function companionHooks(
   provider: 'claude-code' | 'codex',
 ): ReadonlyArray<readonly [string, Record<string, unknown>, (hook: unknown) => boolean]> {
   const stop = ['Stop', stopDispatchHookObject(provider), isStopDispatchHookObject] as const;
-  if (provider === 'codex') return [stop];
+  if (provider === 'codex')
+    return [stop, ['PreToolUse', sideFileHookObject('codex'), isSideFileHookObject]];
   const end = ['SessionEnd', sessionEndHookObject(), isSessionEndHookObject] as const;
   return [stop, end, ['SubagentStart', subagentStartHookObject(), isSubagentStartHookObject]];
 }
@@ -589,6 +605,8 @@ function staleCompanion(
   // The installer itself decides, on a copy.
   if (provider === 'claude-code' && installQuestionObservers(structuredClone(hooks)))
     return 'its owner-question hooks are missing or outdated';
+  if (provider === 'claude-code' && installSideFileHook(structuredClone(hooks)))
+    return 'its side-file hook is missing or outdated';
   return null;
 }
 
@@ -760,16 +778,23 @@ function inspectProvider(
   const base = { provider, detected, target };
   if (provider === 'kimi') {
     if (!detected || mode === 'off') return { ...base, state: 'not-detected', detail: why };
-    // CLEO never writes ~/.kimi/config.toml, but reading it tells whether the
-    // user added the entry by hand.
-    let manual = false;
+    // CLEO never writes Kimi's config.toml, but reading it tells whether the
+    // user added the entries by hand.
+    let config = '';
     try {
-      manual = readFileSync(target, 'utf-8').includes(HEAVY_COMMAND_HOOK_ID);
+      config = readFileSync(target, 'utf-8');
     } catch {
       // No config, or unreadable: not installed by hand.
     }
-    return manual
-      ? { ...base, state: 'installed', detail: `a manual entry in ${target} runs the hook` }
+    if (config.includes(HEAVY_COMMAND_HOOK_ID) && !config.includes(SIDE_FILE_HOOK_ID))
+      return {
+        ...base,
+        state: 'outdated',
+        detail: `the manual entries in ${target} have no side-file hook`,
+        remedy: KIMI_REMEDY,
+      };
+    return config.includes(HEAVY_COMMAND_HOOK_ID)
+      ? { ...base, state: 'installed', detail: `manual entries in ${target} run the hooks` }
       : { ...base, state: 'unsupported', detail: `${why}; ${KIMI_REASON}`, remedy: KIMI_REMEDY };
   }
   if (provider === 'codex')

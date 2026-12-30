@@ -27,9 +27,11 @@ import { delimiter, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runWithConnectionHandle } from '../../sessions/connection-session-handle.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { taskList } from '../../tasks/list.js';
 import { taskShow } from '../../tasks/show.js';
+import { listProjectGoals } from '../read.js';
 import {
   goalTickCommand,
   killDescendants,
@@ -129,6 +131,269 @@ function liveGoal(cleo = '', statements = ['s']): void {
   ]);
   run(process.execPath, [join(DIST, 'cli.js'), 'start', 'ship-a', '--session', 's1', '--json']);
 }
+
+describe('T16416 project goals without a session', () => {
+  it('distinguishes no goals, an absent runtime and an unreadable store', async () => {
+    const env = runtime('exports');
+    const read = () => listProjectGoals({ projectRoot: root, env });
+    expect(await read()).toMatchObject({
+      success: true,
+      data: { view: 'project', goals: [], total: 0, truncated: false },
+    });
+    const older = runtime('older');
+    expect(await listProjectGoals({ projectRoot: root, env: older })).toMatchObject({
+      success: true,
+      data: { total: 0, goals: [] },
+    });
+    liveGoal();
+    expect(await listProjectGoals({ projectRoot: root, env: older })).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_RUNTIME_MISSING' },
+    });
+    const runPath = join(root, '.opencode/goals/ship-a/run.json');
+    const run = JSON.parse(readFileSync(runPath, 'utf8'));
+    rmSync(runPath);
+    expect(await read()).toMatchObject({ success: true, data: { total: 0, goals: [] } });
+    expect(await listProjectGoals({ projectRoot: root, env, slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: {
+        total: 1,
+        goals: [{ slug: 'ship-a', title: 'Ship A', state: 'draft', progress: null }],
+      },
+    });
+    writeFileSync(runPath, JSON.stringify({ ...run, status: 'exec /private/check' }));
+    const invalid = await read();
+    expect(invalid.success).toBe(false);
+    expect(JSON.stringify(invalid)).not.toContain('/private/check');
+    writeFileSync(runPath, '{');
+    const result = await read();
+    expect(result.success).toBe(false);
+    expect(JSON.stringify(result)).toContain('ship-a');
+    expect(JSON.stringify(result)).not.toContain(root);
+  });
+
+  it('keeps punctuation, strips controls and marks a clipped title', async () => {
+    liveGoal();
+    const env = runtime('exports');
+    const dir = join(root, '.opencode/goals/ship-a');
+    const file = join(dir, 'goal.yaml');
+    const title = 'CI/CD & $5 | build; \\release\n' + '🚀'.repeat(90);
+    writeFileSync(file, readFileSync(file, 'utf8').replace('Ship A', JSON.stringify(title)));
+    rmSync(join(dir, 'run.json'));
+    const result = await listProjectGoals({ projectRoot: root, env, slug: 'ship-a' });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        goals: [
+          {
+            title: [...title.replace('\n', ' ')].slice(0, 79).join('') + '…',
+          },
+        ],
+      },
+    });
+  });
+
+  it('reads only the enrolled project and never exposes the host, session or evidence', async () => {
+    liveGoal('cleo: {tasks: [T1]}');
+    const env = {
+      ...runtime('exports'),
+      CLEO_SESSION_ID: 'secret-session',
+      CLEO_AGENT_ID: 'host-persona',
+    };
+    const read = (projectRoot: string, slug?: string) =>
+      listProjectGoals({ projectRoot, env, slug });
+    const result = await read(root);
+    if (!result.success) throw Error('expected a project listing');
+    expect(result.data).toStrictEqual({
+      version: 1,
+      view: 'project',
+      total: 1,
+      truncated: false,
+      goals: [
+        {
+          slug: 'ship-a',
+          title: 'Ship A',
+          state: 'running',
+          progress: { proven: 0, total: 1 },
+          harness: 'claude',
+          startedBy: null,
+          holder: null,
+          driven: 'unknown',
+          lastTurnAt: null,
+          quietSince: expect.any(Number),
+        },
+      ],
+    });
+    expect(JSON.stringify(result.data)).not.toMatch(
+      /secret-session|host-persona|runId|sessionID|criterion|done\.txt/,
+    );
+    expect(await read(aux, 'ship-a')).toMatchObject({
+      success: false,
+      error: { code: 'E_NOT_FOUND' },
+    });
+    expect(await read(root, '../ship-a')).toMatchObject({
+      success: false,
+      error: { code: 'E_NOT_FOUND' },
+    });
+    const linked = join(root, '.cleo/goals/linked-goal');
+    mkdirSync(linked, { recursive: true });
+    writeFileSync(join(aux, 'foreign.yaml'), 'title: Foreign');
+    symlinkSync(join(aux, 'foreign.yaml'), join(linked, 'goal.yaml'));
+    const expected = {
+      slug: 'linked-goal',
+      title: 'linked-goal',
+      state: 'linked',
+      progress: null,
+      harness: null,
+      startedBy: null,
+      holder: null,
+      driven: 'unknown',
+      lastTurnAt: null,
+      quietSince: null,
+    };
+    const both = await read(root);
+    if (!both.success) throw Error('expected the other goal to remain visible');
+    expect(both.data.goals).toStrictEqual([
+      expected,
+      expect.objectContaining({ slug: 'ship-a', state: 'running', title: 'Ship A' }),
+    ]);
+    expect(await read(root, 'linked-goal')).toMatchObject({ data: { goals: [expected] } });
+    expect(JSON.stringify(both)).not.toContain('Foreign');
+  });
+
+  it('distinguishes the starter from a proven driver and withholds an ambiguous holder', async () => {
+    liveGoal();
+    const installed = runtime('exports');
+    const file = join(root, '.opencode/goals/ship-a/run.json');
+    const run = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify({ ...run, provenance: { agent: 'starter' } }));
+    const bind = async (id: string, agentHandle: string, suffix: string) => {
+      const at = new Date().toISOString();
+      await env.accessor.upsertSingleSession({
+        id,
+        name: id,
+        agentHandle,
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: at,
+        lastActivity: at,
+      });
+      await bindTerminalToSession(id, root, [
+        {
+          key: 'env:CLAUDE_CODE_SESSION_ID=s1' + suffix,
+          kind: suffix ? 'agent' : 'provider',
+          source: 'CLAUDE_CODE_SESSION_ID',
+        },
+      ]);
+    };
+    const list = () => listProjectGoals({ projectRoot: root, env: installed });
+    await bind('ses_driver', 'driver', '');
+    expect(await list()).toMatchObject({
+      data: { goals: [{ startedBy: 'starter', holder: null, driven: 'unknown' }] },
+    });
+    await runGoalTick(STOP, {
+      projectRoot: root,
+      provider: PROVIDER,
+      timeoutMs: 20_000,
+      env: installed,
+    });
+    const active = await list();
+    expect(active).toMatchObject({
+      data: {
+        goals: [
+          {
+            startedBy: 'starter',
+            holder: 'driver',
+            driven: 'yes',
+            lastTurnAt: expect.any(Number),
+            quietSince: expect.any(Number),
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(active)).not.toMatch(/ses_driver|\bs1\b/);
+    await bind('ses_helper', 'helper', '|agent:helper');
+    expect(await list()).toMatchObject({
+      data: { goals: [{ startedBy: 'starter', holder: null, driven: 'yes' }] },
+    });
+  }, 30_000);
+
+  it('counts all live goals and finds a slug past the cap without borrowing progress', async () => {
+    liveGoal();
+    const env = runtime('exports');
+    const original = join(root, '.opencode/goals/ship-a');
+    const text = readFileSync(join(original, 'run.json'), 'utf8');
+    const yaml = readFileSync(join(original, 'goal.yaml'), 'utf8');
+    for (let i = 0; i < 28; i++) {
+      const slug = 'job-' + i;
+      const dir = join(root, '.cleo/goals', slug);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'goal.yaml'),
+        yaml.replaceAll('ship-a', slug).replaceAll('Ship A', slug),
+      );
+      const run = JSON.parse(text);
+      writeFileSync(
+        join(dir, 'run.json'),
+        JSON.stringify({
+          ...run,
+          slug,
+          runId: slug,
+          status: i === 0 ? 'complete' : 'running',
+          provenance: { agent: 'worker-' + i, actor: 'secret-session' },
+        }),
+      );
+    }
+    const result = await listProjectGoals({ projectRoot: root, env });
+    expect(result).toMatchObject({
+      success: true,
+      data: { view: 'project', total: 28, truncated: true },
+    });
+    if (!result.success) throw Error('expected a project listing');
+    expect(result.data.goals).toHaveLength(25);
+    expect(result.data.goals.filter((g) => g.progress !== null).length).toBeLessThanOrEqual(1);
+    expect(result.data.goals.some((g) => g.slug === 'job-0')).toBe(false);
+    expect(await listProjectGoals({ projectRoot: root, env, slug: 'job-0' })).toMatchObject({
+      success: true,
+      data: { total: 1, goals: [{ slug: 'job-0', state: 'complete', progress: null }] },
+    });
+    expect(result.data.goals.find((g) => g.slug === 'job-1')?.startedBy).toBe('worker-1');
+    expect(await listProjectGoals({ projectRoot: root, env, slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: { total: 1, truncated: false, goals: [{ slug: 'ship-a' }] },
+    });
+    writeFileSync(join(root, '.cleo/goals/job-1/run.json'), '{');
+    const damaged = await listProjectGoals({ projectRoot: root, env });
+    expect(damaged).toMatchObject({
+      success: true,
+      data: {
+        total: 28,
+        goals: expect.arrayContaining([
+          expect.objectContaining({ slug: 'job-1', state: 'unreadable' }),
+          expect.objectContaining({ slug: 'job-2', state: 'running' }),
+        ]),
+      },
+    });
+    expect(JSON.stringify(damaged)).not.toContain(root);
+  });
+
+  it('respects a configured store, deduplicates legacy goals and refuses invalid settings', async () => {
+    liveGoal();
+    const env = runtime('exports');
+    const config = join(root, '.cleo/goal-store.json');
+    cpSync(join(root, '.opencode/goals'), join(root, 'plan/goals'), { recursive: true });
+    writeFileSync(config, JSON.stringify({ goalsDir: 'plan/goals' }));
+    symlinkSync(aux, join(root, 'plan/goals/foreign'));
+    const read = () => listProjectGoals({ projectRoot: root, env });
+    expect(await read()).toMatchObject({
+      success: true,
+      data: { total: 1, goals: [{ slug: 'ship-a' }] },
+    });
+    writeFileSync(config, JSON.stringify({ goalsDir: '../outside' }));
+    expect((await read()).success).toBe(false);
+  });
+});
 
 describe('goal status in-process (T15534)', () => {
   it('recovers project proof and the next criterion in briefing and resume without a rollup subprocess', async () => {

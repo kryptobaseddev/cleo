@@ -60,7 +60,7 @@ import {
   PR_REQUIRED_WORKFLOWS_CONTEXT_KEY,
   PR_REQUIRED_WORKFLOWS_ENV_VAR,
 } from '@cleocode/contracts/release/evidence-atoms.js';
-import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync, forgetGhAnswers } from '@cleocode/paths';
 import {
   describeUnusableEvidenceGitRoot,
   discoveryEnv,
@@ -1855,6 +1855,8 @@ export async function resolvePrEvidenceAtom(
   // rather than checked here: an injected fetcher does not shell out to `gh`,
   // so it has no repository to discover and must keep bypassing the question
   // entirely (gh#1462's original split, and what 29 tests depend on).
+  // T16533: a caller that wants a fresh read gets one within a sweep too, once per PR.
+  if (opts.bypassCache) forgetGhAnswers(`"pr","view","${prNumber}"`);
   const fetched = await fetch(prNumber, executionRoot, projectRoot);
   if (!fetched.ok) {
     return {

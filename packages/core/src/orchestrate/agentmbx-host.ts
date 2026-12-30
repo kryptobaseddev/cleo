@@ -19,10 +19,11 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { NexusAgentMbxSetupResult } from '@cleocode/contracts';
+import { getCleoHome, getDefaultCleoHome } from '@cleocode/paths';
 import { type MbxRunner, mbxVersionAtLeast, resolveAgentMbxBin, runnerOf } from './agentmbx.js';
 
 /** npm range of agentmbx CLEO is tested against; `@cleocode/cleo` depends on agentmbx inside it. */
@@ -349,6 +350,13 @@ export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TEST
  * system dialog opens and no passphrase is asked (T16649).
  */
 export const AGENTMBX_SETUP_ARGS = ['setup', '--yes', '--no-owner', '--policy', 'ask'] as const;
+
+/**
+ * What CLEO runs before the first set-up: a new AgentMBX listens on this computer only and
+ * announces nothing in the local network. Mail between computers goes through Cleo Nexus; pairing in
+ * the local network is a step of its own. It leaves a configuration that is already there alone.
+ */
+export const AGENTMBX_INIT_ARGS = ['init', '--bind', '127.0.0.1'] as const;
 
 /** The `agentmbx setup` and `agentmbx doctor` steps that follow adoption. */
 const SETUP_STEPS: string[][] = [
@@ -742,7 +750,14 @@ export interface AgentMbxModuleIo {
   /** Directory of the agentmbx copy `@cleocode/cleo` depends on, or `null`. */
   bundledDir: () => string | null;
   /** The daemon as that copy's `version --json` reports it, or `null` when it gave no document. */
-  bundledDaemon: (pkgDir: string) => Promise<{ reachable: boolean; version: string | null } | null>;
+  bundledDaemon: (pkgDir: string) => Promise<{
+    reachable: boolean;
+    version: string | null;
+    /** Other agentmbx commands it found, also outside the PATH. */
+    others?: string[];
+    /** The message store of this computer, when there is one, also while it is locked. */
+    store?: string | null;
+  } | null>;
 }
 
 /** The copy {@link chooseAgentMbxModule} picked, or why none may load. */
@@ -776,9 +791,14 @@ const realModuleIo: AgentMbxModuleIo = {
           const doc = parseObject(String(stdout));
           if (doc?.['schema'] !== AGENTMBX_VERSION_SCHEMA) return resolve(null);
           const daemon = asRecord(doc['daemon']);
+          const host = parseAgentMbxVersion(String(stdout));
+          // `schema_version` is null for a locked store too, so the file itself decides.
+          const store = host?.storePath ?? null;
           resolve({
             reachable: daemon?.['reachable'] === true,
             version: strOrNull(daemon, 'version'),
+            others: host?.otherInstalls.map(({ path }) => path) ?? [],
+            store: store !== null && existsSync(store) ? store : null,
           });
         },
       );
@@ -919,6 +939,37 @@ function changedAgents(stdout: string): string[] {
   return [...new Set(found)].filter((name) => name !== undefined);
 }
 
+/** A path with its links resolved, or as it is when it does not exist. */
+function resolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Whether CLEO_HOME, or HOME itself, points away from the home of this account, as in a trial or a
+ * test. A set-up still changes the agents and services of the real one.
+ *
+ * @param homes - Each home in use beside the one it should be (tests).
+ * @returns True when one differs.
+ * @task T16649
+ */
+export function isHomeRedirected(
+  homes: () => readonly (readonly [used: string, own: string])[] = () => [
+    [getCleoHome(), getDefaultCleoHome()],
+    [homedir(), userInfo().homedir],
+  ],
+): boolean {
+  try {
+    return homes().some(([used, own]) => resolved(used) !== resolved(own));
+  } catch {
+    // A container account without an entry has no other home to protect.
+    return false;
+  }
+}
+
 /** The line of a failed set-up that says why. It reports most failures on stdout. */
 function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
   // The app on macOS is only a helper for an owner key: that it was not updated stops nothing.
@@ -937,8 +988,8 @@ function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
  * CLEO's own commands on PATH, so nothing else would ever start it. Its own `setup` writes the
  * launcher CLEO then finds, the background service and the tools of the agents here.
  *
- * An install of the person, a daemon that runs without its command, `CLEO_AGENTMBX_BIN` and
- * `CLEO_AGENTMBX_DISABLE=1` are left as they are.
+ * An install of the person, also one outside the PATH, a daemon or a message store without a
+ * command, `CLEO_AGENTMBX_BIN` and `CLEO_AGENTMBX_DISABLE=1` are left as they are.
  *
  * @param opts - The question, and test seams.
  * @returns What happened, or `null` when there was nothing to set up. Never throws.
@@ -986,12 +1037,31 @@ export async function setUpBundledAgentMbx(
         `agentmbx ${daemon.version ?? '(version unknown)'} already runs here, but its command is not on PATH; it was left as it is`,
         'put its command on PATH, then run cleo login nexus',
       );
+    const [other] = daemon.others ?? [];
+    if (other !== undefined)
+      return no(
+        'failed',
+        `agentmbx is installed at ${other}, but it is not on PATH; it was left as it is`,
+        `put ${dirname(other)} on PATH, then run cleo login nexus`,
+      );
+    const entry = join(dir, 'bin', 'agentmbx.js');
+    const byHand = [AGENTMBX_INIT_ARGS, AGENTMBX_SETUP_ARGS]
+      .map((args) => `"${process.execPath}" "${entry}" ${args.join(' ')}`)
+      .join(' && ');
+    if (daemon.store)
+      return no(
+        'failed',
+        `there is AgentMBX mail at ${daemon.store}, but no agentmbx command; it was left as it is`,
+        byHand,
+      );
     if (!(await opts.confirm())) return no('declined', 'AgentMBX was not set up', SETUP_AGAIN);
     opts.onStart?.();
-    const r = await stepRunner(
-      [process.execPath, join(dir, 'bin', 'agentmbx.js'), ...AGENTMBX_SETUP_ARGS],
-      AGENTMBX_ADOPT_STEP_TIMEOUT_MS,
-    );
+    const run = (args: readonly string[]) =>
+      stepRunner([process.execPath, entry, ...args], AGENTMBX_ADOPT_STEP_TIMEOUT_MS);
+    // Without it the set-up below would open the port to the local network.
+    const init = await run(AGENTMBX_INIT_ARGS);
+    if (init.exitCode !== 0) return no('failed', setupFailure(init), byHand);
+    const r = await run(AGENTMBX_SETUP_ARGS);
     const { bin } = io.locate();
     const restart = changedAgents(r.stdout);
     if (bin === null)
@@ -999,18 +1069,21 @@ export async function setUpBundledAgentMbx(
         ...no(
           'failed',
           r.exitCode === 0 ? 'agentmbx setup left no command CLEO can run' : setupFailure(r),
-          r.exitCode === 0 ? AGENTMBX_INSTALL_COMMAND : SETUP_AGAIN,
+          // The next sign-in would find the mail store and leave it alone.
+          r.exitCode === 0 ? AGENTMBX_INSTALL_COMMAND : byHand,
         ),
         restart,
       };
     const command = resolveAgentMbxBin(env);
     const undo = `"${command}" setup --uninstall --yes && "${command}" daemon uninstall`;
+    const app = /^app: installed (\S+\.app)/m.exec(r.stdout)?.[1];
+    const made = { restart, command, ...(app && { app: `~/Applications/${app}` }), undo };
     if (r.exitCode !== 0) {
       // The command is there now, so a second sign-in would take it for the person's own.
       const again = `"${command}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
-      return { ...no('failed', setupFailure(r), again, true), restart, command, undo };
+      return { ...no('failed', setupFailure(r), again, true), ...made };
     }
-    return { state: 'done', installed: true, version, reason: null, restart, command, undo };
+    return { state: 'done', installed: true, version, reason: null, ...made };
   } catch (err) {
     return no('failed', err instanceof Error ? err.message : String(err), SETUP_AGAIN);
   }

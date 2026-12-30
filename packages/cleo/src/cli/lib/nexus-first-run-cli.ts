@@ -204,19 +204,24 @@ export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunRe
 
 /**
  * Set up the bundled AgentMBX on a computer that has none (T16649). A terminal is asked once;
- * `--yes` and an unattended run (an agent) go on; CI, a redirected stderr and a read-only sign-in
- * install nothing.
+ * `--yes` and an unattended run (an agent) go on; CI, a redirected stderr, a read-only sign-in and
+ * an unattended run with a redirected CLEO home install nothing.
  */
 async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult | null> {
-  const { setUpBundledAgentMbx } = await import('@cleocode/core/orchestrate/agentmbx-host');
-  const consent = args['read-only'] === true ? 'never' : consentOf(args);
+  const { isHomeRedirected, setUpBundledAgentMbx } = await import(
+    '@cleocode/core/orchestrate/agentmbx-host'
+  );
+  const asked = args['read-only'] === true ? 'never' : consentOf(args);
+  // The set-up changes the agents and the services of the real home, wherever CLEO keeps its data.
+  const elsewhere = asked === 'unattended' && isHomeRedirected();
+  const consent = elsewhere ? 'never' : asked;
   const setup = await setUpBundledAgentMbx({
     confirm: async () => {
       if (consent !== 'prompt') return consent !== 'never';
       const io = new ReadlineWizardIO(process.stdin, process.stderr);
       try {
         return await io.confirm(
-          'Set up AgentMBX on this computer? It runs a small background service and adds mail tools to the agents found here; every changed file is backed up first.',
+          `Set up AgentMBX on this computer? It runs a small background service and adds mail tools to the agents found here; every changed file is backed up first.${process.platform === 'darwin' ? ' It also downloads AgentMBX.app to ~/Applications.' : ''}`,
           true,
         );
       } finally {
@@ -226,7 +231,14 @@ async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult
     onStart: () => process.stderr.write('Setting up AgentMBX (this can take a minute)...\n'),
   });
   return setup?.state === 'declined' && consent === 'never'
-    ? { ...setup, fix: 'cleo login nexus --yes' }
+    ? {
+        ...setup,
+        fix: 'cleo login nexus --yes',
+        ...(elsewhere && {
+          reason:
+            'AgentMBX was not set up: this run uses another CLEO home, and the set-up would change the agents of the real one',
+        }),
+      }
     : setup;
 }
 
@@ -347,7 +359,8 @@ export function agentMbxSetupNote(r: NexusAgentMbxLinkResult | null): string {
   const agents = setup.restart;
   const parts = [
     `its command at ${terminalSafe(setup.command)}`,
-    ...(setup.state === 'done' ? ['a background service'] : []),
+    ...(setup.state === 'done' ? ['a background service for this computer only'] : []),
+    ...(setup.app ? [`the app ${terminalSafe(setup.app)}`] : []),
     ...(agents.length > 0 ? [`mail tools in ${agents.join(', ')}`] : []),
   ];
   const installed = `AgentMBX ${terminalSafe(setup.version ?? '')} was installed: ${parts.join(', ')}. To undo it: ${terminalSafe(setup.undo ?? '')}`;
