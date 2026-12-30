@@ -530,12 +530,15 @@ describe('publishDocs', () => {
     try {
       await mkdir(join(root, '.cleo'));
       await writeFile(join(root, '.cleo', 'cleo.db'), '');
+      // vitest.setup pins CLEO_DIR to the sandbox project, which wins over projectRoot.
+      vi.stubEnv('CLEO_DIR', join(root, '.cleo'));
       attachmentStoreMocks.listAllInProject.mockRejectedValueOnce(new Error('store is locked'));
       await expect(
         publishDocs({ ownerId: 'T123', toPath: 'docs/out.md', projectRoot: root }),
       ).rejects.toThrow('store is locked');
       expect(existsSync(join(root, 'docs'))).toBe(false);
     } finally {
+      vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true });
     }
   });
