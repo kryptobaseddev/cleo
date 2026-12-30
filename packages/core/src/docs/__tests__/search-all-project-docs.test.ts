@@ -137,6 +137,39 @@ describe('T9647 — searchAllProjectDocs', () => {
     expect(read[0]).toBeLessThan(10);
   });
 
+  it('ranks the current plan of the work first when it is asked for in everyday words (T16683)', async () => {
+    const store = createAttachmentStore();
+    const query = 'recover goals after a crash';
+    // The words as asked stand in other docs, and more of them than the limit.
+    for (const n of [1, 2, 3])
+      await publishDoc(store, `# Audit ${n}\n\nCan an agent ${query}?\n`, `audit-${n}`, 'research');
+    await publishDoc(store, '# Goal wording\n\nNothing about it.\n', 'goal-wording', 'plan');
+    await publishDoc(
+      store,
+      '# Plan and goal recovery across providers\n\nWhat to do when a machine crashed.\n',
+      'plan-goal-recovery',
+      'plan',
+    );
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+    for (const asked of [
+      query,
+      'how do we recover a goal when it crashes',
+      'goal recovery crash',
+    ]) {
+      const { hits } = await searchAllProjectDocs(asked, { projectRoot: tmpRoot, limit: 2 });
+      expect(hits[0]?.slug, asked).toBe('plan-goal-recovery');
+      expect(hits.map(({ slug }) => slug)).not.toContain('goal-wording');
+    }
+    // An exact name still wins, and a plan about other work never does.
+    const named = await searchAllProjectDocs('audit-2', { projectRoot: tmpRoot, limit: 2 });
+    expect(named.hits[0]?.slug).toBe('audit-2');
+    const other = await searchAllProjectDocs('recover mail after a crash', {
+      projectRoot: tmpRoot,
+      limit: 2,
+    });
+    expect(other.hits.map(({ slug }) => slug)).not.toContain('plan-goal-recovery');
+  });
+
   it('filters before ranking words, phrases and exact slugs, including multi-owner docs', async () => {
     const store = createAttachmentStore();
     const body = 'Cinnamon  orchard\n' + 'ripe pears '.repeat(100);
