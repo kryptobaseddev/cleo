@@ -107,7 +107,8 @@ afterEach(async () => {
   await env.cleanup();
 });
 
-const turn = (): number => JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).turn;
+const readRun = () => JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8'));
+const turn = (): number => readRun().turn;
 
 async function deliverStop(provider: StopDispatchProvider, session: string) {
   const stopEnv = { ...process.env, CLEO_AGENT_ROLE: 'worker', CLEO_ASK_ENFORCE: 'off' };
@@ -215,11 +216,12 @@ it('T16658: only the new holder advances a goal recovered across harnesses', asy
   expect(turn()).toBe(2);
 }, 45_000);
 
-it('T16658: only one of two concurrent replacements can advance the run', async () => {
+it('T16658: only one of three concurrent replacements can advance the run', async () => {
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
   const started = await startGoal('ship-a', root);
   if (!started.success) throw new Error(started.error.message);
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+  const before = readRun();
 
   // resumeGoal invokes the runtime synchronously. Separate CLIs can actually contend.
   const attempt = async (id: string) => {
@@ -242,18 +244,31 @@ it('T16658: only one of two concurrent replacements can advance the run', async 
     const [code] = await once(child, 'close');
     return { id, code, answer: JSON.parse(stdout) };
   };
-  const [a, b] = await Promise.all([attempt('first'), attempt('second')]);
-  const [winner, loser] = a.code === 0 ? [a, b] : [b, a];
+  const replies = await Promise.all(['first', 'second', 'third'].map(attempt));
+  // Two callers can both report success even when only one holder survives on disk.
+  const winners = replies.filter(({ answer }) => answer.success);
+  expect(winners.map(({ id }) => id)).toHaveLength(1);
+  const [winner] = winners;
+  if (!winner) throw new Error('No successful takeover');
   expect(winner.code).toBe(0);
-  expect(winner.answer).toMatchObject({
-    success: true,
-    data: { handover: { runId: started.data.runId, to: { sessionID: winner.id } } },
+  expect(winner.answer.data.handover).toMatchObject({
+    runId: started.data.runId,
+    to: { sessionID: winner.id },
   });
-  expect(loser.code).toBeGreaterThan(0);
-  expect(loser.answer.error.code).toMatch(/^E_TAKEOVER_(HOLDER_CHANGED|STALE)$/);
-  vi.stubEnv('CODEX_THREAD_ID', loser.id);
-  expect(await deliverStop('codex', loser.id)).toEqual({ stdout: '' });
-  expect(turn()).toBe(0);
+  const saved = {
+    runId: started.data.runId,
+    revision: before.revision + 1,
+    bound: { sessionID: winner.id },
+    turn: before.turn,
+  };
+  expect(readRun()).toMatchObject(saved);
+  for (const loser of replies.filter(({ answer }) => !answer.success)) {
+    expect(loser.code).toBeGreaterThan(0);
+    expect(loser.answer.error.code).toMatch(/^E_TAKEOVER_(HOLDER_CHANGED|STALE)$/);
+    vi.stubEnv('CODEX_THREAD_ID', loser.id);
+    expect(await deliverStop('codex', loser.id)).toEqual({ stdout: '' });
+    expect(readRun()).toMatchObject(saved);
+  }
   vi.stubEnv('CODEX_THREAD_ID', winner.id);
   const resumed = await deliverStop('codex', winner.id);
   expect(JSON.parse(resumed.stdout)).toMatchObject({ decision: 'block' });
