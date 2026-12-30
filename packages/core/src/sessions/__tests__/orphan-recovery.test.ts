@@ -30,6 +30,7 @@ import { eq, getTableName, sql } from 'drizzle-orm';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createGoal } from '../../goal/store.js';
 import { createAgentMbxClient } from '../../orchestrate/agentmbx.js';
+import { drainWarnings } from '../../output.js';
 import {
   readAgentLeasesForCleanup,
   setAgentLeaseProcess,
@@ -58,6 +59,7 @@ import { runMergeTrain } from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { resolveReviewer } from '../../tasks/review-verdict.js';
 import {
+  hostBackgroundJobProbe,
   isNonDurableJob,
   listGoneBackgroundJobs,
   registerBackgroundJob,
@@ -661,6 +663,180 @@ describe('crash-safe sessions (T14996)', () => {
       .all();
     expect(adoptedRow?.sessionId).toBe(explicitId);
     expect(adoptedRow?.details).toContain(implicitId);
+  });
+
+  describe('a start after the computer restarted (T16742)', () => {
+    const AGENT = 'shop-lead';
+    const HOUR = 60 * MINUTE;
+    const id = (end: string) => `ses_20261216100000_${end}`;
+    const agentKey = (conversation: string): TerminalKey => ({
+      key: `env:CLAUDE_CODE_SESSION_ID=${conversation}|agent:${AGENT}`,
+      source: 'CLAUDE_CODE_SESSION_ID',
+      kind: 'agent',
+    });
+    const save = (sessionId: string, seen: number, more: Partial<Session> = {}) =>
+      env.accessor.upsertSingleSession({
+        ...session(sessionId, seen),
+        agentHandle: AGENT,
+        agentIdentifier: AGENT,
+        ...more,
+      });
+    const start = () =>
+      sessionStart(env.tempDir, { scope: 'global', name: AGENT, agentHandle: AGENT });
+    const status = async (sessionId: string) => (await getSession(sessionId, env.tempDir))?.status;
+    const said = () =>
+      (drainWarnings() ?? []).find(({ code }) => code === 'W_EARLIER_SESSIONS')?.message ?? '';
+
+    beforeEach(() => {
+      vi.stubEnv('TERM_SESSION_ID', 'w0t0p0:t16742');
+      vi.spyOn(hostBackgroundJobProbe, 'bootAtMs').mockReturnValue(now - MINUTE);
+      drainWarnings();
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('starts beside three old sessions of the name, ends only the one whose process is gone, and can work', async () => {
+      const [gone, unchecked, unbound, live] = [id('gone'), id('open'), id('none'), id('live')];
+      const claim = (taskId: string, sessionId: string) =>
+        env.accessor.claimTask(taskId, { sessionId, agentId: AGENT, mode: 'acquire' });
+      await save(gone, now - 3 * MINUTE);
+      const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'one', 900001, '/w/T1');
+      await bindTerminalToSession(gone, env.tempDir, keys);
+      await claim('T001', gone);
+      await save(unchecked, now - 2 * HOUR);
+      await bindTerminalToSession(unchecked, env.tempDir, [agentKey('two')]);
+      await claim('T002', unchecked);
+      await save(unbound, now - 40 * HOUR);
+      const own = readProcessEntry(process.pid);
+      assert(own);
+      await save(live, now - 2 * HOUR, { agentHandle: 'helper', agentIdentifier: 'helper' });
+      await bindTerminalToSession(live, env.tempDir, [
+        { key: `harness:claude:${own.pid}@${own.startedAt}`, source: 'process', kind: 'harness' },
+      ]);
+
+      const started = await start();
+      expect(started.error?.message).toBeUndefined();
+      const mine = started.data?.id ?? '';
+      expect(await Promise.all([gone, unchecked, unbound, live].map(status))).toEqual([
+        'ended',
+        'active',
+        'active',
+        'active',
+      ]);
+      const message = said();
+      for (const text of [
+        `cleo claim adopt ${gone}`,
+        `cleo session resume ${unchecked}`,
+        `cleo session resume ${unbound}`,
+      ])
+        expect(message).toContain(text);
+      expect(message).not.toContain(live);
+
+      // The new session works under the name. A lease of an old one stays with it.
+      vi.stubEnv('CLEO_SESSION_ID', mine);
+      expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toBeUndefined();
+      expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(false);
+      expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(unchecked);
+      const claimant = { sessionId: mine, agentId: AGENT };
+      expect((await adoptOrphanClaims(env.tempDir, gone, claimant)).adopted).toEqual(['T001']);
+
+      // The first sign of life of an old one brings the usual check back.
+      await save(unchecked, now - 2 * HOUR, { lastActivity: new Date().toISOString() });
+      expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toContain(
+        unchecked,
+      );
+    });
+
+    it('ends no session for a process that is no known harness, such as the sshd of one call', async () => {
+      const old = id('remo');
+      const remote = 'env:CLAUDE_CODE_SESSION_ID=laptop';
+      for (const key of [
+        `harness:sshd:900001@Thu Jan 1 00:00:00 1970#agent=${AGENT}`,
+        `harness:cron:900001@Thu Jan 1 00:00:00 1970|${remote}`,
+        'proc:900001@Thu Jan 1 00:00:00 1970',
+      ]) {
+        await save(old, now - 2 * HOUR);
+        const kind = key.startsWith('proc:') ? 'process' : 'harness';
+        await bindTerminalToSession(old, env.tempDir, [{ key, source: 'process', kind }]);
+        const started = await start();
+        expect(started.error?.message, key).toBeUndefined();
+        expect(await status(old), key).toBe('active');
+        expect(said()).toContain(`cleo session resume ${old}`);
+        const ended = await sessionEnd(env.tempDir, undefined, {
+          sessionId: started.data?.id ?? '',
+        });
+        expect(ended.error?.message).toBeUndefined();
+        const left = getNativeTasksDb(env.tempDir)
+          ?.prepare("SELECT count(*) AS n FROM tasks_schema_meta WHERE key LIKE 'silent_holders:%'")
+          .get();
+        expect(left).toEqual({ n: 0 });
+      }
+    });
+
+    it('is refused beside a session that may still run', async () => {
+      const old = id('keep');
+      const refused = async () => {
+        expect((await start()).error).toMatchObject({ code: 'E_SESSION_CONFLICT' });
+        expect(await status(old)).toBe('active');
+      };
+      // It showed a sign of life since the start of the computer.
+      await save(old, now);
+      await refused();
+      // Nobody knows when the computer started.
+      await save(old, now - 2 * HOUR);
+      vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(null);
+      await refused();
+      vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(now - MINUTE);
+      // Its process exists, but it is another user's or cannot be probed.
+      const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'one', 900001, '/w/T1');
+      await bindTerminalToSession(old, env.tempDir, keys);
+      const kill = process.kill.bind(process);
+      for (const code of ['EPERM', 'EINVAL']) {
+        const probe = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+          if (pid === 900001) throw Object.assign(new Error(code), { code });
+          return kill(pid, signal);
+        });
+        await refused();
+        probe.mockRestore();
+      }
+    });
+
+    it('lets only one of two starts at the same moment pass', async () => {
+      const old = id('old1');
+      await save(old, now - 2 * HOUR);
+      const both = await Promise.all([start(), start()]);
+      expect(both.filter(({ success }) => success)).toHaveLength(1);
+      const winner = both.find(({ success }) => success)?.data?.id;
+      const loser = both.find(({ success }) => !success)?.error;
+      expect(loser).toMatchObject({ code: 'E_SESSION_CONFLICT' });
+      expect(loser?.message).toContain(winner);
+      expect(await status(old)).toBe('active');
+    });
+
+    it("is nobody's child after the same conversation was opened again beside an old child session", async () => {
+      const old = id('chld');
+      vi.stubEnv('TERM_SESSION_ID', undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'back');
+      vi.stubEnv('CLEO_AGENT_ID', AGENT);
+      await save(old, now - 2 * HOUR, { parentSessionId: id('prnt') });
+      await bindTerminalToSession(old, env.tempDir, [agentKey('back')]);
+      const started = await start();
+      expect(started.error?.message).toBeUndefined();
+      expect(started.data?.parentSessionId ?? null).toBeNull();
+      expect(await status(old)).toBe('active');
+      expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toBeUndefined();
+      expect((await env.accessor.loadSingleTask('T003'))?.claim?.sessionId).toBe(started.data?.id);
+    });
+
+    it('names a few old sessions and the number of the rest', async () => {
+      for (let i = 0; i < 9; i++) await save(id(`old${i}`), now - (i + 2) * HOUR);
+      expect((await start()).success).toBe(true);
+      const message = said();
+      expect(message.match(/cleo session resume/g)).toHaveLength(3);
+      expect(message).toContain('and 6 more');
+      expect(message).toContain(id('old0'));
+    });
   });
 
   it('AC4: an explicit session is never replaced by a second explicit start', async () => {
