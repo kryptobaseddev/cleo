@@ -8,7 +8,7 @@
  * @task T16503
  */
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { GoalDriver, GoalHarnessHook, GoalHookState } from '@cleocode/contracts';
@@ -99,9 +99,12 @@ function codexTrusts(file: string, group: number, handler: number): boolean | nu
   const paths = new Set([file, realpathSync(file)]);
   return [...paths].some((path) => {
     const key = `${path}:stop:${group}:${handler}`;
-    return [JSON.stringify(key), `'${key}'`].some((quoted) =>
-      config.includes(`[hooks.state.${quoted}]`),
-    );
+    return [JSON.stringify(key), `'${key}'`].some((quoted) => {
+      // As the goal runtime reads it, so that both say the same (T16686).
+      const [, after] = config.split(`[hooks.state.${quoted}]`);
+      const record = after?.split(/^\s*\[/m)[0] ?? '';
+      return /^\s*trusted_hash\s*=/m.test(record) && !/^\s*enabled\s*=\s*false/m.test(record);
+    });
   });
 }
 
@@ -142,6 +145,16 @@ export function inspectStopHook(
 }
 
 /**
+ * Whether Codex can be seen to have a trust record for CLEO's entry: its config is there, and
+ * {@link inspectStopHook} finds the record. Without a config nobody can tell.
+ *
+ * @param file - The hook file of Codex.
+ * @returns `true` only with a record. It does not prove trust.
+ */
+export const hasTrustRecord = (file: string): boolean =>
+  existsSync(join(dirname(file), 'config.toml')) && inspectStopHook(file, 'codex') === 'installed';
+
+/**
  * Why a Codex hook file may lose CLEO's entry again, or `null` when it will not.
  *
  * A host that gives Codex a home of its own rebuilds that home's `hooks.json`
@@ -160,6 +173,46 @@ export function codexCopyWarning(file: string, env: Env = process.env): string |
 /** What a person does so that Codex runs the hook. */
 export const CODEX_TRUST_STEP =
   'Codex skips a new or changed hook until a person trusts it: open /hooks in Codex and trust the "cleo hook stop" entry.';
+
+/**
+ * Why nothing proves yet that a goal goes on by itself, and what to do (T16686). Trust, the first
+ * Stop and a goal that is held are three things: this speaks only of the first Stop, and of trust
+ * as far as its record says. It names no file, so it can be shown to a caller over a host.
+ *
+ * @param run - The run as the runtime reports it.
+ * @param hook - What its hook file says, from {@link goalDriver}.
+ * @param recorded - Whether Codex is seen to have a trust record, from {@link hasTrustRecord}.
+ * @returns The sentences, or `undefined` when a Stop has come or none is expected.
+ */
+export function unprovenContinuation(
+  run: Pick<GoalRuntimeStatus, 'goal' | 'status' | 'bound' | 'stopHook'>,
+  hook: GoalHookState,
+  recorded: boolean,
+): string | undefined {
+  if (!isGoalMoving(run.status)) return undefined;
+  const { goal, bound } = run;
+  // Only a runtime that reports the hook would also report a binding.
+  if (!bound)
+    return run.stopHook
+      ? `Goal ${goal} is not bound to a session yet: the end of the next turn in its session binds it. To take it over in this one, run: cleo goal resume ${goal}`
+      : undefined;
+  if (bound.stops !== 0 || bound.seen === true) return undefined;
+  const { harness } = bound;
+  const codex = harness === 'codex';
+  const install = `In the goal session, run: cleo goal install --harness ${harness}`;
+  const next = {
+    'not-configured': `Its hook file has no CLEO Stop hook. ${install}`,
+    untrusted: `Codex has no trust record for the hook. ${CODEX_TRUST_STEP}`,
+    installed: codex
+      ? 'The hook is there and, as seen from here, Codex has a trust record for it, so this is normal until the first turn ends. Only if a turn has ended since, look at "cleo hook stop" under /hooks in Codex: the record may be for an older entry, or the thread older than the hook.'
+      : 'This is normal until the first turn ends.',
+    unknown: codex
+      ? `CLEO cannot see from here whether Codex trusts the hook. If a turn has ended since: ${CODEX_TRUST_STEP}`
+      : 'This is normal until the first turn ends.',
+    delivered: 'This is normal until the first turn ends.',
+  }[codex && hook === 'installed' && !recorded ? 'unknown' : hook];
+  return `Continuation of goal ${goal} is unproven: no Stop from ${harness} has arrived yet. ${next}`;
+}
 
 /** The harnesses whose turns reach a goal through a Stop hook file, by the name a person knows. */
 const HARNESS_NAMES = {
@@ -272,6 +325,14 @@ export function goalHarnessHook(
   };
 }
 
+/** What to look at in a session that works while its hook brings nothing. It is not to be resumed. */
+const hookNotRunning = (harness: string): string =>
+  `If a turn has ended since, its Stop hook does not run. In that session: ${
+    harness === 'codex'
+      ? 'look at "cleo hook stop" under /hooks; the record of trust may be for an older entry, or the thread older than the hook'
+      : 'check that the hook is loaded; the session may be older than the hook'
+  }. Then cleo goal status shows whether a Stop arrives.`;
+
 /** The command that opens the harness session a run is bound to. */
 function reopen(harness: string, sessionId: string | null): string {
   if (sessionId !== null && /^[\w.-]+$/.test(sessionId)) {
@@ -288,6 +349,7 @@ function reopen(harness: string, sessionId: string | null): string {
  * @param recorded - Its recorded turns.
  * @param hookFile - The hook file the start recorded, or `null` when none was.
  * @param now - Epoch milliseconds.
+ * @param activeAt - When its session last did anything in CLEO, when that is known.
  * @returns The state, one plain line, and the next step when there is one.
  */
 export function goalDriver(
@@ -295,6 +357,7 @@ export function goalDriver(
   recorded: GoalTurns,
   hookFile: string | null,
   now: number = Date.now(),
+  activeAt: number | null = null,
 ): GoalDriver {
   const seen = run.bound ? run.bound.seen === true : recorded.lastTurnAt !== null;
   const turns = knownGoalTurns(recorded, seen);
@@ -305,6 +368,8 @@ export function goalDriver(
   const inFile = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
   const unproven = harness === 'claude' && inFile === 'not-configured' && turnsUnknown(turns);
   const found = unproven ? 'unknown' : inFile;
+  // At work, yet no turn end arrives: resuming it would start a second one (T16686).
+  const atWork = stalled && activeAt !== null && now - activeAt <= GOAL_QUIET_MS;
   const recent = seen && lastTurnAt !== null && now - lastTurnAt <= GOAL_QUIET_MS;
   // Claude Code reads hooks from more places than CLEO does, so a Stop beats a missing file.
   const delivered =
@@ -333,12 +398,18 @@ export function goalDriver(
   else if (driven === 'yes') line = `A host is driving goal ${run.goal}.`;
   else if (hook === 'untrusted')
     line = `Goal ${run.goal} cannot continue: Codex has no trust record for the CLEO Stop hook in ${hookFile}.`;
+  else if (atWork)
+    line = `The session of goal ${run.goal} is at work, last seen ${iso(activeAt)}, but no end of a turn reaches the goal: it is still in one long turn, or its Stop hook does not run.`;
   else if (stalled) line = `Goal ${run.goal} is quiet: its host is gone or still in one long turn.`;
   else line = `No host is proven to drive goal ${run.goal} now.`;
 
   const fix =
     (hookFile !== null && hookFix(harness, hook, hookFile)) ||
-    (stalled && !broken ? reopen(harness, turns.sessionId) : undefined);
+    (stalled && !broken
+      ? atWork
+        ? hookNotRunning(harness)
+        : reopen(harness, turns.sessionId)
+      : undefined);
 
   return {
     driven,

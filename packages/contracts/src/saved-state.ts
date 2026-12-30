@@ -118,6 +118,26 @@ export interface SavedState {
   current: boolean;
 }
 
+/** A copy of a file the side-file hook stopped or stored. It stays on this computer (T16690). */
+export interface SavedCopy {
+  /** Id of the copy. */
+  id: string;
+  /** File the text was meant for. */
+  path: string;
+  /** What the file's name says it is. */
+  kind: string;
+  /** Who wrote it. */
+  agent: string;
+  /** Session it was written in. */
+  sessionId: string | null;
+  /** 1 for the first text of this file, then one more for each change. */
+  revision: number;
+  /** When it was kept. */
+  createdAt: string;
+  /** Command that prints it whole. */
+  read: string;
+}
+
 /** One saved state on one line. */
 export interface SavedStateLine {
   /** Who saved it. */
@@ -140,6 +160,8 @@ export interface ResumeSavedStates {
   others?: SavedStateLine[];
   /** How many are not shown, and the command that lists them. */
   more?: { count: number; read: string };
+  /** Copies of files the side-file hook kept on this computer: how many, and those of the caller. */
+  copies?: { count: number; files?: SavedCopy[]; read: string };
 }
 
 /** The answer to a save. It is given only once the state is on disk. */

@@ -25,7 +25,7 @@ import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { foldDocName } from '../docs/older-revisions.js';
-import { type OpenPlanRow, openPlanRows } from '../docs/open-plans.js';
+import { type OpenPlanRow, openPlanRows, planSha } from '../docs/open-plans.js';
 import type { OpenGoal } from '../goal/current.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -270,8 +270,9 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
   const ref = row.slug ?? row.metadata.id;
   const accessor = await getTaskAccessor(root);
   const task = /^T\d+$/.test(row.ownerId) ? await accessor.loadSingleTask(row.ownerId) : null;
+  const sha256 = await planSha(root, row);
   const body = await createAttachmentStore()
-    .get(row.metadata.sha256, root)
+    .get(sha256, root)
     .catch(() => null);
   const { markdownTitle } = await import('../docs/duplicate-check.js');
   const title =
@@ -279,8 +280,7 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
   const log = readPlanLog(task?.notes ?? [], ref);
   const found = task && readGoal(shared, task.id, ref);
   const steps = task ? await readSteps(shared, ref, task, log, found?.run?.criteria ?? []) : [];
-  const approval =
-    task && row.slug ? await readApproval(root, task.id, row.slug, row.metadata.sha256) : null;
+  const approval = task && row.slug ? await readApproval(root, task.id, row.slug, sha256) : null;
   const waits = ownerWait(row.waits, approval, row.about?.id);
   const question = row.about?.id ?? approval?.id;
   const change = found?.run
@@ -401,7 +401,7 @@ async function findPlans(
     const row = slug && !revisionOf ? await named(slug) : undefined;
     if (!row || rows.includes(row)) continue;
     // The search also returns texts that only look alike. Half of the words must be in the plan.
-    const body = (await store.get(row.metadata.sha256, root))?.bytes.toString('utf8') ?? '';
+    const body = (await store.get(await planSha(root, row), root))?.bytes.toString('utf8') ?? '';
     const text = foldDocName(`${row.slug} ${row.summary ?? ''} ${body}`);
     if (telling.filter((word) => text.includes(word)).length * 2 >= Math.max(1, telling.length))
       rows.push(row);

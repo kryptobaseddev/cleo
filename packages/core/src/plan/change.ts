@@ -51,31 +51,36 @@ export async function planChangeOf(
     if (parent) owners.add(parent);
   }
   for (const ownerId of owners) {
-    for (const { slug, metadata } of await store.listAllInProject(projectRoot, {
+    for (const row of await store.listAllInProject(projectRoot, {
       type: 'plan',
       ownerId,
     })) {
+      const { slug } = row;
       if (!slug || seen.has(slug)) continue;
       seen.add(slug);
       const link = links.find(({ ref }) => ref === slug);
       if (links.length > 0 && !link) continue;
       const uid = await resolveConduitDocUid(projectRoot, slug);
       const versions = uid === null ? [] : await listConduitAttachmentVersions(projectRoot, uid);
+      versions.sort(
+        (a, b) => a.createdAt.localeCompare(b.createdAt) || a.versionNumber - b.versionNumber,
+      );
       // A doc older than its history gets its first version at the first edit; its bytes are older.
       const dated = await Promise.all(
-        versions.map(async (version) => {
+        versions.map(async (version, index) => {
           const bytes = await store.get(version.contentHash, projectRoot).catch(() => null);
-          const born = bytes?.metadata.createdAt ?? version.createdAt;
-          const at = born < version.createdAt ? born : version.createdAt;
+          const born = index === 0 ? bytes?.metadata.createdAt : undefined;
+          const at = born && born < version.createdAt ? born : version.createdAt;
           return { version, bytes, at: Date.parse(at) };
         }),
       );
-      dated.sort((a, b) => a.at - b.at || a.version.versionNumber - b.version.versionNumber);
+      const { planSha } = await import('../docs/open-plans.js');
+      const sha256 = await planSha(projectRoot, row);
       const from =
         dated.findLast(({ version }) => version.contentHash === link?.version) ??
         dated.findLast(({ at }) => at <= run.startedAt);
-      const to = dated.findLast(({ version }) => version.contentHash === metadata.sha256);
-      if (!from || !to || from.version.contentHash === metadata.sha256) continue;
+      const to = dated.findLast(({ version }) => version.contentHash === sha256);
+      if (!from || !to || from.version.contentHash === sha256) continue;
       if (!from.bytes || !to.bytes)
         // @sync-invariant none:input-shape a read that cannot compare; nothing is written
         throw new Error(`a version of plan ${slug} has no text here`);

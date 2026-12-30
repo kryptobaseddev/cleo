@@ -194,7 +194,8 @@ describe('draftGoal (T13793)', () => {
       'biome check',
       'tsc -b',
     ]);
-    expect(contract.protect).toContain('.cleo/**');
+    // CLEO writes in .cleo itself: protected, such a goal could never finish (T16662).
+    expect(contract.protect).toEqual([]);
     expect(contract.budget).toEqual({ turns: 20, wallMs: 3_600_000 });
 
     const yaml = parse(readFileSync(path, 'utf8'));

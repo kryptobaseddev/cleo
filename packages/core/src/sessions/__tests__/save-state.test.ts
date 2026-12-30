@@ -400,10 +400,13 @@ describe('savedStatesForResume', () => {
         text: 'merge #12\nthen release',
         read: own.read,
       },
-      others: [
-        expect.objectContaining({ source: 'file:/x/RESUME.md', text: 'from a file' }),
-        expect.objectContaining({ agent: 'helper', text: 'waits for CI…' }),
-      ],
+      others: [expect.objectContaining({ agent: 'helper', text: 'waits for CI…' })],
+      // Rows an earlier version kept of files. A harness's own file is counted, not shown.
+      copies: {
+        count: 2,
+        files: [expect.objectContaining({ path: '/x/RESUME.md', agent: 'lead' })],
+        read: 'cleo save --list',
+      },
     });
   });
 

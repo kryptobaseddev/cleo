@@ -527,6 +527,20 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(theGoal().goal).toBe(`${first.goal}-2`);
   }, 120_000);
 
+  it('takes the words along that Codex kept in a file (T16689)', () => {
+    const folder = join(dir, 'home', '.codex', 'attachments');
+    const file = join(folder, '0a1b2c3d-0000-4000-8000-000000000001', 'pasted-text-1.txt');
+    const text = `pasted text file: ${file}. Read this file before continuing.`;
+    setInCodex(text);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'Paint the made-up house blue.');
+    const session = { CLAUDE_CODE_SESSION_ID: NEXT };
+    const taken = cleo(main, session, 'goal', 'resume', 'codex:01a2c39a');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(taken.data.handover.ownerText).toContain(text);
+    expect(taken.data.handover.ownerText).toContain('Paint the made-up house blue.');
+  }, 120_000);
+
   it('takes two goals of one session over, each into a session of its own', () => {
     setInClaude(3);
     setInClaude(2, HOLDER, 'Paint the garden door green');
@@ -581,6 +595,21 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(held.status).toBe('running');
     const folders = readdirSync(join(main, '.cleo', 'goals'));
     expect(folders.filter((name) => name.startsWith('claude-'))).toEqual([goal]);
+  }, 120_000);
+
+  it('can be judged in a project whose .cleo files are not in git', () => {
+    setInClaude(3);
+    expect(cleo(main, NEXT, 'goal', 'resume', 'claude:aaaaaaaa').success).toBe(true);
+    const untracked = git('status', '--porcelain', '--untracked-files=all', '.cleo').toString();
+    expect(untracked).toContain('?? .cleo/.gitignore');
+    const claim = ['claim', '--summary', 'done', '--evidence', 'C1=shop.txt'];
+    expect(run(main, NEXT, 'cleo-goal', claim).stdout).toContain('"ok":true');
+    const turnEnd = { session_id: NEXT, transcript_path: '', cwd: main, stop_hook_active: false };
+    const hook = ['hook', 'stop', '--provider', 'claude-code'];
+    const { stdout } = run(main, NEXT, 'cleo', hook, JSON.stringify(turnEnd));
+    // No verifier runs here, so C1 stays open; the files of CLEO are no reason for that.
+    expect(stdout).toContain('HOST VERDICT');
+    expect(stdout).not.toContain('INTEGRITY');
   }, 120_000);
 
   it('stays with a session that may still work, until the caller names it', () => {

@@ -13,7 +13,8 @@
  */
 
 import type { EngineResult, PlanEvent } from '@cleocode/contracts';
-import type { CommandDef } from 'citty';
+import { engineSuccess } from '@cleocode/contracts/engine-result.js';
+import type { AddDoc } from '@cleocode/core/plan/save.js';
 import { dispatchFromCli, dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -53,7 +54,7 @@ async function readStdin(): Promise<string> {
 }
 
 /** `cleo plan` root command. */
-export const planCommand: CommandDef = defineCommand({
+export const planCommand = defineCommand({
   meta: {
     name: 'plan',
     description:
@@ -135,9 +136,10 @@ export const planCommand: CommandDef = defineCommand({
           owner: args.owner === true,
         },
         // The docs domain has the one full write path: history, search index and graph.
-        async (doc) => {
+        async (doc): ReturnType<AddDoc> => {
           const added = await dispatchRaw('mutate', 'docs', 'add', { ...doc, type: 'plan' });
-          if (added.success) return { success: true, data: added.data ?? {} };
+          if (added.success)
+            return engineSuccess((added.data ?? {}) as { headVersionUid?: string });
           const { code = 'E_GENERAL', message = 'The document was not added' } = added.error ?? {};
           return { success: false, error: { ...added.error, code, message } };
         },

@@ -176,6 +176,9 @@ describe('cleo goal status --task (T16618)', () => {
     const planChange = { plan: 'reader-plan', read: 'cleo plan reader-plan' };
     expect(await read()).toMatchObject({ planChange });
     expect(ok(await startPlan(root, id))).toMatchObject({ created: false, planChange });
+    // Put back to the text the goal was made from, the plan has not changed.
+    await update('reader-plan', { content: '# Plan\n' });
+    expect(await read()).not.toHaveProperty('planChange');
   });
 
   it('offers no second goal for a task whose goal names no plan', async () => {

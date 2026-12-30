@@ -6,11 +6,11 @@
 
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { WarningCollector, withWarningCollector } from '@cleocode/lafs/envelope';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordNewDocIdentity, updateDocBySlug } from '../../docs/docs-update.js';
 import { currentGoal } from '../../goal/current.js';
 import { goalStatus } from '../../goal/status.js';
+import { drainWarnings } from '../../output.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { taskShowOperation } from '../../tasks/show.js';
@@ -185,12 +185,10 @@ describe('the plan of a running goal (T16617)', () => {
     await editPlan(AFTER);
     expect(await taskPlanChange(env.tempDir, 'T002')).toMatchObject({ plan: 'marker-plan' });
 
-    const warnings = new WarningCollector();
-    const failed = await withWarningCollector(warnings, () =>
-      checkedPlanChange(() => Promise.reject(new Error('disk error'))),
-    );
+    drainWarnings();
+    const failed = await checkedPlanChange(() => Promise.reject(new Error('disk error')));
     expect(failed).toEqual({ change: null, unread: 'disk error' });
-    expect(JSON.stringify(warnings)).toContain('W_PLAN_NOT_CHECKED');
+    expect(JSON.stringify(drainWarnings())).toContain('W_PLAN_NOT_CHECKED');
   });
 
   it('is silent again when the edit is taken back, and for a plan written after the start', async () => {
@@ -201,8 +199,22 @@ describe('the plan of a running goal (T16617)', () => {
     await new Promise((done) => setTimeout(done, 10));
     await editPlan(AFTER);
     expect(await taskPlanChange(env.tempDir, 'T001')).not.toBeNull();
-    await editPlan(BEFORE);
+    const back = await editPlan(BEFORE);
+    expect(back.ok, JSON.stringify(back)).toBe(true);
     expect(await taskPlanChange(env.tempDir, 'T001')).toBeNull();
+  });
+});
+
+describe('a plan put back to an earlier text before the start', () => {
+  it('starts from the text that was current, not from the edit that was taken back', async () => {
+    await addPlan(BEFORE);
+    await editPlan(AFTER);
+    await editPlan(BEFORE);
+    startRun(Date.now() + 5);
+    await new Promise((done) => setTimeout(done, 10));
+    expect(await taskPlanChange(env.tempDir, 'T001')).toBeNull();
+    await editPlan(AFTER.replace('marker one', 'marker zero'));
+    expect(await taskPlanChange(env.tempDir, 'T001')).toMatchObject({ plan: 'marker-plan' });
   });
 });
 

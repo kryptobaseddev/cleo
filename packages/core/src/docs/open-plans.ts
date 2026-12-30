@@ -61,8 +61,31 @@ async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current'
   }
 }
 
+/** What names the current text of a plan. */
+interface PlanAt {
+  readonly slug: string | null;
+  readonly metadata: { readonly sha256: string };
+}
+
+/**
+ * The hash of the text a plan has now. A doc put back to an earlier text keeps its row, and only
+ * its head names the text, so the hash of the row can be that of the edit that was taken back.
+ *
+ * @param projectRoot - Project root.
+ * @param row - The plan.
+ * @returns The SHA-256 of its current text.
+ * @task T16617
+ */
+export async function planSha(projectRoot: string, row: PlanAt): Promise<string> {
+  if (!row.slug) return row.metadata.sha256;
+  const { resolveDocRef } = await import('./slug-rename.js');
+  const ref = await resolveDocRef(projectRoot, row.slug, { quiet: true });
+  return ref?.sha256 ?? row.metadata.sha256;
+}
+
 /** The text of a plan, empty when it cannot be read. */
-async function planText(projectRoot: string, sha256: string): Promise<string> {
+async function planText(projectRoot: string, row: PlanAt): Promise<string> {
+  const sha256 = await planSha(projectRoot, row);
   const body = await createAttachmentStore()
     .get(sha256, projectRoot)
     .catch(() => null);
@@ -117,7 +140,7 @@ export async function openPlanRows(projectRoot: string, taskId?: string) {
 
   const native = getNativeTasksDb(projectRoot);
   const questions = native ? openOwnerQuestionTasks(native) : null;
-  const textOf = (row: (typeof all)[number]) => planText(projectRoot, row.metadata.sha256);
+  const textOf = (row: (typeof all)[number]) => planText(projectRoot, row);
   // Titles are read here only for tasks with a question, which may name them.
   const asked = new Map<string, { readonly id: string; readonly question: string }>();
   for (const [owner, list] of questions ?? []) {
@@ -183,7 +206,7 @@ export async function readOpenPlans(
     ...ordered.filter((row) => !goals.has(row.ownerId)),
   ].slice(0, MAX_PLAN_LINES);
   for (const row of shown) {
-    const text = await planText(projectRoot, row.metadata.sha256);
+    const text = await planText(projectRoot, row);
     const short = cut(headingOf(text) || row.summary || row.slug || 'Plan', MAX_PLAN_TITLE);
     const facts = [
       ...(taskOf.has(row.ownerId) ? [row.ownerId] : []),
