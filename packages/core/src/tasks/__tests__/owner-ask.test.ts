@@ -209,6 +209,28 @@ describe('cleo ask', () => {
     });
   });
 
+  it.each([
+    ['older', 0, 1],
+    ['newer', 1, 0],
+  ])('T16696 keeps a task parked until both questions are answered, the %s one first', async (_, a, b) => {
+    const ids: string[] = [];
+    for (const question of ['Which store?', 'And which queue?'])
+      ids.push(
+        (await askOwner(env.tempDir, 'T001', { ...request, question }, headless(ASKER))).decisionId,
+      );
+    const answer = (decisionId = '') =>
+      answerOwner(env.tempDir, { decisionId, option: 'SQLite' }, headless(OWNER));
+    const blockedBy = `owner decision ${ids[b]}`;
+    expect(await answer(ids[a])).toMatchObject({ taskId: null, stillBlocked: { blockedBy } });
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy,
+      labels: expect.arrayContaining(['owner-decision']),
+    });
+    expect((await answer(ids[b])).taskId).toBe('T001');
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+  });
+
   it('refuses a malformed question before anything is written', async () => {
     await expect(
       askOwner(env.tempDir, 'T001', { ...request, recommended: 'Postgres' }, headless(ASKER)),
