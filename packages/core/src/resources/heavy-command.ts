@@ -605,6 +605,37 @@ export interface ShellWrite {
   readonly from?: string;
   /** The output of a program, not text the agent wrote into the line. */
   readonly generated: boolean;
+  /** A secret file or variable may be in the text, so the file must never be read. */
+  readonly secret?: true;
+}
+
+/** What a line knows while it is read: variables for paths and for texts, and where secrets went. */
+interface ShellScope {
+  /** Every variable; good enough to find a file. */
+  readonly paths: ReadonlyMap<string, string | undefined>;
+  /** Only {@link TEXT_VARIABLES} and what the line sets itself. */
+  readonly texts: ReadonlyMap<string, string | undefined>;
+  readonly isSecret: (path: string) => boolean;
+  /** Files of this line that hold a secret by now. Shared by all its parts. */
+  readonly tainted: Set<string>;
+}
+
+/** Variables of the environment whose value may stand in a stored text. */
+const TEXT_VARIABLES = ['HOME', 'PWD', 'TMPDIR'];
+
+/** A variable that is likely to hold a secret, as the shell expands it. */
+const SECRET_VARIABLE = /\$\{?\w*(?:TOKEN|SECRET|PASS(?:WORD|WD|PHRASE)?|KEY|CREDENTIAL|AUTH)/i;
+
+/** Commands that print the whole environment. */
+const PRINTS_ENVIRONMENT = /^(?:env|printenv|export|set|declare)$/;
+
+/** Commands that put what they read into variables. */
+const FILLS_VARIABLES = /^(?:\.|source|for|read|export|declare|local|mapfile|readarray)$/;
+
+/** Every word of a line, also inside its command substitutions. */
+function allWords(lexed: Lexed): Word[] {
+  const own = lexed.tokens.filter((token): token is Word => token.kind === 'word');
+  return [...own, ...lexed.substitutions.flatMap(allWords)];
 }
 
 const OUTPUT_OPS = new Set(['>', '>>', '>|', '&>', '&>>']);
@@ -612,6 +643,9 @@ const OUTPUT_OPS = new Set(['>', '>>', '>|', '&>', '&>>']);
 /** A file opened for writing in Python or Node source; the path is group 1, 2 or 3. */
 const SCRIPT_WRITE =
   /\bopen\(\s*[rfb]?["']([^"'\n]+)["']\s*,\s*(?:mode\s*=\s*)?["'][wax]|\bPath\(\s*["']([^"'\n]+)["']\s*\)\.write_text|\bwriteFile(?:Sync)?\(\s*["']([^"'\n]+)["']/g;
+
+/** A string in Python or Node source, which may be the name of a file. */
+const QUOTED = /["']([^"'\n]+)["']/g;
 
 const SCRIPT_RUNNER = /^(?:python[\d.]*|node|bun|deno|ruby)$/;
 
@@ -628,30 +662,38 @@ const SHELL = /^(?:ba|da|k|z)?sh$/;
  *
  * @param command - the command line.
  * @param cwd - the directory it starts in.
- * @param env - environment the line runs in.
+ * @param env - environment the line runs in. In a text only `HOME`, `PWD` and `TMPDIR` are filled in.
+ * @param isSecret - whether a file must not be read; what it ends up in is marked `secret`.
  * @returns the writes in order; empty when the line is not valid shell.
  */
 export function shellWrites(
   command: string,
   cwd: string,
   env: Readonly<Record<string, string | undefined>>,
+  isSecret: (path: string) => boolean = () => false,
 ): ShellWrite[] {
   const lexed = lexShell(command, 0, 'top');
-  return lexed.error === null ? writesOf(lexed, cwd, new Map(Object.entries(env))) : [];
+  if (lexed.error !== null) return [];
+  return writesOf(lexed, cwd, {
+    paths: new Map(Object.entries(env)),
+    texts: new Map(TEXT_VARIABLES.map((name) => [name, env[name]])),
+    isSecret,
+    tainted: new Set(),
+  });
 }
 
-function writesOf(
-  lexed: Lexed,
-  startDir: string,
-  outer: ReadonlyMap<string, string | undefined>,
-): ShellWrite[] {
-  const vars = new Map(outer);
-  const out: ShellWrite[] = lexed.substitutions.flatMap((sub) => writesOf(sub, startDir, vars));
+function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite[] {
+  const paths = new Map(outer.paths).set('PWD', startDir);
+  const texts = new Map(outer.texts).set('PWD', startDir);
+  const scope: ShellScope = { ...outer, paths, texts };
+  const out: ShellWrite[] = lexed.substitutions.flatMap((sub) => writesOf(sub, startDir, scope));
   let cwd = startDir;
   let nextHeredoc = 0;
+  /** `. .env` puts the secrets into variables of any name. */
+  let sourced = false;
 
   /** The word with known variables filled in, or `null` when something is unknown. */
-  const fill = (word: Word): string | null => {
+  const fill = (word: Word, vars = paths): string | null => {
     let known = !/\$\(|`/.test(word.value);
     const value = word.expands
       ? word.value.replace(/\$(?:\{([^}]*)\}|([A-Za-z_]\w*|.))/g, (_all, braced, plain) => {
@@ -665,17 +707,37 @@ function writesOf(
   const target = (word: Word | undefined): string | null => {
     const value = word === undefined ? null : fill(word);
     if (!value || value.startsWith('/dev/')) return null;
-    const home = vars.get('HOME');
+    const home = paths.get('HOME');
     return resolve(cwd, home && /^~(?=\/|$)/.test(value) ? home + value.slice(1) : value);
   };
 
+  /** The text of `sh -c`, or `null` when only running the line would tell. */
+  const innerLine = (args: readonly Word[]): Lexed | null => {
+    const flag = args.findIndex((word) => /^-[a-z]*c[a-z]*$/.test(word.value));
+    const script = flag < 0 ? undefined : args[flag + 1];
+    const line = script?.expands ? fill(script, texts) : script?.value;
+    const inner = line ? lexShell(line, 0, 'top') : null;
+    return inner?.error === null ? inner : null;
+  };
+  const holdsSecret = (path: string): boolean => scope.tainted.has(path) || scope.isSecret(path);
+  /** Whether one of these words is, or may read, a file with a secret. */
+  const readsSecret = (words: readonly Word[]): boolean =>
+    words.some((word) =>
+      [word.value, word.value.slice(word.value.indexOf('=') + 1)].some((value) => {
+        return holdsSecret(target({ ...word, value }) ?? value);
+      }),
+    );
+
   for (const element of splitElements(lexed.tokens)) {
+    // Once a secret is in the pipe, everything it is written to holds it.
+    let secret = false;
     // The text on its way through the pipe: what `cat <<E` or `echo` puts in.
     let piped: string | null = null;
     let stage: Token[] = [];
     const endStage = (): void => {
       const words: Word[] = [];
       const targets: { word: Word; append: boolean }[] = [];
+      const inputs: Word[] = [];
       let body: Heredoc | undefined;
       for (let k = 0; k < stage.length; k++) {
         const token = stage[k] as Token;
@@ -686,6 +748,7 @@ function writesOf(
         if (!REDIRECTIONS.has(token.op)) continue;
         const word = stage[++k];
         if (token.op === '<<' || token.op === '<<-') body = lexed.heredocs[nextHeredoc++];
+        if (token.op === '<' && word?.kind === 'word') inputs.push(word);
         if (!OUTPUT_OPS.has(token.op) || word?.kind !== 'word') continue;
         const fd = /^\d+/.exec(lexed.src.slice(token.start, token.end))?.[0];
         if (fd === undefined || fd === '1') targets.push({ word, append: token.op.endsWith('>>') });
@@ -696,7 +759,9 @@ function writesOf(
       for (; words[first]?.assignment; first++) {
         const word = words[first] as Word;
         const eq = word.value.indexOf('=');
-        vars.set(word.value.slice(0, eq), fill(word)?.slice(eq + 1));
+        const name = word.value.slice(0, eq);
+        paths.set(name, fill(word)?.slice(eq + 1));
+        texts.set(name, fill(word, texts)?.slice(eq + 1));
       }
       const name = words[first]?.value.split('/').pop() ?? '';
       const args = words.slice(first + 1);
@@ -705,13 +770,36 @@ function writesOf(
       let output: string | null = null;
       if (name === 'cat' && args.length === 0) output = input;
       else if (name === 'echo' && args.length === plain.length) {
-        const said = args.map(fill);
+        const said = args.map((word) => fill(word, texts));
         output = said.includes(null) ? null : `${said.join(' ')}\n`;
       }
       const written = body !== undefined || name === 'echo' || name === 'printf';
 
+      // `echo` prints its words; every other command may read the files they name.
+      const speaks = name === 'echo' || name === 'printf';
+      const inner = SHELL.test(name) ? innerLine(args) : null;
+      const opened = SCRIPT_RUNNER.test(name)
+        ? [...(body?.text ?? args.map((word) => word.value).join('\n')).matchAll(QUOTED)].map(
+            (hit) => hit[1] ?? '',
+          )
+        : [];
+      secret ||=
+        readsSecret([...inputs, ...(speaks ? [] : args)]) ||
+        opened.some((path) => holdsSecret(resolve(cwd, path))) ||
+        (inner !== null && readsSecret(allWords(inner))) ||
+        words.some((word) => word.expands && SECRET_VARIABLE.test(word.value)) ||
+        (body !== undefined && !body.literal && SECRET_VARIABLE.test(body.text)) ||
+        (PRINTS_ENVIRONMENT.test(name) && args.length === 0) ||
+        (words.some((word) => /\$\(|`/.test(word.value)) &&
+          readsSecret(lexed.substitutions.flatMap(allWords)));
+      if (secret && (name === '' || FILLS_VARIABLES.test(name))) sourced = true;
+
       const add = (path: string | null, more: Omit<ShellWrite, 'path'>): void => {
-        if (path !== null) out.push({ path, ...more });
+        if (path === null) return;
+        // A text the line shows whole holds no secret from elsewhere.
+        const hot = more.text === null && (secret || (sourced && more.from === undefined));
+        if (hot) scope.tainted.add(path);
+        out.push({ path, ...more, ...(hot && { secret: true }) });
       };
       for (const { word, append } of targets)
         add(target(word), {
@@ -719,7 +807,11 @@ function writesOf(
           append,
           generated: output === null && !written,
         });
-      if (name === 'cd' && plain.length === 1) cwd = target(plain[0]) ?? cwd;
+      if (name === 'cd' && plain.length === 1) {
+        cwd = target(plain[0]) ?? cwd;
+        paths.set('PWD', cwd);
+        texts.set('PWD', cwd);
+      }
       if (name === 'tee') {
         output = input;
         const append = args.some((word) => word.value === '-a' || word.value === '--append');
@@ -730,7 +822,10 @@ function writesOf(
         const last = target(plain[plain.length - 1]);
         const sources = plain.slice(0, -1).map(target);
         for (const from of sources) {
-          if (last === null || from === null) continue;
+          if (last === null) continue;
+          // Whether it is a folder is a guess below, so what may be the file is marked as well.
+          if (secret) add(last, { text: null, append: false, generated: false });
+          if (from === null) continue;
           // Without asking the disk, a name with no ending is taken for a folder.
           const file = from.slice(from.lastIndexOf(sep) + 1);
           const folder = sources.length > 1 || !/\.[^/\\]+$/.test(last);
@@ -742,13 +837,7 @@ function writesOf(
           });
         }
       }
-      if (SHELL.test(name)) {
-        const flag = args.findIndex((word) => /^-[a-z]*c[a-z]*$/.test(word.value));
-        const script = flag < 0 ? undefined : args[flag + 1];
-        const line = script?.expands ? fill(script) : script?.value;
-        const inner = line ? lexShell(line, 0, 'top') : null;
-        if (inner?.error === null) out.push(...writesOf(inner, cwd, vars));
-      }
+      if (inner) out.push(...writesOf(inner, cwd, scope));
       if (SCRIPT_RUNNER.test(name)) {
         const script = body?.text ?? args.map((word) => word.value).join('\n');
         for (const hit of script.matchAll(SCRIPT_WRITE)) {

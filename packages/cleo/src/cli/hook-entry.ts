@@ -1281,6 +1281,8 @@ async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<nu
  */
 async function runSideFile(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./side-file-entry.js');
+  // Only as a process of its own; in a test it would end the test run.
+  if (io.env === process.env) entry.limitRun();
   const value = providerArg(rest);
   const provider = entry.SIDE_FILE_PROVIDERS.find((p) => p === value);
   if (provider === undefined) {
