@@ -85,17 +85,23 @@ it('no brief, skill or always-loaded text sends an agent to a folder or a state 
     readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) return texts(path);
-      return entry.name.endsWith('.md') ? [path] : [];
+      return /\.(?:md|cant)$/.test(entry.name) ? [path] : [];
     });
+  // "an output file" names no place either: findings go on the task.
   const own =
-    /durable folder|(?:write|create|leave|put|save)[^.|\n]{0,40}\b(?:hand-?off file|state file|HANDOFF\.md|RESUME\.md)/i;
+    /durable folder|\bwrit(?:e|ten)\b[^.|\n]{0,60}(?:\boutput file\b|OUTPUT_PATH|OUTPUT_DIR|\.cleo\/agent-outputs)|\boutput files? (?:written|before|follow)|findings go to output files|(?:write|create|leave|put|save)[^.|\n]{0,40}\b(?:hand-?off file|state file|HANDOFF\.md|RESUME\.md)/i;
   const shipped = [
     ...texts(join(repo, 'packages/skills/skills')),
     ...texts(join(repo, 'packages/core/templates')),
+    ...texts(join(repo, 'packages/core/src/validation/protocols')),
+    ...texts(join(repo, 'packages/agents')).filter((path) => !/agents.meta./.test(path)),
   ].map((path) => ({ path, text: readFileSync(path, 'utf8') }));
   expect(shipped.length).toBeGreaterThan(20);
   expect(shipped.filter(({ text }) => own.test(text)).map(({ path }) => path)).toEqual([]);
   expect(AGENT_SCRATCH_RULE).not.toMatch(own);
+
+  expect(AGENT_SCRATCH_RULE).toMatch(/no secrets, no customer data/i);
+  expect(AGENT_SCRATCH_RULE).toMatch(/synced/);
 
   const always = shipped.find(({ path }) => path.endsWith('CLEO-INJECTION.md'));
   const briefing = shipped.filter(({ path }) => /ct-(?:lead|orchestrator).SKILL\.md$/.test(path));

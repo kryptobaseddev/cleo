@@ -191,6 +191,26 @@ describe('doctor legacy-backups (T10309)', () => {
     });
   });
 
+  it('prunes only where CLEO writes backups, never evidence or kept copies of files (T16581)', () => {
+    const theirs = [
+      join(cleoHomeOverride, 'evidence', 'p1', 'T7', 'page.snapshot-1.png'),
+      join(cleoHomeOverride, 'side-files', 'p1', 'notes.db.bak'),
+      join(cleoHomeOverride, 'some-later-folder', 'x.db.bak'),
+    ];
+    const ours = [
+      join(cleoHomeOverride, 'tasks-pre-cleo.db.bak'),
+      join(cleoHomeOverride, 'nexus', 'nexus-pre-cleo.db.bak'),
+      join(cleoHomeOverride, 'backups', 'sqlite', 'brain.db.pre-untrack-1'),
+    ];
+    for (const path of [...theirs, ...ours]) {
+      mkdirSync(join(path, '..'), { recursive: true });
+      seedFileAged(path, 400);
+    }
+    const result = pruneLegacyBackups(projectRoot, { nowMs: FROZEN_NOW_MS, dryRun: false });
+    expect(result.pruned.map((e) => e.path).sort()).toEqual([...ours].sort());
+    expect(theirs.filter((path) => !existsSync(path))).toEqual([]);
+  });
+
   describe('scanLegacyBackups', () => {
     it('finds pre-cleo, brain-dup-fix, pre-untrack, and quarantine artefacts', () => {
       // Seed canonical artefacts in their canonical locations.
