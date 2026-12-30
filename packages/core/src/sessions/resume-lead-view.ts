@@ -61,7 +61,7 @@ export interface LeadViewSource
   /** Re-read the same open revisions when only a prefix fits. */
   headsRead?: string;
   /** Cursor prefix for the named work, before any rows are folded away. */
-  taskCursor?: string;
+  taskCursor: string;
   /** Most important first: the last ones are the first left out. */
   holds: LeadHoldSource[];
   directives: (LeadNoteSource & { taskId: string })[];
@@ -336,7 +336,7 @@ function build(
   omit(
     'tasks',
     hidden.length,
-    hidden.length > SHOW_IDS && source.taskCursor
+    hidden.length > SHOW_IDS
       ? `cleo session board --lead --cursor ${source.taskCursor}.${rows}`
       : `cleo show ${hidden.join(' ')}`,
   );
@@ -645,6 +645,8 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     step: BARE,
     brief: 'text',
     compactReads,
+    // Pay for the task cursor with optional field selectors before fitting whole holds.
+    compactOmissions: source.inFlight.length > SHOW_IDS,
     holds: [],
     blockers: [],
     reason: source.statusReason && cut(source.statusReason, 1200),

@@ -2008,6 +2008,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
 describe('fitLeadView', () => {
   const source = (over: Partial<LeadViewSource> = {}): LeadViewSource => ({
+    taskCursor: 'flight.' + 'a'.repeat(43),
     savedNextAction: ACTION,
     status: 'checked',
     holds: [],
