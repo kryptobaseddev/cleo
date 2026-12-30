@@ -161,6 +161,8 @@ describe('the work of the current plan (T16683)', () => {
       'cleo-goal resume keep-going.',
       'cleo goal status --task T002',
       'cleo goal resume t002',
+      'cleo goal status --text keep-going',
+      'cleo-goal import --finish keep-going',
     ].entries()) {
       await plan('T001', `# Recovery ${i}\n\nGo on with ${text}\n`, `recovery-${i}`);
       expect((await readOpenPlans(root, 'T001'))?.current?.goal, text).toBe(
@@ -279,6 +281,23 @@ describe('the work of the current plan (T16683)', () => {
       expect(
         await found(`Like Third Project.\n\ncd ${other} && cleo goal status --task T777`, 'third'),
       ).toBe(none);
+    });
+
+    it('gives a line with the folder of a project inside this one to that project', async () => {
+      const inner = join(root, 'packages', 'lafs');
+      mkdirSync(inner, { recursive: true });
+      await seedTasks(env.accessor, [{ id: 'T2', title: 'Has a goal here too' }]);
+      goal(root, 'keep-going', 'T2');
+      goal(inner, 'mend-the-envelope', 'T2');
+      const registry = await import('../../nexus/registry.js');
+      vi.mocked(registry.nexusList).mockImplementation(
+        async () =>
+          [{ name: 'lafs', path: inner }] as Awaited<ReturnType<typeof registry.nexusList>>,
+      );
+      await plan('T001', `# Recovery\n\ncd ${inner} && cleo goal status --task T2\n`, 'inner');
+      expect((await local('T001'))?.goal).toMatch(/^mend-the-envelope \(running, project lafs/);
+      await plan('T001', `# Recovery\n\ncd ${root} && cleo goal status --task T2\n`, 'outer');
+      expect((await local('T001'))?.goal).toMatch(/^keep-going \(running\)/);
     });
 
     it('leaves a command to this project when a project is called like a word of its line', async () => {
