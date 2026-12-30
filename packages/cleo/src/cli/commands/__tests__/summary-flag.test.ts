@@ -221,6 +221,69 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     return stdoutSpy.mock.calls.map((c) => String(c[0])).join('');
   }
 
+  it('T16669 counts repeated AgentMBX findings without disclosing their subjects or fixes', () => {
+    setSummaryMode(true);
+    const checks = Array.from({ length: 107 }, (_, i) => ({
+      severity: i === 0 ? 'fail' : i < 20 ? 'warn' : 'ok',
+      id: i === 0 ? 'relay-unconfirmed' : i < 20 ? 'stranded-mail' : 'health',
+      subject: 'private mailbox',
+      label: 'x'.repeat(300),
+      fix: 'private repair',
+    }));
+    const data = {
+      check: 'agentmbx',
+      status: 'warning',
+      message: 'private',
+      details: {
+        plan: { version: '0.5.130', action: 'adopt', secondInstalls: [] },
+        agentmbxDoctor: { status: 'fail', checks },
+      },
+    };
+    cliOutput(data, { command: 'doctor', operation: 'doctor.agentmbx.run' });
+    expect(captured()).toBe(
+      'AgentMBX 0.5.130 [warning] | plan=adopt | doctor=fail checks=107 | fail=1 relay-unconfirmed | warn=19 stranded-mail | Details via cleo agentmbx --json\n',
+    );
+    expect(Buffer.byteLength(captured()) * 100).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(data)),
+    );
+    expect(renderSummary(data, 'other').text).toBe('');
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(data, { command: 'doctor', operation: 'doctor.agentmbx.run' });
+    expect(JSON.parse(captured()).data.details.agentmbxDoctor.checks).toEqual(checks);
+  });
+
+  it('T16669 distinguishes an absent host from a failed doctor and counts extra installs', () => {
+    const check = {
+      check: 'agentmbx',
+      status: 'ok',
+      details: { plan: { action: 'absent', version: null, secondInstalls: [] } },
+    };
+    expect(renderSummary(check, 'doctor.agentmbx.run').text).toContain(
+      '[ok] | plan=absent | doctor=not-run',
+    );
+    const details = {
+      plan: { action: 'upgrade-manually', version: '0.3.0', secondInstalls: ['private'] },
+      agentmbxDoctor: null,
+    };
+    expect(renderSummary({ ...check, status: 'error', details }, 'doctor.agentmbx.run').text).toBe(
+      'AgentMBX 0.3.0 [error] | plan=upgrade-manually | additional installs=1 | doctor=unavailable | Details via cleo agentmbx --json',
+    );
+  });
+
+  it('T16669 bounds unique family names and keeps totals on one line', () => {
+    const checks = Array.from({ length: 107 }, (_, i) => ({ id: `issue\n${i}`, severity: 'warn' }));
+    const data = {
+      check: 'agentmbx',
+      status: 'warning',
+      details: { agentmbxDoctor: { status: 'warn', checks } },
+    };
+    const { text } = renderSummary(data, 'doctor.agentmbx.run');
+    expect(text).toContain('checks=107 | warn=107 issue 0, issue 1');
+    expect(text).not.toMatch(/\n|issue 106/);
+    expect(text.length).toBeLessThan(300);
+  });
+
   it('summarizes a large selected run without repeating its criteria or hiding a failed continuation', () => {
     setSummaryMode(true);
     const criteria = Array.from({ length: 254 }, (_, i) => ({
