@@ -4087,7 +4087,7 @@ export async function earlierProgramSessions(
 /**
  * Whether a session with a parent stands on its own again (T16745). Never by time alone: its parent
  * must be an earlier session of the same agent that was a root and is over, or AgentMBX must prove
- * the agent to be the lead of the project.
+ * the agent to be the lead of the project while its parent ended or is silent.
  *
  * @param session - The caller's session.
  * @param root - Project root.
@@ -4106,13 +4106,14 @@ export async function isParentOver(
   if (!name || !session.parentSessionId || session.spawnedBySessionId) return false;
   if (await hasSpawnedAncestor(root, session)) return false;
   const [parent] = await ancestorsOf(session, root);
-  if (
-    parent &&
-    (await isRootSession(session, root)) &&
-    (await ranInEarlierProgram(parent, root, keys))
-  )
+  if (!parent) return false;
+  if ((await isRootSession(session, root)) && (await ranInEarlierProgram(parent, root, keys)))
     return true;
-  return leadProof(root, name, isLead)();
+  // The proof belongs to the conversation, so a helper that takes the lead's name has it too. It
+  // counts only once the parent ended or gave no sign of life in this program.
+  const startMs = harnessStartMs(keys);
+  const isSilent = startMs !== null && sessionLastSeenMs(parent) < startMs;
+  return (parent.status !== 'active' || isSilent) && leadProof(root, name, isLead)();
 }
 
 /**
