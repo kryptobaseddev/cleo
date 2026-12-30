@@ -1016,8 +1016,6 @@ export interface DisposeOwnedWorktreeOptions {
   gitRoot?: string;
   /** Main checkout; the repository's main worktree when omitted. */
   projectRoot?: string;
-  /** Archive unpreserved work, then remove (as {@link disposeWorktree}). */
-  force?: boolean;
   /** Extra in-use probe, run under the lock right before the removal. */
   inUse?: () => string | null;
 }
@@ -1047,6 +1045,9 @@ export interface DisposeOwnedWorktreeResult {
  * cannot re-enter or reclaim the lock in between, so it never loses a
  * worktree it owns. Fails closed: any failed or unreadable lookup, token
  * mismatch or path mismatch keeps the worktree. The branch is not deleted.
+ *
+ * Nobody asked for this removal, so `worktree.holdRemoval` and unsaved work
+ * keep the worktree, and a removal is listed for the lead (T16591).
  *
  * @param opts - Lock identity, exact path and branch, and disposal options.
  * @returns Whether it was removed or kept, why, and whether the lock was released.
@@ -1098,8 +1099,6 @@ export function disposeOwnedWorktree(
             ...(opts.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
             taskId: opts.taskId,
             reason: opts.reason,
-            requested: true,
-            ...(opts.force !== undefined ? { force: opts.force } : {}),
             ...(opts.inUse ? { inUse: opts.inUse } : {}),
           },
           false,
