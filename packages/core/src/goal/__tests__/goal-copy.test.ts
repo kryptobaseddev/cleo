@@ -31,7 +31,7 @@ import { readProcessEntry, TERMINAL_KEY_SOURCES } from '../../sessions/terminal-
 import { seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { acquireLock } from '../../store/lock.js';
-import { tasksGoalFile } from '../../store/schema/goal.js';
+import { tasksGoal, tasksGoalFile } from '../../store/schema/goal.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
@@ -1356,6 +1356,20 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     expect(await lineOf()).toContain(`| ${go}; to end it: cleo goal end claude:11111111`);
     appendFileSync(session, '{"type":"assistant"}\n');
     expect(await lineOf()).not.toContain(go);
+  });
+
+  it('is not offered to another harness when CLEO Goal cannot start in its own (T16662)', async () => {
+    another('aaaaaaaa-1', 3, OWNER_TEXT);
+    await copyGoals(root);
+    const [row] = await rows();
+    if (!row?.run) throw new Error('no stored goal');
+    const run = { ...row.run, harness: 'other' };
+    (await getDb(root)).update(tasksGoal).set({ run }).run();
+    expect((await listOpenGoals(root))[0]).not.toHaveProperty('continue');
+    expect(await resumeGoal(root)).toMatchObject({
+      error: { code: 'E_GOAL_NOT_MOVABLE', fix: 'Open other session aaaaaaaa-1 again' },
+    });
+    expect(existsSync(join(root, '.cleo', 'goals', 'other-aaaaaaaa'))).toBe(false);
   });
 
   it('skips no goal that stands before a long turn', async () => {
