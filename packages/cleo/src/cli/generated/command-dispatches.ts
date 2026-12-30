@@ -1510,7 +1510,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
+      "Your last saved state first (cleo save). Then the lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
     dispatches: [],
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
@@ -1561,6 +1561,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'tasks.saga.rollup',
     ],
     load: async () => (await import('../commands/saga.js')).sagaCommand as CommandDef,
+  },
+  {
+    name: 'save',
+    description:
+      'Save your whole present state in one step: what runs, what is next, what binds you. Any text, no session needed. The next save replaces it and keeps the history',
+    dispatches: [],
+    load: async () => (await import('../commands/save.js')).saveCommand as CommandDef,
   },
   {
     name: 'schema',

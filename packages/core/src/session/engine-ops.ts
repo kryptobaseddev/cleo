@@ -15,6 +15,7 @@
 import { existsSync } from 'node:fs';
 import type {
   DataAccessor,
+  ResumeSavedStates,
   ResumeSummary,
   Session,
   SessionContinuation,
@@ -118,7 +119,7 @@ import {
   startOwnSession,
   unbindSessionTerminals,
 } from '../store/session-store.js';
-import { getDbPath } from '../store/sqlite.js';
+import { getDbPath, hasSavedRecords } from '../store/sqlite.js';
 import {
   getTaskHistory,
   type StartTaskOptions,
@@ -977,8 +978,31 @@ export async function sessionStart(
       }
     }
 
+    // T16577: the briefing carries it too, so it is named once.
+    let savedStates: ResumeSavedStates | undefined;
+    if (!briefing) {
+      try {
+        if (await hasSavedRecords(projectRoot)) {
+          const { savedStatesForResume } = await import('../sessions/save-state.js');
+          savedStates = await savedStatesForResume(projectRoot, {
+            brief: true,
+            agent: agentIdentifier ?? undefined,
+            sessionId,
+          });
+        }
+      } catch (error) {
+        pushWarning({
+          // @sync-invariant none:local-only advisory; the session row is already written
+          code: 'W_SAVED_STATE_UNREAD',
+          severity: 'warn',
+          message: `Saved states could not be read: ${error instanceof Error ? error.message : String(error)}. Run cleo save --list.`,
+        });
+      }
+    }
+
     const enrichedSession = {
       ...newSession,
+      ...(savedStates && { savedStates }),
       ...(briefing && { briefing }),
       ...(previousDebrief && { previousDebrief }),
       ...(previousHandoff && { previousHandoff }),

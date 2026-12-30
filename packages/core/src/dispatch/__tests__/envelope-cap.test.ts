@@ -57,15 +57,18 @@ describe('capEnvelopeData (T15046)', () => {
   it.each([
     ['one large value', { nextTasks: ['x'.repeat(40_000)] }],
     ['many tiny ones', Object.fromEntries(Array.from({ length: 1500 }, (_, i) => [`z${i}`, i]))],
-  ])('T16411: keeps the session notes of a briefing whole beside %s', (_, filler) => {
+  ])('T16411, T16577: keeps session notes and saved states of a briefing whole beside %s', (_, filler) => {
     const sessionNotes = { authority: 'historical', writtenBy: 'agent', notes: ['n'.repeat(190)] };
+    const savedStates = {
+      own: { agent: 'lead', text: 's'.repeat(160), read: 'cleo save --show 1' },
+    };
     const result = capEnvelopeData(
-      { lastSession: null, sessionNotes, ...filler },
+      { lastSession: null, sessionNotes, savedStates, ...filler },
       { fullView: FULL_VIEW },
     );
     expect(result.capped).toBe(true);
     expect(result.bytes).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
-    expect(result.data).toMatchObject({ sessionNotes });
+    expect(result.data).toMatchObject({ sessionNotes, savedStates });
   });
 
   it('cuts unprotected fields before protected ones', () => {

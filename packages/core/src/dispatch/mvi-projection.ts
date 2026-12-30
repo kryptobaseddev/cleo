@@ -1231,6 +1231,7 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
   if (isRecord(root['worktreeRecovery'])) paths.push('/worktreeRecovery');
   // Bounded where the briefing reads them (T16411).
   if (isRecord(root['sessionNotes'])) paths.push('/sessionNotes');
+  if (isRecord(root['savedStates'])) paths.push('/savedStates');
   const resume = root['resume'];
   if (isRecord(resume) && Array.isArray(resume['ready'])) {
     // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.

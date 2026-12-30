@@ -61,7 +61,11 @@ import {
 import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
 import { isWarmDaemonProcess, settleThenExit } from './lib/settle-then-exit.js';
-import { DESCRIBE_SENTINEL, normalizeGlobalValueFlags } from './lib/strict-args.js';
+import {
+  bindDashedSaveText,
+  DESCRIBE_SENTINEL,
+  normalizeGlobalValueFlags,
+} from './lib/strict-args.js';
 import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
@@ -365,7 +369,7 @@ async function runCli(argv: string[]): Promise<void> {
   // `cleo find --status pending --output id` searched for "id" and returned a
   // confident subset. Hand citty the `--flag=value` form so the value binds to
   // the flag; the scan still sees the original vector.
-  const normalizedArgv = normalizeGlobalValueFlags(argv);
+  const normalizedArgv = bindDashedSaveText(normalizeGlobalValueFlags(argv));
   // Recovery must work without opening a store or writing to the checkout.
   const [group, action] = normalizedArgv.filter((arg) => !arg.startsWith('-'));
   const worktreeInventory = group === 'worktrees' || (group === 'doctor' && action === 'worktrees');
