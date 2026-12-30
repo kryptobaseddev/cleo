@@ -683,7 +683,8 @@ export const PROBES = Object.freeze([
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     require: [HARNESS_GOAL],
     expectExit: 0,
-    maxModules: 30,
+    // T16578: with the look for side files, as in the probe above.
+    maxModules: 45,
     maxRssMb: 120,
   },
   {
