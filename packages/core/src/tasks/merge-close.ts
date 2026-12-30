@@ -2718,8 +2718,26 @@ async function withSweepSession<T>(storeRoot: string, fn: () => Promise<T>): Pro
   const { getActiveSessionInfo } = await import('../sessions/session-enforcement.js');
   if ((await getActiveSessionInfo(storeRoot).catch(() => null)) !== null) return fn();
   const sessions = await import('../sessions/index.js');
-  const session = await sessions
-    .startSession(storeRoot, { scope: 'global', name: 'merge-sweep' })
+  const { createSession, resolveHarnessParent } = await import('../store/session-store.js');
+  const { generateSessionId } = await import('../sessions/session-id.js');
+  // T16711: created, not started. A start binds the caller's conversation, and the sweep runs in
+  // some agent's; the exported id below is all its own writes need.
+  const id = generateSessionId();
+  const session = await resolveHarnessParent(id, storeRoot)
+    .then(({ parentSessionId }) =>
+      createSession(
+        {
+          id,
+          name: 'merge-sweep',
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: new Date().toISOString(),
+          parentSessionId,
+        },
+        storeRoot,
+      ),
+    )
     .catch(() => null);
   // No session could start: run anyway; a write enforcement refuses is a refusal like any other.
   if (session === null) return fn();

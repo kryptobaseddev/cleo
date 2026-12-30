@@ -1070,6 +1070,35 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(existsSync(join(root, '.cleo', 'merge-sweep.json'))).toBe(true);
   });
 
+  it('T16711: the session of a sweep never takes the conversation it runs in', async () => {
+    const { listSessionBindingKeys, resolveTerminalBinding } = await import(
+      '../../store/session-store.js'
+    );
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'sweep-conversation');
+    try {
+      const id = await seedTask(['only criterion']);
+      const { deps, calls } = fakeDeps([pr(10, `Closes: ${id} AC1`)]);
+      const complete = deps.complete;
+      const during: unknown[] = [];
+      deps.complete = async (...args) => {
+        const key = 'env:CLAUDE_CODE_SESSION_ID=sweep-conversation';
+        during.push(
+          await resolveTerminalBinding(root, [
+            { key, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+          ]),
+        );
+        return complete(...args);
+      };
+      expect((await sweepMergedClosures(root, { force: true }, deps)).closed).toEqual([id]);
+      expect(during).toEqual([null]);
+      const sweep = calls.sessionsAtComplete[0] ?? '';
+      expect(sweep).toMatch(/^ses_/);
+      expect((await listSessionBindingKeys([sweep], root)).get(sweep) ?? []).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('T15876: closes beside another agent’s active session, and not as that session', async () => {
     const id = await seedTask(['only criterion']);
     const { createSession } = await import('../../store/session-store.js');

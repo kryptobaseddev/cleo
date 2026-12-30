@@ -1746,6 +1746,15 @@ export async function claimTerminalForSession(
       if (owner !== null && !(await isSessionProvenGone(owner, scope.worktreeRoot, isLive))) {
         continue;
       }
+      // T16711: after a restart the lead's recorded process is dead until its next command. A
+      // helper in its own worktree has that key, so it leaves the shared conversation alone.
+      if (
+        owner !== null &&
+        worktree &&
+        candidate === provider &&
+        (await getSession(owner, scope.worktreeRoot))?.status === 'active'
+      )
+        continue;
       plan.push({ key, expected: owner });
     }
     if (plan.length === 0) return [];

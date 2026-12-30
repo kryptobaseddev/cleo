@@ -1612,6 +1612,22 @@ describe('crash-safe sessions (T14996)', () => {
         .where(eq(auditLog.action, 'session_crash_resumed'))
         .all();
 
+    it('T16711: a helper in its own worktree leaves the conversation with the lead whose process ended', async () => {
+      await crashedConversation();
+      const helper = 'ses_20261216120000_helper';
+      await env.accessor.upsertSingleSession(session(helper, now));
+      const own = harness('claude', process.pid, liveStart());
+      const bound = await sessionStore.claimTerminalForSession(
+        helper,
+        env.tempDir,
+        [tree('/w/T4'), provider, own],
+        DEAD,
+      );
+      expect(bound?.map((k) => k.key)).toEqual([tree('/w/T4').key, own.key]);
+      const lead = (await sessionStore.listSessionBindingKeys([RESUMED], env.tempDir)).get(RESUMED);
+      expect(lead?.map((k) => k.key)).toContain(provider.key);
+    });
+
     it('T15875: heartbeat expiry never displaces a live harness', async () => {
       const agentHandle = 'secretary';
       await env.accessor.upsertSingleSession({
