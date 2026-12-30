@@ -1593,6 +1593,20 @@ describe('cleo goal resume (T16589)', () => {
     });
   });
 
+  it('names the protection that keeps a goal from finishing, and the way out (T16662)', async () => {
+    const file = join(goal, 'goal.yaml');
+    put('goal.yaml', `${YAML}protect: [".cleo/**"]\n`);
+    expect(await resumeGoal(root)).toMatchObject({
+      success: true,
+      data: {
+        limits: [expect.stringContaining(`out of protect in ${file} and run: cleo-goal amend`)],
+      },
+    });
+    put('goal.yaml', `${YAML}protect: [packages/secret]\n`);
+    const taken = await resumeGoal(root, { from: 'native-2' });
+    expect(taken.success && taken.data).not.toHaveProperty('limits');
+  });
+
   it('names the first open criterion when only later ones find room (T16639)', async () => {
     const { criteria } = largeGoal();
     const long = criteria.map((row, i) =>

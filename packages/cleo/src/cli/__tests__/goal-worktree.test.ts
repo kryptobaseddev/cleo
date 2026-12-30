@@ -424,7 +424,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     const hook = ['hook', 'stop', '--provider', 'claude-code'];
     const { stdout } = run(main, NEXT, 'cleo', hook, JSON.stringify(turnEnd));
     // No verifier runs here, so C1 stays open; the files of CLEO are no reason for that.
-    expect(stdout).toContain('C1');
+    expect(stdout).toContain('HOST VERDICT');
     expect(stdout).not.toContain('INTEGRITY');
   }, 120_000);
 

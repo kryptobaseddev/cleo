@@ -336,6 +336,10 @@ async function claimsOf(
   }
 }
 
+/** The way out for a goal that CLEO 2026.12.30 or older drafted or moved (T16662). */
+const unfairProtection = (slug: string, file: string): string =>
+  `This goal may never pass: its contract protects .cleo/**, a line CLEO wrote until 2026.12.30, and every new or changed file there counts against it, also those CLEO writes. If a verdict says INTEGRITY, take ".cleo/**" out of protect in ${file} and run: cleo-goal amend ${slug} --reason "CLEO wrote this protection, not the owner" (CLEO Goal 0.16 or later). It answers with the question for the owner.`;
+
 /**
  * Continue an open goal in the calling harness session.
  *
@@ -473,7 +477,13 @@ export async function resumeGoal(
     });
   }
   const claims = await claimsOf(root, goal, run);
-  const { limits = [] } = taken.data;
+  const locked = await contractIn(root, goal.slug, join(root, goal.dir), run);
+  const limits = [
+    ...(taken.data.limits ?? []),
+    ...(locked?.contract.protect.includes('.cleo/**')
+      ? [unfairProtection(goal.slug, join(root, goal.dir, 'goal.yaml'))]
+      : []),
+  ];
   const gap = await copyGoalsNow(root);
   return engineSuccess({
     driver,
