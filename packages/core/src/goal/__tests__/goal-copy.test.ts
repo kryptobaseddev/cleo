@@ -1675,6 +1675,31 @@ describe('cleo goal resume (T16589)', () => {
     });
   });
 
+  it('takes the id of a task for the goal that serves it, in either case (T16683)', async () => {
+    for (const slug of ['T1', 't1'])
+      expect(await resumeGoal(root, { slug })).toMatchObject({
+        success: true,
+        data: { dir: goal },
+      });
+    // A criterion that proves another task links it too, as in cleo goal status --task.
+    expect(await resumeGoal(root, { slug: 't3' })).toMatchObject({ data: { dir: goal } });
+    expect(await resumeGoal(root, { slug: 'T9' })).toMatchObject({
+      error: { code: 'E_NOT_FOUND' },
+    });
+    const draft = join(root, '.cleo', 'goals', 'ship-c');
+    mkdirSync(draft);
+    writeFileSync(
+      join(draft, 'goal.yaml'),
+      YAML.replace('ship-a', 'ship-c').replace('[T1]', '[T7]').replace('T3#', 'T7#'),
+    );
+    expect(await resumeGoal(root, { slug: 'T7' })).toMatchObject({
+      error: {
+        message: expect.stringContaining('ship-c is drafted'),
+        fix: 'cleo goal start ship-c',
+      },
+    });
+  });
+
   it('asks for a name when several goals are open, and finds none that is met', async () => {
     const second = join(root, '.cleo', 'goals', 'ship-b');
     mkdirSync(second, { recursive: true });

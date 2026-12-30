@@ -365,6 +365,23 @@ export async function resumeGoal(
   const named = options.slug || driven.length === 0 ? open : driven;
   const chosen = chooseGoal(named, root, 'resume', options);
   if (!chosen.success) {
+    // A task id means the goal that serves it, as cleo goal status --task shows it (T16683).
+    const served =
+      options.slug && !open.some((goal) => isNamed(goal, options.slug ?? ''))
+        ? await (await import('./task-goals.js')).goalsOfTask(root, options.slug)
+        : undefined;
+    if (served?.open.length) {
+      const meant = chooseGoal(served.open, root, 'resume', { folder: options.folder });
+      return meant.success ? resumeGoal(root, { ...options, slug: meant.data.slug }) : meant;
+    }
+    if (served?.drafts.length) {
+      // @sync-invariant none:input-shape a draft has no run to take over; nothing is written
+      return engineError(
+        'E_NOT_FOUND',
+        `No open goal for ${options.slug}: ${served.drafts.join(', ')} is drafted and has no open run`,
+        { exitCode: ExitCode.NOT_FOUND, fix: `cleo goal start ${served.drafts[0]}` },
+      );
+    }
     const next = options.slug && (await continuedBy(root, options.slug));
     // The session that held the old goal does not hold this one.
     return next

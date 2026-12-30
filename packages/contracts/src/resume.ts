@@ -1804,10 +1804,23 @@ export interface OpenPlans {
   count: number | null;
   /** How many of them wait for the owner. Null when that could not be read. */
   waitingOnOwner: number | null;
-  /** Title, owner task, state and the command that opens it. Those waiting for the owner first. */
+  /** What goes on with the plan of the first line. Without it no goal or step is known. */
+  current?: CurrentPlanWork;
+  /**
+   * Title, owner task, state and the command that opens it. Those whose task has an open goal
+   * first, then those waiting for the owner.
+   */
   lines: string[];
   /** The command that lists every plan. */
   read: string;
+}
+
+/** The goal that carries a plan and the one next step, one line each (T16683). */
+export interface CurrentPlanWork {
+  /** The goal, its state and progress, its project when it is another one, and the command to continue. */
+  goal?: string;
+  /** The step, then where it comes from: the last save, or the first open criterion. */
+  next?: string;
 }
 
 /**

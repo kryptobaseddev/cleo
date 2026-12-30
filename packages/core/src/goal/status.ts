@@ -109,9 +109,10 @@ export async function goalStatus(
   } = {},
 ): Promise<EngineResult<GoalStatusReport>> {
   const root = opts.projectRoot ?? getProjectRoot();
+  const taskId = opts.taskId?.toUpperCase();
   let goals: GoalDraftEntry[];
   try {
-    goals = (await draftedGoals(root)).filter((g) => !opts.taskId || g.tasks.includes(opts.taskId));
+    goals = (await draftedGoals(root)).filter((g) => !taskId || g.tasks.includes(taskId));
   } catch (err) {
     return engineError('E_VALIDATION', (err as Error).message, {
       exitCode: ExitCode.VALIDATION_ERROR,
@@ -130,7 +131,7 @@ export async function goalStatus(
   }
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
-    !opts.taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
+    !taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
   const run = relevant ? live.data : null;
   const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
   if (!run?.goal) return engineSuccess(report);

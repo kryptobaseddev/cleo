@@ -549,7 +549,7 @@ function goalLine(
 }
 
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
-async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
+export async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
   if (goal.files || goal.run.criteria.every(({ statement }) => statement)) return goal.run;
   const folder = join(goal.root, goal.dir);
   const run = readRun(folder);

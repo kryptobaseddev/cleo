@@ -1535,7 +1535,9 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     const plans = summary['plans'];
     const planLines = isRecord(plans) && Array.isArray(plans['lines']) ? plans['lines'] : [];
     const showPlans = (lines: unknown[]) => {
-      if (isRecord(plans)) summary['plans'] = { ...plans, lines };
+      // What goes on with the first plan is of no use without its line (T16683).
+      if (isRecord(plans))
+        summary['plans'] = { ...plans, ...(!lines.length && { current: undefined }), lines };
     };
     if (over()) showPlans(planLines.slice(0, 1));
     if (original && isRecord(anchors)) fitRootRecords(anchors, options.fullView, over);
