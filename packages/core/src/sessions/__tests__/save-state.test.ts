@@ -130,6 +130,23 @@ describe('saveState', () => {
     expect(await texts({})).toEqual(['second', 'of another agent', 'a file']);
   });
 
+  it('finds every agent on a task without reviving a record after its agent moves on', async () => {
+    const save = (agent: string, text: string, task?: string) =>
+      saveState({ project: root, agent, text, task });
+    const old = await save('a', 'first', 'T1');
+    await save('b', 'other agent', 'T1');
+    await save('c', 'still here', 'T1');
+    await save('a', 'T1 only mentioned');
+    const onTask = { taskId: 'T1' };
+    const current = await listSavedStates(root, onTask);
+    expect(current.map((row) => row.agent)).toEqual(['c', 'b']);
+    expect(await listSavedStates(root, { ...onTask, agent: 'a', history: true })).toMatchObject([
+      { id: old.id, current: false },
+    ]);
+    expect(await listSavedStates(root, { taskId: 'T7' })).toEqual([]);
+    expect(await listSavedStates(root)).toHaveLength(3);
+  });
+
   it('never lets two callers without a name replace each other', async () => {
     const one = await saveState({ project: root, text: 'one' });
     const two = await saveState({ project: root, text: 'two' });
