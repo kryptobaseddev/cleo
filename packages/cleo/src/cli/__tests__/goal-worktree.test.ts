@@ -355,12 +355,27 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     );
     expect(session.success, JSON.stringify(session.error)).toBe(true);
     const setup = { CLEO_SESSION_ID: session.data.id };
+    const root = cleo(
+      main,
+      setup,
+      'saga',
+      'create',
+      '--title',
+      'Provider continuity',
+      '--description',
+      'Keep work across provider changes',
+      '--acceptance',
+      'Preserve the goal|Preserve the plan|Keep task links|Retain evidence|Keep the holder',
+    );
+    expect(root.success, JSON.stringify(root.error)).toBe(true);
     const added = cleo(
       main,
       setup,
       'add',
       '--type',
       'epic',
+      '--parent',
+      root.data.created[0],
       '--title',
       'Project recovery',
       '--description',
