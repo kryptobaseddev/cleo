@@ -28,7 +28,6 @@
  *      (matching, or explained by the step's declared `expectedDelta`),
  *      content-hash spot checks (an order-independent multiset hash over the
  *      table's rows, sampled to `sampleSize` rowids when the table is larger),
- *      change-journal rows that belong to the declared writes (T16739),
  *      and `PRAGMA foreign_key_check` (must return zero rows).
  *   5. **Commit or roll back** (T13609) — only a fully verified step is
  *      COMMITted; a refused, failed or throwing step is ROLLBACKed, so a
@@ -192,10 +191,7 @@ export interface TableVerification {
   readonly before: TableFingerprint;
   /** Post-step fingerprint (`null` when the table was removed). */
   readonly after: TableFingerprint | null;
-  /**
-   * The declared (or defaulted) expected row-count delta. For a table of the
-   * change journal: the rows the step's own writes added to it (T16739).
-   */
+  /** The declared (or defaulted) expected row-count delta. */
   readonly expectedDelta: number;
   /** Whether the post count equals pre count + expected delta. */
   readonly countOk: boolean;
@@ -406,7 +402,6 @@ function evenlySpaced<T>(sorted: readonly T[], n: number): T[] {
  * @param db - Live native handle.
  * @param table - Table name.
  * @param sampleSize - Full-scan cutoff / sample size (default 200).
- * @param where - SQL condition: fingerprint only the rows it selects.
  * @returns The fingerprint.
  * @task T13448
  */
@@ -414,11 +409,10 @@ export function fingerprintTable(
   db: DatabaseSync,
   table: string,
   sampleSize: number = DEFAULT_VERIFICATION_SAMPLE_SIZE,
-  where = '1',
 ): TableFingerprint {
   const quoted = quoteIdent(table);
   const count = Number(
-    (db.prepare(`SELECT COUNT(*) AS n FROM ${quoted} WHERE ${where}`).get() as { n: number }).n,
+    (db.prepare(`SELECT COUNT(*) AS n FROM ${quoted}`).get() as { n: number }).n,
   );
   if (count === 0) {
     return { table, count: 0, hash: combineDigests([]), full: true, sampledRowids: [] };
@@ -426,7 +420,7 @@ export function fingerprintTable(
   let rowids: Array<number | string> | null = null;
   try {
     rowids = (
-      db.prepare(`SELECT rowid AS r FROM ${quoted} WHERE ${where} ORDER BY rowid`).all() as Array<{
+      db.prepare(`SELECT rowid AS r FROM ${quoted} ORDER BY rowid`).all() as Array<{
         r: number | string;
       }>
     ).map((row) => row.r);
@@ -456,7 +450,7 @@ export function fingerprintTable(
       if (row !== undefined) digests.push(rowDigest(row));
     }
   } else {
-    const rowsStmt = db.prepare(`SELECT * FROM ${quoted} WHERE ${where}`);
+    const rowsStmt = db.prepare(`SELECT * FROM ${quoted}`);
     rowsStmt.setReadBigInts(true);
     const rows = rowsStmt.all() as Array<Record<string, unknown>>;
     for (const row of rows) digests.push(rowDigest(row));
@@ -529,74 +523,6 @@ function captureFingerprints(
 }
 
 /**
- * The change journal's tables, each with the column that holds the journal
- * position its row was written at (T16739).
- */
-const JOURNAL_POSITION = new Map([
-  ['_sync_capture', 'seq'],
-  ['_sync_undo', 'seq'],
-  ['_sync_frame', 'first_seq'],
-]);
-
-/** The last journal position given out so far, sealed rows included. */
-function journalPosition(db: DatabaseSync): number {
-  const row = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = '_sync_capture'").get() as
-    | { seq: number }
-    | undefined;
-  return row?.seq ?? 0;
-}
-
-/**
- * Why journal rows written after `start` do not belong to the step's declared
- * writes (T16739). The capture triggers record every write of the step, so a
- * journal row counts as explained only when
- * - it records a table the step declares it changes (a row-count delta or a
- *   `skipHash` entry), and the rows added there stay within the declared delta;
- * - an undo row or a frame has such a journal row.
- *
- * @returns One reason per unexplained group; empty when all are explained.
- */
-function unexplainedJournalRows(
-  db: DatabaseSync,
-  start: number,
-  spec: MigrationStepVerificationSpec,
-): string[] {
-  const reasons: string[] = [];
-  const written = db
-    .prepare(
-      `SELECT tbl, COUNT(*) AS n, SUM((op = 'I') - (op = 'D')) AS net
-         FROM _sync_capture WHERE seq > ? GROUP BY tbl ORDER BY tbl`,
-    )
-    .all(start) as Array<{ tbl: string; n: number; net: number }>;
-  for (const { tbl, n, net } of written) {
-    const delta = spec.expectedDelta?.[tbl] ?? 0;
-    if (delta === 0 && spec.skipHash?.includes(tbl) !== true) {
-      reasons.push(
-        `table _sync_capture: ${n} row(s) record ${tbl}, a table the step does not declare`,
-      );
-    } else if (net < Math.min(0, delta) || net > Math.max(0, delta)) {
-      reasons.push(
-        `table _sync_capture: ${net} added row(s) of ${tbl} recorded, ${delta} declared`,
-      );
-    }
-  }
-  const stray = db
-    .prepare(
-      `SELECT
-         (SELECT COUNT(*) FROM _sync_undo u WHERE u.seq > ? AND NOT EXISTS
-           (SELECT 1 FROM _sync_capture c WHERE c.seq = u.seq AND c.tbl = u.tbl)) AS undo,
-         (SELECT COUNT(*) FROM _sync_frame f WHERE f.first_seq > ? AND NOT EXISTS
-           (SELECT 1 FROM _sync_capture c WHERE c.frame = f.frame AND c.seq > ?)) AS frames`,
-    )
-    .get(start, start, start) as { undo: number; frames: number };
-  if (stray.undo > 0) reasons.push(`table _sync_undo: ${stray.undo} row(s) without a journal row`);
-  if (stray.frames > 0) {
-    reasons.push(`table _sync_frame: ${stray.frames} row(s) without a journal row`);
-  }
-  return reasons;
-}
-
-/**
  * Run migration steps inside the backup → BEGIN IMMEDIATE → migrate → verify
  * → COMMIT/ROLLBACK → report bracket (T13448, T13609). Each step's writes are
  * atomic and write-exclusive: a refused, failed or throwing step is rolled
@@ -644,8 +570,6 @@ export async function runMigrationSteps(
     let addedTables: string[] = [];
     let removedTables: string[] = [];
     let fkViolations = 0;
-    /** Journal position at the step's start; `null` when no journal is in scope. */
-    let journalStart: number | null = null;
     let transaction: MigrationStepReport['transaction'] = 'none';
 
     // 1. Pre-step VACUUM INTO backup, registered as a migration system
@@ -704,9 +628,6 @@ export async function runMigrationSteps(
         const captured = captureFingerprints(opts.db, spec.tables, stepSampleSize);
         beforeTables = captured.fingerprints;
         unreadableTables = captured.skipped;
-        if (beforeTables.some((fp) => fp.table === '_sync_capture')) {
-          journalStart = journalPosition(opts.db);
-        }
       } catch (err) {
         status = 'failed';
         runError = `before-fingerprint capture failed: ${messageOf(err)}`;
@@ -745,11 +666,8 @@ export async function runMigrationSteps(
             );
           }
         }
-        if (journalStart !== null) {
-          failures.push(...unexplainedJournalRows(opts.db, journalStart, spec));
-        }
         for (const before of beforeTables) {
-          let expectedDelta = spec.expectedDelta?.[before.table] ?? 0;
+          const expectedDelta = spec.expectedDelta?.[before.table] ?? 0;
           if (!afterNames.has(before.table)) {
             failures.push(`table ${before.table} was removed by the step`);
             verifications.push({
@@ -763,27 +681,12 @@ export async function runMigrationSteps(
             continue;
           }
           const after = fingerprintTable(opts.db, before.table, stepSampleSize);
-          let afterHash = after.hash;
-          const position = journalStart === null ? undefined : JOURNAL_POSITION.get(before.table);
-          // T16739: journal rows of the step itself were judged above. The rows
-          // that were there before must still be there, unchanged.
-          if (position !== undefined) {
-            const kept = fingerprintTable(
-              opts.db,
-              before.table,
-              stepSampleSize,
-              `(${position} IS NULL OR ${position} <= ${journalStart})`,
-            );
-            expectedDelta = after.count - kept.count;
-            afterHash = kept.hash;
-          }
           const countOk = after.count === before.count + expectedDelta;
           // A non-zero declared delta legitimately reshapes the table: the
           // count is the contract there, the hash check applies to carried
           // (zero-delta, not skip-listed) tables.
-          const hashChecked =
-            (expectedDelta === 0 || position !== undefined) && !skipHash.has(before.table);
-          const hashOk = hashChecked ? afterHash === before.hash : null;
+          const hashChecked = expectedDelta === 0 && !skipHash.has(before.table);
+          const hashOk = hashChecked ? after.hash === before.hash : null;
           if (!countOk) {
             failures.push(
               `table ${before.table}: row count ${after.count} != ${before.count} + ${expectedDelta} (expected delta not explained)`,

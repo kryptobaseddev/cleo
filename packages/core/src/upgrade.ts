@@ -709,10 +709,7 @@ export async function runUpgrade(
               details: `Mirrored the metadata of ${mirrored} doc(s) onto their identity`,
             });
           }
-        }
-        // T16705: docs an earlier version left named by a text they no longer have.
-        // Also after a halted migration (T16739): it rolled back, this repair is its own.
-        if (!isDryRun) {
+          // T16705: docs an earlier version left named by a text they no longer have.
           const { findReturnedDocs, settleReturnedDoc } = await import('./docs/returned-row.js');
           let settled = 0;
           for (const doc of await findReturnedDocs(docsRoot))
@@ -731,7 +728,7 @@ export async function runUpgrade(
         action: 'docs_migrate',
         status: 'error',
         details: `docs identity migration failed: ${String(err)}`,
-        fix: 'Run `cleo docs migrate --dry-run` to inspect the plan, and `cleo docs doctor --only returned-text --apply` for the repair that did not run.',
+        fix: 'Run `cleo docs migrate --dry-run` to inspect the plan.',
       });
       errors.push(`docs migrate: ${String(err)}`);
     }
