@@ -1591,7 +1591,7 @@ const publishCommand = defineCommand({
     'slug-or-id': {
       type: 'positional',
       description:
-        'Slug, file name, attachment id, or full sha256 hex of the doc to publish. Required for --target pr, and for --target file when the owner has several docs.',
+        'Slug, file name, attachment id, or full sha256 hex of the doc to publish. Omit it with --target file to publish the current version of the only doc the owner has; needed when it has several, and for --target pr.',
       required: false,
     },
     target: {
