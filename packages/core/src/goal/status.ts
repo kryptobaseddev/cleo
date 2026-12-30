@@ -138,7 +138,7 @@ export async function goalStatus(
   const ended = ['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
   if (!ended && Array.isArray(run.cleo?.goal)) {
     const { criterionChanges } = await import('./criterion-changes.js');
-    const changes = await criterionChanges(root, run.goal, run.cleo.goal, opts.onStoreRead);
+    const changes = await criterionChanges(root, run.goal, run.cleo.goal, run, opts.onStoreRead);
     if (changes) report.criterionChanges = changes;
   }
   const refused = refusal?.harness === 'kimi' && refusal.goal === run.goal;

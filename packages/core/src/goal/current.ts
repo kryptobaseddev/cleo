@@ -784,7 +784,12 @@ export async function currentGoal(
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
   const changes =
     !ended && run.criteria.some((c) => c.proves?.length)
-      ? await (await import('./criterion-changes.js')).criterionChanges(root, slug, run.criteria)
+      ? await (await import('./criterion-changes.js')).criterionChanges(
+          root,
+          slug,
+          run.criteria,
+          run,
+        )
       : undefined;
   const line = goalLine(
     goal,

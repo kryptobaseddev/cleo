@@ -1,83 +1,136 @@
 /** Compare an immutable run's explicit proof targets with current board rows (T16670). */
+import { join } from 'node:path';
 import type { AcRow } from '@cleocode/contracts';
 import { GOAL_AC_REF_REGEX } from '@cleocode/contracts/goal-contract-schema.js';
-import { isStoredAcceptanceGate } from '../store/converters.js';
+import { inArray } from 'drizzle-orm';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { safeParseJson } from '../store/parsers.js';
-import { GOAL_ID } from './draft-paths.js';
+import { parseStoreTimestamp } from '../store/row-identity.js';
+import { getDb } from '../store/sqlite.js';
+import { taskAcceptanceCriteriaHistory as history } from '../store/tasks-schema.js';
+import { draftDirectories, GOAL_ID, readDraftFile } from './draft-paths.js';
+import { parseRun } from './run-file.js';
 
-type Linked = { readonly statement: string; readonly proves?: readonly string[] };
+// UUIDv7 records the original birth even when an edit reinserts a row with a new createdAt.
+function birth(uid: string | null | undefined, date: string) {
+  const time = uid?.[14] === '7' ? Number.parseInt(uid.replaceAll('-', '').slice(0, 12), 16) : 0;
+  return time || parseStoreTimestamp(date) || 0;
+}
 
-/** Count each target once. A task may have many checks for one AC and unrelated invariants. */
+// Runtime status lacks the start time. Its current binding time changes at takeover.
+async function runStart(root: string, slug: string, runId: string | null) {
+  for (const dir of await draftDirectories(root)) {
+    try {
+      const run = parseRun(readDraftFile(root, join(dir, slug, 'run.json')));
+      if (run.runId === runId) return run.createdAt;
+    } catch {
+      // The other store may hold this run.
+    }
+  }
+  return undefined;
+}
+
+/** First old text after the start is the baseline. Later edits can restore that exact text. */
+async function originals(root: string, ids: string[], start: number) {
+  const db = await getDb(root);
+  const first = new Map<string, { time: number; uid: string | null; text: string }>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const edits = await db
+      .select({
+        id: history.acId,
+        uid: history.acUid,
+        at: history.recordedAt,
+        event: history.uid,
+        text: history.previousText,
+      })
+      .from(history)
+      .where(inArray(history.acId, ids.slice(i, i + 500)))
+      .orderBy(history.id)
+      .all();
+    for (const edit of edits) {
+      const time = birth(edit.event, edit.at);
+      if (time >= start && time < (first.get(edit.id)?.time ?? Infinity))
+        first.set(edit.id, { time, uid: edit.uid, text: edit.text });
+    }
+  }
+  return first;
+}
+
+/** Count a linked criterion once, even when multiple checks prove it with different words. */
 export async function criterionChanges(
   root: string,
   slug: string,
-  criteria: readonly Linked[],
+  criteria: readonly { readonly proves?: readonly string[] }[],
+  run: { startedAt?: number; runId?: string | null },
   onStoreRead?: () => void,
 ): Promise<string | undefined> {
   const unavailable =
-    'Task criteria could not be compared. Check cleo goal status before continuing.';
+    'Task criteria could not be compared. Check the linked tasks before continuing.';
   try {
-    const targets = new Map<string, Set<string>>();
+    const targets = new Set<string>();
     const tasks = new Set<string>();
-    for (const { statement, proves } of criteria) {
+    for (const { proves } of criteria) {
       if (!proves?.length) continue;
       if (!Array.isArray(proves)) return unavailable;
       for (const ref of proves) {
         if (typeof ref !== 'string' || !GOAL_AC_REF_REGEX.test(ref)) return unavailable;
-        const key = ref.split('@')[0] ?? '';
-        tasks.add(key.slice(0, key.indexOf('#')));
-        const words = targets.get(key) ?? new Set<string>();
-        words.add(statement.trim());
-        targets.set(key, words);
+        targets.add(ref.split('@')[0] ?? '');
+        tasks.add(ref.slice(0, ref.indexOf('#')));
       }
     }
     if (!tasks.size) return undefined;
     if (!GOAL_ID.test(slug)) return unavailable;
+    const start = run.startedAt ?? (await runStart(root, slug, run.runId ?? null));
+    if (!start) return unavailable;
     onStoreRead?.();
     const accessor = await getTaskAccessor(root);
     const ids = [...tasks];
     const rows: AcRow[] = accessor.getAcRowsForTasks ? await accessor.getAcRowsForTasks(ids) : [];
     if (!accessor.getAcRowsForTasks)
       for (const id of ids) rows.push(...(await accessor.getAcRows(id)));
-    // An ordinal alone cannot establish what was removed from an absent legacy task.
-    const present = new Set(rows.map((row) => row.taskId));
-    for (const id of ids) {
-      if (present.has(id) || (await accessor.loadSingleTask(id))) continue;
-      for (const key of targets.keys()) if (key.startsWith(`${id}#AC`)) targets.delete(key);
+    const byId = new Map<string, AcRow>();
+    const byUid = new Map<string, AcRow>();
+    for (const row of rows) {
+      byId.set(`${row.taskId}#${row.id}`, row);
+      byId.set(`${row.taskId}#AC${row.ordinal}`, row);
+      if (row.uid) byUid.set(`${row.taskId}#${row.uid}`, row);
     }
-
+    const before = await originals(
+      root,
+      [...targets].map((key) => key.slice(key.indexOf('#') + 1)),
+    );
+    const linked = new Set<AcRow>();
     let added = 0,
       changed = 0,
+      missing = 0,
       first = '';
-    for (const row of rows) {
-      const uuid = `${row.taskId}#${row.id}`;
-      const alias = `${row.taskId}#AC${row.ordinal}`;
-      const names = [targets.get(uuid), targets.get(alias)];
-      targets.delete(uuid);
-      targets.delete(alias);
-      if (!names[0] && !names[1]) {
-        added++;
-        first ||= alias;
-        continue;
-      }
-      let text = row.text.trim();
-      if (row.kind === 'evidence_bound') {
-        const gate = safeParseJson(text);
-        if (!isStoredAcceptanceGate(gate)) return unavailable;
-        const { gateStatement } = await import('./draft.js');
-        text = gateStatement(gate);
-      }
-      if (names.some((words) => words && (words.size !== 1 || !words.has(text)))) {
-        changed++;
-        first ||= alias;
+    for (const key of targets) {
+      const task = key.slice(0, key.indexOf('#'));
+      const id = key.slice(key.indexOf('#') + 1);
+      const old = before.get(id);
+      const row = old?.uid ? byUid.get(`${task}#${old.uid}`) : byId.get(key);
+      if (!row) {
+        // An ordinal cannot establish removal from an absent legacy task.
+        if (id.startsWith('AC') && !(await accessor.loadSingleTask(task))) continue;
+        missing++;
+        first ||= key;
+      } else if (!linked.has(row)) {
+        linked.add(row);
+        if (old && old.text !== row.text) {
+          changed++;
+          first ||= `${task}#AC${row.ordinal}`;
+        }
       }
     }
-    if (!added && !changed && !targets.size) return undefined;
-    first ||= targets.keys().next().value ?? '';
-    return `Task criteria — ${added} unlinked, ${changed} changed, ${targets.size} missing (${first}). After review use cleo-goal amend ${slug} --file revised.yaml --reason "Align task criteria" (Goal 0.16+).`;
+    for (const row of rows) {
+      if (!linked.has(row) && birth(row.uid, row.createdAt) > start) {
+        added++;
+        first ||= `${row.taskId}#AC${row.ordinal}`;
+      }
+    }
+    if (!added && !changed && !missing) return undefined;
+    return `Task criteria — ${added} unlinked, ${changed} changed, ${missing} missing (${first}). After review use cleo-goal amend ${slug} --file revised.yaml --reason "Align task criteria" (Goal 0.16+).`;
   } catch {
-    // An unavailable store must never turn a successful takeover into a failed reply.
+    // A read failure must never turn a successful takeover into a failed reply.
     return unavailable;
   }
 }

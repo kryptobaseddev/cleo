@@ -322,7 +322,11 @@ async function claimsOf(
   try {
     const read = await contractIn(root, goal.slug, join(root, goal.dir), run);
     const { criterionChanges } = await import('./criterion-changes.js');
-    changes = read ? await criterionChanges(root, goal.slug, read.contract.criteria) : undefined;
+    changes = read
+      ? await criterionChanges(root, goal.slug, read.contract.criteria, {
+          startedAt: run?.createdAt ?? goal.run.startedAt,
+        })
+      : undefined;
     const tasks = read?.contract.cleo?.tasks.map(({ id }) => id) ?? [];
     if (tasks.length === 0) return changes ? { criterionChanges: changes } : {};
     const { moveGoalClaims } = await import('./task-claims.js');

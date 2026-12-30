@@ -2,7 +2,7 @@
  * `cleo goal status` (T13821): drafted goals come from their goal.yaml; the
  * live run comes only from `cleo-goal status --json` (an unknown schema
  * version is refused); a missing bin reports `not-installed` with the install
- * commands; runtime internals such as run.json are never read.
+ * commands; a matching run file supplies only the clock for linked criteria.
  *
  * @task T13821
  */
@@ -82,6 +82,17 @@ describe('goalStatus (T13821)', () => {
   it('T16670 compares only the selected running goal using its proof links, never the working draft', async () => {
     const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
     const live = { ...LIVE, cleo: { goal: [{ statement: 'Old', proves: [ref] }] } };
+    writeFileSync(
+      join(root, '.opencode', 'goals', 'ship-a', 'run.json'),
+      JSON.stringify({
+        runId: LIVE.runId,
+        status: 'aborted',
+        createdAt: LIVE.updatedAt - 2000,
+        updatedAt: LIVE.updatedAt,
+        turn: 0,
+        criteria: {},
+      }),
+    );
     fakeBin(live);
     try {
       const opts = { projectRoot: root, env: { PATH: bin } };
