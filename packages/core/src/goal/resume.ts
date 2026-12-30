@@ -12,7 +12,7 @@
 
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { GoalContract } from '@cleocode/contracts';
+import type { GoalContract, GoalHarnessHook, GoalPlanView, PlanChange } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -21,12 +21,22 @@ import {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
+import type { AdoptedFrom } from './adopt.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
-import { isGone, type OpenGoal, openGoals } from './current.js';
-import { GOAL_QUIET_MS } from './driver.js';
+import {
+  continuedBy,
+  type GoalMoves,
+  isGone,
+  isNamed,
+  movesOf,
+  type OpenGoal,
+  openGoals,
+} from './current.js';
+import { GOAL_QUIET_MS, goalHarnessHook } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
+import type { GoalClaims } from './task-claims.js';
 
 /** Most bytes of a hand-over, the owner's text apart: that one is always whole. */
 export const GOAL_HANDOVER_BYTES = 8192;
@@ -84,6 +94,16 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
 
 /** What {@link resumeGoal} did. */
 export interface GoalResumeResult {
+  /** Differences between the locked task links and the board at takeover. */
+  readonly criterionChanges?: string;
+  /** First: whether the program that continues the goal is in place in this harness (T16655). */
+  readonly driver: GoalHarnessHook;
+  /** What the runtime says will not work here, when anything. */
+  readonly limits?: readonly string[];
+  /** Claims on the goal's tasks that were not this session's: the old holder's moved, others kept. */
+  readonly claims?: GoalClaims;
+  /** Where a split or combine brought its criteria from and to, when one did. */
+  readonly moves?: GoalMoves;
   /** The goal's folder. */
   readonly dir: string;
   /** Whether its files came back from the store. */
@@ -94,8 +114,19 @@ export interface GoalResumeResult {
   readonly otherVersions: readonly string[];
   /** The runtime's hand-over: old and new holder, open criteria and the next step. */
   readonly handover: Handover | ShortHandover;
+  /** The plan the goal belongs to. */
+  readonly plans?: readonly GoalPlanView[];
+  /** Set when that plan was edited since the goal was made from it. */
+  readonly planChange?: PlanChange;
+  /** The goal's criteria as steps: the ones that hold, and the first that does not. */
+  readonly steps?: {
+    readonly finished: readonly string[];
+    readonly next: { readonly id: string; readonly statement: string } | null;
+  };
   /** What the store does not hold of the goal now, when anything. */
   readonly gap?: string;
+  /** Set when the goal was set in a harness itself until now (T16662). */
+  readonly continuedFrom?: AdoptedFrom;
 }
 
 const folderOf = (goal: OpenGoal): string => join(goal.root, goal.dir);
@@ -201,7 +232,9 @@ async function fitHandover(
     }),
   });
   // Until a part is in, its name stays in the list of what is missing.
-  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan', 'checks'];
+  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan'];
+  // From CLEO Goal 0.15.4 each criterion says how it is checked.
+  if (!criteria.some(({ check }) => check)) missing.push('checks');
   let short: ShortHandover = {
     ok,
     slug,
@@ -231,10 +264,13 @@ async function fitHandover(
   const shown: HandoverCriterion[] = [];
   const before: string[] = [];
   for (const row of open) {
-    // A long detail makes way before its criterion does.
-    const { detail, ...bare } = row;
+    // A long detail makes way before its criterion does, and then its check.
+    const { detail, ...noDetail } = row;
+    const { check, ...bare } = noDetail;
     const tries = [{ row, left: missing }];
-    if (detail) tries.push({ row: bare, left: [...new Set([...missing, 'details'])] });
+    const without = (name: string) => [...new Set([...(tries.at(-1)?.left ?? []), name])];
+    if (detail) tries.push({ row: noDetail, left: without('details') });
+    if (check) tries.push({ row: bare, left: without('checks') });
     for (const { row: shownRow, left } of tries) {
       const candidate = {
         ...short,
@@ -269,7 +305,7 @@ export function chooseGoal(
   const { slug, folder } = options;
   const open = goals.filter(
     (goal) =>
-      (!slug || goal.slug === slug) && (!folder || folderOf(goal) === resolve(root, folder)),
+      (!slug || isNamed(goal, slug)) && (!folder || folderOf(goal) === resolve(root, folder)),
   );
   const [goal] = open;
   if (!goal) {
@@ -295,6 +331,82 @@ export function chooseGoal(
   );
 }
 
+/** Move the claims of the old holder with the goal. It has moved already, so a failure is only named. */
+async function claimsOf(
+  root: string,
+  goal: OpenGoal,
+  run: ReturnType<typeof readRun>,
+): Promise<Pick<GoalResumeResult, 'claims' | 'criterionChanges'>> {
+  let changes: string | undefined;
+  try {
+    const read = await contractIn(root, goal.slug, join(root, goal.dir), run);
+    const { criterionChanges } = await import('./criterion-changes.js');
+    changes = read
+      ? await criterionChanges(root, goal.slug, read.contract.criteria, {
+          startedAt: run?.createdAt ?? goal.run.startedAt,
+        })
+      : undefined;
+    const tasks = read?.contract.cleo?.tasks.map(({ id }) => id) ?? [];
+    if (tasks.length === 0) return changes ? { criterionChanges: changes } : {};
+    const { moveGoalClaims } = await import('./task-claims.js');
+    const { formerGoalHolder } = await import('./start-authority.js');
+    // As the goal was read before the takeover.
+    const { harness, harnessSessionId } = goal.run;
+    const former =
+      harness && harnessSessionId ? await formerGoalHolder(root, harness, harnessSessionId) : null;
+    return {
+      claims: await moveGoalClaims(root, tasks, former),
+      ...(changes && { criterionChanges: changes }),
+    };
+  } catch (error) {
+    return {
+      claims: {
+        moved: [],
+        kept: [],
+        unread: `${error instanceof Error ? error.message : String(error)}. Look at each task with cleo claim show <id>`,
+      },
+      ...(changes && { criterionChanges: changes }),
+    };
+  }
+}
+
+/** The goal's plan and steps. The goal has moved already, so what cannot be read is left out. */
+async function planAndSteps(
+  root: string,
+  goal: OpenGoal,
+  run: ReturnType<typeof readRun>,
+): Promise<Pick<GoalResumeResult, 'plans' | 'planChange' | 'steps'>> {
+  const folder = join(root, goal.dir);
+  const contract = (await contractIn(root, goal.slug, folder, run).catch(() => undefined))
+    ?.contract;
+  if (!contract || !run) return {};
+  const holds = (id: string): boolean => run.criteria[id]?.status === 'pass';
+  const next = contract.criteria.find(({ id, essential }) => essential && !holds(id));
+  const { planLinks, plansOfGoal } = await import('../plan/links.js');
+  const { checkedPlanChange, planChangeOf } = await import('../plan/change.js');
+  const plans = await plansOfGoal(root, contract).catch(() => []);
+  const { change } = await checkedPlanChange(() =>
+    planChangeOf(root, {
+      tasks: contract.cleo?.tasks.map(({ id }) => id) ?? [],
+      startedAt: run.createdAt ?? 0,
+      criteria: contract.criteria.map(({ id }) => ({ status: holds(id) ? 'pass' : 'unknown' })),
+      plans: planLinks(contract.meta),
+    }),
+  );
+  return {
+    ...(plans.length > 0 && { plans }),
+    ...(change && { planChange: change }),
+    steps: {
+      finished: contract.criteria.flatMap(({ id }) => (holds(id) ? [id] : [])),
+      next: next ? { id: next.id, statement: next.statement } : null,
+    },
+  };
+}
+
+/** The way out for a goal that CLEO 2026.12.30 or older drafted or moved (T16662). */
+const unfairProtection = (slug: string, file: string): string =>
+  `This goal may never pass: its contract protects .cleo/**, a line CLEO wrote until 2026.12.30, and every new or changed file there counts against it, also those CLEO writes. If a verdict says INTEGRITY, run: grep -vxF '  - .cleo/**' ${shellQuote(file)} | cleo-goal amend ${slug} --file - --reason 'CLEO wrote this protection, not the owner' (CLEO Goal 0.16 or later). It changes nothing yet and answers with the question for the owner. Do not edit goal.yaml itself: it must fit its lock.`;
+
 /**
  * Continue an open goal in the calling harness session.
  *
@@ -309,16 +421,55 @@ export async function resumeGoal(
     readonly slug?: string;
     readonly folder?: string;
     readonly from?: string;
+    /** The caller's harness, when the environment names several. */
+    readonly harness?: string;
+    /** The caller's session in it. */
+    readonly session?: string;
     readonly full?: boolean;
   } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
-  const { folder: wanted, from } = options;
-  // A goal of the harness itself goes on in its own session only.
-  const named = (await openGoals(root)).filter((goal) => !goal.inHarness);
+  const { folder: wanted } = options;
+  const open = await openGoals(root);
+  const driven = open.filter((goal) => !goal.inHarness);
+  // Without a name, a goal CLEO started comes before one set in a harness.
+  const named = options.slug || driven.length === 0 ? open : driven;
   const chosen = chooseGoal(named, root, 'resume', options);
-  if (!chosen.success) return chosen;
+  if (!chosen.success) {
+    // A task id means the goal that serves it, as cleo goal status --task shows it (T16683).
+    const served =
+      options.slug && !open.some((goal) => isNamed(goal, options.slug ?? ''))
+        ? await (await import('./task-goals.js')).goalsOfTask(root, options.slug)
+        : undefined;
+    if (served?.open.length) {
+      const meant = chooseGoal(served.open, root, 'resume', { folder: options.folder });
+      return meant.success ? resumeGoal(root, { ...options, slug: meant.data.slug }) : meant;
+    }
+    if (served?.drafts.length) {
+      // @sync-invariant none:input-shape a draft has no run to take over; nothing is written
+      return engineError(
+        'E_NOT_FOUND',
+        `No open goal for ${options.slug}: ${served.drafts.join(', ')} is drafted and has no open run`,
+        { exitCode: ExitCode.NOT_FOUND, fix: `cleo goal start ${served.drafts[0]}` },
+      );
+    }
+    const next = options.slug && (await continuedBy(root, options.slug));
+    // The session that held the old goal does not hold this one.
+    return next
+      ? resumeGoal(root, { ...options, slug: next, folder: undefined, from: undefined })
+      : chosen;
+  }
   const goal = chosen.data;
+  if (goal.inHarness && goal.root === root) {
+    const { adoptHarnessGoal } = await import('./adopt.js');
+    const adopted = await adoptHarnessGoal(root, goal, options, driven);
+    if (!adopted.success) return adopted;
+    const { slug, holder, from } = adopted.data;
+    // The folder named the project; the new goal has one of its own.
+    const next = { ...options, slug, folder: undefined, from: holder };
+    const taken = await resumeGoal(root, next);
+    return taken.success ? engineSuccess({ ...taken.data, continuedFrom: from }) : taken;
+  }
   const busy = named.find(
     (other) =>
       other !== goal &&
@@ -391,13 +542,44 @@ export async function resumeGoal(
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
   const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
-  const taken = takeoverGoal(root, root, goal.slug, from, retry);
+  // A goal that was moved here waits under a stand-in named after it: no session to ask about.
+  const holder = goal.run.harnessSessionId;
+  const from = options.from ?? (holder?.endsWith(`-${goal.slug}`) ? holder : undefined);
+  const taken = takeoverGoal(root, root, goal.slug, { ...options, from }, retry);
   if (!taken.success) return taken;
   const handover = options.full
     ? taken.data
     : await fitHandover(taken.data, root, join(root, goal.dir), `${retry} --full`);
+  const run = readRun(join(root, goal.dir));
+  const harness = run?.bound?.harness ?? null;
+  const driver = goalHarnessHook(root, harness);
+  if (run?.bound) {
+    const { recordTakeover } = await import('./start.js');
+    recordTakeover(root, {
+      slug: goal.slug,
+      runId: run.runId,
+      harness,
+      harnessSessionId: run.bound.sessionID,
+      ...(driver.file !== null && { hookFile: driver.file }),
+    });
+  }
+  const taskState = await claimsOf(root, goal, run);
+  const plan = await planAndSteps(root, goal, run);
+  const locked = await contractIn(root, goal.slug, join(root, goal.dir), run);
+  const limits = [
+    ...(taken.data.limits ?? []),
+    ...(locked?.contract.protect.includes('.cleo/**')
+      ? [unfairProtection(goal.slug, join(root, goal.dir, 'goal.yaml'))]
+      : []),
+  ];
   const gap = await copyGoalsNow(root);
+  const moves = movesOf(goal);
   return engineSuccess({
+    driver,
+    ...(moves && { moves }),
+    ...(limits.length > 0 && { limits }),
+    ...taskState,
+    ...plan,
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],

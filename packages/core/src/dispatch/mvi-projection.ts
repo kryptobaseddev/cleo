@@ -155,11 +155,23 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'type',
     'kind',
     'relationCounts',
+    // T16624: goals that were split or combined name the ones that go on.
+    'goalMoves',
     'notePage',
     // T16616: the plan a task search found on the task.
     'plan',
   ]),
-  epic: new Set(['id', 'title', 'status', 'priority', 'parentId', 'type', 'kind', 'childRollup']),
+  epic: new Set([
+    'id',
+    'title',
+    'status',
+    'priority',
+    'parentId',
+    'type',
+    'kind',
+    'childRollup',
+    'goalMoves',
+  ]),
   saga: new Set(['id', 'title', 'status', 'priority', 'type', 'label', 'childRollup']),
   doc: new Set([
     'id',
@@ -1534,10 +1546,14 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     // rule, and the goal never does (T16615). What still fits comes back below.
     const plans = summary['plans'];
     const planLines = isRecord(plans) && Array.isArray(plans['lines']) ? plans['lines'] : [];
-    const showPlans = (lines: unknown[]) => {
-      if (isRecord(plans)) summary['plans'] = { ...plans, lines };
+    // The goal and step of the first plan go before its line, and never stand without it (T16683).
+    const showPlans = (lines: unknown[], whole = lines.length > 0) => {
+      if (!isRecord(plans)) return;
+      const { current, ...rest } = plans;
+      summary['plans'] = { ...rest, ...(whole && current !== undefined && { current }), lines };
     };
     if (over()) showPlans(planLines.slice(0, 1));
+    if (over()) showPlans(planLines.slice(0, 1), false);
     if (original && isRecord(anchors)) fitRootRecords(anchors, options.fullView, over);
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
@@ -1572,9 +1588,14 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       fitResumeCore(minimal, anchors, options.fullView, over);
       restoreNewerRootReads(anchors, original, over);
     }
-    for (let shown = planLines.length; shown >= 0; shown--) {
+    const views = planLines.map((_, i) => ({ shown: planLines.length - i, whole: true }));
+    for (const { shown, whole } of [
+      ...views,
+      { shown: Math.min(1, planLines.length), whole: false },
+      { shown: 0, whole: false },
+    ]) {
       const before = summary['plans'];
-      showPlans(planLines.slice(0, shown));
+      showPlans(planLines.slice(0, shown), whole);
       if (!over()) break;
       if (before === undefined) Reflect.deleteProperty(summary, 'plans');
       else summary['plans'] = before;

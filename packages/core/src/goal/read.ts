@@ -19,9 +19,10 @@ import type {
   GoalStatusResult,
   ProjectGoal,
 } from '@cleocode/contracts/operations/goal';
+import type { GoalRuntimeStatus } from '@cleocode/goal/status';
 import { getProjectRoot } from '../paths.js';
 import { draftDirectories, GOAL_ID, isStoredDraft, readDraft } from './draft-paths.js';
-import { goalDriver, recordedHookFile } from './driver.js';
+import { boundHookFile, goalDriver } from './driver.js';
 import { GOAL_PACKAGE, projectGoalReader, recordedTurns } from './runtime.js';
 import { draftedGoals, goalStatus } from './status.js';
 
@@ -157,12 +158,8 @@ export async function listProjectGoals(
     const read = runs.some((slug) => folders.get(slug) === 'run')
       ? await projectGoalReader(opts.env)
       : null;
-    // The aggregate reader scans every folder, even for a named query.
-    const live =
-      read && ![...folders.values()].some((kind) => kind === 'linked' || kind === 'external')
-        ? await read(root, { env: {}, cleo: skipRollup }).catch(() => null)
-        : null;
-    if (live && live.schemaVersion !== GOAL_RUNTIME_SCHEMA_VERSION) return refusal();
+    // Only pre-T426 runtimes need a project-wide read. It scans every folder, even for a slug.
+    let live: GoalRuntimeStatus | null | undefined;
     let total = 0;
     for (const slug of runs) {
       const kind = folders.get(slug);
@@ -202,15 +199,42 @@ export async function listProjectGoals(
       if (row.state === 'finished' && opts.slug === undefined) continue;
       total++;
       if (goals.length >= PROJECT_LIMIT) continue;
-      const selected =
-        live?.goal === slug && live.runId === row.runId && live.updatedAt === row.updatedAt;
+      let progress: ProjectGoal['progress'] = null;
+      let title = 'title' in row ? row.title : null;
+      if ('proven' in row || 'total' in row) {
+        // A missing lock makes both counts explicitly unknown. Never borrow another run's proof.
+        const proven = 'proven' in row ? row.proven : null;
+        const count = 'total' in row ? row.total : null;
+        if (
+          typeof proven === 'number' &&
+          typeof count === 'number' &&
+          Number.isSafeInteger(proven) &&
+          Number.isSafeInteger(count) &&
+          proven >= 0 &&
+          count > 0 &&
+          proven <= count
+        ) {
+          progress = { proven, total: count };
+        }
+      } else {
+        if (live === undefined) {
+          live = [...folders.values()].some((kind) => kind === 'linked' || kind === 'external')
+            ? null
+            : await read(root, { env: {}, cleo: skipRollup }).catch(() => null);
+          if (live && live.schemaVersion !== GOAL_RUNTIME_SCHEMA_VERSION) return refusal();
+        }
+        if (live?.goal === slug && live.runId === row.runId && live.updatedAt === row.updatedAt) {
+          title = live.title;
+          progress = { proven: live.proven, total: live.total };
+        }
+      }
       const turns = recordedTurns(row);
       const bound = row.bound ?? null;
       const harness = bound?.harness ?? row.harness;
       const { driven, lastTurnAt, quietSince } = goalDriver(
         { goal: slug, status: row.status, bound },
         turns,
-        recordedHookFile(root, row.runId, {
+        boundHookFile(root, row.runId, {
           harness: bound?.harness ?? null,
           sessionId: turns.sessionId,
         }),
@@ -222,9 +246,9 @@ export async function listProjectGoals(
       }
       goals.push({
         slug,
-        title: await goalTitle(root, slug, selected ? live.title : null).catch(() => slug),
+        title: await goalTitle(root, slug, title).catch(() => slug),
         state: row.status,
-        progress: selected ? { proven: live.proven, total: live.total } : null,
+        progress,
         harness: typeof harness === 'string' && /^[\w.-]{1,64}$/.test(harness) ? harness : null,
         startedBy: agentName(row.provenance?.agent, turns.sessionId),
         holder: agentName(holder, turns.sessionId),

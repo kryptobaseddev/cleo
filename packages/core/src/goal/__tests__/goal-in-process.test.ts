@@ -130,6 +130,10 @@ function liveGoal(cleo = '', statements = ['s']): void {
     'x',
   ]);
   run(process.execPath, [join(DIST, 'cli.js'), 'start', 'ship-a', '--session', 's1', '--json']);
+  // `cleo goal start` wires this; the runtime alone does not (T16655).
+  mkdirSync(join(root, '.claude'), { recursive: true });
+  const Stop = [{ hooks: [{ type: 'command', command: 'cleo hook stop' }] }];
+  writeFileSync(join(root, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { Stop } }));
 }
 
 describe('T16416 project goals without a session', () => {
@@ -319,6 +323,58 @@ describe('T16416 project goals without a session', () => {
     });
   }, 30_000);
 
+  it('uses each named count and skips the aggregate scan when the runtime supplies counters', async () => {
+    const installed = runtime('exports');
+    const counts = {
+      first: [0, 2],
+      second: [3, 5],
+      unavailable: [null, null],
+      invalid: [8, 2],
+    };
+    for (const slug of Object.keys(counts)) {
+      const dir = join(root, '.cleo/goals', slug);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'run.json'), '{}');
+    }
+    const log = join(aux, 'reads');
+    writeFileSync(
+      join(aux, 'exports/node_modules/@cleocode/goal/dist/status.js'),
+      `
+      import {appendFileSync} from 'node:fs'
+      export async function readStatus(root, {slug}) {
+        appendFileSync(${JSON.stringify(log)},(slug ?? 'aggregate')+'\\n')
+        const [proven,total] = ${JSON.stringify(counts)}[slug]
+        return {schema:'open-goal.status/v1', slug, state:'live', status:'running',
+          runId:'private-'+slug, title:'Title '+slug, proven, total, holds:[],
+          harness:'claude', updatedAt:1, lastTick:null, bound:null, provenance:null}
+      }
+    `,
+    );
+    const opts = { projectRoot: root, env: installed };
+    const result = await listProjectGoals(opts);
+    expect(result).toMatchObject({
+      data: {
+        goals: [
+          { slug: 'first', title: 'Title first', progress: { proven: 0, total: 2 } },
+          { slug: 'invalid', progress: null },
+          { slug: 'second', title: 'Title second', progress: { proven: 3, total: 5 } },
+          { slug: 'unavailable', progress: null },
+        ],
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('private-');
+    expect(await listProjectGoals({ ...opts, slug: 'second' })).toMatchObject({
+      data: { goals: [{ slug: 'second', progress: { proven: 3, total: 5 } }] },
+    });
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual([
+      'first',
+      'invalid',
+      'second',
+      'unavailable',
+      'second',
+    ]);
+  });
+
   it('counts all live goals and finds a slug past the cap without borrowing progress', async () => {
     liveGoal();
     const env = runtime('exports');
@@ -426,6 +482,38 @@ describe('goal status in-process (T15534)', () => {
       read: 'cleo goal status',
     });
     expect(board.summary?.goal).toEqual(brief.resume?.goal);
+  });
+
+  it('T16655 shows a goal without a Stop hook as not driven in briefing and board', async () => {
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { computeFittedResumeBoard } = await import('../../sessions/resume-board.js');
+    liveGoal();
+    rmSync(join(root, '.claude'), { recursive: true });
+    const { runId } = JSON.parse(
+      readFileSync(join(root, '.opencode', 'goals', 'ship-a', 'run.json'), 'utf8'),
+    );
+    // The line of cleo goal start: without it another process cannot name the file.
+    const hookFile = join(root, '.claude', 'settings.local.json');
+    mkdirSync(join(root, '.cleo', 'audit'), { recursive: true });
+    writeFileSync(
+      join(root, '.cleo', 'audit', 'goal-start.jsonl'),
+      `${JSON.stringify({ runId, harness: 'claude', harnessSessionId: 's1', hookFile })}\n`,
+    );
+    vi.stubEnv('HOME', aux);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', undefined);
+    vi.stubEnv('PATH', runtime('exports').PATH);
+    const brief = await computeBriefing(root, { prs: false });
+    const { board } = await computeFittedResumeBoard(root, {
+      prs: false,
+      mbx: false,
+      reconcile: false,
+    });
+    for (const goal of [brief.resume?.goal, board.summary?.goal])
+      expect(goal).toMatchObject({
+        status: 'not-driven',
+        selection: 'latest-open',
+        line: expect.stringContaining('not driven: Claude Code has no CLEO Stop hook'),
+      });
   });
 
   it('T16204 names each passing criterion and the remaining failure after a real tick', async () => {

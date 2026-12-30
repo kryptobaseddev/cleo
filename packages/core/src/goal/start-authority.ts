@@ -23,7 +23,9 @@ import {
   isChildSession,
   isImplicitSession,
   listProviderSessions,
+  readProviderBinding,
   resolveBoundSession,
+  sessionLastSeenMs,
 } from '../store/session-store.js';
 
 /** The recorded standing of a session that may start a goal. */
@@ -275,6 +277,57 @@ export async function goalHolder(
 ): Promise<string | null> {
   const matches = await goalSessions(root, target, harness);
   return matches.length === 1 ? (matches[0]?.session.agentHandle ?? null) : null;
+}
+
+/**
+ * The CLEO session of the harness session that held a goal, gone or not (T16660). A session of
+ * an agent that only shared the harness is not the holder, so an agent-qualified binding never
+ * answers here.
+ *
+ * @param root - Project whose sessions and lead records are read.
+ * @param harness - The harness, as the goal runtime names it.
+ * @param target - Its session id.
+ * @returns The session, or `null` when none or several are recorded.
+ */
+export async function formerGoalHolder(
+  root: string,
+  harness: string,
+  target: string,
+): Promise<string | null> {
+  if (!target || target.includes('|')) return null;
+  const { goalHarnessOf } = await import('./start-wiring.js');
+  const found = new Set<string>();
+  for (const source of TERMINAL_KEY_SOURCES) {
+    if (source.kind !== 'provider' || goalHarnessOf(source.origin) !== harness) continue;
+    for (const lead of listLeadRecords(root))
+      if (lead.providerSessionId === target && lead.providerCli === source.mailboxCli)
+        found.add(lead.cleoSessionId);
+    const bound = await readProviderBinding(`env:${source.envVar}=${target}`, root);
+    if (bound) found.add(bound);
+  }
+  const [only] = found;
+  return found.size === 1 && only !== undefined ? only : null;
+}
+
+/**
+ * When the harness session that holds a goal last did anything in CLEO (T16686). A turn that ends
+ * without a Stop leaves no other trace here.
+ *
+ * @param root - Project whose sessions are read.
+ * @param harness - The harness, as the goal runtime names it.
+ * @param target - Its session id.
+ * @returns Epoch milliseconds, or `null` when no open session is known for it.
+ */
+export async function goalHolderSeenAt(
+  root: string,
+  harness: string,
+  target: string,
+): Promise<number | null> {
+  const id = await formerGoalHolder(root, harness, target);
+  const session = id ? await getSession(id, root) : null;
+  if (session?.status !== 'active') return null;
+  const at = sessionLastSeenMs(session);
+  return Number.isFinite(at) && at > 0 ? at : null;
 }
 
 /**

@@ -1981,7 +1981,7 @@ const doctorCommand = defineCommand({
       description:
         'Comma-separated repair classes to plan and apply (T14174): dangling-pointers, ' +
         'doc-version-skew, empty-provenance, wikilinks-drift, legacy-blob-coverage, ' +
-        'conduit-history-gaps, publication-ledger-drift. Other classes are left untouched.',
+        'conduit-history-gaps, publication-ledger-drift, returned-text. Other classes are left untouched.',
     },
     publication: {
       type: 'string',

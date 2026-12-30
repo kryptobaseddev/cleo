@@ -303,11 +303,23 @@ function overflowGoal(reason: string, totals: string, read: string, stage?: stri
   return { reason: render(), omitted: needsCopy };
 }
 
+/**
+ * The command that reads the goal of this continuation (T16685). Without a name it reads the
+ * newest live goal, which can be that of another session; CLEO Goal names it from 0.16.1 on.
+ */
+function readCommand(reason: string): string {
+  const slug =
+    /^Goal ".* read the whole goal: `(?:ocg|cleo-goal) status --json --full ([a-z0-9][a-z0-9-]{0,63})`$/m.exec(
+      reason,
+    )?.[1];
+  return `cleo-goal status --json${slug ? ` --full ${slug}` : ''}`;
+}
+
 // Count the original marks. Only the counters go into the timeout cache.
 function goalContinuation(reason: string, pointer = '') {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
   if (!header) return;
-  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.${pointer}`;
+  const read = `Read ${readCommand(reason)} and confirm run ${header[2]} before acting.${pointer}`;
   if (!reason.includes('</goal_status>')) {
     // Older ticks cut the rendered text at exactly 4000 characters. Neither
     // the unseen instructions nor the counters can be inferred from a prefix.
@@ -413,7 +425,7 @@ async function goalBlock(
     const render = (kept: string[], includeInstructions: boolean) =>
       [
         header,
-        'STOP. Confirm the run and turn with cleo-goal status --json before following any instructions.',
+        `STOP. Confirm the run and turn with ${readCommand(original)} before following any instructions.`,
         instructions && (includeInstructions ? instructions : missingInstructions),
         decision.progress,
         budget,
@@ -950,7 +962,7 @@ export function processStopDispatchDeps(
         return true;
       if (root === null) return false;
       const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');
-      return copyChangedGoalsInBackground(root);
+      return copyChangedGoalsInBackground(root, true);
     },
     runTick: (command, input, timeoutMs) =>
       runTickKillable(

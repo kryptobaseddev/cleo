@@ -98,6 +98,12 @@ export interface GoalStartRecord extends GoalStartProvenance {
   readonly note?: 'provenance not forwarded';
 }
 
+/** A goal another session took over, in `.cleo/audit/goal-start.jsonl` (T16655). */
+export type GoalTakeoverRecord = Pick<
+  GoalStartRecord,
+  'timestamp' | 'slug' | 'runId' | 'harness' | 'harnessSessionId' | 'hookFile'
+> & { readonly type: 'taken-over' };
+
 /** A refused start in `.cleo/audit/goal-start.jsonl`. */
 export interface GoalStartRefusalRecord {
   readonly timestamp: string;
@@ -180,6 +186,8 @@ export interface GoalRuntimeStatus {
   /** The harness session the run is bound to; omitted by runtimes that do not report Stops (T16352). */
   readonly bound?: {
     readonly harness: string;
+    /** That session. Only for a local answer: never send it over a host. */
+    readonly sessionID?: string;
     /** When it was bound, epoch milliseconds. */
     readonly at?: number;
     /** Stop events that have arrived from that session. */
@@ -187,6 +195,16 @@ export interface GoalRuntimeStatus {
     /** Whether any Stop has arrived. */
     readonly seen?: boolean;
   } | null;
+  /**
+   * What the runtime finds in the hook file of the reader's own environment. Names a file: not
+   * for a remote reader. Omitted by runtimes before 0.15.3.
+   */
+  readonly stopHook?: {
+    readonly state: string;
+    /** Codex only. A record is no proof: whether it still matches the entry is not checked. */
+    readonly trust?: 'recorded' | 'awaiting';
+    readonly file?: string;
+  };
   /** Set when an old runtime left the run verifying, so that no tick recovers it. */
   readonly recovery?: {
     readonly reason: string;
@@ -209,6 +227,10 @@ export interface GoalRuntimeStatus {
   readonly turn: number;
   readonly reason: string | null;
   readonly criteria: readonly GoalRuntimeCriterion[];
+  /** Task links of the running contract, when the runtime returned its CLEO rollup. */
+  readonly cleo?: {
+    readonly goal?: readonly { readonly statement: string; readonly proves: readonly string[] }[];
+  };
   readonly proven: number;
   readonly total: number;
   readonly budget: { readonly ratio: number; readonly parts: readonly GoalRuntimeBudgetPart[] };

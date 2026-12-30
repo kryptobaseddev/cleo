@@ -1198,7 +1198,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'next',
     description: 'Suggest next task to work on based on priority and dependencies',
-    dispatches: ['tasks.next'],
+    dispatches: ['tasks.next', 'tasks.plan'],
     load: async () => (await import('../commands/next.js')).nextCommand as CommandDef,
   },
   {
@@ -1350,8 +1350,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'plan',
     description:
-      'Task prioritization view: in-progress epics, ready tasks, blocked tasks, open bugs with scoring. Use when deciding what to work on next.',
-    dispatches: ['tasks.plan'],
+      'Show the plans of this project with state, progress, people and next step; open one by task, slug or words; save one from stdin (plan save); make its goal (plan start); work on one together (plan join|leave|handoff|done). What to work on next is: cleo next --all',
+    dispatches: ['docs.add', 'tasks.plans'],
     load: async () => (await import('../commands/plan.js')).planCommand as CommandDef,
   },
   {
@@ -1770,6 +1770,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'Provider-aware token telemetry from tasks.db (historical, per-operation tracking)',
     dispatches: ['admin.token'],
     load: async () => (await import('../commands/token.js')).tokenCommand as CommandDef,
+  },
+  {
+    name: 'trace',
+    description:
+      'Show in one call what belongs to a task, criterion, goal or plan of this project, both ways: its tasks, criteria with what proves them, goals and plans, also across a split or combine. Read-only.',
+    dispatches: [],
+    load: async () => (await import('../commands/trace.js')).traceCommand as CommandDef,
   },
   {
     name: 'transcript',

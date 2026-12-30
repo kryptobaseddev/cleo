@@ -8,6 +8,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   existsSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -176,6 +177,53 @@ function readGitlinkTarget(dir: string): string | null {
   } catch {
     return '';
   }
+}
+
+/**
+ * Every checkout of a project on this device that exists: the main one and its linked git
+ * worktrees, wherever they are. Read from the repository's own records, as
+ * `git worktree list` does, without starting git (T16656).
+ *
+ * @param root - Any checkout of the project.
+ * @returns Real paths, the main checkout first.
+ */
+export function checkoutsOf(root: string): string[] {
+  const main = realpathSync(resolveStoreOwnerRoot(root));
+  const records = join(readGitlinkTarget(main) || join(main, '.git'), 'worktrees');
+  const names = existsSync(records) ? readdirSync(records) : [];
+  const linked = names.flatMap((name) => {
+    try {
+      const marker = readFileSync(join(records, name, 'gitdir'), 'utf-8').trim();
+      return [realpathSync(dirname(resolve(records, name, marker)))];
+    } catch {
+      // Removed, or on a disk that is not mounted.
+      return [];
+    }
+  });
+  return [...new Set([main, ...linked])];
+}
+
+/**
+ * The checkout the caller stands in: a linked worktree of the project, else the project
+ * root. {@link getProjectRoot} names the main checkout in both, because the store is there.
+ *
+ * @param root - Project root.
+ * @param cwd - Where the caller stands.
+ * @returns Its root.
+ */
+export function callerCheckout(
+  root: string = getProjectRoot(),
+  cwd: string = process.cwd(), // CWD-OK: the folder the caller stands in is what is asked for
+): string {
+  let dir = realpathSync(cwd);
+  while (!existsSync(join(dir, '.git'))) {
+    const up = dirname(dir);
+    if (up === dir) return root;
+    dir = up;
+  }
+  if (!isGitLinkedCheckout(dir)) return root;
+  const owner = (of: string): string => realpathSync(resolveStoreOwnerRoot(of));
+  return owner(dir) === owner(root) ? dir : root;
 }
 
 /**

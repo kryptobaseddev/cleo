@@ -41,7 +41,7 @@ import {
   RESUME_GOAL_BYTES,
 } from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
-import type { CleoReader, GoalStateJson } from '@cleocode/goal/status';
+import type { CleoReader, GoalStateJson, ReadStatusOptions } from '@cleocode/goal/status';
 import { findOnPath } from '@cleocode/paths';
 import type { JsonLike } from '@cleocode/utils';
 import { treePids } from '../resources/process-footprint.js';
@@ -522,6 +522,10 @@ function runGoalJson<T>(
 /** First runtime that imports goals and takes them over. */
 const GOAL_TRANSFER_VERSION = '0.15.0';
 
+// A concurrent restore or a lost reply can leave a new holder on disk (T16661).
+const CHECK_GOAL_TRANSFER =
+  'Check the run and revision with cleo goal status --open. Before retrying, confirm the same run’s holder with cleo goal status. If another session holds it, coordinate with that session first.';
+
 /** Longest one goal's export or import may take. */
 const GOAL_TRANSFER_MS = 30_000;
 
@@ -575,10 +579,13 @@ export function importGoal(
     r.status === 2
       ? `${bin} cannot import a goal yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
-  // @sync-invariant none:local-only the runtime refused to write goal files; no cleo.db write
+  // @sync-invariant none:local-only the runtime may have written goal files; no cleo.db write
   return engineError('E_GOAL_IMPORT_REFUSED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
-    fix: `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`,
+    fix:
+      r.status === 2
+        ? `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`
+        : `Another session may have restored the folder. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
@@ -600,12 +607,20 @@ export type GoalTakeover =
         readonly statement: string;
         readonly status: string;
         readonly detail?: string;
+        /** How it is checked. From CLEO Goal 0.15.4, whose `brief` lists no criteria. */
+        readonly check?: string;
+        /** The task criteria it proves, from the same version. */
+        readonly proves?: readonly string[];
+        /** Set when the goal can be met without it, from the same version. */
+        readonly optional?: true;
       }[];
       /** The contract and the rules of work as the runtime tells them to a model. */
       readonly brief?: string;
       readonly progress?: object;
       readonly blocker?: object;
       readonly claim?: object;
+      /** What will not work for the new holder, a missing or untrusted Stop hook included. */
+      readonly limits?: readonly string[];
     }
   | {
       readonly ok: false;
@@ -624,7 +639,8 @@ const TAKEOVER_COMMAND = /cleo-goal takeover (\S+)( --from \S+)?(?: --project ('
  * @param projectRoot - Directory the caller works in.
  * @param goalRoot - Checkout that holds the goal.
  * @param slug - The goal.
- * @param from - Session it is taken from.
+ * @param who - The session it is taken from, and the caller's own harness and session where
+ *   the environment does not tell them.
  * @param retry - The `cleo goal resume` command that means this goal. It stands in a refusal
  *   for the runtime's own command, which skips the checks of the folder and the copy.
  * @param env - Environment for the bin lookup and spawn; it names the calling session.
@@ -634,13 +650,17 @@ export function takeoverGoal(
   projectRoot: string,
   goalRoot: string,
   slug: string,
-  from: string | undefined,
+  who: { readonly from?: string; readonly harness?: string; readonly session?: string },
   retry: string,
   env: Env = process.env,
 ): EngineResult<Extract<GoalTakeover, { ok: true }>> {
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
-  const args = ['takeover', slug, '--project', goalRoot, ...(from ? ['--from', from] : [])];
+  const flags = (['from', 'harness', 'session'] as const).flatMap((name) => {
+    const value = who[name];
+    return value ? [`--${name}`, value] : [];
+  });
+  const args = ['takeover', slug, '--project', goalRoot, ...flags];
   const r = spawnSync(bin, args, {
     cwd: projectRoot,
     encoding: 'utf-8',
@@ -661,7 +681,9 @@ export function takeoverGoal(
     const fix =
       code === 'E_TAKEOVER_HOLDER_LIVE' && holder
         ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
-        : undefined;
+        : code === 'E_TAKEOVER_CALLER'
+          ? `Say which harness you are: ${retry}${who.from ? ` --from ${who.from}` : ''} --harness <claude|codex|kimi|antigravity>`
+          : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
     return engineError(code, said, {
       exitCode: ExitCode.GENERAL_ERROR,
@@ -674,10 +696,13 @@ export function takeoverGoal(
     r.status === 2
       ? `${bin} cannot take a goal over yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
-  // @sync-invariant none:local-only the runtime did not change the run; no cleo.db write
+  // @sync-invariant none:local-only the runtime may have changed the run; no cleo.db write
   return engineError('E_GOAL_TAKEOVER_FAILED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
-    fix: `Nothing was taken over. Install the current runtime: ${GOAL_INSTALL_COMMAND}`,
+    fix:
+      r.status === 2
+        ? `Nothing was taken over. Install the current runtime: ${GOAL_INSTALL_COMMAND}`
+        : `The takeover may have succeeded. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
@@ -752,7 +777,7 @@ function readGoalReply<T>(
 }
 
 /** A missing executable may be a PATH issue even with a compatible runtime installed. */
-function goalRuntimeMissing<T>(): EngineResult<T> {
+export function goalRuntimeMissing<T>(): EngineResult<T> {
   // @sync-invariant none:local-only the goal bin is absent on this machine; nothing is written
   return engineError(
     'E_GOAL_RUNTIME_MISSING',
@@ -846,6 +871,15 @@ export async function resolveGoalStartBin(
   });
 }
 
+// T438 adds the full named read. The older readStatus({ slug }) returns no criteria.
+type StatusApi = typeof import('@cleocode/goal/status') & {
+  readStatusForGoal?: (
+    root: string,
+    slug: string,
+    opts: Omit<ReadStatusOptions, 'slug'>,
+  ) => Promise<import('@cleocode/goal/status').GoalRuntimeStatus>;
+};
+
 /**
  * Read the live goal as `cleo-goal status --json` reports it, in-process when
  * the installed runtime exports `@cleocode/goal/status` (T15534), else by
@@ -856,6 +890,7 @@ export async function resolveGoalStartBin(
  * @param env - environment for the bin lookup and the read (default `process.env`)
  * @param timeoutMs - deadline for the read (default 15 s; `cleo doctor` passes 2 s)
  * @param onStoreRead - told when the goal's `cleo:` block needs the task store
+ * @param slug - A task's own goal, independent of the most recent run (T16691).
  * @returns the status shape, or a failure (`E_GOAL_RUNTIME_MISSING`,
  *   `E_GOAL_RUNTIME_SCHEMA`, `E_GOAL_RUNTIME_USAGE`, `E_GOAL_RUNTIME_TIMEOUT`,
  *   `E_GOAL_RUNTIME_FAILED`)
@@ -865,20 +900,18 @@ export async function readGoalStatus(
   env: Env = process.env,
   timeoutMs = 15_000,
   onStoreRead?: () => void,
+  slug?: string,
 ): Promise<EngineResult<GoalRuntimeStatus>> {
   const deadline = Date.now() + timeoutMs;
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
-  const args = ['status', '--json'];
+  const args = slug ? ['status', '--json', '--full', slug] : ['status', '--json'];
   const timedOut: GoalReply = {
     status: null,
     stdout: null,
     error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }),
   };
-  const goal = await within(
-    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
-    deadline,
-  );
+  const goal = await within(importGoalExport<StatusApi>(bin, 'status', env), deadline);
   if (goal === undefined) return readGoalReply(timedOut, bin, args, projectRoot, timeoutMs);
   if (isServingConnection() && (goal === null || env.OCGOAL_CLEO_BIN !== undefined)) {
     // A program started here gets the host's environment, so its cleo reads would run as the host's session.
@@ -900,8 +933,26 @@ export async function readGoalStatus(
   // The reply goes through the bin's own JSON contract, so both paths answer and fail alike.
   const root = realpathSync(projectRoot);
   const { cleo, asSpawned } = coreCleoReads(root, env, deadline, onStoreRead);
-  const read = goal.readStatus(root, { env, ...(cleo === undefined ? {} : { cleo }) }).then(
-    (status): GoalReply => {
+  const options = { env, ...(cleo === undefined ? {} : { cleo }) };
+  const selected = async () => {
+    if (slug && goal.readStatusForGoal) {
+      const status = await goal.readStatusForGoal(root, slug, options);
+      if (status.goal !== null && status.goal !== slug) {
+        // @sync-invariant none:local-only the installed reader returned another goal, no write
+        throw Error('Unexpected goal in named status');
+      }
+      return status;
+    }
+    const status = await goal.readStatus(root, options);
+    if (slug && status.goal !== slug) {
+      const row = await goal.readStatus(root, { slug, env });
+      if (row.state === 'live') return null;
+    }
+    return status;
+  };
+  const read = selected().then(
+    (status): GoalReply | null => {
+      if (!status) return null;
       const rollup = status.cleo && { ...status.cleo, unread: asSpawned(status.cleo.unread) };
       return { status: 0, stdout: JSON.stringify(rollup ? { ...status, cleo: rollup } : status) };
     },
@@ -913,8 +964,19 @@ export async function readGoalStatus(
       }),
     }),
   );
-  const reply = (await within(read, deadline)) ?? timedOut;
-  return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
+  const reply = await within(read, deadline);
+  if (reply === null) {
+    // @sync-invariant none:local-only the installed runtime cannot read this live run in full
+    return engineError(
+      'E_GOAL_RUNTIME_FAILED',
+      `Goal ${slug} is live but its full status is unknown`,
+      {
+        exitCode: ExitCode.DEPENDENCY_ERROR,
+        fix: 'Upgrade CLEO Goal to 0.16.1 or later. For a list now, use cleo goal status --open.',
+      },
+    );
+  }
+  return readGoalReply<GoalRuntimeStatus>(reply ?? timedOut, bin, args, projectRoot, timeoutMs);
 }
 
 /** Turn evidence from a per-goal read, shared by the project list and local status. */

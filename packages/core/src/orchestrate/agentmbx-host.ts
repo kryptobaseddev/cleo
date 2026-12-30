@@ -346,8 +346,8 @@ export function npmGlobalInstallPrefix(
 export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TESTED_RANGE}`;
 
 /**
- * How CLEO runs `agentmbx setup`: it asks nothing, makes no owner key and signs no policy, so no
- * system dialog opens and no passphrase is asked (T16649).
+ * How CLEO runs `agentmbx setup`: unattended, without an owner key and without a signed policy
+ * (T16649).
  */
 export const AGENTMBX_SETUP_ARGS = ['setup', '--yes', '--no-owner', '--policy', 'ask'] as const;
 
@@ -978,7 +978,7 @@ function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
     .map((line) => line.trim())
     .filter((line) => !line.startsWith('app: '));
   const line =
-    lines.find((text) => /fail|error|could not|cannot|skipped/i.test(text)) ??
+    lines.find((text) => /fail|error|could not|cannot|skipped|no daemon answers/i.test(text)) ??
     lines.findLast((text) => text !== '');
   return (line ?? `agentmbx setup ended with ${r.exitCode ?? 'no answer in time'}`).slice(0, 300);
 }
@@ -1075,7 +1075,8 @@ export async function setUpBundledAgentMbx(
         restart,
       };
     const command = resolveAgentMbxBin(env);
-    // A server without a user service manager: agentmbx says so and ends with 0.
+    // A server without a user service manager: agentmbx says so, and ends with 0 in 0.5.131 and
+    // with 1 since 0.5.132. Setting it up again would not help, so this comes before the exit code.
     const noService = /^daemon: (.*no background service was installed)/m.exec(r.stdout)?.[1];
     const app = /^app: installed (\S+\.app)/m.exec(r.stdout)?.[1];
     const undo = [
@@ -1083,14 +1084,14 @@ export async function setUpBundledAgentMbx(
       ...(noService ? [] : [`"${command}" daemon uninstall`]),
     ].join(' && ');
     const made = { restart, command, ...(app && { app: `~/Applications/${app}` }), undo };
+    if (noService) {
+      const keep = `start it yourself and keep it running, for example from your init system: "${command}" daemon`;
+      return { ...no('failed', noService, keep, true), ...made };
+    }
     if (r.exitCode !== 0) {
       // The command is there now, so a second sign-in would take it for the person's own.
       const again = `"${command}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
       return { ...no('failed', setupFailure(r), again, true), ...made };
-    }
-    if (noService) {
-      const keep = `start it yourself and keep it running, for example from your init system: "${command}" daemon`;
-      return { ...no('failed', noService, keep, true), ...made };
     }
     return { state: 'done', installed: true, version, reason: null, ...made };
   } catch (err) {

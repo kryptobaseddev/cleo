@@ -75,9 +75,14 @@ export function createTaskV1ResultReporter(
   };
 }
 
-/** AgentMBX 0.5.115+ refuses mail to a task nobody works on now: there is nobody to tell, no fault. */
+/**
+ * Whether there is simply nobody to tell, which is no fault: nobody works on the task now, which
+ * AgentMBX 0.5.115+ refuses, or AgentMBX was never set up on this computer.
+ */
 function hasNoReader(warning: string): boolean {
-  return warning.includes('TASK_PROJECT_NO_MATCH');
+  return (
+    warning.includes('TASK_PROJECT_NO_MATCH') || warning.includes('mailbox is not initialized')
+  );
 }
 
 function kindOf(value: string): MbxKind {

@@ -342,6 +342,53 @@ describe('long goal continuations (T15711)', () => {
     }
   });
 
+  it('names the goal of the session when another one is newer (T16685)', () => {
+    const fixture = { passed: 0, claim: true, note: 'HOLD until all checks pass.' };
+    // A second live goal of another session, written later.
+    const goals = join(stateDir, '.opencode', 'goals');
+    realTick(fixture);
+    mkdirSync(join(goals, 'other'));
+    const yaml = readFileSync(join(goals, 'demo', 'goal.yaml'), 'utf8').replace(
+      'id: demo',
+      'id: other',
+    );
+    const run = JSON.parse(readFileSync(join(goals, 'demo', 'run.json'), 'utf8'));
+    // The tick bound the copied run to this session: without its own binding it would go on here.
+    const bound = { ...run.bound, sessionID: 't' };
+    const newer = { slug: 'other', sessionID: 't', bound, runId: 'bbbbbbbbbbbb' };
+    writeFileSync(join(goals, 'other', 'goal.yaml'), yaml);
+    writeFileSync(
+      join(goals, 'other', 'run.json'),
+      JSON.stringify({
+        ...run,
+        ...newer,
+        lock: lockOf(yaml),
+        createdAt: Date.now(),
+        // Later than the tick below, so that a read without a name takes this one.
+        updatedAt: Date.now() + 60_000,
+      }),
+    );
+
+    const got = parseTick(realTick(fixture), 'claude-code');
+    if (got.kind !== 'block') throw new Error('Expected a continuation');
+    const { reason } = JSON.parse(got.answer);
+    const command = 'status --json --full demo';
+    expect(reason).toContain(`Read cleo-goal ${command} and confirm run 2a63e611a001`);
+    const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
+    const cli = join(dirname(core.resolve('@cleocode/goal/tick')), 'cli.js');
+    const read = (args: string) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cli, ...args.split(' ')], {
+          cwd: stateDir,
+          encoding: 'utf8',
+          env: { PATH: process.env.PATH },
+        }),
+      );
+    expect(read(command)).toMatchObject({ goal: 'demo', runId: '2a63e611a001' });
+    // Without the name it is the other one.
+    expect(read('status --json')).toMatchObject({ goal: 'other' });
+  });
+
   it('keeps the release STOP after a 3600-character verdict', async () => {
     const { original, reasons } = await dispatchTick({
       passed: 131,
@@ -423,7 +470,7 @@ describe('long goal continuations (T15711)', () => {
       passed: 131,
       turns: 23,
       note: 'pending '.repeat(700),
-      blocker: 'STOP. Await review.'.padEnd(1294, 'x'),
+      blocker: 'STOP. Await review.'.padEnd(1200, 'x'),
     });
     const original: string = JSON.parse(run.stdout).reason;
     const parsed = parseTick(run, 'codex');
