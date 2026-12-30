@@ -152,7 +152,7 @@ describe('a conversation that is opened again (T16745)', () => {
       expect(started.error?.message).toBeUndefined();
       const id = started.data?.id ?? '';
       expect((await getSession(OLD, env.tempDir))?.status).toBe(state);
-      expect((await getSession(id, env.tempDir))?.parentSessionId).toBe(SPAWNER);
+      expect((await getSession(id, env.tempDir))?.parentSessionId).toBe(OLD);
       expect(await mayStartGoal(id)).toBe(false);
       const child = 'ses_20261229000000_ch1ld1';
       await save(child, opened);
@@ -166,7 +166,7 @@ describe('a conversation that is opened again (T16745)', () => {
       await bindOld();
       expect(await setSessionSpawnedBy(OLD, SPAWNER, env.tempDir)).toBe(true);
       const other = await start('another-name');
-      expect(other.data?.parentSessionId).toBe(SPAWNER);
+      expect(other.data?.parentSessionId).toBe(OLD);
       expect(await mayStartGoal(other.data?.id ?? '')).toBe(false);
       await save(OLD, opened - HOUR, {
         ...named(WORKER),
@@ -174,8 +174,26 @@ describe('a conversation that is opened again (T16745)', () => {
         endedAt: new Date(opened - HOUR).toISOString(),
       });
       const again = await start(WORKER);
-      expect(again.data?.parentSessionId).toBe(SPAWNER);
+      expect(again.data?.parentSessionId).toBe(OLD);
       expect(await mayStartGoal(again.data?.id ?? '')).toBe(false);
+    });
+
+    it('stays one through several starts, and under a name that once was a root', async () => {
+      await save(SPAWNER, opened - 3 * HOUR);
+      await save(OLD, opened - HOUR, named(WORKER));
+      await bindOld();
+      expect(await setSessionSpawnedBy(OLD, SPAWNER, env.tempDir)).toBe(true);
+      const lead = 'ses_20261229000000_1ead03';
+      await save(lead, opened - 2 * HOUR, {
+        ...named(LEAD),
+        status: 'ended',
+        endedAt: new Date(opened - 2 * HOUR).toISOString(),
+      });
+      for (const name of [LEAD, WORKER, 'second-name', 'third-name']) {
+        const started = await start(name);
+        expect(started.error?.message, name).toBeUndefined();
+        expect(await mayStartGoal(started.data?.id ?? ''), name).toBe(false);
+      }
     });
 
     it('does not make its lead a worker', async () => {
