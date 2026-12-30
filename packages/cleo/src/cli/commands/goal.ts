@@ -355,9 +355,9 @@ const storeCommand = defineCommand({
 });
 
 /**
- * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>]` — continue an open goal in this
- * harness session. The runtime decides about the take-over, and its refusal is
- * passed on unchanged.
+ * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>] [--full]` — continue an open goal
+ * in this harness session. The runtime decides about the take-over; its refusal is passed on
+ * with this command where it names its own.
  *
  * @task T16589
  */
@@ -375,6 +375,11 @@ const resumeCommand = defineCommand({
       description:
         'Session it is taken from; needed when that session was seen in the last 30 minutes',
     },
+    full: {
+      type: 'boolean',
+      description:
+        'Print the whole hand-over, every criterion included; asked again by the session that holds the goal, it changes nothing',
+    },
   },
   async run({ args }) {
     const { resumeGoal } = await import('@cleocode/core/goal/resume.js');
@@ -382,6 +387,7 @@ const resumeCommand = defineCommand({
       ...(typeof args.slug === 'string' && args.slug && { slug: args.slug }),
       ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
       ...(typeof args.from === 'string' && args.from && { from: args.from }),
+      ...(args.full === true && { full: true }),
     });
     if (!result.success) {
       const { message, code, fix, details, exitCode } = result.error;

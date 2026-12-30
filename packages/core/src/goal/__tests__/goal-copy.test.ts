@@ -131,14 +131,15 @@ if (verb === 'export') {
   const run = JSON.parse(fs.readFileSync(file));
   const from = args.includes('--from') ? named('--from') : null;
   if (process.env.GOAL_HOLDER_LIVE && from !== run.bound.sessionID) {
-    const reason = 'claude session ' + run.bound.sessionID + ' may still be working';
+    const reason = 'claude session ' + run.bound.sessionID + ' may still be working. If that session has ended, or you mean to replace it: cleo-goal takeover ' + args[0] + ' --from ' + run.bound.sessionID;
     console.log(JSON.stringify({ ok: false, code: 'E_TAKEOVER_HOLDER_LIVE', reason, holder: run.bound }));
     process.exit(1);
   }
   run.bound.sessionID = 'native-2';
   run.revision++;
   fs.writeFileSync(file, JSON.stringify(run));
-  console.log(JSON.stringify({ ok: true, slug: args[0], runId: run.runId, next: 'Go on' }));
+  const more = process.env.GOAL_HANDOVER ? JSON.parse(fs.readFileSync(process.env.GOAL_HANDOVER)) : {};
+  console.log(JSON.stringify({ ok: true, slug: args[0], runId: run.runId, next: 'Go on', ...more }));
 }
 `;
 
@@ -1197,15 +1198,76 @@ describe('cleo goal resume (T16589)', () => {
     expect((await stored()).run).toMatchObject({ engineRevision: 4, harnessSessionId: 'native-2' });
   });
 
-  it('passes a refusal of the runtime on unchanged, and takes the session it names', async () => {
+  it('hands a goal with 254 criteria over within 8192 bytes, and prints all of it on demand (T16639)', async () => {
+    const criteria = Array.from({ length: 254 }, (_, i) => ({
+      id: `C${i + 1}`,
+      statement: `${'The order page shows the right state '.repeat(4)}${i}`,
+      status: i < 100 ? 'pass' : 'fail',
+    }));
+    put(
+      'goal.yaml',
+      [
+        ...YAML.split('\n').filter((line) => !line.startsWith('  - {id: ')),
+        ...criteria.map(
+          ({ id, statement }) =>
+            `  - {id: ${id}, statement: ${statement}, check: {kind: verifier, ask: q}}`,
+        ),
+        'protect: [packages/secret]',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
+    const protocol = '<goal_protocol>\n- Never edit the contract.\n</goal_protocol>';
+    const full = {
+      ownerText: OWNER_TEXT.repeat(200),
+      outcome: 'The shop answers in 100 ms.',
+      criteria,
+      brief: `<goal_contract>\n${JSON.stringify(criteria)}\n</goal_contract>\n\n${protocol}`,
+      progress: { note: 'half way', next: 'Measure the cart' },
+      next: 'Go on with: Measure the cart',
+    };
+    vi.stubEnv('GOAL_HANDOVER', join(bin, 'handover.json'));
+    writeFileSync(join(bin, 'handover.json'), JSON.stringify(full));
+    const taken = await resumeGoal(root);
+    if (!taken.success) throw new Error(taken.error.message);
+    const { ownerText, ...rest } = taken.data.handover;
+    expect(ownerText).toBe(full.ownerText);
+    expect(Buffer.byteLength(JSON.stringify(rest))).toBeLessThanOrEqual(8192);
+    const shown = rest.criteria ?? [];
+    expect(shown.length).toBeGreaterThan(5);
+    expect(shown).toEqual(criteria.slice(100, 100 + shown.length));
+    expect(rest).toMatchObject({
+      next: full.next,
+      outcome: full.outcome,
+      progress: full.progress,
+      protocol,
+      rules: { protect: ['packages/secret'], nonGoals: ['A new design'] },
+      counts: { pass: 100, fail: 154 },
+      omitted: {
+        openCriteria: 154 - shown.length,
+        parts: [],
+        read: 'cleo goal resume ship-a --full',
+      },
+    });
+    expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+  });
+
+  it('names cleo goal resume in a refusal of the runtime, and takes the session it names', async () => {
     vi.stubEnv('GOAL_HOLDER_LIVE', '1');
     expect(await resumeGoal(root)).toMatchObject({
       success: false,
       error: {
         code: 'E_TAKEOVER_HOLDER_LIVE',
-        message: 'claude session native-1 may still be working',
+        message: expect.stringMatching(/replace it: cleo goal resume ship-a --from native-1$/),
+        fix: expect.stringMatching(
+          /^First confirm that claude session native-1 is lost: .* cleo goal resume ship-a --from native-1$/,
+        ),
         details: { holder: { sessionID: 'native-1' } },
       },
+    });
+    // The folder the caller named stays part of the command.
+    expect(await resumeGoal(root, { folder: goal })).toMatchObject({
+      error: { fix: expect.stringContaining(`ship-a --folder ${goal} --from native-1`) },
     });
     expect(holder()).toBe('native-1');
     expect(await resumeGoal(root, { from: 'native-1' })).toMatchObject({ success: true });

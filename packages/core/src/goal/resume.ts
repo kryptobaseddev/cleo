@@ -24,7 +24,29 @@ import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
 import { isGone, type OpenGoal, openGoals } from './current.js';
 import { GOAL_QUIET_MS } from './driver.js';
+import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
+
+/** Most bytes of a hand-over, the owner's text apart: that one is always whole. */
+export const GOAL_HANDOVER_BYTES = 8192;
+
+type Handover = Extract<GoalTakeover, { ok: true }>;
+
+/** A hand-over that would be too long: the facts of the run whole, and of the rest what fits. */
+export type ShortHandover = Omit<Handover, 'brief'> & {
+  /** What the contract forbids and where the goal stops. */
+  readonly rules?: object;
+  /** How to work on the goal, as the runtime says it. */
+  readonly protocol?: string;
+  /** Criteria in all, by state. Only open ones are listed in `criteria`. */
+  readonly counts: Readonly<Record<string, number>>;
+  /** What was left out, and the command that prints everything. It changes nothing. */
+  readonly omitted: {
+    readonly openCriteria: number;
+    readonly parts: readonly string[];
+    readonly read: string;
+  };
+};
 
 /** What {@link resumeGoal} did. */
 export interface GoalResumeResult {
@@ -37,7 +59,7 @@ export interface GoalResumeResult {
   /** Files of which the store holds a second version, a damaged one included; the good one came back. */
   readonly otherVersions: readonly string[];
   /** The runtime's hand-over: old and new holder, open criteria and the next step. */
-  readonly handover: Extract<GoalTakeover, { ok: true }>;
+  readonly handover: Handover | ShortHandover;
   /** What the store does not hold of the goal now, when anything. */
   readonly gap?: string;
 }
@@ -47,6 +69,63 @@ const folderOf = (goal: OpenGoal): string => join(goal.root, goal.dir);
 /** A goal's folder with what tells two of the same name apart. */
 const described = (goal: OpenGoal): string =>
   `${goal.slug} in ${folderOf(goal)} (revision ${goal.run.engineRevision}, last active ${new Date(goal.run.updatedAt).toISOString()})`;
+
+/**
+ * A hand-over within {@link GOAL_HANDOVER_BYTES}. One that fits stays as it is. Nothing is
+ * cut inside: a part or a criterion is whole, or it is left out and counted.
+ */
+async function fitHandover(
+  full: Handover,
+  root: string,
+  folder: string,
+  read: string,
+): Promise<Handover | ShortHandover> {
+  const fits = (value: Handover | ShortHandover): boolean =>
+    Buffer.byteLength(JSON.stringify({ ...value, ownerText: undefined })) <= GOAL_HANDOVER_BYTES;
+  if (fits(full)) return full;
+  const { criteria = [], brief = '', progress, blocker, claim, ...facts } = full;
+  const contract = await contractIn(root, full.slug, folder, readRun(folder));
+  const rules = contract && {
+    protect: contract.protect,
+    nonGoals: contract.non_goals,
+    constraints: contract.constraints,
+    scope: contract.scope,
+    stop: contract.stop,
+  };
+  const protocol = brief.slice(Math.max(0, brief.lastIndexOf('<goal_protocol>')));
+  const counts: Record<string, number> = {};
+  for (const { status } of criteria) counts[status] = (counts[status] ?? 0) + 1;
+  const open = criteria.filter(({ status }) => status !== 'pass');
+  // In order of need. Until a part is in, its name is in the list of what is missing.
+  const parts = Object.entries({ rules, protocol, progress, blocker, claim }).filter(
+    ([, part]) => part,
+  );
+  let missing = parts.map(([name]) => name);
+  if (!rules) missing.unshift('rules');
+  let short: ShortHandover = {
+    ...facts,
+    counts,
+    criteria: [],
+    omitted: { openCriteria: open.length, parts: missing, read },
+  };
+  for (const [name, part] of parts) {
+    const left = missing.filter((other) => other !== name);
+    const candidate = { ...short, [name]: part, omitted: { ...short.omitted, parts: left } };
+    if (fits(candidate)) [short, missing] = [candidate, left];
+  }
+  const shown: (typeof open)[number][] = [];
+  for (const row of open) {
+    const candidate = {
+      ...short,
+      criteria: [...shown, row],
+      omitted: { ...short.omitted, openCriteria: open.length - shown.length - 1 },
+    };
+    if (!fits(candidate)) continue;
+    shown.push(row);
+    short = candidate;
+  }
+  return short;
+}
 
 /**
  * The one goal a caller means. CLEO never chooses between two.
@@ -97,12 +176,17 @@ export function chooseGoal(
  *
  * @param projectRoot - Directory the caller works in.
  * @param options - The goal (default: the only open one), its folder when two checkouts
- *   have it, and the session it is taken from.
+ *   have it, the session it is taken from, and `full` for a hand-over of any size.
  * @returns The hand-over, or why nothing was taken over.
  */
 export async function resumeGoal(
   projectRoot: string,
-  options: { readonly slug?: string; readonly folder?: string; readonly from?: string } = {},
+  options: {
+    readonly slug?: string;
+    readonly folder?: string;
+    readonly from?: string;
+    readonly full?: boolean;
+  } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
   const { folder: wanted, from } = options;
@@ -182,15 +266,19 @@ export async function resumeGoal(
   }
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
-  const taken = takeoverGoal(root, root, goal.slug, from);
+  const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
+  const taken = takeoverGoal(root, root, goal.slug, from, retry);
   if (!taken.success) return taken;
+  const handover = options.full
+    ? taken.data
+    : await fitHandover(taken.data, root, join(root, goal.dir), `${retry} --full`);
   const gap = await copyGoalsNow(root);
   return engineSuccess({
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],
     otherVersions: restored?.data.otherVersions ?? [],
-    handover: taken.data,
+    handover,
     ...(gap && { gap }),
   });
 }

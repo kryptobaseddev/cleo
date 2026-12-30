@@ -573,8 +573,34 @@ export const GOAL_RUNTIME_ABSENT = 'cleo-goal is not on PATH, nothing drives or 
 
 /** The runtime's answer to a take-over: the hand-over, or who holds the goal and why it stays there. */
 export type GoalTakeover =
-  | { readonly ok: true; readonly slug: string; readonly runId: string; readonly next: string }
-  | { readonly ok: false; readonly code: string; readonly reason: string };
+  | {
+      readonly ok: true;
+      readonly slug: string;
+      readonly runId: string;
+      readonly next: string;
+      /** The owner's words, in full. */
+      readonly ownerText?: string;
+      readonly criteria?: readonly {
+        readonly id: string;
+        readonly statement: string;
+        readonly status: string;
+        readonly detail?: string;
+      }[];
+      /** The contract and the rules of work as the runtime tells them to a model. */
+      readonly brief?: string;
+      readonly progress?: object;
+      readonly blocker?: object;
+      readonly claim?: object;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly reason: string;
+      readonly holder?: { readonly harness: string; readonly sessionID: string };
+    };
+
+/** The runtime's own take-over command in a refusal: goal, holder and checkout. */
+const TAKEOVER_COMMAND = /cleo-goal takeover (\S+)( --from \S+)?(?: --project ('.*'))?/;
 
 /**
  * Let the calling harness session take a goal over (T16589). The runtime decides:
@@ -584,14 +610,17 @@ export type GoalTakeover =
  * @param goalRoot - Checkout that holds the goal.
  * @param slug - The goal.
  * @param from - Session it is taken from.
+ * @param retry - The `cleo goal resume` command that means this goal. It stands in a refusal
+ *   for the runtime's own command, which skips the checks of the folder and the copy.
  * @param env - Environment for the bin lookup and spawn; it names the calling session.
- * @returns The runtime's hand-over, or its refusal unchanged.
+ * @returns The runtime's hand-over, or its refusal.
  */
 export function takeoverGoal(
   projectRoot: string,
   goalRoot: string,
   slug: string,
   from: string | undefined,
+  retry: string,
   env: Env = process.env,
 ): EngineResult<Extract<GoalTakeover, { ok: true }>> {
   const bin = resolveGoalBin(env);
@@ -601,14 +630,29 @@ export function takeoverGoal(
     cwd: projectRoot,
     encoding: 'utf-8',
     timeout: GOAL_TRANSFER_MS,
+    maxBuffer: GOAL_EXPORT_BYTES,
     env: { ...env },
   });
   const answer = safeParseJson<GoalTakeover>(r.stdout ?? '');
   if (r.status === 0 && answer?.ok) return engineSuccess(answer);
   if (answer?.ok === false) {
     const { code, reason, ok: _ok, ...details } = answer;
+    const said = reason.replace(
+      TAKEOVER_COMMAND,
+      (_all, name: string, session = '', dir?: string) =>
+        dir ? `cd ${dir} && cleo goal resume ${name}${session}` : `${retry}${session}`,
+    );
+    const { holder } = details;
+    const fix =
+      code === 'E_TAKEOVER_HOLDER_LIVE' && holder
+        ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
+        : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
-    return engineError(code, reason, { exitCode: ExitCode.GENERAL_ERROR, details });
+    return engineError(code, said, {
+      exitCode: ExitCode.GENERAL_ERROR,
+      details,
+      ...(fix && { fix }),
+    });
   }
   // Without an answer of its own, exit 2 is the runtime's usage page: it has no take-over yet.
   const said =

@@ -179,3 +179,24 @@ export async function contractOf(
   }
   return undefined;
 }
+
+/**
+ * {@link contractOf} for a goal whose files are on disk.
+ *
+ * @param root - Project root.
+ * @param slug - The goal.
+ * @param folder - Its folder.
+ * @param run - The run in it, or `null` for a draft.
+ * @returns The contract, or `undefined` when none can be read.
+ */
+export function contractIn(
+  root: string,
+  slug: string,
+  folder: string,
+  run: RunFile | null,
+): Promise<GoalContract | undefined> {
+  return contractOf(root, slug, run, (path) => {
+    const file = join(folder, path);
+    return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  });
+}
