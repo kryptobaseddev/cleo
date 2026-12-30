@@ -19,7 +19,12 @@
  * @epic T9855
  */
 
-import type { GoalStatusReport, TaskPlanResult, TaskPopulation } from '@cleocode/contracts';
+import type {
+  GoalStatusReport,
+  PlansResult,
+  TaskPlanResult,
+  TaskPopulation,
+} from '@cleocode/contracts';
 import {
   COLLECTION_IDENTITY_FIELDS,
   COLLECTION_KEYS as CONTRACT_COLLECTION_KEYS,
@@ -527,6 +532,7 @@ function goalSummary({
   runtime,
   driver,
   continuationWarning,
+  planChange,
 }: GoalStatusReport): string {
   const short = (value: string, limit: number) =>
     truncateString(value.replace(/\s+/gu, ' '), limit);
@@ -545,7 +551,10 @@ function goalSummary({
     `${live.proven}/${live.total} proven`,
     criterionChanges,
     !ended && `driven=${driver?.driven ?? 'unknown'} stops=${live.bound?.stops ?? 'unknown'}`,
-    open && `open ${short(open.id, 24)} ${short(open.statement, 240)}`,
+    planChange &&
+      `plan changed ${planChange.next ? `next ${short(planChange.next, 200)} ` : ''}${planChange.read}`,
+    open &&
+      `${planChange ? 'goal criterion ' : ''}open ${short(open.id, 24)} ${short(open.statement, 240)}`,
     live.blocker && `blocked ${short(live.blocker.reason, 100)}`,
     continuationWarning && short(continuationWarning, 200),
     goals.length > 1 && `${goals.length} contracts`,
@@ -597,6 +606,24 @@ export function renderSummary(data: unknown, operation?: string): OutputModeResu
     );
   }
 
+  if (operation === 'tasks.plans' && Array.isArray(rec['plans'])) {
+    const { total, plans } = data as PlansResult;
+    if (total === 0) return { text: 'No open plan. Save one: cleo plan save < plan.md' };
+    const rows = plans.map((plan) =>
+      [
+        `${plan.ref} [${plan.state}] ${truncateString(plan.title.replace(/\s+/gu, ' '), 60)}`,
+        `${plan.progress.proven}/${plan.progress.total}`,
+        plan.people.join(', ') || 'nobody',
+        plan.next && `next ${truncateString(plan.next.text.replace(/\s+/gu, ' '), 80)}`,
+        plan.waitsFor && `waits for ${plan.waitsFor.what}`,
+      ]
+        .filter(Boolean)
+        .join(' | '),
+    );
+    if (total > plans.length) rows.push(`${total - plans.length} more`);
+    return { text: rows.join('\n') };
+  }
+
   if (operation === 'tasks.plan' && rec['metrics'] && Array.isArray(rec['ready'])) {
     const { metrics, ready } = data as TaskPlanResult;
     const first = ready[0];
@@ -613,7 +640,7 @@ export function renderSummary(data: unknown, operation?: string): OutputModeResu
       parts.push(
         `Top ${first.id} [${first.priority}] ${truncateString(first.title.replace(/\s+/gu, ' '), 100)}`,
       );
-    parts.push('Saved plans via cleo briefing --field /data/resume/plans', 'Board via cleo plan');
+    parts.push('Saved plans via cleo plan', 'Board via cleo next --all');
     return { text: parts.join(' | ') };
   }
 

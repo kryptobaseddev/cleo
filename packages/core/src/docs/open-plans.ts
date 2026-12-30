@@ -48,7 +48,9 @@ async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current'
     const source =
       next?.source === 'save'
         ? `last save: cleo save --show ${next.ref}`
-        : `${next?.ref}, first open criterion of ${goal ? `goal ${goal.slug}` : plan.taskId}`;
+        : next?.source === 'plan-change'
+          ? `the plan was changed, version ${next.ref}`
+          : `${next?.ref}, first open criterion of ${goal ? `goal ${goal.slug}` : plan.taskId}`;
     if (!goal && !next) return undefined;
     return {
       ...(goal && { goal: `${goal.slug} (${goal.status}${where}): ${goal.continue}` }),
@@ -59,36 +61,56 @@ async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current'
   }
 }
 
+/** What names the current text of a plan. */
+interface PlanAt {
+  readonly slug: string | null;
+  readonly metadata: { readonly sha256: string };
+}
+
 /**
- * List open plans: those whose task has a goal that can go on, then those that wait for the owner,
- * then the newest. The first one comes with its goal and next step (T16683).
+ * The hash of the text a plan has now. A doc put back to an earlier text keeps its row, and only
+ * its head names the text, so the hash of the row can be that of the edit that was taken back.
  *
- * A plan is open while it is not superseded, archived or deprecated and a task
- * that owns it is unfinished. It waits for the owner while it is `proposed` or an open owner
- * question names it ({@link plansAsked}). Any other question of its task stays visible as the
- * task's. An earlier revision has no slug and is not named beside the current one.
+ * @param projectRoot - Project root.
+ * @param row - The plan.
+ * @returns The SHA-256 of its current text.
+ * @task T16617
+ */
+export async function planSha(projectRoot: string, row: PlanAt): Promise<string> {
+  if (!row.slug) return row.metadata.sha256;
+  const { resolveDocRef } = await import('./slug-rename.js');
+  const ref = await resolveDocRef(projectRoot, row.slug, { quiet: true });
+  return ref?.sha256 ?? row.metadata.sha256;
+}
+
+/** The text of a plan, empty when it cannot be read. */
+async function planText(projectRoot: string, row: PlanAt): Promise<string> {
+  const sha256 = await planSha(projectRoot, row);
+  const body = await createAttachmentStore()
+    .get(sha256, projectRoot)
+    .catch(() => null);
+  return body?.bytes.toString('utf-8') ?? '';
+}
+
+/** One open plan with what its line needs. */
+export type OpenPlanRow = Awaited<ReturnType<typeof openPlanRows>>['rows'][number];
+
+/**
+ * The open plans of a project or a task, newest first, with their owner task and owner question.
  *
  * @param projectRoot - Project root.
  * @param taskId - Only this task's plans, also when the task is finished.
- * @returns The plans, or `undefined` when there is none.
- * @example
- * ```ts
- * const plans = await readOpenPlans(root, 'T16615');
- * // plans?.lines[0] === 'Plan title (T16615, draft): cleo docs fetch plan-slug'
- * ```
- * @task T16615
+ * @returns The rows, the tasks that own them, and whether the owner questions could be read.
+ * @task T16617
  */
-export async function readOpenPlans(
-  projectRoot: string,
-  taskId?: string,
-): Promise<OpenPlans | undefined> {
+export async function openPlanRows(projectRoot: string, taskId?: string) {
   const store = createAttachmentStore();
   const all = await store.listAllInProject(projectRoot, {
     type: 'plan',
     ...(taskId !== undefined && { ownerId: taskId }),
   });
   all.sort((a, b) => b.metadata.createdAt.localeCompare(a.metadata.createdAt));
-  if (all.length === 0) return undefined;
+  if (all.length === 0) return { rows: [], taskOf: new Map(), questionsRead: true };
 
   const db = await getDb(projectRoot);
   const owners = await db
@@ -115,14 +137,10 @@ export async function readOpenPlans(
     }
     plans.set(row.metadata.id, row);
   }
-  if (plans.size === 0) return undefined;
 
   const native = getNativeTasksDb(projectRoot);
   const questions = native ? openOwnerQuestionTasks(native) : null;
-  const textOf = async (row: (typeof all)[number]): Promise<string> => {
-    const body = await store.get(row.metadata.sha256, projectRoot).catch(() => null);
-    return body?.bytes.toString('utf-8') ?? '';
-  };
+  const textOf = (row: (typeof all)[number]) => planText(projectRoot, row);
   // Titles are read here only for tasks with a question, which may name them.
   const asked = new Map<string, { readonly id: string; readonly question: string }>();
   for (const [owner, list] of questions ?? []) {
@@ -144,6 +162,34 @@ export async function readOpenPlans(
     const waits = row.lifecycleStatus === 'proposed' || about !== undefined;
     return { ...row, about, other, waits };
   });
+  return { rows, taskOf, questionsRead: questions !== null };
+}
+
+/**
+ * List open plans: those whose task has a goal that can go on, then those that wait for the owner,
+ * then the newest. The first one comes with its goal and next step (T16683).
+ *
+ * A plan is open while it is not superseded, archived or deprecated and a task
+ * that owns it is unfinished. It waits for the owner while it is `proposed` or an open owner
+ * question names it ({@link plansAsked}). Any other question of its task stays visible as the
+ * task's. An earlier revision has no slug and is not named beside the current one.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - Only this task's plans, also when the task is finished.
+ * @returns The plans, or `undefined` when there is none.
+ * @example
+ * ```ts
+ * const plans = await readOpenPlans(root, 'T16615');
+ * // plans?.lines[0] === 'Plan title (T16615, draft): cleo docs fetch plan-slug'
+ * ```
+ * @task T16615
+ */
+export async function readOpenPlans(
+  projectRoot: string,
+  taskId?: string,
+): Promise<OpenPlans | undefined> {
+  const { rows, taskOf, questionsRead } = await openPlanRows(projectRoot, taskId);
+  if (rows.length === 0) return undefined;
   const waiting = rows.filter((row) => row.waits);
 
   const lines: string[] = [];
@@ -160,7 +206,7 @@ export async function readOpenPlans(
     ...ordered.filter((row) => !goals.has(row.ownerId)),
   ].slice(0, MAX_PLAN_LINES);
   for (const row of shown) {
-    const text = await textOf(row);
+    const text = await planText(projectRoot, row);
     const short = cut(headingOf(text) || row.summary || row.slug || 'Plan', MAX_PLAN_TITLE);
     const facts = [
       ...(taskOf.has(row.ownerId) ? [row.ownerId] : []),
@@ -184,7 +230,7 @@ export async function readOpenPlans(
   return {
     count: rows.length,
     // An unread question list leaves the number unknown, never zero.
-    waitingOnOwner: questions === null ? null : waiting.length,
+    waitingOnOwner: questionsRead ? waiting.length : null,
     ...(current && { current }),
     lines,
     read: taskId ? `cleo docs list --task ${taskId} --type plan` : 'cleo docs list --type plan',

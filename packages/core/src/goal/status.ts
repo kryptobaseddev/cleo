@@ -14,7 +14,12 @@
 
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
+import type {
+  EngineResult,
+  GoalDraftEntry,
+  GoalStatusReport,
+  PlanChange,
+} from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
@@ -100,6 +105,26 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
     }
   }
   return [...entries.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+/** Whether the plan of the live goal was edited since; its store opens only for a goal with tasks (T16617). */
+async function livePlanChange(
+  root: string,
+  slug: string,
+  goals: readonly GoalDraftEntry[],
+  onStoreRead?: () => void,
+): Promise<PlanChange | null> {
+  const tasks = goals.find((goal) => goal.slug === slug)?.tasks ?? [];
+  if (tasks.length === 0) return null;
+  if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return null;
+  onStoreRead?.();
+  const { openGoals } = await import('./current.js');
+  const { checkedPlanChange, planChangeOf } = await import('../plan/change.js');
+  const { change } = await checkedPlanChange(async () => {
+    const run = (await openGoals(realpathSync(root))).find((goal) => goal.slug === slug)?.run;
+    return run ? planChangeOf(root, { ...run, tasks }) : null;
+  });
+  return change;
 }
 
 /** Only multiple linked contracts need a second lookup. A draft must not hide a running goal. */
@@ -226,6 +251,8 @@ export async function goalStatus(
   const run = relevant ? live.data : null;
   const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
   if (!run?.goal) return engineSuccess(report);
+  const change = await livePlanChange(root, run.goal, goals, opts.onStoreRead);
+  if (change) report.planChange = change;
   const { refusal, harness, bound } = run;
   const ended = ['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
   if (!ended && Array.isArray(run.cleo?.goal)) {

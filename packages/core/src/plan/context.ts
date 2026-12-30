@@ -178,8 +178,8 @@ async function savedStep(
 }
 
 /**
- * The one next step of a plan: that of the last save about it while its goal has not moved
- * since, otherwise the first criterion that does not hold, of the goal or else of the task.
+ * The one next step of a plan: that of its newest text when it was edited during its goal, else
+ * that of the last save about it while its goal has not moved since, otherwise the first criterion that does not hold, of the goal or else of the task.
  *
  * @param projectRoot - Project root.
  * @param plan - The plan.
@@ -194,6 +194,14 @@ export async function planNext(
   const root = realpathSync(projectRoot);
   const run = goal && (await withStatements(goal.found));
   const saved = await savedStep(root, plan);
+  // An edit of the plan is newer than the criteria its goal has, and than a save before it (T16617).
+  const { planChangeOf } = await import('./change.js');
+  const change =
+    run && goal?.found.root === root
+      ? await planChangeOf(root, { ...run, tasks: [plan.taskId] }).catch(() => null)
+      : null;
+  if (change?.next && !(saved && saved.at >= Date.parse(change.at)))
+    return { text: oneLine(change.next), source: 'plan-change', ref: change.to };
   if (saved && saved.at >= (run?.updatedAt ?? 0)) return saved.next;
   if (run) {
     const open = run.criteria.find(({ status }) => status !== 'pass');
