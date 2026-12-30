@@ -19,6 +19,7 @@ import type {
   Middleware,
 } from '@cleocode/contracts/gateway';
 import { withErrorRecovery } from '@cleocode/core/errors';
+import { runWithAnswerScope } from '@cleocode/core/sessions/connection-session-handle';
 import { createDispatchMeta } from './meta.js';
 import { compose } from './pipeline.js';
 import { resolve, validateRequiredParams } from './registry.js';
@@ -58,7 +59,9 @@ export class Dispatcher {
    * (T14867).
    */
   async dispatch(request: DispatchRequest): Promise<DispatchResponse> {
-    return withErrorRecovery(await this.route(request));
+    // Set for every request: one served inside a CLI process must not inherit its scope (T16683).
+    const local = request.source === 'cli';
+    return withErrorRecovery(await runWithAnswerScope(local, () => this.route(request)));
   }
 
   private async route(request: DispatchRequest): Promise<DispatchResponse> {

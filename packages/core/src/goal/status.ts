@@ -58,6 +58,7 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
   for (const dir of new Set(await draftDirectories(projectRoot))) {
     if (!existsSync(dir)) continue;
     if (!isWithin(realpathSync(projectRoot), realpathSync(dir))) {
+      // @sync-invariant none:local-only a goal folder of this device; nothing is written
       throw new Error('Expected a goal store inside this project');
     }
     for (const d of readdirSync(dir, { withFileTypes: true })) {
@@ -114,6 +115,7 @@ export async function goalStatus(
   try {
     goals = (await draftedGoals(root)).filter((g) => !taskId || g.tasks.includes(taskId));
   } catch (err) {
+    // @sync-invariant none:local-only the goal files of this device cannot be read; nothing is written
     return engineError('E_VALIDATION', (err as Error).message, {
       exitCode: ExitCode.VALIDATION_ERROR,
       fix: 'Check .cleo/goal-store.json and ensure the goal directories are readable inside this project.',

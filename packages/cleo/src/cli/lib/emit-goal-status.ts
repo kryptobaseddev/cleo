@@ -6,8 +6,31 @@
  * @task T15623
  */
 
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import type { GoalStatusReport } from '@cleocode/contracts';
+
+/** What to say of a task id this project does not have: ids repeat, so it can be another one's (T16683). */
+async function unknownHere(
+  project: string,
+  id: string,
+  onStoreRead?: () => void,
+): Promise<GoalStatusReport['unknownTask']> {
+  if (!/^T\d+$/.test(id)) return undefined;
+  // A read never makes the store of a project that has none.
+  if (existsSync(join(project, '.cleo', 'cleo.db'))) {
+    onStoreRead?.();
+    const { getTaskAccessor } = await import('@cleocode/core/store/data-accessor');
+    if (await (await getTaskAccessor(project)).loadSingleTask(id)) return undefined;
+  }
+  const { projectsWithGoalFor } = await import('@cleocode/core/plan/context.js');
+  const projects = await projectsWithGoalFor(project, id).catch(() => []);
+  const where = projects.length > 0 ? `: ${projects.map((p) => p.project).join(', ')}` : '';
+  return {
+    note: `${id} is no task of this project. It may belong to another one${where || '; none on this computer has a goal for it'}.`,
+    projects,
+  };
+}
 
 /**
  * Read the goal status and print it: the body of `cleo goal status`, shared by
@@ -55,8 +78,13 @@ export async function emitGoalStatus(task?: string, onStoreRead?: () => void): P
       status === 'files-missing' ? [{ goal, folder, ...(go && { continue: go }) }] : [],
     );
   }
+  const unknownTask =
+    task && result.data.goals.length === 0
+      ? await unknownHere(project, task.toUpperCase(), onStoreRead)
+      : undefined;
   const report = {
     ...result.data,
+    ...(unknownTask && { unknownTask }),
     ...(filesMissing.length > 0 && { filesMissing }),
     ...(folders.length > 0 && { elsewhere: { folders, read: 'cleo goal status --open' } }),
   } satisfies GoalStatusReport;

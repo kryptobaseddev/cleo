@@ -1817,7 +1817,10 @@ export interface OpenPlans {
 
 /** The goal that carries a plan and the one next step, one line each (T16683). */
 export interface CurrentPlanWork {
-  /** The goal, its state and progress, its project when it is another one, and the command to continue. */
+  /**
+   * The goal, its state, its project when it is another one, and the command to continue. Only an
+   * answer that stays on this computer names a goal of another project.
+   */
   goal?: string;
   /** The step, then where it comes from: the last save, or the first open criterion. */
   next?: string;
