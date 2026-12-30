@@ -39,7 +39,7 @@ import type {
   Task,
 } from '@cleocode/contracts';
 import type { WorktreeRecoverySummary } from '@cleocode/contracts/doctor.js';
-import { computeProjectHash, getCleoStateDir } from '@cleocode/paths';
+import { computeProjectHash, getCleoStateDir, MERGE_SWEEP_STATE_FILE } from '@cleocode/paths';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
   compactKnowledgeCorrections,
@@ -1028,9 +1028,13 @@ async function composeBriefing(
   }
   // T16543: merged PRs whose tasks are still open.
   try {
-    const { unclosedMerges } = await import('../tasks/unclosed-merges.js');
-    const merges = await unclosedMerges(projectRoot);
-    if (merges) warnings.push(merges.full);
+    const { resolveStoreCleoDir } = await import('../paths.js');
+    // The module loads only where a sweep ran (gate 39).
+    if (existsSync(join(resolveStoreCleoDir(projectRoot), MERGE_SWEEP_STATE_FILE))) {
+      const { unclosedMerges } = await import('../tasks/unclosed-merges.js');
+      const merges = await unclosedMerges(projectRoot);
+      if (merges) warnings.push(merges.full);
+    }
   } catch (error) {
     warnings.push(
       `Merged PR check unavailable: ${error instanceof Error ? error.message : String(error)}`,

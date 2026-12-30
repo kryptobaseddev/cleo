@@ -3,10 +3,11 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
+import { MERGE_SWEEP_STATE_FILE } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { computeBriefing } from '../../sessions/briefing.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { SWEEP_STATE_FILE, unclosedMerges } from '../unclosed-merges.js';
+import { unclosedMerges } from '../unclosed-merges.js';
 
 const NOW = Date.now();
 const MINUTE = 60_000;
@@ -26,7 +27,7 @@ const task = (id: string, status: Task['status']) =>
 
 const waiting = (prs: Record<string, { minutes: number; tasks: string[] }>) =>
   writeFileSync(
-    join(env.cleoDir, SWEEP_STATE_FILE),
+    join(env.cleoDir, MERGE_SWEEP_STATE_FILE),
     JSON.stringify({
       waiting: Object.fromEntries(
         Object.entries(prs).map(([number, { minutes, tasks }]) => [
@@ -95,7 +96,7 @@ describe('unclosedMerges (T16543)', () => {
   });
 
   it('is silent without a sweep, with a damaged file and with the old number list', async () => {
-    const file = join(env.cleoDir, SWEEP_STATE_FILE);
+    const file = join(env.cleoDir, MERGE_SWEEP_STATE_FILE);
     rmSync(file, { force: true });
     expect(await unclosedMerges(env.tempDir, NOW)).toBeNull();
     for (const text of ['{"waiting":', 'null', '{"waiting":[30,31]}']) {

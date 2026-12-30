@@ -7,11 +7,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import { MERGE_SWEEP_STATE_FILE } from '@cleocode/paths';
 import { resolveStoreCleoDir } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-
-/** The merge sweep's throttle, cursor and waiting list, under `.cleo/`. */
-export const SWEEP_STATE_FILE = 'merge-sweep.json';
 
 /** A merge the sweep first saw this long ago should be closed. */
 export const MERGE_UNCLOSED_AFTER_MS = 15 * 60_000;
@@ -49,7 +47,7 @@ export async function unclosedMerges(
   };
   try {
     state = JSON.parse(
-      readFileSync(join(resolveStoreCleoDir(projectRoot), SWEEP_STATE_FILE), 'utf-8'),
+      readFileSync(join(resolveStoreCleoDir(projectRoot), MERGE_SWEEP_STATE_FILE), 'utf-8'),
     );
   } catch {
     return null; // No sweep ran here yet, or the next one rewrites a damaged file.

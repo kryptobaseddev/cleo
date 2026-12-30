@@ -65,7 +65,12 @@ import type {
   WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions, clearQueryCache, readPortableProjectId } from '@cleocode/paths';
+import {
+  boundedExecOptions,
+  clearQueryCache,
+  MERGE_SWEEP_STATE_FILE,
+  readPortableProjectId,
+} from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import {
   _resolveMainRepoFromGitlink,
@@ -80,7 +85,6 @@ import { withLockSync } from '../store/lock.js';
 import { probePidLiveness } from '../store/pid-alive.js';
 import { createTaskCommandContext } from './command-context.js';
 import type { ComponentLanding } from './component-pr.js';
-import { SWEEP_STATE_FILE } from './unclosed-merges.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
 export const MERGE_CLOSE_AUDIT_ACTION = 'merge_close';
@@ -827,7 +831,7 @@ async function readMergedWindow(
 }
 
 function sweepStatePath(storeRoot: string): string {
-  return join(storeRoot, '.cleo', SWEEP_STATE_FILE);
+  return join(storeRoot, '.cleo', MERGE_SWEEP_STATE_FILE);
 }
 
 function readSweepState(storeRoot: string): SweepState {
