@@ -88,6 +88,14 @@ describe('takeInSideFiles', () => {
     expect(existsSync(path)).toBe(true);
   });
 
+  it('finds a new file in a repository below the Documents of the person', async () => {
+    repo = join(home, 'Documents', 'app');
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q', repo]);
+    const path = put('RESUME.md');
+    expect(await turn()).toMatchObject([{ path, id: 'id1' }]);
+  });
+
   it('leaves files alone that were there before the session, that git tracks, or a person asked for', async () => {
     const old = put('TODO.md');
     utimesSync(old, new Date(0), new Date(0));

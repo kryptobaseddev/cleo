@@ -84,7 +84,15 @@ function newFiles(repo: string, since: number, env: Env): string[] {
       .filter(Boolean)
       .map((name) => join(repo, name))
       .filter((path) => {
-        const facts = { path, repo, tracked: false, named: false, generated: false };
+        // The session works in this repository, so it is work also below `~/Documents`.
+        const facts = {
+          path,
+          repo,
+          tracked: false,
+          named: false,
+          generated: false,
+          workspace: true,
+        };
         return (
           classifySideFile(facts, env).action === 'refuse' &&
           (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0) >= since
