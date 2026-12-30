@@ -50,12 +50,13 @@ function database(name: string, sql: string): DatabaseSync {
   return db;
 }
 
-const unread = (store = STORE) => unreadCodexGoals(root, store, { CODEX_HOME: home });
+const unread = (store = STORE, env: Record<string, string> = { CODEX_HOME: home }) =>
+  unreadCodexGoals(root, store, { HOME: base, ...env });
 
 /** Read, store and record what is new, as the copy does. */
 function take(before: readonly HarnessGoal[] = []): HarnessGoal[] {
   const found = unread();
-  if (!found) return [];
+  expect(found.problem).toBeNull();
   const after = codexGoalsAfter(found, before);
   found.stored();
   return after;
@@ -120,14 +121,14 @@ describe('goals set in Codex (T16652)', () => {
   });
 
   it('is unread until it is stored, and again for another store or after a turn', () => {
-    expect(unread()?.rows).toHaveLength(1);
-    expect(unread()?.rows).toHaveLength(1);
-    unread()?.stored();
-    expect(unread()).toBeNull();
-    expect(unread('store-2')?.rows).toHaveLength(1);
+    expect(unread().rows).toHaveLength(1);
+    expect(unread().rows).toHaveLength(1);
+    unread().stored();
+    expect(unread().rows).toEqual([]);
+    expect(unread('store-2').rows).toHaveLength(1);
     goals.exec("UPDATE thread_goals SET status = 'active', updated_at_ms = updated_at_ms + 1");
     expect(take()).toMatchObject([{ run: { status: 'running' } }]);
-    expect(unread()).toBeNull();
+    expect(unread().rows).toEqual([]);
   });
 
   it.each([
@@ -146,18 +147,18 @@ describe('goals set in Codex (T16652)', () => {
     const other = join(base, 'other');
     mkdirSync(join(other, '.cleo'), { recursive: true });
     state.prepare('UPDATE threads SET cwd = ?').run(other);
-    expect(unread()).toBeNull();
+    expect(unread().rows).toEqual([]);
     rmSync(join(root, '.cleo', 'cache'), { recursive: true });
     mkdirSync(join(root, 'packages', 'shop'), { recursive: true });
     state.prepare('UPDATE threads SET cwd = ?').run(join(root, 'packages', 'shop'));
-    expect(unread()?.rows).toHaveLength(1);
+    expect(unread().rows).toHaveLength(1);
   });
 
   it('looks for a thread again that Codex did not know yet', () => {
     state.exec("UPDATE threads SET id = 'later'");
-    expect(unread()).toBeNull();
+    expect(unread().rows).toEqual([]);
     state.prepare('UPDATE threads SET id = ?').run(THREAD);
-    expect(unread()?.rows).toHaveLength(1);
+    expect(unread().rows).toHaveLength(1);
   });
 
   it('keeps a cleared goal open, and one another text replaced as history', () => {
@@ -193,12 +194,43 @@ describe('goals set in Codex (T16652)', () => {
       join(home, 'goals_10.sqlite'),
       'not a database, and longer than a header'.repeat(9),
     );
-    expect(() => unread()).toThrow();
+    expect(unread()).toMatchObject({
+      rows: [],
+      problem: expect.stringMatching(/^Codex goals could not be read: ./),
+    });
     // A sparse file: no such amount of bytes is written.
     truncateSync(join(home, 'goals_10.sqlite'), COPY_LIMIT_BYTES + 1);
-    expect(() => unread()).toThrow(/was not read: it has \d+ bytes/);
+    expect(unread().problem).toMatch(/was not read: it has \d+ bytes/);
     rmSync(join(home, 'goals_10.sqlite'));
-    expect(unread()?.rows).toHaveLength(1);
+    expect(unread().rows).toHaveLength(1);
+  });
+
+  it.each(['"', "'"])('follows sqlite_home from the home of an account (%s)', (quote) => {
+    // As Orca writes it: one home per account, one place for the databases.
+    const account = join(base, 'account');
+    mkdirSync(account);
+    writeFileSync(join(account, 'goals_1.sqlite'), 'an old state nobody may read');
+    writeFileSync(
+      join(account, 'config.toml'),
+      `sqlite_home = ${quote}${home}${quote} # shared\nmodel = "m"\n[other]\nsqlite_home = "/x"\n`,
+    );
+    expect(unread(STORE, { CODEX_HOME: account })).toMatchObject({
+      rows: [{ threadId: THREAD }],
+      problem: null,
+    });
+    expect(
+      unread(STORE, { CODEX_HOME: join(base, 'none'), CODEX_SQLITE_HOME: home }).rows,
+    ).toHaveLength(1);
+  });
+
+  it('reads the usual place too, and one broken place never hides the other', () => {
+    const usual = join(base, '.codex');
+    mkdirSync(usual);
+    writeFileSync(join(usual, 'goals_1.sqlite'), 'broken, and longer than a header'.repeat(9));
+    expect(unread()).toMatchObject({
+      rows: [{ threadId: THREAD }],
+      problem: expect.stringMatching(/^Codex goals could not be read: ./),
+    });
   });
 
   it('knows when the session last wrote, and finds nothing without Codex', () => {
@@ -206,6 +238,9 @@ describe('goals set in Codex (T16652)', () => {
     expect(codexActiveAt(root, THREAD)).toBe(0);
     writeFileSync(join(base, 'rollout.jsonl'), '{}\n');
     expect(codexActiveAt(root, THREAD)).toBe(statSync(join(base, 'rollout.jsonl')).mtimeMs);
-    expect(unreadCodexGoals(root, STORE, { CODEX_HOME: join(base, 'none') })).toBeNull();
+    expect(unread(STORE, { CODEX_HOME: join(base, 'none') })).toMatchObject({
+      rows: [],
+      problem: null,
+    });
   });
 });

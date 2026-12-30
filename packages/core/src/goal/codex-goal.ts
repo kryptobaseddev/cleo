@@ -95,6 +95,35 @@ function saveSeen(root: string, home: string, seen: Seen): void {
   renameSync(pending, file);
 }
 
+/**
+ * Where Codex keeps its databases. `sqlite_home` in its settings or `CODEX_SQLITE_HOME`
+ * can put them away from its home: Orca gives each account a home of its own and lets
+ * all of them share one place. The usual place is read too, for sessions that were
+ * started from elsewhere. Only that one setting is read.
+ */
+function databaseHomes(env: Env): string[] {
+  const placesOf = (home: string, named?: string): string[] => {
+    const elsewhere = [settingOf(join(home, 'config.toml')), named].flatMap((path) => path || []);
+    // A database left behind in a home that no longer keeps it is an old state.
+    return elsewhere.length > 0 ? elsewhere : [home];
+  };
+  const places = [
+    ...placesOf(codexHome(env), env.CODEX_SQLITE_HOME),
+    ...placesOf(codexHome({ HOME: env.HOME })),
+  ];
+  const real = places.flatMap((place) => (existsSync(place) ? [realpathSync(place)] : []));
+  return [...new Set(real)];
+}
+
+/** The `sqlite_home` of a settings file of Codex; it stands before the first table. */
+function settingOf(config: string): string | undefined {
+  if (!existsSync(config)) return undefined;
+  const [top = ''] = readFileSync(config, 'utf8').split(/^\s*\[/m);
+  const value = /^\s*sqlite_home\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/m.exec(top);
+  if (value?.[1] !== undefined) return JSON.parse(`"${value[1]}"`);
+  return value?.[2];
+}
+
 /** The newest database of a kind: Codex numbers them when it changes their layout. */
 function newestDatabase(home: string, kind: 'goals' | 'state'): string | null {
   const pattern = new RegExp(`^${kind}_(\\d+)\\.sqlite$`);
@@ -212,25 +241,62 @@ export interface UnreadCodexGoals {
   readonly rows: readonly CodexGoalRow[];
   /** Threads of the project that had a goal and have none now. */
   readonly cleared: readonly string[];
-  /** Record all of it as stored. Call it only after the commit. */
+  /** One line for the owner when files of Codex could not be read, else `null`. */
+  readonly problem: string | null;
+  /** Record what was read as stored. Call it only after the commit. */
   readonly stored: () => void;
 }
 
 /**
  * The goals set in Codex that the store has not seen. While Codex wrote nothing, only
- * file times are read.
+ * file times are read. Never throws: what cannot be read is said in `problem`.
  *
  * @param root - Real path of the project root.
  * @param store - The store file; what another one holds counts as unread.
  * @param env - Environment that says where Codex keeps its files.
- * @returns `null` when there is nothing new. Throws when Codex's files cannot be read.
+ * @returns What is new. Without rows and cleared threads, there is nothing to store.
  */
 export function unreadCodexGoals(
   root: string,
   store: string,
   env: Env = process.env,
-): UnreadCodexGoals | null {
-  const home = codexHome(env);
+): UnreadCodexGoals {
+  const rows = new Map<string, CodexGoalRow>();
+  const cleared: string[] = [];
+  const saves: (() => void)[] = [];
+  const problems: string[] = [];
+  const attempt = <T>(read: () => T): T | null => {
+    try {
+      return read();
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+      return null;
+    }
+  };
+  for (const home of attempt(() => databaseHomes(env)) ?? []) {
+    const found = attempt(() => unreadIn(root, home, store));
+    if (!found) continue;
+    for (const row of found.rows)
+      if (row.updatedAt >= (rows.get(row.threadId)?.updatedAt ?? 0)) rows.set(row.threadId, row);
+    cleared.push(...found.cleared);
+    saves.push(found.stored);
+  }
+  return {
+    rows: [...rows.values()],
+    cleared: cleared.filter((id) => !rows.has(id)),
+    problem: problems.length > 0 ? `Codex goals could not be read: ${problems.join('; ')}` : null,
+    stored: () => {
+      for (const save of saves) save();
+    },
+  };
+}
+
+/** {@link unreadCodexGoals} for one place with databases; `null` when nothing is new. */
+function unreadIn(
+  root: string,
+  home: string,
+  store: string,
+): Omit<UnreadCodexGoals, 'problem'> | null {
   const database = newestDatabase(home, 'goals');
   if (!database) return null;
   const stamp = stampOf(database);
