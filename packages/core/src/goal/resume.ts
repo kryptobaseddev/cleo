@@ -309,11 +309,15 @@ export async function resumeGoal(
     readonly slug?: string;
     readonly folder?: string;
     readonly from?: string;
+    /** The caller's harness, when the environment names several. */
+    readonly harness?: string;
+    /** The caller's session in it. */
+    readonly session?: string;
     readonly full?: boolean;
   } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
-  const { folder: wanted, from } = options;
+  const { folder: wanted } = options;
   // A goal of the harness itself goes on in its own session only.
   const named = (await openGoals(root)).filter((goal) => !goal.inHarness);
   const chosen = chooseGoal(named, root, 'resume', options);
@@ -391,7 +395,7 @@ export async function resumeGoal(
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
   const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
-  const taken = takeoverGoal(root, root, goal.slug, from, retry);
+  const taken = takeoverGoal(root, root, goal.slug, options, retry);
   if (!taken.success) return taken;
   const handover = options.full
     ? taken.data
