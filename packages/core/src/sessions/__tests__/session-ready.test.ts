@@ -301,6 +301,29 @@ it('names the scratch files of this harness session only', async () => {
   // The printed command itself keeps the files, on this computer.
   sh(scratch?.fix ?? 'false');
   expect(sh('find ../home -name plan.md')).toContain('plan.md');
+
+  // Two folders of one session can hold the same name. Both files stay, also after a second run.
+  mkdirSync(pad(session), { recursive: true });
+  writeFileSync(join(pad(session), 'plan.md'), 'another');
+  const both = (await ask()).of('scratch files')?.fix ?? 'false';
+  rmSync(join(base, 'home', 'kept-scratch'), { recursive: true });
+  sh(both);
+  const kept = () => sh('find ../home/kept-scratch -name plan.md -exec cat {} +');
+  expect([...kept()].sort().join('')).toBe([...'another', 'x'].sort().join(''));
+  writeFileSync(join(pad(session), 'plan.md'), 'changed');
+  expect(() => sh(both)).toThrow();
+  expect(kept()).toContain('another');
+});
+
+it('names the changed files of a checkout with an unfinished merge', async () => {
+  sh(
+    'git switch -qc side && echo side > work.txt && git commit -qam side && git switch -q main && echo main > work.txt && git commit -qam main',
+  );
+  expect(() => sh('git merge side')).toThrow();
+  expect((await ask()).of(`work in ${root}`)).toMatchObject({
+    state: 'check',
+    detail: expect.stringMatching(/1 changed file: work\.txt.*unfinished/),
+  });
 });
 
 it('names the mailbox in the command that shows unread mail', async () => {
