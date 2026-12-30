@@ -16,6 +16,8 @@ const verdict = (
     tracked?: boolean;
     named?: boolean;
     generated?: boolean;
+    workspace?: boolean;
+    vault?: boolean;
     text?: string;
     env?: Record<string, string>;
   } = {},
@@ -42,7 +44,8 @@ describe('classifySideFile', () => {
     ['LEAD-HANDOVER-2026-12-29.md', 'handoff'],
     ['/tmp/scratch/receipts.txt', 'receipt'],
     ['T1566-plan.md', 'plan'],
-    ['project-state.html', 'state'],
+    ['/private/tmp/scratch/lead-resume-20261229.md', 'resume'],
+    ['T1566-resume.md', 'resume'],
     ['progress.md', 'status'],
     ['next-steps.md', 'todo'],
     ['TODO', 'todo'],
@@ -58,7 +61,14 @@ describe('classifySideFile', () => {
     // A name that tells, in a place or form where it can be the product.
     ['docs/project-plan.md', 'tracking-name'],
     ['resume.md', 'tracking-name'],
-    ['site/receipt.html', 'tracking-name'],
+    ['my-resume.md', 'tracking-name'],
+    ['resume-2026.md', 'tracking-name'],
+    ['todo-list.html', 'tracking-name'],
+    ['project-plan.html', 'tracking-name'],
+    ['project-state.html', 'tracking-name'],
+    ['website/pages/status.md', 'tracking-name'],
+    ['pages/plans.md', 'tracking-name'],
+    ['testdata/plan.txt', 'tracking-name'],
     ['status.json', 'tracking-name'],
   ])('only counts %s', (file, reason) => {
     expect(verdict(file)).toMatchObject({ action: 'count', reason });
@@ -105,6 +115,34 @@ describe('classifySideFile', () => {
     expect(verdict(file, { text: SENTENCE }).action).toMatch(/^(?:count|pass)$/);
   });
 
+  it.each([
+    '/home/a/Documents/RESUME.md',
+    '/home/a/Desktop/todo-list.txt',
+    '/home/a/Library/Mobile Documents/notes/open-items.md',
+    '/home/a/private/lead-handover.md',
+    'private/TODO.md',
+    'case-7-private/.opencode/plans/plan.md',
+  ])('stores nothing from a place of the person: %s', (file) => {
+    expect(verdict(file, { text: SENTENCE })).toMatchObject({
+      action: 'count',
+      reason: 'personal',
+    });
+  });
+
+  it('stores nothing from a notes vault, but from a repository the session works in', () => {
+    const personal = { action: 'count', reason: 'personal' };
+    expect(verdict('RESUME.md', { vault: true })).toMatchObject(personal);
+    expect(verdict('RESUME.md', { vault: true, workspace: true })).toMatchObject(personal);
+    const write = {
+      path: '/home/a/Documents/app/RESUME.md',
+      repo: '/home/a/Documents/app',
+      tracked: false,
+      named: false,
+    };
+    expect(classifySideFile(write, ENV)).toMatchObject(personal);
+    expect(classifySideFile({ ...write, workspace: true }, ENV).action).toBe('refuse');
+  });
+
   it('counts a tracked tracking file instead of blocking its edits', () => {
     expect(verdict('TODO.md', { tracked: true })).toMatchObject({ action: 'count', kind: 'todo' });
   });
@@ -119,6 +157,8 @@ describe('classifySideFile', () => {
     ['tests/fixtures/todo.txt', 'product'],
     ['.changeset/plan.md', 'managed'],
     ['node_modules/pkg/TODO.md', 'managed'],
+    ['vendor/x/TODO', 'managed'],
+    ['third_party/x/TODO.md', 'managed'],
   ])('lets %s pass (%s)', (file, reason) => {
     expect(verdict(file)).toEqual({ action: 'pass', reason, kind: null });
   });

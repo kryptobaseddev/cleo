@@ -1282,6 +1282,8 @@ async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<nu
  */
 async function runSideFile(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./side-file-entry.js');
+  // Only as a process of its own; in a test it would end the test run.
+  if (io.env === process.env) entry.limitRun();
   if (rest.includes('--commit')) {
     try {
       const reason = await entry.sideFilesCommitted(await io.readStdin(), io.env, io.cwd);
@@ -1505,6 +1507,9 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
   return 0;
 }
 
+/** Longest the session end waits for its side files once the session is closed. */
+const SIDE_FILES_LEFT_MS = 5_000;
+
 /**
  * `cleo hook session-end` (T13913): the provider's real session-end event
  * ends the CLEO session, bounded and detached. Exits 2 when the end is not
@@ -1523,7 +1528,14 @@ async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<numbe
     )
     .catch(() => '');
   const ended = await entry.sessionEndHook((line) => io.writeStderr(line));
-  await taken;
+  // What is not stored by now waits for the next session.
+  await new Promise<void>((done) => {
+    const timer = setTimeout(done, SIDE_FILES_LEFT_MS);
+    void taken.then(() => {
+      clearTimeout(timer);
+      done();
+    });
+  });
   return ended ? 0 : 2;
 }
 

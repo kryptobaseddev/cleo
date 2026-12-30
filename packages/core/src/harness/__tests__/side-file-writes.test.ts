@@ -92,6 +92,23 @@ describe('toolWrites, shell', () => {
     expect(shell('echo a > $UNKNOWN/x.md')).toEqual([]);
   });
 
+  it('puts only harmless variables of the environment into a text', () => {
+    const env = { HOME: '/home/a', TMPDIR: '/t', API: 'abc', DIR: '/d' };
+    const texts = (command: string) => toolWrites({ command }, '/repo', env).map((w) => w.text);
+    expect(texts('echo "$HOME $TMPDIR $PWD" > a.md; cd sub; echo $PWD > b.md')).toEqual([
+      '/home/a /t /repo\n',
+      '/repo/sub\n',
+    ]);
+    expect(texts('echo "$API" > a.md; X=$API; echo $X > b.md; X=c; echo $X > c.md')).toEqual([
+      null,
+      null,
+      'c\n',
+    ]);
+    expect(toolWrites({ command: 'echo a > $DIR/x.md' }, '/repo', env)).toMatchObject([
+      { path: '/d/x.md', text: 'a\n' },
+    ]);
+  });
+
   it('marks the output of a program, and skips stderr and devices', () => {
     expect(shell('git log > log.txt 2> err.txt')).toEqual([
       { path: '/repo/log.txt', text: null, append: false, generated: true },

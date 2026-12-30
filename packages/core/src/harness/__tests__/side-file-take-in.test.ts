@@ -118,6 +118,16 @@ describe('takeInSideFiles', () => {
     expect(await turn()).toHaveLength(2);
   });
 
+  it('never reads a file that a secret was copied into, at the end of a turn or at a commit', async () => {
+    writeFileSync(join(root, '.env'), 'A=1');
+    const call = { ...session(), input: { command: 'cp ../.env TODO.md && mv ../.env plan.md' } };
+    expect(await captureSideFiles(call, env(), save)).toEqual([]);
+    const paths = [put('TODO.md', 'A=1'), put('plan.md', 'A=1')];
+    expect(await turn()).toEqual([]);
+    expect(await sideFilesInCommit(session(), paths, env(), save)).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
   it('says nothing when only observing, and does nothing when off', async () => {
     put('RESUME.md');
     expect(await turn('observe')).toEqual([]);

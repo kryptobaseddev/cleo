@@ -111,12 +111,22 @@ export function repositoryOf(path: string): string | null {
   }
 }
 
-/** Whether the file lies in one of the session's folders, or in an Obsidian vault. */
+/** What the folder of an Obsidian or Logseq vault holds. */
+const VAULT_MARKS = ['.obsidian', 'logseq'];
+
+/** Whether the file lies in a person's notes vault, also when git keeps it. */
+export function isVault(path: string): boolean {
+  for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir))
+    if (VAULT_MARKS.some((mark) => existsSync(join(dir, mark)))) return true;
+  return false;
+}
+
+/** Whether the file lies in one of the session's folders. */
 export function isWorkspace(path: string, folders: readonly (string | null)[], env: Env): boolean {
   const home = env.HOME ? realPath(env.HOME) : undefined;
   const own = folders.flatMap((folder) => (folder ? [realPath(folder)] : []));
   for (let dir = dirname(path); dir !== home && dirname(dir) !== dir; dir = dirname(dir))
-    if (own.includes(dir) || existsSync(join(dir, '.obsidian'))) return true;
+    if (own.includes(dir)) return true;
   return false;
 }
 
@@ -151,26 +161,36 @@ function isAskedFor(call: SideFileCaller, path: string, env: Env): boolean {
   return named;
 }
 
+/** Several writes of one call to a file, judged as one: the words of all of them count. */
+function inOne(writes: readonly ToolWrite[]): Pick<ToolWrite, 'text' | 'generated'> {
+  const said = writes.flatMap(({ text, edits }) => text ?? edits?.map((edit) => edit.next) ?? []);
+  return {
+    text: said.length > 0 ? said.join('\n') : null,
+    generated: writes.every((write) => write.generated),
+  };
+}
+
 /** Decide one write; git and the person's messages are asked only when it matters. */
 export function judge(
-  write: Pick<ToolWrite, 'text' | 'edits' | 'generated'>,
+  write: Pick<ToolWrite, 'text' | 'generated'>,
   path: string,
   call: SideFileCaller,
   env: Env,
   staged = false,
 ): SideFileVerdict {
   const repo = repositoryOf(path);
-  const text = write.text ?? write.edits?.map((edit) => edit.next).join('\n');
   const facts = {
     path,
     repo,
     tracked: false,
     named: false,
-    workspace: repo === null && isWorkspace(path, [call.cwd, call.project], env),
+    workspace: isWorkspace(path, [call.cwd, call.project], env),
+    vault: isVault(path),
     generated: write.generated,
-    ...(text !== undefined && { text }),
+    ...(write.text !== null && { text: write.text }),
   };
   const first = classifySideFile(facts, env);
+  if (first.reason === 'personal') return first;
   const ours = first.action === 'refuse' || first.reason === 'agent-notes';
   if (!ours && first.action !== 'count') return first;
   return classifySideFile(
@@ -184,22 +204,81 @@ export function judge(
 }
 
 /** The file's text, or `null` for a secret, too large or missing file. */
-export function readText(path: string): string | null {
-  if (isSecretFile(path) || isSecretFile(realPath(path))) return null;
+export function readText(path: string, env: Env): string | null {
+  if (mayHoldSecret(path, env)) return null;
   const info = statSync(path, { throwIfNoEntry: false });
   return info?.isFile() && info.size <= MAX_BYTES ? readFileSync(path, 'utf-8') : null;
 }
 
-/** The whole text the file will hold, or `null` when only the write itself would tell. */
-function wholeText(write: ToolWrite, path: string): string | null {
-  if (write.from !== undefined) return readText(write.from);
-  if (write.edits) {
-    const current = existsSync(path) ? readText(path) : '';
-    return current === null ? null : applyTextEdits(current, write.edits);
+/**
+ * The whole text a file will hold after this write, or `null` when only the
+ * write itself would tell.
+ *
+ * @param read - a file as it is just before the write; `undefined` when there is none.
+ */
+function wholeText(
+  write: ToolWrite,
+  path: string,
+  read: (path: string) => string | null | undefined,
+): string | null {
+  if (write.secret) return null;
+  if (write.from !== undefined) return read(realPath(write.from)) ?? null;
+  if (!write.edits && (write.text === null || !write.append)) return write.text;
+  const current = read(path);
+  if (current === null) return null;
+  return write.edits
+    ? applyTextEdits(current ?? '', write.edits)
+    : (current ?? '') + (write.text ?? '');
+}
+
+/** All writes of one call to one file. */
+interface FileWrites {
+  readonly writes: readonly ToolWrite[];
+  /** Its text when the call is done. Read only when it matters. */
+  readonly text: () => string | null;
+}
+
+/** The writes of a call by file. A later write starts from what an earlier one left. */
+function writesByFile(writes: readonly ToolWrite[], env: Env): ReadonlyMap<string, FileWrites> {
+  const files = new Map<string, FileWrites>();
+  for (const write of writes) {
+    const path = isHarnessFile(write.path, env) ? write.path : realPath(write.path);
+    const before = new Map(files);
+    const read = (name: string): string | null | undefined => {
+      const earlier = before.get(name);
+      if (earlier) return earlier.text();
+      return existsSync(name) ? readText(name, env) : undefined;
+    };
+    files.set(path, {
+      writes: [...(before.get(path)?.writes ?? []), write],
+      text: () => wholeText(write, path, read),
+    });
   }
-  if (write.text === null || !write.append || !existsSync(path)) return write.text;
-  const current = readText(path);
-  return current === null ? null : current + write.text;
+  return files;
+}
+
+/** Where the files are named that a secret was written into, for every session. */
+const secretMarks = (env: Env): string | null =>
+  env.HOME ? join(env.HOME, '.cache', 'cleo', 'side-files', 'from-secret') : null;
+
+/** Whether the file must not be read: by its own name, as a link, or for what was copied into it. */
+function mayHoldSecret(path: string, env: Env): boolean {
+  if (isSecretFile(path)) return true;
+  if (!existsSync(path)) return false;
+  const real = realPath(path);
+  if (isSecretFile(real)) return true;
+  const marks = secretMarks(env);
+  return (
+    marks !== null && existsSync(marks) && readFileSync(marks, 'utf-8').split('\n').includes(real)
+  );
+}
+
+/** Remember that a secret goes into this file, so that no later check reads it. */
+function markSecret(path: string, env: Env): void {
+  const marks = secretMarks(env);
+  if (marks === null) return;
+  mkdirSync(dirname(marks), { recursive: true, mode: 0o700 });
+  appendFileSync(marks, `${path}\n`, { mode: 0o600 });
 }
 
 /** Store the text of one side file, with a hard time limit. */
@@ -321,14 +400,16 @@ export async function captureSideFiles(
   // Read before the first store only: the config reader is most of what this hook would load.
   let set: SideFileSwitch | undefined;
   const refused: RefusedSideFile[] = [];
-  for (const write of toolWrites(call.input, call.cwd, env)) {
-    if (isSecretFile(write.path)) continue;
-    let path = write.path;
+  const writes = toolWrites(call.input, call.cwd, env, (path) => mayHoldSecret(path, env));
+  // Marked first, for all of them: whatever happens below, nobody may read these files.
+  for (const write of writes)
+    if (write.secret && !isSecretFile(write.path)) markSecret(realPath(write.path), env);
+  for (const [path, file] of writesByFile(writes, env)) {
+    if (isSecretFile(path) || file.writes.some((write) => write.secret)) continue;
     let verdict: SideFileVerdict | null = null;
     let why = 'stored';
     try {
-      path = isHarnessFile(path, env) ? path : realPath(path);
-      verdict = judge(write, path, call, env);
+      verdict = judge(inOne(file.writes), path, call, env);
       if (verdict.action === 'pass') continue;
       if (verdict.action === 'count') why = 'counted';
       else {
@@ -337,7 +418,7 @@ export async function captureSideFiles(
           noteOff(call, env, set.by);
           return [];
         }
-        const text = wholeText(write, path);
+        const text = file.text();
         if (call.project === null) why = 'no-project';
         else if (text === null || Buffer.byteLength(text) > MAX_BYTES) why = 'text-not-seen';
         else if (text.trim() !== '') {
@@ -383,6 +464,6 @@ export function refusalText(refused: readonly RefusedSideFile[]): string {
   return [
     '[cleo] Not written, and nothing is lost. CLEO keeps the state of your work, so that cleo resume and every other agent can see it.',
     ...refused.map(storedLine),
-    'To change it, send the whole file again: that becomes the next version. A shell command did not run at all; repeat the rest of it without this file. Text that only feeds a command, such as a commit message, belongs in the temporary folder. If the person asked for this file by name, tell them it was held back.',
+    'Another name or another folder is no way out, /tmp included. To change it, give the whole text to cleo save, or send this file again: that becomes the next version. A shell command did not run at all; repeat the rest of it without this file. If the person asked for this file by name, tell them it was held back.',
   ].join('\n');
 }

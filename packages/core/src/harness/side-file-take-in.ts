@@ -140,7 +140,7 @@ export async function takeInSideFiles(
   };
   leave(files.slice(MAX_FILES));
   for (const [at, path] of files.slice(0, MAX_FILES).entries()) {
-    const text = readText(path);
+    const text = readText(path, env);
     const verdict = judge({ text, generated: false }, path, turn, env);
     const wanted = verdict.action === 'refuse' || verdict.action === 'mirror';
     let result = 'closed';
@@ -191,7 +191,7 @@ export async function sideFilesInCommit(
   const refused: RefusedSideFile[] = [];
   for (const path of paths.map(realPath)) {
     if (isSecretFile(path)) continue;
-    const text = readText(path);
+    const text = readText(path, env);
     const verdict = judge({ text, generated: false }, path, call, env, true);
     if (verdict.action !== 'refuse' || text === null || text.trim() === '') continue;
     const { mode, by } = await resolveSideFileMode(env, project);

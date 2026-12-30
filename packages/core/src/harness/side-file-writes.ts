@@ -12,6 +12,7 @@
 import { resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { type ShellWrite, shellWrites } from '../resources/heavy-command.js';
+import { isSecretFile } from './side-file.js';
 
 /** One replacement in an existing file. */
 export interface TextEdit {
@@ -49,7 +50,7 @@ function editOf(from: HookJsonValue): TextEdit | null {
 }
 
 /** Files a Codex patch adds or changes. The text of a changed file is not in the patch. */
-function patchWrites(patch: string, cwd: string): ToolWrite[] {
+function patchWrites(patch: string, cwd: string, isSecret: (path: string) => boolean): ToolWrite[] {
   return patch
     .split(/^\*\*\* (?=(?:Add|Update|Delete) File: |End Patch)/m)
     .flatMap((part): ToolWrite[] => {
@@ -68,6 +69,7 @@ function patchWrites(patch: string, cwd: string): ToolWrite[] {
           text: head[1] === 'Add' ? added : null,
           append: false,
           generated: false,
+          ...(isSecret(resolve(cwd, (head[2] as string).trim())) && moved && { secret: true }),
         },
       ];
     });
@@ -79,20 +81,22 @@ function patchWrites(patch: string, cwd: string): ToolWrite[] {
  * @param input - the tool's input as the harness sent it.
  * @param cwd - directory relative paths start from.
  * @param env - environment a shell command runs in.
+ * @param isSecret - whether a file must not be read; a file it is copied into is marked.
  * @returns the writes; empty for a call that writes no file, or an unknown shape.
  */
 export function toolWrites(
   input: HookJsonValue | undefined,
   cwd: string,
   env: Readonly<Record<string, string | undefined>>,
+  isSecret: (path: string) => boolean = isSecretFile,
 ): ToolWrite[] {
   if (!isObject(input)) return [];
   const command = text(input, 'command', 'patchText', 'input');
   if (command !== undefined)
     return command.trimStart().startsWith('*** Begin Patch')
-      ? patchWrites(command, cwd)
+      ? patchWrites(command, cwd, isSecret)
       : // OpenCode and Kimi name the directory of one command in the call itself.
-        shellWrites(command, resolve(cwd, text(input, 'workdir', 'cwd') ?? ''), env);
+        shellWrites(command, resolve(cwd, text(input, 'workdir', 'cwd') ?? ''), env, isSecret);
   const file = text(input, 'file_path', 'filePath', 'path');
   if (file === undefined) return [];
   const path = resolve(cwd, file);
