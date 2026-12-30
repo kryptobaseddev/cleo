@@ -1731,32 +1731,43 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
 export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
 
 /**
- * The project's current goal, whichever harness set it: the open one the owner set last,
- * else the last finished run. A goal stays current until it is met, ended or replaced, also when
+ * State of the current goal. `files-missing`: only the stored copy is left, so no state of
+ * the run is live. `unrecognized`: this CLEO does not know the state; the line names it.
+ */
+export type ResumeGoalState =
+  | Exclude<GoalRuntimeRunStatus, 'none'>
+  | 'files-missing'
+  | 'unrecognized';
+
+/**
+ * The project's current goal, whichever harness set it: the open one this session holds, else
+ * the open one the owner set last, else the last finished run. A goal stays current until it is met, ended or replaced, also when
  * its run is used up. Proof counts cover goal criteria, not linked tasks.
  */
 export type ResumeGoal =
   | { status: 'none' }
   | {
-      status: 'unknown' | 'withheld';
-      /** The open goal in one line. It is never left out, however crowded the view is. */
-      line?: string;
+      status: 'unknown';
       state?: string;
       read: ResumeGoalRead;
     }
   | {
-      /**
-       * `files-missing`: only the stored copy is left, so no state of the run is live.
-       * `unrecognized`: this CLEO does not know the state; `line` names it.
-       */
-      status: Exclude<GoalRuntimeRunStatus, 'none'> | 'files-missing' | 'unrecognized';
+      /** The goal where its facts found no room: its real state, and `line` names it. */
+      status: ResumeGoalState;
+      /** The open goal in one line. It is never left out, however crowded the view is. */
+      line?: string;
+      read: ResumeGoalRead;
+    }
+  | {
+      status: ResumeGoalState;
       /** `latest-open`: the goal is open and nobody drives it. */
       selection?: 'latest-live' | 'latest-open' | 'latest-finished';
       /** The goal's id. */
       goal: string;
       /**
        * Title, id, counts, holder or why nobody drives it, the command that goes on, and
-       * the other open goals as a count. Absent for a goal that is over.
+       * the other open goals by id as far as they fit, with their number and the command that
+       * lists them. Absent for a goal that is over.
        */
       line?: string;
       /** Next action the holder recorded. */
