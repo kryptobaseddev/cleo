@@ -62,6 +62,7 @@ import {
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
+import { WITHDRAWN_TABLES } from '../table-classification.js';
 import { loadFrameIntents, subtractApplyIntents } from './apply-intent.js';
 import {
   type CaptureTableDef,
@@ -1500,12 +1501,29 @@ function capturePin(
   };
 }
 
+/**
+ * Drop what the journal still holds of the {@link WITHDRAWN_TABLES} (T16694):
+ * captures and ops an earlier release wrote. They are never sealed, packed or
+ * set aside, and a transaction that held nothing else goes out empty, so the
+ * numbers of its replica stay without a gap. Both tables have an index on `tbl`.
+ *
+ * @param db - The store, inside the caller's transaction.
+ * @param scope - Its scope.
+ */
+export function dropWithdrawnChanges(db: DatabaseSync, scope: TableScope): void {
+  for (const table of WITHDRAWN_TABLES[scope]) {
+    db.prepare('DELETE FROM _sync_capture WHERE tbl = ?').run(table);
+    db.prepare('DELETE FROM _sync_op WHERE tbl = ?').run(table);
+  }
+}
+
 function sealInTransaction(
   db: DatabaseSync,
   opts: SealOptions & { readonly replica: string },
   budget: number,
   now: () => number,
 ): SealReport {
+  dropWithdrawnChanges(db, opts.scope);
   const ctx = new TableContext(db, opts.scope);
   const maxMs = opts.maxMs ?? 200;
   const replica = opts.replica;

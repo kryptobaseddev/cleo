@@ -3815,6 +3815,31 @@ describe('cloud vault round 3 (#1773)', () => {
     ]);
   });
 
+  it('no snapshot takes what agents saved, and a pull keeps what this machine has of it (T16694)', async () => {
+    const { a, b } = await twoMachines();
+    const saved = (m: Machine) => sql(m, 'SELECT id, text FROM tasks_saved_records');
+    exec(
+      a,
+      `CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
+       INSERT INTO tasks_saved_records VALUES ('s-a', 'private of a');`,
+    );
+    await on(a, () => pushNexusVault(vopts(a)));
+    expect(
+      Object.keys(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {}),
+    ).not.toContain('tasks_saved_records');
+    await restoreOntoB(b);
+    expect(saved(b)).toEqual([]);
+    exec(b, "INSERT INTO tasks_saved_records VALUES ('s-b', 'private of b')");
+    insertTask(a, 'A1');
+    await on(a, () => pushNexusVault(vopts(a)));
+    const pulled = await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+    expect(pulled.status).toBe('restored');
+    expect(sql(b, "SELECT id FROM tasks_tasks WHERE id = 'A1'")).toEqual([{ id: 'A1' }]);
+    expect(saved(b)).toEqual([{ id: 's-b', text: 'private of b' }]);
+    expect(saved(a)).toEqual([{ id: 's-a', text: 'private of a' }]);
+    expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+  });
+
   it('N6: a push whose state write was lost does not leave the device behind its own snapshot', async () => {
     const { a, b } = await twoMachines();
     await on(a, () => pushNexusVault(vopts(a)));

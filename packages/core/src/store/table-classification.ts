@@ -1364,10 +1364,10 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     note: 'the identity recipe version this store derived its uids with, and the sync layer marker; per-store state',
   },
   tasks_saved_records: {
-    class: 'portable-personal',
+    class: 'local-only',
     status: 'resolved',
-    source: 'T16577 saved agent state; lead ruling 2026-12-29',
-    note: 'append-only text agents save or a hook captures, private like sessions; rows merge as a union',
+    source: 'T16694, lead ruling 2026-12-30 (before: T16577, personal)',
+    note: 'what agents save and copies of files a hook made, private folders among them; it leaves the device only when somebody publishes it. In WITHDRAWN_TABLES: v2026.12.29 and .30 synced it',
   },
   tasks_session_handoff_entries: {
     class: 'portable-personal',
@@ -2495,6 +2495,17 @@ export function classifyTable(scope: TableScope, name: string): TableClassificat
   if (pending) return { kind: 'pending', scope, table: name, pending };
   return { kind: 'unclassified', scope, table: name };
 }
+
+/**
+ * Tables an earlier release synced and this one keeps on the device (T16694).
+ * Their class alone is not enough: the change journal, an older copy of the
+ * store and an older release can still hold or send their rows. Sealing and
+ * packing drop those, the apply leaves them out, and no exported copy has them.
+ */
+export const WITHDRAWN_TABLES: Readonly<Record<TableScope, readonly string[]>> = {
+  project: ['tasks_saved_records'],
+  global: [],
+};
 
 /**
  * Whether a class syncs across devices (tier 2; sealed for secrets).

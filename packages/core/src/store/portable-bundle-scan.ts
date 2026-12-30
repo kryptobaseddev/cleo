@@ -21,6 +21,7 @@ import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { RESTORE_MARKER_SUFFIX } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { TRIGGER_SUSPEND_TABLE, withTriggersSuspended } from './sync/trigger-classes.js';
+import { WITHDRAWN_TABLES } from './table-classification.js';
 
 // node:sqlite interop (createRequire — Vitest strips `node:` prefix)
 const _require = createRequire(import.meta.url);
@@ -942,6 +943,65 @@ export function clearSnapshotTables(
       }
     });
     if (out.length > 0) db.exec('VACUUM');
+  } finally {
+    db.close();
+  }
+  return out;
+}
+
+/** Journal tables that name in `tbl` the table a kept value belongs to. */
+const JOURNAL_VALUE_TABLES = [
+  '_sync_capture',
+  '_sync_undo',
+  '_sync_quarantine',
+  '_sync_op',
+  '_sync_conflict',
+];
+
+/**
+ * Take the {@link WITHDRAWN_TABLES} out of a SNAPSHOT (never a live store):
+ * their rows, and what its journal still holds of them (T16694). The export
+ * runs it on every database it carries, since an older copy of the store holds
+ * the same rows as the live one.
+ *
+ * @param snapshotPath - A VACUUM snapshot owned by the export staging area.
+ * @returns The tables that lost rows, with the count deleted.
+ * @throws {Error} When rows cannot be removed; the caller must not ship the snapshot.
+ * @task T16694
+ */
+export function clearWithdrawnTables(snapshotPath: string): ClearedSnapshotTable[] {
+  const withdrawn = Object.values(WITHDRAWN_TABLES).flat();
+  const marks = withdrawn.map(() => '?').join(', ');
+  const out: ClearedSnapshotTable[] = [];
+  const db = new DatabaseSync(snapshotPath); // schema-guard-exempt: a snapshot copy this step owns; removing device-only rows is DML only
+  try {
+    const present = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => String(r.name)),
+    );
+    const held = [
+      ...withdrawn.map((table) => ({ table, where: '', args: [] as string[] })),
+      ...JOURNAL_VALUE_TABLES.map((table) => ({
+        table,
+        where: ` WHERE tbl IN (${marks})`,
+        args: withdrawn,
+      })),
+    ].filter(
+      ({ table, where, args }) =>
+        present.has(table) &&
+        db.prepare(`SELECT 1 FROM "${table}"${where} LIMIT 1`).get(...args) !== undefined,
+    );
+    if (held.length === 0) return out;
+    db.exec('PRAGMA secure_delete = ON');
+    inSnapshotWriteBracket(db, () => {
+      for (const { table, where, args } of held) {
+        const r = db.prepare(`DELETE FROM "${table}"${where}`).run(...args);
+        out.push({ table, rows: Number(r.changes) });
+      }
+    });
+    db.exec('VACUUM');
   } finally {
     db.close();
   }

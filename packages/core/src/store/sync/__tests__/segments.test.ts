@@ -349,6 +349,39 @@ describe('segment outbox: T13287 review fixes', () => {
     expect(storeHwm(db, REPLICA)).toEqual({ [STREAM]: 1 });
   });
 
+  it('packs, seals and keeps nothing an older release recorded of a table that stays here (T16694)', async () => {
+    const db = await store();
+    write(db, addTask('A', 'a'));
+    // As v2026.12.30 left them: one save sealed and not packed, one still captured.
+    db.exec(`UPDATE _sync_op SET tbl = 'tasks_saved_records',
+      body = json_set(body, '$.t', 'tasks_saved_records', '$.a.title', 'PRIVATE sealed')`);
+    const captured = (rk: string): void => {
+      db.prepare(
+        "INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms) VALUES ('tasks_saved_records', 'I', ?, ?, ?, 0)",
+      ).run(rk, `uid-${rk}`, JSON.stringify({ text: 'PRIVATE captured' }));
+    };
+    const left = (): number[] =>
+      ['_sync_capture', '_sync_op', '_sync_quarantine'].map((t) =>
+        n(db, `SELECT count(*) AS n FROM ${t} WHERE tbl = 'tasks_saved_records'`),
+      );
+    captured('s1');
+    expect(left()).toEqual([1, 1, 0]);
+    // No seal runs in between: the pack itself must drop the sealed one.
+    const { sealer, seen } = recordingSealer();
+    const seg = build(db, sealer);
+    expect(left()).toEqual([0, 0, 0]);
+    expect(seg?.txns).toHaveLength(1);
+    captured('s2');
+    write(db, addTask('B', 'b'));
+    expect(left()).toEqual([0, 0, 0]);
+    build(db, sealer);
+    const wire = seen
+      .flatMap((s) => JSON.parse(inflateRawSync(s.plain).toString('utf8')) as unknown[])
+      .map((t) => LedgerTxn.parse(t));
+    expect(wire.map((t) => t.ops.map((op) => op.u))).toEqual([[], ['b']]);
+    expect(JSON.stringify(wire)).not.toContain('PRIVATE');
+  });
+
   it("packs only this replica's own sealed transactions", async () => {
     const db = await store();
     write(db, addTask('A', 'a'));

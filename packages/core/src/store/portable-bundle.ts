@@ -71,6 +71,7 @@ import {
   CONFIG_HOME_RULES,
   clearSnapshotColumns,
   clearSnapshotTables,
+  clearWithdrawnTables,
   countRows,
   GLOBAL_HOME_RULES,
   keepSnapshotRows,
@@ -583,6 +584,17 @@ async function stageSection(
         throw new PortableBundleError(
           'E_REDACTION_FAILED',
           `Cannot empty local-only tables in the snapshot of ${path.join(root, relPath)}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    // T16694: a local safety copy keeps them, or undoing a restore would lose them.
+    if (state.sharesIdentity) {
+      try {
+        clearWithdrawnTables(staged);
+      } catch (err) {
+        throw new PortableBundleError(
+          'E_REDACTION_FAILED',
+          `Cannot remove rows that stay on this device from the snapshot of ${path.join(root, relPath)}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }

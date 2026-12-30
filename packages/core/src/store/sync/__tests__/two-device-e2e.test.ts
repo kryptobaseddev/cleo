@@ -27,7 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { inflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -71,7 +71,7 @@ import {
 import { listConflicts } from '../conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
-import { parseHlc } from '../hlc.js';
+import { encodeHlc, parseHlc } from '../hlc.js';
 import { inboxCounts } from '../inbox.js';
 import {
   type PulledStreamSegment,
@@ -1836,38 +1836,100 @@ describe('standing lead directives reach a second device (T15642)', () => {
   });
 });
 
-describe('what agents save reaches a second device (T16577)', () => {
-  it('brings the whole text, and merges saves of both devices as a union', async () => {
+describe('what agents save stays on its device (T16694)', () => {
+  const save = (id: string, text: string): string =>
+    `INSERT INTO tasks_saved_records (id, kind, agent, source, revision, digest, text, links_json,
+       parts_json, origin_json, visibility, created_at) VALUES
+       ('${id}', 'state', 'lead', 'save', 1, 'd', '${text}', '{}', '[]', '{}', 'owner',
+        '2026-12-29T00:00:00.000Z')`;
+  const savedIn = (r: Replica): unknown =>
+    r.db.prepare('SELECT id, text FROM tasks_saved_records ORDER BY id').all();
+  const task = `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+    VALUES ('T1', 'shared', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`;
+
+  it('a save is not captured, not sent, and each device keeps its own', async () => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();
-    const add = (r: Replica, id: string, text: string, supersedes: string | null = null) =>
-      write(
-        r.db,
-        `INSERT INTO tasks_saved_records (id, kind, agent, source, revision, supersedes, digest, text,
-           links_json, parts_json, origin_json, visibility, created_at) VALUES
-           ('${id}', 'state', 'lead', 'save', ${supersedes ? 2 : 1}, ${supersedes ? `'${supersedes}'` : 'NULL'},
-            'digest of ${id}', '${text}', '{}', '[]', '{}', 'owner', '2026-12-29T00:00:00.000Z')`,
-      );
-    add(a, 's1', 'merge #12, then release');
-    await push(a, stream);
-    await pull(b, stream);
-    add(a, 's2', 'from a', 's1');
-    add(b, 's3', 'from b', 's1');
-    await push(a, stream);
-    await pull(b, stream);
-    await push(b, stream);
-    await pull(a, stream);
+    write(a.db, `${save('s1', 'private of a')}; ${task}`);
+    write(b.db, save('s2', 'private of b'));
     for (const r of [a, b]) {
       expect(
-        r.db.prepare('SELECT id, text, supersedes FROM tasks_saved_records ORDER BY id').all(),
-      ).toEqual([
-        { id: 's1', text: 'merge #12, then release', supersedes: null },
-        { id: 's2', text: 'from a', supersedes: 's1' },
-        { id: 's3', text: 'from b', supersedes: 's1' },
-      ]);
-      expect(listConflicts(r.db)).toEqual([]);
+        r.db
+          .prepare("SELECT count(*) AS n FROM _sync_capture WHERE tbl = 'tasks_saved_records'")
+          .get(),
+      ).toEqual({ n: 0 });
     }
+    for (const r of [a, b, a]) {
+      await push(r, stream);
+      await pull(r, stream);
+    }
+    const sent = stream.segments.map((x) => inflateRawSync(x.plaintext).toString('utf8')).join();
+    expect(sent).toContain('uid-T1');
+    expect(sent).not.toMatch(/private of|tasks_saved_records/);
+    expect(savedIn(a)).toEqual([{ id: 's1', text: 'private of a' }]);
+    expect(savedIn(b)).toEqual([{ id: 's2', text: 'private of b' }]);
     expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
+  it('what an older release sends of it is left out and stops nothing', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(a.db, task);
+    await push(a, stream);
+    await pull(b, stream);
+    const last = stream.segments.at(-1);
+    if (!last) throw new Error('nothing was sent');
+    const [txn] = (
+      JSON.parse(inflateRawSync(last.plaintext).toString('utf8')) as LedgerTxn[]
+    ).slice(-1);
+    if (!txn) throw new Error('no transaction was sent');
+    /** As v2026.12.30 sent it: the save alone, or beside another change. */
+    const old = (n: number, ops: (hlc: string) => LedgerTxn['ops']): LedgerTxn => {
+      const hlc = encodeHlc({ phys: nextClock(), ctr: 0, replica: replicaOf(a) });
+      const number = Number(txn.txn.split(':').at(-1)) + n;
+      return signTxn(KEYS['dev-a'], STREAM, {
+        ...txn,
+        txn: `${replicaOf(a)}:${number}`,
+        hlc,
+        ops: ops(hlc),
+      });
+    };
+    const saved = (h: string): LedgerTxn['ops'][number] => ({
+      t: 'tasks_saved_records',
+      u: 'uid-s9',
+      o: 'I',
+      h,
+      k: { id: 's9' },
+      a: { id: 's9', kind: 'state', text: 'private of an older release' },
+    });
+    const txns = [
+      old(1, (h) => [saved(h)]),
+      old(2, (h) => [
+        saved(h),
+        {
+          t: 'tasks_tasks',
+          u: 'uid-T1',
+          o: 'U',
+          h,
+          a: { title: 'renamed' },
+          b: { title: 'shared' },
+        },
+      ]),
+    ];
+    stream.append(
+      deflateRawSync(Buffer.from(JSON.stringify(txns))),
+      last.replicaSeq + 1,
+      replicaOf(a),
+      'dev-a',
+    );
+    const out = await pull(b, stream);
+    expect(out.apply).toMatchObject({ refusedSchema: 0 });
+    expect(savedIn(b)).toEqual([]);
+    expect(b.db.prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get()).toEqual({
+      title: 'renamed',
+    });
+    expect(inboxCounts(b.db, STREAM)).not.toHaveProperty('refused-schema');
+    expect(listConflicts(b.db)).toEqual([]);
   });
 });
 
