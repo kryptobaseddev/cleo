@@ -13,6 +13,7 @@ import type {
 } from '@cleocode/contracts/operations/docs';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { CleoBlobStore } from '@cleocode/core/store/llmtxt-blob-adapter';
+import { yieldedDocSlug } from '@cleocode/core/store/row-identity';
 import { getNativeTasksDb } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -159,12 +160,95 @@ it('remove hands the earlier versions to an owner who joined later (T16544)', as
   expect(await store.getMetadata(first.attachmentId, env.tempDir)).toBeNull();
 });
 
+/** The row lost its slug to another device's row in a sync, and carries the name it got then. */
+function yieldSlug(attachmentId: string, slug: string): void {
+  const native = getNativeTasksDb(env.tempDir);
+  const uid = native
+    ?.prepare('SELECT uid FROM docs_attachments WHERE id = ?')
+    .get(attachmentId)?.uid;
+  if (typeof uid !== 'string') throw new Error('no row');
+  native
+    ?.prepare('UPDATE docs_attachments SET slug = ? WHERE id = ?')
+    .run(yieldedDocSlug(slug, uid), attachmentId);
+}
+
+it('a version that yielded its slug to another device is a version, and goes with the document', async () => {
+  const first = await add('T100', 'courier', COURIER);
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  yieldSlug(first.attachmentId, 'courier');
+  expect(await listed('--task', 'T100')).toEqual(['courier']);
+
+  const store = createAttachmentStore();
+  await store.ref(current, 'task', 'T200', 'test', env.tempDir);
+  await remove(current, 'T100');
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await store.listRefs(first.attachmentId, env.tempDir)).toEqual([
+    { ownerType: 'task', ownerId: 'T200' },
+  ]);
+
+  const reply = await remove(current, 'T200');
+  expect(reply.versionsRemoved).toEqual([first.attachmentId]);
+  expect(await listed('--task', 'T200')).toEqual([]);
+  expect(await store.getMetadata(first.attachmentId, env.tempDir)).toBeNull();
+  expect(bytesOnDisk(first.sha256)).toBe(true);
+});
+
+it('a document whose slug only looks like a yielded one stays, also when its text was a version', async () => {
+  await add('T100', 'courier', COURIER);
+  const real = await add('T100', 'courier-deadbeef', PRINTER);
+  for (const text of [PRINTER, `${COURIER}\nLate parcels wait.\n`]) {
+    await docs('update', 'courier', '--content', text);
+  }
+  expect(await listed('--task', 'T100')).toEqual(['courier', 'courier-deadbeef']);
+
+  const { attachments } = await docs<DocsListResult>('list', '--task', 'T100');
+  const reply = await remove(attachments.find((doc) => doc.slug === 'courier')?.id ?? '', 'T100');
+  expect(reply.versionsRemoved).not.toContain(real.attachmentId);
+  expect(await listed('--task', 'T100')).toEqual(['courier-deadbeef']);
+  expect(await listed('--project')).toEqual(['courier-deadbeef']);
+  await docs('fetch', 'courier-deadbeef');
+});
+
 /** `cleo docs add <owner> <file>` with a file of this name and content. */
-function addFile(owner: string, name: string, content: string) {
+function addFile(owner: string, name: string, content: string, ...flags: string[]) {
   const path = join(env.tempDir, name);
   writeFileSync(path, content);
-  return docs<DocsAddResult>('add', owner, path);
+  return docs<DocsAddResult>('add', owner, path, ...flags);
 }
+
+it('a file synced with a later text of its document is a copy; another text of that name is not', async () => {
+  const later = `${COURIER}\nLate parcels wait.\n`;
+  await addFile('T100', 'notes.md', COURIER, '--slug', 'courier', '--type', 'note');
+  await docs('update', 'courier', '--content', later);
+  writeFileSync(join(env.tempDir, 'notes.md'), later);
+  await docs('sync', '--from', 'notes.md', '--for', 'T100');
+  expect(await listed('--task', 'T100')).toEqual(['courier']);
+  expect(await listed('--project')).toEqual(['courier']);
+
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  await createAttachmentStore().ref(current, 'task', 'T200', 'test', env.tempDir);
+  await mirrorOnly('T200', 'notes.md', PRINTER);
+  expect(await listed('--task', 'T200')).toHaveLength(2);
+
+  await remove(current, 'T100');
+  expect(await listed('--task', 'T100')).toEqual([]);
+  await remove(current, 'T200');
+  expect(await listed('--task', 'T200')).toHaveLength(1);
+  const blobs = new CleoBlobStore({ projectRoot: env.tempDir });
+  await blobs.open();
+  const kept = await blobs.get('T200', 'notes.md');
+  await blobs.close();
+  expect(Buffer.from(kept?.data ?? []).toString()).toBe(PRINTER);
+});
+
+it('the text of a removed document added again as a file is listed', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  await remove(courier.attachmentId, 'T100');
+  await addFile('T100', 'plain.md', COURIER);
+  expect(await listed('--task', 'T100')).toHaveLength(1);
+  expect(await listed('--project')).toHaveLength(1);
+});
 
 it.each([
   ['a document with a slug', () => add('T100', 'courier', COURIER), 'courier'],

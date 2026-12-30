@@ -400,10 +400,11 @@ export interface AttachmentStore {
    * @param ownerType    - Entity type of the ref to remove
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
-   * @param opts         - `keepVersions`: a slugless row that is a version of a document
-   *   which still has an owner goes to that owner, in the same transaction, instead of
-   *   being deleted with its last ref (T16544). With `'leaving'` the owner is giving up the
-   *   document itself, and counts as its owner only while holding its live row
+   * @param opts         - `keepVersions`: a row that is a version of a document (it has no
+   *   slug, or the one it yielded) which still has an owner goes to that owner, in the same
+   *   transaction, instead of being deleted with its last ref (T16544). With `'leaving'` the
+   *   owner is giving up the document itself, and counts as its owner only while holding its
+   *   live row
    * @returns Discriminated union:
    *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
    *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
@@ -1229,13 +1230,18 @@ export function createAttachmentStore(): AttachmentStore {
                 .get()
             )?.n ?? 0;
 
-          if (newCount === 0 && opts?.keepVersions && !slug) {
-            const { findOwnerOfVersion } = await import('./conduit-doc-history.js');
-            const heir = await findOwnerOfVersion(
-              db,
-              existing.sha256,
-              opts.keepVersions === 'leaving' ? { ownerType, ownerId } : undefined,
+          if (newCount === 0 && opts?.keepVersions) {
+            const { findOwnerOfVersion, resolveRegistryRowDocSlug } = await import(
+              './conduit-doc-history.js'
             );
+            const isVersion = !slug || (await resolveRegistryRowDocSlug(db, attachmentId)) !== slug;
+            const heir = isVersion
+              ? await findOwnerOfVersion(
+                  db,
+                  existing.sha256,
+                  opts.keepVersions === 'leaving' ? { ownerType, ownerId } : undefined,
+                )
+              : undefined;
             if (heir) {
               await db
                 .insert(attachmentRefs)
