@@ -21,7 +21,7 @@
  * @task T14149
  */
 
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   appendFileSync,
   closeSync,
@@ -39,6 +39,12 @@ import { redactWrittenText } from '../packages/utils/src/redact.ts';
 
 /** Most runs one dispatch may ask for. */
 export const MAX_REPEAT_RUNS = 200;
+
+/**
+ * Longest time (ms) for all runs together. The job stops at 90 minutes, install and build
+ * included, and would then discard the output that a hung run has kept. A test sets it shorter.
+ */
+const LIMIT_MS = Number(process.env.REPEAT_LIMIT_MS) || 75 * 60_000;
 
 /** Most failed tests that one run names. */
 const MAX_NAMED = 50;
@@ -123,7 +129,11 @@ const clean = (/** @type {string} */ text) =>
   redactWrittenText(
     stripVTControlCharacters(text)
       .split(/\r\n|[\r\n]/)
-      .map((l) => (l.length > 10_000 ? l.slice(0, 10_000).replace(/\S+$/, '') : l))
+      .map((l) =>
+        l.length > 10_000
+          ? l.slice(0, 10_000).replace(/\S+$/, '').trimEnd() || '(line too long)'
+          : l,
+      )
       .join('\n'),
   );
 
@@ -189,7 +199,7 @@ function nothingNamed(
  * Name the failed tests of a failed run in the log and the job summary, or say why none is named.
  *
  * @param {unknown} report - The parsed report, null when there is none.
- * @param {string} [ended] - How the run ended, when known: `exit 1`, `signal SIGKILL`.
+ * @param {string} [ended] - How the run ended, when known: `exit 1`, `signal SIGKILL`, or that the time ran out.
  * @param {string} [testName] - The name pattern that selected the tests.
  */
 function nameFailures(report, ended, testName) {
@@ -237,7 +247,42 @@ function fail(message) {
   process.exit(1);
 }
 
-function main() {
+/**
+ * Run pnpm in a process group of its own, and kill the whole group, vitest's workers
+ * included, when the time is over.
+ *
+ * @param {string[]} args - Arguments of pnpm.
+ * @param {number} fd - The open file that takes its output.
+ * @param {number} ms - The time it has.
+ * @returns {Promise<{ status: number | null, ended: string }>} The exit code, and how it ended.
+ */
+function runPnpm(args, fd, ms) {
+  return new Promise((resolve) => {
+    let timeUp = false;
+    const child = spawn('pnpm', args, { stdio: ['ignore', fd, fd], detached: true });
+    const timer = setTimeout(() => {
+      timeUp = true;
+      try {
+        if (child.pid) process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // It ended just now; its exit resolves.
+      }
+    }, ms);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ status: null, ended: error.message });
+    });
+    child.on('exit', (status, signal) => {
+      clearTimeout(timer);
+      const how = signal ? `signal ${signal}` : `exit ${status}`;
+      const late = `stopped: the time ran out, ${LIMIT_MS / 60_000} minutes for all runs`;
+      resolve({ status, ended: timeUp && signal ? late : how });
+    });
+  });
+}
+
+async function main() {
+  const deadline = Date.now() + LIMIT_MS;
   const mode = process.argv[2];
   if (mode === 'failures') return nameFailures(readReport(process.argv[3] ?? ''));
   const input = validateRepeatInputs(
@@ -272,22 +317,18 @@ function main() {
     // Kept in a file, each run over the last: only a failed run prints it, redacted.
     const output = join(out, 'output.log');
     const fd = openSync(output, 'w');
-    const child = spawnSync('pnpm', args, { stdio: ['ignore', fd, fd] });
+    const { status, ended } = await runPnpm(args, fd, Math.max(1, deadline - Date.now()));
     closeSync(fd);
     // No report counts as zero tests.
     const json = readReport(file);
     const counts = runCounts(json);
-    report.iterations.push({ run: i, exitCode: child.status, ...counts });
+    report.iterations.push({ run: i, exitCode: status, ...counts });
     save();
-    if (child.status !== 0 || counts.numFailedTests > 0 || counts.numPassedTests === 0) {
+    if (status !== 0 || counts.numFailedTests > 0 || counts.numPassedTests === 0) {
       console.log(`The end of vitest's output:\n${outputTail(readEnd(output)).join('\n')}\n`);
-      nameFailures(
-        json,
-        child.signal ? `signal ${child.signal}` : `exit ${child.status}`,
-        testName,
-      );
+      nameFailures(json, ended, testName);
       fail(
-        `run ${i} of ${input.runs} failed (exit ${child.status}, ${counts.numFailedTests} failed, ${counts.numPassedTests} passed)`,
+        `run ${i} of ${input.runs} failed (${ended}, ${counts.numFailedTests} failed, ${counts.numPassedTests} passed)`,
       );
     }
     console.log(`repeat-run: run ${i}/${input.runs} passed (${counts.numPassedTests} tests)`);
@@ -295,4 +336,4 @@ function main() {
   console.log(`repeat-run: all ${input.runs} runs of ${input.test} passed`);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

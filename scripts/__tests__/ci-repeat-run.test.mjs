@@ -251,6 +251,12 @@ describe('failed tests by name (T16753)', () => {
     expect(tail).not.toContain('ghp_');
   });
 
+  it('says that a line is too long when it has no blank to cut at', () => {
+    const long = 'x'.repeat(10_001);
+    expect(lines(suite([failed('b', long)]))[0]).toMatch(/: `\(line too long\)`$/);
+    expect(outputTail(long)).toEqual(['| (line too long)']);
+  });
+
   it('names at most 50 failed tests and counts the others', () => {
     const many = (n) => lines(suite(Array.from({ length: n }, (_, i) => failed(`t${i}`, 'E'))));
     expect(many(50)).toHaveLength(50);
@@ -295,7 +301,7 @@ describe('failed tests by name (T16753)', () => {
     afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
     /** Run the script with a `pnpm` that prints, writes `report` and exits with `exit`. */
-    const run = (args, report, exit = 0, testName = '') => {
+    const run = (args, report, exit = 0, testName = '', limitMs = '') => {
       const bin = join(dir, 'bin');
       mkdirSync(bin);
       writeFileSync(join(dir, 'in.json'), JSON.stringify(report));
@@ -316,6 +322,7 @@ describe('failed tests by name (T16753)', () => {
           REPEAT_TEST: 'scripts/__tests__/ci-repeat-run.test.mjs',
           REPEAT_RUNS: '2',
           REPEAT_TEST_NAME: testName,
+          REPEAT_LIMIT_MS: limitMs,
         },
       });
       const summary = join(dir, 'summary.md');
@@ -363,6 +370,26 @@ describe('failed tests by name (T16753)', () => {
       expect(r.status, r.stderr).toBe(args[0] === 'run' ? 1 : 0);
       expect(r.stdout).toContain(text);
       expect(r.summary).toContain(text);
+    });
+
+    it('stops a hung run with its workers when the time is over, and prints its output', async () => {
+      const hang = '$(sleep 60 & echo $! > "$FAKE_REPORT.pid"; wait)';
+      const r = run(['run'], null, hang, '', '3000');
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.stdout).toContain('| from-stdout\n');
+      expect(r.stdout).toContain('the time ran out');
+      expect(r.summary).toContain('the time ran out');
+      expect(r.stderr).toContain('run 1 of 2 failed (stopped: the time ran out');
+      const worker = Number(readFileSync(join(dir, 'in.json.pid'), 'utf8'));
+      await expect
+        .poll(() => {
+          try {
+            return process.kill(worker, 0);
+          } catch (error) {
+            return error.code;
+          }
+        })
+        .toBe('ESRCH');
     });
 
     it('says that no test ran when the name pattern matches none', () => {
