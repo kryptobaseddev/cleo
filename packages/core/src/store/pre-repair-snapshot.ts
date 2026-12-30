@@ -38,6 +38,7 @@ import {
   MigrationSnapshotRequiredError,
   pendingHasDataDml,
 } from './migration-runner.js';
+import { COLD_OPEN_TTL_MS, extendColdOpenClaim } from './writer-lease.js';
 
 /**
  * Write a `VACUUM INTO` snapshot of the whole database next to it, under
@@ -67,6 +68,26 @@ export function writePreRepairSnapshot(
 
 /** Headroom kept free beyond the snapshot itself (SQLite temp files, WAL growth). */
 const SNAPSHOT_HEADROOM_BYTES = 64 * 1024 * 1024;
+
+/** Slowest copy still waited for, in bytes per ms (10 MB/s); a busy laptop did 60 MB/s. */
+const COPY_BYTES_PER_MS = 10_000;
+
+/** Stores from this size on take seconds to copy, so the copy is announced. */
+const ANNOUNCE_COPY_BYTES = 100_000_000;
+
+/**
+ * What a command says before it copies a store for an update (T16672).
+ *
+ * @param bytes - Size of the copy.
+ * @returns The line for stderr, or `null` for a copy that takes a moment.
+ */
+export function storeCopyNotice(bytes: number): string | null {
+  if (bytes < ANNOUNCE_COPY_BYTES) return null;
+  return (
+    `[cleo] First run after an update: copying the project store (${(bytes / 1e9).toFixed(1)} GB) before its schema changes. ` +
+    'This happens once per update and can take a minute or more; other cleo commands wait for it.\n'
+  );
+}
 
 /** Where a migration snapshot goes and what it costs. */
 export interface MigrationSnapshotPlan {
@@ -217,6 +238,10 @@ export function snapshotBeforePendingMigrations(
   const names = pending.map((m) => m.name ?? m.hash);
   try {
     const plan = planMigrationSnapshot(nativeDb, dbPath);
+    const bytes = plan.requiredBytes - SNAPSHOT_HEADROOM_BYTES;
+    const notice = storeCopyNotice(bytes);
+    if (notice) process.stderr.write(notice); // json-stream-hygiene-allowed: progress before a long copy; stdout carries the one envelope
+    extendColdOpenClaim(nativeDb, COLD_OPEN_TTL_MS + bytes / COPY_BYTES_PER_MS);
     const path = writeMigrationSnapshot(nativeDb, plan, `before migrations: ${names.join(', ')}`);
     return { kind: 'snapshot', path };
   } catch (err) {
