@@ -78,10 +78,15 @@ const add = (owner: string, slug: string, content: string) =>
   );
 const remove = (id: string, owner: string) => docs<DocsRemoveResult>('remove', id, '--from', owner);
 
-/** Slug, or the id of a row without one, of every listed document. */
+/** Slug, or the id of a row without one, of every listed row; `<slug> (older)` for a version. */
 async function listed(...scope: string[]): Promise<string[]> {
   const { attachments } = await docs<DocsListResult>('list', ...scope, '--limit', '0');
-  return attachments.map((doc) => doc.slug ?? doc.id).sort();
+  return attachments
+    .map((doc) => {
+      expect(doc.older === true).toBe(doc.revisionOf !== undefined);
+      return doc.revisionOf ? `${doc.revisionOf} (older)` : (doc.slug ?? doc.id);
+    })
+    .sort();
 }
 
 /** Put bytes in the blob store only, as before the store kept documents. */
@@ -97,15 +102,33 @@ async function mirrorOnly(owner: string, name: string, content: string): Promise
 
 const bytesOnDisk = (sha256: string) => existsSync(join(env.cleoDir, 'blobs', 'blobs', sha256));
 
-it('lists each document once, with all its owners and versions', async () => {
+it('lists each document and each earlier version once, never again through its file entry', async () => {
   const courier = await add('T100', 'courier', COURIER);
   await add('T100', 'printer', PRINTER);
   await createAttachmentStore().ref(courier.attachmentId, 'task', 'T200', 'test', env.tempDir);
   await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
 
+  expect(await listed('--project')).toEqual(['courier', 'courier (older)', 'printer']);
+  expect(await listed('--task', 'T100')).toEqual(['courier', 'courier (older)', 'printer']);
+  expect(await listed('--task', 'T200')).toEqual(['courier', 'courier (older)']);
+});
+
+it('a removed document is gone by name too when another document has its text', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  const printer = await add('T200', 'printer', PRINTER);
+  await docs('update', 'courier', '--content', PRINTER);
+  expect(await listed('--task', 'T200')).toEqual(['printer']);
   expect(await listed('--project')).toEqual(['courier', 'printer']);
-  expect(await listed('--task', 'T100')).toEqual(['courier', 'printer']);
-  expect(await listed('--task', 'T200')).toEqual(['courier']);
+
+  await remove(courier.attachmentId, 'T100');
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await listed('--task', 'T200')).toEqual(['printer']);
+  expect(await listed('--project')).toEqual(['printer']);
+  await expect(docs('fetch', 'courier')).rejects.toThrow('process.exit(4)');
+  await docs('fetch', 'printer');
+  expect(await createAttachmentStore().listRefs(printer.attachmentId, env.tempDir)).toEqual([
+    { ownerType: 'task', ownerId: 'T200' },
+  ]);
 });
 
 it('remove leaves no copy of the document listed and says where its bytes are', async () => {
@@ -149,9 +172,9 @@ it('remove hands the earlier versions to an owner who joined later (T16544)', as
     { ownerType: 'task', ownerId: 'T200' },
   ]);
   await docs('fetch', first.sha256);
-  expect(await listed('--project')).toEqual(['courier']);
+  expect(await listed('--project')).toEqual(['courier', 'courier (older)']);
   expect(await listed('--task', 'T100')).toEqual([]);
-  expect(await listed('--task', 'T200')).toEqual(['courier']);
+  expect(await listed('--task', 'T200')).toEqual(['courier', 'courier (older)']);
   // Nor does naming the version itself take its row while the document has an owner.
   await remove(first.attachmentId, 'T200');
   await docs('fetch', first.sha256);
@@ -178,7 +201,8 @@ it('a version that yielded its slug to another device is a version, and goes wit
   await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
   const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
   yieldSlug(first.attachmentId, 'courier');
-  expect(await listed('--task', 'T100')).toEqual(['courier']);
+  expect(await listed('--task', 'T100')).toEqual(['courier', 'courier (older)']);
+  expect(await listed('--project')).toEqual(['courier', 'courier (older)']);
 
   const store = createAttachmentStore();
   await store.ref(current, 'task', 'T200', 'test', env.tempDir);
@@ -202,7 +226,11 @@ it('guard: a document whose slug only looks like a yielded one stays, also when 
   for (const text of [PRINTER, `${COURIER}\nLate parcels wait.\n`]) {
     await docs('update', 'courier', '--content', text);
   }
-  expect(await listed('--task', 'T100')).toEqual(['courier', 'courier-deadbeef']);
+  expect(await listed('--task', 'T100')).toEqual([
+    'courier',
+    'courier (older)',
+    'courier-deadbeef',
+  ]);
 
   const { attachments } = await docs<DocsListResult>('list', '--task', 'T100');
   const reply = await remove(attachments.find((doc) => doc.slug === 'courier')?.id ?? '', 'T100');
@@ -225,8 +253,8 @@ it('a file synced with a later text of its document is a copy; another text of t
   await docs('update', 'courier', '--content', later);
   writeFileSync(join(env.tempDir, 'notes.md'), later);
   await docs('sync', '--from', 'notes.md', '--for', 'T100');
-  expect(await listed('--task', 'T100')).toEqual(['courier']);
-  expect(await listed('--project')).toEqual(['courier']);
+  expect(await listed('--task', 'T100')).toEqual(['courier', 'courier (older)']);
+  expect(await listed('--project')).toEqual(['courier', 'courier (older)']);
 
   const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
   await createAttachmentStore().ref(current, 'task', 'T200', 'test', env.tempDir);
@@ -250,7 +278,7 @@ it('a version that yielded its slug before the document was renamed goes with th
   yieldSlug(first.attachmentId, 'courier');
   const names = { oldSlug: 'courier', newSlug: 'pickup', reason: 'test', authorAgentId: 'test' };
   await renameDocSlug(env.tempDir, names);
-  expect(await listed('--task', 'T100')).toEqual(['pickup']);
+  expect(await listed('--task', 'T100')).toEqual(['pickup', 'pickup (older)']);
 
   const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
   expect((await remove(current, 'T100')).versionsRemoved).toEqual([first.attachmentId]);
@@ -318,7 +346,7 @@ it('a handed-over version that its new owner adds itself is a copy of the docume
   await remove(current, 'T100');
 
   await addFile('T200', 'notes.md', COURIER);
-  expect(await listed('--task', 'T200')).toEqual(['courier']);
+  expect(await listed('--task', 'T200')).toEqual(['courier', 'courier (older)']);
   await remove(current, 'T200');
   expect(await listed('--task', 'T200')).toEqual([]);
   expect(await listed('--project')).toEqual([]);
@@ -452,8 +480,8 @@ it('an entry of the blob store with a name of its own is no copy, whatever its b
   await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
   const own = 'SPEC-COURIER-notes-of-its-own';
   await mirrorOnly('T100', `${own}.md`, COURIER);
-  expect(await listed('--task', 'T100')).toEqual([own, 'courier']);
-  expect(await listed('--project')).toEqual([own, 'courier']);
+  expect(await listed('--task', 'T100')).toEqual([own, 'courier', 'courier (older)']);
+  expect(await listed('--project')).toEqual([own, 'courier', 'courier (older)']);
 
   const { attachments } = await docs<DocsListResult>('list', '--task', 'T100');
   await remove(attachments.find((doc) => doc.slug === 'courier')?.id ?? '', 'T100');

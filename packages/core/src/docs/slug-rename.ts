@@ -241,6 +241,14 @@ export interface DocRef {
 }
 
 /**
+ * Whether a row carries the slug of a doc of its own. A doc that has no row with its slug and
+ * whose text stands on such a row was removed: no owner holds it (T16544).
+ */
+function isOtherDocsRow(row: typeof attachments.$inferSelect): boolean {
+  return row.slug !== null && !isYieldedDocSlug(row.slug, row.uid);
+}
+
+/**
  * Resolve a slug, live or an old alias, to its doc (T14288): slug → conduit
  * uid (live slug, then `conduit_doc_slug_aliases`) → head version → content
  * hash → the registry row of that content. One exception on the uid path:
@@ -341,7 +349,7 @@ export async function resolveDocRef(
           .where(eq(attachments.sha256, version.contentHash))
           .get()) ??
         own;
-      if (row) {
+      if (row && (own || !isOtherDocsRow(row))) {
         return {
           identity: 'uid',
           slug: liveSlug,
@@ -441,6 +449,7 @@ export async function listDocRefsFromDb(db: NodeSQLiteDatabase): Promise<DocRef[
       : ((own?.sha256 === contentHash ? own : undefined) ?? bySha.get(contentHash) ?? own);
     if (!row || !doc.uid || listed.has(doc.slug) || isYieldedDocSlug(doc.slug, (own ?? row).uid))
       continue;
+    if (!own && isOtherDocsRow(row)) continue;
     listed.add(doc.slug);
     out.push({
       identity: 'uid',

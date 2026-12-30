@@ -277,7 +277,7 @@ export class DocsReadModel {
    *
    * Merges results from both tasks.db (via `listByOwner`) and manifest.db
    * (via `blobList`). A manifest entry that is a copy of a document of this owner, by
-   * bytes and name, is not listed again, nor is a row of an earlier version (T16544).
+   * bytes and name, is not listed again (T16544).
    *
    * @param ownerId - Task, session, or observation ID (e.g. "T11049").
    * @param opts.ownerType - Owner type. Defaults to 'task'.
@@ -299,7 +299,7 @@ export class DocsReadModel {
     ]);
 
     let results = [
-      ...attachmentDocs.filter((doc) => !copies.isVersionRow(ownerId, doc.id)),
+      ...attachmentDocs,
       ...blobDocs.filter((doc) => !copies.isCopy(ownerId, doc.blobName, doc.sha256)),
     ];
     if (kindFilter) results = results.filter((d) => d.kind === kindFilter);
@@ -384,9 +384,10 @@ export class DocsReadModel {
   /**
    * List all documents in the project, merged from all backing stores.
    *
-   * Each registry document is listed once, whatever its owners and versions. A
-   * blob store entry is listed unless it is a copy, by bytes and name, of a
-   * document of its owner (T16544).
+   * Each registry document is listed once, whatever its owners, and each of its
+   * earlier versions once, marked with `revisionOf` (T16616). A blob store entry
+   * is listed unless it is a copy, by bytes and name, of a document of its owner or
+   * of one of its versions (T16544).
    *
    * @param opts - Optional filters and pagination.
    * @returns Array of resolved docs sorted by creation date (newest first).
@@ -407,7 +408,6 @@ export class DocsReadModel {
     const merged = new Map<string, ResolvedDoc>();
 
     for (const doc of attachmentDocs) {
-      if (copies.isVersionRow(doc.ownerId, doc.id)) continue;
       const key = doc.slug ?? doc.id;
       if (!merged.has(key)) merged.set(key, doc);
     }
@@ -706,7 +706,8 @@ export class DocsReadModel {
         displayAlias: ref ? ref.meta.displayAlias : (extras?.displayAlias ?? null),
       });
       const revisionOf = revisions.get(meta.id);
-      results.push(revisionOf === undefined ? doc : { ...doc, revisionOf });
+      // The slug a version yielded names no document.
+      results.push(revisionOf === undefined ? doc : { ...doc, slug: null, revisionOf });
     }
     return results;
   }
@@ -741,10 +742,12 @@ export class DocsReadModel {
         displayAlias: ref.meta.displayAlias,
       });
     }
-    for (const row of all) {
-      if (row.slug === null && !headRowIds.has(row.metadata.id)) rows.push(row);
-    }
     const revisions = await this.revisions();
+    for (const row of all) {
+      if (headRowIds.has(row.metadata.id)) continue;
+      // The slug a version yielded names no document.
+      if (row.slug === null || revisions.has(row.metadata.id)) rows.push({ ...row, slug: null });
+    }
     return rows.map((row) => {
       const revisionOf = revisions.get(row.metadata.id);
       const name = extractBlobName(row.metadata);

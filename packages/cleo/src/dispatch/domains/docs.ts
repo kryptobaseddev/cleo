@@ -2268,8 +2268,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         const ownerIds = Array.from(
           new Set(
             rows
-              // By slug: the text's own row can be another doc's (T14288). The replaced row
-              // keeps its owners, also when it yielded the slug to another device's.
+              // By slug: the text's own row can be another doc's, whose owners get no entry with
+              // this name (T16544). The replaced row keeps its owners, also when it yielded the
+              // slug to another device's.
               .filter(
                 (row) =>
                   row.slug === outcome.result.slug ||

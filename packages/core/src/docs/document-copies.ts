@@ -3,8 +3,8 @@
  *
  * A document has its registry row, the rows of the versions it replaced (without a slug, or with
  * the one they yielded to another device's row), and an entry per version in the blob store's
- * manifest (the mirror) under each owner. The listing shows the document once, and a removal
- * takes the owner's copies of it along.
+ * manifest (the mirror) under each owner. The listing shows the document and each version
+ * once, without those entries, and a removal takes the owner's copies of it along.
  *
  * @task T16544
  */
@@ -39,8 +39,6 @@ export interface DocumentCopies {
   isCopyOf(ownerId: string, attachmentId: string, name: string, sha256: string): boolean;
   /** Whether the store gives the bytes of this row this name by itself, not by a sync. */
   isNameOf(attachmentId: string, name: string): boolean;
-  /** Whether this owner's row is a version of a document the owner also has. */
-  isVersionRow(ownerId: string, attachmentId: string): boolean;
   /** The owner's rows that are versions of the document at this row, and of no other it has. */
   versionRowsOf(ownerId: string, attachmentId: string): string[];
   /** The document's own name at this registry row: its slug, else the file it was added from. */
@@ -168,7 +166,6 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
         (namesByRow.get(attachmentId)?.has(key(row.sha256, name)) ?? false)
       );
     },
-    isVersionRow: (owner, attachmentId) => versionRows.has(key(owner, attachmentId)),
     versionRowsOf: (owner, attachmentId) => {
       const docUid = refByRow.get(attachmentId)?.docUid;
       return [...versionRows.values()]
