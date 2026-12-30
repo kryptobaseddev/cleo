@@ -428,20 +428,120 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       expect(existsSync(join(projectRoot, 'docs/two.md'))).toBe(false);
     });
 
-    it('T16569: a removed doc no longer counts', { timeout: 180_000 }, async () => {
-      await addDocFile(projectRoot, 'T99999', '# Kept\n\nFirst text.\n', { slug: 'kept-guide' });
-      const gone = await addDocFile(projectRoot, 'T99999', '# Gone\n\nOther words.\n', {
+    /** Run a docs command that must succeed; its data. */
+    const docs = (...args: string[]): Record<string, unknown> => {
+      const result = runCli(['docs', ...args, '--json'], projectRoot);
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      return parseEnvelope<Record<string, unknown>>(result.stdout).data ?? {};
+    };
+    /** Update a doc from a file holding this text; its data. */
+    const updateDoc = async (slug: string, text: string, ...flags: string[]) => {
+      await writeFile(join(projectRoot, 'update.md'), text, 'utf-8');
+      return docs('update', slug, '--file', join(projectRoot, 'update.md'), ...flags);
+    };
+    const refusal = (result: CliResult): LafsEnvelope['error'] => {
+      expect(result.status, result.stdout + result.stderr).not.toBe(0);
+      return parseEnvelope(result.stdout).error;
+    };
+
+    it("T16569: publishes a doc that took another owner's text", { timeout: 180_000 }, async () => {
+      await addDocFile(projectRoot, 'T99999', '# Own\n\nOld text.\n', { slug: 'own-guide' });
+      await addDocFile(projectRoot, 'T99998', '# Shared\n\nSame text.\n', { slug: 'other-notes' });
+      await updateDoc('own-guide', '# Shared\n\nSame text.\n');
+
+      for (const [index, form] of [[], ['own-guide']].entries()) {
+        const result = publishTo(`docs/shared-${index}.md`, ...form);
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(await published(`docs/shared-${index}.md`)).toBe('# Shared\n\nSame text.\n');
+      }
+    });
+
+    it('T16569: publishes the merged text that fetch shows', { timeout: 180_000 }, async () => {
+      const text = (a: string, b: string): string => `# Plan\n\n## A\n\n${a}\n\n## B\n\n${b}\n`;
+      await addDocFile(projectRoot, 'T99999', text('one', 'two'), { slug: 'merged-plan' });
+      const { metadata } = docs('fetch', 'merged-plan') as { metadata: { headVersionUid: string } };
+      await updateDoc('merged-plan', text('one, first writer', 'two'));
+      await updateDoc(
+        'merged-plan',
+        text('one', 'two, second writer'),
+        '--base-version-uid',
+        metadata.headVersionUid,
+      );
+
+      const { content } = docs('fetch', 'merged-plan');
+      expect(content).toContain('first writer');
+      expect(content).toContain('second writer');
+      expect(publishTo('docs/merged.md').status).toBe(0);
+      expect(await published('docs/merged.md')).toBe(content);
+    });
+
+    it('T16569: publishes text that docs sync stored', { timeout: 180_000 }, async () => {
+      await addDocFile(projectRoot, 'T99999', '# Synced\n\nOld.\n', { slug: 'synced-guide' });
+      await writeFile(join(projectRoot, 'synced-guide.md'), '# Synced\n\nEdited.\n', 'utf-8');
+      docs('sync', '--from', 'synced-guide.md', '--for', 'T99999');
+
+      expect(publishTo('docs/synced.md').status).toBe(0);
+      expect(await published('docs/synced.md')).toBe('# Synced\n\nEdited.\n');
+    });
+
+    it('T16569: two docs without slugs that share a file name are two docs', {
+      timeout: 180_000,
+    }, async () => {
+      const ids: string[] = [];
+      for (const dir of ['a', 'b']) {
+        await mkdir(join(projectRoot, dir));
+        const path = join(projectRoot, dir, 'README.md');
+        await writeFile(path, `# Readme of ${dir}\n`, 'utf-8');
+        ids.push(String(docs('add', 'T99999', path)['attachmentId']));
+      }
+
+      for (const form of [[], ['README.md']])
+        expect(refusal(publishTo('docs/readme.md', ...form))).toMatchObject({
+          codeName: 'E_DOC_AMBIGUOUS',
+          details: { documents: [...ids].sort() },
+        });
+      expect(existsSync(join(projectRoot, 'docs'))).toBe(false);
+      for (const [index, dir] of ['a', 'b'].entries()) {
+        const result = publishTo(`docs/${dir}.md`, ids[index] ?? '');
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(await published(`docs/${dir}.md`)).toBe(`# Readme of ${dir}\n`);
+      }
+    });
+
+    it('T16569: a removed doc whose file is still stored is refused by name, never chosen', {
+      timeout: 180_000,
+    }, async () => {
+      const first = await addDocFile(projectRoot, 'T99999', '# Gone\n\nOne.\n', {
         slug: 'gone-notes',
       });
-      const removed = runCli(
-        ['docs', 'remove', gone.attachmentId, '--from', 'T99999', '--json'],
-        projectRoot,
-      );
-      expect(removed.status, removed.stdout + removed.stderr).toBe(0);
+      const second = await updateDoc('gone-notes', '# Gone\n\nTwo.\n');
+      docs('remove', String(second['attachmentId']), '--from', 'T99999');
+      docs('remove', first.attachmentId, '--from', 'T99999');
+      expect(refusal(publishTo('docs/out.md'))).toMatchObject({
+        codeName: 'E_DOC_AMBIGUOUS',
+        details: { removed: ['gone-notes', 'gone-notes.md'] },
+      });
 
-      const result = publishTo('docs/kept.md');
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(await published('docs/kept.md')).toBe('# Kept\n\nFirst text.\n');
+      await addDocFile(projectRoot, 'T99999', '# Kept\n\nWords.\n', { slug: 'kept-guide' });
+      expect(refusal(publishTo('docs/out.md'))).toMatchObject({
+        codeName: 'E_DOC_AMBIGUOUS',
+        details: {
+          documents: ['gone-notes', 'gone-notes.md', 'kept-guide'],
+          removed: ['gone-notes', 'gone-notes.md'],
+        },
+      });
+      expect(existsSync(join(projectRoot, 'docs'))).toBe(false);
+      expect(publishTo('docs/kept.md', 'kept-guide').status).toBe(0);
+      expect(await published('docs/kept.md')).toBe('# Kept\n\nWords.\n');
+    });
+
+    it('T16569: the only doc is refused once it is removed', async () => {
+      const only = await addDocFile(projectRoot, 'T99999', '# Only\n', { slug: 'only-guide' });
+      docs('remove', only.attachmentId, '--from', 'T99999');
+      expect(refusal(publishTo('docs/out.md'))).toMatchObject({
+        codeName: 'E_NOT_FOUND',
+        details: { removed: ['only-guide.md'] },
+      });
     });
 
     it('T16569: --target pr still needs a named doc, also in a dry run', () => {

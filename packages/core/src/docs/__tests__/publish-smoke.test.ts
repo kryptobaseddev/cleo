@@ -79,12 +79,8 @@ describe('AC1: publishDocs — publish, explicit attachment (rollback), and dry-
     vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array([]));
   });
 
-  it('publishes the most-recently-uploaded version by default (publish flow)', async () => {
-    const blobs = [
-      blob('doc.md', 'sha-old', 1000),
-      blob('doc.md', 'sha-new', 5000),
-      blob('doc.md', 'sha-mid', 2000),
-    ];
+  it('publishes the only document by default (publish flow)', async () => {
+    const blobs = [blob('doc.md', 'sha-new', 5000)];
     vi.mocked(blobOps.blobList).mockResolvedValue(blobs);
     vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array([97, 98, 99]));
 
@@ -103,9 +99,9 @@ describe('AC1: publishDocs — publish, explicit attachment (rollback), and dry-
 
   it('rollback: publishes an explicit historical version via attachmentId', async () => {
     const blobs = [
+      // The manifest keeps one active entry per name: the added file, then the slug.
       blob('spec.md', 'sha-v1', 1000),
-      blob('spec.md', 'sha-v2', 2000),
-      blob('spec.md', 'sha-v3', 3000),
+      blob('spec', 'sha-v3', 3000),
     ];
     vi.mocked(blobOps.blobList).mockResolvedValue(blobs);
     vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array([120]));
@@ -122,7 +118,7 @@ describe('AC1: publishDocs — publish, explicit attachment (rollback), and dry-
   });
 
   it('rollback: explicit attachmentId overrides latest', async () => {
-    const blobs = [blob('doc.md', 'ancient', 1), blob('doc.md', 'latest', 999999)];
+    const blobs = [blob('doc.md', 'ancient', 1), blob('doc', 'latest', 999999)];
     vi.mocked(blobOps.blobList).mockResolvedValue(blobs);
     vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array([1]));
 

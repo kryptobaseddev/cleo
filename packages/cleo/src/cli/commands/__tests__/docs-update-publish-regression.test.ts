@@ -266,6 +266,29 @@ describe('Docs update/publish — publish default selects latest blob after upda
     expect(published).toBe(newContent);
   });
 
+  it('T16569: a return to earlier text through core is published, not the version before it', async () => {
+    const handler = new DocsHandler();
+    await handler.mutate('add', { ownerId: 'T203', file: fixture, slug: 'returned-text' });
+    await handler.mutate('update', { slug: 'returned-text', content: '# Between\n\nText B.' });
+    // Studio and plan saves call core, which leaves the owner's file entries as they were.
+    const { updateDocBySlug } = await import('@cleocode/core/docs/docs-update');
+    const back = await updateDocBySlug(tempDir, {
+      slug: 'returned-text',
+      content: '# Old Content\n\nOriginal blob.',
+    });
+    expect(back.ok).toBe(true);
+
+    const publishRes = await handler.mutate('publish', {
+      ownerId: 'T203',
+      toPath: 'docs/returned.md',
+    });
+    expect(publishRes.success, JSON.stringify(publishRes.error)).toBe(true);
+    const { readFile } = await import('node:fs/promises');
+    expect(await readFile(join(tempDir, 'docs/returned.md'), 'utf-8')).toBe(
+      '# Old Content\n\nOriginal blob.',
+    );
+  });
+
   it('RTC-S4-3: explicit attachmentId still works for historical version after updates', async () => {
     const handler = new DocsHandler();
 

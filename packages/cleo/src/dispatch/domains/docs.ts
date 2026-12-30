@@ -2094,7 +2094,6 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       attachmentId = (await store.getMetadata(ref))?.id ?? ref;
     }
 
-    const removedSha = (await store.getMetadata(attachmentId))?.sha256;
     const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);
 
     if (derefResult.status === 'not-found' || derefResult.status === 'not-attached') {
@@ -2124,13 +2123,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     const refCountAfter = derefResult.status === 'derefd' ? derefResult.refCountAfter : 0;
 
     // T947 Wave C — mirror the remove so llmtxt manifests
-    // also soft-delete. Best-effort. The mirror has its own ids, so the entry is
-    // found by content (T16569: a removed doc stayed publishable).
+    // also soft-delete. Best-effort.
     try {
       const blobMirror = createAttachmentBlobStore(getProjectRoot());
-      for (const entry of await blobMirror.list(fromOwner)) {
-        if (entry.sha256 === removedSha) await blobMirror.remove(entry.attachmentId, fromOwner);
-      }
+      await blobMirror.remove(attachmentId, fromOwner);
     } catch {
       /* Mirror remove is best-effort. */
     }
@@ -2255,9 +2251,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     } else {
       try {
         const blobMirror = createAttachmentBlobStore(getProjectRoot());
-        const updatedBytes = hasFile
-          ? new Uint8Array(await readFile(resolve(filePath as string)))
-          : new Uint8Array(Buffer.from(inlineContent as string, 'utf-8'));
+        // T16569: the text the update stored, which a merge can make differ from the
+        // submitted one; the mirror must not hold text no version records.
+        const { blobReadBySha } = await import('@cleocode/core/store/blob-ops');
+        const updatedBytes = await blobReadBySha(outcome.result.sha256, projectRoot);
+        // @sync-invariant none:local-only caught just below: without the stored bytes the local mirror is left as it was; nothing is rejected
+        if (!updatedBytes) throw new Error('the updated document has no stored bytes');
         const contentType = hasFile
           ? docsUpdateMimeFromPath(resolve(filePath as string))
           : 'text/plain';
@@ -2266,7 +2265,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         const ownerIds = Array.from(
           new Set(
             rows
-              .filter((row) => row.metadata.id === outcome.result.attachmentId)
+              // By slug: the text's own row can be another doc's (T14288).
+              .filter((row) => row.slug === outcome.result.slug)
               .map((row) => row.ownerId),
           ),
         );

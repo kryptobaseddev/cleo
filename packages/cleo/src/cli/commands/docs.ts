@@ -1582,7 +1582,9 @@ const publishCommand = defineCommand({
     name: 'publish',
     description:
       'Publish a doc to a local file (--target file) or a GitHub PR (--target pr). ' +
-      'Default target is file. Use --target pr with a slug-or-id to open/update a PR. ' +
+      'Default target is file: --for <owner> --to <path> publishes the only doc of the owner, ' +
+      'and with several docs the one to publish must be named. ' +
+      'Use --target pr with a slug-or-id to open/update a PR. ' +
       'Use --dry-run to preview without side effects.',
   },
   args: {

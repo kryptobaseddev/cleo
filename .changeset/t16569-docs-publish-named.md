@@ -9,4 +9,4 @@ summary: "cleo docs publish --for <owner> --to <path> works as documented, and p
 
 A document named by slug, file name, attachment id or SHA-256 is now the one that is published. Before, `cleo docs publish <slug> --for <owner> --to <path>` ignored the name and published the newest document. Naming one document and passing another with `--attachment` is refused.
 
-`cleo docs remove` now also removes the document from the owner's file list, so a removed document can no longer be published.
+The registry decides which version is current, so a document that took the text of another one, returned to an earlier text or was merged is published as `cleo docs fetch` shows it. A registry that cannot be read is an error.

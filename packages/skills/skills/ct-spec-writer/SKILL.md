@@ -190,8 +190,7 @@ cleo docs publish --for T1234 --to docs/specs/auth-protocol.md
 
 This publishes the only document of the task. When the task has several, the
 command refuses and lists their names; name the one you mean:
-`cleo docs publish <slug> --for
-T1234 --to docs/specs/auth-protocol.md`.
+`cleo docs publish <slug> --for T1234 --to docs/specs/auth-protocol.md`.
 
 Atomic tmp-then-rename. The published file lands in the next commit;
 the SSoT blob remains canonical and continues to track future versions.

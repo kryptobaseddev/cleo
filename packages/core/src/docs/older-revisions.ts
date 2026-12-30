@@ -4,8 +4,11 @@
  * doc's version history tells them apart.
  */
 
-import { eq, isNull } from 'drizzle-orm';
-import { conduitAttachmentVersions } from '../store/schema/cleo-project/conduit.js';
+import { eq, inArray, isNull } from 'drizzle-orm';
+import {
+  conduitAttachments,
+  conduitAttachmentVersions,
+} from '../store/schema/cleo-project/conduit.js';
 import type { NodeSQLiteDatabase } from '../store/sqlite.js';
 import { attachments } from '../store/tasks-schema.js';
 
@@ -40,6 +43,31 @@ export async function olderRevisions(db: NodeSQLiteDatabase): Promise<Map<string
       return slug === undefined || heads.has(id) ? [] : [[id, slug] as const];
     }),
   );
+}
+
+/**
+ * The docs whose version history records each text (T16569), read once for all of them.
+ *
+ * @param db - The project store, or a read snapshot of one.
+ * @param hashes - Content hashes to look up.
+ * @returns Content hash to the live slugs of those docs; a text no history records is absent.
+ */
+export async function docSlugsByContent(
+  db: NodeSQLiteDatabase,
+  hashes: string[],
+): Promise<Map<string, string[]>> {
+  const rows = await db
+    .selectDistinct({ hash: conduitAttachmentVersions.contentHash, slug: conduitAttachments.slug })
+    .from(conduitAttachmentVersions)
+    .innerJoin(
+      conduitAttachments,
+      eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+    )
+    .where(inArray(conduitAttachmentVersions.contentHash, hashes))
+    .all();
+  const slugs = new Map<string, string[]>();
+  for (const { hash, slug } of rows) slugs.set(hash, [...(slugs.get(hash) ?? []), slug]);
+  return slugs;
 }
 
 /**
