@@ -175,6 +175,11 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
         ? `${on.join(', ')} on`
         : 'all flags off',
     ...(st.disabled ? [terminalSafe(describeSyncDisabled(st.disabled))] : []),
+    ...(st.stopped
+      ? [
+          `stopped since ${st.stopped.since}: ${terminalSafe(st.stopped.message)}${st.unsentOps.known ? ` ${st.unsentOps.value} change(s) wait here` : ''}`,
+        ]
+      : []),
     st.unsentOps.known
       ? `${st.unsentOps.value} unsent, ${st.unsealedOps} of them unsealed`
       : `${st.unsealedOps} unsealed`,

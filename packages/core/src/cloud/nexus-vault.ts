@@ -152,7 +152,12 @@ import {
   type StreamCursor,
   type TxnVerifier,
 } from '../store/sync/pull.js';
-import { type PushRefusal, type PushStreamReport, pushStream } from '../store/sync/push.js';
+import {
+  type PushRefusal,
+  type PushStreamReport,
+  pushStream,
+  readSyncStop,
+} from '../store/sync/push.js';
 import {
   MergeKeyCollisionError,
   mergeKeyCollisions,
@@ -3024,21 +3029,50 @@ async function pushSyncStreamImpl(
   return pushWithSession(await openStreamSession(opts), opts);
 }
 
+const STOPPED_BY = 'Sync of this project was stopped by its owner or by Cleo Nexus.';
+/** What to tell the person about a stop (cleo-nexus T492), by its reason; null: the server's own words. */
+const STOP_REASONS: ReadonlyMap<unknown, string | null> = new Map([
+  ['push-stopped', STOPPED_BY],
+  ['stream-stopped', STOPPED_BY],
+  ['stream-closing', null],
+  ['stream-moved', null],
+]);
+
 /**
- * What to tell the person when Nexus takes no new changes without a running
- * plan (cleo-nexus T278), or null for any other failure. Only the push is
- * refused: the pull still runs.
+ * What to tell the person when Nexus takes no new changes: without a running
+ * plan (cleo-nexus T278), or because sync was stopped (T16459). Null for any
+ * other failure. Only the push is refused: the pull still runs.
  */
-function planRefusal(err: unknown): string | null {
-  if (!(err instanceof NexusError) || err.status !== 403) return null;
+function pushRefusal(err: unknown): { refused: string; kind: 'plan' | 'stopped' } | null {
+  if (!(err instanceof NexusError)) return null;
   const { reason, fix } = err.details ?? {};
-  if (reason !== 'plan-required' && reason !== 'plan-lapsed') return null;
-  const text = (fix as { text?: unknown } | null | undefined)?.text;
-  const what =
-    typeof text === 'string'
-      ? text
-      : 'Your changes stay on this device. Choose a plan in Cleo Nexus under Settings, Billing, then run `cleo cloud sync`.';
-  return `${err.serverMessage} ${what}`;
+  const text = typeof fix === 'string' ? fix : (fix as { text?: unknown } | null | undefined)?.text;
+  const said = (otherwise: string) => (typeof text === 'string' ? text : otherwise);
+  const stop = STOP_REASONS.get(reason);
+  if (stop !== undefined)
+    return {
+      refused: `${stop ?? err.serverMessage} ${said('Your changes stay on this device.')}`,
+      kind: 'stopped',
+    };
+  if (err.status !== 403 || (reason !== 'plan-required' && reason !== 'plan-lapsed')) return null;
+  const choose =
+    'Your changes stay on this device. Choose a plan in Cleo Nexus under Settings, Billing, then run `cleo cloud sync`.';
+  return { refused: `${err.serverMessage} ${said(choose)}`, kind: 'plan' };
+}
+
+/**
+ * Whether a project whose push was stopped still does not take changes on this
+ * path. Not known (a server without the route, no access): then the push asks.
+ */
+async function stillStopped(
+  conn: Pick<NexusVaultConnection, 'find'>,
+  projectId: string,
+  replicaId: string,
+): Promise<boolean> {
+  const at = `/v1/projects/${encodeURIComponent(projectId)}/handshake`;
+  const schema = z.object({ state: z.string() });
+  const seen = await conn.find(nexusQueryPath(at, { replicaId }), schema).catch(() => null);
+  return seen !== null && seen.state !== 'old';
 }
 
 async function pushWithSession(
@@ -3093,6 +3127,7 @@ async function pushWithSession(
     warn,
   });
   try {
+    let stop = readSyncStop(db);
     const report = await pushStream(db, {
       secrets,
       scope: tableScopeOf(t),
@@ -3102,12 +3137,18 @@ async function pushWithSession(
       sealer: (replicaSeq, plaintext, meta) => journal.sealSegment(replicaSeq, plaintext, meta),
       signTxn: (stream, txn) => signTxn(conn.keys.signing, stream, txn),
       upload: async (seg) => {
+        // While stopped, one small read asks. The answer to a segment costs its whole upload.
+        if (stop !== null && t.projectId !== null) {
+          if (await stillStopped(conn, t.projectId, replicaId))
+            return { refused: stop.message, kind: 'stopped' };
+          stop = null;
+        }
         try {
           return await journal.push(seg.replicaSeq, new Uint8Array(0), seg.meta, seg.sealed);
         } catch (err) {
-          const planRefused = planRefusal(err);
-          if (planRefused === null) throw err;
-          return { planRefused };
+          const refusal = pushRefusal(err);
+          if (refusal === null) throw err;
+          return refusal;
         }
       },
       serverOffsetMs: conn.http.lastServerOffsetMs,
@@ -3420,6 +3461,8 @@ export interface SyncLegOutcome {
   readonly skipped: string[];
   /** Every other refusal. */
   readonly refused: string[];
+  /** Sync was stopped on the server: the changes wait, and there is nothing to do here (T16459). */
+  readonly stopped: string | null;
   /** Both flags off: the stream is disabled. */
   readonly disabled: boolean;
   /** The pull leg was skipped, so its position says nothing. */
@@ -3441,10 +3484,11 @@ export function classifySyncLegs(
 ): SyncLegOutcome {
   const pushSkipped = push.refusedKind !== null && PUSH_SKIPS.has(push.refusedKind);
   const pullSkipped = pull.refusedKind === 'pull-off';
+  const stopped = push.refusedKind === 'stopped' ? push.refused : null;
   const skipped: string[] = [];
   const refused: string[] = [];
   for (const [msg, skip] of [
-    [push.refused, pushSkipped],
+    [stopped === null ? push.refused : null, pushSkipped],
     [pull.refused, pullSkipped],
   ] as const) {
     if (msg === null) continue;
@@ -3453,6 +3497,7 @@ export function classifySyncLegs(
   return {
     skipped,
     refused,
+    stopped,
     disabled: push.refusedKind === 'push-off' && pullSkipped,
     pullSkipped,
   };
@@ -3544,10 +3589,10 @@ async function syncOneStream(
       ? 'disabled'
       : refused.length > 0
         ? 'refused'
-        : push.clockAhead
+        : push.clockAhead || legs.stopped !== null
           ? 'paused'
           : 'synced',
-    refused: refused.length > 0 ? refused.join('; ') : null,
+    refused: refused.length > 0 ? refused.join('; ') : legs.stopped,
     skipped,
     sealed: push.sealed,
     built: push.built,

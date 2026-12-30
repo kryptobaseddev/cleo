@@ -484,6 +484,7 @@ export async function readStoreSyncStream(
   dbPath: string,
 ): Promise<CloudStatusSyncStream> {
   const [
+    { readSyncStop },
     { killSwitchVar, readSyncFlags },
     { hasTable },
     { localBacklog },
@@ -495,6 +496,7 @@ export async function readStoreSyncStream(
     { conflictCounts },
     { readSyncDisabled },
   ] = await Promise.all([
+    import('../store/sync/push.js'),
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
     import('../store/sync/apply-intent.js'),
@@ -559,6 +561,7 @@ export async function readStoreSyncStream(
     genesisCut: journal.genesisCut,
     genesisPending: journal.genesisPending,
     quarantined,
+    stopped: readSyncStop(db),
     suspectTables: hasTable(db, '_sync_meta') ? suspectTables(db) : [],
     held: {
       count: holds.total,

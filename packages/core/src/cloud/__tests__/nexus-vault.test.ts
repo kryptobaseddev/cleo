@@ -96,6 +96,7 @@ import {
 } from '../../store/sync/genesis.js';
 import * as journalPull from '../../store/sync/pull.js';
 import { type PullStreamReport, readStreamCursor } from '../../store/sync/pull.js';
+import { readSyncStop } from '../../store/sync/push.js';
 import {
   activeReplica,
   ensureProjectReplica,
@@ -7016,6 +7017,97 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(fake.stream(STREAM).segments).toHaveLength(before + 1);
   });
 
+  it.each([
+    ['push-stopped', 409, 'E_CONFLICT'],
+    ['stream-stopped', 409, 'E_CONFLICT'],
+    ['stream-closing', 503, 'E_UNAVAILABLE'],
+    ['stream-moved', 403, 'E_FORBIDDEN'],
+  ] as const)('C-1: a push stopped with %s keeps its changes, still pulls, and asks with one small read (T16459)', async (reason, status, code) => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const add = (id: string) =>
+      on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('${id}', 'title ${id}', 'task', 'pending', 'medium', 'uid-${id}', 'fp-${id}')`,
+        );
+      });
+    // One segment waits on the stream: it was pushed while pull was off.
+    await add('S1');
+    await on(m, () => pushSyncStream(vopts(m, { allowUnreleased: true })));
+    await on(m, async () =>
+      setSyncFlag(await storeOf(dbPath), 'sync.pull', true, { allowUnreleased: true }),
+    );
+    await add('S2');
+    const before = fake.stream(STREAM).segments.length;
+    let stopped = true;
+    const asked: string[] = [];
+    const server: FetchLike = async (input, init) => {
+      const { pathname } = new URL(input);
+      if (pathname.endsWith('/handshake')) {
+        asked.push('look');
+        const state = stopped ? 'push-stopped' : 'old';
+        return json(200, { success: true, data: { state } });
+      }
+      if (init?.method !== 'POST' || !pathname.endsWith('/segments'))
+        return fake.fetch(input, init);
+      asked.push('segment');
+      if (!stopped) return fake.fetch(input, init);
+      const details = { reason, fix: 'The changes stay on this computer.' };
+      const error = { code, message: 'stopped', requestId: 'r', details };
+      return json(status, { success: false, error });
+    };
+    const opts = { scope: 'project', allowUnreleased: true, fetch: server };
+    const sync = async () => (await on(m, () => cloudSync(vopts(m, opts)))).streams[0];
+    const facts = () =>
+      on(m, async () => {
+        const db = await storeOf(dbPath);
+        const unsent = "SELECT count(*) AS n FROM _sync_segment WHERE state = 'sealed'";
+        return {
+          unsent: (db.prepare(unsent).get() as { n: number }).n,
+          replica: activeReplica(db, 'project')?.replicaId,
+          stop: readSyncStop(db)?.message ?? null,
+        };
+      });
+    const { replica } = await facts();
+
+    const first = await sync();
+    expect(first).toMatchObject({ status: 'paused', sent: 0, received: 1, applied: 1 });
+    expect(first?.refused).toContain('The changes stay on this computer.');
+    expect(first?.refused).not.toMatch(/rebind|behind/);
+    expect(new Set(asked)).toEqual(new Set(['segment']));
+    expect(await facts()).toEqual({ unsent: 1, replica, stop: first?.refused });
+
+    asked.length = 0;
+    expect(await sync()).toMatchObject({ status: 'paused', refused: first?.refused, sent: 0 });
+    expect(asked).toEqual(['look']);
+    expect(await facts()).toEqual({ unsent: 1, replica, stop: first?.refused });
+    expect(fake.stream(STREAM).segments).toHaveLength(before);
+
+    stopped = false;
+    expect(await sync()).toMatchObject({ status: 'synced', built: 0, sent: 1, refused: null });
+    expect(await facts()).toEqual({ unsent: 0, replica, stop: null });
+    expect(fake.stream(STREAM).segments).toHaveLength(before + 1);
+  });
+
+  it('C-1: a real segment conflict still says that the store must rebind (T16459)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    await on(m, async () => {
+      (await storeOf(dbPath)).exec(
+        "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('R1', 'title R1', 'task', 'pending', 'medium', 'uid-R1', 'fp-R1')",
+      );
+    });
+    fake.beforeSegment = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(409, 'E_CONFLICT', { reason: 'segment-conflict' });
+      },
+    };
+    const refused = await failure(on(m, () => pushSyncStream(vopts(m, { allowUnreleased: true }))));
+    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
+    expect(refused.fix).toMatch(/must rebind to a new replica/);
+  });
+
   it('C-1: with the journal flags off, cloud sync refuses with E_SYNC_DISABLED naming the remedy', async () => {
     const { m } = await journalMachine();
     const refused = await failure(on(m, () => cloudSync(vopts(m, { scope: 'project' }))));
@@ -8729,6 +8821,7 @@ describe('cloud sync leg classification (T13315)', () => {
     expect(r).toEqual({
       skipped: ['push is switched off for this store', 'pulling is disabled'],
       refused: [],
+      stopped: null,
       disabled: true,
       pullSkipped: true,
     });

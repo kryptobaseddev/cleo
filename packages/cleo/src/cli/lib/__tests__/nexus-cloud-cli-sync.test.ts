@@ -74,6 +74,16 @@ describe('cloud status sync clause (T13271)', () => {
     );
   });
 
+  it('says that sync was stopped and how many changes wait (T16459)', () => {
+    const none = { count: 0, oldestAt: null, long: [], warnDays: 7 };
+    const stopped = { since: '2026-12-29', message: 'Sync was stopped.' };
+    const unsentOps = { known: true, value: 3 } as const;
+    expect(syncStreamClause({ ...stream(none), stopped, unsentOps })).toContain(
+      '; stopped since 2026-12-29: Sync was stopped. 3 change(s) wait here; 3 unsent',
+    );
+    expect(syncStreamClause({ ...stream(none), stopped: null })).not.toContain('stopped');
+  });
+
   it('says nothing about holds when there are none', () => {
     expect(
       syncStreamClause(stream({ count: 0, oldestAt: null, long: [], warnDays: 7 })),
