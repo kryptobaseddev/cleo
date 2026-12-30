@@ -23,7 +23,15 @@
  */
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -1270,6 +1278,179 @@ describe('docs reach a second device (T12919)', () => {
     }
     expect(docs(b.db)).toEqual(docs(a.db));
   }, 120_000);
+
+  describe('a section state of an older version never undoes a synced text (T16725)', () => {
+    const doc = (alpha: string, beta: string) =>
+      `# Gate doc\n\nintro\n\n## Alpha\n\n${alpha}\n\n## Beta\n\n${beta}\n`;
+
+    /** One `docs update` of the doc on a device. */
+    async function edit(name: string, content: string, baseVersionUid?: string) {
+      vi.stubEnv('CLEO_DIR', join(dir, name, '.cleo'));
+      const out = await updateDocBySlug(join(dir, name), {
+        slug: 'gate-sections',
+        content,
+        attachedBy: `agent-${name}`,
+        ...(baseVersionUid !== undefined ? { baseVersionUid } : {}),
+      });
+      vi.stubEnv('CLEO_DIR', undefined);
+      expect(out.ok, `${name}: ${JSON.stringify(out)}`).toBe(true);
+    }
+
+    /** The doc's current version on a device: its uid, its text and its conflicts. */
+    function current(r: Replica, name: string) {
+      const row = r.db
+        .prepare(
+          `SELECT h.head_version_uid AS uid, h.conflict_count AS conflicts, v.content_hash AS hash
+             FROM conduit_doc_heads h
+             JOIN conduit_attachment_versions v ON v.uid = h.head_version_uid`,
+        )
+        .get() as { uid: string; conflicts: number; hash: string };
+      return {
+        uid: row.uid,
+        conflicts: row.conflicts,
+        text: readFileSync(join(dir, name, '.cleo', 'blobs', 'blobs', row.hash), 'utf8'),
+      };
+    }
+
+    /** The doc bytes of one device reach another, as the bytes pull brings them. */
+    const copyBytes = (from: string, to: string) =>
+      cpSync(join(dir, from, '.cleo', 'blobs'), join(dir, to, '.cleo', 'blobs'), {
+        recursive: true,
+      });
+
+    /** B edited Alpha, A replaced that text, and B has pulled A's version. */
+    async function syncedOverOlderState() {
+      const { a, b } = await twoDevices();
+      const stream = fakeStream();
+      for (const r of [a, b]) uniqueDocIndexes(r.db);
+      const v0 = doc('alpha 0', 'beta 0');
+      addDoc(a.db, 'doc-1', sha(v0), 'gate-sections', 'T1');
+      mkdirSync(join(dir, 'a', '.cleo', 'blobs', 'blobs'), { recursive: true });
+      writeFileSync(join(dir, 'a', '.cleo', 'blobs', 'blobs', sha(v0)), v0);
+      await push(a, stream);
+      await pull(b, stream);
+      await pull(a, stream);
+      copyBytes('a', 'b');
+
+      await edit('b', doc('alpha from B', 'beta 0'));
+      const older = current(b, 'b');
+      await push(b, stream);
+      await pull(a, stream);
+      await pull(b, stream);
+      copyBytes('b', 'a');
+      expect(current(a, 'a')).toEqual(older);
+
+      await edit('a', doc('alpha from A', 'beta 0'));
+      await push(a, stream);
+      await pull(a, stream);
+      return { a, b, stream, older };
+    }
+
+    /** B's store after it pulled A's version. */
+    async function pulledOnB() {
+      const s = await syncedOverOlderState();
+      await pull(s.b, s.stream);
+      copyBytes('a', 'b');
+      expect(current(s.b, 'b')).toEqual(current(s.a, 'a'));
+      expect(current(s.b, 'b').text).toBe(doc('alpha from A', 'beta 0'));
+      return s;
+    }
+
+    for (const declared of [false, true]) {
+      const how = declared ? 'with a declared base' : 'without a base';
+      it(`an edit of another section keeps the synced one, ${how}`, async () => {
+        const { b } = await pulledOnB();
+        const base = declared ? current(b, 'b').uid : undefined;
+        await edit('b', doc('alpha from A', 'beta from B'), base);
+        expect(current(b, 'b')).toMatchObject({
+          text: doc('alpha from A', 'beta from B'),
+          conflicts: 0,
+        });
+      }, 120_000);
+
+      it(`an edit of the synced section lands without a conflict, ${how}`, async () => {
+        const { b } = await pulledOnB();
+        const base = declared ? current(b, 'b').uid : undefined;
+        await edit('b', doc('alpha rewritten on B', 'beta 0'), base);
+        expect(current(b, 'b')).toMatchObject({
+          text: doc('alpha rewritten on B', 'beta 0'),
+          conflicts: 0,
+        });
+      }, 120_000);
+    }
+
+    it('a section kept from the synced version does not make its older state current', async () => {
+      const { b, older } = await pulledOnB();
+      // Written against B's own older version: Alpha is deleted there, so A's text is kept.
+      await edit('b', '# Gate doc\n\nintro\n\n## Beta\n\nbeta 0\n', older.uid);
+      expect(current(b, 'b')).toMatchObject({
+        text: doc('alpha from A', 'beta 0'),
+        conflicts: 1,
+      });
+      await edit('b', doc('alpha from A', 'beta from B'));
+      expect(current(b, 'b').text).toBe(doc('alpha from A', 'beta from B'));
+    }, 120_000);
+
+    it('a store restored from a backup keeps the newer version it caught up with', async () => {
+      const { a, b, stream } = await syncedOverOlderState();
+      // B's copy from before A's version, restored on a new disk.
+      const bundle = join(dir, 'restore.cleobundle.tar.gz');
+      await exportPortableBundle({
+        scope: 'project',
+        projectRoot: join(dir, 'b'),
+        outputPath: bundle,
+        label: 'restore',
+      });
+      mkdirSync(join(dir, 'c'), { recursive: true });
+      await importPortableBundle({
+        bundlePath: bundle,
+        target: join(dir, 'c'),
+        cwd: join(dir, 'c'),
+        force: true,
+        cleoHome: join(dir, 'cleo'),
+      });
+      const c = await open('c', 'dev-b');
+      expect(
+        c.db
+          .prepare("SELECT count(*) AS n FROM section_crdt_states WHERE section_id = 'h-alpha'")
+          .get(),
+      ).toEqual({ n: 1 });
+      mkdirSync(join(dir, 'scratch'), { recursive: true });
+      const merged = getDualScopeNativeDb(
+        await openDualScopeDbAtPath('project', join(dir, 'scratch', 'cleo.db'), undefined, {
+          dedicated: true,
+          syncMode: 'off',
+        }),
+      );
+      setSyncFlag(merged, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
+      const pulled = await pullStream(merged, {
+        scope: 'project',
+        stream: STREAM,
+        replica: randomUUID(),
+        pull: stream.pull,
+        verify: () => null,
+        initialCursor: START,
+        now: nextClock,
+        env: {},
+        seal: () => {},
+      });
+      expect(pulled.refused).toBeNull();
+      reconcileCopy(c.db, merged, {
+        scope: 'project',
+        stream: STREAM,
+        mergedCursor: readStreamCursor(merged, STREAM) ?? START,
+        now: nextClock,
+      });
+      copyBytes('a', 'c');
+      expect(current(c, 'c')).toEqual(current(a, 'a'));
+
+      await edit('c', doc('alpha from A', 'beta from C'));
+      expect(current(c, 'c')).toMatchObject({
+        text: doc('alpha from A', 'beta from C'),
+        conflicts: 0,
+      });
+    }, 120_000);
+  });
 
   /**
    * A fake Nexus for doc bytes (T13721): presign/complete and the stream
