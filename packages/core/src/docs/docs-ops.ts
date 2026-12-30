@@ -573,8 +573,10 @@ async function searchProjectText(
   const { askedWork, planFit } = await import('./plan-wording.js');
   const work = askedWork(query);
   const plans = new Map<number, number>();
+  const current =
+    work.length > 1 ? await plansOfOpenWork(snapshot ?? (await getDb(root)), rows) : null;
   const mayAnswer = (row: (typeof deduped)[number]) =>
-    work.length > 1 && row.type === 'plan' && row.slug !== null;
+    row.slug !== null && current?.has(row.metadata.id) === true;
   const { docsMaybeTitled } = await import('./docs-fts.js');
   const maybe = wanted === '' ? [] : await docsMaybeTitled(root, wanted, peer);
   const likely = new Set(maybe ?? []);
@@ -655,16 +657,11 @@ async function searchProjectText(
         (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
     )
     .map(({ index }): SimilarityRankResult => ({ index, score: 1 }));
-  const finished = await finishedTasks(
-    snapshot ?? (await getDb(root)),
-    [...plans.keys()].flatMap((index) => candidates[index]?.row.ownerId ?? []),
-  );
-  // The plan of unfinished work comes first, then the one whose title says more of it.
+  // The plan whose title says more of the work comes first, then the newest.
   const byPlan = [...plans]
     .map(([index, fit]) => ({ index, fit, row: candidates[index]?.row }))
     .sort(
       (a, b) =>
-        Number(finished.has(a.row?.ownerId ?? '')) - Number(finished.has(b.row?.ownerId ?? '')) ||
         b.fit - a.fit ||
         (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
     )
@@ -693,22 +690,26 @@ async function searchProjectText(
   return { query, totalDocs: deduped.length, hits: [...exact, ...hits].slice(0, limit) };
 }
 
-/** Those of these tasks that need no more work. */
-async function finishedTasks(
+/** The plans whose work goes on: those with an owner that is not finished. A doc has a row per owner. */
+async function plansOfOpenWork(
   db: NodeSQLiteDatabase,
-  ids: readonly string[],
+  rows: Awaited<ReturnType<ReturnType<typeof createAttachmentStore>['listAllInProject']>>,
 ): Promise<ReadonlySet<string>> {
-  if (ids.length === 0) return new Set();
+  const plans = rows.filter(({ type }) => type === 'plan');
+  if (plans.length === 0) return new Set();
   const { tasks } = await import('../store/tasks-schema.js');
   const { inArray } = await import('drizzle-orm');
   const { TERMINAL_TASK_STATUSES } = await import('@cleocode/contracts/status-registry.js');
-  const rows = db
+  const owners = db
     .select({ id: tasks.id, status: tasks.status })
     .from(tasks)
-    .where(inArray(tasks.id, [...new Set(ids)]))
+    .where(inArray(tasks.id, [...new Set(plans.map(({ ownerId }) => ownerId))]))
     .all();
+  const finished = new Set(
+    owners.flatMap(({ id, status }) => (TERMINAL_TASK_STATUSES.has(status) ? [id] : [])),
+  );
   return new Set(
-    rows.flatMap(({ id, status }) => (TERMINAL_TASK_STATUSES.has(status) ? [id] : [])),
+    plans.flatMap(({ metadata, ownerId }) => (finished.has(ownerId) ? [] : [metadata.id])),
   );
 }
 

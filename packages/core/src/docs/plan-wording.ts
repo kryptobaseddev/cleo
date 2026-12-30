@@ -5,16 +5,16 @@
  * @task T16683
  */
 
-/** Words that say nothing about the work. */
+/** Words that say nothing about the work. Every document asked here is a plan. */
 const FILLERS = new Set(
-  'a about after all an and any are as at before by can did do does for from get how i in into is it its me my not of on or our out over that the their then there this to up was we what when where which who why will with work you'.split(
+  'a about after all an and any are as at before by can did do does for from get how i in into is it its me my not of on or our out over plan plans that the their then there this to up was we what when where which who why will with work you'.split(
     ' ',
   ),
 );
 
 /** The start of a word its other forms share: recovery, recovering and recovers begin alike. */
 function stem(word: string): string {
-  const short = word.replace(/(?:ing|ed|es|s|y)$/u, '');
+  const short = word.replace(/(?:ies|ing|ed|es|s|y|e)$/u, '');
   return short.length >= 4 ? short : word;
 }
 
