@@ -111,6 +111,8 @@ const goal: z.ZodType<ResumeGoal> = z
           secondsBudget: count.optional(),
         })
         .optional(),
+      from: z.array(z.string()).optional(),
+      became: z.array(z.string()).optional(),
       runId: z.string().min(1),
       proven: count,
       total: count,

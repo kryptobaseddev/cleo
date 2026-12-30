@@ -109,10 +109,12 @@ async function plansBeside(
   try {
     const { plansOfTask, planView } = await import('../plan/links.js');
     const { readPlan } = await import('../plan/view.js');
-    const { planChangeOf } = await import('../plan/change.js');
+    const { checkedPlanChange, planChangeOf } = await import('../plan/change.js');
     // A draft has no run; the version it was made from is in its own link.
     const made = goals.find((goal) => goal.plans);
-    const change = made ? await planChangeOf(root, { ...made, startedAt: 0, criteria: [] }) : null;
+    const { change } = await checkedPlanChange(async () =>
+      made ? planChangeOf(root, { ...made, startedAt: 0, criteria: [] }) : null,
+    );
     const linked = goals.flatMap((goal) => goal.plans?.map(({ ref }) => ref) ?? []);
     // A goal that names no plan belongs to every plan of its task.
     const covered = goals.some((goal) => !goal.plans);

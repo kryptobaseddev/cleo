@@ -47,7 +47,15 @@ import {
   NO_TURNS,
 } from './driver.js';
 import { harnessGoals } from './harness-copy.js';
-import { contractIn, endsGoal, goalRowId, minuteOf, readRun, runCopy } from './run-file.js';
+import {
+  contractIn,
+  endsGoal,
+  goalRowId,
+  isUnheld,
+  minuteOf,
+  readRun,
+  runCopy,
+} from './run-file.js';
 import { GOAL_RUNTIME_ABSENT, readGoalTurns, resolveGoalBin } from './runtime.js';
 import { goalHarnessOf } from './start-wiring.js';
 
@@ -452,6 +460,7 @@ export function undriven(goal: OpenGoal): string | undefined {
   if (run.status === 'failed') return 'its run failed, nobody drives it';
   if (run.status === 'aborted') return 'its run was aborted, nobody drives it';
   if (!OPEN_STATES.includes(run.status)) return `its run is ${run.status}, nobody drives it`;
+  if (isUnheld(run)) return 'waits for its first session';
   // No turn end starts a run that stopped, so it is not driven either (T16651).
   if (STOPPED_STATES.includes(run.status))
     return `${run.status}${run.reason ? ` (${shorten(run.reason, REASON_BYTES)})` : ''}`;
@@ -606,6 +615,18 @@ export async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
   return read ? runCopy(run, read.contract, null, goal.run.endedBy) : goal.run;
 }
 
+/** What a split or combine did to a goal (T16624). */
+export type GoalMoves = Pick<GoalRunCopy, 'from' | 'became'> & {
+  /** Says for every criterion where it came from and where it stands now. */
+  readonly trace: string;
+};
+
+/** The moves of a goal, or `undefined` when it had none. */
+export const movesOf = ({ slug, run: { from, became } }: OpenGoal): GoalMoves | undefined =>
+  from || became
+    ? { ...(from && { from }), ...(became && { became }), trace: `cleo trace ${slug}` }
+    : undefined;
+
 /** One open goal as `cleo goal status --open` lists it. */
 export interface OpenGoalRow {
   /** The goal's id. */
@@ -639,6 +660,8 @@ export interface OpenGoalRow {
   readonly revision: number;
   /** What a goal set in Codex may use and has used. */
   readonly usage?: GoalRunCopy['usage'];
+  /** Where a split or combine brought its criteria from and to, and what names each one. */
+  readonly moves?: GoalMoves;
   /** The command that goes on with it, and the one that ends it where it stopped short. */
   readonly continue?: string;
   /** Its folder, or the one it had. For a goal of the harness itself, the project. */
@@ -694,6 +717,7 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
     const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
     const state = stopped ?? byHand;
     const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root, links.get(goal));
+    const moves = movesOf(goal);
     return {
       goal: slug,
       runId,
@@ -710,6 +734,7 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       updatedAt: run.updatedAt,
       revision: run.engineRevision,
       ...(run.usage && { usage: run.usage }),
+      ...(moves && { moves }),
       folder: join(goal.root, goal.dir),
     };
   });
@@ -907,6 +932,8 @@ export async function currentGoal(
     stalledSince !== null && { stalledSince },
     next && !!first?.statement && { next: { ...next, statement: first.statement } },
     !ended && !planChange && run.next !== null && { step: run.next },
+    run.from && { from: run.from },
+    run.became && { became: run.became },
     // The line cuts a long text; the list has it whole, also where it finds no room here.
     goal.inHarness && run.usage && { usage: run.usage },
     goal.inHarness && goal.title !== null && { text: goal.title },

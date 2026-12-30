@@ -24,7 +24,15 @@ import { resolveStoreOwnerRoot } from '../project-scope.js';
 import type { AdoptedFrom } from './adopt.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
-import { continuedBy, isGone, isNamed, type OpenGoal, openGoals } from './current.js';
+import {
+  continuedBy,
+  type GoalMoves,
+  isGone,
+  isNamed,
+  movesOf,
+  type OpenGoal,
+  openGoals,
+} from './current.js';
 import { GOAL_QUIET_MS, goalHarnessHook } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
@@ -94,6 +102,8 @@ export interface GoalResumeResult {
   readonly limits?: readonly string[];
   /** Claims on the goal's tasks that were not this session's: the old holder's moved, others kept. */
   readonly claims?: GoalClaims;
+  /** Where a split or combine brought its criteria from and to, when one did. */
+  readonly moves?: GoalMoves;
   /** The goal's folder. */
   readonly dir: string;
   /** Whether its files came back from the store. */
@@ -373,14 +383,16 @@ async function planAndSteps(
   const holds = (id: string): boolean => run.criteria[id]?.status === 'pass';
   const next = contract.criteria.find(({ id, essential }) => essential && !holds(id));
   const { planLinks, plansOfGoal } = await import('../plan/links.js');
-  const { planChangeOf } = await import('../plan/change.js');
+  const { checkedPlanChange, planChangeOf } = await import('../plan/change.js');
   const plans = await plansOfGoal(root, contract).catch(() => []);
-  const change = await planChangeOf(root, {
-    tasks: contract.cleo?.tasks.map(({ id }) => id) ?? [],
-    startedAt: run.createdAt ?? 0,
-    criteria: contract.criteria.map(({ id }) => ({ status: holds(id) ? 'pass' : 'unknown' })),
-    plans: planLinks(contract.meta),
-  }).catch(() => null);
+  const { change } = await checkedPlanChange(() =>
+    planChangeOf(root, {
+      tasks: contract.cleo?.tasks.map(({ id }) => id) ?? [],
+      startedAt: run.createdAt ?? 0,
+      criteria: contract.criteria.map(({ id }) => ({ status: holds(id) ? 'pass' : 'unknown' })),
+      plans: planLinks(contract.meta),
+    }),
+  );
   return {
     ...(plans.length > 0 && { plans }),
     ...(change && { planChange: change }),
@@ -548,8 +560,10 @@ export async function resumeGoal(
   const plan = await planAndSteps(root, goal, run);
   const { limits = [] } = taken.data;
   const gap = await copyGoalsNow(root);
+  const moves = movesOf(goal);
   return engineSuccess({
     driver,
+    ...(moves && { moves }),
     ...(limits.length > 0 && { limits }),
     ...taskState,
     ...plan,

@@ -19,7 +19,7 @@ import { copyGoalsNow } from '../goal/copy-stamp.js';
 import { draftGoal } from '../goal/draft.js';
 import { goalsOfPlan, goalTasks, type ReadGoal, readGoals } from '../goal/trace.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { planChangeOf } from './change.js';
+import { checkedPlanChange, planChangeOf } from './change.js';
 import { linkTo, planByRef, planLinks, planView } from './links.js';
 import { readPlan } from './view.js';
 
@@ -65,16 +65,18 @@ export async function startPlan(
   const answer = async (goal: ReadGoal, created: boolean) => {
     const { slug, run, contract } = goal;
     const gap = created ? await copyGoalsNow(root) : null;
-    const change = created
-      ? null
-      : await planChangeOf(root, {
-          tasks: goalTasks(goal),
-          startedAt: run?.createdAt ?? 0,
-          criteria: contract.criteria.map(({ id }) => ({
-            status: run?.criteria[id]?.status ?? 'unknown',
-          })),
-          plans: planLinks(contract.meta),
-        });
+    const { change } = await checkedPlanChange(async () =>
+      created
+        ? null
+        : planChangeOf(root, {
+            tasks: goalTasks(goal),
+            startedAt: run?.createdAt ?? 0,
+            criteria: contract.criteria.map(({ id }) => ({
+              status: run?.criteria[id]?.status ?? 'unknown',
+            })),
+            plans: planLinks(contract.meta),
+          }),
+    );
     return engineSuccess<PlanStartResult>({
       goal: slug,
       created,
