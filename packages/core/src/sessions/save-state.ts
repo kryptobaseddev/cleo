@@ -105,12 +105,12 @@ const replacedIds = (db: Pick<Db, 'select'>) =>
  * Saved records of a project, of every kind, newest first.
  *
  * @param project - Any directory of the project.
- * @param options - `agent`: only this agent's. `history`: replaced ones too.
+ * @param options - Filter by agent or primary task. Include replaced records with `history`.
  * @returns The records, each whole.
  */
 export async function listSavedStates(
   project: string,
-  options: { agent?: string; history?: boolean } = {},
+  options: { agent?: string; taskId?: string; history?: boolean } = {},
 ): Promise<SavedState[]> {
   const db = await getDb(storeRoot(project));
   const rows = db
@@ -119,13 +119,21 @@ export async function listSavedStates(
     .where(
       and(
         options.agent === undefined ? undefined : eq(saved.agent, options.agent),
+        options.history || options.taskId === undefined
+          ? undefined
+          : eq(saved.taskId, options.taskId),
         options.history ? undefined : notInArray(saved.id, replacedIds(db)),
       ),
     )
     .orderBy(...newestFirst)
     .all();
   const replaced = new Set(options.history ? rows.map((row) => row.supersedes) : []);
-  return rows.map((row) => toState(row, !replaced.has(row.id)));
+  // A newer save can change task. Compute replacements before narrowing the history.
+  const matches =
+    options.history && options.taskId !== undefined
+      ? rows.filter((row) => row.taskId === options.taskId)
+      : rows;
+  return matches.map((row) => toState(row, !replaced.has(row.id)));
 }
 
 /**

@@ -46,7 +46,8 @@ export const saveCommand = defineCommand({
     show: { type: 'string', description: 'Print one saved state whole, by its id' },
     list: {
       type: 'boolean',
-      description: 'List the current state of every agent, newest first. With --agent only its own',
+      description:
+        'List current states, newest first. Filter by primary task with --task or by agent with --agent',
     },
     history: { type: 'boolean', description: 'With --list, the replaced ones too' },
   },
@@ -70,6 +71,7 @@ export const saveCommand = defineCommand({
     if (args.list || args.history) {
       const states = await core.listSavedStates(project, {
         agent: args.agent,
+        taskId: args.task,
         history: args.history,
       });
       cliOutput(
