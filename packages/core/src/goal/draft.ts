@@ -48,6 +48,7 @@ import {
   resolveGateTimeoutMs,
 } from '../tasks/gate-runner.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
+import { GOAL_ID } from './draft-paths.js';
 
 /** One task and its stored criterion rows, the input of {@link buildGoalDraft}. */
 export interface GoalDraftTask {
@@ -73,9 +74,6 @@ const SIZE_BUDGET: Record<TaskSize, { turns: number; wallMs: number }> = {
   medium: { turns: 40, wallMs: 10_800_000 },
   large: { turns: 80, wallMs: 28_800_000 },
 };
-
-/** CLEO Goal ids: a kebab-case slug that equals the goal directory name. */
-export const GOAL_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** A process command as a shell line: `cd <cwd> && env K=V <words>`. */
 function shellLine(words: readonly string[], cwd?: string, env?: Record<string, string>): string {
