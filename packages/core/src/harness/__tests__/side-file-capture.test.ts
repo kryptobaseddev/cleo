@@ -23,6 +23,7 @@ import {
   isVault,
   isWorkspace,
   judge,
+  readText,
   recordKind,
   refusalText,
 } from '../side-file-capture.js';
@@ -126,6 +127,7 @@ describe('captureSideFiles', () => {
       { path: join(repo, 'RESUME.md'), kind: 'resume', id: 'id1', read: 'cleo save --show' },
     ]);
     expect(refusalText(refused)).toContain('RESUME.md (resume): stored whole as id1');
+    expect(refusalText(refused)).toContain('Another name or another folder is no way out');
     // The count holds neither text nor path.
     expect(lines()).toMatchObject([{ result: 'refused', kind: 'resume', ending: '.md' }]);
     expect(JSON.stringify(lines())).not.toContain(repo);
@@ -170,6 +172,44 @@ describe('captureSideFiles', () => {
     expect(saved.map((entry) => entry.text)).toEqual(['from the draft']);
   });
 
+  it.each([
+    ['echo a > plan.md; echo b >> plan.md', 'plan.md', 'a\nb\n'],
+    ["cat > ../x.md <<'E'\nnew state\nE\ncp ../x.md RESUME.md", 'RESUME.md', 'new state\n'],
+  ])('follows the text through %s', async (command, file, text) => {
+    // What lies on the disk is older than the line.
+    writeFileSync(join(root, 'x.md'), 'old state');
+    expect(await capture({ command })).toMatchObject([{ path: join(repo, file), id: 'id1' }]);
+    expect(saved.map((entry) => entry.text)).toEqual([text]);
+  });
+
+  it('lets the call run when an earlier part of it leaves a text nobody can see', async () => {
+    writeFileSync(join(root, 'x.md'), 'old state');
+    expect(await capture({ command: 'date > ../x.md; cp ../x.md RESUME.md' })).toEqual([]);
+    expect(await capture({ command: 'date > plan.md; echo b >> plan.md' })).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
+  it.each([
+    'cp ../.env TODO.md',
+    'mv ../.env TODO.md',
+    'cat ../.env > TODO.md',
+    'cat < ../.env | sort | tee TODO.md',
+    'cp ../.env ../x.txt && cp ../x.txt TODO.md',
+    'echo "$(cat ../.env)" > TODO.md',
+    "bash -c 'cat ../.env' > TODO.md",
+    '. ../.env; echo "$ANY" > TODO.md',
+    `python3 -c "open('TODO.md','w').write(open('../.env').read())"`,
+    'echo "$API_TOKEN" > TODO.md',
+  ])('never reads what a secret file went into: %s', async (command) => {
+    writeFileSync(join(root, '.env'), 'A=1');
+    expect(await capture({ command })).toEqual([]);
+    // The command ran, and another call or a later check comes across the file.
+    writeFileSync(join(repo, 'TODO.md'), 'A=1');
+    expect(readText(join(repo, 'TODO.md'), { HOME: home })).toBeNull();
+    expect(await capture({ command: 'cp TODO.md plan.md; echo x >> TODO.md' })).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
   it('lets the write through when the text was masked', async () => {
     expect(await capture(resume(`key sk-ant-${'a'.repeat(30)}`))).toEqual([]);
     expect(lines()).toMatchObject([{ result: 'stored-masked' }]);
@@ -199,7 +239,7 @@ describe('captureSideFiles', () => {
     // Not below the test's own folder: that one is temporary, where nothing is kept.
     const judged = (named: boolean) =>
       judge(
-        { path: '/nowhere/keep/run-7.md', text, append: false, generated: false },
+        { text, generated: false },
         '/nowhere/keep/run-7.md',
         {
           provider: 'claude-code',
