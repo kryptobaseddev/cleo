@@ -5121,7 +5121,10 @@ function expandLeadView(
  * Name the command that installs the Claude question hooks when a missing one
  * may be why the wait is unknown (T15705). The state itself stays unknown.
  */
-async function withQuestionHookFix<T extends { state: string }>(projectRoot: string, wait: T) {
+async function withQuestionHookFix<T extends { state: string }>(
+  projectRoot: string,
+  wait: T,
+): Promise<T & { hooks?: string; fix?: string }> {
   if (wait.state !== 'unknown') return wait;
   try {
     const { inspectHeavyCommandHooks, isHeavyHookProblem } = await import(
@@ -5192,9 +5195,7 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
   };
   // Prefer a specific recovery read. Only replace the generic board hint.
   const hookFix =
-    live &&
-    'hooks' in live.ownerWait &&
-    (live.ownerWait.hooks === 'missing' || live.ownerWait.hooks === 'outdated')
+    live?.ownerWait.hooks === 'missing' || live?.ownerWait.hooks === 'outdated'
       ? live.ownerWait.fix
       : undefined;
   const unavailable = (reason: string, fix = hookFix ?? 'cleo session board --lead') => ({
