@@ -230,7 +230,13 @@ export async function readApproval(
 }
 
 /** What a plan waits for from the owner, null when it may be started. */
-function ownerWait(proposed: boolean, approval: PlanApproval | null): string | null {
+function ownerWait(
+  proposed: boolean,
+  approval: PlanApproval | null,
+  asked: string | undefined,
+): string | null {
+  // Another open question about the plan holds it, whatever they approved before.
+  if (asked && asked !== approval?.id) return 'an answer of the owner';
   if (approval === null) return proposed ? 'an answer of the owner' : null;
   if (approval.id === null) return 'the owner: whether they approved it could not be read';
   if (approval.answer === null) return 'an answer of the owner';
@@ -271,8 +277,8 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
   const steps = task ? await readSteps(shared, ref, task, log, found?.run?.criteria ?? []) : [];
   const approval =
     task && row.slug ? await readApproval(root, task.id, row.slug, row.metadata.sha256) : null;
-  const waits = ownerWait(row.waits, approval);
-  const question = approval?.id ?? row.about?.id;
+  const waits = ownerWait(row.waits, approval, row.about?.id);
+  const question = row.about?.id ?? approval?.id;
   const change = found?.run
     ? await planChangeOf(root, { ...found.run, tasks: found.tasks }).catch(() => null)
     : null;
