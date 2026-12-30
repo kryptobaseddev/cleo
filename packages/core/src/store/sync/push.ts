@@ -41,6 +41,7 @@ import { type SecretSeals, sealPending } from './sealer.js';
 import {
   type BuildSegmentOptions,
   buildSegment,
+  deviceOnlyRowsIn,
   markSegmentPushed,
   type PersistedSegment,
   type SegmentSealer,
@@ -109,7 +110,9 @@ export interface PushStreamOptions {
  * - `reconcile-pending`: the store rebound at open and has not reconciled
  *   against the stream yet (§1.5 N7, T13335);
  * - `plan`: the server takes no new changes without a running plan. Segments
- *   before the refusal may be stored; the rest stay unsent.
+ *   before the refusal may be stored; the rest stay unsent;
+ * - `private-rows`: an older release packed rows that no longer leave this
+ *   device (T16694). That segment and every later one stay unsent.
  */
 export type PushRefusal =
   | 'schema-missing'
@@ -118,7 +121,8 @@ export type PushRefusal =
   | 'genesis-pending'
   | 'store-behind'
   | 'reconcile-pending'
-  | 'plan';
+  | 'plan'
+  | 'private-rows';
 
 /** What {@link pushStream} did. */
 export interface PushStreamReport {
@@ -278,6 +282,22 @@ export async function pushStream(
   let duplicates = 0;
   let lastServerSeq: number | null = null;
   for (const seg of unpushedSegments(db, o.stream, o.replica)) {
+    // One the server already has is only confirmed. A sealed segment is never
+    // changed or skipped: its number and its bytes stand (§2.8).
+    const onServer = o.serverLastReplicaSeq !== null && seg.replicaSeq <= o.serverLastReplicaSeq;
+    const kept = onServer ? 0 : deviceOnlyRowsIn(db, o.scope, seg);
+    if (kept > 0) {
+      return empty(o.stream, {
+        refused: `an older CLEO packed ${kept} row(s) of saves or goals into change package ${seg.replicaSeq} of ${o.stream}; they stay on this computer now, so this package and what follows it were not sent. Nothing is lost, and changes of other computers still arrive. To send the rest without these rows, run \`cleo project link --rebind\` and then \`cleo cloud sync\`: this copy gets a new id and packs its unsent changes again. Or leave it as it is; it goes on waiting`,
+        refusedKind: 'private-rows',
+        sealed,
+        built,
+        pushed,
+        duplicates,
+        lastServerSeq,
+        held,
+      });
+    }
     const stored = await o.upload(seg);
     if ('planRefused' in stored) {
       return empty(o.stream, {

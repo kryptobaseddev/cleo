@@ -966,7 +966,10 @@ function compareWithSynced(
   changes: readonly string[] | null,
 ): ReturnType<typeof compareVaultManifests> {
   const rows = compareVaultManifests(local, comparable(snapshot, git)).filter(
-    (r) => r.localRows !== null || !r.table.startsWith(vaultDatabaseKey('goals/')),
+    (r) =>
+      r.localRows !== null ||
+      r.table === vaultDatabaseKey('goals.db') ||
+      !r.table.startsWith(`${vaultDatabaseKey('goals/')}_`),
   );
   if (changes === null) return rows;
   return rows.map((r) => (r.table === VAULT_FILES_KEY ? { ...r, match: changes.length === 0 } : r));
@@ -1648,15 +1651,12 @@ async function goalPartsLeftOut(a: {
     return await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) => {
       const section = manifest.projects[0];
       if (!section) return [];
-      const lost = section.files.some(
-        (f) =>
-          !f.secret &&
-          f.gitTracked !== true &&
-          !inventoryExcluded(f.relPath) &&
-          !isDeviceOnlyPath(f.relPath) &&
-          !files.has(f.relPath),
+      const counted = section.files.filter(
+        (f) => !f.secret && f.gitTracked !== true && !inventoryExcluded(f.relPath),
       );
-      const goalKeys = new Set<string>([VAULT_FILES_KEY]);
+      const goals = counted.filter((f) => isDeviceOnlyPath(f.relPath));
+      const lost = counted.some((f) => !isDeviceOnlyPath(f.relPath) && !files.has(f.relPath));
+      const goalKeys = new Set<string>(goals.length > 0 ? [VAULT_FILES_KEY] : []);
       const otherKeys = new Set<string>();
       for (const d of section.databases) {
         (isDeviceOnlyPath(d.relPath) ? goalKeys : otherKeys).add(vaultDatabaseKey(d.relPath));

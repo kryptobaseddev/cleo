@@ -14,3 +14,7 @@ An older version does not read snapshots this one makes. It would take the missi
 Backups on this computer (`cleo backup add`) keep all of this. A bundle you export or a restore on another computer does not have it.
 
 The first snapshot without goals has fewer files than the one before. When another computer made that one, Cleo Nexus takes the new one only because CLEO names the goal parts, after comparing the file lists. If any other file or database is missing, too, the snapshot is refused as before.
+
+What was sent before stays: these saves and copies are still, encrypted, on Cleo Nexus and in the stores of the computers that pulled them. Deleting one here does not remove those.
+
+If an older version had already packed such rows for sending, the sync stops before that package, says how many rows it holds, and keeps everything. Changes of other computers still arrive. `cleo project link --rebind` and then `cleo cloud sync` send the rest without these rows.

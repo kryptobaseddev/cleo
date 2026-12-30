@@ -1504,8 +1504,8 @@ function capturePin(
 /**
  * Drop what the journal still holds of the {@link DEVICE_ONLY_TABLES} (T16694):
  * captures and ops an earlier release wrote. They are never sealed, packed or
- * set aside. A transaction already packed is left as it is: it was sent, or its
- * sealed segment is about to be. The other ops of such a transaction move up, their row undo with
+ * set aside. A transaction already packed is left as it is: it was sent, or the
+ * push stops before its segment. The other ops of such a transaction move up, their row undo with
  * them, since both are read by position. A transaction that held nothing else
  * goes: the server takes no transaction without an op, and a
  * receiver allows a gap in the numbers. Reads by index when there is nothing.
