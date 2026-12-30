@@ -1,6 +1,6 @@
 /**
  * Goal reads over MCP and the hosted cleo-rpc allowlist (T16332): three
- * queries bound to the caller's session, and nothing else of a goal.
+ * queries bound to the caller's session and one project-wide read (T16416).
  *
  * @task T16332
  */
@@ -78,18 +78,47 @@ function request(
 }
 
 describe('goal reads over a host (T16332)', () => {
-  it('the three reads are all a host has of a goal, and none writes', () => {
-    const names = Object.keys(READS).sort();
+  it('the four reads are all a host has of a goal, and none writes', () => {
+    const names = [...Object.keys(READS), 'goal.list'].sort();
     const goal = OPERATIONS.filter((o) => o.domain === 'goal');
     expect(goal.map((o) => `goal.${o.operation}`).sort()).toEqual(names);
     expect(goal.every((o) => o.gateway === 'query' && o.mcpExposed === true)).toBe(true);
     const remote = (list: readonly string[]) => list.filter((k) => k.startsWith('goal.')).sort();
     expect(remote(CLEO_RPC_REMOTE_OPERATIONS)).toEqual(names);
-    expect(remote(CLEO_RPC_SESSION_BOUND_OPERATIONS)).toEqual(names);
+    expect(remote(CLEO_RPC_SESSION_BOUND_OPERATIONS)).toEqual(Object.keys(READS).sort());
     const tools = exposedOperations().map((o) => operationToToolName(o));
     expect(tools).toEqual(
-      expect.arrayContaining(['cleo_goal_status', 'cleo_goal_progress', 'cleo_goal_draft_show']),
+      expect.arrayContaining([
+        'cleo_goal_list',
+        'cleo_goal_status',
+        'cleo_goal_progress',
+        'cleo_goal_draft_show',
+      ]),
     );
+  });
+
+  it('T16416 never resolves a session even on a host that provisions one', async () => {
+    let resolved = 0;
+    const unbound = host();
+    expect((await unbound.rpc.handle(request('goal.list', {}), AUTH)).status).toBe('ok');
+    expect(unbound.calls[0]).not.toHaveProperty('sessionId');
+    const { rpc, calls } = host(() => {
+      resolved++;
+      return SES;
+    });
+    const input = request('goal.list', { slug: 'ship-a' });
+    expect((await rpc.handle(input, AUTH)).status).toBe('ok');
+    expect(resolved).toBe(0);
+    expect(calls[0]).not.toHaveProperty('sessionId');
+    expect(calls[0]).toMatchObject({ gateway: 'query', params: { slug: 'ship-a' } });
+    for (const other of [
+      { ...input.caller, project_id: 'foreign' },
+      { ...input.caller, scopes: [] },
+    ]) {
+      expect((await rpc.handle({ ...input, caller: other }, AUTH)).status).toBe('refused');
+    }
+    expect((await rpc.handle(request('goal.list', {}, 'mutate'), AUTH)).status).toBe('refused');
+    expect(calls).toHaveLength(1);
   });
 
   it.each(

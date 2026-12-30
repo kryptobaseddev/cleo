@@ -12764,6 +12764,21 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'goal',
+    operation: 'list',
+    description:
+      'goal.list (query) — live project goals or one named goal in any state, independent of a host session.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'slug', type: 'string', required: false, description: 'Only this project goal' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
     operation: 'status',
     description:
       'goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one), without check output.',
