@@ -127,7 +127,8 @@ import {
 } from '../inbox.js';
 import { inheritRetiredTxns } from '../inherit.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
-import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf } from '../merge/rules.js';
+import { mergeSpecFor } from '../merge/spec.js';
 import {
   type FieldState,
   type MergeConflict,

@@ -10,12 +10,8 @@ import type { LedgerOp, LedgerValue, LedgerWireValue } from '@cleocode/contracts
 import { describe, expect, it } from 'vitest';
 import { encodeHlc } from '../../hlc.js';
 import { applyOp, checkSchemaVersion, MergeEngineError } from '../engine.js';
-import {
-  implementedMergeRuleIds,
-  mergeSpecFor,
-  RELEASE_STATUS_GROUP,
-  SYNC_MERGE_RULES,
-} from '../rules.js';
+import { implementedMergeRuleIds, RELEASE_STATUS_GROUP, SYNC_MERGE_RULES } from '../rules.js';
+import { mergeSpecFor } from '../spec.js';
 import { type MergeContext, type RowState, type TableMergeSpec, UNSEEN_ROW } from '../types.js';
 
 const R1 = '11111111-1111-4111-8111-111111111111';

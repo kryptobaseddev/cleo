@@ -151,12 +151,19 @@ const grp = (status: string): Record<string, string | null> => ({
   cancelled_at: null,
   cancellation_reason: null,
 });
-const update = (uid: string, at: string, a: Record<string, string | null>): LedgerOp => ({
+/** An update; `b` is the before-image a sealed one carries (without it, a value it replaces is a conflict). */
+const update = (
+  uid: string,
+  at: string,
+  a: Record<string, string | null>,
+  b?: Record<string, string | null>,
+): LedgerOp => ({
   t: 'tasks_tasks',
   u: uid,
   o: 'U',
   h: at,
   a,
+  ...(b ? { b } : {}),
 });
 const del = (uid: string, at: string): LedgerOp => ({ t: 'tasks_tasks', u: uid, o: 'D', h: at });
 
@@ -295,7 +302,12 @@ describe('applyStagedTxns: insert, update, delete (§3.2)', () => {
     });
     expect(seal(db).txns, 'the applied insert was echoed').toBe(0);
 
-    stage(db, segment(R2, [txn('R2:1', [update('r1', h(5, R2), { title: 'renamed' })])]));
+    stage(
+      db,
+      segment(R2, [
+        txn('R2:1', [update('r1', h(5, R2), { title: 'renamed' }, { title: 'title r1' })]),
+      ]),
+    );
     expect(apply(db).applied).toBe(1);
     expect(task(db, 'r1')?.title).toBe('renamed');
     const meta = readRowMeta(db, 'tasks_tasks', 'r1');
@@ -335,7 +347,12 @@ describe('applyStagedTxns: insert, update, delete (§3.2)', () => {
   it('a delete over a newer edit keeps the delete HLC as the tombstone', async () => {
     const db = await store();
     stage(db, segment(R1, [txn('R1:1', [insert('r1', h(1))])]));
-    stage(db, segment(R2, [txn('R2:1', [update('r1', h(30, R2), { title: 'late edit' })])]));
+    stage(
+      db,
+      segment(R2, [
+        txn('R2:1', [update('r1', h(30, R2), { title: 'late edit' }, { title: 'title r1' })]),
+      ]),
+    );
     stage(db, segment(R1, [txn('R1:2', [del('r1', h(20))])]));
     const r = apply(db);
     expect(r.conflict).toBe(1);
@@ -434,7 +451,7 @@ describe('typed rules and conflict records (§3.6)', () => {
     stage(
       db,
       segment(R3, [
-        txn('R3:1', [update('t1', h(10, R3), grp('active'))], {
+        txn('R3:1', [update('t1', h(10, R3), grp('active'), grp('done'))], {
           actor: { op: 'tasks.reopen' },
         }),
       ]),
@@ -554,6 +571,7 @@ describe('review fixes carried into apply (T13222, T13223)', () => {
           {
             ...update('e9', h(3, LOCAL), { title: 'mine' }),
             a: { title: 'mine', priority: { $inc: 1 } },
+            b: { title: 'title e9' },
           },
         ]),
       ]),
@@ -594,16 +612,26 @@ describe('terminal stages merge with their status (T877)', () => {
       db,
       segment(R2, [
         txn('R2:1', [
-          update('x1', h(5, R2), {
-            ...grp('cancelled'),
-            cancelled_at: '2026-10-05T00:00:00.000Z',
-            pipeline_stage: 'cancelled',
-          }),
-          update('x2', h(5, R2), {
-            ...grp('done'),
-            completed_at: '2026-10-05T00:00:00.000Z',
-            pipeline_stage: 'contribution',
-          }),
+          update(
+            'x1',
+            h(5, R2),
+            {
+              ...grp('cancelled'),
+              cancelled_at: '2026-10-05T00:00:00.000Z',
+              pipeline_stage: 'cancelled',
+            },
+            { ...grp('pending'), pipeline_stage: 'testing' },
+          ),
+          update(
+            'x2',
+            h(5, R2),
+            {
+              ...grp('done'),
+              completed_at: '2026-10-05T00:00:00.000Z',
+              pipeline_stage: 'contribution',
+            },
+            { ...grp('pending'), pipeline_stage: 'release' },
+          ),
         ]),
       ]),
     );
@@ -632,7 +660,12 @@ describe('T13243: an imposed stage survives a reload as imposed', () => {
 describe('pending, holds and retries (§3.2)', () => {
   it('an update of a never-seen row waits, and applies once its insert arrives', async () => {
     const db = await store();
-    stage(db, segment(R2, [txn('R2:1', [update('p1', h(5, R2), { title: 'edited' })])]));
+    stage(
+      db,
+      segment(R2, [
+        txn('R2:1', [update('p1', h(5, R2), { title: 'edited' }, { title: 'title p1' })]),
+      ]),
+    );
     expect(apply(db)).toMatchObject({ pending: 1, applied: 0 });
     expect(task(db, 'p1')).toBeUndefined();
     expect(statuses(db)).toEqual(['1.0:pending']);
@@ -1226,7 +1259,10 @@ describe('Gate C post-apply checks (§3.6, PR-5)', () => {
     // The local seal stamped real-clock HLCs: the remote edit must be newer.
     const now = Date.now();
     const hn = (ms: number) => `${now + ms}-000000-${R2}`;
-    stage(db, segment(R2, [txn('R2:1', [update('lc', hn(1), { title: 'edited' })])]));
+    stage(
+      db,
+      segment(R2, [txn('R2:1', [update('lc', hn(1), { title: 'edited' }, { title: 'lc' })])]),
+    );
     expect(apply(db, now + 10)).toMatchObject({ applied: 1, void: 0 });
     expect(task(db, 'lc')?.title).toBe('edited');
     // Moving the legacy parent does not re-judge its legacy child (#1907 LOW).

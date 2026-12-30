@@ -3,7 +3,7 @@
  * `t12859-sync-write-validator-inventory` §3.6.6).
  *
  * Each entry gives a sync-set table's counters, LWW groups and typed rules;
- * the applier adds the live column list ({@link mergeSpecFor}). A table without
+ * the applier adds the live column list (`mergeSpecFor`, `./spec.ts`). A table without
  * an entry merges every column by plain per-field LWW. The rule ids match the
  * `monotonic-merge-rule` entries of the sync write-invariant registry
  * (`@cleocode/contracts` `SYNC_WRITE_INVARIANTS`), so the gate can see which
@@ -32,10 +32,8 @@
  * @task T12344
  */
 
-import type { LedgerWireValue } from '@cleocode/contracts/ledger';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { PIPELINE_STAGES } from '../../../lifecycle/stages.js';
-import { type SyncColumn, syncCatalogTable } from './sync-catalog.js';
 import type { TableMergeSpec } from './types.js';
 
 /** A table's merge rules, without its live column list. */
@@ -293,40 +291,6 @@ export function implementedMergeRuleIds(): string[] {
   }
   // One invariant may cover several tables (a twin pair) or columns.
   return [...new Set(ids)].sort();
-}
-
-/**
- * The merge spec of `table` for a store whose schema has `columns`.
- *
- * @param table - Sync-set table name.
- * @param columns - The table's live column names.
- * @returns The table's spec; plain per-field LWW when it has no entry.
- */
-export function mergeSpecFor(table: string, columns: readonly string[]): TableMergeSpec {
-  const synced = syncCatalogTable('project', table) ?? syncCatalogTable('global', table);
-  const known: Readonly<Record<string, SyncColumn>> =
-    synced && 'columns' in synced ? synced.columns : {};
-  const stamps: string[] = [];
-  const unsent: Record<string, LedgerWireValue> = {};
-  for (const name of columns) {
-    const c = Object.hasOwn(known, name) ? known[name] : undefined;
-    if (c === undefined) continue;
-    if (c.timestamp) stamps.push(name);
-    const value = defaultOf(c.default);
-    if (c.onWire !== false && c.class !== 'portable-secret' && value !== undefined) {
-      unsent[name] = value;
-    }
-  }
-  return { ...(SYNC_MERGE_RULES[table] ?? {}), columns, stamps, unsent };
-}
-
-/** A column's default as a wire value: NULL when it has none, undefined when SQLite computes it. */
-function defaultOf(sql: string | undefined): LedgerWireValue | undefined {
-  if (sql === undefined) return null;
-  if (sql === 'true' || sql === 'false') return sql === 'true' ? 1 : 0;
-  if (/^-?\d+$/.test(sql)) return Number(sql);
-  if (/^-?\d+\.\d+$/.test(sql)) return { $r: sql };
-  return /^'.*'$/s.test(sql) ? sql.slice(1, -1).replaceAll("''", "'") : undefined;
 }
 
 /**
