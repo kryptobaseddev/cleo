@@ -92,6 +92,14 @@ describe('renderer module', () => {
     expect(mod.default).toBeDefined();
   });
 
+  it('settles still maps and leaves the animated layout to the render loop', async () => {
+    const { initialLayoutTicks } = await import('../renderers/ThreeBrainRenderer.svelte');
+    expect(initialLayoutTicks(false, false)).toBe(1);
+    expect(initialLayoutTicks(true, false)).toBe(300);
+    expect(initialLayoutTicks(false, true)).toBe(300);
+    expect(initialLayoutTicks(true, true)).toBe(300);
+  });
+
   it('exposes the full public surface via the barrel', async () => {
     const kit = await import('../index.js');
     expect(kit.FiringQueue).toBeDefined();
@@ -176,8 +184,11 @@ describe('ThreeBrainRenderer — T990 Agent-B rebuild contract', () => {
     expect(source).toContain('const CORTICAL_NAME = SUBSTRATE_LABELS');
   });
 
-  it('does not run a second force timer or block paint on a synchronous warmup', () => {
+  it('samples motion once per rebuild without subscribing the graph to pause changes', () => {
     expect(source).toContain('simulation.stop()');
+    expect(source).toContain(
+      'simulation.tick(untrack(() => initialLayoutTicks(prefersReducedMotion, breathingPaused)))',
+    );
     expect(source).not.toContain('.restart()');
     expect(source).not.toMatch(/simulation\.tick\(\d{2,}\)/);
   });

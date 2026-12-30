@@ -118,6 +118,8 @@ export const CANONICAL_DOMAINS = [
   'provider',
   'model',
   'profile',
+  // T16332: read a project's goals (status, progress, one draft). Query-only.
+  'goal',
 ] as const;
 
 /**

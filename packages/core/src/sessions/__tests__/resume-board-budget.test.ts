@@ -1218,7 +1218,97 @@ it('walks 500 task rows without repeating checkout probes for hidden Git pages (
   }
 });
 
+it('keeps task mail past the tenth row and stops on loss of the mailbox lease (T16001)', async () => {
+  const accessor = await getTaskAccessor(root);
+  for (let i = 0; i < 19; i++) {
+    await accessor.upsertSingleTask(task(`T${52000 + i}`, { status: 'blocked', position: i }));
+  }
+  const mbx = await import('../../orchestrate/agentmbx.js');
+  const batches: string[][] = [];
+  let failure: 'revoke' | 'stall' | 'busy' | 'timeout' | 'invalid' | 'lease' | undefined;
+  const timeouts: (number | undefined)[] = [];
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(async (args, opts) => {
+    const ok = { missing: false, exitCode: 0, stderr: '' };
+    if (args[0] !== 'search') return { ...ok, stdout: '[]' };
+    const ids = args[2]!.split(',');
+    timeouts.push(opts?.timeoutMs);
+    batches.push(ids);
+    if (failure === 'stall' && batches.length === 2) return new Promise<never>(() => {});
+    if (batches.length === 2 && failure === 'busy')
+      return { ...ok, exitCode: 5, stderr: 'private lock', stdout: '' };
+    if (batches.length === 2 && failure === 'timeout') return { ...ok, exitCode: null, stdout: '' };
+    if (batches.length === 2 && failure === 'invalid') return { ...ok, stdout: 'private response' };
+    if (batches.length === 2 && failure === 'lease')
+      return { ...ok, exitCode: 1, stderr: 'IDENTITY_NO_CALLER_LEASE', stdout: '' };
+    if (failure === 'revoke' && batches.length === 2) {
+      return { ...ok, exitCode: 6, stderr: 'private denial', stdout: '' };
+    }
+    const results = ids.map((task) => ({
+      task,
+      message: { id: '01MA8TXKMD2FHB58SV8ABYAGJ3', ts: AT, from: 'peer@host', subject: task },
+    }));
+    return { ...ok, stdout: JSON.stringify({ schema: 'mbx.task-search/v1', results }) };
+  });
+  const options = { state: 'blocked' as const, limit: 21, gitPage: false, prs: false };
+  const wide = await computeResumeBoard(root, options);
+  expect(batches.map((b) => b.length)).toEqual([10, 10, 1]);
+  expect(timeouts[0]).toBeUndefined();
+  expect(timeouts[1]).toBeLessThanOrEqual(2000);
+  expect(timeouts[2]).toBeGreaterThan(0);
+  expect(timeouts[2]).toBeLessThanOrEqual(timeouts[1]!);
+  expect(batches.flat()).toEqual(wide.tasks.items.map((row) => row.id));
+  for (const row of wide.tasks.items) {
+    expect(row.intent?.sources).toContainEqual(
+      expect.objectContaining({ source: 'mbx', text: `peer@host: ${row.id}` }),
+    );
+  }
+  const paged = [];
+  let cursor: string | undefined;
+  do {
+    const page = await computeResumeBoard(root, { ...options, limit: 10, cursor });
+    paged.push(...page.tasks.items);
+    cursor = page.tasks.coverage.nextCursor ?? undefined;
+  } while (cursor);
+  expect(paged).toEqual(wide.tasks.items);
+
+  for (const cause of ['busy', 'timeout', 'invalid'] as const) {
+    batches.length = 0;
+    failure = cause;
+    const interrupted = await computeResumeBoard(root, options);
+    expect(batches).toHaveLength(2);
+    expect(interrupted.tasks.items.slice(0, 10)).toEqual(wide.tasks.items.slice(0, 10));
+    expect(JSON.stringify(interrupted.tasks.items.slice(10))).not.toContain('peer@host');
+    expect(interrupted.warnings.join(' ')).toMatch(/11 tasks unchecked.*--limit 10/);
+    expect(JSON.stringify(interrupted)).not.toMatch(/private lock|private response/);
+  }
+
+  batches.length = 0;
+  failure = 'lease';
+  expect(JSON.stringify(await computeResumeBoard(root, options))).not.toContain('peer@host');
+  expect(batches).toHaveLength(2);
+
+  batches.length = 0;
+  failure = 'revoke';
+  const denied = await computeResumeBoard(root, options);
+  expect(batches).toHaveLength(2);
+  expect(denied.warnings.join(' ')).toMatch(/owner grant/);
+  expect(JSON.stringify(denied)).not.toMatch(/private denial|peer@host/);
+  batches.length = 0;
+  failure = 'stall';
+  const partial = await computeResumeBoard(root, options);
+  expect(batches).toHaveLength(2);
+  expect(partial.warnings.join(' ')).toMatch(/11 tasks unchecked.*--limit 10/);
+  expect(partial.tasks.items).toHaveLength(21);
+  batches.length = 0;
+  await computeResumeBoard(root, { ...options, mbx: false });
+  expect(batches).toHaveLength(0);
+});
+
 it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX emits a scope warning', async () => {
+  const accessor = await getTaskAccessor(root);
+  for (let i = 0; i < 10; i++) {
+    await accessor.upsertSingleTask(task(`T${53000 + i}`, { status: 'blocked', position: i }));
+  }
   const bounded = await import('../../git/bounded-git.js');
   const mbx = await import('../../orchestrate/agentmbx.js');
   const headSha = 'd'.repeat(40);
@@ -1287,7 +1377,7 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
   expect(board.mail?.backlog).toEqual({ state: 'unknown', reason: 'unavailable' });
   expect(searched).toContain('T9001');
   expect(searched).toContain('T9005');
-  expect(searched).toContain('T20000');
+  expect(searched.indexOf('T20000')).toBeGreaterThanOrEqual(10);
   expect(board.tasks.items.find((t) => t.id === 'T9001')?.intent?.sources).toContainEqual(
     expect.objectContaining({ source: 'mbx', text: 'peer@host: Active T9001 mail' }),
   );
