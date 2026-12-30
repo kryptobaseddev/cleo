@@ -11,7 +11,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
 import type { ResumeSavedStates, SavedState } from '@cleocode/contracts/saved-state.js';
 import type {
@@ -22,6 +22,7 @@ import type {
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { and, isNotNull, notInArray } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
+import { getCleoHome } from '../paths.js';
 import { callerCheckout, isGitLinkedCheckout } from '../project-scope.js';
 import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import { tasks } from '../store/tasks-schema.js';
@@ -408,15 +409,25 @@ async function checkouts(
       found.push({
         what: `untracked files in ${path}`,
         state: 'check',
-        detail: `${count(tree.untracked.length, 'file')} only here. Add yours by name, never all at once`,
+        detail: `${count(tree.untracked.length, 'file')} only here: ${tree.untracked.join(', ')}. Add yours by name, never all at once`,
         read: `${git} status --short`,
       });
+    // Never onto the trunk: a rescue branch takes what was done on it, or on no branch.
+    const onBranch = branch && !TRUNKS.includes(branch);
+    const target = onBranch ? branch : `rescue/wip-${(head ?? '').slice(0, 7)}`;
+    const push = `${git} push origin HEAD:refs/heads/${shellQuote(target)}`;
+    const changed = `${count(files, 'changed file')}${files ? `: ${tree.dirtyTracked?.join(', ')}` : ''}`;
     const detail = `${count(files, 'changed file')}, ${count(commits, 'unpushed commit')}`;
     if (unassessed.length || tree.mergeInProgress || tree.rebaseInProgress) {
       const why = unassessed.length
         ? `not read: ${unassessed.join(', ')}`
         : 'a merge or rebase is unfinished';
-      found.push({ what, state: 'check', detail: `${detail}; ${why}`, read: `${git} status` });
+      found.push({
+        what,
+        state: 'check',
+        detail: `${changed}; ${count(commits, 'unpushed commit')}; ${why}`,
+        read: `${git} status`,
+      });
     } else if (!files && !commits) {
       const where = hasRemote ? 'committed and pushed' : 'committed. This repository has no remote';
       found.push({ what, state: 'stored', detail: where });
@@ -424,13 +435,18 @@ async function checkouts(
       found.push({
         what,
         state: 'check',
-        detail: `${detail}. Several seats share this checkout: which are yours?`,
+        detail: `${changed}. Several seats share this checkout: which are yours?`,
         read: `${git} status --short`,
       });
+      // The commits are made, so their push takes nothing of another seat that is not committed.
+      if (commits)
+        found.push({
+          what: `commits in ${path}`,
+          state: 'missing',
+          detail: count(commits, 'unpushed commit'),
+          fix: push,
+        });
     } else {
-      // Never onto the trunk: a rescue branch takes what was done on it, or on no branch.
-      const onBranch = branch && !TRUNKS.includes(branch);
-      const target = onBranch ? branch : `rescue/wip-${(head ?? '').slice(0, 7)}`;
       const task = tree.taskId ?? (held.length === 1 ? held[0] : undefined);
       const message = `chore: save work in progress${task ? ` (${task})` : ''}`;
       const commit = [
@@ -438,7 +454,6 @@ async function checkouts(
         `${git} add -u`,
         `${git} commit -m "${message}"`,
       ];
-      const push = `${git} push origin HEAD:refs/heads/${shellQuote(target)}`;
       const fix = [...(files ? commit : []), ...(hasRemote ? [push] : [])].join(' && ');
       found.push({ what, state: 'missing', detail, fix });
     }
@@ -478,33 +493,48 @@ async function scratch(task: string | undefined): Promise<Item | undefined> {
   const [pad] = pads;
   if (!pad) return { state: 'none', detail: 'no scratch folder of this session was found' };
   if (!entries.length) return { state: 'none', detail: 'the scratch folder is empty' };
+  // A copy on this computer only: a document could reach others, and the files may hold secrets.
+  // Each folder keeps its path below a folder that is new every time, so no copy replaces another.
+  const all = join(getCleoHome(), 'kept-scratch');
+  const kept = join(all, `${session}-${new Date().toISOString().replace(/\D/g, '')}`);
+  const copies = pads.map((from) => {
+    const to = shellQuote(join(kept, from));
+    return `mkdir -p ${to} && cp -Rp ${shellQuote(`${from}/.`)} ${to}`;
+  });
+  const note = `cleo update ${task} --note ${shellQuote(`Scratch files kept in ${kept}`)}`;
   return {
     state: 'check',
-    detail: `${entries.length} files and folders in ${pads.join(', ')}. A restart may delete them: which does the next session need?`,
+    detail: `${entries.length} files and folders in ${pads.join(', ')}: ${entries.join(', ')}. A restart may delete them: does the next session need them?`,
     read: `ls -lt ${shellQuote(pad)}`,
-    fix: `cleo docs add ${task ?? '<task>'} <file>`,
+    fix: [
+      `mkdir -p ${shellQuote(all)}`,
+      `mkdir ${shellQuote(kept)}`,
+      ...copies,
+      ...(task ? [note] : []),
+    ].join(' && '),
   };
 }
 
 async function mail(root: string): Promise<Item> {
   const { readBacklog } = await import('./resume-mail.js');
   const backlog = await readBacklog(root);
-  const read = 'agentmbx inbox --as <your mailbox>';
-  if (backlog.state === 'available') {
-    const { messages, urgent } = backlog;
-    if (!messages) return { state: 'none', detail: 'no unread mail' };
-    return {
-      state: 'check',
-      detail: `${count(messages, 'message')} unresolved, ${urgent} urgent. They stay in the mailbox`,
-      read,
-    };
-  }
-  if (backlog.reason === 'unbound')
+  if (backlog.state === 'available' && !backlog.messages)
+    return { state: 'none', detail: 'no unread mail' };
+  if (backlog.state !== 'available' && backlog.reason === 'unbound')
     return { state: 'none', detail: 'this session holds no mailbox' };
   const { runnerOf } = await import('../orchestrate/agentmbx.js');
-  const { missing } = await runnerOf()(['--version'], { timeoutMs: 1500 });
+  const { missing, stdout } = await runnerOf()(['whoami', '--json'], { timeoutMs: 1500 });
   if (missing) return { state: 'none', detail: 'AgentMBX is not installed' };
-  return { state: 'check', detail: `the mailbox could not be read (${backlog.reason})`, read };
+  const mailbox = /"agent":\s*"([^"]+)"/.exec(stdout)?.[1];
+  const read = mailbox ? `agentmbx inbox --as ${shellQuote(mailbox)}` : 'agentmbx whoami';
+  if (backlog.state !== 'available')
+    return { state: 'check', detail: `the mailbox could not be read (${backlog.reason})`, read };
+  const { messages, urgent } = backlog;
+  return {
+    state: 'check',
+    detail: `${count(messages, 'message')} unresolved, ${urgent} urgent. They stay in the mailbox`,
+    read,
+  };
 }
 
 const ORDER: readonly SessionReadyItem['state'][] = ['missing', 'check', 'stored', 'none'];
@@ -521,7 +551,7 @@ function verdict(items: readonly SessionReadyItem[]): Pick<SessionReady, 'state'
   if (open.length)
     return {
       state: 'check',
-      line: `Nothing is known to be missing. Judge these yourself first: ${names(open)}.`,
+      line: `CLEO cannot tell whether a fresh session would find: ${names(open)}. Judge each one first.`,
     };
   return {
     state: 'ready',
