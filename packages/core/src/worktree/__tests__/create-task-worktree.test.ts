@@ -173,6 +173,7 @@ it('never names a half-made worktree as good, and finishes it on request', async
   const old = new Date(Date.now() - 600_000);
   utimesSync(join(admin, 'locked'), old, old);
   unlinkSync(join(admin, 'index'));
+  writeFileSync(join(admin, 'index.lock'), '');
   unlinkSync(join(made.data.path, 'a.txt'));
 
   const refused = await createTaskWorktree({ projectRoot: root, taskId: 'T42' });
@@ -190,6 +191,56 @@ it('never names a half-made worktree as good, and finishes it on request', async
     success: true,
     data: { created: false },
   });
+});
+
+it('finishing never overwrites a file somebody edited, and names it', async () => {
+  writeFileSync(join(root, 'a.txt'), 'a');
+  writeFileSync(join(root, 'b.txt'), 'b');
+  git('add', '.');
+  git('commit', '-m', 'files');
+  const made = await createTaskWorktree({ projectRoot: root, taskId: 'T42' });
+  if (!made.success) throw new Error('unreachable');
+  const { path } = made.data;
+  // Killed after the checkout: it looks whole, and somebody works in it.
+  const locked = join(root, '.git', 'worktrees', 'T42', 'locked');
+  writeFileSync(locked, 'initializing');
+  utimesSync(locked, new Date(Date.now() - 600_000), new Date(Date.now() - 600_000));
+  writeFileSync(join(path, 'a.txt'), 'my work');
+  unlinkSync(join(path, 'b.txt'));
+
+  const finish = () => createTaskWorktree({ projectRoot: root, taskId: 'T42', finish: true });
+  const refused = await finish();
+  expect(refused).toMatchObject({ success: false, error: { code: 'E_WORKTREE_HALF_MADE' } });
+  expect(JSON.stringify(refused)).toContain('a.txt');
+  expect(readFileSync(join(path, 'a.txt'), 'utf-8')).toBe('my work');
+  expect(readFileSync(join(path, 'b.txt'), 'utf-8')).toBe('b');
+  expect(existsSync(locked)).toBe(true);
+
+  git('-C', path, 'commit', '-am', 'my work');
+  expect(await finish()).toMatchObject({ success: true });
+  expect(readFileSync(join(path, 'a.txt'), 'utf-8')).toBe('my work');
+});
+
+it('attaches a branch left from before as it is, with or without commits of its own', async () => {
+  git('branch', 'task/T42');
+  git('checkout', '-b', 'work', 'main');
+  git('commit', '--allow-empty', '-m', 'real work');
+  const work = git('rev-parse', 'HEAD');
+  git('branch', 'task/T43');
+  // The main checkout is behind both, as an old one is.
+  git('checkout', '--orphan', 'elsewhere');
+  git('commit', '--allow-empty', '-m', 'unrelated');
+
+  const plain = await createTaskWorktree({ projectRoot: root, taskId: 'T42' });
+  expect(plain).toMatchObject({ success: true, data: { created: true, branchReused: true } });
+  const own = await createTaskWorktree({ projectRoot: root, taskId: 'T43' });
+  expect(own).toMatchObject({
+    success: true,
+    data: { branch: 'task/T43', branchReused: true, base: { commit: work } },
+  });
+  if (!own.success) throw new Error('unreachable');
+  expect(own.data.note).toContain('task/T43');
+  expect(git('-C', own.data.path, 'rev-parse', 'HEAD')).toBe(work);
 });
 
 it('makes nothing for an unknown task', async () => {
