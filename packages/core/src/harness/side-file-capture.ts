@@ -24,6 +24,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
@@ -375,6 +376,35 @@ export function isNamedFile(session: SideFileSession, name: string, env: Env): b
     existsSync(file) &&
     readFileSync(file, 'utf-8').split('\n').includes(name.toLowerCase())
   );
+}
+
+/**
+ * The project a session's files belong to: the one it is in now, else the last
+ * one it worked in. An agent that writes beside every project still works for one.
+ *
+ * @param session - the session.
+ * @param here - project of the current directory, or `null` outside any.
+ * @param env - environment of the hook (`HOME`).
+ * @returns the project root, or `null` when the session has never been in one.
+ */
+export function projectOfSession(
+  session: SideFileSession,
+  here: string | null,
+  env: Env,
+): string | null {
+  const file = countFile(session, env)?.replace(/jsonl$/, 'project');
+  if (file === undefined) return here;
+  try {
+    const last = existsSync(file) ? readFileSync(file, 'utf-8') : null;
+    if (here === null) return last !== null && existsSync(join(last, '.cleo')) ? last : null;
+    if (here !== last) {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, here, { mode: 0o600 });
+    }
+  } catch {
+    // Remembering is not worth a failed tool call.
+  }
+  return here;
 }
 
 /** Say once in a row that this session runs with the check off, by whom and by what. */

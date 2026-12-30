@@ -632,6 +632,44 @@ const PRINTS_ENVIRONMENT = /^(?:env|printenv|export|set|declare)$/;
 /** Commands that put what they read into variables. */
 const FILLS_VARIABLES = /^(?:\.|source|for|read|export|declare|local|mapfile|readarray)$/;
 
+const ESCAPES: Readonly<Record<string, string>> = { n: '\n', t: '\t', r: '\r', '\\': '\\' };
+
+/** The text with `\n`, `\t`, `\r` and `\\` resolved, or `null` when it holds another escape. */
+function unescaped(text: string): string | null {
+  let known = true;
+  const result = text.replace(/\\([\s\S]?)/g, (_all, letter: string) => {
+    const found = ESCAPES[letter];
+    if (found === undefined) known = false;
+    return found ?? '';
+  });
+  return known ? result : null;
+}
+
+/** What `echo` prints. */
+function echoed(args: readonly string[]): string | null {
+  const flags = /^-[neE]+$/.exec(args[0] ?? '')?.[0] ?? '';
+  const text = (flags ? args.slice(1) : args).join(' ') + (flags.includes('n') ? '' : '\n');
+  return flags.includes('e') ? unescaped(text) : text;
+}
+
+/** What `printf` prints. Of the conversions only `%s` and `%%` are followed. */
+function printed(args: readonly string[]): string | null {
+  const [format, ...values] = args[0] === '--' ? args.slice(1) : args;
+  if (format === undefined || format === '-v' || /%(?![s%])/.test(format.replaceAll('%%', '')))
+    return null;
+  const pieces = format
+    .split(/(%[s%])/)
+    .map((piece) => (/^%[s%]$/.test(piece) ? piece : unescaped(piece)));
+  if (pieces.includes(null)) return null;
+  let text = '';
+  do {
+    // The format is used again while values are left.
+    for (const piece of pieces)
+      text += piece === '%s' ? (values.shift() ?? '') : piece === '%%' ? '%' : piece;
+  } while (values.length > 0 && pieces.includes('%s'));
+  return text;
+}
+
 /** Every word of a line, also inside its command substitutions. */
 function allWords(lexed: Lexed): Word[] {
   const own = lexed.tokens.filter((token): token is Word => token.kind === 'word');
@@ -748,6 +786,10 @@ function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite
         if (!REDIRECTIONS.has(token.op)) continue;
         const word = stage[++k];
         if (token.op === '<<' || token.op === '<<-') body = lexed.heredocs[nextHeredoc++];
+        if (token.op === '<<<' && word?.kind === 'word') {
+          const said = fill(word, texts);
+          body = { text: said === null ? word.value : `${said}\n`, literal: said !== null };
+        }
         if (token.op === '<' && word?.kind === 'word') inputs.push(word);
         if (!OUTPUT_OPS.has(token.op) || word?.kind !== 'word') continue;
         const fd = /^\d+/.exec(lexed.src.slice(token.start, token.end))?.[0];
@@ -769,9 +811,10 @@ function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite
       const input: string | null = body ? (body.literal ? body.text : null) : piped;
       let output: string | null = null;
       if (name === 'cat' && args.length === 0) output = input;
-      else if (name === 'echo' && args.length === plain.length) {
+      else if (name === 'echo' || name === 'printf') {
         const said = args.map((word) => fill(word, texts));
-        output = said.includes(null) ? null : `${said.join(' ')}\n`;
+        const known = said.filter((word) => word !== null);
+        if (known.length === said.length) output = name === 'echo' ? echoed(known) : printed(known);
       }
       const written = body !== undefined || name === 'echo' || name === 'printf';
 
