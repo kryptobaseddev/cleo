@@ -20,6 +20,7 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { classifySideFile, isSecretFile } from './side-file.js';
 import {
   countFile,
+  isBehindIgnoredLink,
   isExcluded,
   judge,
   note,
@@ -135,7 +136,9 @@ export async function takeInSideFiles(
   const { open, told } = noted(turn, env);
   const repo = repositoryOf(join(resolve(turn.cwd), 'x'));
   const fresh = repo === null ? [] : newFiles(repo, lastLook(turn, env), env);
-  const files = [...new Set([...open, ...fresh.map(realPath)])];
+  const files = [
+    ...new Set([...open, ...fresh.filter((path) => !isBehindIgnoredLink(path)).map(realPath)]),
+  ];
   // Most turns end here, before the config reader is loaded.
   if (files.length === 0) return [];
   const { mode, by, exclude } = await resolveSideFileMode(env, project);
@@ -200,10 +203,11 @@ export async function sideFilesInCommit(
   const { project } = call;
   if (project === null) return [];
   const refused: RefusedSideFile[] = [];
-  for (const path of paths.map(realPath)) {
+  for (const written of paths) {
+    const path = realPath(written);
     if (isSecretFile(path)) continue;
     const text = readText(path, env);
-    const verdict = judge({ text, generated: false }, path, call, env, true);
+    const verdict = judge({ text, generated: false, written: [written] }, path, call, env, true);
     if (verdict.action !== 'refuse' || text === null || text.trim() === '') continue;
     const { mode, by, exclude } = await resolveSideFileMode(env, project);
     if (mode === 'off') noteOff(call, env, by);
