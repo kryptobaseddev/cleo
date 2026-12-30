@@ -354,6 +354,8 @@ export async function resumeGoal(
     readonly harness?: string;
     /** The caller's session in it. */
     readonly session?: string;
+    /** Start a distinct run even when another open goal has the same owner text. */
+    readonly separate?: boolean;
     readonly full?: boolean;
   } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
@@ -374,7 +376,7 @@ export async function resumeGoal(
   const goal = chosen.data;
   if (goal.inHarness && goal.root === root) {
     const { adoptHarnessGoal } = await import('./adopt.js');
-    const adopted = await adoptHarnessGoal(root, goal, options);
+    const adopted = await adoptHarnessGoal(root, goal, options, driven);
     if (!adopted.success) return adopted;
     const { slug, held, from } = adopted.data;
     const holder = held ? from.sessionId : undefined;

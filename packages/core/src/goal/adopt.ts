@@ -23,7 +23,7 @@ import { GOAL_CONTRACT_SCHEMA } from '@cleocode/contracts/goal-contract.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { safeParseJson } from '../store/parsers.js';
-import { copyGoals } from './copy.js';
+import { copyGoals, tasksOf } from './copy.js';
 import {
   isMovable,
   isSessionActive,
@@ -37,7 +37,7 @@ import { renderGoalYaml } from './draft.js';
 import { draftDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS } from './driver.js';
 import { callerName, closeGoal } from './end.js';
-import { minuteOf, readRun } from './run-file.js';
+import { contractIn, minuteOf, readRun } from './run-file.js';
 import { goalRuntimeMissing, resolveGoalBin } from './runtime.js';
 
 /** What a goal was before CLEO Goal drove it. */
@@ -180,6 +180,42 @@ function startAs(
   );
 }
 
+/** Equal words are a reason to offer the existing work, never permission to merge or claim it. */
+async function sameWords(root: string, goal: OpenGoal, managed: readonly OpenGoal[]) {
+  if (!goal.intent) return;
+  for (const other of managed) {
+    const { slug, run, runId } = other;
+    const folder = join(other.root, other.dir);
+    // A new run or amendment may not have reached the store yet. Only its locked text counts.
+    const read =
+      other.files || (other.intent && other.storedRevision === run.engineRevision)
+        ? undefined
+        : await contractIn(other.root, slug, folder, readRun(folder));
+    if ((read?.contract.intent.verbatim ?? other.intent) !== goal.intent) continue;
+    const tasks = read ? tasksOf(read.contract) : (other.tasks ?? []);
+    const { plansByTask } = await import('../docs/lineage.js');
+    const plans = tasks.length ? await plansByTask(root) : new Map<string, string>();
+    const task = tasks.find((id) => plans.has(id)) ?? tasks[0];
+    const plan = task && plans.get(task);
+    const proven = run.criteria.filter((c) => c.status === 'pass').length;
+    const total = run.criteria.length;
+    const facts = [slug, task, plan, `${proven}/${total} proven`].filter(Boolean).join(' | ');
+    // @sync-invariant none:local-only no contract, run or claim is written
+    return engineError<never>(
+      'E_GOAL_SAME_WORDS',
+      `${goal.slug} has the same owner text as ${facts}. Both goals stay open. Nothing was started.`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `Continue the existing work with cleo goal resume ${slug}. To start a separate run with its own criteria, use cleo goal resume ${goal.slug} --separate.`,
+        details: {
+          native: goal.slug,
+          managed: { goal: slug, runId, folder, task, plan, proven, total },
+        },
+      },
+    );
+  }
+}
+
 /**
  * Give a goal of a harness a contract and a run, and close it as continued by that one. A
  * second try after a kill finds what the first one did and goes on there.
@@ -188,13 +224,20 @@ function startAs(
  * @param goal - The goal.
  * @param options - The session it is taken from, when the caller says it is lost, and the
  *   caller's own harness and session where the environment does not name them.
+ * @param managed - Open CLEO runs in this project, including other checkouts.
  * @returns The new goal's slug, whether the old session still holds it, and what the old goal
  *   was; or why nothing was started.
  */
 export async function adoptHarnessGoal(
   root: string,
   goal: OpenGoal,
-  options: { readonly from?: string; readonly harness?: string; readonly session?: string },
+  options: {
+    readonly from?: string;
+    readonly harness?: string;
+    readonly session?: string;
+    readonly separate?: boolean;
+  },
+  managed: readonly OpenGoal[],
 ): Promise<
   EngineResult<{ readonly slug: string; readonly held: boolean; readonly from: AdoptedFrom }>
 > {
@@ -267,6 +310,10 @@ export async function adoptHarnessGoal(
   const folder = join(store, slug);
   const by = await callerName(root);
   if (!readRun(folder)) {
+    if (!options.separate) {
+      const duplicate = await sameWords(root, goal, managed);
+      if (duplicate) return duplicate;
+    }
     mkdirSync(folder, { recursive: true });
     const file = join(folder, 'goal.yaml');
     if (!existsSync(file)) {

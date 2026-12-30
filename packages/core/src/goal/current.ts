@@ -80,6 +80,8 @@ export interface OpenGoal {
   readonly same?: readonly string[];
   /** The owner's text as the store has it. */
   readonly intent?: string;
+  /** The tasks named or proved by the stored contract, even after its folder is lost. */
+  readonly tasks?: readonly string[];
 }
 
 interface StoredRun {
@@ -88,6 +90,7 @@ interface StoredRun {
   readonly runId: string;
   readonly title: string | null;
   readonly intent: string;
+  readonly tasks: readonly string[];
   readonly root: string;
   readonly dir: string;
   readonly run: GoalRunCopy;
@@ -155,7 +158,20 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
       const listed = files?.find(({ path }) => path === 'ledger.jsonl');
       const ledger = listed && { ...listed, read: () => storedBody(db, id, listed.path) };
       const { root: at } = kind;
-      runs.set(id, { id, slug, runId, title, intent, root: at, dir, run, over, hasBytes, ledger });
+      runs.set(id, {
+        id,
+        slug,
+        runId,
+        title,
+        intent,
+        tasks: kind.tasks,
+        root: at,
+        dir,
+        run,
+        over,
+        hasBytes,
+        ledger,
+      });
     }
   } catch (error) {
     getLogger('goal').warn({ err: error }, 'stored goals not read; the goal files still are');
@@ -292,6 +308,7 @@ async function goalsToShow(
         runId: run.runId,
         title: run.title ?? row?.title ?? null,
         intent: row?.intent,
+        tasks: row?.tasks,
         run: copy,
         ...(behind && { files: 'behind' as const, diskRevision: read.engineRevision }),
         root: at,
