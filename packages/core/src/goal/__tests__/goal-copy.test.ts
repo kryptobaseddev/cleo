@@ -1177,6 +1177,23 @@ describe('cleo goal resume (T16589)', () => {
   const holder = (): string =>
     JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).bound.sessionID;
 
+  it('T16661: a missing reply after the holder changed requires a read before retry', async () => {
+    const runtime = join(bin, 'cleo-goal');
+    renameSync(runtime, runtime + '-original');
+    writeFileSync(runtime, '#!/bin/sh\nexec "$0-original" "$@" >/dev/null\n', { mode: 0o755 });
+    const result = await resumeGoal(root, { from: 'native-1' });
+    expect(holder()).toBe('native-2');
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_TAKEOVER_FAILED',
+        fix: expect.stringContaining('cleo goal status --open'),
+      },
+    });
+    if (!result.success) expect(result.error.fix).not.toMatch(/Nothing was taken over|npm i/);
+    expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
+  });
+
   it('brings a deleted folder back, binds it to the new session and stores that', async () => {
     await copyGoals(root);
     rmSync(goal, { recursive: true });
@@ -1202,23 +1219,6 @@ describe('cleo goal resume (T16589)', () => {
     expect(holder()).toBe('native-1');
     expect(await resumeGoal(root, { from: 'native-1' })).toMatchObject({ success: true });
     expect(holder()).toBe('native-2');
-  });
-
-  it('T16661: a missing reply after the holder changed requires a read before retry', async () => {
-    const runtime = join(bin, 'cleo-goal');
-    renameSync(runtime, runtime + '-original');
-    writeFileSync(runtime, '#!/bin/sh\nexec "$0-original" "$@" >/dev/null\n', { mode: 0o755 });
-    const result = await resumeGoal(root, { from: 'native-1' });
-    expect(holder()).toBe('native-2');
-    expect(result).toMatchObject({
-      success: false,
-      error: {
-        code: 'E_GOAL_TAKEOVER_FAILED',
-        fix: expect.stringContaining('cleo goal status --open'),
-      },
-    });
-    if (!result.success) expect(result.error.fix).not.toMatch(/Nothing was taken over|npm i/);
-    expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
   });
 
   it('refuses files that are behind the store, and says when the runtime has no take-over', async () => {
