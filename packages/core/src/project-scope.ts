@@ -71,6 +71,12 @@ export interface WorktreeScope {
    */
   readonly typedGateCiProven?: ReadonlyMap<string, string>;
   /**
+   * The review command that lets a newer CI result prove a typed test gate whose test file changed
+   * after the merge (T15622), by `<task>#<requirement or acceptance index>`. Printed instead of a
+   * local run of the old test.
+   */
+  readonly typedGateReview?: ReadonlyMap<string, string>;
+  /**
    * Absolute path to the worktree directory (value of `CLEO_WORKTREE_ROOT`).
    */
   worktreeRoot: string;
