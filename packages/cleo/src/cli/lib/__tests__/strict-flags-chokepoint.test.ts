@@ -154,7 +154,7 @@ it('refuses stray words and flags on argument-free commands and next before disp
       expect(error.mock.lastCall?.[0]).toContain('cleo next, cleo next --count 3');
       expect(error.mock.lastCall?.[2]).toMatchObject({
         name: 'E_UNEXPECTED_ARGUMENT',
-        fix: 'cleo next --help',
+        fix: 'cleo next',
       });
     }
     await expect(preflightCommand(commands, ['plan', 'show', 'T4873'])).rejects.toBe(refused);
