@@ -158,6 +158,7 @@ import {
   mergeKeyCollisions,
   type ReconcileCopyReport,
   reconcileCopy,
+  UnsealedRowError,
 } from '../store/sync/reconcile-copy.js';
 import { syncEnablePushCommand } from '../store/sync/repair.js';
 import { migrationJournalHash, replayPinOf } from '../store/sync/replay-pin.js';
@@ -2860,6 +2861,13 @@ async function reconcileOwedCopy(
         secrets,
       });
     } catch (err) {
+      if (err instanceof UnsealedRowError) {
+        throw vaultError(
+          'E_NEXUS_SYNC_REFUSED',
+          err.message,
+          'nothing was merged or pushed, and push stays paused; run `cleo cloud sync` again once that change can be sealed',
+        );
+      }
       if (!(err instanceof MergeKeyCollisionError)) throw err;
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',

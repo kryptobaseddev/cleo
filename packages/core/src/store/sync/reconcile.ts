@@ -409,6 +409,8 @@ export function waitingFields(
       )?.uid;
     if (!uid) continue;
     const key = rowKey(c.tbl, uid);
+    // The stream and older transactions know a re-keyed row by its old uid.
+    if (c.op === 'K' && c.uid) out.set(rowKey(c.tbl, c.uid), null);
     const cols = out.get(key);
     if (c.op !== 'U') out.set(key, null);
     else if (cols !== null) {

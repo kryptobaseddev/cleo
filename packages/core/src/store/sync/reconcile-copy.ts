@@ -16,7 +16,8 @@
  *   before-images, the kind, the actor or the clocks. They are rewound first
  *   and replayed after the rows below took the merged state (`rewindUnsent`),
  *   so an older edit loses here as it does on every other device, a reopen
- *   stays a reopen, and two different edits still record a conflict.
+ *   stays a reopen, and two different edits still record a conflict. A later
+ *   change that no transaction holds yet keeps its fields.
  * - Every field is compared per (table, uid, column) with the merged state, as
  *   it stood before those transactions; a differing field is decided by
  *   {@link decideReconcileField}:
@@ -184,6 +185,25 @@ export class MergeKeyCollisionError extends Error {
   }
 }
 
+/**
+ * The reconcile refused: a row this store inserted, deleted or re-keyed in a
+ * change that is not sealed yet also has older unsent transactions. Rewinding
+ * and replaying those would undo the later change (T16418). The apply frame
+ * rolls back: nothing is adopted or emitted, and the reconcile stays due.
+ */
+export class UnsealedRowError extends Error {
+  constructor(
+    readonly table: string,
+    readonly uid: string,
+    why: string | null,
+  ) {
+    super(
+      `the latest change of ${table} ${uid} is not sealed yet, and older changes of it wait to be sent${why ? ` (${why})` : ''}`,
+    );
+    this.name = 'UnsealedRowError';
+  }
+}
+
 /** The row-level HLC of a row meta: a tombstone's, or the newest field's. */
 const rowHlc = (meta: RowMetaRow | undefined): string | null => meta?.hlc ?? null;
 
@@ -196,6 +216,7 @@ const rowHlc = (meta: RowMetaRow | undefined): string | null => meta?.hlc ?? nul
  * @param merged - The scratch store: the latest verified checkpoint pulled to head. Read-only here.
  * @param o - Scope, stream, the merged pull position and the clock.
  * @returns What was adopted and emitted, or null when nothing was due.
+ * @throws {UnsealedRowError} When an unsealed insert, delete or re-key meets an older unsent change.
  */
 export function reconcileCopy(
   db: DatabaseSync,
@@ -213,6 +234,7 @@ export function reconcileCopy(
     );
   }
   const now = o.now ?? Date.now;
+  let unsealed: string | null = null;
   if (!merge) {
     releaseInheritedCaptures(db);
     // Each write gets its own transaction first; one that cannot seal yet stays as it is.
@@ -224,7 +246,8 @@ export function reconcileCopy(
         ...(o.env ? { env: o.env } : {}),
         ...(o.allowUnreleased ? { allowUnreleased: true } : {}),
       });
-      if (r.refused !== null || r.captures === 0 || r.pending.length > 0) break;
+      unsealed = r.refused ?? r.pending[0]?.reason ?? null;
+      if (unsealed !== null || r.captures === 0) break;
     }
   }
   const mergedApi = createApplyWriteApi(merged, o.scope, null, () => undefined);
@@ -239,8 +262,13 @@ export function reconcileCopy(
     // written. The rows are compared as they stood before them.
     let resent = 0;
     let unsent: RewoundUnsent | null = null;
-    // Read before the rewind: a replay on such a row would put an older value over the waiting one.
+    // The replay may put an older value over a field that waits: read them first, put them back after.
     const waiting = merge ? null : waitingFields(db, o.scope);
+    const latest = [...(waiting ?? [])].flatMap(([key, cols]) => {
+      const [table = '', uid = ''] = key.split('\u0000');
+      const row = cols && api.readRow(table, uid);
+      return cols && row ? [{ table, uid, cols, row }] : [];
+    });
     if (!merge && replica !== undefined) {
       inheritRetiredTxns(db, o.scope, replica);
       resent = adoptUnsentTxns(db, merged, { scope: o.scope, stream: o.stream, replica });
@@ -251,7 +279,10 @@ export function reconcileCopy(
         nowIso,
         // A row edited here after the stream deleted it is inserted again below, as it stands (T13392).
         stays: (table, uid) => {
-          if (waiting?.has(touchedRowKey(table, uid))) return true;
+          if (waiting?.get(touchedRowKey(table, uid)) === null) {
+            // @sync-invariant none:local-only refused locally before anything is adopted or emitted; the frame rolls back
+            throw new UnsealedRowError(table, uid, unsealed);
+          }
           const theirs = readRowMetaFull(merged, table, uid);
           if (!theirs?.deleted) return false;
           const mine = api.rowMeta(table, uid);
@@ -536,6 +567,21 @@ export function reconcileCopy(
     }
 
     unsent?.replay(wrote);
+    for (const { table, uid, cols, row } of latest) {
+      const replayed = api.readRow(table, uid);
+      if (replayed === null) continue; // a held insert: its later change is sent all the same
+      const back = Object.entries(row).filter(
+        ([c, v]) => cols.has(c) && canonicalJson(v) !== canonicalJson(replayed[c] ?? null),
+      );
+      if (back.length > 0) api.writeFields(table, uid, Object.fromEntries(back));
+    }
+    // What is written or sealed from here on is later than all this store has now seen.
+    if (replica !== undefined && hasTable(merged, '_sync_row_meta')) {
+      const seen = merged.prepare('SELECT hlc FROM _sync_row_meta ORDER BY hlc DESC').iterate();
+      for (const { hlc } of seen as Iterable<{ hlc: string }>) {
+        if (!api.clockReceive(replica, hlc, atMs).held) break;
+      }
+    }
     const frame = emitRebindFrame(
       db,
       o.scope,
