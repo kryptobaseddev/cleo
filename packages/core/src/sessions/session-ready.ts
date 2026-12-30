@@ -416,12 +416,18 @@ async function checkouts(
     const onBranch = branch && !TRUNKS.includes(branch);
     const target = onBranch ? branch : `rescue/wip-${(head ?? '').slice(0, 7)}`;
     const push = `${git} push origin HEAD:refs/heads/${shellQuote(target)}`;
+    const changed = `${count(files, 'changed file')}${files ? `: ${tree.dirtyTracked?.join(', ')}` : ''}`;
     const detail = `${count(files, 'changed file')}, ${count(commits, 'unpushed commit')}`;
     if (unassessed.length || tree.mergeInProgress || tree.rebaseInProgress) {
       const why = unassessed.length
         ? `not read: ${unassessed.join(', ')}`
         : 'a merge or rebase is unfinished';
-      found.push({ what, state: 'check', detail: `${detail}; ${why}`, read: `${git} status` });
+      found.push({
+        what,
+        state: 'check',
+        detail: `${changed}; ${count(commits, 'unpushed commit')}; ${why}`,
+        read: `${git} status`,
+      });
     } else if (!files && !commits) {
       const where = hasRemote ? 'committed and pushed' : 'committed. This repository has no remote';
       found.push({ what, state: 'stored', detail: where });
@@ -429,7 +435,7 @@ async function checkouts(
       found.push({
         what,
         state: 'check',
-        detail: `${count(files, 'changed file')}: ${(tree.dirtyTracked ?? []).join(', ')}. Several seats share this checkout: which are yours?`,
+        detail: `${changed}. Several seats share this checkout: which are yours?`,
         read: `${git} status --short`,
       });
       // The commits are made, so their push takes nothing of another seat that is not committed.
@@ -488,14 +494,24 @@ async function scratch(task: string | undefined): Promise<Item | undefined> {
   if (!pad) return { state: 'none', detail: 'no scratch folder of this session was found' };
   if (!entries.length) return { state: 'none', detail: 'the scratch folder is empty' };
   // A copy on this computer only: a document could reach others, and the files may hold secrets.
-  const kept = join(getCleoHome(), 'kept-scratch', session);
-  const copies = pads.map((from) => `cp -Rp ${shellQuote(`${from}/.`)} ${shellQuote(kept)}`);
+  // Each folder keeps its path below a folder that is new every time, so no copy replaces another.
+  const all = join(getCleoHome(), 'kept-scratch');
+  const kept = join(all, `${session}-${new Date().toISOString().replace(/\D/g, '')}`);
+  const copies = pads.map((from) => {
+    const to = shellQuote(join(kept, from));
+    return `mkdir -p ${to} && cp -Rp ${shellQuote(`${from}/.`)} ${to}`;
+  });
   const note = `cleo update ${task} --note ${shellQuote(`Scratch files kept in ${kept}`)}`;
   return {
     state: 'check',
     detail: `${entries.length} files and folders in ${pads.join(', ')}: ${entries.join(', ')}. A restart may delete them: does the next session need them?`,
     read: `ls -lt ${shellQuote(pad)}`,
-    fix: [`mkdir -p ${shellQuote(kept)}`, ...copies, ...(task ? [note] : [])].join(' && '),
+    fix: [
+      `mkdir -p ${shellQuote(all)}`,
+      `mkdir ${shellQuote(kept)}`,
+      ...copies,
+      ...(task ? [note] : []),
+    ].join(' && '),
   };
 }
 
