@@ -119,7 +119,13 @@ describe('toolWrites, shell', () => {
     ['echo -n a', 'a'],
     [String.raw`echo -e 'a\nb'`, 'a\nb\n'],
     ["cat <<< 'a b'", 'a b\n'],
+    ['echo - [ ] a', '- [ ] a\n'],
+    ["printf '%s\\n' '*.md'", '*.md\n'],
     // Only running it would tell.
+    ['echo *.md', null],
+    ["printf '%s\\n' a?", null],
+    ['echo {a,b}', null],
+    ['echo ~', null],
     ["printf '%d' 7", null],
     [String.raw`printf '\x41'`, null],
     ['printf "$UNKNOWN"', null],

@@ -31,6 +31,7 @@ import type { HookJsonValue } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import type { CopyInput } from '../sessions/saved-copies.js';
 import {
+  CLEO_WORKTREE,
   classifySideFile,
   isHarnessFile,
   isSecretFile,
@@ -171,8 +172,22 @@ function isIgnored(repo: string, path: string): boolean {
   }
 }
 
+/** Whether git ignores the file, or a folder above it that holds a repository of its own. */
+function isIgnoredAbove(path: string): boolean {
+  let inner = path;
+  for (let repo = repositoryOf(inner); repo !== null; repo = repositoryOf(inner)) {
+    if (isIgnored(repo, inner)) return true;
+    // A worktree of CLEO is an ordinary checkout, although its project ignores the folder.
+    if (CLEO_WORKTREE.test(repo)) return false;
+    inner = repo;
+  }
+  return false;
+}
+
 /** Whether the file lies in one of the folders the project or the person excluded. */
-export function isExcluded(path: string, folders: readonly string[]): boolean {
+export function isExcluded(path: string, folders: readonly string[] | null): boolean {
+  // A list nobody could read may name this folder.
+  if (folders === null) return true;
   return folders.some((folder) => {
     const inside = relative(realPath(folder), path);
     return inside === '' || !(inside.startsWith('..') || isAbsolute(inside));
@@ -225,7 +240,7 @@ export function judge(
       ...facts,
       tracked: !staged && repo !== null && isTracked(repo, path),
       named: ours && isAskedFor(call, path, env),
-      ignored: ours && repo !== null && isIgnored(repo, path),
+      ignored: ours && isIgnoredAbove(path),
     },
     env,
   );
