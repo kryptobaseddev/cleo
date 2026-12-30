@@ -2717,16 +2717,39 @@ export function claudeSessionFolder(
 }
 
 /**
+ * The folder where Codex keeps its databases and sessions (T16652).
+ *
+ * @param env - Environment that says where Codex keeps its files.
+ * @returns The folder, which need not exist.
+ */
+export function codexHome(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+}
+
+/**
+ * Whether Codex keeps files on this machine (T16652).
+ *
+ * @param env - Environment that says where Codex keeps its files.
+ * @returns `true` when its folder exists, the usual one or the one named by the environment.
+ */
+export function hasCodexHome(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return [codexHome(env), codexHome({ HOME: env.HOME })].some((home) => existsSync(home));
+}
+
+/**
  * Whether a project can have goals that the store does not hold yet (T16589). Cheap:
  * a caller asks this before it loads the goal modules.
  *
  * @param root - Project root.
- * @returns `true` with a goal store, a goal archive or a Claude Code session folder.
+ * @returns `true` with a goal store, a goal archive, a Claude Code session folder or Codex.
  */
 export function mayHaveGoals(root: string): boolean {
   const stores = [...GOAL_STORES, '.cleo/goals-archive', '.opencode/goals-archive'];
   return (
     existsSync(claudeSessionFolder(root)) ||
+    hasCodexHome() ||
     checkoutsOf(root).some((dir) => stores.some((path) => existsSync(join(dir, path))))
   );
 }

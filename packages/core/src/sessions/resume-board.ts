@@ -2618,18 +2618,26 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
     const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
     await copyChangedGoalsInBackground(root);
     const { readResumeGoal } = await import('../goal/runtime.js');
-    return await readResumeGoal(root);
+    const goal = await readResumeGoal(root);
+    if (goal.status !== 'none') return goal;
+    // Files that could not be read are no proof that there is no goal (T16652).
+    const { goalsNotRead } = await import('../goal/current.js');
+    return goalsNotRead(root).length > 0
+      ? { status: 'unknown', read: 'cleo goal status --open' }
+      : goal;
   } catch {
     return { status: 'unknown', read: 'cleo goal status' };
   }
 }
 
-/** Whether a harness session of the project recorded a goal the store has not seen (T16589). */
+/** Whether a harness session of the project has a goal the store has not seen, or may have one (T16589). */
 async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
-  const { claudeSessionFolder } = await import('../paths.js');
-  if (!existsSync(claudeSessionFolder(root))) return false;
-  const { storeMark, unreadGoals } = await import('../goal/copy-stamp.js');
-  return unreadGoals(root, storeMark(root)).length > 0;
+  const { claudeSessionFolder, hasCodexHome } = await import('../paths.js');
+  if (!existsSync(claudeSessionFolder(root)) && !hasCodexHome()) return false;
+  const { hasUnreadGoals, storeMark } = await import('../goal/copy-stamp.js');
+  if (hasUnreadGoals(root)) return true;
+  const { unreadCodexGoals } = await import('../goal/codex-goal.js');
+  return unreadCodexGoals(root, storeMark(root)).problem !== null;
 }
 
 /** Whether the store holds a goal without a folder here: gone, in another checkout or set in a harness (T16589). */

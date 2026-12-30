@@ -26,6 +26,7 @@ import { isWithin } from '../nexus/stored-roots.js';
 import { claudeSessionFolder, goalCheckouts, resolveStoreCleoDir } from '../paths.js';
 import { withoutWorktreeScope } from '../project-scope.js';
 import { probePidLiveness } from '../store/pid-alive.js';
+import { unreadCodexGoals } from './codex-goal.js';
 import { archiveDirectories, draftDirectories, GOAL_ID } from './draft-paths.js';
 import {
   type GoalRecordLine,
@@ -283,9 +284,22 @@ export function sessionActiveAt(root: string, sessionId: string, env: Env = proc
   );
 }
 
+/**
+ * Whether a goal was set or changed in a harness itself since the store last took them (T16652).
+ *
+ * @param root - Real path of a checkout.
+ * @returns `true` when a copy would take something from Claude Code or Codex.
+ */
+export function hasUnreadGoals(root: string): boolean {
+  const store = storeMark(root);
+  if (unreadGoals(root, store).length > 0) return true;
+  const { rows, cleared } = unreadCodexGoals(root, store);
+  return rows.length + cleared.length > 0;
+}
+
 /** Whether a goal changed since its last finished copy, or one was set in a harness itself. */
 async function hasChangedGoal(root: string): Promise<boolean> {
-  if (unreadGoals(root, storeMark(root)).length > 0) return true;
+  if (hasUnreadGoals(root)) return true;
   const copied = copiedStamps(root);
   return (await goalFolders(root)).some(({ dir, stamp }) => copied.get(dir)?.stamp !== stamp);
 }
@@ -321,6 +335,8 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
         if (gap) missing.push(`${slug}${at}: ${gap}`);
       }
     }
+    const { problem } = unreadCodexGoals(here, storeMark(here));
+    if (problem) missing.push(problem);
     return missing.length > 0 ? missing.join('; ') : null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);

@@ -192,6 +192,13 @@ export interface GoalRunCopy {
     readonly revision: number;
     readonly shown?: true;
   };
+  /** What a goal set in Codex may use and has used (T16652). */
+  readonly usage?: {
+    /** Most tokens, `null` without a limit. */
+    readonly tokenBudget: number | null;
+    readonly tokensUsed: number;
+    readonly secondsUsed: number;
+  };
   /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
   readonly startedAt: number;
   /** When the engine last wrote the run, epoch milliseconds. */
