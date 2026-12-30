@@ -117,7 +117,6 @@ import {
 } from './sync/capture.js';
 import { anySyncFlagOn, readSyncFlags } from './sync/flags.js';
 import { prepareRowIdentityUnderCapture } from './sync/identity-fill.js';
-import { syncMigrationHooks } from './sync/migration-hooks.js';
 import { auditScrubPending } from './sync/schema.js';
 import {
   ensureTriggerSuspendTable,
@@ -1108,6 +1107,11 @@ async function migrateScopeSchema(
     );
   }
   execution?.assertActive();
+  // The runner calls no hook on a lineage at head, so only a pending migration loads the
+  // sealer behind them (T16413).
+  const syncHooks = lineageAtHead(nativeDb, migrationsFolder)
+    ? {}
+    : (await import('./sync/migration-hooks.js')).syncMigrationHooks(nativeDb, scope);
   migrateBracketed(
     db,
     nativeDb,
@@ -1117,7 +1121,7 @@ async function migrateScopeSchema(
     resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
     scope === 'project'
       ? {
-          ...syncMigrationHooks(nativeDb, scope),
+          ...syncHooks,
           // T14268: a project store is snapshotted before its first pending
           // migration, inside this cold-open lease (one snapshot per upgrade).
           beforePendingMigrations: (d, pending) => {
@@ -1130,7 +1134,7 @@ async function migrateScopeSchema(
             }
           },
         }
-      : syncMigrationHooks(nativeDb, scope),
+      : syncHooks,
   );
   // NEW-6: the handle leaves the schema pass in its configured FK mode.
   assertHandleForeignKeys(nativeDb);

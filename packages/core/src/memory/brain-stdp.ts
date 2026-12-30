@@ -93,6 +93,8 @@
  * @see docs/spec/stdp-wire-up.md §3.2 Two-Window Architecture
  */
 
+import { rememberPruneCutoff } from '../store/gone-rows.js';
+import { hasTable } from '../store/sync/schema.js';
 import { typedAll } from '../store/typed-query.js';
 import { computeStabilityScore, upgradePlasticityClass } from './brain-plasticity-class.js';
 
@@ -2034,6 +2036,9 @@ export async function pruneStaleHistory(
   // and are never deleted. The SQL stays literal per table so the raw-write
   // gate (gate 28) sees every DELETE. A dry run counts the same rows.
   interface HistorySql {
+    table: string;
+    /** The newest clock of each replica among the rows to delete, for the prune cutoffs (T16590). */
+    newestClocks: string;
     selectStale: string;
     deleteStale: string;
   }
@@ -2051,7 +2056,14 @@ export async function pruneStaleHistory(
           .prepare(sql.selectStale)
           .all(cutoffIso)
           .flatMap((r) => (typeof r.id === 'number' ? [r.id] : []));
-        if (ids.length > 0) nativeDb.prepare(sql.deleteStale).run(cutoffIso);
+        if (ids.length > 0) {
+          const newest = hasTable(nativeDb, '_sync_row_meta')
+            ? nativeDb.prepare(sql.newestClocks).all(cutoffIso)
+            : [];
+          for (const { hlc } of newest)
+            rememberPruneCutoff(nativeDb, { tbl: sql.table, cutoffHlc: String(hlc) });
+          nativeDb.prepare(sql.deleteStale).run(cutoffIso);
+        }
         nativeDb.prepare('RELEASE prune_history').run();
         return ids;
       } catch (err) {
@@ -2066,10 +2078,18 @@ export async function pruneStaleHistory(
   };
 
   const plasticityIds = prune({
+    table: 'brain_plasticity_events',
+    // An encoded clock ends with its replica, from character 22 on.
+    newestClocks:
+      "SELECT max(m.hlc) AS hlc FROM main._sync_row_meta m JOIN main.brain_plasticity_events e ON e.uid = m.uid WHERE m.tbl = 'brain_plasticity_events' AND e.timestamp < ? GROUP BY substr(m.hlc, 22)",
     selectStale: 'SELECT id FROM brain_plasticity_events WHERE timestamp < ? ORDER BY id',
     deleteStale: 'DELETE FROM brain_plasticity_events WHERE timestamp < ?',
   });
   const weightIds = prune({
+    table: 'brain_weight_history',
+    // An encoded clock ends with its replica, from character 22 on.
+    newestClocks:
+      "SELECT max(m.hlc) AS hlc FROM main._sync_row_meta m JOIN main.brain_weight_history w ON w.uid = m.uid WHERE m.tbl = 'brain_weight_history' AND w.changed_at < ? AND w.event_kind != 'prune' GROUP BY substr(m.hlc, 22)",
     selectStale:
       "SELECT id FROM brain_weight_history WHERE changed_at < ? AND event_kind != 'prune' ORDER BY id",
     deleteStale: "DELETE FROM brain_weight_history WHERE changed_at < ? AND event_kind != 'prune'",

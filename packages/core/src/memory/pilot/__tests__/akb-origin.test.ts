@@ -209,9 +209,11 @@ describe('the origin', () => {
     const folder = new URL('../', import.meta.url);
     const read = (path: string) =>
       readFileSync(new URL(path.replace(/\.js$/, '.ts'), folder), 'utf8').replaceAll('\r\n', '\n');
-    // How rows are read, which of them stay, how dates are read, and what they become.
+    // How rows are read, which of them and which parts stay, how dates are read, and what they become.
     const rules = ['./akb-plan.js', './export.js', './table-plan.js'];
     const dates = '../../store/sync/timestamp-canon.js';
+    const strip = '../../store/sync/strip-values.js';
+    const homes = '../../store/sync/home-paths.js';
     // What else they import raises errors, opens stores, or decides what `source` covers.
     const others = [
       '../../errors.js',
@@ -222,9 +224,11 @@ describe('the origin', () => {
     const imported = rules.flatMap((path) =>
       [...read(path).matchAll(/ from '(\.[^']+)'/g)].map(([, from]) => from),
     );
-    expect([...rules, dates, ...others]).toEqual(expect.arrayContaining(imported));
+    expect([...rules, dates, strip, ...others]).toEqual(expect.arrayContaining(imported));
     // When this fails, set MEMORY_PLAN_RULES to the value found: older files are then outdated.
-    expect(MEMORY_PLAN_RULES).toBe(hash('sha256', [...rules, dates].map(read).join('\n')));
+    expect(MEMORY_PLAN_RULES).toBe(
+      hash('sha256', [...rules, dates, strip, homes].map(read).join('\n')),
+    );
   });
 
   it.each([

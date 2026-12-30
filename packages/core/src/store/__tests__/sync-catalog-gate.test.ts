@@ -27,7 +27,8 @@ import { getNexusDb } from '../nexus-sqlite.js';
 import { openSkillsDb } from '../skills-db.js';
 import { getDb } from '../sqlite.js';
 import { SYNC_CATALOG, syncCatalogTable } from '../sync/merge/sync-catalog.js';
-import { deriveSyncCatalog, renderSyncCatalog } from '../sync/sync-catalog-derive.js';
+import { stripRulesOf } from '../sync/strip-values.js';
+import { deriveSyncCatalog, renderSyncCatalog, rowRoutingOf } from '../sync/sync-catalog-derive.js';
 import { DOCS_UNIQUE_INDEXES } from '../twin-collapse.js';
 
 const GENERATED = join(import.meta.dirname, '../sync/merge/sync-catalog.generated.ts');
@@ -88,6 +89,8 @@ describe('sync catalog', () => {
       stores.project.exec(`CREATE UNIQUE INDEX t16180_a ON tasks_tasks (title);
         CREATE UNIQUE INDEX t16180_b ON tasks_sessions (lower(name));
         DROP INDEX uniq_docs_attachments_slug;
+        ALTER TABLE conduit_attachment_versions RENAME COLUMN content_hash TO t16535;
+        ALTER TABLE tasks_sessions ADD COLUMN t16454_sha256 TEXT;
         CREATE TABLE t16180_new (id TEXT PRIMARY KEY);`);
       const derive = () => deriveSyncCatalog(stores);
       expect(derive).toThrow(/project\.tasks_tasks: unique key \(title\) has no clash answer/);
@@ -96,9 +99,63 @@ describe('sync catalog', () => {
       );
       expect(derive).toThrow(/project\.docs_attachments: KEY_CLASHES answers \(slug\)/);
       expect(derive).toThrow(/project\.t16180_new: it has no class/);
+      expect(derive).toThrow(/project\.tasks_sessions: t16454_sha256 looks like a file's hash/);
+      expect(derive).toThrow(
+        /project\.conduit_attachment_versions: FILE_COLUMNS names content_hash, which does not travel/,
+      );
     } finally {
       stores.project.exec('ROLLBACK TO t16180; RELEASE t16180');
     }
+  });
+
+  it('refuses an entry of a row routing it cannot say (T16087)', () => {
+    const routing = { column: 'domain', routes: {}, reason: 'a test' };
+    const problems: string[] = [];
+    const report = (problem: string): void => {
+      problems.push(problem);
+    };
+    expect(rowRoutingOf(routing, report)).toEqual({ column: 'domain', routes: {} });
+    expect(problems).toEqual([]);
+    const later = { ...routing, unless: 'portable-secret' };
+    rowRoutingOf(later, report);
+    expect(problems).toEqual([expect.stringContaining('"unless"')]);
+  });
+
+  it('says of every value the device leaves out that it does not travel (T16407)', () => {
+    const seen: string[] = [];
+    const derived = deriveSyncCatalog(stores);
+    for (const scope of ['project', 'global'] as const) {
+      for (const [table, entry] of Object.entries(derived[scope])) {
+        if (entry.sync !== 'rows') continue;
+        for (const [column, parts] of stripRulesOf(scope, table) ?? []) {
+          seen.push(`${scope}.${table}.${column}`);
+          const fact = entry.columns[column];
+          if (parts === null) expect(fact).toMatchObject({ class: 'strip', onWire: false });
+          else {
+            expect(fact?.onWire).toBeUndefined();
+            expect(
+              fact?.strip?.map((p) => [p.absoluteOnly === true, p.homePaths === true]),
+            ).toEqual(parts.map((p) => [p.absoluteOnly, p.homePaths === true]));
+          }
+        }
+      }
+    }
+    expect(seen).toEqual(
+      expect.arrayContaining([
+        'project.brain_observations.tree_id',
+        'project.tasks_tasks.verification_json',
+      ]),
+    );
+    expect(derived.project.tasks_tasks).toMatchObject({
+      columns: {
+        verification_json: {
+          strip: expect.arrayContaining([
+            { path: '$.evidence.*.atoms[*].files[*].resolvedPath' },
+            { path: '$.gateResults[*].binding.invocation.cwd', absoluteOnly: true },
+          ]),
+        },
+      },
+    });
   });
 
   it.skipIf(UPDATE)('looks a table up by scope and name', () => {
@@ -125,5 +182,17 @@ describe('sync catalog', () => {
     ).toBe(true);
     expect(syncCatalogTable('global', 'tasks_tasks')).toBeUndefined();
     expect(syncCatalogTable('project', 'constructor')).toBeUndefined();
+  });
+
+  it.skipIf(UPDATE)('says which tables name a file, and in which column (T16535)', () => {
+    const files = (['project', 'global'] as const).flatMap((scope) =>
+      Object.entries(SYNC_CATALOG[scope]).flatMap(([name, table]) =>
+        table.sync === 'rows' && table.file ? [`${scope}.${name}.${table.file.sha256}`] : [],
+      ),
+    );
+    expect(files).toEqual([
+      'project.conduit_attachment_versions.content_hash',
+      'project.docs_attachments.sha256',
+    ]);
   });
 });

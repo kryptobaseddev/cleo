@@ -24,6 +24,24 @@ import { SYNC_CATALOG } from './sync-catalog.generated.js';
 
 export { SYNC_CATALOG };
 
+/** A part of a JSON column that leaves the device changed or not at all (T16407). */
+export interface SyncStripPart {
+  /** `$` followed by `.name`, `.*` (every key) and `[*]` (every element). */
+  readonly path: string;
+  /**
+   * Present when the part must stay: only an absolute path is changed there, to
+   * its last segment. Otherwise the part never travels.
+   */
+  readonly absoluteOnly?: true;
+  /**
+   * Present on `$`. `true`: the text travels with every home directory as `~`
+   * (`withoutHomePaths`, T16413). `'kept'`: it travels as written, because a
+   * stored hash covers it, so never rewrite it. A home directory in it has to be
+   * edited out before a project moves to the readable stream.
+   */
+  readonly homePaths?: true | 'kept';
+}
+
 /** One column of a synced table. */
 export interface SyncColumn {
   /** Declared SQLite type (may be empty). */
@@ -34,13 +52,13 @@ export interface SyncColumn {
   readonly default?: string;
   /** The column's own class, when it differs from the table's. */
   readonly class?: ColumnClass;
-  /** The part of a JSON column that {@link class} covers; absent when it covers the whole value. */
-  readonly jsonPath?: string;
+  /** The parts of a JSON column the device leaves out; the rest of the value travels. */
+  readonly strip?: readonly SyncStripPart[];
   /** A TEXT timestamp that travels in the canonical form. */
   readonly timestamp?: boolean;
   /**
-   * `false` when an op's images never carry the column: a local-only column, a
-   * device's own row number, a secret the seal drops, or the local key behind
+   * `false` when an op's images never carry the column: a local-only or
+   * `strip` column, a device's own row number, a secret the seal drops, or the local key behind
    * a stored uid. `uid` and `birth_fp` travel as the op's `u` and `bfp`.
    *
    * A `portable-secret` column never travels on a readable stream either,
@@ -157,10 +175,15 @@ export interface SyncColumnClass {
 /** A table whose rows travel in the journal. */
 export interface SyncRowsTable extends SyncTableClass {
   readonly sync: 'rows';
-  /** A column whose value gives a row its own class; other values use {@link class}. */
+  /**
+   * A column whose value gives a row its own class. A row without a value uses
+   * {@link class}; a value that is not listed uses `otherwise`, or {@link class}
+   * when there is none.
+   */
   readonly rowRouting?: {
     readonly column: string;
     readonly routes: Readonly<Record<string, TableClass>>;
+    readonly otherwise?: TableClass;
   };
   readonly identity: SyncIdentity;
   /** Rows are only ever inserted or deleted. */
@@ -176,6 +199,11 @@ export interface SyncRowsTable extends SyncTableClass {
    * Present when a synced table has a foreign key to this one.
    */
   readonly onParentDelete?: ParentDeletePolicy;
+  /**
+   * Present when a row names a file: the column with the sha256 of its bytes,
+   * which a server must hold before it can serve the row to another device (T16535).
+   */
+  readonly file?: { readonly sha256: string };
   /** Without `uid`, which every table has, and without a device's own row number. */
   readonly uniqueKeys: readonly SyncUniqueKey[];
 }
@@ -215,4 +243,32 @@ export type SyncCatalog = Readonly<Record<TableScope, Readonly<Record<string, Sy
 export function syncCatalogTable(scope: TableScope, table: string): SyncCatalogTable | undefined {
   const tables = SYNC_CATALOG[scope];
   return Object.hasOwn(tables, table) ? tables[table] : undefined;
+}
+
+/**
+ * The class of one row, for a device and a server alike.
+ *
+ * A routing value of null is the table's class. One the routes do not list is
+ * `otherwise`, or the table's class when the table has none. A change that does
+ * not carry the routing column says nothing: the stored row decides.
+ *
+ * @param table - The row's table.
+ * @param change - The values at hand: a whole row, or a part of one.
+ * @param stored - The row as it is stored, when `change` is a part.
+ * @returns The class, or `undefined` when neither carries the routing column.
+ * @task T16087
+ */
+export function syncRowClass(
+  table: Pick<SyncRowsTable, 'class' | 'rowRouting'>,
+  change: Readonly<Record<string, unknown>>,
+  stored?: Readonly<Record<string, unknown>> | null,
+): TableClass | undefined {
+  const { rowRouting } = table;
+  if (!rowRouting) return table.class;
+  const { column, routes, otherwise } = rowRouting;
+  const value = change[column] === undefined ? stored?.[column] : change[column];
+  if (value === undefined) return undefined;
+  if (value === null) return table.class;
+  const own = typeof value === 'string' && Object.hasOwn(routes, value) ? routes[value] : otherwise;
+  return own ?? table.class;
 }

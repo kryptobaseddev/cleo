@@ -2354,6 +2354,8 @@ async function createOwnedSqliteDataAccessor(
               afterJson: entry.after ? JSON.stringify(entry.after) : null,
               // T12693: the session a ranking change ran in.
               sessionId: typeof entry.sessionId === 'string' ? entry.sessionId : null,
+              // T16087: an entry without one is task history.
+              ...(typeof entry.domain === 'string' && { domain: entry.domain, success: 1 }),
             })
             .run(),
         );

@@ -35,6 +35,7 @@ import {
   rekeyRowUid,
   taskReferenceColumns,
 } from '../display-id-alias.js';
+import { highestDeletedNumber } from '../gone-rows.js';
 import { mintRowUid } from '../row-identity.js';
 import {
   BIRTH_FP_COLUMN,
@@ -1003,7 +1004,7 @@ export function stagedOps(db: DatabaseSync, stream: string | null): LedgerOp[] {
 }
 
 /**
- * The next counter key of `table` above every key it holds and every key a
+ * The next counter key of `table` above every key it holds or held and every key a
  * staged transaction would write, so the re-mint never lands on a row that is
  * still held in the inbox.
  */
@@ -1012,7 +1013,7 @@ function allocateDisplayKey(db: DatabaseSync, table: string, stream: string | nu
   // @sync-invariant none:input-shape callers pass only tables from DISPLAY_KEYS
   if (!spec) throw new Error(`display key: ${table} has no counter key`);
   const col = `"${spec.column}"`;
-  let floor = 0;
+  let floor = highestDeletedNumber(db, table);
   for (const r of db
     .prepare(`SELECT ${col} AS k FROM main."${table}" WHERE substr(${col}, 1, ?) = ?`)
     .all(spec.prefix.length, spec.prefix) as Array<{ k: string | null }>) {

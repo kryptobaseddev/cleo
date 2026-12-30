@@ -14,6 +14,7 @@ import type {
   CloudProjectShowResult,
   CloudProjectsResult,
   CloudRetiredReplica,
+  CloudStatusReadableStream,
   CloudStatusResult,
   CloudStatusSyncStream,
   CloudWarning,
@@ -25,6 +26,7 @@ import {
   NEXUS_PRESENCE_FRESH_SECONDS,
 } from '@cleocode/contracts/nexus-cloud.js';
 import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
+import { describeUndoBudget } from '@cleocode/core/store/sync/undo-waiting.js';
 import { emitNexusResult, failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
@@ -168,6 +170,7 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
     .map(([k]) => k);
   const quarantined = Object.values(st.quarantined).reduce((n, c) => n + c, 0);
   const long = st.held.long.length;
+  const undo = describeUndoBudget(st.undo);
   const parts = [
     !st.journalInstalled
       ? 'journal not installed'
@@ -189,19 +192,14 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
     ...(st.applyError
       ? [`last apply FAILED at ${st.applyError.at}: ${terminalSafe(st.applyError.message)}`]
       : []),
+    ...(st.readable ?? []).map(readableStreamClause),
     ...(st.lag.known ? [`lag ${st.lag.value.ops} op(s)`] : []),
     ...(st.devices.known ? [`${st.devices.value.length} device(s) synced`] : []),
     ...(quarantined > 0 ? [`${quarantined} quarantined`] : []),
     ...(st.openConflicts.known && st.openConflicts.value > 0
       ? [`${st.openConflicts.value} open conflict(s): cleo cloud conflicts`]
       : []),
-    ...(st.undo.state === 'ok'
-      ? []
-      : [
-          st.undo.state === 'warn'
-            ? `undo at ${Math.round((st.undo.bytes / st.undo.budget) * 100)}% of its budget: pull to drain it`
-            : `undo budget exceeded${st.undo.exceededAt ? ` since ${st.undo.exceededAt}` : ''}: a rebind runs at the next pull`,
-        ]),
+    ...(undo === null ? [] : [terminalSafe(undo)]),
     ...(st.seenTxns.rows > 0
       ? [`${st.seenTxns.rows} seen txn(s), about ${formatKiB(st.seenTxns.bytes)}`]
       : []),
@@ -217,6 +215,23 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       : []),
   ];
   return ` Sync (${st.scope}${st.stream ? ` ${st.stream}` : ''}): ${parts.join('; ')}.`;
+}
+
+/** One stream's readable-sync state, why it is blocked and the tables its last comparison found different (T15185). */
+function readableStreamClause(r: CloudStatusReadableStream): string {
+  const c = r.comparison;
+  const tables = new Set(
+    [...(c?.differences ?? []), ...(c?.missingFiles ?? [])].map((d) => d.table),
+  );
+  const notes = [
+    ...(r.blocked === null ? [] : [`blocked: ${r.blocked}`]),
+    ...(c === null
+      ? []
+      : [`last comparison ${c.status}${tables.size > 0 ? ` in ${[...tables].join(', ')}` : ''}`]),
+  ];
+  return terminalSafe(
+    `readable sync of ${r.stream}: ${r.state}${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`,
+  );
 }
 
 /** Bytes as KiB, one decimal under 10 KiB. */

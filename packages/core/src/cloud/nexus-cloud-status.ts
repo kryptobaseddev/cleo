@@ -305,6 +305,9 @@ async function readStoreSnapshot<T>(
 /** Warning: a store's sync journal could not be read for `cleo cloud status` (T12998). */
 export const W_NEXUS_SYNC_UNREADABLE = 'W_NEXUS_SYNC_UNREADABLE';
 
+/** Warning: waiting changes hold reopens that sync will refuse (T16487). */
+export const W_SYNC_OLD_REOPENS = 'W_SYNC_OLD_REOPENS';
+
 /** No outbox to count yet: the store has not joined a stream (T13717). */
 const UNSENT_UNKNOWN: CloudSyncUnknown = {
   known: false,
@@ -494,6 +497,9 @@ export async function readStoreSyncStream(
     { activeReplica, reconcileDue },
     { conflictCounts },
     { readSyncDisabled },
+    { readReadableStreams },
+    { undoWaiting },
+    { readAutoSyncState },
   ] = await Promise.all([
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
@@ -505,7 +511,16 @@ export async function readStoreSyncStream(
     import('../store/sync/replica.js'),
     import('../store/sync/conflicts.js'),
     import('../store/sync/disable.js'),
+    import('../store/sync/readable-stream.js'),
+    import('../store/sync/undo-waiting.js'),
+    import('./auto-sync.js'),
   ]);
+  const readable = readReadableStreams(db).map(({ stream: name, state, blocked, comparison }) => ({
+    stream: name,
+    state,
+    blocked,
+    comparison,
+  }));
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
   const backlog = localBacklog(db);
@@ -535,12 +550,15 @@ export async function readStoreSyncStream(
       quarantined[r.tbl] = r.n;
     }
   }
+  const reconcilePending = reconcileDue(db) !== null;
+  const disabled = readSyncDisabled(db);
+  const undo = undoBudget(db);
   return {
     scope,
     stream: journal.stream,
     dbPath,
     localReplicaId: replica,
-    reconcilePending: reconcileDue(db) !== null,
+    reconcilePending,
     suppressed: REPLICATION_FLAGS.filter(
       (key) => process.env[killSwitchVar(`sync.${key}`)] === '0',
     ),
@@ -552,7 +570,7 @@ export async function readStoreSyncStream(
       pull: flags['sync.pull'],
       strict: flags['sync.strict'],
     },
-    disabled: readSyncDisabled(db),
+    disabled,
     unsealedOps: backlog.live,
     oldestUnsealedAtMs: backlog.oldestAtMs,
     lastSealedSeq,
@@ -572,13 +590,27 @@ export async function readStoreSyncStream(
       })),
       warnDays: holds.warnDays,
     },
-    undo: undoBudget(db),
+    undo:
+      undo.state === 'ok'
+        ? undo
+        : {
+            ...undo,
+            waiting: undoWaiting({
+              changes: journal.unsentOps.known ? journal.unsentOps.value : null,
+              pushOn: flags['sync.push'],
+              disabled,
+              reconcilePending,
+              applyError: journal.applyError?.message ?? null,
+              lastFailure: readAutoSyncState().lastError ?? null,
+            }),
+          },
     seenTxns: seenTxnReport(db),
     unsentOps: journal.unsentOps,
     lastPushedSeq: journal.lastPushedSeq,
     lastPulledSeq: journal.lastPulledSeq,
     incoming: journal.incoming,
     applyError: journal.applyError,
+    ...(readable.length > 0 ? { readable } : {}),
     serverHeadSeq: needsServer("the server's head for this stream"),
     devices: needsServer('per-device last sync on this stream'),
     // The apply's conflict log is local (T12997): `cleo cloud conflicts` lists them.
@@ -700,9 +732,16 @@ export async function readCloudSyncStatus(
   stores.push({ scope: 'global', path: join(globalHome, 'cleo.db'), stream: null });
   const streams: CloudStatusSyncStream[] = [];
   for (const store of stores) {
-    const read = await readStoreSnapshot(store.path, (db) =>
-      readStoreSyncStream(db, store.scope, store.stream, store.path),
-    );
+    const read = await readStoreSnapshot(store.path, async (db) => {
+      if (store.scope === 'project') {
+        const { oldReopensMessage, readOldReopens } = await import('../store/sync/old-reopens.js');
+        const { oldReopens, warning } = readOldReopens(db);
+        if (warning !== null) warnings.push(warning);
+        const message = oldReopensMessage(oldReopens);
+        if (message !== null) warnings.push({ code: W_SYNC_OLD_REOPENS, message });
+      }
+      return readStoreSyncStream(db, store.scope, store.stream, store.path);
+    });
     if (read.kind === 'absent') continue;
     if (read.kind === 'unreadable') {
       warnings.push({

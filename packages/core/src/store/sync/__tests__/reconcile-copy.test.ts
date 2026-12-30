@@ -8,7 +8,7 @@
  * delete the server never stored), leaves one change unsealed, and is copied
  * to C. A goes on: an update, an insert and a delete reach the stream. C
  * rebinds and reconciles:
- * - rule 1: the unsealed change is re-emitted at the time of its capture;
+ * - rule 1: the unsealed change is sealed at the time of its capture, in its own transaction (T16418);
  * - rule 2: A's later update, insert and delete are adopted, nothing emitted;
  * - rule 3: the lost update and the lost delete are emitted with A's HLCs pinned.
  *
@@ -35,6 +35,7 @@ import {
   ROW_IDENTITY_RECIPE,
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
+import { withApplyFrame } from '../apply/frame.js';
 import {
   finishCaptureFrame,
   openCaptureFrame,
@@ -50,10 +51,12 @@ import {
   type StreamCursor,
 } from '../pull.js';
 import { pushStream } from '../push.js';
+import { emitRebindFrame, gatherInherited, unsentRebindRows } from '../reconcile.js';
 import { reconcileCopy } from '../reconcile-copy.js';
 import {
   activeReplica,
   ensureProjectReplica,
+  RECONCILE_DUE_KEY,
   rebindReplica,
   reconcileDue,
   syncOpenPass,
@@ -336,11 +339,14 @@ describe('the copy reconcile (T13335, §1.5 N7)', () => {
       now: () => ++clock,
     });
     expect(report).toMatchObject({
-      adoptedFields: 1,
+      // T2's later title, and T7's: A sent its own copy of the unsealed edit since (T16418).
+      adoptedFields: 2,
       adoptedInserts: 1,
       adoptedDeletes: 1,
+      resent: 0,
       pinned: 2,
       unresolved: 0,
+      frame: { updates: 1, deletes: 1, inserts: 0, captures: 0 },
     });
     // The store now holds the merged values where the stream is newer.
     expect(title(c, 'T2')).toBe('later title');
@@ -369,7 +375,10 @@ describe('the copy reconcile (T13335, §1.5 N7)', () => {
       .flatMap((t) => t.ops.map((op) => ({ ...op, via: t.via })));
     const byUid = new Map(ops.map((op) => [op.u, op] as const));
     expect([...byUid.keys()].sort()).toEqual(['uid-T1', 'uid-T6', 'uid-T7']);
-    expect(ops.every((op) => op.via === 'rebind')).toBe(true);
+    // Only what the stream lost goes out in the rebind frame; T7 is the write it was (T16418).
+    expect(byUid.get('uid-T1')?.via).toBe('rebind');
+    expect(byUid.get('uid-T6')?.via).toBe('rebind');
+    expect(byUid.get('uid-T7')?.via).not.toBe('rebind');
     expect(byUid.get('uid-T1')).toMatchObject({
       o: 'U',
       a: { title: 'lost title' },
@@ -477,6 +486,45 @@ describe('the copy reconcile (T13335, §1.5 N7)', () => {
       a: { title: 'title T9' },
       fh: { title: t9Hlc },
     });
+  });
+
+  it('names what an older CLEO sent again as if edited at the rebind, until it is pushed (T16418)', async () => {
+    stream.length = 0;
+    const db = await author();
+    for (const id of ['T1', 'T2']) write(db, addTask(id));
+    expect((await push(db)).pushed).toBe(1);
+    const lost = titleHlc(db, 'T2');
+    write(db, "UPDATE tasks_tasks SET title = 'unsent title' WHERE id = 'T1'");
+    const seal = () =>
+      sealPending(db, { scope: 'project', now: () => ++clock, env: {}, allowUnreleased: true });
+    expect(seal().refused).toBeNull();
+    expect(unsentRebindRows(db)).toEqual([]);
+    rebindReplica(
+      db,
+      { dbPath: storePath('a'), scope: 'project', mode: 'test', registry: reg() },
+      'device-reenrolled',
+    );
+    // What an older reconcile did: every unsent change in one frame, dated now; T2 pinned as written.
+    withApplyFrame(db, 'project', null, () =>
+      emitRebindFrame(db, 'project', gatherInherited(db, 'project', null), [
+        {
+          tbl: 'tasks_tasks',
+          uid: 'uid-T2',
+          op: 'U',
+          cols: new Set(['title']),
+          pin: { fh: { title: lost } },
+          atMs: ++clock,
+        },
+      ]),
+    );
+    expect(seal().refused).toBeNull();
+    const atRisk = unsentRebindRows(db);
+    expect(atRisk).toHaveLength(1);
+    expect(atRisk[0]).toMatchObject({ table: 'tasks_tasks', uid: 'uid-T1' });
+    expect(atRisk[0]?.columns).toContain('title');
+    db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(RECONCILE_DUE_KEY);
+    expect((await push(db)).pushed).toBeGreaterThan(0);
+    expect(unsentRebindRows(db)).toEqual([]);
   });
 
   it('does nothing when no reconcile is due', async () => {

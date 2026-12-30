@@ -38,9 +38,11 @@ import {
   type StoredCriterion,
   staleIdHolder,
 } from '../../../tasks/ac-identity.js';
+import { rememberDeletedNumbers } from '../../gone-rows.js';
 import {
   BIRTH_FP_COLUMN,
   CRITERIA,
+  displayKeyColumn,
   PARK_STEP,
   placeOf,
   UID_COLUMN,
@@ -684,6 +686,13 @@ export function createApplyWriteApi(
       defOf(table);
       const nulled = children(table, uid).filter((c) => c.key.onDelete === 'SET NULL');
       const criterion = table === CRITERIA ? criterionBy('uid', uid) : undefined;
+      const numbered = displayKeyColumn(table);
+      if (numbered !== null) {
+        const row = prepare(
+          `SELECT ${ident(numbered)} AS id FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`,
+        ).get(uid);
+        if (typeof row?.id === 'string') rememberDeletedNumbers(db, table, [row.id]);
+      }
       const res = prepare(`DELETE FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`).run(
         uid,
       );
