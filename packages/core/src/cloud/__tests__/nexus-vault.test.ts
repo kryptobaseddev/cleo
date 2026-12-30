@@ -3922,10 +3922,11 @@ describe('cloud vault round 3 (#1773)', () => {
        CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);`,
     );
     own(a, 'a');
+    // With rows: a table the parent snapshot had stays listed, with none.
     const goalKeys = () =>
-      Object.keys(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {}).filter((t) =>
-        /saved_records|goal/.test(t),
-      );
+      Object.entries(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {})
+        .filter(([t, e]) => /saved_records|goal/.test(t) && e.rows > 0)
+        .map(([t]) => t);
     await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
     // The fixture is what the older release sent, or the rest proves nothing.
     expect(goalKeys().sort()).toEqual([
