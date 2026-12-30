@@ -182,6 +182,56 @@ describe('captureSideFiles', () => {
     expect(saved).toEqual([]);
   });
 
+  /** Repositories below the test's folder, each with its ignore rules. */
+  const repositories = (rules: Readonly<Record<string, string>>) => {
+    for (const [place, ignore] of Object.entries(rules)) {
+      mkdirSync(join(root, place), { recursive: true });
+      execFileSync('git', ['init', '-q', join(root, place)]);
+      writeFileSync(join(root, place, '.gitignore'), ignore);
+    }
+  };
+
+  it.each([
+    ['a rule for the contents only', 'repo/clones/other', 'clones/other/*\n'],
+    ['a CLEO worktree in it', 'repo/clones/other/.cleo/worktrees/p/T9', 'clones/\n'],
+    ['both', 'repo/clones/other/.cleo/worktrees/p/T9', 'clones/other/*\n'],
+  ])('keeps nothing of a repository in an ignored folder: %s (T16759)', async (_, place, rule) => {
+    repositories({ repo: rule, 'repo/clones/other': '.cleo/\n', [place]: '' });
+    const path = join(root, place, 'sub', 'RESUME.md');
+    expect(await capture({ file_path: path, content: 'x' })).toEqual([{ path, kind: 'resume' }]);
+    expect(saved).toEqual([]);
+  });
+
+  it('keeps nothing written through an ignored link, also when one leads to the next (T16759)', async () => {
+    repositories({ repo: 'notes\nTODO.md\n', 'home/keep': '' });
+    symlinkSync(join(home, 'keep'), join(repo, 'notes'));
+    symlinkSync(join(repo, 'notes'), join(root, 'first'));
+    writeFileSync(join(home, 'keep', 'PLAN.md'), 'mine');
+    symlinkSync(join(home, 'keep', 'PLAN.md'), join(repo, 'TODO.md'));
+    const path = join(home, 'keep', 'RESUME.md');
+    for (const written of [join(repo, 'notes', 'RESUME.md'), join(root, 'first', 'RESUME.md')])
+      expect(await capture({ file_path: written, content: 'x' })).toEqual([
+        { path, kind: 'resume' },
+      ]);
+    // One of two names for the file is enough.
+    await capture({ command: `echo a > ${path}; echo b >> notes/RESUME.md` });
+    await capture({ file_path: join(repo, 'TODO.md'), content: 'x' });
+    expect(saved).toEqual([]);
+  });
+
+  it('still keeps a file no rule ignores: in a submodule, a CLEO worktree or behind a link (T16759)', async () => {
+    const tree = 'repo/part/.cleo/worktrees/p/T9';
+    repositories({ repo: 'clones/\n.cleo/\n', 'repo/part': '.cleo/\n', [tree]: '', keep: '' });
+    const link = ['update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},part`];
+    execFileSync('git', ['-C', repo, ...link]);
+    symlinkSync(join(root, 'keep'), join(repo, 'linked'));
+    for (const place of ['part', 'part/.cleo/worktrees/p/T9', 'linked'])
+      expect(
+        await capture({ file_path: join(repo, place, 'RESUME.md'), content: 'x' }),
+      ).toMatchObject([{ id: expect.any(String) }]);
+    expect(saved).toHaveLength(3);
+  });
+
   it.each([
     '{"sideFiles":{"exclude":"notes"}}',
     '{"sideFiles":{"exclude":[1]}}',
