@@ -1420,7 +1420,7 @@ async function endResolvedSession(
     warnings.push(`Left untouched: ${what.replace(/\.$/, '')}.`);
   if (mailbox.state === 'open')
     warnings.push(
-      `The session ended, but its conversation still holds mailbox ${mailbox.name}: ${mailbox.reason}. When the last mail is done, release it in that conversation with mbx_identity {"action":"release"}.`,
+      `The session ended, but its conversation still holds mailbox ${mailbox.name}: ${mailbox.reason}. When the last mail is done, release it in the conversation named here with mbx_identity {"action":"release"}.`,
     );
   if (committed.captureFailure)
     warnings.push(

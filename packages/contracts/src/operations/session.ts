@@ -752,8 +752,8 @@ export interface SessionEndStaleResult {
  * the end: a release was sent, the mailbox is still held under the same claim and
  * no receipt proves the outcome, so each later end looks the receipt up again.
  * `open` ends the session but leaves its own mailbox held: AgentMBX cannot verify
- * the calling conversation (T16186), or refuses because the lead seat moved since
- * the claim (T16738), so only that conversation can give it up.
+ * the calling conversation (T16186), has no proof of the claim, or refuses the
+ * release (T16738). `reason` names the conversation, and only that one can give it up.
  */
 export interface SessionEndMailbox {
   state: 'released' | 'not-held' | 'unchecked' | 'unresolved' | 'open';
