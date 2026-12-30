@@ -1944,6 +1944,7 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   for (const [txn, i, op] of plan.rewind.flatMap((l) =>
     l.ops.map((o, i) => [l.txn, i, o] as const),
   )) {
+    if (!c.defs(op.t)) continue; // its table no longer syncs (T16703)
     // One held out of its table since comes back under its uid too.
     if (op.o === 'I' && op.bfp && (rowExists(c.api, op.t, op.u) || heldOp(c.db, txn, i))) {
       claims.set(uidClaim(op.t, op.u), op.bfp);
