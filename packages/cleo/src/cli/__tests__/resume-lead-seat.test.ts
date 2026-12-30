@@ -10,8 +10,8 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
 import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
+import type { SessionReady } from '@cleocode/contracts/session-ready.js';
 import { saveState } from '@cleocode/core/sessions/save-state';
-import { readSessionReady } from '@cleocode/core/sessions/session-ready';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
@@ -21,6 +21,7 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { runCommand } from 'citty';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { resumeCommand } from '../commands/resume.js';
+import { sessionCommand } from '../commands/session.js';
 import { runProjectHookCli } from '../project-hook-entry.js';
 import { parseSoleEnvelope } from './helpers/envelope.js';
 
@@ -286,7 +287,10 @@ it('T16612 session ready shows the view resume prints, and what that leaves out'
   await saveState({ project: root, agent: 'the-lead', text: 'x'.repeat(6001) });
   try {
     const view = await resume();
-    const { firstRead } = await readSessionReady(root);
+    output.mockClear();
+    await runCommand(sessionCommand, { rawArgs: ['ready'] });
+    expect(output).toHaveBeenCalledTimes(1);
+    const { firstRead }: SessionReady = output.mock.calls[0]![0];
     expect(firstRead.view).toEqual(view);
     expect(firstRead.gaps[0]).toContain(`reads as ${view.status}`);
     for (const { read } of view.omitted ?? [])

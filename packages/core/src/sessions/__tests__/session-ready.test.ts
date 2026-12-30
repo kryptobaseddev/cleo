@@ -13,6 +13,7 @@ import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as copyStamp from '../../goal/copy-stamp.js';
+import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { createSession } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
@@ -29,9 +30,11 @@ let root: string;
 const sh = (command: string, cwd = root) =>
   execFileSync('sh', ['-c', command], { cwd, encoding: 'utf8', stdio: 'pipe' });
 
-/** A backup file of this age, as `cleo backup add` names it. */
-function backupFrom(at: Date) {
+/** The only backup, of this age. Every write starts one of its own in the background. */
+async function backupFrom(at: Date) {
+  await awaitBackgroundOps();
   const dir = join(root, '.cleo', 'backups', 'sqlite');
+  rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'tasks-20260101-000000.db');
   writeFileSync(file, 'x');
@@ -106,13 +109,14 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  await awaitBackgroundOps();
   await closeAllDatabases();
   rmSync(base, { recursive: true, force: true });
 });
 
 it('names what a fresh session would not find, with the command that stores it, until all is stored', async () => {
   await claim('T1', 'helper');
-  backupFrom(new Date(Date.now() - 25 * 3_600_000));
+  await backupFrom(new Date(Date.now() - 25 * 3_600_000));
   writeFileSync(join(root, 'work.txt'), 'x');
   const before = await ask();
   expect(before).toMatchObject({ state: 'not-ready', seat: 'helper' });
@@ -134,7 +138,7 @@ it('names what a fresh session would not find, with the command that stores it, 
   await updateTask({ taskId: 'T1', notes: 'half done, the parser is next' }, root);
   await new Promise((done) => setTimeout(done, 1100));
   await saveState({ project: root, agent: 'helper', text: 'T1: the parser is next' });
-  backupFrom(new Date());
+  await backupFrom(new Date());
   const after = await ask();
   expect(after.items.filter(({ state }) => state === 'missing' || state === 'check')).toEqual([]);
   expect(after).toMatchObject({ state: 'ready', firstRead: { gaps: [] } });
@@ -145,7 +149,7 @@ it('names what a fresh session would not find, with the command that stores it, 
 
 it('offers a push of its commits, and asks again after a note newer than the saved state', async () => {
   await claim('T1', 'helper');
-  backupFrom(new Date());
+  await backupFrom(new Date());
   await saveState({ project: root, agent: 'helper', text: 'T1 runs' });
   await new Promise((done) => setTimeout(done, 1100));
   await updateTask({ taskId: 'T1', notes: 'changed course' }, root);
@@ -233,7 +237,7 @@ it('changes nothing, and reports a goal the store does not hold instead of stori
 });
 
 it('never counts what it cannot read as stored', async () => {
-  backupFrom(new Date());
+  await backupFrom(new Date());
   await saveState({ project: root, agent: 'helper', text: 'nothing runs' });
   expect((await ask()).state).toBe('ready');
   vi.mocked(copyStamp.goalsNotStored).mockRejectedValueOnce(new Error('unreadable'));
