@@ -188,6 +188,7 @@ describe('captureSideFiles', () => {
 
   it.each([
     ['echo a > plan.md; echo b >> plan.md', 'plan.md', 'a\nb\n'],
+    [String.raw`printf 'a\n' > plan.md; printf '%s\n' b >> plan.md`, 'plan.md', 'a\nb\n'],
     ["cat > ../x.md <<'E'\nnew state\nE\ncp ../x.md RESUME.md", 'RESUME.md', 'new state\n'],
   ])('follows the text through %s', async (command, file, text) => {
     // What lies on the disk is older than the line.
