@@ -4,8 +4,9 @@
  * @task T16589
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import {
   appendFileSync,
   existsSync,
@@ -26,11 +27,12 @@ import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
+import { readProcessEntry, TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { acquireLock } from '../../store/lock.js';
 import { tasksGoalFile } from '../../store/schema/goal.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
 import { checkGoalStopHooks } from '../../system/health.js';
@@ -1525,7 +1527,7 @@ describe('a goal whose harness has no Stop hook (T16655)', () => {
     expect(readFileSync(at, 'utf8')).toBe(body);
   });
 
-  it('names the limits of the runtime right after the driver, and moves the claim of a gone holder', async () => {
+  it('names the limits of the runtime right after the driver, and moves the claim of the killed old holder', async () => {
     const limits = ['Codex has no CLEO Stop hook: this goal stops after each turn.'];
     vi.stubEnv('GOAL_HANDOVER', join(bin, 'handover.json'));
     // Too long to be handed over whole, so the short one is printed.
@@ -1533,25 +1535,39 @@ describe('a goal whose harness has no Stop hook (T16655)', () => {
     writeFileSync(join(bin, 'handover.json'), JSON.stringify(more));
     const accessor = await getTaskAccessor(root);
     await seedTasks(accessor, [{ id: 'T1', title: 'Of the goal', status: 'pending' }]);
-    const at = new Date().toISOString();
     const gone = 'ses_20260929000001_aaaaaa';
     const here = 'ses_20260929000002_bbbbbb';
-    const session = (id: string, status: 'active' | 'ended') =>
-      accessor.upsertSingleSession({
+    // The old holder of the goal, last seen 10 minutes ago in a process that was killed.
+    const now = new Date(Date.now() - 10 * 60_000).toISOString();
+    for (const id of [gone, here])
+      await accessor.upsertSingleSession({
         id,
         name: id,
-        status,
+        status: 'active',
         scope: { type: 'global' },
         taskWork: { taskId: null, setAt: null },
-        startedAt: at,
-        lastActivity: at,
+        startedAt: now,
+        lastActivity: now,
       });
-    await session(gone, 'active');
-    await session(here, 'active');
-    await session(gone, 'ended');
-    // The end of a session clears its claims; one can come back from a backup or a sync.
-    const leaseExpiresAt = new Date(Date.now() + 600_000).toISOString();
-    await accessor.updateTaskFields('T1', { claimedBySession: gone, leaseExpiresAt });
+    const child = spawn('sleep', ['120'], { stdio: 'ignore' });
+    await once(child, 'spawn');
+    const entry = readProcessEntry(child.pid as number);
+    await bindTerminalToSession(gone, root, [
+      {
+        key: `harness:claude:${entry?.pid}@${entry?.startedAt}`,
+        source: 'process',
+        kind: 'harness',
+      },
+      {
+        key: 'env:CLAUDE_CODE_SESSION_ID=native-1',
+        source: 'CLAUDE_CODE_SESSION_ID',
+        kind: 'provider',
+      },
+    ]);
+    await accessor.claimTask('T1', { sessionId: gone, agentId: null, mode: 'acquire', now });
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
     vi.stubEnv('CLEO_SESSION_ID', here);
     const taken = await resumeGoal(root);
     if (!taken.success) throw new Error(taken.error.message);

@@ -1,9 +1,10 @@
 /**
  * The claims on the tasks of a goal that another session continues (T16660).
  *
- * A takeover gives the goal a new holder, while its tasks stay claimed by the old one. A claim
- * whose holder is proven gone moves with the goal, by the same audited take-over as
- * `cleo claim <id> --take-over`. Any other claim stays, and is named with its holder.
+ * A takeover gives the goal a new holder, while its tasks stay claimed by the old one. The claims
+ * of the old goal holder move with the goal when it is proven gone, by the same audited take-over
+ * as `cleo claim <id> --take-over`. Any other claim stays, and is named with its holder: that of a
+ * gone worker too, because whoever takes it counts as an author of the task (decision of the lead).
  *
  * @task T16660
  */
@@ -39,15 +40,17 @@ export interface GoalClaims {
 }
 
 /**
- * Move the claims on the tasks of a goal to the calling session where their holder is gone.
+ * Move the claims of the old goal holder to the calling session when that holder is gone.
  *
  * @param projectRoot - Checkout of the goal.
  * @param taskIds - The tasks the goal names.
+ * @param formerHolder - CLEO session that held the goal before, or `null` when CLEO cannot tell.
  * @returns What moved and what stayed; `undefined` when no other session holds one of them.
  */
 export async function moveGoalClaims(
   projectRoot: string,
   taskIds: readonly string[],
+  formerHolder: string | null,
 ): Promise<GoalClaims | undefined> {
   if (taskIds.length === 0) return undefined;
   const accessor = await getTaskAccessor(projectRoot);
@@ -81,6 +84,13 @@ export async function moveGoalClaims(
             ? `When that session is gone: ${command}`
             : `From ${from}, when that session is gone: ${command}`;
       kept.push({ taskId, holder, why, fix });
+      continue;
+    }
+    if (sessionId !== formerHolder) {
+      const why = formerHolder
+        ? 'its holder is gone, but did not hold the goal'
+        : 'its holder is gone, but CLEO cannot tell whether it held the goal';
+      kept.push({ taskId, holder, why, fix: `Whoever goes on with the task runs: ${command}` });
       continue;
     }
     const taken = await taskClaim(projectRoot, {

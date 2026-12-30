@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProcessEntry, TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
+import { formerGoalHolder } from '../start-authority.js';
 import { moveGoalClaims } from '../task-claims.js';
 
 const OLD = 'ses_20260929000001_aaaaaa';
@@ -98,7 +99,7 @@ afterEach(async () => {
 describe('moveGoalClaims (T16660)', () => {
   it('moves the claims of a killed session with the audit of a take-over, and no other task', async () => {
     await kill(await holder('T001', 'T003'));
-    expect(await moveGoalClaims(env.tempDir, ['T001', 'T002'])).toEqual({
+    expect(await moveGoalClaims(env.tempDir, ['T001', 'T002'], OLD)).toEqual({
       moved: [{ taskId: 'T001', from: OLD }],
       kept: [],
     });
@@ -109,12 +110,12 @@ describe('moveGoalClaims (T16660)', () => {
       proof: { state: 'gone', reason: 'process-gone' },
     });
     // The second run finds nothing left to do.
-    expect(await moveGoalClaims(env.tempDir, ['T001', 'T002'])).toBeUndefined();
+    expect(await moveGoalClaims(env.tempDir, ['T001', 'T002'], OLD)).toBeUndefined();
   });
 
   it('leaves the claim with a holder that works, and names it', async () => {
     await holder('T001');
-    const claims = await moveGoalClaims(env.tempDir, ['T001']);
+    const claims = await moveGoalClaims(env.tempDir, ['T001'], OLD);
     expect(claims).toMatchObject({
       moved: [],
       kept: [
@@ -132,10 +133,43 @@ describe('moveGoalClaims (T16660)', () => {
     expect(await takeOvers()).toEqual([]);
   });
 
+  it.each([
+    [NEW, 'its holder is gone, but did not hold the goal'],
+    [null, 'its holder is gone, but CLEO cannot tell whether it held the goal'],
+  ])('leaves the claim of a killed worker, and names the command (old goal holder %s)', async (former, why) => {
+    await kill(await holder('T001'));
+    expect(await moveGoalClaims(env.tempDir, ['T001'], former)).toEqual({
+      moved: [],
+      kept: [
+        {
+          taskId: 'T001',
+          holder: { sessionId: OLD, agentId: 'agent-old' },
+          why,
+          fix: 'Whoever goes on with the task runs: cleo claim T001 --take-over',
+        },
+      ],
+    });
+    expect(await holderOf('T001')).toBe(OLD);
+    expect(await takeOvers()).toEqual([]);
+  });
+
+  it('knows the old goal holder by its harness session, not an agent that shared it', async () => {
+    const key = 'env:CODEX_THREAD_ID=native-1';
+    const source = 'CODEX_THREAD_ID';
+    await bindTerminalToSession(NEW, env.tempDir, [
+      { key: `${key}|agent:worker`, source, kind: 'agent' },
+    ]);
+    expect(await formerGoalHolder(env.tempDir, 'codex', 'native-1')).toBeNull();
+    await bindTerminalToSession(OLD, env.tempDir, [{ key, source, kind: 'provider' }]);
+    expect(await formerGoalHolder(env.tempDir, 'codex', 'native-1')).toBe(OLD);
+    expect(await formerGoalHolder(env.tempDir, 'claude', 'native-1')).toBeNull();
+    expect(await formerGoalHolder(env.tempDir, 'codex', 'native-2')).toBeNull();
+  });
+
   it('says what a caller without a session has to do', async () => {
     await kill(await holder('T001'));
     vi.stubEnv('CLEO_SESSION_ID', undefined);
-    expect(await moveGoalClaims(env.tempDir, ['T001'])).toMatchObject({
+    expect(await moveGoalClaims(env.tempDir, ['T001'], OLD)).toMatchObject({
       moved: [],
       kept: [
         {

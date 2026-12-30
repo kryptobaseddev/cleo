@@ -89,7 +89,7 @@ export interface GoalResumeResult {
   readonly driver: GoalHarnessHook;
   /** What the runtime says will not work here, when anything. */
   readonly limits?: readonly string[];
-  /** Claims on the goal's tasks that were not this session's: moved with the goal, or kept. */
+  /** Claims on the goal's tasks that were not this session's: the old holder's moved, others kept. */
   readonly claims?: GoalClaims;
   /** The goal's folder. */
   readonly dir: string;
@@ -302,7 +302,7 @@ export function chooseGoal(
   );
 }
 
-/** Move the claims on the goal's tasks with it. The goal has moved already, so a failure is only named. */
+/** Move the claims of the old holder with the goal. It has moved already, so a failure is only named. */
 async function claimsOf(
   root: string,
   goal: OpenGoal,
@@ -313,7 +313,12 @@ async function claimsOf(
     const tasks = read?.contract.cleo?.tasks.map(({ id }) => id) ?? [];
     if (tasks.length === 0) return undefined;
     const { moveGoalClaims } = await import('./task-claims.js');
-    return await moveGoalClaims(root, tasks);
+    const { formerGoalHolder } = await import('./start-authority.js');
+    // As the goal was read before the takeover.
+    const { harness, harnessSessionId } = goal.run;
+    const former =
+      harness && harnessSessionId ? await formerGoalHolder(root, harness, harnessSessionId) : null;
+    return await moveGoalClaims(root, tasks, former);
   } catch (error) {
     return {
       moved: [],
