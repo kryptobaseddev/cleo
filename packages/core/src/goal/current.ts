@@ -565,6 +565,41 @@ const OTHERS_BYTES = 256;
 /** Bytes of a title in {@link goalLine}. */
 const TITLE_BYTES = 60;
 
+/** Facts that must reach the reader, and found no room among the facts of the goal. */
+interface Unsaid {
+  /** The edit of its plan (T16617). */
+  readonly plan?: ShownGoal['planChange'];
+  /** The goals it came from and those it became (T16685). */
+  readonly from?: readonly string[];
+  readonly became?: readonly string[];
+}
+
+/**
+ * {@link Unsaid} as parts of the goal line, within `room` bytes. A step is shortened; the names of
+ * goals are all there, or their number with the command that lists them.
+ */
+function sayUnsaid(slug: string, { plan, from, became }: Unsaid, room: number): string[] {
+  const moves = (name: (goals: readonly string[]) => string): string =>
+    [from && `from ${name(from)}`, became && `became ${name(became)}`].filter(Boolean).join(', ');
+  const all = moves((goals) => goals.join(' + '));
+  const some = all && `${moves(({ length }) => `${length} goals`)}: cleo trace ${slug}`;
+  const fit = (text: string, limit: number): boolean => Buffer.byteLength(text) <= limit;
+  const said: string[] = [];
+  let left = room;
+  if (plan) {
+    const version = `new plan version ${plan.to}`;
+    const step = left - Buffer.byteLength(`${version}, next step: …${some && ` | ${some}`}`);
+    const text =
+      plan.next && step > 0 ? `${version}, next step: ${shorten(plan.next, step)}` : version;
+    if (fit(text, left)) {
+      said.push(text);
+      left -= Buffer.byteLength(text) + 3;
+    }
+  }
+  const moved = [all, some].find((text) => text && fit(text, left));
+  return moved ? [...said, moved] : said;
+}
+
 /**
  * The goal in one line, which resume and briefing never leave out. Only its title is
  * shortened: an id, a count or a command that is cut would be wrong.
@@ -576,6 +611,7 @@ function goalLine(
   others: readonly OpenGoal[],
   ends: string | undefined,
   changes?: string,
+  unsaid: Unsaid = {},
 ): string {
   const { slug, run } = goal;
   const title = shorten(goal.title ?? '', TITLE_BYTES);
@@ -585,6 +621,8 @@ function goalLine(
     `OWNER GOAL ${[...facts, more, ends].filter(Boolean).join(' | ')}`;
   if (changes && Buffer.byteLength(line()) > RESUME_GOAL_LINE_BYTES)
     facts[facts.length - 1] = 'Check task criteria with cleo goal status --summary';
+  const least = line(nameOthers(goal, others, 0));
+  facts.push(...sayUnsaid(slug, unsaid, RESUME_GOAL_LINE_BYTES - Buffer.byteLength(least) - 3));
   const spare = RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line()) - 3;
   return line(nameOthers(goal, others, Math.min(OTHERS_BYTES, spare)));
 }
@@ -964,17 +1002,6 @@ export async function currentGoal(
           run,
         )
       : undefined;
-  const line = goalLine(
-    goal,
-    why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
-    (why && !goal.run.ended && continueWith(goal, root, matches)) || read,
-    open.length > 0 ? rest : [],
-    [planChange && `PLAN CHANGED: ${planChange.read}`, unread && 'PLAN NOT CHECKED', ends]
-      .filter(Boolean)
-      .join(' | '),
-    changes,
-  );
-
   let shown: ShownGoal = {
     status,
     goal: slug,
@@ -987,25 +1014,45 @@ export async function currentGoal(
   };
   const fits = (candidate: ShownGoal): boolean =>
     Buffer.byteLength(JSON.stringify(candidate)) <= RESUME_GOAL_BYTES;
-  if (!fits(shown)) return { status, line, read };
+  const roomy = fits(shown);
+  const { from, became } = run;
+  // `cleo plan <slug>` in the line opens it, so the version it replaced is not named here.
+  const plan = planChange
+    ? { plan: planChange.plan, to: planChange.to, next: planChange.next }
+    : undefined;
   // In order of need. A prefix of the criteria would hide unproven work: all of them or none.
   const parts: (Partial<ShownGoal> | false | null | undefined)[] = [
-    planChange && { planChange },
     next && { next },
+    plan && { planChange: plan },
     stalledSince !== null && { stalledSince },
     next && !!first?.statement && { next: { ...next, statement: first.statement } },
     !ended && !planChange && run.next !== null && { step: run.next },
-    run.from && { from: run.from },
-    run.became && { became: run.became },
+    from && { from },
+    became && { became },
     // The line cuts a long text; the list has it whole, also where it finds no room here.
     goal.inHarness && run.usage && { usage: run.usage },
     goal.inHarness && goal.title !== null && { text: goal.title },
     { byCriterion: Object.fromEntries(run.criteria.map((row) => [row.id, row.status])) },
     { selection: ended ? 'latest-finished' : why || byHand ? 'latest-open' : 'latest-live' },
   ];
-  for (const part of parts) {
+  for (const part of roomy ? parts : []) {
     const candidate = part ? { ...shown, ...part } : shown;
     if (fits(candidate)) shown = candidate;
   }
-  return { ...shown, line };
+  const line = goalLine(
+    goal,
+    why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
+    (why && !goal.run.ended && continueWith(goal, root, matches)) || read,
+    open.length > 0 ? rest : [],
+    [planChange && `PLAN CHANGED: ${planChange.read}`, unread && 'PLAN NOT CHECKED', ends]
+      .filter(Boolean)
+      .join(' | '),
+    changes,
+    {
+      ...(!shown.planChange && plan && { plan }),
+      ...(!shown.from && from && { from }),
+      ...(!shown.became && became && { became }),
+    },
+  );
+  return roomy ? { ...shown, line } : { status, line, read };
 }

@@ -6,6 +6,7 @@
 
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { RESUME_GOAL_BYTES, RESUME_GOAL_LINE_BYTES } from '@cleocode/contracts/goal-runtime.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordNewDocIdentity, updateDocBySlug } from '../../docs/docs-update.js';
 import { currentGoal } from '../../goal/current.js';
@@ -113,6 +114,66 @@ describe('the plan of a running goal (T16617)', () => {
       data: { planChange: change },
     });
     expect(readFileSync(join(goal, 'run.json'), 'utf8')).toBe(run);
+  });
+
+  it('names version, next step and origin with texts of real length, within both limits (T16617, T16685)', async () => {
+    /** A sentence of exactly `length` characters. */
+    const long = (start: string, length = 200): string =>
+      start
+        .padEnd(length, ' and keep every reader informed')
+        .slice(0, length - 1)
+        .trimEnd()
+        .padEnd(length, '.');
+    const steps = (...all: string[]): string =>
+      `# Recover the marker\n\n## Steps\n${all.map((text, i) => `${i + 1}. ${text}\n`).join('')}`;
+    const added = long('Write marker three to the second shelf');
+    await addPlan(steps(long('Write marker one'), long('Write marker two')));
+    await new Promise((done) => setTimeout(done, 5));
+    startRun(Date.now());
+    const criterion = (id: string): string =>
+      `  - {id: ${id}, statement: "${long(`${id} is proven`)}", check: {kind: verifier, ask: q}}\n`;
+    writeFileSync(
+      join(goal, 'goal.yaml'),
+      `schema: goal/v1\nid: t001\ntitle: Markers\ncleo: {tasks: [{id: T001}]}\ncriteria:\n${criterion('C1')}${criterion('C2')}`,
+    );
+    const origins = ['recover-the-markers-of-the-shop', 'recover-the-markers-of-the-desk'];
+    const run = JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8'));
+    run.title = long('Recover every marker', 120);
+    run.criteria = {
+      C1: { status: 'pass', from: { goal: origins[0], run: 'r0', criterion: 'C1' } },
+      C2: { status: 'fail', from: { goal: origins[1], run: 'r0', criterion: 'C1' } },
+    };
+    run.progress.next = long('Write marker two');
+    writeFileSync(join(goal, 'run.json'), JSON.stringify(run));
+    await new Promise((done) => setTimeout(done, 5));
+    const saved = await editPlan(steps(long('Write marker one'), added));
+    const version = saved.ok ? saved.result.headVersionUid : undefined;
+    expect(version).toHaveLength(36);
+
+    const shown = await currentGoal(realpathSync(env.tempDir), {});
+    if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
+    const { line, ...facts } = shown;
+    const said = JSON.stringify(shown);
+    for (const text of [version, added, ...origins, 'PLAN CHANGED: cleo plan marker-plan'])
+      expect(said).toContain(text);
+    expect(facts).toMatchObject({ next: { id: 'C2' }, proven: 1, total: 2 });
+    expect(facts).not.toHaveProperty('step');
+    expect(Buffer.byteLength(JSON.stringify(facts))).toBeLessThanOrEqual(RESUME_GOAL_BYTES);
+    expect(Buffer.byteLength(line)).toBeLessThanOrEqual(RESUME_GOAL_LINE_BYTES);
+
+    // More origins than the line can name: their number, and the command that lists them.
+    run.criteria = Object.fromEntries(
+      Array.from({ length: 12 }, (_, i) => [
+        `C${i + 1}`,
+        { status: 'fail', from: { goal: `${origins[0]}-${i}`, run: 'r0', criterion: 'C1' } },
+      ]),
+    );
+    writeFileSync(join(goal, 'run.json'), JSON.stringify(run));
+    const many = await currentGoal(realpathSync(env.tempDir), {});
+    const all = many && 'line' in many ? (many.line ?? '') : '';
+    expect(all).toContain('from 12 goals: cleo trace t001');
+    expect(all).toContain(version);
+    expect(Buffer.byteLength(all)).toBeLessThanOrEqual(RESUME_GOAL_LINE_BYTES);
   });
 
   it('shows the edit of a second session to the session that runs the goal', async () => {
