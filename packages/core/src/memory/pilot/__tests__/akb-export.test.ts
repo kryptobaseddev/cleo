@@ -1414,6 +1414,15 @@ describe.each(SCOPES)('the earlier file of the %s store', (scope) => {
     during.waits = true;
     await refused({}, /did not publish every entry/);
     during.waits = false;
+    // The engine itself refuses this one, and throws.
+    during.write = (record) => [{ ...record, entry: { ...record.entry, kind: 'no_such_kind' } }];
+    for (let times = 0; times < 2; times++) await refused({}, /unknown kind no_such_kind/);
+    during.write = (record) => [record];
+
+    // A place where the pilot keeps no store, with a file there.
+    const outside = join(root, `outside-${scope}.akb`);
+    copyFileSync(file, outside);
+    await refused({ file: outside }, /outside/);
 
     const pattern = idOf(scope, 'brain_patterns:crlf');
     const lost = sourceOf(store, scope).plan.entries.find(({ row, id, kind }) => {
@@ -1432,10 +1441,10 @@ describe.each(SCOPES)('the earlier file of the %s store', (scope) => {
     const known: MemoryExportRefusalCounts = {
       'not allowed here': 4,
       'device label not opaque': 2,
-      'earlier file not opened': 1,
+      'earlier file not opened': 2,
       'earlier file from elsewhere': 3,
       'nothing to carry': 1,
-      'entry not published': 1,
+      'entry not published': 3,
       'proof failed': 2,
       'export failed': 1,
     };

@@ -442,11 +442,20 @@ async function writeStore(
     origin: MemoryExportOrigin;
     damaged: readonly MemoryRowFinding[];
   },
+  at: ExportStep,
 ): Promise<ReturnType<typeof read> & { index: AkbSearchIndex | null }> {
   const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
   try {
     const source = read();
-    await writeMemoryEntries(engine, store, source.origin, source.plan.entries);
+    try {
+      await writeMemoryEntries(engine, store, source.origin, source.plan.entries);
+    } catch (error) {
+      // AKB throws for an entry it refuses. A busy file says nothing about an entry.
+      if (error instanceof engine.AkbError && error.code !== 'BUSY') {
+        at.otherwise = 'entry not published';
+      }
+      throw error;
+    }
     const index = await store.searchIndex(memoryReader(scope, 'personal'));
     return { ...source, index };
   } finally {
@@ -548,6 +557,7 @@ async function runExport(
         const origin = memoryOrigin(scope, device, report, earlier.origin?.source, store);
         return { report, plan, origin, damaged: damagedDocuments(plan, dirname(storePath)) };
       },
+      at,
     );
 
     const reader = await engine.openStore(partial);

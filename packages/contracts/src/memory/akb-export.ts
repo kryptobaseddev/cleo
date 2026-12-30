@@ -148,12 +148,15 @@ export type MemoryFileState = 'current' | 'direct predecessor' | 'not current';
  */
 export type MemoryExportRefusalReason =
   /**
-   * The pilot is off, its engine did not load, the store may be a real one, or no new file
-   * can be made at that place.
+   * The pilot is off, its engine did not load, the store may be a real one, or the name is
+   * free and no new file can be made at that place.
    */
   | 'not allowed here'
   | 'device label not opaque'
-  /** Something is at the name, and the engine did not open it as an AKB store. */
+  /**
+   * Something is at the name, and the engine did not open it: it is no AKB store, is in use,
+   * or lies where the pilot opens none, which is not looked at first when a file is there.
+   */
   | 'earlier file not opened'
   /** The file at the name does not name one origin, or that of another store or device. */
   | 'earlier file from elsewhere'
