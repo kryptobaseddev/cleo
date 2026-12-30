@@ -1047,6 +1047,9 @@ function asSentence(entry: unknown): string {
 /** Read under another name (`wall`), or as text where the contract holds a mapping. */
 const READ_OTHERWISE = /^(?:budget\.wall|intent|cleo\.tasks\[\d+\])$/;
 
+/** Lists of mappings: an entry that is plain text is not read. */
+const MAPPINGS_ONLY = /^(?:assumptions|plan)\[\d+\]$/;
+
 const isNested = (v: unknown): v is object => typeof v === 'object' && v !== null;
 
 /**
@@ -1057,6 +1060,7 @@ function unreadKeys(value: unknown, kept: unknown, path = ''): string[] {
   if (value === null || value === false || value === '') return [];
   if (!isNested(value)) {
     if (READ_OTHERWISE.test(path)) return [];
+    if (MAPPINGS_ONLY.test(path)) return [path];
     // One text may stand for a list of one. An entry of a list that is text is always read.
     const lost = isNested(kept)
       ? !Array.isArray(kept) || kept.length === 0
@@ -1065,6 +1069,13 @@ function unreadKeys(value: unknown, kept: unknown, path = ''): string[] {
   }
   if (Object.keys(value).length === 0) return [];
   if (!isNested(kept) || Array.isArray(value) !== Array.isArray(kept)) return [path];
+  // A plain text is not in these lists, so what follows it stands earlier there.
+  if (Array.isArray(value) && Array.isArray(kept) && (path === 'assumptions' || path === 'plan')) {
+    let next = 0;
+    return value.flatMap((item, i) =>
+      unreadKeys(item, isRecord(item) ? kept[next++] : undefined, `${path}[${i}]`),
+    );
+  }
   const held = new Map<string, unknown>(Object.entries(kept));
   return Object.entries(value).flatMap(([key, item]) => {
     const at = Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key;

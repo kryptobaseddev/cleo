@@ -31,6 +31,9 @@ import { type GoalTakeover, takeoverGoal } from './runtime.js';
 /** Most bytes of a hand-over, the owner's text apart: that one is always whole. */
 export const GOAL_HANDOVER_BYTES = 8192;
 
+/** Most bytes of the unknown keys named in a hand-over. */
+const UNREAD_BYTES = 1024;
+
 type Handover = Extract<GoalTakeover, { ok: true }>;
 
 /** What binds a session from its first step, each rule whole or absent. In order of need. */
@@ -66,13 +69,15 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
   readonly omitted: {
     /** Open criteria that are not listed. */
     readonly openCriteria: number;
+    /** Open criteria that stand before every listed one and found no room: the work starts there. */
+    readonly before?: readonly string[];
     /** Every other part that is missing. */
     readonly parts: readonly string[];
     /** Prints everything, for the session that holds the goal; it takes over like `cleo goal resume`. */
     readonly read: string;
-    /** Keys of the goal.yaml that CLEO does not know. Their text is in that file. */
+    /** Keys of the goal.yaml that CLEO does not know, the first ones. Their text is in that file. */
     readonly unread?: readonly string[];
-    /** Set when a rule or the outcome is missing. */
+    /** Set when something is missing that the first step needs. */
     readonly first?: string;
   };
 };
@@ -147,7 +152,8 @@ async function fitHandover(
   const fits = (value: Handover | ShortHandover): boolean =>
     Buffer.byteLength(JSON.stringify({ ...value, ownerText: undefined })) <= GOAL_HANDOVER_BYTES;
   if (fits(full)) return full;
-  const { criteria = [], brief = '', outcome, progress, blocker, claim, ...facts } = full;
+  const { criteria = [], brief = '', ok, slug, runId, ownerText, next, ...rest } = full;
+  const { outcome, progress, blocker, claim, ...facts } = rest;
   const contract = await contractIn(root, full.slug, folder, readRun(folder));
   const { autonomyLines } = await import('./contract/render.js');
   const rules: Partial<HandoverRules> = contract
@@ -157,36 +163,60 @@ async function fitHandover(
   const protocol = at < 0 ? undefined : brief.slice(at);
   // In order of need.
   const parts = Object.entries({
+    next,
+    ...facts,
     outcome,
     ...rules,
     protocol,
     progress,
     blocker,
     claim,
-  }).filter(([, part]) => part && !(Array.isArray(part) && part.length === 0));
+  }).filter(
+    ([, part]) => part !== undefined && part !== '' && !(Array.isArray(part) && part.length === 0),
+  );
   // What binds from the first step. Without a readable contract nobody knows its rules.
-  const binding = new Set(['outcome', 'rules', ...Object.keys(rules)]);
+  const binding = new Set(['next', 'limits', 'outcome', 'rules', ...Object.keys(rules)]);
   const counts: Record<string, number> = {};
   for (const { status } of criteria) counts[status] = (counts[status] ?? 0) + 1;
   const open = criteria.filter(({ status }) => status !== 'pass');
-  const omit = (openCriteria: number, missing: readonly string[]): ShortHandover['omitted'] => ({
+  const keys = contract?.unread ?? [];
+  const named = keys.filter(
+    (_key, i) => Buffer.byteLength(keys.slice(0, i + 1).join()) <= UNREAD_BYTES,
+  );
+  const unread =
+    named.length < keys.length ? [...named, `and ${keys.length - named.length} more`] : named;
+  const omit = (
+    openCriteria: number,
+    missing: readonly string[],
+    before: readonly string[] = [],
+  ): ShortHandover['omitted'] => ({
     openCriteria,
+    ...(before.length > 0 && { before }),
     parts: missing,
     read,
-    ...(contract?.unread && { unread: contract.unread }),
-    ...(missing.some((name) => binding.has(name)) && {
+    ...(unread.length > 0 && { unread }),
+    ...((before.length > 0 || missing.some((name) => binding.has(name))) && {
       first:
-        'Run the command in read before your first step: a part that binds you is missing here.',
+        'Run the command in read before your first step: it needs a part that is missing here.',
     }),
   });
   // Until a part is in, its name stays in the list of what is missing.
   let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan', 'checks'];
   let short: ShortHandover = {
-    ...facts,
+    ok,
+    slug,
+    runId,
+    ...(ownerText !== undefined && { ownerText }),
+    next: `Read the next step first: ${read}`,
     counts,
     rules: {},
     criteria: [],
-    omitted: omit(open.length, missing),
+    // Until a criterion is listed, the first open one is missing.
+    omitted: omit(
+      open.length,
+      missing,
+      open.slice(0, 1).map(({ id }) => id),
+    ),
   };
   for (const [name, part] of parts) {
     const left = missing.filter((other) => other !== name);
@@ -194,11 +224,12 @@ async function fitHandover(
     const candidate: ShortHandover = {
       ...short,
       ...(name in rules ? { rules: { ...short.rules, ...added } } : added),
-      omitted: omit(open.length, left),
+      omitted: omit(open.length, left, short.omitted.before),
     };
     if (fits(candidate)) [short, missing] = [candidate, left];
   }
   const shown: HandoverCriterion[] = [];
+  const before: string[] = [];
   for (const row of open) {
     // A long detail makes way before its criterion does.
     const { detail, ...bare } = row;
@@ -208,13 +239,14 @@ async function fitHandover(
       const candidate = {
         ...short,
         criteria: [...shown, shownRow],
-        omitted: omit(open.length - shown.length - 1, left),
+        omitted: omit(open.length - shown.length - 1, left, before),
       };
       if (!fits(candidate)) continue;
       shown.push(shownRow);
       [short, missing] = [candidate, left];
       break;
     }
+    if (shown.length === 0) before.push(row.id);
   }
   return short;
 }
