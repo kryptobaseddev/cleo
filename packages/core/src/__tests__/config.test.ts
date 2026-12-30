@@ -360,6 +360,12 @@ describe('readMemoryBackendSetting (T16115)', () => {
     await expect(setConfigValue('sideFiles.mode', 'false', projectDir)).rejects.toThrow(
       'sideFiles.mode must be one of enforce, observe, off',
     );
+    for (const exclude of ['notes', [1], ['']])
+      await expect(setConfigValue('sideFiles.exclude', exclude, projectDir)).rejects.toThrow(
+        'must be a list of folders',
+      );
+    await setConfigValue('sideFiles.exclude', '["notes"]', projectDir);
+    expect(await getRawConfigValue('sideFiles.exclude', projectDir)).toEqual(['notes']);
     await setConfigValue('sideFiles.mode', 'off', projectDir);
     await setConfigValue('sideFiles', { mode: 'observe' }, projectDir);
     const audit = await readFile(join(projectDir, '.cleo', 'audit', 'side-files.jsonl'), 'utf8');
@@ -369,6 +375,7 @@ describe('readMemoryBackendSetting (T16115)', () => {
         .split('\n')
         .map((line) => JSON.parse(line)),
     ).toMatchObject([
+      { scope: 'project', key: 'sideFiles.exclude', from: null, to: ['notes'] },
       { who: expect.any(String), scope: 'project', from: null, to: 'off' },
       { scope: 'project', from: 'off', to: 'observe' },
     ]);
