@@ -560,20 +560,30 @@ function goalLine(
   command: string,
   others: readonly OpenGoal[],
   ends: string | undefined,
+  changes?: string,
 ): string {
   const { slug, run } = goal;
   const title = shorten(goal.title ?? '', TITLE_BYTES);
   const proven = run.criteria.filter(({ status }) => status === 'pass').length;
-  const facts = [title || slug, slug, `${proven}/${run.criteria.length}`, holder, command];
+  const facts = [title || slug, slug, `${proven}/${run.criteria.length}`, holder, command, changes];
   const line = (more?: string): string =>
     `OWNER GOAL ${[...facts, more, ends].filter(Boolean).join(' | ')}`;
+  if (changes && Buffer.byteLength(line()) > RESUME_GOAL_LINE_BYTES)
+    facts[facts.length - 1] = 'Check task criteria with cleo goal status --summary';
   const spare = RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line()) - 3;
   return line(nameOthers(goal, others, Math.min(OTHERS_BYTES, spare)));
 }
 
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
 async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
-  if (goal.files || goal.run.criteria.every(({ statement }) => statement)) return goal.run;
+  if (
+    goal.files ||
+    goal.inHarness ||
+    (goal.storedRevision === goal.run.engineRevision &&
+      goal.run.criteria.every((c) => c.statement) &&
+      goal.run.criteria.some((c) => c.proves?.length))
+  )
+    return goal.run;
   const folder = join(goal.root, goal.dir);
   const run = readRun(folder);
   const read = await contractIn(goal.root, goal.slug, folder, run);
@@ -834,12 +844,22 @@ export async function currentGoal(
       : null;
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
   const matches = why && goal.inHarness && !ended ? (await linksByGoal(open)).get(goal) : undefined;
+  const changes =
+    !ended && run.criteria.some((c) => c.proves?.length)
+      ? await (await import('./criterion-changes.js')).criterionChanges(
+          root,
+          slug,
+          run.criteria,
+          run,
+        )
+      : undefined;
   const line = goalLine(
     goal,
     why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
     (why && !goal.run.ended && continueWith(goal, root, matches)) || read,
     open.length > 0 ? rest : [],
     ends,
+    changes,
   );
 
   let shown: ShownGoal = {

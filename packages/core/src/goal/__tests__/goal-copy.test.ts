@@ -1455,6 +1455,26 @@ describe('cleo goal resume (T16589)', () => {
     expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
   });
 
+  it('T16670 warns on briefing, lost files and transfer without revising the contract or proofs', async () => {
+    const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
+    const yaml = YAML.replace('T3#AC1', ref);
+    put('goal.yaml', yaml);
+    const before = folder();
+    const warning = `1 missing (${ref})`;
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(folder()).toEqual(before);
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    closeDb();
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: { criterionChanges: expect.stringContaining(warning) },
+    });
+    expect(readFileSync(join(goal, 'goal.yaml'), 'utf8')).toBe(yaml);
+    expect(JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).criteria).toEqual(RUN.criteria);
+  });
+
   it('brings a deleted folder back, binds it to the new session and stores that', async () => {
     await copyGoals(root);
     rmSync(goal, { recursive: true });

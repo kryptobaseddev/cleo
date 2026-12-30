@@ -86,6 +86,8 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
 
 /** What {@link resumeGoal} did. */
 export interface GoalResumeResult {
+  /** Differences between the locked task links and the board at takeover. */
+  readonly criterionChanges?: string;
   /** First: whether the program that continues the goal is in place in this harness (T16655). */
   readonly driver: GoalHarnessHook;
   /** What the runtime says will not work here, when anything. */
@@ -315,23 +317,36 @@ async function claimsOf(
   root: string,
   goal: OpenGoal,
   run: ReturnType<typeof readRun>,
-): Promise<GoalClaims | undefined> {
+): Promise<Pick<GoalResumeResult, 'claims' | 'criterionChanges'>> {
+  let changes: string | undefined;
   try {
     const read = await contractIn(root, goal.slug, join(root, goal.dir), run);
+    const { criterionChanges } = await import('./criterion-changes.js');
+    changes = read
+      ? await criterionChanges(root, goal.slug, read.contract.criteria, {
+          startedAt: run?.createdAt ?? goal.run.startedAt,
+        })
+      : undefined;
     const tasks = read?.contract.cleo?.tasks.map(({ id }) => id) ?? [];
-    if (tasks.length === 0) return undefined;
+    if (tasks.length === 0) return changes ? { criterionChanges: changes } : {};
     const { moveGoalClaims } = await import('./task-claims.js');
     const { formerGoalHolder } = await import('./start-authority.js');
     // As the goal was read before the takeover.
     const { harness, harnessSessionId } = goal.run;
     const former =
       harness && harnessSessionId ? await formerGoalHolder(root, harness, harnessSessionId) : null;
-    return await moveGoalClaims(root, tasks, former);
+    return {
+      claims: await moveGoalClaims(root, tasks, former),
+      ...(changes && { criterionChanges: changes }),
+    };
   } catch (error) {
     return {
-      moved: [],
-      kept: [],
-      unread: `${error instanceof Error ? error.message : String(error)}. Look at each task with cleo claim show <id>`,
+      claims: {
+        moved: [],
+        kept: [],
+        unread: `${error instanceof Error ? error.message : String(error)}. Look at each task with cleo claim show <id>`,
+      },
+      ...(changes && { criterionChanges: changes }),
     };
   }
 }
@@ -472,13 +487,13 @@ export async function resumeGoal(
       ...(driver.file !== null && { hookFile: driver.file }),
     });
   }
-  const claims = await claimsOf(root, goal, run);
+  const taskState = await claimsOf(root, goal, run);
   const { limits = [] } = taken.data;
   const gap = await copyGoalsNow(root);
   return engineSuccess({
     driver,
     ...(limits.length > 0 && { limits }),
-    ...(claims && { claims }),
+    ...taskState,
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],
