@@ -419,19 +419,18 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
             `  - {id: C${i + 1}, statement: File ${i} exists, check: {kind: file, path: file-${i}.txt}}`,
         ),
         'invariants:',
-        '  - {id: I1, statement: Keep one, check: {kind: absent, path: one.tmp}}',
-        '  - {id: I2, statement: Keep two, check: {kind: absent, path: two.tmp}}',
+        '  - {id: I1, statement: Keep one, check: {kind: file, path: .cleo/project.json}}',
+        '  - {id: I2, statement: Keep two, check: {kind: file, path: .cleo/project-id}}',
         'verification: {mode: host}',
         '',
       ].join('\n'),
     );
-    const started = run(main, HOLDER, 'cleo-goal', [
-      'start',
-      'ship-a',
-      '--session',
-      HOLDER,
-      '--json',
-    ]);
+    const started = run(
+      main,
+      { CLAUDE_CODE_SESSION_ID: HOLDER, CLEO_HOOK_PROVIDER: 'claude-code' },
+      'cleo-goal',
+      ['start', 'ship-a', '--session', HOLDER, '--json'],
+    );
     expect(started.stdout, started.stderr).toContain('"ok":true');
     const before = runOf(main);
     const old = setInCodex(`  ${text}\n`);
