@@ -627,6 +627,39 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
 });
 
 describe.runIf(RUNS_HERE)('a goal that CLEO Goal splits and combines (T16685)', () => {
+  it('is repaired by the command that cleo goal resume prints, once the owner agrees (T16662)', () => {
+    mkdirSync(goalIn(main), { recursive: true });
+    const file = join(goalIn(main), 'goal.yaml');
+    const contract = [
+      'schema: goal/v1',
+      'id: ship-a',
+      'title: Ship A',
+      'intent: {verbatim: Ship A}',
+      'outcome: one.txt exists',
+      'non_goals: [anything else]',
+      'criteria:',
+      '  - {id: C1, statement: one.txt exists, check: {kind: file, path: one.txt}}',
+      'protect:',
+      '  - .cleo/**',
+      'verification: {mode: host}',
+      '',
+    ].join('\n');
+    writeFileSync(file, contract);
+    const args = ['start', 'ship-a', '--session', HOLDER, '--json'];
+    expect(run(main, HOLDER, 'cleo-goal', args).stdout).toContain('"ok":true');
+    const { data } = cleo(main, NEXT, 'goal', 'resume', 'ship-a', '--from', HOLDER);
+    const [, command = ''] =
+      / run: (grep .*) \(CLEO Goal 0\.16 or later\)/.exec(data.limits?.join(' ')) ?? [];
+    const answer = JSON.parse(run(main, NEXT, 'sh', ['-c', command]).stdout);
+    expect(answer).toMatchObject({
+      ok: false,
+      code: 'E_AMEND_OWNER',
+      changes: [expect.stringMatching(/^protect: /)],
+      request: { question: expect.stringContaining('CLEO wrote this protection') },
+    });
+    expect(readFileSync(file, 'utf8')).toBe(contract);
+  }, 120_000);
+
   it('names where each one came from and what it became, from the published runtime', () => {
     mkdirSync(goalIn(main), { recursive: true });
     writeFileSync(
