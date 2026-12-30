@@ -163,7 +163,7 @@ export async function storeHarnessGoals(root: string): Promise<string[]> {
   }
   const codex = await codexReader();
   const inCodex = codex?.unreadCodexGoals(root, storeMark(root));
-  if (codex && inCodex && inCodex.rows.length + inCodex.cleared.length > 0) {
+  if (codex && inCodex && codex.hasNews(inCodex)) {
     const { storePasted } = await import('./pasted.js');
     db.transaction(
       // @sync-invariant none:local-only a goal's rows stay on this device

@@ -262,6 +262,8 @@ export interface UnreadCodexGoals {
   readonly rows: readonly CodexGoalRow[];
   /** Threads of the project that had a goal and have none now. */
   readonly cleared: readonly string[];
+  /** Goals the store holds may lack words Codex keeps in files: an older CLEO stored them (T16689). */
+  readonly wordsDue: boolean;
   /** One line for the owner when files of Codex could not be read, else `null`. */
   readonly problem: string | null;
   /** Record what was read as stored. Call it only after the commit. */
@@ -286,6 +288,7 @@ export function unreadCodexGoals(
   const cleared: { readonly id: string; readonly home: string }[] = [];
   const homes: string[] = [];
   const saves: (() => void)[] = [];
+  let wordsDue = false;
   const problems: string[] = [];
   const attempt = <T>(read: () => T): T | null => {
     try {
@@ -300,6 +303,7 @@ export function unreadCodexGoals(
     const found = attempt(() => unreadIn(root, home, store));
     if (!found) continue;
     if (found.problem) problems.push(found.problem);
+    wordsDue ||= found.wordsDue;
     for (const row of found.rows)
       if (row.updatedAt >= (rows.get(row.threadId)?.updatedAt ?? 0)) rows.set(row.threadId, row);
     cleared.push(...found.cleared.map((id) => ({ id, home })));
@@ -312,12 +316,22 @@ export function unreadCodexGoals(
       .filter(({ id }) => !rows.has(id))
       .filter(({ id, home }) => !homes.some((o) => o !== home && loadSeen(root)[o]?.goals[id]))
       .map(({ id }) => id),
+    wordsDue,
     problem: problems.length > 0 ? `Codex goals could not be read: ${problems.join('; ')}` : null,
     stored: () => {
       for (const save of saves) save();
     },
   };
 }
+
+/**
+ * Whether a copy has anything to store of what was read.
+ *
+ * @param unread - From {@link unreadCodexGoals}.
+ * @returns `false` when the store has it all.
+ */
+export const hasNews = ({ rows, cleared, wordsDue }: UnreadCodexGoals): boolean =>
+  rows.length + cleared.length > 0 || wordsDue;
 
 /** {@link unreadCodexGoals} for one place with databases; `null` when nothing is new. */
 function unreadIn(root: string, home: string, store: string): UnreadCodexGoals | null {
@@ -380,11 +394,13 @@ function unreadIn(root: string, home: string, store: string): UnreadCodexGoals |
       goals,
       pasted,
     });
-  if (rows.length === 0 && cleared.length === 0) {
+  // Also those Codex has replaced since, which no row here speaks for.
+  const wordsDue = saved !== undefined && (saved.store !== store || saved.pasted === undefined);
+  if (rows.length === 0 && cleared.length === 0 && !wordsDue) {
     stored();
-    return problem === null ? null : { rows, cleared, problem, stored };
+    return problem === null ? null : { rows, cleared, wordsDue, problem, stored };
   }
-  return { rows, cleared, problem, stored };
+  return { rows, cleared, wordsDue, problem, stored };
 }
 
 /**

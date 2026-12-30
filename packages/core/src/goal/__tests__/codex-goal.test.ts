@@ -306,6 +306,26 @@ describe('a goal whose words Codex keeps in files (T16689)', () => {
     expect(await words()).toContain('Paint the made-up house blue.');
   });
 
+  it('completes a goal Codex replaced before the update, with no other goal to read', async () => {
+    const text = one();
+    rmSync(first);
+    await copyGoals(root);
+    set('A plain goal without any file');
+    await copyGoals(root);
+    writeFileSync(first, 'Paint the made-up house blue.');
+    const cache = join(root, '.cleo', 'cache', 'codex-goals.json');
+    const seen = JSON.parse(readFileSync(cache, 'utf8'));
+    for (const place of Object.values<{ pasted?: object }>(seen)) delete place.pasted;
+    writeFileSync(cache, JSON.stringify(seen));
+    expect(await hasUnreadGoals(root)).toBe(true);
+    await copyGoals(root);
+    expect(await hasUnreadGoals(root)).toBe(false);
+    const rows = await listGoals(root, { sessionId: null, agentId: null });
+    expect(rows.find(({ intent }) => intent === text)?.files).toMatchObject([
+      { path: 'pasted/1.txt', sha256: hash('Paint the made-up house blue.') },
+    ]);
+  });
+
   it('stores no secret, and names the limit of size', async () => {
     writeFileSync(first, 'password: made-up-hunter2\nPaint the house.');
     one();
