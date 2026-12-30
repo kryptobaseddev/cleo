@@ -29,7 +29,7 @@ import { copyGoalsNow } from './copy-stamp.js';
 import { openGoals, undriven } from './current.js';
 import { GOAL_QUIET_MS, isGoalMoving } from './driver.js';
 import { chooseGoal } from './resume.js';
-import { minuteOf } from './run-file.js';
+import { goalStatusOf, minuteOf } from './run-file.js';
 
 /** The end of a goal as the store keeps it. */
 export type GoalEnd = NonNullable<GoalRunCopy['ended']>;
@@ -137,6 +137,33 @@ export async function closeGoal(root: string, id: string, ended: GoalEnd): Promi
         .get();
       if (!row?.run) return false;
       saveRun(tx, id, { ...row.run, ended }, { status: 'abandoned', pausedReason: null });
+      return true;
+    },
+    { behavior: 'immediate' },
+  );
+}
+
+/**
+ * Take the end of a goal back: the owner set the same words again, and its run can go on.
+ *
+ * @param root - Any checkout of the project.
+ * @param id - The row.
+ * @returns `false` when the store holds no ended goal there.
+ */
+export async function reopenGoal(root: string, id: string): Promise<boolean> {
+  const db = (await getDb(root)) as NodeSQLiteDatabase;
+  return db.transaction(
+    // @sync-invariant none:local-only a goal's rows stay on this device
+    (tx) => {
+      const row = tx
+        .select({ run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`) })
+        .from(tasksGoal)
+        .where(eq(tasksGoal.idempotencyKey, id))
+        .get();
+      if (!row?.run?.ended) return false;
+      const { ended: _ended, ...run } = row.run;
+      const status = goalStatusOf(run);
+      saveRun(tx, id, run, { status, pausedReason: status === 'paused' ? run.status : null });
       return true;
     },
     { behavior: 'immediate' },
