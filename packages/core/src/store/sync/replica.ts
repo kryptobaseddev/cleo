@@ -628,7 +628,7 @@ function legacyBindingHome(row: ReplicaRow, realpath: string, currentHome: strin
  * @param scope - Its scope.
  * @returns The number of rows.
  */
-export function unsentDeviceOnlyRows(db: DatabaseSync, scope: TableScope): number {
+export function unsentDeviceOnlyRows(db: DatabaseSync, scope: ReplicaScope): number {
   const tables = ['_sync_op', '_sync_txn', '_sync_replica', '_sync_segment', '_sync_segment_txn'];
   if (!tables.every((t) => hasTable(db, t))) return 0;
   const { n } = db
