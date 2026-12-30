@@ -20,12 +20,16 @@ import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { getLogger } from '../logger.js';
 import { resolveAgentIdFromEnv, resolveSessionIdFromEnv } from '../sessions/session-id.js';
+import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
+import { resolveBoundSession } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
 import { copyGoalsNow } from './copy-stamp.js';
 import { openGoals, undriven } from './current.js';
+import { GOAL_QUIET_MS, isGoalMoving } from './driver.js';
 import { chooseGoal } from './resume.js';
+import { minuteOf } from './run-file.js';
 
 /** The end of a goal as the store keeps it. */
 export type GoalEnd = NonNullable<GoalRunCopy['ended']>;
@@ -49,8 +53,26 @@ function saveRun(
     .run();
 }
 
+/** The CLEO session of the caller, as its harness binds it too; else the harness session. */
+async function callerSession(root: string): Promise<string> {
+  const bound = await resolveBoundSession(root, undefined, { readOnly: true }).catch(() => null);
+  const id = bound?.session.id ?? resolveSessionIdFromEnv();
+  if (id) return `session ${id}`;
+  const harness = TERMINAL_KEY_SOURCES.find(
+    ({ kind, envVar }) => kind === 'provider' && process.env[envVar],
+  );
+  return harness
+    ? `${harness.origin} session ${process.env[harness.envVar]}`
+    : 'somebody without a session';
+}
+
+/** Who asks, as the store records it. */
+export const callerName = async (root: string): Promise<string> =>
+  resolveAgentIdFromEnv() ?? (await callerSession(root));
+
 /**
  * End an open goal. One that a run still drives is refused: the runtime stops its own runs.
+ * A run that goes on afterwards opens its goal again.
  *
  * @param projectRoot - Directory the caller works in.
  * @param options - The goal, its folder when two checkouts have it, and why it ends.
@@ -64,47 +86,61 @@ export async function endGoal(
   const chosen = chooseGoal(await openGoals(root), root, 'end', options);
   if (!chosen.success) return chosen;
   const goal = chosen.data;
-  if (undriven(goal) === undefined) {
+  // A paused, blocked or quiet run takes no turn by itself. One that waits is woken.
+  const { status, updatedAt } = goal.run;
+  const moves =
+    status === 'waiting' || (isGoalMoving(status) && Date.now() - updatedAt < GOAL_QUIET_MS);
+  if (undriven(goal) === undefined && moves) {
     // @sync-invariant none:local-only the runtime owns a run that is driven; nothing is written
     return engineError(
       'E_GOAL_DRIVEN',
-      `${goal.slug} was not ended: its run is ${goal.run.status}, held by ${goal.run.harness ?? 'a harness'}`,
+      `${goal.slug} was not ended: its run is ${status}, held by ${goal.run.harness ?? 'a harness'}, last active ${minuteOf(updatedAt)}`,
       {
         exitCode: ExitCode.VALIDATION_ERROR,
-        fix: `Pause it in its session, then cleo-goal archive ${goal.slug} --abort`,
+        fix: `Stop its session first. A running goal can be ended once it was quiet for ${GOAL_QUIET_MS / 60_000} minutes, a paused one at once.`,
       },
     );
   }
   // The end is kept beside the full text, so the goal must be stored first.
   const gap = goal.storedRevision === null ? await copyGoalsNow(goal.root) : null;
-  const session = resolveSessionIdFromEnv();
   const ended: GoalEnd = {
-    by: resolveAgentIdFromEnv() ?? (session ? `session ${session}` : 'somebody without a session'),
+    by: await callerName(root),
     at: Date.now(),
     reason: options.reason ?? null,
     revision: goal.run.engineRevision,
   };
-  const db = (await getDb(root)) as NodeSQLiteDatabase;
-  const done = db.transaction(
-    // @sync-invariant none:local-only a goal's rows stay on this device
-    (tx) => {
-      const row = tx
-        .select({ run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`) })
-        .from(tasksGoal)
-        .where(eq(tasksGoal.idempotencyKey, goal.id))
-        .get();
-      if (!row?.run) return false;
-      saveRun(tx, goal.id, { ...row.run, ended }, { status: 'abandoned', pausedReason: null });
-      return true;
-    },
-    { behavior: 'immediate' },
-  );
-  if (done) return engineSuccess({ goal: goal.slug, ...ended });
+  if (await closeGoal(root, goal.id, ended)) return engineSuccess({ goal: goal.slug, ...ended });
   // @sync-invariant none:local-only the store does not hold the goal; nothing is written
   return engineError('E_GOAL_NOT_STORED', `${goal.slug} was not ended: ${gap ?? 'not stored'}`, {
     exitCode: ExitCode.GENERAL_ERROR,
     fix: 'cleo goal store',
   });
+}
+
+/**
+ * Write the end of a goal into its row.
+ *
+ * @param root - Any checkout of the project.
+ * @param id - The row.
+ * @param ended - Who ended it, when and why.
+ * @returns `false` when the store does not hold the goal.
+ */
+export async function closeGoal(root: string, id: string, ended: GoalEnd): Promise<boolean> {
+  const db = (await getDb(root)) as NodeSQLiteDatabase;
+  return db.transaction(
+    // @sync-invariant none:local-only a goal's rows stay on this device
+    (tx) => {
+      const row = tx
+        .select({ run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`) })
+        .from(tasksGoal)
+        .where(eq(tasksGoal.idempotencyKey, id))
+        .get();
+      if (!row?.run) return false;
+      saveRun(tx, id, { ...row.run, ended }, { status: 'abandoned', pausedReason: null });
+      return true;
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /**

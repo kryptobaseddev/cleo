@@ -17,6 +17,7 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -54,6 +55,7 @@ import {
   _resolveMainRepoFromGitlink,
   assertLiveProjectRoot,
   captureProjectScope,
+  checkoutsOf,
   getProjectDisplayName,
   getProjectRoot,
   resolveStoreOwnerRoot,
@@ -2715,20 +2717,64 @@ export function claudeSessionFolder(
 }
 
 /**
+ * The folder where Codex keeps its databases and sessions (T16652).
+ *
+ * @param env - Environment that says where Codex keeps its files.
+ * @returns The folder, which need not exist.
+ */
+export function codexHome(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+}
+
+/**
+ * Whether Codex keeps files on this machine (T16652).
+ *
+ * @param env - Environment that says where Codex keeps its files.
+ * @returns `true` when its folder exists, the usual one or the one named by the environment.
+ */
+export function hasCodexHome(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return [codexHome(env), codexHome({ HOME: env.HOME })].some((home) => existsSync(home));
+}
+
+/**
  * Whether a project can have goals that the store does not hold yet (T16589). Cheap:
  * a caller asks this before it loads the goal modules.
  *
  * @param root - Project root.
- * @returns `true` with a goal store, a goal archive or a Claude Code session folder.
+ * @returns `true` with a goal store, a goal archive, a Claude Code session folder or Codex.
  */
 export function mayHaveGoals(root: string): boolean {
+  const stores = [...GOAL_STORES, '.cleo/goals-archive', '.opencode/goals-archive'];
   return (
-    [
-      '.cleo/goals',
-      '.cleo/goals-archive',
-      '.cleo/goal-store.json',
-      '.opencode/goals',
-      '.opencode/goals-archive',
-    ].some((path) => existsSync(join(root, path))) || existsSync(claudeSessionFolder(root))
+    hasCodexHome() ||
+    sessionCheckouts(root).length > 0 ||
+    checkoutsOf(root).some((dir) => stores.some((path) => existsSync(join(dir, path))))
   );
+}
+
+/**
+ * The checkouts of a project that Claude Code has sessions of (T16651).
+ *
+ * @param root - Any checkout of the project.
+ * @returns Real paths, the main checkout first when it has some.
+ */
+export function sessionCheckouts(root: string): string[] {
+  return checkoutsOf(root).filter((dir) => existsSync(claudeSessionFolder(dir)));
+}
+
+/** Where a checkout keeps the goals that are not archived. */
+const GOAL_STORES = ['.cleo/goals', '.cleo/goal-store.json', '.opencode/goals'];
+
+/**
+ * The checkouts of a project that have goals of their own (T16656).
+ *
+ * @param root - Any checkout of the project.
+ * @returns Real paths, the main checkout first when it has some.
+ */
+export function goalCheckouts(root: string): string[] {
+  // A broken link counts: the runtime says what is wrong with it.
+  const kept = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  return checkoutsOf(root).filter((dir) => GOAL_STORES.some((path) => kept(join(dir, path))));
 }

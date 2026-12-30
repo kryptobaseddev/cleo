@@ -867,6 +867,7 @@ export type {
   GoalDraftEntry,
   GoalDriver,
   GoalFileCheck,
+  GoalHarnessHook,
   GoalHookState,
   GoalHumanCheck,
   GoalHumanEvidence,
@@ -913,6 +914,7 @@ export type {
   GoalStartRefusalRecord,
   GoalStartRole,
   GoalStartWiring,
+  GoalTakeoverRecord,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Durable external goal waits (T15869) ===

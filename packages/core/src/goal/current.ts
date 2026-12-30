@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { GoalFileCopy, GoalKind, GoalRunCopy } from '@cleocode/contracts';
+import type { GoalFileCopy, GoalHarnessHook, GoalKind, GoalRunCopy } from '@cleocode/contracts';
 import {
   GOAL_RUN_STATES,
   RESUME_GOAL_BYTES,
@@ -22,19 +22,29 @@ import {
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
+import { shellQuote } from '../lib/shell-quote.js';
 import { getLogger } from '../logger.js';
-import { resolveStoreCleoDir } from '../paths.js';
+import { goalCheckouts, resolveStoreCleoDir } from '../paths.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
-import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
+import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
-import { goalFolders } from './copy-stamp.js';
+import { unreadCodexGoals } from './codex-goal.js';
+import { goalFolders, storeMark } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
-import { GOAL_QUIET_MS, goalStalledSince, isGoalMoving } from './driver.js';
+import {
+  GOAL_QUIET_MS,
+  goalHarnessHook,
+  goalStalledSince,
+  isGoalMoving,
+  missingGoalHook,
+  NO_TURNS,
+} from './driver.js';
 import { harnessGoals } from './harness-copy.js';
 import { contractIn, endsGoal, goalRowId, minuteOf, readRun, runCopy } from './run-file.js';
 import { GOAL_RUNTIME_ABSENT, readGoalTurns, resolveGoalBin } from './runtime.js';
+import { goalHarnessOf } from './start-wiring.js';
 
 /** A goal that is not met, given up or replaced, with its newest run. */
 export interface OpenGoal {
@@ -66,6 +76,10 @@ export interface OpenGoal {
   readonly inHarness?: true;
   /** For such a goal: when its session last wrote anything, epoch milliseconds. */
   readonly activeAt?: number;
+  /** For such a goal: the other sessions with the same text, as the list would name them. */
+  readonly same?: readonly string[];
+  /** The owner's text as the store has it. */
+  readonly intent?: string;
 }
 
 interface StoredRun {
@@ -73,6 +87,7 @@ interface StoredRun {
   readonly slug: string;
   readonly runId: string;
   readonly title: string | null;
+  readonly intent: string;
   readonly root: string;
   readonly dir: string;
   readonly run: GoalRunCopy;
@@ -117,6 +132,7 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
         id: tasksGoal.idempotencyKey,
         kind: jsonbText<GoalKind>(sql`${tasksGoal.goalKind}`),
         title: tasksGoal.title,
+        intent: tasksGoal.intent,
         status: tasksGoal.status,
         run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
         files: jsonbText<GoalFileCopy[] | null>(sql`${tasksGoal.files}`),
@@ -130,7 +146,7 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
         .all()
         .map(({ id }) => id),
     );
-    for (const { id, kind, title, status, run, files } of rows) {
+    for (const { id, kind, title, intent, status, run, files } of rows) {
       if (kind.kind !== 'contract' || kind.runId === null || run === null) continue;
       const over =
         (status !== 'active' && status !== 'paused') || kind.rootKind.endsWith('archive');
@@ -138,7 +154,8 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
       const hasBytes = withBytes.has(id);
       const listed = files?.find(({ path }) => path === 'ledger.jsonl');
       const ledger = listed && { ...listed, read: () => storedBody(db, id, listed.path) };
-      runs.set(id, { id, slug, runId, title, root: kind.root, dir, run, over, hasBytes, ledger });
+      const { root: at } = kind;
+      runs.set(id, { id, slug, runId, title, intent, root: at, dir, run, over, hasBytes, ledger });
     }
   } catch (error) {
     getLogger('goal').warn({ err: error }, 'stored goals not read; the goal files still are');
@@ -150,13 +167,19 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
 async function openInHarness(root: string): Promise<(OpenGoal & { readonly over: boolean })[]> {
   try {
     if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return [];
-    return (await harnessGoals(root)).map(({ id, sessionId, text, run, stored, activeAt }) => ({
+    const goals = await harnessGoals(root);
+    // A Codex id starts with the time, so two sessions of one minute begin alike.
+    const short = Map.groupBy(new Set(goals.map((goal) => goal.sessionId)), (id) => id.slice(0, 8));
+    const nameOf = (id: string): string =>
+      (short.get(id.slice(0, 8))?.length ?? 0) > 1 ? id : id.slice(0, 8);
+    return goals.map(({ id, sessionId, text, run, stored, activeAt, root: at }) => ({
       id,
-      slug: `${run.harness}:${sessionId.slice(0, 8)}`,
+      slug: `${run.harness}:${nameOf(sessionId)}`,
       runId: id.slice(id.lastIndexOf(':') + 1),
       title: text,
+      intent: text,
       run,
-      root,
+      root: at,
       dir: '',
       storedRevision: stored ? 0 : null,
       inHarness: true as const,
@@ -167,6 +190,46 @@ async function openInHarness(root: string): Promise<(OpenGoal & { readonly over:
     getLogger('goal').warn({ err: error }, 'goals set in a harness not read');
     return [];
   }
+}
+
+/**
+ * One entry for the goals of a harness with the same text (T16651): the session that was
+ * active last speaks, and names the others. A goal that was met or ended is so in every copy
+ * whose session is quiet and recorded nothing of it since: a session that was forked or
+ * resumed takes its goal along. A newer goal in one session replaces it in that one only.
+ */
+function oneEntryPerText<T extends OpenGoal & { readonly over: boolean }>(
+  goals: readonly T[],
+): T[] {
+  const byText = Map.groupBy(
+    goals.filter(({ inHarness }) => inHarness),
+    ({ title }) => (title ?? '').trim(),
+  );
+  const kept = new Map<T, readonly string[]>();
+  for (const group of byText.values()) {
+    const ends = group.flatMap(({ run }) => {
+      if (run.ended) return [run.ended.at];
+      return run.status === 'complete' ? [run.updatedAt] : [];
+    });
+    const open = group
+      .filter(
+        (goal) =>
+          !goal.over && (isSessionActive(goal) || !ends.some((at) => at >= goal.run.updatedAt)),
+      )
+      .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0) || b.run.startedAt - a.run.startedAt);
+    const [newest, ...others] = open;
+    if (newest)
+      kept.set(
+        newest,
+        others.map(({ slug }) => slug),
+      );
+  }
+  return goals.flatMap((goal) => {
+    if (!goal.inHarness || goal.over) return [goal];
+    const same = kept.get(goal);
+    if (!same) return [];
+    return [same.length > 0 ? { ...goal, same } : goal];
+  });
 }
 
 /** Whether an import of the goal was killed after it wrote the files, before it put them in place. */
@@ -188,7 +251,8 @@ export const isGone = ({ files }: Pick<OpenGoal, 'files'>): boolean =>
 
 /**
  * The open goals of a project, the one the owner set last first. A draft that never
- * ran is no open goal. Every checkout CLEO knows of is read, its archives too.
+ * ran is no open goal. Every checkout of the project is read, its archives too, whether or
+ * not its goals were ever stored.
  *
  * @param root - Real path of the project root.
  * @returns One entry per goal folder, and per stored run whose folder is gone.
@@ -204,9 +268,10 @@ async function goalsToShow(
   const stored = await storedRuns(root);
   const home = realpathSync(resolveStoreOwnerRoot(root));
   type Shown = OpenGoal & { readonly over: boolean; readonly ledger?: number };
-  const found: Shown[] = await openInHarness(root);
+  const found: Shown[] = oneEntryPerText(await openInHarness(root));
   const seen = new Set<string>();
-  for (const at of new Set([root, home, ...[...stored.values()].map((row) => row.root)])) {
+  const known = [...stored.values()].map((row) => row.root);
+  for (const at of new Set([root, home, ...goalCheckouts(home), ...known])) {
     if (!existsSync(at)) continue;
     const archives = await archiveDirectories(at);
     for (const { slug, dir } of await goalFolders(at)) {
@@ -226,6 +291,7 @@ async function goalsToShow(
         slug,
         runId: run.runId,
         title: run.title ?? row?.title ?? null,
+        intent: row?.intent,
         run: copy,
         ...(behind && { files: 'behind' as const, diskRevision: read.engineRevision }),
         root: at,
@@ -308,21 +374,42 @@ const isUsedUp = ({ run }: OpenGoal): boolean =>
 /** States of a run that somebody may still drive, or that wait for an answer. */
 const OPEN_STATES = ['running', 'waiting', 'verifying', 'paused', 'blocked', 'needs_review'];
 
+/** Those of them in which the run takes no turn until somebody continues it. */
+const STOPPED_STATES = ['paused', 'blocked', 'needs_review'];
+
+/** Most bytes of the engine's reason in the line. */
+const REASON_BYTES = 80;
+
 /** Whether the session of a goal set in a harness itself may still be working. */
-const isSessionActive = ({ activeAt = 0 }: OpenGoal): boolean =>
+export const isSessionActive = ({ activeAt = 0 }: OpenGoal): boolean =>
   Date.now() - activeAt < GOAL_QUIET_MS;
 
-/** Who judges a goal set in Claude Code itself, and when its session was last seen. */
+/** Name and resume command of a harness with goals of its own. */
+const GOAL_KEEPERS: Readonly<Record<string, { readonly name: string; readonly resume: string }>> = {
+  claude: { name: 'Claude Code', resume: 'claude --resume' },
+  codex: { name: 'Codex', resume: 'codex resume' },
+};
+
+/** The harness that keeps a goal set in it. */
+export const keeperOf = ({ harness }: GoalRunCopy) =>
+  GOAL_KEEPERS[harness ?? ''] ?? { name: harness ?? 'a harness', resume: undefined };
+
+/** Who judges a goal set in a harness itself, and when its session was last seen. */
 function judgedInHarness(goal: OpenGoal): string {
-  const { run, storedRevision } = goal;
-  const unstored = storedRevision === null ? '; not stored: cleo goal store' : '';
+  const { run, storedRevision, same = [] } = goal;
+  const others =
+    same.length === 1 ? '; also in 1 other session' : `; also in ${same.length} other sessions`;
+  const unstored = `${same.length > 0 ? others : ''}${storedRevision === null ? '; not stored: cleo goal store' : ''}`;
   if (run.status === 'aborted')
-    return `cleared in Claude Code at ${minuteOf(run.updatedAt)}, not known by whom${unstored}`;
+    return `cleared in ${keeperOf(run).name} at ${minuteOf(run.updatedAt)}, not known by whom${unstored}`;
   // No minute count: a line that changes by itself would make every retained view stale.
   const seen = isSessionActive(goal)
     ? `its session was active in the last ${GOAL_QUIET_MS / 60_000} minutes`
     : `no judged turn since ${minuteOf(run.updatedAt)}`;
-  return `judged by claude itself, ${seen}${unstored}`;
+  // Codex can stop driving a goal that stays set: paused, blocked or out of tokens.
+  if (run.status !== 'running')
+    return `${run.status} in ${keeperOf(run).name}${run.next ? `: ${run.next}` : ''}, ${seen}${unstored}`;
+  return `judged by ${run.harness} itself, ${seen}${unstored}`;
 }
 
 /** Why nobody drives a goal, or `undefined` when its run may still be driven. */
@@ -338,19 +425,50 @@ export function undriven(goal: OpenGoal): string | undefined {
   if (run.status === 'failed') return 'its run failed, nobody drives it';
   if (run.status === 'aborted') return 'its run was aborted, nobody drives it';
   if (!OPEN_STATES.includes(run.status)) return `its run is ${run.status}, nobody drives it`;
+  // No turn end starts a run that stopped, so it is not driven either (T16651).
+  if (STOPPED_STATES.includes(run.status))
+    return `${run.status}${run.reason ? ` (${shorten(run.reason, REASON_BYTES)})` : ''}`;
   return undefined;
 }
 
-/** The command that continues a goal nobody drives; for an aborted one also the command that ends it. */
-function continueWith(goal: OpenGoal): string | undefined {
+/** The command that opens the conversation of a harness goal again, in its own harness. */
+export function reopenCommand({ root, run }: OpenGoal, here: string): string | undefined {
+  const { resume } = keeperOf(run);
+  // Claude Code finds a session only from the folder it worked in.
+  const there = root === here ? '' : `cd ${shellQuote(root)} && `;
+  return resume && `${there}${resume} ${run.harnessSessionId}`;
+}
+
+/**
+ * Why a run that may still be driven only goes on by hand (T16655), or `undefined`. Its turns are
+ * read only when its hook file says so.
+ */
+async function withoutHook(
+  goal: OpenGoal,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string | undefined> {
+  const { runId, slug, run } = goal;
+  const at = { runId, status: run.status, harness: run.harness, sessionId: run.harnessSessionId };
+  const noTurnYet = { ...NO_TURNS, boundAt: Date.now() };
+  if (missingGoalHook(goal.root, at, noTurnYet, env) === undefined) return undefined;
+  const turns = await readGoalTurns(goal.root, slug, runId, env, 500);
+  return missingGoalHook(goal.root, at, turns, env);
+}
+
+/**
+ * The command that continues a goal nobody drives; for an aborted one also the command that
+ * ends it.
+ */
+function continueWith(goal: OpenGoal, here: string): string | undefined {
   const { slug, files, run } = goal;
   const end = `to end it: cleo goal end ${slug}`;
   if (files === 'interrupted') return `cleo-goal import --finish ${slug}`;
   if (goal.inHarness) {
-    // A second process on a session that still works would drive the goal twice.
-    const go = isSessionActive(goal) ? undefined : `claude --resume ${run.harnessSessionId}`;
-    if (run.status !== 'aborted') return go;
-    return go ? `${go} and set it again; ${end}` : end;
+    // Two sessions would drive the goal of one that still works.
+    if (isSessionActive(goal)) return run.status === 'aborted' ? end : undefined;
+    const reopen = reopenCommand(goal, here);
+    const go = `cleo goal resume ${slug}${reopen ? `; or in ${keeperOf(run).name}: ${reopen}` : ''}`;
+    return run.status === 'aborted' ? `${go}; ${end}` : go;
   }
   const finished = run.status === 'aborted' || run.status === 'failed';
   if (files === 'missing') return finished ? end : `cleo goal resume ${slug}`;
@@ -359,7 +477,7 @@ function continueWith(goal: OpenGoal): string | undefined {
 }
 
 /** A text in one line, cut after so many bytes. */
-function shorten(text: string, limit: number): string {
+export function shorten(text: string, limit: number): string {
   let short = '';
   for (const char of text.replace(/\s+/g, ' ').trim()) {
     if (Buffer.byteLength(short + char) > limit) return `${short}…`;
@@ -438,7 +556,10 @@ export interface OpenGoalRow {
   readonly runId: string;
   /** Its title. */
   readonly title: string | null;
-  /** The runtime's state of the run, or `files-missing` when only the stored copy is left. */
+  /**
+   * The runtime's state of the run, `files-missing` when only the stored copy is left, or
+   * `not-driven` when its harness has no Stop hook that continues it.
+   */
   readonly status: string;
   /** Why nobody drives it, when that is so. */
   readonly state?: string;
@@ -448,10 +569,16 @@ export interface OpenGoalRow {
   readonly proven: number;
   /** Criteria in all. */
   readonly total: number;
+  /** Prints the owner's full words. */
+  readonly text: string;
+  /** Other sessions of a harness in which the same text is set: this entry stands for them. */
+  readonly sameText?: { readonly count: number; readonly goals: readonly string[] };
   /** Last activity, epoch milliseconds. */
   readonly updatedAt: number;
   /** The engine's revision of the run. */
   readonly revision: number;
+  /** What a goal set in Codex may use and has used. */
+  readonly usage?: GoalRunCopy['usage'];
   /** The command that goes on with it, and the one that ends it where it stopped short. */
   readonly continue?: string;
   /** Its folder, or the one it had. For a goal of the harness itself, the project. */
@@ -465,25 +592,113 @@ export interface OpenGoalRow {
  * @returns One row per goal folder. A goal that is in two checkouts has two.
  */
 export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]> {
-  return (await openGoals(realpathSync(projectRoot))).map((goal) => {
-    const { slug, runId, title, run } = goal;
-    const state = undriven(goal);
-    const go = state === undefined ? undefined : continueWith(goal);
+  const root = realpathSync(projectRoot);
+  const rows = (await openGoals(root)).map(async (goal): Promise<OpenGoalRow> => {
+    const { slug, runId, title, run, same } = goal;
+    const stopped = undriven(goal);
+    const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
+    const state = stopped ?? byHand;
+    const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root);
     return {
       goal: slug,
       runId,
       title,
-      status: isGone(goal) ? 'files-missing' : run.status,
+      status: isGone(goal) ? 'files-missing' : byHand ? 'not-driven' : run.status,
       ...(state !== undefined && { state }),
       ...(go !== undefined && { continue: go }),
       harness: run.harness,
       proven: run.criteria.filter(({ status }) => status === 'pass').length,
       total: run.criteria.length,
+      text: `cleo goal status --text ${slug}`,
+      ...(same && { sameText: { count: same.length, goals: same } }),
       updatedAt: run.updatedAt,
       revision: run.engineRevision,
+      ...(run.usage && { usage: run.usage }),
       folder: join(goal.root, goal.dir),
     };
   });
+  return Promise.all(rows);
+}
+
+/**
+ * With an open goal: whether the program that continues it is in place in the harness of this
+ * process (T16655). A goal set in a harness itself needs none.
+ *
+ * @param projectRoot - Project root.
+ * @returns The state of its Stop hook; `undefined` without such a goal or outside a harness.
+ */
+export async function sessionGoalHook(projectRoot: string): Promise<GoalHarnessHook | undefined> {
+  const keys = resolveTerminalKeys();
+  const harness = TERMINAL_KEY_SOURCES.find(
+    ({ kind, envVar }) => kind === 'provider' && keys.some(({ source }) => source === envVar),
+  )?.origin;
+  if (harness === undefined) return undefined;
+  const root = realpathSync(projectRoot);
+  if (!(await openGoals(root)).some(({ inHarness }) => !inHarness)) return undefined;
+  return goalHarnessHook(root, goalHarnessOf(harness) ?? harness);
+}
+
+/**
+ * Whether a name means this goal: its own in the list, one of the same text, or for a goal of
+ * a harness the start of its session id from 8 characters on.
+ */
+export const isNamed = ({ slug, same, inHarness, run }: OpenGoal, name: string): boolean =>
+  slug === name ||
+  same?.includes(name) === true ||
+  (inHarness === true &&
+    name.length >= `${run.harness}:`.length + 8 &&
+    `${run.harness}:${run.harnessSessionId}`.startsWith(name));
+
+/** The goal that continues one of a harness that was moved to CLEO Goal (T16662). */
+export async function continuedBy(root: string, name: string): Promise<string | undefined> {
+  const { ended } = await goalsToShow(root);
+  return ended.find((goal) => isNamed(goal, name) && goal.run.ended?.continuedBy)?.run.ended
+    ?.continuedBy;
+}
+
+/** The owner's words of one open goal. */
+export interface GoalText {
+  /** The goal's id. */
+  readonly goal: string;
+  /** Its folder, or the one it had. For a goal of the harness itself, the project. */
+  readonly folder: string;
+  /** The words, whole; `null` when neither the goal's files nor the store can give them. */
+  readonly text: string | null;
+}
+
+/**
+ * The full words of the owner for an open goal, read without taking it over (T16651).
+ *
+ * @param projectRoot - Project root.
+ * @param name - The goal, as the list names it.
+ * @returns One entry per checkout that has the goal; empty when none is open.
+ */
+export async function goalTexts(projectRoot: string, name: string): Promise<GoalText[]> {
+  const goals = (await openGoals(realpathSync(projectRoot))).filter((goal) => isNamed(goal, name));
+  return Promise.all(
+    goals.map(async (goal) => {
+      const folder = join(goal.root, goal.dir);
+      const read =
+        goal.inHarness || goal.files
+          ? undefined
+          : await contractIn(goal.root, goal.slug, folder, readRun(folder));
+      const text = read?.contract.intent.verbatim ?? goal.intent ?? null;
+      return { goal: goal.slug, folder, text };
+    }),
+  );
+}
+
+/**
+ * What the list of open goals may lack, one line each (T16652): goals of a harness whose
+ * files cannot be read. The others are listed all the same.
+ *
+ * @param projectRoot - Project root.
+ * @returns Empty when everything was read.
+ */
+export function goalsNotRead(projectRoot: string): string[] {
+  const root = realpathSync(projectRoot);
+  const { problem } = unreadCodexGoals(root, storeMark(root));
+  return problem ? [problem] : [];
 }
 
 type ShownGoal = Extract<ResumeGoal, { runId: string }>;
@@ -524,12 +739,12 @@ export async function currentGoal(
   const { slug, runId } = goal;
   const run = await withStatements(goal);
   // A state this CLEO does not know leaves the goal open, and the line names it.
-  const status = isGone(goal)
+  const state = isGone(goal)
     ? 'files-missing'
     : (GOAL_RUN_STATES.find((known) => known === run.status) ?? 'unrecognized');
 
   const counts = new Map<string, number>();
-  for (const { status: state } of run.criteria) counts.set(state, (counts.get(state) ?? 0) + 1);
+  for (const { status: proof } of run.criteria) counts.set(proof, (counts.get(proof) ?? 0) + 1);
   const stopped = endOf(goal) ?? undriven(goal);
   const present = goal.run.ended || goal.inHarness || resolveGoalBin(env) !== null;
   const why = present
@@ -537,7 +752,10 @@ export async function currentGoal(
     : stopped
       ? `${stopped}; cleo-goal is not on PATH`
       : GOAL_RUNTIME_ABSENT;
-  const ended = !!goal.run.ended || status === 'failed' || status === 'aborted';
+  const ended = !!goal.run.ended || state === 'failed' || state === 'aborted';
+  // It only goes on by hand: never shown as a run that somebody drives.
+  const byHand = stopped ? undefined : await withoutHook(goal, env);
+  const status = byHand ? 'not-driven' : state;
   const first = ended ? undefined : run.criteria.find((row) => row.status !== 'pass');
   const next = first && { id: first.id, status: first.status };
   const stalledSince =
@@ -547,8 +765,8 @@ export async function currentGoal(
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
   const line = goalLine(
     goal,
-    why ?? `${run.harness ?? 'driven'}${quiet}`,
-    (why && !goal.run.ended && continueWith(goal)) || read,
+    why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
+    (why && !goal.run.ended && continueWith(goal, root)) || read,
     open.length > 0 ? rest : [],
     ends,
   );
@@ -572,8 +790,11 @@ export async function currentGoal(
     stalledSince !== null && { stalledSince },
     next && !!first?.statement && { next: { ...next, statement: first.statement } },
     !ended && run.next !== null && { step: run.next },
+    // The line cuts a long text; the list has it whole, also where it finds no room here.
+    goal.inHarness && run.usage && { usage: run.usage },
+    goal.inHarness && goal.title !== null && { text: goal.title },
     { byCriterion: Object.fromEntries(run.criteria.map((row) => [row.id, row.status])) },
-    { selection: ended ? 'latest-finished' : why ? 'latest-open' : 'latest-live' },
+    { selection: ended ? 'latest-finished' : why || byHand ? 'latest-open' : 'latest-live' },
   ];
   for (const part of parts) {
     const candidate = part ? { ...shown, ...part } : shown;

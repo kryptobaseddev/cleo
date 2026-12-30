@@ -600,12 +600,20 @@ export type GoalTakeover =
         readonly statement: string;
         readonly status: string;
         readonly detail?: string;
+        /** How it is checked. From CLEO Goal 0.15.4, whose `brief` lists no criteria. */
+        readonly check?: string;
+        /** The task criteria it proves, from the same version. */
+        readonly proves?: readonly string[];
+        /** Set when the goal can be met without it, from the same version. */
+        readonly optional?: true;
       }[];
       /** The contract and the rules of work as the runtime tells them to a model. */
       readonly brief?: string;
       readonly progress?: object;
       readonly blocker?: object;
       readonly claim?: object;
+      /** What will not work for the new holder, a missing or untrusted Stop hook included. */
+      readonly limits?: readonly string[];
     }
   | {
       readonly ok: false;
@@ -624,7 +632,8 @@ const TAKEOVER_COMMAND = /cleo-goal takeover (\S+)( --from \S+)?(?: --project ('
  * @param projectRoot - Directory the caller works in.
  * @param goalRoot - Checkout that holds the goal.
  * @param slug - The goal.
- * @param from - Session it is taken from.
+ * @param who - The session it is taken from, and the caller's own harness and session where
+ *   the environment does not tell them.
  * @param retry - The `cleo goal resume` command that means this goal. It stands in a refusal
  *   for the runtime's own command, which skips the checks of the folder and the copy.
  * @param env - Environment for the bin lookup and spawn; it names the calling session.
@@ -634,13 +643,17 @@ export function takeoverGoal(
   projectRoot: string,
   goalRoot: string,
   slug: string,
-  from: string | undefined,
+  who: { readonly from?: string; readonly harness?: string; readonly session?: string },
   retry: string,
   env: Env = process.env,
 ): EngineResult<Extract<GoalTakeover, { ok: true }>> {
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
-  const args = ['takeover', slug, '--project', goalRoot, ...(from ? ['--from', from] : [])];
+  const flags = (['from', 'harness', 'session'] as const).flatMap((name) => {
+    const value = who[name];
+    return value ? [`--${name}`, value] : [];
+  });
+  const args = ['takeover', slug, '--project', goalRoot, ...flags];
   const r = spawnSync(bin, args, {
     cwd: projectRoot,
     encoding: 'utf-8',
@@ -661,7 +674,9 @@ export function takeoverGoal(
     const fix =
       code === 'E_TAKEOVER_HOLDER_LIVE' && holder
         ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
-        : undefined;
+        : code === 'E_TAKEOVER_CALLER'
+          ? `Say which harness you are: ${retry}${who.from ? ` --from ${who.from}` : ''} --harness <claude|codex|kimi|antigravity>`
+          : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
     return engineError(code, said, {
       exitCode: ExitCode.GENERAL_ERROR,
@@ -752,7 +767,7 @@ function readGoalReply<T>(
 }
 
 /** A missing executable may be a PATH issue even with a compatible runtime installed. */
-function goalRuntimeMissing<T>(): EngineResult<T> {
+export function goalRuntimeMissing<T>(): EngineResult<T> {
   // @sync-invariant none:local-only the goal bin is absent on this machine; nothing is written
   return engineError(
     'E_GOAL_RUNTIME_MISSING',
