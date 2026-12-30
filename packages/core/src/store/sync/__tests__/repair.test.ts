@@ -85,7 +85,7 @@ async function store(): Promise<DatabaseSync> {
 let clock = T0;
 const opts = { scope: 'project', replica: REPLICA, env: {}, allowUnreleased: true } as const;
 const seal = (db: DatabaseSync) => sealPending(db, { ...opts, now: () => ++clock });
-const repair = (db: DatabaseSync, extra: { dryRun?: boolean } = {}) =>
+const repair = (db: DatabaseSync, extra: { dryRun?: boolean; deleteMissing?: number } = {}) =>
   repairSuspectTables(db, { ...opts, now: () => ++clock, ...extra });
 
 function captured(db: DatabaseSync, sql: string): void {
@@ -248,12 +248,42 @@ describe('repair diff re-checks every row of a suspect table (T12987)', () => {
     expect(ledger(db, 'tasks_tasks')?.live).toBe(3);
   });
 
-  it('an orphaned meta row (uncaptured delete) is a D, its meta a tombstone', async () => {
+  it('a row gone without a recorded deletion is named and never sent as deleted (T16720)', async () => {
     const db = await baselinedStore();
     uncaptured(db, "DELETE FROM tasks_tasks WHERE id = 'T2'");
     markSuspect(db, 'project', ['tasks_tasks']);
-    const r = repair(db);
-    expect(r.tables[0]?.counts.deletes).toBe(1);
+    const meta = metaOf(db, 'tasks_tasks', 'uid-T2');
+    const before = repairOps(db).length;
+    for (const r of [repair(db), repair(db, { dryRun: true })]) {
+      expect(r.tables[0]).toMatchObject({
+        counts: { deletes: 0, missing: 1 },
+        sample: { deletes: [], missing: ['uid-T2'] },
+        cleared: false,
+      });
+    }
+    expect(repair(db).tables[0]?.reason).toMatch(/1 row\(s\) are missing here/);
+    // Neither may a migration do it, which repairs by itself before it runs.
+    const lineage = join(dir, 'extra');
+    mkdirSync(join(lineage, '20991231000000_backfill'), { recursive: true });
+    writeFileSync(
+      join(lineage, '20991231000000_backfill', 'migration.sql'),
+      'UPDATE `tasks_tasks` SET `title` = upper(`title`)',
+    );
+    const hooks = syncMigrationHooks(db, 'project', { ...opts });
+    runBracketedMigrations(db, drizzle({ client: db }), [{ folder: lineage }], hooks);
+    expect(repairOps(db)).toHaveLength(before);
+    expect(metaOf(db, 'tasks_tasks', 'uid-T2')).toEqual(meta);
+    expect(suspect(db)).toContain('tasks_tasks');
+  });
+
+  it('a missing row is deleted only on its exact number (T16720)', async () => {
+    const db = await baselinedStore();
+    uncaptured(db, "DELETE FROM tasks_tasks WHERE id = 'T2'");
+    markSuspect(db, 'project', ['tasks_tasks']);
+    expect(repair(db, { deleteMissing: 2 }).refused).toMatch(/^1 row\(s\) are missing, not 2/);
+    expect(repairOps(db).filter((o) => o.o === 'D')).toEqual([]);
+    const r = repair(db, { deleteMissing: 1 });
+    expect(r.tables[0]?.counts).toMatchObject({ deletes: 1, missing: 0 });
     expect(r.tables[0]?.cleared).toBe(true);
     const ops = repairOps(db).filter((o) => o.t === 'tasks_tasks');
     expect(ops).toEqual([expect.objectContaining({ o: 'D', u: 'uid-T2', bfp: 'fp-T2' })]);
@@ -270,7 +300,7 @@ describe('repair diff re-checks every row of a suspect table (T12987)', () => {
     db.exec("DELETE FROM _sync_meta WHERE key LIKE 'suspect:%'");
     uncaptured(db, "DELETE FROM tasks_task_labels WHERE task_id = 'T1'");
     markSuspect(db, 'project', ['tasks_task_labels']);
-    const r = repair(db);
+    const r = repair(db, { deleteMissing: 1 });
     expect(r.tables[0]?.cleared).toBe(true);
     const uid = naturalRowUid('project', 'tasks_task_labels', ['uid-T1', 'bug']);
     const d = repairOps(db).find((o) => o.t === 'tasks_task_labels');
@@ -344,8 +374,8 @@ describe('the suspect key clears only after verification (T12987)', () => {
     db.exec("UPDATE _sync_ledger SET live = live + 5 WHERE tbl = 'tasks_tasks'");
     uncaptured(db, "DELETE FROM tasks_tasks WHERE id = 'T2'");
     markSuspect(db, 'project', ['tasks_tasks']);
-    const r = repair(db);
-    // The orphan's delete still travels; its seal took one off the drifted 7.
+    const r = repair(db, { deleteMissing: 1 });
+    // The confirmed delete travels; its seal took one off the drifted 7.
     expect(repairOps(db).map((o) => [o.o, o.u])).toContainEqual(['D', 'uid-T2']);
     expect(r.tables[0]).toMatchObject({ ledger: { from: 6, to: 1 }, cleared: true, reason: null });
     expect(ledger(db, 'tasks_tasks')?.live).toBe(1);

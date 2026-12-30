@@ -1259,8 +1259,9 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     r.db.exec('COMMIT');
   }
 
-  const repair = (r: Replica) =>
+  const repair = (r: Replica, deleteMissing?: number) =>
     repairSuspectTables(r.db, {
+      ...(deleteMissing !== undefined ? { deleteMissing } : {}),
       scope: 'project',
       replica: r.id,
       env: {},
@@ -1305,7 +1306,7 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
   it('an orphan delete records what row meta knows', async () => {
     const [a] = await threeReplicas();
     uncaptured(a, "DELETE FROM tasks_tasks WHERE uid = 'y'");
-    expect(repair(a).refused).toBeNull();
+    expect(repair(a, 1).refused).toBeNull();
     expect(
       a.db
         .prepare(
@@ -1346,7 +1347,7 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     const [a] = await threeReplicas();
     // An uncaptured delete (the orphan D, empty before-image) and insert (an I).
     uncaptured(a, `DELETE FROM tasks_tasks WHERE uid = 'y'; ${addTask('Z', 'z')}`);
-    expect(repair(a).refused).toBeNull();
+    expect(repair(a, 1).refused).toBeNull();
     const rtx = repairTxn(a);
     // A later local write on the repair's footprint forces a rebase of its echo.
     write(a, "UPDATE tasks_tasks SET title = 'later' WHERE uid = 'z'");
@@ -1367,7 +1368,7 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     const [a, b] = await threeReplicas();
     // B holds Y only from the stream: its own journal has no image of it.
     uncaptured(b, "DELETE FROM tasks_tasks WHERE uid = 'y'");
-    const r = repair(b);
+    const r = repair(b, 1);
     expect(r.tables.find((t) => t.table === 'tasks_tasks')?.cleared).toBe(true);
     expect(n(b.db, "SELECT count(*) AS n FROM _sync_txn WHERE kind = 'repair'")).toBe(0);
     expect(

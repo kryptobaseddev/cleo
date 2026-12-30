@@ -60,6 +60,7 @@ import {
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
 import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
+import { restoreMissingRows } from '../apply/restore-missing.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
@@ -967,6 +968,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     await push(b, stream);
     markSuspect(a.db, 'project', ['tasks_tasks', 'tasks_lifecycle_pipelines']);
     const report = repairSuspectTables(a.db, {
+      deleteMissing: 2,
       scope: 'project',
       replica: replicaOf(a),
       env: {},
@@ -990,6 +992,67 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
         { id: 'pipeline-T1', status: 'completed' },
       ]);
     }
+  });
+
+  it('rows a store lost to damage are never deleted elsewhere, and come back from its journal (T16720)', async () => {
+    const { a, b, stream } = await sharedRows();
+    write(b.db, newTask('T6'));
+    retitle(b, 'T5', 'newest, from B');
+    await push(b, stream);
+    await settleAll(a, b, stream);
+    const label = "INSERT INTO tasks_task_labels (task_id, label) VALUES ('T4', 'kept')";
+    write(a.db, label);
+    await settleAll(a, b, stream);
+    const all = (r: Replica) =>
+      r.db.prepare('SELECT uid, id, title, status FROM tasks_tasks ORDER BY id').all();
+    const want = all(b);
+    // T4 and its label are A's own, T6 came from B, and T5 has a newer title from B.
+    dropCaptureTriggers(a.db);
+    a.db.exec("DELETE FROM tasks_tasks WHERE id IN ('T4', 'T5', 'T6')");
+    installCaptureTriggers(a.db, 'project');
+    const tables = ['tasks_tasks', 'tasks_task_labels'];
+    markSuspect(a.db, 'project', tables);
+    const run = () =>
+      repairSuspectTables(a.db, {
+        scope: 'project',
+        replica: replicaOf(a),
+        env: {},
+        allowUnreleased: true,
+        now: nextClock,
+      });
+    const lost = run();
+    expect(lost.tables.map((t) => [t.table, t.counts.deletes, t.counts.missing]).sort()).toEqual([
+      ['tasks_task_labels', 0, 1],
+      ['tasks_tasks', 0, 3],
+    ]);
+    await settleAll(a, b, stream);
+    expect(all(b), 'B lost a row to the damage on A').toEqual(want);
+
+    const metaBefore = readRowMetaFull(a.db, 'tasks_tasks', 'uid-T5');
+    const back = restoreMissingRows(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      nowIso: new Date(nextClock()).toISOString(),
+      tables,
+    });
+    expect(back.map((t) => [t.table, t.uids.length]).sort()).toEqual([
+      ['tasks_task_labels', 1],
+      ['tasks_tasks', 3],
+    ]);
+    expect(all(a)).toEqual(want);
+    expect(readRowMetaFull(a.db, 'tasks_tasks', 'uid-T5')).toEqual(metaBefore);
+    const sent = (a.db.prepare('SELECT count(*) AS n FROM _sync_txn').get() as { n: number }).n;
+    const after = run();
+    expect(
+      after.tables.every((t) => t.cleared),
+      JSON.stringify(after.tables),
+    ).toBe(true);
+    expect(
+      (a.db.prepare('SELECT count(*) AS n FROM _sync_txn').get() as { n: number }).n,
+      'a row brought back was sealed as a new change',
+    ).toBe(sent);
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) expect(all(r)).toEqual(want);
   });
 
   it('a repair of a write made behind the journal beats neither a newer edit nor a reopen, and shows both', async () => {
