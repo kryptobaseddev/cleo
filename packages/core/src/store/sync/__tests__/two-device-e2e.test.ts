@@ -120,7 +120,10 @@ beforeEach(() => {
   vi.stubEnv('CLEO_DIR', undefined);
 });
 
-afterEach(() => {
+afterEach((ctx) => {
+  for (const e of ctx.task.result?.errors ?? []) {
+    console.error(`DIAG ${ctx.task.name} :: ${e.message}\n${e.diff ?? ''}\n${e.stack ?? ''}`);
+  }
   _resetDualScopeDbCache();
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
