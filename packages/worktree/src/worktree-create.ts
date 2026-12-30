@@ -992,6 +992,7 @@ async function provisionUnderLock(
     taskId,
     branch,
     reason: reattached ? 'worktree-reattach' : reused ? 'branch-reuse' : 'spawn',
+    ...(options.purpose !== undefined ? { purpose: options.purpose } : {}),
     ...(options.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
     ...(baseSha ? { baseSha } : {}),
     success: true,

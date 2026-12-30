@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.77.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.78.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -40,7 +40,7 @@ Before acting: `cleo briefing inject --section <name>`.
 1. `cleo current` or `cleo next` → pick task
 2. `cleo focus {id}` → orient: identity + blockers + ready wave + docs + brain context
 3. Check authority, coverage and source evidence; do the work
-4. Close it. PR work: on a branch, open a PR with body `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). No-PR work: record evidence from `cleo done {id} --plan`. In strict mode before `cleo complete {id}`, a non-author checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
+4. Close it. PR work: `cleo worktree create {id}`, open a PR with body `Closes: T#### AC1,AC2` (`Refs:` if partial), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task. No-PR work: record evidence from `cleo done {id} --plan`. In strict mode before `cleo complete {id}`, a non-author checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
 5. `cleo next` → continue or stop
 
 Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every status), `cleo list --parent <id>` for direct children; never browse with bare `cleo list`. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."` (`--acceptance` is required). Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.

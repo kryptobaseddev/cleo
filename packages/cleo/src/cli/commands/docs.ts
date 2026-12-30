@@ -426,7 +426,7 @@ const addCommand = defineCommand({
     // T10389 / ADR-068 amendment §3.1 — worktree-aware file routing.
     //
     // When invoked from a git worktree (e.g. an orchestrator-spawned agent
-    // running under `~/.local/share/cleo/worktrees/<hash>/<task>/`), the
+    // running under `~/Worktrees.noindex/<project>/<taskId>/`), the
     // canonical project root resolves to the MAIN repo (via the gitlink in
     // `getProjectRoot`). A user-supplied relative file path MUST be
     // resolved against the WORKTREE'S cwd, not against the canonical root,

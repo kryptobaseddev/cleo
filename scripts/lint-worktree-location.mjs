@@ -2,10 +2,11 @@
 /**
  * lint-worktree-location.mjs — CI gate for worktree location hygiene.
  *
- * Enforces two rules per council verdict D009 (Saga T9800 SG-WORKTREE-CANON):
+ * Enforces three rules (Saga T9800 SG-WORKTREE-CANON; root of T14803):
  *
  * RULE-1: Every git worktree (excluding the primary work tree) MUST live under
- *   `<cleoHome>/worktrees/<projectHash>/<taskId>/`. Worktrees found at the
+ *   `~/Worktrees.noindex/<project>/<taskId>/`; one that already lies in the
+ *   legacy root `<cleoHome>/worktrees/<projectHash>/` stays valid. Worktrees found at the
  *   project root, sibling `/mnt/projects/*` paths, or nested inside another
  *   worktree are rejected.
  *
@@ -13,18 +14,25 @@
  *   Only the sentinel file `<repo>/.cleo/worktrees.json` is allowed; an actual
  *   directory at that path violates the in-project sentinel pattern from D009.
  *
+ * RULE-3 (T16744): shipped texts and rules name the place the code uses.
+ *   The folder name is read from packages/paths/src/worktree-paths.ts. A line
+ *   that names the old root must call it legacy, and the texts every agent
+ *   reads for the place must name the current one.
+ *
  * Report-only (T12725): this lint reads `git worktree list` and the
  * filesystem; it never unlocks, moves or removes a worktree.
  *
  * Usage:
  *   node scripts/lint-worktree-location.mjs
  *   node scripts/lint-worktree-location.mjs --warn   # exit 0 even on violations
+ *   node scripts/lint-worktree-location.mjs --texts [--root <dir>]   # RULE-3 only
  *
  * @task T9809
+ * @task T16744
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -109,9 +117,91 @@ function findGitRoot(startDir) {
   }
 }
 
+/** Shipped texts and rules that may name a worktree root (RULE-3). Folders are walked. */
+const TEXT_ROOTS = [
+  'AGENTS.md',
+  'AGENTS-REFERENCE.md',
+  '.claude/commands',
+  'docs/guide',
+  'docs/spec/worktree-lifecycle.md',
+  'packages/core/templates',
+  'packages/skills/skills',
+  'packages/contracts/src',
+  'packages/cleo/src/cli/commands',
+];
+
+/** Texts that tell an agent where worktrees go: each must name the current place. */
+const PLACE_TEXTS = [
+  'AGENTS.md',
+  'AGENTS-REFERENCE.md',
+  'docs/spec/worktree-lifecycle.md',
+  'packages/core/templates/CLEO-REFERENCE.md',
+  'packages/contracts/src/invariants/adr-070-orchestration.ts',
+];
+
+/** The old root in any of its spellings; `.git/worktrees` and `locks/worktrees` are other things. */
+const OLD_ROOT =
+  /(?:<cleoHome>|\$CLEO_HOME|\.local\/share\/cleo|XDG_DATA_HOME\/cleo|Application Support\/cleo)\/worktrees\b/;
+
+/** Every text file below a path; test folders are no shipped text. */
+function textFiles(root, rel) {
+  const abs = join(root, rel);
+  if (!existsSync(abs)) return [];
+  if (!statSync(abs).isDirectory()) return [rel];
+  return readdirSync(abs, { withFileTypes: true }).flatMap((entry) => {
+    const child = `${rel}/${entry.name}`;
+    if (entry.isDirectory()) {
+      return ['__tests__', 'node_modules', 'dist'].includes(entry.name)
+        ? []
+        : textFiles(root, child);
+    }
+    return /\.(?:md|ts|mdx|cant|json)$/.test(entry.name) ? [child] : [];
+  });
+}
+
+/** RULE-3: texts that name another default than the code. */
+function textViolations(root) {
+  const source = 'packages/paths/src/worktree-paths.ts';
+  const dir = /NOINDEX_WORKTREES_DIR = '([^']+)'/.exec(
+    readFileSync(join(root, source), 'utf8'),
+  )?.[1];
+  if (dir === undefined) return [`RULE-3: ${source} no longer names NOINDEX_WORKTREES_DIR`];
+  const place = `~/${dir}/<project>/<taskId>`;
+  const found = [];
+  for (const file of TEXT_ROOTS.flatMap((rel) => textFiles(root, rel))) {
+    readFileSync(join(root, file), 'utf8')
+      .split('\n')
+      .forEach((line, i) => {
+        if (OLD_ROOT.test(line) && !/legacy/i.test(line)) {
+          found.push(
+            `RULE-3: ${file}:${i + 1} names the old worktree root as if it were current.\n` +
+              `  New worktrees go to ${place}/; call the old root legacy on the same line.`,
+          );
+        }
+      });
+  }
+  for (const file of PLACE_TEXTS) {
+    const abs = join(root, file);
+    if (!existsSync(abs) || !readFileSync(abs, 'utf8').includes(place)) {
+      found.push(`RULE-3: ${file} does not name ${place}/, the place ${source} uses.`);
+    }
+  }
+  return found;
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
+
+const rootFlag = process.argv.indexOf('--root');
+if (process.argv.includes('--texts')) {
+  const root = rootFlag > 0 ? resolve(process.argv[rootFlag + 1]) : findGitRoot(process.cwd());
+  const found = textViolations(root);
+  for (const v of found) console.error(`[lint-worktree-location] ${v}`);
+  if (found.length === 0)
+    console.log('[lint-worktree-location] PASS: texts name the current place.');
+  process.exit(found.length === 0 ? 0 : 1);
+}
 
 const warnMode = process.argv.includes('--warn');
 const repoRoot = findGitRoot(process.cwd());
@@ -128,7 +218,7 @@ const noindexBaseNorm = (noindexBase.endsWith('/') ? noindexBase : noindexBase +
   '/',
 );
 
-const violations = [];
+const violations = textViolations(repoRoot);
 
 // RULE-1: Check git worktree paths.
 const entries = listWorktrees(repoRoot);

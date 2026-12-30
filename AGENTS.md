@@ -80,9 +80,9 @@ CI gate: `cleo check canon docs` (the `Canon Drift Check (T9796)` step of `Post-
 
 NEVER navigate, read or write `.cleo/attachments/`, `.cleo/blobs/` or the `docs_publications` ledger directly; use `cleo docs add|fetch|list|status|publish|generate|list-types`. What each surface holds: `cleo briefing inject --section docs-storage --field /data/content`.
 
-## Worktree Subsystem (ADR-055 · D009 · Saga T9800)
+## Worktree Subsystem (ADR-055 · T14803 · Saga T9800)
 
-Worktrees live only under `<cleoHome>/worktrees/<projectHash>/<taskId>/`. NEVER create one in the project root, a sibling directory, another worktree or any `.claude/` subdirectory. Adopt a Claude Code `isolation:worktree` spawn at once: `cleo worktree adopt .claude/worktrees/<sessionId>`. Paths per OS, enforcement, repair and `.worktreeinclude`: `cleo briefing inject --section worktree-rules --field /data/content`.
+Worktrees live only under `~/Worktrees.noindex/<project>/<taskId>/`; make one with `cleo worktree create <taskId>`, never `git worktree add`. NEVER put one in the project root, a sibling directory, another worktree or any `.claude/` subdirectory. Adopt a Claude Code `isolation:worktree` spawn at once: `cleo worktree adopt .claude/worktrees/<sessionId>`. Paths per OS, enforcement, repair and `.worktreeinclude`: `cleo briefing inject --section worktree-rules --field /data/content`.
 
 ## Skill Maintenance (Saga T9799 · Epic T9960)
 

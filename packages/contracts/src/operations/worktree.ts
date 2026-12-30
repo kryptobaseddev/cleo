@@ -249,6 +249,8 @@ export interface CreateWorktreeOptions {
    * @default 'subagent'
    */
   reason?: 'subagent' | 'experiment' | 'parallel-wave';
+  /** What the worktree is for, in the caller's words; kept in the lifecycle log (T16743). */
+  purpose?: string;
   /** Declarative hooks to run after creation. */
   hooks?: WorktreeHook[];
   /** Optional shared project executor injected by CLEO; never imports core into worktree. */
@@ -386,8 +388,8 @@ export interface CreateWorktreeResult {
   /**
    * Absolute path to the created worktree directory.
    *
-   * Always under `~/.local/share/cleo/worktrees/<projectHash>/<taskId>/`
-   * per D029 canonical layout.
+   * `~/Worktrees.noindex/<project>/<taskId>/` (T14803), or the legacy place
+   * of a worktree that was there before.
    */
   path: string;
   /** Branch name created for this worktree (format: `task/<taskId>`). */
@@ -1218,6 +1220,8 @@ export interface WorktreeLifecycleAuditEntry {
   conversation?: string;
   /** Free-form reason — e.g. `orphaned-merged`, `dirty-skip`, `index-lock`. */
   reason?: string;
+  /** What the worktree is for, when its maker said so (T16743). */
+  purpose?: string;
   /** Whether the action completed without error. */
   success: boolean;
   /** Error message when {@link success} is false. */
@@ -1454,6 +1458,40 @@ export interface PreserveWorkerReportsResult {
   skippedCount: number;
   /** Whether {@link PreserveWorkerReportsOpts.dryRun} was set. */
   dryRun: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Create operation (T16743 — a worktree made by hand)
+// ---------------------------------------------------------------------------
+
+/** Options of `cleo worktree create <task>`. */
+export interface CreateTaskWorktreeOpts {
+  /** Project root whose repository gets the worktree. */
+  projectRoot: string;
+  /** Task the worktree and its branch `task/<taskId>` belong to. */
+  taskId: string;
+  /** Branch, tag or commit to start from; HEAD of the main checkout when absent. */
+  baseRef?: string;
+  /** What the worktree is for. */
+  purpose?: string;
+}
+
+/** The worktree of a task: a new one, or the one it had already. */
+export interface CreateTaskWorktreeResult {
+  /** The task. */
+  taskId: string;
+  /** Absolute path of the worktree. */
+  path: string;
+  /** Its branch; `null` for an existing detached worktree. */
+  branch: string | null;
+  /** `false`: the task had this worktree already and nothing was made. */
+  created: boolean;
+  /** What the branch was cut from (only when created). */
+  baseRef?: string;
+  /** The recorded purpose (only when created). */
+  purpose?: string;
+  /** The command that installs dependencies there, when it needs one. */
+  installCommand?: string;
 }
 
 // ---------------------------------------------------------------------------
