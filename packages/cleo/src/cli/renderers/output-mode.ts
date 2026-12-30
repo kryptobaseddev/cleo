@@ -19,7 +19,7 @@
  * @epic T9855
  */
 
-import type { TaskPopulation } from '@cleocode/contracts';
+import type { GoalStatusReport, TaskPopulation } from '@cleocode/contracts';
 import {
   COLLECTION_IDENTITY_FIELDS,
   COLLECTION_KEYS as CONTRACT_COLLECTION_KEYS,
@@ -486,6 +486,40 @@ export class UnsupportedRendererError extends Error {
   }
 }
 
+/** The selected run is separate from the contracts. A binding alone does not prove continuation. */
+function goalSummary({
+  live,
+  goals,
+  runtime,
+  driver,
+  continuationWarning,
+}: GoalStatusReport): string {
+  const short = (value: string, limit: number) =>
+    truncateString(value.replace(/\s+/gu, ' '), limit);
+  const more = 'Omit --summary for details.';
+  if (!live?.goal || live.status === 'none') {
+    const names = goals
+      .slice(0, 3)
+      .map((g) => short(g.slug, 64))
+      .join(', ');
+    return `No matching run returned [runtime ${runtime}] ${goals.length} contracts ${names} ${more}`;
+  }
+  const ended = ['complete', 'failed', 'aborted', 'superseded'].includes(live.status);
+  const open = !ended && live.criteria.find((c) => c.essential && c.status !== 'pass');
+  return [
+    `${short(live.goal, 64)} [${live.status}] run ${short(live.runId ?? '?', 48)}`,
+    `${live.proven}/${live.total} proven`,
+    !ended && `driven=${driver?.driven ?? 'unknown'} stops=${live.bound?.stops ?? 'unknown'}`,
+    open && `open ${short(open.id, 24)} ${short(open.statement, 240)}`,
+    live.blocker && `blocked ${short(live.blocker.reason, 100)}`,
+    continuationWarning && short(continuationWarning, 200),
+    goals.length > 1 && `${goals.length} contracts`,
+    more,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+}
+
 /**
  * Render the dispatch envelope's `data` payload as one line per record.
  *
@@ -504,11 +538,25 @@ export class UnsupportedRendererError extends Error {
  * @task T9932
  * @epic T9855
  */
-export function renderSummary(data: unknown): OutputModeResult {
+export function renderSummary(data: unknown, operation?: string): OutputModeResult {
   if (data === null || typeof data !== 'object') {
     return { text: '', emptyReason: 'no-renderable-records' };
   }
   const rec = data as Record<string, unknown>;
+
+  if (operation === 'goal.status' && 'live' in data && Array.isArray(rec['goals'])) {
+    return { text: goalSummary(data as GoalStatusReport) };
+  }
+  // goal status --open uses goal, while goal list uses slug and state.
+  if ((operation === 'goal.status' || operation === 'goal.list') && Array.isArray(rec['goals'])) {
+    return renderSummaryList(
+      rec['goals'].map((g) => ({
+        id: g.goal ?? g.slug,
+        status: g.status ?? g.state,
+        title: g.title,
+      })),
+    );
+  }
 
   // 1. List shapes — {tasks}, {items}, {results}, {sagas}, {worktrees}, ...
   const entry = pickCollectionEntry(rec);

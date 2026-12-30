@@ -75,6 +75,8 @@ describe('lead startup host', () => {
     expect((await read(goal)).board?.goal).toEqual(goal);
     const quiet = { ...goal, status: 'running', stalledSince: 11 };
     expect((await read(quiet)).board?.goal).toEqual(quiet);
+    const byHand = { ...goal, status: 'not-driven' };
+    expect((await read(byHand)).board?.goal).toEqual(byHand);
     const gone = {
       ...goal,
       status: 'files-missing',

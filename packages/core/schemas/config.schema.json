@@ -29,6 +29,18 @@
         }
       }
     },
+    "sideFiles": {
+      "type": "object",
+      "description": "Files agents keep beside CLEO: state, handoff, plan, to-do (T16578).",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["enforce", "observe", "off"],
+          "description": "enforce (default) stores the text and refuses the clear files, observe stores and lets them through, off stores and refuses nothing. CLEO_SIDE_FILES overrides it."
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "description": "Resource governor and monitor settings (T11994). resources.agentSession sets the spawned agent-session budget (T14227).",

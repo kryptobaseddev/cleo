@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { GoalFileCopy, GoalKind, GoalRunCopy } from '@cleocode/contracts';
+import type { GoalFileCopy, GoalHarnessHook, GoalKind, GoalRunCopy } from '@cleocode/contracts';
 import {
   GOAL_RUN_STATES,
   RESUME_GOAL_BYTES,
@@ -26,17 +26,25 @@ import { shellQuote } from '../lib/shell-quote.js';
 import { getLogger } from '../logger.js';
 import { goalCheckouts, resolveStoreCleoDir } from '../paths.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
-import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
+import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
 import { unreadCodexGoals } from './codex-goal.js';
 import { goalFolders, storeMark } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
-import { GOAL_QUIET_MS, goalStalledSince, isGoalMoving } from './driver.js';
+import {
+  GOAL_QUIET_MS,
+  goalHarnessHook,
+  goalStalledSince,
+  isGoalMoving,
+  missingGoalHook,
+  NO_TURNS,
+} from './driver.js';
 import { harnessGoals } from './harness-copy.js';
 import { contractIn, endsGoal, goalRowId, minuteOf, readRun, runCopy } from './run-file.js';
 import { GOAL_RUNTIME_ABSENT, readGoalTurns, resolveGoalBin } from './runtime.js';
+import { goalHarnessOf } from './start-wiring.js';
 
 /** A goal that is not met, given up or replaced, with its newest run. */
 export interface OpenGoal {
@@ -424,6 +432,22 @@ export function undriven(goal: OpenGoal): string | undefined {
 }
 
 /**
+ * Why a run that may still be driven only goes on by hand (T16655), or `undefined`. Its turns are
+ * read only when its hook file says so.
+ */
+async function withoutHook(
+  goal: OpenGoal,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string | undefined> {
+  const { runId, slug, run } = goal;
+  const at = { runId, status: run.status, harness: run.harness, sessionId: run.harnessSessionId };
+  const noTurnYet = { ...NO_TURNS, boundAt: Date.now() };
+  if (missingGoalHook(goal.root, at, noTurnYet, env) === undefined) return undefined;
+  const turns = await readGoalTurns(goal.root, slug, runId, env, 500);
+  return missingGoalHook(goal.root, at, turns, env);
+}
+
+/**
  * The command that continues a goal nobody drives; for an aborted one also the command that
  * ends it.
  */
@@ -527,7 +551,10 @@ export interface OpenGoalRow {
   readonly runId: string;
   /** Its title. */
   readonly title: string | null;
-  /** The runtime's state of the run, or `files-missing` when only the stored copy is left. */
+  /**
+   * The runtime's state of the run, `files-missing` when only the stored copy is left, or
+   * `not-driven` when its harness has no Stop hook that continues it.
+   */
   readonly status: string;
   /** Why nobody drives it, when that is so. */
   readonly state?: string;
@@ -561,15 +588,17 @@ export interface OpenGoalRow {
  */
 export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]> {
   const root = realpathSync(projectRoot);
-  return (await openGoals(root)).map((goal) => {
+  const rows = (await openGoals(root)).map(async (goal): Promise<OpenGoalRow> => {
     const { slug, runId, title, run, same } = goal;
-    const state = undriven(goal);
-    const go = state === undefined ? undefined : continueWith(goal, root);
+    const stopped = undriven(goal);
+    const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
+    const state = stopped ?? byHand;
+    const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root);
     return {
       goal: slug,
       runId,
       title,
-      status: isGone(goal) ? 'files-missing' : run.status,
+      status: isGone(goal) ? 'files-missing' : byHand ? 'not-driven' : run.status,
       ...(state !== undefined && { state }),
       ...(go !== undefined && { continue: go }),
       harness: run.harness,
@@ -583,6 +612,25 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       folder: join(goal.root, goal.dir),
     };
   });
+  return Promise.all(rows);
+}
+
+/**
+ * With an open goal: whether the program that continues it is in place in the harness of this
+ * process (T16655). A goal set in a harness itself needs none.
+ *
+ * @param projectRoot - Project root.
+ * @returns The state of its Stop hook; `undefined` without such a goal or outside a harness.
+ */
+export async function sessionGoalHook(projectRoot: string): Promise<GoalHarnessHook | undefined> {
+  const keys = resolveTerminalKeys();
+  const harness = TERMINAL_KEY_SOURCES.find(
+    ({ kind, envVar }) => kind === 'provider' && keys.some(({ source }) => source === envVar),
+  )?.origin;
+  if (harness === undefined) return undefined;
+  const root = realpathSync(projectRoot);
+  if (!(await openGoals(root)).some(({ inHarness }) => !inHarness)) return undefined;
+  return goalHarnessHook(root, goalHarnessOf(harness) ?? harness);
 }
 
 /**
@@ -679,12 +727,12 @@ export async function currentGoal(
   const { slug, runId } = goal;
   const run = await withStatements(goal);
   // A state this CLEO does not know leaves the goal open, and the line names it.
-  const status = isGone(goal)
+  const state = isGone(goal)
     ? 'files-missing'
     : (GOAL_RUN_STATES.find((known) => known === run.status) ?? 'unrecognized');
 
   const counts = new Map<string, number>();
-  for (const { status: state } of run.criteria) counts.set(state, (counts.get(state) ?? 0) + 1);
+  for (const { status: proof } of run.criteria) counts.set(proof, (counts.get(proof) ?? 0) + 1);
   const stopped = endOf(goal) ?? undriven(goal);
   const present = goal.run.ended || goal.inHarness || resolveGoalBin(env) !== null;
   const why = present
@@ -692,7 +740,10 @@ export async function currentGoal(
     : stopped
       ? `${stopped}; cleo-goal is not on PATH`
       : GOAL_RUNTIME_ABSENT;
-  const ended = !!goal.run.ended || status === 'failed' || status === 'aborted';
+  const ended = !!goal.run.ended || state === 'failed' || state === 'aborted';
+  // It only goes on by hand: never shown as a run that somebody drives.
+  const byHand = stopped ? undefined : await withoutHook(goal, env);
+  const status = byHand ? 'not-driven' : state;
   const first = ended ? undefined : run.criteria.find((row) => row.status !== 'pass');
   const next = first && { id: first.id, status: first.status };
   const stalledSince =
@@ -702,7 +753,7 @@ export async function currentGoal(
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
   const line = goalLine(
     goal,
-    why ?? `${run.harness ?? 'driven'}${quiet}`,
+    why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
     (why && !goal.run.ended && continueWith(goal, root)) || read,
     open.length > 0 ? rest : [],
     ends,
@@ -731,7 +782,7 @@ export async function currentGoal(
     goal.inHarness && run.usage && { usage: run.usage },
     goal.inHarness && goal.title !== null && { text: goal.title },
     { byCriterion: Object.fromEntries(run.criteria.map((row) => [row.id, row.status])) },
-    { selection: ended ? 'latest-finished' : why ? 'latest-open' : 'latest-live' },
+    { selection: ended ? 'latest-finished' : why || byHand ? 'latest-open' : 'latest-live' },
   ];
   for (const part of parts) {
     const candidate = part ? { ...shown, ...part } : shown;

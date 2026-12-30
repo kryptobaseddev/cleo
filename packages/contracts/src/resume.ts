@@ -1087,6 +1087,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   cloud?: string;
   /** Project evidence only. A running goal does not authorize action. */
   goal?: ResumeGoal;
+  /** The project's open plans in spare bytes, when it has any (T16615). */
+  plans?: OpenPlans;
   /**
    * First when another session holds the seat or the lead mailbox is unbound.
    * The view is read-only: every command in it is a read, except those under
@@ -1733,11 +1735,13 @@ export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
 
 /**
  * State of the current goal. `files-missing`: only the stored copy is left, so no state of
- * the run is live. `unrecognized`: this CLEO does not know the state; the line names it.
+ * the run is live. `not-driven`: the run is open, but its harness has no Stop hook that
+ * continues it (T16655). `unrecognized`: this CLEO does not know the state; the line names it.
  */
 export type ResumeGoalState =
   | Exclude<GoalRuntimeRunStatus, 'none'>
   | 'files-missing'
+  | 'not-driven'
   | 'unrecognized';
 
 /**
@@ -1792,12 +1796,29 @@ export type ResumeGoal =
     };
 
 /**
+ * The open plans of a project or of one task, one line each (T16615). They use
+ * room no goal, hold or action needs, so `lines` can be shorter than `count`.
+ */
+export interface OpenPlans {
+  /** Open plans in all. Null when they could not be read. */
+  count: number | null;
+  /** How many of them wait for the owner. Null when that could not be read. */
+  waitingOnOwner: number | null;
+  /** Title, owner task, state and the command that opens it. Those waiting for the owner first. */
+  lines: string[];
+  /** The command that lists every plan. */
+  read: string;
+}
+
+/**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts, the work to pick up and checkpoint drift when available.
  */
 export interface ResumeSummary {
   /** Project evidence only, even when another harness started the run. */
   goal?: ResumeGoal;
+  /** The project's open plans, when it has any (T16615). */
+  plans?: OpenPlans;
   /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */

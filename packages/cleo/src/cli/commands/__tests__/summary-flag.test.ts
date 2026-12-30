@@ -221,6 +221,60 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     return stdoutSpy.mock.calls.map((c) => String(c[0])).join('');
   }
 
+  it('summarizes a large selected run without repeating its criteria or hiding a failed continuation', () => {
+    setSummaryMode(true);
+    const criteria = Array.from({ length: 254 }, (_, i) => ({
+      id: `C${i + 1}`,
+      essential: i !== 1,
+      status: i === 0 ? 'pass' : 'unknown',
+      statement: `Step ${i + 1}\n${'proof '.repeat(60)}`,
+    }));
+    const live = {
+      goal: 'recovery',
+      status: 'running',
+      runId: 'run-2',
+      proven: 1,
+      total: 254,
+      bound: { stops: 0, sessionID: 'hidden-session' },
+      criteria,
+      cleo: { goal: criteria },
+    };
+    const report = {
+      runtime: 'installed',
+      live,
+      goals: [{ slug: 'recovery' }],
+      continuationWarning: 'No Stop has arrived.\nContinuation unproven.',
+    };
+    cliOutput(report, { command: 'goal status', operation: 'goal.status' });
+    const line = captured().trim();
+    expect(line).toContain('recovery [running] run run-2 | 1/254 proven');
+    expect(line).toContain('driven=unknown stops=0 | open C3 Step 3');
+    expect(line).toContain('No Stop has arrived. Continuation unproven.');
+    expect(line).toContain('Omit --summary');
+    expect(line).not.toMatch(/hidden-session|Step 4|\n/);
+    // T16645: the installed CLI returned 118,157 bytes for a 254-criterion goal.
+    expect(Buffer.byteLength(captured())).toBeLessThan(118_157 / 100);
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(report, { command: 'goal status', operation: 'goal.status' });
+    expect(JSON.parse(captured()).data.live.criteria).toEqual(criteria);
+  });
+
+  it('distinguishes drafts, completed runs and project goal lists', () => {
+    const draft = { runtime: 'not-installed', live: null, goals: [{ slug: 'draft' }] };
+    expect(renderSummary(draft, 'goal.status').text).toContain(
+      'No matching run returned [runtime not-installed]',
+    );
+    const live = { goal: 'done', runId: 'r', status: 'complete', proven: 4, total: 4 };
+    const ended = renderSummary({ ...draft, runtime: 'installed', live }, 'goal.status').text;
+    expect(ended).toContain('done [complete] run r | 4/4 proven');
+    expect(ended).not.toMatch(/open |driven=/);
+    const open = { goals: [{ goal: 'work', status: 'paused', title: 'Plan' }] };
+    expect(renderSummary(open, 'goal.status').text).toBe('work [paused] Plan');
+    const list = { goals: [{ slug: 'work', state: 'waiting', title: 'Plan' }] };
+    expect(renderSummary(list, 'goal.list').text).toBe('work [waiting] Plan');
+  });
+
   it('--summary alone renders 1-line-per-record (envelope mode default)', () => {
     setSummaryMode(true);
     cliOutput(

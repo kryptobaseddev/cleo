@@ -973,7 +973,12 @@ describe('Viewer API — cross-doc-type consistency', () => {
 
     const handle = await startViewerOnOSPort();
     try {
-      const { status, body } = await fetchJson(handle.host, handle.port, '/api/search?q=hit');
+      const exact = await fetchJson(handle.host, handle.port, '/api/search?q=hit-shape');
+      expect(exact.status).toBe(200);
+      expect(exact.body?.data?.hits).toMatchObject([{ slug: 'hit-shape', score: 1 }]);
+
+      // A similarity hit keeps its score. An exact title would take priority.
+      const { status, body } = await fetchJson(handle.host, handle.port, '/api/search?q=body');
       expect(status).toBe(200);
       const hits = body?.data?.hits as Record<string, unknown>[];
       expect(hits.length).toBe(1);

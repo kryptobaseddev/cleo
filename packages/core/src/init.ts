@@ -2194,26 +2194,8 @@ export async function deployStarterBundle(
     }
   }
 
-  // Deploy CLEOOS-IDENTITY.md to global XDG via shared utility.
-  // Single SSoT at global path; project path reserved for optional per-project
-  // override (loader: cant-context.ts readIdentityFile reads project→global).
-  // Same utility is called by `cleo upgrade` so existing projects self-heal.
-  try {
-    const { ensureGlobalIdentity } = await import('./scaffold.js');
-    const identityResult = await ensureGlobalIdentity();
-    if (identityResult.action === 'created') {
-      created.push(`identity: ${identityResult.path}`);
-    } else if (identityResult.action === 'skipped' && identityResult.details) {
-      warnings.push(`identity skipped: ${identityResult.details}`);
-    }
-  } catch (err) {
-    warnings.push(`identity deploy failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
   // T13409: report only a deploy that copied something, so a re-run is quiet.
   if (copied > 0) {
-    created.push(
-      'starter-bundle: team + agent .cant files deployed to .cleo/ (identity at global XDG)',
-    );
+    created.push('starter-bundle: team + agent .cant files deployed to .cleo/');
   }
 }

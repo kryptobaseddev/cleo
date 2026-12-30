@@ -1134,6 +1134,8 @@ export interface ReviewVerdictInput {
   answers?: string;
   /** Record a shadow verdict (T14372): every check still applies; it never counts toward a merge. */
   shadow?: boolean;
+  /** Test files changed after the merge that the reviewer accepts, and the `main` commit they were read on (T15622). */
+  laterTest?: { commit: string; files: readonly string[] };
   /** Reject the verdict when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
 }
@@ -1243,6 +1245,7 @@ export async function recordReviewVerdict(
     });
   }
   const reviewer = await resolveReviewer(projectRoot, env);
+  const laterTest = input.laterTest && (await readLaterTest(projectRoot, input.laterTest));
 
   const local = input.prNumber === LOCAL_REVIEW;
   const target = local ? 'local' : input.prNumber;
@@ -1302,7 +1305,7 @@ export async function recordReviewVerdict(
   const clearedHeads = local
     ? null
     : await clearedDispatchHeads(projectRoot, input.prNumber, claimRows, deps);
-  const authors = reviewAuthors(
+  let authors = reviewAuthors(
     task,
     claimRows,
     commitMessages,
@@ -1339,6 +1342,28 @@ export async function recordReviewVerdict(
         fix: `The session that delivered ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session.`,
       },
     );
+  }
+
+  let commitsWithoutAuthor: string[] = [];
+  if (laterTest) {
+    // Only after the checks above: a later trailer must not make an unproven author look proven.
+    const base = (await deps.prDiff(projectRoot, input.prNumber))?.mergeBaseSha;
+    const later = laterTestAuthors(projectRoot, input.prNumber, base, laterTest);
+    commitsWithoutAuthor = later.commitsWithoutAuthor;
+    if (reviewerIsAuthor(later, reviewer)) {
+      // @sync-invariant none:input-shape a reviewer who changed the later test is refused before the verdict row is written
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `The reviewer (session ${reviewer.sessionId}, agent ${reviewer.agentId}) changed ${laterTest.files.join(', ')} after the PR's base; a verdict must come from someone else`,
+        {
+          fix: 'Hand the packet and the changed test to a reviewer agent that runs under its own CLEO session and agent id.',
+        },
+      );
+    }
+    authors = {
+      sessionIds: [...new Set([...authors.sessionIds, ...later.sessionIds])].sort(),
+      agentIds: [...new Set([...authors.agentIds, ...later.agentIds])].sort(),
+    };
   }
 
   if (reviewerIsAuthor(authors, reviewer)) {
@@ -1440,6 +1465,10 @@ export async function recordReviewVerdict(
     }
   }
   const acRow = (await accessor.getAcRows(input.taskId)).find((r) => `AC${r.ordinal}` === input.ac);
+  const laterRecord = laterTest && {
+    ...laterTest,
+    ...(commitsWithoutAuthor.length > 0 ? { commitsWithoutAuthor } : {}),
+  };
   // T14865: recording the same verdict again is idempotent. When this reviewer's latest
   // verdict on this criterion and head already says the same thing about the same packet
   // and criterion text, that verdict is returned and no row is added. A different outcome,
@@ -1449,6 +1478,7 @@ export async function recordReviewVerdict(
     packetSha256: packet.packetSha256,
     acTextSha256: acRow ? acTextSha256(acRow.text) : undefined,
     reviewer,
+    laterTest: laterRecord,
   });
   if (repeat !== undefined) {
     if (input.expectedEpoch !== undefined) {
@@ -1484,6 +1514,7 @@ export async function recordReviewVerdict(
     packetSha256: packet.packetSha256,
     ...(input.answers !== undefined ? { answers: input.answers } : {}),
     ...(input.shadow === true ? { shadow: true as const } : {}),
+    ...(laterRecord ? { laterTest: laterRecord } : {}),
     createdAt: new Date().toISOString(),
   };
   const entry = {
@@ -1518,6 +1549,107 @@ export async function recordReviewVerdict(
     });
   }
   return verdict;
+}
+
+/** Run git for {@link readLaterTest} and {@link laterTestAuthors}; throws on any git error. */
+function reviewGit(cwd: string, args: readonly string[]): string {
+  return execFileSync(
+    'git',
+    args,
+    boundedExecOptions({
+      cwd,
+      encoding: 'utf-8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }),
+  ).trim();
+}
+
+/** The full commit and files of a `laterTest`; refused unless the commit is on main and has them. */
+async function readLaterTest(
+  cwd: string,
+  { commit, files }: { commit: string; files: readonly string[] },
+): Promise<{ commit: string; files: string[] }> {
+  const refuse = (why: string): CleoError =>
+    // @sync-invariant none:input-shape a later test that is not on main is refused before anything is written
+    new CleoError(ExitCode.VALIDATION_ERROR, why, {
+      fix: 'Run git fetch, then give a commit of main (git log --first-parent) in --commit and test files relative to the repository root, comma-separated, in --files.',
+    });
+  let sha: string;
+  try {
+    sha = reviewGit(cwd, [
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `${commit}^{commit}`,
+    ]);
+    for (const file of files) reviewGit(cwd, ['cat-file', '-e', `${sha}:${file}`]);
+  } catch {
+    // @sync-invariant none:input-shape an unknown commit or a file it lacks names no later test
+    throw refuse(`Commit ${commit} does not have ${files.join(', ')} here`);
+  }
+  // @sync-invariant none:input-shape a later test needs at least one file
+  if (files.length === 0) throw refuse('--files names no test file');
+  const { isDefaultBranchCommit } = await import('../release/ci-evidence.js');
+  if (!isDefaultBranchCommit(sha, cwd))
+    // @sync-invariant none:input-shape a commit that is not on main has no main run to speak for it
+    throw refuse(
+      `Commit ${sha.slice(0, 12)} is not a commit of main, so no run on main can speak for its tests`,
+    );
+  return { commit: sha, files: [...files] };
+}
+
+/**
+ * Who changed the files of a `laterTest` since the PR's base (T15622), from the trailers of every
+ * commit that touched them, merged branches included, and the commits without such a trailer.
+ * `--full-history` keeps a change that also landed on another branch; `-c --name-only` names no
+ * file for a merge that only took one side, so merging main into a branch makes nobody an author.
+ */
+function laterTestAuthors(
+  cwd: string,
+  prNumber: number,
+  base: string | undefined,
+  { commit, files }: { commit: string; files: readonly string[] },
+): ReviewAuthors & { commitsWithoutAuthor: string[] } {
+  try {
+    // @sync-invariant none:input-shape an unknown base is refused below like any unreadable history
+    if (!base) throw new Error('no base');
+    const log = reviewGit(cwd, [
+      '--literal-pathspecs',
+      'log',
+      '--full-history',
+      '-c',
+      '--name-only',
+      '--format=%x00%H%n%B%x00',
+      `${base}..${commit}`,
+      '--',
+      ...files,
+    ]);
+    // Message and file names alternate after the leading NUL.
+    const parts = log.split('\0').map((part) => part.trim());
+    const messages = parts.filter((_, i) => i % 2 === 1 && parts[i + 1] !== '');
+    return {
+      sessionIds: trailerValues(messages, COMMIT_SESSION_TRAILER),
+      agentIds: trailerValues(messages, COMMIT_AGENT_TRAILER),
+      commitsWithoutAuthor: messages
+        .filter(
+          (m) =>
+            trailerValues([m], COMMIT_SESSION_TRAILER).length === 0 &&
+            trailerValues([m], COMMIT_AGENT_TRAILER).length === 0,
+        )
+        .map((m) => m.slice(0, 40)),
+    };
+  } catch {
+    // @sync-invariant none:input-shape unreadable commits prevent proving review independence
+    throw new CleoError(
+      ExitCode.NOT_FOUND,
+      `The commits that changed ${files.join(', ')} since the base of PR #${prNumber} could not be read, so their authors cannot be named`,
+      {
+        fix: 'Check gh auth status, run git fetch (git fetch --unshallow in a shallow clone), then record the verdict again.',
+      },
+    );
+  }
 }
 
 /**
@@ -1588,6 +1720,7 @@ async function repeatedVerdict(
     packetSha256: string;
     acTextSha256: string | undefined;
     reviewer: { sessionId: string; agentId: string | null };
+    laterTest: ReviewVerdict['laterTest'];
   },
 ): Promise<ReviewVerdict | undefined> {
   const prior = (
@@ -1608,7 +1741,8 @@ async function repeatedVerdict(
     latest.packetSha256 === bound.packetSha256 &&
     latest.acTextSha256 === bound.acTextSha256 &&
     (latest.answers ?? undefined) === (input.answers ?? undefined) &&
-    (latest.shadow === true) === (input.shadow === true);
+    (latest.shadow === true) === (input.shadow === true) &&
+    canonicalJson(latest.laterTest ?? null) === canonicalJson(bound.laterTest ?? null);
   return same ? latest : undefined;
 }
 

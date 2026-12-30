@@ -15,6 +15,7 @@
 import { existsSync } from 'node:fs';
 import type {
   DataAccessor,
+  ResumeSavedStates,
   ResumeSummary,
   Session,
   SessionContinuation,
@@ -118,7 +119,7 @@ import {
   startOwnSession,
   unbindSessionTerminals,
 } from '../store/session-store.js';
-import { getDbPath } from '../store/sqlite.js';
+import { getDbPath, hasSavedRecords } from '../store/sqlite.js';
 import {
   getTaskHistory,
   type StartTaskOptions,
@@ -932,7 +933,7 @@ export async function sessionStart(
     let previousDebrief: DebriefData | null = null;
     // T12378: the global provider-instruction refresh runs beside the briefing
     // (bounded, non-fatal) and reports in the envelope.
-    const deliveryPromise = refreshGlobalInstructionDelivery();
+    const deliveryPromise = refreshGlobalInstructionDelivery(projectRoot);
     if (params.briefing) {
       try {
         briefing = await computeBriefing(projectRoot, {
@@ -977,15 +978,52 @@ export async function sessionStart(
       }
     }
 
-    // T16651: goals of ended sessions can be in a harness's transcript only.
-    const { mayHaveGoals } = await import('../paths.js');
-    if (mayHaveGoals(projectRoot)) {
-      const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
-      await copyChangedGoalsInBackground(projectRoot);
+    // T16577: the briefing carries it too, so it is named once.
+    let savedStates: ResumeSavedStates | undefined;
+    if (!briefing) {
+      try {
+        if (await hasSavedRecords(projectRoot)) {
+          const { savedStatesForResume } = await import('../sessions/save-state.js');
+          savedStates = await savedStatesForResume(projectRoot, {
+            brief: true,
+            agent: agentIdentifier ?? undefined,
+            sessionId,
+          });
+        }
+      } catch (error) {
+        pushWarning({
+          // @sync-invariant none:local-only advisory; the session row is already written
+          code: 'W_SAVED_STATE_UNREAD',
+          severity: 'warn',
+          message: `Saved states could not be read: ${error instanceof Error ? error.message : String(error)}. Run cleo save --list.`,
+        });
+      }
+    }
+
+    // T16655: an open goal stops unnoticed in a harness without its Stop hook, so that comes first.
+    let goalDriver: SessionStartWarnings['goalDriver'];
+    try {
+      const { mayHaveGoals } = await import('../paths.js');
+      if (mayHaveGoals(projectRoot)) {
+        const { sessionGoalHook } = await import('../goal/current.js');
+        goalDriver = await sessionGoalHook(projectRoot);
+        // T16651: goals of ended sessions can be in a harness's transcript only.
+        const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
+        await copyChangedGoalsInBackground(projectRoot);
+      }
+    } catch (error) {
+      pushWarning({
+        // @sync-invariant none:local-only advisory; the session row is already written
+        code: 'W_GOAL_DRIVER_UNREAD',
+        severity: 'warn',
+        message: `Whether an open goal goes on in this harness could not be read: ${error instanceof Error ? error.message : String(error)}. Run cleo goal status.`,
+      });
     }
 
     const enrichedSession = {
+      ...(goalDriver && { goalDriver }),
       ...newSession,
+      ...(savedStates && { savedStates }),
       ...(briefing && { briefing }),
       ...(previousDebrief && { previousDebrief }),
       ...(previousHandoff && { previousHandoff }),
@@ -2133,17 +2171,21 @@ export async function sessionComputeHandoff(
 }
 
 /**
- * Report stale global provider instruction files (T12378); never writes them (T13409).
+ * Report stale global provider instruction files (T12378) and harnesses that get no
+ * instructions in this project (T16622); never writes them (T13409).
  *
  * Bounded and non-fatal: a failure — including failing to load the module —
  * becomes a `failed` report in the envelope instead of failing the command.
  *
+ * @param projectRoot - Project whose instruction files count.
  * @returns The refresh report for the envelope.
  */
-async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefreshReport> {
+async function refreshGlobalInstructionDelivery(
+  projectRoot: string,
+): Promise<GlobalInstructionRefreshReport> {
   try {
     const { refreshStaleGlobalInstructions } = await import('../injection.js');
-    return await refreshStaleGlobalInstructions();
+    return await refreshStaleGlobalInstructions({ projectRoot });
   } catch (err) {
     // Loaded lazily: this module is on the startup path of `cleo show` (gate 39).
     const { GLOBAL_INSTRUCTION_REFRESH_COMMAND } = await import(
@@ -2223,7 +2265,7 @@ export async function sessionBriefing(
         ...options,
         ...(resolvedSessionId ? { activeSessionId: resolvedSessionId } : {}),
       }),
-      refreshGlobalInstructionDelivery(),
+      refreshGlobalInstructionDelivery(projectRoot),
     ]);
     // T12684: a stale focus pointer is a coded warning on the envelope too.
     if (briefing.staleFocus) {
