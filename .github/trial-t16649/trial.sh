@@ -43,7 +43,7 @@ node -e 'const d=JSON.parse(require("fs").readFileSync("first.json","utf8").trim
 check 'sign-in succeeds' data first.json 'd.success'
 check 'the command is there' "$launcher" --version
 check 'says how to undo it' grep -q 'To undo it' first.err
-check 'no owner key was made' bash -c '! grep -rqs "\"ownerPub\"\|owner_pub" "$HOME/.local/share/agentmbx/config.json"'
+check 'no owner key was made' bash -c 'cd "$HOME/.local/share/agentmbx" && [ -f config.json ] && [ ! -e owner.key ] && [ ! -e owner.json ]'
 if [ "$kind" = full ]; then
   check 'set up' data first.json 'd.data.agentmbx.setup.state==="done"'
   check 'names Codex to restart' data first.json 'd.data.agentmbx.setup.restart.includes("Codex")'
