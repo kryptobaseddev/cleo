@@ -760,6 +760,16 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       restart: ['Claude Code', 'Codex'],
       fix: expect.stringContaining('setup --yes --no-owner'),
     });
+    const server = await setUp({
+      stdout: `${TABLE}\ndaemon: this computer has no systemd user session, so no background service was installed. Start it yourself`,
+    });
+    expect(server.result).toMatchObject({
+      state: 'failed',
+      installed: true,
+      reason: expect.stringMatching(/no background service was installed$/),
+      fix: expect.stringMatching(/agentmbx" daemon$/),
+      undo: expect.not.stringContaining('daemon uninstall'),
+    });
     const late = await setUp({ exitCode: null, stdout: '', leaves: null });
     expect(late.result).toMatchObject({
       state: 'failed',
