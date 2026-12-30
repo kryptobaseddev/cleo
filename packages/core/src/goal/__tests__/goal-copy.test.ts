@@ -833,9 +833,18 @@ describe('the current goal on resume and briefing (T16589)', () => {
     expect(await lineOf()).toBe(
       'OWNER GOAL Ship A | lead-continuity | 1/2 | its run is used up, nobody drives it | cleo goal resume lead-continuity | 1 other open goal: ship-a; all: cleo goal status --open',
     );
-    // One another session drives right now is not the one to pick up.
+    // One another session drives right now is not the one to pick up. "cleo goal status" would show
+    // that one, since it was written last, so the line names the list.
+    other({ createdAt: RUN.createdAt - 1 });
     putRun({ updatedAt: Date.now() });
-    expect(await currentGoal(root)).toMatchObject({ goal: 'lead-continuity' });
+    expect(await currentGoal(root)).toMatchObject({
+      goal: 'lead-continuity',
+      status: 'running',
+      read: 'cleo goal status --open',
+      line: expect.stringMatching(
+        /\| lead-continuity \|.* \| cleo goal status --open \| 1 other open goal: ship-a/,
+      ),
+    });
     // One whose run was aborted comes after both.
     other({ status: 'aborted', updatedAt: RUN.updatedAt + 9 });
     expect(await currentGoal(root)).toMatchObject({ goal: 'ship-a' });
@@ -874,6 +883,9 @@ describe('the current goal on resume and briefing (T16589)', () => {
     });
     vi.stubEnv('CLEO_SESSION_ID', id);
     expect(await lineOf()).toMatch(/\| ship-a \|.*1 other open goal: lead-continuity; all: /);
+    // Of two that serve the task, the one that can go on, though the other has the newer turn.
+    other({ status: 'aborted', updatedAt: RUN.updatedAt + 9 });
+    expect(await currentGoal(root)).toMatchObject({ goal: 'ship-a' });
     // The goal this session holds itself still comes first.
     other({ bound: { ...RUN.bound, sessionID: 'native-9' } });
     writeFileSync(file, readFileSync(file, 'utf8').replace('[T1]', '[T7]').replace('T3#', 'T7#'));
