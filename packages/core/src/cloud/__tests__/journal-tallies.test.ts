@@ -80,26 +80,27 @@ describe('journalTallies (T12999)', () => {
     ref: ref(r, seq),
     deltas: { tasks: { created, deleted: 0 } },
   });
-  /** A refused insert at `seq` of replica `r`, settled after every checkpoint unless said otherwise. */
+  /** A refused insert at `seq` of replica `r`, settled unless said otherwise. */
   const refusal = (
     r: string,
     seq: number,
     row: RefusedInsert['row'],
-    settledAt: string | null = '2027',
+    settled = true,
     replicaSeq = 0,
   ): RefusedInsert => ({
     ref: ref(r, replicaSeq),
     table: 'tasks',
     uid: `${r}-${seq}-${row}`,
     seq,
-    settledAt,
+    settled,
     row,
   });
   const voids = (
     voided: DeclaredTxn[],
     revived: DeclaredTxn[] = [],
     [after, upTo]: [number | null, number] = [0, 10],
-  ): CheckpointVoids => ({ after, upTo, createdAt: '2026', voided, revived });
+    byCount = false,
+  ): CheckpointVoids => ({ after, upTo, byCount, voided, revived });
   const none = journalTallies(null, STREAM, parent, { txns: [] });
   const settle = (
     rows: number,
@@ -110,17 +111,21 @@ describe('journalTallies (T12999)', () => {
 
   it('a restored insert revives the void of its own transaction, and no other (T16727)', () => {
     const voided = [made('x', 1), made('y', 1)];
-    const refused = [refusal('x', 1, 'none', null), refusal('y', 2, 'here')];
+    const refused = [refusal('x', 1, 'none', false), refusal('y', 2, 'here')];
     const one = settle(6, voided, [voids(voided)], refused);
     expect(one.unexplained).toEqual([]);
     expect(one.revived).toEqual([made('y', 1)]);
     expect(one.tallies.rows).toEqual({ tasks: 6 });
-    // A row more than was restored, and one restored before the checkpoint was made: refused.
     expect(settle(7, voided, [voids(voided)], refused).unexplained).toEqual(['tasks']);
-    const early = [refusal('x', 1, 'none', null), refusal('z', 2, 'here', '2025')];
-    expect(settle(6, [made('x', 1)], [voids([made('x', 1)])], early).unexplained).toEqual([
-      'tasks',
-    ]);
+  });
+
+  it('an insert restored before the checkpoint was made does not count as back since (T16727)', () => {
+    // Two were refused and one was missing in the checkpoint: the other was back by then.
+    const both = [refusal('x', 1, 'none', false), refusal('x', 1, 'here')];
+    expect(settle(6, [made('x', 1)], [voids([made('x', 1)])], both).unexplained).toEqual(['tasks']);
+    const older = [voids([made('x', 1)], [], [0, 10], true)];
+    const early = [refusal('x', 1, 'none', false), refusal('z', 2, 'here')];
+    expect(settle(6, [made('x', 1)], older, early).unexplained).toEqual(['tasks']);
   });
 
   it('a restored row that was named and deleted since leaves the next one of its transaction (T16727)', () => {
@@ -135,20 +140,21 @@ describe('journalTallies (T12999)', () => {
 
   it('a checkpoint that named a loss by count is revived by count (T16727)', () => {
     // Refused was y; the older release named the first transaction of the window.
-    const line = [voids([made('x', 1)])];
-    const back = settle(6, [made('x', 1)], line, [refusal('y', 5, 'here')]);
-    expect(back.revived).toEqual([made('x', 1)]);
-    expect(settle(7, [made('x', 1)], line, [refusal('y', 5, 'here')]).unexplained).toEqual([
-      'tasks',
-    ]);
+    const x = [made('x', 1)];
+    const y = [refusal('y', 5, 'here')];
+    const older = [voids(x, [], [0, 10], true)];
+    expect(settle(6, x, older, y).revived).toEqual(x);
+    expect(settle(7, x, older, y).unexplained).toEqual(['tasks']);
     // Of another window, or of one whose start is not listed: not this one's.
-    expect(settle(6, [made('x', 1)], line, [refusal('y', 11, 'here')]).unexplained).toEqual([
-      'tasks',
-    ]);
-    const cut = [voids([made('x', 1)], [], [null, 10])];
-    expect(settle(6, [made('x', 1)], cut, [refusal('y', 5, 'here')]).unexplained).toEqual([
-      'tasks',
-    ]);
+    expect(settle(6, x, older, [refusal('y', 11, 'here')]).unexplained).toEqual(['tasks']);
+    const cut = [voids(x, [], [null, 10], true)];
+    expect(settle(6, x, cut, y).unexplained).toEqual(['tasks']);
+  });
+
+  it('a checkpoint of another computer that names x is no word about y (T16727)', () => {
+    const x = [made('x', 1)];
+    const here = [refusal('x', 1, 'none', false), refusal('y', 5, 'here')];
+    expect(settle(6, x, [voids(x)], here).unexplained).toEqual(['tasks']);
   });
 
   it('a new loss is named on the transaction whose insert was refused (T16727)', () => {
@@ -161,7 +167,7 @@ describe('journalTallies (T12999)', () => {
     const lost = settleShortfalls(t, { tasks: 7 }, ['tasks'], {
       voided: [],
       line: [],
-      refused: [refusal('y', 12, 'none', null)],
+      refused: [refusal('y', 12, 'none', false)],
     });
     expect(lost.tallies.voided).toEqual([made('y', 1)]);
   });
@@ -177,22 +183,21 @@ describe('journalTallies (T12999)', () => {
         checkpointId: id,
         parentCheckpointId: parentId,
         coversSeq,
-        createdAt: '2026',
         manifest,
       }) as Checkpoint;
     const c1 = cp('1', null, 5, { voided: [made('x', 2)] });
     const c2 = cp('2', '1', 10, { voided: [made('y', 1)] });
     const c3 = cp('3', '2', 20, { revived: [made('x', 1)] });
     const fork = cp('f', '1', 9, { voided: [made('z', 9)] });
-    expect(voidedLineage(c3, [c3, fork, c2, c1])).toEqual({
+    expect(voidedLineage(c3, [c3, fork, c2, c1], (c) => c === c2)).toEqual({
       voided: [made('x', 1), made('y', 1)],
       line: [
         voids([made('x', 2)], [], [0, 5]),
-        voids([made('y', 1)], [], [5, 10]),
+        voids([made('y', 1)], [], [5, 10], true),
         voids([], [made('x', 1)], [10, 20]),
       ],
     });
-    expect(voidedLineage(c3, [c3, c2])).toEqual({
+    expect(voidedLineage(c3, [c3, c2], () => false)).toEqual({
       voided: [made('y', 1)],
       line: [voids([made('y', 1)], [], [null, 10]), voids([], [made('x', 1)], [10, 20])],
     });

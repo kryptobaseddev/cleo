@@ -183,8 +183,8 @@ export interface RefusedInsert {
   readonly uid: string;
   /** The stream seq of its segment. */
   readonly seq: number;
-  /** When its conflict was settled, or null while it is open. */
-  readonly settledAt: string | null;
+  /** Whether its conflict is settled: retried, or only acknowledged. */
+  readonly settled: boolean;
   /**
    * `here`: the row holds a value of this insert, so `cleo cloud conflicts
    * retry` restored it. `deleted`: it was restored and deleted since. `none`:
@@ -219,7 +219,7 @@ export function refusedInserts(db: DatabaseSync, stream: string): RefusedInsert[
       table,
       uid,
       seq,
-      settledAt: c.resolvedAt,
+      settled: c.resolvedAt !== null,
       row: rowOfInsert(db, table, uid, c.opHlc),
     });
   }
@@ -248,7 +248,8 @@ export interface CheckpointVoids {
   /** Its parent's `coversSeq`, or null when the parent is not listed. */
   readonly after: number | null;
   readonly upTo: number;
-  readonly createdAt: string;
+  /** Whether it may name a loss on another transaction than the refused one. */
+  readonly byCount: boolean;
   readonly voided: readonly DeclaredTxn[];
   readonly revived: readonly DeclaredTxn[];
 }
@@ -268,9 +269,15 @@ export interface VoidedLineage {
  *
  * @param head - The checkpoint to start from (included).
  * @param checkpoints - The stream's verified checkpoints.
+ * @param byCount - Whether this store made a checkpoint with v2026.12.31 or
+ *   older, which named a loss by count, on the first transactions of the window.
  * @returns The voided effects left, and what each checkpoint named.
  */
-export function voidedLineage(head: Checkpoint, checkpoints: readonly Checkpoint[]): VoidedLineage {
+export function voidedLineage(
+  head: Checkpoint,
+  checkpoints: readonly Checkpoint[],
+  byCount: (c: Checkpoint) => boolean,
+): VoidedLineage {
   const byId = new Map(checkpoints.map((c) => [c.checkpointId, c]));
   const line: CheckpointVoids[] = [];
   let voided: DeclaredTxn[] = [];
@@ -290,13 +297,18 @@ export function voidedLineage(head: Checkpoint, checkpoints: readonly Checkpoint
       ...names,
       after: chain[i - 1]?.coversSeq ?? (c.parentCheckpointId === null ? 0 : null),
       upTo: c.coversSeq,
-      createdAt: c.createdAt,
+      byCount: byCount(c),
     });
   }
   return { voided, line };
 }
 
-/** How many rows of `table` each still voided transaction may get back, by a shared count. */
+/**
+ * How many rows of `table` each still voided transaction may get back: what a
+ * retry restored since the checkpoint that voided it, less what was revived.
+ * A checkpoint that lacked fewer rows than were refused had the others back
+ * already; no clock is asked.
+ */
 function revivable(
   table: string,
   refused: readonly RefusedInsert[],
@@ -316,13 +328,11 @@ function revivable(
         voidedIn.get(ref) ??
         line.findIndex((c) => c.after !== null && r.seq > c.after && r.seq <= c.upTo);
       return { ...r, ref, at };
-    })
-    // Restored before the checkpoint was made: it never voided this one.
-    .filter((r) => r.settledAt === null || r.settledAt > (line[r.at]?.createdAt ?? ''));
-  // Up to v2026.12.31 a loss was named by count, on the first transactions of
-  // the window. Such a checkpoint tells only how many inserts it lacked.
-  const byCount = new Set(
+    });
+  // Such a checkpoint tells only how many inserts it lacked, not which.
+  const counted = new Set(
     line.flatMap((c, i) => {
+      if (!c.byCount) return [];
       const named = new Map(created(c.voided));
       const own = Map.groupBy(
         inserts.filter((r) => r.at === i),
@@ -331,26 +341,23 @@ function revivable(
       return [...own].some(([ref, list]) => list.length > (named.get(ref) ?? 0)) ? [i] : [];
     }),
   );
-  const keyOf = (ref: string): string => {
-    const at = voidedIn.get(ref);
-    return at !== undefined && byCount.has(at) ? `#${at}` : ref;
-  };
-  const revived = new Map<string, number>();
-  for (const [ref, n] of line.flatMap((c) => created(c.revived))) {
-    revived.set(keyOf(ref), (revived.get(keyOf(ref)) ?? 0) + n);
-  }
+  const keyOf = (ref: string, at = voidedIn.get(ref)): string =>
+    at !== undefined && counted.has(at) ? `#${at}` : ref;
+  const sumOf = (key: string, list: ReadonlyArray<readonly [string, number]>): number =>
+    list.reduce((sum, [ref, n]) => (keyOf(ref) === key ? sum + n : sum), 0);
+  const voided = line.flatMap((c) => created(c.voided));
+  const revived = line.flatMap((c) => created(c.revived));
   const counts = new Map<string, { left: number }>();
   return (ref) => {
     const key = keyOf(txnRefKey(ref));
     let count = counts.get(key);
     if (count === undefined) {
-      const mine = inserts.filter(
-        (r) => r.settledAt !== null && (byCount.has(r.at) ? `#${r.at}` : r.ref) === key,
-      );
-      // One restored, named and deleted since is done: it leaves the others theirs.
-      const deleted = mine.filter((r) => r.row === 'deleted').length;
-      const here = mine.filter((r) => r.row === 'here').length;
-      count = { left: here - Math.max(0, (revived.get(key) ?? 0) - deleted) };
+      const mine = inserts.filter((r) => keyOf(r.ref, r.at) === key);
+      const rows = (row: RefusedInsert['row']) =>
+        mine.filter((r) => r.settled && r.row === row).length;
+      const before = Math.max(0, mine.length - sumOf(key, voided));
+      const since = rows('here') + rows('deleted') - before - sumOf(key, revived);
+      count = { left: Math.min(rows('here'), since) };
       counts.set(key, count);
     }
     return count;

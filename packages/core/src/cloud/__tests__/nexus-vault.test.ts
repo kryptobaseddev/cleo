@@ -7329,6 +7329,40 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(s.checkpoints).toHaveLength(before);
     });
 
+    it('T16727: the snapshot of another computer that names one refused insert is no word about a second one', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      for (const id of ['T5', 'T6']) {
+        await on(b, async () => (await storeOf(bDb)).exec(insertTask(id, 'from B')));
+        await sync(b);
+      }
+      await sync(b);
+      await sync(a);
+      await on(b, async () => refuse(await storeOf(bDb), 'T5'));
+      const push = (m: Machine) => on(m, () => pushNexusVault(vopts(m, { allowUnreleased: true })));
+      expect((await push(b)).status).toBe('pushed');
+      const s = fake.stream(STREAM);
+      expect(lastOf(s)?.voided).toHaveLength(1);
+
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        refuse(db, 'T5');
+        refuse(db, 'T6');
+        acknowledge(db, 'T5');
+        const { items } = retryRefusedInserts(db, {
+          scope: 'project',
+          replica: a.replicaId,
+          nowIso: new Date().toISOString(),
+          dryRun: false,
+        });
+        expect(items).toMatchObject([{ uid: 'uid-T6', outcome: 'restored' }]);
+        uncaptured(db, insertTask('T7', 'outside the journal'));
+      });
+      await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+      const refused = await failure(push(a));
+      expect(refused.message).toContain('do not reconcile');
+    });
+
     it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
       const { a, aDb, b, bDb } = await journalDevices(true);
       if (!b || !bDb) throw new Error('no B');

@@ -169,7 +169,7 @@ import {
   reconcileDue,
 } from '../store/sync/replica.js';
 import { ReplicaRegistry } from '../store/sync/replica-registry.js';
-import type { ServerRetirement } from '../store/sync/retire.js';
+import { heirOf, type ServerRetirement } from '../store/sync/retire.js';
 import { hasTable } from '../store/sync/schema.js';
 import { sealBacklog } from '../store/sync/seal-backlog.js';
 import { sealPending } from '../store/sync/sealer.js';
@@ -1586,6 +1586,16 @@ async function parentLocalRows(
   }
 }
 
+/**
+ * Whether a release up to v2026.12.31 made the checkpoint: it named a loss by
+ * count (T16727). Those write vault format 3 at most; the first release that
+ * names the refused transaction writes format 4 (T16694).
+ */
+function namesLossByCount(cp: Checkpoint, t: VaultTarget): boolean {
+  const format = vaultManifestFormat(cp.manifest, hashKeyOf(t.dataKey));
+  return format !== 'unknown' && format <= 3;
+}
+
 /** Whether this store's `sync.push` is on: its vault push checkpoints the journal (T12999). */
 async function journalPushOn(t: VaultTarget): Promise<boolean> {
   const { openNativeDatabase } = await import('../store/sqlite-native.js');
@@ -1771,6 +1781,8 @@ async function pushJournalCheckpoint(
           window: JournalWindow;
           tallies: JournalTallies;
           refused: RefusedInsert[];
+          /** The checkpoints this store made, under this replica id or one it succeeded. */
+          own: Set<string>;
           pin: ReplayPin;
         } | null;
       };
@@ -1802,6 +1814,15 @@ async function pushJournalCheckpoint(
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
                 refused: refusedInserts(snapDb, t.streamId),
+                own: new Set(
+                  checkpoints
+                    .filter((c) =>
+                      c.replicaId === replicaId
+                        ? c.deviceId === conn.deviceId
+                        : heirOf(snapDb, t.streamId, c.replicaId) === replicaId,
+                    )
+                    .map((c) => c.checkpointId),
+                ),
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
                   snapDb,
@@ -1840,7 +1861,7 @@ async function pushJournalCheckpoint(
         // @sync-invariant none:local-only unreachable: a clean snapshot at or past the parent was read
         throw new Error('pushJournalCheckpoint: the snapshot was not read');
       }
-      const { window, pin } = taken.read;
+      const { window, pin, own } = taken.read;
       const names = await deviceNames(conn);
       if (
         window.txns.length === 0 &&
@@ -1892,7 +1913,11 @@ async function pushJournalCheckpoint(
           (k) => !isSnapshotAuthoritativeKey(k) && !(authoritative.list?.includes(k) ?? false),
         ),
         {
-          ...voidedLineage(parent, trustedCheckpoints(journal, checkpoints, key.signers, null)),
+          ...voidedLineage(
+            parent,
+            trustedCheckpoints(journal, checkpoints, key.signers, null),
+            (c) => own.has(c.checkpointId) && namesLossByCount(c, t),
+          ),
           refused: taken.read.refused,
         },
       );
