@@ -1597,41 +1597,40 @@ async function listOwnerDocuments(
 
   const { isTombstoned } = await import('../store/blob-keep.js');
   const { listDocSlugs, resolveDocRef } = await import('./slug-rename.js');
-  /** Whether an entry with one of the document's texts is its copy, or a file of its own. */
-  const isCopyOf = async (document: OwnerDocument, blob: BlobListEntry): Promise<boolean> => {
-    const { slug, row, fileNames } = document;
-    if (fileNames.has(blob.name) || blob.name === blob.sha256.slice(0, 12)) return true;
-    if (slug === null) return row?.sha256 === blob.sha256;
-    if ((await listDocSlugs(root, slug)).some((s) => blob.name === s || blob.name === `${s}.md`))
-      return true;
-    // Another name, but the current text: either choice publishes the same bytes.
-    return (await resolveDocRef(root, slug, { quiet: true }))?.sha256 === blob.sha256;
-  };
+  /** Whether an entry with one of the document's texts has a name the store gave the document. */
+  const isNamed = async (
+    { slug, fileNames }: OwnerDocument,
+    { name, sha256 }: BlobListEntry,
+  ): Promise<boolean> =>
+    fileNames.has(name) ||
+    name === sha256.slice(0, 12) ||
+    (slug !== null &&
+      (await listDocSlugs(root, slug)).some((s) => name === s || name === `${s}.md`));
+  /** Whether an entry holds the document's current text: either name then publishes the same. */
+  const isCurrent = async ({ slug, row }: OwnerDocument, sha256: string): Promise<boolean> =>
+    (slug === null ? row : await resolveDocRef(root, slug, { quiet: true }))?.sha256 === sha256;
   for (const blob of blobs) {
     const past = history.get(blob.sha256) ?? [];
     const holders = [bySha.get(blob.sha256), ...past.map((slug) => bySlug.get(slug))].filter(
       (d) => d !== undefined,
     );
     let document = bySlug.get(blob.name);
-    for (const holder of holders)
-      if (!document && (await isCopyOf(holder, blob))) document = holder;
-    if (!document) {
-      // Text the project recorded, but not for this owner: a removed document.
-      const removed =
-        holders.length === 0 &&
-        (past.length > 0 ||
-          isTombstoned(resolveCleoDir(root), blob.sha256) ||
-          (await store.getMetadata(blob.sha256, root)) !== null);
+    for (const holder of holders) if (!document && (await isNamed(holder, blob))) document = holder;
+    // The last removal of a text leaves a tombstone; that another owner has it says nothing here.
+    const removed =
+      holders.length === 0 &&
+      isTombstoned(resolveCleoDir(root), blob.sha256) &&
+      (await store.getMetadata(blob.sha256, root)) === null;
+    if (!document && !removed) {
       // `docs sync` stores a new version under the file name, without a row.
-      const sameFile =
-        removed || holders.length > 0
-          ? []
-          : documents.filter((d) => d.row !== undefined && d.fileNames.has(blob.name));
-      document = sameFile.length === 1 ? sameFile[0] : undefined;
-      if (!document) {
-        documents.push(fileEntry(blob, removed));
-        continue;
-      }
+      const sameFile = documents.filter((d) => d.row !== undefined && d.fileNames.has(blob.name));
+      if (sameFile.length === 1) document = sameFile[0];
+    }
+    for (const holder of holders)
+      if (!document && (await isCurrent(holder, blob.sha256))) document = holder;
+    if (!document) {
+      documents.push(fileEntry(blob, removed));
+      continue;
     }
     document.blobs.push(blob);
     document.fileNames.add(blob.name);
@@ -1716,6 +1715,11 @@ function publishCommandFor(
  * SHA-256 (exactly that version). Omitted, the owner's only document is
  * published, and an owner with several is refused with their names (T16569).
  *
+ * The current version is the text `docs fetch` shows, unless `docs sync` stored
+ * a text that no version of the document records and that is newer than the
+ * current version. Syncing back to a text the history already records therefore
+ * changes nothing here, as in `docs fetch`: `docs update` does that.
+ *
  * Path-escape guard: when `toPath` is relative it is joined under
  * `projectRoot`; absolute paths must resolve within `projectRoot` or a
  * Git-registered canonical task worktree of the same repository. Symlink
@@ -1788,12 +1792,13 @@ export async function publishDocs(opts: {
       const { resolveDocSlug } = await import('./slug-rename.js');
       // T14288: a slug may be an old alias; one of another owner's docs names no file here.
       const live = registry ? await resolveDocSlug(root, reference) : null;
-      const slugged = documents.find((d) => live !== null && d.slug === live);
-      matches = slugged
-        ? [slugged]
-        : documents.filter(
-            (d) => d.name === reference || (live === null && d.fileNames.has(reference)),
-          );
+      // A name a refusal printed is one document's own, so it comes first.
+      const exact =
+        documents.find((d) => d.name === reference) ??
+        documents.find((d) => live !== null && d.slug === live);
+      matches = exact
+        ? [exact]
+        : documents.filter((d) => live === null && d.fileNames.has(reference));
     }
     if (matches.length > 1) refuseAmbiguous(opts, matches);
     const document = matches[0];
@@ -1809,16 +1814,25 @@ export async function publishDocs(opts: {
       );
     }
 
-    // The registry says what the current version is (T14288: a slug resolves
-    // to the doc's head); only text it never recorded comes from the manifest.
+    // The registry says what the current version is (T14288: a slug resolves to
+    // the doc's head). Text it never recorded comes from the manifest, when it
+    // is newer than the head version; a head without a time wins.
     const store = createAttachmentStore();
     let head: { id: string; sha256: string } | undefined;
-    if (document?.synced) {
-      target = document.synced;
-    } else if (document?.slug) {
+    if (document?.slug) {
       const { resolveDocRef } = await import('./slug-rename.js');
+      const { getConduitAttachmentVersion } = await import('../store/conduit-doc-history.js');
       const ref = await resolveDocRef(root, document.slug, { quiet: true });
-      if (ref) head = { id: ref.ownRow.id, sha256: ref.sha256 };
+      const version = ref?.headVersionUid
+        ? await getConduitAttachmentVersion(root, ref.headVersionUid)
+        : null;
+      const recordedAt =
+        version && version.contentHash === ref?.sha256 ? Date.parse(version.createdAt) : Number.NaN;
+      if (document.synced && (document.synced.uploadedAt ?? 0) > recordedAt)
+        target = document.synced;
+      else if (ref) head = { id: ref.ownRow.id, sha256: ref.sha256 };
+    } else if (document?.synced) {
+      target = document.synced;
     } else if (document) {
       head = document.row;
     } else if (reference && registry) {

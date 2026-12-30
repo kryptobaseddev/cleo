@@ -440,6 +440,16 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       await writeFile(join(projectRoot, 'update.md'), text, 'utf-8');
       return docs('update', slug, '--file', join(projectRoot, 'update.md'), ...flags);
     };
+    /** Leave a file entry behind, as an older `docs remove` did. */
+    const leaveFile = async (name: string, text: string): Promise<void> => {
+      const files = new CleoBlobStore({ projectRoot });
+      await files.open();
+      try {
+        await files.attach('T99999', name, new TextEncoder().encode(text), 'text/markdown');
+      } finally {
+        await files.close();
+      }
+    };
     const refusal = (result: CliResult): LafsEnvelope['error'] => {
       expect(result.status, result.stdout + result.stderr).not.toBe(0);
       return parseEnvelope(result.stdout).error;
@@ -485,6 +495,73 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       expect(await published('docs/synced.md')).toBe('# Synced\n\nEdited.\n');
     });
 
+    it('T16569: text synced after an update wins over the updated version', {
+      timeout: 180_000,
+    }, async () => {
+      await addDocFile(projectRoot, 'T99999', '# Synced\n\nOld.\n', { slug: 'synced-guide' });
+      await updateDoc('synced-guide', '# Synced\n\nUpdated.\n');
+      await writeFile(join(projectRoot, 'synced-guide.md'), '# Synced\n\nEdited.\n', 'utf-8');
+      docs('sync', '--from', 'synced-guide.md', '--for', 'T99999');
+
+      expect(publishTo('docs/synced.md').status).toBe(0);
+      expect(await published('docs/synced.md')).toBe('# Synced\n\nEdited.\n');
+    });
+
+    it("T16569: synced text that another owner also has is this owner's only doc", {
+      timeout: 180_000,
+    }, async () => {
+      const text = '# Shared\n\nSame text.\n';
+      await addDocFile(projectRoot, 'T99998', text, { slug: 'other-notes' });
+      await writeFile(join(projectRoot, 'n.md'), text, 'utf-8');
+      docs('sync', '--from', 'n.md', '--for', 'T99999');
+      expect(publishTo('docs/n.md').status).toBe(0);
+      expect(await published('docs/n.md')).toBe(text);
+    });
+
+    it("T16569: a doc synced to another owner's text stays one doc", {
+      timeout: 180_000,
+    }, async () => {
+      const text = '# Shared\n\nSame text.\n';
+      await addDocFile(projectRoot, 'T99998', text, { slug: 'other-notes' });
+      await addDocFile(projectRoot, 'T99999', '# G\n\nOld.\n', { slug: 'g-guide' });
+      await writeFile(join(projectRoot, 'g-guide.md'), text, 'utf-8');
+      docs('sync', '--from', 'g-guide.md', '--for', 'T99999');
+      for (const [index, form] of [[], ['g-guide'], ['g-guide.md']].entries()) {
+        const result = publishTo(`docs/g-${index}.md`, ...form);
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(await published(`docs/g-${index}.md`)).toBe(text);
+      }
+    });
+
+    it('T16569: every name a refusal prints is accepted', { timeout: 240_000 }, async () => {
+      const gone = await addDocFile(projectRoot, 'T99999', '# Gone\n', { slug: 'gone-notes' });
+      docs('remove', gone.attachmentId, '--from', 'T99999');
+      await addDocFile(projectRoot, 'T99999', '# G\n', { slug: 'g-guide' });
+      // The removed text now stands under the file name of the other doc.
+      await leaveFile('g-guide.md', '# Gone\n');
+      const texts = new Map([
+        ['g-guide', '# G\n'],
+        ['g-guide.md', '# Gone\n'],
+      ]);
+      for (const dir of ['a', 'b']) {
+        await mkdir(join(projectRoot, dir));
+        const path = join(projectRoot, dir, 'README.md');
+        await writeFile(path, `# Readme of ${dir}\n`, 'utf-8');
+        const { attachmentId } = docs('add', 'T99999', path);
+        texts.set(String(attachmentId), `# Readme of ${dir}\n`);
+      }
+
+      const error = refusal(publishTo('docs/out.md')) as { details?: { documents?: string[] } };
+      const names = error.details?.documents ?? [];
+      expect(names).toEqual(expect.arrayContaining([...texts.keys()]));
+      for (const [index, name] of names.entries()) {
+        const result = publishTo(`docs/name-${index}.md`, name);
+        expect(result.status, name + result.stdout + result.stderr).toBe(0);
+        if (texts.has(name))
+          expect(await published(`docs/name-${index}.md`), name).toBe(texts.get(name));
+      }
+    });
+
     it('T16569: two docs without slugs that share a file name are two docs', {
       timeout: 180_000,
     }, async () => {
@@ -516,15 +593,7 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
         slug: 'gone-notes',
       });
       docs('remove', gone.attachmentId, '--from', 'T99999');
-      // The entry an older `docs remove` left behind, whatever this one does.
-      const files = new CleoBlobStore({ projectRoot });
-      await files.open();
-      try {
-        const text = new TextEncoder().encode('# Gone\n\nOne.\n');
-        await files.attach('T99999', 'gone-notes.md', text, 'text/markdown');
-      } finally {
-        await files.close();
-      }
+      await leaveFile('gone-notes.md', '# Gone\n\nOne.\n');
       expect(refusal(publishTo('docs/out.md'))).toMatchObject({
         codeName: 'E_NOT_FOUND',
         details: { removed: ['gone-notes.md'] },

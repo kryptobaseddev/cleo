@@ -322,6 +322,34 @@ describe('Docs update/publish — publish default selects latest blob after upda
     expect(await readFile(join(tempDir, 'docs/own.md'), 'utf-8')).toBe(text);
   });
 
+  it('T16569: a head newer than the synced text is published', async () => {
+    const handler = new DocsHandler();
+    const { readFile } = await import('node:fs/promises');
+    await handler.mutate('add', { ownerId: 'T205', file: fixture, slug: 'synced-then-saved' });
+    await writeFile(fixture, '# Synced\n\nText.', 'utf-8');
+    const synced = await handler.mutate('sync', { ownerId: 'T205', fromPath: fixture });
+    expect(synced.success, JSON.stringify(synced.error)).toBe(true);
+    // Studio and plan saves call core, which leaves the synced entry in place.
+    const { updateDocBySlug } = await import('@cleocode/core/docs/docs-update');
+    const saved = await updateDocBySlug(tempDir, {
+      slug: 'synced-then-saved',
+      content: '# Saved\n\nNewer text.',
+    });
+    expect(saved.ok).toBe(true);
+
+    for (const attachmentId of [undefined, 'synced-then-saved']) {
+      const res = await handler.mutate('publish', {
+        ownerId: 'T205',
+        toPath: 'docs/saved.md',
+        ...(attachmentId ? { attachmentId } : {}),
+      });
+      expect(res.success, JSON.stringify(res.error)).toBe(true);
+      expect(await readFile(join(tempDir, 'docs/saved.md'), 'utf-8')).toBe(
+        '# Saved\n\nNewer text.',
+      );
+    }
+  });
+
   it('RTC-S4-3: explicit attachmentId still works for historical version after updates', async () => {
     const handler = new DocsHandler();
 
