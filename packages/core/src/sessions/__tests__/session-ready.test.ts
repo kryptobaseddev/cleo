@@ -21,6 +21,7 @@ import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as copyStamp from '../../goal/copy-stamp.js';
+import * as mbx from '../../orchestrate/agentmbx.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { createSession, resolveBoundSession } from '../../store/session-store.js';
@@ -150,7 +151,11 @@ it('names what a fresh session would not find, with the command that stores it, 
   expect(sh(`git fetch -q && git show ${pushed}:work.txt`)).toBe('changed');
   expect(sh(`git ls-tree -r --name-only ${pushed}`)).not.toContain('key.pem');
   const untracked = before.of(`untracked files in ${root}`);
-  expect(untracked).toMatchObject({ state: 'check', read: expect.stringContaining('status') });
+  expect(untracked).toMatchObject({
+    state: 'check',
+    detail: expect.stringContaining('1 file only here: key.pem.'),
+    read: expect.stringContaining('status'),
+  });
   expect(untracked).not.toHaveProperty('fix');
   rmSync(join(root, 'key.pem'));
   await updateTask({ taskId: 'T1', notes: 'half done, the parser is next' }, root);
@@ -186,6 +191,7 @@ it('offers a push of its commits, and asks again after a note newer than the sav
     detail: expect.stringContaining('T1'),
   });
   expect(pushed.state).toBe('check');
+  expect(pushed.line).toContain('cannot tell');
 });
 
 it('answers for the asking seat and lists the others apart', async () => {
@@ -201,8 +207,20 @@ it('answers for the asking seat and lists the others apart', async () => {
   expect(ready.of('note of T2')).toBeUndefined();
   // Nobody can tell whose files lie in a shared checkout, so no command adds them all.
   const shared = ready.of(`work in ${root}`);
-  expect(shared).toMatchObject({ state: 'check' });
+  expect(shared).toMatchObject({
+    state: 'check',
+    detail: expect.stringContaining('1 changed file: work.txt.'),
+  });
   expect(shared).not.toHaveProperty('fix');
+  // A commit has no such doubt: its command saves it, and leaves the changed file alone.
+  expect(ready.of(`commits in ${root}`)).toBeUndefined();
+  sh('git commit -q --allow-empty -m made');
+  const commits = (await ask()).of(`commits in ${root}`);
+  expect(commits).toMatchObject({ state: 'missing', detail: '1 unpushed commit' });
+  sh(commits?.fix ?? 'false');
+  expect(sh('git status --short')).toBe(' M work.txt\n');
+  expect(sh('git fetch -q && git log --remotes --not origin/main --format=%s')).toBe('made\n');
+  expect((await ask()).of(`commits in ${root}`)).toBeUndefined();
 
   vi.stubEnv('CLEO_AGENT_ID', undefined);
   const nobody = await ask();
@@ -275,6 +293,25 @@ it('names the scratch files of this harness session only', async () => {
   expect((await ask()).of('scratch files')).toMatchObject({
     state: 'check',
     detail: expect.stringContaining(`1 files and folders in ${mine}`),
+  });
+});
+
+it('names the mailbox in the command that shows unread mail', async () => {
+  const counts = { deliveries: 2, messages: 2, urgent: 1, unknownScope: 0, digestCovered: null };
+  const run = vi.fn<mbx.MbxRunner>().mockImplementation(async ([verb]) => ({
+    exitCode: 0,
+    missing: false,
+    stdout: JSON.stringify(
+      verb === 'whoami' ? { agent: 'shop-desk' } : { project: root, ...counts },
+    ),
+    stderr: '',
+  }));
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+  expect((await ask()).of('mail')).toEqual({
+    what: 'mail',
+    state: 'check',
+    detail: '2 messages unresolved, 1 urgent. They stay in the mailbox',
+    read: 'agentmbx inbox --as shop-desk',
   });
 });
 

@@ -64,6 +64,9 @@ interface Claim {
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+/** The first files by name, and how many more there are. */
+const named = (files: readonly string[]) =>
+  `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`;
 
 /** Read one thing. A read that fails is no proof that it is stored. */
 async function item(
@@ -408,9 +411,13 @@ async function checkouts(
       found.push({
         what: `untracked files in ${path}`,
         state: 'check',
-        detail: `${count(tree.untracked.length, 'file')} only here. Add yours by name, never all at once`,
+        detail: `${count(tree.untracked.length, 'file')} only here: ${named(tree.untracked)}. Add yours by name, never all at once`,
         read: `${git} status --short`,
       });
+    // Never onto the trunk: a rescue branch takes what was done on it, or on no branch.
+    const onBranch = branch && !TRUNKS.includes(branch);
+    const target = onBranch ? branch : `rescue/wip-${(head ?? '').slice(0, 7)}`;
+    const push = `${git} push origin HEAD:refs/heads/${shellQuote(target)}`;
     const detail = `${count(files, 'changed file')}, ${count(commits, 'unpushed commit')}`;
     if (unassessed.length || tree.mergeInProgress || tree.rebaseInProgress) {
       const why = unassessed.length
@@ -424,13 +431,18 @@ async function checkouts(
       found.push({
         what,
         state: 'check',
-        detail: `${detail}. Several seats share this checkout: which are yours?`,
+        detail: `${count(files, 'changed file')}: ${named(tree.dirtyTracked ?? [])}. Several seats share this checkout: which are yours?`,
         read: `${git} status --short`,
       });
+      // The commits are made, so their push takes nothing of another seat that is not committed.
+      if (commits)
+        found.push({
+          what: `commits in ${path}`,
+          state: 'missing',
+          detail: count(commits, 'unpushed commit'),
+          fix: push,
+        });
     } else {
-      // Never onto the trunk: a rescue branch takes what was done on it, or on no branch.
-      const onBranch = branch && !TRUNKS.includes(branch);
-      const target = onBranch ? branch : `rescue/wip-${(head ?? '').slice(0, 7)}`;
       const task = tree.taskId ?? (held.length === 1 ? held[0] : undefined);
       const message = `chore: save work in progress${task ? ` (${task})` : ''}`;
       const commit = [
@@ -438,7 +450,6 @@ async function checkouts(
         `${git} add -u`,
         `${git} commit -m "${message}"`,
       ];
-      const push = `${git} push origin HEAD:refs/heads/${shellQuote(target)}`;
       const fix = [...(files ? commit : []), ...(hasRemote ? [push] : [])].join(' && ');
       found.push({ what, state: 'missing', detail, fix });
     }
@@ -489,22 +500,23 @@ async function scratch(task: string | undefined): Promise<Item | undefined> {
 async function mail(root: string): Promise<Item> {
   const { readBacklog } = await import('./resume-mail.js');
   const backlog = await readBacklog(root);
-  const read = 'agentmbx inbox --as <your mailbox>';
-  if (backlog.state === 'available') {
-    const { messages, urgent } = backlog;
-    if (!messages) return { state: 'none', detail: 'no unread mail' };
-    return {
-      state: 'check',
-      detail: `${count(messages, 'message')} unresolved, ${urgent} urgent. They stay in the mailbox`,
-      read,
-    };
-  }
-  if (backlog.reason === 'unbound')
+  if (backlog.state === 'available' && !backlog.messages)
+    return { state: 'none', detail: 'no unread mail' };
+  if (backlog.state !== 'available' && backlog.reason === 'unbound')
     return { state: 'none', detail: 'this session holds no mailbox' };
   const { runnerOf } = await import('../orchestrate/agentmbx.js');
-  const { missing } = await runnerOf()(['--version'], { timeoutMs: 1500 });
+  const { missing, stdout } = await runnerOf()(['whoami', '--json'], { timeoutMs: 1500 });
   if (missing) return { state: 'none', detail: 'AgentMBX is not installed' };
-  return { state: 'check', detail: `the mailbox could not be read (${backlog.reason})`, read };
+  const mailbox = /"agent":\s*"([^"]+)"/.exec(stdout)?.[1];
+  const read = mailbox ? `agentmbx inbox --as ${shellQuote(mailbox)}` : 'agentmbx whoami';
+  if (backlog.state !== 'available')
+    return { state: 'check', detail: `the mailbox could not be read (${backlog.reason})`, read };
+  const { messages, urgent } = backlog;
+  return {
+    state: 'check',
+    detail: `${count(messages, 'message')} unresolved, ${urgent} urgent. They stay in the mailbox`,
+    read,
+  };
 }
 
 const ORDER: readonly SessionReadyItem['state'][] = ['missing', 'check', 'stored', 'none'];
@@ -521,7 +533,7 @@ function verdict(items: readonly SessionReadyItem[]): Pick<SessionReady, 'state'
   if (open.length)
     return {
       state: 'check',
-      line: `Nothing is known to be missing. Judge these yourself first: ${names(open)}.`,
+      line: `CLEO cannot tell whether a fresh session would find: ${names(open)}. Judge each one first.`,
     };
   return {
     state: 'ready',
