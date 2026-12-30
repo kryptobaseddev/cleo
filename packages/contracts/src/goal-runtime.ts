@@ -186,6 +186,8 @@ export interface GoalRuntimeStatus {
   /** The harness session the run is bound to; omitted by runtimes that do not report Stops (T16352). */
   readonly bound?: {
     readonly harness: string;
+    /** That session. Only for a local answer: never send it over a host. */
+    readonly sessionID?: string;
     /** When it was bound, epoch milliseconds. */
     readonly at?: number;
     /** Stop events that have arrived from that session. */
