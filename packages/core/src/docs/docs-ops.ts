@@ -1522,8 +1522,9 @@ async function hasDocRegistry(root: string): Promise<boolean> {
 /**
  * The documents of an owner (T16569). Versions of one document are one entry:
  * `docs add` names a file entry after the file and `docs update` after the
- * slug, so the registry and the version history say which belong together. A
- * registry that cannot be read is an error, never fewer documents.
+ * slug, so the registry and the version history say which belong together. An
+ * earlier text under a name the store never gave the document is a file of its
+ * own (T16544). A registry that cannot be read is an error, never fewer documents.
  */
 async function listOwnerDocuments(
   ownerId: string,
@@ -1587,28 +1588,45 @@ async function listOwnerDocuments(
       documents.push(document);
       if (live !== null) bySlug.set(live, document);
     }
+    // The blob consolidation names an entry after the row or the slug.
+    for (const name of live === null ? [id] : [id, live]) document.fileNames.add(`${name}.md`);
     if (attachment.kind === 'local-file')
       document.fileNames.add(attachment.path.split(/[\\/]/).pop() ?? attachment.path);
     bySha.set(sha256, document);
   }
 
   const { isTombstoned } = await import('../store/blob-keep.js');
+  const { listDocSlugs, resolveDocRef } = await import('./slug-rename.js');
+  /** Whether an entry with one of the document's texts is its copy, or a file of its own. */
+  const isCopyOf = async (document: OwnerDocument, blob: BlobListEntry): Promise<boolean> => {
+    const { slug, row, fileNames } = document;
+    if (fileNames.has(blob.name) || blob.name === blob.sha256.slice(0, 12)) return true;
+    if (slug === null) return row?.sha256 === blob.sha256;
+    if ((await listDocSlugs(root, slug)).some((s) => blob.name === s || blob.name === `${s}.md`))
+      return true;
+    // Another name, but the current text: either choice publishes the same bytes.
+    return (await resolveDocRef(root, slug, { quiet: true }))?.sha256 === blob.sha256;
+  };
   for (const blob of blobs) {
     const past = history.get(blob.sha256) ?? [];
-    let document =
-      bySlug.get(blob.name) ??
-      bySha.get(blob.sha256) ??
-      past.map((slug) => bySlug.get(slug)).find((d) => d !== undefined);
+    const holders = [bySha.get(blob.sha256), ...past.map((slug) => bySlug.get(slug))].filter(
+      (d) => d !== undefined,
+    );
+    let document = bySlug.get(blob.name);
+    for (const holder of holders)
+      if (!document && (await isCopyOf(holder, blob))) document = holder;
     if (!document) {
       // Text the project recorded, but not for this owner: a removed document.
       const removed =
-        past.length > 0 ||
-        isTombstoned(resolveCleoDir(root), blob.sha256) ||
-        (await store.getMetadata(blob.sha256, root)) !== null;
+        holders.length === 0 &&
+        (past.length > 0 ||
+          isTombstoned(resolveCleoDir(root), blob.sha256) ||
+          (await store.getMetadata(blob.sha256, root)) !== null);
       // `docs sync` stores a new version under the file name, without a row.
-      const sameFile = removed
-        ? []
-        : documents.filter((d) => d.row !== undefined && d.fileNames.has(blob.name));
+      const sameFile =
+        removed || holders.length > 0
+          ? []
+          : documents.filter((d) => d.row !== undefined && d.fileNames.has(blob.name));
       document = sameFile.length === 1 ? sameFile[0] : undefined;
       if (!document) {
         documents.push(fileEntry(blob, removed));
@@ -1620,7 +1638,10 @@ async function listOwnerDocuments(
   }
 
   const label = (d: OwnerDocument): string =>
-    d.slug ?? d.blobs[0]?.name ?? [...d.fileNames][0] ?? d.name;
+    d.slug ??
+    d.blobs[0]?.name ??
+    [...d.fileNames].find((name) => name !== `${d.name}.md`) ??
+    d.name;
   const labels = documents.map(label);
   documents.forEach((document, index) => {
     const { slug, row } = document;
@@ -1827,13 +1848,14 @@ export async function publishDocs(opts: {
   }
 
   if (!target) {
+    if (!opts.attachmentId && !blobs.length)
+      // @sync-invariant none:local-only absent readable owner content prevents local publication; no synced state is changed.
+      throw new Error(`publishDocs: no attachments found for owner "${opts.ownerId}"`);
     const names = documents.map(({ name }) => name).sort();
-    // @sync-invariant none:local-only absent readable owner content prevents local publication; no synced state is changed.
+    // @sync-invariant none:input-shape a name that matches no document of the owner is refused before anything is written
     throw new CleoError(
       ExitCode.NOT_FOUND,
-      reference
-        ? `publishDocs: attachment "${reference}" not found for owner "${opts.ownerId}"`
-        : `publishDocs: no attachments found for owner "${opts.ownerId}"`,
+      `publishDocs: attachment "${opts.attachmentId}" not found for owner "${opts.ownerId}"`,
       {
         fix: names.length
           ? `Name a document of ${opts.ownerId}: ${names.join(', ')}`

@@ -13,6 +13,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CleoBlobStore } from '@cleocode/core/store/llmtxt-blob-adapter';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { assertSpawnReachedCommand, parseSoleEnvelope } from '../../__tests__/helpers/envelope.js';
 
@@ -511,37 +512,32 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
     it('T16569: a removed doc whose file is still stored is refused by name, never chosen', {
       timeout: 180_000,
     }, async () => {
-      const first = await addDocFile(projectRoot, 'T99999', '# Gone\n\nOne.\n', {
+      const gone = await addDocFile(projectRoot, 'T99999', '# Gone\n\nOne.\n', {
         slug: 'gone-notes',
       });
-      const second = await updateDoc('gone-notes', '# Gone\n\nTwo.\n');
-      docs('remove', String(second['attachmentId']), '--from', 'T99999');
-      docs('remove', first.attachmentId, '--from', 'T99999');
+      docs('remove', gone.attachmentId, '--from', 'T99999');
+      // The entry an older `docs remove` left behind, whatever this one does.
+      const files = new CleoBlobStore({ projectRoot });
+      await files.open();
+      try {
+        const text = new TextEncoder().encode('# Gone\n\nOne.\n');
+        await files.attach('T99999', 'gone-notes.md', text, 'text/markdown');
+      } finally {
+        await files.close();
+      }
       expect(refusal(publishTo('docs/out.md'))).toMatchObject({
-        codeName: 'E_DOC_AMBIGUOUS',
-        details: { removed: ['gone-notes', 'gone-notes.md'] },
+        codeName: 'E_NOT_FOUND',
+        details: { removed: ['gone-notes.md'] },
       });
 
       await addDocFile(projectRoot, 'T99999', '# Kept\n\nWords.\n', { slug: 'kept-guide' });
       expect(refusal(publishTo('docs/out.md'))).toMatchObject({
         codeName: 'E_DOC_AMBIGUOUS',
-        details: {
-          documents: ['gone-notes', 'gone-notes.md', 'kept-guide'],
-          removed: ['gone-notes', 'gone-notes.md'],
-        },
+        details: { documents: ['gone-notes.md', 'kept-guide'], removed: ['gone-notes.md'] },
       });
       expect(existsSync(join(projectRoot, 'docs'))).toBe(false);
       expect(publishTo('docs/kept.md', 'kept-guide').status).toBe(0);
       expect(await published('docs/kept.md')).toBe('# Kept\n\nWords.\n');
-    });
-
-    it('T16569: the only doc is refused once it is removed', async () => {
-      const only = await addDocFile(projectRoot, 'T99999', '# Only\n', { slug: 'only-guide' });
-      docs('remove', only.attachmentId, '--from', 'T99999');
-      expect(refusal(publishTo('docs/out.md'))).toMatchObject({
-        codeName: 'E_NOT_FOUND',
-        details: { removed: ['only-guide.md'] },
-      });
     });
 
     it('T16569: --target pr still needs a named doc, also in a dry run', () => {

@@ -289,6 +289,39 @@ describe('Docs update/publish — publish default selects latest blob after upda
     );
   });
 
+  it('T16569: an earlier text under a name of its own is another document, as docs list shows it', async () => {
+    const handler = new DocsHandler();
+    const text = '# Old Content\n\nOriginal blob.';
+    await handler.mutate('add', { ownerId: 'T204', file: fixture, slug: 'twin-guide' });
+    const { CleoBlobStore } = await import('@cleocode/core/store/llmtxt-blob-adapter');
+    const files = new CleoBlobStore({ projectRoot: tempDir });
+    await files.open();
+    try {
+      await files.attach('T204', 'own-name.md', new TextEncoder().encode(text), 'text/markdown');
+    } finally {
+      await files.close();
+    }
+    const publish = (toPath: string, attachmentId?: string) =>
+      handler.mutate('publish', {
+        ownerId: 'T204',
+        toPath,
+        ...(attachmentId ? { attachmentId } : {}),
+      });
+
+    // The same current text: there is nothing to choose.
+    expect((await publish('docs/same.md')).success).toBe(true);
+
+    await handler.mutate('update', { slug: 'twin-guide', content: '# New\n\nText.' });
+    const refused = await publish('docs/any.md');
+    expect(refused.error).toMatchObject({
+      code: 'E_DOC_AMBIGUOUS',
+      details: { documents: ['own-name.md', 'twin-guide'] },
+    });
+    expect((await publish('docs/own.md', 'own-name.md')).success).toBe(true);
+    const { readFile } = await import('node:fs/promises');
+    expect(await readFile(join(tempDir, 'docs/own.md'), 'utf-8')).toBe(text);
+  });
+
   it('RTC-S4-3: explicit attachmentId still works for historical version after updates', async () => {
     const handler = new DocsHandler();
 
