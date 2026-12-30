@@ -361,6 +361,10 @@ async function claimsOf(
   }
 }
 
+/** The way out for a goal that CLEO 2026.12.30 or older drafted or moved (T16662). */
+const unfairProtection = (slug: string, file: string): string =>
+  `This goal may never pass: its contract protects .cleo/**, a line CLEO wrote until 2026.12.30, and every new or changed file there counts against it, also those CLEO writes. If a verdict says INTEGRITY, run: grep -vxF '  - .cleo/**' ${shellQuote(file)} | cleo-goal amend ${slug} --file - --reason 'CLEO wrote this protection, not the owner' (CLEO Goal 0.16 or later). It changes nothing yet and answers with the question for the owner. Do not edit goal.yaml itself: it must fit its lock.`;
+
 /**
  * Continue an open goal in the calling harness session.
  *
@@ -496,7 +500,10 @@ export async function resumeGoal(
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
   const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
-  const taken = takeoverGoal(root, root, goal.slug, options, retry);
+  // A goal that was moved here waits under a stand-in named after it: no session to ask about.
+  const holder = goal.run.harnessSessionId;
+  const from = options.from ?? (holder?.endsWith(`-${goal.slug}`) ? holder : undefined);
+  const taken = takeoverGoal(root, root, goal.slug, { ...options, from }, retry);
   if (!taken.success) return taken;
   const handover = options.full
     ? taken.data
@@ -515,7 +522,13 @@ export async function resumeGoal(
     });
   }
   const taskState = await claimsOf(root, goal, run);
-  const { limits = [] } = taken.data;
+  const locked = await contractIn(root, goal.slug, join(root, goal.dir), run);
+  const limits = [
+    ...(taken.data.limits ?? []),
+    ...(locked?.contract.protect.includes('.cleo/**')
+      ? [unfairProtection(goal.slug, join(root, goal.dir, 'goal.yaml'))]
+      : []),
+  ];
   const gap = await copyGoalsNow(root);
   const moves = movesOf(goal);
   return engineSuccess({

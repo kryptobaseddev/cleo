@@ -828,12 +828,29 @@ describe('the current goal on resume and briefing (T16589)', () => {
     });
   });
 
-  it('puts the goal the owner set last first, and names the others', async () => {
+  // Before T16692 the goal set last came first, whoever read it: often one that was not theirs.
+  it('puts the goal with the newest turn that nobody drives first, and names the others', async () => {
     other({ status: 'budget_limited', createdAt: RUN.createdAt - 1, updatedAt: RUN.updatedAt + 9 });
-    const others = '1 other open goal: lead-continuity; all: cleo goal status --open';
     expect(await lineOf()).toBe(
-      `OWNER GOAL Ship A | ship-a | 1/2 | claude | cleo goal status | ${others}`,
+      'OWNER GOAL Ship A | lead-continuity | 1/2 | its run is used up, nobody drives it | cleo goal resume lead-continuity | 1 other open goal: ship-a; all: cleo goal status --open',
     );
+    // One another session drives right now is not the one to pick up. "cleo goal status" would show
+    // that one, since it was written last, so the line names the list.
+    other({ createdAt: RUN.createdAt - 1 });
+    putRun({ updatedAt: Date.now() });
+    expect(await currentGoal(root)).toMatchObject({
+      goal: 'lead-continuity',
+      status: 'running',
+      read: 'cleo goal status --open',
+      line: expect.stringMatching(
+        /\| lead-continuity \|.* \| cleo goal status --open \| 1 other open goal: ship-a/,
+      ),
+    });
+    // One whose run was aborted comes after both.
+    other({ status: 'aborted', updatedAt: RUN.updatedAt + 9 });
+    expect(await currentGoal(root)).toMatchObject({ goal: 'ship-a' });
+    other({ status: 'budget_limited', createdAt: RUN.createdAt - 1, updatedAt: RUN.updatedAt + 9 });
+    putRun();
     expect((await listOpenGoals(root)).map((row) => [row.goal, row.status])).toEqual([
       ['ship-a', 'running'],
       ['lead-continuity', 'budget_limited'],
@@ -846,6 +863,35 @@ describe('the current goal on resume and briefing (T16589)', () => {
       goal: 'ship-a',
       line: expect.stringContaining('1 other open goal: lead-continuity; all: '),
     });
+  });
+
+  it('names the goal of the task in focus before one with a newer turn (T16692)', async () => {
+    other({ status: 'budget_limited', updatedAt: RUN.updatedAt + 9 });
+    const file = join(root, '.cleo', 'goals', 'lead-continuity', 'goal.yaml');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('[T1]', '[T7]').replace('T3#', 'T7#'));
+    const accessor = await getTaskAccessor(root);
+    await seedTasks(accessor, [{ id: 'T1', title: 'Of ship-a', status: 'pending' }]);
+    const id = 'ses_20260929000001_aaaaaa';
+    const at = new Date().toISOString();
+    await accessor.upsertSingleSession({
+      id,
+      name: id,
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: 'T1', setAt: at },
+      startedAt: at,
+      lastActivity: at,
+    });
+    vi.stubEnv('CLEO_SESSION_ID', id);
+    expect(await lineOf()).toMatch(/\| ship-a \|.*1 other open goal: lead-continuity; all: /);
+    // Of two that serve the task, the one that can go on, though the other has the newer turn.
+    other({ status: 'aborted', updatedAt: RUN.updatedAt + 9 });
+    expect(await currentGoal(root)).toMatchObject({ goal: 'ship-a' });
+    // The goal this session holds itself still comes first.
+    other({ bound: { ...RUN.bound, sessionID: 'native-9' } });
+    writeFileSync(file, readFileSync(file, 'utf8').replace('[T1]', '[T7]').replace('T3#', 'T7#'));
+    const holder = { ...process.env, CLAUDE_CODE_SESSION_ID: 'native-9' };
+    expect(await currentGoal(root, holder)).toMatchObject({ goal: 'lead-continuity' });
   });
 
   it('names as many of many goals as fit, and counts the rest (T16630)', async () => {
@@ -1668,6 +1714,21 @@ describe('cleo goal resume (T16589)', () => {
         first: expect.stringContaining('before your first step'),
       },
     });
+  });
+
+  it('names the protection that keeps a goal from finishing, and the way out (T16662)', async () => {
+    const file = join(goal, 'goal.yaml');
+    // As CLEO wrote it.
+    put('goal.yaml', `${YAML}protect:\n  - .cleo/**\nassumptions: []\n`);
+    const named = await resumeGoal(root);
+    const [limit = ''] = (named.success && named.data.limits) || [];
+    const [, repair = ''] = /run: (grep .*) \| cleo-goal amend ship-a --file - /.exec(limit) ?? [];
+    const { stdout } = spawnSync('sh', ['-c', repair], { encoding: 'utf8' });
+    expect(stdout).toBe(`${YAML}protect:\nassumptions: []\n`);
+    expect(readFileSync(file, 'utf8')).toContain('.cleo/**');
+    put('goal.yaml', `${YAML}protect: [packages/secret]\n`);
+    const taken = await resumeGoal(root, { from: 'native-2' });
+    expect(taken.success && taken.data).not.toHaveProperty('limits');
   });
 
   it('names the first open criterion when only later ones find room (T16639)', async () => {

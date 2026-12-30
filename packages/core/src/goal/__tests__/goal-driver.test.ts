@@ -8,9 +8,11 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import type { GoalHookState } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   boundHookFile,
+  CODEX_TRUST_STEP,
   codexCopyWarning,
   GOAL_QUIET_MS,
   type GoalTurns,
@@ -18,10 +20,12 @@ import {
   goalHarnessHook,
   goalStalledSince,
   goalStopHooks,
+  hasTrustRecord,
   inspectStopHook,
   knownGoalTurns,
   missingGoalHook,
   NO_TURNS,
+  unprovenContinuation,
 } from '../driver.js';
 
 const NOW = 1_798_000_000_000;
@@ -118,6 +122,32 @@ describe('goalDriver', () => {
     expect(goalDriver(run('running', true), odd, file, NOW).fix).not.toContain('rm b');
   });
 
+  it('never offers to resume a session that is at work, and says what is missing (T16686)', () => {
+    hooks(CLEO);
+    trust('0:0');
+    // Bound long ago, no Stop since, and the thread still runs CLEO commands.
+    const working = goalDriver(run('running', false), turns({}), file, NOW, RECENT);
+    expect(working).toMatchObject({
+      driven: 'unknown',
+      hook: 'installed',
+      line: expect.stringMatching(/session of goal ship-a is at work.*no end of a turn reaches/),
+      fix: expect.stringContaining('"cleo hook stop" under /hooks'),
+    });
+    expect(working.fix).not.toContain('codex resume');
+    // Last seen long ago, or not known: as before.
+    for (const seenAt of [LONG_AGO, null])
+      expect(goalDriver(run('running', false), turns({}), file, NOW, seenAt).fix).toContain(
+        'codex resume thread-1',
+      );
+    // A missing trust is still the first thing to repair.
+    trust();
+    expect(goalDriver(run('running', false), turns({}), file, NOW, RECENT)).toMatchObject({
+      driven: 'no',
+      hook: 'untrusted',
+      fix: CODEX_TRUST_STEP,
+    });
+  });
+
   it('a hook that is gone beats every earlier turn', () => {
     hooks(OTHER);
     expect(
@@ -191,6 +221,35 @@ const HARNESSES = [
   ['kimi', 'kimi-home/config.toml', '[[hooks]]\ncommand = "cleo hook stop --provider kimi"\n'],
   ['antigravity', '.agents/hooks.json', JSON.stringify({ cleo: { Stop: [CLEO] } })],
 ] as const;
+
+describe('unprovenContinuation (T16686)', () => {
+  const said = (hook: GoalHookState, recorded: boolean, status: 'running' | 'paused' = 'running') =>
+    unprovenContinuation(run(status, false), hook, recorded);
+
+  it('asks for trust only where no record of it is seen', () => {
+    expect(said('installed', true)).toMatch(/has a trust record.*normal until the first turn ends/);
+    expect(said('installed', true)).not.toContain(CODEX_TRUST_STEP);
+    expect(said('untrusted', false)).toContain(CODEX_TRUST_STEP);
+    // A file without a config beside it says nothing about trust.
+    for (const hook of ['installed', 'unknown'] as const)
+      expect(said(hook, false)).toMatch(/cannot see from here.*If a turn has ended/);
+    expect(said('not-configured', false)).toContain('cleo goal install --harness codex');
+  });
+
+  it('says nothing of a held goal, nor once a Stop has come', () => {
+    expect(said('untrusted', false, 'paused')).toBeUndefined();
+    expect(unprovenContinuation(run('running', true), 'delivered', true)).toBeUndefined();
+  });
+
+  it('sees a record only in the config beside the hook file', () => {
+    hooks(CLEO);
+    expect(hasTrustRecord(file)).toBe(false);
+    trust();
+    expect(hasTrustRecord(file)).toBe(false);
+    trust('0:0');
+    expect(hasTrustRecord(file)).toBe(true);
+  });
+});
 
 describe('goalHarnessHook (T16655)', () => {
   const homes = () => ({

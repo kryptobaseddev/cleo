@@ -278,7 +278,7 @@ describe('two agents of two harnesses on one plan (T16617 AC2, AC4, row R6)', ()
     const seen = await show(plan);
     expect(seen).toMatchObject({
       state: 'active',
-      people: ['anna (claude)', 'bert (codex)'],
+      people: ['anna (claude-code)', 'bert (codex)'],
       next: { ref: 'AC3' },
     });
     expect(seen.steps.map((step) => step.holder?.agent)).toEqual(['anna', 'bert', undefined]);

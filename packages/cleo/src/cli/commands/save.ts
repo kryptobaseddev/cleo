@@ -46,9 +46,24 @@ export const saveCommand = defineCommand({
     show: { type: 'string', description: 'Print one saved state whole, by its id' },
     list: {
       type: 'boolean',
-      description: 'List the current state of every agent, newest first. With --agent only its own',
+      description:
+        'List the current state of every agent, newest first, and apart from it the files the side-file hook kept, one line each. With --agent only its own',
     },
     history: { type: 'boolean', description: 'With --list, the replaced ones too' },
+    forget: {
+      type: 'string',
+      description:
+        'Remove one copy of a file the side-file hook kept, by its id. Shows it first; add --yes to remove it. Never a state saved with this command',
+    },
+    'forget-folder': {
+      type: 'string',
+      description:
+        'Remove every copy of files below this folder. Shows them first; add --yes to remove them',
+    },
+    yes: {
+      type: 'boolean',
+      description: 'With --forget or --forget-folder: remove, not only show',
+    },
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
@@ -67,11 +82,41 @@ export const saveCommand = defineCommand({
         );
       return;
     }
+    const folder = args['forget-folder'];
+    if (args.forget !== undefined || folder !== undefined) {
+      if (!(args.forget || folder) || (args.forget && folder)) {
+        refuse(
+          'Name one copy or one folder. Nothing was removed.',
+          6,
+          'E_VALIDATION',
+          'cleo save --list',
+        );
+        return;
+      }
+      const { whoSwitches } = await import('@cleocode/core/harness/side-file-setting.js');
+      const { resolve } = await import('node:path');
+      const copies = await core.forgetCopies(
+        project,
+        folder ? { folder: resolve(folder) } : { id: args.forget ?? '' },
+        { apply: args.yes, who: args.agent ?? whoSwitches(process.env) },
+      );
+      cliOutput(
+        { count: copies.length, removed: args.yes === true && copies.length > 0, copies },
+        {
+          ...out,
+          message: args.yes
+            ? `Removed ${copies.length} copies. Snapshots and backups made before still hold them.`
+            : `${copies.length} copies would go. Repeat with --yes to remove them.`,
+        },
+      );
+      return;
+    }
     if (args.list || args.history) {
-      const states = await core.listSavedStates(project, {
+      const { states, copies } = await core.listSaves(project, {
         agent: args.agent,
         history: args.history,
       });
+      const { copyLine } = await import('@cleocode/core/sessions/saved-copies.js');
       cliOutput(
         {
           count: states.length,
@@ -80,6 +125,8 @@ export const saveCommand = defineCommand({
             text: core.firstLineOf(text),
             read: core.savedStateRead(state.id),
           })),
+          // Files the side-file hook kept, apart from what agents saved themselves.
+          copies: { count: copies.length, files: copies.map(copyLine) },
         },
         out,
       );

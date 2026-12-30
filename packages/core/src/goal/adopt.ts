@@ -38,6 +38,7 @@ import { renderGoalYaml } from './draft.js';
 import { draftDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS } from './driver.js';
 import { callerName, closeGoal, reopenGoal } from './end.js';
+import { fullWords } from './pasted.js';
 import { goalRowId, minuteOf, readRun } from './run-file.js';
 import { goalRuntimeMissing, resolveGoalBin } from './runtime.js';
 
@@ -75,13 +76,13 @@ const slugFor = ({ id, run }: OpenGoal): string => {
 };
 
 /** The owner's words as a contract. Nothing the owner did not say becomes a rule. */
-function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContract {
+function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom, words: string): GoalContract {
   const text = goal.title ?? '';
   return {
     schema: GOAL_CONTRACT_SCHEMA,
     id: slug,
     title: shorten(text, 72),
-    intent: { verbatim: text },
+    intent: { verbatim: words },
     // CLEO Goal compares outcomes to find the same work twice, so it is the owner's own.
     outcome: shorten(text, 400),
     scope: { in: [], out: [] },
@@ -96,12 +97,14 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
         essential: true,
         check: {
           kind: 'verifier',
-          ask: `Are these words of the owner met in full? Name what shows it. The words: ${text}`,
+          ask: `Are these words of the owner met in full? Name what shows it. The words: ${words}`,
         },
       },
     ],
     invariants: [],
-    protect: ['.cleo/**'],
+    // The owner named none. CLEO writes in .cleo itself, and a goal cannot finish after a change
+    // in a protected path; the runtime guards the goal's own folder without this.
+    protect: [],
     assumptions: [],
     plan: [],
     budget: {},
@@ -135,7 +138,7 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
 function startAs(
   root: string,
   slug: string,
-  { goal, harness }: AdoptedFrom,
+  { goal, harness, reopen }: AdoptedFrom,
   session: string,
   by: string,
 ): EngineResult<{ readonly runId: string }> {
@@ -182,7 +185,7 @@ function startAs(
     `${goal} was not continued: ${said}`,
     {
       exitCode: ExitCode.GENERAL_ERROR,
-      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? 'If the goal named here is given up, remove it with cleo-goal archive <its name> --abort. Then' : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
+      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? `CLEO Goal takes it for the same work as the open goal it names. ${reopen ? `If both are wanted, go on with this one where it was set: ${reopen}. ` : ''}If the other one is given up, remove it with cleo-goal archive <its name> --abort, then` : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
     },
   );
 }
@@ -315,6 +318,7 @@ export async function adoptHarnessGoal(
   };
   for (let n = 2; !(await canGoOn()); n++) slug = `${slugFor(goal)}-${n}`;
   const folder = join(store, slug);
+  // resumeGoal knows it by its end.
   const standIn = `${sessionId}-${slug}`;
   const by = await callerName(root);
   if (!readRun(folder)) {
@@ -325,7 +329,8 @@ export async function adoptHarnessGoal(
     if (!existsSync(file)) {
       // Whole or not at all: half a contract would fail every later try.
       const pending = `${file}.${process.pid}.tmp`;
-      writeFileSync(pending, renderGoalYaml(contractFor(goal, slug, from)));
+      const words = await fullWords(goal.root, goal.id, goal.title ?? '');
+      writeFileSync(pending, renderGoalYaml(contractFor(goal, slug, from, words)));
       renameSync(pending, file);
     }
     const started = startAs(root, slug, from, standIn, by);

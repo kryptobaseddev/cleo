@@ -12,6 +12,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { subjectSlug } from '../docs/doc-name-rule.js';
 import { updateDocBySlug } from '../docs/docs-update.js';
 import { markdownTitle } from '../docs/duplicate-check.js';
+import { planSha } from '../docs/open-plans.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -213,7 +214,7 @@ export async function savePlan(
       taskId = owner;
       const { readDocHeadVersionUid } = await import('../docs/fetch-result.js');
       const head = await readDocHeadVersionUid(root, slug);
-      const now = await store.get(existing.metadata.sha256, root);
+      const now = await store.get(await planSha(root, existing), root);
       const differs = now?.bytes.toString('utf8') !== input.text;
       if (differs && !head)
         // @sync-invariant none:local-only without a version nobody can say what they read; nothing was written

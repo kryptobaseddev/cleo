@@ -195,6 +195,16 @@ export interface GoalRuntimeStatus {
     /** Whether any Stop has arrived. */
     readonly seen?: boolean;
   } | null;
+  /**
+   * What the runtime finds in the hook file of the reader's own environment. Names a file: not
+   * for a remote reader. Omitted by runtimes before 0.15.3.
+   */
+  readonly stopHook?: {
+    readonly state: string;
+    /** Codex only. A record is no proof: whether it still matches the entry is not checked. */
+    readonly trust?: 'recorded' | 'awaiting';
+    readonly file?: string;
+  };
   /** Set when an old runtime left the run verifying, so that no tick recovers it. */
   readonly recovery?: {
     readonly reason: string;
