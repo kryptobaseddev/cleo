@@ -950,7 +950,7 @@ export function processStopDispatchDeps(
         return true;
       if (root === null) return false;
       const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');
-      return copyChangedGoalsInBackground(root);
+      return copyChangedGoalsInBackground(root, true);
     },
     runTick: (command, input, timeoutMs) =>
       runTickKillable(

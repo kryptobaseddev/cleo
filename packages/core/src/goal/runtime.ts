@@ -624,7 +624,8 @@ const TAKEOVER_COMMAND = /cleo-goal takeover (\S+)( --from \S+)?(?: --project ('
  * @param projectRoot - Directory the caller works in.
  * @param goalRoot - Checkout that holds the goal.
  * @param slug - The goal.
- * @param from - Session it is taken from.
+ * @param who - The session it is taken from, and the caller's own harness and session where
+ *   the environment does not tell them.
  * @param retry - The `cleo goal resume` command that means this goal. It stands in a refusal
  *   for the runtime's own command, which skips the checks of the folder and the copy.
  * @param env - Environment for the bin lookup and spawn; it names the calling session.
@@ -634,13 +635,17 @@ export function takeoverGoal(
   projectRoot: string,
   goalRoot: string,
   slug: string,
-  from: string | undefined,
+  who: { readonly from?: string; readonly harness?: string; readonly session?: string },
   retry: string,
   env: Env = process.env,
 ): EngineResult<Extract<GoalTakeover, { ok: true }>> {
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
-  const args = ['takeover', slug, '--project', goalRoot, ...(from ? ['--from', from] : [])];
+  const flags = (['from', 'harness', 'session'] as const).flatMap((name) => {
+    const value = who[name];
+    return value ? [`--${name}`, value] : [];
+  });
+  const args = ['takeover', slug, '--project', goalRoot, ...flags];
   const r = spawnSync(bin, args, {
     cwd: projectRoot,
     encoding: 'utf-8',
@@ -661,7 +666,9 @@ export function takeoverGoal(
     const fix =
       code === 'E_TAKEOVER_HOLDER_LIVE' && holder
         ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
-        : undefined;
+        : code === 'E_TAKEOVER_CALLER'
+          ? `Say which harness you are: ${retry}${who.from ? ` --from ${who.from}` : ''} --harness <claude|codex|kimi|antigravity>`
+          : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
     return engineError(code, said, {
       exitCode: ExitCode.GENERAL_ERROR,

@@ -18,7 +18,7 @@
  */
 
 import { createHash, hash } from 'node:crypto';
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
@@ -2608,9 +2608,12 @@ function leadSourceGap(
 /** Keep the runtime off the cold path without a store or custom location (Goal ADR-001). */
 async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goal']>> {
   try {
-    const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
-    const kept = locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false }));
-    if (!kept && !hasStoredGoal(root) && !(await hasUnstoredHarnessGoal(root)))
+    const { goalCheckouts } = await import('../paths.js');
+    if (
+      goalCheckouts(root).length === 0 &&
+      !hasStoredGoal(root) &&
+      !(await hasUnstoredHarnessGoal(root))
+    )
       return { status: 'none' };
     const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
     await copyChangedGoalsInBackground(root);
