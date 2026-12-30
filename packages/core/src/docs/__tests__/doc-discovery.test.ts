@@ -18,12 +18,18 @@ import { supersedeDoc } from '../supersede.js';
 
 let env: TestDbEnv;
 
-const add = async (slug: string | null, body: string, type = 'plan', owner = 'T1') => {
-  const bytes = Buffer.from(body, 'utf-8');
+const add = async (
+  slug: string | null,
+  body: string | Buffer,
+  type = 'plan',
+  owner = 'T1',
+  mime = 'text/markdown',
+) => {
+  const bytes = Buffer.from(body);
   const blob: Omit<BlobAttachment, 'sha256'> = {
     kind: 'blob',
     storageKey: '',
-    mime: 'text/markdown',
+    mime,
     size: bytes.byteLength,
   };
   return createAttachmentStore().put(bytes, blob, 'task', owner, 'test', env.tempDir, {
@@ -133,7 +139,9 @@ describe('doc discovery (T16616)', () => {
       day.set(id, `2026-05-${at}T00:00:00.000Z`);
       return id;
     };
-    const lost = await seed('01', null, '# The north star\n\none\n');
+    // Stored without a text type, as old documents are.
+    const old = ['plan', 'T1', 'application/octet-stream'] as const;
+    const lost = await seed('01', null, '# The north star\n\none\n', ...old);
     await seed('02', 'star-plan', '# The North Star\n\ntwo\n');
     await seed('03', 'star-plan-2', '# The north star\n\nthree\n');
     const independent = [
@@ -141,6 +149,7 @@ describe('doc discovery (T16616)', () => {
       await seed('01', null, '# The north star\n\nof someone else\n', 'plan', 'T2'),
       await seed('09', null, '# The north star\n\nwritten later\n'),
       await seed('01', null, 'no heading, one\n'),
+      await seed('01', null, Buffer.from('# The north star\n\0\xff', 'latin1'), ...old),
       await seed('01', null, '# Handoff\n\none\n', 'note'),
     ];
     await seed('02', 'bare-plan', 'no heading, two\n');

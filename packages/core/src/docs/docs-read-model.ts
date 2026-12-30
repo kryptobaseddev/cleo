@@ -164,6 +164,9 @@ export type DocRefResolution =
 /** Docs whose title is read to find the one some words name (T16616). */
 const TITLE_PROBE = 32;
 
+/** The largest body without a text type that is read to see whether it is text. */
+const MAX_PROBE_BYTES = 1024 * 1024;
+
 /** A registered kind that the built-in {@link DocKind} union does not list. */
 const PLAN_KIND: string = 'plan';
 
@@ -614,9 +617,13 @@ export class DocsReadModel {
   /** The first heading of a text doc, or null without one or without its bytes. */
   private async headingOf(doc: ResolvedDoc): Promise<string | null> {
     const { isTextMime } = await import('./fetch-result.js');
-    const text = isTextMime(doc.mimeType) ? await this.fetchContent(doc).catch(() => null) : null;
+    // Old text docs are stored as `application/octet-stream`: judge those by their bytes.
+    const unnamed = doc.mimeType === 'application/octet-stream' && doc.sizeBytes <= MAX_PROBE_BYTES;
+    if (!isTextMime(doc.mimeType) && !unnamed) return null;
+    const text = await this.fetchContent(doc).catch(() => null);
+    if (text === null || (unnamed && /[\0\uFFFD]/.test(text))) return null;
     const { markdownTitle } = await import('./duplicate-check.js');
-    return text === null ? null : markdownTitle(text);
+    return markdownTitle(text);
   }
 
   /**
