@@ -1007,6 +1007,9 @@ export async function sessionStart(
       if (mayHaveGoals(projectRoot)) {
         const { sessionGoalHook } = await import('../goal/current.js');
         goalDriver = await sessionGoalHook(projectRoot);
+        // T16651: goals of ended sessions can be in a harness's transcript only.
+        const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
+        await copyChangedGoalsInBackground(projectRoot);
       }
     } catch (error) {
       pushWarning({

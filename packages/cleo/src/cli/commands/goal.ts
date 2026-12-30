@@ -281,8 +281,23 @@ const statusCommand = defineCommand({
       description:
         'List every open goal with its state, holder and criteria counts, also when its run is used up or its folder is gone',
     },
+    text: {
+      type: 'string',
+      description: "Print the owner's full words of one open goal, as --open names it",
+    },
   },
   async run({ args }) {
+    if (typeof args.text === 'string' && args.text) {
+      const { goalTexts } = await import('@cleocode/core/goal/current.js');
+      const goals = await goalTexts(callerCheckout(), args.text);
+      if (goals.length === 0) {
+        cliError(`No open goal ${args.text}`, 'E_NOT_FOUND', { fix: 'cleo goal status --open' });
+        process.exitCode = ExitCode.NOT_FOUND;
+        return;
+      }
+      cliOutput({ goals }, { command: 'goal status', operation: 'goal.status' });
+      return;
+    }
     if (args.open === true) {
       const { goalsNotRead, listOpenGoals } = await import('@cleocode/core/goal/current.js');
       const root = callerCheckout();

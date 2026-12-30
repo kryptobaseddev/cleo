@@ -683,6 +683,8 @@ export interface GoalStatusReport {
    * empty one with this field is not "no goal" (T16656).
    */
   elsewhere?: { folders: string[]; read: string };
+  /** Open goals whose folder is gone: the stored copy has them (T16651). */
+  filesMissing?: { goal: string; folder: string; continue?: string }[];
 }
 
 /**

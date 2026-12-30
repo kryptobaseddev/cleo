@@ -52,7 +52,7 @@ import {
   noteCopyHolder,
   saveCopiedStamps,
 } from './copy-stamp.js';
-import { storedBody } from './current.js';
+import { isNamed, openGoals, storedBody } from './current.js';
 import { archiveDirectories } from './draft-paths.js';
 import { storeHarnessGoals } from './harness-copy.js';
 import {
@@ -547,6 +547,45 @@ export async function copyGoals(
 }
 
 /**
+ * Store goals the list names that have no folder (T16651): those set in a harness, and
+ * those of which only the stored copy is left.
+ */
+async function copyListed(
+  here: string,
+  { slug = '', wait }: CopyGoalsOptions,
+): Promise<GoalCopyResult[] | null> {
+  const results: GoalCopyResult[] = [];
+  for (const { id, root, inHarness } of (await openGoals(here)).filter((goal) =>
+    isNamed(goal, slug),
+  )) {
+    const copied = inHarness ? await copyGoals(root, { wait }) : [];
+    if (copied === null) return null;
+    const mine = copied.find((goal) => goal.id === id);
+    const held = mine !== undefined || (await isRowStored(here, id));
+    results.push({
+      slug,
+      id,
+      state: mine ? 'stored' : held ? 'unchanged' : 'failed',
+      notStored: [],
+      kept: [],
+      ...(!held && { problem: 'its session could not be read to the end' }),
+    });
+  }
+  return results;
+}
+
+/** Whether the store has this row. */
+async function isRowStored(root: string, id: string): Promise<boolean> {
+  const db = (await getDb(root)) as NodeSQLiteDatabase;
+  const row = db
+    .select({ id: tasksGoal.idempotencyKey })
+    .from(tasksGoal)
+    .where(eq(tasksGoal.idempotencyKey, id))
+    .get();
+  return row !== undefined;
+}
+
+/**
  * {@link copyGoals} for every checkout of the project that has goals (T16656).
  *
  * @param checkout - The checkout the caller stands in.
@@ -566,6 +605,7 @@ export async function copyGoalsEverywhere(
     results.push(...copied);
     if (options.slug !== undefined && root === here && copied.length > 0) break;
   }
+  if (options.slug !== undefined && results.length === 0) return copyListed(here, options);
   return results;
 }
 

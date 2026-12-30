@@ -36,9 +36,16 @@ import { bindTerminalToSession } from '../../store/session-store.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
 import { checkGoalStopHooks } from '../../system/health.js';
-import { copyGoals, isGoalStored, restoreGoal } from '../copy.js';
-import { copyGoalsNow, copyHolder, goalCopyLock, storeMark, unreadGoals } from '../copy-stamp.js';
-import { currentGoal, listOpenGoals, sessionGoalHook } from '../current.js';
+import { copyGoals, copyGoalsEverywhere, isGoalStored, restoreGoal } from '../copy.js';
+import {
+  copyGoalsNow,
+  copyHolder,
+  goalCopyLock,
+  hasLostFolder,
+  storeMark,
+  unreadGoals,
+} from '../copy-stamp.js';
+import { currentGoal, goalTexts, listOpenGoals, sessionGoalHook } from '../current.js';
 import { endGoal, markEndsShown } from '../end.js';
 import { noteSession } from '../harness-goal.js';
 import { resumeGoal } from '../resume.js';
@@ -905,6 +912,44 @@ describe('the current goal on resume and briefing (T16589)', () => {
     });
   });
 
+  it('says why a run stopped, and gives the command that continues it (T16651)', async () => {
+    const reason = 'stalled: no change the host could see for 4 turns';
+    putRun({ status: 'paused', reason });
+    const said = `paused (${reason})`;
+    expect(await lineOf()).toContain(`| ${said} | cleo goal resume ship-a`);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { status: 'paused', state: said, continue: 'cleo goal resume ship-a' },
+    ]);
+    await copyGoals(root);
+    expect((await stored()).run?.reason).toBe(reason);
+  });
+
+  it('gives the full words of the owner in one read, with and without the files (T16651)', async () => {
+    const said = [{ goal: 'ship-a', folder: goal, text: OWNER_TEXT }];
+    expect(await listOpenGoals(root)).toMatchObject([{ text: 'cleo goal status --text ship-a' }]);
+    expect(await goalTexts(root, 'ship-a')).toEqual(said);
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    expect(await goalTexts(root, 'ship-a')).toEqual(said);
+    // A take-over that was killed before it wrote anything leaves it in the list.
+    expect(hasLostFolder(root)).toBe(true);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { status: 'files-missing', continue: 'cleo goal resume ship-a' },
+    ]);
+    expect(await copyGoalsEverywhere(root, { slug: 'ship-a' })).toMatchObject([
+      { slug: 'ship-a', state: 'unchanged' },
+    ]);
+    expect(await goalTexts(root, 'ship-b')).toEqual([]);
+    // An archived goal is not lost.
+    putRun({ status: 'complete' });
+    const archive = join(root, '.cleo', 'goals-archive');
+    put('goal.yaml', YAML);
+    mkdirSync(archive);
+    renameSync(goal, join(archive, 'ship-a'));
+    await copyGoals(root);
+    expect(hasLostFolder(root)).toBe(false);
+  });
+
   it('shows the stored state when the files are behind it', async () => {
     putRun({ revision: 9, status: 'paused' });
     await copyGoals(root);
@@ -1117,6 +1162,112 @@ describe('a goal set in Claude Code itself (T16589)', () => {
 
   afterEach(() => rmSync(config, { recursive: true, force: true }));
 
+  /** The same project in another session, whose file was last written so many hours ago. */
+  function another(id: string, hours: number, text: string): void {
+    session = join(dirname(session), `${id}.jsonl`);
+    clock = Date.now() - hours * 3_600_000;
+    const at = new Date(clock);
+    writeFileSync(session, '');
+    set(text);
+    utimesSync(session, at, at);
+  }
+
+  it('is stored by the name the list gives it (T16651)', async () => {
+    await getDb(root);
+    set(OWNER_TEXT);
+    const slug = 'claude:11111111';
+    expect(await listOpenGoals(root)).toMatchObject([{ goal: slug }]);
+    expect(await copyGoalsEverywhere(root, { slug })).toMatchObject([{ slug, state: 'stored' }]);
+    expect(await copyGoalsEverywhere(root, { slug })).toMatchObject([{ slug, state: 'unchanged' }]);
+    expect(await copyGoalsEverywhere(root, { slug: 'claude:none' })).toEqual([]);
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it('is one entry for all sessions with the same text, and hides no other goal (T16651)', async () => {
+    another('aaaaaaaa-1', 5, OWNER_TEXT);
+    another('bbbbbbbb-1', 3, OWNER_TEXT);
+    another('cccccccc-1', 4, OWNER_TEXT);
+    another('dddddddd-1', 6, `${OWNER_TEXT} And safe.`);
+    await copyGoals(root);
+    const list = await listOpenGoals(root);
+    expect(list).toHaveLength(2);
+    expect(list).toMatchObject([
+      {
+        goal: 'claude:bbbbbbbb',
+        title: OWNER_TEXT,
+        state: expect.stringContaining('; also in 2 other sessions'),
+        sameText: { count: 2, goals: ['claude:cccccccc', 'claude:aaaaaaaa'] },
+      },
+      { goal: 'claude:dddddddd' },
+    ]);
+    expect(list[1]).not.toHaveProperty('sameText');
+    // Any of the names means the entry, and its end is the end of all of them.
+    expect(await goalTexts(root, 'claude:aaaaaaaa')).toMatchObject([{ text: OWNER_TEXT }]);
+    expect(await endGoal(root, { slug: 'claude:cccccccc' })).toMatchObject({ success: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ goal: 'claude:dddddddd' }]);
+  });
+
+  it('ends for quiet sessions only by an end, not by a newer goal of one of them (T16651)', async () => {
+    another('aaaaaaaa-1', 5, OWNER_TEXT);
+    // Active later than the one that was set last: this one speaks.
+    utimesSync(session, new Date(), new Date(Date.now() - 3_600_000));
+    another('bbbbbbbb-1', 3, OWNER_TEXT);
+    set(NEWER);
+    utimesSync(session, new Date(clock), new Date(clock));
+    another('cccccccc-1', 2, OWNER_TEXT);
+    await copyGoals(root);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { goal: 'claude:bbbbbbbb', title: NEWER },
+      { goal: 'claude:aaaaaaaa', sameText: { goals: ['claude:cccccccc'] } },
+    ]);
+    expect(await endGoal(root, { slug: 'claude:aaaaaaaa' })).toMatchObject({ success: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ title: NEWER }]);
+  });
+
+  it('names two sessions whose ids begin alike by their whole ids (T16651)', async () => {
+    another('01a2c39a-0155', 3, OWNER_TEXT);
+    another('01a2c39a-0277', 2, NEWER);
+    await copyGoals(root);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { goal: 'claude:01a2c39a-0277' },
+      { goal: 'claude:01a2c39a-0155' },
+    ]);
+    // The short name means both, and the refusal gives the names that work.
+    const slug = 'claude:01a2c39a';
+    expect(await endGoal(root, { slug })).toMatchObject({
+      error: {
+        code: 'E_GOAL_AMBIGUOUS',
+        message: expect.stringMatching(/claude:01a2c39a-0277 .*claude:01a2c39a-0155 /),
+        fix: 'Name one: cleo goal end <slug>',
+      },
+    });
+    expect(await endGoal(root, { slug: `${slug}-0155` })).toMatchObject({ success: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ title: NEWER }]);
+  });
+
+  it('is found in the sessions of another worktree, and goes on there (T16651)', async () => {
+    await getDb(root);
+    mkdirSync(goal, { recursive: true });
+    const { linked } = moveToWorktree();
+    try {
+      const files = join(config, 'projects', linked.replace(/[^a-zA-Z0-9]/g, '-'));
+      mkdirSync(files, { recursive: true });
+      session = join(files, 'x.jsonl');
+      another('eeeeeeee-1', 2, OWNER_TEXT);
+      expect(await listOpenGoals(root)).toMatchObject([
+        {
+          folder: linked,
+          continue: expect.stringContaining(`: cd ${linked} && claude --resume eeeeeeee-1`),
+        },
+      ]);
+      expect(await copyGoalsNow(root)).toBeNull();
+      expect(await rows()).toMatchObject([{ intent: OWNER_TEXT }]);
+    } finally {
+      closeDb();
+      rmSync(linked, { recursive: true, force: true });
+    }
+  });
+
   it('takes the full text and the last judgement into the store, and nothing else', async () => {
     expect(await copyGoals(root)).toEqual([]);
     set(OWNER_TEXT);
@@ -1177,8 +1328,17 @@ describe('a goal set in Claude Code itself (T16589)', () => {
       line: expect.stringContaining('in the last 30 minutes | cleo goal status --open'),
     });
     expect(await listOpenGoals(root)).toMatchObject([{ title: OWNER_TEXT }]);
-    // cleo-goal cannot take it over.
-    expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_NOT_FOUND' } });
+    // Its session may still work: nothing is started (T16662).
+    expect(await resumeGoal(root)).toMatchObject({
+      error: {
+        code: 'E_TAKEOVER_HOLDER_LIVE',
+        fix: expect.stringContaining(`cleo goal resume claude:11111111 --from ${SESSION}`),
+      },
+    });
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
+    expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_GOAL_HELD_HERE' } });
+    expect(existsSync(join(root, '.cleo', 'goals', 'claude-11111111'))).toBe(false);
+    expect(calls()).toEqual([]);
   });
 
   it('offers to go on in the session only when it is quiet, also when a long turn writes no record', async () => {
@@ -1187,15 +1347,13 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     set(OWNER_TEXT);
     utimesSync(session, old, old);
     await copyGoals(root);
-    const go = `claude --resume ${SESSION}`;
+    const go = `cleo goal resume claude:11111111; or in Claude Code: claude --resume ${SESSION}`;
     expect(await lineOf()).toContain(
       `| judged by claude itself, no judged turn since ${minuteOf(old.getTime())} | ${go}`,
     );
     say({ type: 'goal_status', met: true, sentinel: true, condition: OWNER_TEXT });
     utimesSync(session, old, old);
-    expect(await lineOf()).toContain(
-      `| ${go} and set it again; to end it: cleo goal end claude:11111111`,
-    );
+    expect(await lineOf()).toContain(`| ${go}; to end it: cleo goal end claude:11111111`);
     appendFileSync(session, '{"type":"assistant"}\n');
     expect(await lineOf()).not.toContain(go);
   });
@@ -1375,6 +1533,28 @@ describe('cleo goal resume (T16589)', () => {
     });
     expect(short).not.toHaveProperty('omitted.first');
     expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+  });
+
+  it('reads the hand-over of CLEO Goal 0.15.4, where each criterion says how it is checked', async () => {
+    const { criteria, protocol } = largeGoal();
+    const rows = criteria.map((row, i) => ({
+      ...row,
+      check: i === 101 ? 'c'.repeat(9000) : `runs test ${i}`,
+      ...(i === 102 && { proves: ['T1#AC1'], optional: true }),
+    }));
+    const brief = `<goal_contract>\nCriteria (254): the rows under "criteria"\n</goal_contract>\n\n${protocol}`;
+    const { full } = largeGoal([], { criteria: rows, brief });
+    const short = await shortOf(full.ownerText);
+    const { detail: _long, ...first } = rows[100]!;
+    const { check: _check, ...second } = rows[101]!;
+    expect(short.criteria?.slice(0, 3)).toEqual([first, second, rows[102]]);
+    expect(short).toMatchObject({ protocol, omitted: { parts: ['plan', 'details', 'checks'] } });
+    expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+    // One that fits stays as it is.
+    largeGoal([], { criteria: rows.slice(102, 104), brief });
+    expect(await resumeGoal(root)).toMatchObject({
+      data: { handover: { criteria: rows.slice(102, 104), brief } },
+    });
   });
 
   it('names each rule that finds no room, and keeps the others (T16639)', async () => {

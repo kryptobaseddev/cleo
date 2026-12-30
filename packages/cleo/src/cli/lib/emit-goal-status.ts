@@ -45,8 +45,19 @@ export async function emitGoalStatus(task?: string, onStoreRead?: () => void): P
     return;
   }
   const folders = withGoals.filter((dir) => dir !== realpathSync(root));
+  // The runtime cannot know a goal whose folder is gone. Only then the store is opened.
+  const { hasLostFolder } = await import('@cleocode/core/goal/copy-stamp.js');
+  let filesMissing: GoalStatusReport['filesMissing'] = [];
+  if (!task && hasLostFolder(root)) {
+    onStoreRead?.();
+    const { listOpenGoals } = await import('@cleocode/core/goal/current.js');
+    filesMissing = (await listOpenGoals(root)).flatMap(({ goal, status, folder, continue: go }) =>
+      status === 'files-missing' ? [{ goal, folder, ...(go && { continue: go }) }] : [],
+    );
+  }
   const report = {
     ...result.data,
+    ...(filesMissing.length > 0 && { filesMissing }),
     ...(folders.length > 0 && { elsewhere: { folders, read: 'cleo goal status --open' } }),
   } satisfies GoalStatusReport;
   cliOutput(report, { command: 'goal status', operation: 'goal.status' });
