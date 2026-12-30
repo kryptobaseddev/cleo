@@ -121,8 +121,9 @@ describe('doc discovery (T16616)', () => {
       expect(before.revisionOf).toBe('queue-plan');
       expect(retired.lifecycleStatus).toBe('superseded');
       expect([now, before, retired, bare].map(isOlderDoc)).toEqual([false, true, true, false]);
-      expect(now.ownerId).toBe('T1');
     }
+    const listed = await model.listProjectDocs();
+    expect(listed.map((doc) => doc.ownerId)).toEqual(listed.map(() => 'T1'));
   });
 
   it('opens the one doc some words name, says so, and lists several', async () => {

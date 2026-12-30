@@ -37,6 +37,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   DocsAddParams,
   DocsAddResult,
+  DocsAttachmentRow,
   DocsDecisionLinkParams,
   DocsDecisionLinkResult,
   DocsDoctorParams,

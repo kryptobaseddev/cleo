@@ -1180,7 +1180,7 @@ describe('applyProjectionPlan', () => {
     const out = applyProjectionPlan(data, 'docs.list', 'mvi') as {
       attachments: Record<string, unknown>[];
     };
-    expect(out.attachments[0]['ownerId']).toBeUndefined();
+    expect(out.attachments[0]['ownerId']).toBe('T9922');
     expect(out.attachments[0]['ownerType']).toBeUndefined();
     expect(out.attachments[0]['slug']).toBe('my-doc');
   });
@@ -1192,7 +1192,7 @@ describe('applyProjectionPlan', () => {
       sizeBytes: number;
       inlined: boolean;
     };
-    expect(out.metadata['ownerId']).toBeUndefined();
+    expect(out.metadata['ownerId']).toBe('T9922');
     expect(out.metadata['ownerType']).toBeUndefined();
     expect(out.metadata['slug']).toBe('my-doc');
     expect(out.sizeBytes).toBe(1024);

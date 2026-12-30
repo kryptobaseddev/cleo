@@ -36,7 +36,7 @@ export async function olderRevisions(db: NodeSQLiteDatabase): Promise<Map<string
   const heads = new Set(refs.flatMap((r) => [r.row.id, r.ownRow.id]));
   return new Map(
     rows.flatMap(({ id, uid }) => {
-      const slug = slugs.get(uid);
+      const slug = uid === null ? undefined : slugs.get(uid);
       return slug === undefined || heads.has(id) ? [] : [[id, slug] as const];
     }),
   );

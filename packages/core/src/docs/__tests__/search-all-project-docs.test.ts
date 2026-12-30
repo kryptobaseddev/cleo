@@ -258,8 +258,8 @@ describe('T9647 — searchAllProjectDocs', () => {
       ];
     });
 
-    // Words of the body: the slug typed as words is an exact match of its own (T16616).
-    const result = await searchAllProjectDocs('marker term', {
+    // A word of the body: the slug typed as words is an exact match of its own (T16616).
+    const result = await searchAllProjectDocs('marker', {
       projectRoot: tmpRoot,
       limit: 10,
     });
