@@ -34,7 +34,7 @@ import { hasTable, UID_ALIAS_JOURNAL_TABLE } from './schema.js';
 
 /** What of the old replica's work a rebind found unsent. */
 export interface InheritedRows {
-  /** Captures still live (unsealed): the new replica seals them. */
+  /** Unsealed captures: live ones, which the new replica seals, and any an older CLEO's rebind marked `inherited`. */
   readonly captures: number;
   /** Sealed transactions not yet carried by a pushed segment. */
   readonly txns: number;
@@ -52,7 +52,10 @@ export interface InheritedRows {
 export function markInheritedRows(db: DatabaseSync): InheritedRows {
   const captures = hasTable(db, '_sync_capture')
     ? Number(
-        db.prepare("SELECT count(*) AS n FROM _sync_capture WHERE state = 'live'").get()?.n ?? 0,
+        // An inherited one still needs the reconcile: uncounted, a new enrolment would owe none.
+        db
+          .prepare("SELECT count(*) AS n FROM _sync_capture WHERE state IN ('live', 'inherited')")
+          .get()?.n ?? 0,
       )
     : 0;
   let txns = 0;
