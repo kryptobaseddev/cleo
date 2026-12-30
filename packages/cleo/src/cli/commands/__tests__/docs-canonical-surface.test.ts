@@ -499,11 +499,19 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       timeout: 180_000,
     }, async () => {
       await addDocFile(projectRoot, 'T99999', '# Synced\n\nOld.\n', { slug: 'synced-guide' });
-      await updateDoc('synced-guide', '# Synced\n\nUpdated.\n');
+      const updated = await updateDoc('synced-guide', '# Synced\n\nUpdated.\n');
       await writeFile(join(projectRoot, 'synced-guide.md'), '# Synced\n\nEdited.\n', 'utf-8');
       docs('sync', '--from', 'synced-guide.md', '--for', 'T99999');
 
-      expect(publishTo('docs/synced.md').status).toBe(0);
+      const result = publishTo('docs/synced.md');
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      // `docs fetch` shows the updated text; the warning says how to publish that one.
+      expect(parseEnvelope(result.stdout).meta?.['warnings']).toContainEqual(
+        expect.objectContaining({
+          code: 'W_DOC_SYNCED_TEXT_PUBLISHED',
+          message: expect.stringContaining(`cleo docs publish ${String(updated['attachmentId'])}`),
+        }),
+      );
       expect(await published('docs/synced.md')).toBe('# Synced\n\nEdited.\n');
     });
 

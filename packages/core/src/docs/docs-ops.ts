@@ -42,6 +42,7 @@ import type { SimilarityRankResult } from 'llmtxt/similarity';
 import { CleoError } from '../errors.js';
 import { discoveryEnv, gitDefaultBranchRefs, gitToplevel } from '../git/work-tree.js';
 import { shellQuote } from '../lib/shell-quote.js';
+import { pushWarning } from '../output.js';
 import { getProjectRoot, resolveCleoDir, worktreeScope } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { type BlobListEntry, blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
@@ -1717,8 +1718,9 @@ function publishCommandFor(
  *
  * The current version is the text `docs fetch` shows, unless `docs sync` stored
  * a text that no version of the document records and that is newer than the
- * current version. Syncing back to a text the history already records therefore
- * changes nothing here, as in `docs fetch`: `docs update` does that.
+ * current version; a `W_DOC_SYNCED_TEXT_PUBLISHED` warning then says so.
+ * Syncing back to a text the history already records therefore changes nothing
+ * here, as in `docs fetch`: `docs update` does that.
  *
  * Path-escape guard: when `toPath` is relative it is joined under
  * `projectRoot`; absolute paths must resolve within `projectRoot` or a
@@ -1784,6 +1786,8 @@ export async function publishDocs(opts: {
     ? blobs.find((b) => b.sha256 === reference)
     : undefined;
   let canonicalBytes: Uint8Array | undefined;
+  // The command for the text `docs fetch` shows, when another one is published.
+  let fetchedText: string | undefined;
   if (!target) {
     documents = await listOwnerDocuments(opts.ownerId, blobs, root);
     const registry = await hasDocRegistry(root);
@@ -1828,11 +1832,17 @@ export async function publishDocs(opts: {
         : null;
       const recordedAt =
         version && version.contentHash === ref?.sha256 ? Date.parse(version.createdAt) : Number.NaN;
-      if (document.synced && (document.synced.uploadedAt ?? 0) > recordedAt)
+      if (document.synced && (document.synced.uploadedAt ?? 0) > recordedAt) {
         target = document.synced;
-      else if (ref) head = { id: ref.ownRow.id, sha256: ref.sha256 };
+        // The head's text can stand in another doc's row, which this owner cannot name.
+        fetchedText =
+          ref && ref.ownRow.sha256 === ref.sha256
+            ? publishCommandFor(opts, ref.ownRow.id)
+            : `cleo docs fetch ${shellQuote(document.slug)}`;
+      } else if (ref) head = { id: ref.ownRow.id, sha256: ref.sha256 };
     } else if (document?.synced) {
       target = document.synced;
+      if (document.row) fetchedText = publishCommandFor(opts, document.row.id);
     } else if (document) {
       head = document.row;
     } else if (reference && registry) {
@@ -1939,6 +1949,16 @@ export async function publishDocs(opts: {
     }
     publishedPath = validated.path;
     publicationOrigin = validated.origin;
+  }
+
+  if (fetchedText !== undefined) {
+    pushWarning({
+      // @sync-invariant none:local-only the warning only says which of two stored texts is published; it rejects nothing
+      code: 'W_DOC_SYNCED_TEXT_PUBLISHED',
+      message:
+        `the published text is the one \`docs sync\` stored as '${target.name}', which is newer than the current version; ` +
+        `\`docs fetch\` does not show it. For the text it shows: \`${fetchedText}\``,
+    });
   }
 
   if (opts.dryRun === true) {
