@@ -196,12 +196,16 @@ export interface GoalRunCopy {
     /** The goal that goes on with this one, when it was moved to CLEO Goal (T16662). */
     readonly continuedBy?: string;
   };
-  /** What a goal set in Codex may use and has used (T16652). */
+  /** What a goal set in Codex or Kimi may use and has used (T16652, T16664). */
   readonly usage?: {
     /** Most tokens, `null` without a limit. */
     readonly tokenBudget: number | null;
     readonly tokensUsed: number;
     readonly secondsUsed: number;
+    /** Most turns, when Kimi has such a limit. */
+    readonly turnBudget?: number;
+    /** Most seconds, when Kimi has such a limit. */
+    readonly secondsBudget?: number;
   };
   /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
   readonly startedAt: number;

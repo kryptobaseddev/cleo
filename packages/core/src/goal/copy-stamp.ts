@@ -26,12 +26,13 @@ import { isWithin } from '../nexus/stored-roots.js';
 import {
   claudeSessionFolder,
   goalCheckouts,
+  hasCodexHome,
+  kimiHomes,
   resolveStoreCleoDir,
   sessionCheckouts,
 } from '../paths.js';
 import { withoutWorktreeScope } from '../project-scope.js';
 import { probePidLiveness } from '../store/pid-alive.js';
-import { unreadCodexGoals } from './codex-goal.js';
 import { archiveDirectories, draftDirectories, GOAL_ID } from './draft-paths.js';
 import {
   type GoalRecordLine,
@@ -290,21 +291,46 @@ export function sessionActiveAt(root: string, sessionId: string, env: Env = proc
 }
 
 /**
+ * The reader of goals set in Codex. It loads only where Codex keeps files, so that a goal
+ * read costs nothing for a harness nobody uses here.
+ */
+export const codexReader = async () => (hasCodexHome() ? import('./codex-goal.js') : undefined);
+
+/** The reader of goals set in Kimi, loaded like {@link codexReader}. */
+export const kimiReader = async (root: string) =>
+  kimiHomes(root).length > 0 ? import('./kimi-goal.js') : undefined;
+
+/**
  * Whether a goal was set or changed in a harness itself since the store last took them (T16652).
  *
  * @param root - Real path of a checkout.
- * @returns `true` when a copy would take something from Claude Code or Codex.
+ * @returns `true` when a copy would take something from Claude Code, Codex or Kimi.
  */
-export function hasUnreadGoals(root: string): boolean {
+export async function hasUnreadGoals(root: string): Promise<boolean> {
   const store = storeMark(root);
   if (unreadGoals(root, store).length > 0) return true;
-  const { rows, cleared } = unreadCodexGoals(root, store);
-  return rows.length + cleared.length > 0;
+  const codex = (await codexReader())?.unreadCodexGoals(root, store);
+  if (codex && codex.rows.length + codex.cleared.length > 0) return true;
+  const kimi = (await kimiReader(root))?.unreadKimiGoals(root, store);
+  return kimi !== undefined && kimi.sessions.length > 0;
+}
+
+/**
+ * What of the goals set in a harness itself could not be read, one line each (T16652).
+ *
+ * @param root - Real path of a checkout.
+ * @returns Empty when everything was read.
+ */
+export async function goalReadProblems(root: string): Promise<string[]> {
+  const store = storeMark(root);
+  const codex = (await codexReader())?.unreadCodexGoals(root, store);
+  const kimi = (await kimiReader(root))?.unreadKimiGoals(root, store);
+  return [codex?.problem, kimi?.problem].flatMap((problem) => problem ?? []);
 }
 
 /** Whether a goal changed since its last finished copy, or one was set in a harness itself. */
 async function hasChangedGoal(root: string): Promise<boolean> {
-  if (hasUnreadGoals(root)) return true;
+  if (await hasUnreadGoals(root)) return true;
   const copied = copiedStamps(root);
   return (await goalFolders(root)).some(({ dir, stamp }) => copied.get(dir)?.stamp !== stamp);
 }
@@ -349,8 +375,7 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
         if (gap) missing.push(`${slug}${at}: ${gap}`);
       }
     }
-    const { problem } = unreadCodexGoals(here, storeMark(here));
-    if (problem) missing.push(problem);
+    missing.push(...(await goalReadProblems(here)));
     return missing.length > 0 ? missing.join('; ') : null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
