@@ -99,6 +99,131 @@ describe('readOpenPlans (T16615)', () => {
     expect((await readOpenPlans(env.tempDir, 'T003'))?.lines[0]).toContain('done-plan');
   });
 
+  it('does not call a plan waiting for a question about something else (T16683)', async () => {
+    await plan(
+      'T001',
+      '# Goal recovery\n\nThe question about mailboxes blocks nothing here.\n',
+      'recovery',
+    );
+    const ask = (question: string) =>
+      askOwner(
+        env.tempDir,
+        'T001',
+        {
+          question,
+          options: [
+            { label: 'Yes', description: 'Do it.' },
+            { label: 'No', description: 'Leave it.' },
+          ],
+          recommended: 'Yes',
+        },
+        { CLEO_SESSION_ID: ASKER },
+      );
+    const other = await ask('May agents open the old mailboxes?');
+    expect(await readOpenPlans(env.tempDir, 'T001')).toMatchObject({
+      waitingOnOwner: 0,
+      lines: [
+        `Goal recovery (T001, draft, its task has another question: cleo ask show ${other.decisionId}): cleo docs fetch recovery`,
+      ],
+    });
+    // One that names the plan makes it wait, whatever was asked before.
+    const own = await ask('Accept goal recovery as written?');
+    expect(await readOpenPlans(env.tempDir, 'T001')).toMatchObject({
+      waitingOnOwner: 1,
+      lines: [
+        `Goal recovery (T001, draft, waits for the owner: "Accept goal recovery as written?" cleo ask show ${own.decisionId}): cleo docs fetch recovery`,
+      ],
+    });
+  });
+
+  it('makes only the plan wait that is asked about, of several under one task (T16683, T16682)', async () => {
+    await plan('T001', '# Goal recovery\n', 'goal-recovery');
+    await plan('T001', '# Goal recovery across providers\n', 'goal-recovery-v2');
+    const { decisionId } = await askOwner(
+      env.tempDir,
+      'T001',
+      {
+        question: 'Accept Goal recovery across providers?',
+        options: [
+          { label: 'Yes', description: 'Do it.' },
+          { label: 'No', description: 'Leave it.' },
+        ],
+        recommended: 'Yes',
+      },
+      { CLEO_SESSION_ID: ASKER },
+    );
+    expect(await readOpenPlans(env.tempDir, 'T001')).toMatchObject({
+      waitingOnOwner: 1,
+      lines: [
+        `Goal recovery across providers (T001, draft, waits for the owner: "Accept Goal recovery across providers?" cleo ask show ${decisionId}): cleo docs fetch goal-recovery-v2`,
+        `Goal recovery (T001, draft, its task has another question: cleo ask show ${decisionId}): cleo docs fetch goal-recovery`,
+      ],
+    });
+    // Beside a proposed plan and an ordinary draft of another task.
+    await plan('T002', '# Proposed work\n', 'proposed-work');
+    await plan('T002', '# Ordinary work\n', 'ordinary-work');
+    const proposed = await updateDocBySlug(env.tempDir, {
+      slug: 'proposed-work',
+      status: 'proposed',
+    });
+    expect(proposed.ok, JSON.stringify(proposed)).toBe(true);
+    const all = await readOpenPlans(env.tempDir);
+    expect(all).toMatchObject({ count: 4, waitingOnOwner: 2 });
+    expect(all?.lines.slice(0, 2).join()).toContain('proposed-work');
+    expect(all?.lines.slice(0, 2).join()).toContain('goal-recovery-v2');
+    expect(all?.lines[2]).not.toContain('waits for the owner');
+  });
+
+  it.each([
+    ['Start recovery-tools-extended?', ['recovery-tools-extended']],
+    ['Start recovery-tools?', ['recovery-tools']],
+    [
+      'Review both recovery-tools and recovery-tools-extended?',
+      ['recovery-tools', 'recovery-tools-extended'],
+    ],
+    ['Read old mailboxes?', []],
+    ['Approve this plan?', []],
+  ])('%s is about the plans it names whole (T16683, T16682)', async (question, named) => {
+    const slugs = ['recovery-tools', 'recovery-tools-extended'];
+    await plan('T001', '# Alpha review\n', 'recovery-tools');
+    await plan('T001', '# Beta check\n', 'recovery-tools-extended');
+    const { decisionId } = await askOwner(
+      env.tempDir,
+      'T001',
+      {
+        question,
+        options: [
+          { label: 'Yes', description: 'Do it.' },
+          { label: 'No', description: 'Leave it.' },
+        ],
+        recommended: 'Yes',
+      },
+      { CLEO_SESSION_ID: ASKER },
+    );
+    const asked = `waits for the owner: "${question}" cleo ask show ${decisionId}`;
+    /** The slugs of the lines that say this. */
+    const saying = async (text: string) =>
+      ((await readOpenPlans(env.tempDir, 'T001'))?.lines ?? [])
+        .filter((line) => line.includes(text))
+        .map((line) => line.slice(line.lastIndexOf(' ') + 1))
+        .sort();
+    expect((await readOpenPlans(env.tempDir, 'T001'))?.waitingOnOwner).toBe(named.length);
+    expect(await saying(asked)).toEqual(named);
+    // Every plan of the task still shows the question.
+    expect(await saying(`cleo ask show ${decisionId}`)).toEqual(slugs);
+
+    // A proposed plan waits anyway; the question still stands only at the plan it names.
+    for (const slug of slugs) {
+      const proposed = await updateDocBySlug(env.tempDir, { slug, status: 'proposed' });
+      expect(proposed.ok, JSON.stringify(proposed)).toBe(true);
+    }
+    expect((await readOpenPlans(env.tempDir, 'T001'))?.waitingOnOwner).toBe(2);
+    expect(await saying(asked)).toEqual(named);
+    expect(await saying('waits for the owner to accept it')).toEqual(
+      slugs.filter((slug) => !named.includes(slug)),
+    );
+  });
+
   it('shows the plans that wait for the owner first and as such', async () => {
     await plan('T002', '# Asked\n', 'asked-plan');
     await plan('T001', '# Proposed\n', 'proposed-plan');
@@ -125,8 +250,8 @@ describe('readOpenPlans (T16615)', () => {
     expect(plans).toMatchObject({ count: 5, waitingOnOwner: 2 });
     expect(plans?.lines).toHaveLength(3);
     expect(plans?.lines.slice(0, 2).sort()).toEqual([
-      `Asked (T002, draft, waits for the owner, cleo ask show ${decisionId}): cleo docs fetch asked-plan`,
-      'Proposed (T001, proposed, waits for the owner): cleo docs fetch proposed-plan',
+      `Asked (T002, draft, waits for the owner: "Start this plan?" cleo ask show ${decisionId}): cleo docs fetch asked-plan`,
+      'Proposed (T001, proposed, waits for the owner to accept it): cleo docs fetch proposed-plan',
     ]);
     expect(plans?.lines[2]).not.toContain('waits for the owner');
   });

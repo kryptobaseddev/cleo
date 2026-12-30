@@ -78,6 +78,7 @@ import { readSyncFlags, syncSetTables } from './flags.js';
 import { encodeHlc } from './hlc.js';
 import { adoptUnsentTxns, inheritRetiredTxns, releaseInheritedCaptures } from './inherit.js';
 import { type StreamCursor, writeStreamCursor } from './pull.js';
+import { readOrphanedReceived, settleOrphanedReceived } from './received.js';
 import {
   decideReconcileField,
   emitRebindFrame,
@@ -154,6 +155,8 @@ export interface ReconcileCopyReport {
   readonly deleted: ReadonlyArray<{ table: string; uid: string }>;
   /** Unsent transactions the new replica took over, to be sent as they were written (rule 1, T16418). */
   readonly resent: number;
+  /** Rows an older CLEO left with values the stream does not explain, each kept as an open conflict (`received.ts`). */
+  readonly undecided: number;
   /** The `rebind` frame (rule 3). */
   readonly frame: ReconcileReport;
 }
@@ -250,6 +253,7 @@ export function reconcileCopy(
       if (unsealed !== null || r.captures === 0) break;
     }
   }
+  const received = merge ? null : readOrphanedReceived(db, merged, o.scope);
   const mergedApi = createApplyWriteApi(merged, o.scope, null, () => undefined);
   return withApplyFrame(db, o.scope, null, (api) => {
     // Raced by another reconcile while the frame waited for the lock.
@@ -258,6 +262,7 @@ export function reconcileCopy(
     const atMs = now();
     const nowIso = new Date(atMs).toISOString();
     const replica = activeReplica(db, o.scope)?.replicaId;
+    if (received) settleOrphanedReceived(db, merged, received, { stream: o.stream, nowIso });
     // T16418: the unsent changes become this replica's and are sent as they were
     // written. The rows are compared as they stood before them.
     let resent = 0;
@@ -422,16 +427,21 @@ export function reconcileCopy(
             }
             // One HLC names one write (it carries the replica): the values
             // differ only in how each store holds them (a timestamp's form).
-            if (lH[col] !== undefined && lH[col] === mergedHlc) continue;
+            // An undecided value is not the one this clock names: a conflict keeps it.
+            const undecided =
+              received?.undecided.get(touchedRowKey(def.table, uid))?.values.has(col) === true &&
+              (lH[col] ?? '') <= mergedHlc;
+            if (!undecided && lH[col] !== undefined && lH[col] === mergedHlc) continue;
             const localHlc = lH[col] ?? genesis;
             const writtenSinceCut =
               genesis !== null &&
               o.baseline !== undefined &&
               mH[col] !== undefined &&
               bH[col] !== mH[col];
-            const rule = writtenSinceCut
-              ? 'adopt-merged'
-              : decideReconcileField({ touchedByInherited: false, localHlc, mergedHlc });
+            const rule =
+              writtenSinceCut || undecided
+                ? 'adopt-merged'
+                : decideReconcileField({ touchedByInherited: false, localHlc, mergedHlc });
             if (rule === 'adopt-merged') {
               const v = localValue(col, b);
               if (v === undefined) {
@@ -600,6 +610,7 @@ export function reconcileCopy(
       replaced,
       deleted,
       resent,
+      undecided: received?.undecided.size ?? 0,
       frame,
     };
   });

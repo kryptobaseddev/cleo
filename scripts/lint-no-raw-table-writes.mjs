@@ -389,14 +389,7 @@ export const EXEMPT = {
     _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING },
   },
   'packages/core/src/store/sync/inherit.ts': {
-    _sync_capture: {
-      count: 2,
-      reason: `${SEALER}; what an apply wrote and an older CLEO's rebind left without its frame is dropped, never sent (T16418)`,
-    },
-    _sync_ledger: {
-      count: 1,
-      reason: `${SEALER}; the rows of those dropped captures are counted, as a seal would (T16418)`,
-    },
+    _sync_capture: { count: 1, reason: SEALER },
     _sync_txn: {
       count: 4,
       reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), the apply inherits a retired replica's unsequenced transactions (T15148), and the copy reconcile takes the unsent ones over (T16418)`,
@@ -448,6 +441,16 @@ export const EXEMPT = {
       count: 1,
       reason:
         'row meta (local-only): a row the stream never saw loses the meta an inherited seal wrote, so its re-emitted insert seals as an I (T12763)',
+    },
+  },
+  'packages/core/src/store/sync/received.ts': {
+    _sync_capture: {
+      count: 1,
+      reason: `${SEALER}; what an apply received and an older CLEO's rebind left without its frame is consumed, never sent; what the stream does not explain is kept as a conflict (T16418)`,
+    },
+    _sync_ledger: {
+      count: 1,
+      reason: `${SEALER}; the rows of those captures are counted, as a seal would (T16418)`,
     },
   },
   'packages/core/src/store/sync/reconcile-copy.ts': {

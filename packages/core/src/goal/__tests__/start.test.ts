@@ -1023,6 +1023,24 @@ describe('goal start connects the harness (T15908)', () => {
     expect(readFileSync(real, 'utf8')).toContain('cleo hook stop');
   });
 
+  it('does not ask again for a trust Codex has on record (T16686)', async () => {
+    as('CODEX_THREAD_ID');
+    const step = async () => {
+      const started = await startAs(LEAD);
+      if (!started.success) throw new Error(started.error.message);
+      return started.data.wiring?.nextStep ?? '';
+    };
+    const ask = 'trust the "cleo hook stop" entry';
+    expect(await step()).toContain(ask);
+    expect(await step()).toContain(ask);
+    const file = join(root, '.codex', 'hooks.json');
+    writeFileSync(
+      join(root, '.codex', 'config.toml'),
+      `[hooks.state.${JSON.stringify(`${file}:stop:0:0`)}]\ntrusted_hash = "x"\n`,
+    );
+    expect(await step()).not.toContain(ask);
+  });
+
   it('starts nothing when the hook cannot be written, and leaves the file alone', async () => {
     as('CLAUDE_CODE_SESSION_ID');
     mkdirSync(join(root, '.claude'));

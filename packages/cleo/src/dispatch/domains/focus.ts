@@ -20,7 +20,7 @@
  */
 
 import { execSync } from 'node:child_process';
-import type { EngineFailure, KnowledgeDiagnostic } from '@cleocode/contracts';
+import type { EngineFailure, KnowledgeDiagnostic, PlanChange } from '@cleocode/contracts';
 import type {
   FocusAttachedDoc,
   FocusBlocker,
@@ -213,6 +213,21 @@ async function fetchPlans(
   } catch (error) {
     diagnostics['plans'] = { status: 'failed', reasons: [String(error)], evidence: [] };
     return undefined;
+  }
+}
+
+/** Whether the task's plan was edited after its running goal started (T16617). */
+async function fetchPlanChange(
+  projectRoot: string,
+  taskId: string,
+  diagnostics: Record<string, KnowledgeDiagnostic>,
+): Promise<PlanChange | null> {
+  try {
+    const { taskPlanChange } = await import('@cleocode/core/plan/change');
+    return await taskPlanChange(projectRoot, taskId);
+  } catch (error) {
+    diagnostics['planChange'] = { status: 'failed', reasons: [String(error)], evidence: [] };
+    return null;
   }
 }
 
@@ -553,10 +568,13 @@ async function buildFocusEnvelope(
   const plans = attachedDocs?.some((doc) => doc.type === 'plan')
     ? await fetchPlans(projectRoot, id, sourceDiagnostics)
     : undefined;
+  // Also without a plan of its own: the plan can be on the epic above.
+  const planChange = await fetchPlanChange(projectRoot, id, sourceDiagnostics);
   const envelope: FocusShowResult = {
     identity,
     scope,
     // Early in the envelope: the token budget drops trailing fields first.
+    ...(planChange !== null ? { planChange } : {}),
     ...(plans != null ? { plans } : {}),
     ...(runbook != null ? { runbook } : {}),
     coverage: compactKnowledgeCoverage(knowledge.health.coverage),

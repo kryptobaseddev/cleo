@@ -883,6 +883,38 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     expect(metaOf(a, 'T1')).toEqual(metaOf(b, 'T1'));
   });
 
+  it('an own value among received ones an older CLEO left is kept as a conflict, never sent', async () => {
+    const { a, b, stream } = await sharedRows();
+    const { change } = WAYS[1] as (typeof WAYS)[number];
+    retitle(b, 'T1', 'from B');
+    await push(b, stream);
+    settle(a);
+    await pull(a, stream, undefined, undefined, { seal: () => {} });
+    // As a trigger writes inside an apply frame: captured there, and no intent names it.
+    a.db.exec('BEGIN IMMEDIATE');
+    const frame = openCaptureFrame(a.db, 'apply', null);
+    a.db.exec(`UPDATE tasks_tasks SET priority = 'critical' WHERE id = 'T4';
+      UPDATE tasks_tasks SET title = 'shared' WHERE id = 'T1';
+      DELETE FROM tasks_tasks WHERE id = 'T5'`);
+    finishCaptureFrame(a.db, frame);
+    a.db.exec(`COMMIT; UPDATE _sync_capture SET state = 'inherited';
+      DELETE FROM _sync_frame; DELETE FROM _sync_apply_intent;`);
+    const before = stream.segments.length;
+    await change(a, stream);
+    const kept = listConflicts(a.db, { stream: STREAM, open: true });
+    expect(kept.map((c) => [c.uid, c.kind, c.local]).sort()).toEqual([
+      ['uid-T1', 'field', { title: 'shared' }],
+      ['uid-T4', 'field', { priority: 'critical' }],
+      ['uid-T5', 'edit-vs-delete', null],
+    ]);
+    await settleAll(a, b, stream);
+    expect(stream.segments.slice(before).flatMap(decode)).toEqual([]);
+    for (const r of [a, b]) {
+      expect([titleOf(r, 'T1'), titleOf(r, 'T5')]).toEqual(['from B', 'shared']);
+    }
+    expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+  });
+
   it('a delete not sealed yet refuses the reconcile, and a later one finishes it', async () => {
     const { a, b, stream } = await sharedRows();
     const { change } = WAYS[1] as (typeof WAYS)[number];
