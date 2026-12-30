@@ -98,6 +98,7 @@ import {
   callerMayTake,
   checkSessionSelection,
   commitSessionEnd,
+  earlierProgramSessions,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
@@ -663,6 +664,9 @@ async function freeEarlierName(projectRoot: string, agent: string): Promise<Sile
   try {
     const { freeAgentName } = await import('../sessions/orphan-recovery.js');
     const { closed, silent } = await freeAgentName(projectRoot, agent);
+    // T16745: opened again, the conversation has nobody left from its earlier program.
+    for (const [id, seenMs] of await earlierProgramSessions(agent, projectRoot))
+      silent.set(id, seenMs);
     const said: string[] = [];
     if (closed.length > 0) {
       const held = closed.filter(({ claims }) => claims.length > 0);
@@ -675,7 +679,7 @@ async function freeEarlierName(projectRoot: string, agent: string): Promise<Sile
     if (silent.size > 0) {
       const newest = [...silent].sort(([, a], [, b]) => b - a);
       said.push(
-        `Left as they are, silent since before this computer started: ${firstFew(newest.map(([id]) => `'cleo session resume ${id}'`))}. Their tasks stay with them.`,
+        `Left as they are, silent since before this computer or this program started: ${firstFew(newest.map(([id]) => `'cleo session resume ${id}'`))}. Their tasks stay with them.`,
       );
     }
     if (said.length > 0)

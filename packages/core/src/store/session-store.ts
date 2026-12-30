@@ -3954,6 +3954,109 @@ export async function readSilentHolders(sessionId: string, cwd: string): Promise
   return new Map(Object.entries(stored ?? {}));
 }
 
+/** The name a session works under. */
+const agentNameOf = (session: Pick<Session, 'agentHandle' | 'agentIdentifier'>): string | null =>
+  session.agentHandle || session.agentIdentifier || null;
+
+/** When the harness program the caller runs in started, epoch ms, or `null` when unknown. */
+function harnessStartMs(keys: readonly TerminalKey[]): number | null {
+  const own = keys.find((k) => k.kind === 'harness');
+  const startedAt = own && bindingProcess(own.key)?.startedAt;
+  return (startedAt && Date.parse(`${startedAt} UTC`)) || null;
+}
+
+/**
+ * Whether a session of the caller's conversation belongs to an earlier program (T16745). A program
+ * runs one conversation, so when it is opened again, what ran in it before is over. Such a session
+ * showed no sign of life since the caller's harness program started and has no live process. A lead
+ * that has not run a command yet looks the same to its helper, so it counts only for its own agent:
+ * one of the same name, or the one AgentMBX proves to be the lead.
+ *
+ * @param session - The other session.
+ * @param name - The caller's agent name.
+ * @param root - Project root.
+ * @param keys - The caller's identity keys.
+ * @param isLead - Whether the caller is known to be the verified lead; asked when absent.
+ */
+async function isFromEarlierProgram(
+  session: Session,
+  name: string | null,
+  root: string,
+  keys: readonly TerminalKey[],
+  isLead?: boolean,
+): Promise<boolean> {
+  const startMs = harnessStartMs(keys);
+  const provider = keys.find((k) => k.kind === 'provider')?.key;
+  if (!name || !provider || startMs === null || sessionLastSeenMs(session) >= startMs) return false;
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  if (!stored.some((k) => conversationKey([k]) === provider)) return false;
+  if ((await sessionsHeldByBindings([session.id], root)).get(session.id) === 'live-harness')
+    return false;
+  if (agentNameOf(session) === name) return true;
+  return isLead ?? (await import('../sessions/resume-lead.js')).isVerifiedLead(root, name);
+}
+
+/**
+ * The sessions of the caller's conversation that an earlier program ran, see T16745.
+ *
+ * @param name - The name the caller starts under.
+ * @param root - Project root.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @returns When each was last seen, by its id.
+ * @task T16745
+ */
+export async function earlierProgramSessions(
+  name: string,
+  root: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+): Promise<Map<string, number>> {
+  const found = new Map<string, number>();
+  const provider = keys.find((k) => k.kind === 'provider')?.key;
+  if (!provider || harnessStartMs(keys) === null) return found;
+  const t = sessionTerminalBindings;
+  const rows = (await getDb(root))
+    .select({ id: t.sessionId })
+    .from(t)
+    .where(sql`instr(${t.bindingKey}, ${provider}) > 0`)
+    .all();
+  for (const id of new Set(rows.map((row) => row.id))) {
+    const session = await getSession(id, root);
+    if (session?.status === 'active' && (await isFromEarlierProgram(session, name, root, keys)))
+      found.set(id, sessionLastSeenMs(session));
+  }
+  return found;
+}
+
+/**
+ * Whether the parent of a session is over for certain (T16745): it ended before the caller's
+ * harness program started, or that program opened its conversation again. A helper runs inside the
+ * program of its lead, so none is left from before.
+ *
+ * @param session - The caller's session.
+ * @param root - Project root.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @param isLead - Whether the caller is known to be the verified lead.
+ * @returns `false` for a spawned session, one without a parent, and whenever nothing proves it.
+ * @task T16745
+ */
+export async function isParentOver(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  isLead?: boolean,
+): Promise<boolean> {
+  const startMs = harnessStartMs(keys);
+  const parentId = session.parentSessionId;
+  if (session.spawnedBySessionId || !parentId || parentId === session.id || startMs === null)
+    return false;
+  const parent = await getSession(parentId, root);
+  if (!parent) return false;
+  if (parent.status === 'active')
+    return isFromEarlierProgram(parent, agentNameOf(session), root, keys, isLead);
+  const endedMs = Date.parse(parent.endedAt ?? '');
+  return Math.max(sessionLastSeenMs(parent), endedMs) < startMs;
+}
+
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
 export interface HarnessOwner {
   /** The other session. */
@@ -3980,7 +4083,7 @@ export interface HarnessOwner {
  */
 export async function findHarnessOwner(
   cwd?: string,
-  own?: Pick<Session, 'id' | 'startedAt' | 'parentSessionId'>,
+  own?: Session,
   leadName?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
   silent?: SilentHolders,
@@ -4022,7 +4125,11 @@ export async function findHarnessOwner(
         (owner.adopted === adopted ? session.startedAt >= owner.session.startedAt : adopted)
       )
         continue;
-      if (!(await isSessionProvenGone(id, scope.worktreeRoot))) owner = { session, adopted };
+      if (await isSessionProvenGone(id, scope.worktreeRoot)) continue;
+      const name = own ? agentNameOf(own) : null;
+      const isLead = name !== null && name === leadName ? true : undefined;
+      if (await isFromEarlierProgram(session, name, scope.worktreeRoot, keys, isLead)) continue;
+      owner = { session, adopted };
     }
     return owner;
   });
