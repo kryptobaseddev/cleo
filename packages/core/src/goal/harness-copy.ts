@@ -1,0 +1,112 @@
+/**
+ * The store's rows of goals that were set in a harness itself (T16589).
+ *
+ * @module @cleocode/core/goal/harness-copy
+ * @task T16589
+ */
+
+import type { GoalKind, GoalRunCopy } from '@cleocode/contracts';
+import { sql } from 'drizzle-orm';
+import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
+import { tasksGoal } from '../store/schema/goal.js';
+import { jsonbText } from '../store/schema/jsonb.js';
+import { getDb } from '../store/sqlite.js';
+import { sessionActiveAt, storeMark, unreadGoals } from './copy-stamp.js';
+import { goalsAfter, type HarnessGoal, markRead } from './harness-goal.js';
+import { goalStatusOf } from './run-file.js';
+
+/** Every harness goal the store holds. */
+function storedGoals(db: Pick<NodeSQLiteDatabase, 'select'>): HarnessGoal[] {
+  return db
+    .select({
+      id: tasksGoal.idempotencyKey,
+      kind: jsonbText<GoalKind>(sql`${tasksGoal.goalKind}`),
+      text: tasksGoal.intent,
+      run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
+    })
+    .from(tasksGoal)
+    .all()
+    .flatMap(({ id, kind, text, run }) =>
+      kind.kind === 'harness' && run ? [{ id, sessionId: kind.harnessSessionId, text, run }] : [],
+    );
+}
+
+/**
+ * Every goal set in a harness, with what its session recorded since the last copy.
+ *
+ * @param root - Real path of the project root.
+ * @returns The goals, whether the store holds each, and when its session last wrote anything.
+ */
+export async function harnessGoals(
+  root: string,
+): Promise<(HarnessGoal & { readonly stored: boolean; readonly activeAt: number })[]> {
+  const stored = storedGoals((await getDb(root)) as NodeSQLiteDatabase);
+  const now = new Map(stored.map((goal) => [goal.id, goal]));
+  for (const { sessionId, records } of unreadGoals(root, storeMark(root))) {
+    const before = stored.filter((goal) => goal.sessionId === sessionId);
+    for (const goal of goalsAfter(sessionId, records, before)) now.set(goal.id, goal);
+  }
+  const held = new Set(stored.map(({ id }) => id));
+  return [...now.values()].map((goal) => ({
+    ...goal,
+    stored: held.has(goal.id),
+    activeAt: Math.max(goal.run.updatedAt, sessionActiveAt(root, goal.sessionId)),
+  }));
+}
+
+/**
+ * Take every goal record the store has not seen into it. The caller holds the copy lock.
+ *
+ * @param root - Real path of the project root.
+ * @returns The ids of the goals that are new or changed.
+ */
+export async function storeHarnessGoals(root: string): Promise<string[]> {
+  const db = (await getDb(root)) as NodeSQLiteDatabase;
+  const changed: string[] = [];
+  for (const { path, sessionId, records, end } of unreadGoals(root, storeMark(root), true)) {
+    db.transaction(
+      // @sync-invariant none:local-only a goal's rows stay on this device
+      (tx) => {
+        const before = storedGoals(tx).filter((goal) => goal.sessionId === sessionId);
+        for (const goal of goalsAfter(sessionId, records, before)) {
+          const held = before.find(({ id }) => id === goal.id);
+          if (held && JSON.stringify(held.run) === JSON.stringify(goal.run)) continue;
+          const goalKind: GoalKind = {
+            kind: 'harness',
+            harness: 'claude',
+            harnessSessionId: sessionId,
+          };
+          const now = new Date().toISOString();
+          const values = {
+            status: goalStatusOf(goal.run),
+            turnsUsed: goal.run.turn,
+            run: goal.run,
+            updatedAt: now,
+          };
+          tx.insert(tasksGoal)
+            .values({
+              idempotencyKey: goal.id,
+              goalKind,
+              intent: goal.text,
+              criteria: [],
+              turnBudget: 0,
+              files: [],
+              revision: 1,
+              createdAt: goal.run.startedAt ? new Date(goal.run.startedAt).toISOString() : now,
+              ...values,
+            })
+            .onConflictDoUpdate({
+              target: tasksGoal.idempotencyKey,
+              set: { ...values, revision: sql`${tasksGoal.revision} + 1` },
+            })
+            .run();
+          changed.push(goal.id);
+        }
+      },
+      { behavior: 'immediate' },
+    );
+    // After the commit: a copy that dies reads the same records again.
+    markRead(root, path, end, storeMark(root));
+  }
+  return changed;
+}

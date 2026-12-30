@@ -2,7 +2,11 @@
  * Passive startup evidence retained by a host, independently of model tool selection.
  * @task T15596
  */
-import { GOAL_RUN_STATES, RESUME_GOAL_BYTES } from '@cleocode/contracts/goal-runtime.js';
+import {
+  GOAL_RUN_STATES,
+  RESUME_GOAL_BYTES,
+  RESUME_GOAL_LINE_BYTES,
+} from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal, ResumeLeadRead } from '@cleocode/contracts/resume.js';
 import type { ResolvedProject } from '@cleocode/paths';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -79,21 +83,29 @@ const harnessJobs = z.object({
 // Accept counts only. A malformed local observation is a coverage gap, never
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
-const goalRead = z.literal('cleo goal status');
+const goalRead = z.enum(['cleo goal status', 'cleo goal status --open']);
 const goal: z.ZodType<ResumeGoal> = z
   .discriminatedUnion('status', [
     z.object({ status: z.literal('none') }),
-    z.object({ status: z.enum(['unknown', 'withheld']), read: goalRead }),
     z.object({
-      status: z.enum(GOAL_RUN_STATES),
-      selection: z.enum(['latest-live', 'latest-finished']).optional(),
+      status: z.enum(['unknown', 'withheld']),
+      line: z.string().optional(),
+      state: z.string().optional(),
+      read: goalRead,
+    }),
+    z.object({
+      status: z.enum([...GOAL_RUN_STATES, 'files-missing', 'unrecognized']),
+      selection: z.enum(['latest-live', 'latest-open', 'latest-finished']).optional(),
       goal: z.string().min(1),
+      line: z.string().optional(),
+      step: z.string().optional(),
       runId: z.string().min(1),
       proven: count,
       total: count,
       counts: z.record(z.string(), count),
       byCriterion: z.record(z.string().min(1), z.string().min(1)).optional(),
       updatedAt: count,
+      stalledSince: count.optional(),
       next: z
         .object({
           id: z.string().min(1),
@@ -105,7 +117,9 @@ const goal: z.ZodType<ResumeGoal> = z
     }),
   ])
   .refine((row) => {
-    if (Buffer.byteLength(JSON.stringify(row)) > RESUME_GOAL_BYTES) return false;
+    const { line, ...facts } = { line: undefined, ...row };
+    if (Buffer.byteLength(JSON.stringify(facts)) > RESUME_GOAL_BYTES) return false;
+    if (line && Buffer.byteLength(line) > RESUME_GOAL_LINE_BYTES) return false;
     if (!('counts' in row)) return true;
     if ((row.counts['pass'] ?? 0) !== row.proven) return false;
     if (Object.values(row.counts).reduce((a, b) => a + b, 0) !== row.total) return false;

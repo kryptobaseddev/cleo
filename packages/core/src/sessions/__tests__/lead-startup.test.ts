@@ -73,7 +73,16 @@ describe('lead startup host', () => {
     const read = (value: object) =>
       createLeadStartup(async () => ok({ ...full, goal: value }))(project);
     expect((await read(goal)).board?.goal).toEqual(goal);
-    const marker = { status: 'withheld', read: 'cleo goal status' };
+    const quiet = { ...goal, status: 'running', stalledSince: 11 };
+    expect((await read(quiet)).board?.goal).toEqual(quiet);
+    const gone = {
+      ...goal,
+      status: 'files-missing',
+      selection: 'latest-open',
+      line: `OWNER GOAL Release | release | 1/2 | stored, files missing, nobody drives it | cleo goal resume release${' | more'.repeat(60)}`,
+    };
+    expect((await read(gone)).board?.goal).toEqual(gone);
+    const marker = { status: 'withheld', line: gone.line, read: 'cleo goal status' };
     const crowded = await read(marker);
     expect(crowded.board?.goal).toEqual(marker);
     expect(crowded.incomplete).toContain('goal');
@@ -86,6 +95,7 @@ describe('lead startup host', () => {
       { ...goal, byCriterion: { C1: 'fail', C2: 'fail' } },
       { ...goal, read: 'run' },
       { ...goal, runId: 'x'.repeat(400) },
+      { ...goal, line: 'x'.repeat(800) },
     ]) {
       const result = await read(bad);
       expect(result.board?.goal).toEqual({ status: 'unknown', read: 'cleo goal status' });
