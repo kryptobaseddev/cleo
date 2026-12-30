@@ -600,6 +600,129 @@ export interface GoalOutcome {
   results: GoalCriterionOutcome[];
 }
 
+/**
+ * The plan document a goal was made from: `meta.plan` of its contract, one or a list (T16618).
+ * The only stored link between the two; from the plan it is read the other way round.
+ */
+export interface GoalPlanLink {
+  /** Slug of the plan, or its document id when it has none. */
+  ref: string;
+  /** SHA-256 of the plan text the goal was made from. */
+  version: string;
+  /** Task that owns the plan. */
+  task: string;
+  /** Title at that time. */
+  title: string;
+}
+
+/** A plan as a goal or a task names it (T16618). */
+export interface GoalPlanView {
+  /** Slug of the plan, or its document id when it has none. */
+  ref: string;
+  /** Its title. */
+  title: string;
+  /** Tasks that own it. A task its text only mentions is not one of them. */
+  tasks: string[];
+  /** Its state (`draft`, `proposed`, `accepted`, …); `null` when the document is gone. */
+  state: string | null;
+  /** Prints it. */
+  read: string;
+  /** Set when the plan was changed after the goal was made from it. */
+  changed?: true;
+  /** Makes a goal from it; set when it has none. */
+  start?: string;
+}
+
+/** What `cleo plan start` did (T16618). */
+export interface PlanStartResult {
+  /** The goal's slug. */
+  goal: string;
+  /** `false` when the plan already had this goal; then nothing was written. */
+  created: boolean;
+  /** The goal's state; `draft` until somebody starts it. */
+  status: string;
+  /** The plan. */
+  plan: GoalPlanView;
+  /** Task whose criteria the goal proves. */
+  task: string;
+  /** Number of criteria. */
+  criteria: number;
+  /** The command that goes on. */
+  next: string;
+  /** What the CLEO store does not hold of the goal, when anything. */
+  gap?: string;
+}
+
+/** One criterion of a goal in a trace, without its text. */
+export interface TracedGoalCriterion {
+  /** `C1`, `I1`, … */
+  id: string;
+  /** The runtime's state for it. */
+  status: string;
+  /** Task criteria it proves (`T12#AC1`). One that no longer exists keeps its stored id. */
+  proves: string[];
+  /** Where it stood before a split or combine, the first place first (`goal#C2`). */
+  cameFrom?: string[];
+}
+
+/** One goal in a trace. */
+export interface TracedGoal {
+  /** Its slug. */
+  goal: string;
+  /** Its run; `null` for a draft. */
+  runId: string | null;
+  /** Its title. */
+  title: string;
+  /** Its state. */
+  status: string;
+  /** Tasks it serves. */
+  tasks: string[];
+  /** Plans it belongs to. */
+  plans: string[];
+  /** Goals its criteria came from. */
+  from: string[];
+  /** Goals its criteria went to. */
+  became: string[];
+  /** The criteria that stand in it now. */
+  criteria: TracedGoalCriterion[];
+  /** Criteria left out of `criteria`; ask for one as `<goal>#C<n>`. */
+  more?: number;
+  /** Set when only the copy in the CLEO store is left. */
+  stored?: true;
+}
+
+/** One task in a trace. */
+export interface TracedTask {
+  /** Its id in this project. */
+  id: string;
+  /** Its title; `null` when this project has no such task. */
+  title: string | null;
+  /** Its status. */
+  status: string | null;
+  /** Its parent. */
+  parent: string | null;
+  /** Its criteria, each with the goal criteria that prove it. */
+  criteria: { id: string; text: string; provedBy: { at: string; status: string }[] }[];
+  /** Criteria left out of `criteria`; ask for one as `<task>#AC<n>`. */
+  more?: number;
+}
+
+/** What belongs to one task, criterion, goal or plan of a project, both ways (T16618). */
+export interface TraceResult {
+  /** The project all ids below belong to. */
+  project: string;
+  /** What was asked for. */
+  asked: { kind: 'task' | 'criterion' | 'goal' | 'goal-criterion' | 'plan'; id: string };
+  /** The tasks. */
+  tasks: TracedTask[];
+  /** The goals, with the ones before and after a split or combine. */
+  goals: TracedGoal[];
+  /** The plans, each with its goals. */
+  plans: (GoalPlanView & { goals: string[] })[];
+  /** Goals of the project that could not be read, so a link of theirs may be missing. */
+  unread?: string[];
+}
+
 /** A drafted goal and the CLEO tasks it serves, from its `goal.yaml` (T13821). */
 export interface GoalDraftEntry {
   /** Goal slug (its directory under `.opencode/goals/`). */
@@ -608,6 +731,8 @@ export interface GoalDraftEntry {
   title: string | null;
   /** CLEO tasks the goal serves: `cleo.tasks` plus every task a criterion proves. */
   tasks: string[];
+  /** Plans it was made from. With `--task`, also whether they changed since. */
+  plans?: (GoalPlanLink & { changed?: true })[];
   /** Why the contract could not be read, when it could not. */
   problem?: string;
 }
@@ -678,6 +803,10 @@ export interface GoalStatusReport {
   driver?: GoalDriver;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
+  /** With `--task`: the plans of the task, and how to make a goal from one that has none. */
+  plans?: GoalPlanView[];
+  /** Why the plans could not be read, when they could not. */
+  plansUnread?: string;
   /**
    * Other checkouts of the project that keep goals. This report is about one checkout, so an
    * empty one with this field is not "no goal" (T16656).

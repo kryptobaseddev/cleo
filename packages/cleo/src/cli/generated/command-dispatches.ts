@@ -1772,6 +1772,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/token.js')).tokenCommand as CommandDef,
   },
   {
+    name: 'trace',
+    description:
+      'Show in one call what belongs to a task, criterion, goal or plan of this project, both ways: its tasks, criteria with what proves them, goals and plans, also across a split or combine. Read-only.',
+    dispatches: [],
+    load: async () => (await import('../commands/trace.js')).traceCommand as CommandDef,
+  },
+  {
     name: 'transcript',
     description: 'Transcript lifecycle management: scan, extract, and prune session transcripts',
     dispatches: [],

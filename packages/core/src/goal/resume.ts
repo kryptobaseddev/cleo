@@ -12,7 +12,7 @@
 
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { GoalContract, GoalHarnessHook } from '@cleocode/contracts';
+import type { GoalContract, GoalHarnessHook, GoalPlanView } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -102,6 +102,13 @@ export interface GoalResumeResult {
   readonly otherVersions: readonly string[];
   /** The runtime's hand-over: old and new holder, open criteria and the next step. */
   readonly handover: Handover | ShortHandover;
+  /** The plan the goal belongs to; `changed` when it is no longer the text the goal was made from. */
+  readonly plans?: readonly GoalPlanView[];
+  /** The goal's criteria as steps: the ones that hold, and the first that does not. */
+  readonly steps?: {
+    readonly finished: readonly string[];
+    readonly next: { readonly id: string; readonly statement: string } | null;
+  };
   /** What the store does not hold of the goal now, when anything. */
   readonly gap?: string;
   /** Set when the goal was set in a harness itself until now (T16662). */
@@ -336,6 +343,29 @@ async function claimsOf(
   }
 }
 
+/** The goal's plan and steps. The goal has moved already, so what cannot be read is left out. */
+async function planAndSteps(
+  root: string,
+  goal: OpenGoal,
+  run: ReturnType<typeof readRun>,
+): Promise<Pick<GoalResumeResult, 'plans' | 'steps'>> {
+  const folder = join(root, goal.dir);
+  const contract = (await contractIn(root, goal.slug, folder, run).catch(() => undefined))
+    ?.contract;
+  if (!contract || !run) return {};
+  const holds = (id: string): boolean => run.criteria[id]?.status === 'pass';
+  const next = contract.criteria.find(({ id, essential }) => essential && !holds(id));
+  const { plansOfGoal } = await import('../docs/plan-goal.js');
+  const plans = await plansOfGoal(root, contract).catch(() => []);
+  return {
+    ...(plans.length > 0 && { plans }),
+    steps: {
+      finished: contract.criteria.flatMap(({ id }) => (holds(id) ? [id] : [])),
+      next: next ? { id: next.id, statement: next.statement } : null,
+    },
+  };
+}
+
 /**
  * Continue an open goal in the calling harness session.
  *
@@ -473,12 +503,14 @@ export async function resumeGoal(
     });
   }
   const claims = await claimsOf(root, goal, run);
+  const plan = await planAndSteps(root, goal, run);
   const { limits = [] } = taken.data;
   const gap = await copyGoalsNow(root);
   return engineSuccess({
     driver,
     ...(limits.length > 0 && { limits }),
     ...(claims && { claims }),
+    ...plan,
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],

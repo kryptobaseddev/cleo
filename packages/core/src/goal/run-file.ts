@@ -27,6 +27,13 @@ const runFile = z.object({
   bound: z.object({ harness: z.string(), sessionID: z.string() }).optional(),
   criteria: z.record(z.string(), z.object({ status: z.string() })),
   progress: z.object({ next: z.string().optional() }).optional(),
+  /** Where its criteria went in a split or combine, from CLEO Goal 0.16 on. */
+  became: z
+    .array(
+      z.object({ goal: z.string(), run: z.string(), criteria: z.record(z.string(), z.string()) }),
+    )
+    .optional()
+    .catch(undefined),
 });
 /** One run as its run.json records it. */
 export type RunFile = z.infer<typeof runFile>;

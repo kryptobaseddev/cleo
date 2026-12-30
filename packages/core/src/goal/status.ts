@@ -18,7 +18,7 @@ import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/c
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isWithin } from '../nexus/stored-roots.js';
-import { getProjectRoot } from '../paths.js';
+import { getProjectRoot, resolveStoreCleoDir } from '../paths.js';
 import { draftDirectories, readDraftFile } from './draft-paths.js';
 import { boundHookFile, goalDriver } from './driver.js';
 import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
@@ -75,6 +75,11 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
         if (record(contract)) {
           entry.title = typeof contract.title === 'string' ? contract.title : null;
           entry.tasks = contractTasks(contract);
+          if (record(contract.meta) && contract.meta.plan) {
+            const { planLinks } = await import('../docs/plan-goal.js');
+            const plans = planLinks(contract.meta);
+            if (plans.length > 0) entry.plans = plans;
+          }
         }
       } catch (err) {
         entry.problem = `Cannot read goal.yaml: ${(err as Error).message}`;
@@ -83,6 +88,36 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
     }
   }
   return [...entries.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+/** The plans of a task beside its goals: which goal's plan changed, and which plan has no goal. */
+async function plansBeside(
+  root: string,
+  taskId: string,
+  goals: GoalDraftEntry[],
+  onStoreRead?: () => void,
+): Promise<Pick<GoalStatusReport, 'plans' | 'plansUnread'>> {
+  if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return {};
+  onStoreRead?.();
+  try {
+    const { isStartable, planByRef, plansOfTask, planView } = await import('../docs/plan-goal.js');
+    for (const link of goals.flatMap(({ plans }) => plans ?? [])) {
+      const now = await planByRef(root, link.ref);
+      if (now && now.version !== link.version) link.changed = true;
+    }
+    const linked = goals.flatMap((goal) => goal.plans?.map(({ ref }) => ref) ?? []);
+    // A goal that names no plan belongs to every plan of its task.
+    const covered = goals.some((goal) => !goal.plans);
+    const plans = (await plansOfTask(root, taskId)).map((plan) => ({
+      ...planView(plan),
+      ...(!covered &&
+        !linked.includes(plan.ref) &&
+        isStartable(plan) && { start: `cleo plan start ${plan.ref}` }),
+    }));
+    return plans.length > 0 ? { plans } : {};
+  } catch (error) {
+    return { plansUnread: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /**
@@ -118,6 +153,7 @@ export async function goalStatus(
       fix: 'Check .cleo/goal-store.json and ensure the goal directories are readable inside this project.',
     });
   }
+  const beside = opts.taskId ? await plansBeside(root, opts.taskId, goals, opts.onStoreRead) : {};
   const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead);
   if (!live.success) {
     if (live.error.code !== 'E_GOAL_RUNTIME_MISSING') return live;
@@ -126,13 +162,14 @@ export async function goalStatus(
       install: [GOAL_INSTALL_COMMAND],
       live: null,
       goals,
+      ...beside,
     });
   }
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
     !opts.taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
   const run = relevant ? live.data : null;
-  const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
+  const report: GoalStatusReport = { runtime: 'installed', live: run, goals, ...beside };
   if (!run?.goal) return engineSuccess(report);
   const { refusal, harness, bound } = run;
   const ended = ['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);

@@ -1131,6 +1131,25 @@ describe('the current goal on resume and briefing (T16589)', () => {
   });
 });
 
+describe('what a takeover brings along (T16618)', () => {
+  it('names the plan, the finished steps and the next one', async () => {
+    const plan = '{ref: reader-plan, version: x, task: T1, title: The reader plan}';
+    put('goal.yaml', `${YAML}meta: {plan: ${plan}}\n`);
+    try {
+      expect(await resumeGoal(root)).toMatchObject({
+        success: true,
+        data: {
+          // The document is not in this store; the goal still says which plan it is.
+          plans: [{ ref: 'reader-plan', title: 'The reader plan', tasks: ['T1'], state: null }],
+          steps: { finished: ['C1'], next: { id: 'C2', statement: 'It is safe.' } },
+        },
+      });
+    } finally {
+      closeDb();
+    }
+  });
+});
+
 describe('a goal set in Claude Code itself (T16589)', () => {
   const SESSION = '11111111-2222-4333-8444-555555555555';
   const NEWER = 'Ship the café by "Friday"\nand no later.';

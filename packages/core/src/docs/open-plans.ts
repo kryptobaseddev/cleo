@@ -20,7 +20,47 @@ const MAX_PLAN_LINES = 3;
 const MAX_PLAN_TITLE = 80;
 
 /** Lifecycle states of a plan nobody follows any more. */
-const CLOSED_PLAN_STATES = new Set(['superseded', 'archived', 'deprecated']);
+export const CLOSED_PLAN_STATES: ReadonlySet<string> = new Set([
+  'superseded',
+  'archived',
+  'deprecated',
+]);
+
+/** What {@link currentPlanRows} reads of a document row. */
+interface PlanRow {
+  readonly metadata: { readonly id: string; readonly createdAt: string };
+  readonly slug: string | null;
+  readonly ownerId: string;
+  readonly lifecycleStatus: string;
+}
+
+/**
+ * The rows that are a current plan, the newest first: not closed, no older revision, each once.
+ *
+ * @param rows - Document rows, one per owner.
+ * @param skip - Owners whose plans are left out.
+ * @returns The rows.
+ */
+export function currentPlanRows<T extends PlanRow>(
+  rows: readonly T[],
+  skip: (ownerId: string) => boolean = () => false,
+): T[] {
+  const all = [...rows].sort((a, b) => b.metadata.createdAt.localeCompare(a.metadata.createdAt));
+  const named = new Set(all.flatMap((row) => (row.slug ? [row.ownerId] : [])));
+  const plans = new Map<string, T>();
+  const unnamed = new Set<string>();
+  for (const row of all) {
+    if (plans.has(row.metadata.id) || CLOSED_PLAN_STATES.has(row.lifecycleStatus)) continue;
+    if (skip(row.ownerId)) continue;
+    if (!row.slug) {
+      // Without any slug the newest document is the task's plan.
+      if (named.has(row.ownerId) || unnamed.has(row.ownerId)) continue;
+      unnamed.add(row.ownerId);
+    }
+    plans.set(row.metadata.id, row);
+  }
+  return [...plans.values()];
+}
 
 /**
  * List open plans, those that wait for the owner first, then the newest.
@@ -49,7 +89,6 @@ export async function readOpenPlans(
     type: 'plan',
     ...(taskId !== undefined && { ownerId: taskId }),
   });
-  all.sort((a, b) => b.metadata.createdAt.localeCompare(a.metadata.createdAt));
   if (all.length === 0) return undefined;
 
   const db = await getDb(projectRoot);
@@ -64,24 +103,12 @@ export async function readOpenPlans(
     return status !== undefined && TERMINAL_TASK_STATUSES.has(status);
   };
 
-  const named = new Set(all.flatMap((row) => (row.slug ? [row.ownerId] : [])));
-  const plans = new Map<string, (typeof all)[number]>();
-  const unnamed = new Set<string>();
-  for (const row of all) {
-    if (plans.has(row.metadata.id) || CLOSED_PLAN_STATES.has(row.lifecycleStatus)) continue;
-    if (taskId === undefined && finished(row.ownerId)) continue;
-    if (!row.slug) {
-      // Without any slug the newest document is the task's plan.
-      if (named.has(row.ownerId) || unnamed.has(row.ownerId)) continue;
-      unnamed.add(row.ownerId);
-    }
-    plans.set(row.metadata.id, row);
-  }
-  if (plans.size === 0) return undefined;
+  const plans = currentPlanRows(all, taskId === undefined ? finished : undefined);
+  if (plans.length === 0) return undefined;
 
   const native = getNativeTasksDb(projectRoot);
   const questions = native ? openOwnerQuestionTasks(native) : null;
-  const rows = [...plans.values()].map((row) => {
+  const rows = plans.map((row) => {
     const question = questions?.get(row.ownerId);
     const waits =
       row.lifecycleStatus === 'proposed' ||

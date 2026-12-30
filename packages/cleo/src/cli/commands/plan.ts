@@ -3,6 +3,7 @@
  *
  * Renders a task prioritization view: in-progress epics, ready tasks, blocked
  * tasks, and open bugs with scoring. Use when deciding what to work on next.
+ * `cleo plan start` makes the goal of a plan document (T16618).
  *
  * @task T4914
  * @epic T4454
@@ -12,6 +13,7 @@
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { rejectPositionals } from '../lib/strict-args.js';
+import { planStartSubCommand } from './plan-start.js';
 
 /**
  * cleo plan — task prioritization view with scoring.
@@ -24,7 +26,10 @@ export const planCommand = defineCommand({
     description:
       'Task prioritization view: in-progress epics, ready tasks, blocked tasks, open bugs with scoring. Use when deciding what to work on next.',
   },
-  async run() {
+  subCommands: { start: planStartSubCommand },
+  async run({ rawArgs }) {
+    // citty runs the parent after its subcommand.
+    if (rawArgs.find((arg) => !arg.startsWith('-')) === 'start') return;
     await dispatchFromCli(
       'query',
       'tasks',

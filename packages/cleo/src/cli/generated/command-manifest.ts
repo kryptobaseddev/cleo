@@ -1422,6 +1422,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/token.js')).tokenCommand as CommandDef,
   },
   {
+    exportName: 'traceCommand',
+    name: 'trace',
+    description:
+      'Show in one call what belongs to a task, criterion, goal or plan of this project, both ways: its tasks, criteria with what proves them, goals and plans, also across a split or combine. Read-only.',
+    load: async () => (await import('../commands/trace.js')).traceCommand as CommandDef,
+  },
+  {
     exportName: 'transcriptCommand',
     name: 'transcript',
     description: 'Transcript lifecycle management: scan, extract, and prune session transcripts',
