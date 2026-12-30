@@ -56,7 +56,7 @@ const oneLine = (text: string): string => {
 const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** A goal command up to the goal or task it names, like `cleo goal status --task `. */
-const GOAL_COMMAND = String.raw`\bcleo[ -]goal[ \t]+[a-z]+[ \t]+(?:(?:--[a-z-]+[ \t]+)*--(?:task|slug)[ \t=]+)?`;
+const GOAL_COMMAND = String.raw`\bcleo[ -]goal[ \t]+[a-z]+[ \t]+(?:(?:--[a-z-]+[ \t]+)*--(?:task|slug|text|finish)[ \t=]+)?`;
 
 /**
  * Whether a text names a goal: in backticks, after the word goal, or in a goal command. A plain
@@ -135,6 +135,13 @@ async function projectsNamed(root: string, text: string): Promise<NamedProject[]
   const others = await otherProjects(root);
   const roots = [root, ...others.map((other) => other.root)];
   const folder = (path: string): RegExp => new RegExp(`${literal(path)}(?![\\w-])`, 'i');
+  // The folder of a project inside another one names the inner project only.
+  const hasFolder = (line: string, path: string): boolean =>
+    folder(path).test(
+      roots
+        .filter((other) => other.startsWith(`${path}/`))
+        .reduce((rest, inner) => rest.replaceAll(inner, ''), line),
+    );
   const named: NamedProject[] = [];
   for (const { name, root: there } of others) {
     // "Cleo Code" and "cleocode" are one name, "lease" in "release" is none.
@@ -150,17 +157,13 @@ async function projectsNamed(root: string, text: string): Promise<NamedProject[]
             : [`^[\\s>*#\\d.)-]*(?:(?:in|for)[ \\t]+)?["'\`*]*${called}["'\`*]*[ \\t]*:`]),
         ]
       : [];
-    // The folder of a project inside this one names that project.
-    const inside = roots.filter((path) => path.startsWith(`${there}/`));
-    const outside = (line: string): string =>
-      inside.reduce((rest, path) => rest.replaceAll(path, ''), line);
     const matches = (pattern: string, line: string): boolean =>
       new RegExp(pattern, 'i').test(line.replace(ANY_GOAL_COMMAND, ''));
-    const hasFolder = (line: string): boolean => folder(there).test(outside(line));
     const isOn = (line: string): boolean =>
-      hasFolder(line) || (called !== undefined && matches(`${called}(?![a-z0-9])`, line));
+      hasFolder(line, there) || (called !== undefined && matches(`${called}(?![a-z0-9])`, line));
     const owns = (line: string): boolean =>
-      !folder(root).test(line) && (hasFolder(line) || forms.some((form) => matches(form, line)));
+      !hasFolder(line, root) &&
+      (hasFolder(line, there) || forms.some((form) => matches(form, line)));
     if (!text.split('\n').some((line) => isOn(line) || owns(line))) continue;
     const goals = await withTasks(await goalFilesOf(there).catch(() => []));
     named.push({ name, root: there, goals, isOn, owns });
