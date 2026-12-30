@@ -38,6 +38,7 @@ import {
 } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
 import { syncMigrationHooks } from '../migration-hooks.js';
+import { emitRebindFrame, touchedRowKey } from '../reconcile.js';
 import {
   BASELINE_KEY_PREFIX,
   baselineRowMeta,
@@ -300,6 +301,92 @@ describe('repair diff re-checks every row of a suspect table (T12987)', () => {
     expect(r.tables[0]?.counts).toEqual(expect.objectContaining({ updates: 0, held: 1 }));
     expect(repairOps(db).filter((o) => o.t === 'tasks_tasks')).toEqual([]);
   });
+});
+
+describe('one synced transaction has 50,000 operations at most (T16436)', () => {
+  const LIMIT = 50_000;
+  const many = `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+    WITH RECURSIVE i(n) AS (SELECT 10 UNION ALL SELECT n + 1 FROM i WHERE n < ${LIMIT + 10})
+    SELECT 'T' || n, 't', 'task', 'pending', 'medium', 'uid-T' || n, 'fp-T' || n FROM i`;
+  /** Captures per frame, in order, and whether each frame holds the undo of its own captures. */
+  const frames = (db: DatabaseSync) =>
+    (
+      db
+        .prepare(
+          `SELECT count(*) AS n, f.first_seq = min(c.seq) AS starts, sum(u.txn_local IS NOT c.frame) AS astray
+             FROM _sync_capture c JOIN _sync_frame f ON f.frame = c.frame
+             LEFT JOIN _sync_undo u ON u.seq = c.seq
+            GROUP BY c.frame ORDER BY min(c.seq)`,
+        )
+        .all() as Array<{ n: number; starts: number; astray: number }>
+    ).map((f) => ({ ...f }));
+
+  it('the repair of a larger table seals as two transactions, and the table clears', async () => {
+    const db = await baselinedStore();
+    uncaptured(db, many);
+    markSuspect(db, 'project', ['tasks_tasks']);
+    const r = repair(db);
+    expect(r.tables[0]).toMatchObject({ cleared: true, counts: { inserts: LIMIT + 1 } });
+    const sealed = db
+      .prepare('SELECT op_count AS n FROM _sync_txn WHERE op_count > 0 ORDER BY local_seq DESC')
+      .all() as Array<{ n: number }>;
+    expect(sealed.slice(0, 2).map((t) => t.n)).toEqual([1, LIMIT]);
+  }, 300_000);
+
+  it('a remint and a rekey frame are cut there with their undo; a write stays whole', async () => {
+    const db = await store();
+    db.exec(
+      "INSERT INTO _sync_meta (key, value, updated_at) VALUES ('undo_enabled', '1', 'x') ON CONFLICT (key) DO NOTHING",
+    );
+    const cut = (kind: 'remint' | 'rekey' | 'write') => {
+      db.exec('BEGIN IMMEDIATE');
+      const frame = openCaptureFrame(db, kind, null);
+      db.exec(many);
+      finishCaptureFrame(db, frame);
+      const out = frames(db);
+      db.exec('ROLLBACK');
+      return out;
+    };
+    const two = [
+      { n: LIMIT, starts: 1, astray: 0 },
+      { n: 1, starts: 1, astray: 0 },
+    ];
+    expect(cut('remint')).toEqual(two);
+    expect(cut('rekey')).toEqual(two);
+    expect(cut('write')).toEqual([{ n: LIMIT + 1, starts: 1, astray: 0 }]);
+  }, 300_000);
+
+  it('a rebind frame is cut there too', async () => {
+    const db = await store();
+    uncaptured(db, many);
+    const rows = new Map(
+      Array.from({ length: LIMIT + 1 }, (_, i) => {
+        const uid = `uid-T${i + 10}`;
+        const row = {
+          tbl: 'tasks_tasks',
+          uid,
+          inserted: true,
+          sealedInsert: false,
+          deleted: false,
+          cols: new Set<string>(),
+          atMs: T0,
+        };
+        return [touchedRowKey('tasks_tasks', uid), row] as const;
+      }),
+    );
+    db.exec('BEGIN IMMEDIATE');
+    emitRebindFrame(
+      db,
+      'project',
+      { rows, rekeys: [], ledger: new Map(), captures: 0, txns: 0 },
+      [],
+    );
+    expect(frames(db).map((f) => [f.n, f.starts])).toEqual([
+      [LIMIT, 1],
+      [1, 1],
+    ]);
+    db.exec('ROLLBACK');
+  }, 300_000);
 });
 
 describe('the suspect key clears only after verification (T12987)', () => {

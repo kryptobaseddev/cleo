@@ -24,6 +24,7 @@ import {
   resolveDualScopeDbPath,
 } from '../store/dual-scope-db.js';
 import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
+import { tooLargeTxns } from '../store/sync/capture.js';
 import { HELD_WARN_DAYS, type HoldsReport, holdsReport } from '../store/sync/held.js';
 import { type RepairReport, repairSuspectTables } from '../store/sync/repair.js';
 import { UNDO_BUDGET_BYTES, type UndoBudget, undoBudget } from '../store/sync/sequencing.js';
@@ -32,6 +33,8 @@ import { UNDO_BUDGET_BYTES, type UndoBudget, undoBudget } from '../store/sync/se
 export interface SyncRepairResult {
   readonly dbPath: string;
   readonly storeExists: boolean;
+  /** Sealed transactions not sent yet with more operations than one may have (T16436). */
+  readonly tooLarge: ReturnType<typeof tooLargeTxns>;
   readonly report: RepairReport;
   /** Tables that stay suspect (a plan in a dry run; unverified after a repair). */
   readonly suspect: readonly string[];
@@ -70,6 +73,7 @@ export async function runSyncRepair(
     return {
       dbPath,
       storeExists: false,
+      tooLarge: [],
       report: none,
       suspect: [],
       holds: holdsReportOfNone(),
@@ -83,6 +87,7 @@ export async function runSyncRepair(
     };
   }
   const { readSyncDisabled } = await import('../store/sync/disable.js');
+  let tooLarge: SyncRepairResult['tooLarge'];
   let report: RepairReport;
   let holds: HoldsReport;
   let undo: UndoBudget;
@@ -90,6 +95,7 @@ export async function runSyncRepair(
   if (dryRun) {
     const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
     try {
+      tooLarge = tooLargeTxns(snap.db);
       report = repairSuspectTables(snap.db, { scope, dryRun: true });
       holds = holdsReport(snap.db, nowMs);
       undo = undoBudget(snap.db, options.undoBudgetBytes);
@@ -100,6 +106,7 @@ export async function runSyncRepair(
   } else {
     const db = await openLive(scope, projectRoot);
     report = repairSuspectTables(db, { scope });
+    tooLarge = tooLargeTxns(db);
     holds = holdsReport(db, nowMs);
     undo = undoBudget(db, options.undoBudgetBytes);
     syncDisabled = readSyncDisabled(db);
@@ -107,6 +114,7 @@ export async function runSyncRepair(
   return {
     dbPath,
     storeExists: true,
+    tooLarge,
     report,
     suspect: report.tables.filter((t) => !t.cleared).map((t) => t.table),
     holds,

@@ -44,7 +44,13 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { rowIdentitySpec, syncedRowsWhere, UID_COLUMN } from '../row-identity-registry.js';
-import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
+import {
+  AT_MS_SQL,
+  type CaptureTableDef,
+  captureTableDef,
+  repairImageSql,
+  splitCaptureFrame,
+} from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { encodeHlc, MAX_PHYS } from './hlc.js';
 import { activeReplica } from './replica.js';
@@ -354,7 +360,7 @@ export function keyValues(rk: string): Array<string | number | bigint | Uint8Arr
  * Write a plan's ops as the captures of one `repair` frame. Runs in the
  * caller's transaction.
  *
- * @returns The frame, or null when the plan emits nothing.
+ * @returns The frame (the first of several for a large table), or null when the plan emits nothing.
  */
 function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPlan): string | null {
   const deletes = plan.deletes.filter((uid) => !forgetUnjournaledOrphan(db, def.table, uid));
@@ -399,6 +405,7 @@ function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPl
     del.run(def.table, JSON.stringify(['<orphan>', uid]), uid, frame);
     undo('D');
   }
+  splitCaptureFrame(db, frame);
   return frame;
 }
 

@@ -82,6 +82,17 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
 
     const plan = await runSyncRepair(undefined, { scope: 'global' });
     expect(plan.syncDisabled).toBeNull();
+    expect(plan.tooLarge).toEqual([]);
+    const seal = db.prepare(
+      `INSERT INTO _sync_txn (txn, local_seq, replica, hlc, scope, via, kind, op_count, state, sealed_at_ms)
+       VALUES (?, ?, 'r', 'h', 'global', 'accessor', 'write', ?, ?, 1)`,
+    );
+    seal.run('r:1', 1, 50_000, 'sealed');
+    seal.run('r:2', 2, 50_001, 'sealed');
+    seal.run('r:3', 3, 50_001, 'segmented');
+    const large = await runSyncRepair(undefined, { scope: 'global' });
+    expect(large.tooLarge).toEqual([{ txn: 'r:2', ops: 50_001 }]);
+    db.exec("DELETE FROM _sync_txn WHERE replica = 'r'");
     markSyncDisabled(db, { by: 'agent-a', reason: 'large backlog' });
     const off = await runSyncRepair(undefined, { scope: 'global' });
     expect(off.syncDisabled).toMatchObject({ by: 'agent-a', reason: 'large backlog' });

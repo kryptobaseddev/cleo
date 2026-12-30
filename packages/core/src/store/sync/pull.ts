@@ -378,13 +378,23 @@ function planFresh(
 ): FreshPlan {
   const floor = readFloor(db, stream, seg.replicaId);
   const isSeen = db.prepare('SELECT 1 FROM _sync_seen_txn WHERE stream = ? AND txn = ?');
-  const inSegment = new Set<string>();
+  /** The parts of each transaction seen in this segment; 0 is a whole one. */
+  const inSegment = new Map<string, Set<number>>();
   const fresh: LedgerTxn[] = [];
   let redelivered = 0;
   let upto = floor.stagedUpto;
   for (const t of txns) {
-    if (inSegment.has(t.txn) || isSeen.get(stream, t.txn) !== undefined) {
+    const part = t.part?.[0] ?? 0;
+    const parts = inSegment.get(t.txn);
+    const repeated = parts !== undefined && (part === 0 || parts.has(0) || parts.has(part));
+    if (repeated || isSeen.get(stream, t.txn) !== undefined) {
       redelivered += 1;
+      continue;
+    }
+    if (parts !== undefined) {
+      // The next part of a split transaction, not a second delivery (T16436).
+      parts.add(part);
+      fresh.push(t);
       continue;
     }
     // refusalOf proved every id is the segment replica's.
@@ -398,7 +408,7 @@ function planFresh(
         refused: `segment ${seg.seq} of replica ${seg.replicaId}: transaction ${t.txn} is at or below the origin's staged floor ${upto} on ${stream} with no seen row: ${why}; it is not staged`,
       };
     }
-    inSegment.add(t.txn);
+    inSegment.set(t.txn, new Set([part]));
     fresh.push(t);
     upto = seq;
   }
@@ -632,9 +642,13 @@ export async function pullStream(
           redelivered += plan.redelivered;
           if (plan.fresh.length > 0) {
             let bytes = 0;
+            // The parts of a split transaction share one id.
+            const ids = new Set(plan.fresh.map((t) => t.txn));
+            for (const id of ids) {
+              seen.run(o.stream, id, seg.seq);
+              bytes += seenBytes(o.stream, id);
+            }
             for (const t of plan.fresh) {
-              seen.run(o.stream, t.txn, seg.seq);
-              bytes += seenBytes(o.stream, t.txn);
               // A retire, emitted by its successor, is recorded at its stream seq:
               // later transactions of the retired replica are history (T13278).
               if (t.kind === 'retire' && t.retire && t.retire.successor === seg.replicaId) {
@@ -646,7 +660,7 @@ export async function pullStream(
                 });
               }
             }
-            raise.run(o.stream, seg.replicaId, plan.stagedUpto, plan.fresh.length, bytes);
+            raise.run(o.stream, seg.replicaId, plan.stagedUpto, ids.size, bytes);
             staged += stageTxns(
               db,
               o.stream,
