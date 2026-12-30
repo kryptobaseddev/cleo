@@ -239,6 +239,8 @@ export function reconcileCopy(
     // written. The rows are compared as they stood before them.
     let resent = 0;
     let unsent: RewoundUnsent | null = null;
+    // Read before the rewind: a replay on such a row would put an older value over the waiting one.
+    const waiting = merge ? null : waitingFields(db, o.scope);
     if (!merge && replica !== undefined) {
       inheritRetiredTxns(db, o.scope, replica);
       resent = adoptUnsentTxns(db, merged, { scope: o.scope, stream: o.stream, replica });
@@ -249,6 +251,7 @@ export function reconcileCopy(
         nowIso,
         // A row edited here after the stream deleted it is inserted again below, as it stands (T13392).
         stays: (table, uid) => {
+          if (waiting?.has(touchedRowKey(table, uid))) return true;
           const theirs = readRowMetaFull(merged, table, uid);
           if (!theirs?.deleted) return false;
           const mine = api.rowMeta(table, uid);
@@ -258,7 +261,6 @@ export function reconcileCopy(
     }
     // A merge join keeps its replica: what an earlier rebind inherited goes out in its frame.
     const gathered = merge ? gatherInherited(db, o.scope, null) : null;
-    const waiting = gathered ? null : waitingFields(db, o.scope);
     /** Columns the reconcile leaves to a change that is sent anyway: null for the whole row. */
     const heldFields = (table: string, uid: string): ReadonlySet<string> | null | undefined => {
       const key = touchedRowKey(table, uid);
