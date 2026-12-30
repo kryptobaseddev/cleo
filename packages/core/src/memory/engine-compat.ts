@@ -58,7 +58,7 @@ import {
   timelineBrain,
 } from './brain-retrieval.js';
 import { isMemoryQuestion, recallEligibleDate, respellQuery } from './brain-search.js';
-import { MEANING_DISTANCE, searchSimilarOnDemand } from './brain-similarity.js';
+import { MEANING_DISTANCE, MEANING_HITS, searchSimilarOnDemand } from './brain-similarity.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -89,7 +89,7 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
-import { countWordsHeld, isQuestionFiller, questionWords } from './recall-ranking.js';
+import { countWordsHeld, isQuestionFiller, isWeakMatch, questionWords } from './recall-ranking.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
 import { applyPartialMatchPolicy } from './retrieval/search.js';
 import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
@@ -908,16 +908,6 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
   );
 }
 
-/**
- * Below this share of the question's words in the best hit, `memory find` calls
- * its partial hits a weak match (T16268). On the tuning half of
- * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
- * more and the best of the unrelated ones 3/5. This lies between, so a question
- * of three words may miss one. The held-out half has been read since: do not tune on
- * these questions again.
- */
-const ANSWER_WORD_SHARE = 2 / 3;
-
 /** The columns that the search reads, of all four memory tables. */
 const SEARCHED_FIELDS = [
   'decision',
@@ -977,9 +967,7 @@ async function wordEvidence(
     );
     return {
       wordsCovered: { best, of: words.length },
-      ...(allPartial && words.length > 1 && best / words.length < ANSWER_WORD_SHARE
-        ? { weakMatch: true as const }
-        : {}),
+      ...(isWeakMatch(words, best, allPartial) ? { weakMatch: true as const } : {}),
     };
   } catch {
     // The hits stand on their own: no count is better than no answer.
@@ -1122,16 +1110,15 @@ export async function memoryFind(
   projectRoot?: string,
 ): Promise<EngineResult> {
   const found = await findByWords(params, projectRoot);
-  // A long-lived host has the model loaded, and every search there uses it already.
-  if (!found.success || isLongLivedBrainHost()) return found;
+  if (!found.success) return found;
+  // Every search that can use the vectors has done so in a long-lived host, and says it.
+  if (isLongLivedBrainHost())
+    return { success: true, data: { meaningSearch: 'unsupported', ...found.data } };
   return {
     success: true,
     data: await addMeaningHits(resolveRoot(projectRoot), params, found.data),
   };
 }
-
-/** At most this many entries near in meaning, so that they never fill a page. */
-const MEANING_HITS = 5;
 
 /** Nearest entries read to fill {@link MEANING_HITS} after hidden and filtered ones are left out. */
 const MEANING_POOL = 50;
@@ -2813,8 +2800,8 @@ export async function memoryReasonSimilar(
 
   try {
     const root = resolveRoot(projectRoot);
-    const { reasonSimilar } = await import('./brain-reasoning.js');
-    const found = await reasonSimilar(params.entryId, root, params.limit);
+    const { reasonSimilarWithStatus } = await import('./brain-reasoning.js');
+    const found = await reasonSimilarWithStatus(params.entryId, root, params.limit);
     return { success: true, data: { ...found, total: found.results.length } };
   } catch (error) {
     return {

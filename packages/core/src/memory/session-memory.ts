@@ -73,7 +73,7 @@ export interface SessionMemoryContext {
   tokensEstimated: number;
   /**
    * What became of the stored vectors: `exact-only` in a process without an embedding
-   * provider, absent where every search uses them (T16150).
+   * provider; absent when the context could not be read (T16150).
    */
   meaningSearch?: MeaningSearchStatus;
 }

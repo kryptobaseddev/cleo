@@ -17,6 +17,7 @@ import {
   embedText,
   getEmbeddingProvider,
   isEmbeddingAvailable,
+  whyNoEmbedding,
 } from './brain-embedding.js';
 import { isLongLivedBrainHost } from './brain-host.js';
 import type { BrainKnnRow } from './brain-row-types.js';
@@ -115,7 +116,7 @@ export async function searchSimilarWithStatus(
     return { results: [], unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON };
   }
   if (!provider && !isEmbeddingAvailable())
-    return { results: [], unavailable: 'no embedding provider' };
+    return { results: [], unavailable: await whyNoEmbedding(projectRoot) };
 
   const maxResults = limit ?? 10;
 
@@ -253,6 +254,46 @@ export async function searchSimilarWithStatus(
 }
 
 /**
+ * What rules out a search by meaning in this store and on this machine (T16150), the
+ * cheapest check first. Loads no model.
+ *
+ * @param projectRoot - Project root directory
+ * @param used - The model that would embed the question; the local one when absent.
+ * @returns The status and its reason, or `null` when nothing rules it out.
+ */
+async function whyNotByMeaning(
+  projectRoot: string,
+  used?: string,
+): Promise<{ status: MeaningSearchStatus; unavailable: string } | null> {
+  const because = (status: MeaningSearchStatus, unavailable: string) => ({ status, unavailable });
+  const { loadConfig } = await import('../config.js');
+  if ((await loadConfig(projectRoot)).brain?.embedding?.enabled === false)
+    return because('disabled', 'brain.embedding.enabled is false');
+  const { sqliteExtensionLoadingUnsupported } = await import('../store/dual-scope-db.js');
+  if (sqliteExtensionLoadingUnsupported())
+    return because('no-extensions', SQLITE_WITHOUT_EXTENSIONS_REASON);
+  const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
+    '../store/memory-sqlite.js'
+  );
+  await getBrainDb(projectRoot);
+  if (!isBrainVecLoaded(projectRoot))
+    return because('no-extensions', 'sqlite-vec extension not loaded');
+  const db = getBrainNativeDb(projectRoot);
+  if (!db) return because('failed', 'BRAIN database unavailable');
+  // Most stores hold no vectors: find that out before a module is loaded for them.
+  if (!db.prepare('SELECT 1 FROM main.brain_embeddings LIMIT 1').get())
+    return because('no-vectors', 'no embeddings stored');
+  const { LocalEmbeddingProvider, isModelCached } = await import('./embedding-local.js');
+  const local = new LocalEmbeddingProvider().model;
+  const model = used ?? local;
+  const stored = db.prepare('SELECT 1 FROM main.brain_embeddings WHERE model = ? LIMIT 1');
+  if (!stored.get(model)) return because('no-vectors', `no embeddings stored for model ${model}`);
+  if (model === local && !(await isModelCached()))
+    return because('model-not-cached', 'the embedding model is not on this machine');
+  return null;
+}
+
+/**
  * Search by meaning in a process that has not loaded the model (T16150).
  *
  * The model costs about 0.2 s and 290 MB, so everything that can rule the search
@@ -270,43 +311,20 @@ export async function searchSimilarOnDemand(
   projectRoot: string,
   limit: number,
 ): Promise<SimilaritySearch & { status: MeaningSearchStatus }> {
-  const without = (status: MeaningSearchStatus, unavailable: string) => ({
-    status,
-    results: [],
-    unavailable,
-  });
   try {
-    const { loadConfig } = await import('../config.js');
-    if ((await loadConfig(projectRoot)).brain?.embedding?.enabled === false)
-      return without('disabled', 'brain.embedding.enabled is false');
-    const { sqliteExtensionLoadingUnsupported } = await import('../store/dual-scope-db.js');
-    if (sqliteExtensionLoadingUnsupported())
-      return without('no-extensions', SQLITE_WITHOUT_EXTENSIONS_REASON);
-    const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
-      '../store/memory-sqlite.js'
-    );
-    await getBrainDb(projectRoot);
-    if (!isBrainVecLoaded(projectRoot))
-      return without('no-extensions', 'sqlite-vec extension not loaded');
-    const db = getBrainNativeDb(projectRoot);
-    if (!db) return without('failed', 'BRAIN database unavailable');
-    // Most stores hold no vectors: find that out before a module is loaded for them.
-    if (!db.prepare('SELECT 1 FROM main.brain_embeddings LIMIT 1').get())
-      return without('no-vectors', 'no embeddings stored');
+    const why = await whyNotByMeaning(projectRoot);
+    if (why) return { ...why, results: [] };
     const { LocalEmbeddingProvider, loadCachedModel } = await import('./embedding-local.js');
+    await loadCachedModel();
     const provider = new LocalEmbeddingProvider();
-    const stored = db.prepare('SELECT 1 FROM main.brain_embeddings WHERE model = ? LIMIT 1');
-    if (!stored.get(provider.model))
-      return without('no-vectors', `no embeddings stored for model ${provider.model}`);
-    if (!(await loadCachedModel()))
-      return without(
-        'model-not-cached',
-        'the embedding model is not on this machine, and a search never downloads it',
-      );
     const found = await searchSimilarWithStatus(query, projectRoot, limit, provider);
     return { status: found.unavailable ? 'failed' : 'used', ...found };
   } catch (error) {
-    return without('failed', error instanceof Error ? error.message : String(error));
+    return {
+      status: 'failed',
+      results: [],
+      unavailable: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -318,6 +336,9 @@ export async function searchSimilarOnDemand(
  * without an answer still showed an entry (all 15 without a limit).
  */
 export const MEANING_DISTANCE = 1.1893;
+
+/** At most this many entries near in meaning, so that they never fill a page. */
+export const MEANING_HITS = 5;
 
 /**
  * Whether searches of this process use the registered embedding provider: always in a
@@ -340,8 +361,7 @@ export function searchesWithProvider(): boolean {
  * @param projectRoot - Project root directory
  * @param limit - Maximum results to return
  * @param wordsFoundEnough - Whether the words found more than weak matches.
- * @returns The hits, with `unavailable` as in {@link searchSimilarWithStatus}, and
- *   `status` in a process without a provider. Never throws.
+ * @returns The hits and `used`, or the status and the reason why there are none. Never throws.
  * @example
  * ```ts
  * const near = await searchSimilarAfterWords('worktree', root, 10, words.length > 0);
@@ -353,13 +373,17 @@ export async function searchSimilarAfterWords(
   projectRoot: string,
   limit: number,
   wordsFoundEnough: boolean,
-): Promise<SimilaritySearch & { status?: MeaningSearchStatus }> {
+): Promise<SimilaritySearch & { status: MeaningSearchStatus }> {
   if (searchesWithProvider()) {
-    try {
-      return await searchSimilarWithStatus(query, projectRoot, limit);
-    } catch (error) {
-      return { results: [], unavailable: error instanceof Error ? error.message : String(error) };
-    }
+    const near = await searchSimilarWithStatus(query, projectRoot, limit).catch(
+      (error): SimilaritySearch => ({
+        results: [],
+        unavailable: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    if (!near.unavailable) return { status: 'used', ...near };
+    const why = await whyNotByMeaning(projectRoot, getEmbeddingProvider()?.model).catch(() => null);
+    return { status: 'failed', ...near, ...why };
   }
   if (wordsFoundEnough) return { status: 'not-needed', results: [] };
   const near = await searchSimilarOnDemand(query, projectRoot, limit);

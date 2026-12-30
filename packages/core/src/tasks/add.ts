@@ -2061,7 +2061,7 @@ export async function addTask(
     if (dupCheck.shouldReject && !options.forceDuplicate) {
       throw new CleoError(
         ExitCode.DUPLICATE_TASK_LIKELY,
-        buildRejectMessage(dupCheck.candidates, dupCheck.tier),
+        buildRejectMessage(dupCheck.candidates, dupCheck.tier, dupCheck.vectorUnavailable),
         {
           // T14867: inspect the likeliest duplicate first; never hand back the
           // bypass, which an agent would run verbatim and file the duplicate.
@@ -2093,8 +2093,9 @@ export async function addTask(
 
     if (dupCheck.shouldWarn) {
       // Emit warning to stderr; does not block insertion.
-      process.stderr.write(`${buildWarnMessage(dupCheck.candidates)}\n`);
-      warnings.push(buildWarnMessage(dupCheck.candidates));
+      const message = buildWarnMessage(dupCheck.candidates, dupCheck.vectorUnavailable);
+      process.stderr.write(`${message}\n`);
+      warnings.push(message);
     }
   }
 

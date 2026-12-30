@@ -217,19 +217,21 @@ export interface SearchBrainCompactResult {
   searchedInstead?: Array<{ word: string; used: string }>;
   /**
    * Whether stored vectors were searched after the words (T16150).
-   * - `used`: yes; hits that came of it carry `byMeaning`.
+   * - `used`: yes. Where the model was loaded for this question, hits that came of it
+   *   carry `byMeaning`; a process with an embedding provider, such as a long-running
+   *   host, ranks them with the others unmarked.
    * - `not-needed`: the words found enough, so the model was not loaded.
    * - `exact-only`: the caller did not allow partial matches.
    * - `unsupported`: lessons, docs, history or one agent alone are searched by words only.
    * - `disabled`: `brain.embedding.enabled` is false.
    * - `no-extensions`: SQLite cannot load sqlite-vec here.
    * - `no-vectors`: nothing is stored for the model.
-   * - `model-not-cached`: the model is not on this machine; a search never downloads it.
-   * - `failed`: the model or the query failed; a warning names the reason.
+   * - `model-not-cached`: the model is not on this machine; a one-shot process never downloads it.
+   * - `failed`: the model was not ready, or it or the query failed.
    *
-   * Absent in a process with an embedding provider, such as a long-running host: there
-   * every search uses the vectors, and a warning says when one could not. Absent too
-   * from an answer by date or by words alone, which never uses them.
+   * The CLI adds a warning with the exact reason when the vectors could not be searched.
+   * Absent when `searchBrainCompact` was asked by date, by words alone, for one agent or
+   * for history, or without a question. A caller that passes on only the hits loses it.
    */
   meaningSearch?: MeaningSearchStatus;
   /** Ordered compact hits (best match first). */

@@ -161,6 +161,19 @@ async function loadPipeline(cachedOnly = false): Promise<void> {
 const MODEL_FILES = ['config.json', 'tokenizer.json', 'tokenizer_config.json', 'onnx/model.onnx'];
 
 /**
+ * Whether the model is loaded or all of it is in the local cache (T16150).
+ *
+ * @returns `false` when a file of it is missing. Loads and downloads nothing.
+ * @task T16150
+ */
+export async function isModelCached(): Promise<boolean> {
+  if (_ready) return true;
+  const { env } = await import('@huggingface/transformers');
+  const folder = join(env.cacheDir ?? '', MODEL_NAME);
+  return MODEL_FILES.every((name) => existsSync(join(folder, name)));
+}
+
+/**
  * Load the model when all of it is in the local cache; never download it (T16150).
  *
  * @returns `false` when a file of it is missing. Nothing is loaded then.
@@ -168,10 +181,7 @@ const MODEL_FILES = ['config.json', 'tokenizer.json', 'tokenizer_config.json', '
  * @task T16150
  */
 export async function loadCachedModel(): Promise<boolean> {
-  if (_ready) return true;
-  const { env } = await import('@huggingface/transformers');
-  const folder = join(env.cacheDir ?? '', MODEL_NAME);
-  if (!MODEL_FILES.every((name) => existsSync(join(folder, name)))) return false;
+  if (!(await isModelCached())) return false;
   await loadPipeline(true);
   return true;
 }

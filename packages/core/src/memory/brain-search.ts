@@ -22,11 +22,15 @@ import type {
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
 import { camelRow, typedAll } from '../store/typed-query.js';
+import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarAfterWords } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
 import {
+  countWordsHeld,
   isQuestionFiller,
+  isWeakMatch,
+  questionWords,
   rankFtsAcrossTables,
   recentSince,
   setMatchRank,
@@ -1520,6 +1524,11 @@ export interface HybridSearchOptions {
   includeGlobal?: boolean;
   /** Leave the vectors out without a warning: the caller searches them itself (T16150). */
   skipVectors?: boolean;
+  /**
+   * The stored dates that the caller keeps when it filters the results. Words of any
+   * other row do not count as enough to leave the vectors out (T16150).
+   */
+  keepsDate?: (date: string) => boolean;
 }
 
 /** Graph node types that are BRAIN memory rows, mapped to their table. */
@@ -1573,19 +1582,30 @@ export function recallEligibleDate(
 }
 
 /** The vector part of a search whose caller leaves it out. */
-const NO_VECTORS: Awaited<ReturnType<typeof searchSimilarAfterWords>> = { results: [] };
+const NO_VECTORS: Partial<Awaited<ReturnType<typeof searchSimilarAfterWords>>> &
+  Pick<SimilaritySearch, 'results'> = { results: [] };
 
 /**
- * Whether the words found more than weak matches: a hit that holds all of them (T16150).
+ * Whether the words found more than a weak match, by the rule of `memory find`
+ * ({@link isWeakMatch}, T16150).
  *
- * @param found - What {@link searchBrain} returned.
- * @returns `false` when it found nothing, or only rows that hold some of the words.
+ * @param query - The question.
+ * @param found - What {@link searchBrain} returned, without rows that a filter drops.
+ * @param keepsDate - Which row dates the caller keeps; all when absent.
+ * @returns `false` when nothing is left, or only weak matches.
  * @task T16150
  */
-export function wordsFoundEnough(found: BrainMemorySearchResult): boolean {
-  return rankFtsAcrossTables(found).some(
-    (hit) => !found.partialTypes?.some((type) => type === hit.type),
-  );
+export function wordsFoundEnough(
+  query: string,
+  found: BrainMemorySearchResult,
+  keepsDate: (date: string) => boolean = () => true,
+): boolean {
+  const hits = rankFtsAcrossTables(found).filter((hit) => keepsDate(hit.date));
+  if (!hits.length) return false;
+  const words = questionWords(query);
+  const held = hits.map((hit) => countWordsHeld(words, `${hit.id} ${hit.title} ${hit.text}`));
+  const allPartial = hits.every((hit) => found.partialTypes?.some((type) => type === hit.type));
+  return !isWeakMatch(words, Math.max(...held), allPartial);
 }
 
 /**
@@ -1632,8 +1652,9 @@ const GRAPH_SEED_HITS = 3;
  * @param projectRoot - Project root directory
  * @param options - Limit, RRF tuning, table and peer scope, and includeCode
  * @returns Array of hybrid results ranked by RRF score descending. The list has no room
- *   for a status, so vectors that were not needed are reported as that warning too; use
- *   {@link hybridSearchWithStatus} to get it as a field.
+ *   for a status, so vectors that were not needed are reported as the note
+ *   `W_MEMORY_VECTOR_NOT_NEEDED` (severity `info`); use {@link hybridSearchWithStatus}
+ *   to get the status as a field.
  *
  * @task T5130 (hybrid search), T1058 (code symbol integration), T13948 (ranking)
  */
@@ -1644,7 +1665,13 @@ export async function hybridSearch(
 ): Promise<HybridResult[]> {
   const { results, meaningSearch } = await hybridSearchWithStatus(query, projectRoot, options);
   if (meaningSearch === 'not-needed')
-    warnNotByMeaning('the words found enough, so the embedding model was not loaded');
+    pushWarning({
+      // @sync-invariant none:local-only a read-path note; nothing is written
+      code: 'W_MEMORY_VECTOR_NOT_NEEDED',
+      severity: 'info',
+      message:
+        'Not searched by meaning: the words found enough, so the embedding model was not loaded',
+    });
   return results;
 }
 
@@ -1654,8 +1681,9 @@ export async function hybridSearch(
  * @param query - Search query text
  * @param projectRoot - Project root directory
  * @param options - As for {@link hybridSearch}
- * @returns The ranked results, and `meaningSearch` in a process without an embedding
- *   provider. An unavailable vector layer is a warning as well, with the exact reason.
+ * @returns The ranked results, and `meaningSearch` unless the query is empty or
+ *   `skipVectors` is set. An unavailable vector layer is a warning as well, with the
+ *   exact reason.
  * @example
  * ```ts
  * const { results, meaningSearch } = await hybridSearchWithStatus('worktree', root);
@@ -1704,7 +1732,12 @@ export async function hybridSearchWithStatus(
     options?.skipVectors
       ? NO_VECTORS
       : words.then((found) =>
-          searchSimilarAfterWords(query, projectRoot, maxResults * 3, wordsFoundEnough(found)),
+          searchSimilarAfterWords(
+            query,
+            projectRoot,
+            maxResults * 3,
+            wordsFoundEnough(query, found, options?.keepsDate),
+          ),
         ),
     codeSearch(),
   ]);

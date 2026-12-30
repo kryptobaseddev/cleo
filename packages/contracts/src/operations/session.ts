@@ -495,7 +495,7 @@ export interface SessionBriefingMemoryContext {
   recentLearnings: MemoryCompactHit[];
   /** Estimated token weight of this context block. */
   tokensEstimated: number;
-  /** What became of the stored vectors; absent where every search uses them (T16150). */
+  /** What became of the stored vectors; absent when the context could not be read (T16150). */
   meaningSearch?: MeaningSearchStatus;
 }
 

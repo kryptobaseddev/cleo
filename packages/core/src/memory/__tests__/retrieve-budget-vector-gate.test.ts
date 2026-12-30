@@ -16,6 +16,7 @@ const { mockSearchSimilar } = vi.hoisted(() => ({
   mockSearchSimilar: vi.fn<() => Promise<SimilarityResult[]>>(),
 }));
 vi.mock('../brain-similarity.js', () => ({
+  searchesWithProvider: () => true,
   searchSimilarAfterWords: vi.fn(async () => ({ results: await mockSearchSimilar() })),
 }));
 

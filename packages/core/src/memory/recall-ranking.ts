@@ -306,6 +306,29 @@ export function questionWords(query: string): string[] {
   return [...new Set(words)];
 }
 
+/**
+ * Below this share of the question's words in the best hit, partial hits are a weak
+ * match (T16268). On the tuning half of
+ * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
+ * more and the best of the unrelated ones 3/5. This lies between, so a question
+ * of three words may miss one. The held-out half has been read since: do not tune on
+ * these questions again.
+ */
+const ANSWER_WORD_SHARE = 2 / 3;
+
+/**
+ * Whether hits are only a weak match for the question: the one rule for `memory find`
+ * and for whether a search needs the vectors (T16268, T16150).
+ *
+ * @param words - The {@link questionWords}.
+ * @param best - How many of them the best hit holds.
+ * @param allPartial - Whether the search found every hit by some of the words only.
+ * @returns `false` for a single word: it is often a task or a name that a link leads from.
+ */
+export function isWeakMatch(words: readonly string[], best: number, allPartial: boolean): boolean {
+  return allPartial && words.length > 1 && best / words.length < ANSWER_WORD_SHARE;
+}
+
 /** How many of {@link questionWords} a text holds. As in the search, a word may go on. */
 export function countWordsHeld(words: readonly string[], text: string): number {
   const held = wordsOf(text).map(foldWord);

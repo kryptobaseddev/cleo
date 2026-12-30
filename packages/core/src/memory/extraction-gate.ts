@@ -29,6 +29,7 @@ import type {
 import { isEmbeddingAvailable, whyNoEmbedding } from './brain-embedding.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
+import { NORMALIZED_DUPLICATE } from './typed-store-error.js';
 
 // ============================================================================
 // Types
@@ -97,8 +98,9 @@ export interface GateResult {
   candidateIds?: string[];
   /**
    * Why Check B could not compare by meaning, so only the content hash was compared
-   * (T16150). A write never loads the embedding model for it. Absent when it compared,
-   * and when it was not due: trusted sources, and candidates decided before it.
+   * (T16150). A one-shot process never loads the embedding model for it. Absent when it
+   * compared, and when it was not due: trusted sources, and candidates decided before it,
+   * whose `reason` says so. For internal use: no store prints it.
    */
   vectorUnavailable?: string;
 }
@@ -403,7 +405,7 @@ export async function verifyCandidate(
         return {
           action: 'merged',
           id: hashCheck.id,
-          reason: `exact-duplicate (hash match) of ${hashCheck.id}`,
+          reason: `exact-duplicate (hash match, so not compared by meaning) of ${hashCheck.id}`,
         };
       }
 
@@ -414,7 +416,7 @@ export async function verifyCandidate(
         return {
           action: 'pending',
           id: null,
-          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
+          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}; compared by content hash only, not by meaning, because confidence is checked first`,
         };
       }
 
@@ -639,7 +641,7 @@ export async function verifyAndStore(
       scope.execution?.assertActive();
       const row = await writeVerifiedCandidate(scope.worktreeRoot, candidate);
       if (!row.stored) {
-        return { action: 'merged', id: row.id, reason: row.gateReason ?? 'normalized-duplicate' };
+        return { action: 'merged', id: row.id, reason: row.gateReason ?? NORMALIZED_DUPLICATE };
       }
       return { ...gateResult, id: row.id };
     } catch (err) {

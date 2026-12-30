@@ -27,7 +27,11 @@ import {
   warnNotByMeaning,
   wordsFoundEnough,
 } from '../brain-search.js';
-import { searchesWithProvider, searchSimilarAfterWords } from '../brain-similarity.js';
+import {
+  MEANING_HITS,
+  searchesWithProvider,
+  searchSimilarAfterWords,
+} from '../brain-similarity.js';
 import {
   autoRowExclusionClause,
   EXCLUDE_SESSION_GRADES,
@@ -364,7 +368,13 @@ async function searchBrainCompactCurrent(
     // source, plus vector and graph hits. The hybrid search applies quality, peer,
     // lifecycle and auto-row gating to every source and returns row dates.
     // T16150: nearness is no whole match, so the model is not loaded for exact hits only.
-    const exactOnly = !skipVectors && !params.includePartial && !searchesWithProvider();
+    const onDemand = !searchesWithProvider();
+    const exactOnly = !skipVectors && !params.includePartial && onDemand;
+    const inWindow = (date: string) =>
+      !date ||
+      ((!since || date >= since) &&
+        (!dateStart || date >= dateStart) &&
+        (!dateEnd || date <= dateEnd));
     const hybrid = await hybridSearchWithStatus(query, projectRoot, {
       questionFallback: params.includePartial,
       limit: effectiveLimit * 2,
@@ -372,6 +382,7 @@ async function searchBrainCompactCurrent(
       peerId,
       includeGlobal,
       skipVectors: skipVectors || exactOnly,
+      keepsDate: (date) => inWindow(toIsoUtc(date)),
     });
     const rrfResults = hybrid.results;
     const meaningSearch = exactOnly ? 'exact-only' : hybrid.meaningSearch;
@@ -403,7 +414,7 @@ async function searchBrainCompactCurrent(
         return {
           id: r.id,
           ...(r.partial ? { partial: true as const } : {}),
-          ...(meaningSearch === 'used' && r.vecRank !== undefined
+          ...(onDemand && meaningSearch === 'used' && r.vecRank !== undefined
             ? { byMeaning: true as const }
             : {}),
           type: r.type as 'decision' | 'pattern' | 'learning' | 'observation',
@@ -425,9 +436,7 @@ async function searchBrainCompactCurrent(
     }
 
     // Apply date filters client-side (T1900: since also applied here)
-    if (since) results = results.filter((r) => !r.date || r.date >= since);
-    if (dateStart) results = results.filter((r) => !r.date || r.date >= dateStart);
-    if (dateEnd) results = results.filter((r) => !r.date || r.date <= dateEnd);
+    results = results.filter((r) => inWindow(r.date));
 
     results = results.slice(0, effectiveLimit);
 
@@ -518,6 +527,8 @@ const DEFAULT_TOKEN_BUDGET = 500;
  *   - Rank top-50 candidates by fused score.
  *   - Walk list, accumulate token cost (≈ textLen/4), stop at budget.
  *   - Episodic entries dropped first when budget is tight.
+ *   - Vectors searched on demand follow a weak match of the words, so their entries keep
+ *     up to half of the budget and stand between those of the words (T16150).
  *
  * A pure read: no citation or `updated_at` write on the returned rows (T13947).
  *
@@ -525,8 +536,8 @@ const DEFAULT_TOKEN_BUDGET = 500;
  * @param query - Text to search for
  * @param tokenBudget - Maximum tokens to spend on results (default 500)
  * @param options - Optional filters (types, tiers, verified)
- * @returns Retrieved entries within budget with token accounting, and `meaningSearch` in a
- *   process without an embedding provider
+ * @returns Retrieved entries within budget with token accounting, and `meaningSearch`
+ *   unless the query is empty
  * @remarks Explicit project scope and inherited execution are captured before
  * reads.
  * @example
@@ -559,12 +570,34 @@ async function retrieveWithBudgetScoped(
   // -------------------------------------------------------------------------
   // Run the search strategies, the vectors after the words
   // -------------------------------------------------------------------------
+  // The filters below, for a row of any table: an unknown type or tier passes.
+  const passes = (row: { memoryType?: string | null; memoryTier?: string | null }) =>
+    (!options?.types?.length ||
+      !row.memoryType ||
+      options.types.some((type) => type === row.memoryType)) &&
+    (!options?.tiers?.length ||
+      !row.memoryTier ||
+      options.tiers.some((tier) => tier === row.memoryTier));
+  const onDemand = !searchesWithProvider();
   const words = searchBrain(projectRoot, query, { limit: 30 });
   const [ftsResult, vector, graphNeighbors] = await Promise.all([
     // A. FTS5
     words,
     // B. Vector KNN (degrades gracefully when unavailable)
-    words.then((found) => searchSimilarAfterWords(query, projectRoot, 20, wordsFoundEnough(found))),
+    words.then((found) =>
+      searchSimilarAfterWords(
+        query,
+        projectRoot,
+        20,
+        wordsFoundEnough(query, {
+          ...found,
+          decisions: found.decisions.filter(passes),
+          patterns: found.patterns.filter(passes),
+          learnings: found.learnings.filter(passes),
+          observations: found.observations.filter(passes),
+        }),
+      ),
+    ),
     // C. Graph neighbors from top FTS hit
     Promise.resolve([] as Array<{ id: string; graphScore: number }>),
   ]);
@@ -714,23 +747,9 @@ async function retrieveWithBudgetScoped(
   // Apply option filters (types, tiers, verified)
   // -------------------------------------------------------------------------
 
-  let filtered = candidates;
-
-  if (options?.types && options.types.length > 0) {
-    const allowedTypes = new Set(options.types);
-    filtered = filtered.filter((c) => {
-      if (!c.memoryType) return true; // unknown type — include
-      return allowedTypes.has(c.memoryType as 'semantic' | 'episodic' | 'procedural');
-    });
-  }
-
-  if (options?.tiers && options.tiers.length > 0) {
-    const allowedTiers = new Set(options.tiers);
-    filtered = filtered.filter((c) => {
-      if (!c.memoryTier) return true; // unknown tier — include
-      return allowedTiers.has(c.memoryTier as 'short' | 'medium' | 'long');
-    });
-  }
+  const filtered = candidates.filter(passes);
+  // Nearest first, as the vector search returned them.
+  const near = onDemand ? filtered.filter((c) => c.ftsScore === 0).slice(0, MEANING_HITS) : [];
 
   // -------------------------------------------------------------------------
   // Sort: procedural first, then by score descending
@@ -762,30 +781,45 @@ async function retrieveWithBudgetScoped(
     return b.score - a.score;
   });
 
-  const result: BudgetedEntry[] = [];
   let tokensUsed = 0;
   let excluded = 0;
-
-  for (const candidate of budgetOrdered) {
-    const entryTokens = Math.ceil(candidate.text.length / 4);
-
-    if (tokensUsed + entryTokens > tokenBudget) {
-      excluded++;
-      continue;
+  const tokensOf = (candidate: ScoredEntry) => Math.ceil(candidate.text.length / 4);
+  /** Take what fits into `limit` tokens, in order. */
+  const take = (from: typeof candidates, limit: number): BudgetedEntry[] => {
+    const taken: BudgetedEntry[] = [];
+    let spent = 0;
+    for (const candidate of from) {
+      const entryTokens = tokensOf(candidate);
+      if (spent + entryTokens > limit) {
+        excluded++;
+        continue;
+      }
+      taken.push({
+        id: candidate.id,
+        type: candidate.type,
+        title: candidate.title,
+        text: candidate.text,
+        score: candidate.score,
+        tokensEstimated: entryTokens,
+        memoryTier: candidate.memoryTier,
+        memoryType: candidate.memoryType,
+      });
+      spent += entryTokens;
     }
+    tokensUsed += spent;
+    return taken;
+  };
 
-    result.push({
-      id: candidate.id,
-      type: candidate.type,
-      title: candidate.title,
-      text: candidate.text,
-      score: candidate.score,
-      tokensEstimated: entryTokens,
-      memoryTier: candidate.memoryTier,
-      memoryType: candidate.memoryType,
-    });
-    tokensUsed += entryTokens;
-  }
+  // As in `memory find`: what the words leave free, and at least half.
+  const byWords = near.length ? budgetOrdered.filter((c) => c.ftsScore > 0) : budgetOrdered;
+  const needed = byWords.reduce((sum, c) => sum + tokensOf(c), 0);
+  const nearEntries = take(near, Math.max(tokenBudget - needed, Math.floor(tokenBudget / 2)));
+  const wordEntries = take(byWords, tokenBudget - tokensUsed);
+  // In turn, so that a caller that shows only the first few shows both.
+  const result = [
+    ...wordEntries.flatMap((entry, index) => [entry, ...nearEntries.slice(index, index + 1)]),
+    ...nearEntries.slice(wordEntries.length),
+  ];
 
   return {
     entries: result,

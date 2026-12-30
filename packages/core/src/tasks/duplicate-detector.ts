@@ -190,8 +190,9 @@ export interface DuplicateCheckResult {
    */
   tier?: 'bm25' | 'jaccard' | 'llm' | 'decision';
   /**
-   * Why Tier 1 compared by letters and not by meaning (T16150). A write never loads the
-   * embedding model for it. Absent when it used vectors or there was no task to compare.
+   * Why Tier 1 compared some or all tasks by letters and not by meaning (T16150). A
+   * one-shot process never loads the embedding model for it. Absent when it used vectors
+   * for every task or there was none to compare. A warning or refusal repeats it.
    */
   vectorUnavailable?: string;
 }
@@ -968,7 +969,7 @@ export async function checkDuplicates(
   return { ...verdict, ...measure };
 }
 
-/** The tiers of {@link checkDuplicates}. Sets `measure` when Tier 1 has no vectors. */
+/** The tiers of {@link checkDuplicates}. Sets `measure` when Tier 1 lacks a vector. */
 async function compareWithActiveTasks(
   title: string,
   description: string,
@@ -1042,10 +1043,16 @@ async function compareWithActiveTasks(
     if (incomingVec && vectorBudget > 0 && Date.now() < vectorDeadline) {
       vectorBudget--;
       const vecScore = await tryVectorSimilarity(incomingVec, candidateBlob);
+      if (vecScore === null)
+        measure.vectorUnavailable ??= 'the embedding model gave no usable vector';
       tier1Score =
         vecScore ??
         computeLexicalSimilarity(title, description, task.title, task.description ?? '');
     } else {
+      measure.vectorUnavailable ??=
+        vectorBudget > 0
+          ? `the time limit of ${VECTOR_PHASE_BUDGET_MS / 1000} s was reached`
+          : `the limit of ${MAX_VECTOR_CANDIDATES} tasks was reached`;
       tier1Score = computeLexicalSimilarity(title, description, task.title, task.description ?? '');
     }
 
@@ -1263,16 +1270,28 @@ export function formatCandidateList(
     .join('\n');
 }
 
+/** How the tasks were compared, for a message; empty when all were compared by meaning. */
+function describeMeasure(vectorUnavailable?: string): string {
+  return vectorUnavailable
+    ? `\nCompared by letters and words where not by meaning (${vectorUnavailable}).`
+    : '';
+}
+
 /**
  * Build a warning message for candidates above the warn threshold.
  *
  * @param candidates - Candidates to include in the message.
+ * @param vectorUnavailable - From {@link DuplicateCheckResult.vectorUnavailable} (T16150).
  * @returns Warning string (no newline at end).
  */
-export function buildWarnMessage(candidates: DuplicateCandidate[]): string {
+export function buildWarnMessage(
+  candidates: DuplicateCandidate[],
+  vectorUnavailable?: string,
+): string {
   return (
     `[BRAIN duplicate-check] Similar active tasks found (score >= ${Math.round(DUPLICATE_WARN_THRESHOLD * 100)}%):\n` +
     formatCandidateList(candidates) +
+    describeMeasure(vectorUnavailable) +
     `\nUse --force-duplicate to bypass this warning if the task is intentionally different.`
   );
 }
@@ -1285,22 +1304,26 @@ export function buildWarnMessage(candidates: DuplicateCandidate[]): string {
  *
  * @param candidates - Candidates to include in the message.
  * @param tier - The tier that decided (from {@link DuplicateCheckResult.tier}).
+ * @param vectorUnavailable - From {@link DuplicateCheckResult.vectorUnavailable} (T16150).
  * @returns Rejection string (no newline at end).
  */
 export function buildRejectMessage(
   candidates: DuplicateCandidate[],
   tier?: DuplicateCheckResult['tier'],
+  vectorUnavailable?: string,
 ): string {
   if (tier === 'decision') {
     return (
       `[BRAIN duplicate-check] Task creation REJECTED — System One judged these active tasks to be the same work:\n` +
       formatCandidateList(candidates, 'System One duplicate probability') +
+      describeMeasure(vectorUnavailable) +
       `\nRun with --force-duplicate to bypass (audited to .cleo/audit/duplicate-bypass.jsonl).`
     );
   }
   return (
     `[BRAIN duplicate-check] Task creation REJECTED — very similar active tasks found (score >= ${Math.round(DUPLICATE_REJECT_THRESHOLD * 100)}%):\n` +
     formatCandidateList(candidates) +
+    describeMeasure(vectorUnavailable) +
     `\nRun with --force-duplicate to bypass (audited to .cleo/audit/duplicate-bypass.jsonl).`
   );
 }

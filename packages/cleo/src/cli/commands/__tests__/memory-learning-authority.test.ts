@@ -361,8 +361,16 @@ describe('native learning CLI', () => {
         },
       ] satisfies admission.MemoryCandidate[];
       expect(await admission.verifyAndStoreBatch(project, candidates)).toMatchObject([
-        { action: 'merged', id: 'L-historical', reason: 'normalized-duplicate' },
-        { action: 'merged', id: row.id, reason: 'normalized-duplicate' },
+        {
+          action: 'merged',
+          id: 'L-historical',
+          reason: 'normalized-duplicate (same text, so not compared by meaning)',
+        },
+        {
+          action: 'merged',
+          id: row.id,
+          reason: 'normalized-duplicate (same text, so not compared by meaning)',
+        },
       ]);
       expect(await admission.storeVerifiedCandidate(project, candidates[0])).toBe('L-historical');
       expect(await reopen('L-historical')).toMatchObject({

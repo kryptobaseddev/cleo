@@ -200,6 +200,7 @@ describe('memory admission labels', () => {
       expect(await verifyCandidate(project, { ...candidate, confidence: 0.2 })).toMatchObject({
         action: 'merged',
         id: 'L-confidence-order',
+        reason: expect.stringContaining('hash match, so not compared by meaning'),
       });
       expect(await accessor.getLearning('L-confidence-order')).toMatchObject({
         confidence: 0.8,
@@ -210,6 +211,12 @@ describe('memory admission labels', () => {
   });
 
   it('says why it could not compare by meaning (T16150)', async () => {
+    expect(
+      await scoped(() => verifyCandidate(project, { ...candidate, confidence: 0.2 })),
+    ).toMatchObject({
+      action: 'pending',
+      reason: expect.stringContaining('compared by content hash only, not by meaning'),
+    });
     vi.mocked(similarity.searchSimilarWithStatus).mockResolvedValue({
       results: [],
       unavailable: 'sqlite-vec extension not loaded',

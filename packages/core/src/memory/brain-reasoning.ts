@@ -448,17 +448,39 @@ export interface SimilarEntry {
  * 3. Falls back to FTS5 keyword search if no embeddings are available.
  * 4. Filters out the source entry itself.
  *
- * A process without an embedding provider does step 3 first, and loads the model for
- * step 2 only when the words found nothing else or a weak match (T16150).
+ * @param entryId - ID of the brain.db entry to find similar entries for
+ * @param projectRoot - Project root directory
+ * @param limit - Maximum results to return (default 10)
+ * @returns Array of similar entries ranked by distance/relevance; use
+ *   {@link reasonSimilarWithStatus} to learn what became of the vectors.
+ */
+export async function reasonSimilar(
+  entryId: string,
+  projectRoot: string,
+  limit?: number,
+): Promise<SimilarEntry[]> {
+  return (await reasonSimilarWithStatus(entryId, projectRoot, limit)).results;
+}
+
+/**
+ * {@link reasonSimilar} that also says what became of the vectors (T16150).
+ *
+ * Words never count as enough here, unlike in every other search: this one asks for
+ * meaning and is run on purpose. So a process without an embedding provider loads the
+ * cached model whenever vectors of it are stored.
  *
  * @param entryId - ID of the brain.db entry to find similar entries for
  * @param projectRoot - Project root directory
  * @param limit - Maximum results to return (default 10)
- * @returns The similar entries ranked by distance/relevance, and `meaningSearch` in a
- *   process without an embedding provider. A warning names the reason when the vectors
- *   could not be searched.
+ * @returns The similar entries, and `meaningSearch` unless the entry has no text. A
+ *   warning names the reason when the vectors could not be searched.
+ * @example
+ * ```ts
+ * const { results, meaningSearch } = await reasonSimilarWithStatus('O-abc123', root);
+ * ```
+ * @task T16150
  */
-export async function reasonSimilar(
+export async function reasonSimilarWithStatus(
   entryId: string,
   projectRoot: string,
   limit?: number,
@@ -488,41 +510,23 @@ export async function reasonSimilar(
 
   if (!sourceText) return { results: [] };
 
-  // Vector similarity first, unless this process would have to load the model for it.
-  const words = searchesWithProvider()
-    ? undefined
-    : await similarByWords(entryId, sourceText, projectRoot, maxResults);
-  const near = await searchSimilarAfterWords(
-    sourceText,
-    projectRoot,
-    maxResults + 1,
-    words?.enough === true,
-  );
+  // Try vector similarity first
+  const near = await searchSimilarAfterWords(sourceText, projectRoot, maxResults + 1, false);
   if (near.unavailable) warnNotByMeaning(near.unavailable);
-  const status = near.status ? { meaningSearch: near.status } : {};
+  const meaningSearch = near.status;
   const others = near.results.filter((r) => r.id !== entryId).slice(0, maxResults);
-  if (others.length > 0 || (!words && near.results.length > 0))
-    return { results: others, ...status };
+  // Loaded on demand, the vectors leave out what is far: then the words may still know one.
+  if (others.length > 0 || (near.results.length > 0 && searchesWithProvider()))
+    return { results: others, meaningSearch };
 
-  const { entries } = words ?? (await similarByWords(entryId, sourceText, projectRoot, maxResults));
-  return { results: entries, ...status };
-}
-
-/** The word search of {@link reasonSimilar}; `enough` when an entry holds all of the words. */
-async function similarByWords(
-  entryId: string,
-  sourceText: string,
-  projectRoot: string,
-  maxResults: number,
-): Promise<{ entries: SimilarEntry[]; enough: boolean }> {
-  // Extract key terms and search
+  // FTS5 fallback: extract key terms and search
   const terms = sourceText
     .split(/\s+/)
     .filter((t) => t.length > 3)
     .slice(0, 5)
     .join(' ');
 
-  if (!terms) return { entries: [], enough: false };
+  if (!terms) return { results: [], meaningSearch };
 
   const ftsResults = await searchBrain(projectRoot, terms, { limit: maxResults + 5 });
 
@@ -572,8 +576,5 @@ async function similarByWords(
     });
   }
 
-  return {
-    entries: entries.slice(0, maxResults),
-    enough: entries.some(({ type }) => !ftsResults.partialTypes?.some((t) => t === type)),
-  };
+  return { results: entries.slice(0, maxResults), meaningSearch };
 }
