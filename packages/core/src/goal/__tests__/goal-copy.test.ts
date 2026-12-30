@@ -1545,8 +1545,10 @@ describe('a goal whose harness has no Stop hook (T16655)', () => {
       });
     await session(gone, 'active');
     await session(here, 'active');
-    await accessor.claimTask('T1', { sessionId: gone, agentId: null, mode: 'acquire' });
     await session(gone, 'ended');
+    // The end of a session clears its claims; one can come back from a backup or a sync.
+    const leaseExpiresAt = new Date(Date.now() + 600_000).toISOString();
+    await accessor.updateTaskFields('T1', { claimedBySession: gone, leaseExpiresAt });
     vi.stubEnv('CLEO_SESSION_ID', here);
     const taken = await resumeGoal(root);
     if (!taken.success) throw new Error(taken.error.message);

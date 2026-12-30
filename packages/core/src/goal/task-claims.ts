@@ -89,8 +89,14 @@ export async function moveGoalClaims(
       // Only the claim that was judged, not a newer one.
       ...(claim.epoch !== undefined && { expectedEpoch: claim.epoch }),
     });
-    if (taken.success) moved.push({ taskId, from: sessionId });
-    else kept.push({ taskId, holder, why: taken.error.message, fix: taken.error.fix ?? command });
+    if (taken.success) {
+      moved.push({ taskId, from: sessionId });
+      continue;
+    }
+    const { code, message, fix = command } = taken.error;
+    // Starting a session moves no claim yet, so the step after it is named too.
+    const then = code === 'E_SESSION_UNBOUND' ? `. Then run: ${command}` : '';
+    kept.push({ taskId, holder, why: message, fix: `${fix}${then}` });
   }
   return moved.length + kept.length > 0 ? { moved, kept } : undefined;
 }
