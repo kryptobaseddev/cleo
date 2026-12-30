@@ -363,7 +363,7 @@ export interface DocsDoctorOptions {
    * Scope the run to these repair classes ({@link DOCS_DOCTOR_REPAIR_CLASSES})
    * (T14174): only their repairs are planned and, under {@link apply},
    * written; every other class is left untouched. Diagnostics still report
-   * every class. An unknown name is refused with `E_DOCS_DOCTOR_UNKNOWN_CLASS`.
+   * every class; the CLI shows the named ones and what it left out (T16741). An unknown name is refused with `E_DOCS_DOCTOR_UNKNOWN_CLASS`.
    * The wikilinks rebuild also runs for `empty-provenance`, since a provenance
    * backfill changes the derived edges. Cannot be combined with {@link repair}.
    */
@@ -2088,7 +2088,13 @@ export async function runDocsDoctor(
   const post = mutate
     ? await scanStore(projectRoot, db, olderThanDays, checkoutRoot, opts.archiveInto)
     : pre;
-  const findings = post.diagnostics.reduce((sum, d) => sum + d.count, 0);
+  const isNamed = ({ kind }: DocsDoctorDiagnostic): boolean =>
+    only === null || only.some((name) => name === kind);
+  const findings = post.diagnostics.reduce((sum, d) => sum + (isNamed(d) ? d.count : 0), 0);
+  const others = post.diagnostics.reduce((sum, d) => sum + (isNamed(d) ? 0 : d.count), 0);
+  // T16741: with `only` the line counts the named classes, and says the rest apart.
+  const othersNote =
+    others > 0 ? `; ${others} finding(s) in other classes left out: cleo docs doctor` : '';
   // T13727 — surface the conduit backfill counts in the one-line summary so
   // operators see backfilled/skipped/gap per run without reading the report.
   const conduitActionable = pre.conduitBackfill.filter(
@@ -2126,8 +2132,8 @@ export async function runDocsDoctor(
     ? `docs doctor repaired ${repairs.filter((r) => r.applied).length} blob backfill(s); ` +
       `${post.diagnostics.find((d) => d.kind === 'legacy-blob-coverage')?.count ?? 0} sha(s) still missing post-repair`
     : apply
-      ? `docs doctor applied ${repairs.filter((r) => r.applied).length} repair(s)${scopeNote}; ${findings} finding(s) remain post-repair${conduitBackfillNote}`
-      : `docs doctor found ${findings} finding(s); ${repairs.length} repair(s) planned${scopeNote} (dry-run — pass --apply to execute)${conduitBackfillNote}`;
+      ? `docs doctor applied ${repairs.filter((r) => r.applied).length} repair(s)${scopeNote}; ${findings} finding(s) remain post-repair${conduitBackfillNote}${othersNote}`
+      : `docs doctor found ${findings} finding(s); ${repairs.length} repair(s) planned${scopeNote} (dry-run — pass --apply to execute)${conduitBackfillNote}${othersNote}`;
 
   return {
     ok: true,
