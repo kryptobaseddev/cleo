@@ -507,8 +507,21 @@ describe('listDocVersions', () => {
 
 describe('publishDocs', () => {
   beforeEach(() => {
-    vi.mocked(blobOps.blobList).mockResolvedValue(mockBlobs);
+    // Two versions of one document: an owner with several documents is refused (T16569).
+    vi.mocked(blobOps.blobList).mockResolvedValue(
+      mockBlobs.map((b) => ({ ...b, name: 'spec.md' })),
+    );
     vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array([104, 101, 108, 108, 111])); // "hello"
+  });
+
+  it('T16569: refuses an owner with several documents, naming them', async () => {
+    vi.mocked(blobOps.blobList).mockResolvedValue(mockBlobs);
+    await expect(
+      publishDocs({ ownerId: 'T123', toPath: '/tmp/out/doc.md', allowOutsideRoot: true }),
+    ).rejects.toMatchObject({
+      codeName: 'E_DOC_AMBIGUOUS',
+      details: { documents: ['design.png', 'spec.md'] },
+    });
   });
 
   it('selects latest blob by uploadedAt when no attachmentId given', async () => {
@@ -519,12 +532,12 @@ describe('publishDocs', () => {
       allowOutsideRoot: true,
     });
 
-    expect(blobOps.blobRead).toHaveBeenCalledWith('T123', 'design.png', '/tmp/test-project');
+    expect(blobOps.blobRead).toHaveBeenCalledWith('T123', 'spec.md', '/tmp/test-project');
     expect(result.publishedPath).toBe('/tmp/out/doc.md');
     expect(result.bytes).toBe(5);
     expect(result.sha256).toHaveLength(64);
     // T9701 — richer envelope fields.
-    expect(result.blobName).toBe('design.png');
+    expect(result.blobName).toBe('spec.md');
     expect(result.blobSha256).toBe('ccdd');
     expect(result.ownerId).toBe('T123');
     expect(typeof result.relativePath).toBe('string');
@@ -687,9 +700,27 @@ describe('publishDocs', () => {
   it('T11042: publish default selects most-recently-attached blob (not arbitrary last)', async () => {
     // Three blobs: blob-B is most recent (uploadedAt: 3000), blob-A is oldest (1000)
     const timestamped = [
-      { name: 'v1.md', sha256: 'old', sizeBytes: 100, mimeType: 'text/markdown', uploadedAt: 1000 },
-      { name: 'v2.md', sha256: 'mid', sizeBytes: 200, mimeType: 'text/markdown', uploadedAt: 3000 },
-      { name: 'v3.md', sha256: 'new', sizeBytes: 300, mimeType: 'text/markdown', uploadedAt: 2000 },
+      {
+        name: 'doc.md',
+        sha256: 'old',
+        sizeBytes: 100,
+        mimeType: 'text/markdown',
+        uploadedAt: 1000,
+      },
+      {
+        name: 'doc.md',
+        sha256: 'mid',
+        sizeBytes: 200,
+        mimeType: 'text/markdown',
+        uploadedAt: 3000,
+      },
+      {
+        name: 'doc.md',
+        sha256: 'new',
+        sizeBytes: 300,
+        mimeType: 'text/markdown',
+        uploadedAt: 2000,
+      },
     ];
     vi.mocked(blobOps.blobList).mockResolvedValue(timestamped);
 
@@ -699,9 +730,9 @@ describe('publishDocs', () => {
       allowOutsideRoot: true,
     });
 
-    // Must pick v2.md (uploadedAt: 3000), NOT v3.md (last in array, uploadedAt: 2000)
+    // Must pick 'mid' (uploadedAt: 3000), NOT 'new' (last in array, uploadedAt: 2000)
     expect(result.blobSha256).toBe('mid');
-    expect(result.blobName).toBe('v2.md');
+    expect(result.blobName).toBe('doc.md');
   });
 
   // T11042-B1b: After a docs-update rotates the slug onto a new content blob,

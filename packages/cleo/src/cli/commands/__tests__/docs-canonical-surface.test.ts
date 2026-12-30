@@ -335,6 +335,124 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       expect(parseEnvelope(status.stdout).data).toMatchObject({ allInSync: true });
     });
 
+    // T16569: the documented form, `cleo docs publish --for <owner> --to <path>`.
+    const publishTo = (to: string, ...rest: string[]): CliResult =>
+      runCli(['docs', 'publish', ...rest, '--for', 'T99999', '--to', to, '--json'], projectRoot);
+    const published = (to: string): Promise<string> => readFile(join(projectRoot, to), 'utf8');
+
+    it('T16569: publishes the only doc of the owner without naming it', async () => {
+      await addDocFile(projectRoot, 'T99999', '# Only one\n');
+      await addDocFile(projectRoot, 'T99998', '# Of another owner\n');
+
+      const result = publishTo('docs/only.md');
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(await published('docs/only.md')).toBe('# Only one\n');
+    });
+
+    it('T16569: refuses several docs, lists their names and writes nothing', {
+      timeout: 180_000,
+    }, async () => {
+      await addDocFile(projectRoot, 'T99999', '# Alpha\n\nFirst text.\n', { slug: 'alpha-guide' });
+      await addDocFile(projectRoot, 'T99999', '# Beta\n\nOther words.\n', { slug: 'beta-notes' });
+
+      for (const flags of [[], ['--dry-run']]) {
+        const result = publishTo('docs/out.md', ...flags);
+        expect(result.status, result.stdout + result.stderr).toBe(6);
+        const env = parseEnvelope(result.stdout);
+        expect(env.success).toBe(false);
+        expect(env.error).toMatchObject({
+          codeName: 'E_DOC_AMBIGUOUS',
+          message: expect.stringMatching(/alpha-guide, beta-notes/),
+          fix: expect.stringMatching(/cleo docs publish \S*alpha-guide\S* --for \S+ --to \S+/),
+          details: { documents: ['alpha-guide', 'beta-notes'] },
+        });
+      }
+      expect(existsSync(join(projectRoot, 'docs'))).toBe(false);
+    });
+
+    it('T16569: versions of one doc are one doc, and its current version is published', {
+      timeout: 180_000,
+    }, async () => {
+      const first = await addDocFile(projectRoot, 'T99999', '# Versioned\n\nOne.\n', {
+        slug: 'versioned-doc',
+      });
+      const next = join(projectRoot, 'next.md');
+      await writeFile(next, '# Versioned\n\nTwo.\n', 'utf-8');
+      const update = runCli(
+        ['docs', 'update', 'versioned-doc', '--file', next, '--json'],
+        projectRoot,
+      );
+      expect(update.status, update.stdout + update.stderr).toBe(0);
+
+      const current = publishTo('docs/current.md');
+      expect(current.status, current.stdout + current.stderr).toBe(0);
+      expect(await published('docs/current.md')).toBe('# Versioned\n\nTwo.\n');
+
+      const old = publishTo('docs/old.md', first.attachmentId);
+      expect(old.status, old.stdout + old.stderr).toBe(0);
+      expect(await published('docs/old.md')).toBe('# Versioned\n\nOne.\n');
+    });
+
+    it('T16569: publishes the named doc, not the newest one', { timeout: 180_000 }, async () => {
+      const older = await addDocFile(projectRoot, 'T99999', '# Older\n\nFirst text.\n', {
+        slug: 'older-guide',
+      });
+      const newer = await addDocFile(projectRoot, 'T99999', '# Newer\n\nOther words.\n', {
+        slug: 'newer-notes',
+      });
+
+      const forms = [
+        ['older-guide'],
+        ['older-guide.md'],
+        [older.attachmentId],
+        [older.sha256],
+        ['--attachment', 'older-guide'],
+      ];
+      for (const [index, form] of forms.entries()) {
+        const to = `docs/named-${index}.md`;
+        const result = publishTo(to, ...form);
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(await published(to), form.join(' ')).toBe('# Older\n\nFirst text.\n');
+      }
+
+      const two = publishTo('docs/two.md', 'older-guide', '--attachment', newer.attachmentId);
+      expect(two.status).toBe(6);
+      expect(parseEnvelope(two.stdout).error?.message).toContain('older-guide');
+
+      const unknown = publishTo('docs/two.md', 'no-such-doc');
+      expect(unknown.status).toBe(4);
+      expect(parseEnvelope(unknown.stdout).error).toMatchObject({
+        codeName: 'E_NOT_FOUND',
+        details: { documents: ['newer-notes', 'older-guide'] },
+      });
+      expect(existsSync(join(projectRoot, 'docs/two.md'))).toBe(false);
+    });
+
+    it('T16569: a removed doc no longer counts', { timeout: 180_000 }, async () => {
+      await addDocFile(projectRoot, 'T99999', '# Kept\n\nFirst text.\n', { slug: 'kept-guide' });
+      const gone = await addDocFile(projectRoot, 'T99999', '# Gone\n\nOther words.\n', {
+        slug: 'gone-notes',
+      });
+      const removed = runCli(
+        ['docs', 'remove', gone.attachmentId, '--from', 'T99999', '--json'],
+        projectRoot,
+      );
+      expect(removed.status, removed.stdout + removed.stderr).toBe(0);
+
+      const result = publishTo('docs/kept.md');
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(await published('docs/kept.md')).toBe('# Kept\n\nFirst text.\n');
+    });
+
+    it('T16569: --target pr still needs a named doc, also in a dry run', () => {
+      const result = runCli(
+        ['docs', 'publish', '--target', 'pr', '--dry-run', '--json'],
+        projectRoot,
+      );
+      expect(result.status).not.toBe(0);
+      expect(parseEnvelope(result.stdout).error?.codeName).toBe('E_MISSING_ARG');
+    });
+
     it('errors when --for is missing', () => {
       const result = runCli(
         ['docs', 'publish', '--to', 'docs/some-file.md', '--json'],

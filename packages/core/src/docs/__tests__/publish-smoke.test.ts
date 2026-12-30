@@ -79,11 +79,11 @@ describe('AC1: publishDocs — publish, explicit attachment (rollback), and dry-
     vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array([]));
   });
 
-  it('publishes the most-recently-uploaded blob by default (publish flow)', async () => {
+  it('publishes the most-recently-uploaded version by default (publish flow)', async () => {
     const blobs = [
-      blob('v1.md', 'sha-old', 1000),
-      blob('v2.md', 'sha-new', 5000),
-      blob('v3.md', 'sha-mid', 2000),
+      blob('doc.md', 'sha-old', 1000),
+      blob('doc.md', 'sha-new', 5000),
+      blob('doc.md', 'sha-mid', 2000),
     ];
     vi.mocked(blobOps.blobList).mockResolvedValue(blobs);
     vi.mocked(blobOps.blobRead).mockResolvedValue(new Uint8Array([97, 98, 99]));
@@ -95,7 +95,7 @@ describe('AC1: publishDocs — publish, explicit attachment (rollback), and dry-
     });
 
     expect(result.blobSha256).toBe('sha-new');
-    expect(result.blobName).toBe('v2.md');
+    expect(result.blobName).toBe('doc.md');
     expect(result.bytes).toBe(3);
     expect(result.ownerId).toBe('T123');
     expect(result.sha256).toBe(createHash('sha256').update('abc').digest('hex'));
@@ -466,7 +466,7 @@ describe('AC2: all doc types through consolidated publish path', () => {
     });
   }
 
-  it('handles a mix of doc types from the same owner', async () => {
+  it('a mix of docs from the same owner must be named (T16569)', async () => {
     const blobs = [
       blob('adr-001.md', 'sha-adr', 5000),
       blob('spec-design.md', 'sha-spec', 4000),
@@ -474,14 +474,19 @@ describe('AC2: all doc types through consolidated publish path', () => {
     ];
     vi.mocked(blobOps.blobList).mockResolvedValue(blobs);
 
-    const result = await publishDocs({
+    const target = {
       ownerId: 'T_MIXED',
       toPath: join(tmpdir(), 'out', 'mixed.md'),
       allowOutsideRoot: true,
+    };
+    await expect(publishDocs(target)).rejects.toMatchObject({
+      codeName: 'E_DOC_AMBIGUOUS',
+      details: { documents: ['adr-001.md', 'research-findings.md', 'spec-design.md'] },
     });
 
-    expect(result.blobSha256).toBe('sha-adr');
-    expect(result.blobName).toBe('adr-001.md');
+    const result = await publishDocs({ ...target, attachmentId: 'spec-design.md' });
+    expect(result.blobSha256).toBe('sha-spec');
+    expect(result.blobName).toBe('spec-design.md');
   });
 });
 

@@ -2094,6 +2094,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       attachmentId = (await store.getMetadata(ref))?.id ?? ref;
     }
 
+    const removedSha = (await store.getMetadata(attachmentId))?.sha256;
     const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);
 
     if (derefResult.status === 'not-found' || derefResult.status === 'not-attached') {
@@ -2123,10 +2124,13 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     const refCountAfter = derefResult.status === 'derefd' ? derefResult.refCountAfter : 0;
 
     // T947 Wave C — mirror the remove so llmtxt manifests
-    // also soft-delete. Best-effort.
+    // also soft-delete. Best-effort. The mirror has its own ids, so the entry is
+    // found by content (T16569: a removed doc stayed publishable).
     try {
       const blobMirror = createAttachmentBlobStore(getProjectRoot());
-      await blobMirror.remove(attachmentId, fromOwner);
+      for (const entry of await blobMirror.list(fromOwner)) {
+        if (entry.sha256 === removedSha) await blobMirror.remove(entry.attachmentId, fromOwner);
+      }
     } catch {
       /* Mirror remove is best-effort. */
     }

@@ -41,9 +41,10 @@ import type { ReconstructionResult, VersionDiffSummary, VersionEntry } from 'llm
 import type { SimilarityRankResult } from 'llmtxt/similarity';
 import { CleoError } from '../errors.js';
 import { discoveryEnv, gitDefaultBranchRefs, gitToplevel } from '../git/work-tree.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { getProjectRoot, resolveCleoDir, worktreeScope } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
-import { blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
+import { type BlobListEntry, blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
 import type { NodeSQLiteDatabase } from '../store/sqlite.js';
 import { canonicalizePath } from '../tools/fs.js';
 import { readDocsPublications, upsertDocsPublication } from './publications-store.js';
@@ -1493,12 +1494,85 @@ async function validatedPublicationPath(
   return linked ? { refused: 'non-canonical-worktree', worktree: linked } : { refused: 'outside' };
 }
 
+/** One document of an owner, with every stored version of it gathered under one name (T16569). */
+interface OwnerDocument {
+  /** What `docs publish` takes to name it: its slug, else its file name, else its attachment id. */
+  readonly name: string;
+  /** Its live slug, when it has one. */
+  readonly slug: string | null;
+  /** Its newest registry row; absent for a document only `docs sync` stored. */
+  attachmentId?: string;
+  /** Its versions in the owner's blob manifest. */
+  readonly blobs: BlobListEntry[];
+}
+
+/** The owner's registry rows, oldest first, each with the live slug of the doc it is a version of. */
+async function ownerRegistryRows(ownerId: string, root: string) {
+  const owned = await createAttachmentStore().listAllInProject(root, { ownerId });
+  // A link has no text of its own to publish.
+  const rows = owned.filter(({ metadata }) => metadata.attachment.kind !== 'url');
+  if (rows.length === 0) return [];
+  const { getDb } = await import('../store/sqlite.js');
+  const { resolveRegistryRowDocSlug } = await import('../store/conduit-doc-history.js');
+  const { olderRevisions } = await import('./older-revisions.js');
+  const revisions = await olderRevisions(await getDb(root));
+  rows.sort((a, b) => a.metadata.createdAt.localeCompare(b.metadata.createdAt));
+  return Promise.all(
+    rows.map(async ({ metadata: { id, sha256, attachment } }) => ({
+      id,
+      sha256,
+      slug: (await resolveRegistryRowDocSlug(root, id)) ?? revisions.get(id) ?? null,
+      fileName: attachment.kind === 'local-file' ? attachment.path.split(/[\\/]/).pop() : undefined,
+    })),
+  );
+}
+
+/**
+ * The documents of an owner (T16569). Versions of one document are one entry:
+ * `docs add` names a blob after the file and `docs update` after the slug, so
+ * the registry and the version history say which blobs belong together.
+ */
+async function listOwnerDocuments(
+  ownerId: string,
+  blobs: readonly BlobListEntry[],
+  root: string,
+): Promise<OwnerDocument[]> {
+  const documents = new Map<string, OwnerDocument>();
+  const documentNamed = (name: string, slug: string | null): OwnerDocument => {
+    const document = documents.get(name) ?? { name, slug, blobs: [] };
+    documents.set(name, document);
+    return document;
+  };
+  const bySha = new Map<string, OwnerDocument>();
+  const byFileName = new Map<string, OwnerDocument>();
+  // An unreadable registry leaves the blob names, as for the other reads of publishDocs.
+  for (const row of await ownerRegistryRows(ownerId, root).catch(() => [])) {
+    const blobName = blobs.find((b) => b.sha256 === row.sha256)?.name;
+    const document = documentNamed(row.slug ?? blobName ?? row.fileName ?? row.id, row.slug);
+    document.attachmentId = row.id;
+    bySha.set(row.sha256, document);
+    if (row.fileName) byFileName.set(row.fileName, document);
+  }
+  for (const blob of blobs) {
+    const named = documents.get(blob.name);
+    const document =
+      (named?.slug ? named : undefined) ??
+      bySha.get(blob.sha256) ??
+      byFileName.get(blob.name) ?? // `docs sync` stores a new version without a registry row
+      documentNamed(blob.name, null);
+    document.blobs.push(blob);
+  }
+  return [...documents.values()];
+}
+
 /**
  * Atomically publish an attachment from the docs SSoT to a git-tracked path.
  *
- * Reads the named blob from the store and writes it to `toPath` using a
- * tmp-then-rename atomic pattern with `fsync` before close. When `attachmentId`
- * is omitted the most recently uploaded blob (latest by `uploadedAt`) is used.
+ * Reads the named document from the store and writes it to `toPath` using a
+ * tmp-then-rename atomic pattern with `fsync` before close. `attachmentId` is a
+ * slug or file name (the current version is published), or an attachment id or
+ * SHA-256 (exactly that version). Omitted, the owner's only document is
+ * published, and an owner with several is refused with their names (T16569).
  *
  * Path-escape guard: when `toPath` is relative it is joined under
  * `projectRoot`; absolute paths must resolve within `projectRoot` or a
@@ -1516,7 +1590,9 @@ async function validatedPublicationPath(
  * @returns Published path, SHA-256 digest of written bytes, byte count,
  *          blob name + sha256, and the owner ID.
  *
- * @throws {Error} when no matching attachment is found for the owner.
+ * @throws {CleoError} `E_DOC_AMBIGUOUS` when `attachmentId` is omitted and the
+ *                     owner has several documents.
+ * @throws {CleoError} `E_NOT_FOUND` when no matching attachment is found for the owner.
  * @throws {Error} when the blob store cannot supply the bytes.
  * @throws {Error} when the resolved publish path escapes `projectRoot`
  *                 and `allowOutsideRoot` is not set.
@@ -1554,18 +1630,50 @@ export async function publishDocs(opts: {
   const root = opts.projectRoot ?? getProjectRoot();
   const blobs = await blobList(opts.ownerId, root).catch(() => []);
 
-  // Select target blob. When attachmentId is provided, match by sha256, blob name,
-  // or legacy attachment row ID. Otherwise, pick the most recently uploaded blob.
-  let target = opts.attachmentId
-    ? blobs.find((b) => b.sha256 === opts.attachmentId || b.name === opts.attachmentId)
-    : blobs.length
-      ? blobs.reduce((latest, b) => ((b.uploadedAt ?? 0) > (latest.uploadedAt ?? 0) ? b : latest))
-      : undefined;
+  // A full SHA-256 names one version. Anything else names a document, or, when
+  // omitted, stands for the owner's only one.
+  const reference = opts.attachmentId;
+  let target = reference ? blobs.find((b) => b.sha256 === reference) : undefined;
 
+  let documents: OwnerDocument[] = [];
   let canonicalBytes: Uint8Array | undefined;
   if (!target) {
-    // The manifest missed — fall back to the doc REGISTRY for target selection
-    // (UUID / slug / default-latest resolution, still owner-scoped). Content
+    documents = await listOwnerDocuments(opts.ownerId, blobs, root);
+    if (!reference && documents.length > 1) {
+      const names = documents.map(({ name }) => name).sort();
+      const command = (name: string): string =>
+        `cleo docs publish ${shellQuote(name)} --for ${shellQuote(opts.ownerId)} --to ${shellQuote(opts.toPath)}${opts.dryRun === true ? ' --dry-run' : ''}`;
+      // @sync-invariant none:input-shape the caller must name one of several documents; refused before anything is written
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `publishDocs: owner "${opts.ownerId}" has ${names.length} documents, name the one to publish: ${names.join(', ')}`,
+        {
+          codeName: 'E_DOC_AMBIGUOUS',
+          fix: `Name one of them, for example: ${command(names[0] ?? '')}`,
+          alternatives: names.map((name) => ({
+            action: `Publish ${name}`,
+            command: command(name),
+          })),
+          details: {
+            field: 'attachmentId',
+            expected: 'the name of one document of the owner',
+            ownerId: opts.ownerId,
+            documents: names,
+          },
+        },
+      );
+    }
+    const document = reference
+      ? (documents.find(({ name }) => name === reference) ??
+        documents.find((d) => d.blobs.some(({ name }) => name === reference)))
+      : documents[0];
+    const newest = document?.blobs.reduce<BlobListEntry | undefined>(
+      (latest, b) => (latest && (b.uploadedAt ?? 0) <= (latest.uploadedAt ?? 0) ? latest : b),
+      undefined,
+    );
+
+    // The manifest can miss the document or its current version — the doc
+    // REGISTRY then selects it (UUID / slug, still owner-scoped). Content
     // bytes are read from the blob store by content address (T13362) — the
     // legacy `.cleo/attachments/sha256/` tree has no read path here, so a doc
     // whose bytes were never mirrored/consolidated fails loudly instead of
@@ -1574,16 +1682,31 @@ export async function publishDocs(opts: {
     // T14288: a slug (live or alias) resolves to the doc's head content.
     const bySlug = async (slug: string) => {
       const { resolveDocRef } = await import('./slug-rename.js');
-      const ref = await resolveDocRef(root, slug).catch(() => null);
+      const ref = await resolveDocRef(root, slug, { quiet: document !== undefined }).catch(
+        () => null,
+      );
       const meta = ref ? await store.getMetadata(ref.ownRow.id, root).catch(() => null) : null;
       return ref && meta ? { ...meta, sha256: ref.sha256 } : undefined;
     };
-    const metadata = opts.attachmentId
-      ? ((await store.getMetadata(opts.attachmentId, root).catch(() => null)) ??
-        (await bySlug(opts.attachmentId)))
-      : (await store.listByOwner('task', opts.ownerId, root).catch(() => [])).sort((a, b) =>
-          b.createdAt.localeCompare(a.createdAt),
-        )[0];
+    const byId = (id: string) => store.getMetadata(id, root).catch(() => null);
+    const registered = document?.slug
+      ? await bySlug(document.slug)
+      : document
+        ? !newest && document.attachmentId
+          ? await byId(document.attachmentId)
+          : null
+        : reference
+          ? ((await byId(reference)) ?? (await bySlug(reference)))
+          : null;
+    // A head another device wrote reaches the registry without a blob entry here.
+    const metadata =
+      newest &&
+      (!registered ||
+        document?.blobs.some((b) => b.sha256 === registered.sha256) ||
+        Date.parse(registered.createdAt) <= (newest.uploadedAt ?? 0))
+        ? null
+        : registered;
+    if (!metadata) target = newest;
     if (metadata) {
       // Preserve UUID-to-registry-blob lookup, still scoped to this owner's manifest.
       target = blobs.find((entry) => entry.sha256 === metadata.sha256);
@@ -1614,11 +1737,19 @@ export async function publishDocs(opts: {
   }
 
   if (!target) {
-    if (!opts.attachmentId && !blobs.length)
-      // @sync-invariant none:local-only absent readable owner content prevents local publication; no synced state is changed.
-      throw new Error(`publishDocs: no attachments found for owner "${opts.ownerId}"`);
-    throw new Error(
-      `publishDocs: attachment "${opts.attachmentId}" not found for owner "${opts.ownerId}"`,
+    const names = documents.map(({ name }) => name).sort();
+    // @sync-invariant none:local-only absent readable owner content prevents local publication; no synced state is changed.
+    throw new CleoError(
+      ExitCode.NOT_FOUND,
+      reference
+        ? `publishDocs: attachment "${reference}" not found for owner "${opts.ownerId}"`
+        : `publishDocs: no attachments found for owner "${opts.ownerId}"`,
+      {
+        fix: names.length
+          ? `Name a document of ${opts.ownerId}: ${names.join(', ')}`
+          : `cleo docs add ${shellQuote(opts.ownerId)} <file>`,
+        details: { field: 'attachmentId', actual: reference, documents: names },
+      },
     );
   }
 

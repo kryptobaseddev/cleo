@@ -15,7 +15,7 @@
  * @task T14565
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlobAttachment } from '@cleocode/contracts';
@@ -508,7 +508,15 @@ describe('T14565 — supersession edges survive a successor update', () => {
       toPath: 'docs/guide/guide.md',
       projectRoot,
     });
-    expect(published.bytes).toBeGreaterThan(0);
+    expect(readFileSync(published.publishedPath, 'utf8')).toBe('# Guide\n\nv3\n');
     await expectEdge('old-guide', 'guide');
+
+    // T16569: the earlier versions of 'guide' are not documents of their own.
+    await expect(
+      publishDocs({ ownerId: 'T100', toPath: 'docs/guide/any.md', projectRoot }),
+    ).rejects.toMatchObject({
+      codeName: 'E_DOC_AMBIGUOUS',
+      details: { documents: ['guide', 'old-guide'] },
+    });
   });
 });

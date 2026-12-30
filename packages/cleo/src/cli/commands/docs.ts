@@ -1567,7 +1567,8 @@ const versionsCommand = defineCommand({
  * cleo docs publish — unified publish surface with --target flag.
  *
  * Two targets:
- *   --target file (default): `--for <id> --to <path>` — atomic publish to git path.
+ *   --target file (default): `[<slug-or-id>] --for <id> --to <path>` — atomic publish to git
+ *                            path; the doc must be named when the owner has several (T16569).
  *   --target pr:            `<slug-or-id>` — open or update a GitHub PR.
  *
  * Common flags:
@@ -1588,7 +1589,8 @@ const publishCommand = defineCommand({
     'slug-or-id': {
       type: 'positional',
       description:
-        'Slug, attachment id, or full sha256 hex of the doc to publish. Required for --target pr.',
+        'Slug, file name, attachment id, or full sha256 hex of the doc to publish. Required for --target pr, and for --target file when the owner has several docs.',
+      required: false,
     },
     target: {
       type: 'string',
@@ -1608,12 +1610,13 @@ const publishCommand = defineCommand({
     },
     attachment: {
       type: 'string',
-      description: 'Specific attachment ID or SHA-256 to publish (default: latest)',
+      description:
+        'Same as <slug-or-id>, for --target file: pass one of the two. Omit both to publish the current version of the only doc the owner has.',
     },
     slug: {
       type: 'string',
       description:
-        'Override the slug used for the branch + filename. Required when <slug-or-id> is an attachment id or sha256 with no stored slug.',
+        '--target pr only: override the slug used for the branch + filename. Required when <slug-or-id> is an attachment id or sha256 with no stored slug.',
     },
     type: {
       type: 'string',
@@ -1647,11 +1650,18 @@ const publishCommand = defineCommand({
   async run({ args }) {
     const target = String(args.target ?? 'file');
     const dryRun = args['dry-run'] === true;
+    const reference = String(args['slug-or-id'] ?? '');
+    if (target === 'pr' && !reference) {
+      cliError('docs publish --target pr requires a slug-or-id argument', ExitCode.GENERAL_ERROR, {
+        name: 'E_MISSING_ARG',
+      });
+      process.exit(ExitCode.GENERAL_ERROR);
+    }
     // T13919: a file dry run goes through the same checks as the real run
     // (below); only a PR dry run is a local preview.
     if (dryRun && target === 'pr') {
       const details: Record<string, unknown> = { target, dryRun: true };
-      details.slugOrId = String(args['slug-or-id'] ?? '');
+      details.slugOrId = reference;
       if (args.slug) details.slug = String(args.slug);
       if (args.type) details.type = String(args.type);
       if (args.title) details.title = String(args.title);
@@ -1660,17 +1670,8 @@ const publishCommand = defineCommand({
       return;
     }
     if (target === 'pr') {
-      const slugOrId = String(args['slug-or-id'] ?? '');
-      if (!slugOrId) {
-        cliError(
-          'docs publish --target pr requires a slug-or-id argument',
-          ExitCode.GENERAL_ERROR,
-          { name: 'E_MISSING_ARG' },
-        );
-        process.exit(ExitCode.GENERAL_ERROR);
-      }
       const result = (await dispatchDocsRaw('mutate', 'publish', {
-        slugOrId,
+        slugOrId: reference,
         target: 'pr',
         ...(typeof args.slug === 'string' ? { slug: args.slug } : {}),
         ...(typeof args.type === 'string' ? { type: args.type } : {}),
@@ -1718,11 +1719,20 @@ const publishCommand = defineCommand({
       );
       process.exit(ExitCode.GENERAL_ERROR);
     }
+    if (reference && args.attachment && args.attachment !== reference) {
+      // @sync-invariant none:input-shape two different docs were named; refused before anything is written
+      cliError(
+        `docs publish names two docs: '${reference}' and --attachment '${args.attachment}'`,
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION', fix: 'Pass <slug-or-id> or --attachment, not both.' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+    }
     try {
       const result = await dispatchDocsRaw('mutate', 'publish', {
         ownerId: String(args.for),
         toPath: String(args.to),
-        attachmentId: args.attachment ?? undefined,
+        attachmentId: reference || args.attachment || undefined,
         target: 'file',
         ...(dryRun ? { dryRun: true } : {}),
       });
