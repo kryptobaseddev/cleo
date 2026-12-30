@@ -1781,16 +1781,14 @@ describe('a goal whose harness has no Stop hook (T16655)', () => {
     const child = spawn('sleep', ['120'], { stdio: 'ignore' });
     await once(child, 'spawn');
     const entry = readProcessEntry(child.pid as number);
+    // As resolveTerminalKeys writes them: the process stands under the conversation it runs.
+    const conversation = 'env:CLAUDE_CODE_SESSION_ID=native-1';
     await bindTerminalToSession(gone, root, [
+      { key: conversation, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
       {
-        key: `harness:claude:${entry?.pid}@${entry?.startedAt}`,
+        key: `harness:claude:${entry?.pid}@${entry?.startedAt}|${conversation}`,
         source: 'process',
         kind: 'harness',
-      },
-      {
-        key: 'env:CLAUDE_CODE_SESSION_ID=native-1',
-        source: 'CLAUDE_CODE_SESSION_ID',
-        kind: 'provider',
       },
     ]);
     await accessor.claimTask('T1', { sessionId: gone, agentId: null, mode: 'acquire', now });
