@@ -15,7 +15,7 @@ import { createAttachmentStore } from '../../store/attachment-store.js';
 import { closeBrainDb } from '../../store/memory-sqlite.js';
 import { bindTerminalToSession, getSession } from '../../store/session-store.js';
 import { addTask } from '../../tasks/add.js';
-import { answerOwner } from '../../tasks/owner-ask.js';
+import { answerOwner, askOwner } from '../../tasks/owner-ask.js';
 import { actOnPlan, takeCriterion } from '../act.js';
 import { planLogNote } from '../log.js';
 import { type AddDoc, type SavePlanInput, savePlan } from '../save.js';
@@ -330,6 +330,13 @@ describe('two agents of two harnesses on one plan (T16617 AC2, AC4, row R6)', ()
     expect(await actOnPlan(env.tempDir, 'joined', { plan, step: 'AC1' })).toMatchObject({
       success: true,
     });
+    for (const step of ['AC1', 'AC2']) await actOnPlan(env.tempDir, 'done', { plan, step });
+    await actOnPlan(env.tempDir, 'joined', { plan, step: 'AC3' });
+    await actOnPlan(env.tempDir, 'done', { plan, step: 'AC3' });
+    expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('waiting for proof: AC1 (bert), AC2 (bert)') },
+    });
   });
 
   it('lets exactly one of two agents take a step they want at the same moment', async () => {
@@ -410,6 +417,35 @@ describe('a plan for the owner (T16617 AC3)', () => {
     as(BERT);
     await answerOwner(env.tempDir, { decisionId: question, option: 'Start', via: 'ask-tool' });
     expect((await show(plan)).state).toBe('approved');
+    expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({ success: true });
+  });
+
+  it('waits for a later question about an approved plan, and goes on after its answer', async () => {
+    const { plan, taskId, question = '' } = await save({ owner: true });
+    as(BERT);
+    const answer = (decisionId: string, option: string) =>
+      answerOwner(env.tempDir, { decisionId, option, via: 'ask-tool' });
+    await answer(question, 'Start');
+    expect((await show(plan)).state).toBe('approved');
+    as(ANNA);
+    const later = await askOwner(env.tempDir, taskId, {
+      question: `Which lab goes first in ${plan}?`,
+      options: [
+        { label: 'North', description: 'North first.' },
+        { label: 'South', description: 'South first.' },
+      ],
+      recommended: 'North',
+    });
+    expect(await show(plan)).toMatchObject({
+      state: 'waiting-for-owner',
+      waitsFor: { read: `cleo ask show ${later.decisionId}` },
+    });
+    as(BERT);
+    expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({
+      success: false,
+      error: { fix: `cleo ask show ${later.decisionId}` },
+    });
+    await answer(later.decisionId, 'North');
     expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({ success: true });
   });
 

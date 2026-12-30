@@ -64,7 +64,7 @@ export const planCommand: CommandDef = defineCommand({
       type: 'positional',
       required: false,
       description:
-        'A task id, a slug or plain words. Or save, start, join, leave, handoff or done, then the plan',
+        'A task id, a slug or plain words. Or save, start, join, leave, handoff or done, then the plan. Omit it to list every open plan. Save reads Markdown from stdin and adds each step the task lacks as a criterion, also one taken off before',
     },
     step: {
       type: 'string',
