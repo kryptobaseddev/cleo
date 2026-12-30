@@ -470,6 +470,10 @@ class FakeNexus {
   beforeSegment: { deviceId: string; run: () => Promise<void> } | null = null;
   /** Codes the next checkpoint creates are refused with, in order. */
   refuseCheckpoint: string[] = [];
+  /** As Cleo Nexus with its T540: less than another store's snapshot had is refused unless the push names it. */
+  refuseDrops = false;
+  /** `meansToDrop` of every checkpoint create that sent one. */
+  meantDrops: string[][] = [];
   /** As Cleo Nexus with T13876: a v3 stream's head and checkpoint reads need the stream-reader header. */
   streamReaderRequired = false;
   /** Runs once before the next checkpoint create by `deviceId` (simulates a concurrent author). */
@@ -1403,6 +1407,20 @@ class FakeNexus {
           verdict,
         });
       }
+      const meant = (body['meansToDrop'] as string[] | undefined) ?? [];
+      if (body['meansToDrop'] !== undefined) this.meantDrops.push([...meant].sort());
+      const ownParent =
+        parent?.replicaId === body['replicaId'] && parent?.deviceId === dev.deviceId;
+      if (this.refuseDrops && parent && !ownParent) {
+        const listed = manifest.snapshotAuthoritative ?? [];
+        const shrunk = Object.entries(parent.manifest.tables)
+          .filter(([k]) => isSnapshotAuthoritativeKey(k) || listed.includes(k))
+          .filter(([k, e]) => (manifest.tables[k]?.rows ?? 0) < e.rows && !meant.includes(k))
+          .map(([key]) => key);
+        if (shrunk.length > 0) {
+          throw new ApiFail(409, 'E_REGRESSION', { refusal: 'snapshot-drops', shrunk });
+        }
+      }
       const cp: Checkpoint = {
         checkpointId: body['checkpointId'] as string,
         streamId,
@@ -1852,6 +1870,31 @@ async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
     ),
   );
   return { result, relinked };
+}
+
+/** Run `fn` with what v2026.12.30 put in a snapshot: saves, goals (`rows`), the goal folders, format 3. */
+async function asRelease30<T>(fn: () => Promise<T>, rows = true): Promise<T> {
+  const names = DEVICE_ONLY_TABLES.project as string[];
+  const kept = rows ? names.splice(0) : [];
+  const dirs = PROJECT_SHARED_RULES.excludedDirs as Record<string, string>;
+  const folders = { ...dirs };
+  delete dirs['goals'];
+  delete dirs['goals-archive'];
+  const entries = (rows ? ['tasks_saved_records', 'tasks_goal'] : []).map((table) => {
+    const c = classifyTable('project', table);
+    if (c.kind !== 'entry') throw new Error(`fixture: ${table} has no entry`);
+    return c.entry;
+  });
+  for (const e of entries) Object.assign(e, { class: 'portable-personal' });
+  recordedFormat.value = 3;
+  try {
+    return await fn();
+  } finally {
+    names.push(...kept);
+    Object.assign(dirs, folders);
+    for (const e of entries) Object.assign(e, { class: 'local-only' });
+    recordedFormat.value = undefined;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3860,30 +3903,45 @@ describe('cloud vault round 3 (#1773)', () => {
     expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
   });
 
-  /** Run `fn` with what v2026.12.30 put in a snapshot: saves, goals, the goal folders, format 3. */
-  async function asRelease30<T>(fn: () => Promise<T>): Promise<T> {
-    const names = DEVICE_ONLY_TABLES.project as string[];
-    const kept = names.splice(0);
-    const dirs = PROJECT_SHARED_RULES.excludedDirs as Record<string, string>;
-    const folders = { ...dirs };
-    delete dirs['goals'];
-    delete dirs['goals-archive'];
-    const entries = ['tasks_saved_records', 'tasks_goal'].map((table) => {
-      const c = classifyTable('project', table);
-      if (c.kind !== 'entry') throw new Error(`fixture: ${table} has no entry`);
-      return c.entry;
-    });
-    for (const e of entries) Object.assign(e, { class: 'portable-personal' });
-    recordedFormat.value = 3;
-    try {
-      return await fn();
-    } finally {
-      names.push(...kept);
-      Object.assign(dirs, folders);
-      for (const e of entries) Object.assign(e, { class: 'local-only' });
-      recordedFormat.value = undefined;
+  it.each([
+    ['only goal paths are missing', 'pushed'],
+    ['another file is missing, too', 'refused'],
+    ['another database is missing, too', 'refused'],
+    ['the newest snapshot cannot be read', 'refused'],
+  ])('the first snapshot without goals over one of another computer: %s (T16694)', async (what, result) => {
+    fake.refuseDrops = true;
+    const { a, b } = await twoMachines();
+    const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    for (const rel of ['goals/g1/ledger.jsonl', 'goals-archive/g0/ledger.jsonl', 'notes/keep.md']) {
+      fs.mkdirSync(path.dirname(at(a, rel)), { recursive: true });
+      fs.writeFileSync(at(a, rel), `text of ${rel}`);
     }
-  }
+    for (const rel of ['goals/g1/copy.db', 'notes/other.db']) {
+      const db = new DatabaseSync(at(a, rel));
+      db.exec("CREATE TABLE who (name TEXT); INSERT INTO who VALUES ('a')");
+      db.close();
+    }
+    await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
+    await restoreOntoB(b);
+    const parent = fake.stream(STREAM).checkpoints.at(-1);
+    insertTask(b, 'B1');
+    if (what.startsWith('another file')) fs.rmSync(at(b, 'notes/keep.md'));
+    if (what.startsWith('another database')) fs.rmSync(at(b, 'notes/other.db'));
+    if (what.startsWith('the newest')) {
+      const blob = fake.blobs.get(parent?.blobSha256 ?? '');
+      if (!blob) throw new Error('fixture: no snapshot bytes');
+      blob.bytes = null;
+    }
+    const push = on(b, () => pushNexusVault(vopts(b)));
+    if (result === 'pushed') {
+      expect((await push).status).toBe('pushed');
+      expect(fake.meantDrops).toEqual([['zz_vault_db_goals_g1_copy_db', 'zz_vault_files']]);
+      return;
+    }
+    await expect(push).rejects.toMatchObject({ code: 'E_NEXUS_VAULT_REFUSED' });
+    expect(fake.meantDrops).toEqual([]);
+    expect(fake.stream(STREAM).checkpoints.at(-1)).toEqual(parent);
+  });
 
   it('a snapshot of v2026.12.30 with goals and saves restores and pulls, and leaves the own ones alone (T16694)', async () => {
     const { a, b } = await twoMachines();
@@ -7365,6 +7423,24 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('behind');
       await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
       expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('diverged');
+    });
+
+    it('T16694: a journal snapshot without the goals of the newest one, from another computer, names them', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const push = (m: Machine) => pushNexusVault(vopts(m, { allowUnreleased: true }));
+      const goal = path.join(path.dirname(aDb), 'goals', 'g1', 'ledger.jsonl');
+      fs.mkdirSync(path.dirname(goal), { recursive: true });
+      fs.writeFileSync(goal, 'goal of a');
+      expect((await on(a, () => asRelease30(() => push(a), false))).status).toBe('pushed');
+      expect((await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })))).status).toBe(
+        'restored',
+      );
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
+      fake.refuseDrops = true;
+      expect((await on(b, () => push(b))).status).toBe('pushed');
+      expect(fake.meantDrops).toEqual([['zz_vault_files']]);
     });
 
     it('T13867: a store that reads snapshots only is behind once the journal moves past the head: pull refuses, verify says behind, never up-to-date or match', async () => {

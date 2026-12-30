@@ -1381,12 +1381,15 @@ async function appendCheckpoint(a: {
   readonly manifest: Manifest;
   readonly bundlePath: string;
   readonly replicaId: string;
+  /** The paths of the bundle's plain files. */
+  readonly files: ReadonlySet<string>;
   /** Sees each replayed window before the delta and the checkpoint (a genesis refuses a schema rise). */
   readonly onReplay?: (replay: { readonly maxSchemaVersion: number }) => void;
   /** Mints each attempt's checkpoint id before its upload (a genesis records them, T13302). */
   readonly mintCheckpointId?: () => string;
 }): Promise<{ cp: Checkpoint; deltaSegmentSeq: number | null; cursor: PullCursor }> {
   const { conn, t, journal, parent, manifest, bundlePath, replicaId } = a;
+  const meansToDrop = await goalPartsLeftOut({ ...a, tables: manifest.tables });
   let deltaSegmentSeq: number | null = null;
   let cp: Checkpoint | null = null;
   let pushedWith: PullCursor | null = null;
@@ -1472,6 +1475,7 @@ async function appendCheckpoint(a: {
         manifest,
         cursor,
         parentCheckpointId: parent?.checkpointId ?? null,
+        meansToDrop,
         ...(a.mintCheckpointId ? { checkpointId: a.mintCheckpointId() } : {}),
       });
       pushedWith = cursor;
@@ -1581,6 +1585,21 @@ async function parentLocalRows(
   signers: TrustedSigners,
   t: VaultTarget,
 ): Promise<Record<string, number>> {
+  return withParentBundle(
+    journal,
+    parent,
+    signers,
+    async (extractDir, manifest) => (await snapshotManifest(extractDir, manifest, t)).localRows,
+  );
+}
+
+/** Download, verify and extract a parent's bundle for `read`; nothing of it stays on disk. */
+async function withParentBundle<T>(
+  journal: Journal,
+  parent: Checkpoint,
+  signers: TrustedSigners,
+  read: (extractDir: string, manifest: PortableBundleManifest) => T | Promise<T>,
+): Promise<T> {
   const work = tempDir('cleo-vault-parent-');
   try {
     const bundlePath = path.join(work, 'parent.cleobundle.tar.gz');
@@ -1588,9 +1607,64 @@ async function parentLocalRows(
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
-    return (await snapshotManifest(extractDir, manifest, t)).localRows;
+    return await read(extractDir, manifest);
   } finally {
     releaseScratch(work);
+  }
+}
+
+/**
+ * The manifest keys this snapshot has less of than its parent only because
+ * goals no longer leave the device (T16694). Cleo Nexus refuses a snapshot with
+ * less than another store's, unless the push names the part (cleo-nexus T540).
+ * It sees counts only, so the parent's own file list decides here: one other
+ * file or database missing, or a parent that cannot be read, names nothing, and
+ * the server's refusal stands.
+ *
+ * @param a - The parent, and what the snapshot to push holds: its manifest
+ *   entries and the paths of its plain files.
+ * @returns The keys to name; empty when there is nothing to explain.
+ */
+async function goalPartsLeftOut(a: {
+  readonly conn: NexusVaultConnection;
+  readonly t: VaultTarget;
+  readonly journal: Journal;
+  readonly signers: TrustedSigners;
+  readonly parent: Checkpoint | null;
+  readonly tables: Manifest['tables'];
+  readonly files: ReadonlySet<string>;
+}): Promise<string[]> {
+  const { conn, t, parent, tables, files } = a;
+  if (parent === null || t.scope !== 'project') return [];
+  // The server lets a store drop what it sent itself: no download for that.
+  if (parent.replicaId === t.replicaId && parent.deviceId === conn.deviceId) return [];
+  const format = vaultManifestFormat(parent.manifest, hashKeyOf(t.dataKey));
+  if (format === 'unknown' || format >= VAULT_MANIFEST_FORMAT_VERSION) return [];
+  const less = Object.entries(parent.manifest.tables)
+    .filter(([k, e]) => isSnapshotAuthoritativeKey(k) && (tables[k]?.rows ?? 0) < e.rows)
+    .map(([k]) => k);
+  if (less.length === 0) return [];
+  try {
+    return await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) => {
+      const section = manifest.projects[0];
+      if (!section) return [];
+      const lost = section.files.some(
+        (f) =>
+          !f.secret &&
+          f.gitTracked !== true &&
+          !inventoryExcluded(f.relPath) &&
+          !isDeviceOnlyPath(f.relPath) &&
+          !files.has(f.relPath),
+      );
+      const goalKeys = new Set<string>([VAULT_FILES_KEY]);
+      const otherKeys = new Set<string>();
+      for (const d of section.databases) {
+        (isDeviceOnlyPath(d.relPath) ? goalKeys : otherKeys).add(vaultDatabaseKey(d.relPath));
+      }
+      return lost || less.some((k) => !goalKeys.has(k) || otherKeys.has(k)) ? [] : less;
+    });
+  } catch {
+    return [];
   }
 }
 
@@ -1911,6 +1985,15 @@ async function pushJournalCheckpoint(
       const vaultOnlyChanged = keys.some(
         (k) => isSnapshotAuthoritativeKey(k) && local[k] !== (parent.manifest.tables[k]?.rows ?? 0),
       );
+      const meansToDrop = await goalPartsLeftOut({
+        conn,
+        t,
+        journal,
+        signers: key.signers,
+        parent,
+        tables,
+        files: new Set(files.keys()),
+      });
       const acquired = await acquireLease(
         conn,
         t,
@@ -1949,6 +2032,7 @@ async function pushJournalCheckpoint(
               replicas: { ...cursor.replicas },
             },
             parentCheckpointId: parent.checkpointId,
+            meansToDrop,
           });
         } catch (err) {
           if (err instanceof NexusError && err.code === 'E_LINEAGE') {
@@ -2180,6 +2264,7 @@ async function pushNexusVaultImpl(
         manifest,
         bundlePath,
         replicaId,
+        files: new Set(files.keys()),
       });
       saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files) });
       if (opts.hold !== true) await releaseLeaseQuietly(conn, t);
@@ -2687,6 +2772,7 @@ async function enableSyncPushImpl(
       manifest,
       bundlePath: saved.bundle,
       replicaId,
+      files: new Set(Object.keys(record.files)),
       // Recorded before each upload, so a run that dies after the server
       // stored it adopts this checkpoint instead of cutting again (T13302).
       mintCheckpointId: () => {

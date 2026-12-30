@@ -12,3 +12,5 @@ Stored goals and the goal folders in `.cleo` never went out with a sync, but clo
 An older version does not read snapshots this one makes. It would take the missing goals for deleted ones and remove its own, so it asks for an update instead. Until then it can neither restore nor push a snapshot of that project, nor of the global store once a newer version has pushed one; sync goes on.
 
 Backups on this computer (`cleo backup add`) keep all of this. A bundle you export or a restore on another computer does not have it.
+
+The first snapshot without goals has fewer files than the one before. When another computer made that one, Cleo Nexus takes the new one only because CLEO names the goal parts, after comparing the file lists. If any other file or database is missing, too, the snapshot is refused as before.
