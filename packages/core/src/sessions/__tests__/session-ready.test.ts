@@ -130,6 +130,7 @@ it('names what a fresh session would not find, with the command that stores it, 
   await backupFrom(new Date(Date.now() - 25 * 3_600_000));
   writeFileSync(join(root, 'work.txt'), 'changed');
   writeFileSync(join(root, 'key.pem'), 'secret');
+  for (let i = 0; i < 9; i++) writeFileSync(join(root, `note-${i}.md`), 'x');
   const before = await ask();
   expect(before).toMatchObject({ state: 'not-ready', seat: 'helper' });
   const work = `work in ${root}`;
@@ -153,11 +154,12 @@ it('names what a fresh session would not find, with the command that stores it, 
   const untracked = before.of(`untracked files in ${root}`);
   expect(untracked).toMatchObject({
     state: 'check',
-    detail: expect.stringContaining('1 file only here: key.pem.'),
+    detail: expect.stringMatching(/^10 files only here: key\.pem, note-0\.md, .*, note-8\.md\./),
     read: expect.stringContaining('status'),
   });
   expect(untracked).not.toHaveProperty('fix');
   rmSync(join(root, 'key.pem'));
+  sh('rm note-*.md');
   await updateTask({ taskId: 'T1', notes: 'half done, the parser is next' }, root);
   await new Promise((done) => setTimeout(done, 1100));
   await saveState({ project: root, agent: 'helper', text: 'T1: the parser is next' });
@@ -290,10 +292,15 @@ it('names the scratch files of this harness session only', async () => {
   const mine = pad(short.toString().padStart(12, '0'));
   mkdirSync(mine, { recursive: true });
   writeFileSync(join(mine, 'plan.md'), 'x');
-  expect((await ask()).of('scratch files')).toMatchObject({
+  vi.stubEnv('CLEO_HOME', join(base, 'home'));
+  const scratch = (await ask()).of('scratch files');
+  expect(scratch).toMatchObject({
     state: 'check',
-    detail: expect.stringContaining(`1 files and folders in ${mine}`),
+    detail: expect.stringContaining(`1 files and folders in ${mine}: plan.md.`),
   });
+  // The printed command itself keeps the files, on this computer.
+  sh(scratch?.fix ?? 'false');
+  expect(sh('find ../home -name plan.md')).toContain('plan.md');
 });
 
 it('names the mailbox in the command that shows unread mail', async () => {

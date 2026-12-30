@@ -40,7 +40,7 @@ export interface SessionReadySeat {
 
 /** Whether a fresh session could go on from here. A report about storage, never leave to end. */
 export interface SessionReady {
-  /** `ready`: all is stored. `check`: nothing is known to be missing. `not-ready`: something is. */
+  /** `ready`: all is stored. `check`: CLEO cannot judge all of it. `not-ready`: something is. */
   state: 'ready' | 'check' | 'not-ready';
   /** The answer in one line. */
   line: string;

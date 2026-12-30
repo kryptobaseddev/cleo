@@ -11,7 +11,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
 import type { ResumeSavedStates, SavedState } from '@cleocode/contracts/saved-state.js';
 import type {
@@ -22,6 +22,7 @@ import type {
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { and, isNotNull, notInArray } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
+import { getCleoHome } from '../paths.js';
 import { callerCheckout, isGitLinkedCheckout } from '../project-scope.js';
 import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import { tasks } from '../store/tasks-schema.js';
@@ -64,9 +65,6 @@ interface Claim {
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
-/** The first files by name, and how many more there are. */
-const named = (files: readonly string[]) =>
-  `${files.slice(0, 5).join(', ')}${files.length > 5 ? ` and ${files.length - 5} more` : ''}`;
 
 /** Read one thing. A read that fails is no proof that it is stored. */
 async function item(
@@ -411,7 +409,7 @@ async function checkouts(
       found.push({
         what: `untracked files in ${path}`,
         state: 'check',
-        detail: `${count(tree.untracked.length, 'file')} only here: ${named(tree.untracked)}. Add yours by name, never all at once`,
+        detail: `${count(tree.untracked.length, 'file')} only here: ${tree.untracked.join(', ')}. Add yours by name, never all at once`,
         read: `${git} status --short`,
       });
     // Never onto the trunk: a rescue branch takes what was done on it, or on no branch.
@@ -431,7 +429,7 @@ async function checkouts(
       found.push({
         what,
         state: 'check',
-        detail: `${count(files, 'changed file')}: ${named(tree.dirtyTracked ?? [])}. Several seats share this checkout: which are yours?`,
+        detail: `${count(files, 'changed file')}: ${(tree.dirtyTracked ?? []).join(', ')}. Several seats share this checkout: which are yours?`,
         read: `${git} status --short`,
       });
       // The commits are made, so their push takes nothing of another seat that is not committed.
@@ -489,11 +487,15 @@ async function scratch(task: string | undefined): Promise<Item | undefined> {
   const [pad] = pads;
   if (!pad) return { state: 'none', detail: 'no scratch folder of this session was found' };
   if (!entries.length) return { state: 'none', detail: 'the scratch folder is empty' };
+  // A copy on this computer only: a document could reach others, and the files may hold secrets.
+  const kept = join(getCleoHome(), 'kept-scratch', session);
+  const copies = pads.map((from) => `cp -Rp ${shellQuote(`${from}/.`)} ${shellQuote(kept)}`);
+  const note = `cleo update ${task} --note ${shellQuote(`Scratch files kept in ${kept}`)}`;
   return {
     state: 'check',
-    detail: `${entries.length} files and folders in ${pads.join(', ')}. A restart may delete them: which does the next session need?`,
+    detail: `${entries.length} files and folders in ${pads.join(', ')}: ${entries.join(', ')}. A restart may delete them: does the next session need them?`,
     read: `ls -lt ${shellQuote(pad)}`,
-    fix: `cleo docs add ${task ?? '<task>'} <file>`,
+    fix: [`mkdir -p ${shellQuote(kept)}`, ...copies, ...(task ? [note] : [])].join(' && '),
   };
 }
 
