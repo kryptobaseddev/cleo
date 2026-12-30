@@ -134,7 +134,7 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
 function startAs(
   root: string,
   slug: string,
-  { goal, harness }: AdoptedFrom,
+  { goal, harness, reopen }: AdoptedFrom,
   session: string,
   by: string,
 ): EngineResult<{ readonly runId: string }> {
@@ -181,7 +181,7 @@ function startAs(
     `${goal} was not continued: ${said}`,
     {
       exitCode: ExitCode.GENERAL_ERROR,
-      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? 'If the goal named here is given up, remove it with cleo-goal archive <its name> --abort. Then' : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
+      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? `CLEO Goal takes it for the same work as the open goal it names. If both are wanted, go on with this one where it was set: ${reopen}. If the other one is given up, remove it with cleo-goal archive <its name> --abort, then` : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
     },
   );
 }
@@ -275,6 +275,7 @@ export async function adoptHarnessGoal(
   };
   for (let n = 2; !(await canGoOn()); n++) slug = `${slugFor(goal)}-${n}`;
   const folder = join(store, slug);
+  // resumeGoal knows it by its end.
   const standIn = `${sessionId}-${slug}`;
   const by = await callerName(root);
   if (!readRun(folder)) {

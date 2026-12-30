@@ -454,7 +454,10 @@ export async function resumeGoal(
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
   const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
-  const taken = takeoverGoal(root, root, goal.slug, options, retry);
+  // A goal that was moved here waits under a stand-in named after it: no session to ask about.
+  const holder = goal.run.harnessSessionId;
+  const from = options.from ?? (holder?.endsWith(`-${goal.slug}`) ? holder : undefined);
+  const taken = takeoverGoal(root, root, goal.slug, { ...options, from }, retry);
   if (!taken.success) return taken;
   const handover = options.full
     ? taken.data

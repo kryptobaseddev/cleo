@@ -381,6 +381,16 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(new Set(goals.map(({ folder }: { folder: string }) => folder)).size).toBe(2);
   }, 120_000);
 
+  it('is free for a second try when the first could not say which harness it is', () => {
+    setInClaude(3);
+    const both = { KIMI_CODE_SESSION_ID: 'outer', CODEX_THREAD_ID: NEXT };
+    const command = ['goal', 'resume', 'claude:aaaaaaaa'];
+    expect(cleo(main, both, ...command).error.code).toBe('E_TAKEOVER_CALLER');
+    const taken = cleo(main, both, ...command, '--harness', 'codex');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(theGoal().run.bound).toMatchObject({ harness: 'codex', sessionID: NEXT });
+  }, 120_000);
+
   it('is taken by a harness that was started from the shell of the old session', () => {
     setInClaude(3);
     // The inner shell has the ids of both.
