@@ -378,7 +378,7 @@ const resumeCommand = defineCommand({
     full: {
       type: 'boolean',
       description:
-        'Print the whole hand-over, every criterion included; asked again by the session that holds the goal, it changes nothing',
+        'Print the whole hand-over, every criterion included. For the session that holds the goal; it takes over like cleo goal resume',
     },
   },
   async run({ args }) {

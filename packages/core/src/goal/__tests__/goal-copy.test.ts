@@ -1198,58 +1198,98 @@ describe('cleo goal resume (T16589)', () => {
     expect((await stored()).run).toMatchObject({ engineRevision: 4, harnessSessionId: 'native-2' });
   });
 
-  it('hands a goal with 254 criteria over within 8192 bytes, and prints all of it on demand (T16639)', async () => {
+  /** A goal with 254 criteria, 100 of them proven, and one invariant that holds. */
+  function largeGoal(more: readonly string[] = [], over: object = {}) {
     const criteria = Array.from({ length: 254 }, (_, i) => ({
       id: `C${i + 1}`,
       statement: `${'The order page shows the right state '.repeat(4)}${i}`,
       status: i < 100 ? 'pass' : 'fail',
+      ...(i === 100 && { detail: 'd'.repeat(9000) }),
     }));
+    const line = ({ id, statement }: { id: string; statement: string }) =>
+      `  - {id: ${id}, statement: ${statement}, check: {kind: verifier, ask: q}}`;
+    const invariant = { id: 'I1', statement: 'No order is lost', status: 'pass' };
+    const head = YAML.split('\n').filter((row) => row && !row.startsWith('  - {id: '));
     put(
       'goal.yaml',
       [
-        ...YAML.split('\n').filter((line) => !line.startsWith('  - {id: ')),
-        ...criteria.map(
-          ({ id, statement }) =>
-            `  - {id: ${id}, statement: ${statement}, check: {kind: verifier, ask: q}}`,
-        ),
+        ...head.map((row) => (row.startsWith('cleo:') ? 'cleo: {tasks: [T1, T2]}' : row)),
+        ...criteria.map(line),
+        'invariants:',
+        '  - {id: I1, statement: No order is lost, check: {kind: file, path: orders.txt}}',
         'protect: [packages/secret]',
-      ]
-        .filter(Boolean)
-        .join('\n'),
+        ...more,
+      ].join('\n'),
     );
+    const autonomy = 'Autonomy level (owner-set): standard. Human criteria still stop and ask.';
     const protocol = '<goal_protocol>\n- Never edit the contract.\n</goal_protocol>';
     const full = {
       ownerText: OWNER_TEXT.repeat(200),
       outcome: 'The shop answers in 100 ms.',
-      criteria,
-      brief: `<goal_contract>\n${JSON.stringify(criteria)}\n</goal_contract>\n\n${protocol}`,
+      criteria: [...criteria, invariant],
+      brief: `<goal_contract>\n${JSON.stringify(criteria)}\n${autonomy}\n</goal_contract>\n\n${protocol}`,
       progress: { note: 'half way', next: 'Measure the cart' },
       next: 'Go on with: Measure the cart',
+      ...over,
     };
     vi.stubEnv('GOAL_HANDOVER', join(bin, 'handover.json'));
     writeFileSync(join(bin, 'handover.json'), JSON.stringify(full));
+    return { full, criteria, invariant, autonomy, protocol };
+  }
+  /** The short hand-over, checked for its size. */
+  const shortOf = async (owner: string) => {
     const taken = await resumeGoal(root);
     if (!taken.success) throw new Error(taken.error.message);
     const { ownerText, ...rest } = taken.data.handover;
-    expect(ownerText).toBe(full.ownerText);
+    expect(ownerText).toBe(owner);
     expect(Buffer.byteLength(JSON.stringify(rest))).toBeLessThanOrEqual(8192);
-    const shown = rest.criteria ?? [];
+    return rest;
+  };
+
+  it('hands a goal with 254 criteria over within 8192 bytes, and prints all of it on demand (T16639)', async () => {
+    const { full, criteria, invariant, autonomy, protocol } = largeGoal();
+    const short = await shortOf(full.ownerText);
+    const shown = short.criteria ?? [];
     expect(shown.length).toBeGreaterThan(5);
-    expect(shown).toEqual(criteria.slice(100, 100 + shown.length));
-    expect(rest).toMatchObject({
+    // Open ones first and in order; one with a detail of 9,000 bytes is there without it.
+    const { detail: _long, ...first } = criteria[100]!;
+    expect(shown).toEqual([first, ...criteria.slice(101, 100 + shown.length)]);
+    expect(short).toMatchObject({
       next: full.next,
       outcome: full.outcome,
       progress: full.progress,
       protocol,
-      rules: { protect: ['packages/secret'], nonGoals: ['A new design'] },
-      counts: { pass: 100, fail: 154 },
+      rules: {
+        protect: ['packages/secret'],
+        // It holds, and still binds from the first step.
+        invariants: [invariant],
+        nonGoals: ['A new design'],
+        autonomy: [autonomy],
+        tasks: { ids: ['T1', 'T2'], commits: expect.stringContaining('all of these tasks') },
+      },
+      counts: { pass: 101, fail: 154 },
       omitted: {
         openCriteria: 154 - shown.length,
-        parts: [],
+        parts: ['plan', 'checks', 'details'],
         read: 'cleo goal resume ship-a --full',
       },
     });
+    expect(short).not.toHaveProperty('omitted.first');
     expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+  });
+
+  it('names each rule that finds no room, and keeps the others (T16639)', async () => {
+    const { full } = largeGoal(
+      [`assumptions: [{id: A1, text: ${'a'.repeat(9000)}, status: assumed}]`],
+      { outcome: 'o'.repeat(9000) },
+    );
+    expect(await shortOf(full.ownerText)).toMatchObject({
+      rules: { protect: ['packages/secret'], invariants: [{ id: 'I1' }] },
+      omitted: {
+        parts: ['outcome', 'assumptions', 'plan', 'checks', 'details'],
+        first: expect.stringContaining('before your first step'),
+      },
+    });
   });
 
   it('names cleo goal resume in a refusal of the runtime, and takes the session it names', async () => {

@@ -12,6 +12,7 @@
 
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { GoalContract } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -32,19 +33,45 @@ export const GOAL_HANDOVER_BYTES = 8192;
 
 type Handover = Extract<GoalTakeover, { ok: true }>;
 
+/** What binds a session from its first step, each rule whole or absent. In order of need. */
+interface HandoverRules {
+  readonly protect: readonly string[];
+  /** What must stay true the whole run, also when it holds now. A broken one is in `criteria` too. */
+  readonly invariants: readonly Omit<HandoverCriterion, 'detail'>[];
+  readonly constraints: readonly string[];
+  readonly nonGoals: readonly string[];
+  readonly stop: GoalContract['stop'];
+  /** Level, delegated acts and own decisions, in the runtime's words: CLEO does not read all of them. */
+  readonly autonomy: readonly string[];
+  readonly tasks: {
+    readonly ids: readonly string[];
+    readonly commits?: string;
+    readonly saga?: string;
+    readonly epics?: readonly string[];
+  };
+  readonly scope: GoalContract['scope'];
+  /** They bind until the owner vetoes them. */
+  readonly assumptions: readonly { readonly id: string; readonly text: string }[];
+}
+
+type HandoverCriterion = NonNullable<Handover['criteria']>[number];
+
 /** A hand-over that would be too long: the facts of the run whole, and of the rest what fits. */
 export type ShortHandover = Omit<Handover, 'brief'> & {
-  /** What the contract forbids and where the goal stops. */
-  readonly rules?: object;
+  readonly rules: Partial<HandoverRules>;
   /** How to work on the goal, as the runtime says it. */
   readonly protocol?: string;
   /** Criteria in all, by state. Only open ones are listed in `criteria`. */
   readonly counts: Readonly<Record<string, number>>;
-  /** What was left out, and the command that prints everything. It changes nothing. */
   readonly omitted: {
+    /** Open criteria that are not listed. */
     readonly openCriteria: number;
+    /** Every other part that is missing. */
     readonly parts: readonly string[];
+    /** Prints everything, for the session that holds the goal; it takes over like `cleo goal resume`. */
     readonly read: string;
+    /** Set when a rule or the outcome is missing. */
+    readonly first?: string;
   };
 };
 
@@ -70,9 +97,47 @@ const folderOf = (goal: OpenGoal): string => join(goal.root, goal.dir);
 const described = (goal: OpenGoal): string =>
   `${goal.slug} in ${folderOf(goal)} (revision ${goal.run.engineRevision}, last active ${new Date(goal.run.updatedAt).toISOString()})`;
 
+/** Lines of the runtime's brief that say what the session may decide and what stops for the owner. */
+const AUTONOMY = /^(?:Autonomy level \(owner-set\)|Delegated owner acts|Decided inside the system)/;
+
+/** The rules of a goal, from the contract its run locked and the runtime's brief. */
+function rulesOf(
+  contract: GoalContract,
+  brief: string,
+  criteria: readonly HandoverCriterion[],
+): Partial<HandoverRules> {
+  const states = new Map(criteria.map(({ id, status }) => [id, status]));
+  const { cleo } = contract;
+  const ids = cleo?.tasks.map(({ id }) => id) ?? [];
+  return {
+    protect: contract.protect,
+    invariants: contract.invariants.map(({ id, statement }) => ({
+      id,
+      statement,
+      status: states.get(id) ?? 'pending',
+    })),
+    constraints: contract.constraints,
+    nonGoals: contract.non_goals,
+    stop: contract.stop,
+    autonomy: brief.split('\n').filter((line) => AUTONOMY.test(line)),
+    ...(cleo && {
+      tasks: {
+        ids,
+        ...(ids.length > 1 && { commits: 'Every commit message must name all of these tasks.' }),
+        ...(cleo.saga && { saga: cleo.saga }),
+        ...(cleo.epics && { epics: cleo.epics }),
+      },
+    }),
+    scope: contract.scope,
+    assumptions: contract.assumptions
+      .filter(({ status }) => status !== 'vetoed')
+      .map(({ id, text }) => ({ id, text })),
+  };
+}
+
 /**
  * A hand-over within {@link GOAL_HANDOVER_BYTES}. One that fits stays as it is. Nothing is
- * cut inside: a part or a criterion is whole, or it is left out and counted.
+ * cut inside: a part or a criterion is whole, or it is left out and named or counted.
  */
 async function fitHandover(
   full: Handover,
@@ -83,46 +148,70 @@ async function fitHandover(
   const fits = (value: Handover | ShortHandover): boolean =>
     Buffer.byteLength(JSON.stringify({ ...value, ownerText: undefined })) <= GOAL_HANDOVER_BYTES;
   if (fits(full)) return full;
-  const { criteria = [], brief = '', progress, blocker, claim, ...facts } = full;
+  const { criteria = [], brief = '', outcome, progress, blocker, claim, ...facts } = full;
   const contract = await contractIn(root, full.slug, folder, readRun(folder));
-  const rules = contract && {
-    protect: contract.protect,
-    nonGoals: contract.non_goals,
-    constraints: contract.constraints,
-    scope: contract.scope,
-    stop: contract.stop,
-  };
-  const protocol = brief.slice(Math.max(0, brief.lastIndexOf('<goal_protocol>')));
+  const rules: Partial<HandoverRules> = contract ? rulesOf(contract, brief, criteria) : {};
+  const at = brief.lastIndexOf('<goal_protocol>');
+  const protocol = at < 0 ? undefined : brief.slice(at);
+  // In order of need.
+  const parts = Object.entries({
+    outcome,
+    ...rules,
+    protocol,
+    progress,
+    blocker,
+    claim,
+  }).filter(([, part]) => part && !(Array.isArray(part) && part.length === 0));
+  // What binds from the first step. Without a readable contract nobody knows its rules.
+  const binding = new Set(['outcome', 'rules', ...Object.keys(rules)]);
   const counts: Record<string, number> = {};
   for (const { status } of criteria) counts[status] = (counts[status] ?? 0) + 1;
   const open = criteria.filter(({ status }) => status !== 'pass');
-  // In order of need. Until a part is in, its name is in the list of what is missing.
-  const parts = Object.entries({ rules, protocol, progress, blocker, claim }).filter(
-    ([, part]) => part,
-  );
-  let missing = parts.map(([name]) => name);
-  if (!rules) missing.unshift('rules');
+  const omit = (openCriteria: number, missing: readonly string[]): ShortHandover['omitted'] => ({
+    openCriteria,
+    parts: missing,
+    read,
+    ...(missing.some((name) => binding.has(name)) && {
+      first:
+        'Run the command in read before your first step: a part that binds you is missing here.',
+    }),
+  });
+  // Until a part is in, its name stays in the list of what is missing.
+  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan', 'checks'];
   let short: ShortHandover = {
     ...facts,
     counts,
+    rules: {},
     criteria: [],
-    omitted: { openCriteria: open.length, parts: missing, read },
+    omitted: omit(open.length, missing),
   };
   for (const [name, part] of parts) {
     const left = missing.filter((other) => other !== name);
-    const candidate = { ...short, [name]: part, omitted: { ...short.omitted, parts: left } };
+    const added = { [name]: part };
+    const candidate: ShortHandover = {
+      ...short,
+      ...(name in rules ? { rules: { ...short.rules, ...added } } : added),
+      omitted: omit(open.length, left),
+    };
     if (fits(candidate)) [short, missing] = [candidate, left];
   }
-  const shown: (typeof open)[number][] = [];
+  const shown: HandoverCriterion[] = [];
   for (const row of open) {
-    const candidate = {
-      ...short,
-      criteria: [...shown, row],
-      omitted: { ...short.omitted, openCriteria: open.length - shown.length - 1 },
-    };
-    if (!fits(candidate)) continue;
-    shown.push(row);
-    short = candidate;
+    // A long detail makes way before its criterion does.
+    const { detail, ...bare } = row;
+    const tries = [{ row, left: missing }];
+    if (detail) tries.push({ row: bare, left: [...new Set([...missing, 'details'])] });
+    for (const { row: shownRow, left } of tries) {
+      const candidate = {
+        ...short,
+        criteria: [...shown, shownRow],
+        omitted: omit(open.length - shown.length - 1, left),
+      };
+      if (!fits(candidate)) continue;
+      shown.push(shownRow);
+      [short, missing] = [candidate, left];
+      break;
+    }
   }
   return short;
 }

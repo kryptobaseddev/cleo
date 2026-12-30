@@ -580,6 +580,7 @@ export type GoalTakeover =
       readonly next: string;
       /** The owner's words, in full. */
       readonly ownerText?: string;
+      readonly outcome?: string;
       readonly criteria?: readonly {
         readonly id: string;
         readonly statement: string;
