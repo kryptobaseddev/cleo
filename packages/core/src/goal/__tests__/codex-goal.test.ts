@@ -179,6 +179,13 @@ describe('goals set in Codex, in the store and the list (T16652)', () => {
     });
   });
 
+  it('are found when only the databases are elsewhere', async () => {
+    vi.stubEnv('CODEX_HOME', undefined);
+    expect(await hasUnreadGoals(root)).toBe(false);
+    vi.stubEnv('CODEX_SQLITE_HOME', home);
+    expect(await hasUnreadGoals(root)).toBe(true);
+  });
+
   it('leave out only what cannot be read, and say so', async () => {
     goals.exec("UPDATE thread_goals SET status = 'active'");
     await copyGoals(root);
