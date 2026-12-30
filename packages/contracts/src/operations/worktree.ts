@@ -1470,8 +1470,10 @@ export interface CreateTaskWorktreeOpts {
   projectRoot: string;
   /** Task the worktree and its branch `task/<taskId>` belong to. */
   taskId: string;
-  /** Branch, tag or commit to start from; HEAD of the main checkout when absent. */
+  /** Branch, tag or commit to start from; the fetched default branch of the remote when absent. */
   baseRef?: string;
+  /** Complete a worktree whose making was cut off. */
+  finish?: boolean;
   /** What the worktree is for. */
   purpose?: string;
 }
@@ -1486,8 +1488,23 @@ export interface CreateTaskWorktreeResult {
   branch: string | null;
   /** `false`: the task had this worktree already and nothing was made. */
   created: boolean;
-  /** What the branch was cut from (only when created). */
-  baseRef?: string;
+  /** The commit it starts from (only when created). */
+  base?: {
+    /** The ref it was taken from. */
+    ref: string;
+    /** Full commit id. */
+    commit: string;
+    /** When that commit was made (ISO-8601). */
+    committedAt: string;
+    /** Whether the remote was asked for its newest state just before. */
+    fetched: boolean;
+  };
+  /** The branch was there before; the worktree shows its old tip. */
+  branchReused?: true;
+  /** Who holds the task lock of an existing worktree. */
+  holder?: { agentId: string | null; sessionId: string | null };
+  /** What the caller must know: an old start, or another base than the one asked for. */
+  note?: string;
   /** The recorded purpose (only when created). */
   purpose?: string;
   /** The command that installs dependencies there, when it needs one. */

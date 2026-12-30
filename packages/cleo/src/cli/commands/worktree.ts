@@ -14,7 +14,7 @@
  *       `--bindings`: path, branch and task only, no classification (T15084).
  *       `--unexplained`: only worktrees and branches with no known maker or task (T16296).
  *
- *   cleo worktree create <taskId> [--base <ref>] [--purpose <text>]
+ *   cleo worktree create <taskId> [--base <ref>] [--purpose <text>] [--finish]
  *     — make the worktree and branch of a task at the one known place, or name
  *       the one it has already (T16743).
  *
@@ -158,7 +158,7 @@ const listCommand = defineCommand({
  *
  * @example
  * ```sh
- * cleo worktree create T16743 --base origin/main --purpose "review of the fix"
+ * cleo worktree create T16743 --purpose "review of the fix"
  * ```
  *
  * @task T16743
@@ -173,9 +173,15 @@ const createCommand = defineCommand({
     taskId: { type: 'positional', description: 'Task it is for (e.g. T16743)', required: true },
     base: {
       type: 'string',
-      description: 'Branch, tag or commit to start from (default: HEAD of the main checkout)',
+      description:
+        'Branch, tag or commit to start from (default: the default branch of the remote, fetched now)',
     },
     purpose: { type: 'string', description: 'What it is for; kept in the lifecycle log' },
+    finish: {
+      type: 'boolean',
+      description: 'Complete a worktree whose making was cut off',
+      default: false,
+    },
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -186,6 +192,7 @@ const createCommand = defineCommand({
         taskId: args.taskId,
         ...(args.base !== undefined ? { base: args.base } : {}),
         ...(args.purpose !== undefined ? { purpose: args.purpose } : {}),
+        ...(args.finish ? { finish: true } : {}),
       },
       { command: 'worktree-create', operation: 'worktree.create' },
     );

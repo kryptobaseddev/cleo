@@ -97,7 +97,7 @@ Agents MUST NOT navigate/read/write these directly — use `cleo docs add|fetch|
 
 `~/Worktrees.noindex/<project>/<taskId>/` on every OS (`packages/paths/src/worktree-paths.ts`, T14803). `CLEO_WORKTREE_BASE` or `CLEO_HOME` moves the base in sandboxes and tests. A second project with the same folder name gets `<project>-<hash8>`.
 
-Make one by hand with `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` (T16743): it records task, maker and purpose, and a second call names the existing worktree.
+Make one by hand with `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` (T16743): it starts from the fetched default branch of the remote unless `--base` names another, records task, maker and purpose, and a second call names the existing worktree. One that a kill left incomplete is refused; `--finish` completes it.
 
 Legacy root, still read, never used for a new one: `<cleoHome>/worktrees/<projectHash>/<taskId>/`.
 

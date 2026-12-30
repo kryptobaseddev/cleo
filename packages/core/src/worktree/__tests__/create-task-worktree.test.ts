@@ -13,6 +13,7 @@ import {
   realpathSync,
   rmSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -167,6 +168,10 @@ it('never names a half-made worktree as good, and finishes it on request', async
   // What a kill during `git worktree add` leaves: git's own lock and no full checkout.
   const admin = join(root, '.git', 'worktrees', 'T42');
   writeFileSync(join(admin, 'locked'), 'initializing');
+  const young = await createTaskWorktree({ projectRoot: root, taskId: 'T42', finish: true });
+  expect(young).toMatchObject({ success: false, error: { code: 'E_WORKTREE_HALF_MADE' } });
+  const old = new Date(Date.now() - 600_000);
+  utimesSync(join(admin, 'locked'), old, old);
   unlinkSync(join(admin, 'index'));
   unlinkSync(join(made.data.path, 'a.txt'));
 

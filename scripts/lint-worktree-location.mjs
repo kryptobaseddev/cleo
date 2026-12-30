@@ -15,8 +15,9 @@
  *   directory at that path violates the in-project sentinel pattern from D009.
  *
  * RULE-3 (T16744): shipped texts and rules name the place the code uses.
- *   The folder name is read from packages/paths/src/worktree-paths.ts. A line
- *   that names the old root must call it legacy, and the texts every agent
+ *   The folder name is read from packages/paths/src/worktree-paths.ts. Every
+ *   path with a worktrees folder is compared with it. A line that names the
+ *   old root must call it legacy, and the texts every agent
  *   reads for the place must name the current one.
  *
  * Report-only (T12725): this lint reads `git worktree list` and the
@@ -123,7 +124,9 @@ const TEXT_ROOTS = [
   'AGENTS-REFERENCE.md',
   '.claude/commands',
   'docs/guide',
-  'docs/spec/worktree-lifecycle.md',
+  'docs/spec',
+  'packages/agents',
+  'packages/cant/src',
   'packages/core/templates',
   'packages/skills/skills',
   'packages/contracts/src',
@@ -142,6 +145,30 @@ const PLACE_TEXTS = [
 /** The old root in any of its spellings; `.git/worktrees` and `locks/worktrees` are other things. */
 const OLD_ROOT =
   /(?:<cleoHome>|\$CLEO_HOME|\.local\/share\/cleo|XDG_DATA_HOME\/cleo|Application Support\/cleo)\/worktrees\b/;
+
+/** A path with a folder named like *worktrees; what stands before it decides whose it is. */
+const ANY_PLACE = /[^\s`"'()|,;[\]]*worktrees[^\s`"'()|,;[\]/]*(?:\/[^\s`"'()|,;[\]]*)?/gi;
+
+/**
+ * Paths that are no place for a CLEO worktree: a harness's own folder, git's
+ * admin entries, CLEO's locks and index, and paths relative to nothing.
+ */
+const OTHER_PLACE =
+  /(?:^|\/)\.claude\/worktrees|^(?:<projectRoot>\/|<repo>\/)?\.cleo\/worktrees|\/locks\/worktrees|\.git\/worktrees|^<(?:admin|common|gitCommonDir|main-gitdir)>/i;
+
+/** Worktree places on one line that are not the one the code computes. */
+function foreignPlaces(line, dir) {
+  return (line.match(ANY_PLACE) ?? []).filter(
+    (path) =>
+      /^[~$<]|^\/(?:Users|home)\//.test(path) &&
+      /\/[^/]*worktrees/i.test(path) &&
+      !OTHER_PLACE.test(path) &&
+      !new RegExp(`^~/${dir.replaceAll('.', '\\.')}(?:$|/$|/<project>(?:-<hash8>)?(?:/|$))`).test(
+        path,
+      ) &&
+      !path.startsWith(`<CLEO_HOME>/${dir}`),
+  );
+}
 
 /** Every text file below a path; test folders are no shipped text. */
 function textFiles(root, rel) {
@@ -172,9 +199,10 @@ function textViolations(root) {
     readFileSync(join(root, file), 'utf8')
       .split('\n')
       .forEach((line, i) => {
-        if (OLD_ROOT.test(line) && !/legacy/i.test(line)) {
+        if (/legacy/i.test(line)) return;
+        if (OLD_ROOT.test(line) || foreignPlaces(line, dir).length > 0) {
           found.push(
-            `RULE-3: ${file}:${i + 1} names the old worktree root as if it were current.\n` +
+            `RULE-3: ${file}:${i + 1} names another worktree place than the code.\n` +
               `  New worktrees go to ${place}/; call the old root legacy on the same line.`,
           );
         }

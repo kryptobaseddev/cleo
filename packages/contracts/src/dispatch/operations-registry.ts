@@ -11654,13 +11654,20 @@ export const OPERATIONS: OperationDef[] = [
         name: 'base',
         type: 'string',
         required: false,
-        description: 'Branch, tag or commit to start from (default: HEAD of the main checkout)',
+        description:
+          'Branch, tag or commit to start from (default: the default branch of the remote, fetched now)',
       },
       {
         name: 'purpose',
         type: 'string',
         required: false,
         description: 'What it is for; kept in the lifecycle log',
+      },
+      {
+        name: 'finish',
+        type: 'boolean',
+        required: false,
+        description: 'Complete a worktree whose making was cut off',
       },
     ] satisfies ParamDef[],
   },

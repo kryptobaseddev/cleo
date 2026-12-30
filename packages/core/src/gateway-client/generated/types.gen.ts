@@ -17521,13 +17521,17 @@ export type MutateWorktreeCreateData = {
          */
         taskId: string;
         /**
-         * Branch, tag or commit to start from (default: HEAD of the main checkout)
+         * Branch, tag or commit to start from (default: the default branch of the remote, fetched now)
          */
         base?: string;
         /**
          * What it is for; kept in the lifecycle log
          */
         purpose?: string;
+        /**
+         * Complete a worktree whose making was cut off
+         */
+        finish?: boolean;
     };
     path?: never;
     query?: never;

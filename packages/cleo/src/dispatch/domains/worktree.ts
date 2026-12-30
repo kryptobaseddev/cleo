@@ -54,7 +54,6 @@ import type {
 // which loads ~2k modules (the LLM SDKs among them) into every worktree verb.
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
-import { createTaskWorktree } from '@cleocode/core/worktree/create';
 import { forceUnlockWorktree } from '@cleocode/core/worktree/force-unlock';
 import { worktreeProcessUse } from '@cleocode/core/worktree/in-use-probe';
 import { listWorktrees } from '@cleocode/core/worktree/list';
@@ -171,7 +170,7 @@ export class WorktreeHandler implements DomainHandler {
    *
    * Supported operations:
    *  - `create` — make a task's worktree, or name the existing one. Params:
-   *              `{ taskId, base?, purpose? }`. (T16743)
+   *              `{ taskId, base?, purpose?, finish? }`. (T16743)
    *  - `adopt` — register an externally-created worktree in the SSoT. Params:
    *              `{ worktreePath, source?, taskId?, actor?, recover? }`. Returns an
    *              {@link AdoptWorktreeResult} envelope. (T9804)
@@ -214,11 +213,14 @@ export class WorktreeHandler implements DomainHandler {
           };
           const baseRef = text('base');
           const purpose = text('purpose');
+          // Loaded here: the other worktree verbs need none of it.
+          const { createTaskWorktree } = await import('@cleocode/core/worktree/create');
           const result = await createTaskWorktree({
             projectRoot: getProjectRoot(),
             taskId,
             ...(baseRef !== undefined ? { baseRef } : {}),
             ...(purpose !== undefined ? { purpose } : {}),
+            ...(params?.['finish'] === true ? { finish: true } : {}),
           });
           return wrapResult(result, 'mutate', 'worktree', operation, startTime);
         }

@@ -121,8 +121,10 @@ export function assertCanonicalWorktreeLocation(targetPath: string): void {
   );
 }
 
+import { halfMadeError } from './worktree-half-made.js';
 import { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
 import { applyIncludePatterns, loadWorktreeIncludePatterns } from './worktree-include.js';
+import { locateTaskWorktree } from './worktree-locate.js';
 import {
   configureWorktreePnpmStore,
   installWorktreeDependencies,
@@ -671,6 +673,8 @@ async function provisionUnderLock(
         { code: BRANCH_LOCK_ERROR_CODES.E_WORKTREE_INVALID, worktreePath },
       );
     }
+    // T16743: one that a kill left incomplete is never handed on as good.
+    if (locateTaskWorktree(gitRoot, taskId)?.halfMade) throw halfMadeError(worktreePath, taskId);
     assertExistingBase(projectRoot, taskId, ctx, gitSync(['rev-parse', 'HEAD'], worktreePath));
     process.stderr.write(
       `[worktree] re-attaching existing worktree at ${worktreePath} (lock ${lock.status}` +

@@ -118,7 +118,8 @@ session exported, or the delivering session must `cleo claim` the task.
 
 Make a worktree with `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` (T16743), never
 with `git worktree add`: it lies at the one known place and its task, maker and purpose are recorded.
-A second call names the existing one.
+It starts from the default branch of the remote, fetched now; without an answer it says which local commit it took
+and how old that is. A second call names the existing one; `--finish` completes one that a kill left half-made.
 
 A branch is bound to its task when it is created (T14995): `createWorktree`,
 `cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b` of a

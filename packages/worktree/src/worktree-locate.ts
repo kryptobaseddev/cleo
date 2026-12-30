@@ -50,6 +50,11 @@ export interface LocatedWorktree {
   readonly locked: boolean;
   /** The worktree's own HEAD commit (porcelain `HEAD <sha>`), when git reports one (T14236). */
   readonly head?: string;
+  /**
+   * Present (true) while git still holds the lock it takes for `git worktree
+   * add`: the worktree is being made, or its making was cut off (T16743).
+   */
+  readonly halfMade?: true;
   /** Present (true) only for a bare repository entry: no working tree, no branch (T10866). */
   readonly bare?: true;
 }
@@ -72,6 +77,7 @@ export function parseWorktreePorcelain(raw: string): LocatedWorktree[] {
   let branch: string | null = null;
   let locked = false;
   let bare = false;
+  let halfMade = false;
   let head: string | null = null;
 
   /** Flush the record under construction, if any. */
@@ -82,12 +88,14 @@ export function parseWorktreePorcelain(raw: string): LocatedWorktree[] {
         branch,
         locked,
         ...(head ? { head } : {}),
+        ...(halfMade ? { halfMade: true as const } : {}),
         ...(bare ? { bare: true as const } : {}),
       });
     path = null;
     branch = null;
     locked = false;
     bare = false;
+    halfMade = false;
     head = null;
   };
 
@@ -106,6 +114,7 @@ export function parseWorktreePorcelain(raw: string): LocatedWorktree[] {
       branch = trimmed.slice('branch '.length).replace(/^refs\/heads\//, '');
     } else if (trimmed === 'locked' || trimmed.startsWith('locked ')) {
       locked = true;
+      halfMade = trimmed === 'locked initializing';
     } else if (trimmed === 'bare') {
       bare = true;
     }
