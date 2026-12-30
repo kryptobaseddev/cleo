@@ -1626,6 +1626,16 @@ describe('crash-safe sessions (T14996)', () => {
       expect(bound?.map((k) => k.key)).toEqual([tree('/w/T4').key, own.key]);
       const lead = (await sessionStore.listSessionBindingKeys([RESUMED], env.tempDir)).get(RESUMED);
       expect(lead?.map((k) => k.key)).toContain(provider.key);
+      // In the lead's own worktree the new session follows it, and takes the conversation too.
+      const next = 'ses_20261216120500_next01';
+      await env.accessor.upsertSingleSession(session(next, now));
+      const taken = await sessionStore.claimTerminalForSession(
+        next,
+        env.tempDir,
+        [tree('/w/T3'), provider],
+        DEAD,
+      );
+      expect(taken?.map((k) => k.key)).toEqual([tree('/w/T3').key, provider.key]);
     });
 
     it('T15875: heartbeat expiry never displaces a live harness', async () => {
