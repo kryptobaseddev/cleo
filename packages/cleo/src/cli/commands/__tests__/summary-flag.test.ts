@@ -275,6 +275,52 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     expect(renderSummary(list, 'goal.list').text).toBe('work [waiting] Plan');
   });
 
+  it('T16684 keeps board totals separate from ranked tasks and points to saved plans', () => {
+    const metrics = {
+      totalTasks: 4844,
+      activeEpics: 2,
+      totalEpics: 181,
+      actionable: 3101,
+      blocked: 602,
+      openBugs: 5,
+    };
+    const ready = Array.from({ length: 349 }, (_, i) => ({
+      id: `T${i + 1}`,
+      title: 'Check\nplans',
+      priority: 'high',
+      reasons: ['x'.repeat(160)],
+    }));
+    const data = { metrics, ready };
+    setSummaryMode(true);
+    cliOutput(data, { command: 'plan', operation: 'tasks.plan' });
+    expect(captured()).toBe(
+      '4844 tasks | 2/181 active epics | 3101 actionable | 602 blocked | 5 open bugs | 349 ranked | Top T1 [high] Check plans | Saved plans via cleo briefing --field /data/resume/plans | Board via cleo plan\n',
+    );
+    expect(Buffer.byteLength(captured()) * 100).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(data)),
+    );
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(data, { command: 'plan', operation: 'tasks.plan' });
+    expect(JSON.parse(captured()).data).toEqual(data);
+  });
+
+  it('T16684 shows zeros for an empty board without making up a candidate', () => {
+    const metrics = {
+      totalTasks: 0,
+      activeEpics: 0,
+      totalEpics: 0,
+      actionable: 0,
+      blocked: 0,
+      openBugs: 0,
+    };
+    const { text } = renderSummary({ metrics, ready: [] }, 'tasks.plan');
+    expect(text).toContain(
+      '0 tasks | 0/0 active epics | 0 actionable | 0 blocked | 0 open bugs | 0 ranked',
+    );
+    expect(text).not.toContain('Top');
+  });
+
   it('--summary alone renders 1-line-per-record (envelope mode default)', () => {
     setSummaryMode(true);
     cliOutput(
