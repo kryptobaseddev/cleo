@@ -83,8 +83,9 @@ import {
 import { pushStream } from '../push.js';
 import { reconcileCopy } from '../reconcile-copy.js';
 import { planRepair, repairSuspectTables } from '../repair.js';
-import { activeReplica, ensureProjectReplica, rebindReplica } from '../replica.js';
+import { activeReplica, ensureProjectReplica, rebindReplica, reconcileDue } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
+import { readRowMetaFull } from '../row-meta.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
 import { markSuspect } from '../structural.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
@@ -767,23 +768,73 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     });
   });
 
-  it.each(WAYS)('$way: a newer edit not sealed yet stays over an older unsent one', async ({
-    change,
-  }) => {
+  /** A seal that cannot run, as for a change written just before the reconcile. */
+  const NO_SEAL = { CLEO_SYNC_SEAL: '0' };
+  const metaOf = (r: Replica, id: string) => {
+    const { hlc, fhlc } = readRowMetaFull(r.db, 'tasks_tasks', `uid-${id}`) ?? {};
+    return { hlc, fhlc };
+  };
+
+  describe.each(WAYS)('$way, with an edit not sealed yet', ({ change }) => {
+    it('it stays over an older unsent edit, whose other fields lose to newer ones', async () => {
+      const { a, b, stream } = await sharedRows();
+      write(
+        a.db,
+        `UPDATE tasks_tasks SET title = 'first on A', priority = 'low' WHERE id = 'T1';
+         UPDATE tasks_tasks SET title = 'first on A' WHERE id = 'T4'`,
+        by('tasks.update'),
+      );
+      settle(a);
+      write(b.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'", by('tasks.update'));
+      retitle(b, 'T4', 'newer on B');
+      await push(b, stream);
+      retitle(a, 'T1', 'then on A');
+      await change(a, stream, NO_SEAL);
+      expect(titleOf(a, 'T1')).toBe('then on A');
+      await settleAll(a, b, stream);
+      for (const r of [a, b]) {
+        expect(
+          r.db
+            .prepare(
+              "SELECT id, title, priority FROM tasks_tasks WHERE id IN ('T1', 'T4') ORDER BY id",
+            )
+            .all(),
+        ).toEqual([
+          { id: 'T1', title: 'then on A', priority: 'high' },
+          { id: 'T4', title: 'newer on B', priority: 'medium' },
+        ]);
+        const shown = listConflicts(r.db, { stream: STREAM }).flatMap((c) =>
+          c.columns.map((col) => `${c.uid} ${col}`),
+        );
+        expect(shown).toEqual(expect.arrayContaining(['uid-T1 priority', 'uid-T4 title']));
+      }
+      for (const id of ['T1', 'T4']) expect(metaOf(a, id)).toEqual(metaOf(b, id));
+    });
+
+    it('both devices end with the same value when the other one edited that field later', async () => {
+      const { a, b, stream } = await sharedRows();
+      retitle(a, 'T1', 'waiting on A');
+      retitle(b, 'T1', 'from B');
+      await push(b, stream);
+      await change(a, stream, NO_SEAL);
+      await settleAll(a, b, stream);
+      expect(titleOf(a, 'T1')).toBe(titleOf(b, 'T1'));
+      expect(metaOf(a, 'T1')).toEqual(metaOf(b, 'T1'));
+    });
+  });
+
+  it('a delete not sealed yet refuses the reconcile, and a later one finishes it', async () => {
     const { a, b, stream } = await sharedRows();
-    write(b.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'");
-    await push(b, stream);
+    const { change } = WAYS[1] as (typeof WAYS)[number];
     retitle(a, 'T1', 'first on A');
     settle(a);
-    retitle(a, 'T1', 'then on A');
-    await change(a, stream, { CLEO_SYNC_SEAL: '0' }); // as when it is written just before the reconcile
-    expect(titleOf(a, 'T1')).toBe('then on A');
+    write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T1'");
+    await expect(change(a, stream, NO_SEAL)).rejects.toThrow('uid-T1 is not sealed yet');
+    expect(titleOf(a, 'T1')).toBeUndefined();
+    expect(reconcileDue(a.db)).not.toBeNull();
+    await change(a, stream);
     await settleAll(a, b, stream);
-    for (const r of [a, b]) {
-      expect(r.db.prepare("SELECT title, priority FROM tasks_tasks WHERE id = 'T1'").get()).toEqual(
-        { title: 'then on A', priority: 'high' },
-      );
-    }
+    for (const r of [a, b]) expect(titleOf(r, 'T1')).toBeUndefined();
   });
 
   it('a full undo budget changes nothing but the warning while the push is held (D5)', async () => {
