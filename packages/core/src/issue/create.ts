@@ -12,9 +12,9 @@ import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
+import { redactJsonText } from '@cleocode/utils';
 import { BUILD_CONFIG } from '../config/build-config.js';
 import { CleoError } from '../errors.js';
-import { redactContent } from '../memory/redaction.js';
 import { redactSecrets } from '../worktree/publish.js';
 import { collectDiagnostics, formatDiagnosticsTable } from './diagnostics.js';
 import { getTemplateForSubcommand } from './template-parser.js';
@@ -153,9 +153,12 @@ function hideHomePaths(text: string): string {
     .replace(/(?<!\w)-Users-[^-\\/\s"'`|)]+/g, '~');
 }
 
-/** What may stand in a public issue: no home folder, no token, no password in a URL (T16064). */
+/**
+ * What may stand in a public issue: no home folder, no token, no login in a URL (T16064). File
+ * names such as `.env` stay, because `process.env` can be what the report is about.
+ */
 function publicText(text: string): string {
-  return redactSecrets(redactContent(hideHomePaths(text)).content);
+  return redactSecrets(redactJsonText(hideHomePaths(text)));
 }
 
 export interface AddIssueParams {

@@ -86,7 +86,7 @@ describe('addIssue — public text (T16064)', () => {
     // Put together here, so no scanner takes the file for a leak.
     const github = `ghp_${'a1'.repeat(18)}`;
     const openai = `sk-proj-${'b2'.repeat(15)}`;
-    const secrets = [github, openai, 'hunter2pass', 'topsecretvalue'];
+    const secrets = [github, openai, 'jane', 'hunter2pass', 'topsecretvalue'];
     const gh = vi.mocked(execFileSync);
     gh.mockClear();
     let shown = '';
@@ -94,7 +94,7 @@ describe('addIssue — public text (T16064)', () => {
       ...base,
       dryRun: false,
       title: `push fails with ${github}`,
-      body: `key ${openai}, https://jane:hunter2pass@example.com/x.git, API_TOKEN=topsecretvalue`,
+      body: `key ${openai}, https://jane:hunter2pass@example.com/x.git, API_TOKEN=topsecretvalue\nprocess.env is empty, row.key is null`,
       beforeSend: ({ title, body }) => {
         shown = `${title}\n${body}`;
       },
@@ -103,6 +103,7 @@ describe('addIssue — public text (T16064)', () => {
     for (const text of [shown, sent]) {
       expect(text).toContain('[Bug]: push fails with [REDACTED]');
       expect(text).toContain('@example.com/x.git, API_TOKEN=[REDACTED]');
+      expect(text).toContain('process.env is empty, row.key is null');
       for (const secret of secrets) expect(text).not.toContain(secret);
     }
   });
