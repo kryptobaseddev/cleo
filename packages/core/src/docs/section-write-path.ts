@@ -276,7 +276,27 @@ async function readHeadSectionTexts(
   head: ConduitDocHeadRow,
 ): Promise<string[] | null> {
   const version = await getConduitAttachmentVersion(projectRoot, head.headVersionUid);
-  if (!version) return null;
+  return version ? versionSectionTexts(projectRoot, version) : null;
+}
+
+/** Whether section `id` had `text` in a version of the doc whose bytes are readable here (T16725). */
+async function sectionLandedBefore(
+  projectRoot: string,
+  docUid: string,
+  id: string,
+  text: string,
+): Promise<boolean> {
+  return (await listConduitAttachmentVersions(projectRoot, docUid)).some((version) => {
+    const sections = versionSectionTexts(projectRoot, version);
+    return sections !== null && sections[sectionIds(sections).indexOf(id)] === text;
+  });
+}
+
+/** A version's sections in document order; `null` when its bytes are not readable here, or not text. */
+function versionSectionTexts(
+  projectRoot: string,
+  version: ConduitAttachmentVersionRow,
+): string[] | null {
   // T14329: by content hash (blob store, then the legacy tree), whatever the key layout.
   const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), version.contentHash);
   const text = bytes === null ? null : utf8TextOf(bytes);
@@ -667,11 +687,16 @@ async function projectDocUpdate(
         // T16725: a state counts only for the version it was made for. Sync and
         // restore move the head without touching the states, so an older one
         // would put its text back over the synced section. Releases before this
-        // also marked states they had not read as current, so the text decides too.
+        // also marked states they had not read as current: a text that already
+        // stood in a version is such an old one, any other is an unlanded edit.
+        const held = row !== null ? sectionStateText(row.snapshot) : null;
         const stored =
           row !== null &&
+          held !== null &&
           row.baseVersionUid === previousHeadUid &&
-          (step.headText === null || sectionStateText(row.snapshot) === step.headText)
+          (step.headText === null ||
+            held === step.headText ||
+            !(await sectionLandedBefore(projectRoot, docUid, id, held)))
             ? row
             : null;
         // A section with no such state under its id (also a doc whose states
