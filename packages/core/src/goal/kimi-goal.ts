@@ -241,7 +241,7 @@ export function kimiGoalsAfter(
 ): HarnessGoal[] {
   const goals = new Map(before.map((goal) => [goal.id, goal]));
   const over = ['complete', 'superseded', 'aborted'];
-  let current = [...before]
+  let current: string | undefined = [...before]
     .filter(({ run }) => !over.includes(run.status))
     .sort((a, b) => b.run.startedAt - a.run.startedAt)[0]?.id;
   let cleared: { readonly id: string; readonly at: number } | undefined;
