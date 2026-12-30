@@ -2670,6 +2670,10 @@ export type QueryMemoryFindData = {
          * Return each hit as id, type, title, date and its fetch command only
          */
         compact?: boolean;
+        /**
+         * Return the requested page without the default MCP and HTTP byte cap
+         */
+        full?: boolean;
     };
     path?: never;
     query?: never;

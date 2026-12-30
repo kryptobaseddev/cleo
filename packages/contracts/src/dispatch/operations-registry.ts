@@ -1678,6 +1678,12 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Return each hit as id, type, title, date and its fetch command only',
       },
+      {
+        name: 'full',
+        type: 'boolean',
+        required: false,
+        description: 'Return the requested page without the default MCP and HTTP byte cap',
+      },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
