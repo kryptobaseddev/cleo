@@ -1148,6 +1148,9 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     it('a row a constraint refuses is tried again at every sync, and named until it is in', async () => {
       const { a, b, stream } = await sharedRows();
       write(a.db, "INSERT INTO tasks_task_labels (task_id, label) VALUES ('T1', 'one')");
+      await push(a, stream);
+      await pull(a, stream);
+      retitle(a, 'T5', 'unsent on A');
       settle(a);
       a.db.exec('CREATE UNIQUE INDEX only_here ON tasks_task_labels (label)');
       write(b.db, "INSERT INTO tasks_task_labels (task_id, label) VALUES ('T4', 'one')");
