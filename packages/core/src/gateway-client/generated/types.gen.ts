@@ -17514,6 +17514,47 @@ export type QueryWorktreeListResponses = {
 
 export type QueryWorktreeListResponse = QueryWorktreeListResponses[keyof QueryWorktreeListResponses];
 
+export type MutateWorktreeCreateData = {
+    body: {
+        /**
+         * Task it is for
+         */
+        taskId: string;
+        /**
+         * Branch, tag or commit to start from (default: HEAD of the main checkout)
+         */
+        base?: string;
+        /**
+         * What it is for; kept in the lifecycle log
+         */
+        purpose?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/create';
+};
+
+export type MutateWorktreeCreateResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreeCreateResponse = MutateWorktreeCreateResponses[keyof MutateWorktreeCreateResponses];
+
 export type MutateWorktreePruneData = {
     body?: {
         /**
