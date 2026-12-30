@@ -29,7 +29,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
@@ -49,6 +49,7 @@ import {
   conduitDocHeads,
 } from '../../store/schema/cleo-project/conduit.js';
 import { getDb, getNativeDb } from '../../store/sqlite.js';
+import { setCaptureEnabled } from '../../store/sync/capture.js';
 import { docsAttachments } from '../../store/tasks-schema.js';
 import { DOCS_AUDIT_FILE, writeAuditEntry } from '../docs-audit.js';
 import { updateDocBySlug } from '../docs-update.js';
@@ -1078,6 +1079,43 @@ describe('docs migrate moves pre-T14332 docs onto the shared identity (T14336)',
 
     const again = await runLegacyDocMigration({ projectRoot: env.tempDir, db, cwd: env.tempDir });
     expect(again).toMatchObject({ skippedStep: true, counts: { toRekey: 0 }, rekeyed: [] });
+  });
+
+  it('counts the rows of an active change journal as explained by the declared writes (T16739)', async () => {
+    await seedOldRecipeDoc('old-recipe-doc', Buffer.from('# old\nbody'));
+    const bytes = Buffer.from('# waiting\nbody');
+    await seedLegacyDoc({
+      slug: 'waiting-doc',
+      payload: { kind: 'blob', mime: MIME },
+      sha256: seedBlob(bytes),
+    });
+    await seedLegacyDoc({
+      slug: 'gone-doc',
+      payload: { kind: 'local-file', path: '/nonexistent-gone/doc.md', mime: MIME },
+      sha256: 'f'.repeat(64),
+    });
+    setCaptureEnabled(db, 'project', true, {
+      schemaRoot: resolve(import.meta.dirname, '../../../migrations/sync-journal'),
+    });
+    db.exec("INSERT INTO _sync_meta (key, value, updated_at) VALUES ('undo_enabled', '1', '')");
+    // Two journal rows from before the step, and a hole where a sealed one was.
+    db.exec("UPDATE docs_attachments SET summary = 'before' WHERE slug IS NOT NULL");
+    db.exec('DELETE FROM _sync_capture WHERE seq = 1');
+    const old = db.prepare('SELECT * FROM _sync_capture ORDER BY seq').all();
+    expect(old).toHaveLength(2);
+
+    const run = await runLegacyDocMigration({ projectRoot: env.tempDir, db, cwd: env.tempDir });
+    expect(run.report.steps[0]?.failures).toEqual([]);
+    expect(run.report.status).toBe('completed');
+    expect(run.counts).toMatchObject({ toRekey: 1, toCapture: 1, toMarkDangling: 1 });
+    const rows = db.prepare('SELECT * FROM _sync_capture ORDER BY seq').all();
+    expect(rows.slice(0, 2)).toEqual(old);
+    expect(rows.length).toBeGreaterThan(2);
+    for (const table of ['_sync_capture', '_sync_undo', '_sync_frame']) {
+      const checked = run.report.steps[0]?.tables.find((t) => t.table === table);
+      expect(checked, table).toMatchObject({ countOk: true, hashOk: true });
+      expect(checked?.expectedDelta, table).toBeGreaterThan(0);
+    }
   });
 
   it('a doc whose shared uid is already held is reported with its reason, and runs write no snapshot', async () => {

@@ -18,6 +18,8 @@ import type {
   KnowledgeHealthSummary,
 } from '../knowledge-health.js';
 import type { MviDigest } from '../mvi.js';
+import type { PlanChange } from '../plan.js';
+import type { OpenPlans } from '../resume.js';
 import type { AttentionScopeKind } from './attention.js';
 import type { MemoryCompactHit } from './memory.js';
 import type { TaskRunbook } from './tasks.js';
@@ -213,6 +215,13 @@ export interface FocusShowResult {
    * Omitted when the task carries none.
    */
   runbook?: TaskRunbook;
+  /**
+   * The task's current plans, each with its title, state and the command that opens it (T16615).
+   * Omitted when it has none.
+   */
+  plans?: OpenPlans;
+  /** Set when the task's plan was edited after its running goal started (T16617). */
+  planChange?: PlanChange;
   /**
    * Saga member Epics with rollup statuses.
    * Populated only when `id` resolves to a Saga (`type='saga'`).

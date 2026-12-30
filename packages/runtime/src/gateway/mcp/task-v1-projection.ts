@@ -121,6 +121,15 @@ export function taskV1CodecFrom(module: AgentMbxTaskModule): TaskV1Codec {
   };
 }
 
+/** A claim whose holder is a bare name: no signed notice can name it, so none is made. */
+export class UnaddressedHolderError extends Error {
+  override readonly name = 'UnaddressedHolderError';
+
+  constructor() {
+    super('task/v1 claim holder has no verified name@host AgentMBX address');
+  }
+}
+
 /**
  * Project one canonical CLEO dispatch result back to its signed task/v1 fact.
  *
@@ -186,7 +195,7 @@ export function projectTaskV1Result(
       (typeof claim.agentId === 'string' ? claim.agentId : null) ??
       (typeof data?.agentId === 'string' ? data.agentId : null);
     if (agent === null || !TASK_ADDRESS_RE.test(agent)) {
-      throw new Error('task/v1 claim holder has no verified name@host AgentMBX address');
+      throw new UnaddressedHolderError();
     }
     return {
       ...base,

@@ -43,6 +43,33 @@ const line = (c: Criterion) =>
   `- ${c.id}${c.essential ? '' : ' (optional)'}: ${c.statement}\n    proof: ${describeCheck(c.check)}${c.proves?.length ? `\n    proves CLEO: ${c.proves.join(', ')}` : ''}`;
 
 /**
+ * What the owner lets a run decide, one sentence per rule, as the model reads it.
+ *
+ * @param contract - The parsed contract.
+ * @returns No line when the contract sets none of them.
+ */
+export function autonomyLines({ autonomy }: Contract): string[] {
+  const { level, delegate, decide } = autonomy;
+  return [
+    ...(level
+      ? [
+          `Autonomy level (owner-set): ${level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`,
+        ]
+      : []),
+    ...(delegate?.length
+      ? [
+          `Delegated owner acts (owner-set): ${delegate.join(', ')}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`,
+        ]
+      : []),
+    ...(decide?.length
+      ? [
+          `Decided inside the system (owner-set): ${decide.join(', ')}. These routine decisions go to the internal decider, not the owner. A change to the outcome, scope, non-goals, protected paths, invariants, the budget ceiling or the autonomy level, an outward or destructive act, a supply blocker and a kind:human criterion still stop for the owner.`,
+        ]
+      : []),
+  ];
+}
+
+/**
  * Render the byte-stable `<goal_contract>` system block for a run.
  *
  * @param contract - The parsed contract.
@@ -136,14 +163,7 @@ export function renderSystemBlock(
   if (contract.stop.when) out.push(`Done when: ${contract.stop.when}`);
   if (contract.stop.escalate_when.length)
     out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join('; ')}`);
-  if (contract.autonomy.level)
-    out.push(
-      `Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`,
-    );
-  if (contract.autonomy.delegate?.length)
-    out.push(
-      `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(', ')}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`,
-    );
+  out.push(...autonomyLines(contract));
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`);
   out.push('</goal_contract>');
   out.push('');

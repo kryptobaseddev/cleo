@@ -130,8 +130,10 @@ export async function buildDocsFetchResult(opts: {
    * field. Omitted when the doc has no live links.
    */
   linkedDecisions?: string[];
+  /** How a ref that is no slug, id or hash was resolved (T16616). */
+  note?: string;
 }): Promise<DocsFetchResult> {
-  const { doc, content, projectRoot, attachmentBackend, linkedDecisions } = opts;
+  const { doc, content, projectRoot, attachmentBackend, linkedDecisions, note } = opts;
   const cleoDir = resolveCleoDir(projectRoot);
   const text = isTextMime(doc.mimeType);
   let contentBytes: Buffer;
@@ -169,6 +171,9 @@ export async function buildDocsFetchResult(opts: {
     }
   }
 
+  const { markdownTitle } = await import('./duplicate-check.js');
+  const title = (text ? markdownTitle(content) : null) ?? doc.title;
+
   return {
     metadata: {
       id: doc.id,
@@ -182,7 +187,7 @@ export async function buildDocsFetchResult(opts: {
       ...(doc.slug ? { slug: doc.slug } : {}),
       ...(doc.kind ? { type: doc.kind as DocsType } : {}),
       ...(doc.displayNumber !== null ? { displayNumber: doc.displayNumber } : {}),
-      ...(doc.title ? { title: doc.title } : {}),
+      ...(title ? { title } : {}),
       ...(doc.blobName ? { blobName: doc.blobName } : {}),
       ...(headVersionUid !== undefined ? { headVersionUid } : {}),
     },
@@ -197,6 +202,7 @@ export async function buildDocsFetchResult(opts: {
     ...(headConflict !== undefined ? { headConflict } : {}),
     ...(linkedDecisions !== undefined && linkedDecisions.length > 0 ? { linkedDecisions } : {}),
     ...(lineage ? { lineage } : {}),
+    ...(note !== undefined ? { note } : {}),
   };
 }
 

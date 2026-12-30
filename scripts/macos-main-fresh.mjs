@@ -5,9 +5,11 @@
  * Pull requests run only their Mac-specific tests on macOS; macos-main.yml runs
  * the full suite on main once a night. A release needs such a run that is green,
  * not older than 24 hours, on the release commit or an older one, and followed by
- * no Mac-relevant change up to the
- * release commit. release.yml calls this script twice (release-prepare.yml makes
- * the first call too, so that the run starts early):
+ * no Mac-relevant change to the product ({@link PRODUCT}) up to the
+ * release commit. It may be the run of a joint branch that is merged by now:
+ * ci.yml starts one there once its Linux tests are green (`--ref`, T16537).
+ * release.yml calls this script twice (release-prepare.yml makes the first call
+ * too, so that the run starts early):
  *
  * - without an argument, first: it finds that run, or one that still waits or
  *   runs, on main or on the release tag, or starts one on that tag, and writes `run=<id>` for the caller to wait for
@@ -23,8 +25,11 @@
  * - `--resume` (release.yml): the same for a release that waits for no full run.
  * - `--after-release` (macos-main.yml, first job): a new run waits for those builds.
  *
- * Usage: node scripts/macos-main-fresh.mjs [--wait <id> | --give-way | --resume | --after-release]
- * (`gh` with actions: write; --after-release only reads)
+ * `--machines` (macos-main.yml, end of the build) writes `machines=5` for the shards, or 3 while
+ * another job waits for a Mac.
+ *
+ * Usage: node scripts/macos-main-fresh.mjs [--ref <branch> | --wait <id> | --give-way | --resume | --after-release | --machines]
+ * (`gh` with actions: write; --after-release and --machines only read)
  *
  * @task T16445
  * @task T16450
@@ -39,11 +44,17 @@ import { isMain } from './lib/is-main.mjs';
 /** A finished run older than this no longer speaks for main. */
 export const MAX_AGE_HOURS = 24;
 
+/**
+ * Where a Mac-relevant change voids an older green run: the code users get, and its tests.
+ * Repository tooling, this check included, does not (T16537).
+ */
+const PRODUCT = ['packages', 'crates'];
+
 /** Between two looks at a run: one API request each. */
 const POLL_MS = 180_000;
 
 /**
- * @typedef {{ databaseId: number, status: string, conclusion: string | null, startedAt: string, updatedAt?: string, headSha: string }} MacRun
+ * @typedef {{ databaseId: number, status: string, conclusion: string | null, startedAt: string, updatedAt?: string, headBranch?: string, headSha: string }} MacRun
  */
 
 /**
@@ -72,29 +83,37 @@ export function macosEvidence(runs, now, head, covers, since = Number.POSITIVE_I
   if (run && run.status !== 'completed') return { state: 'wait', run };
   if (run?.conclusion === 'success') return { state: 'green', run };
   if (run?.headSha === head) return { state: 'red', run };
-  const gaveWay = runs.find((r) => stoppedSince(r, since) && covers(r.headSha));
-  return gaveWay ? { state: 'wait', run: gaveWay } : { state: 'start' };
+  const stopped = gaveWay(runs, since).find((r) => covers(r.headSha));
+  return stopped ? { state: 'wait', run: stopped } : { state: 'start' };
 }
 
-/** Whether a run was cancelled at or after that time. */
-const stoppedSince = (/** @type {MacRun} */ run, /** @type {number} */ since) =>
-  run.conclusion === 'cancelled' && Date.parse(run.updatedAt ?? '') >= since;
+/**
+ * The runs cancelled at or after that time to give way to a release. One whose branch has a newer
+ * run was replaced by it; running it again would cancel the newer one (T16537).
+ */
+const gaveWay = (/** @type {readonly MacRun[]} */ runs, /** @type {number} */ since) =>
+  runs.filter(
+    (run) =>
+      run.conclusion === 'cancelled' &&
+      Date.parse(run.updatedAt ?? '') >= since &&
+      !runs.some((r) => r.headBranch === run.headBranch && r.databaseId > run.databaseId),
+  );
 
 const gh = (/** @type {string[]} */ ...args) =>
   execFileSync('gh', args, { encoding: 'utf8', timeout: 60_000 }).trim();
 
-/** Runs on main and on `ref`, newest first. @returns {MacRun[]} */
-const macRuns = (/** @type {typeof gh} */ run, /** @type {string} */ ref) =>
-  [...new Set(['main', ref])]
-    .flatMap((branch) =>
-      JSON.parse(
-        run(
-          ...['run', 'list', '--workflow', 'macos-main.yml', '--branch', branch, '--limit', '20'],
-          ...['--json', 'databaseId,status,conclusion,startedAt,updatedAt,headSha'],
-        ),
-      ),
-    )
-    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+/** The runs of macos-main.yml, newest first, on any branch or on one. @returns {MacRun[]} */
+const macRuns = (/** @type {typeof gh} */ run, /** @type {string[]} */ ...branch) =>
+  JSON.parse(
+    run(
+      ...['run', 'list', '--workflow', 'macos-main.yml', '--limit', '40'],
+      ...branch.flatMap((name) => ['--branch', name]),
+      ...['--json', 'databaseId,status,conclusion,startedAt,updatedAt,headBranch,headSha'],
+    ),
+  ).sort(
+    (/** @type {MacRun} */ a, /** @type {MacRun} */ b) =>
+      Date.parse(b.startedAt) - Date.parse(a.startedAt),
+  );
 
 /**
  * Whether a commit is the release commit or an ancestor of it. A run on a newer
@@ -128,7 +147,7 @@ const covers = (/** @type {string} */ head) => (/** @type {string} */ sha) => {
   } catch {
     return false;
   }
-  const { darwin, reason } = darwinChange(sha, head);
+  const { darwin, reason } = darwinChange(sha, head, PRODUCT);
   if (darwin) console.log(`The run on ${sha.slice(0, 12)} does not count: ${reason}`);
   return !darwin;
 };
@@ -153,13 +172,14 @@ export async function find(
   pause = () => sleep(5_000),
   since = undefined,
 ) {
-  const runs = macRuns(run, ref);
+  const runs = macRuns(run);
   const evidence = macosEvidence(runs, Date.now(), head, speaksFor, since);
   const { state } = evidence;
   let found = evidence.run;
   if (state === 'start') {
+    // The same question as after the start: `runs` may lack older runs of this branch.
+    const known = new Set(macRuns(run, ref).map((r) => r.databaseId));
     run('workflow', 'run', 'macos-main.yml', '--ref', ref);
-    const known = new Set(runs.map((r) => r.databaseId));
     for (let i = 0; found === undefined && i < 12; i++) {
       await pause();
       found = macRuns(run, ref).find((r) => !known.has(r.databaseId));
@@ -182,18 +202,12 @@ export async function find(
       `run=${state === 'green' ? '' : found?.databaseId}\n`,
     );
   // After a green one release.yml waits for nothing and continues it (--resume).
-  if (since !== undefined && state !== 'green') {
-    try {
-      for (const r of allMacRuns(run))
-        if (stoppedSince(r, since) && r.databaseId !== found?.databaseId)
-          console.log(
-            `::warning::${runUrl(r.databaseId)} was stopped for this release and stays stopped, because it does not count for it. To continue it: gh run rerun ${r.databaseId} --failed`,
-          );
-    } catch (err) {
-      // Only a hint: it must not fail a release.
-      console.log(`Could not look for stopped runs: ${String(err).slice(0, 200)}`);
-    }
-  }
+  if (since !== undefined && state !== 'green')
+    for (const r of gaveWay(runs, since))
+      if (r.databaseId !== found?.databaseId)
+        console.log(
+          `::warning::${runUrl(r.databaseId)} was stopped for this release and stays stopped, because it does not count for it. To continue it: gh run rerun ${r.databaseId} --failed`,
+        );
   return 0;
 }
 
@@ -313,17 +327,29 @@ const jobsOf = (/** @type {typeof gh} */ run, /** @type {string | number} */ id)
 const builds = (/** @type {readonly { name: string }[]} */ jobs) =>
   jobs.length > 0 && !jobs.some((job) => job.name === SUITE_JOB);
 
-/** The newest runs of macos-main.yml, on any branch. @returns {MacRun[]} */
-const allMacRuns = (/** @type {typeof gh} */ run) =>
-  JSON.parse(
-    run(
-      ...['run', 'list', '--workflow', 'macos-main.yml', '--limit', '10'],
-      ...['--json', 'databaseId,status,conclusion,startedAt,updatedAt,headSha'],
-    ),
-  );
-
 const onMac = (/** @type {{ labels: string[] }} */ job) =>
   job.labels.some((label) => label.startsWith('macos'));
+
+/**
+ * How many shards of the full suite may run at once: every macOS runner of the account, or three
+ * while a job of this repository waits for one, or when GitHub cannot say.
+ *
+ * @param {typeof gh} [run] - Calls gh; tests replace it.
+ * @returns {3 | 5}
+ */
+export function machines(run = gh) {
+  try {
+    const waiting = JSON.parse(run('run', 'list', '--limit', '50', '--json', 'databaseId,status'))
+      .filter((/** @type {MacRun} */ r) => r.status !== 'completed')
+      .flatMap((/** @type {MacRun} */ r) => jobsOf(run, r.databaseId))
+      .filter((/** @type {{ status: string, labels: string[] }} */ j) => j.status === 'queued')
+      .some(onMac);
+    return waiting ? 3 : 5;
+  } catch (err) {
+    console.log(`Could not look for waiting Mac jobs: ${String(err).slice(0, 200)}`);
+    return 3;
+  }
+}
 
 /**
  * While this release builds, cancel the full run that holds Mac machines once a Mac job of the
@@ -345,7 +371,7 @@ export async function giveWay(release, run = gh, pause = () => sleep(60_000)) {
       const blocked = waiting.filter((job) => before.has(job.name)).map((job) => job.name);
       before = new Set(waiting.map((job) => job.name));
       if (blocked.length > 0)
-        for (const { databaseId, status } of allMacRuns(run)) {
+        for (const { databaseId, status } of macRuns(run)) {
           if (status === 'completed' || stopped.has(databaseId)) continue;
           if (!jobsOf(run, databaseId).some((j) => j.status === 'in_progress' && onMac(j)))
             continue;
@@ -363,18 +389,17 @@ export async function giveWay(release, run = gh, pause = () => sleep(60_000)) {
 }
 
 /**
- * Continue the full run that gave way, for a release that does not wait for one. Does not wait
- * for its result either.
+ * Continue every full run that gave way, for a release that does not wait for one. Does not wait
+ * for their results either.
  *
  * @param {number} since - Start of this release.
  * @param {typeof gh} [run] - Calls gh; tests replace it.
  * @returns {number} Exit code.
  */
 export function resume(since, run = gh) {
-  const stopped = allMacRuns(run).find((r) => stoppedSince(r, since));
-  if (stopped) {
-    run('run', 'rerun', String(stopped.databaseId), '--failed');
-    console.log(`::notice::Continuing ${runUrl(stopped.databaseId)}`);
+  for (const { databaseId } of gaveWay(macRuns(run), since)) {
+    run('run', 'rerun', String(databaseId), '--failed');
+    console.log(`::notice::Continuing ${runUrl(databaseId)}`);
   }
   return 0;
 }
@@ -428,6 +453,13 @@ if (isMain(import.meta.url)) {
   else if (flag === '--give-way') process.exitCode = await giveWay(release ?? id);
   else if (flag === '--after-release') process.exitCode = await afterRelease();
   else if (flag === '--resume') process.exitCode = resume(started() ?? Number.POSITIVE_INFINITY);
+  else if (flag === '--machines') {
+    const line = `machines=${machines()}\n`;
+    console.log(line);
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, line);
+  }
+  // The CI run of a joint branch: no release, so nothing gave way to it.
+  else if (flag === '--ref') process.exitCode = await find(id, head);
   else
     process.exitCode = await find(
       tag ?? 'main',

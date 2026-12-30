@@ -43,7 +43,6 @@ implementation up to the current contract.
 | **Sentinel index**       | `.cleo/worktrees.json` — per-project, advisory sentinel for adopted worktrees (council D009 hybrid). |
 | **`projectHash`**        | `sha256(<projectRoot>).slice(0, 16)`. Stable per project root, unique across machines and clones. |
 | **`bindingSource`**      | Hint for downstream consumers that a worktree was bound via the `saga.groups` mechanism (the relation_type='groups' edge in `task_relations` per ADR-073). |
-| **`CLEANUP_BUDGET_MS`**  | 5000 ms ceiling for the spawn supervisor's partial-state unwind path (T9545). |
 | **`SPAWN_BUDGET_MS`**    | 60000 ms ceiling for the entire `cleo orchestrate spawn` flow (T9545). |
 | **`GIT_TIMEOUT_MS`**     | 60000 ms ceiling for each git subprocess in `list.ts`, `prune.ts`, `force-unlock.ts`. |
 
@@ -524,8 +523,10 @@ specification MUST satisfy every MUST and MUST NOT.
   (e.g. `task/T9549`). The branch MUST be created from the project's
   default branch tip (typically `origin/main`).
 - **MUST-3.** The spawn flow MUST be bounded by `SPAWN_BUDGET_MS = 60_000`
-  ms. On timeout, the implementation MUST attempt cleanup of any
-  partially-created state within `CLEANUP_BUDGET_MS = 5_000` ms.
+  ms. On timeout, the implementation MUST attempt cleanup of the
+  worktree this spawn created. `worktree.holdRemoval` and uncommitted or
+  unpushed work keep that worktree; the error then names its path and branch
+  (T16591).
 - **MUST-4.** On spawn timeout or non-cleanup failure, the returned error
   envelope MUST carry `E_TIMEOUT` (or a similarly explicit code) and SHOULD
   include the resolved worktree path so the operator can inspect partial
@@ -834,7 +835,7 @@ When the merge sweep closes a task from a merged PR, it does three things:
 
 Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out of this merge-sweep step. It never runs in CI.
 
-The variable covers the merge sweep only. Closing or cancelling a task (`cleo complete`, `cleo cancel`), the scheduled census and garbage collection still remove worktrees with it set. To stop every automatic removal, set `worktree.holdRemoval` to `true` in the project or global config.
+The variable covers the merge sweep only. Closing or cancelling a task (`cleo complete`, `cleo cancel`), the scheduled census and garbage collection still remove worktrees with it set. To stop every automatic removal, set `worktree.holdRemoval` to `true` in the project or global config. That covers the worktree of a failed or timed-out spawn too (T16591).
 
 Every worktree CLEO removes without being asked for it is recorded in `.cleo/audit/worktree-auto-removed.jsonl` with its task, path, branch, head commit, time and reason. `cleo session board --lead` shows the count and the newest ones under `removedWorktrees`, for the last 24 hours or since the last lead checkpoint, whichever reaches further back (T16412).
 

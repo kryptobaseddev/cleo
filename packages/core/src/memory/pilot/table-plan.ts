@@ -77,6 +77,7 @@ const HOMES: Readonly<Record<string, MemoryTableHome>> = {
   tasks_sessions: SESSION_TEXT,
   tasks_session_handoff_entries: SESSION_TEXT,
   tasks_lead_records: SESSION_TEXT,
+  tasks_saved_records: SESSION_TEXT,
   nexus_user_profile: privateText('personal traits inferred from conversations'),
   nexus_sigils: stays('agent identity and system prompt text, synced from the agent files'),
   brain_retrieval_log: LEARNING,
@@ -193,6 +194,7 @@ const WORK_LOGS: Readonly<Record<string, string>> = {
   tasks_sessions: TALK,
   tasks_session_handoff_entries: TALK,
   tasks_lead_records: TALK,
+  tasks_saved_records: TALK,
   conduit_conversations: TALK,
   conduit_messages: TALK,
   conduit_message_pins: TALK,
@@ -296,7 +298,7 @@ const OTHER_TABLES: ReadonlySet<string> = new Set(
   tasks_agent_credentials tasks_agent_error_log tasks_agent_instances tasks_audit_log
   tasks_background_jobs tasks_commit_files tasks_commits tasks_display_id_aliases
   tasks_evidence_ac_bindings tasks_experiments tasks_external_task_links tasks_goal
-  tasks_goal_wait tasks_goal_wait_outcome tasks_identity_quarantine tasks_lifecycle_evidence
+  tasks_goal_file tasks_goal_wait tasks_goal_wait_outcome tasks_identity_quarantine tasks_lifecycle_evidence
   tasks_lifecycle_gate_results tasks_lifecycle_pipelines tasks_lifecycle_stages
   tasks_lifecycle_transitions tasks_playbook_approvals tasks_playbook_runs tasks_pr_commits
   tasks_pr_tasks tasks_pull_requests tasks_release_artifacts tasks_release_changes

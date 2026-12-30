@@ -23,7 +23,9 @@ import {
   isChildSession,
   isImplicitSession,
   listProviderSessions,
+  readProviderBinding,
   resolveBoundSession,
+  sessionLastSeenMs,
 } from '../store/session-store.js';
 
 /** The recorded standing of a session that may start a goal. */
@@ -236,31 +238,96 @@ function harnessSessionOf(root: string, sessionId: string | null) {
   };
 }
 
-/**
- * The provider of the harness session a `--session` start names, from what CLEO already
- * records: lead records and provider bindings, agent-qualified ones included.
- *
- * @returns `undefined` unless every active CLEO session recorded there runs one provider.
- */
-export async function delegatedGoalProvider(
-  root: string,
-  target: string,
-): Promise<string | undefined> {
+/** Project records for a harness session, including agent-qualified bindings. */
+async function goalSessions(root: string, target: string, harness?: string) {
+  const active: { provider: string; session: Session }[] = [];
   // An agent-qualified key is not a harness session id.
-  if (target.includes('|')) return;
-  const providers = new Set<string>();
+  if (!target || target.includes('|')) return active;
+  const match = harness ? (await import('./start-wiring.js')).goalHarnessOf : null;
   const leads = listLeadRecords(root).filter((r) => r.providerSessionId === target);
   for (const source of TERMINAL_KEY_SOURCES) {
-    if (source.kind !== 'provider') continue;
+    if (source.kind !== 'provider' || (match && match(source.origin) !== harness)) continue;
     const sessions = [
       ...leads.filter((r) => r.providerCli === source.mailboxCli).map((r) => r.cleoSessionId),
       ...(await listProviderSessions(`env:${source.envVar}=${target}`, root)),
     ];
-    for (const id of sessions)
-      if ((await getSession(id, root))?.status === 'active') providers.add(source.origin);
+    for (const id of new Set(sessions)) {
+      const session = await getSession(id, root);
+      if (session?.status === 'active') active.push({ provider: source.origin, session });
+    }
   }
+  return active;
+}
+
+/** The provider of a delegated start, only when all active sessions agree. */
+export async function delegatedGoalProvider(
+  root: string,
+  target: string,
+): Promise<string | undefined> {
+  const providers = new Set((await goalSessions(root, target)).map((row) => row.provider));
   const [provider] = providers;
   return providers.size === 1 ? provider : undefined;
+}
+
+/** Only an unambiguous, active project binding can name the driver of a hosted goal. */
+export async function goalHolder(
+  root: string,
+  harness: string,
+  target: string,
+): Promise<string | null> {
+  const matches = await goalSessions(root, target, harness);
+  return matches.length === 1 ? (matches[0]?.session.agentHandle ?? null) : null;
+}
+
+/**
+ * The CLEO session of the harness session that held a goal, gone or not (T16660). A session of
+ * an agent that only shared the harness is not the holder, so an agent-qualified binding never
+ * answers here.
+ *
+ * @param root - Project whose sessions and lead records are read.
+ * @param harness - The harness, as the goal runtime names it.
+ * @param target - Its session id.
+ * @returns The session, or `null` when none or several are recorded.
+ */
+export async function formerGoalHolder(
+  root: string,
+  harness: string,
+  target: string,
+): Promise<string | null> {
+  if (!target || target.includes('|')) return null;
+  const { goalHarnessOf } = await import('./start-wiring.js');
+  const found = new Set<string>();
+  for (const source of TERMINAL_KEY_SOURCES) {
+    if (source.kind !== 'provider' || goalHarnessOf(source.origin) !== harness) continue;
+    for (const lead of listLeadRecords(root))
+      if (lead.providerSessionId === target && lead.providerCli === source.mailboxCli)
+        found.add(lead.cleoSessionId);
+    const bound = await readProviderBinding(`env:${source.envVar}=${target}`, root);
+    if (bound) found.add(bound);
+  }
+  const [only] = found;
+  return found.size === 1 && only !== undefined ? only : null;
+}
+
+/**
+ * When the harness session that holds a goal last did anything in CLEO (T16686). A turn that ends
+ * without a Stop leaves no other trace here.
+ *
+ * @param root - Project whose sessions are read.
+ * @param harness - The harness, as the goal runtime names it.
+ * @param target - Its session id.
+ * @returns Epoch milliseconds, or `null` when no open session is known for it.
+ */
+export async function goalHolderSeenAt(
+  root: string,
+  harness: string,
+  target: string,
+): Promise<number | null> {
+  const id = await formerGoalHolder(root, harness, target);
+  const session = id ? await getSession(id, root) : null;
+  if (session?.status !== 'active') return null;
+  const at = sessionLastSeenMs(session);
+  return Number.isFinite(at) && at > 0 ? at : null;
 }
 
 /**

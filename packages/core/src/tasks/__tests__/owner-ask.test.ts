@@ -186,6 +186,51 @@ describe('cleo ask', () => {
     });
   });
 
+  it("T16617 asks a second question on a parked task, and keeps a block that is not the owner's", async () => {
+    await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const second = await askOwner(
+      env.tempDir,
+      'T001',
+      { ...request, question: 'And which queue?' },
+      headless(ASKER),
+    );
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy: `owner decision ${second.decisionId}`,
+    });
+
+    const block = { taskId: 'T002', status: 'blocked' as const, blockedBy: 'the vendor' };
+    await updateTask(block, env.tempDir);
+    const asked = await askOwner(env.tempDir, 'T002', request, headless(ASKER));
+    const answer = { decisionId: asked.decisionId, option: 'SQLite', via: 'ask-tool' as const };
+    expect(await answerOwner(env.tempDir, answer, claudeCode(RELAY))).toMatchObject({
+      taskId: null,
+      stillBlocked: { blockedBy: 'the vendor' },
+    });
+  });
+
+  it.each([
+    ['older', 0, 1],
+    ['newer', 1, 0],
+  ])('T16696 keeps a task parked until both questions are answered, the %s one first', async (_, a, b) => {
+    const ids: string[] = [];
+    for (const question of ['Which store?', 'And which queue?'])
+      ids.push(
+        (await askOwner(env.tempDir, 'T001', { ...request, question }, headless(ASKER))).decisionId,
+      );
+    const answer = (decisionId = '') =>
+      answerOwner(env.tempDir, { decisionId, option: 'SQLite' }, headless(OWNER));
+    const blockedBy = `owner decision ${ids[b]}`;
+    expect(await answer(ids[a])).toMatchObject({ taskId: null, stillBlocked: { blockedBy } });
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy,
+      labels: expect.arrayContaining(['owner-decision']),
+    });
+    expect((await answer(ids[b])).taskId).toBe('T001');
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+  });
+
   it('refuses a malformed question before anything is written', async () => {
     await expect(
       askOwner(env.tempDir, 'T001', { ...request, recommended: 'Postgres' }, headless(ASKER)),

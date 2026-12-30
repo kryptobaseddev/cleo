@@ -28,6 +28,8 @@ export interface TaskV1ProjectionEmitterOptions {
   codec: TaskV1Codec;
   /** Resolve the live task group address. */
   taskAddress: (task: string) => string;
+  /** Folder of the project the tasks belong to: a task id alone names no recipient. */
+  projectRoot: string;
   /** Signed in-process transport. */
   transport: AgentMbxTransport;
   /** Durable local sequence and receipt store. */
@@ -44,6 +46,8 @@ export interface TaskV1ResultReporterOptions {
   codec: TaskV1Codec;
   /** Resolve the live task group address. */
   taskAddress: (task: string) => string;
+  /** Folder of the project the tasks belong to: a task id alone names no recipient. */
+  projectRoot: string;
   /** Signed transport used for the group report. */
   transport: AgentMbxTransport;
   /** Bare authority mailbox; defaults to cleo-rpc. */
@@ -59,6 +63,7 @@ export function createTaskV1ResultReporter(
     const sent = await options.transport.send({
       as: options.as ?? 'cleo-rpc',
       to: options.taskAddress(task.task),
+      project: options.projectRoot,
       subject: result.subject,
       body: result.body,
       kind: kindOf(result.kind),
@@ -66,8 +71,18 @@ export function createTaskV1ResultReporter(
       idempotencyKey: `orchestrator:${options.codec.idempotencyKey(task)}`,
       metadata: result.metadata,
     });
-    if (!sent.ok) throw new Error(sent.warning);
+    if (!sent.ok && !hasNoReader(sent.warning)) throw new Error(sent.warning);
   };
+}
+
+/**
+ * Whether there is simply nobody to tell, which is no fault: nobody works on the task now, which
+ * AgentMBX 0.5.115+ refuses, or AgentMBX was never set up on this computer.
+ */
+function hasNoReader(warning: string): boolean {
+  return (
+    warning.includes('TASK_PROJECT_NO_MATCH') || warning.includes('mailbox is not initialized')
+  );
 }
 
 function kindOf(value: string): MbxKind {
@@ -137,6 +152,7 @@ export function createTaskV1ProjectionEmitter(
     const sent = await options.transport.send({
       as,
       to: options.taskAddress(task),
+      project: options.projectRoot,
       subject: result.subject,
       body: result.body,
       kind: kindOf(result.kind),
@@ -144,7 +160,11 @@ export function createTaskV1ProjectionEmitter(
       idempotencyKey: result.idempotencyKey,
       metadata: result.metadata,
     });
-    if (!sent.ok) throw new Error(sent.warning);
+    if (!sent.ok) {
+      // The fact stays in the outbox.
+      if (hasNoReader(sent.warning)) return;
+      throw new Error(sent.warning);
+    }
     if (sent.value.id) await options.outbox.markSent(pending.requestId, sent.value.id);
   };
 }
@@ -179,6 +199,7 @@ export async function emitLocalTaskV1Projection(
   const emit = createTaskV1ProjectionEmitter({
     codec: taskV1CodecFrom(module),
     taskAddress: (task) => module.taskAddress(task),
+    projectRoot,
     transport: createAgentMbxCoreTransport(module.openMailbox),
     outbox: createTaskV1Outbox(projectRoot),
     ...(localTaskProject === undefined ? {} : { project: localTaskProject }),

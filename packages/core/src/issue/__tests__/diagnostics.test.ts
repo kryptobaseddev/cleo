@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-import { collectDiagnostics, formatDiagnosticsTable } from '../diagnostics.js';
+import { collectDiagnostics, formatDiagnosticsTable, installKind } from '../diagnostics.js';
 
 describe('collectDiagnostics — gh-402: version SSoT', () => {
   it('returns the CLEO version from @cleocode/cleo/package.json (not a hardcoded literal)', () => {
@@ -45,6 +45,19 @@ describe('collectDiagnostics — gh-402: version SSoT', () => {
     expect(diag.cleoHome).toBeTruthy();
     expect(diag.installLocation).toBeTruthy();
     expect(diag.ghVersion).toBeTruthy();
+  });
+});
+
+describe('installKind (T16064)', () => {
+  it.each([
+    ['/Users/x/.local/share/mise/shims/cleo', 'mise'],
+    ['/opt/homebrew/Cellar/cleo/1.0/bin/cleo', 'Homebrew'],
+    ['/opt/homebrew/lib/node_modules/@cleocode/cleo/bin/cleo', 'npm'],
+    ['C:\\Users\\x\\AppData\\Roaming\\npm\\cleo.cmd', 'npm'],
+    ['/nowhere/bin/cleo', 'other'],
+    ['', 'other'],
+  ])('%s is %s', (location, kind) => {
+    expect(installKind(location)).toBe(kind);
   });
 });
 

@@ -52,11 +52,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
-import { isPidAlive } from '../store/pid-alive.js';
+import { hostBootMs, isPidAlive } from '../store/pid-alive.js';
 import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
 
@@ -697,7 +696,7 @@ const HARNESS_HINTS_MAX = 64;
 /** File under the CLEO state dir mapping provider-key hashes to harness processes (T14744). */
 const HARNESS_HINTS_FILE = 'harness-anchor-hints.json';
 
-/** Slack for the boot-time estimate (`os.uptime()` against the wall clock). */
+/** Slack for the boot-time estimate ({@link hostBootMs}). */
 const BOOT_SLACK_MS = 5000;
 
 /** The agent name on a qualified provider or process key. */
@@ -758,15 +757,12 @@ export function hintId(providerKey: string): string {
  * line, which can carry the provider session id.
  *
  * @param value - One entry of the hints file.
- * @param bootMs - This boot's start (epoch ms). @defaultValue from `os.uptime()`
+ * @param bootMs - This boot's start (epoch ms); without it no hint is trusted. @defaultValue {@link hostBootMs}
  * @returns The row, or `null`.
  * @task T14744
  */
-export function parseHint(
-  value: unknown,
-  bootMs: number = Date.now() - uptime() * 1000,
-): ProcessRow | null {
-  if (typeof value !== 'object' || value === null) return null;
+export function parseHint(value: unknown, bootMs: number | null = hostBootMs()): ProcessRow | null {
+  if (typeof value !== 'object' || value === null || bootMs === null) return null;
   const { pid, startedAt, program } = value as Record<string, unknown>;
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1) return null;
   if (typeof startedAt !== 'string' || typeof program !== 'string' || program === '') return null;
@@ -1538,14 +1534,14 @@ export function harnessAbove(
 /**
  * Whether the key names no agent program and no conversation: a shell, `node` or any other program
  * that ran a script under `CLEO_AGENT_ID`. It ends with its script (T16461). Keys of a place
- * (worktree, pane, tab) name neither.
+ * (worktree, pane, tab) name neither. An `ambiguous` key carries several conversations (T16472).
  *
  * @param key - A caller's or a recorded key.
  * @returns `true` when the key is no sign of an agent.
  * @task T16461
  */
 export function namesNoAgent(key: Pick<TerminalKey, 'key'>): boolean {
-  if (conversationKey([key])) return false;
+  if (key.key.startsWith('ambiguous:') || conversationKey([key])) return false;
   const program = /^harness:([^:]+):/.exec(key.key)?.[1];
   return program === undefined || !KNOWN_HARNESSES.has(program);
 }

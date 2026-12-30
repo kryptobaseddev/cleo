@@ -19,8 +19,8 @@
  * - opencode: a `tool.execute.before` / `tool.execute.after` plugin at
  *   `<project>/.opencode/plugins/cleo-heavy-command.js`.
  * - Kimi: not installed. Kimi reads hooks only from the global
- *   `~/.kimi/config.toml` and cannot rewrite input; `cleo hook heavy-command
- *   --provider kimi` speaks its protocol for a manual `[[hooks]]` entry.
+ *   `config.toml` (`KIMI_CODE_HOME`, else `~/.kimi-code`); `cleo hook` speaks
+ *   its protocol for manual `[[hooks]]` entries (`../kimi/install.ts`).
  *
  * Project-level otherwise: Codex's file is the one user-global config CLEO
  * writes, and only its own hook objects in it; the hooks find the project
@@ -807,7 +807,7 @@ export const MISSING_OWNER_CLI =
   `/usr/bin/grep -Eq '"agent_id"[[:space:]]*:[[:space:]]*"[^"]+' && exit 2; ` +
   'echo "CLEO warning: cleo unavailable. Opening without saving the owner question." >&2; exit 0';
 
-/** A failed write blocks display. Never pipe a permission decision to the harness. */
+/** The hook refuses a subagent's question; a failed save only warns (T16711). Never pipe a permission decision to the harness. */
 export const NATIVE_OWNER_PARK_COMMAND =
   `command -v cleo >/dev/null 2>&1 || { ${MISSING_OWNER_CLI}; }; ` + LEGACY_OWNER_PARK_COMMAND;
 
@@ -887,6 +887,69 @@ export function installQuestionObservers(hooks: Record<string, unknown>): boolea
     changed = true;
   }
   return changed;
+}
+
+/** The command CLEO's side-file hook runs (T16578); also its marker. */
+export const SIDE_FILE_HOOK_ID = 'cleo hook side-file';
+
+/** Seconds before the harness runs the tool without an answer. The hook gives up sooner itself. */
+const SIDE_FILE_HOOK_TIMEOUT_SEC = 10;
+
+const TEXT_ENDING = '[.](md|markdown|txt|html?|ya?ml|json)';
+
+/**
+ * Tool calls that are worth starting `cleo` for: a text file, or a shell line that
+ * writes one. The rule itself is core's `classifySideFile`. It matches the raw
+ * payload, where a field name inside the written text is escaped and cannot match.
+ */
+const SIDE_FILE_PAYLOAD =
+  `"(file_)?path"[[:space:]]*:[[:space:]]*"[^"]*(${TEXT_ENDING}|/[A-Z0-9_-]+)"` +
+  `|"tool_name"[[:space:]]*:[[:space:]]*"Bash".*(>|(tee|cp|mv)[[:space:]]|open[(]|Path[(]|writeFile).*(${TEXT_ENDING}|TODO|HANDOFF|STATUS)` +
+  `|[*][*][*] ((Add|Update) File|Move to): ([^\\\\]*(${TEXT_ENDING}|/[A-Z0-9_-]+)|[A-Z0-9_-]+)[\\\\]n`;
+
+/**
+ * CLEO's side-file hook (T16578), Claude Code and Codex, before each file or shell tool.
+ * Every other call ends in the shell, without starting Node. It forwards only a
+ * JSON answer and always exits 0, so a broken hook never blocks a tool.
+ */
+const sideFileCommand = (provider: 'claude-code' | 'codex'): string =>
+  `in="$(cat)"; printf '%s' "$in" | grep -Eiq '${SIDE_FILE_PAYLOAD}' || exit 0; command -v cleo >/dev/null 2>&1 || exit 0; out="$(printf '%s' "$in" | ${SIDE_FILE_HOOK_ID} --provider ${provider} 2>/dev/null)"; case "$out" in "{"*) printf '%s\\n' "$out";; esac; exit 0 ${CLEO_HOOK_MARKER}`;
+
+/** Claude Code's side-file command. */
+export const NATIVE_SIDE_FILE_COMMAND = sideFileCommand('claude-code');
+
+/** CLEO's side-file hook object for a harness with JSON hook files (T16578). */
+export function sideFileHookObject(provider: 'claude-code' | 'codex'): Record<string, unknown> {
+  return {
+    type: 'command',
+    command: sideFileCommand(provider),
+    timeout: SIDE_FILE_HOOK_TIMEOUT_SEC,
+  };
+}
+
+/** Whether a hook object is CLEO's side-file hook. */
+export function isSideFileHookObject(hook: unknown): boolean {
+  return (
+    isPlainObject(hook) &&
+    typeof hook.command === 'string' &&
+    hook.command.includes(CLEO_HOOK_MARKER) &&
+    hook.command.includes(`${SIDE_FILE_HOOK_ID} `)
+  );
+}
+
+/**
+ * Add or refresh Claude Code's side-file hook in a settings `hooks` map (T16578).
+ *
+ * @param hooks - the settings `hooks` map, edited in place.
+ * @returns whether anything changed.
+ * @throws when `PreToolUse` is not an array.
+ */
+export function installSideFileHook(hooks: Record<string, unknown>): boolean {
+  const desired = sideFileHookObject('claude-code');
+  const placed = placeHeavyHook(hooks, desired, 'PreToolUse', isSideFileHookObject);
+  if (placed.found) return placed.changed;
+  appendHookEntry(hooks, 'PreToolUse', { matcher: 'Write|Edit|MultiEdit|Bash', hooks: [desired] });
+  return true;
 }
 
 /** Claude Code's per-machine settings file, relative to the project. */
@@ -1204,19 +1267,29 @@ function planCodexEvent(
   };
 }
 
-/** CLEO's Codex group per event, and which hook objects each event's sync owns. */
-const CODEX_GLOBAL_EVENTS: Readonly<
-  Record<
-    'PreToolUse' | 'Stop',
-    { readonly desired: () => Record<string, unknown>; readonly isMine: (hook: unknown) => boolean }
-  >
-> = {
-  PreToolUse: { desired: () => heavyCommandHookEntry('codex'), isMine: isHeavyHookObject },
-  Stop: {
+/** CLEO's Codex groups, in the order they are written, and which hook objects each one owns. */
+const CODEX_GLOBAL_GROUPS: ReadonlyArray<{
+  readonly event: 'PreToolUse' | 'Stop';
+  readonly desired: () => Record<string, unknown>;
+  readonly isMine: (hook: unknown) => boolean;
+}> = [
+  {
+    event: 'PreToolUse',
+    desired: () => heavyCommandHookEntry('codex'),
+    isMine: isHeavyHookObject,
+  },
+  {
+    // T16578. Its own group: a change of the heavy-command group would void the trust it has.
+    event: 'PreToolUse',
+    desired: () => ({ matcher: 'apply_patch|Bash', hooks: [sideFileHookObject('codex')] }),
+    isMine: isSideFileHookObject,
+  },
+  {
+    event: 'Stop',
     desired: () => ({ hooks: [stopDispatchHookObject('codex')] }),
     isMine: (hook) => isStopDispatchHookObject(hook) || isFoldedStopHook(hook),
   },
-};
+];
 
 /** The edits that bring a parsed global file to CLEO's hooks for `events`. */
 function codexGlobalEdits(
@@ -1230,7 +1303,10 @@ function codexGlobalEdits(
   const hooks = config.hooks;
   if (hooks === undefined) {
     const value = Object.fromEntries(
-      events.map((event) => [event, [CODEX_GLOBAL_EVENTS[event].desired()]]),
+      events.map((event) => [
+        event,
+        CODEX_GLOBAL_GROUPS.filter((own) => own.event === event).map((own) => own.desired()),
+      ]),
     );
     return { edits: [{ path: ['hooks'], value: hookJson(value) }], held: 0, result: 'installed' };
   }
@@ -1239,19 +1315,28 @@ function codexGlobalEdits(
   let held = 0;
   let result: HeavyHookSyncResult = 'unchanged';
   for (const event of events) {
-    const { desired, isMine } = CODEX_GLOBAL_EVENTS[event];
-    const groups = hooks[event];
-    if (groups === undefined) {
-      edits.push({ path: ['hooks', event], value: hookJson([desired()]) });
+    const own = CODEX_GLOBAL_GROUPS.filter((group) => group.event === event);
+    if (hooks[event] === undefined) {
+      edits.push({ path: ['hooks', event], value: hookJson(own.map((group) => group.desired())) });
       result = 'installed';
       continue;
     }
-    if (!Array.isArray(groups)) throw new Error(`"hooks.${event}" is not an array`);
-    const planned = planCodexEvent(event, groups, desired(), isMine);
-    edits.push(...planned.edits);
-    held += planned.held;
-    if (planned.result === 'installed') result = 'installed';
-    else if (planned.result !== 'unchanged' && result === 'unchanged') result = 'updated';
+    if (!Array.isArray(hooks[event])) throw new Error(`"hooks.${event}" is not an array`);
+    const groups: unknown[] = [...hooks[event]];
+    for (const { desired, isMine } of own) {
+      const planned = planCodexEvent(event, groups, desired(), isMine);
+      edits.push(...planned.edits);
+      held += planned.held;
+      if (planned.result === 'installed') result = 'installed';
+      else if (planned.result !== 'unchanged' && result === 'unchanged') result = 'updated';
+      // The next group is planned on the list these edits leave behind.
+      for (const { path, value } of planned.edits) {
+        if (path.length !== 3) continue;
+        const at = Number(path[2]);
+        if (value === undefined) groups.splice(at, 1);
+        else groups[at] = value;
+      }
+    }
   }
   return { edits, held, result };
 }
@@ -1628,18 +1713,20 @@ export function opencodeHeavyCommandPluginSource(): string {
     '// CLEO_HEAVY_COMMAND_HOOK=off, or set resources.heavyCommandHook to "off" and',
     '// run `cleo upgrade` (which deletes this file). Fails open: on any error the',
     '// command runs unchanged.',
+    '// Also stores a state, handoff, plan or to-do file in CLEO before it is written',
+    '// and refuses the clear ones (T16578, sideFiles.mode).',
     '',
     "import { execFile } from 'node:child_process';",
     '',
     `const HEAVY = /(?:^|[^A-Za-z0-9_.@+-])(?:${HEAVY_TOOL_WORDS.join('|')})(?=$|[^A-Za-z0-9_.@+-])/;`,
     'const contexts = new Map();',
     '',
-    'function ask(payload) {',
+    'function ask(hook, seconds, payload) {',
     '  return new Promise((done) => {',
     '    const child = execFile(',
     "      'cleo',",
-    "      ['hook', 'heavy-command', '--provider', 'opencode'],",
-    `      { timeout: ${HEAVY_COMMAND_HOOK_TIMEOUT_SEC * 1000} },`,
+    "      ['hook', hook, '--provider', 'opencode'],",
+    '      { timeout: seconds * 1000 },',
     "      (err, stdout) => done(err ? '' : stdout),",
     '    );',
     "    child.on('error', () => done(''));",
@@ -1648,13 +1735,18 @@ export function opencodeHeavyCommandPluginSource(): string {
     '}',
     '',
     '/** What to change in a shell call: {} for a light command, or when cleo cannot answer. */',
+    'function addContext(callID, text) {',
+    "  if (typeof text !== 'string' || !callID) return;",
+    "  contexts.set(callID, [contexts.get(callID), text].filter(Boolean).join('\\n\\n'));",
+    '}',
+    '',
     'async function route(callID, args, cwd) {',
     "  if (typeof args?.command !== 'string' || !HEAVY.test(args.command)) return {};",
     "  if (process.env.CLEO_HEAVY_COMMAND_HOOK === 'off') return {};",
     '  try {',
-    "    const text = await ask({ tool_name: 'bash', tool_input: args, cwd });",
+    `    const text = await ask('heavy-command', ${HEAVY_COMMAND_HOOK_TIMEOUT_SEC}, { tool_name: 'bash', tool_input: args, cwd });`,
     "    const answer = JSON.parse(text || '{}');",
-    "    if (typeof answer.context === 'string' && callID) contexts.set(callID, answer.context);",
+    '    addContext(callID, answer.context);',
     '    return {',
     "      ...(typeof answer.command === 'string' && { command: answer.command }),",
     "      ...(typeof answer.timeout === 'number' && { timeout: answer.timeout }),",
@@ -1662,6 +1754,31 @@ export function opencodeHeavyCommandPluginSource(): string {
     '  } catch {',
     '    return {}; // Fail open.',
     '  }',
+    '}',
+    '',
+    'const TEXT_FILE = /[.](?:md|markdown|txt|html?|ya?ml|json)(?![A-Za-z0-9])|TODO|HANDOFF|STATUS/i;',
+    'const SHELL_WRITE = />|(?:tee|cp|mv)\\s|open[(]|Path[(]|writeFile/;',
+    '',
+    "/** Remember the files a person asks for by name: a tool event does not show the person's words. */",
+    'async function heard(sessionID, prompt, cwd) {',
+    "  if (typeof prompt !== 'string' || !TEXT_FILE.test(prompt)) return;",
+    `  await ask('side-file', ${SIDE_FILE_HOOK_TIMEOUT_SEC}, { hook_event_name: 'UserPromptSubmit', session_id: sessionID, prompt, cwd });`,
+    '}',
+    '',
+    '/** Throws, which refuses the call, when CLEO has stored the file instead. */',
+    'async function keep(tool, sessionID, callID, args, cwd) {',
+    "  const shell = tool === 'bash' || tool === 'shell';",
+    "  if (!shell && !['write', 'edit', 'multiedit', 'patch', 'apply_patch'].includes(tool)) return;",
+    '  const seen = shell ? args.command : (args.patchText ?? args.filePath ?? args.path);',
+    "  if (typeof seen !== 'string' || !TEXT_FILE.test(seen) || (shell && !SHELL_WRITE.test(seen))) return;",
+    '  let answer;',
+    '  try {',
+    `    answer = JSON.parse((await ask('side-file', ${SIDE_FILE_HOOK_TIMEOUT_SEC}, { session_id: sessionID, tool_name: tool, tool_input: args, cwd })) || '{}');`,
+    '  } catch {',
+    '    return; // Fail open.',
+    '  }',
+    "  if (typeof answer?.refuse === 'string') throw new Error(answer.refuse);",
+    '  addContext(callID, answer?.context);',
     '}',
     '',
     'function takeContext(callID) {',
@@ -1672,8 +1789,14 @@ export function opencodeHeavyCommandPluginSource(): string {
     '',
     '// OpenCode 1: a function that returns its hooks.',
     'export const CleoHeavyCommand = async ({ directory }) => ({',
+    "  'chat.message': async (input, output) => {",
+    '    const said = (output?.parts ?? []).filter((part) => part?.text && !part.synthetic);',
+    "    await heard(input?.sessionID, said.map((part) => part.text).join('\\n'), directory);",
+    '  },',
     "  'tool.execute.before': async (input, output) => {",
-    "    if (input?.tool !== 'bash' || !output?.args) return;",
+    '    if (!input?.tool || !output?.args) return;',
+    '    await keep(input.tool, input.sessionID, input.callID, output.args, directory);',
+    "    if (input.tool !== 'bash') return;",
     '    Object.assign(output.args, await route(input.callID, output.args, directory));',
     '  },',
     "  'tool.execute.after': async (input, output) => {",
@@ -1685,8 +1808,11 @@ export function opencodeHeavyCommandPluginSource(): string {
     '// OpenCode 2: a default definition whose setup registers hooks (T15966).',
     'async function setup(ctx) {',
     "  if (typeof ctx?.tool?.hook !== 'function') return;",
+    "  await ctx.session?.hook?.('prompt', (event) => heard(event.sessionID, event.prompt?.text, ctx.location?.directory));",
     "  await ctx.tool.hook('execute.before', async (event) => {",
-    "    if ((event.tool !== 'shell' && event.tool !== 'bash') || !event.input) return;",
+    '    if (!event.input) return;',
+    '    await keep(event.tool, event.sessionID, event.id, event.input, ctx.location?.directory);',
+    "    if (event.tool !== 'shell' && event.tool !== 'bash') return;",
     '    const cwd = event.input?.workdir ?? ctx.location?.directory;',
     '    event.input = { ...event.input, ...(await route(event.id, event.input, cwd)) };',
     '  });',

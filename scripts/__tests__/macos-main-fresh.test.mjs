@@ -10,6 +10,7 @@ import {
   find,
   giveWay,
   machineFailure,
+  machines,
   macosEvidence,
   resume,
   SUITE_JOB,
@@ -110,7 +111,9 @@ describe('find', () => {
           branches = { ...branches, [args.at(-1)]: [started, ...(branches[args.at(-1)] ?? [])] };
           return '';
         }
-        return JSON.stringify(branches[args[args.indexOf('--branch') + 1]] ?? []);
+        const at = args.indexOf('--branch');
+        const runs = at < 0 ? Object.values(branches).flat() : (branches[args[at + 1]] ?? []);
+        return JSON.stringify(runs);
       },
       speaksFor,
       async () => {},
@@ -131,8 +134,9 @@ describe('find', () => {
     expect(await found(tag, { main }, at(null, 'release', 2))).toEqual({ code: 0, starts: [tag] });
   });
 
-  it('accepts a run on main or on that tag', async () => {
+  it('accepts a run on main, on that tag or on a joint branch', async () => {
     const run = at('success', 'release', 1, 1);
+    expect(await found(tag, { 'train/a': [run] })).toEqual({ code: 0, starts: [] });
     expect(await found(tag, { main: [run] })).toEqual({ code: 0, starts: [] });
     expect(await found(tag, { [tag]: [run] })).toEqual({ code: 0, starts: [] });
   });
@@ -156,21 +160,37 @@ describe('find', () => {
   it('names a run that was stopped for the release and stays stopped', async () => {
     const running = at(null, 'release', 1);
     const stopped = { ...at('cancelled', 'newer', 2), updatedAt: new Date().toISOString() };
-    const answer = (...args) => JSON.stringify(args.includes('--branch') ? [running] : [stopped]);
+    const answer = () => JSON.stringify([running, stopped]);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const look = (gh) =>
       find(tag, 'release', gh, (sha) => sha === 'release', undefined, Date.now() - 60_000);
     try {
       expect(await look(answer)).toBe(0);
       expect(log.mock.calls.flat().join('\n')).toContain('gh run rerun 2 --failed');
-      // Only a hint: a failed read does not fail the release.
-      const offline = (...args) => {
-        if (!args.includes('--branch')) throw new Error('HTTP 502');
-        return answer(...args);
-      };
-      expect(await look(offline)).toBe(0);
     } finally {
       log.mockRestore();
+    }
+  });
+
+  it('does not take an old run of the branch for the one it started (T16537)', async () => {
+    const old = at('success', 'release', 1, 30);
+    const looks = [[old], [old], [at(null, 'release', 2), old]];
+    // The newest runs of all branches do not reach back to the old one.
+    const gh = (...args) =>
+      args[0] === 'workflow' ? '' : JSON.stringify(args.includes('--branch') ? looks.shift() : []);
+    const output = path.join(mkdtempSync(path.join(tmpdir(), 'mac-suite-')), 'out');
+    vi.stubEnv('GITHUB_OUTPUT', output);
+    try {
+      const code = await find(
+        'main',
+        'release',
+        gh,
+        (sha) => sha === 'release',
+        async () => {},
+      );
+      expect([code, readFileSync(output, 'utf8')]).toEqual([0, 'run=2\n']);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
@@ -305,6 +325,44 @@ describe('a release and the full suite', () => {
     expect(await cancels([queued, queued], [linux])).toEqual([]);
   });
 
+  it('uses every Mac unless a job waits for one or GitHub cannot say (T16537)', () => {
+    const active = [{ databaseId: 1, status: 'in_progress' }];
+    const count = (...jobs) => machines(answers([jobs], active).run);
+    expect(count(mac('in_progress'), linux)).toBe(5);
+    expect(count(mac('queued'))).toBe(3);
+    // A finished run is not read at all.
+    expect(machines(answers([], [{ databaseId: 1, status: 'completed' }]).run)).toBe(5);
+    const offline = () => {
+      throw new Error('HTTP 502');
+    };
+    expect(machines(offline)).toBe(3);
+  });
+
+  it('continues every run that gave way, but none that a newer push replaced (T16537)', () => {
+    const since = Date.parse('2026-12-29T13:00:00Z');
+    const stopped = (databaseId, headBranch) => ({
+      databaseId,
+      headBranch,
+      conclusion: 'cancelled',
+      updatedAt: '2026-12-29T13:05:00Z',
+    });
+    const resumed = (...runs) => {
+      const { run, calls } = answers([], runs);
+      resume(since, run);
+      return calls;
+    };
+    const newer = { databaseId: 8, headBranch: 'train/a', status: 'in_progress', conclusion: '' };
+    // Running 7 again would cancel 8.
+    expect(resumed(newer, stopped(7, 'train/a'))).toEqual([]);
+    expect(resumed(stopped(9, 'train/b'), stopped(7, 'train/a'))).toEqual([
+      'run rerun 9 --failed',
+      'run rerun 7 --failed',
+    ]);
+    const start = (...runs) => macosEvidence(runs, Date.now(), 'release', () => true, since).state;
+    expect(start(stopped(7, 'train/a'))).toBe('wait');
+    expect(start({ ...stopped(8, 'train/a'), updatedAt: '' }, stopped(7, 'train/a'))).toBe('start');
+  });
+
   it('continues the run that gave way, and no other cancelled run', () => {
     const since = Date.parse('2026-12-29T13:00:00Z');
     const resumed = (updatedAt) => {
@@ -351,6 +409,11 @@ describe('the workflows', () => {
     const wait = job.steps.find((s) => s.run?.includes('--wait'));
     expect(wait.if).toBe(`steps.${first.id}.outputs.run != ''`);
     for (const step of [first, wait]) expect(step['continue-on-error']).toBeUndefined();
+    // T16537: a candidate starts the suite and does not wait for it.
+    const early = job.steps.find((s) => s.name === 'Start it early for a candidate');
+    expect(early.if).toBe("contains(inputs.version || github.ref_name, '-rc.candidate.')");
+    expect(early.run).toBe(first.run);
+    expect([early.id, early['continue-on-error']]).toEqual([undefined, true]);
     expect(job.steps.at(-1).if).toBe(`steps.${first.id}.outputs.run == ''`);
   });
 
@@ -364,6 +427,26 @@ describe('the workflows', () => {
     for (const job of Object.values(release))
       expect([job.needs ?? []].flat()).not.toContain('macos-give-way');
     expect(load('macos-main.yml').jobs.build.needs).toEqual(['after-release']);
+  });
+
+  it('ci.yml starts the run of a joint branch once its Linux tests are green (T16537)', () => {
+    const { 'macos-suite-start': job, ci } = load('ci.yml').jobs;
+    // No status function: a failed or skipped unit-tests job skips this one.
+    expect(job.needs).toEqual(['unit-tests']);
+    expect(job.if).toMatch(
+      /^github\.event_name == 'pull_request' && startsWith\(github\.head_ref, 'train\/'\) && /,
+    );
+    expect(job.if).not.toMatch(/always\(|cancelled\(|failure\(/);
+    expect(job.permissions.actions).toBe('write');
+    const start = job.steps.at(-1);
+    expect(start.run).toBe('node scripts/macos-main-fresh.mjs --ref "$HEAD_REF"');
+    expect(start['continue-on-error']).toBe(true);
+    // The branch's own commit, not GitHub's merge of it with main.
+    expect(job.steps[0].with.ref).toContain('github.event.pull_request.head.sha');
+    expect(ci.needs).toContain('macos-suite-start');
+    // A failed checkout or a job that ran out of time does not turn CI red either.
+    const [, advisory] = /ADVISORY_JOBS='([^']+)'/.exec(ci.steps[0].run);
+    expect(advisory.split(/\s+/)).toContain('macos-suite-start');
   });
 
   it('release-prepare.yml starts the run early and does not wait for it', () => {
