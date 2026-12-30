@@ -392,7 +392,7 @@ async function streamJournalFacts(
     { hasTable, GENESIS_CUT_KEY_PREFIX },
     { genesisCutOf, genesisPending },
     { lastApplyFailure, readStreamCursor },
-    { inboxCounts },
+    { inboxCounts, leftOutRows },
   ] = await Promise.all([
     import('../store/sync/schema.js'),
     import('../store/sync/genesis.js'),
@@ -407,10 +407,12 @@ async function streamJournalFacts(
     heldSkew: inbox['held-skew'] ?? 0,
     refusedSchema: inbox['refused-schema'] ?? 0,
   };
+  const rows = stream === null ? [] : leftOutRows(db, stream);
   const received = {
     incoming: {
       waiting: Object.values(waiting).reduce((n, c) => n + c, 0),
       ...waiting,
+      ...(rows.length > 0 ? { rows } : {}),
     },
     applyError: stream === null ? null : lastApplyFailure(db, stream),
   };

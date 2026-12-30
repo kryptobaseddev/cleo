@@ -25,7 +25,8 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { LEDGER_TXN_VERSION, LedgerTxn } from '@cleocode/contracts/ledger';
+import type { TableScope } from '@cleocode/contracts';
+import { LEDGER_TXN_VERSION, type LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { hasTable } from './schema.js';
@@ -153,6 +154,118 @@ export function stageTxns(
     return staged;
   };
   return db.isTransaction ? run() : withImmediateTransaction(db, run);
+}
+
+/** A row or some fields of the merged state a copy reconcile could not place here (T16721). */
+export interface LeftOutOp {
+  readonly op: LedgerOp;
+  /** The replica that wrote it, and its device when known. */
+  readonly origin: string;
+  readonly deviceId: string;
+  /** Why it did not fit. */
+  readonly reason: string;
+}
+
+/**
+ * Keep what a copy reconcile could not place as received transactions that
+ * wait (T16721): the store takes the merged state's pull position, so the
+ * stream never sends them again, and each apply tries them. They have no
+ * place on the stream, so they count down from -1, before all it sends.
+ *
+ * @param db - The store, inside the reconcile's transaction.
+ * @param o - The stream, the store's scope, and the time.
+ * @param left - What was left out, one op each.
+ */
+export function stageLeftOut(
+  db: DatabaseSync,
+  o: { readonly stream: string; readonly scope: TableScope; readonly nowIso: string },
+  left: readonly LeftOutOp[],
+): void {
+  if (left.length === 0) return;
+  const first = db
+    .prepare('SELECT min(seq) AS seq FROM _sync_inbox WHERE stream = ? AND seq < 0')
+    .get(o.stream) as { seq: number | null };
+  left.forEach(({ op, origin, deviceId, reason }, i) => {
+    const seq = Number(first.seq ?? 0) - 1 - i;
+    const txn: LedgerTxn = {
+      v: LEDGER_TXN_VERSION,
+      txn: `${origin}:left-out:${-seq}`,
+      hlc: op.h,
+      project: null,
+      scope: o.scope,
+      via: 'rebind',
+      kind: 'repair',
+      actor: null,
+      ops: [op],
+      sig: '',
+    };
+    stageTxns(
+      db,
+      o.stream,
+      {
+        seq,
+        replicaId: origin,
+        replicaSeq: 0,
+        deviceId,
+        schemaVersion: SYNC_SCHEMA_VERSION,
+        txns: [txn],
+      },
+      o.nowIso,
+    );
+    markTxns(db, [{ stream: o.stream, seq, txnIdx: 0 }], 'pending', { reason, nowIso: o.nowIso });
+  });
+}
+
+/**
+ * Take over the received transactions the merged state itself holds
+ * unapplied, such as one of a newer schema (T16721): the store takes its pull
+ * position, so the stream never sends them again.
+ *
+ * @param db - The store, inside the reconcile's transaction.
+ * @param merged - The merged state.
+ * @param stream - The stream id.
+ */
+export function keepWaitingTxns(db: DatabaseSync, merged: DatabaseSync, stream: string): void {
+  if (!hasTable(merged, '_sync_inbox')) return;
+  const cols =
+    'stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, hlc, status, reason, staged_at';
+  const rows = merged
+    .prepare(
+      `SELECT ${cols} FROM _sync_inbox
+        WHERE stream = ? AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})`,
+    )
+    .all(stream, ...UNRESOLVED_INBOX_STATUSES);
+  const ins = db.prepare(
+    `INSERT INTO _sync_inbox (${cols}) VALUES (${cols.replaceAll(/\w+/g, '?')})
+     ON CONFLICT (stream, seq, txn_idx) DO NOTHING`,
+  );
+  for (const row of rows) ins.run(...Object.values(row));
+}
+
+/**
+ * The rows {@link stageLeftOut} kept that still wait, with the reason. Read-only.
+ *
+ * @param db - The store.
+ * @param stream - The stream id.
+ * @returns The rows, oldest first; empty when the store has no inbox.
+ */
+export function leftOutRows(
+  db: DatabaseSync,
+  stream: string,
+): Array<{ table: string; uid: string; reason: string }> {
+  if (!hasTable(db, '_sync_inbox')) return [];
+  return db
+    .prepare(
+      `SELECT json_extract(txn_json, '$.ops[0].t') AS "table", json_extract(txn_json, '$.ops[0].u') AS uid,
+              coalesce(reason, status) AS reason
+         FROM _sync_inbox WHERE stream = ? AND seq < 0
+          AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')}) ORDER BY seq DESC`,
+    )
+    .all(stream, ...UNRESOLVED_INBOX_STATUSES) as Array<{
+    table: string;
+    uid: string;
+    reason: string;
+  }>;
 }
 
 const keyOf = (r: InboxRow): InboxKey => ({ stream: r.stream, seq: r.seq, txnIdx: r.txn_idx });
