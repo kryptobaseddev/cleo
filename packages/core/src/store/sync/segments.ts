@@ -378,6 +378,30 @@ export function unpushedSegments(
 }
 
 /**
+ * The ops sealed by `replica` that no pushed segment of `stream` carries yet: transactions not
+ * packed, plus those in segments still waiting to upload. A store without a bound replica counts
+ * every sealed transaction. Read-only.
+ *
+ * @param db - The store, with its sync tables.
+ * @param stream - The stream.
+ * @param replica - This store's replica, or `null`.
+ * @returns How many.
+ */
+export function unsentSealedOps(db: DatabaseSync, stream: string, replica: string | null): number {
+  const row = db
+    .prepare(
+      `SELECT coalesce(sum(t.op_count), 0) AS n FROM _sync_txn t
+        WHERE (?1 IS NULL OR t.replica = ?1)
+          AND (t.state = 'sealed'
+               OR EXISTS (SELECT 1 FROM _sync_segment_txn st JOIN _sync_segment s
+                            ON s.stream = st.stream AND s.replica_id = st.replica_id AND s.replica_seq = st.replica_seq
+                           WHERE st.stream = ?2 AND st.txn = t.txn AND s.state = 'sealed'))`,
+    )
+    .get(replica, stream) as { n: number };
+  return row.n;
+}
+
+/**
  * Record that the server stored a segment (a new append or a duplicate):
  * its stream `seq`.
  *

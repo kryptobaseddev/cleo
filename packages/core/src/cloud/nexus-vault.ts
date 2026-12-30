@@ -90,7 +90,6 @@ import {
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
   NEXUS_PAGE_LIMIT_MAX,
   type NexusCloudReplica,
-  type NexusSyncHold,
   nexusCloudDevicePageSchema,
   nexusCloudReplicaPageSchema,
   nexusCloudStatusSchema,
@@ -150,6 +149,7 @@ import {
   clearSyncHold,
   readSyncHold,
   setSyncHold,
+  storeHoldLine,
   syncHoldLine,
   unconfirmedHold,
 } from '../store/sync/hold.js';
@@ -234,7 +234,6 @@ import { NexusAccountError } from './nexus-auth.js';
 import { connectNexusCloud, nexusQueryPath } from './nexus-cloud.js';
 import { nexusApiErrorToAccountError } from './nexus-enrol.js';
 import { readNexusProjectLink } from './nexus-link.js';
-import { safeNexusProjectName } from './nexus-project-names.js';
 import {
   connectNexusVault,
   type NexusAccountKey,
@@ -253,6 +252,14 @@ import {
   needsSignedOutHistory,
 } from './revoked-history.js';
 import { homeStream, projectStream } from './streams.js';
+import {
+  rememberSyncHold,
+  type SyncHoldAnswer,
+  serverHold,
+  syncHeldRefusal,
+  syncHoldAnswer,
+  W_SYNC_HELD,
+} from './sync-hold.js';
 
 /** Default lease length of a push: long enough for a large upload, short enough to hand off. */
 export const NEXUS_VAULT_LEASE_TTL_SECONDS = 900;
@@ -1724,6 +1731,7 @@ async function pushJournalCheckpoint(
 ): Promise<CloudPushResult> {
   for (let attempt = 0; ; attempt++) {
     const synced0 = await syncOneStream({ conn, key }, opts, scope, 'checkpoint');
+    if (synced0.refusedKind === 'held') throw heldError(synced0.refused ?? synced0.status);
     if (synced0.status !== 'synced') {
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
@@ -2163,6 +2171,8 @@ async function pushNexusVaultImpl(
       }
     }
 
+    const heldLine = await heldNow(conn, t);
+    if (heldLine !== null) throw heldError(heldLine);
     // The lease is taken only after the cheap refusals and the up-to-date
     // check, and handed back when the push ends (kept only with `hold`).
     const acquired = await acquireLease(
@@ -2257,9 +2267,6 @@ export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
 const SYNC_DISABLED_KEPT_MESSAGE =
   'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on';
 
-/** Warning code: the project is on hold, or a restore could not learn whether it is (T16381). */
-export const W_SYNC_HELD = 'W_SYNC_HELD';
-
 /** The warnings an automatic enable reports back to its caller's envelope (T14911). */
 export function keptOffWarnings(r: { warnings?: readonly CloudWarning[] }): CloudWarning[] {
   return (r.warnings ?? []).filter(
@@ -2267,36 +2274,38 @@ export function keptOffWarnings(r: { warnings?: readonly CloudWarning[] }): Clou
   );
 }
 
-/** The mark of a hold Cleo Nexus reported. */
-const serverHold = (answer: NexusSyncHold): SyncHold => ({
-  source: 'server',
-  reason: safeNexusProjectName(answer.reason),
-  since: answer.since,
-  checkedAt: new Date().toISOString(),
-});
-
-/**
- * What Cleo Nexus says about a hold on the project: `null` when it never had one, `undefined` when
- * the server answers but does not know holds (an older one), `'unanswered'` when it could not be
- * asked, its answer about the hold cannot be read, or it does not show this account the project (its
- * `null` then means nothing).
- */
+/** Ask Cleo Nexus whether the project is on hold; a failed request is no answer. */
 async function askSyncHold(
   conn: Pick<NexusVaultConnection, 'find'>,
   projectId: string,
-): Promise<NexusSyncHold | null | undefined | 'unanswered'> {
+): Promise<SyncHoldAnswer> {
   try {
-    const status = await conn.find(
-      nexusQueryPath('/v1/status', { projectId }),
-      nexusCloudStatusSchema,
+    return syncHoldAnswer(
+      await conn.find(nexusQueryPath('/v1/status', { projectId }), nexusCloudStatusSchema),
     );
-    if (status === null) return undefined;
-    if (status.project?.registered !== true) return 'unanswered';
-    const { syncHold } = status.project;
-    return syncHold === 'unreadable' ? 'unanswered' : syncHold;
   } catch {
     return 'unanswered';
   }
+}
+
+/** The error of a command that sends a snapshot of a project on hold (T16382). */
+const heldError = (line: string): NexusAccountError =>
+  vaultError('E_NEXUS_SYNC_REFUSED', line, 'nothing was sent; nothing to do here until it ends');
+
+/**
+ * The line of the hold that forbids sending a snapshot of the store now, or `null`: asked right
+ * before the lease, so a held project is never asked for an upload (T16382).
+ */
+async function heldNow(
+  conn: Pick<NexusVaultConnection, 'find'>,
+  t: VaultTarget,
+): Promise<string | null> {
+  if (t.projectId === null) return null;
+  const { openDualScopeDbAtPath, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
+  const db = getDualScopeNativeDb(await openDualScopeDbAtPath('project', t.dbPath));
+  const hold = rememberSyncHold(db, await askSyncHold(conn, t.projectId));
+  // Only Cleo Nexus's own word stops a push by hand; a mark without it never did.
+  return hold?.source === 'server' ? storeHoldLine(db, t.streamId, t.replicaId, hold) : null;
 }
 
 /**
@@ -2370,7 +2379,7 @@ async function enableSyncPushImpl(
     snapshot: null,
     deltaSegmentSeq: null,
     replicaSeqFloor: null,
-    warnings: [...warnings, warning],
+    warnings: [...warnings.filter((w) => w.code !== warning.code), warning],
   });
   // T14911: a store the operator turned off with `cleo sync disable` stays off for the automatic
   // callers (login, cloud restore), whatever its cut state; only an explicit enable turns it back on.
@@ -2422,7 +2431,7 @@ async function enableSyncPushImpl(
       if (opts.keepDisabled === true) return keptOff(warning);
       opts.onHeld?.(warning);
       warnings.unshift(warning);
-      clearSyncHold(db);
+      if (hold.source === 'unconfirmed') clearSyncHold(db);
     }
   }
   const t: VaultTarget = { ...store, dataKey: dataKey ?? (await dataKeyOf()) };
@@ -2698,6 +2707,9 @@ async function enableSyncPushImpl(
       'run `cleo cloud pull` first, then enable push again',
     );
   }
+  // T16382: the cut sends a snapshot, which a held project does not take. A join above sends nothing.
+  const heldLine = await heldNow(conn, t);
+  if (heldLine !== null) return keptOff({ code: W_SYNC_HELD, message: heldLine });
   const git = gitTracking(t);
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
 
@@ -3228,6 +3240,9 @@ async function pushWithSession(
       'nothing was sealed or sent; relink the project (`cleo project link`) so both name one replica',
     );
   }
+  // T16382: a held project takes no writes; what is unsent stays, and the pull still runs.
+  const lineOf = (hold: SyncHold): string => storeHoldLine(db, t.streamId, replicaId, hold);
+  const hold = t.projectId === null ? null : rememberSyncHold(db, syncHoldAnswer(status));
   // §2.5 phase A (T13467): seal the secret values the pending captures will
   // send; only here, where the master key is held, never at store open.
   const { prepareSecretSeals, secretValuesKey } = await import('./secret-seal.js');
@@ -3250,13 +3265,19 @@ async function pushWithSession(
         try {
           return await journal.push(seg.replicaSeq, new Uint8Array(0), seg.meta, seg.sealed);
         } catch (err) {
-          const planRefused = planRefusal(err);
-          if (planRefused === null) throw err;
-          return { planRefused };
+          const held = syncHeldRefusal(err);
+          if (held !== null) {
+            setSyncHold(db, held);
+            return { refused: lineOf(held), refusedKind: 'held' };
+          }
+          const refused = planRefusal(err);
+          if (refused === null) throw err;
+          return { refused, refusedKind: 'plan' };
         }
       },
       serverOffsetMs: conn.http.lastServerOffsetMs,
       serverLastReplicaSeq: status?.replica?.lastReplicaSeq ?? null,
+      heldLine: hold === null ? null : lineOf(hold),
       registry: ReplicaRegistry.forDevice(conn.deviceId),
       ...(opts.allowUnreleased ? { allowUnreleased: true } : {}),
     });
@@ -3693,6 +3714,9 @@ async function syncOneStream(
           ? 'paused'
           : 'synced',
     refused: refused.length > 0 ? refused.join('; ') : null,
+    ...(push.refusedKind === 'held' && refused.length === 1
+      ? { refusedKind: 'held' as const }
+      : {}),
     skipped,
     sealed: push.sealed,
     built: push.built,
@@ -5071,6 +5095,8 @@ async function mapped<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (err) {
+    const held = syncHeldRefusal(err);
+    if (held !== null) throw heldError(syncHoldLine(held));
     throw err instanceof NexusError ? nexusApiErrorToAccountError(err) : err;
   }
 }

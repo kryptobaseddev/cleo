@@ -123,7 +123,9 @@ export async function runSyncEnablePush(args: Args): Promise<void> {
     (r) =>
       r.status === 'already'
         ? `Push is already on for ${r.streamId} (genesis cut at capture ${r.cut}).`
-        : `Push is on for ${r.streamId}: genesis cut at capture ${r.cut}, checkpoint ${r.snapshot?.checkpointId}${r.status === 'resumed' ? ' (resumed)' : ''}.`,
+        : r.status === 'kept-off'
+          ? `Nothing was sent for ${r.streamId}. ${terminalSafe(r.warnings.at(-1)?.message ?? '')}`
+          : `Push is on for ${r.streamId}: genesis cut at capture ${r.cut}, checkpoint ${r.snapshot?.checkpointId}${r.status === 'resumed' ? ' (resumed)' : ''}.`,
   );
 }
 
@@ -199,7 +201,9 @@ export async function runCloudSync(args: Args): Promise<void> {
         .flatMap((st) => [
           st.status === 'synced'
             ? `${st.streamId}: sent ${st.sent} segment(s), received ${st.received}, applied ${st.applied}${st.held > 0 ? `, ${st.held} held` : ''}${st.conflicts > 0 ? `, ${st.conflicts} in conflict` : ''} (at ${st.after} of ${st.head}).`
-            : `${st.streamId ?? st.scope}: ${st.status}${st.refused ? ` (${st.refused})` : ''}.`,
+            : st.refusedKind === 'held' && st.refused
+              ? terminalSafe(st.refused)
+              : `${st.streamId ?? st.scope}: ${st.status}${st.refused ? ` (${st.refused})` : ''}.`,
           ...(st.numbers ? numberLines(st.numbers).map(terminalSafe) : []),
         ])
         .join('\n'),

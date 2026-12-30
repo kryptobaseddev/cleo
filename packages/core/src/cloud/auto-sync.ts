@@ -417,9 +417,16 @@ export async function autoCloudSync(
           }),
         ]).finally(() => clearTimeout(timer));
         let outcome: AutoSyncOutcome = 'skipped';
-        for (const { scope, streamId, status, refused } of result.streams) {
+        for (const { scope, streamId, status, refused, refusedKind } of result.streams) {
           if (!pending.includes(scope)) continue;
-          if (status === 'failed' || status === 'refused') {
+          if (refusedKind === 'held') {
+            // T16382: neither a success nor a failure. The store remembers the hold, status shows it.
+            writeState(statePath(cleoHome, ids[scope], apiUrl), {
+              ...readAutoSyncState(cleoHome, ids[scope], apiUrl),
+              lastAttemptAt,
+              lastError: null,
+            });
+          } else if (status === 'failed' || status === 'refused') {
             // failureText emits CODE: message. Leg refusals carry free text.
             const prefix = /^(E_[A-Z0-9_]+):\s*/.exec(refused ?? '');
             const code =

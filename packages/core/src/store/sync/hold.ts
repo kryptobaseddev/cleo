@@ -12,7 +12,10 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import type { SyncHold } from '@cleocode/contracts';
+import { localBacklog } from './apply-intent.js';
+import { isSyncFlagOn } from './flags.js';
 import { ensureSyncSchema, hasTable, putSyncMeta } from './schema.js';
+import { unsentSealedOps } from './segments.js';
 
 /** `_sync_meta` key of the hold, beside `sync.disabled`; neither sets nor clears the other. */
 const SYNC_HOLD_KEY = 'sync.hold';
@@ -104,4 +107,27 @@ export function syncHoldLine(
     : '';
   const pulling = now.pulling === true ? ' Changes from other devices still arrive.' : '';
   return `Sync of this project is on hold in Cleo Nexus${since}${reason}.${unsent}${pulling}`;
+}
+
+/**
+ * {@link syncHoldLine} with what this store knows: its unsent changes, and whether it still pulls.
+ * `cleo cloud status` counts the same. Read-only.
+ *
+ * @param db - The project store.
+ * @param stream - Its stream.
+ * @param replica - Its replica, or `null`.
+ * @param hold - The hold.
+ * @returns The line.
+ */
+export function storeHoldLine(
+  db: DatabaseSync,
+  stream: string,
+  replica: string | null,
+  hold: SyncHold,
+): string {
+  const outbox = hasTable(db, '_sync_txn') && hasTable(db, '_sync_segment');
+  return syncHoldLine(hold, {
+    ...(outbox ? { unsent: unsentSealedOps(db, stream, replica) + localBacklog(db).live } : {}),
+    pulling: isSyncFlagOn(db, 'sync.pull'),
+  });
 }

@@ -869,6 +869,8 @@ export interface CloudStatusSyncStream {
   readonly flags: CloudSyncFlags;
   /** Sync was turned off here on purpose (T16333); `null` when it was not, absent from older results. */
   readonly disabled?: CloudSyncDisabled | null;
+  /** The hold on the project this store remembers (T16382); `null` without one, absent from older results. */
+  readonly hold?: SyncHold | null;
   /** Captured changes not yet sealed into ops (`_sync_capture` live rows). */
   readonly unsealedOps: number;
   /** When the oldest unsealed change was captured (epoch ms), or `null`. */

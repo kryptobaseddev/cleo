@@ -225,7 +225,8 @@ export interface CloudSyncPushEnableResult {
    * never synced with the stream joins too, keeping its own rows (see `merged`, T13466).
    * `kept-off`: an automatic enable (login, cloud restore) left a store the operator turned off
    * with `cleo sync disable` off and warned `W_SYNC_DISABLED_KEPT` (T14911), or a project on hold in
-   * Cleo Nexus, or without an answer about it, off and warned `W_SYNC_HELD` (T16381).
+   * Cleo Nexus, or without an answer about it, off and warned `W_SYNC_HELD` (T16381). An enable by
+   * hand is also kept off when it would have to send a snapshot of a project on hold (T16382).
    */
   status: 'enabled' | 'resumed' | 'already' | 'joined' | 'kept-off';
   /**
@@ -295,6 +296,8 @@ export interface CloudSyncStreamResult {
   status: 'synced' | 'disabled' | 'paused' | 'not-attached' | 'refused' | 'failed';
   /** Why this stream did not sync fully, or null. */
   refused: string | null;
+  /** `held`: the only refusal is a hold on the project in Cleo Nexus (T16382); absent otherwise. */
+  refusedKind?: 'held';
   /**
    * Legs with nothing to do, not failures: a flag off, or push before this store has its own genesis
    * (a store that only pulls).

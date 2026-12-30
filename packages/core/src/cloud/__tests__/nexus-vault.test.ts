@@ -7161,6 +7161,120 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(fake.stream(STREAM).segments).toHaveLength(before + 1);
   });
 
+  describe('a project on hold in Cleo Nexus (T16382)', () => {
+    const HELD = { held: true, reason: 'repair', since: NOW };
+    const LINE = `Sync of this project is on hold in Cleo Nexus since ${NOW.slice(0, 10)}: project repair.`;
+    const KEPT = `${LINE} 1 change stays on this computer and is sent when the hold ends. Changes from other devices still arrive.`;
+    const uploads = () =>
+      fake.writes.filter((w) => /segments|checkpoints|blobs|attachments/.test(w)).length;
+    const add = (m: Machine, dbPath: string, id: string) =>
+      on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('${id}', 'title ${id}', 'task', 'pending', 'medium', 'uid-${id}', 'fp-${id}')`,
+        );
+      });
+    const sync = (m: Machine) =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+
+    /** A syncing store with one segment waiting on the stream and one change of its own unsent. */
+    async function syncing(): Promise<{ m: Machine; dbPath: string }> {
+      const { m, dbPath } = await journalMachine();
+      await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+      await add(m, dbPath, 'H1');
+      await on(m, () => pushSyncStream(vopts(m, { allowUnreleased: true })));
+      await on(m, async () =>
+        setSyncFlag(await storeOf(dbPath), 'sync.pull', true, { allowUnreleased: true }),
+      );
+      await add(m, dbPath, 'H2');
+      return { m, dbPath };
+    }
+
+    it('sends nothing, still pulls, says one same line everywhere, and goes on once released', async () => {
+      const { m, dbPath } = await syncing();
+      const sent = uploads();
+      fake.syncHold = HELD;
+      expect((await sync(m)).streams[0]).toMatchObject({
+        status: 'refused',
+        refused: KEPT,
+        refusedKind: 'held',
+        sent: 0,
+        received: 1,
+        applied: 1,
+      });
+      expect((await sync(m)).streams[0]).toMatchObject({ refused: KEPT, refusedKind: 'held' });
+      const snapshot = await failure(
+        on(m, () => pushNexusVault(vopts(m, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(snapshot).toMatchObject({ code: 'E_NEXUS_SYNC_REFUSED', message: KEPT });
+      expect(snapshot.fix).not.toMatch(/login|cloud sync|again/);
+      expect(uploads()).toBe(sent);
+
+      process.env['CLEO_NEXUS_API_URL'] = API;
+      const { projectSyncHint } = await import('../project-sync-receipt.js');
+      const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+      const hint = () =>
+        on(m, async () => (await projectSyncHint(m.root, await storeOf(dbPath))).text);
+      const holdsInStatus = async () =>
+        (await on(m, () => getNexusCloudStatus(vopts(m)))).warnings
+          .filter((w) => w.code === 'W_SYNC_HELD')
+          .map((w) => w.message);
+      expect(await hint()).toBe(KEPT);
+      expect(await holdsInStatus()).toEqual([KEPT]);
+
+      fake.syncHold = { held: false };
+      expect(await holdsInStatus()).toEqual([]);
+      expect((await sync(m)).streams[0]).toMatchObject({ status: 'synced', sent: 1 });
+      expect(await hint()).not.toContain('on hold');
+    });
+
+    it('a hold set during the push is remembered, also when the server then says nothing about holds', async () => {
+      const { m } = await syncing();
+      fake.syncHold = null;
+      fake.beforeSegment = {
+        deviceId: DEVICE_A,
+        run: async () => {
+          throw new ApiFail(403, 'E_FORBIDDEN', {
+            reason: 'sync-held',
+            holdReason: 'repair',
+            since: NOW,
+          });
+        },
+      };
+      const before = fake.stream(STREAM).segments.length;
+      const refused = { status: 'refused', refused: KEPT, refusedKind: 'held', sent: 0 };
+      expect((await sync(m)).streams[0]).toMatchObject({ ...refused, received: 1 });
+      const sent = uploads();
+      fake.syncHold = undefined;
+      expect((await sync(m)).streams[0]).toMatchObject(refused);
+      expect(uploads()).toBe(sent);
+      expect(fake.stream(STREAM).segments).toHaveLength(before);
+      fake.syncHold = null;
+      expect((await sync(m)).streams[0]).toMatchObject({ status: 'synced', sent: 1 });
+    });
+
+    it('a server without the field syncs as before', async () => {
+      const { m } = await syncing();
+      fake.syncHold = undefined;
+      expect((await sync(m)).streams[0]).toMatchObject({ status: 'synced', sent: 1 });
+    });
+
+    it('neither a first snapshot nor turning push on by hand uploads anything', async () => {
+      const { m } = await journalMachine();
+      fake.syncHold = HELD;
+      const push = await failure(on(m, () => pushNexusVault(vopts(m, { scope: 'project' }))));
+      expect(push).toMatchObject({ code: 'E_NEXUS_SYNC_REFUSED' });
+      expect(push.message).toContain(LINE);
+      const enable = () => on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+      const kept = await enable();
+      expect(kept.status).toBe('kept-off');
+      expect(kept.warnings.at(-1)?.message).toContain(LINE);
+      expect(uploads()).toBe(0);
+      expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
+      fake.syncHold = { held: false };
+      expect((await enable()).status).toBe('enabled');
+    });
+  });
+
   it('C-1: with the journal flags off, cloud sync refuses with E_SYNC_DISABLED naming the remedy', async () => {
     const { m } = await journalMachine();
     const refused = await failure(on(m, () => cloudSync(vopts(m, { scope: 'project' }))));
