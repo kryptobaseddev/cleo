@@ -640,6 +640,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       initCode?: number;
       exitCode?: number | null;
       stdout?: string;
+      stderr?: string;
       leaves?: string | null;
       env?: NodeJS.ProcessEnv;
     } = {},
@@ -666,7 +667,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
           return { exitCode: o.initCode ?? 0, stdout: '', stderr: 'no space' };
         bin = o.leaves === undefined ? LAUNCHER : o.leaves;
         const exitCode = o.exitCode === undefined ? 0 : o.exitCode;
-        return { exitCode, stdout: o.stdout ?? TABLE, stderr: '' };
+        return { exitCode, stdout: o.stdout ?? TABLE, stderr: o.stderr ?? '' };
       },
     });
     return { result, ran, asked };
@@ -787,6 +788,17 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       reason: expect.stringMatching(/^daemon: .*no daemon answers on port 7373/),
       fix: expect.stringContaining('setup --yes'),
     });
+    // An agent that is not installed is no reason; the real one comes on stderr, or as an error row.
+    const absent = `claude  skipped    -           -  not found\n${TABLE}`;
+    const port = await setUp({
+      exitCode: 1,
+      stdout: absent,
+      stderr: 'port 7373 on 127.0.0.1 is in use by another program: error EADDRINUSE',
+    });
+    expect(port.result).toMatchObject({ reason: expect.stringMatching(/^port 7373 .* in use/) });
+    const row = 'codex   error      hooks       ~/.codex/hooks.json  permission denied';
+    const unwritable = await setUp({ exitCode: 1, stdout: `${absent}\n${row}` });
+    expect(unwritable.result).toMatchObject({ reason: row });
     const late = await setUp({ exitCode: null, stdout: '', leaves: null });
     expect(late.result).toMatchObject({
       state: 'failed',
