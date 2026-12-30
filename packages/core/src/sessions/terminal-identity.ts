@@ -1538,14 +1538,14 @@ export function harnessAbove(
 /**
  * Whether the key names no agent program and no conversation: a shell, `node` or any other program
  * that ran a script under `CLEO_AGENT_ID`. It ends with its script (T16461). Keys of a place
- * (worktree, pane, tab) name neither.
+ * (worktree, pane, tab) name neither. An `ambiguous` key carries several conversations (T16472).
  *
  * @param key - A caller's or a recorded key.
  * @returns `true` when the key is no sign of an agent.
  * @task T16461
  */
 export function namesNoAgent(key: Pick<TerminalKey, 'key'>): boolean {
-  if (conversationKey([key])) return false;
+  if (key.key.startsWith('ambiguous:') || conversationKey([key])) return false;
   const program = /^harness:([^:]+):/.exec(key.key)?.[1];
   return program === undefined || !KNOWN_HARNESSES.has(program);
 }

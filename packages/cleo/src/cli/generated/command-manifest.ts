@@ -835,7 +835,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'goalCommand',
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, resume or end a goal, install CLEO Goal, show status or manage durable external waits.',
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
   {
