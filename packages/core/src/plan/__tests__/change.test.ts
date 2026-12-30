@@ -208,7 +208,7 @@ describe('the plan of a running goal (T16617)', () => {
         reason: 'waits for the key of the second shelf '.repeat(4),
         updatedAt: Date.now() + 1000,
         criteria: {
-          C1: { status: 'fail', from: from(name('first')) },
+          C1: { status: 'pass', from: from(name('first')) },
           C2: { status: 'fail', from: from(name('second')) },
         },
       },
