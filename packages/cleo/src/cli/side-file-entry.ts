@@ -17,6 +17,7 @@ import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { HookJsonValue } from '@cleocode/contracts';
+import type { RefusedSideFile } from '@cleocode/core/harness/side-file-capture.js';
 import type { SideFileTurn } from '@cleocode/core/harness/side-file-take-in.js';
 
 /** Harnesses `cleo hook side-file` answers for. */
@@ -206,6 +207,24 @@ export async function sideFilesCommitted(stdin: string, env: Env, cwd: string): 
   return files.length === 0 ? '' : commitText(files);
 }
 
+const preToolUse = (answer: JsonObject): string =>
+  `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...answer } })}\n`;
+
+/** The tool must not run. */
+function refusal(provider: SideFileProvider, reason: string): string {
+  return provider === 'opencode'
+    ? `${JSON.stringify({ refuse: reason })}\n`
+    : preToolUse({ permissionDecision: 'deny', permissionDecisionReason: reason });
+}
+
+/** The tool runs, and the agent is told something beside it. */
+function notice(provider: SideFileProvider, text: string): string {
+  if (provider === 'kimi') return `${text}\n`; // Kimi adds plain output to the context.
+  return provider === 'opencode'
+    ? `${JSON.stringify({ context: text })}\n`
+    : preToolUse({ additionalContext: text });
+}
+
 /**
  * Answer one event of a harness.
  *
@@ -213,7 +232,7 @@ export async function sideFilesCommitted(stdin: string, env: Env, cwd: string): 
  * @param stdin - the event.
  * @param env - environment (`HOME`, `CLAUDE_PROJECT_DIR`, `CLEO_SIDE_FILES`).
  * @param cwd - the hook's working directory.
- * @returns a refusal in the harness's protocol, or `''` to let the tool run.
+ * @returns a refusal or a notice in the harness's protocol, or `''` to let the tool run.
  */
 export async function sideFileHook(
   provider: SideFileProvider,
@@ -225,7 +244,7 @@ export async function sideFileHook(
   if (!isRecord(raw) || typeof raw.session_id !== 'string') return '';
   // Codex: nothing will be written, or it is written on another machine.
   if (raw.review_only === true || raw.tool_target_is_remote === true) return '';
-  const { captureSideFiles, refusalText, rememberNamedFiles } = await import(
+  const { captureSideFiles, keptText, refusalText, rememberNamedFiles } = await import(
     '@cleocode/core/harness/side-file-capture.js'
   );
   if (raw.hook_event_name === 'UserPromptSubmit') {
@@ -233,18 +252,11 @@ export async function sideFileHook(
     return '';
   }
   const caller = await callerOf(provider, raw.session_id, raw, env, cwd);
-  const refused = await captureSideFiles({ ...caller, input: raw.tool_input }, env);
-  if (refused.length === 0) return '';
-  const reason = refusalText(refused);
-  const answer: HookJsonValue =
-    provider === 'opencode'
-      ? { refuse: reason }
-      : {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: reason,
-          },
-        };
-  return `${JSON.stringify(answer)}\n`;
+  const kept: RefusedSideFile[] = [];
+  const refused = await captureSideFiles(
+    { ...caller, input: raw.tool_input, kept: (file) => kept.push(file) },
+    env,
+  );
+  if (refused.length > 0) return refusal(provider, refusalText(refused));
+  return kept.length > 0 ? notice(provider, keptText(kept)) : '';
 }
