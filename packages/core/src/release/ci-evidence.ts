@@ -3307,6 +3307,23 @@ export function newestMainDescendants(mergeSha: string, limit: number, cwd: stri
   return (gitRead(cwd, args) ?? '').split('\n').filter((sha) => /^[0-9a-f]{40}$/.test(sha));
 }
 
+/**
+ * Whether `sha` is a commit of the default branch itself: one a push put there, not one that a
+ * merge only brought in (T15622).
+ *
+ * @param sha - The full commit SHA.
+ * @param cwd - Repository work tree.
+ * @returns `false` also when git or the default branch cannot be read.
+ * @task T15622
+ */
+export function isDefaultBranchCommit(sha: string, cwd: string): boolean {
+  const { ref, landed } = defaultOnDefaultBranch(sha, cwd);
+  if (ref === null || !landed) return false;
+  // Walked from the tip along first parents, the oldest commit after `sha` has it as first parent.
+  const walked = gitRead(cwd, ['rev-list', '--first-parent', '--parents', `${sha}..${ref}`]);
+  return walked === '' || walked?.split('\n').at(-1)?.split(' ')[1] === sha;
+}
+
 /** Default {@link ResolveCiEvidenceOptions.treeOf}: `git rev-parse <sha>^{tree}`. */
 function defaultTreeOf(sha: string, cwd: string): string | null {
   return gitRead(cwd, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`]);
