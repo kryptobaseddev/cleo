@@ -126,7 +126,9 @@ describe('readOpenPlans (T16615)', () => {
         `Goal recovery (T001, draft, its task has another question: cleo ask show ${other.decisionId}): cleo docs fetch recovery`,
       ],
     });
-    // One that names the plan makes it wait, whatever was asked before.
+    // One that names the plan makes it wait, whatever was asked before. Asking parks the task, so
+    // somebody has gone on with it in between.
+    await env.accessor.updateTaskFields('T001', { status: 'pending' });
     const own = await ask('Accept goal recovery as written?');
     expect(await readOpenPlans(env.tempDir, 'T001')).toMatchObject({
       waitingOnOwner: 1,
