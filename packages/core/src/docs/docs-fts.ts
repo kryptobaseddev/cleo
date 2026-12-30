@@ -404,6 +404,45 @@ function queryIndex(native: DatabaseSync, query: string, limit: number, onPartia
   return some;
 }
 
+/** Docs per lookup in {@link docsMaybeTitled}. */
+const TITLE_CANDIDATES = 16;
+
+/**
+ * The docs that may carry exactly this title (T16616): those whose text starts with the name, then
+ * the best others that contain it as a phrase (a title can follow frontmatter). The index keeps no
+ * title of its own, so the caller compares each doc's heading. It never reads a body here.
+ *
+ * @param projectRoot - Project root.
+ * @param name - The title, as words of letters and digits split by spaces.
+ * @param snapshot - Search the index of this read snapshot as it stands.
+ * @returns Slugs, the likeliest first, or null when there is no usable index.
+ */
+export async function docsMaybeTitled(
+  projectRoot: string,
+  name: string,
+  snapshot?: DatabaseSync,
+): Promise<string[] | null> {
+  try {
+    const native = snapshot ?? (await bindTasksDomain(projectRoot)).native;
+    if (!snapshot)
+      await syncBound(projectRoot, native, DOCS_FTS_READ_BUSY_TIMEOUT_MS).catch(() => null);
+    if (!indexExists(native)) return null;
+    const stmt = native.prepare(
+      `SELECT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
+        `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
+        `ORDER BY bm25(${DOCS_FTS_TABLE}, ${BM25_WEIGHTS}) LIMIT ${TITLE_CANDIDATES}`,
+    );
+    // The name holds letters, digits and spaces only, so it cannot leave its quotes.
+    const phrase = `"${name.replace(/[^\p{L}\p{N} ]/gu, ' ')}"`;
+    const slugs = [`body : ^ ${phrase}`, `body : ${phrase}`].flatMap((expression) =>
+      (stmt.all(expression) as Array<{ slug: string }>).map((row) => row.slug),
+    );
+    return [...new Set(slugs)];
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The most of `words` that one of these docs holds, from the index: it keeps no
  * body to read (T16268). Call it after a search, which brings the index up to date.

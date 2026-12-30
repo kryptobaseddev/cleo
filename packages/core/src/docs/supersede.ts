@@ -27,9 +27,11 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { Warning } from '@cleocode/lafs';
 import { and, eq, ne, or } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { mirrorConduitDocMeta, resolveRegistryRowDocSlug } from '../store/conduit-doc-history.js';
 import { docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
@@ -194,6 +196,75 @@ export async function preserveIncomingSupersessionOnReuse(
   for (const id of repointIncomingSupersessionEdges(db, rowId, prior.id)) {
     await mirrorConduitDocMeta(projectRoot, { rowId: id });
   }
+}
+
+/**
+ * Take a registry row that is about to be deleted out of every supersession chain (T16409).
+ *
+ * A row naming it names its neighbour on that side instead: with A replaced by B replaced by
+ * C, removing B leaves A replaced by C. A doc whose successor was the last of the chain stays
+ * superseded with no successor row; its identity row keeps naming the removed doc, and when one
+ * of the two has no identity a warning says that the name is lost. When the removed row is only
+ * a version of a doc that lives on, the pointers move to that doc's row.
+ *
+ * Call inside the caller's transaction, before the delete; a throw must roll it back.
+ *
+ * @param db - The caller's transaction handle.
+ * @param projectRoot - Absolute project root.
+ * @param rowId - The row being deleted.
+ * @returns Null when no row named the deleted one, else the warnings to show once committed.
+ * @task T16409
+ */
+// @sync-side-effect docs.supersession.follows-slug the rows naming a deleted row name its neighbour in the chain, and a superseded doc stays superseded, in the transaction that deletes it (T16409)
+export async function releaseSupersessionOfRemovedRow(
+  db: NodeSQLiteDatabase,
+  projectRoot: string,
+  rowId: string,
+): Promise<Warning[] | null> {
+  const warnings: Warning[] = [];
+  const incoming = db
+    .select()
+    .from(docsAttachments)
+    .where(
+      and(
+        ne(docsAttachments.id, rowId),
+        or(eq(docsAttachments.supersedes, rowId), eq(docsAttachments.supersededBy, rowId)),
+      ),
+    )
+    .all();
+  if (incoming.length === 0) return null;
+  const removed = db.select().from(docsAttachments).where(eq(docsAttachments.id, rowId)).get();
+  const slug = await resolveRegistryRowDocSlug(projectRoot, rowId);
+  const live = slug
+    ? db.select().from(docsAttachments).where(eq(docsAttachments.slug, slug)).get()
+    : undefined;
+  const survivor = live && live.id !== rowId ? live.id : null;
+  // The identity rows name the removed doc before its row goes.
+  for (const { id } of incoming) await mirrorConduitDocMeta(projectRoot, { rowId: id });
+  for (const row of incoming) {
+    const next = (pointer: string | null, neighbour: string | null): string | null => {
+      if (pointer !== rowId) return pointer;
+      const target = survivor ?? neighbour;
+      return target === row.id ? null : target;
+    };
+    const supersededBy = next(row.supersededBy, removed?.supersededBy ?? null);
+    db.update(docsAttachments)
+      .set({ supersedes: next(row.supersedes, removed?.supersedes ?? null), supersededBy })
+      .where(eq(docsAttachments.id, row.id))
+      .run();
+    await mirrorConduitDocMeta(projectRoot, { rowId: row.id });
+    if (row.lifecycleStatus !== 'superseded' || supersededBy !== null || !row.slug) continue;
+    const { resolveDocRef } = await import('./slug-rename.js');
+    const ref = await resolveDocRef(projectRoot, row.slug, { quiet: true });
+    if (ref?.meta.supersededByUid) continue;
+    // The delete is safe and the doc stays superseded, so the removal goes through; only the name is lost.
+    warnings.push({
+      // @sync-invariant none:input-shape the warning only says that a name cannot be shown later; it rejects nothing
+      code: 'W_DOC_SUCCESSOR_UNNAMED',
+      message: `'${row.slug}' stays superseded by the removed ${slug ? `'${slug}'` : 'document'}, but one of the two has no version history, so the link between them is lost: '${row.slug}' can no longer say what replaced it. Name another replacement with \`cleo docs update ${shellQuote(row.slug)} --status superseded --superseded-by NEW_SLUG\`.`,
+    });
+  }
+  return warnings;
 }
 
 /** Row shape projected from `docs_attachments` during the supersede transaction. */

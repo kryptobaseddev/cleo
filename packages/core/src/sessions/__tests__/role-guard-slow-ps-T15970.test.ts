@@ -16,6 +16,7 @@ import {
 import { assertSessionHolder, resumeAsHolder } from '../role-guard.js';
 import {
   CALLER_START_KEY,
+  isScriptOf,
   LAUNCHER_PARENT_KEY,
   TERMINAL_KEY_SOURCES,
 } from '../terminal-identity.js';
@@ -188,6 +189,39 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
       },
       60_000,
     );
+  });
+
+  it('tells a script to try again when ps cannot read a program above it (T16472)', async () => {
+    const above = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+    try {
+      // The program that runs the script is read; the one above it, perhaps the holder, is not.
+      await fakePs(
+        `case "$*" in *"-p ${process.ppid}") echo '${above.pid} ${START} node step.js' ;; *) exit 1 ;; esac`,
+      );
+      await heldBy(process.pid);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+      vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
+      vi.stubEnv('CLEO_SESSION_ID', ID);
+      await expect(assertSessionHolder(root, ID)).rejects.toMatchObject({
+        fix: expect.stringContaining('Run the same command again'),
+        details: { duplicateBinding: `unread pid ${above.pid}` },
+      });
+    } finally {
+      above.kill();
+    }
+  });
+
+  it('takes a caller with two conversation ids for a script only when it names the session (T16472)', async () => {
+    await slowPs(0);
+    const both = {
+      key: `ambiguous:${provider.key}&env:CODEX_THREAD_ID=other`,
+      source: 'CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID',
+      kind: 'ambiguous' as const,
+    };
+    const { key } = harness(process.ppid);
+    expect(isScriptOf(key, [both], ID)).toBe(false);
+    vi.stubEnv('CLEO_SESSION_ID', ID);
+    expect(isScriptOf(key, [both], ID)).toBe(true);
   });
 
   it('believes a working ps, not the launcher', async () => {

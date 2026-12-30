@@ -20,7 +20,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { boundedExecOptions, findOnPath } from '@cleocode/paths';
 import { loadEsmSync } from './lib/load-esm-sync.js';
@@ -1133,8 +1133,99 @@ export interface RefreshStaleGlobalInstructionsOptions {
   timeoutMs?: number;
   /** Providers to scan and refresh. @defaultValue every installed provider */
   providers?: Provider[];
+  /** Project whose instruction files count for each harness (T16622). @defaultValue none checked */
+  projectRoot?: string;
   /** Run even under Vitest (tests pass a temp HOME and explicit providers). @defaultValue false */
   force?: boolean;
+}
+
+/** The protocol in a text: the stamp of its embedded file, or the note of a hub that holds it. */
+const PROTOCOL_TEXT =
+  /^<!-- (?:CAAMP:SOURCE \S*CLEO-INJECTION\.md [a-f0-9]{64} -->$|CLEO protocol embedded:)/m;
+
+/** Find the installed harnesses that neither their global file nor the project instructs. */
+async function harnessesWithoutInstructions(
+  projectRoot: string,
+  scan: GlobalInstructionStalenessReport,
+  providers?: Provider[],
+): Promise<string[]> {
+  const { getInstalledProviders, isHomeProject, resolveInstructionDelivery } = await import(
+    '@cleocode/caamp'
+  );
+  // A project in the home directory gets no instruction files (T13257).
+  if (isHomeProject(projectRoot)) return [];
+  // The readers of CLAUDE.md and GEMINI.md expand `@path` lines, so there the
+  // lines are followed. No reader of AGENTS.md is known to expand them.
+  const reads = async (path: string, instructFile: string): Promise<boolean> => {
+    let text: string;
+    try {
+      text = await readFile(path, 'utf-8');
+    } catch {
+      return false;
+    }
+    if (instructFile !== 'AGENTS.md')
+      text = (await resolveInstructionDelivery(text, dirname(path))).content;
+    return PROTOCOL_TEXT.test(text);
+  };
+  const missing: string[] = [];
+  for (const { id, instructFile } of providers ?? getInstalledProviders()) {
+    const global = scan.files.find((file) => file.providers.includes(id));
+    if (global && (await reads(global.path, instructFile))) continue;
+    if (!(await reads(join(projectRoot, instructFile), instructFile))) missing.push(id);
+  }
+  return missing;
+}
+
+/** Sentence naming the harnesses that get no instructions; names no command, since none helps yet (T16626). */
+function missingReason(missing: string[]): string {
+  return `No CLEO instructions reach ${missing.join(', ')} in this project`;
+}
+
+/**
+ * Doctor check: does every installed harness get CLEO's instructions in this
+ * project? Read-only (T16622).
+ *
+ * @param projectRoot - Project to check.
+ * @param providers - Harnesses to check. @defaultValue every installed one
+ * @returns A warning naming the harnesses that get none.
+ *
+ * @example
+ * ```typescript
+ * const check = await checkHarnessInstructions('/path/to/project');
+ * process.stderr.write(`${check.message}\n`);
+ * ```
+ *
+ * @task T16622
+ */
+export async function checkHarnessInstructions(
+  projectRoot: string,
+  providers?: Provider[],
+): Promise<InjectionCheckResult> {
+  const base = { id: 'harness_instructions', category: 'configuration' };
+  let missing: string[];
+  try {
+    const { checkGlobalInstructionStaleness } = await import('@cleocode/caamp');
+    const scan = await checkGlobalInstructionStaleness({ providers });
+    missing = await harnessesWithoutInstructions(projectRoot, scan, providers);
+  } catch (err) {
+    return {
+      ...base,
+      status: 'warning',
+      message: `Could not check which harnesses get CLEO's instructions: ${err instanceof Error ? err.message : String(err)}`,
+      details: {},
+      fix: null,
+    };
+  }
+  return {
+    ...base,
+    status: missing.length > 0 ? 'warning' : 'passed',
+    message:
+      missing.length > 0
+        ? missingReason(missing)
+        : 'CLEO instructions reach every installed harness in this project',
+    details: { missing },
+    fix: null,
+  };
 }
 
 /** Remedy text for hand-appended copies of managed content. */
@@ -1160,9 +1251,15 @@ function failedRefresh(reason: string): GlobalInstructionRefreshReport {
  * Never writes (T13409): those files are the owner's, so a stale one is
  * reported as `skipped` with the command that refreshes it.
  */
-async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructionRefreshReport> {
+async function runGlobalRefresh(
+  providers?: Provider[],
+  projectRoot?: string,
+): Promise<GlobalInstructionRefreshReport> {
   const { checkGlobalInstructionStaleness } = await import('@cleocode/caamp');
   const scan = await checkGlobalInstructionStaleness({ providers });
+  const missing = projectRoot
+    ? await harnessesWithoutInstructions(projectRoot, scan, providers)
+    : [];
   const report: GlobalInstructionRefreshReport = {
     status: 'current',
     stale: scan.needsSync,
@@ -1170,11 +1267,18 @@ async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructi
     updated: [],
     ...(scan.duplicates.length > 0 ? { remedy: duplicateRemedy(scan.duplicates) } : {}),
   };
-  if (scan.needsSync.length === 0) return report;
-  report.status = 'skipped';
-  report.reason =
-    'CLEO does not write user-global instruction files; refresh the stale ones yourself';
-  report.remedy = GLOBAL_INSTRUCTION_REMEDY;
+  if (scan.needsSync.length > 0) {
+    report.status = 'skipped';
+    report.reason =
+      'CLEO does not write user-global instruction files; refresh the stale ones yourself';
+    report.remedy = GLOBAL_INSTRUCTION_REMEDY;
+  }
+  if (missing.length > 0) {
+    // A stale file stays reported beside it, with the command that refreshes that file.
+    report.status = 'missing';
+    report.missing = missing;
+    report.reason = [missingReason(missing), report.reason].filter(Boolean).join('. ');
+  }
   return report;
 }
 
@@ -1188,6 +1292,8 @@ async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructi
  * T13409 it then regenerated the stale files, which rewrote the owner's
  * `~/.claude/CLAUDE.md`; CLEO never writes user-global instruction files, so a
  * stale file is now reported as `skipped` with {@link GLOBAL_INSTRUCTION_REMEDY}.
+ * With `projectRoot`, a harness that gets instructions neither from its global file
+ * nor from the project is reported as `missing` (T16622).
  *
  * It is bounded (`timeoutMs`), never throws, and writes nothing to stdout: the
  * outcome is returned for the caller to place in its envelope. Set
@@ -1232,7 +1338,9 @@ export async function refreshStaleGlobalInstructions(
   });
   try {
     return await Promise.race([
-      runGlobalRefresh(options.providers).catch((err: Error) => failedRefresh(err.message)),
+      runGlobalRefresh(options.providers, options.projectRoot).catch((err: Error) =>
+        failedRefresh(err.message),
+      ),
       timeout,
     ]);
   } finally {

@@ -32,6 +32,7 @@ import {
   WORKER_MCP_CLAUDE_IGNORE,
   WORKER_MCP_CODEX_IGNORE,
   WORKER_MCP_CODEX_MARKER,
+  WORKTREE_AUTO_REMOVED_FILE,
   workerMcpClaudeSettings,
 } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -98,6 +99,43 @@ afterEach(() => {
   if (prevCleoHome === undefined) delete process.env['CLEO_HOME'];
   else process.env['CLEO_HOME'] = prevCleoHome;
   rmSync(base, { recursive: true, force: true });
+});
+
+describe('worktrees CLEO removes by itself (T16412)', () => {
+  const rows = () => {
+    const log = join(repo, WORKTREE_AUTO_REMOVED_FILE);
+    return existsSync(log)
+      ? readFileSync(log, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+      : [];
+  };
+
+  it('are recorded with task, path, branch, head and reason; a requested removal is not', async () => {
+    mkdirSync(join(repo, '.cleo'));
+    const asked = worktree('T80');
+    expect((await destroyWorktree(repo, { taskId: 'T80' })).worktreeRemoved).toBe(true);
+    expect(existsSync(asked)).toBe(false);
+    expect(rows()).toEqual([]);
+
+    const path = worktree('T81');
+    const head = git(path, 'rev-parse', 'HEAD');
+    disposeWorktree({ worktreePath: path, taskId: 'T81', reason: 'census', dryRun: true });
+    expect(rows()).toEqual([]);
+    expect(disposeWorktree({ worktreePath: path, taskId: 'T81', reason: 'census' }).removed).toBe(
+      true,
+    );
+    expect(rows()).toEqual([
+      { at: expect.any(String), taskId: 'T81', path, branch: 'task/T81', head, reason: 'census' },
+    ]);
+  });
+
+  it('leave no file in a repository without a CLEO store', () => {
+    const path = worktree('T82');
+    expect(disposeWorktree({ worktreePath: path, taskId: null, reason: 'gc' }).removed).toBe(true);
+    expect(existsSync(join(repo, '.cleo'))).toBe(false);
+  });
 });
 
 describe('worktree.holdRemoval (T16296)', () => {

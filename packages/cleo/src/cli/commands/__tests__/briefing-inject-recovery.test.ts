@@ -117,13 +117,17 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
     setFieldContext(resolveFieldContext({ field }));
     drainWarnings();
     const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     await runCommand(briefingCommand, {
       rawArgs: ['inject', '--section', 'nexus', '--format', format],
     });
     expect(process.exitCode).toBe(1);
     expect(outputs).toEqual([]);
-    const text = stdout.mock.calls.map(([chunk]) => String(chunk)).join('');
-    expect(text).not.toContain('private body');
+    // ADR-086 §2.2 (T16627): with --field the envelope goes to stderr, stdout stays empty.
+    if (field) expect(stdout).not.toHaveBeenCalled();
+    const calls = (field ? stderr : stdout).mock.calls.map(([chunk]) => String(chunk));
+    const text = field ? (calls.find((chunk) => chunk.startsWith('{')) ?? '') : calls.join('');
+    expect(calls.join('')).not.toContain('private body');
     expect(JSON.parse(text)).toMatchObject({
       success: false,
       error: {

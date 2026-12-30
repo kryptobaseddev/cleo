@@ -3,7 +3,8 @@ name: Auto canary
 # T16071: publishes the newest fully tested main commit as
 # `<next version>-canary.<n>` on the `canary` dist-tag, with no manual step.
 # `latest` is never touched: release.yml derives the dist-tag from the suffix.
-# At most one an hour, and none while another release runs.
+# At most one an hour, and none while another release or the CI run of a joint
+# pull request (`train/…`) runs, or for a commit with only the version files (T16450).
 #
 # Stop switch: `gh variable set AUTO_CANARY --body off` (any other value, or no
 # variable, leaves it on). It stops new canaries; a running one is an ordinary

@@ -20,6 +20,7 @@ vi.mock('../../packages/core/dist/resources/spawn-wrapper.js', async () => {
 });
 
 import {
+  assertPackedInit,
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
@@ -104,6 +105,35 @@ describe('T15831 packed reference footprint', () => {
         /Unexpected/,
       );
     }
+  });
+});
+
+describe('T16481 packed init', () => {
+  const seeded = 'models-catalog: seeded 7 models (v1.0.0)';
+  const init = (warnings, created = [seeded]) =>
+    JSON.stringify({ success: true, data: { created, warnings } });
+
+  it('accepts warnings about the machine or the project', () => {
+    const warnings = [
+      'No git repository found, skipping git hook installation',
+      'Instruction delivery failed: missing-reference: /tmp/home/.agents/AGENTS.md',
+    ];
+    expect(assertPackedInit(init(warnings))).toEqual({ created: 1, warnings });
+    expect(
+      assertPackedInit(JSON.stringify({ success: true, data: { created: [seeded] } })),
+    ).toEqual({ created: 1, warnings: [] });
+  });
+
+  it.each([
+    "models_catalog seed failed: ENOENT: no such file or directory, open '/tmp/app/node_modules/@cleocode/core/dist/llm/curated-catalog.json'",
+    'skills package not found, skipping core skill installation',
+    'project-tier agent templates not found — ensure @cleocode/agents is installed',
+  ])('rejects %s', (warning) => {
+    expect(() => assertPackedInit(init([warning]))).toThrow(warning);
+  });
+
+  it('rejects an init that did not seed the catalog', () => {
+    expect(() => assertPackedInit(init([], ['config.json']))).toThrow('did not seed');
   });
 });
 

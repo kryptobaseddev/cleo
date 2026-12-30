@@ -14,7 +14,7 @@ import type {
 import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { cutChanges } from '../tasks/owner-ask.js';
 import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, recoveredMark } from './handoff.js';
-import { HOLD_CHECK_BRIEF, unshownHolds } from './task-holds.js';
+import { HOLD_CHECK_BRIEF, isOwnerHold, unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -353,11 +353,10 @@ function build(
       ({ section }) =>
         section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
     );
-  // Those of other sessions stand last, after the rules of the lead too (T16129).
-  const ordered = [
-    ...holds.filter((hold) => !hold.foreign),
-    ...holds.filter((hold) => hold.foreign),
-  ];
+  // Those of other sessions stand last, after the rules of the lead too (T16129), but the
+  // owner's stand first whoever wrote them down (T16632).
+  const last = (hold: LeadHoldSource) => hold.foreign && !isOwnerHold(hold.text);
+  const ordered = [...holds.filter((hold) => !last(hold)), ...holds.filter(last)];
   const shown = ordered.map(
     ({ noteNumber: _, rule: _rule, foreign: _foreign, below: _below, ...hold }) => {
       const { directiveId, text } = hold;
@@ -372,6 +371,7 @@ function build(
   );
   return {
     ...(source.notice && { notice: source.notice }),
+    ...(source.goal && { goal: source.goal }),
     // An unretired hold may cover the action, so it is read before it (T15717).
     // Neither the count nor the state makes way for anything.
     ...(source.holdsCheck && { holdsCheck: source.holdsCheck }),
@@ -390,6 +390,7 @@ function build(
     ...(source.unverified && { unverified: source.unverified }),
     ...(kept.action && { savedNextAction: kept.action }),
     ...(source.changedSinceSave && { changedSinceSave: source.changedSinceSave }),
+    ...(source.workNoteCheck && { workNoteCheck: source.workNoteCheck }),
     ...(source.lastVerified && { lastVerified: source.lastVerified }),
     ...(source.unverifiedSave && { unverifiedSave: source.unverifiedSave }),
     ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
@@ -422,7 +423,6 @@ function build(
         ? { ...prs, heads: heads.slice(0, kept.heads) }
         : prs,
     incumbent: source.incumbent,
-    goal: source.goal,
     transferAuthorized: false,
     ...(recovery && {
       recovery: {
@@ -464,6 +464,25 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const full = fitChanges(source);
+  const { targetCi, ...prs } = source.prs;
+  if (!targetCi || !source.holds.length) return full;
+  // A check or its lookup must never cost the reader an instruction.
+  const bare = fitChanges({ ...source, prs });
+  if (firm(full) === firm(bare)) return full;
+  if (targetCi.read) {
+    const { read: _, ...summary } = targetCi;
+    const short = fitChanges({ ...source, prs: { ...prs, targetCi: summary } });
+    if (firm(short) === firm(bare)) return short;
+  }
+  return bare;
+}
+
+function firm({ status, savedNextAction, holds, blockers }: ResumeLeadView) {
+  return JSON.stringify([status, savedNextAction, holds, blockers]);
+}
+
+function fitChanges(source: LeadViewSource): ResumeLeadView {
   const { changedSinceSave: changed } = source;
   if (!changed?.items.length) return fitTotal(source);
   const listed = (rows: number) =>
@@ -473,8 +492,6 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     });
   // The count always stays. A row never costs a hold, a blocker or the status.
   const bare = listed(0);
-  const firm = ({ status, savedNextAction, holds, blockers }: ResumeLeadView) =>
-    JSON.stringify([status, savedNextAction, holds, blockers]);
   for (const rows of [changed.items.length, 1]) {
     const view = listed(rows);
     if (firm(view) === firm(bare)) return view;
@@ -781,7 +798,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
-  if (view.goal?.status === 'unknown' || view.goal?.status === 'withheld') gaps.add('goal');
+  if (view.goal && view.goal.status !== 'none' && !('runId' in view.goal)) gaps.add('goal');
   if (view.decisions?.count === null) gaps.add('decisions');
   if (view.unmetVerdicts?.count === null) gaps.add('review verdicts');
   if (view.changedSinceSave?.count === null) gaps.add('decision changes');
