@@ -23,6 +23,8 @@ check 'npm put no agentmbx on PATH' bash -c '! command -v agentmbx'
 root="$(npm root -g)/@cleocode/cleo"
 echo "bundled agentmbx: $(node -p 'require(process.argv[1]).version' "$root/node_modules/agentmbx/package.json")"
 
+check 'at least the version with the phone request' node -e 'const [a,b,c]=require(process.argv[1]).version.split(".").map(Number);process.exit(a||b>5||(b===5&&c>=131)?0:1)' "$root/node_modules/agentmbx/package.json"
+
 node "$here/nexus-stub.mjs" 4499 > stub.log 2>&1 &
 stub=$!
 sleep 1
@@ -78,7 +80,8 @@ if [ "$kind" = full ]; then
   check 'announces nothing' bash -c '! ss -lunpH | grep ":5353 " | grep -q node'
   check 'the service answers' bash -c '"$0" version --json | grep -q "\"reachable\": *true"' "$launcher"
 else
-  check 'names what failed' data first.json 'd.data.agentmbx.setup.state==="failed"&&d.data.agentmbx.setup.reason&&d.data.agentmbx.setup.fix'
+  check 'says that no service runs, and how to start it' data first.json 'd.data.agentmbx.setup.installed&&/no systemd user session, so no background service was installed$/.test(d.data.agentmbx.setup.reason)&&/agentmbx" daemon$/.test(d.data.agentmbx.setup.fix)'
+  check 'claims no service' bash -c '! grep -q "a background service for this computer" first.err'
 fi
 
 echo "== a second sign-in"
