@@ -7,7 +7,7 @@
  * session's is left as it is, and the session ends and says so (T16738). A
  * release that AgentMBX refuses changed nothing: the session ends too, and says
  * which conversation still holds the mailbox. Only three things keep it active:
- * AgentMBX did not answer, or was busy; a release was sent and its outcome is
+ * AgentMBX or the holder did not answer, or was busy; a release was sent and its outcome is
  * unknown while its claim is not known to be over, so ending would throw away
  * the receipt id that settles it; or the read after a verified release does not
  * confirm it.
@@ -527,13 +527,18 @@ export async function releaseSessionMailbox(
     // The adapter verifies the receipt: completed, released, not co-used, and
     // for exactly this mailbox and provider session.
     if (!claims[index]?.receipt) {
-      const released = await client.release(
-        { cli, session: id },
-        name,
-        proof.seatEpoch,
-        proof.generation,
-        requestId,
-      );
+      const send = () =>
+        client.release({ cli, session: id }, name, proof.seatEpoch, proof.generation, requestId);
+      let released = await send();
+      if (!released.ok && released.refusal === 'caller-unchecked') {
+        // A loaded machine passes this at the next look. Nothing was released, so ask once more.
+        if (requestId) {
+          requestId = randomUUID();
+          claims[index] = { name, cli, session: id, proof, receiptId: requestId };
+          await save(claims);
+        }
+        released = await send();
+      }
       claims[index] = released.ok
         ? { name, cli, session: id, proof, receipt: true }
         : {

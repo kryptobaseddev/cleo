@@ -88,14 +88,25 @@ export type MbxOutcome<T> =
 
 /**
  * Why AgentMBX will not release a mailbox: it belongs to `other-project`; the original claim is
- * `unproven`; the lead seat moved since the claim (`seat-moved`); or it `refused` the request for
+ * `unproven`; the lead seat moved since the claim (`seat-moved`); it could not check the calling
+ * process just then (`caller-unchecked`), so one more try may pass; or it `refused` the request for
  * another reason. Only a new read of the holder tells whether the same claim still holds it.
  */
-export type MbxRefusal = 'other-project' | 'unproven' | 'seat-moved' | 'refused';
+export type MbxRefusal =
+  | 'other-project'
+  | 'unproven'
+  | 'seat-moved'
+  | 'caller-unchecked'
+  | 'refused';
 
-/** The refusal behind the code of a release that changed nothing. */
-const releaseRefusal = (code: unknown): MbxRefusal =>
-  code === 'LEAD_EPOCH_STALE' ? 'seat-moved' : 'refused';
+/** The refusal behind a release that changed nothing, or none when its holder never answered. */
+function releaseRefusal(code: unknown, message: string): { refusal?: MbxRefusal } {
+  if (message.includes('identity request expired')) return {};
+  if (code === 'LEAD_EPOCH_STALE') return { refusal: 'seat-moved' };
+  const unchecked =
+    /requester process evidence is unavailable|cannot verify requester process identity/;
+  return { refusal: unchecked.test(message) ? 'caller-unchecked' : 'refused' };
+}
 
 /** True when a CLI release ended in a refusal, not in a busy store, a wait or an unknown outcome. */
 function cliRefusedRelease(r: MbxRunResult, receipt: Record<string, unknown> | null): boolean {
@@ -748,11 +759,11 @@ export function createAgentMbxClient(
       call.verb === 'identity.release' &&
       failure.outcome === 'none' &&
       !failure.code.startsWith('E_') // the transport's own codes: busy, or past its deadline
-        ? releaseRefusal(failure.code)
-        : undefined;
+        ? releaseRefusal(failure.code, failure.message)
+        : {};
     return {
       ok: false,
-      ...(refusal && { refusal }),
+      ...refusal,
       ...(pending && id && RECEIPT_ID.test(id) && { receiptId: id }),
       warning: `agentmbx ${call.verb} failed (exit ${exit}): ${failure.message}${failure.fix ? ` (${failure.fix})` : ''}`,
     };
@@ -842,7 +853,8 @@ export function createAgentMbxClient(
         // A pending release answers with exit 75 and the id to look it up by.
         ...(args[1] === 'release' && {
           ...receiptIdOf(r.stdout),
-          ...(cliRefusedRelease(r, answer) && { refusal: releaseRefusal(code) }),
+          ...(cliRefusedRelease(r, answer) &&
+            releaseRefusal(code, `${str(answer, 'error')} ${r.stderr}`)),
         }),
       };
     }
