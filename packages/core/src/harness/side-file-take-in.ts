@@ -93,8 +93,9 @@ function newFiles(repo: string, since: number, env: Env): string[] {
           generated: false,
           workspace: true,
         };
+        const { action, reason } = classifySideFile(facts, env);
         return (
-          classifySideFile(facts, env).action === 'refuse' &&
+          (action === 'refuse' || reason === 'agent-page') &&
           (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0) >= since
         );
       });
