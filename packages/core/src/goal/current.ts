@@ -160,9 +160,13 @@ async function openInHarness(root: string): Promise<(OpenGoal & { readonly over:
   try {
     if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return [];
     const goals = await harnessGoals(root);
+    // A Codex id starts with the time, so two sessions of one minute begin alike.
+    const short = Map.groupBy(new Set(goals.map((goal) => goal.sessionId)), (id) => id.slice(0, 8));
+    const nameOf = (id: string): string =>
+      (short.get(id.slice(0, 8))?.length ?? 0) > 1 ? id : id.slice(0, 8);
     return goals.map(({ id, sessionId, text, run, stored, activeAt, root: at }) => ({
       id,
-      slug: `${run.harness}:${sessionId.slice(0, 8)}`,
+      slug: `${run.harness}:${nameOf(sessionId)}`,
       runId: id.slice(id.lastIndexOf(':') + 1),
       title: text,
       intent: text,
@@ -182,8 +186,9 @@ async function openInHarness(root: string): Promise<(OpenGoal & { readonly over:
 
 /**
  * One entry for the goals of a harness with the same text (T16651): the session that was
- * active last speaks, and names the others. An end counts for every copy that was set before
- * it and whose session is quiet: a session that was forked or resumed takes its goal along.
+ * active last speaks, and names the others. A goal that was met or ended is so in every copy
+ * whose session is quiet and recorded nothing of it since: a session that was forked or
+ * resumed takes its goal along. A newer goal in one session replaces it in that one only.
  */
 function oneEntryPerText<T extends OpenGoal & { readonly over: boolean }>(
   goals: readonly T[],
@@ -194,12 +199,14 @@ function oneEntryPerText<T extends OpenGoal & { readonly over: boolean }>(
   );
   const kept = new Map<T, readonly string[]>();
   for (const group of byText.values()) {
-    const ends = group.filter(({ over }) => over);
+    const ends = group.flatMap(({ run }) => {
+      if (run.ended) return [run.ended.at];
+      return run.status === 'complete' ? [run.updatedAt] : [];
+    });
     const open = group
       .filter(
         (goal) =>
-          !goal.over &&
-          (isSessionActive(goal) || !ends.some(({ run }) => run.startedAt >= goal.run.startedAt)),
+          !goal.over && (isSessionActive(goal) || !ends.some((at) => at >= goal.run.updatedAt)),
       )
       .sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0) || b.run.startedAt - a.run.startedAt);
     const [newest, ...others] = open;
@@ -583,9 +590,16 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
   });
 }
 
-/** Whether a name from the list means this goal: its own, or one of the same text. */
-export const isNamed = ({ slug, same }: OpenGoal, name: string): boolean =>
-  slug === name || same?.includes(name) === true;
+/**
+ * Whether a name means this goal: its own in the list, one of the same text, or for a goal of
+ * a harness the start of its session id from 8 characters on.
+ */
+export const isNamed = ({ slug, same, inHarness, run }: OpenGoal, name: string): boolean =>
+  slug === name ||
+  same?.includes(name) === true ||
+  (inHarness === true &&
+    name.length >= `${run.harness}:`.length + 8 &&
+    `${run.harness}:${run.harnessSessionId}`.startsWith(name));
 
 /** The goal that continues one of a harness that was moved to CLEO Goal (T16662). */
 export async function continuedBy(root: string, name: string): Promise<string | undefined> {
