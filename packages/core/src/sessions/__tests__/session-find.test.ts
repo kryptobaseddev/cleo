@@ -9,7 +9,11 @@
 import type { Session } from '@cleocode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DataAccessor } from '../../store/data-accessor.js';
+import { sessionsHeldByBindings } from '../../store/session-store.js';
 import { findSessions } from '../find.js';
+import { LEAD_CHECKPOINT_KEY } from '../lead-checkpoint.js';
+
+vi.mock('../../store/session-store.js', () => ({ sessionsHeldByBindings: vi.fn() }));
 
 vi.mock('../../store/data-accessor.js', () => ({
   getAccessor: vi.fn(),
@@ -36,6 +40,7 @@ function makeSession(overrides: Partial<Session> & { id: string }): Session {
 function mockAccessor(sessions: Session[]): DataAccessor {
   return {
     loadSessions: vi.fn().mockResolvedValue(sessions),
+    getMetaValue: vi.fn().mockResolvedValue(null),
   } as unknown as DataAccessor;
 }
 
@@ -178,6 +183,93 @@ describe('findSessions (T5119)', () => {
     expect(accessor.loadSessions).toHaveBeenCalledWith(
       expect.objectContaining({ status: 'active', newestStarted: {}, lean: true }),
     );
+  });
+
+  it('identifies the checkpoint parent before limiting a named search, without conferring authority (T16477)', async () => {
+    const parent = makeSession({
+      id: 'original',
+      name: 'project-lead work',
+      startedAt: '2026-01-01T00:00:00Z',
+    });
+    const child = makeSession({
+      id: 'child',
+      name: 'Intake',
+      agentHandle: 'project-lead',
+      parentSessionId: parent.id,
+      startedAt: '2026-01-02T00:00:00Z',
+    });
+    const accessor = mockAccessor([child, parent]);
+    vi.mocked(getTaskAccessor).mockResolvedValue(accessor);
+    const lookup = { query: 'project-lead', status: 'active' };
+    const checkpoint = {
+      version: 1,
+      phase: 'active',
+      sessionId: parent.id,
+      agent: null,
+      taskId: null,
+      officeEpoch: null,
+      at: new Date().toISOString(),
+      externalAt: null,
+      intent: null,
+      tasks: [],
+      prs: [],
+      workers: [],
+      jobs: [],
+      mail: [],
+      openPrHeads: [],
+      warnings: [],
+      omitted: { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 },
+    };
+    const query = () => findSessions(MOCK_ROOT, { ...lookup, limit: 1 });
+    const meta = vi.mocked(accessor.getMetaValue);
+    vi.mocked(sessionsHeldByBindings).mockResolvedValue(
+      new Map([[parent.id, 'live-harness' as const]]),
+    );
+    meta.mockResolvedValueOnce(checkpoint);
+    expect(await query()).toMatchObject([
+      {
+        id: parent.id,
+        leadCheckpoint: { sessionId: parent.id, state: 'recorded', transferAuthorized: false },
+      },
+    ]);
+    expect(meta).toHaveBeenCalledWith(LEAD_CHECKPOINT_KEY);
+    meta.mockResolvedValueOnce(checkpoint);
+    expect(await findSessions(MOCK_ROOT, lookup)).toMatchObject([
+      { id: parent.id },
+      { id: child.id, parentSessionId: parent.id },
+    ]);
+    for (const record of [
+      null,
+      {},
+      { ...checkpoint, phase: 'ending' },
+      { ...checkpoint, sessionId: 'other' },
+      { ...checkpoint, at: '2026-01-01T09:00:00Z' },
+    ]) {
+      meta.mockResolvedValueOnce(record);
+      const [first] = await query();
+      expect(first).toMatchObject({
+        id: child.id,
+        leadCheckpoint: { state: 'unconfirmed', transferAuthorized: false },
+      });
+      expect(JSON.stringify(first)).not.toContain('other');
+    }
+    meta.mockResolvedValueOnce(checkpoint).mockResolvedValueOnce(checkpoint.at);
+    expect(await query()).toMatchObject([
+      { id: child.id, leadCheckpoint: { state: 'unconfirmed' } },
+    ]);
+    vi.mocked(sessionsHeldByBindings).mockResolvedValue(new Map());
+    meta.mockResolvedValueOnce(checkpoint);
+    expect(await query()).toMatchObject([
+      { id: child.id, leadCheckpoint: { sessionId: parent.id, state: 'unconfirmed' } },
+    ]);
+    meta.mockClear();
+    await findSessions(MOCK_ROOT, { status: 'active' });
+    await findSessions(MOCK_ROOT, { query: 'Intake' });
+    expect((await findSessions(MOCK_ROOT, { query: 'i' })).map((row) => row.id)).toEqual([
+      child.id,
+      parent.id,
+    ]);
+    expect(meta).not.toHaveBeenCalled();
   });
 
   it('applies limit', async () => {

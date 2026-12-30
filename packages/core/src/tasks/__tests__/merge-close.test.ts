@@ -65,16 +65,19 @@ import {
 import {
   acquireHeartbeatLock,
   acquireMergeSweepLock,
+  claimMergeRefresh,
   claimMergeSweep,
   defaultMergeCloseDeps,
   formatMergeReceipt,
   ghEnv,
+  holdMergeRefresh,
   judgeMergedPr,
   lockHolds,
   looseMergeDirectives,
   MERGE_CLOSE_AUDIT_ACTION,
   MERGE_CLOSE_REFRESH_LOG,
   MERGE_LIFECYCLE_AUDIT_ACTION,
+  MERGE_REFRESH_START_GRACE_MS,
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
   MERGE_SWEEP_MAX_PAGES,
@@ -1964,7 +1967,7 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(result.hooks?.lifecycle?.[0]).toMatchObject({
       taskId: id,
       sessionsEnded: ['ses-' + id],
-      cleanupSkipped: expect.stringContaining('cleanup is off'),
+      cleanupSkipped: expect.stringMatching(/cleanup is off .*merge sweep only.*holdRemoval/),
     });
     expect(result.hooks?.lifecycle?.[0]?.worktree).toBeUndefined();
   });
@@ -3898,7 +3901,8 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
     await build({
       stdin: {
         contents: [
-          `import { acquireMergeSweepLock } from ${JSON.stringify(resolve(here, '../merge-close.ts'))};`,
+          `import { acquireMergeSweepLock, claimMergeRefresh } from ${JSON.stringify(resolve(here, '../merge-close.ts'))};`,
+          'import { writeFileSync } from "node:fs";',
           'const mode = process.argv[2];',
           'const storeRoot = process.argv[3];',
           'const extra = process.argv[4];',
@@ -3914,6 +3918,9 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
           '    process.stdout.write(JSON.stringify({ won: false, pid: process.pid }) + "\\n");',
           '    process.exit(0);',
           '  }',
+          '} else if (mode === "verdict") {',
+          '  writeFileSync(storeRoot + "/.cleo/verdict-" + extra, "");',
+          '  process.stdout.write(claimMergeRefresh(storeRoot, 7) ?? "");',
           '} else if (mode === "exit-124") {',
           '  const release = acquireMergeSweepLock(storeRoot);',
           '  if (!release) process.exit(2);',
@@ -4163,6 +4170,117 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
     },
     30_000,
   );
+
+  scopedIt(
+    '40 verdicts from 40 processes start one waiting refresh, which reflects the last one (T16493)',
+    async () => {
+      const id = await seedTask(['only criterion']);
+      const open = { ...pr(7, `Closes: ${id} AC1`, []), mergedAt: '' };
+      const { deps, calls } = fakeDeps([], [], [open]);
+      const bundle = await getLockChildBundle();
+      const running = acquireMergeSweepLock(root); // the one refresh that runs
+      const tokens = await Promise.all(
+        Array.from(
+          { length: 40 },
+          (_, n) =>
+            new Promise<string>((done, fail) => {
+              const child = spawn(process.execPath, [bundle, 'verdict', root, String(n)], {
+                stdio: ['ignore', 'pipe', 'inherit'],
+              });
+              let out = '';
+              child.stdout.on('data', (c: Buffer) => {
+                out += c.toString();
+              });
+              child.on('error', fail);
+              child.on('close', (code) => (code === 0 ? done(out) : fail(new Error(`${code}`))));
+            }),
+        ),
+      );
+      const started = tokens.filter((token) => token !== '');
+      expect(started).toHaveLength(1);
+
+      const read: number[] = [];
+      let slept = 0;
+      const asked: number[] = [];
+      const result = await sweepMergedClosures(
+        root,
+        { prNumbers: [7], waitForLockMs: 60_000, refreshToken: started[0] },
+        {
+          ...deps,
+          sleep: async () => {
+            expect(claimMergeRefresh(root, 7)).toBeNull();
+            if (++slept === 2) running?.();
+          },
+          viewPr: async () => {
+            asked.push(slept);
+            return open;
+          },
+          reviewVerdicts: async () => {
+            // The place is free again before a verdict is read: a later one starts its own refresh.
+            if (read.length === 0) {
+              const next = claimMergeRefresh(root, 7);
+              expect(next).not.toBeNull();
+              holdMergeRefresh(root, 7, next ?? '')();
+            }
+            read.push(readdirSync(join(root, '.cleo')).filter((f) => /^verdict-/.test(f)).length);
+            return [];
+          },
+        },
+      );
+      expect(result.swept).toBe(true);
+      expect(asked).toEqual([2]);
+      expect(read[0]).toBe(40);
+      expect(calls.statuses).toHaveLength(1);
+    },
+    60_000,
+  );
+
+  it('a waiting refresh that died or never started leaves its place to the next (T16493)', () => {
+    const slot = join(root, '.cleo', 'merge-refresh-7.wait');
+    const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+    writeFileSync(slot, `gone ${dead.pid}`);
+    const token = claimMergeRefresh(root, 7);
+    expect(token).not.toBeNull();
+    expect(claimMergeRefresh(root, 7)).toBeNull();
+    const old = (Date.now() - MERGE_REFRESH_START_GRACE_MS - 1_000) / 1000;
+    utimesSync(slot, old, old);
+    const next = claimMergeRefresh(root, 7);
+    expect(next).not.toBeNull();
+    // The late first one leaves the place of the next alone.
+    holdMergeRefresh(root, 7, token ?? '')();
+    expect(readFileSync(slot, 'utf-8')).toBe(next);
+  });
+
+  it('a used-up GitHub limit ends the refresh at once and says until when (T16493)', async () => {
+    const { deps, calls } = fakeDeps([], [], []);
+    const asked: string[][] = [];
+    const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], options: object) => {
+      if (file !== 'gh') return actual.execFileSync(file, args, options);
+      asked.push(args);
+      if (args[1] === 'rate_limit') return '1798560000\n';
+      throw Object.assign(new Error('gh failed'), {
+        stderr: 'GraphQL: API rate limit already exceeded for user ID 1.',
+      });
+    }) as typeof execFileSync);
+    try {
+      const result = await sweepMergedClosures(
+        root,
+        { prNumbers: [7] },
+        { ...deps, repoTargets: defaultMergeCloseDeps.repoTargets },
+      );
+      expect(result.swept).toBe(false);
+      expect(result.refreshSkips?.[0]?.reason).toContain(new Date(1798560000_000).toISOString());
+      expect(asked.map((args) => args.slice(0, 2))).toEqual([
+        ['repo', 'view'],
+        ['api', 'rate_limit'],
+      ]);
+      expect(calls.statuses).toHaveLength(0);
+      expect(existsSync(lockPath())).toBe(false);
+    } finally {
+      vi.mocked(execFileSync).mockImplementation(actual.execFileSync);
+    }
+  });
 
   it('releases the lock when sweepMergedClosures throws and leaves no leftover process listeners', async () => {
     const before = {

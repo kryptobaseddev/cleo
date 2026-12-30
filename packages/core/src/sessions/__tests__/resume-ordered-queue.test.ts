@@ -1195,6 +1195,98 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        it('T16464 separates saved CI and merge policy from live checks on a held or crowded return', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          writeFileSync(
+            join(root, '.cleo', 'project-context.json'),
+            JSON.stringify({ release: { prRequiredWorkflows: ['test'] } }),
+          );
+          const data = JSON.parse(listing());
+          const target = data.data.repository.pullRequests.nodes[1];
+          const check = { context: 'test', state: 'SUCCESS' };
+          const policy = { context: 'cleo/merge-close', state: 'PENDING' };
+          const contexts = { totalCount: 2, nodes: [check, policy] as unknown[] };
+          target.commits = { nodes: [{ commit: { oid: head, statusCheckRollup: { contexts } } }] };
+          const gh = vi
+            .spyOn(train, 'runMergeTrainGh')
+            .mockImplementation(async () => JSON.stringify(data));
+          try {
+            await link('T9002', head, 'pending');
+            queue(...rows);
+            await save();
+            gh.mockClear();
+            const expected = {
+              number: 430,
+              saved: 'pending',
+              live: 'success',
+              mergeClose: 'PENDING',
+            };
+            const board = await live();
+            expect(board.prCheck).toMatchObject({ targetCi: expected });
+            const view = () => computeLeadContinuity(root, { mbx: false, prs: true });
+            const current = await view();
+            expect(current?.prs).toMatchObject({ targetCi: expected });
+            expect(current?.blockers).toContain('PR #430 CI: pending');
+            const offline = await computeLeadContinuity(root, { mbx: false, prs: false });
+            expect(offline?.prs).toMatchObject({
+              state: 'unchecked',
+              targetCi: {
+                live: 'unknown',
+                read: `gh pr view 430 --json headRefOid,statusCheckRollup --jq '[.headRefOid, (.statusCheckRollup | length), (.statusCheckRollup | map([.name // .context, (if (.conclusion // "") != "" then .conclusion else .state // .status end)])[:100])]'`,
+              },
+            });
+            expect(gh).toHaveBeenCalledTimes(2);
+            target.headRefOid = other;
+            expect((await view())?.prs).toMatchObject({
+              targetCi: { saved: 'pending', live: 'unknown', read: expect.stringContaining('430') },
+            });
+            target.headRefOid = head;
+            note(
+              'T9003',
+              ...Array.from(
+                { length: 61 },
+                (_, i) => 'STOP until review ' + i + ' ' + 'x'.repeat(200),
+              ),
+            );
+            const dense = await view();
+            expect(dense?.prs).toMatchObject({ targetCi: expected });
+            expect(dense?.transferAuthorized).toBe(false);
+            expect(dense?.status).toBe('unconfirmed');
+            expect(Buffer.byteLength(JSON.stringify(dense))).toBeLessThanOrEqual(8192);
+            check.state = 'FAILURE';
+            expect((await view())?.prs).toMatchObject({
+              targetCi: { ...expected, live: 'failure' },
+            });
+            target.headRefOid = other;
+            const moved = await view();
+            expect(moved?.checkpoint.pr?.state).toBe('moved');
+            expect(moved?.transferAuthorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(moved))).toBeLessThanOrEqual(8192);
+            expect(moved?.more.lead).toContain('session board --lead --prs');
+            expect((await live()).prCheck).toMatchObject({
+              targetCi: { saved: 'pending', live: 'unknown', read: expect.stringContaining('430') },
+            });
+            expect(moved?.prs).not.toHaveProperty('targetCi.mergeClose');
+            target.headRefOid = head;
+            contexts.nodes[0] = {
+              name: 'test',
+              status: 'COMPLETED',
+              conclusion: 'SKIPPED',
+              databaseId: 1,
+              checkSuite: null,
+            };
+            expect((await view())?.prs.targetCi?.live).toBe('unknown');
+            contexts.totalCount++;
+            expect((await view())?.prs.targetCi?.live).toBe('unknown');
+            target.commits = undefined;
+            expect((await view())?.prs.targetCi?.live).toBe('unknown');
+            expect(gh).toHaveBeenCalledTimes(10);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
         it('T15776 retains heads and queue with unknown checks after a CI timeout', async () => {
           const train = await import('../../tasks/merge-train.js');
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());

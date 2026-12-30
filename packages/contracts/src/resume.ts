@@ -589,16 +589,24 @@ export interface ResumeOrphanSession {
 
 /**
  * Sessions proven gone that still have unfinished tasks to adopt (T15912),
- * whether or not CLEO closed them yet. A live session, or one nothing proves
+ * whether or not CLEO closed them yet, or whose interrupted end left a note no
+ * handoff carries yet (T16480). A live session, or one nothing proves
  * gone, is never listed. Reading this adopts, ends and claims nothing.
  */
 export interface ResumeCrashedSessions {
   /** All of them, however many `sessions` shows. Null when the check failed. */
   count: number | null;
-  /** Newest first, cut to what the surface has room for. */
+  /** Those with a note first, then newest first, cut to what the surface has room for. */
   sessions: {
     sessionId: string;
-    /** Unfinished tasks it left. */
+    /**
+     * What its interrupted end was told, marked as recovered with the session and time (T16480).
+     * A cut one ends in `…`; `read` prints it whole. `adopt` moves it into a handoff.
+     */
+    note?: string;
+    /** How many STOP or HOLD that note gives, shown or cut. */
+    noteHolds?: number;
+    /** Unfinished tasks it left. Empty when it left only a note. */
     tasks: string[];
     /** Tasks beyond the ones shown. */
     moreTasks?: number;
@@ -1070,6 +1078,8 @@ export interface ResumeHandoffLabels {
  * the lead role.
  */
 export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLabels {
+  /** Newer notes on the lead focus or tasks cited by the action. Null means coverage is unknown. */
+  workNoteCheck?: { newer: number; readFirst?: string; unchecked?: number | null };
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
@@ -1229,6 +1239,16 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   prs: {
     state: 'live' | 'unavailable' | 'unchecked';
     open?: number;
+    /** A saved CI blocker and fresh evidence for that exact PR revision. Never merge authority. */
+    targetCi?: {
+      number: number;
+      saved: 'pending' | 'failure' | 'none';
+      live: 'success' | 'pending' | 'failure' | 'unknown';
+      /** GitHub's separate cleo/merge-close status, when observed. */
+      mergeClose?: string;
+      /** Bounded independent check when evidence for the saved revision is missing. */
+      read?: string;
+    };
     /** Optional live check results, reduced to counts on a crowded page. Absence is not success. */
     ci?:
       | ResumeLeadChecks
@@ -1707,15 +1727,40 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
-/** Latest project goal across harnesses. Proof counts cover goal criteria, not linked tasks. */
+/** The command that shows a goal in full. The list also has the goals set in a harness itself. */
+export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
+
+/**
+ * The project's current goal, whichever harness set it: the open one the owner set last,
+ * else the last finished run. A goal stays current until it is met, ended or replaced, also when
+ * its run is used up. Proof counts cover goal criteria, not linked tasks.
+ */
 export type ResumeGoal =
   | { status: 'none' }
-  | { status: 'unknown' | 'withheld'; read: 'cleo goal status' }
   | {
-      status: Exclude<GoalRuntimeRunStatus, 'none'>;
-      /** The runtime selects one run. Other project goals can still be active. */
-      selection?: 'latest-live' | 'latest-finished';
+      status: 'unknown' | 'withheld';
+      /** The open goal in one line. It is never left out, however crowded the view is. */
+      line?: string;
+      state?: string;
+      read: ResumeGoalRead;
+    }
+  | {
+      /**
+       * `files-missing`: only the stored copy is left, so no state of the run is live.
+       * `unrecognized`: this CLEO does not know the state; `line` names it.
+       */
+      status: Exclude<GoalRuntimeRunStatus, 'none'> | 'files-missing' | 'unrecognized';
+      /** `latest-open`: the goal is open and nobody drives it. */
+      selection?: 'latest-live' | 'latest-open' | 'latest-finished';
+      /** The goal's id. */
       goal: string;
+      /**
+       * Title, id, counts, holder or why nobody drives it, the command that goes on, and
+       * the other open goals as a count. Absent for a goal that is over.
+       */
+      line?: string;
+      /** Next action the holder recorded. */
+      step?: string;
       runId: string;
       proven: number;
       total: number;
@@ -1723,9 +1768,11 @@ export type ResumeGoal =
       /** All criterion IDs and their states, or omitted as a unit. Match runId on the full read. */
       byCriterion?: Record<string, string>;
       updatedAt: number;
+      /** Set when a running goal had no finished turn for 30 minutes: since when (epoch ms). */
+      stalledSince?: number;
       /** First unproven criterion to inspect. Read the full status for long statements and holds. */
       next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
-      read: 'cleo goal status';
+      read: ResumeGoalRead;
     };
 
 /**

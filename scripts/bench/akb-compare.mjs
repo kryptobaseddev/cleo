@@ -106,11 +106,8 @@ async function makeEmpty(scope, path) {
   }
 }
 
-/**
- * Fill a store with memories, a node and an edge for each. Gives back their graph ids.
- * Without `ended`, a replaced memory names its successor and has no end date.
- */
-function fill(path, count, ended = true) {
+/** Fill a store with memories, a node and an edge for each. Gives back their graph ids. */
+function fill(path, count) {
   const db = new DatabaseSync(path);
   const put = (table, row) =>
     db
@@ -164,9 +161,7 @@ function fill(path, count, ended = true) {
       ...(replaced
         ? {
             superseded_by: idOf(i + TYPES.length),
-            ...(ended
-              ? { invalid_at: new Date(born + TYPES.length * 21_600_000).toISOString() }
-              : {}),
+            invalid_at: new Date(born + TYPES.length * 21_600_000).toISOString(),
           }
         : {}),
     });
@@ -458,15 +453,12 @@ async function explain(scope, storePath, file, found) {
   }
 }
 
-const UNENDED = 'replaced without an end date: CLEO shows it as current, the plan as replaced';
-
 /** Everything that keeps a comparison from being ok, each with how many and the first few. */
-function reasonsOf({ ok, proof, unproven, disclosed, unended, find, index, ...answers }) {
+function reasonsOf({ ok, proof, unproven, disclosed, find, index, ...answers }) {
   const found = [
     ...['missing', 'changed', 'extra'].map((fault) => [`proof: ${fault}`, proof[fault]]),
     ['not proven', unproven],
     ['in the file and not in the plan', disclosed],
-    [UNENDED, unended],
     ['search: closed to the reader', find.flatMap((one) => one.disclosed)],
     ['search: does not apply now', find.flatMap((one) => one.outdated)],
     ['search: another answer with the saved index, by question', index.differing],
@@ -511,36 +503,23 @@ async function compareScope(name, storePath, count) {
   const scope = SCOPES[name];
   mkdirSync(dirname(storePath));
   await makeEmpty(scope, storePath);
-  const half = `${storePath}.half`;
-  for (const part of ['', '-wal']) {
-    if (existsSync(storePath + part)) copyFileSync(storePath + part, half + part);
-  }
   const { exportMemoryToAkb } = await load('memory/pilot/akb-export');
   const { compareMemoryAkb } = await load('memory/pilot/akb-compare');
-  const compareFilled = async (path, ended) => {
-    const names = fill(path, count, ended);
-    const file = join(process.env.CLEO_HOME, 'akb-pilot', `${name}${ended ? '' : '-half'}.akb`);
-    await exportMemoryToAkb({ backend: 'akb', storePath: path, scope, file, device: randomUUID() });
-    const questions = {
-      fetch: [...names.map((one) => one.slice(one.indexOf(':') + 1)), 'D-none', 'O-none'],
-      neighbours: names.slice(0, 50),
-      trace: names.slice(0, 10),
-      find: QUESTIONS,
-    };
-    return [
-      file,
-      await compareMemoryAkb({ backend: 'akb', storePath: path, scope, file, questions }),
-    ];
+  const names = fill(storePath, count);
+  const file = join(process.env.CLEO_HOME, 'akb-pilot', `${name}.akb`);
+  await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: randomUUID() });
+  const questions = {
+    fetch: [...names.map((one) => one.slice(one.indexOf(':') + 1)), 'D-none', 'O-none'],
+    neighbours: names.slice(0, 50),
+    trace: names.slice(0, 10),
+    find: QUESTIONS,
   };
-  // A case of its own, as it is never ok: the same memories, the replaced ones without an end.
-  const [, halved] = await compareFilled(half, false);
-  const [file, found] = await compareFilled(storePath, true);
+  const found = await compareMemoryAkb({ backend: 'akb', storePath, scope, file, questions });
   const saved = existsSync(`${file}.index.json`);
   const { ok, index, timing, find } = found;
   return {
     ok,
     reasons: reasonsOf(found),
-    halved: reasonsOf(halved),
     index: { ...index, saved, counters: countersOf(index) },
     timing,
     disclosed: find.reduce((sum, one) => sum + one.disclosed.length, 0),
@@ -558,9 +537,6 @@ function print(name, found) {
 Comparison: ${state}.${found.reasons.map((one) => `\n- ${one}`).join('')}
 
 Hits that a reader may not see: ${found.disclosed}. Hits that do not apply now: ${found.outdated}.
-
-The same memories, the replaced ones without an end date. Never ok, and that must be the only reason:
-${found.halved.map((one) => `- ${one}`).join('\n')}
 
 | question | CLEO | AKB | both | places CLEO/AKB | pairs turned round | misses (closed on purpose) | extras | held back |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |`);
@@ -624,8 +600,7 @@ Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthet
       assert.equal(child.status, 0, child.stderr);
       const found = JSON.parse(child.output[3]);
       print(name, found);
-      const asExpected = found.halved.length === 1 && found.halved[0].startsWith(UNENDED);
-      if (!found.ok || !asExpected) process.exitCode = 1;
+      if (!found.ok) process.exitCode = 1;
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

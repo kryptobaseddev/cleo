@@ -11,7 +11,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
-  copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -74,14 +73,12 @@ function script(path: string, body: string): void {
 function runtime(kind: 'exports' | 'older', tick?: string): NodeJS.ProcessEnv {
   const pkg = join(aux, kind, 'node_modules', '@cleocode', 'goal');
   const bin = join(aux, kind, 'bin');
-  mkdirSync(join(pkg, 'dist'), { recursive: true });
+  // The whole folder: how the package splits its files is its own business.
+  cpSync(DIST, join(pkg, 'dist'), { recursive: true });
   mkdirSync(bin);
   const manifest = JSON.parse(readFileSync(join(DIST, '..', 'package.json'), 'utf8'));
   if (kind === 'older') delete manifest.exports;
   writeFileSync(join(pkg, 'package.json'), JSON.stringify(manifest));
-  for (const file of ['status.js', 'tick.js', 'cli.js']) {
-    copyFileSync(join(DIST, file), join(pkg, 'dist', file));
-  }
   if (tick !== undefined) writeFileSync(join(pkg, 'dist', 'tick.js'), tick);
   const cli = join(pkg, 'dist', 'cli.js');
   if (kind === 'exports') script(cli, '#!/bin/sh\necho spawned >&2; exit 9\n');
@@ -385,6 +382,44 @@ describe('goal status in-process (T15534)', () => {
     });
   }, 30_000);
 
+  it('T16503 a goal whose host has gone is named in goal status, briefing and the lead board', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal();
+    const env = runtime('exports');
+    const started = await goalStatus({ projectRoot: root, env });
+    expect(started).toMatchObject({
+      data: { driver: { driven: 'unknown', lastTurnAt: null, quietSince: expect.any(Number) } },
+    });
+    await runGoalTick(STOP, { projectRoot: root, provider: PROVIDER, timeoutMs: 20_000, env });
+    const driven = await goalStatus({ projectRoot: root, env });
+    if (!driven.success) throw new Error(driven.error.message);
+    const turnAt = driven.data.driver?.lastTurnAt;
+    expect(driven.data.driver).toMatchObject({ driven: 'yes', hook: 'delivered' });
+    expect(turnAt).toEqual(expect.any(Number));
+    expect(await readResumeGoal(root, env)).not.toHaveProperty('stalledSince');
+
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000);
+    try {
+      expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
+        data: {
+          live: { status: 'running' },
+          driver: {
+            driven: 'unknown',
+            lastTurnAt: turnAt,
+            line: expect.stringContaining('ship-a is quiet'),
+            fix: expect.stringContaining('claude --resume s1'),
+          },
+        },
+      });
+      expect(await readResumeGoal(root, env)).toMatchObject({
+        status: 'running',
+        stalledSince: turnAt,
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 30_000);
+
   it('T16204 never presents a partial criterion list as the full run', async () => {
     const { readResumeGoal } = await import('../runtime.js');
     liveGoal(
@@ -424,11 +459,21 @@ describe('goal status in-process (T15534)', () => {
     }
   });
 
-  it('distinguishes no project goal from a runtime with no in-process read', async () => {
+  // T16589: an open goal is read from its own files, so an older runtime no longer hides it.
+  it('distinguishes no project goal from an open one under a runtime with no in-process read', async () => {
     const { computeResumeSummary } = await import('../../sessions/resume-board.js');
     expect((await computeResumeSummary(root, false)).goal).toEqual({ status: 'none' });
     liveGoal();
     vi.stubEnv('PATH', runtime('older').PATH);
+    expect((await computeResumeSummary(root, false)).goal).toMatchObject({
+      status: 'running',
+      goal: 'ship-a',
+      line: expect.stringContaining('OWNER GOAL Ship A | ship-a | 0/1 | '),
+      proven: 0,
+      total: 1,
+    });
+    const path = join(root, '.opencode', 'goals', 'ship-a', 'run.json');
+    writeFileSync(path, readFileSync(path, 'utf8').replace('"running"', '"complete"'));
     expect((await computeResumeSummary(root, false)).goal).toEqual({
       status: 'unknown',
       read: 'cleo goal status',

@@ -21,6 +21,7 @@ import {
   getGoalWait,
   getGoalWaitSnapshot,
   listDueGoalWaits,
+  nextGoalWaitGeneration,
   recordGoalWait,
   recordGoalWaitOutcome,
   resumeGoalWait,
@@ -355,7 +356,12 @@ describe('goal wait store', () => {
         { ...WAIT, waitId: 'wait-after-resume', generation: 5, supersedesWaitId: WAIT.waitId },
         projectRoot,
       ),
-    ).rejects.toMatchObject({ code: 'E_WAIT_STALE_GENERATION' });
+    ).rejects.toMatchObject({
+      code: 'E_WAIT_STALE_GENERATION',
+      nextGeneration: 6,
+      fix: expect.stringContaining('generation 6'),
+    });
+    expect(await nextGoalWaitGeneration(WAIT.holder, projectRoot)).toBe(6);
     const next: GoalTimerWait = {
       ...WAIT,
       waitId: 'wait-after-resume',
@@ -363,6 +369,19 @@ describe('goal wait store', () => {
       supersedesWaitId: WAIT.waitId,
     };
     expect(await recordGoalWait(next, projectRoot)).toEqual(next);
+  });
+
+  it('gives a wait without a generation the next one, and the same one on a retry (T16503)', async () => {
+    const { generation: _generation, ...unnumbered } = WAIT;
+    const first = await recordGoalWait(unnumbered, projectRoot);
+    expect(first).toEqual({ ...WAIT, generation: 1 });
+    expect(await recordGoalWait(unnumbered, projectRoot)).toEqual(first);
+    await recordGoalWaitOutcome({ ...OUTCOME, generation: 1 }, projectRoot);
+    await resumeGoalWait({ version: 1, waitId: WAIT.waitId, generation: 1 }, projectRoot);
+    expect(await recordGoalWait({ ...unnumbered, waitId: 'wait-2' }, projectRoot)).toMatchObject({
+      waitId: 'wait-2',
+      generation: 3,
+    });
   });
 
   it('cancels a waiting row idempotently', async () => {

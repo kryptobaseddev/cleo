@@ -339,14 +339,18 @@ function writeMacosTests(/** @type {string} */ base, /** @type {string} */ head)
  *
  * @param {string} base - The older commit.
  * @param {string} head - The newer commit.
+ * @param {readonly string[]} [roots] - Look only at changes inside these directories.
  * @returns {{ darwin: boolean, reason: string }}
  */
-export function darwinChange(base, head) {
+export function darwinChange(base, head, roots = []) {
+  const code = roots.length
+    ? roots.flatMap((root) => CODE_PATHSPECS.map((spec) => `${root}/${spec}`))
+    : CODE_PATHSPECS;
   try {
-    const paths = git(['diff', '--name-only', '--no-renames', base, head])
+    const paths = git(['diff', '--name-only', '--no-renames', base, head, '--', ...roots])
       .split('\n')
       .filter(Boolean);
-    const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...CODE_PATHSPECS]);
+    const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...code]);
     return detectDarwin(paths, patch);
   } catch (err) {
     return {

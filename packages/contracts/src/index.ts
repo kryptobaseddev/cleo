@@ -819,12 +819,16 @@ export {
 } from './facade.js';
 // === CLEO-native Goal System (T11376 · Epic T11290 · Saga T11283) ===
 export type {
+  ContractGoal,
   FuzzyGoal,
+  GoalFileCopy,
   GoalJudgeVerdict,
   GoalKind,
   GoalKindTag,
   GoalRecord,
+  GoalRunCopy,
   GoalStatus,
+  HarnessSetGoal,
   TaskCompletionGoal,
 } from './goal.js';
 export {
@@ -858,7 +862,9 @@ export type {
   GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
+  GoalDriver,
   GoalFileCheck,
+  GoalHookState,
   GoalHumanCheck,
   GoalHumanEvidence,
   GoalOutcome,
@@ -922,6 +928,7 @@ export type {
   GoalWaitBase,
   GoalWaitCadence,
   GoalWaitContractVersion,
+  GoalWaitDescriptor,
   GoalWaitHolder,
   GoalWaitOutcome,
   GoalWaitResumeRefusal,
@@ -1049,6 +1056,11 @@ export type {
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
   KnowledgeWithheldRepair,
+  ObservationLinkChange,
+  ObservationLinkChoice,
+  ObservationLinkChoices,
+  ObservationLinkRepairResult,
+  ObservationLinkState,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -2312,6 +2324,8 @@ export type {
   UnexplainedBranch,
   UnexplainedWorktreesResult,
   WorktreeArchiveReceipt,
+  WorktreeAutoRemoval,
+  WorktreeAutoRemovals,
   WorktreeBinding,
   WorktreeDependentsScan,
   WorktreeDisposalBlockers,

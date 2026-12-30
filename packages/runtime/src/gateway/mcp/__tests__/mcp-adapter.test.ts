@@ -21,6 +21,8 @@
  * @saga T11243
  */
 
+import { PassThrough } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { describe, expect, it, vi } from 'vitest';
 import type { GatewayHandler } from '../../index.js';
@@ -31,7 +33,7 @@ vi.mock('@cleocode/core/logger', () => ({
 
 const { buildToolsList, exposedOperations, stdioOperations } = await import('../tools-list.js');
 const { toolNameToOperationKey, operationToToolName } = await import('../tool-naming.js');
-const { callTool } = await import('../server.js');
+const { callTool, startMcpServer } = await import('../server.js');
 
 /** The frozen historical MCP tool surface from the standalone adapter. */
 const LEGACY_TOOL_NAMES = [
@@ -393,6 +395,45 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     };
     return { handler, calls };
   }
+
+  it('T16528 keeps the first stdio tool response aligned after notifications', async () => {
+    const { handler, calls } = fakeHandler();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let wire = '';
+    output.on('data', (chunk) => {
+      wire += chunk;
+    });
+    startMcpServer(handler, { input, output, exitOnClose: false });
+    const send = (frame: object) =>
+      input.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+    send({ method: 'initialize', id: 0 });
+    send({ method: 'notifications/initialized' });
+    send({ method: 'notifications/unknown' });
+    send({ method: 'tools/call', params: { name: 'cleo_tasks_add' } });
+    send({
+      method: 'tools/call',
+      id: 'board',
+      params: { name: 'cleo_session_board', arguments: { resume: true } },
+    });
+    await setImmediate();
+    send({ method: 'unknown', id: 2 });
+    await setImmediate();
+    input.write('null\n');
+    input.end();
+    await setImmediate();
+    const frames = wire
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(frames).toMatchObject([
+      { id: 0, result: { serverInfo: expect.any(Object) } },
+      { id: 'board', result: { content: expect.any(Array) } },
+      { id: 2, error: { code: -32601 } },
+      { id: null, error: { code: -32600 } },
+    ]);
+    expect(calls).toHaveLength(1);
+  });
 
   it('T15722 exposes decision lookup locally and preserves the requested store', async () => {
     const name = 'cleo_memory_decision_get';

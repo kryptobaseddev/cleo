@@ -14,8 +14,7 @@ import { negatedFlag } from '../lib/negated-flag.js';
 /**
  * cleo safestop — graceful shutdown for agents approaching context limits.
  *
- * Saves session state, optionally commits pending changes, and ends the
- * current session with a handoff note.
+ * Ends the current session with a handoff note, or adds the note to it.
  */
 export const safestopCommand = defineCommand({
   meta: {
@@ -28,15 +27,10 @@ export const safestopCommand = defineCommand({
       description: 'Reason for stopping, repeated in the reply (default: Manual safestop)',
       required: false,
     },
-    commit: {
-      type: 'boolean',
-      description: 'Commit pending git changes with WIP message',
-      default: false,
-    },
     handoff: {
       type: 'string',
       description:
-        'Note for the next session, stored as cleo session end --note stores it; with --no-session-end, added to the notes of the open session (use - to print the handoff document instead)',
+        'Note for the next session, stored as cleo session end --note stores it; with --no-session-end, added to the notes of the open session, which cleo briefing shows (use - to print the handoff document instead)',
     },
     'no-session-end': {
       type: 'boolean',
@@ -55,7 +49,6 @@ export const safestopCommand = defineCommand({
     if (
       args.reason === undefined &&
       args.handoff === undefined &&
-      !args.commit &&
       !args['dry-run'] &&
       !noSessionEnd
     ) {
@@ -68,7 +61,6 @@ export const safestopCommand = defineCommand({
       'safestop',
       {
         reason: args.reason,
-        commit: args.commit,
         // The parser gives `true` for --handoff without a value: a blank note, which is refused.
         handoff: args.handoff && typeof args.handoff !== 'string' ? '' : args.handoff,
         noSessionEnd,

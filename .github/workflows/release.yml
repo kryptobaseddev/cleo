@@ -758,14 +758,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # T16450: a release comes before the full macOS suite. While the builds run,
+  # this stops that suite when a Mac job of the release waits for a machine.
+  # Nothing needs this job, so it can never hold a release up.
+  macos-give-way:
+    name: Give way to the release's Mac builds
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/macos-main-fresh.mjs --give-way
+
   # T16450: a stable release rests on a full macOS suite on main that is green,
   # not older than 24 hours, on this commit or an older one, and followed by no
   # Mac-relevant change. When there is none, this starts it on the release tag and
   # waits. When it ends red by chance, run its failed jobs again, then those of
   # this run; when it needs a fix, cut the next version. The steps are conditional,
   # not the job, because a skipped job would skip every job after `publish` too.
+  # It needs the Mac builds: its start tells macos-main-fresh.mjs that they are
+  # over. It runs after a failed one too, to continue the suite that gave way.
   macos-main:
     name: Full macOS suite on main
+    needs: [prebuild, cant-napi, warm-prebuild]
+    if: "!cancelled()"
     runs-on: ubuntu-latest
     timeout-minutes: 240
     permissions:
@@ -778,13 +799,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Find or start the run
         id: macos
-        if: "!contains(inputs.version || github.ref_name, '-')"
+        if: "!contains(inputs.version || github.ref_name, '-') && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')"
+        run: node scripts/macos-main-fresh.mjs
+      # T16537: a candidate starts it, so that it is done before the stable tag.
+      - name: Start it early for a candidate
+        if: contains(inputs.version || github.ref_name, '-rc.candidate.')
+        continue-on-error: true
         run: node scripts/macos-main-fresh.mjs
       - name: Wait for it
         if: steps.macos.outputs.run != ''
         env:
           RUN: ${{ steps.macos.outputs.run }}
         run: node scripts/macos-main-fresh.mjs --wait "$RUN"
+      # A release that waits for no suite still puts back the one it stopped.
+      - name: Continue the suite that gave way
+        if: steps.macos.outputs.run == ''
+        continue-on-error: true
+        run: node scripts/macos-main-fresh.mjs --resume
 
   # The only job that needs the native binaries, and the only one with side
   # effects (GitHub Release + npm). It waits for build-verify AND both native

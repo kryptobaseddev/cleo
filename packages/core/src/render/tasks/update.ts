@@ -8,7 +8,7 @@
  * @epic T10114
  */
 
-import type { Task } from '@cleocode/contracts';
+import type { Task, TasksUpdateQueryResult } from '@cleocode/contracts';
 import type { RetiredHoldReceipt } from '../../tasks/update.js';
 import { BOLD, DIM, GREEN, NC } from './colors.js';
 
@@ -37,5 +37,10 @@ export function renderUpdate(data: Record<string, unknown>, quiet: boolean): str
     }
   }
 
+  const holds = data['noteHolds'] as TasksUpdateQueryResult['noteHolds'];
+  if (holds?.recognized.length)
+    lines.push(`  Holds recognized in notes ${holds.recognized.join(', ')}`);
+  if (holds?.notesOnly.length) lines.push(`  Notes only (${holds.notesOnly.join(', ')})`);
+  if (holds?.ifHold) lines.push(`  To record a hold, run ${holds.ifHold}`);
   return lines.join('\n');
 }

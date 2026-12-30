@@ -92,6 +92,8 @@ export interface GoalStartRecord extends GoalStartProvenance {
   readonly harness: string | null;
   /** The harness session the goal is bound to (`--session`), not the CLEO session. */
   readonly harnessSessionId: string;
+  /** Hook file wired for that session; absent when CLEO cannot tell which file it reads. */
+  readonly hookFile?: string;
   /** Set when the installed runtime did not record who started the goal. */
   readonly note?: 'provenance not forwarded';
 }
@@ -132,8 +134,11 @@ export const GOAL_RUN_STATES = [
 /** Run state reported by `cleo-goal status --json`; `none` when there is no run. */
 export type GoalRuntimeRunStatus = (typeof GOAL_RUN_STATES)[number] | 'none';
 
-/** Maximum UTF-8 JSON size of the project goal in a startup read. */
+/** Maximum UTF-8 JSON size of the project goal in a startup read, its line apart. */
 export const RESUME_GOAL_BYTES = 384;
+
+/** Maximum UTF-8 size of that line. Ids and commands in it are never cut. */
+export const RESUME_GOAL_LINE_BYTES = 768;
 
 /** One criterion of the live goal. */
 export interface GoalRuntimeCriterion {
@@ -175,6 +180,8 @@ export interface GoalRuntimeStatus {
   /** The harness session the run is bound to; omitted by runtimes that do not report Stops (T16352). */
   readonly bound?: {
     readonly harness: string;
+    /** When it was bound, epoch milliseconds. */
+    readonly at?: number;
     /** Stop events that have arrived from that session. */
     readonly stops?: number;
     /** Whether any Stop has arrived. */

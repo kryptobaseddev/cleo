@@ -102,32 +102,9 @@ Non-guarantees:
 - `packages/core/templates/git-hooks/pre-commit` and `packages/core/templates/git-hooks/pre-push.t1595-extension.sh` are shipped assets/registry entries, but they are not installed by `installCleoHooks` because `CLEO_HOOK_NAMES` is exactly `commit-msg` and `pre-push`.
 - The cleocode root `simple-git-hooks` configuration is not a consumer install path.
 
-### Provider PreCompact hook templates
+### Provider pre-compact hooks
 
-Owner: `@cleocode/adapters` owns provider shims and installation wiring. `@cleocode/core` owns CLI commands invoked by those shims (`cleo memory precompact-flush`, `cleo safestop`).
-
-Install/refresh entrypoints:
-
-- `cleo init` active-adapter installation path when a provider adapter calls `installProviderHookTemplates`.
-- `installProviderHookTemplates(options)` from `@cleocode/adapters`.
-
-Supported installed providers:
-
-| Provider | Source shim | Shared helper | Consumer destination/wiring | Contract |
-|---|---|---|---|---|
-| `claude-code` | `packages/adapters/src/providers/claude-code/templates/hooks/precompact-safestop.sh` | `packages/adapters/src/providers/shared/templates/hooks/cleo-precompact-core.sh` | `~/.claude/hooks/{precompact-safestop.sh,cleo-precompact-core.sh}` plus `~/.claude/settings.json` `PreCompact` entry | Supported adapter hook install. |
-| `cursor` | `packages/adapters/src/providers/cursor/templates/hooks/precompact.sh` | same shared helper | `<project>/.cursor/hooks/{precompact.sh,cleo-precompact-core.sh}` plus `<project>/.cursor/hooks.json` `preCompact` entry | Supported adapter hook install. |
-| `opencode` | `packages/adapters/src/providers/opencode/templates/hooks/precompact.sh` | same shared helper | `<project>/.opencode/plugins/hooks/{precompact.sh,cleo-precompact-core.sh}` plus generated `<project>/.opencode/plugins/cleo-precompact.js` | Supported adapter hook install. |
-
-Guarantees:
-
-- Provider shims source the shared helper rather than duplicating core logic.
-- Installation is best-effort/idempotent: identical existing files may be skipped; failures in provider hook wiring should not redefine the whole CLEO init contract.
-- The installed shell commands use public CLEO CLI commands, not private core internals.
-
-Limited/asset-only surface:
-
-- `gemini-cli` has a `precompact.sh` template and is accepted by the shared installer type union, but the inspected provider install path does not call `installProviderHookTemplates`. It is a shipped asset, not a documented installed consumer hook, until that provider wires the installer.
+CLEO installs none (T16411). A compaction does not end the session: the agent goes on in the same conversation and reads its state from `cleo resume` and `cleo briefing`. Copies installed by an earlier release stay in the consumer's project and can be deleted.
 
 ## Dogfood-only cleocode repository surfaces
 
@@ -150,7 +127,6 @@ These are shared product surfaces, not dogfood workflows:
 - `packages/core/src/templates/registry.ts` is the read API for template lookup and install-status probes.
 - `packages/core/src/init/scaffold-workflows.ts` and `packages/core/src/init/upgrade-workflows.ts` render and refresh consumer release workflow templates.
 - `packages/core/src/git/hooks-install.ts` is the project git hook installer contract.
-- `packages/adapters/src/providers/shared/hook-template-installer.ts` is the provider hook-template copier used by supported adapters.
 
 ## Release command/template contract
 
@@ -197,7 +173,6 @@ Live branch protection on `main` requires only the `CI` check, with `strict=fals
 | Release workflow templates and renderer | `@cleocode/core` | Template changes ship through a changeset; rendered drift is detectable with `cleo upgrade workflows --check`. `release-prepare`/`release-publish` are public contracts bound to a release verb; `release-fanout`/`release-rollback` are shipped but their job layout is not a stable compatibility promise. |
 | Release CLI verbs (`plan`, `open`, `reconcile`, `rollback`) and `upgrade workflows` | `@cleocode/cleo` (dispatch) over `@cleocode/core` (engine) | Public command contract. No LLM call may block success on any release surface. |
 | Project git hooks (`commit-msg`, `pre-push`) | `@cleocode/core` | Installed only through `installCleoHooks`; user hooks without the CLEO sentinel are never overwritten without `force`. |
-| Provider PreCompact hooks | `@cleocode/adapters` | Best-effort and idempotent; a failure does not fail `cleo init`. |
 | cleocode `.github/workflows/*.yml` and root `simple-git-hooks` | cleocode maintainers | Dogfood-only. No consumer support or compatibility promise. |
 
 ## Evidence sources
@@ -209,8 +184,6 @@ Live branch protection on `main` requires only the `CI` check, with `strict=fals
 - `packages/core/src/init/scaffold-workflows.ts`
 - `packages/core/src/init/upgrade-workflows.ts`
 - `packages/core/src/git/hooks-install.ts`
-- `packages/adapters/src/providers/shared/hook-template-installer.ts`
-- `packages/adapters/src/providers/{claude-code,cursor,opencode,gemini-cli}/templates/hooks/*.sh`
 - `packages/adapters/src/providers/{claude-code,cursor,opencode}/install.ts`
 - `packages/cleo/src/dispatch/domains/upgrade.ts`
 - `packages/cleo/src/dispatch/domains/release.ts`
