@@ -339,20 +339,6 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     120_000,
   );
 
-  it('takes the words along that Codex kept in a file (T16689)', () => {
-    const folder = join(dir, 'home', '.codex', 'attachments');
-    const file = join(folder, '0a1b2c3d-0000-4000-8000-000000000001', 'pasted-text-1.txt');
-    const text = `pasted text file: ${file}. Read this file before continuing.`;
-    setInCodex(text);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, 'Paint the made-up house blue.');
-    const session = { CLAUDE_CODE_SESSION_ID: NEXT };
-    const taken = cleo(main, session, 'goal', 'resume', 'codex:01a2c39a');
-    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
-    expect(taken.data.handover.ownerText).toContain(text);
-    expect(taken.data.handover.ownerText).toContain('Paint the made-up house blue.');
-  }, 120_000);
-
   it('takes every copy of the text along, and goes on when the owner sets it again', () => {
     setInClaude(3);
     setInClaude(4, 'cccccccc-3333-4333-8333-333333333333');
@@ -379,6 +365,20 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     const anew = cleo(main, session, ...command.slice(0, 3), '--from', HOLDER);
     expect(anew.success, JSON.stringify(anew.error)).toBe(true);
     expect(theGoal().goal).toBe(`${first.goal}-2`);
+  }, 120_000);
+
+  it('takes the words along that Codex kept in a file (T16689)', () => {
+    const folder = join(dir, 'home', '.codex', 'attachments');
+    const file = join(folder, '0a1b2c3d-0000-4000-8000-000000000001', 'pasted-text-1.txt');
+    const text = `pasted text file: ${file}. Read this file before continuing.`;
+    setInCodex(text);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'Paint the made-up house blue.');
+    const session = { CLAUDE_CODE_SESSION_ID: NEXT };
+    const taken = cleo(main, session, 'goal', 'resume', 'codex:01a2c39a');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(taken.data.handover.ownerText).toContain(text);
+    expect(taken.data.handover.ownerText).toContain('Paint the made-up house blue.');
   }, 120_000);
 
   it('takes two goals of one session over, each into a session of its own', () => {

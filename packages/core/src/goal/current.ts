@@ -596,15 +596,6 @@ export interface OpenGoalRow {
   readonly folder: string;
 }
 
-/** The files of a goal set in a harness whose words are nowhere, with the reason. */
-async function wordsMissing({ id, root, intent }: OpenGoal): Promise<string[]> {
-  // The module loads only for a goal that points to files.
-  if (!intent || !/[\\/]attachments[\\/]/.test(intent)) return [];
-  const { pastedOf } = await import('./pasted.js');
-  const files = await pastedOf(root, id, intent);
-  return files.flatMap(({ path, text, note }) => (text === null ? [`${path}: ${note}`] : []));
-}
-
 /**
  * Every open goal of a project, the one the owner set last first.
  *
@@ -619,7 +610,6 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
     const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
     const state = stopped ?? byHand;
     const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root);
-    const missing = goal.inHarness ? await wordsMissing(goal) : [];
     return {
       goal: slug,
       runId,
@@ -629,9 +619,9 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       ...(go !== undefined && { continue: go }),
       harness: run.harness,
       proven: run.criteria.filter(({ status }) => status === 'pass').length,
+      ...(await wordsMissing(goal)),
       total: run.criteria.length,
       text: `cleo goal status --text ${slug}`,
-      ...(missing.length > 0 && { wordsMissing: missing }),
       ...(same && { sameText: { count: same.length, goals: same } }),
       updatedAt: run.updatedAt,
       revision: run.engineRevision,
@@ -678,6 +668,21 @@ export async function continuedBy(root: string, name: string): Promise<string | 
   const { ended } = await goalsToShow(root);
   return ended.find((goal) => isNamed(goal, name) && goal.run.ended?.continuedBy)?.run.ended
     ?.continuedBy;
+}
+
+/** The files of a goal set in a harness whose words are nowhere, with the reason (T16689). */
+async function wordsMissing({
+  id,
+  root,
+  intent,
+  inHarness,
+}: OpenGoal): Promise<Pick<OpenGoalRow, 'wordsMissing'>> {
+  // The module loads only for a goal that points to files.
+  if (!inHarness || !intent || !/[\\/]attachments[\\/]/.test(intent)) return {};
+  const { pastedOf } = await import('./pasted.js');
+  const missing = (await pastedOf(root, id, intent)).filter(({ text }) => text === null);
+  if (missing.length === 0) return {};
+  return { wordsMissing: missing.map(({ path, note }) => `${path}: ${note}`) };
 }
 
 /** The owner's words of one open goal. */
