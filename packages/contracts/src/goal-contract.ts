@@ -120,6 +120,8 @@ export interface GoalHumanCheck {
   kind: 'human';
   /** Question the owner answers. */
   ask: string;
+  /** Only the owner may answer. Absent: a decider CLEO accepted may answer too. */
+  owner?: true;
 }
 
 /** How a criterion is proven. */
@@ -290,6 +292,36 @@ export const GOAL_DELEGABLE_ACTS = ['rebase', 'bless'] as const;
  */
 export type GoalDelegableAct = (typeof GOAL_DELEGABLE_ACTS)[number];
 
+/** Decision classes a run may decide itself instead of stopping for the owner (`autonomy.decide`). */
+export const GOAL_ROUTINE_DECISIONS = [
+  'flag',
+  'block',
+  'dispute',
+  'stuck',
+  'amend',
+  'supersede',
+  'resume',
+  'complete',
+  'retire',
+] as const;
+
+/** One of {@link GOAL_ROUTINE_DECISIONS}. */
+export type GoalDecisionClass = (typeof GOAL_ROUTINE_DECISIONS)[number];
+
+/** Classes only the owner decides, with what each changes. Naming one in `autonomy.decide` is an error. */
+export const GOAL_CORE_DIRECTION: Readonly<Record<string, string>> = {
+  outcome: 'the outcome',
+  scope: 'the scope',
+  'non-goals': 'the non-goals',
+  protect: 'the protected paths',
+  invariants: 'the invariants',
+  'budget-ceiling': 'the budget ceiling',
+  'autonomy-level': 'the autonomy level',
+  outward: 'an outward or destructive act',
+  'supply-block': 'a supply blocker (a credential, access or an external decision)',
+  'human-criterion': 'a kind:human criterion the owner wrote into the contract',
+};
+
 /** Owner-set autonomy policy. */
 export interface GoalAutonomy {
   /** Whether the agent may ask the owner questions mid-run (`defer` queues them). */
@@ -310,6 +342,10 @@ export interface GoalAutonomy {
   continue_past_budget?: boolean;
   /** Owner act classes a non-worker lead may run (default none). */
   delegate?: GoalDelegableAct[];
+  /** Routine decision classes the run may decide itself (default none). */
+  decide?: GoalDecisionClass[];
+  /** Least confidence such a decision needs, from 0.5 to below 1. Absent: the runtime's default. */
+  decide_threshold?: number;
 }
 
 /** How completion is decided. */
@@ -623,6 +659,11 @@ export interface GoalStatusReport {
   driver?: GoalDriver;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
+  /**
+   * Other checkouts of the project that keep goals. This report is about one checkout, so an
+   * empty one with this field is not "no goal" (T16656).
+   */
+  elsewhere?: { folders: string[]; read: string };
 }
 
 /**

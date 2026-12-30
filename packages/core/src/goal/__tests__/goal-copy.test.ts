@@ -4,6 +4,7 @@
  * @task T16589
  */
 
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -15,21 +16,23 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { acquireLock } from '../../store/lock.js';
 import { tasksGoalFile } from '../../store/schema/goal.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
 import { copyGoals, isGoalStored, restoreGoal } from '../copy.js';
-import { copyGoalsNow, goalCopyLock, storeMark, unreadGoals } from '../copy-stamp.js';
+import { copyGoalsNow, copyHolder, goalCopyLock, storeMark, unreadGoals } from '../copy-stamp.js';
 import { currentGoal, listOpenGoals } from '../current.js';
 import { endGoal, markEndsShown } from '../end.js';
 import { noteSession } from '../harness-goal.js';
@@ -129,16 +132,21 @@ if (verb === 'export') {
   const named = (flag) => args[args.indexOf(flag) + 1];
   const file = path.join(named('--project'), '.cleo/goals', args[0], 'run.json');
   const run = JSON.parse(fs.readFileSync(file));
+  if (process.env.GOAL_CALLER_UNKNOWN && !args.includes('--harness')) {
+    console.log(JSON.stringify({ ok: false, code: 'E_TAKEOVER_CALLER', reason: 'cannot tell which harness this is; add --harness <claude|codex>' }));
+    process.exit(1);
+  }
   const from = args.includes('--from') ? named('--from') : null;
   if (process.env.GOAL_HOLDER_LIVE && from !== run.bound.sessionID) {
-    const reason = 'claude session ' + run.bound.sessionID + ' may still be working';
+    const reason = 'claude session ' + run.bound.sessionID + ' may still be working. If that session has ended, or you mean to replace it: cleo-goal takeover ' + args[0] + ' --from ' + run.bound.sessionID;
     console.log(JSON.stringify({ ok: false, code: 'E_TAKEOVER_HOLDER_LIVE', reason, holder: run.bound }));
     process.exit(1);
   }
   run.bound.sessionID = 'native-2';
   run.revision++;
   fs.writeFileSync(file, JSON.stringify(run));
-  console.log(JSON.stringify({ ok: true, slug: args[0], runId: run.runId, next: 'Go on' }));
+  const more = process.env.GOAL_HANDOVER ? JSON.parse(fs.readFileSync(process.env.GOAL_HANDOVER)) : {};
+  console.log(JSON.stringify({ ok: true, slug: args[0], runId: run.runId, next: 'Go on', ...more }));
 }
 `;
 
@@ -659,6 +667,41 @@ describe('goal copy (T16589)', () => {
     expect(await copyGoalsNow(root)).toMatch(/^broken: /);
   });
 
+  it('takes the copy lock of a dead process at once, and names a holder it cannot judge (T16656)', async () => {
+    const lock = `${goalCopyLock(root)}.lock`;
+    mkdirSync(lock);
+    const { ino, birthtimeMs } = statSync(lock);
+    const held = { host: hostname(), since: Date.now(), lock: `${ino}:${birthtimeMs}` };
+    const note = (holder: object): void =>
+      writeFileSync(`${goalCopyLock(root)}.holder.json`, JSON.stringify({ ...held, ...holder }));
+    // Alive here, or on another computer: only its age frees the lock.
+    for (const holder of [{ pid: process.pid }, { pid: 1, host: 'elsewhere' }]) {
+      note(holder);
+      expect(await copyGoals(root)).toBeNull();
+      expect(copyHolder(root)).toMatchObject({ holder });
+      expect(copyHolder(root)?.freeInSeconds).toBeLessThanOrEqual(90);
+    }
+    const { pid } = spawnSync(process.execPath, ['--version']);
+    note({ pid });
+    expect((await copyGoals(root))?.[0]?.state).toBe('stored');
+    expect(copyHolder(root)).toBeNull();
+    // The note goes with its lock, so the next lock cannot match it.
+    expect(existsSync(`${goalCopyLock(root)}.holder.json`)).toBe(false);
+  });
+
+  it('waits for a copy of another checkout, which does nothing for this one (T16656)', async () => {
+    const { linked, there } = moveToWorktree();
+    try {
+      const release = await acquireLock(goalCopyLock(root));
+      const waiting = copyGoals(linked, { wait: 10_000 });
+      setTimeout(() => void release(), 500);
+      expect((await waiting)?.[0]?.id).toBe(rowId(RUN.runId, there));
+    } finally {
+      closeDb();
+      rmSync(linked, { recursive: true, force: true });
+    }
+  });
+
   it('leaves the work to a copy that already runs', async () => {
     const release = await acquireLock(goalCopyLock(root));
     try {
@@ -739,9 +782,9 @@ describe('the current goal on resume and briefing (T16589)', () => {
     });
   });
 
-  it('puts the goal the owner set last first, and counts the others', async () => {
+  it('puts the goal the owner set last first, and names the others', async () => {
     other({ status: 'budget_limited', createdAt: RUN.createdAt - 1, updatedAt: RUN.updatedAt + 9 });
-    const others = '1 other open goal: cleo goal status --open';
+    const others = '1 other open goal: lead-continuity; all: cleo goal status --open';
     expect(await lineOf()).toBe(
       `OWNER GOAL Ship A | ship-a | 1/2 | claude | cleo goal status | ${others}`,
     );
@@ -749,8 +792,33 @@ describe('the current goal on resume and briefing (T16589)', () => {
       ['ship-a', 'running'],
       ['lead-continuity', 'budget_limited'],
     ]);
-    other({ createdAt: RUN.createdAt + 1 });
+    other({ createdAt: RUN.createdAt + 1, bound: { ...RUN.bound, sessionID: 'native-9' } });
     expect(await currentGoal(root)).toMatchObject({ goal: 'lead-continuity' });
+    // T16630: the goal this session holds comes before one set later.
+    const holder = { ...process.env, CLAUDE_CODE_SESSION_ID: RUN.bound.sessionID };
+    expect(await currentGoal(root, holder)).toMatchObject({
+      goal: 'ship-a',
+      line: expect.stringContaining('1 other open goal: lead-continuity; all: '),
+    });
+  });
+
+  it('names as many of many goals as fit, and counts the rest (T16630)', async () => {
+    const many = Array.from({ length: 30 }, (_, i) => `goal-number-${String(i).padStart(2, '0')}`);
+    for (const slug of many) {
+      const dir = join(root, '.cleo', 'goals', slug);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'goal.yaml'), YAML.replace('ship-a', slug));
+      writeFileSync(
+        join(dir, 'run.json'),
+        JSON.stringify({ ...RUN, slug, runId: slug, createdAt: RUN.createdAt - 1 }),
+      );
+    }
+    const line = await lineOf();
+    expect(Buffer.byteLength(line)).toBeLessThanOrEqual(768);
+    const named = many.filter((slug) => line.includes(slug)).length;
+    expect(named).toBeGreaterThan(5);
+    expect(line).toContain('| 30 other open goals: goal-number-');
+    expect(line).toContain(` and ${30 - named} more; all: cleo goal status --open`);
   });
 
   it('never shows a goal that is met, given up by the owner or replaced', async () => {
@@ -887,7 +955,7 @@ describe('the current goal on resume and briefing (T16589)', () => {
     );
     putRun({ criteria });
     expect(await currentGoal(root)).toMatchObject({
-      status: 'withheld',
+      status: 'running',
       line: expect.stringContaining('| ship-a | 0/60 |'),
     });
   });
@@ -1172,19 +1240,169 @@ describe('cleo goal resume (T16589)', () => {
     expect((await stored()).run).toMatchObject({ engineRevision: 4, harnessSessionId: 'native-2' });
   });
 
-  it('passes a refusal of the runtime on unchanged, and takes the session it names', async () => {
+  /** A goal with 254 criteria, 100 of them proven, and one invariant that holds. */
+  function largeGoal(more: readonly string[] = [], over: object = {}) {
+    const criteria = Array.from({ length: 254 }, (_, i) => ({
+      id: `C${i + 1}`,
+      statement: `${'The order page shows the right state '.repeat(4)}${i}`,
+      status: i < 100 ? 'pass' : 'fail',
+      ...(i === 100 && { detail: 'd'.repeat(9000) }),
+    }));
+    const line = ({ id, statement }: { id: string; statement: string }) =>
+      `  - {id: ${id}, statement: ${statement}, check: {kind: verifier, ask: q}}`;
+    const invariant = { id: 'I1', statement: 'No order is lost', status: 'pass' };
+    const head = YAML.split('\n').filter((row) => row && !row.startsWith('  - {id: '));
+    put(
+      'goal.yaml',
+      [
+        ...head.map((row) => (row.startsWith('cleo:') ? 'cleo: {tasks: [T1, T2]}' : row)),
+        ...criteria.map(line),
+        'invariants:',
+        '  - {id: I1, statement: No order is lost, check: {kind: file, path: orders.txt}}',
+        'protect: [packages/secret]',
+        'autonomy: {level: standard, decide: [stuck], launch: {decision: D1, question: Start?}}',
+        'review_by: {who: the owner}',
+        ...more,
+      ].join('\n'),
+    );
+    const protocol = '<goal_protocol>\n- Never edit the contract.\n</goal_protocol>';
+    const full = {
+      ownerText: OWNER_TEXT.repeat(200),
+      outcome: 'The shop answers in 100 ms.',
+      criteria: [...criteria, invariant],
+      brief: `<goal_contract>\n${JSON.stringify(criteria)}\n</goal_contract>\n\n${protocol}`,
+      progress: { note: 'half way', next: 'Measure the cart' },
+      next: 'Go on with: Measure the cart',
+      ...over,
+    };
+    vi.stubEnv('GOAL_HANDOVER', join(bin, 'handover.json'));
+    writeFileSync(join(bin, 'handover.json'), JSON.stringify(full));
+    return { full, criteria, invariant, protocol };
+  }
+  /** The short hand-over, checked for its size. */
+  const shortOf = async (owner: string) => {
+    const taken = await resumeGoal(root);
+    if (!taken.success) throw new Error(taken.error.message);
+    const { ownerText, ...rest } = taken.data.handover;
+    expect(ownerText).toBe(owner);
+    expect(Buffer.byteLength(JSON.stringify(rest))).toBeLessThanOrEqual(8192);
+    return rest;
+  };
+
+  it('hands a goal with 254 criteria over within 8192 bytes, and prints all of it on demand (T16639)', async () => {
+    const { full, criteria, invariant, protocol } = largeGoal();
+    const short = await shortOf(full.ownerText);
+    const shown = short.criteria ?? [];
+    expect(shown.length).toBeGreaterThan(5);
+    // Open ones first and in order; one with a detail of 9,000 bytes is there without it.
+    const { detail: _long, ...first } = criteria[100]!;
+    expect(shown).toEqual([first, ...criteria.slice(101, 100 + shown.length)]);
+    expect(short).toMatchObject({
+      next: full.next,
+      outcome: full.outcome,
+      progress: full.progress,
+      protocol,
+      rules: {
+        protect: ['packages/secret'],
+        // It holds, and still binds from the first step.
+        invariants: [invariant],
+        nonGoals: ['A new design'],
+        autonomy: [
+          expect.stringMatching(/^Autonomy level \(owner-set\): standard\./),
+          expect.stringMatching(
+            /^Decided inside the system \(owner-set\): stuck\..*stop for the owner/,
+          ),
+        ],
+        tasks: { ids: ['T1', 'T2'], commits: expect.stringContaining('all of these tasks') },
+      },
+      counts: { pass: 101, fail: 154 },
+      omitted: {
+        openCriteria: 154 - shown.length,
+        parts: ['plan', 'checks', 'details'],
+        read: 'cleo goal resume ship-a --full',
+        // CLEO does not know these, and says so.
+        unread: ['autonomy.launch', 'review_by'],
+      },
+    });
+    expect(short).not.toHaveProperty('omitted.first');
+    expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+  });
+
+  it('names each rule that finds no room, and keeps the others (T16639)', async () => {
+    const { full } = largeGoal(
+      [`assumptions: [{id: A1, text: ${'a'.repeat(9000)}, status: assumed}]`],
+      { outcome: 'o'.repeat(9000), title: 't'.repeat(9000), turn: 0 },
+    );
+    expect(await shortOf(full.ownerText)).toMatchObject({
+      turn: 0,
+      next: full.next,
+      rules: { protect: ['packages/secret'], invariants: [{ id: 'I1' }] },
+      omitted: {
+        parts: ['title', 'outcome', 'assumptions', 'plan', 'checks', 'details'],
+        first: expect.stringContaining('before your first step'),
+      },
+    });
+  });
+
+  it('names the first open criterion when only later ones find room (T16639)', async () => {
+    const { criteria } = largeGoal();
+    const long = criteria.map((row, i) =>
+      i === 100 ? { ...row, statement: 's'.repeat(9000) } : row,
+    );
+    const { full } = largeGoal([], {
+      criteria: long,
+      next: 'Go on with the first criterion below',
+    });
+    const short = await shortOf(full.ownerText);
+    expect(short.criteria?.[0]?.id).toBe('C102');
+    expect(short).toMatchObject({
+      omitted: {
+        before: ['C101'],
+        openCriteria: 154 - (short.criteria?.length ?? 0),
+        first: expect.stringContaining('before your first step'),
+      },
+    });
+    // A next step without room is not cut either.
+    largeGoal([], { next: 'n'.repeat(9000) });
+    expect(await shortOf(full.ownerText)).toMatchObject({
+      next: 'Read the next step first: cleo goal resume ship-a --full',
+      omitted: { parts: expect.arrayContaining(['next']) },
+    });
+  });
+
+  it('names cleo goal resume in a refusal of the runtime, and takes the session it names', async () => {
     vi.stubEnv('GOAL_HOLDER_LIVE', '1');
     expect(await resumeGoal(root)).toMatchObject({
       success: false,
       error: {
         code: 'E_TAKEOVER_HOLDER_LIVE',
-        message: 'claude session native-1 may still be working',
+        message: expect.stringMatching(/replace it: cleo goal resume ship-a --from native-1$/),
+        fix: expect.stringMatching(
+          /^First confirm that claude session native-1 is lost: .* cleo goal resume ship-a --from native-1$/,
+        ),
         details: { holder: { sessionID: 'native-1' } },
       },
+    });
+    // The folder the caller named stays part of the command.
+    expect(await resumeGoal(root, { folder: goal })).toMatchObject({
+      error: { fix: expect.stringContaining(`ship-a --folder ${goal} --from native-1`) },
     });
     expect(holder()).toBe('native-1');
     expect(await resumeGoal(root, { from: 'native-1' })).toMatchObject({ success: true });
     expect(holder()).toBe('native-2');
+  });
+
+  it('passes the harness of the caller on, and names the option when it is needed (T16656)', async () => {
+    vi.stubEnv('GOAL_CALLER_UNKNOWN', '1');
+    expect(await resumeGoal(root, { from: 'native-1' })).toMatchObject({
+      error: {
+        code: 'E_TAKEOVER_CALLER',
+        fix: expect.stringContaining('cleo goal resume ship-a --from native-1 --harness <'),
+      },
+    });
+    expect(await resumeGoal(root, { from: 'native-1', harness: 'codex' })).toMatchObject({
+      success: true,
+    });
   });
 
   it('refuses files that are behind the store, and says when the runtime has no take-over', async () => {
@@ -1221,11 +1439,31 @@ describe('cleo goal resume (T16589)', () => {
 });
 
 describe('cleo goal end (T16589)', () => {
+  it.each([
+    { status: 'paused', updatedAt: Date.now() },
+    { status: 'running' },
+  ])('ends a goal nobody works on, and names the harness session that did (T16656): %o', async (over) => {
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+    vi.stubEnv('CODEX_THREAD_ID', 'thread-1');
+    putRun(over);
+    expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: { by: 'codex session thread-1' },
+    });
+    expect(await listOpenGoals(root)).toEqual([]);
+  });
+
   it('takes a goal off resume, says once who ended it, and opens it again when its run goes on', async () => {
     vi.stubEnv('CLEO_AGENT_ID', 'agent-one');
-    expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({
-      error: { code: 'E_GOAL_DRIVEN' },
-    });
+    // Refused while its session may still work. T16656: one that was quiet for long can end.
+    for (const over of [{ updatedAt: Date.now() }, { status: 'waiting' }]) {
+      putRun(over);
+      expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({
+        error: { code: 'E_GOAL_DRIVEN' },
+      });
+    }
     putRun({ status: 'budget_limited' });
     const before = folder();
     expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({
