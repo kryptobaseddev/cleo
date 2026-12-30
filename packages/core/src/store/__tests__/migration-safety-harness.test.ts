@@ -41,6 +41,7 @@ import {
   runMigrationSteps,
 } from '../migration-safety.js';
 import { getDb, getNativeDb, resetDbState } from '../sqlite.js';
+import { setCaptureEnabled } from '../sync/capture.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
 
 /** node:sqlite-only loader for the sqlite-vec extension (ESM-safe, gate 34). */
@@ -380,6 +381,46 @@ describe('runMigrationSteps (T13448)', () => {
     expect(insertReport.tables.find((t) => t.table === 'conduit_attachment_versions')?.hashOk).toBe(
       null,
     );
+  });
+
+  it('allows capture journals but rolls back undeclared sync data changes (T15054)', async () => {
+    setCaptureEnabled(db, 'project', true, {
+      schemaRoot: join(import.meta.dirname, '../../../migrations/sync-journal'),
+    });
+    db.exec(
+      "INSERT INTO _sync_meta (key, value, updated_at) VALUES ('undo_enabled', '1', '2026-09-30T00:00:00Z')",
+    );
+    const options = { db, projectRoot: env.tempDir, cwd: env.tempDir };
+    const change: MigrationStep = {
+      name: 'rename-task',
+      verify: { skipHash: ['tasks_tasks'] },
+      run({ db: fixture }) {
+        fixture.exec("UPDATE tasks_tasks SET title = 'new title' WHERE id = 'T001'");
+      },
+    };
+    const result = await runMigrationSteps([change], options);
+    expect(result.status).toBe('completed');
+    expect(lastStep(result).addedTables).toEqual([]);
+    const checked = lastStep(result).tables.map((t) => t.table);
+    for (const journal of ['_sync_capture', '_sync_undo']) {
+      expect(checked).not.toContain(journal);
+      expect(db.prepare(`SELECT 1 FROM ${journal} WHERE tbl = 'tasks_tasks'`).get()).toBeDefined();
+    }
+    expect(checked).toContain('_sync_meta');
+
+    const tamper: MigrationStep = {
+      name: 'unexpected-sync-change',
+      run({ db: fixture }) {
+        fixture.exec("DELETE FROM _sync_meta WHERE key = 'undo_enabled'");
+      },
+    };
+    const refused = await runMigrationSteps([tamper], options);
+    expect(refused.status).toBe('halted');
+    expect(refused.failure).toContain('_sync_meta');
+    expect(lastStep(refused).transaction).toBe('rolled-back');
+    expect(db.prepare("SELECT value FROM _sync_meta WHERE key = 'undo_enabled'").get()).toEqual({
+      value: '1',
+    });
   });
 
   it('catches an unexplained row-count delta and halts, naming the step (AC4)', async () => {
