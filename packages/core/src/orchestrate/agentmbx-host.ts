@@ -346,8 +346,8 @@ export function npmGlobalInstallPrefix(
 export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TESTED_RANGE}`;
 
 /**
- * How CLEO runs `agentmbx setup`: it asks nothing, makes no owner key and signs no policy, so no
- * system dialog opens and no passphrase is asked (T16649).
+ * How CLEO runs `agentmbx setup`: unattended, without an owner key and without a signed policy
+ * (T16649).
  */
 export const AGENTMBX_SETUP_ARGS = ['setup', '--yes', '--no-owner', '--policy', 'ask'] as const;
 
