@@ -73,7 +73,10 @@ export interface BudgetedResult {
   tokensUsed: number;
   /** Tokens remaining from the original budget. */
   tokensRemaining: number;
-  /** Number of entries excluded due to budget constraints. */
+  /**
+   * Number of entries excluded due to budget constraints, with those found only by a
+   * search by meaning on demand that exceed its limit of five.
+   */
   excluded: number;
   /**
    * What became of the search by meaning (T16150), as in

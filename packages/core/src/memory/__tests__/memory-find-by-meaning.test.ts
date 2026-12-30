@@ -409,7 +409,15 @@ describe('memory find by meaning (T16150)', () => {
     // Two of three words are enough there, so they are here.
     const enough = 'folder painted tonight';
     expect((await find(enough)).meaningSearch).toBe('not-needed');
+    const count = vi.spyOn(await import('../recall-ranking.js'), 'countWordsHeld');
     expect((await retrieveWithBudget(env.tempDir, enough)).meaningSearch).toBe('not-needed');
+    // The first hit that holds enough ends the count, and a whole match needs none.
+    expect(count).toHaveBeenCalledTimes(1);
+    expect((await retrieveWithBudget(env.tempDir, 'folder painted')).meaningSearch).toBe(
+      'not-needed',
+    );
+    expect(count).toHaveBeenCalledTimes(1);
+    count.mockRestore();
     expect(state.loads).toEqual([]);
 
     // `context pull` shows the first five; the entry by meaning alone scores nothing.
@@ -423,6 +431,23 @@ describe('memory find by meaning (T16150)', () => {
     expect(tight.tokensUsed).toBe(4);
   });
 
+  it('budgeted retrieval counts the entries by meaning that it leaves out', async () => {
+    for (const n of [1, 2, 3, 4, 5, 6, 7]) await observe(`O-${n}`, `Rule ${n}`, n / 100);
+    const { retrieveWithBudget } = await import('../retrieval/search.js');
+    const found = await retrieveWithBudget(env.tempDir, OTHER_WORDS);
+    expect(found.entries.map((entry) => entry.id)).toEqual(['O-1', 'O-2', 'O-3', 'O-4', 'O-5']);
+    expect(found).toMatchObject({ meaningSearch: 'used', excluded: 2 });
+  });
+
+  it('is a weak match when only the framing of the question was found', async () => {
+    await observe('O-user', 'The user page is blue');
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    const { retrieveWithBudget } = await import('../retrieval/search.js');
+    const found = await retrieveWithBudget(env.tempDir, 'use of caching');
+    expect(found.meaningSearch).toBe('used');
+    expect(found.entries.map((entry) => entry.id)).toEqual(['O-user', 'O-sweep']);
+  });
+
   it('words that a filter drops are not enough', async () => {
     await observe('O-old', 'Remove stale worktrees', undefined, {
       createdAt: '2026-03-01 10:00:00',
@@ -433,6 +458,12 @@ describe('memory find by meaning (T16150)', () => {
       createdAt: '2026-05-01 10:00:00',
       memoryType: 'semantic',
       memoryTier: 'long',
+    });
+    // Nearest of all, but of another type and tier, and too old.
+    await observe('O-other', 'The keeper empties unused folders', 0, {
+      createdAt: '2026-03-01 10:00:00',
+      memoryType: 'episodic',
+      memoryTier: 'short',
     });
     const { retrieveWithBudget, searchBrainCompact } = await import('../retrieval/search.js');
     const query = 'stale worktrees';
@@ -477,7 +508,22 @@ describe('memory find by meaning (T16150)', () => {
       reasons: ['brain.embedding.enabled is false'],
     });
     const { reasonSimilar } = await import('../brain-reasoning.js');
-    expect(await reasonSimilar('O-lock', env.tempDir)).toMatchObject([{ id: 'O-lock-too' }]);
+    expect(await reasonSimilar('O-lock', env.tempDir)).toMatchObject([
+      { id: 'O-lock-too', byWords: true },
+    ]);
+  });
+
+  it('marks a similar entry that only the words found, though the vectors were used', async () => {
+    await observe('O-lock', 'First', 0, { narrative: 'Ledger rotation lock' });
+    await observe('O-lock-too', 'Second', undefined, { narrative: 'Ledger rotation lock again' });
+    const similar = () => memoryReasonSimilar({ entryId: 'O-lock' }, env.tempDir);
+    expect(await similar()).toMatchObject({
+      data: { results: [{ id: 'O-lock-too', byWords: true }], total: 1, meaningSearch: 'used' },
+    });
+    await observe('O-near', 'Third', 0.1);
+    const byMeaning = await similar();
+    expect(byMeaning).toMatchObject({ data: { results: [{ id: 'O-near' }], total: 1 } });
+    expect(JSON.stringify(byMeaning)).not.toContain('byWords');
   });
 
   it('a write never loads the model, and says that it compared without it', async () => {
@@ -530,6 +576,14 @@ describe('memory find by meaning (T16150)', () => {
     expect(await memorySearchHybrid({ query: 'stale worktrees' }, env.tempDir)).toMatchObject({
       data: { results: [{ id: 'O-sweep', sources: ['fts', 'vec'] }], meaningSearch: 'used' },
     });
+    // Nobody asks there whether the words were enough, so nothing is counted.
+    const { searchSimilarAfterWords } = await import('../brain-similarity.js');
+    const enough = vi.fn(() => true);
+    expect(await searchSimilarAfterWords('janitor', env.tempDir, 5, enough)).toMatchObject({
+      status: 'used',
+      results: [{ id: 'O-sweep' }],
+    });
+    expect(enough).not.toHaveBeenCalled();
   });
 
   it('a long-running host names the true reason when it answers from words', async () => {

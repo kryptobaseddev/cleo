@@ -323,10 +323,11 @@ const ANSWER_WORD_SHARE = 2 / 3;
  * @param words - The {@link questionWords}.
  * @param best - How many of them the best hit holds.
  * @param allPartial - Whether the search found every hit by some of the words only.
- * @returns `false` for a single word: it is often a task or a name that a link leads from.
+ * @returns `true` when no hit matched whole and the best holds none of the words, or too
+ *   few of several.
  */
 export function isWeakMatch(words: readonly string[], best: number, allPartial: boolean): boolean {
-  return allPartial && words.length > 1 && best / words.length < ANSWER_WORD_SHARE;
+  return allPartial && words.length > 0 && best / words.length < ANSWER_WORD_SHARE;
 }
 
 /** How many of {@link questionWords} a text holds. As in the search, a word may go on. */

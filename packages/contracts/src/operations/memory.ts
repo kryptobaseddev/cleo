@@ -634,8 +634,13 @@ export interface MemoryReasonSimilarParams {
 export interface MemorySimilarEntry {
   /** Matched entry id. */
   id: string;
-  /** Cosine / vector distance (lower = more similar). */
+  /** Vector distance (lower = more similar). No measure when `byWords` is set: then always 0. */
   distance: number;
+  /**
+   * Found by words shared with the source entry, because the vectors found no other
+   * entry or could not be searched. Its `distance` says nothing (T16150).
+   */
+  byWords?: true;
   /** Entry type/table. */
   type: string;
   /** Display title. */

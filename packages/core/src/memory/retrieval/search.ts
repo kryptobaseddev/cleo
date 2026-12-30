@@ -9,6 +9,7 @@
  * @epic T5149
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import type {
   BrainCompactHit,
   BudgetedEntry,
@@ -570,7 +571,7 @@ async function retrieveWithBudgetScoped(
   // -------------------------------------------------------------------------
   // Run the search strategies, the vectors after the words
   // -------------------------------------------------------------------------
-  // The filters below, for a row of any table: an unknown type or tier passes.
+  // The filters below, for a row that the words found: an unknown type or tier passes.
   const passes = (row: { memoryType?: string | null; memoryTier?: string | null }) =>
     (!options?.types?.length ||
       !row.memoryType ||
@@ -585,10 +586,7 @@ async function retrieveWithBudgetScoped(
     words,
     // B. Vector KNN (degrades gracefully when unavailable)
     words.then((found) =>
-      searchSimilarAfterWords(
-        query,
-        projectRoot,
-        20,
+      searchSimilarAfterWords(query, projectRoot, 20, () =>
         wordsFoundEnough(query, {
           ...found,
           decisions: found.decisions.filter(passes),
@@ -694,12 +692,28 @@ async function retrieveWithBudgetScoped(
   // A vector-only hit passes the gate FTS hits passed in searchBrain (T13968).
   const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
   const nativeDb = getBrainNativeDb(projectRoot);
+  // A vector hit carries no type or tier, so a filter asks its row; an unknown one fails (T16150).
+  const types = options?.types ?? [];
+  const tiers = options?.tiers ?? [];
+  const isOneOf = (column: string, wanted: string[]) =>
+    wanted.length ? ` AND ${column} IN (${wanted.map(() => '?').join(', ')})` : '';
+  const rowPasses = (db: DatabaseSync, type: string, id: string) =>
+    (!types.length && !tiers.length) ||
+    db
+      .prepare(
+        `SELECT 1 FROM main.brain_${type}s WHERE id = ?${isOneOf('memory_type', types)}${isOneOf('memory_tier', tiers)}`,
+      )
+      .get(id, ...types, ...tiers) !== undefined;
   for (const v of vector.results) {
     const simScore = Math.max(0, 1 - v.distance);
     const existing = candidateMap.get(v.id);
     if (existing) {
       existing.vecScore = simScore;
-    } else if (nativeDb && recallEligibleDate(nativeDb, v.type, v.id) !== null) {
+    } else if (
+      nativeDb &&
+      recallEligibleDate(nativeDb, v.type, v.id) !== null &&
+      rowPasses(nativeDb, v.type, v.id)
+    ) {
       candidateMap.set(v.id, {
         id: v.id,
         type: v.type,
@@ -749,7 +763,8 @@ async function retrieveWithBudgetScoped(
 
   const filtered = candidates.filter(passes);
   // Nearest first, as the vector search returned them.
-  const near = onDemand ? filtered.filter((c) => c.ftsScore === 0).slice(0, MEANING_HITS) : [];
+  const byMeaning = onDemand ? filtered.filter((c) => c.ftsScore === 0) : [];
+  const near = byMeaning.slice(0, MEANING_HITS);
 
   // -------------------------------------------------------------------------
   // Sort: procedural first, then by score descending
@@ -782,7 +797,7 @@ async function retrieveWithBudgetScoped(
   });
 
   let tokensUsed = 0;
-  let excluded = 0;
+  let excluded = byMeaning.length - near.length;
   const tokensOf = (candidate: ScoredEntry) => Math.ceil(candidate.text.length / 4);
   /** Take what fits into `limit` tokens, in order. */
   const take = (from: typeof candidates, limit: number): BudgetedEntry[] => {

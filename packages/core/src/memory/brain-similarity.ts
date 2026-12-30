@@ -360,11 +360,12 @@ export function searchesWithProvider(): boolean {
  * @param query - Text to find similar entries for
  * @param projectRoot - Project root directory
  * @param limit - Maximum results to return
- * @param wordsFoundEnough - Whether the words found more than weak matches.
+ * @param wordsFoundEnough - Tells whether the words found more than weak matches. Asked
+ *   only without a provider: counting words in many long texts takes a while.
  * @returns The hits and `used`, or the status and the reason why there are none. Never throws.
  * @example
  * ```ts
- * const near = await searchSimilarAfterWords('worktree', root, 10, words.length > 0);
+ * const near = await searchSimilarAfterWords('worktree', root, 10, () => words.length > 0);
  * ```
  * @task T16150
  */
@@ -372,7 +373,7 @@ export async function searchSimilarAfterWords(
   query: string,
   projectRoot: string,
   limit: number,
-  wordsFoundEnough: boolean,
+  wordsFoundEnough: () => boolean,
 ): Promise<SimilaritySearch & { status: MeaningSearchStatus }> {
   if (searchesWithProvider()) {
     const near = await searchSimilarWithStatus(query, projectRoot, limit).catch(
@@ -385,7 +386,7 @@ export async function searchSimilarAfterWords(
     const why = await whyNotByMeaning(projectRoot, getEmbeddingProvider()?.model).catch(() => null);
     return { status: 'failed', ...near, ...why };
   }
-  if (wordsFoundEnough) return { status: 'not-needed', results: [] };
+  if (wordsFoundEnough()) return { status: 'not-needed', results: [] };
   const near = await searchSimilarOnDemand(query, projectRoot, limit);
   return { ...near, results: near.results.filter((hit) => hit.distance <= MEANING_DISTANCE) };
 }

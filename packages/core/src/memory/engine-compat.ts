@@ -922,8 +922,9 @@ const SEARCHED_FIELDS = [
 
 /**
  * How many of the question's words the best of the returned hits holds in its
- * stored text (T16268). A single word gets the count but no mark: it is often
- * a task or a name that a link leads from, and the linked text need not repeat it.
+ * stored text (T16268). A single word gets the mark only when every hit is there for
+ * the framing around it: "use of caching" finds "user" (T16150). It is often a task or a
+ * name that a link leads from, and the linked text need not repeat it.
  * Only hits that the search itself calls partial can be weak. One without that
  * sign matched whole, matched parts of words, or came by a link; and the current
  * entry that stands for a replaced one need not repeat the words that were found.

@@ -434,7 +434,10 @@ async function getTaskTitleFromBrain(
 
 export interface SimilarEntry {
   id: string;
+  /** No measure when `byWords` is set: then it is always 0. */
   distance: number;
+  /** Found by shared words, not by meaning (T16150). */
+  byWords?: true;
   type: string;
   title: string;
   text: string;
@@ -511,7 +514,7 @@ export async function reasonSimilarWithStatus(
   if (!sourceText) return { results: [] };
 
   // Try vector similarity first
-  const near = await searchSimilarAfterWords(sourceText, projectRoot, maxResults + 1, false);
+  const near = await searchSimilarAfterWords(sourceText, projectRoot, maxResults + 1, () => false);
   if (near.unavailable) warnNotByMeaning(near.unavailable);
   const meaningSearch = near.status;
   const others = near.results.filter((r) => r.id !== entryId).slice(0, maxResults);
@@ -531,12 +534,14 @@ export async function reasonSimilarWithStatus(
   const ftsResults = await searchBrain(projectRoot, terms, { limit: maxResults + 5 });
 
   const entries: SimilarEntry[] = [];
+  // The contract wants a number, and words measure none: the mark says so (T16150).
+  const byWords = { distance: 0, byWords: true } as const;
 
   for (const d of ftsResults.decisions) {
     if (d.id === entryId) continue;
     entries.push({
       id: d.id,
-      distance: 0,
+      ...byWords,
       type: 'decision',
       title: d.decision,
       text: `${d.decision} — ${d.rationale}`,
@@ -547,7 +552,7 @@ export async function reasonSimilarWithStatus(
     if (p.id === entryId) continue;
     entries.push({
       id: p.id,
-      distance: 0,
+      ...byWords,
       type: 'pattern',
       title: p.pattern,
       text: `${p.pattern} — ${p.context}`,
@@ -558,7 +563,7 @@ export async function reasonSimilarWithStatus(
     if (l.id === entryId) continue;
     entries.push({
       id: l.id,
-      distance: 0,
+      ...byWords,
       type: 'learning',
       title: l.insight,
       text: `${l.insight} (source: ${l.source})`,
@@ -569,7 +574,7 @@ export async function reasonSimilarWithStatus(
     if (o.id === entryId) continue;
     entries.push({
       id: o.id,
-      distance: 0,
+      ...byWords,
       type: 'observation',
       title: o.title,
       text: o.narrative ?? o.title,

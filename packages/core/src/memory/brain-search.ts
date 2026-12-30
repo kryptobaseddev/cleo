@@ -1601,11 +1601,12 @@ export function wordsFoundEnough(
   keepsDate: (date: string) => boolean = () => true,
 ): boolean {
   const hits = rankFtsAcrossTables(found).filter((hit) => keepsDate(hit.date));
-  if (!hits.length) return false;
+  // A whole match is never weak, so nothing needs to be counted for it.
+  if (hits.some((hit) => !found.partialTypes?.some((type) => type === hit.type))) return true;
   const words = questionWords(query);
-  const held = hits.map((hit) => countWordsHeld(words, `${hit.id} ${hit.title} ${hit.text}`));
-  const allPartial = hits.every((hit) => found.partialTypes?.some((type) => type === hit.type));
-  return !isWeakMatch(words, Math.max(...held), allPartial);
+  return hits.some(
+    (hit) => !isWeakMatch(words, countWordsHeld(words, `${hit.id} ${hit.title} ${hit.text}`), true),
+  );
 }
 
 /**
@@ -1732,10 +1733,7 @@ export async function hybridSearchWithStatus(
     options?.skipVectors
       ? NO_VECTORS
       : words.then((found) =>
-          searchSimilarAfterWords(
-            query,
-            projectRoot,
-            maxResults * 3,
+          searchSimilarAfterWords(query, projectRoot, maxResults * 3, () =>
             wordsFoundEnough(query, found, options?.keepsDate),
           ),
         ),

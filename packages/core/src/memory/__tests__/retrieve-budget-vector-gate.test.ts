@@ -16,6 +16,7 @@ const { mockSearchSimilar } = vi.hoisted(() => ({
   mockSearchSimilar: vi.fn<() => Promise<SimilarityResult[]>>(),
 }));
 vi.mock('../brain-similarity.js', () => ({
+  MEANING_HITS: 5,
   searchesWithProvider: () => true,
   searchSimilarAfterWords: vi.fn(async () => ({ results: await mockSearchSimilar() })),
 }));
@@ -88,5 +89,14 @@ describe('retrieveWithBudget vector gate (T13968)', () => {
     const result = await retrieveWithBudget(dir, 'semanticonlyquery', 5000);
 
     expect(result.entries.map((entry) => entry.id)).toEqual(['O-real']);
+
+    // T16150: a filter asks the row, and an unknown type fails it.
+    const ofType = async (type: 'semantic' | 'episodic') =>
+      (await retrieveWithBudget(dir, 'semanticonlyquery', 5000, { types: [type] })).entries;
+    db.prepare("UPDATE main.brain_observations SET memory_type = 'episodic'").run();
+    expect(await ofType('episodic')).toMatchObject([{ id: 'O-real' }]);
+    expect(await ofType('semantic')).toEqual([]);
+    db.prepare('UPDATE main.brain_observations SET memory_type = NULL').run();
+    expect(await ofType('episodic')).toEqual([]);
   });
 });
