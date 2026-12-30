@@ -14,6 +14,7 @@ import { getGitRoot } from '@cleocode/worktree';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { collectCheckoutEvidence, projectPathFingerprint } from '../../nexus/identity.js';
 import { isGhCliAvailable } from '../../release/github-pr.js';
+import { resolvePrEvidenceAtom } from '../../release/pr-evidence.js';
 import { computeFittedResumeBoard } from '../../sessions/resume-board.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { addTask } from '../../tasks/add.js';
@@ -255,6 +256,48 @@ it.skipIf(process.platform === 'win32')(
     );
     await withQueryCache(async () => ask(), { only: 'gh' });
     expect(count()).toBe(4);
+  },
+);
+
+it.skipIf(process.platform === 'win32')(
+  'a PR read that asks for a fresh answer gets one within a sweep, once (T16533)',
+  async () => {
+    const answer = (state: string) =>
+      writeFileSync(
+        join(root, 'gh'),
+        `#!/bin/sh\necho '${JSON.stringify({
+          state,
+          mergedAt: null,
+          mergeable: 'UNKNOWN',
+          headRefOid: 'a'.repeat(40),
+          mergeCommit: null,
+          title: 'PR',
+          body: '',
+          headRefName: 'task/T1',
+          files: [],
+          changedFiles: 0,
+          statusCheckRollup: [],
+        })}'\n`,
+        { mode: 0o755 },
+      );
+    const count = () => queries().filter((q) => q.startsWith('gh pr view 7 ')).length;
+    vi.stubEnv('PATH', prependPathEntry(root, process.env['PATH']));
+    await withQueryCache(
+      async () => {
+        const read = (bypassCache: boolean) =>
+          resolvePrEvidenceAtom(7, { storeRoot: root, executionRoot: root }, { bypassCache });
+        vi.clearAllMocks();
+        answer('OPEN');
+        expect(await read(false)).toMatchObject({ reason: expect.stringContaining("'OPEN'") });
+        answer('CLOSED');
+        expect(await read(false)).toMatchObject({ reason: expect.stringContaining("'OPEN'") });
+        expect(count()).toBe(1);
+        for (let i = 0; i < 2; i++)
+          expect(await read(true)).toMatchObject({ reason: expect.stringContaining("'CLOSED'") });
+        expect(count()).toBe(2);
+      },
+      { only: 'gh' },
+    );
   },
 );
 
