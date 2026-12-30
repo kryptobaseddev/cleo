@@ -230,25 +230,20 @@ const stopCommand = defineCommand({
 const restartCommand = defineCommand({
   meta: { name: 'restart', description: 'Restart the web server' },
   args: {
-    port: {
-      type: 'string',
-      description: 'Server port',
-      default: String(WEB_DEFAULT_PORT),
-    },
-    host: {
-      type: 'string',
-      description: 'Server host',
-      default: WEB_DEFAULT_HOST,
-    },
+    port: { type: 'string', description: 'Server port (defaults to the running Studio port)' },
+    host: { type: 'string', description: 'Server host (defaults to the running Studio host)' },
   },
   async run({ args }) {
     try {
-      const port = Number.parseInt(args.port, 10);
-      const host = args.host;
+      const status = await getWebStatus();
+      const port =
+        args.port === undefined
+          ? (status.port ?? WEB_DEFAULT_PORT)
+          : Number.parseInt(args.port, 10);
+      const host = args.host ?? status.host ?? WEB_DEFAULT_HOST;
       refuseWildcardHost(host); // before the running server is stopped
       warnUnencryptedHost(host, 'the sign-in to Studio');
       const { pidFile, logFile } = getWebPaths();
-      const status = await getWebStatus();
 
       // Stop the existing process if running.
       if (status.running && status.pid !== null) {

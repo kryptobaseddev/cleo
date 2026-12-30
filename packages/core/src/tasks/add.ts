@@ -29,6 +29,7 @@ import { TASK_STATUSES, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/statu
 import { isAllowedWorkGraphParentType } from '@cleocode/contracts/workgraph.js';
 import { loadConfig } from '../config.js';
 import { CleoError } from '../errors.js';
+import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
 import { allocateNextTaskId } from '../sequence/index.js';
@@ -288,21 +289,16 @@ export function validateDependencyWaiver(
       justification.trim().length === 0 ||
       priority !== 'critical')
   ) {
-    // T14867: a waiver given without --priority critical retries without it
-    // (it waives nothing there); an empty justification only the caller can
-    // write, so its fix is null.
+    // T14867: only the caller can write a justification, so there is no fix.
+    // addTask drops a waiver that waives nothing before this check (T16627).
     const waiverIsText = typeof justification === 'string' && justification.trim().length > 0;
-    const dropWaiver = waiverIsText ? retry?.({ 'depends-waiver': null }) : undefined;
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       'Dependency waiver requires a non-empty justification and an explicit critical-priority mutation: ' +
         (waiverIsText
           ? 'a waiver applies only with --priority critical; drop it, or add --priority critical.'
           : 'pass --depends-waiver with the reason this task waits on nothing.'),
-      {
-        details: { field: 'dependsWaiver' },
-        ...(dropWaiver !== undefined ? { fix: dropWaiver } : {}),
-      },
+      { details: { field: 'dependsWaiver' } },
     );
   }
   if (priority === 'critical' && dependencies.length === 0 && justification === undefined) {
@@ -1253,10 +1249,23 @@ export async function addTask(
       cause: err,
     });
   }
+  // T16627: only a critical task needs a waiver. One given for another task waives nothing, so
+  // it costs a warning, not the creation. An empty one stays refused below.
+  if (
+    options.priority !== 'critical' &&
+    typeof options.dependsWaiver === 'string' &&
+    options.dependsWaiver.trim().length > 0
+  ) {
+    pushWarning({
+      // @sync-invariant none:input-shape a warning; the task is created without the waiver
+      code: 'W_DEPENDS_WAIVER_DROPPED',
+      message:
+        'The dependency waiver was dropped and not recorded: it applies only with --priority critical.',
+    });
+    options = { ...options, dependsWaiver: undefined };
+  }
   const retryForWaiver =
-    options.priority === 'critical' || options.dependsWaiver !== undefined
-      ? (await loadRetryCommand()).buildAddRetryCommand
-      : undefined;
+    options.priority === 'critical' ? (await loadRetryCommand()).buildAddRetryCommand : undefined;
   validateDependencyWaiver(options.priority, options.dependsWaiver, options.depends ?? [], (c) =>
     retryForWaiver ? retryForWaiver(options, c) : '',
   );

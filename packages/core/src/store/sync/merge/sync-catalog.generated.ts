@@ -1187,7 +1187,7 @@ export const SYNC_CATALOG: SyncCatalog = {
       "class": "portable-project",
       "rowRouting": {
         "column": "domain",
-        "routes": {"tasks":"portable-project","session":"portable-personal","memory":"portable-personal","check":"portable-project","pipeline":"portable-project","orchestrate":"portable-personal","tools":"portable-personal","admin":"portable-personal","nexus":"portable-personal","sticky":"portable-personal","intelligence":"portable-personal","diagnostics":"portable-personal","docs":"portable-project","playbook":"portable-project","sentient":"portable-project","release":"portable-project","llm":"portable-personal","provenance":"portable-project","upgrade":"portable-project","worktree":"portable-personal","focus":"portable-personal","attention":"portable-personal","selfimprove":"portable-personal","service":"portable-personal","account":"portable-personal","provider":"portable-personal","model":"portable-personal","profile":"portable-personal","conduit":"portable-personal","issues":"portable-personal","lifecycle":"portable-personal","providers":"portable-personal","research":"portable-personal","sharing":"portable-personal","skills":"portable-personal","system":"portable-personal","validate":"portable-personal"},
+        "routes": {"tasks":"portable-project","session":"portable-personal","memory":"portable-personal","check":"portable-project","pipeline":"portable-project","orchestrate":"portable-personal","tools":"portable-personal","admin":"portable-personal","nexus":"portable-personal","sticky":"portable-personal","intelligence":"portable-personal","diagnostics":"portable-personal","docs":"portable-project","playbook":"portable-project","sentient":"portable-project","release":"portable-project","llm":"portable-personal","provenance":"portable-project","upgrade":"portable-project","worktree":"portable-personal","focus":"portable-personal","attention":"portable-personal","selfimprove":"portable-personal","service":"portable-personal","account":"portable-personal","provider":"portable-personal","model":"portable-personal","profile":"portable-personal","goal":"portable-personal","conduit":"portable-personal","issues":"portable-personal","lifecycle":"portable-personal","providers":"portable-personal","research":"portable-personal","sharing":"portable-personal","skills":"portable-personal","system":"portable-personal","validate":"portable-personal"},
         "otherwise": "portable-personal"
       },
       "identity": {
@@ -1933,6 +1933,42 @@ export const SYNC_CATALOG: SyncCatalog = {
       "foreignKeys": [],
       "uniqueKeys": [
         {"columns":["jti"],"onClash":"same-row"}
+      ]
+    },
+    "tasks_saved_records": {
+      "sync": "rows",
+      "class": "portable-personal",
+      "identity": {
+        "kind": "natural",
+        "key": ["id"]
+      },
+      "columns": {
+        "id": {"type":"TEXT"},
+        "kind": {"type":"TEXT","notNull":true},
+        "agent": {"type":"TEXT","notNull":true},
+        "source": {"type":"TEXT","notNull":true},
+        "revision": {"type":"INTEGER","notNull":true},
+        "supersedes": {"type":"TEXT"},
+        "digest": {"type":"TEXT","notNull":true},
+        "text": {"type":"TEXT","notNull":true},
+        "links_json": {"type":"TEXT","notNull":true},
+        "parts_json": {"type":"TEXT","notNull":true},
+        "origin_json": {"type":"TEXT","notNull":true},
+        "visibility": {"type":"TEXT","notNull":true},
+        "project_id": {"type":"TEXT"},
+        "task_id": {"type":"TEXT"},
+        "session_id": {"type":"TEXT"},
+        "created_at": {"type":"TEXT","notNull":true,"timestamp":true},
+        "uid": {"type":"TEXT"}
+      },
+      "references": [
+        {"column":"task_id","kind":"ref","table":"tasks_tasks","targetColumn":"id"}
+      ],
+      "foreignKeys": [
+        {"columns":["task_id"],"table":"tasks_tasks","targetColumns":["id"],"onDelete":"SET NULL"}
+      ],
+      "uniqueKeys": [
+        {"columns":["id"],"onClash":"same-row"}
       ]
     },
     "tasks_session_handoff_entries": {

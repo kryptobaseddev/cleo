@@ -1060,6 +1060,25 @@ export async function openOwnerQuestionIds(
   }
 }
 
+/**
+ * The tasks an open owner question parks, each with its newest question (T16615).
+ *
+ * @param db - The existing project connection, without initializing the memory domain.
+ * @returns Task id to question id, or null when the questions cannot be read.
+ */
+export function openOwnerQuestionTasks(db: DatabaseSync): Map<string, string> | null {
+  try {
+    const rows = db
+      .prepare(`SELECT id, context_task_id FROM main.brain_decisions WHERE context_phase = ?
+      AND confirmation_state = 'proposed' AND context_task_id IS NOT NULL
+      ${memoryEligibilityClause('decisions')} ORDER BY created_at, id`)
+      .all(OWNER_QUESTION_PHASE);
+    return new Map(rows.map((row) => [String(row.context_task_id), String(row.id)]));
+  } catch {
+    return null;
+  }
+}
+
 /** Read only project decisions on the roots or named by the handoff, following replacements. */
 export function leadDecisionRows(
   db: DatabaseSync,

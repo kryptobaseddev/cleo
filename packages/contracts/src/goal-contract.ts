@@ -120,6 +120,8 @@ export interface GoalHumanCheck {
   kind: 'human';
   /** Question the owner answers. */
   ask: string;
+  /** Only the owner may answer. Absent: a decider CLEO accepted may answer too. */
+  owner?: true;
 }
 
 /** How a criterion is proven. */
@@ -290,6 +292,36 @@ export const GOAL_DELEGABLE_ACTS = ['rebase', 'bless'] as const;
  */
 export type GoalDelegableAct = (typeof GOAL_DELEGABLE_ACTS)[number];
 
+/** Decision classes a run may decide itself instead of stopping for the owner (`autonomy.decide`). */
+export const GOAL_ROUTINE_DECISIONS = [
+  'flag',
+  'block',
+  'dispute',
+  'stuck',
+  'amend',
+  'supersede',
+  'resume',
+  'complete',
+  'retire',
+] as const;
+
+/** One of {@link GOAL_ROUTINE_DECISIONS}. */
+export type GoalDecisionClass = (typeof GOAL_ROUTINE_DECISIONS)[number];
+
+/** Classes only the owner decides, with what each changes. Naming one in `autonomy.decide` is an error. */
+export const GOAL_CORE_DIRECTION: Readonly<Record<string, string>> = {
+  outcome: 'the outcome',
+  scope: 'the scope',
+  'non-goals': 'the non-goals',
+  protect: 'the protected paths',
+  invariants: 'the invariants',
+  'budget-ceiling': 'the budget ceiling',
+  'autonomy-level': 'the autonomy level',
+  outward: 'an outward or destructive act',
+  'supply-block': 'a supply blocker (a credential, access or an external decision)',
+  'human-criterion': 'a kind:human criterion the owner wrote into the contract',
+};
+
 /** Owner-set autonomy policy. */
 export interface GoalAutonomy {
   /** Whether the agent may ask the owner questions mid-run (`defer` queues them). */
@@ -310,6 +342,10 @@ export interface GoalAutonomy {
   continue_past_budget?: boolean;
   /** Owner act classes a non-worker lead may run (default none). */
   delegate?: GoalDelegableAct[];
+  /** Routine decision classes the run may decide itself (default none). */
+  decide?: GoalDecisionClass[];
+  /** Least confidence such a decision needs, from 0.5 to below 1. Absent: the runtime's default. */
+  decide_threshold?: number;
 }
 
 /** How completion is decided. */
@@ -577,6 +613,55 @@ export interface GoalDraftEntry {
 }
 
 /**
+ * CLEO's Stop hook in the harness a goal runs in (T16503).
+ *
+ * - `not-configured`: the hook file holds no CLEO Stop hook.
+ * - `untrusted`: it does, but Codex has no trust record for it and skips it.
+ * - `installed`: it is there; no Stop of this goal has arrived yet.
+ * - `delivered`: a Stop of this goal has arrived.
+ * - `unknown`: CLEO does not know the file, or cannot read it.
+ */
+export type GoalHookState = 'not-configured' | 'untrusted' | 'installed' | 'delivered' | 'unknown';
+
+/**
+ * Whether the program that continues a goal is in place in one harness (T16655): CLEO's Stop
+ * hook, which runs at the end of each turn. Read from its hook file; no Stop proves it yet.
+ */
+export interface GoalHarnessHook {
+  /** `no`: without the hook a goal stops at the end of the turn. `unknown`: only a Stop proves more. */
+  driven: 'no' | 'unknown';
+  /** The harness, as `cleo goal install --harness` names it; `null` when CLEO cannot tell. */
+  harness: string | null;
+  /** What its hook file says. */
+  hook: Exclude<GoalHookState, 'delivered'>;
+  /** What that means for a goal, in plain words. */
+  line: string;
+  /** What a person has to do. Absent when nothing is missing. */
+  fix?: string;
+  /** The hook file; `null` for a harness whose file CLEO does not know. */
+  file: string | null;
+}
+
+/** Whether a harness is driving an unfinished goal now (T16503). */
+export interface GoalDriver {
+  /**
+   * `yes`: a turn ended in the last 30 minutes. `held`: the run waits, is paused,
+   * blocked, in review or at a limit. `no`: its Stop hook is missing or not trusted.
+   */
+  driven: 'yes' | 'held' | 'no' | 'unknown';
+  /** End of the last recorded turn, epoch milliseconds; `null` when none is recorded. */
+  lastTurnAt: number | null;
+  /** Since when no turn has ended: the last turn or a later binding; `null` when neither is known. */
+  quietSince: number | null;
+  /** The Stop hook that continues the goal. */
+  hook: GoalHookState;
+  /** The answer in plain words. Can name a local file: not for a remote reader. */
+  line: string;
+  /** The next step. Can name a harness session: not for a remote reader. */
+  fix?: string;
+}
+
+/**
  * `cleo goal status` (T13821): the drafted goals and the live run, which CLEO
  * reads only through `cleo-goal status --json`, never the runtime's files.
  */
@@ -589,8 +674,17 @@ export interface GoalStatusReport {
   live: GoalRuntimeStatus | null;
   /** Why the harness cannot continue this goal, or why that is unproven, and how to proceed. */
   continuationWarning?: string;
+  /** Whether a host drives the run now; absent when no unfinished run is reported. */
+  driver?: GoalDriver;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
+  /**
+   * Other checkouts of the project that keep goals. This report is about one checkout, so an
+   * empty one with this field is not "no goal" (T16656).
+   */
+  elsewhere?: { folders: string[]; read: string };
+  /** Open goals whose folder is gone: the stored copy has them (T16651). */
+  filesMissing?: { goal: string; folder: string; continue?: string }[];
 }
 
 /**

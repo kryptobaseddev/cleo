@@ -25,7 +25,7 @@
  * @saga T11243 SG-RUNTIME-UNIFICATION
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -262,9 +262,9 @@ export async function getWebStatus(): Promise<{
 
   try {
     const pidStr = (await readFile(pidFile, 'utf-8')).trim();
-    const pid = Number.parseInt(pidStr, 10);
+    const pid = Number(pidStr);
 
-    if (Number.isNaN(pid) || !isWebProcessRunning(pid)) {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !isWebProcessRunning(pid)) {
       return { running: false, pid: null, port: null, host: null, url: null };
     }
 
@@ -302,10 +302,14 @@ export async function findRunningStudio(): Promise<
     const { pid, port, host, url } = await getWebStatus();
     if (pid === null || port === null || host === null || url === null) return undefined;
     try {
-      const { run } = JSON.parse(await readFile(getWebPaths().configFile, 'utf-8')) as {
+      const { run, pid: startedPid } = JSON.parse(
+        await readFile(getWebPaths().configFile, 'utf-8'),
+      ) as {
         run?: string;
+        pid?: number;
       };
-      if (run === undefined) return undefined;
+      // Older runs predate the second PID. Never pair a fresh run with a stale PID file.
+      if (!run || (startedPid !== undefined && startedPid !== pid)) return undefined;
       const answer = await studioRun(url);
       if (answer === run) return { pid, port, host, url };
       // Another value is another Studio. No value may be ours, busy or shutting down.
@@ -479,20 +483,26 @@ export function createWebSubsystem(
       // Open log file for stdio redirection (O_CREAT | O_APPEND).
       const logFileHandle = await open(logFile, 'a');
 
-      // Spawn the Studio adapter-node server detached.
-      const serverProcess = spawn('node', [webIndexPath], {
-        cwd: studioDir,
-        env: {
-          ...process.env,
-          HOST: host,
-          PORT: String(port),
-          ORIGIN: webOrigin(host, port),
-          CLEO_STUDIO_RUN: run,
-          CLEO_ROOT: process.env['CLEO_ROOT'] ?? process.cwd(),
-        },
-        detached: true,
-        stdio: ['ignore', logFileHandle.fd, logFileHandle.fd],
-      });
+      // Spawn the Studio adapter-node server detached. It has its own copy of the log handle, so
+      // ours closes here, also when the start throws (T16653).
+      let serverProcess: ChildProcess;
+      try {
+        serverProcess = spawn('node', [webIndexPath], {
+          cwd: studioDir,
+          env: {
+            ...process.env,
+            HOST: host,
+            PORT: String(port),
+            ORIGIN: webOrigin(host, port),
+            CLEO_STUDIO_RUN: run,
+            CLEO_ROOT: process.env['CLEO_ROOT'] ?? process.cwd(),
+          },
+          detached: true,
+          stdio: ['ignore', logFileHandle.fd, logFileHandle.fd],
+        });
+      } finally {
+        await logFileHandle.close();
+      }
 
       // Detach from the parent process so the server survives terminal close.
       serverProcess.unref();
@@ -500,7 +510,13 @@ export function createWebSubsystem(
       // Only now: until a new process runs, the config describes the old one (T16144).
       await writeFile(
         configFile,
-        JSON.stringify({ port, host, run, startedAt: new Date().toISOString() }),
+        JSON.stringify({
+          port,
+          host,
+          run,
+          pid: serverProcess.pid,
+          startedAt: new Date().toISOString(),
+        }),
       );
 
       // Atomically write PID file.
@@ -509,8 +525,6 @@ export function createWebSubsystem(
       await rm(pidFile, { force: true });
       await writeFile(pidFile, String(serverProcess.pid));
       await rm(pidFileTmp, { force: true });
-
-      await logFileHandle.close();
 
       const alive = (): boolean =>
         serverProcess.exitCode === null && serverProcess.signalCode === null;

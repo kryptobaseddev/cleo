@@ -4,7 +4,6 @@
  * Handles CLEO installation into Cursor environments:
  * - Ensures .cursorrules has CLEO @-references (legacy format)
  * - Creates .cursor/rules/cleo.mdc with CLEO references (modern format)
- * - Installs PreCompact hook shell shims + wires them into .cursor/hooks.json (T1013)
  *
  * Cursor supports two instruction file formats:
  * 1. Legacy: .cursorrules (flat file, project root)
@@ -13,7 +12,6 @@
  * This provider writes to both for maximum compatibility.
  *
  * @task T5240
- * @task T1013
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -22,14 +20,8 @@ import {
   type EnsureProviderRuleFileResult,
   ensureProviderInstructionFile,
   ensureProviderRuleFile,
-  updateJsonConfigFile,
 } from '@cleocode/caamp';
 import type { AdapterInstallProvider, InstallOptions, InstallResult } from '@cleocode/contracts';
-import { isUserHomeDir } from '../shared/heavy-command-hook-install.js';
-import {
-  type InstallHookTemplatesResult,
-  installProviderHookTemplates,
-} from '../shared/hook-template-installer.js';
 import { getCleoTemplatesTildePath } from '../shared/paths.js';
 import { ensureProjectInstructionFile } from '../shared/project-instruction-file.js';
 
@@ -43,18 +35,12 @@ const CLEO_MDC_FRONTMATTER = [
   '',
 ].join('\n');
 
-/** Whether a parsed JSON value is a plain object. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /**
  * Install provider for Cursor.
  *
  * Manages CLEO's integration with Cursor by:
  * 1. Creating/updating .cursorrules with @-references (legacy)
  * 2. Creating .cursor/rules/cleo.mdc with @-references (modern)
- * 3. Installing the PreCompact hook shim + registering it in .cursor/hooks.json (T1013)
  *
  * @remarks
  * Installation is idempotent and writes to both instruction file formats
@@ -75,7 +61,7 @@ export class CursorInstallProvider implements AdapterInstallProvider {
     let instructionFileUpdated = false;
     const details: Record<string, unknown> = {};
 
-    // Step 1: Ensure instruction files have @-references via CAAMP canonical API (T1919).
+    // Ensure instruction files have @-references via CAAMP canonical API (T1919).
     // ensureProviderInstructionFile handles the primary AGENTS.md (registry instructFile);
     // updateInstructionFiles also manages cursor-specific MDC + legacy .cursorrules formats.
     const instructionResult = await ensureProjectInstructionFile('cursor', projectDir, {});
@@ -91,29 +77,8 @@ export class CursorInstallProvider implements AdapterInstallProvider {
       }
     }
 
-    // Step 2 (T1013): Install PreCompact hook templates + wire the handler
-    // command into .cursor/hooks.json's `preCompact` event.
-    // T12385: a malformed hooks.json aborts the write and is reported; it is
-    // never reset to `{}`.
-    let hooksError: string | null = null;
-    if (isUserHomeDir(projectDir)) {
-      // T13257: at $HOME, .cursor/hooks.json and .cursor/hooks/ ARE Cursor's
-      // user-global hooks; CLEO installs them per project only.
-      details.hookTemplates = 'skipped';
-    } else {
-      try {
-        const hookResult = await this.installHookTemplates(projectDir);
-        if (hookResult) {
-          details.hookTemplates = hookResult;
-        }
-      } catch (err) {
-        hooksError = err instanceof Error ? err.message : String(err);
-        details.hooksError = hooksError;
-      }
-    }
-
     return {
-      success: hooksError === null,
+      success: true,
       installedAt,
       instructionFileUpdated,
       details,
@@ -212,98 +177,5 @@ export class CursorInstallProvider implements AdapterInstallProvider {
     }
     files.push(join(projectDir, '.cursor', 'rules', 'cleo.mdc'));
     return files;
-  }
-
-  /**
-   * Install the CLEO PreCompact hook templates for Cursor (T1013).
-   *
-   * Writes two files to `<projectDir>/.cursor/hooks/`:
-   * 1. `cleo-precompact-core.sh` — universal CLEO safestop helper.
-   * 2. `precompact.sh` — Cursor-flavoured wrapper.
-   *
-   * Also registers a `preCompact` entry in `.cursor/hooks.json`. The native
-   * event name `preCompact` comes from CAAMP's `hook-mappings.json` SSoT.
-   *
-   * Idempotent: re-running install skips unchanged files and avoids
-   * duplicating the hooks.json entry.
-   *
-   * @param projectDir - Project root directory.
-   * @returns Install summary, or `null` when no change was required.
-   *
-   * @task T1013
-   */
-  private async installHookTemplates(projectDir: string): Promise<{
-    templates: InstallHookTemplatesResult;
-    hooksJsonEntryAdded: boolean;
-  } | null> {
-    const hooksDir = join(projectDir, '.cursor', 'hooks');
-
-    // Template copy is best-effort so missing/locked filesystems (CI sandboxes,
-    // mocked `node:fs` in unit tests) don't fail the whole install.
-    let templates: InstallHookTemplatesResult;
-    try {
-      templates = installProviderHookTemplates({
-        provider: 'cursor',
-        targetDir: hooksDir,
-      });
-    } catch {
-      return null;
-    }
-
-    const hooksJsonEntryAdded = await this.registerPreCompactHook(
-      projectDir,
-      join(hooksDir, 'precompact.sh'),
-    );
-
-    if (templates.installedFiles.length === 0 && !hooksJsonEntryAdded) {
-      return null;
-    }
-
-    return { templates, hooksJsonEntryAdded };
-  }
-
-  /**
-   * Register the PreCompact hook command in `.cursor/hooks.json`.
-   *
-   * Cursor's native event name for the canonical `PreCompact` is `preCompact`
-   * (camelCase — see CAAMP `hook-mappings.json`). Entries are tagged with a
-   * `# cleo-hook` comment so they can be cleanly removed on uninstall.
-   *
-   * @param projectDir - Project root directory.
-   * @param shimPath - Absolute path to the installed `precompact.sh`.
-   * @returns `true` when a new entry was written, `false` when already wired.
-   *
-   * @task T1013
-   */
-  private async registerPreCompactHook(projectDir: string, shimPath: string): Promise<boolean> {
-    const hooksJsonPath = join(projectDir, '.cursor', 'hooks.json');
-    return updateJsonConfigFile(hooksJsonPath, (config) => {
-      const hooks = config.hooks ?? {};
-      if (!isRecord(hooks)) {
-        throw new Error('.cursor/hooks.json "hooks" is not an object; not modifying it');
-      }
-      const entries = hooks.preCompact ?? [];
-      if (!Array.isArray(entries)) {
-        throw new Error('.cursor/hooks.json "hooks.preCompact" is not an array; not modifying it');
-      }
-
-      const alreadyWired = entries.some(
-        (entry) =>
-          isRecord(entry) &&
-          typeof entry.command === 'string' &&
-          entry.command.includes('# cleo-hook') &&
-          entry.command.includes('precompact.sh'),
-      );
-      if (alreadyWired) {
-        return false;
-      }
-
-      hooks.preCompact = [
-        ...entries,
-        { type: 'command', command: `"${shimPath}" # cleo-hook`, timeout: 30 },
-      ];
-      config.hooks = hooks;
-      return true;
-    });
   }
 }

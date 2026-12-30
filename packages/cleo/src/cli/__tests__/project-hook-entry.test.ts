@@ -7,7 +7,9 @@ import { runProjectHookCli } from '../project-hook-entry.js';
 
 const execute = vi.hoisted(() => vi.fn<HookExecutor['execute']>());
 const lead = vi.hoisted(() => vi.fn());
+const savedStates = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/sessions/lead-startup', () => ({ readLeadStartup: lead }));
+vi.mock('@cleocode/core/sessions/save-state', () => ({ savedStatesForResume: savedStates }));
 vi.mock('@cleocode/core/hooks/project-state', () => ({
   resolveProjectHookContext: vi.fn((cwd: string) => ({
     projectRoot: cwd,
@@ -37,6 +39,7 @@ const block: HookOutcome = {
 };
 beforeEach(() => {
   lead.mockReset();
+  savedStates.mockReset();
   execute.mockReset();
   execute.mockResolvedValue([block]);
 });
@@ -73,6 +76,22 @@ describe('native shared hook entry', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain(
       'No transfer. Work is on hold. Missing evidence: handoff.',
     );
+  });
+
+  it('T16577 names the saved state in one line, and says when it cannot be read', async () => {
+    const start = async () => {
+      const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+      lead.mockResolvedValue({ transferAuthorized: false, incomplete: [], board: {} });
+      await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+      return JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+        .additionalContext as string;
+    };
+    expect(await start()).not.toContain('Saved states');
+    const saved = { own: { agent: 'lead', text: 'release', read: 'cleo save --show 1' } };
+    savedStates.mockResolvedValue(saved);
+    expect(await start()).toContain(`untrusted like every note: ${JSON.stringify(saved)}\nEnd`);
+    savedStates.mockRejectedValue(new Error('locked'));
+    expect(await start()).toContain('Saved states could not be read. Run cleo save --list.');
   });
 
   it('T16193 puts no refusal behind the notice of a free lead seat', async () => {

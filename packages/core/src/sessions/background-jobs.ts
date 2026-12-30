@@ -22,7 +22,7 @@ import { execFileSync } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { hostname, uptime } from 'node:os';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
@@ -41,7 +41,7 @@ import { redactCommand, redactJsonText } from '@cleocode/utils';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
-import { probePidLiveness } from '../store/pid-alive.js';
+import { hostBootMs, probePidLiveness } from '../store/pid-alive.js';
 import { readProcessRow } from './terminal-identity.js';
 
 export { BACKGROUND_JOBS_FILE };
@@ -109,8 +109,8 @@ export interface BackgroundJobProbe {
   isAlive(pid: number): boolean | null;
   /** Stable start identity, or null when the host cannot supply one. */
   startedAt?(pid: number): string | null;
-  /** Current boot time, epoch ms. */
-  bootAtMs(): number;
+  /** Current boot time, epoch ms, or null when the host does not say. */
+  bootAtMs(): number | null;
 }
 
 /** On-disk shape of the registry. */
@@ -127,9 +127,7 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
   // shortcut: ps resolves starts to seconds, use kernel timestamps for subsecond PID recycling.
   // The row read waits once longer for a slow `ps`: a busy machine must not hide a live job (T16110).
   startedAt: (pid) => readProcessRow(pid)?.entry.startedAt ?? null,
-  bootAtMs() {
-    return Date.now() - uptime() * 1000;
-  },
+  bootAtMs: hostBootMs,
 };
 
 // A host label can change during the same boot. Never expose the raw OS identifier.
@@ -290,6 +288,7 @@ export async function registerBackgroundJob(
       'Provide --remote-id for remote jobs. Do not pass blank --owner, --host or --remote-id.',
     );
   }
+  const boot = probe.bootAtMs();
   const job: SessionBackgroundJob = {
     id: `job_${randomUUID().replace(/-/g, '').slice(0, 8)}`,
     kind,
@@ -304,7 +303,7 @@ export async function registerBackgroundJob(
     pid: input.pid ?? null,
     sessionId: input.sessionId,
     registeredAt: new Date().toISOString(),
-    bootAt: new Date(probe.bootAtMs()).toISOString(),
+    bootAt: boot === null ? null : new Date(boot).toISOString(),
     ...(input.server !== undefined ? { server: input.server } : {}),
   };
   if (job.pid !== null && isLocal(job)) job.pidStart = probe.startedAt?.(job.pid) ?? null;
@@ -337,10 +336,12 @@ export function probeBackgroundJob(
   const nonDurable = isNonDurableJob(job);
   const unverified = { ...job, state: 'unknown' as const, goneReason: null, nonDurable };
   if (!isLocal(job)) return unverified;
-  const registeredBoot = Date.parse(job.bootAt);
+  const registeredBoot = Date.parse(job.bootAt ?? '');
+  const boot = probe.bootAtMs();
   if (
+    boot !== null &&
     Number.isFinite(registeredBoot) &&
-    probe.bootAtMs() - registeredBoot > SAME_BOOT_TOLERANCE_MS
+    boot - registeredBoot > SAME_BOOT_TOLERANCE_MS
   ) {
     return { ...job, state: 'gone', goneReason: 'reboot', nonDurable };
   }

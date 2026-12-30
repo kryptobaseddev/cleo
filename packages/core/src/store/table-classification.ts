@@ -1194,6 +1194,7 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
         provider: 'portable-personal',
         model: 'portable-personal',
         profile: 'portable-personal',
+        goal: 'portable-personal',
         // Removed domains: old rows still carry them.
         conduit: 'portable-personal',
         issues: 'portable-personal',
@@ -1272,6 +1273,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'resolved',
     source: 'cleo-dev ruling 2026-09-28 (round 2)',
     note: 'per-agent goal state (turn budget, verdict); an agent resuming on another device needs it. No bare `goal` twin exists',
+  },
+  tasks_goal_file: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T16589 (a goal lives in the CLEO store)',
+    note: 'the bytes of a goal, whose ledger and evidence hold home paths and command output; backups carry them, sync does not until those paths are taken out (T16413)',
   },
   tasks_goal_wait: {
     class: 'portable-project',
@@ -1402,6 +1409,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'resolved',
     source: 'T12341 (row uids; spec t12341-uid-scheme §12.1)',
     note: 'the identity recipe version this store derived its uids with, and the sync layer marker; per-store state',
+  },
+  tasks_saved_records: {
+    class: 'portable-personal',
+    status: 'resolved',
+    source: 'T16577 saved agent state; lead ruling 2026-12-29',
+    note: 'append-only text agents save or a hook captures, private like sessions; rows merge as a union',
   },
   tasks_session_handoff_entries: {
     class: 'portable-personal',

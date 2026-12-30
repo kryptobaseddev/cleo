@@ -25,6 +25,55 @@ export const continuation = (value: Partial<typeof saved> = {}) =>
 export const queue = (...entries: object[]) =>
   note('T9002', stamp + JSON.stringify({ openPRs: entries }));
 export const read = () => readResumeLead(root, false);
+export const ambiguousTargets = [
+  'PRs 430 and 431 checks',
+  'Merge PRs #430, 431 reviews',
+  'Review 430 and 431 comments',
+  'Merge PR (431 checks)',
+  'PRs 430, 430 and 431',
+  'PRs 430 and 1234567 checks',
+  'Land 431',
+  'Ship 431',
+  'Review 431 when green',
+  'Merge #430 then rebase 431',
+  'Merge PR "431"',
+  'Merge PR **431**',
+  'Merge PR number 431',
+  'Merge GH-431',
+  'Merge pull-request-431',
+  'Merge pull_request_431',
+  'Merge PR-no-431',
+  'Merge PR-number-431',
+  'Merge pr--431',
+  'Merge pullRequest431',
+  'Merge GH_PR_431',
+  'Merge pr-number-1234567',
+  'Merge the 431',
+  'Merge: 431',
+  'Merge both 430 and 431',
+  'Merge PRs 430 as well as 431',
+  'PRs #430 through 431',
+  'gh pr merge feature-431',
+  'gh pr merge -t "if ready" 431',
+  'Merge "431"',
+  'Merge #430. Wait for 28 checks on host1 first.',
+  'Wait for 28 checks on host1 first. Merge #430.',
+];
+export const taskDirections = [
+  'Close T9005 after review',
+  'Recheck AC2 and AC3',
+  'Merge fe3ed439 into main',
+  'Wait for job-4 on host1',
+  'Wait for gh-runner-4 on prod1',
+];
+export const prDirections = [
+  'Merge #430, then close T4333',
+  'Review pull_request_430 before merging PR-no-430',
+  'gh pr merge 430, then record AC1 and AC2',
+  'Close host1 tunnel, then review #430',
+  'Merge #430. Wait for twenty-eight checks on host1 first.',
+  'Wait for job-4 on host1 first. Merge #430.',
+];
 export const refused = async () => {
   const board = await read();
   expect(board.handoff).toMatchObject({ success: false, error: { fix: expect.any(String) } });
@@ -92,7 +141,7 @@ export const expectDrifted = async () => {
 export const link = (
   taskId = 'T9002',
   headSha: string | null = head,
-  ciState: 'success' | 'failure' = 'success',
+  ciState: 'success' | 'failure' | 'pending' = 'success',
 ) =>
   linkTaskPr(
     root,

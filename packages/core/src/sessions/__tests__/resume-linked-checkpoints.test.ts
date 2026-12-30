@@ -8,6 +8,7 @@ import { taskShowOperation } from '../../tasks/show.js';
 import { readResumeLead } from '../resume-board.js';
 import { ANCHOR_PROJECT, anchors, root, useResumeProject } from './helpers/resume-board.js';
 import {
+  ambiguousTargets,
   continuation,
   expectDrifted,
   head,
@@ -15,6 +16,7 @@ import {
   note,
   openHead,
   pr,
+  prDirections,
   previews,
   queue,
   read,
@@ -22,6 +24,7 @@ import {
   save,
   saved,
   stamp,
+  taskDirections,
 } from './helpers/resume-lead-evidence.js';
 
 useResumeProject();
@@ -373,6 +376,21 @@ describe('project anchors beyond recent sessions', () => {
         const original = await read();
         expect(original.handoff.success).toBe(true);
         const cases: [boolean, string][] = [
+          ...ambiguousTargets.map((text): [boolean, string] => [false, text]),
+          ...[...taskDirections, ...prDirections].map((text): [boolean, string] => [true, text]),
+          [true, 'Next action: PR #430 waits for the job on host1; then merge.'],
+          [true, 'Wait for ci-us-4 on host1.example.net before merging #430'],
+          [false, 'Review PR #430 at 320 and 390 pixels per T4009'],
+          [false, 'Wait for ci-us-4 on host1 then merge PR431'],
+          [false, 'Review PR 431 comments on host1'],
+          [false, 'Review #431 checks on host1'],
+          [false, 'gh pr view 431 comments'],
+          [false, 'gh pr merge --squash 431 checks'],
+          [false, 'gh pr merge 1234567'],
+          [false, 'Review PR no. 1234567'],
+          [false, 'Wait for ci-us-4 then gh pr merge 431'],
+          [false, 'Wait for ci-us-4 then merge 431'],
+          [false, 'Review #430 and PR-431 on host1'],
           [false, 'gh pr merge 431'],
           [false, 'Review #430 and 431'],
           [false, 'PR-430 or 431'],
@@ -444,6 +462,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Check /api/ready. Then run gh pr view -R other/repo 430'],
           [false, 'Read https://example.org/repo/pull/430'],
           [false, 'Review #430 and 3 test shards'],
+          [false, 'Review #430 with 3 test shards'],
           [true, 'Run gh pr list and triage'],
           [true, 'gh pr status'],
           [true, 'gh pr create --fill'],
@@ -453,6 +472,7 @@ describe('project anchors beyond recent sessions', () => {
           [true, 'gh pr merge #430 if green'],
           [true, 'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111'],
           [false, 'Merge #430, 3 approvals recorded'],
+          [false, 'Merge #430 after 3 approvals'],
           [true, 'gh pr merge 430 -r'],
           [false, 'gh pr merge 430 after 3 approvals'],
           [false, 'gh pr checks 430 then wait 5 minutes'],
@@ -490,7 +510,7 @@ describe('project anchors beyond recent sessions', () => {
           [true, 'Review three comments on #430 every thirty seconds'],
           [true, 'Review T4009 PR #430 on 2026.12.19 or v0.14.3-rc1 at 18:41:24Z'],
           [true, 'T32 and T77 at 18:41, check PR #430'],
-          [false, 'SG-32 and E77 at 18:41, check PR #430'],
+          [true, 'SG-32 and E77 at 18:41, check PR #430'],
           [false, 'gh api repos/other/repo/pulls/430/merge'],
           [false, 'GH_REPO=other/repo gh pr merge 430'],
           [false, 'Merge other/repo PR 430'],
@@ -498,7 +518,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Merge #4310000'],
           [false, 'PR E431'],
           [false, 'PR 431.0'],
-          [false, 'Already in laneX431'],
+          [true, 'Already in laneX431'],
           [false, 'gh pr merge --repo other/repo 430'],
           [false, 'Review #430 against T4009 at 320/390 widths'],
         ];
@@ -521,7 +541,10 @@ describe('project anchors beyond recent sessions', () => {
         for (const [allowed, text] of cases) {
           if (!allowed) continue;
           await save(target, render(text));
-          expect((await read()).handoff.success, text).toBe(true);
+          expect((await read()).handoff, text).toMatchObject({
+            success: true,
+            data: { savedNextAction: render(text) },
+          });
         }
       });
 

@@ -28,6 +28,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { LEDGER_TXN_VERSION, LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { withImmediateTransaction } from './clock-store.js';
+import { hasTable } from './schema.js';
 
 /** A transaction's apply status in the inbox. */
 export type InboxStatus =
@@ -402,6 +403,24 @@ export function markTxns(
       k.txnIdx,
     );
   }
+}
+
+/**
+ * Received transactions a store has not applied yet, on any stream. Read-only, and no
+ * server is asked: what was not received yet is not counted.
+ *
+ * @param db - The store.
+ * @returns Their number, 0 when the store has no journal.
+ */
+export function unappliedCount(db: DatabaseSync): number {
+  if (!hasTable(db, '_sync_inbox')) return 0;
+  const row = db
+    .prepare(
+      `SELECT count(*) AS n FROM _sync_inbox
+        WHERE status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})`,
+    )
+    .get(...UNRESOLVED_INBOX_STATUSES);
+  return Number(row?.n ?? 0);
 }
 
 /**

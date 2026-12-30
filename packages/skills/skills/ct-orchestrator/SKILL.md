@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.58.0
+  version: 4.60.0
   tier: core
   install: harness
   covers:
@@ -337,7 +337,10 @@ Agent({
 session and records your session as its spawner (`spawnedBySessionId`, written
 only by the spawn — a self-declared `CLEO_PARENT_SESSION_ID` does not count), so
 the lease moves between you and your worker without an override. A task another session holds refuses the
-spawn with `E_TASK_CLAIMED`; a failed spawn hands the lease back to you. The
+spawn with `E_TASK_CLAIMED`; a failed spawn hands the lease back to you. A failed or
+timed-out spawn removes the worktree it created and lists it for the lead, except when
+`worktree.holdRemoval` is on or it holds uncommitted or unpushed work: then the error names its
+path and branch, and a retry re-attaches it as it is (T16591). The
 spawn binds the worker's worktree to its session (T14869), so the prompt tells the worker
 to begin every Bash call with `cd <worktree> && export CLEO_AGENT_ROLE=… || exit 1`: inside
 the worktree, CLEO resolves the worker's session and agent with no `CLEO_SESSION_ID` or
@@ -496,7 +499,10 @@ same profile is written into the task worktree first (T15081): Claude Code gets
 gets `enabled = false` tables in a self-ignoring `.codex/config.toml`; a file CLEO did not write
 is never touched (the profile is then not applied). The mailbox is found by its `agentmbx`
 command and never turned off; OpenCode and Grok workers report `applied: false` (T15099), and
-worktree disposal treats the files as regenerable only when they hold CLEO's exact bytes. The Orca spawn result carries the same `data.workerMcp`.
+worktree disposal treats the files as regenerable only when they hold CLEO's exact bytes.
+`cleo orchestrate spawn` writes the Claude Code and Codex profile when it makes the worktree, so a
+worker you start there yourself loads only those servers too (`data.worktreeMcp`); a session in the
+main checkout keeps every server. The Orca spawn result carries the same `data.workerMcp`.
 
 **Agents talk over AgentMBX (D11172).** Spawned agents coordinate with their lead and
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
