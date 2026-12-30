@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
 import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
+import type { SessionReady } from '@cleocode/contracts/session-ready.js';
 import { saveState } from '@cleocode/core/sessions/save-state';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
@@ -20,6 +21,7 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { runCommand } from 'citty';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { resumeCommand } from '../commands/resume.js';
+import { sessionCommand } from '../commands/session.js';
 import { runProjectHookCli } from '../project-hook-entry.js';
 import { parseSoleEnvelope } from './helpers/envelope.js';
 
@@ -276,6 +278,31 @@ it('(b) heads the same view as read-only while another live session leads', asyn
     const text = JSON.stringify(view);
     expect(text).not.toContain('lead-session');
     expect(text).not.toMatch(/--take-over|--force|cleo (?:resume|claim|start|update|unclaim)\b/);
+  }
+}, 60_000);
+
+it('T16612 session ready shows the view resume prints, and what that leaves out', async () => {
+  seat('none');
+  vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
+  await saveState({ project: root, agent: 'the-lead', text: 'x'.repeat(6001) });
+  try {
+    const view = await resume();
+    output.mockClear();
+    await runCommand(sessionCommand, { rawArgs: ['ready'] });
+    expect(output).toHaveBeenCalledTimes(1);
+    const { firstRead, items, state }: SessionReady = output.mock.calls[0]![0];
+    expect(state).not.toBe('ready');
+    expect(items.find(({ what }) => what === 'what cleo resume shows')?.state).toBe('check');
+    expect(firstRead.view).toEqual(view);
+    expect(firstRead.gaps[0]).toContain(`reads as ${view.status}`);
+    for (const { read } of view.omitted ?? [])
+      expect(
+        firstRead.gaps.some((gap) => gap.includes(read)),
+        read,
+      ).toBe(true);
+    expect(firstRead.gaps.at(-1)).toBe(`Your saved state is cut: ${view.savedStates.own.read}`);
+  } finally {
+    getNativeTasksDb(root)!.exec('DELETE FROM tasks_saved_records');
   }
 }, 60_000);
 
