@@ -26,6 +26,11 @@ export const nextCommand = defineCommand({
       type: 'boolean',
       description: 'Show detailed reasoning for suggestion',
     },
+    all: {
+      type: 'boolean',
+      description:
+        'The whole view: epics in progress, ready and blocked tasks, open bugs with scores',
+    },
     count: {
       type: 'string',
       description: 'Show top N suggestions',
@@ -34,6 +39,16 @@ export const nextCommand = defineCommand({
     },
   },
   async run({ args }) {
+    if (args.all) {
+      await dispatchFromCli(
+        'query',
+        'tasks',
+        'plan',
+        {},
+        { command: 'next', operation: 'tasks.plan' },
+      );
+      return;
+    }
     const count = Number.parseInt(args.count, 10) || 1;
     const explain = !!args.explain;
     await dispatchFromCli('query', 'tasks', 'next', { count, explain }, { command: 'next' });

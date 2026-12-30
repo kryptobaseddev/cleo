@@ -22,35 +22,25 @@ const MAX_PLAN_TITLE = 80;
 /** Lifecycle states of a plan nobody follows any more. */
 const CLOSED_PLAN_STATES = new Set(['superseded', 'archived', 'deprecated']);
 
+/** One open plan with what its line needs. */
+export type OpenPlanRow = Awaited<ReturnType<typeof openPlanRows>>['rows'][number];
+
 /**
- * List open plans, those that wait for the owner first, then the newest.
- *
- * A plan is open while it is not superseded, archived or deprecated and a task
- * that owns it is unfinished. It waits for the owner while it is `proposed`, or
- * while its task has an open owner question or waits on the owner. An earlier
- * revision has no slug and is not named beside the current one.
+ * The open plans of a project or a task, newest first, with their owner task and owner question.
  *
  * @param projectRoot - Project root.
  * @param taskId - Only this task's plans, also when the task is finished.
- * @returns The plans, or `undefined` when there is none.
- * @example
- * ```ts
- * const plans = await readOpenPlans(root, 'T16615');
- * // plans?.lines[0] === 'Plan title (T16615, draft): cleo docs fetch plan-slug'
- * ```
- * @task T16615
+ * @returns The rows, the tasks that own them, and whether the owner questions could be read.
+ * @task T16617
  */
-export async function readOpenPlans(
-  projectRoot: string,
-  taskId?: string,
-): Promise<OpenPlans | undefined> {
+export async function openPlanRows(projectRoot: string, taskId?: string) {
   const store = createAttachmentStore();
   const all = await store.listAllInProject(projectRoot, {
     type: 'plan',
     ...(taskId !== undefined && { ownerId: taskId }),
   });
   all.sort((a, b) => b.metadata.createdAt.localeCompare(a.metadata.createdAt));
-  if (all.length === 0) return undefined;
+  if (all.length === 0) return { rows: [], taskOf: new Map(), questionsRead: true };
 
   const db = await getDb(projectRoot);
   const owners = await db
@@ -77,7 +67,6 @@ export async function readOpenPlans(
     }
     plans.set(row.metadata.id, row);
   }
-  if (plans.size === 0) return undefined;
 
   const native = getNativeTasksDb(projectRoot);
   const questions = native ? openOwnerQuestionTasks(native) : null;
@@ -89,6 +78,34 @@ export async function readOpenPlans(
       taskOf.get(row.ownerId)?.waitingOn === 'owner';
     return { ...row, question, waits };
   });
+  return { rows, taskOf, questionsRead: questions !== null };
+}
+
+/**
+ * List open plans, those that wait for the owner first, then the newest.
+ *
+ * A plan is open while it is not superseded, archived or deprecated and a task
+ * that owns it is unfinished. It waits for the owner while it is `proposed`, or
+ * while its task has an open owner question or waits on the owner. An earlier
+ * revision has no slug and is not named beside the current one.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - Only this task's plans, also when the task is finished.
+ * @returns The plans, or `undefined` when there is none.
+ * @example
+ * ```ts
+ * const plans = await readOpenPlans(root, 'T16615');
+ * // plans?.lines[0] === 'Plan title (T16615, draft): cleo docs fetch plan-slug'
+ * ```
+ * @task T16615
+ */
+export async function readOpenPlans(
+  projectRoot: string,
+  taskId?: string,
+): Promise<OpenPlans | undefined> {
+  const { rows, taskOf, questionsRead } = await openPlanRows(projectRoot, taskId);
+  if (rows.length === 0) return undefined;
+  const store = createAttachmentStore();
   const waiting = rows.filter((row) => row.waits);
 
   const lines: string[] = [];
@@ -108,7 +125,7 @@ export async function readOpenPlans(
   return {
     count: rows.length,
     // An unread question list leaves the number unknown, never zero.
-    waitingOnOwner: questions === null ? null : waiting.length,
+    waitingOnOwner: questionsRead ? waiting.length : null,
     lines,
     read: taskId ? `cleo docs list --task ${taskId} --type plan` : 'cleo docs list --type plan',
   };
