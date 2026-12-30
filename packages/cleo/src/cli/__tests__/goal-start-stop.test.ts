@@ -5,10 +5,19 @@
  * @task T15908
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { copyGoals } from '@cleocode/core/goal/copy.js';
+import { resumeGoal } from '@cleocode/core/goal/resume.js';
 import { startGoal } from '@cleocode/core/goal/start.js';
 import { delegatedGoalProvider } from '@cleocode/core/goal/start-authority.js';
 import { TERMINAL_KEY_SOURCES } from '@cleocode/core/sessions/terminal-identity.js';
@@ -45,7 +54,7 @@ beforeEach(async () => {
       'schema: goal/v1',
       'id: ship-a',
       'title: Ship A',
-      'intent: {verbatim: Ship A}',
+      'intent: {verbatim: Keep the release on hold until the receipt arrives.}',
       'outcome: done.txt exists',
       'non_goals: [anything else]',
       'criteria:',
@@ -96,6 +105,31 @@ afterEach(async () => {
   await env.cleanup();
 });
 
+const turn = (): number => JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).turn;
+
+async function deliverStop(provider: StopDispatchProvider, session: string) {
+  const stopEnv = { ...process.env, CLEO_AGENT_ROLE: 'worker', CLEO_ASK_ENFORCE: 'off' };
+  const input = JSON.stringify(
+    provider === 'antigravity'
+      ? {
+          conversationId: session,
+          workspacePaths: [root],
+          terminationReason: 'NO_TOOL_CALL',
+          fullyIdle: true,
+        }
+      : { session_id: session, stop_hook_active: false, cwd: root },
+  );
+  const cwd = vi.spyOn(process, 'cwd').mockReturnValue(root);
+  try {
+    return await stopDispatch(input, stopEnv, {
+      ...processStopDispatchDeps(provider, stopEnv),
+      stateDir: join(root, 'state'),
+    });
+  } finally {
+    cwd.mockRestore();
+  }
+}
+
 describe('cleo goal start, then Stop (T15908)', () => {
   const cases: [StopDispatchProvider, string, string][] = [
     ['claude-code', 'CLAUDE_CODE_SESSION_ID', '.claude/settings.local.json'],
@@ -115,25 +149,8 @@ describe('cleo goal start, then Stop (T15908)', () => {
       const named = /cleo hook stop --provider ([a-z-]+)/.exec(wired)?.[1];
       expect(named).toBe(provider);
 
-      const turn = (): number => JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).turn;
       const before = turn();
-      const stopEnv = { ...process.env, CLEO_AGENT_ROLE: 'worker', CLEO_ASK_ENFORCE: 'off' };
-      const input = JSON.stringify(
-        provider === 'antigravity'
-          ? {
-              conversationId: SESSION,
-              workspacePaths: [root],
-              terminationReason: 'NO_TOOL_CALL',
-              fullyIdle: true,
-            }
-          : { session_id: SESSION, stop_hook_active: false, cwd: root },
-      );
-      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(root);
-      const { stdout } = await stopDispatch(input, stopEnv, {
-        ...processStopDispatchDeps(provider, stopEnv),
-        stateDir: join(root, 'state'),
-      });
-      cwd.mockRestore();
+      const { stdout } = await deliverStop(provider, SESSION);
       expect(JSON.parse(stdout)).toMatchObject({
         decision: provider === 'antigravity' ? 'continue' : 'block',
       });
@@ -142,6 +159,51 @@ describe('cleo goal start, then Stop (T15908)', () => {
     45_000,
   );
 });
+
+it('T16658: only the new holder advances a goal recovered across harnesses', async () => {
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
+  const started = await startGoal('ship-a', root);
+  if (!started.success) throw new Error(started.error.message);
+  await deliverStop('claude-code', SESSION);
+  expect(turn()).toBe(1);
+  const yaml = readFileSync(join(goal, 'goal.yaml'));
+  expect(await copyGoals(root, { slug: 'ship-a', wait: true })).toMatchObject([
+    { id: expect.any(String), notStored: [] },
+  ]);
+  renameSync(goal, join(root, 'previous-folder'));
+
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+  vi.stubEnv('CODEX_THREAD_ID', 'replacement');
+  const moved = await resumeGoal(root, { slug: 'ship-a', from: SESSION });
+  expect(moved).toMatchObject({
+    success: true,
+    data: {
+      restored: true,
+      notStored: [],
+      handover: {
+        runId: started.data.runId,
+        ownerText: 'Keep the release on hold until the receipt arrives.',
+        turn: 1,
+        from: { harness: 'claude', sessionID: SESSION },
+        to: { harness: 'codex', sessionID: 'replacement' },
+      },
+    },
+  });
+  expect(readFileSync(join(goal, 'goal.yaml'))).toEqual(yaml);
+
+  vi.stubEnv('CODEX_THREAD_ID', undefined);
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
+  expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
+    error: { code: 'E_TAKEOVER_HOLDER_LIVE' },
+  });
+  await deliverStop('claude-code', SESSION);
+  expect(turn()).toBe(1);
+
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+  vi.stubEnv('CODEX_THREAD_ID', 'replacement');
+  await deliverStop('codex', 'replacement');
+  expect(turn()).toBe(2);
+}, 45_000);
 
 describe('the command that records a --session target (T15908)', () => {
   it('does nothing in another conversation and records the harness in the target', async () => {
