@@ -11,6 +11,7 @@ import { delimiter, join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
 import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
 import { saveState } from '@cleocode/core/sessions/save-state';
+import { readSessionReady } from '@cleocode/core/sessions/session-ready';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
@@ -276,6 +277,26 @@ it('(b) heads the same view as read-only while another live session leads', asyn
     const text = JSON.stringify(view);
     expect(text).not.toContain('lead-session');
     expect(text).not.toMatch(/--take-over|--force|cleo (?:resume|claim|start|update|unclaim)\b/);
+  }
+}, 60_000);
+
+it('T16612 session ready shows the view resume prints, and what that leaves out', async () => {
+  seat('none');
+  vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
+  await saveState({ project: root, agent: 'the-lead', text: 'x'.repeat(6001) });
+  try {
+    const view = await resume();
+    const { firstRead } = await readSessionReady(root);
+    expect(firstRead.view).toEqual(view);
+    expect(firstRead.gaps[0]).toContain(`reads as ${view.status}`);
+    for (const { read } of view.omitted ?? [])
+      expect(
+        firstRead.gaps.some((gap) => gap.includes(read)),
+        read,
+      ).toBe(true);
+    expect(firstRead.gaps.at(-1)).toBe(`Your saved state is cut: ${view.savedStates.own.read}`);
+  } finally {
+    getNativeTasksDb(root)!.exec('DELETE FROM tasks_saved_records');
   }
 }, 60_000);
 

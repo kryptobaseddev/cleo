@@ -1,0 +1,246 @@
+/**
+ * Whether a fresh session could go on, and what it would not find (T16612).
+ *
+ * @task T16612
+ */
+
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Session, Task } from '@cleocode/contracts';
+import { formatProjectManifest } from '@cleocode/paths';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as copyStamp from '../../goal/copy-stamp.js';
+import { getTaskAccessor } from '../../store/data-accessor.js';
+import { createSession } from '../../store/session-store.js';
+import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
+import { updateTask } from '../../tasks/update.js';
+import { saveState } from '../save-state.js';
+import { readSessionReady } from '../session-ready.js';
+
+vi.mock('../../goal/copy-stamp.js', { spy: true });
+
+const AT = '2026-01-01T00:00:00.000Z';
+let base: string;
+let root: string;
+
+const sh = (command: string, cwd = root) =>
+  execFileSync('sh', ['-c', command], { cwd, encoding: 'utf8', stdio: 'pipe' });
+
+/** A backup file of this age, as `cleo backup add` names it. */
+function backupFrom(at: Date) {
+  const dir = join(root, '.cleo', 'backups', 'sqlite');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'tasks-20260101-000000.db');
+  writeFileSync(file, 'x');
+  utimesSync(file, at, at);
+}
+
+async function claim(taskId: string, agentId: string) {
+  const sessionId = `ses_${agentId}`;
+  await createSession(
+    {
+      id: sessionId,
+      name: agentId,
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: AT,
+      agentIdentifier: agentId,
+    } as Session,
+    root,
+  );
+  await (await getTaskAccessor(root)).claimTask(taskId, { sessionId, agentId, mode: 'acquire' });
+}
+
+const ask = async () => {
+  const ready = await readSessionReady(root);
+  return { ...ready, of: (what: string) => ready.items.find((row) => row.what === what) };
+};
+
+beforeEach(async () => {
+  base = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-t16612-')));
+  root = join(base, 'one');
+  for (const key of ['CLEO_ROOT', 'CLEO_PROJECT_ROOT', 'CLEO_DIR', 'CLEO_SESSION_ID'])
+    vi.stubEnv(key, undefined);
+  vi.stubEnv('CLEO_AGENT_ID', 'helper');
+  vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', join(base, 'claude'));
+  vi.stubEnv('CODEX_HOME', join(base, 'codex'));
+  for (const who of ['AUTHOR', 'COMMITTER']) {
+    vi.stubEnv(`GIT_${who}_NAME`, 'a');
+    vi.stubEnv(`GIT_${who}_EMAIL`, 'a@example.com');
+  }
+  mkdirSync(join(root, '.cleo'), { recursive: true });
+  writeFileSync(join(root, '.gitignore'), '.cleo/\n');
+  writeFileSync(
+    join(root, '.cleo', 'project.json'),
+    formatProjectManifest({ schemaVersion: 1, id: 'one', name: 'one' }),
+  );
+  writeFileSync(join(root, '.cleo', 'project-info.json'), JSON.stringify({ projectId: 'one' }));
+  writeFileSync(
+    join(root, '.cleo', 'config.json'),
+    JSON.stringify({ lifecycle: { mode: 'off' }, verification: { enabled: false } }),
+  );
+  sh(
+    'git init -q --bare ../remote.git && git init -q -b main && git remote add origin ../remote.git && git add -A && git commit -qm first && git push -q origin main',
+  );
+  const accessor = await getTaskAccessor(root);
+  for (const id of ['T1', 'T2'])
+    await accessor.upsertSingleTask({
+      id,
+      title: `Work ${id}`,
+      description: 'Fixture',
+      status: 'pending',
+      priority: 'medium',
+      type: 'task',
+      createdAt: AT,
+      updatedAt: AT,
+    } as Task);
+  vi.spyOn(process, 'cwd').mockReturnValue(root);
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await closeAllDatabases();
+  rmSync(base, { recursive: true, force: true });
+});
+
+it('names what a fresh session would not find, with the command that stores it, until all is stored', async () => {
+  await claim('T1', 'helper');
+  backupFrom(new Date(Date.now() - 25 * 3_600_000));
+  writeFileSync(join(root, 'work.txt'), 'x');
+  const before = await ask();
+  expect(before).toMatchObject({ state: 'not-ready', seat: 'helper' });
+  const work = `work in ${root}`;
+  const missing = before.items.filter(({ state }) => state === 'missing');
+  expect(missing.map(({ what }) => what).sort()).toEqual(
+    ['backup', 'next action', 'note of T1', 'saved state', work].sort(),
+  );
+  for (const { what, fix } of missing) {
+    expect(fix, what).toBeTruthy();
+    expect(before.line).toContain(what);
+  }
+  expect(before.items.slice(0, missing.length)).toEqual(missing);
+
+  // The printed command itself saves the files, and not onto the trunk.
+  sh(before.of(work)?.fix ?? 'false');
+  expect(sh('git ls-tree -r --name-only $(git rev-parse --abbrev-ref HEAD)')).toContain('work.txt');
+  expect(sh('git ls-tree -r --name-only origin/main')).not.toContain('work.txt');
+  await updateTask({ taskId: 'T1', notes: 'half done, the parser is next' }, root);
+  await new Promise((done) => setTimeout(done, 1100));
+  await saveState({ project: root, agent: 'helper', text: 'T1: the parser is next' });
+  backupFrom(new Date());
+  const after = await ask();
+  expect(after.items.filter(({ state }) => state === 'missing' || state === 'check')).toEqual([]);
+  expect(after).toMatchObject({ state: 'ready', firstRead: { gaps: [] } });
+  expect(after.firstRead.view).toMatchObject({
+    savedStates: { own: { text: 'T1: the parser is next' } },
+  });
+});
+
+it('offers a push of its commits, and asks again after a note newer than the saved state', async () => {
+  await claim('T1', 'helper');
+  backupFrom(new Date());
+  await saveState({ project: root, agent: 'helper', text: 'T1 runs' });
+  await new Promise((done) => setTimeout(done, 1100));
+  await updateTask({ taskId: 'T1', notes: 'changed course' }, root);
+  sh('git switch -qc task/T1 && git commit -q --allow-empty -m wip');
+  const ready = await ask();
+  const work = ready.of(`work in ${root}`);
+  expect(work).toMatchObject({
+    state: 'missing',
+    detail: '0 uncommitted files, 1 unpushed commit',
+  });
+  sh(work?.fix ?? 'false');
+  const pushed = await ask();
+  expect(pushed.of(`work in ${root}`)).toMatchObject({ state: 'stored' });
+  expect(pushed.of('saved state')).toMatchObject({
+    state: 'check',
+    detail: expect.stringContaining('T1'),
+  });
+  expect(pushed.state).toBe('check');
+});
+
+it('answers for the asking seat and lists the others apart', async () => {
+  await claim('T1', 'helper');
+  await claim('T2', 'other');
+  await saveState({ project: root, agent: 'other', text: 'T2 runs' });
+  writeFileSync(join(root, 'work.txt'), 'x');
+  const ready = await ask();
+  expect(ready.seats).toEqual([
+    { seat: 'helper', own: true, savedAt: null, tasks: [{ id: 'T1', notedAt: null }] },
+    { seat: 'other', savedAt: expect.any(String), tasks: [{ id: 'T2', notedAt: null }] },
+  ]);
+  expect(ready.of('note of T2')).toBeUndefined();
+  // Nobody can tell whose files lie in a shared checkout, so no command adds them all.
+  const shared = ready.of(`work in ${root}`);
+  expect(shared).toMatchObject({ state: 'check' });
+  expect(shared).not.toHaveProperty('fix');
+
+  vi.stubEnv('CLEO_AGENT_ID', undefined);
+  const nobody = await ask();
+  expect(nobody.seat).toBeNull();
+  expect(nobody.of('saved state')).toMatchObject({ state: 'check' });
+  expect(nobody.state).not.toBe('ready');
+});
+
+it('names the scratch files of this harness session only', async () => {
+  const session = randomUUID();
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', session);
+  vi.stubEnv('TMPDIR', join(base, 'tmp'));
+  const short = BigInt(`0x${createHash('sha256').update(session).digest('hex')}`) % 10n ** 12n;
+  const pad = (name: string) =>
+    join(base, 'tmp', `claude-${process.getuid?.()}`, 's', name, 'scratchpad');
+  mkdirSync(pad('000000000001'), { recursive: true });
+  writeFileSync(join(pad('000000000001'), 'theirs.md'), 'x');
+  expect((await ask()).of('scratch files')).toMatchObject({ state: 'none' });
+  const mine = pad(short.toString().padStart(12, '0'));
+  mkdirSync(mine, { recursive: true });
+  writeFileSync(join(mine, 'plan.md'), 'x');
+  expect((await ask()).of('scratch files')).toMatchObject({
+    state: 'check',
+    detail: expect.stringContaining(`1 files and folders in ${mine}`),
+  });
+});
+
+it('changes nothing, and reports a goal the store does not hold instead of storing it', async () => {
+  await claim('T1', 'helper');
+  const goal = join(root, '.cleo', 'goals', 'ship-a');
+  mkdirSync(goal, { recursive: true });
+  writeFileSync(
+    join(goal, 'goal.yaml'),
+    'schema: goal/v1\nid: ship-a\ntitle: Ship A\nintent: {verbatim: Ship it}\noutcome: It is live.\ncriteria:\n  - {id: C1, statement: It is fast., check: {kind: verifier, ask: q}}\n',
+  );
+  await ask(); // The store and its connection are open from here on.
+  const db = getNativeTasksDb(root);
+  const changes = () => Object.values(db?.prepare('SELECT total_changes() AS n').get() ?? {})[0];
+  const before = changes();
+  const ready = await ask();
+  expect(ready.of('open goals')).toMatchObject({ state: 'missing', fix: 'cleo goal store' });
+  expect(changes()).toBe(before);
+  expect(sh('git status --short')).toBe('');
+  // Outside this read a changed goal starts a copy. In it, none starts.
+  vi.stubEnv('VITEST', undefined);
+  const inside = await copyStamp.withoutGoalCopy(() =>
+    copyStamp.copyChangedGoalsInBackground(root),
+  );
+  expect(inside).toBe(false);
+});
+
+it('never counts what it cannot read as stored', async () => {
+  backupFrom(new Date());
+  await saveState({ project: root, agent: 'helper', text: 'nothing runs' });
+  expect((await ask()).state).toBe('ready');
+  vi.mocked(copyStamp.goalsNotStored).mockRejectedValueOnce(new Error('unreadable'));
+  const ready = await ask();
+  expect(ready.of('open goals')).toMatchObject({
+    state: 'check',
+    detail: expect.stringContaining('unreadable'),
+  });
+  expect(ready.state).toBe('check');
+});

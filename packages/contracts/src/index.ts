@@ -2794,6 +2794,13 @@ export {
   sessionJournalEntrySchema,
   sessionJournalMemorySummarySchema,
 } from './session-journal.js';
+// === Whether a fresh session could go on (T16612) ===
+export type {
+  SessionReady,
+  SessionReadyItem,
+  SessionReadySeat,
+  SessionReadyState,
+} from './session-ready.js';
 // === Skills Hermes Import (T9691 — SG-CLEO-SKILLS Sphere B) ===
 export type {
   SkillImportHermesRequest,
