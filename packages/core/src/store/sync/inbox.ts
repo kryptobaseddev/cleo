@@ -174,7 +174,9 @@ export interface LeftOutOp {
  * Keep what a copy reconcile could not place as received transactions that
  * wait (T16721): the store takes the merged state's pull position, so the
  * stream never sends them again, and each apply tries them. They have no
- * place on the stream, so they count down from -1, before all it sends.
+ * place on the stream, so both their numbers count down from -1, before all it
+ * sends: no segment has such a number. The apply never gives one up
+ * ({@link isLeftOut}).
  *
  * @param db - The store, inside the reconcile's transaction.
  * @param o - The stream, the store's scope, and the time.
@@ -209,7 +211,7 @@ export function stageLeftOut(
       {
         seq,
         replicaId: origin,
-        replicaSeq: 0,
+        replicaSeq: seq,
         deviceId,
         schemaVersion: SYNC_SCHEMA_VERSION,
         txns: [txn],
@@ -218,6 +220,34 @@ export function stageLeftOut(
     );
     markTxns(db, [{ stream: o.stream, seq, txnIdx: 0 }], 'pending', { reason, nowIso: o.nowIso });
   });
+}
+
+/** Why a row of a table with secrets waits: it is never applied without its secret (T16757). */
+export const HAS_SECRET = 'it has a secret this computer could not fetch with it';
+
+/** Whether an inbox position is a row {@link stageLeftOut} kept, not a transaction of the stream. */
+export const isLeftOut = (key: InboxKey): boolean => key.seq < 0;
+
+/**
+ * Forget what waits up to a position of the stream (T16721): the merged state
+ * a reconcile takes over has decided all of it, and what still does not fit is
+ * staged anew. Left here, an old insert or delete could apply after it.
+ *
+ * @param db - The store, inside the reconcile's transaction.
+ * @param stream - The stream id.
+ * @param upTo - The merged state's pull position.
+ * @returns The positions forgotten.
+ */
+export function forgetWaitingTxns(db: DatabaseSync, stream: string, upTo: number): InboxKey[] {
+  return (
+    db
+      .prepare(
+        `DELETE FROM _sync_inbox
+          WHERE stream = ? AND seq <= ? AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})
+          RETURNING stream, seq, txn_idx AS txnIdx`,
+      )
+      .all(stream, upTo, ...UNRESOLVED_INBOX_STATUSES) as Array<Record<keyof InboxKey, never>>
+  ).map((k) => ({ stream: String(k.stream), seq: Number(k.seq), txnIdx: Number(k.txnIdx) }));
 }
 
 /**

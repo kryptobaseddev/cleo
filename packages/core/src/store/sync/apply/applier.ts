@@ -121,8 +121,10 @@ import {
 import { accountRebaseRows, heldOp, holdOp, type KeptRow, txnHasHold, unholdOp } from '../held.js';
 import { encodeHlc, genesisHlc, isWithinSkew, parseHlc } from '../hlc.js';
 import {
+  HAS_SECRET,
   type InboxKey,
   type InboxStatus,
+  isLeftOut,
   markTxns,
   reopenRefusedSchema,
   type StagedTxn,
@@ -2129,7 +2131,7 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
           resnapshotOp(c, l, i, op);
         });
         const reason = broken.map((v) => `${v.check}: ${v.message}`).join('; ');
-        holds = l.ops.map((_, i) => ({ idx: i, reason }));
+        holds = l.ops.flatMap((op, i) => (c.defs(op.t) ? [{ idx: i, reason }] : []));
       }
       c.db.exec('RELEASE replay_txn');
       // What stays rewound is held until its echo is decided (Rule 5).
@@ -2563,6 +2565,8 @@ interface PageContext {
   readonly nowMs: number;
   readonly nowIso: string;
   readonly held: ReadonlySet<string>;
+  /** Of those, the rows a reconcile could not place (T16721). */
+  readonly leftOut: ReadonlySet<string>;
   readonly heldReplicas: ReadonlySet<string>;
 }
 
@@ -2665,6 +2669,17 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   if (!isWithinSkew(parseHlc(st.txn.hlc), x.nowMs)) {
     return stop('held-skew', `HLC ${st.txn.hlc} is beyond the skew bound`);
   }
+  const one = isLeftOut(st.key) ? st.txn.ops[0] : undefined;
+  if (one && defs(one.t)) {
+    const meta = api.rowMeta(one.t, one.u);
+    if (meta?.deleted && meta.hlc >= one.h) {
+      resolveHeldConflicts(db, st.key, nowIso);
+      return stop('applied', 'the stream deleted the row since');
+    }
+    if (one.o === 'I' && defs(one.t)?.secret.size && !rowExists(api, one.t, one.u)) {
+      return stop('pending', `${one.t}/${one.u}: ${HAS_SECRET}`, [rowKey(one.t, one.u)]);
+    }
+  }
   // Another device's re-mint does not wait for a live row it moves: the merge
   // orders each field by its HLC, and the transaction ahead may wait for the
   // number it frees (T16060). An own echo keeps its turn: sequenced before an
@@ -2675,6 +2690,8 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   const passes = (o: LedgerOp): boolean => {
     if (!foreign) return false;
     const def = defs(o.t);
+    // A row that could not be placed is gone at once when the stream deletes it (T16721).
+    if (o.o === 'D') return x.leftOut.has(rowKey(o.t, o.u));
     if (o.o === 'K') return !!def && !!o.obfp && liveBirthFp(db, def, o.u) === o.obfp;
     return st.txn.kind === 'remint' && o.o === 'U' && rowExists(api, o.t, o.u);
   };
@@ -2743,6 +2760,19 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   });
   // Every per-transaction post-apply check, by name (the registry's runtime gates).
   const violations = [...checkTaskTreeShape(db, treeShapePage(st.txn.ops))];
+  if (one && (results.includes('void') || violations.length > 0)) {
+    // The stream does not send it again, so it is never given up: it waits, with the reason.
+    const why =
+      violations[0]?.message ??
+      db
+        .prepare(
+          'SELECT coalesce(rule, kind) AS why FROM _sync_conflict WHERE stream = ? AND seq = ? AND txn_idx = ? ORDER BY id DESC',
+        )
+        .get(st.key.stream, st.key.seq, st.key.txnIdx)?.why;
+    db.exec('ROLLBACK TO apply_txn');
+    db.exec('RELEASE apply_txn');
+    return stop('pending', `${one.t}/${one.u}: ${why ?? 'refused here'}`, [rowKey(one.t, one.u)]);
+  }
   if (violations.length > 0) {
     db.exec('ROLLBACK TO apply_txn');
     db.exec('RELEASE apply_txn');
@@ -2928,6 +2958,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       passes += 1;
       const heldReplicas = new Set<string>();
       const held = new Set<string>(); // rows written by a pending transaction
+      const leftOut = new Set<string>(); // of those, by one a reconcile could not place
       const windows = stagedWindows(db, opts.stream);
       const prepare = (st: StagedTxn) =>
         followUidAliases(
@@ -3038,6 +3069,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
                 nowMs,
                 nowIso,
                 held,
+                leftOut,
                 heldReplicas,
               },
               st,
@@ -3049,7 +3081,10 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
             conflicts += result.n;
             if (rebase && result.applied) rebased += 1;
             if (result.status === 'held-skew') heldReplicas.add(st.replicaId);
-            if (result.status === 'pending') for (const k of result.holds) held.add(k);
+            if (result.status === 'pending') {
+              for (const k of result.holds) held.add(k);
+              if (isLeftOut(st.key)) for (const k of result.holds) leftOut.add(k);
+            }
             if (
               result.status === 'applied' ||
               result.status === 'conflict' ||

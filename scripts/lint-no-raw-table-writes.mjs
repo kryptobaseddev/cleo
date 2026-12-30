@@ -350,9 +350,9 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/inbox.ts': {
     _sync_inbox: {
-      count: 4,
+      count: 5,
       reason:
-        'receive inbox (local-only): received transactions staged in stream order with their apply status (T12344); refused-schema rows re-opened per apply (T13719); what the merged state holds unapplied, taken over by a reconcile (T16721)',
+        'receive inbox (local-only): received transactions staged in stream order with their apply status (T12344); refused-schema rows re-opened per apply (T13719); what the merged state holds unapplied, taken over by a reconcile, which forgets what waited before (T16721)',
     },
   },
   'packages/core/src/store/sync/capture.ts': {
