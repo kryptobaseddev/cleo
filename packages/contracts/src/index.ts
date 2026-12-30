@@ -2693,6 +2693,7 @@ export type {
   TaskSummary,
 } from './results.js';
 export type {
+  CurrentPlanWork,
   ImplicitSessionStart,
   LeadDirective,
   LeadOutsideHolds,

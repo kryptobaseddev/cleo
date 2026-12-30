@@ -1455,6 +1455,26 @@ describe('cleo goal resume (T16589)', () => {
     expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
   });
 
+  it('T16670 warns on briefing, lost files and transfer without revising the contract or proofs', async () => {
+    const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
+    const yaml = YAML.replace('T3#AC1', ref);
+    put('goal.yaml', yaml);
+    const before = folder();
+    const warning = `1 missing (${ref})`;
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(folder()).toEqual(before);
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    closeDb();
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: { criterionChanges: expect.stringContaining(warning) },
+    });
+    expect(readFileSync(join(goal, 'goal.yaml'), 'utf8')).toBe(yaml);
+    expect(JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).criteria).toEqual(RUN.criteria);
+  });
+
   it('brings a deleted folder back, binds it to the new session and stores that', async () => {
     await copyGoals(root);
     rmSync(goal, { recursive: true });
@@ -1671,6 +1691,31 @@ describe('cleo goal resume (T16589)', () => {
         code: 'E_GOAL_TAKEOVER_FAILED',
         message: expect.stringContaining('cannot take a goal over yet'),
         fix: expect.stringContaining('npm i -g @cleocode/goal'),
+      },
+    });
+  });
+
+  it('takes the id of a task for the goal that serves it, in either case (T16683)', async () => {
+    for (const slug of ['T1', 't1'])
+      expect(await resumeGoal(root, { slug })).toMatchObject({
+        success: true,
+        data: { dir: goal },
+      });
+    // A criterion that proves another task links it too, as in cleo goal status --task.
+    expect(await resumeGoal(root, { slug: 't3' })).toMatchObject({ data: { dir: goal } });
+    expect(await resumeGoal(root, { slug: 'T9' })).toMatchObject({
+      error: { code: 'E_NOT_FOUND' },
+    });
+    const draft = join(root, '.cleo', 'goals', 'ship-c');
+    mkdirSync(draft);
+    writeFileSync(
+      join(draft, 'goal.yaml'),
+      YAML.replace('ship-a', 'ship-c').replace('[T1]', '[T7]').replace('T3#', 'T7#'),
+    );
+    expect(await resumeGoal(root, { slug: 'T7' })).toMatchObject({
+      error: {
+        message: expect.stringContaining('ship-c is drafted'),
+        fix: 'cleo goal start ship-c',
       },
     });
   });

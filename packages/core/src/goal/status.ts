@@ -63,6 +63,7 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
   for (const dir of new Set(await draftDirectories(projectRoot))) {
     if (!existsSync(dir)) continue;
     if (!isWithin(realpathSync(projectRoot), realpathSync(dir))) {
+      // @sync-invariant none:local-only a goal folder of this device; nothing is written
       throw new Error('Expected a goal store inside this project');
     }
     for (const d of readdirSync(dir, { withFileTypes: true })) {
@@ -135,10 +136,12 @@ export async function goalStatus(
   } = {},
 ): Promise<EngineResult<GoalStatusReport>> {
   const root = opts.projectRoot ?? getProjectRoot();
+  const taskId = opts.taskId?.toUpperCase();
   let goals: GoalDraftEntry[];
   try {
-    goals = (await draftedGoals(root)).filter((g) => !opts.taskId || g.tasks.includes(opts.taskId));
+    goals = (await draftedGoals(root)).filter((g) => !taskId || g.tasks.includes(taskId));
   } catch (err) {
+    // @sync-invariant none:local-only the goal files of this device cannot be read; nothing is written
     return engineError('E_VALIDATION', (err as Error).message, {
       exitCode: ExitCode.VALIDATION_ERROR,
       fix: 'Check .cleo/goal-store.json and ensure the goal directories are readable inside this project.',
@@ -156,7 +159,7 @@ export async function goalStatus(
   }
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
-    !opts.taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
+    !taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
   const run = relevant ? live.data : null;
   const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
   if (!run?.goal) return engineSuccess(report);
@@ -164,6 +167,11 @@ export async function goalStatus(
   if (change) report.planChange = change;
   const { refusal, harness, bound } = run;
   const ended = ['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
+  if (!ended && Array.isArray(run.cleo?.goal)) {
+    const { criterionChanges } = await import('./criterion-changes.js');
+    const changes = await criterionChanges(root, run.goal, run.cleo.goal, run, opts.onStoreRead);
+    if (changes) report.criterionChanges = changes;
+  }
   const refused = refusal?.harness === 'kimi' && refusal.goal === run.goal;
   // Older status replies advertise capabilities but omit the tick's refusal.
   const profileOnly =

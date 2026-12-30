@@ -10,6 +10,7 @@
 
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { rejectPositionals } from '../lib/strict-args.js';
 
 /**
  * cleo next — suggest the next task to work on based on priority and dependencies.
@@ -54,3 +55,5 @@ export const nextCommand = defineCommand({
     await dispatchFromCli('query', 'tasks', 'next', { count, explain }, { command: 'next' });
   },
 });
+
+rejectPositionals(nextCommand, { instead: ['cleo next', 'cleo next --count 3'] });
