@@ -1049,6 +1049,8 @@ export interface ResumeLeadBoard
   decisionsRead?: string;
   /** Worktrees CLEO removed by itself (T16412). Absent when there was none. */
   removedWorktrees?: WorktreeAutoRemovals;
+  /** Merged PRs whose tasks are still open, with the command that closes them (T16543). */
+  unclosedMerges?: string;
 }
 
 /**
@@ -1152,6 +1154,26 @@ export async function readResumeLead(
   const unshown = await holdsCheck(taskHolds?.standing ?? []);
   const { HOLD_CHECK } = await import('./task-holds.js');
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const page = await finishRemovals(source);
+    const { unclosedMerges } = await import('../tasks/unclosed-merges.js');
+    // Every hold and count above comes first; `cleo briefing` always has this line.
+    const merges = await unclosedMerges(projectRoot).catch(() => null);
+    if (!merges) return page;
+    const brief = { ...page, unclosedMerges: merges.brief };
+    return fitLeadAddition(
+      page,
+      limit,
+      { ...page, unclosedMerges: merges.full },
+      brief,
+      { ...brief, guidance: undefined },
+      {
+        ...brief,
+        guidance: undefined,
+        roots: page.roots.map((row) => ({ ...row, title: undefined })),
+      },
+    );
+  };
+  const finishRemovals = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const page = await finishAction(source);
     const { readWorktreeAutoRemovals } = await import('../worktree/audit.js');
     const removed = readWorktreeAutoRemovals(projectRoot, saved?.at ?? null);
