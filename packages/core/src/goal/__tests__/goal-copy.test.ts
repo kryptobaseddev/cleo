@@ -908,6 +908,14 @@ describe('the current goal on resume and briefing (T16589)', () => {
       { slug: 'ship-a', state: 'unchanged' },
     ]);
     expect(await goalTexts(root, 'ship-b')).toEqual([]);
+    // An archived goal is not lost.
+    putRun({ status: 'complete' });
+    const archive = join(root, '.cleo', 'goals-archive');
+    put('goal.yaml', YAML);
+    mkdirSync(archive);
+    renameSync(goal, join(archive, 'ship-a'));
+    await copyGoals(root);
+    expect(hasLostFolder(root)).toBe(false);
   });
 
   it('shows the stored state when the files are behind it', async () => {
@@ -1165,6 +1173,44 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     expect(await goalTexts(root, 'claude:aaaaaaaa')).toMatchObject([{ text: OWNER_TEXT }]);
     expect(await endGoal(root, { slug: 'claude:cccccccc' })).toMatchObject({ success: true });
     expect(await listOpenGoals(root)).toMatchObject([{ goal: 'claude:dddddddd' }]);
+  });
+
+  it('ends for quiet sessions only by an end, not by a newer goal of one of them (T16651)', async () => {
+    another('aaaaaaaa-1', 5, OWNER_TEXT);
+    // Active later than the one that was set last: this one speaks.
+    utimesSync(session, new Date(), new Date(Date.now() - 3_600_000));
+    another('bbbbbbbb-1', 3, OWNER_TEXT);
+    set(NEWER);
+    utimesSync(session, new Date(clock), new Date(clock));
+    another('cccccccc-1', 2, OWNER_TEXT);
+    await copyGoals(root);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { goal: 'claude:bbbbbbbb', title: NEWER },
+      { goal: 'claude:aaaaaaaa', sameText: { goals: ['claude:cccccccc'] } },
+    ]);
+    expect(await endGoal(root, { slug: 'claude:aaaaaaaa' })).toMatchObject({ success: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ title: NEWER }]);
+  });
+
+  it('names two sessions whose ids begin alike by their whole ids (T16651)', async () => {
+    another('01a2c39a-0155', 3, OWNER_TEXT);
+    another('01a2c39a-0277', 2, NEWER);
+    await copyGoals(root);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { goal: 'claude:01a2c39a-0277' },
+      { goal: 'claude:01a2c39a-0155' },
+    ]);
+    // The short name means both, and the refusal gives the names that work.
+    const slug = 'claude:01a2c39a';
+    expect(await endGoal(root, { slug })).toMatchObject({
+      error: {
+        code: 'E_GOAL_AMBIGUOUS',
+        message: expect.stringMatching(/claude:01a2c39a-0277 .*claude:01a2c39a-0155 /),
+        fix: 'Name one: cleo goal end <slug>',
+      },
+    });
+    expect(await endGoal(root, { slug: `${slug}-0155` })).toMatchObject({ success: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ title: NEWER }]);
   });
 
   it('is found in the sessions of another worktree, and goes on there (T16651)', async () => {

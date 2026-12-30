@@ -314,9 +314,12 @@ const checkoutsToCopy = (root: string): string[] => [
   ...new Set([root, ...goalCheckouts(root), ...sessionCheckouts(root)]),
 ];
 
-/** Whether a goal folder of this checkout that was copied is gone. Opens no store. */
-export const hasLostFolder = (root: string): boolean =>
-  [...copiedStamps(root).keys()].some((dir) => !existsSync(join(root, dir)));
+/** Whether a goal that was copied has no folder here any more, also no archived one. Opens no store. */
+export function hasLostFolder(root: string): boolean {
+  const there = Map.groupBy(copiedStamps(root).keys(), (dir) => existsSync(join(root, dir)));
+  const kept = new Set(there.get(true)?.map((dir) => basename(dir)));
+  return (there.get(false) ?? []).some((dir) => !kept.has(basename(dir)));
+}
 
 /**
  * Bring the stored copy of every checkout up to date before a backup or a session end,
