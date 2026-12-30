@@ -33,7 +33,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { DocsMigrateRekeySkip } from '@cleocode/contracts/operations/docs.js';
-import { and, asc, desc, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import {
   birthFingerprint,
@@ -882,34 +882,44 @@ export async function listConduitDocAliases(
  *
  * @param db - The caller's transaction handle.
  * @param sha256 - Content hash of the version.
+ * @param docUid - The doc being removed: its owners come before those of another doc that had
+ *   the same text.
  * @returns The owner, or undefined when no doc that still has a row with its slug has one.
  * @task T16544
  */
 export async function findOwnerOfVersion(
   db: NodeSQLiteDatabase,
   sha256: string,
+  docUid?: string,
 ): Promise<Pick<typeof docsAttachmentRefs.$inferSelect, 'ownerType' | 'ownerId'> | undefined> {
-  return (
-    db
+  const docs = await db
+    .selectDistinct({ uid: conduitAttachments.uid, slug: conduitAttachments.slug })
+    .from(conduitAttachmentVersions)
+    .innerJoin(
+      conduitAttachments,
+      eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+    )
+    .where(eq(conduitAttachmentVersions.contentHash, sha256))
+    .orderBy(asc(conduitAttachments.uid))
+    .all();
+  const { resolveDocRef } = await import('../docs/slug-rename.js');
+  for (const { slug } of [
+    ...docs.filter((doc) => doc.uid === docUid),
+    ...docs.filter((doc) => doc.uid !== docUid),
+  ]) {
+    if (!slug) continue;
+    // The one rule for a doc's row: with its live slug, or an earlier one no other doc has now.
+    const own = (await resolveDocRef(db, slug, { quiet: true }))?.ownRow;
+    if (!own?.slug || isYieldedDocSlug(own.slug, own.uid)) continue;
+    const owner = await db
       .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
-      .from(conduitAttachmentVersions)
-      .innerJoin(
-        conduitAttachments,
-        eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
-      )
-      .leftJoin(conduitDocSlugAliases, eq(conduitDocSlugAliases.docUid, conduitAttachments.uid))
-      // The row can still carry the slug the doc had before a rename on another device.
-      .innerJoin(
-        docsAttachments,
-        or(
-          eq(docsAttachments.slug, conduitAttachments.slug),
-          eq(docsAttachments.slug, conduitDocSlugAliases.slug),
-        ),
-      )
-      .innerJoin(docsAttachmentRefs, eq(docsAttachmentRefs.attachmentId, docsAttachments.id))
-      .where(eq(conduitAttachmentVersions.contentHash, sha256))
-      .get()
-  );
+      .from(docsAttachmentRefs)
+      .where(eq(docsAttachmentRefs.attachmentId, own.id))
+      .orderBy(asc(docsAttachmentRefs.ownerType), asc(docsAttachmentRefs.ownerId))
+      .get();
+    if (owner) return owner;
+  }
+  return undefined;
 }
 
 /**

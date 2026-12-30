@@ -257,11 +257,10 @@ export async function removeDocument(
   const versionsRemoved = before.versionRowsOf(ownerId, attachmentId);
   // The document first: only then does each version's own transaction see who still has it.
   // Stopping half way leaves rows too many, never too few.
-  const deref = await store.deref(attachmentId, ownerType, ownerId, projectRoot, {
-    keepVersions: true,
-  });
+  const keep = { keepVersions: true, ...(doc?.docUid ? { docUid: doc.docUid } : {}) };
+  const deref = await store.deref(attachmentId, ownerType, ownerId, projectRoot, keep);
   for (const id of versionsRemoved) {
-    await store.deref(id, ownerType, ownerId, projectRoot, { keepVersions: true });
+    await store.deref(id, ownerType, ownerId, projectRoot, keep);
   }
 
   const after = await readDocumentCopies(projectRoot);

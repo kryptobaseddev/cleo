@@ -177,6 +177,39 @@ it('remove takes such a document with its versions, or hands them to an owner wh
   expect(await listed('--project')).toEqual([]);
 });
 
+it.each([
+  ['nobody', [] as string[]],
+  ['another owner', ['T300']],
+])('the version of a renamed document goes to %s who has it, never to the document with its earlier slug', async (_, others) => {
+  const first = (await add('T100', 'courier', COURIER)).attachmentId;
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  const names = { oldSlug: 'courier', newSlug: 'pickup', reason: 'test', authorAgentId: 'test' };
+  await renameDocSlug(env.tempDir, names);
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  // Another device gave the free name to a document of its own.
+  await add('T200', 'printer', PRINTER);
+  for (const table of ['docs_attachments', 'conduit_attachments']) {
+    getNativeTasksDb(env.tempDir)?.exec(
+      `UPDATE ${table} SET slug = 'courier' WHERE slug = 'printer'`,
+    );
+  }
+  const store = createAttachmentStore();
+  for (const owner of others) await store.ref(current, 'task', owner, 'test', env.tempDir);
+  const stranger = await listed('--task', 'T200');
+
+  await remove(current, 'T100');
+  expect(await store.listRefs(first, env.tempDir)).toEqual(
+    others.map((ownerId) => ({ ownerType: 'task', ownerId })),
+  );
+  for (const owner of others) {
+    expect(await listed('--task', owner)).toEqual(['pickup', 'pickup (older)']);
+    await remove(current, owner);
+  }
+  expect(await store.getMetadata(first, env.tempDir)).toBeNull();
+  expect(await listed('--task', 'T200')).toEqual(stranger);
+  expect(await docs('fetch', 'courier')).toMatchObject({ content: PRINTER });
+});
+
 it('an update that is merged leaves no row for the text that was sent', async () => {
   await add('T100', 'courier', COURIER);
   const fetched = await docs<{ metadata: { headVersionUid?: string } }>('fetch', 'courier');
