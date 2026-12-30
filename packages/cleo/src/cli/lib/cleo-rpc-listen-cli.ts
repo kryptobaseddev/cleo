@@ -745,6 +745,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         as: cfg.as,
         codec: taskV1CodecFrom(core),
         taskAddress: (task) => core.taskAddress(task),
+        projectRoot,
         transport: (
           await import('@cleocode/core/orchestrate/agentmbx')
         ).createAgentMbxCoreTransport(core.openMailbox),
