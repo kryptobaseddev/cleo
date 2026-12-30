@@ -1237,11 +1237,14 @@ export interface DocsDoctorDiagnostic {
     | 'stale-drafts'
     | 'conduit-history-gaps'
     | 'publication-ledger-drift'
-    | 'old-identity-stuck';
+    | 'old-identity-stuck'
+    | 'reverted-section';
   /** `error` should be fixed promptly; `info` is observational. */
   severity: 'info' | 'warn' | 'error';
   /** Total offenders found (may exceed `items.length`). */
   count: number;
+  /** Docs this check could not read in full, when there are any (T16725). */
+  notFullyRead?: number;
   /** Capped per-item detail. */
   items: ReadonlyArray<Record<string, unknown>>;
   /** True when `count` exceeded the detail cap. */

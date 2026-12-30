@@ -223,6 +223,48 @@ describe('runDocsDoctor — diagnostics (T13447)', () => {
     expect(diag.count).toBe(2); // wik-a→wik-b and wik-b→wik-a topic edges
   });
 
+  it('names a section whose current text an earlier version had replaced (T16725)', async () => {
+    const { updateDocBySlug } = await import('../docs-update.js');
+    const doc = (alpha: string, beta: string) =>
+      `# Doc\n\n## Alpha\n\n${alpha}\n\n## Beta\n\n${beta}\n`;
+    const scan = async () => {
+      const res = await doctor();
+      if (!res.ok) throw new Error(JSON.stringify(res));
+      return diagnostic(res.report, 'reverted-section');
+    };
+    await seedSlug('back-doc', doc('one', 'b'));
+    for (const content of [doc('two', 'b'), doc('three', 'b'), doc('three', 'c')]) {
+      const out = await updateDocBySlug(tempDir, { slug: 'back-doc', content, attachedBy: 'a' });
+      expect(out.ok, JSON.stringify(out)).toBe(true);
+    }
+    expect((await scan()).count).toBe(0);
+
+    const back = await updateDocBySlug(tempDir, {
+      slug: 'back-doc',
+      content: doc('two', 'd'),
+      attachedBy: 'a',
+    });
+    expect(back.ok, JSON.stringify(back)).toBe(true);
+    const found = await scan();
+    expect(found).toMatchObject({ severity: 'info', count: 1 });
+    expect(found).not.toHaveProperty('notFullyRead');
+    expect(found.items[0]).toMatchObject({ slug: 'back-doc', sectionId: 'h-alpha' });
+    const { getConduitDocHead, resolveConduitDocUid } = await import(
+      '../../store/conduit-doc-history.js'
+    );
+    const uid = await resolveConduitDocUid(tempDir, 'back-doc');
+    const head = await getConduitDocHead(tempDir, uid ?? '');
+    expect(found.items[0]).toMatchObject({
+      headVersionUid: head?.headVersionUid,
+      revertedByVersionUid: head?.headVersionUid,
+    });
+
+    // Versions whose bytes are gone are said to be unread, not called clean.
+    for (const beta of ['b', 'c']) removeBlobMirror(doc('three', beta));
+    rmSync(join(tempDir, '.cleo', 'attachments', 'sha256'), { recursive: true, force: true });
+    expect(await scan()).toMatchObject({ count: 0, notFullyRead: 1 });
+  });
+
   it('reports legacy store surfaces that still exist on disk', async () => {
     mkdirSync(join(tempDir, '.cleo', 'attachments', 'sha256'), { recursive: true });
     writeFileSync(join(tempDir, '.cleo', 'attachments', 'index.db'), '');
