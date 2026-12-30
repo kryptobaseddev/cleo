@@ -131,13 +131,19 @@ function runPrinted(
  * whole group `signal` once the gate is running (as a terminal's Ctrl-C does),
  * and resolve when the group's shell exits. bash, like an interactive shell,
  * goes on after a child that handled SIGINT, so the command's own status shows.
+ *
+ * The same rule loses a SIGINT that arrives while the stub waits for a short
+ * child that then ends normally (T16561), so the stub reports `ready` after
+ * its last child and becomes the sleep itself. A command that ends before the
+ * signal, or is still running long after it, rejects.
  */
 function runPrintedSignalled(
   root: string,
   merge: string,
   signal: 'SIGINT' | 'SIGTERM',
 ): Promise<{ checkout: string; stderr: string }> {
-  const env = stubCleo('.', 'none', 'sleep 30');
+  const ready = join(base, 'ready');
+  const env = stubCleo('.', 'none', `: > ${JSON.stringify(ready)}; exec sleep 60`);
   const child = spawn(
     'bash',
     ['-c', `${mergedGateVerifyCommand('T1', root, root, merge)}; echo "status=$?" >&2`],
@@ -147,17 +153,33 @@ function runPrintedSignalled(
   child.stderr.on('data', (chunk: Buffer) => {
     stderr += chunk.toString();
   });
-  const poll = setInterval(() => {
-    if (existsSync(report()) && child.pid) {
+  return new Promise((done, fail) => {
+    let checkout: string | undefined;
+    let late = false;
+    const poll = setInterval(() => {
+      if (!existsSync(ready) || !child.pid) return;
       clearInterval(poll);
+      checkout = readReport().checkout;
       process.kill(-child.pid, signal);
-    }
-  }, 50);
-  return new Promise((done) => {
-    child.on('close', () => {
+    }, 50);
+    const deadline = setTimeout(() => {
+      late = true;
+      if (child.pid) process.kill(-child.pid, 'SIGKILL');
+    }, 30_000);
+    const settle = (error?: Error): void => {
       clearInterval(poll);
-      done({ checkout: readReport().checkout, stderr });
-    });
+      clearTimeout(deadline);
+      if (checkout !== undefined && !late && !error) done({ checkout, stderr });
+      else
+        fail(
+          error ??
+            new Error(
+              `the gate command ${late ? 'did not end in 30 s' : `ended before ${signal}`}: ${stderr}`,
+            ),
+        );
+    };
+    child.on('error', settle);
+    child.on('close', () => settle());
   });
 }
 
@@ -337,12 +359,12 @@ describe('mergedGateVerifyCommand checkout removal (T14628)', () => {
     expect(run.stderr).toContain('status=130');
     expect(await gone(run.checkout)).toBe(true);
     expect(worktrees(root)).toHaveLength(1);
-  }, 30_000);
+  }, 60_000);
 
   it('removes the checkout when terminated mid-gate', async () => {
     const { root, merge } = plainRepo();
     const run = await runPrintedSignalled(root, merge, 'SIGTERM');
     expect(await gone(run.checkout)).toBe(true);
     expect(worktrees(root)).toHaveLength(1);
-  }, 30_000);
+  }, 60_000);
 });

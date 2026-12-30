@@ -126,6 +126,8 @@ export interface WorkGraphTraversalOptions extends WorkGraphPaginationOptions {
 
 /** Paginated traversal projection with explicit page metadata. */
 export interface WorkGraphTraversalResult extends WorkGraphSnapshot {
+  /** An edge projection reached its limit. Node paging is tracked by pageInfo. */
+  readonly truncated?: true;
   /** Requested traversal root. */
   readonly rootId: string;
   /** Direction traversed from the requested root. */
@@ -306,6 +308,8 @@ export interface WorkGraphReadyFrontierResult {
 
 /** Options for direct relation-edge reads around one WorkGraph node. */
 export interface WorkGraphRelationEdgesOptions {
+  /** Optional maximum for the combined direct edges. */
+  readonly limit?: number;
   /** Root task ID used by the direction filter. */
   readonly rootId: string;
   /** Which side of the stored edge should match `rootId`. Defaults to `both`. */
@@ -320,6 +324,8 @@ export interface WorkGraphRelationEdgesOptions {
 
 /** Direct relation-edge read result with the normalized direction echoed. */
 export interface WorkGraphRelationEdgesResult {
+  /** Additional direct edges were omitted. */
+  readonly truncated?: true;
   /** Requested root task ID. */
   readonly rootId: string;
   /** Direction filter applied by the reader. */
@@ -343,7 +349,7 @@ export interface WorkGraphAuditResult {
   /** Requested audit root. */
   readonly rootId: string;
   /** Storage-agnostic hierarchy invariant result. */
-  readonly hierarchy: WorkGraphHierarchyValidationResult;
+  readonly hierarchy: WorkGraphHierarchyValidationResult & { readonly truncated?: true };
   /** Descendant traversal projection used by the audit. */
   readonly traversal: WorkGraphTraversalResult;
   /** Runnable/blocked descendant frontier under the same root. */
@@ -846,6 +852,7 @@ export const tasksTraverseParamsSchema = paginationParamsSchema.extend({
 
 /** Zod result contract for `tasks.traverse`. */
 export const tasksTraverseResultSchema = z.object({
+  truncated: z.literal(true).optional(),
   rootId: z.string().min(1),
   direction: workGraphTraversalDirectionSchema,
   nodes: z.array(workGraphNodeSchema),
@@ -934,6 +941,7 @@ export const tasksWorkGraphAuditParamsSchema = paginationParamsSchema.extend({
 export const tasksWorkGraphAuditResultSchema = z.object({
   rootId: z.string().min(1),
   hierarchy: z.object({
+    truncated: z.literal(true).optional(),
     valid: z.boolean(),
     violations: z.array(
       z.object({
@@ -951,6 +959,7 @@ export const tasksWorkGraphAuditResultSchema = z.object({
   rollup: tasksRollupResultSchema,
   relationEdges: z
     .object({
+      truncated: z.literal(true).optional(),
       rootId: z.string().min(1),
       direction: workGraphEdgeDirectionSchema,
       edges: z.array(

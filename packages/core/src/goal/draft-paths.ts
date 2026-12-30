@@ -47,9 +47,29 @@ export function readDraftFile(root: string, path: string): string {
   return readFileSync(path, 'utf8');
 }
 
-/** The active contract wins when the legacy store has the same slug. */
-export async function readDraft(root: string, slug: string): Promise<string> {
+/** Where a slug's contract is: the active one wins when the legacy store has the same slug. */
+async function draftPath(root: string, slug: string): Promise<string> {
   const [current, legacy] = await draftDirectories(root);
   const active = join(current, slug, 'goal.yaml');
-  return readDraftFile(root, existsSync(active) ? active : join(legacy, slug, 'goal.yaml'));
+  return existsSync(active) ? active : join(legacy, slug, 'goal.yaml');
+}
+
+/** The text of a slug's contract. */
+export async function readDraft(root: string, slug: string): Promise<string> {
+  return readDraftFile(root, await draftPath(root, slug));
+}
+
+/**
+ * Whether a slug's contract is a file of a goal store, not a link to a file
+ * elsewhere in the project: a host shows no other file (T16332).
+ *
+ * @param root - Project root.
+ * @param slug - A drafted goal's slug.
+ * @returns `false` when a link leads out of the stores.
+ */
+export async function isStoredDraft(root: string, slug: string): Promise<boolean> {
+  const path = realpathSync(await draftPath(root, slug));
+  return (await draftDirectories(root)).some(
+    (dir) => existsSync(dir) && isWithin(realpathSync(dir), path),
+  );
 }
