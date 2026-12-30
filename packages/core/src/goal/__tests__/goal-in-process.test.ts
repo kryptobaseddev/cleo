@@ -437,6 +437,16 @@ describe('goal status in-process (T15534)', () => {
     const { computeFittedResumeBoard } = await import('../../sessions/resume-board.js');
     liveGoal();
     rmSync(join(root, '.claude'), { recursive: true });
+    const { runId } = JSON.parse(
+      readFileSync(join(root, '.opencode', 'goals', 'ship-a', 'run.json'), 'utf8'),
+    );
+    // The line of cleo goal start: without it another process cannot name the file.
+    const hookFile = join(root, '.claude', 'settings.local.json');
+    mkdirSync(join(root, '.cleo', 'audit'), { recursive: true });
+    writeFileSync(
+      join(root, '.cleo', 'audit', 'goal-start.jsonl'),
+      `${JSON.stringify({ runId, harness: 'claude', harnessSessionId: 's1', hookFile })}\n`,
+    );
     vi.stubEnv('HOME', aux);
     vi.stubEnv('CLAUDE_CONFIG_DIR', undefined);
     vi.stubEnv('PATH', runtime('exports').PATH);

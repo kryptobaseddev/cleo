@@ -63,6 +63,11 @@ export function goalQuietSince(turns: GoalTurns): number | null {
     : Math.max(lastTurnAt, boundAt);
 }
 
+/** Whether a Stop has come since the run was bound to its session. */
+function stopCame({ lastTurnAt, boundAt }: GoalTurns): boolean {
+  return lastTurnAt !== null && lastTurnAt >= (boundAt ?? 0);
+}
+
 /** Whether a run in this state is meant to take turns now. */
 export function isGoalMoving(status: string): boolean {
   return status === 'running' || status === 'verifying';
@@ -165,8 +170,12 @@ export type StopHookHarness = keyof typeof HARNESS_NAMES;
 const isStopHookHarness = (harness: string | null | undefined): harness is StopHookHarness =>
   harness != null && Object.hasOwn(HARNESS_NAMES, harness);
 
-/** Where a harness with a hook file in its home names its own session to the commands it runs. */
-const HOME_BOUND_SESSIONS = { codex: 'CODEX_THREAD_ID', kimi: 'KIMI_CODE_SESSION_ID' } as const;
+/** Where a harness that can keep its hook outside the project names its session to its commands. */
+const OWN_SESSIONS = {
+  claude: 'CLAUDE_CODE_SESSION_ID',
+  codex: 'CODEX_THREAD_ID',
+  kimi: 'KIMI_CODE_SESSION_ID',
+} as const;
 
 /**
  * The file in which a harness of this environment looks for CLEO's Stop hook: the one
@@ -289,9 +298,13 @@ export function goalDriver(
   const moving = isGoalMoving(run.status);
   const stalled = goalStalledSince(run.status, turns, now) !== null;
   const found = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
-  const delivered = seen && found !== 'not-configured' && !(stalled && found === 'untrusted');
-  const hook: GoalHookState = delivered ? 'delivered' : found;
   const recent = seen && lastTurnAt !== null && now - lastTurnAt <= GOAL_QUIET_MS;
+  // Claude Code reads hooks from more places than CLEO does, so a Stop beats a missing file.
+  const delivered =
+    found === 'not-configured'
+      ? harness === 'claude' && recent && stopCame(turns)
+      : seen && !(stalled && found === 'untrusted');
+  const hook: GoalHookState = delivered ? 'delivered' : found;
   const broken = hook === 'not-configured' || hook === 'untrusted';
   const driven = !moving ? 'held' : broken ? 'no' : recent ? 'yes' : 'unknown';
 
@@ -333,9 +346,10 @@ export function goalDriver(
 /**
  * The hook file of the session a run is bound to: the one the project's start journal has for
  * it, from `cleo goal start` or `cleo goal resume`. The file of an earlier session says nothing
- * about the one that drives the run now. Without a line, the file is the one of the project for
- * Claude Code and Antigravity. That of Codex and Kimi depends on the home their session runs
- * in, so only that session can name it (T16655).
+ * about the one that drives the run now. Without a line (T16655), Antigravity has its file in the
+ * project, and only the session itself can name the one of Codex, Kimi or Claude Code. For another
+ * reader a Claude Code hook in the project proves the hook, a missing one proves nothing: the
+ * settings of the user, a plugin or a managed setting can have it.
  *
  * @param projectRoot - Project root.
  * @param runId - The run.
@@ -353,10 +367,13 @@ export function boundHookFile(
   if (runId === null || harness === null || sessionId === null) return null;
   const recorded = recordedHookFile(projectRoot, runId, { harness, sessionId });
   if (recorded !== null || !isStopHookHarness(harness)) return recorded;
-  const inProject = harness === 'claude' || harness === 'antigravity';
-  return inProject || env[HOME_BOUND_SESSIONS[harness]] === sessionId
-    ? stopHookFile(projectRoot, harness, env)
-    : null;
+  if (harness === 'antigravity' || env[OWN_SESSIONS[harness]] === sessionId)
+    return stopHookFile(projectRoot, harness, env);
+  if (harness !== 'claude') return null;
+  const project = ['settings.local.json', 'settings.json'].map((name) =>
+    join(projectRoot, '.claude', name),
+  );
+  return project.find((file) => inspectStopHook(file, harness) === 'installed') ?? null;
 }
 
 /** The hook file the start journal has for a run and the session it is bound to. */
@@ -391,7 +408,8 @@ function recordedHookFile(
  *
  * @param projectRoot - Checkout that holds the goal.
  * @param run - The run and the session it is bound to.
- * @param turns - Its recorded turns: a Stop that arrived since the binding outweighs a missing trust record.
+ * @param turns - Its recorded turns. A Stop that came since the binding, not long ago, outweighs a
+ *   missing trust record, and for Claude Code a missing hook: it reads more places than CLEO does.
  * @param env - Environment of the reader.
  */
 export function missingGoalHook(
@@ -409,10 +427,10 @@ export function missingGoalHook(
   const file = isGoalMoving(run.status) ? boundHookFile(projectRoot, run.runId, run, env) : null;
   if (file === null || !isStopHookHarness(harness)) return undefined;
   const hook = inspectStopHook(file, harness);
-  if (hook === 'not-configured')
+  const arrives = stopCame(turns) && goalStalledSince(run.status, turns) === null;
+  if (hook === 'not-configured' && !(harness === 'claude' && arrives))
     return `not driven: ${HARNESS_NAMES[harness]} has no CLEO Stop hook`;
-  const came = turns.lastTurnAt !== null && turns.lastTurnAt >= (turns.boundAt ?? 0);
-  if (hook === 'untrusted' && (!came || goalStalledSince(run.status, turns) !== null))
+  if (hook === 'untrusted' && !arrives)
     return `not driven: ${HARNESS_NAMES[harness]} does not trust the CLEO Stop hook`;
   return undefined;
 }
@@ -451,7 +469,10 @@ export function goalStopHooks(
       return {
         harness,
         file,
-        state: found !== 'not-configured' && mine?.hook === 'delivered' ? 'delivered' : found,
+        state:
+          mine?.hook === 'delivered' && (found !== 'not-configured' || harness === 'claude')
+            ? 'delivered'
+            : found,
         lastTurnAt: mine?.lastTurnAt ?? null,
       };
     });

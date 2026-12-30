@@ -1003,8 +1003,11 @@ export async function sessionStart(
     // T16655: an open goal stops unnoticed in a harness without its Stop hook, so that comes first.
     let goalDriver: SessionStartWarnings['goalDriver'];
     try {
-      const { sessionGoalHook } = await import('../goal/current.js');
-      goalDriver = await sessionGoalHook(projectRoot);
+      const { mayHaveGoals } = await import('../paths.js');
+      if (mayHaveGoals(projectRoot)) {
+        const { sessionGoalHook } = await import('../goal/current.js');
+        goalDriver = await sessionGoalHook(projectRoot);
+      }
     } catch (error) {
       pushWarning({
         // @sync-invariant none:local-only advisory; the session row is already written

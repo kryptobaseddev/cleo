@@ -281,6 +281,61 @@ describe('missingGoalHook (T16655)', () => {
   });
 });
 
+describe('a Claude Code hook that is not where CLEO looks (T16655)', () => {
+  const held = { runId: 'r1', status: 'running', harness: 'claude', sessionId: 's1' };
+  const own = () => ({ HOME: dir, CLAUDE_CODE_SESSION_ID: 's1' });
+  const local = () => join(dir, '.claude', 'settings.local.json');
+  const minutesAgo = (minutes: number): GoalTurns => {
+    const at = Date.now() - minutes * 60_000;
+    return turns({ boundAt: at - 60_000, lastTurnAt: at });
+  };
+
+  it('is unknown to a reader with other settings of the user, and there for its own session', () => {
+    const user = join(dir, 'claude-home');
+    mkdirSync(user);
+    writeFileSync(join(user, 'settings.json'), JSON.stringify({ hooks: { Stop: [CLEO] } }));
+    const at = { harness: 'claude', sessionId: 's1' };
+    const reader = {
+      HOME: dir,
+      CLAUDE_CONFIG_DIR: join(dir, 'other'),
+      CLAUDE_CODE_SESSION_ID: 's2',
+    };
+    expect(boundHookFile(dir, 'r1', at, reader)).toBeNull();
+    expect(missingGoalHook(dir, held, NO_TURNS, reader)).toBeUndefined();
+    const session = { ...own(), CLAUDE_CONFIG_DIR: user };
+    expect(boundHookFile(dir, 'r1', at, session)).toBe(join(user, 'settings.json'));
+    expect(missingGoalHook(dir, held, NO_TURNS, session)).toBeUndefined();
+    // One in the project is there for every reader.
+    mkdirSync(dirname(local()));
+    writeFileSync(local(), JSON.stringify({ hooks: { Stop: [CLEO] } }));
+    expect(boundHookFile(dir, 'r1', at, reader)).toBe(local());
+  });
+
+  it('counts as there while turns end, and as missing after 30 quiet minutes', () => {
+    const missing = 'not driven: Claude Code has no CLEO Stop hook';
+    expect(missingGoalHook(dir, held, NO_TURNS, own())).toBe(missing);
+    expect(missingGoalHook(dir, held, minutesAgo(1), own())).toBeUndefined();
+    expect(missingGoalHook(dir, held, minutesAgo(31), own())).toBe(missing);
+    const driver = (minutes: number) =>
+      goalDriver(run('running', true, 'claude'), minutesAgo(minutes), local());
+    expect(driver(1)).toMatchObject({ driven: 'yes', hook: 'delivered' });
+    expect(driver(1)).not.toHaveProperty('fix');
+    expect(driver(31)).toMatchObject({ driven: 'no', hook: 'not-configured' });
+    // A turn before this session took the goal over says nothing about it.
+    const before = { ...minutesAgo(1), boundAt: Date.now() };
+    expect(missingGoalHook(dir, held, before, own())).toBe(missing);
+    expect(goalDriver(run('running', true, 'claude'), before, local()).driven).toBe('no');
+  });
+
+  it('stays missing for the others, whatever turn came', () => {
+    const env = { HOME: dir, CODEX_HOME: dir, CODEX_THREAD_ID: 's1' };
+    for (const harness of ['codex', 'antigravity'])
+      expect(missingGoalHook(dir, { ...held, harness }, minutesAgo(1), env)).toMatch(
+        /has no CLEO Stop hook$/,
+      );
+  });
+});
+
 describe('the hook file of a session', () => {
   it('is read from the journal line of that run and that session only', () => {
     const at = { harness: 'codex', sessionId: 's1' };
@@ -298,10 +353,7 @@ describe('the hook file of a session', () => {
     expect(boundHookFile(dir, null, at, NO_ENV())).toBeNull();
     // Bound to another session or harness since, or to one CLEO cannot read.
     expect(boundHookFile(dir, 'r1', { ...at, sessionId: 's2' }, NO_ENV())).toBeNull();
-    // The hook file of Claude Code is in the project, so every reader can name it (T16655).
-    expect(boundHookFile(dir, 'r1', { ...at, harness: 'claude' }, NO_ENV())).toBe(
-      join(dir, '.claude', 'settings.local.json'),
-    );
+    expect(boundHookFile(dir, 'r1', { ...at, harness: 'claude' }, NO_ENV())).toBeNull();
     expect(boundHookFile(dir, 'r1', { ...at, sessionId: null }, NO_ENV())).toBeNull();
   });
 });

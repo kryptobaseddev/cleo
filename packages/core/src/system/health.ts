@@ -1183,14 +1183,17 @@ export async function checkGoalStopHooks(
   try {
     const { goalHarnessHook, goalStopHooks } = await import('../goal/driver.js');
     const { goalHarnessOf } = await import('../goal/start-wiring.js');
-    const { openGoals } = await import('../goal/current.js');
+    const { mayHaveGoals } = await import('../paths.js');
     const ids =
       providers ?? (await import('@cleocode/caamp')).getInstalledProviders().map(({ id }) => id);
     const installed = new Set<string | undefined>(ids.map(goalHarnessOf));
     const harnesses = goalStopHooks(projectRoot)
       .filter(({ harness }) => installed.has(harness))
       .map(({ harness }) => goalHarnessHook(projectRoot, harness));
-    const open = (await openGoals(realpathSync(projectRoot))).filter((goal) => !goal.inHarness);
+    const goals = mayHaveGoals(projectRoot)
+      ? await (await import('../goal/current.js')).openGoals(realpathSync(projectRoot))
+      : [];
+    const open = goals.filter((goal) => !goal.inHarness);
     const missing = harnesses.filter(({ driven }) => driven === 'no');
     const warn = open.length > 0 && missing.length > 0;
     return {
