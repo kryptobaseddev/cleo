@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { checkAgentMbxHost } from '../../system/health.js';
 import { type MbxRunner, type MbxRunResult, mbxVersionAtLeast } from '../agentmbx.js';
 import {
+  AGENTMBX_SETUP_ARGS,
   AGENTMBX_TESTED_CEILING,
   AGENTMBX_TESTED_MIN,
   AGENTMBX_TESTED_RANGE,
@@ -26,6 +27,7 @@ import {
   planHostAgentMbxAdoption,
   probeAgentMbxHost,
   readAgentMbxDoctor,
+  setUpBundledAgentMbx,
 } from '../agentmbx-host.js';
 
 const NPM_BIN = '/opt/homebrew/lib/node_modules/agentmbx/bin/agentmbx.js';
@@ -112,7 +114,7 @@ describe('probeAgentMbxHost', () => {
     expect(plan.action).toBe('adopt');
     expect(plan.secondInstalls).toEqual([]);
     expect(plan.steps).toEqual([
-      ['agentmbx', 'setup', '--yes'],
+      ['agentmbx', ...AGENTMBX_SETUP_ARGS],
       ['agentmbx', 'doctor', '--json'],
     ]);
   });
@@ -367,7 +369,7 @@ describe('adoptHostAgentMbx', () => {
         // 0.5.66 refuses --json (exit 2, no stdout); the upgraded 0.5.67 answers it.
         'version --json': [ok('', 2), ok(versionDoc('0.5.67'))],
         ...OLD_066,
-        'setup --yes': ok('done'),
+        [AGENTMBX_SETUP_ARGS.join(' ')]: ok('done'),
         'doctor --json': ok(DOCTOR_WARN, 2),
       },
       calls,
@@ -386,7 +388,7 @@ describe('adoptHostAgentMbx', () => {
       ['version', '--json'],
       ['--version'],
       ['version', '--json'],
-      ['setup', '--yes'],
+      [...AGENTMBX_SETUP_ARGS],
       ['doctor', '--json'],
     ]);
     expect(result.doctor?.status).toBe('warn');
@@ -610,5 +612,124 @@ describe('chooseAgentMbxModule (in-process agentmbx/core and agentmbx/relay)', (
         )
       ).ok,
     ).toBe(false);
+  });
+});
+
+describe('setUpBundledAgentMbx (T16649)', () => {
+  const DIR = '/g/lib/node_modules/@cleocode/cleo/node_modules/agentmbx';
+  const LAUNCHER = '/home/me/.local/share/agentmbx/bin/agentmbx';
+  const TABLE = [
+    'app: warning: could not refresh /Applications/AgentMBX.app',
+    'CLI     RESULT     WHAT        FILE',
+    'claude  added      mcp server  ~/.claude.json',
+    'claude  updated    hooks       ~/.claude/settings.json',
+    'codex   added      hooks       ~/.codex/hooks.json',
+    'kimi    unchanged  mcp server  ~/.kimi-code/mcp.json',
+    'skill   added      agentmbx    ~/.agents/skills/agentmbx',
+  ].join('\n');
+
+  /** A computer without agentmbx; the set-up writes the launcher unless `leaves` is null. */
+  async function setUp(
+    o: {
+      has?: string | null;
+      dir?: string | null;
+      version?: string;
+      daemon?: { reachable: boolean; version: string | null } | null;
+      yes?: boolean;
+      exitCode?: number | null;
+      stdout?: string;
+      leaves?: string | null;
+      env?: NodeJS.ProcessEnv;
+    } = {},
+  ) {
+    let bin = o.has ?? null;
+    const ran: string[][] = [];
+    let asked = 0;
+    const result = await setUpBundledAgentMbx({
+      env: o.env ?? {},
+      confirm: async () => {
+        asked += 1;
+        return o.yes ?? true;
+      },
+      io: {
+        locate: () => ({ bin, installKind: null }),
+        readVersion: () => o.version ?? '0.5.131',
+        bundledDir: () => (o.dir === undefined ? DIR : o.dir),
+        bundledDaemon: async () =>
+          o.daemon === undefined ? { reachable: false, version: null } : o.daemon,
+      },
+      stepRunner: async (argv) => {
+        ran.push([...argv]);
+        bin = o.leaves === undefined ? LAUNCHER : o.leaves;
+        const exitCode = o.exitCode === undefined ? 0 : o.exitCode;
+        return { exitCode, stdout: o.stdout ?? TABLE, stderr: '' };
+      },
+    });
+    return { result, ran, asked };
+  }
+
+  it('sets up the bundled copy once, without an owner key, and names the changed agents', async () => {
+    const { result, ran, asked } = await setUp();
+    expect(asked).toBe(1);
+    expect(ran).toEqual([[process.execPath, `${DIR}/bin/agentmbx.js`, ...AGENTMBX_SETUP_ARGS]]);
+    // Without these a system dialog or a passphrase prompt appears.
+    expect(ran[0]).toEqual(expect.arrayContaining(['--yes', '--no-owner', '--policy', 'ask']));
+    expect(result).toEqual({
+      state: 'done',
+      installed: true,
+      version: '0.5.131',
+      reason: null,
+      restart: ['Claude Code', 'Codex'],
+    });
+  });
+
+  it.each([
+    ['an install of the person', { has: '/usr/local/bin/agentmbx' }],
+    ['a command named by hand', { env: { CLEO_AGENTMBX_BIN: '/x/agentmbx' } }],
+    ['AgentMBX switched off', { env: { CLEO_AGENTMBX_DISABLE: '1' } }],
+  ])('leaves %s alone and asks nothing', async (_, o) => {
+    expect(await setUp(o)).toEqual({ result: null, ran: [], asked: 0 });
+  });
+
+  it('runs nothing when declined', async () => {
+    const { result, ran } = await setUp({ yes: false });
+    expect(ran).toEqual([]);
+    expect(result).toMatchObject({ state: 'declined', installed: false, fix: 'cleo login nexus' });
+  });
+
+  it.each([
+    ['no bundled copy', { dir: null }, 'brings no agentmbx'],
+    ['one outside the tested range', { version: '0.6.0' }, 'brings no agentmbx'],
+    ['a copy npx deletes again', { dir: '/h/.npm/_npx/1/node_modules/agentmbx' }, 'temporary'],
+    ['a copy that does not start', { daemon: null }, 'does not start'],
+    ['a daemon without its command', { daemon: { reachable: true, version: '0.5.131' } }, 'runs'],
+  ])('with %s runs nothing, asks nothing and says what to do', async (_, o, reason) => {
+    const { result, ran, asked } = await setUp(o);
+    expect([ran, asked]).toEqual([[], 0]);
+    expect(result).toMatchObject({
+      state: 'failed',
+      installed: false,
+      reason: expect.stringContaining(reason),
+      fix: expect.any(String),
+    });
+  });
+
+  it('names why a set-up failed, and one next step that works', async () => {
+    const stdout = `${TABLE}\ndaemon: install failed (no systemd); run 'agentmbx daemon install' later`;
+    const partly = await setUp({ exitCode: 1, stdout });
+    expect(partly.result).toMatchObject({
+      state: 'failed',
+      installed: true,
+      reason: expect.stringMatching(/^daemon: install failed/),
+      restart: ['Claude Code', 'Codex'],
+      fix: expect.stringContaining('setup --yes --no-owner'),
+    });
+    const late = await setUp({ exitCode: null, stdout: '', leaves: null });
+    expect(late.result).toMatchObject({
+      state: 'failed',
+      installed: false,
+      reason: expect.stringContaining('no answer in time'),
+      fix: 'cleo login nexus',
+    });
   });
 });
