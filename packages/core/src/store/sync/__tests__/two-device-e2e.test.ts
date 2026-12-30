@@ -631,12 +631,12 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
 
   const WAYS: ReadonlyArray<{
     readonly way: string;
-    readonly change: (a: Replica, stream: Stream) => Promise<void>;
+    readonly change: (a: Replica, stream: Stream, env?: NodeJS.ProcessEnv) => Promise<void>;
   }> = [
     { way: 'the same replica', change: async () => {} },
     {
       way: 'a copy that reconciles with the stream',
-      change: async (a, stream) => {
+      change: async (a, stream, env) => {
         rebindReplica(a.db, openOptions(a, 'a'), 'device-reenrolled');
         mkdirSync(join(dir, 'scratch'), { recursive: true });
         const merged = getDualScopeNativeDb(
@@ -663,6 +663,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
           stream: STREAM,
           mergedCursor: readStreamCursor(merged, STREAM) ?? START,
           now: nextClock,
+          ...(env ? { env } : {}),
         });
         expect(report).not.toBeNull();
       },
@@ -764,6 +765,25 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       expect(sent.every((t) => t.txn.startsWith(`${replicaOf(a)}:`))).toBe(true);
       expect(sent.map(wrote)).toEqual(sealed);
     });
+  });
+
+  it.each(WAYS)('$way: a newer edit not sealed yet stays over an older unsent one', async ({
+    change,
+  }) => {
+    const { a, b, stream } = await sharedRows();
+    write(b.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'");
+    await push(b, stream);
+    retitle(a, 'T1', 'first on A');
+    settle(a);
+    retitle(a, 'T1', 'then on A');
+    await change(a, stream, { CLEO_SYNC_SEAL: '0' }); // as when it is written just before the reconcile
+    expect(titleOf(a, 'T1')).toBe('then on A');
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) {
+      expect(r.db.prepare("SELECT title, priority FROM tasks_tasks WHERE id = 'T1'").get()).toEqual(
+        { title: 'then on A', priority: 'high' },
+      );
+    }
   });
 
   it('a full undo budget changes nothing but the warning while the push is held (D5)', async () => {
