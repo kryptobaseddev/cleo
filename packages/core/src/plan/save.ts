@@ -38,7 +38,7 @@ export interface SavePlanInput {
   readonly taskId?: string;
   /** Epic for that new task; without it the project's epic for plans. */
   readonly parentId?: string;
-  /** Version the text was written on, so an edit of somebody else is merged and not lost. */
+  /** Version the text was written on. Another text over an existing plan needs it. */
   readonly base?: string;
   /** Put the plan to the owner: nobody starts it before the answer. */
   readonly owner?: boolean;
@@ -183,6 +183,21 @@ export async function savePlan(
           fix: `cleo plan save ${slug}`,
         });
       taskId = owner;
+      const { readDocHeadVersionUid } = await import('../docs/fetch-result.js');
+      const head = await readDocHeadVersionUid(root, slug);
+      const now = await store.get(existing.metadata.sha256, root);
+      if (head && input.base !== head && now?.bytes.toString('utf8') !== input.text)
+        // @sync-invariant none:local-only the writer has not read the current text; nothing was written
+        return engineError(
+          'E_CONFLICT',
+          input.base
+            ? `Plan ${slug} was changed since version ${input.base}; it is at ${head} now`
+            : `Plan ${slug} exists; name the version you changed`,
+          {
+            exitCode: ExitCode.VERSION_CONFLICT,
+            fix: `Read it with cleo docs fetch ${slug} --content, then: cleo plan save ${slug} --base ${head}`,
+          },
+        );
       const saved = await updateDocBySlug(root, {
         slug,
         content: input.text,

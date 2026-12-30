@@ -10,8 +10,9 @@ summary: cleo plan shows, finds, saves and shares the plans of a project; an edi
   lists several, and exits with 4 when there is none.
 - `cleo plan save` reads Markdown from stdin and keeps the document, its task and the
   links in one step. The answer has the line that reopens it. A second save changes the
-  same plan, adds new steps as criteria and removes none. `--base` merges an edit of
-  somebody else, `--owner` asks the owner before anybody starts.
+  same plan, adds new steps as criteria and removes none. Another text over an existing
+  plan needs `--base <version>`, so nobody overwrites what they have not read. `--owner`
+  asks the owner before anybody starts.
 - `cleo plan join|leave|handoff|done <plan>` lets several agents share a plan. A step
   that somebody holds is refused with the name of the holder. Each act is a note on the
   plan's task and, when AgentMBX runs, a message to the others on the plan.

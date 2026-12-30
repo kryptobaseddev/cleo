@@ -138,8 +138,14 @@ describe('cleo plan save (T16617 AC1)', () => {
     const first = await save();
     const again = await save();
     expect(again).toMatchObject({ created: false, changed: false, taskId: first.taskId });
+    const other = TEXT.replace('Show them', 'Print them');
+    for (const base of [undefined, 'old-version'])
+      expect(
+        await savePlan(env.tempDir, { text: other, plan: first.plan, base }, addDoc),
+      ).toMatchObject({ success: false, error: { code: 'E_CONFLICT', exitCode: 23 } });
     const changed = await save({
       plan: first.plan,
+      base: first.version ?? undefined,
       text: TEXT.replace('Show them', 'Print them'),
     });
     expect(changed).toMatchObject({
@@ -201,7 +207,7 @@ describe('cleo plan <words>', () => {
 
 describe('two agents of two harnesses on one plan (T16617 AC2, AC4, row R6)', () => {
   it('shows who does which step, refuses a second taker by name and gives the next free step', async () => {
-    const { plan } = await save();
+    const { plan, taskId } = await save();
     expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({
       success: true,
       data: { steps: ['AC1'], mail: 'nobody else holds a step' },
@@ -219,7 +225,7 @@ describe('two agents of two harnesses on one plan (T16617 AC2, AC4, row R6)', ()
       {
         as: 'bert',
         to: 'anna',
-        subject: 'plan read-lab-reports',
+        subject: `plan read-lab-reports (${taskId})`,
         body: 'bert (codex) joined AC2. See cleo plan read-lab-reports',
       },
     ]);

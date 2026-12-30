@@ -3,7 +3,7 @@
  *
  *   cleo plan                              every open plan
  *   cleo plan <task, slug or words>        the plan that matches, or those that do
- *   cleo plan save [<plan>] < plan.md      keep a plan with its task and links
+ *   cleo plan save [<plan> --base <version>] < plan.md   keep a plan with its task and links
  *   cleo plan join|leave|handoff|done <plan> [--step AC2] [--text "..."]
  *
  * Thin glue over `@cleocode/core/plan/*`. The list of work to pick up next is `cleo next --all`.
@@ -77,7 +77,7 @@ export const planCommand: CommandDef = defineCommand({
     parent: { type: 'string', description: 'With save: the epic for the task of a new plan' },
     base: {
       type: 'string',
-      description: 'With save: the version you edited, so an edit of somebody else is merged',
+      description: 'With save of another text: the version you read, as cleo plan shows it',
     },
     owner: {
       type: 'boolean',

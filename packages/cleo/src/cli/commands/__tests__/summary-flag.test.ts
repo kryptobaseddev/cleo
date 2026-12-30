@@ -357,7 +357,7 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     setSummaryMode(true);
     cliOutput(data, { command: 'plan', operation: 'tasks.plan' });
     expect(captured()).toBe(
-      '4844 tasks | 2/181 active epics | 3101 actionable | 602 blocked | 5 open bugs | 349 ranked | Top T1 [high] Check plans | Saved plans via cleo briefing --field /data/resume/plans | Board via cleo plan\n',
+      '4844 tasks | 2/181 active epics | 3101 actionable | 602 blocked | 5 open bugs | 349 ranked | Top T1 [high] Check plans | Saved plans via cleo plan | Board via cleo next --all\n',
     );
     expect(Buffer.byteLength(captured()) * 100).toBeLessThan(
       Buffer.byteLength(JSON.stringify(data)),

@@ -27,6 +27,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { foldDocName } from '../docs/older-revisions.js';
 import { type OpenPlanRow, openPlanRows } from '../docs/open-plans.js';
+import type { OpenGoal } from '../goal/current.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { sessionLastSeenMs } from '../store/session-store.js';
@@ -223,14 +224,26 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<PlanView> {
   const steps = task ? await readSteps(shared, ref, task, log, found?.run?.criteria ?? []) : [];
   const approval = task && row.slug ? await readApproval(root, task.id, row.slug) : null;
   const refused = approval !== null && approval.answer !== null && approval.answer !== APPROVE_PLAN;
-  const waits = row.waits || refused;
+  const waits = row.waits || (approval !== null && approval.answer !== APPROVE_PLAN);
   const change = found?.run
     ? await planChangeOf(root, { ...found.run, tasks: found.tasks }).catch(() => null)
     : null;
   const live = steps.flatMap((step) => (step.holder?.live ? [step.holder] : []));
   const people = [...new Set(live.map((h) => `${h.agent} (${h.harness ?? 'harness unknown'})`))];
   const first = steps.find((step) => !step.done && !step.holder?.live);
-  const question = row.question ?? approval?.id;
+  const text = body?.bytes.toString('utf8') ?? '';
+  const about = task && { taskId: task.id, slug: row.slug, text };
+  const { planGoal, planNext } = await import('./context.js');
+  // The step the last save gave and a goal of another project are read as briefing reads them.
+  const running = about && (await planGoal(root, about).catch(() => null));
+  const known = about && (await planNext(root, about, running).catch(() => null));
+  const free = first && {
+    text: first.text,
+    source: first.ref.startsWith('AC') ? ('criterion' as const) : ('step' as const),
+    ref: first.ref,
+  };
+  // Without a goal, a criterion somebody holds is not the next one to take.
+  const next = known && (running || known.source !== 'criterion') ? known : (free ?? null);
   const { readDocHeadVersionUid } = await import('../docs/fetch-result.js');
   return {
     ref,
@@ -245,23 +258,14 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<PlanView> {
     }),
     progress: { proven: steps.filter((step) => step.done).length, total: steps.length },
     people,
-    next:
-      change?.next != null
-        ? { text: change.next, source: 'plan-change' }
-        : first
-          ? {
-              text: first.text,
-              source: first.ref.startsWith('AC') ? 'criterion' : 'step',
-              ref: first.ref,
-            }
-          : null,
+    next: task && TERMINAL_TASK_STATUSES.has(task.status) ? null : next,
     waitsFor: waits
       ? {
           what: refused ? 'the owner asked for a change of the plan' : 'an answer of the owner',
-          ...(question && { read: `cleo ask show ${question}` }),
+          ...(approval && { read: `cleo ask show ${approval.id}` }),
         }
       : null,
-    goal: found?.goal ?? null,
+    goal: running ? goalOf(running) : (found?.goal ?? null),
     change,
     open: `cleo plan ${ref}`,
     version: row.slug ? ((await readDocHeadVersionUid(root, row.slug)) ?? null) : null,
@@ -271,6 +275,8 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<PlanView> {
     read: `cleo docs fetch ${ref} --content`,
   };
 }
+
+const goalOf = ({ found: _found, ...goal }: PlanGoal & { found: OpenGoal }): PlanGoal => goal;
 
 const lineOf = ({
   version: _version,

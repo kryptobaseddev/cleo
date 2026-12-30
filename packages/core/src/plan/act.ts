@@ -73,7 +73,12 @@ async function tellOthers(
     if (!(await mbx.available())) return 'AgentMBX does not run; the plan log has the entry';
     const failed: string[] = [];
     for (const to of others) {
-      const sent = await mbx.send({ as: by.agent, to, subject: `plan ${plan.ref}`, body });
+      const sent = await mbx.send({
+        as: by.agent,
+        to,
+        subject: `plan ${plan.ref} (${plan.taskId})`,
+        body,
+      });
       if (!sent.ok) failed.push(`${to}: ${sent.warning}`);
     }
     const told = others.filter((to) => !failed.some((line) => line.startsWith(`${to}: `)));
