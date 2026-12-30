@@ -36,6 +36,7 @@ import { bindTerminalToSession } from '../../store/session-store.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
 import { checkGoalStopHooks } from '../../system/health.js';
+import { taskShow } from '../../tasks/show.js';
 import { copyGoals, copyGoalsEverywhere, isGoalStored, restoreGoal } from '../copy.js';
 import {
   copyGoalsNow,
@@ -930,6 +931,62 @@ describe('the current goal on resume and briefing (T16589)', () => {
     expect((await stored()).run?.reason).toBe(reason);
   });
 
+  it('shows where a split goal came from and what it became, also on its task (T16624)', async () => {
+    await seedTasks(await getTaskAccessor(root), [
+      { id: 'T1', title: 'Ship A', status: 'pending' },
+    ]);
+    putRun({
+      status: 'paused',
+      reason: 'waits for its first session (from ship-all)',
+      sessionID: 'unheld:m1',
+      bound: undefined,
+      harness: { name: 'claude' },
+      criteria: {
+        C1: { status: 'pass', from: { goal: 'ship-all', run: 'r0', criterion: 'C4' } },
+        C2: { status: 'unknown', from: { goal: 'ship-all', run: 'r0', criterion: 'C5' } },
+      },
+    });
+    const waits = 'waits for its first session';
+    expect(await lineOf()).toContain(`| ${waits} | cleo goal resume ship-a`);
+    expect(await currentGoal(root)).toMatchObject({ from: ['ship-all'] });
+    const moves = { from: ['ship-all'], trace: 'cleo-goal trace ship-a' };
+    expect(await listOpenGoals(root)).toMatchObject([{ state: waits, harness: null, moves }]);
+    await copyGoals(root);
+    const shown = async () => {
+      const result = await taskShow(root, 'T1');
+      return result.success ? result.data.task.goalMoves : result.error;
+    };
+    expect(await shown()).toEqual([{ goal: 'ship-a', status: 'paused', from: ['ship-all'] }]);
+
+    // A goal that was split up is over, and still says what it became.
+    putRun({
+      revision: 9,
+      status: 'superseded',
+      became: [
+        { move: 'm2', goal: 'ship-b', run: 'r1', criteria: { C1: 'C1' } },
+        { move: 'm2', goal: 'ship-c', run: 'r2', criteria: { C2: 'C1' } },
+      ],
+    });
+    await copyGoals(root);
+    expect(await listOpenGoals(root)).toEqual([]);
+    expect(await shown()).toEqual([
+      { goal: 'ship-a', status: 'superseded', became: ['ship-b', 'ship-c'] },
+    ]);
+
+    // The archive has a row of its own; the run is still one goal, with its last state.
+    putRun({
+      revision: 12,
+      status: 'complete',
+      criteria: { C1: { status: 'pass', from: { goal: 'ship-all' } }, C2: { status: 'pass' } },
+    });
+    const archive = join(root, '.cleo', 'goals-archive', 'ship-a');
+    mkdirSync(dirname(archive), { recursive: true });
+    renameSync(goal, archive);
+    await copyGoals(root);
+    expect(await listGoals(root, NOBODY)).toHaveLength(2);
+    expect(await shown()).toEqual([{ goal: 'ship-a', status: 'complete', from: ['ship-all'] }]);
+  });
+
   it('gives the full words of the owner in one read, with and without the files (T16651)', async () => {
     const said = [{ goal: 'ship-a', folder: goal, text: OWNER_TEXT }];
     expect(await listOpenGoals(root)).toMatchObject([{ text: 'cleo goal status --text ship-a' }]);
@@ -1453,6 +1510,26 @@ describe('cleo goal resume (T16589)', () => {
     });
     if (!result.success) expect(result.error.fix).not.toMatch(/Nothing was taken over|npm i/);
     expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
+  });
+
+  it('T16670 warns on briefing, lost files and transfer without revising the contract or proofs', async () => {
+    const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
+    const yaml = YAML.replace('T3#AC1', ref);
+    put('goal.yaml', yaml);
+    const before = folder();
+    const warning = `1 missing (${ref})`;
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(folder()).toEqual(before);
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    closeDb();
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: { criterionChanges: expect.stringContaining(warning) },
+    });
+    expect(readFileSync(join(goal, 'goal.yaml'), 'utf8')).toBe(yaml);
+    expect(JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).criteria).toEqual(RUN.criteria);
   });
 
   it('brings a deleted folder back, binds it to the new session and stores that', async () => {

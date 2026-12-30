@@ -104,7 +104,7 @@ describe('the chokepoint actually reaches the guard (T12139)', () => {
   });
 });
 
-it('refuses stray words and flags on every argument-free command before dispatch (T16614)', async () => {
+it('refuses stray words and flags on argument-free commands and next before dispatch (T16614, T16678)', async () => {
   const { COMMAND_TOOL_INDEX } = await import('../../generated/command-dispatches.js');
   const { buildToolTree } = await import('../tool-tree.js');
   const { lazyCommand, preflightCommand } = await import('../../lazy-command.js');
@@ -141,6 +141,21 @@ it('refuses stray words and flags on every argument-free command before dispatch
         expect(error.mock.lastCall?.[0], path).toContain(`cleo ${path}`);
         expect(error.mock.lastCall?.[2], path).toMatchObject({ name, fix: `cleo ${path} --help` });
       }
+    }
+    await preflightCommand(commands, ['next', '--count', '2', '--explain', '--field', '/data']);
+    await preflightCommand(commands, ['next', '-n', '3']);
+    for (const args of [
+      ['bogusword'],
+      ['--count', '2', 'bogusword'],
+      ['--explain', '--', 'stray'],
+    ]) {
+      await expect(preflightCommand(commands, ['next', ...args])).rejects.toBe(refused);
+      expect(exit).toHaveBeenLastCalledWith(6);
+      expect(error.mock.lastCall?.[0]).toContain('cleo next, cleo next --count 3');
+      expect(error.mock.lastCall?.[2]).toMatchObject({
+        name: 'E_UNEXPECTED_ARGUMENT',
+        fix: 'cleo next',
+      });
     }
     await expect(preflightCommand(commands, ['plan', 'show', 'T4873'])).rejects.toBe(refused);
     expect(error.mock.lastCall?.[0]).toContain('cleo plan, cleo show T4873');

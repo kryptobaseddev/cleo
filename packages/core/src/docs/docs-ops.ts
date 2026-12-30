@@ -392,8 +392,8 @@ interface ProjectSearchOptions {
 }
 
 /**
- * Rank the exact current slug or title first, then literal whole-word matches in published
- * text, then similar documents using `llmtxt/similarity.rankBySimilarity`. Earlier versions
+ * Rank the exact current slug or title first, then the current plans the words are about
+ * (T16683), then literal whole-word matches in published text, then similar documents using `llmtxt/similarity.rankBySimilarity`. Earlier versions
  * and retired docs come after every current one (T16616).
  *
  * Unlike {@link searchDocs}, which is scoped to a single owner and ranks by
@@ -569,10 +569,19 @@ async function searchProjectText(
   const { getDb } = await import('../store/sqlite.js');
   const revisions = await olderRevisions(snapshot ?? (await getDb(root)));
   // Read the docs that may carry this very title first, so the rest can stop at the limit.
+  // A plan is always read: how its words are bent must not decide whether it is found.
+  const { askedWork, planFit } = await import('./plan-wording.js');
+  const work = askedWork(query);
+  const plans = new Map<number, number>();
+  const current =
+    work.length > 1 ? await plansOfOpenWork(snapshot ?? (await getDb(root)), rows) : null;
+  const mayAnswer = (row: (typeof deduped)[number]) =>
+    row.slug !== null && current?.has(row.metadata.id) === true;
   const { docsMaybeTitled } = await import('./docs-fts.js');
   const maybe = wanted === '' ? [] : await docsMaybeTitled(root, wanted, peer);
   const likely = new Set(maybe ?? []);
-  const isLikely = (row: (typeof deduped)[number]) => row.slug !== null && likely.has(row.slug);
+  const isLikely = (row: (typeof deduped)[number]) =>
+    row.slug !== null && (likely.has(row.slug) || mayAnswer(row));
   const scan = [...deduped.filter(isLikely), ...deduped.filter((row) => !isLikely(row))];
   for (const row of scan) {
     // Without an index only a full read finds an exact title.
@@ -597,9 +606,14 @@ async function searchProjectText(
       const older = isOlderDoc({ lifecycleStatus: row.lifecycleStatus, revisionOf });
       const exactTitle =
         !older && wanted !== '' && foldDocName(markdownTitle(text) ?? '') === wanted;
-      // Enough literal matches: only a doc with this very title can still outrank them.
-      if (enough && !exactTitle) continue;
+      const fit =
+        !older && !exactTitle && mayAnswer(row)
+          ? planFit(work, `${markdownTitle(text) ?? ''} ${row.slug}`, text)
+          : 0;
+      // Enough literal matches: only such a title or such a plan can still outrank them.
+      if (enough && !exactTitle && fit === 0) continue;
       if (exactTitle) titled.add(candidates.length);
+      else if (fit > 0) plans.set(candidates.length, fit);
       else if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text))
         (older ? olderLiteral : literal).add(candidates.length);
       candidates.push({ row, content: text, revisionOf, older });
@@ -621,7 +635,7 @@ async function searchProjectText(
   const remainder: SimilarityRankResult[] = [];
   const older: SimilarityRankResult[] = [];
   for (const hit of similar) {
-    if (titled.has(hit.index)) continue;
+    if (titled.has(hit.index) || plans.has(hit.index)) continue;
     if (literal.delete(hit.index)) ranked.push(hit);
     else {
       olderLiteral.delete(hit.index);
@@ -643,7 +657,21 @@ async function searchProjectText(
         (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
     )
     .map(({ index }): SimilarityRankResult => ({ index, score: 1 }));
-  const ordered = [...byTitle, ...ranked, ...remainder, ...older];
+  // The plan whose title says more of the work comes first, then the newest.
+  const byPlan = [...plans]
+    .map(([index, fit]) => ({ index, fit, row: candidates[index]?.row }))
+    .sort(
+      (a, b) =>
+        b.fit - a.fit ||
+        (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
+    )
+    .map(
+      ({ index }): SimilarityRankResult => ({
+        index,
+        score: similar.find((hit) => hit.index === index)?.score ?? 0,
+      }),
+    );
+  const ordered = [...byTitle, ...byPlan, ...ranked, ...remainder, ...older];
   const hits: DocsProjectSearchHit[] = ordered.slice(0, limit).map((r) => {
     const c = candidates[r.index];
     return {
@@ -660,6 +688,29 @@ async function searchProjectText(
   });
 
   return { query, totalDocs: deduped.length, hits: [...exact, ...hits].slice(0, limit) };
+}
+
+/** The plans whose work goes on: those with an owner that is not finished. A doc has a row per owner. */
+async function plansOfOpenWork(
+  db: NodeSQLiteDatabase,
+  rows: Awaited<ReturnType<ReturnType<typeof createAttachmentStore>['listAllInProject']>>,
+): Promise<ReadonlySet<string>> {
+  const plans = rows.filter(({ type }) => type === 'plan');
+  if (plans.length === 0) return new Set();
+  const { tasks } = await import('../store/tasks-schema.js');
+  const { inArray } = await import('drizzle-orm');
+  const { TERMINAL_TASK_STATUSES } = await import('@cleocode/contracts/status-registry.js');
+  const owners = db
+    .select({ id: tasks.id, status: tasks.status })
+    .from(tasks)
+    .where(inArray(tasks.id, [...new Set(plans.map(({ ownerId }) => ownerId))]))
+    .all();
+  const finished = new Set(
+    owners.flatMap(({ id, status }) => (TERMINAL_TASK_STATUSES.has(status) ? [id] : [])),
+  );
+  return new Set(
+    plans.flatMap(({ metadata, ownerId }) => (finished.has(ownerId) ? [] : [metadata.id])),
+  );
 }
 
 // ─── Similarity ranking by seed slug (T10163) ────────────────────────────────

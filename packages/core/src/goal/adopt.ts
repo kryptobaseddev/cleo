@@ -23,11 +23,12 @@ import { GOAL_CONTRACT_SCHEMA } from '@cleocode/contracts/goal-contract.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { safeParseJson } from '../store/parsers.js';
-import { copyGoals } from './copy.js';
+import { copyGoals, tasksOf } from './copy.js';
 import {
   isMovable,
   isSessionActive,
   keeperOf,
+  matchingOwnerWords,
   type OpenGoal,
   openGoals,
   reopenCommand,
@@ -136,7 +137,7 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
 function startAs(
   root: string,
   slug: string,
-  { goal, harness }: AdoptedFrom,
+  { goal, harness, reopen }: AdoptedFrom,
   session: string,
   by: string,
 ): EngineResult<{ readonly runId: string }> {
@@ -183,9 +184,39 @@ function startAs(
     `${goal} was not continued: ${said}`,
     {
       exitCode: ExitCode.GENERAL_ERROR,
-      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? 'If the goal named here is given up, remove it with cleo-goal archive <its name> --abort. Then' : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
+      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? `CLEO Goal takes it for the same work as the open goal it names. ${reopen ? `If both are wanted, go on with this one where it was set: ${reopen}. ` : ''}If the other one is given up, remove it with cleo-goal archive <its name> --abort, then` : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
     },
   );
+}
+
+/** Equal words are a reason to offer the existing work, never permission to merge or claim it. */
+async function sameWords(root: string, goal: OpenGoal, managed: readonly OpenGoal[]) {
+  for await (const { managed: other, contract } of matchingOwnerWords([goal, ...managed])) {
+    const { slug, run, runId } = other;
+    const folder = join(other.root, other.dir);
+    const tasks = contract ? tasksOf(contract) : (other.tasks ?? []);
+    const { plansByTask } = await import('../docs/lineage.js');
+    const plans = tasks.length ? await plansByTask(root) : new Map<string, string>();
+    const task = tasks.find((id) => plans.has(id)) ?? tasks[0];
+    const plan = task && plans.get(task);
+    const proven = run.criteria.filter((c) => c.status === 'pass').length;
+    const total = run.criteria.length;
+    const facts = [slug, task, plan, `${proven}/${total} proven`].filter(Boolean).join(' | ');
+    // @sync-invariant none:local-only no contract, run or claim is written
+    return engineError<never>(
+      'E_GOAL_SAME_WORDS',
+      `${goal.slug} has the same owner text as ${facts}. Both goals stay open. Nothing was started.`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `Review both entries with cleo goal status --open. Continue the existing work with cleo goal resume ${slug}`,
+        details: {
+          native: goal.slug,
+          managed: { goal: slug, runId, folder, task, plan, proven, total },
+        },
+      },
+    );
+  }
+  return undefined;
 }
 
 /**
@@ -196,13 +227,19 @@ function startAs(
  * @param goal - The goal.
  * @param options - The session it is taken from, when the caller says it is lost, and the
  *   caller's own harness and session where the environment does not name them.
+ * @param managed - Open CLEO runs in this project, including other checkouts.
  * @returns The new goal's slug, the stand-in that holds it when nobody else does, and what the old goal
  *   was; or why nothing was started.
  */
 export async function adoptHarnessGoal(
   root: string,
   goal: OpenGoal,
-  options: { readonly from?: string; readonly harness?: string; readonly session?: string },
+  options: {
+    readonly from?: string;
+    readonly harness?: string;
+    readonly session?: string;
+  },
+  managed: readonly OpenGoal[],
 ): Promise<
   EngineResult<{ readonly slug: string; readonly holder?: string; readonly from: AdoptedFrom }>
 > {
@@ -280,9 +317,12 @@ export async function adoptHarnessGoal(
   };
   for (let n = 2; !(await canGoOn()); n++) slug = `${slugFor(goal)}-${n}`;
   const folder = join(store, slug);
+  // resumeGoal knows it by its end.
   const standIn = `${sessionId}-${slug}`;
   const by = await callerName(root);
   if (!readRun(folder)) {
+    const duplicate = await sameWords(root, goal, managed);
+    if (duplicate) return duplicate;
     mkdirSync(folder, { recursive: true });
     const file = join(folder, 'goal.yaml');
     if (!existsSync(file)) {

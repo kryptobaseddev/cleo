@@ -24,7 +24,15 @@ import { resolveStoreOwnerRoot } from '../project-scope.js';
 import type { AdoptedFrom } from './adopt.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
-import { continuedBy, isGone, isNamed, type OpenGoal, openGoals } from './current.js';
+import {
+  continuedBy,
+  type GoalMoves,
+  isGone,
+  isNamed,
+  movesOf,
+  type OpenGoal,
+  openGoals,
+} from './current.js';
 import { GOAL_QUIET_MS, goalHarnessHook } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
@@ -86,12 +94,16 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
 
 /** What {@link resumeGoal} did. */
 export interface GoalResumeResult {
+  /** Differences between the locked task links and the board at takeover. */
+  readonly criterionChanges?: string;
   /** First: whether the program that continues the goal is in place in this harness (T16655). */
   readonly driver: GoalHarnessHook;
   /** What the runtime says will not work here, when anything. */
   readonly limits?: readonly string[];
   /** Claims on the goal's tasks that were not this session's: the old holder's moved, others kept. */
   readonly claims?: GoalClaims;
+  /** Where a split or combine brought its criteria from and to, when one did. */
+  readonly moves?: GoalMoves;
   /** The goal's folder. */
   readonly dir: string;
   /** Whether its files came back from the store. */
@@ -315,23 +327,36 @@ async function claimsOf(
   root: string,
   goal: OpenGoal,
   run: ReturnType<typeof readRun>,
-): Promise<GoalClaims | undefined> {
+): Promise<Pick<GoalResumeResult, 'claims' | 'criterionChanges'>> {
+  let changes: string | undefined;
   try {
     const read = await contractIn(root, goal.slug, join(root, goal.dir), run);
+    const { criterionChanges } = await import('./criterion-changes.js');
+    changes = read
+      ? await criterionChanges(root, goal.slug, read.contract.criteria, {
+          startedAt: run?.createdAt ?? goal.run.startedAt,
+        })
+      : undefined;
     const tasks = read?.contract.cleo?.tasks.map(({ id }) => id) ?? [];
-    if (tasks.length === 0) return undefined;
+    if (tasks.length === 0) return changes ? { criterionChanges: changes } : {};
     const { moveGoalClaims } = await import('./task-claims.js');
     const { formerGoalHolder } = await import('./start-authority.js');
     // As the goal was read before the takeover.
     const { harness, harnessSessionId } = goal.run;
     const former =
       harness && harnessSessionId ? await formerGoalHolder(root, harness, harnessSessionId) : null;
-    return await moveGoalClaims(root, tasks, former);
+    return {
+      claims: await moveGoalClaims(root, tasks, former),
+      ...(changes && { criterionChanges: changes }),
+    };
   } catch (error) {
     return {
-      moved: [],
-      kept: [],
-      unread: `${error instanceof Error ? error.message : String(error)}. Look at each task with cleo claim show <id>`,
+      claims: {
+        moved: [],
+        kept: [],
+        unread: `${error instanceof Error ? error.message : String(error)}. Look at each task with cleo claim show <id>`,
+      },
+      ...(changes && { criterionChanges: changes }),
     };
   }
 }
@@ -378,7 +403,7 @@ export async function resumeGoal(
   const goal = chosen.data;
   if (goal.inHarness && goal.root === root) {
     const { adoptHarnessGoal } = await import('./adopt.js');
-    const adopted = await adoptHarnessGoal(root, goal, options);
+    const adopted = await adoptHarnessGoal(root, goal, options, driven);
     if (!adopted.success) return adopted;
     const { slug, holder, from } = adopted.data;
     // The folder named the project; the new goal has one of its own.
@@ -458,7 +483,10 @@ export async function resumeGoal(
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
   const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
-  const taken = takeoverGoal(root, root, goal.slug, options, retry);
+  // A goal that was moved here waits under a stand-in named after it: no session to ask about.
+  const holder = goal.run.harnessSessionId;
+  const from = options.from ?? (holder?.endsWith(`-${goal.slug}`) ? holder : undefined);
+  const taken = takeoverGoal(root, root, goal.slug, { ...options, from }, retry);
   if (!taken.success) return taken;
   const handover = options.full
     ? taken.data
@@ -476,7 +504,7 @@ export async function resumeGoal(
       ...(driver.file !== null && { hookFile: driver.file }),
     });
   }
-  const claims = await claimsOf(root, goal, run);
+  const taskState = await claimsOf(root, goal, run);
   const locked = await contractIn(root, goal.slug, join(root, goal.dir), run);
   const limits = [
     ...(taken.data.limits ?? []),
@@ -485,10 +513,12 @@ export async function resumeGoal(
       : []),
   ];
   const gap = await copyGoalsNow(root);
+  const moves = movesOf(goal);
   return engineSuccess({
     driver,
+    ...(moves && { moves }),
     ...(limits.length > 0 && { limits }),
-    ...(claims && { claims }),
+    ...taskState,
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],

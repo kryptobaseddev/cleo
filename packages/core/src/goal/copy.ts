@@ -181,7 +181,7 @@ function readSettled(root: string, slug: string): ExportedGoal[] {
 }
 
 /** The tasks a contract names or proves. */
-function tasksOf(contract: GoalContract): string[] {
+export function tasksOf(contract: GoalContract): string[] {
   const proven = contract.criteria.flatMap((c) => c.proves ?? []).map((ref) => ref.split('#')[0]);
   const named = contract.cleo?.tasks.map((task) => task.id) ?? [];
   return [...new Set([...named, ...proven])].filter((id): id is string => !!id).sort();
