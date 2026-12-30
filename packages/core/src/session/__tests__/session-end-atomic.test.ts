@@ -652,6 +652,22 @@ describe('session end mailbox (T15648)', () => {
       warnings: expect.arrayContaining([expect.stringMatching(/^Left untouched: /)]),
     },
   });
+  /** T16738: the session ends, its own mailbox stays held, and the reply says where to free it. */
+  const endedHolding = (why: string) => ({
+    success: true,
+    data: {
+      ended: true,
+      mailbox: { state: 'open', name: MAILBOX, reason: expect.stringContaining(why) },
+      warnings: expect.arrayContaining([
+        expect.stringMatching(
+          new RegExp(`mailbox ${MAILBOX}: claude session ${HARNESS} .*mbx_identity`),
+        ),
+      ]),
+    },
+  });
+  const HELD = [{ sessionId: SID, name: MAILBOX, cli: 'claude', session: HARNESS }];
+  const storedOpen = async () =>
+    (await getTaskAccessor(root)).getMetaValue('session_end_open_mailboxes');
   const BY_HAND = 'Do not claim or release the mailbox by hand';
   /** Advice that would end a session with its mailbox unproven. */
   const BYPASS = /agentmbx identity release|CLEO_AGENTMBX_DISABLE|yourself/;
@@ -680,7 +696,8 @@ describe('session end mailbox (T15648)', () => {
   it('does not release a live legacy lease when the issuing proof is missing', async () => {
     const box = agentmbx();
     box.proof = null;
-    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('could not prove'));
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedHolding('cannot prove'));
+    expect(await storedOpen()).toEqual(HELD);
     expect(box.released).toEqual([]);
     expect(box.held).toBe(true);
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
@@ -723,17 +740,106 @@ describe('session end mailbox (T15648)', () => {
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, claims: 0 });
   });
 
-  it('T16738: ends when another claim took the place of the one it read', async () => {
+  // AgentMBX answers LEAD_CLAIM_STALE also when a second MCP server of the conversation, which only
+  // shares the mailbox, gets the request. The same claim still holds it then, so it is not over.
+  it('T16738: keeps its mailbox on record when a stale claim answer leaves the same claim', async () => {
     const box = agentmbx();
     box.refuses = 'LEAD_CLAIM_STALE';
-    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('later claim'));
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedHolding('LEAD_CLAIM_STALE'));
+    expect(await storedOpen()).toEqual(HELD);
     expect(box.held).toBe(true);
+  });
+
+  it.each<[now: string, change: (box: ReturnType<typeof agentmbx>) => void]>([
+    ['a later claim', (box) => (box.proof = { ...PROOF, generation: 'c'.repeat(64) })],
+    ['another session', (box) => (box.holder = { cli: 'claude', session_id: 's2' })],
+  ])('T16738: ends without its mailbox when %s took its place before the release', async (_, change) => {
+    const box = agentmbx();
+    box.refuses = 'LEAD_CLAIM_STALE';
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    fault.mbx = async (args) => {
+      if (args[1] === 'release') change(box);
+      return runner(args);
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('claim is over'));
+    expect(await storedOpen()).toBeNull();
+    expect(box.released).toHaveLength(1);
+    expect(box.held).toBe(true);
+  });
+
+  it.each([
+    [
+      'from another conversation',
+      {
+        exitCode: 1,
+        stdout: '',
+        stderr:
+          'agentmbx: run this command inside the selected provider session; its process ancestry could not be verified',
+      },
+      true,
+    ],
+    [
+      'after it was submitted',
+      {
+        exitCode: 1,
+        stdout: JSON.stringify({ ...RECEIPT, status: 'failed', result: undefined }),
+        stderr: `Identity request ${RECEIPT.id} submitted`,
+      },
+      true,
+    ],
+    [
+      'with no result after it was submitted',
+      {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Identity request ${RECEIPT.id} submitted\nagentmbx: read failed`,
+      },
+      false,
+    ],
+    ['by a busy store', { exitCode: 5, stdout: '', stderr: 'agentmbx: STORE_BUSY: locked' }, false],
+  ])('T16738: a release refused %s ends the session at the first try only when it is final', async (_, answer, final) => {
+    const box = agentmbx();
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    fault.mbx = async (args) =>
+      args[1] === 'release' ? { missing: false, ...answer } : runner(args);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(
+      final ? endedHolding('refuses to release it') : refused,
+    );
+    expect(await storedOpen()).toEqual(final ? HELD : null);
+    expect(box.held).toBe(true);
+  });
+
+  it('T16738: keeps the receipt id while a release is in doubt and the mailbox reads as elsewhere', async () => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    box.elsewhere = '/projects/other';
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    expect(readSessionEnd(SID, `session_end:${SID}`, root).savedJson).toContain(RECEIPT.id);
+    box.receipt = { ...RECEIPT, status: 'failed', result: undefined };
+    expect(await sessionEnd(root)).toMatchObject(endedLeaving('another project'));
+    expect(box.released).toHaveLength(1);
+  });
+
+  it.each([
+    [[]],
+    [['/projects/other', 7]],
+  ])('T16738: names no other project for a mailbox listed under %j', async (projects) => {
+    const box = agentmbx();
+    box.elsewhere = '/projects/other';
+    box.row = { projects };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('incomplete'));
+    expect(box.released).toEqual([]);
   });
 
   it.each([
     ['LEAD_EPOCH_STALE', 'none', true],
     ['LEAD_EPOCH_STALE', 'unknown', false],
-    ['IDENTITY_REQUEST_FAILED', 'none', false],
+    ['IDENTITY_REQUEST_FAILED', 'none', true],
+    ['IDENTITY_CONTROL_REFUSED', 'none', true],
+    ['E_BUSY', 'none', false],
+    ['LEAD_CLAIM_STALE', 'committed', false],
   ] as const)('T16738: takes %s with outcome %s from the daemon as final: %s', async (code, outcome, final) => {
     const box = agentmbx();
     fault.rpc = {
@@ -746,7 +852,7 @@ describe('session end mailbox (T15648)', () => {
       call: async () => ({ ok: false, code, outcome, message: `${code}: refused` }),
     };
     expect(await sessionEnd(root, NOTE)).toMatchObject(
-      final ? { success: true, data: { mailbox: { state: 'open', name: MAILBOX } } } : refused,
+      final ? endedHolding('refuses to release it') : refused,
     );
     expect(box.held).toBe(true);
   });
@@ -792,7 +898,6 @@ describe('session end mailbox (T15648)', () => {
     ['an empty object', {}],
     ['not JSON', 'released'],
     ['pending', { ...RECEIPT, status: 'pending' }],
-    ['released:false', { ...RECEIPT, result: { ...RECEIPT.result, released: false } }],
     ['detach-only', { ...RECEIPT, result: { agent: MAILBOX, detached: true } }],
     ['co-use', { ...RECEIPT, result: { ...RECEIPT.result, co_use: true } }],
     [
@@ -817,14 +922,16 @@ describe('session end mailbox (T15648)', () => {
     expect(await status()).toBe('active');
   });
 
-  it.each<[kind: string, answer: unknown]>([
-    ['empty', {}],
-    [
-      'co-use',
-      { ...RECEIPT, result: { agent: MAILBOX, released: false, detached: true, co_use: true } },
-    ],
-  ])('never takes "unbound" as proof after a refused %s receipt', async (_kind, answer) => {
-    const box = agentmbx({ answer, frees: false });
+  it('T16738: ends holding its mailbox when the receipt itself says it was not released', async () => {
+    const result = { agent: MAILBOX, released: false, detached: true, co_use: true };
+    const box = agentmbx({ answer: { ...RECEIPT, result }, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedHolding('refuses to release it'));
+    expect(await storedOpen()).toEqual(HELD);
+    expect(box.held).toBe(true);
+  });
+
+  it('never takes "unbound" as proof after an empty receipt', async () => {
+    const box = agentmbx({ answer: {}, frees: false });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     box.unbound = true;
     expect(await sessionEnd(root)).toMatchObject(refused);
@@ -840,12 +947,8 @@ describe('session end mailbox (T15648)', () => {
       (box) => Object.assign(box, { holder: { cli: 'claude', session_id: 's2' } }),
     ],
     ['available', (box) => Object.assign(box, { held: false })],
-  ])('ends with a mailbox now %s after a co-use receipt, and never calls it released', async (_now, gone) => {
-    const answer = {
-      ...RECEIPT,
-      result: { agent: MAILBOX, released: false, detached: true, co_use: true },
-    };
-    const box = agentmbx({ answer, frees: false });
+  ])('ends with a mailbox now %s after an unproven release, and never calls it released', async (_now, gone) => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     box.unbound = true;
     gone(box);
