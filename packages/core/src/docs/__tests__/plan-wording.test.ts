@@ -5,18 +5,31 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { askedWork, planFit } from '../plan-wording.js';
+import { askedWork, isAbout, planScores, planWords } from '../plan-wording.js';
 
 describe('plan wording (T16683)', () => {
   it.each([
-    ['recover goals after a crash', 'Goal recovery', 'when it crashed', 2],
-    ['how do we change release policies', 'Release policy', 'Changing it', 2],
-    ['releasing faster builds', 'Faster releases', 'Every build counts', 2],
-    // One word of the title is not enough, and neither is a word the plan does not have.
-    ['plan the mailbox cleanup', 'Plan and mailbox rights', 'cleanup', 0],
-    ['recover mail after a crash', 'Goal recovery', 'mail and crash', 0],
-    ['recover goals after a flood', 'Goal recovery', 'when it crashed', 0],
-  ])('%s: %s', (question, title, text, fit) => {
-    expect(planFit(askedWork(question), title, text)).toBe(fit);
+    ['recover goals after a crash', 'Goal recovery', 'when it crashed', 2, 1],
+    ['how do we change release policies', 'Release policy', 'Changing it', 2, 1],
+    ['releasing faster builds', 'Faster releases', 'Every build counts', 2, 1],
+    // A word the plan does not have takes nothing away.
+    ['recover goals after a crash', 'Goal recovery', 'a killed writer', 2, 0],
+    // One word of the title does not make it a plan of that work.
+    ['plan the mailbox cleanup', 'Plan and mailbox rights', 'cleanup', 1, 1],
+    ['recover mail after a crash', 'Goal recovery', 'mail and crash', 1, 2],
+  ])('%s: %s (%s)', (question, title, text, inTitle, inText) => {
+    const held = planWords(askedWork(question), title, text);
+    expect([held.title.length, held.text.length]).toEqual([inTitle, inText]);
+    expect(isAbout(held)).toBe(inTitle > 1);
+  });
+
+  it('counts a rare word more than a common one, and the title more than the text', () => {
+    const [rare, common, titled] = planScores([
+      { title: [], text: ['crash'] },
+      { title: [], text: ['goal'] },
+      { title: ['goal'], text: [] },
+    ]);
+    expect(rare).toBeGreaterThan(common ?? 0);
+    expect(titled).toBeGreaterThan(rare ?? 0);
   });
 });
