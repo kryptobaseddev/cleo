@@ -28,6 +28,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { LEDGER_TXN_VERSION, type LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
+import { isDeviceOnlyTable } from '../table-classification.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { hasTable } from './schema.js';
 
@@ -115,6 +116,9 @@ type InboxRow = {
  * pruned after a verified checkpoint is never staged again. Counter deltas
  * rely on it.
  *
+ * Ops of a table that never leaves its device are left out: an older release
+ * still sends them, and nothing of them is kept here (T16694).
+ *
  * @param db - The store (the journal schema applied); opens its own
  *   transaction unless the caller holds one.
  * @param stream - The stream id.
@@ -145,7 +149,7 @@ export function stageTxns(
         segment.replicaSeq,
         segment.deviceId,
         segment.schemaVersion,
-        JSON.stringify(txn),
+        JSON.stringify({ ...txn, ops: txn.ops.filter((op) => !isDeviceOnlyTable(op.t)) }),
         txn.hlc,
         nowIso,
       );

@@ -28,10 +28,10 @@ import { setSyncFlag } from '../flags.js';
 import { completeGenesis, cutGenesis } from '../genesis.js';
 import { MAX_DRIFT_MS, parseHlc } from '../hlc.js';
 import { CLOCK_AHEAD_KEY, pushStream, type SegmentUploader } from '../push.js';
-import { ensureProjectReplica, storeHwm } from '../replica.js';
+import { ensureProjectReplica, storeHwm, unsentDeviceOnlyRows } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { sealPending } from '../sealer.js';
-import type { PersistedSegment } from '../segments.js';
+import { type PersistedSegment, unpushedSegments } from '../segments.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
 const STREAM = 'project:0192ffff-7f00-7000-8000-00000000000f';
@@ -171,6 +171,40 @@ describe('pushStream (S4-2)', () => {
     const again = await pushStream(db, opts(replica, server));
     expect(again).toMatchObject({ sealed: 0, built: 0, pushed: 0 });
     expect(server.sent).toHaveLength(1);
+  });
+
+  it('stops before a segment an older release packed with rows that stay here now (T16694)', async () => {
+    const { db, replica } = await pushing();
+    const server = fakeServer();
+    // As v2026.12.30 left it: packed, not sent. T2 stands for a save.
+    write(db, addTask('T1'));
+    write(db, addTask('T2'));
+    const down = { ...opts(replica, server), upload: () => Promise.reject(new Error('down')) };
+    await expect(pushStream(db, down)).rejects.toThrow('down');
+    db.exec("UPDATE _sync_op SET tbl = 'tasks_saved_records' WHERE uid = 'uid-T2'");
+    const before = db.prepare('SELECT replica_seq, state, segment_hash FROM _sync_segment').all();
+    write(db, addTask('T3'));
+    for (let run = 0; run < 2; run++) {
+      const r = await pushStream(db, opts(replica, server));
+      expect(r).toMatchObject({ refusedKind: 'private-rows', pushed: 0 });
+      expect(r.refused).toContain('packed 1 row(s) of saves or goals into change package 0');
+      expect(r.refused).toContain('changes of other computers still arrive');
+      expect(r.refused).not.toContain('--rebind');
+      expect(unsentDeviceOnlyRows(db, 'project')).toBe(1);
+    }
+    expect(server.sent).toEqual([]);
+    expect(
+      db.prepare('SELECT replica_seq, state, segment_hash FROM _sync_segment LIMIT 1').all(),
+    ).toEqual(before);
+    expect(n(db, 'SELECT count(*) AS n FROM _sync_op')).toBe(3);
+
+    // The server has it, only the answer was lost: it is confirmed, and the rest goes out.
+    const [first] = unpushedSegments(db, STREAM, replica);
+    if (!first) throw new Error('fixture');
+    server.storeThenLose(first);
+    const known = opts(replica, server, { serverLastReplicaSeq: 0 });
+    expect(await pushStream(db, known)).toMatchObject({ refused: null, pushed: 2, duplicates: 1 });
+    expect(unsentDeviceOnlyRows(db, 'project')).toBe(0);
   });
 
   it('an upload that fails is resent next run with the same bytes; a stored-but-lost one counts as a duplicate', async () => {

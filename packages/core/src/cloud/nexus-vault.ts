@@ -115,7 +115,8 @@ import {
 } from '../store/portable-bundle-import.js';
 import {
   integrityCheck,
-  PROJECT_SECTION_RULES,
+  isDeviceOnlyPath,
+  PROJECT_SHARED_RULES,
   type SectionScan,
   scanSection,
   sha256File,
@@ -189,6 +190,7 @@ import {
   VAULT_FILES_KEY,
   VAULT_FORK_KEY,
   VAULT_FORMAT_KEY,
+  VAULT_FORMAT_WITHOUT_LOCAL_ROWS,
   VAULT_GLOBAL_CONFIG_LOCAL_KEYS,
   VAULT_MANIFEST_FORMAT_VERSION,
   type VaultManifest,
@@ -327,6 +329,10 @@ function machineLocalFile(relPath: string): 'keep' | 'skip' | null {
 
 /** A plain file outside the vault's hashed inventory ({@link machineLocalFile}). */
 const inventoryExcluded = (relPath: string): boolean => machineLocalFile(relPath) !== null;
+
+/** Whether a path of this store's section never leaves the device (T16694). */
+const staysHere = (t: VaultTarget, relPath: string): boolean =>
+  t.scope === 'project' && isDeviceOnlyPath(relPath);
 
 /** Options shared by the vault commands. */
 export interface NexusVaultCommandOptions extends NexusVaultOptions {
@@ -770,7 +776,7 @@ function formatWarning(t: VaultTarget, cp: Checkpoint | null | undefined): Cloud
   if (!cp) return null;
   const format = vaultManifestFormat(cp.manifest, hashKeyOf(t.dataKey));
   // Format 2 is compared in its own terms (local rows counted, T13808).
-  if (format === VAULT_MANIFEST_FORMAT_VERSION || format === 2) return null;
+  if (format !== 'unknown' && format >= 2) return null;
   return {
     code: 'W_NEXUS_VAULT_FORMAT',
     message:
@@ -937,7 +943,9 @@ function fileChangesSinceSync(
   const recorded = synced?.files;
   if (git.mode === 'unknown' || recorded === undefined) return null;
   const marked = new Set(syncedMarks(t, synced));
-  const skip = (p: string) => git.mode === 'known' && (git.tracked.has(p) || marked.has(p));
+  // An older CLEO recorded the goal folders too (T16694).
+  const skip = (p: string) =>
+    staysHere(t, p) || (git.mode === 'known' && (git.tracked.has(p) || marked.has(p)));
   const out = new Set<string>();
   for (const [p, digest] of local) {
     if (!skip(p) && recorded[p] !== digest.slice(0, SYNC_FILE_DIGEST_LENGTH)) out.add(p);
@@ -949,7 +957,8 @@ function fileChangesSinceSync(
 /**
  * Compare this store with a snapshot it synced, table by table (T13038): the
  * file inventory is judged path by path when `changes` is known, else by its
- * hash (without it when git cannot say, {@link comparable}).
+ * hash (without it when git cannot say, {@link comparable}). A database only
+ * the snapshot has, in a goal folder, came from an older CLEO (T16694).
  */
 function compareWithSynced(
   local: Pick<VaultManifest, 'tables'>,
@@ -957,7 +966,12 @@ function compareWithSynced(
   git: GitTracking,
   changes: readonly string[] | null,
 ): ReturnType<typeof compareVaultManifests> {
-  const rows = compareVaultManifests(local, comparable(snapshot, git));
+  const rows = compareVaultManifests(local, comparable(snapshot, git)).filter(
+    (r) =>
+      r.localRows !== null ||
+      r.table === vaultDatabaseKey('goals.db') ||
+      !r.table.startsWith(`${vaultDatabaseKey('goals/')}_`),
+  );
   if (changes === null) return rows;
   return rows.map((r) => (r.table === VAULT_FILES_KEY ? { ...r, match: changes.length === 0 } : r));
 }
@@ -1338,7 +1352,7 @@ function sectionScan(t: VaultTarget): {
 } {
   const sectionRoot = t.scope === 'global' ? t.storeRoot : path.join(t.storeRoot, '.cleo');
   const rules =
-    t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SECTION_RULES;
+    t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SHARED_RULES;
   return {
     sectionRoot,
     scan: scanSection(sectionRoot, rules),
@@ -1371,12 +1385,15 @@ async function appendCheckpoint(a: {
   readonly manifest: Manifest;
   readonly bundlePath: string;
   readonly replicaId: string;
+  /** The paths of the bundle's plain files. */
+  readonly files: ReadonlySet<string>;
   /** Sees each replayed window before the delta and the checkpoint (a genesis refuses a schema rise). */
   readonly onReplay?: (replay: { readonly maxSchemaVersion: number }) => void;
   /** Mints each attempt's checkpoint id before its upload (a genesis records them, T13302). */
   readonly mintCheckpointId?: () => string;
 }): Promise<{ cp: Checkpoint; deltaSegmentSeq: number | null; cursor: PullCursor }> {
   const { conn, t, journal, parent, manifest, bundlePath, replicaId } = a;
+  const meansToDrop = await goalPartsLeftOut({ ...a, tables: manifest.tables });
   let deltaSegmentSeq: number | null = null;
   let cp: Checkpoint | null = null;
   let pushedWith: PullCursor | null = null;
@@ -1462,6 +1479,7 @@ async function appendCheckpoint(a: {
         manifest,
         cursor,
         parentCheckpointId: parent?.checkpointId ?? null,
+        meansToDrop,
         ...(a.mintCheckpointId ? { checkpointId: a.mintCheckpointId() } : {}),
       });
       pushedWith = cursor;
@@ -1530,8 +1548,8 @@ function authoritativeOmitted(err: unknown): boolean {
  * travelled, so the journal declares no delete for them; the checkpoint names
  * them `pruned`, so the server's row rule takes them off the parent's count.
  * Per table, the shortfall against the tallies, capped by the local rows the
- * parent itself held ({@link parentLocalRows}); a parent in the current format
- * prunes nothing.
+ * parent itself held ({@link parentLocalRows}); a parent whose format already
+ * left them out prunes nothing.
  *
  * @param parentFormat - The parent's {@link vaultManifestFormat}.
  * @param tallies - The window's tallies.
@@ -1546,7 +1564,7 @@ export function formatTransitionPruned(
   localRows: Readonly<Record<string, number>>,
 ): { tallies: JournalTallies; pruned: Record<string, number> } {
   const pruned: Record<string, number> = {};
-  if (parentFormat === 'unknown' || parentFormat >= VAULT_MANIFEST_FORMAT_VERSION) {
+  if (parentFormat === 'unknown' || parentFormat >= VAULT_FORMAT_WITHOUT_LOCAL_ROWS) {
     return { tallies, pruned };
   }
   const rows = { ...tallies.rows };
@@ -1571,6 +1589,21 @@ async function parentLocalRows(
   signers: TrustedSigners,
   t: VaultTarget,
 ): Promise<Record<string, number>> {
+  return withParentBundle(
+    journal,
+    parent,
+    signers,
+    async (extractDir, manifest) => (await snapshotManifest(extractDir, manifest, t)).localRows,
+  );
+}
+
+/** Download, verify and extract a parent's bundle for `read`; nothing of it stays on disk. */
+async function withParentBundle<T>(
+  journal: Journal,
+  parent: Checkpoint,
+  signers: TrustedSigners,
+  read: (extractDir: string, manifest: PortableBundleManifest) => T | Promise<T>,
+): Promise<T> {
   const work = tempDir('cleo-vault-parent-');
   try {
     const bundlePath = path.join(work, 'parent.cleobundle.tar.gz');
@@ -1578,9 +1611,61 @@ async function parentLocalRows(
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
-    return (await snapshotManifest(extractDir, manifest, t)).localRows;
+    return await read(extractDir, manifest);
   } finally {
     releaseScratch(work);
+  }
+}
+
+/**
+ * The manifest keys this snapshot has less of than its parent only because
+ * goals no longer leave the device (T16694). Cleo Nexus refuses a snapshot with
+ * less than another store's, unless the push names the part (cleo-nexus T540).
+ * It sees counts only, so the parent's own file list decides here: one other
+ * file or database missing, or a parent that cannot be read, names nothing, and
+ * the server's refusal stands.
+ *
+ * @param a - The parent, and what the snapshot to push holds: its manifest
+ *   entries and the paths of its plain files.
+ * @returns The keys to name; empty when there is nothing to explain.
+ */
+async function goalPartsLeftOut(a: {
+  readonly conn: NexusVaultConnection;
+  readonly t: VaultTarget;
+  readonly journal: Journal;
+  readonly signers: TrustedSigners;
+  readonly parent: Checkpoint | null;
+  readonly tables: Manifest['tables'];
+  readonly files: ReadonlySet<string>;
+}): Promise<string[]> {
+  const { conn, t, parent, tables, files } = a;
+  if (parent === null || t.scope !== 'project') return [];
+  // The server lets a store drop what it sent itself: no download for that.
+  if (parent.replicaId === t.replicaId && parent.deviceId === conn.deviceId) return [];
+  const format = vaultManifestFormat(parent.manifest, hashKeyOf(t.dataKey));
+  if (format === 'unknown' || format >= VAULT_MANIFEST_FORMAT_VERSION) return [];
+  const less = Object.entries(parent.manifest.tables)
+    .filter(([k, e]) => isSnapshotAuthoritativeKey(k) && (tables[k]?.rows ?? 0) < e.rows)
+    .map(([k]) => k);
+  if (less.length === 0) return [];
+  try {
+    return await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) => {
+      const section = manifest.projects[0];
+      if (!section) return [];
+      const counted = section.files.filter(
+        (f) => !f.secret && f.gitTracked !== true && !inventoryExcluded(f.relPath),
+      );
+      const goals = counted.filter((f) => isDeviceOnlyPath(f.relPath));
+      const lost = counted.some((f) => !isDeviceOnlyPath(f.relPath) && !files.has(f.relPath));
+      const goalKeys = new Set<string>(goals.length > 0 ? [VAULT_FILES_KEY] : []);
+      const otherKeys = new Set<string>();
+      for (const d of section.databases) {
+        (isDeviceOnlyPath(d.relPath) ? goalKeys : otherKeys).add(vaultDatabaseKey(d.relPath));
+      }
+      return lost || less.some((k) => !goalKeys.has(k) || otherKeys.has(k)) ? [] : less;
+    });
+  } catch {
+    return [];
   }
 }
 
@@ -1884,7 +1969,8 @@ async function pushJournalCheckpoint(
       // the manifest only to a server that takes the list; the list only shrinks along the lineage.
       const authoritative = await snapshotAuthoritativeTables(conn, t, keys, parent);
       const parentFormat = vaultManifestFormat(parent.manifest, hashKeyOf(t.dataKey));
-      const transition = parentFormat !== 'unknown' && parentFormat < VAULT_MANIFEST_FORMAT_VERSION;
+      const transition =
+        parentFormat !== 'unknown' && parentFormat < VAULT_FORMAT_WITHOUT_LOCAL_ROWS;
       const formatPruned = formatTransitionPruned(
         parentFormat,
         taken.read.tallies,
@@ -1914,6 +2000,15 @@ async function pushJournalCheckpoint(
       const vaultOnlyChanged = keys.some(
         (k) => isSnapshotAuthoritativeKey(k) && local[k] !== (parent.manifest.tables[k]?.rows ?? 0),
       );
+      const meansToDrop = await goalPartsLeftOut({
+        conn,
+        t,
+        journal,
+        signers: key.signers,
+        parent,
+        tables,
+        files: new Set(files.keys()),
+      });
       const acquired = await acquireLease(
         conn,
         t,
@@ -1942,7 +2037,7 @@ async function pushJournalCheckpoint(
               pending: tallies.pending,
               voided: normalRefDeltas(tallies.voided),
               revived: [],
-              pruned: formatPruned.pruned,
+              pruned: { ...tallies.pruned, ...formatPruned.pruned },
               replayPin: pin,
               ...(authoritative.list !== null ? { snapshotAuthoritative: authoritative.list } : {}),
             },
@@ -1952,6 +2047,7 @@ async function pushJournalCheckpoint(
               replicas: { ...cursor.replicas },
             },
             parentCheckpointId: parent.checkpointId,
+            meansToDrop,
           });
         } catch (err) {
           if (err instanceof NexusError && err.code === 'E_LINEAGE') {
@@ -2183,6 +2279,7 @@ async function pushNexusVaultImpl(
         manifest,
         bundlePath,
         replicaId,
+        files: new Set(files.keys()),
       });
       saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files) });
       if (opts.hold !== true) await releaseLeaseQuietly(conn, t);
@@ -2524,7 +2621,7 @@ async function enableSyncPushImpl(
     const changed =
       local === null
         ? ['(no store)']
-        : compareVaultManifests(local.manifest, comparable(parent.manifest, git))
+        : compareWithSynced(local.manifest, parent.manifest, git, null)
             .filter(
               (r) => r.table !== VAULT_FILES_KEY && !isVaultAnnotationKey(r.table) && !r.match,
             )
@@ -2688,6 +2785,7 @@ async function enableSyncPushImpl(
       manifest,
       bundlePath: saved.bundle,
       replicaId,
+      files: new Set(Object.keys(record.files)),
       // Recorded before each upload, so a run that dies after the server
       // stored it adopts this checkpoint instead of cutting again (T13302).
       mintCheckpointId: () => {
@@ -4100,6 +4198,7 @@ async function pullVaultOnlyEntries(a: {
     // Never-synced local copies stay (T13020); machine-local and git-tracked paths are never placed (T13005, T13019).
     const placeable = (rel: string, gitTracked: boolean): boolean =>
       machineLocalFile(rel) === null &&
+      !staysHere(t, rel) &&
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
       (last !== undefined || !fs.existsSync(path.join(sectionRoot, rel)));
@@ -4257,7 +4356,7 @@ async function restoreNexusVaultImpl(
   const targetCp = trusted.find((c) => c.checkpointId === target);
   const format = targetCp ? vaultManifestFormat(targetCp.manifest, hashKeyOf(t.dataKey)) : null;
   // Format 2 is format 3 with local rows counted: a restore checks it that way (T13808).
-  if (format !== null && format !== VAULT_MANIFEST_FORMAT_VERSION && format !== 2) {
+  if (format === 'unknown' || (format !== null && format < 2)) {
     throw vaultError(
       'E_NEXUS_VAULT_VERIFY_FAILED',
       format === 'unknown'
@@ -4354,7 +4453,7 @@ async function restoreNexusVaultImpl(
     // Never-synced local files kept in place of the snapshot's copies (T13020).
     const keptUnsynced: string[] = [];
     const placement = (rel: string): 'keep' | 'skip' | null => {
-      const own = machineLocalFile(rel);
+      const own = staysHere(t, rel) ? 'skip' : machineLocalFile(rel);
       if (own !== null) return own;
       if (git.mode !== 'none' && (snapshotTracked.has(rel) || git.tracked.has(rel))) return 'skip';
       return git.mode === 'unknown' || keepUnsynced ? 'keep' : null;

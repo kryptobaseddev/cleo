@@ -76,6 +76,7 @@ import {
   placeOf,
   UID_COLUMN,
 } from '../../row-identity-registry.js';
+import { isDeviceOnlyTable } from '../../table-classification.js';
 import { type CaptureTableDef, captureTableDef } from '../capture.js';
 import {
   announcePlacedRekeys,
@@ -1632,13 +1633,17 @@ function adoptNaturalRows(
  * longer has are dropped the same way, from I, U and D images alike: a store
  * that dropped a column never gains it back, so refusing an older peer's op
  * would hold the stream forever. Any other unknown column is still refused.
+ *
+ * An op on a table that never leaves its device ({@link isDeviceOnlyTable}) is
+ * left out whole (T16694). New ones are not staged; an older release staged them.
  */
 function withoutLocalColumns(
   st: StagedTxn,
   defs: (table: string) => CaptureTableDef | null,
 ): StagedTxn {
   const ops = withoutLocalValues(st.txn.ops, defs);
-  return ops.some((op, i) => op !== st.txn.ops[i]) ? { ...st, txn: { ...st.txn, ops } } : st;
+  const same = ops.length === st.txn.ops.length && ops.every((op, i) => op === st.txn.ops[i]);
+  return same ? st : { ...st, txn: { ...st.txn, ops } };
 }
 
 /** The ops of {@link withoutLocalColumns}; one that names no such column is returned as is. */
@@ -1646,22 +1651,24 @@ function withoutLocalValues(
   all: readonly LedgerOp[],
   defs: (table: string) => CaptureTableDef | null,
 ): LedgerOp[] {
-  return all.map((op): LedgerOp => {
-    const def = defs(op.t);
-    const local = new Set([
-      ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
-      ...(def?.retired ?? []),
-    ]);
-    const has = (v: Readonly<Record<string, unknown>> | undefined): boolean =>
-      v !== undefined && Object.keys(v).some((k) => local.has(k));
-    if (!has(op.a) && !has(op.b) && !has(op.fh)) return op;
-    return {
-      ...op,
-      ...(op.a ? { a: omitKeys(op.a, local) } : {}),
-      ...(op.b ? { b: omitKeys(op.b, local) } : {}),
-      ...(op.fh ? { fh: omitKeys(op.fh, local) } : {}),
-    };
-  });
+  return all
+    .filter((op) => !isDeviceOnlyTable(op.t))
+    .map((op): LedgerOp => {
+      const def = defs(op.t);
+      const local = new Set([
+        ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
+        ...(def?.retired ?? []),
+      ]);
+      const has = (v: Readonly<Record<string, unknown>> | undefined): boolean =>
+        v !== undefined && Object.keys(v).some((k) => local.has(k));
+      if (!has(op.a) && !has(op.b) && !has(op.fh)) return op;
+      return {
+        ...op,
+        ...(op.a ? { a: omitKeys(op.a, local) } : {}),
+        ...(op.b ? { b: omitKeys(op.b, local) } : {}),
+        ...(op.fh ? { fh: omitKeys(op.fh, local) } : {}),
+      };
+    });
 }
 
 /** `record` without `keys`. */

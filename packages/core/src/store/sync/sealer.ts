@@ -62,6 +62,7 @@ import {
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
+import { DEVICE_ONLY_TABLES } from '../table-classification.js';
 import { loadFrameIntents, subtractApplyIntents } from './apply-intent.js';
 import {
   type CaptureTableDef,
@@ -1500,12 +1501,77 @@ function capturePin(
   };
 }
 
+/**
+ * Drop what the journal still holds of the {@link DEVICE_ONLY_TABLES} (T16694):
+ * captures and ops an earlier release wrote. They are never sealed, packed or
+ * set aside. A transaction already packed is left as it is: it was sent, or the
+ * push stops before its segment. The other ops of such a transaction move up, their row undo with
+ * them, since both are read by position. A transaction that held nothing else
+ * goes: the server takes no transaction without an op, and a
+ * receiver allows a gap in the numbers. Reads by index when there is nothing.
+ *
+ * @param db - The store, inside the caller's transaction.
+ * @param scope - Its scope.
+ */
+export function dropDeviceOnlyChanges(db: DatabaseSync, scope: TableScope): void {
+  const gone: Array<{ txn: string; idx: number }> = [];
+  for (const table of DEVICE_ONLY_TABLES[scope]) {
+    db.prepare('DELETE FROM _sync_capture WHERE tbl = ?').run(table);
+    const ops = db
+      .prepare(
+        "SELECT o.txn, o.idx FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn WHERE o.tbl = ? AND t.state = 'sealed'",
+      )
+      .all(table);
+    gone.push(...ops.map((r) => ({ txn: String(r.txn), idx: Number(r.idx) })));
+  }
+  if (gone.length === 0) return;
+  // From the last op to the first, so that the positions still to come hold.
+  gone.sort((x, y) => y.idx - x.idx);
+  const byPosition = [
+    {
+      drop: db.prepare('DELETE FROM _sync_op WHERE txn = ? AND idx = ?'),
+      // By way of negative numbers: (txn, idx) is the key and stays unique.
+      lift: db.prepare('UPDATE _sync_op SET idx = -idx WHERE txn = ? AND idx > ?'),
+      settle: db.prepare('UPDATE _sync_op SET idx = -idx - 1 WHERE txn = ? AND idx < 0'),
+    },
+    ...(hasTable(db, '_sync_row_undo')
+      ? [
+          {
+            drop: db.prepare('DELETE FROM _sync_row_undo WHERE txn = ? AND idx = ?'),
+            lift: db.prepare('UPDATE _sync_row_undo SET idx = -idx WHERE txn = ? AND idx > ?'),
+            settle: db.prepare(
+              'UPDATE _sync_row_undo SET idx = -idx - 1 WHERE txn = ? AND idx < 0',
+            ),
+          },
+        ]
+      : []),
+  ];
+  for (const { txn, idx } of gone) {
+    for (const { drop, lift, settle } of byPosition) {
+      drop.run(txn, idx);
+      lift.run(txn, idx);
+      settle.run(txn);
+    }
+  }
+  const recount = db.prepare(
+    'UPDATE _sync_txn SET op_count = (SELECT count(*) FROM _sync_op o WHERE o.txn = _sync_txn.txn) WHERE txn = ?',
+  );
+  const dropEmpty = db.prepare(
+    "DELETE FROM _sync_txn WHERE txn = ? AND op_count = 0 AND kind <> 'retire'",
+  );
+  for (const txn of new Set(gone.map((r) => r.txn))) {
+    recount.run(txn);
+    dropEmpty.run(txn);
+  }
+}
+
 function sealInTransaction(
   db: DatabaseSync,
   opts: SealOptions & { readonly replica: string },
   budget: number,
   now: () => number,
 ): SealReport {
+  dropDeviceOnlyChanges(db, opts.scope);
   const ctx = new TableContext(db, opts.scope);
   const maxMs = opts.maxMs ?? 200;
   const replica = opts.replica;

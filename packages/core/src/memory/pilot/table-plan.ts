@@ -192,6 +192,7 @@ const MORE_DATES: Readonly<Record<string, Readonly<Record<string, MemoryDateForm
   brain_session_narrative: NARRATIVE,
   // The caller of appendEntry supplies it, unchecked (llm/pi/pi-session-storage.ts).
   pi_session_entries: { ts: 'not-utc' },
+  tasks_saved_records: utc('created_at'),
   tasks_sessions: utc('last_activity'),
   nexus_user_profile: utc('first_observed_at', 'last_reinforced_at'),
   nexus_sigils: utc('created_at', 'updated_at'),

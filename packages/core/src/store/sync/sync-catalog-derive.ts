@@ -56,8 +56,6 @@ const KEY_CLASHES: Readonly<
     tasks_audit_log: { 'project_hash,domain,operation,idempotency_key': 'refuse' },
     tasks_playbook_approvals: { token: 'refuse' },
     tasks_task_operation_results: { grant_jti: 'refuse' },
-    tasks_goal_wait: { 'goal_slug,run_id': 'refuse' },
-    tasks_goal_wait_outcome: { 'wait_id,generation': 'refuse' },
     brain_observations: { idempotency_key: 'refuse' },
     // Two computers read the same session file: the second row is held, as the applier does today.
     brain_transcript_events: { 'session_id,seq': 'refuse' },

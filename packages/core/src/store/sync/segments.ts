@@ -36,9 +36,10 @@ import { LedgerActor, LedgerOp, type LedgerTxn, LedgerTxnRetire } from '@cleocod
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import type { SegmentMetaFields } from '../../cloud/signing.js';
 import { ROW_IDENTITY_META_TABLE, ROW_IDENTITY_SYNCED_KEY } from '../row-identity.js';
+import { DEVICE_ONLY_TABLES } from '../table-classification.js';
 import { persistStoreSeq, storeHwm } from './replica.js';
 import { hasTable } from './schema.js';
-import { completeLegacyGroupsBeforePack } from './sealer.js';
+import { completeLegacyGroupsBeforePack, dropDeviceOnlyChanges } from './sealer.js';
 import { canonicalJson } from './sealer-values.js';
 
 /** Encrypts a segment for one stream (the journal client's `sealSegment`). */
@@ -226,6 +227,7 @@ export function buildSegment(db: DatabaseSync, o: BuildSegmentOptions): Persiste
   const budget = o.maxPlaintextBytes ?? SEGMENT_PLAINTEXT_BUDGET;
   db.exec('BEGIN IMMEDIATE');
   try {
+    dropDeviceOnlyChanges(db, o.scope);
     // T13287: complete pre-T13222 partial groups before anything is packed.
     const partial = completeLegacyGroupsBeforePack(db, o.scope, o.nowIso);
     const rows = db
@@ -375,6 +377,33 @@ export function unpushedSegments(
       )
       .all(stream, replica) as SegmentRow[]
   ).map((r) => toSegment(db, r));
+}
+
+/**
+ * How many rows of a segment are of a table that never leaves the device
+ * ({@link DEVICE_ONLY_TABLES}). Only an older release packed any (T16694).
+ *
+ * @param db - The store.
+ * @param scope - Its scope.
+ * @param seg - A segment of its outbox.
+ * @returns The number of rows.
+ */
+export function deviceOnlyRowsIn(
+  db: DatabaseSync,
+  scope: TableScope,
+  seg: PersistedSegment,
+): number {
+  const { n } = db
+    .prepare(
+      `SELECT count(*) AS n FROM (SELECT DISTINCT o.tbl, o.uid FROM _sync_segment_txn m
+         JOIN _sync_op o ON o.txn = m.txn
+        WHERE m.stream = ? AND m.replica_id = ? AND m.replica_seq = ?
+          AND o.tbl IN (SELECT value FROM json_each(?)))`,
+    )
+    .get(seg.stream, seg.replica, seg.replicaSeq, JSON.stringify(DEVICE_ONLY_TABLES[scope])) as {
+    n: number;
+  };
+  return Number(n);
 }
 
 /**

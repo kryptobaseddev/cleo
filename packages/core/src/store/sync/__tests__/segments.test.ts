@@ -27,7 +27,9 @@ import {
 import { ROW_IDENTITY_META_TABLE, ROW_IDENTITY_SYNCED_KEY } from '../../row-identity.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
+import { UNDO_ENABLED_KEY } from '../genesis.js';
 import { storeHwm } from '../replica.js';
+import { putSyncMeta } from '../schema.js';
 import { LEGACY_GROUPS_KEY, sealPending } from '../sealer.js';
 import {
   buildSegment,
@@ -347,6 +349,104 @@ describe('segment outbox: T13287 review fixes', () => {
     write(db, addTask('B', 'b'));
     expect(build(db, sealer)?.replicaSeq).toBe(1);
     expect(storeHwm(db, REPLICA)).toEqual({ [STREAM]: 1 });
+  });
+
+  describe('what an older release recorded of a table that stays here (T16694)', () => {
+    /** Turn one sealed op into a save, as v2026.12.30 sealed it. */
+    const asSave = (db: DatabaseSync, uid: string): void => {
+      for (const table of ['_sync_op', '_sync_row_undo']) {
+        db.prepare(`UPDATE ${table} SET tbl = 'tasks_saved_records' WHERE uid = ?`).run(uid);
+      }
+      db.prepare(
+        "UPDATE _sync_op SET body = json_set(body, '$.t', 'tasks_saved_records', '$.a.title', 'PRIVATE') WHERE uid = ?",
+      ).run(uid);
+    };
+    const captured = (db: DatabaseSync, rk: string): void => {
+      db.prepare(
+        "INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms) VALUES ('tasks_saved_records', 'I', ?, ?, ?, 0)",
+      ).run(rk, `uid-${rk}`, JSON.stringify({ text: 'PRIVATE' }));
+    };
+    const left = (db: DatabaseSync): number =>
+      ['_sync_capture', '_sync_op', '_sync_row_undo', '_sync_quarantine'].reduce(
+        (sum, t) => sum + n(db, `SELECT count(*) AS n FROM ${t} WHERE tbl = 'tasks_saved_records'`),
+        0,
+      );
+    /** The packed transactions' op uids; the server's own schema must take the segment. */
+    const pack = (db: DatabaseSync): string[][] | null => {
+      const { sealer, seen } = recordingSealer();
+      const seg = build(db, sealer);
+      if (!seg) return null;
+      const taken = AppendSegmentRequest.safeParse({
+        replicaId: REPLICA,
+        deviceId: '0192dddd-7f00-4000-8000-00000000000d',
+        segmentHash: seg.segmentHash,
+        replicaSeq: seg.replicaSeq,
+        signature: Buffer.from('sig').toString('base64'),
+        ciphertext: seg.sealed.toString('base64'),
+        ...seg.meta,
+        txnDeltas: [...(seg.meta.txnDeltas ?? [])],
+      });
+      expect(taken.success).toBe(true);
+      const wire = seen.flatMap(
+        (x) => JSON.parse(inflateRawSync(x.plain).toString('utf8')) as unknown[],
+      );
+      expect(JSON.stringify(wire)).not.toContain('PRIVATE');
+      return wire.map((t) => LedgerTxn.parse(t).ops.map((op) => op.u));
+    };
+
+    it('a save alone is not sent, and what follows it is', async () => {
+      const db = await store();
+      write(db, addTask('A', 'a'));
+      asSave(db, 'a');
+      expect(pack(db)).toBeNull();
+      expect(left(db)).toBe(0);
+      write(db, addTask('B', 'b'));
+      asSave(db, 'b');
+      write(db, addTask('C', 'c'));
+      expect(pack(db)).toEqual([['c']]);
+    });
+
+    it('a transaction already packed is left as it is', async () => {
+      const db = await store();
+      write(db, addTask('A', 'a'));
+      expect(pack(db)).toEqual([['a']]);
+      asSave(db, 'a');
+      write(db, addTask('B', 'b'));
+      expect(pack(db)).toEqual([['b']]);
+      expect(
+        db.prepare("SELECT uid FROM _sync_op WHERE tbl = 'tasks_saved_records'").all(),
+      ).toEqual([{ uid: 'a' }]);
+      expect(
+        db.prepare('SELECT state, op_count AS n FROM _sync_txn ORDER BY local_seq').all(),
+      ).toEqual([
+        { state: 'segmented', n: 1 },
+        { state: 'segmented', n: 1 },
+      ]);
+    });
+
+    it('a captured one is neither sealed nor set aside', async () => {
+      const db = await store();
+      captured(db, 's1');
+      write(db, addTask('B', 'b'));
+      expect(left(db)).toBe(0);
+      expect(pack(db)).toEqual([['b']]);
+    });
+
+    it('the other ops of its transaction go out, each with its own row undo', async () => {
+      const db = await store();
+      // As on a store whose push is on.
+      putSyncMeta(db, UNDO_ENABLED_KEY, '1', NOW);
+      write(db, ['a', 'b', 'c', 'd', 'e'].map((u) => addTask(u.toUpperCase(), u)).join('; '));
+      const undo = () => db.prepare('SELECT idx, uid FROM _sync_row_undo ORDER BY idx').all();
+      expect(undo()).toHaveLength(5);
+      for (const uid of ['a', 'c']) asSave(db, uid);
+      expect(pack(db)).toEqual([['b', 'd', 'e']]);
+      const want = ['b', 'd', 'e'].map((uid, idx) => ({ idx, uid }));
+      expect(db.prepare('SELECT idx, uid FROM _sync_op ORDER BY idx').all()).toEqual(want);
+      expect(undo()).toEqual(want);
+      expect(db.prepare('SELECT op_count AS n FROM _sync_txn').all()).toEqual([{ n: 3 }]);
+      expect(left(db)).toBe(0);
+    });
   });
 
   it("packs only this replica's own sealed transactions", async () => {

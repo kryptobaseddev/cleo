@@ -68,6 +68,7 @@ import { CleoBlobStore } from '../../store/llmtxt-blob-adapter.js';
 import { acquireLock } from '../../store/lock.js';
 import { runBracketedMigrations } from '../../store/migration-runner.js';
 import { computeManifestHash, exportPortableBundle } from '../../store/portable-bundle.js';
+import { PROJECT_SHARED_RULES } from '../../store/portable-bundle-scan.js';
 import { resolveCorePackageMigrationsFolder } from '../../store/resolve-migrations-folder.js';
 import { holdRestoreMarker, RESTORE_MARKER_MAX_AGE_MS } from '../../store/restore-marker.js';
 import {
@@ -104,6 +105,7 @@ import {
 } from '../../store/sync/replica.js';
 import { readDeviceRegistry } from '../../store/sync/replica-registry.js';
 import { ensureSyncSchema, putSyncMeta } from '../../store/sync/schema.js';
+import { classifyTable, DEVICE_ONLY_TABLES } from '../../store/table-classification.js';
 import { collapseTwinTables, setFreezeBuildForTests } from '../../store/twin-collapse.js';
 import {
   buildVaultManifest,
@@ -242,6 +244,17 @@ vi.mock('../../store/portable-bundle-import.js', async (importOriginal) => {
       importHooks.beforeImport?.();
       return mod.importPortableBundle(input);
     },
+  };
+});
+
+/** The manifest format a push records, when a test pushes as an older CLEO did (T16694). */
+const recordedFormat = vi.hoisted(() => ({ value: undefined as number | undefined }));
+vi.mock('../../store/vault-manifest.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../store/vault-manifest.js')>();
+  return {
+    ...mod,
+    vaultFormatEntry: (key: Uint8Array, format = recordedFormat.value) =>
+      mod.vaultFormatEntry(key, format),
   };
 });
 
@@ -457,6 +470,10 @@ class FakeNexus {
   beforeSegment: { deviceId: string; run: () => Promise<void> } | null = null;
   /** Codes the next checkpoint creates are refused with, in order. */
   refuseCheckpoint: string[] = [];
+  /** As Cleo Nexus with its T540: less than another store's snapshot had is refused unless the push names it. */
+  refuseDrops = false;
+  /** `meansToDrop` of every checkpoint create that sent one. */
+  meantDrops: string[][] = [];
   /** As Cleo Nexus with T13876: a v3 stream's head and checkpoint reads need the stream-reader header. */
   streamReaderRequired = false;
   /** Runs once before the next checkpoint create by `deviceId` (simulates a concurrent author). */
@@ -1390,6 +1407,20 @@ class FakeNexus {
           verdict,
         });
       }
+      const meant = (body['meansToDrop'] as string[] | undefined) ?? [];
+      if (body['meansToDrop'] !== undefined) this.meantDrops.push([...meant].sort());
+      const ownParent =
+        parent?.replicaId === body['replicaId'] && parent?.deviceId === dev.deviceId;
+      if (this.refuseDrops && parent && !ownParent) {
+        const listed = manifest.snapshotAuthoritative ?? [];
+        const shrunk = Object.entries(parent.manifest.tables)
+          .filter(([k]) => isSnapshotAuthoritativeKey(k) || listed.includes(k))
+          .filter(([k, e]) => (manifest.tables[k]?.rows ?? 0) < e.rows && !meant.includes(k))
+          .map(([key]) => key);
+        if (shrunk.length > 0) {
+          throw new ApiFail(409, 'E_REGRESSION', { refusal: 'snapshot-drops', shrunk });
+        }
+      }
       const cp: Checkpoint = {
         checkpointId: body['checkpointId'] as string,
         streamId,
@@ -1839,6 +1870,31 @@ async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
     ),
   );
   return { result, relinked };
+}
+
+/** Run `fn` with what v2026.12.30 put in a snapshot: saves, goals (`rows`), the goal folders, format 3. */
+async function asRelease30<T>(fn: () => Promise<T>, rows = true): Promise<T> {
+  const names = DEVICE_ONLY_TABLES.project as string[];
+  const kept = rows ? names.splice(0) : [];
+  const dirs = PROJECT_SHARED_RULES.excludedDirs as Record<string, string>;
+  const folders = { ...dirs };
+  delete dirs['goals'];
+  delete dirs['goals-archive'];
+  const entries = (rows ? ['tasks_saved_records', 'tasks_goal'] : []).map((table) => {
+    const c = classifyTable('project', table);
+    if (c.kind !== 'entry') throw new Error(`fixture: ${table} has no entry`);
+    return c.entry;
+  });
+  for (const e of entries) Object.assign(e, { class: 'portable-personal' });
+  recordedFormat.value = 3;
+  try {
+    return await fn();
+  } finally {
+    names.push(...kept);
+    Object.assign(dirs, folders);
+    for (const e of entries) Object.assign(e, { class: 'local-only' });
+    recordedFormat.value = undefined;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3813,6 +3869,165 @@ describe('cloud vault round 3 (#1773)', () => {
     expect(sql(b, "SELECT value FROM _sync_meta WHERE key = 'sync.capture'")).toEqual([
       { value: '1' },
     ]);
+  });
+
+  it('no snapshot takes what agents saved or a goal, and a pull keeps what this machine has (T16694)', async () => {
+    const { a, b } = await twoMachines();
+    const saved = (m: Machine) => sql(m, 'SELECT id, text FROM tasks_saved_records');
+    const goals = (m: Machine) => sql(m, 'SELECT idempotency_key AS id, intent FROM tasks_goal');
+    exec(
+      a,
+      `CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
+       INSERT INTO tasks_saved_records VALUES ('s-a', 'private of a');
+       CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);
+       INSERT INTO tasks_goal VALUES ('g-a', 'goal of a');`,
+    );
+    await on(a, () => pushNexusVault(vopts(a)));
+    const listed = Object.keys(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {});
+    expect(listed.filter((t) => /saved_records|goal/.test(t))).toEqual([]);
+    await restoreOntoB(b);
+    expect([saved(b), goals(b)]).toEqual([[], []]);
+    exec(
+      b,
+      `INSERT INTO tasks_saved_records VALUES ('s-b', 'private of b');
+       INSERT INTO tasks_goal VALUES ('g-b', 'goal of b');`,
+    );
+    insertTask(a, 'A1');
+    await on(a, () => pushNexusVault(vopts(a)));
+    const pulled = await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+    expect(pulled.status).toBe('restored');
+    expect(sql(b, "SELECT id FROM tasks_tasks WHERE id = 'A1'")).toEqual([{ id: 'A1' }]);
+    expect(saved(b)).toEqual([{ id: 's-b', text: 'private of b' }]);
+    expect(goals(b)).toEqual([{ id: 'g-b', intent: 'goal of b' }]);
+    expect(saved(a)).toEqual([{ id: 's-a', text: 'private of a' }]);
+    expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+  });
+
+  it.each([
+    ['only goal paths are missing', 'pushed'],
+    ['another file is missing, too', 'refused'],
+    ['another database is missing, too', 'refused'],
+    ['the newest snapshot cannot be read', 'refused'],
+  ])('the first snapshot without goals over one of another computer: %s (T16694)', async (what, result) => {
+    fake.refuseDrops = true;
+    const { a, b } = await twoMachines();
+    const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    for (const rel of ['goals/g1/ledger.jsonl', 'goals-archive/g0/ledger.jsonl', 'notes/keep.md']) {
+      fs.mkdirSync(path.dirname(at(a, rel)), { recursive: true });
+      fs.writeFileSync(at(a, rel), `text of ${rel}`);
+    }
+    for (const rel of ['goals/g1/copy.db', 'notes/other.db']) {
+      const db = new DatabaseSync(at(a, rel));
+      db.exec("CREATE TABLE who (name TEXT); INSERT INTO who VALUES ('a')");
+      db.close();
+    }
+    await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
+    await restoreOntoB(b);
+    const parent = fake.stream(STREAM).checkpoints.at(-1);
+    insertTask(b, 'B1');
+    if (what.startsWith('another file')) fs.rmSync(at(b, 'notes/keep.md'));
+    if (what.startsWith('another database')) fs.rmSync(at(b, 'notes/other.db'));
+    if (what.startsWith('the newest')) {
+      const blob = fake.blobs.get(parent?.blobSha256 ?? '');
+      if (!blob) throw new Error('fixture: no snapshot bytes');
+      blob.bytes = null;
+    }
+    const push = on(b, () => pushNexusVault(vopts(b)));
+    if (result === 'pushed') {
+      expect((await push).status).toBe('pushed');
+      expect(fake.meantDrops).toEqual([['zz_vault_db_goals_g1_copy_db', 'zz_vault_files']]);
+      return;
+    }
+    await expect(push).rejects.toMatchObject({ code: 'E_NEXUS_VAULT_REFUSED' });
+    expect(fake.meantDrops).toEqual([]);
+    expect(fake.stream(STREAM).checkpoints.at(-1)).toEqual(parent);
+  });
+
+  it('a snapshot of v2026.12.30 with goals and saves restores and pulls, and leaves the own ones alone (T16694)', async () => {
+    const { a, b } = await twoMachines();
+    const tablesOf = (m: Machine) => [
+      sql(m, 'SELECT id FROM tasks_saved_records'),
+      sql(m, 'SELECT idempotency_key AS id FROM tasks_goal'),
+    ];
+    const GOAL_FILES = ['goals/g1/ledger.jsonl', 'goals-archive/g0/ledger.jsonl'];
+    const GOAL_DB = 'goals/g1/copy.db';
+    const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    const own = (m: Machine, who: string) => {
+      exec(
+        m,
+        `INSERT INTO tasks_saved_records VALUES ('s-${who}', 'x'); INSERT INTO tasks_goal VALUES ('g-${who}', 'x');`,
+      );
+      for (const rel of GOAL_FILES) {
+        fs.mkdirSync(path.dirname(at(m, rel)), { recursive: true });
+        fs.writeFileSync(at(m, rel), `goal of ${who}`);
+      }
+      const db = new DatabaseSync(at(m, GOAL_DB));
+      db.exec(`CREATE TABLE who (name TEXT); INSERT INTO who VALUES ('${who}')`);
+      db.close();
+    };
+    const holdsOwn = (m: Machine, who: string) => {
+      expect(tablesOf(m)).toEqual([[{ id: `s-${who}` }], [{ id: `g-${who}` }]]);
+      for (const rel of GOAL_FILES) {
+        expect(fs.readFileSync(at(m, rel), 'utf8'), rel).toBe(`goal of ${who}`);
+      }
+      const db = new DatabaseSync(at(m, GOAL_DB), { readOnly: true });
+      expect(db.prepare('SELECT name FROM who').all()).toEqual([{ name: who }]);
+      db.close();
+    };
+    exec(
+      a,
+      `CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
+       CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);`,
+    );
+    own(a, 'a');
+    // With rows: a table the parent snapshot had stays listed, with none.
+    const goalKeys = () =>
+      Object.entries(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {})
+        .filter(([t, e]) => /saved_records|goal/.test(t) && e.rows > 0)
+        .map(([t]) => t);
+    await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
+    // The fixture is what the older release sent, or the rest proves nothing.
+    expect(goalKeys().sort()).toEqual([
+      'tasks_goal',
+      'tasks_saved_records',
+      'zz_vault_db_goals_g1_copy_db',
+    ]);
+
+    await restoreOntoB(b);
+    expect(taskCount(b)).toBe(5);
+    expect(tablesOf(b)).toEqual([[], []]);
+    expect(fs.existsSync(at(b, 'goals'))).toBe(false);
+    expect(fs.existsSync(at(b, 'goals-archive'))).toBe(false);
+
+    own(b, 'b');
+    insertTask(a, 'A1');
+    await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
+    // Its sync state names the goal files of the snapshot; neither they nor b's own count as a change.
+    const pulled = await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+    expect(pulled.status).toBe('restored');
+    expect(taskCount(b)).toBe(6);
+    holdsOwn(b, 'b');
+    const cwd = path.join(b.root, 'safety');
+    fs.mkdirSync(cwd);
+    await tarExtract({ file: pulled.safetyBackup ?? '', cwd });
+    const inSafety = fs.readdirSync(cwd, { recursive: true, encoding: 'utf8' });
+    for (const rel of [...GOAL_FILES, GOAL_DB]) {
+      expect(
+        inSafety.some((f) => f.endsWith(`/cleo/${rel}`)),
+        rel,
+      ).toBe(true);
+    }
+
+    // b's next snapshot has none of it, and a, which pushed the old one, keeps its own.
+    insertTask(b, 'B1');
+    expect((await on(b, () => pushNexusVault(vopts(b)))).status).toBe('pushed');
+    expect(goalKeys()).toEqual([]);
+    expect((await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })))).status).toBe(
+      'restored',
+    );
+    expect(taskCount(a)).toBe(7);
+    holdsOwn(a, 'a');
+    expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
   });
 
   it('N6: a push whose state write was lost does not leave the device behind its own snapshot', async () => {
@@ -7210,6 +7425,24 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('diverged');
     });
 
+    it('T16694: a journal snapshot without the goals of the newest one, from another computer, names them', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const push = (m: Machine) => pushNexusVault(vopts(m, { allowUnreleased: true }));
+      const goal = path.join(path.dirname(aDb), 'goals', 'g1', 'ledger.jsonl');
+      fs.mkdirSync(path.dirname(goal), { recursive: true });
+      fs.writeFileSync(goal, 'goal of a');
+      expect((await on(a, () => asRelease30(() => push(a), false))).status).toBe('pushed');
+      expect((await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })))).status).toBe(
+        'restored',
+      );
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
+      fake.refuseDrops = true;
+      expect((await on(b, () => push(b))).status).toBe('pushed');
+      expect(fake.meantDrops).toEqual([['zz_vault_files']]);
+    });
+
     it('T13867: a store that reads snapshots only is behind once the journal moves past the head: pull refuses, verify says behind, never up-to-date or match', async () => {
       fake.streamReaderRequired = true;
       const { a, aDb } = await journalDevices(false);
@@ -7690,20 +7923,21 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
 
     it('T13808: a parent of an older vault format counted local rows; the next checkpoint names them pruned and the row rule holds', () => {
-      const tallies = { rows: { t: 5, u: 3 }, pending: [], voided: [], applied: [] };
+      const tallies = { rows: { t: 5, u: 3 }, pending: [], voided: [], applied: [], pruned: {} };
       // The store holds 3 synced rows of t and 2 local ones the old format counted; u has none.
       const moved = formatTransitionPruned(2, tallies, { t: 3, u: 3 }, { t: 2 });
       expect(moved.pruned).toEqual({ t: 2 });
       expect(moved.tallies.rows).toEqual({ t: 3, u: 3 });
       // In the current format the parent already left them out: nothing is pruned.
       expect(formatTransitionPruned(3, tallies, { t: 3, u: 3 }, { t: 2 }).pruned).toEqual({});
+      expect(formatTransitionPruned(4, tallies, { t: 3, u: 3 }, { t: 2 }).pruned).toEqual({});
       // Capped by the local rows the parent held: a shortfall they do not explain stays for the settle.
       expect(formatTransitionPruned(2, tallies, { t: 1, u: 3 }, { t: 2 }).pruned).toEqual({ t: 2 });
       // T13816 probe: the parent held 98 synced + 2 local; now 95 synced + 5 local. Only the 2 the
       // parent counted are pruned, leaving 3 rows short for the settle to refuse.
       const probe = formatTransitionPruned(
         2,
-        { rows: { t: 100 }, pending: [], voided: [], applied: [] },
+        { rows: { t: 100 }, pending: [], voided: [], applied: [], pruned: {} },
         { t: 95 },
         { t: 2 },
       );
