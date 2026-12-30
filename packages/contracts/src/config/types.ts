@@ -1192,7 +1192,7 @@ export interface ResourcesConfig {
 
 /**
  * What happens to a file an agent keeps beside CLEO (T16578): `enforce` stores
- * its text and refuses the clear ones, `observe` stores and lets them through,
+ * its text and refuses the clear ones, `observe` only counts them,
  * `off` stores and refuses nothing.
  */
 export type SideFileMode = 'enforce' | 'observe' | 'off';
@@ -1205,6 +1205,11 @@ export interface SideFilesConfig {
    * @defaultValue 'enforce'
    */
   mode?: SideFileMode;
+  /**
+   * Folders in which nothing is stored or refused: relative to the project, absolute, or below
+   * `~`. The global and the project list both count (T16690).
+   */
+  exclude?: string[];
 }
 
 /** CLEO project configuration (config.json). */

@@ -20,6 +20,7 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { classifySideFile, isSecretFile } from './side-file.js';
 import {
   countFile,
+  isExcluded,
   judge,
   note,
   noteOff,
@@ -137,11 +138,9 @@ export async function takeInSideFiles(
   const files = [...new Set([...open, ...fresh.map(realPath)])];
   // Most turns end here, before the config reader is loaded.
   if (files.length === 0) return [];
-  const { mode, by } = await resolveSideFileMode(env, project);
-  if (mode === 'off') {
-    noteOff(turn, env, by);
-    return [];
-  }
+  const { mode, by, exclude } = await resolveSideFileMode(env, project);
+  if (mode === 'off') noteOff(turn, env, by);
+  if (mode !== 'enforce') return [];
   const tell: RefusedSideFile[] = [];
   /** Note files that are not stored yet, so that the next turn finds them again. */
   const leave = (later: readonly string[]): void => {
@@ -151,13 +150,16 @@ export async function takeInSideFiles(
   for (const [at, path] of files.slice(0, MAX_FILES).entries()) {
     const text = readText(path, env);
     const verdict = judge({ text, generated: false }, path, turn, env);
-    const wanted = verdict.action === 'refuse' || verdict.action === 'mirror';
+    const wanted =
+      (verdict.action === 'refuse' || verdict.action === 'mirror') &&
+      verdict.reason !== 'private-folder' &&
+      !isExcluded(path, exclude);
     let result = 'closed';
     if (wanted && text !== null && text.trim() !== '') {
       try {
         const saved = await storeSideFile({ ...turn, project }, path, text, verdict, env, save);
         result = saved.masked ? 'stored-masked' : 'taken';
-        if (result === 'taken' && verdict.action === 'refuse' && mode === 'enforce') {
+        if (result === 'taken' && verdict.action === 'refuse') {
           if (!told.has(path))
             tell.push({ path, kind: verdict.kind, id: saved.id, read: saved.read });
           result = 'told';
@@ -203,16 +205,19 @@ export async function sideFilesInCommit(
     const text = readText(path, env);
     const verdict = judge({ text, generated: false }, path, call, env, true);
     if (verdict.action !== 'refuse' || text === null || text.trim() === '') continue;
-    const { mode, by } = await resolveSideFileMode(env, project);
-    if (mode === 'off') {
-      noteOff(call, env, by);
-      return [];
+    const { mode, by, exclude } = await resolveSideFileMode(env, project);
+    if (mode === 'off') noteOff(call, env, by);
+    if (mode !== 'enforce') return [];
+    if (isExcluded(path, exclude)) continue;
+    if (verdict.reason === 'private-folder') {
+      refused.push({ path, kind: verdict.kind });
+      continue;
     }
     let result = 'stored';
     try {
       const saved = await storeSideFile({ ...call, project }, path, text, verdict, env, save);
       if (saved.masked) result = 'stored-masked';
-      else if (mode === 'enforce') {
+      else {
         result = 'commit-refused';
         refused.push({ path, kind: verdict.kind, id: saved.id, read: saved.read });
       }
@@ -237,7 +242,7 @@ export function leftText(files: readonly RefusedSideFile[]): string {
 /** What the agent is told instead of its commit. */
 export function commitText(files: readonly RefusedSideFile[]): string {
   return [
-    '[cleo] Not committed. These files keep the state of work, which belongs in CLEO and not in the repository. Nothing is lost.',
+    '[cleo] Not committed. These files keep the state of work, which belongs in CLEO and not in the repository. The files themselves are untouched.',
     ...files.map(storedLine),
     'Take them out of the commit with git restore --staged <file> and commit again. If the person asked for one by name, tell them it was held back; they can commit it themselves.',
   ].join('\n');

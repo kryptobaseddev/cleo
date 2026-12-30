@@ -109,6 +109,35 @@ describe('toolWrites, shell', () => {
     ]);
   });
 
+  it.each([
+    ["printf 'a b'", 'a b'],
+    [String.raw`printf 'a\n\tb\n'`, 'a\n\tb\n'],
+    [String.raw`printf "\n- a\n"`, '\n- a\n'],
+    [String.raw`printf '%s\n' 'a\n' b`, 'a\\n\nb\n'],
+    [String.raw`printf -- '%s is 100%%\n' a`, 'a is 100%\n'],
+    ["echo '- [ ] a'", '- [ ] a\n'],
+    ['echo -n a', 'a'],
+    [String.raw`echo -e 'a\nb'`, 'a\nb\n'],
+    ["cat <<< 'a b'", 'a b\n'],
+    ['echo - [ ] a', '- [ ] a\n'],
+    ["printf '%s\\n' '*.md'", '*.md\n'],
+    // Only running it would tell.
+    ['echo *.md', null],
+    ["printf '%s\\n' a?", null],
+    ['echo {a,b}', null],
+    ['echo ~', null],
+    ["printf '%d' 7", null],
+    [String.raw`printf '\x41'`, null],
+    ['printf "$UNKNOWN"', null],
+    ['cat <<< "$UNKNOWN"', null],
+  ])('reads the text of %s', (command, text) => {
+    expect(shell(`${command} > a.md`)).toMatchObject([{ path: '/repo/a.md', text }]);
+  });
+
+  it('reads a here-string into tee', () => {
+    expect(shell("tee -a a.md <<< 'x'")).toMatchObject([{ text: 'x\n', append: true }]);
+  });
+
   it('marks the output of a program, and skips stderr and devices', () => {
     expect(shell('git log > log.txt 2> err.txt')).toEqual([
       { path: '/repo/log.txt', text: null, append: false, generated: true },

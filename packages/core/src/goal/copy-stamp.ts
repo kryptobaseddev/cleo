@@ -7,6 +7,7 @@
  * @task T16589
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import {
   existsSync,
@@ -309,8 +310,8 @@ export const kimiReader = async (root: string) =>
 export async function hasUnreadGoals(root: string): Promise<boolean> {
   const store = storeMark(root);
   if (unreadGoals(root, store).length > 0) return true;
-  const codex = (await codexReader())?.unreadCodexGoals(root, store);
-  if (codex && codex.rows.length + codex.cleared.length > 0) return true;
+  const codex = await codexReader();
+  if (codex?.hasNews(codex.unreadCodexGoals(root, store))) return true;
   const kimi = (await kimiReader(root))?.unreadKimiGoals(root, store);
   return kimi !== undefined && kimi.sessions.length > 0;
 }
@@ -347,6 +348,31 @@ export function hasLostFolder(root: string): boolean {
   return (there.get(false) ?? []).some((dir) => !kept.has(basename(dir)));
 }
 
+/** What the last copy of a checkout's goals left out or keeps apart. */
+async function copyGaps(root: string, at: string): Promise<string[]> {
+  const copied = copiedStamps(root);
+  return (await goalFolders(root)).flatMap(({ slug, dir }) => {
+    const gap = copied.get(dir)?.gap;
+    return gap ? [`${slug}${at}: ${gap}`] : [];
+  });
+}
+
+/**
+ * What of the project's goals the store does not hold, one line each. It copies nothing (T16612).
+ *
+ * @param projectRoot - Project root.
+ * @returns Empty when every goal is stored in full.
+ */
+export async function goalsNotStored(projectRoot: string): Promise<string[]> {
+  const here = realpathSync(projectRoot);
+  const missing: string[] = [];
+  for (const root of checkoutsToCopy(here)) {
+    if (await hasChangedGoal(root)) missing.push(`a goal set or changed in ${root} is not stored`);
+    missing.push(...(await copyGaps(root, root === here ? '' : ` in ${root}`)));
+  }
+  return missing;
+}
+
 /**
  * Bring the stored copy of every checkout up to date before a backup or a session end,
  * and say in one line what is missing from it. Loads neither store nor runtime when no
@@ -369,11 +395,7 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
           if (state === 'failed') missing.push(`${slug}${at}: ${problem}`);
       }
       // A gap found by an earlier copy is still one.
-      const copied = copiedStamps(root);
-      for (const { slug, dir } of await goalFolders(root)) {
-        const gap = copied.get(dir)?.gap;
-        if (gap) missing.push(`${slug}${at}: ${gap}`);
-      }
+      missing.push(...(await copyGaps(root, at)));
     }
     missing.push(...(await goalReadProblems(here)));
     return missing.length > 0 ? missing.join('; ') : null;
@@ -381,6 +403,18 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
     return error instanceof Error ? error.message : String(error);
   }
 }
+
+const readingOnly = new AsyncLocalStorage<true>();
+
+/**
+ * Run a read that must change nothing: {@link copyChangedGoalsInBackground} starts no copy in it
+ * (T16612).
+ *
+ * @param read - The read.
+ * @returns What it returns.
+ */
+export const withoutGoalCopy = <T>(read: () => Promise<T>): Promise<T> =>
+  readingOnly.run(true, read);
 
 /**
  * Copy the project's goals in a process of its own when one changed since the
@@ -394,6 +428,7 @@ export async function copyChangedGoalsInBackground(
   projectRoot: string,
   only = false,
 ): Promise<boolean> {
+  if (readingOnly.getStore()) return false;
   try {
     const root = realpathSync(projectRoot);
     const changed: string[] = [];
