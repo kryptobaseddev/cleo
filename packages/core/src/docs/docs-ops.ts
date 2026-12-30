@@ -1552,7 +1552,23 @@ async function listOwnerDocuments(
       .filter(({ metadata }) => metadata.attachment.kind !== 'url')
       .map((row) => [row.metadata.id, row] as const),
   );
-  const ownSlugs = new Set([...rows.values()].map(({ slug }) => slug));
+  // The live slug of the document at each row (T16544): a row can still carry an earlier slug,
+  // or the one it yielded to another device's (`<slug>-<8 hex>`). An earlier slug that another
+  // document uses now is that document's.
+  const liveSlugs = new Map<string, string>();
+  const yielded: [id: string, slug: string][] = [];
+  for (const [id, { slug }] of rows) {
+    if (slug === null) continue;
+    const { resolveRegistryRowDocSlug } = await import('../store/conduit-doc-history.js');
+    const { resolveDocRef } = await import('./slug-rename.js');
+    const named = (await resolveRegistryRowDocSlug(root, id)) ?? slug;
+    const ref = await resolveDocRef(root, named, { quiet: true });
+    if (named === slug || ref?.ownRow.id === id) liveSlugs.set(id, ref?.slug ?? slug);
+    else yielded.push([id, named]);
+  }
+  const ownSlugs = new Set(liveSlugs.values());
+  // A yielded row that is not the current one is a version, when the owner has the document.
+  for (const [id, slug] of yielded) if (ownSlugs.has(slug)) liveSlugs.set(id, slug);
   const texts = new Set([...rows.values()].map(({ metadata }) => metadata.sha256));
   // One row whose text is every file entry's has nothing to be told apart from.
   let history = new Map<string, string[]>();
@@ -1568,16 +1584,9 @@ async function listOwnerDocuments(
   const bySha = new Map<string, OwnerDocument>();
   for (const { metadata, slug } of rows.values()) {
     const { id, sha256, attachment } = metadata;
-    // An earlier version has no slug, or the one it yielded to another device's (`<slug>-<8 hex>`).
-    const versionOf = history
-      .get(sha256)
-      ?.find((s) => s !== slug && ownSlugs.has(s) && (slug === null || slug.startsWith(`${s}-`)));
-    let live = slug;
-    if (versionOf !== undefined) {
-      const { resolveRegistryRowDocSlug } = await import('../store/conduit-doc-history.js');
-      if (slug === null || (await resolveRegistryRowDocSlug(root, id)) === versionOf)
-        live = versionOf;
-    }
+    // A row without a slug is an earlier version when the history of a document here records it.
+    const live =
+      liveSlugs.get(id) ?? slug ?? history.get(sha256)?.find((s) => ownSlugs.has(s)) ?? null;
     let document = live === null ? undefined : bySlug.get(live);
     if (!document) {
       document = {
@@ -1591,8 +1600,9 @@ async function listOwnerDocuments(
       documents.push(document);
       if (live !== null) bySlug.set(live, document);
     }
+    if (slug !== null) bySlug.set(slug, document);
     // The blob consolidation names an entry after the row or the slug.
-    for (const name of live === null ? [id] : [id, live]) document.fileNames.add(`${name}.md`);
+    for (const name of [id, slug, live]) if (name) document.fileNames.add(`${name}.md`);
     if (attachment.kind === 'local-file')
       document.fileNames.add(attachment.path.split(/[\\/]/).pop() ?? attachment.path);
     bySha.set(sha256, document);

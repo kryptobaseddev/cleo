@@ -612,3 +612,42 @@ it('documents that exist only in the blob store stay listed and fetchable', asyn
   expect(await listed('--project')).toContain(old);
   expect(JSON.stringify(await docs('fetch', old))).toContain('# Old text');
 });
+
+it('T16569: publish without a name takes such a renamed document, for each of its owners', async () => {
+  const { current } = await renamedElsewhere();
+  await createAttachmentStore().ref(current, 'task', 'T200', 'test', env.tempDir);
+  for (const owner of ['T100', 'T200']) {
+    for (const name of [[], ['pickup'], ['courier']]) {
+      const to = `${[owner, ...name].join('-')}.md`;
+      await docs('publish', ...name, '--for', owner, '--to', to);
+      expect(readFileSync(join(env.tempDir, to), 'utf8')).toBe(PRINTER);
+    }
+  }
+});
+
+it('T16569: an earlier slug that another document uses now publishes that document', async () => {
+  const { current } = await renamedElsewhere();
+  const depot = '# Depot\n\nOpen until six.\n';
+  await add('T100', 'depot', depot);
+  // Another device gave the slug to its own document, so the renamed one's row yielded it.
+  yieldSlug(current, 'courier');
+  const native = getNativeTasksDb(env.tempDir);
+  native?.exec("UPDATE conduit_attachments SET slug = 'courier' WHERE slug = 'depot'");
+  native?.exec("UPDATE docs_attachments SET slug = 'courier' WHERE slug = 'depot'");
+
+  await expect(docs('publish', '--for', 'T100', '--to', 'any.md')).rejects.toThrow();
+  // The mocked exit throws into the command, which then prints a second envelope.
+  const [reply] = stdout.join('').split('\n');
+  const { error } = JSON.parse(reply ?? '{}') as {
+    error: { codeName: string; details: { documents: string[] } };
+  };
+  expect(error.codeName).toBe('E_DOC_AMBIGUOUS');
+  expect(error.details.documents).toEqual(['courier', 'pickup']);
+  for (const [name, text] of [
+    ['courier', depot],
+    ['pickup', PRINTER],
+  ] as const) {
+    await docs('publish', name, '--for', 'T100', '--to', `${name}.md`);
+    expect(readFileSync(join(env.tempDir, `${name}.md`), 'utf8')).toBe(text);
+  }
+});
