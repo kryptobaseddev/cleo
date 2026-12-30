@@ -116,12 +116,12 @@ const replacedIds = (db: Pick<Db, 'select'>) =>
  * Saved records of a project, of every kind, newest first.
  *
  * @param project - Any directory of the project.
- * @param options - `agent`: only this agent's. `history`: replaced ones too.
+ * @param options - Filter by agent or primary task. Include replaced records with `history`.
  * @returns The records, each whole.
  */
 export async function listSavedStates(
   project: string,
-  options: { agent?: string; history?: boolean } = {},
+  options: { agent?: string; taskId?: string; history?: boolean } = {},
 ): Promise<SavedState[]> {
   const db = await getDb(storeRoot(project));
   const rows = db
@@ -130,13 +130,21 @@ export async function listSavedStates(
     .where(
       and(
         options.agent === undefined ? undefined : eq(saved.agent, options.agent),
+        options.history || options.taskId === undefined
+          ? undefined
+          : eq(saved.taskId, options.taskId),
         options.history ? undefined : notInArray(saved.id, replacedIds(db)),
       ),
     )
     .orderBy(...newestFirst)
     .all();
   const replaced = new Set(options.history ? rows.map((row) => row.supersedes) : []);
-  return rows.map((row) => toState(row, !replaced.has(row.id)));
+  // A newer save can change task. Compute replacements before narrowing the history.
+  const matches =
+    options.history && options.taskId !== undefined
+      ? rows.filter((row) => row.taskId === options.taskId)
+      : rows;
+  return matches.map((row) => toState(row, !replaced.has(row.id)));
 }
 
 /**
@@ -149,9 +157,11 @@ export async function listSavedStates(
  */
 export async function listSaves(
   project: string,
-  options: { agent?: string; history?: boolean } = {},
+  options: { agent?: string; taskId?: string; history?: boolean } = {},
 ): Promise<{ states: SavedState[]; copies: SavedState[] }> {
   const all = await listSavedStates(project, options);
+  const states = all.filter((state) => !isCopy(state));
+  if (options.taskId !== undefined) return { states, copies: [] };
   const kept = listCopies(storeRoot(project), options).filter(
     (copy) => options.agent === undefined || copy.agent === options.agent,
   );
@@ -163,7 +173,7 @@ export async function listSaves(
     seen.add(copy.source);
     return first;
   });
-  return { states: all.filter((state) => !isCopy(state)), copies: [...kept, ...old] };
+  return { states, copies: [...kept, ...old] };
 }
 
 /** What {@link forgetCopies} found, and what it did. */
@@ -269,7 +279,11 @@ export async function readSavedState(project: string, id: string): Promise<Saved
  * Who saves or asks: the given name, `CLEO_AGENT_ID`, the name in the session record, the session
  * id, else nobody known. A name outlives the session, so the next one finds the state again.
  */
-async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessionId'>) {
+async function author(
+  root: string,
+  input: Pick<SaveStateInput, 'agent' | 'sessionId'>,
+  readOnly = false,
+) {
   let name = input.agent?.trim() || process.env['CLEO_AGENT_ID']?.trim();
   let sessionId = input.sessionId ?? null;
   if (!name || !sessionId) {
@@ -277,7 +291,7 @@ async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessi
       const { getSession, resolveBoundSession } = await import('../store/session-store.js');
       const session = sessionId
         ? await getSession(sessionId, root)
-        : (await resolveBoundSession(root))?.session;
+        : (await resolveBoundSession(root, undefined, { readOnly }))?.session;
       sessionId ??= session?.id ?? null;
       name ||= session?.agentIdentifier?.trim() || session?.agentHandle?.trim();
     } catch {
@@ -502,8 +516,19 @@ const RESUME_OTHERS = 12;
 /** Copies of files that `cleo resume` lists. */
 const RESUME_COPIES = 5;
 
-/** Whether the caller holds the lead's seat. A helper in the lead's session has another name. */
-async function holdsLeadSeat(root: string, sessionId: string | null, name: string | undefined) {
+/**
+ * Whether the caller holds the lead's seat. A helper in the lead's session has another name.
+ *
+ * @param root - Project root.
+ * @param sessionId - The caller's session.
+ * @param name - The caller's agent name.
+ * @returns True for the lead alone.
+ */
+export async function holdsLeadSeat(
+  root: string,
+  sessionId: string | null,
+  name: string | undefined,
+): Promise<boolean> {
   if (!sessionId) return false;
   const { leadSeatAgent, leadSeatSession } = await import('./role-guard.js');
   if ((await leadSeatSession(root)) !== sessionId) return false;
@@ -531,7 +556,7 @@ export async function savedStatesForResume(
   // The project as it was named: the root above is already the one the environment is bound to.
   const { states: all, copies } = await listSaves(project);
   if (!all.length && !copies.length) return undefined;
-  const { agent, sessionId } = await author(root, options);
+  const { agent, sessionId } = await author(root, options, true);
   const mine = all.filter(
     (state) => state.agent !== UNNAMED_AGENT && [agent, sessionId].includes(state.agent),
   );
@@ -577,6 +602,34 @@ export async function savedStatesForResume(
       copies: { count: copies.length, ...(files.length && { files }), read: 'cleo save --list' },
     }),
   };
+}
+
+/** What stays above the saved states: a read-only notice, and the goal (in the board's summary). */
+const ABOVE_SAVED_STATES = ['notice', 'goal', 'summary'];
+
+/**
+ * The board or lead view with the saved states ahead of it, as `cleo resume` prints it (T16577).
+ *
+ * @param projectRoot - Any directory of the project.
+ * @param view - The board or lead view.
+ * @returns The view, unchanged when nothing was saved or the states cannot be read.
+ */
+export async function withSavedStates(projectRoot: string, view: object): Promise<object> {
+  try {
+    const savedStates = await savedStatesForResume(projectRoot);
+    if (!savedStates) return view;
+    const above = Object.entries(view).filter(([key]) => ABOVE_SAVED_STATES.includes(key));
+    return { ...Object.fromEntries(above), savedStates, ...view };
+  } catch (error) {
+    // The rest of the board must still come, and it must not look as if nothing was saved.
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:local-only a failed read is reported, nothing is refused or written
+      code: 'W_SAVED_STATE_UNREAD',
+      message: `Saved states could not be read: ${messageOf(error)}. Run cleo save --list.`,
+    });
+    return view;
+  }
 }
 
 /**

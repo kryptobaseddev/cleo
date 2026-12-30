@@ -47,7 +47,7 @@ export const saveCommand = defineCommand({
     list: {
       type: 'boolean',
       description:
-        'List the current state of every agent, newest first, and apart from it the files the side-file hook kept, one line each. With --agent only its own',
+        'List current states, newest first, with file copies listed separately. Filter by agent with --agent. With --task only states for that primary task, no copies',
     },
     history: { type: 'boolean', description: 'With --list, the replaced ones too' },
     forget: {
@@ -114,6 +114,7 @@ export const saveCommand = defineCommand({
     if (args.list || args.history) {
       const { states, copies } = await core.listSaves(project, {
         agent: args.agent,
+        taskId: args.task,
         history: args.history,
       });
       const { copyLine } = await import('@cleocode/core/sessions/saved-copies.js');

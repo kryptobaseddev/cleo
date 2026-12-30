@@ -13,7 +13,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { GoalFileCopy, GoalHarnessHook, GoalKind, GoalRunCopy } from '@cleocode/contracts';
+import type {
+  GoalFileCopy,
+  GoalHarnessHook,
+  GoalKind,
+  GoalRunCopy,
+  PlanChange,
+} from '@cleocode/contracts';
 import {
   GOAL_RUN_STATES,
   RESUME_GOAL_BYTES,
@@ -41,7 +47,15 @@ import {
   NO_TURNS,
 } from './driver.js';
 import { harnessGoals } from './harness-copy.js';
-import { contractIn, endsGoal, goalRowId, minuteOf, readRun, runCopy } from './run-file.js';
+import {
+  contractIn,
+  endsGoal,
+  goalRowId,
+  isUnheld,
+  minuteOf,
+  readRun,
+  runCopy,
+} from './run-file.js';
 import { GOAL_RUNTIME_ABSENT, readGoalTurns, resolveGoalBin } from './runtime.js';
 import { goalHarnessOf } from './start-wiring.js';
 
@@ -79,6 +93,8 @@ export interface OpenGoal {
   readonly same?: readonly string[];
   /** The owner's text as the store has it. */
   readonly intent?: string;
+  /** The tasks named or proved by the stored contract, even after its folder is lost. */
+  readonly tasks?: readonly string[];
 }
 
 interface StoredRun {
@@ -87,6 +103,7 @@ interface StoredRun {
   readonly runId: string;
   readonly title: string | null;
   readonly intent: string;
+  readonly tasks: readonly string[];
   readonly root: string;
   readonly dir: string;
   readonly run: GoalRunCopy;
@@ -154,7 +171,20 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
       const listed = files?.find(({ path }) => path === 'ledger.jsonl');
       const ledger = listed && { ...listed, read: () => storedBody(db, id, listed.path) };
       const { root: at } = kind;
-      runs.set(id, { id, slug, runId, title, intent, root: at, dir, run, over, hasBytes, ledger });
+      runs.set(id, {
+        id,
+        slug,
+        runId,
+        title,
+        intent,
+        tasks: kind.tasks,
+        root: at,
+        dir,
+        run,
+        over,
+        hasBytes,
+        ledger,
+      });
     }
   } catch (error) {
     getLogger('goal').warn({ err: error }, 'stored goals not read; the goal files still are');
@@ -295,6 +325,7 @@ async function goalsToShow(
         runId: run.runId,
         title: run.title ?? row?.title ?? null,
         intent: row?.intent,
+        tasks: row?.tasks,
         run: copy,
         ...(behind && { files: 'behind' as const, diskRevision: read.engineRevision }),
         root: at,
@@ -429,6 +460,7 @@ export function undriven(goal: OpenGoal): string | undefined {
   if (run.status === 'failed') return 'its run failed, nobody drives it';
   if (run.status === 'aborted') return 'its run was aborted, nobody drives it';
   if (!OPEN_STATES.includes(run.status)) return `its run is ${run.status}, nobody drives it`;
+  if (isUnheld(run)) return 'waits for its first session';
   // No turn end starts a run that stopped, so it is not driven either (T16651).
   if (STOPPED_STATES.includes(run.status))
     return `${run.status}${run.reason ? ` (${shorten(run.reason, REASON_BYTES)})` : ''}`;
@@ -467,7 +499,11 @@ async function withoutHook(
  * The command that continues a goal nobody drives; for an aborted one also the command that
  * ends it.
  */
-function continueWith(goal: OpenGoal, here: string): string | undefined {
+export function continueWith(
+  goal: OpenGoal,
+  here: string,
+  matches?: readonly string[],
+): string | undefined {
   const { slug, files, run } = goal;
   const end = `to end it: cleo goal end ${slug}`;
   if (files === 'interrupted') return `cleo-goal import --finish ${slug}`;
@@ -476,6 +512,8 @@ function continueWith(goal: OpenGoal, here: string): string | undefined {
     if (isSessionActive(goal)) return run.status === 'aborted' ? end : undefined;
     const reopen = reopenCommand(goal, here);
     if (!isMovable(run)) return run.status === 'aborted' ? end : reopen;
+    if (matches?.length)
+      return matches.length === 1 ? `cleo goal resume ${matches[0]}` : 'cleo goal status --open';
     const go = `cleo goal resume ${slug}${reopen ? `; or in ${keeperOf(run).name}: ${reopen}` : ''}`;
     return run.status === 'aborted' ? `${go}; ${end}` : go;
   }
@@ -527,6 +565,38 @@ const OTHERS_BYTES = 256;
 /** Bytes of a title in {@link goalLine}. */
 const TITLE_BYTES = 60;
 
+/** Facts that must reach the reader, and found no room among the facts of the goal. */
+interface Unsaid {
+  /** The edit of its plan (T16617). */
+  readonly plan?: ShownGoal['planChange'];
+  /** The goals it came from and those it became (T16685). */
+  readonly from?: readonly string[];
+  readonly became?: readonly string[];
+}
+
+/**
+ * {@link Unsaid} as parts of the goal line, within `room` bytes. The version and the short form of
+ * the origins (their number, with the command that lists them) come first, then the step takes what
+ * is left, then the names of the origins. Without `room`: the step whole and the origins short.
+ */
+function sayUnsaid(slug: string, { plan, from, became }: Unsaid, room?: number): string[] {
+  const size = (parts: readonly string[]): number =>
+    parts.reduce((sum, part) => sum + Buffer.byteLength(part) + 3, 0);
+  const moves = (name: (goals: readonly string[]) => string): string =>
+    [from && `from ${name(from)}`, became && `became ${name(became)}`].filter(Boolean).join(', ');
+  const all = moves((goals) => goals.join(' + '));
+  const counted = all && `${moves(({ length }) => `${length} goals`)}: cleo trace ${slug}`;
+  const moved = Buffer.byteLength(all) < Buffer.byteLength(counted) ? all : counted;
+  let version = plan ? `new plan version ${plan.to}` : '';
+  const said = (): string[] => [version, moved].filter(Boolean);
+  if (plan?.next) {
+    const left = (room ?? Infinity) - size(said()) - Buffer.byteLength(', next step: …');
+    if (left >= 20) version += `, next step: ${shorten(plan.next, left)}`;
+  }
+  const whole = [version, all].filter(Boolean);
+  return room !== undefined && size(whole) <= room ? whole : said();
+}
+
 /**
  * The goal in one line, which resume and briefing never leave out. Only its title is
  * shortened: an id, a count or a command that is cut would be wrong.
@@ -537,25 +607,76 @@ function goalLine(
   command: string,
   others: readonly OpenGoal[],
   ends: string | undefined,
+  changes?: string,
+  unsaid: Unsaid = {},
 ): string {
   const { slug, run } = goal;
   const title = shorten(goal.title ?? '', TITLE_BYTES);
   const proven = run.criteria.filter(({ status }) => status === 'pass').length;
-  const facts = [title || slug, slug, `${proven}/${run.criteria.length}`, holder, command];
-  const line = (more?: string): string =>
-    `OWNER GOAL ${[...facts, more, ends].filter(Boolean).join(' | ')}`;
+  const facts = [title || slug, slug, `${proven}/${run.criteria.length}`, holder, command, changes];
+  const cut: string[] = [];
+  const line = (more?: string): string => {
+    const left = cut.length > 0 && `cut: ${cut.join(', ')}: cleo goal status --open`;
+    return `OWNER GOAL ${[...facts, more, left, ends].filter(Boolean).join(' | ')}`;
+  };
+  const room = (): number =>
+    RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line(nameOthers(goal, others, 0)));
+  // Long prose gives way to what the reader cannot do without: version, next step and origins.
+  const needed = Buffer.byteLength(sayUnsaid(slug, unsaid).join(' | '));
+  const isTight = (): boolean => needed > 0 && needed + 3 > room();
+  if (changes && (Buffer.byteLength(line()) > RESUME_GOAL_LINE_BYTES || isTight()))
+    facts[5] = 'Check task criteria with cleo goal status --summary';
+  const reason = run.reason ? ` (${shorten(run.reason, REASON_BYTES)})` : '';
+  if (reason && holder.includes(reason) && isTight()) {
+    facts[3] = holder.replace(reason, '');
+    cut.push('reason');
+  }
+  if (title && isTight()) {
+    facts[0] = '';
+    cut.push('title');
+  }
+  facts.push(...sayUnsaid(slug, unsaid, room()));
   const spare = RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line()) - 3;
   return line(nameOthers(goal, others, Math.min(OTHERS_BYTES, spare)));
 }
 
+/** Whether a plan of the goal's tasks was edited since its run started (T16617). */
+async function runPlanChange(root: string, goal: OpenGoal): Promise<PlanChange | null> {
+  const { draftedGoals } = await import('./status.js');
+  const { tasks = [], plans } =
+    (await draftedGoals(goal.root)).find(({ slug }) => slug === goal.slug) ?? {};
+  if (tasks.length === 0) return null;
+  const { planChangeOf } = await import('../plan/change.js');
+  return planChangeOf(root, { ...goal.run, tasks, plans });
+}
+
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
-async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
-  if (goal.files || goal.run.criteria.every(({ statement }) => statement)) return goal.run;
+export async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
+  if (
+    goal.files ||
+    goal.inHarness ||
+    (goal.storedRevision === goal.run.engineRevision &&
+      goal.run.criteria.every((c) => c.statement) &&
+      goal.run.criteria.some((c) => c.proves?.length))
+  )
+    return goal.run;
   const folder = join(goal.root, goal.dir);
   const run = readRun(folder);
   const read = await contractIn(goal.root, goal.slug, folder, run);
   return read ? runCopy(run, read.contract, null, goal.run.endedBy) : goal.run;
 }
+
+/** What a split or combine did to a goal (T16624). */
+export type GoalMoves = Pick<GoalRunCopy, 'from' | 'became'> & {
+  /** Says for every criterion where it came from and where it stands now. */
+  readonly trace: string;
+};
+
+/** The moves of a goal, or `undefined` when it had none. */
+export const movesOf = ({ slug, run: { from, became } }: OpenGoal): GoalMoves | undefined =>
+  from || became
+    ? { ...(from && { from }), ...(became && { became }), trace: `cleo trace ${slug}` }
+    : undefined;
 
 /** One open goal as `cleo goal status --open` lists it. */
 export interface OpenGoalRow {
@@ -580,18 +701,57 @@ export interface OpenGoalRow {
   readonly total: number;
   /** Prints the owner's full words. */
   readonly text: string;
+  /** Files with words of the goal that neither the store nor the disk has, each with the reason (T16689). */
+  readonly wordsMissing?: readonly string[];
   /** Other sessions of a harness in which the same text is set: this entry stands for them. */
   readonly sameText?: { readonly count: number; readonly goals: readonly string[] };
+  /** Independent open goals with the same owner text. These names are never aliases. */
+  readonly sameWords?: readonly string[];
   /** Last activity, epoch milliseconds. */
   readonly updatedAt: number;
   /** The engine's revision of the run. */
   readonly revision: number;
   /** What a goal set in Codex may use and has used. */
   readonly usage?: GoalRunCopy['usage'];
+  /** Where a split or combine brought its criteria from and to, and what names each one. */
+  readonly moves?: GoalMoves;
   /** The command that goes on with it, and the one that ends it where it stopped short. */
   readonly continue?: string;
   /** Its folder, or the one it had. For a goal of the harness itself, the project. */
   readonly folder: string;
+}
+
+/** Pair a harness goal with managed runs by full trimmed intent, never by title or slug. */
+export async function* matchingOwnerWords(goals: readonly OpenGoal[]) {
+  const native = new Map(goals.filter((g) => g.inHarness).map((g) => [g.intent?.trim(), g]));
+  if (!native.size) return;
+  for (const managed of goals) {
+    if (managed.inHarness) continue;
+    const folder = join(managed.root, managed.dir);
+    // A new run or amendment may not have reached the store yet. Only its locked text counts.
+    const disk =
+      managed.files || (managed.intent && managed.storedRevision === managed.run.engineRevision)
+        ? undefined
+        : readRun(folder);
+    const read =
+      disk?.runId === managed.runId
+        ? await contractIn(managed.root, managed.slug, folder, disk)
+        : undefined;
+    const text = (read?.contract.intent.verbatim ?? managed.intent)?.trim();
+    const match = text && native.get(text);
+    if (match) yield { native: match, managed, contract: read?.contract };
+  }
+}
+
+async function linksByGoal(open: readonly OpenGoal[]) {
+  const links = new Map<OpenGoal, string[]>();
+  for await (const { native, managed } of matchingOwnerWords(open)) {
+    const names = links.get(native) ?? [];
+    names.push(managed.slug);
+    links.set(native, names);
+    links.set(managed, [native.slug]);
+  }
+  return links;
 }
 
 /**
@@ -602,12 +762,15 @@ export interface OpenGoalRow {
  */
 export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]> {
   const root = realpathSync(projectRoot);
-  const rows = (await openGoals(root)).map(async (goal): Promise<OpenGoalRow> => {
+  const open = await openGoals(root);
+  const links = await linksByGoal(open);
+  const rows = open.map(async (goal): Promise<OpenGoalRow> => {
     const { slug, runId, title, run, same } = goal;
     const stopped = undriven(goal);
     const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
     const state = stopped ?? byHand;
-    const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root);
+    const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root, links.get(goal));
+    const moves = movesOf(goal);
     return {
       goal: slug,
       runId,
@@ -617,12 +780,15 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       ...(go !== undefined && { continue: go }),
       harness: run.harness,
       proven: run.criteria.filter(({ status }) => status === 'pass').length,
+      ...(await wordsMissing(goal)),
       total: run.criteria.length,
       text: `cleo goal status --text ${slug}`,
+      ...(links.has(goal) && { sameWords: links.get(goal) }),
       ...(same && { sameText: { count: same.length, goals: same } }),
       updatedAt: run.updatedAt,
       revision: run.engineRevision,
       ...(run.usage && { usage: run.usage }),
+      ...(moves && { moves }),
       folder: join(goal.root, goal.dir),
     };
   });
@@ -667,6 +833,21 @@ export async function continuedBy(root: string, name: string): Promise<string | 
     ?.continuedBy;
 }
 
+/** The files of a goal set in a harness whose words are nowhere, with the reason (T16689). */
+async function wordsMissing({
+  id,
+  root,
+  intent,
+  inHarness,
+}: OpenGoal): Promise<Pick<OpenGoalRow, 'wordsMissing'>> {
+  // The module loads only for a goal that points to files.
+  if (!inHarness || !intent || !/[\\/]attachments[\\/]/.test(intent)) return {};
+  const { pastedOf } = await import('./pasted.js');
+  const missing = (await pastedOf(root, id, intent)).filter(({ text }) => text === null);
+  if (missing.length === 0) return {};
+  return { wordsMissing: missing.map(({ path, note }) => `${path}: ${note}`) };
+}
+
 /** The owner's words of one open goal. */
 export interface GoalText {
   /** The goal's id. */
@@ -694,7 +875,9 @@ export async function goalTexts(projectRoot: string, name: string): Promise<Goal
           ? undefined
           : await contractIn(goal.root, goal.slug, folder, readRun(folder));
       const text = read?.contract.intent.verbatim ?? goal.intent ?? null;
-      return { goal: goal.slug, folder, text };
+      const { fullWords } = await import('./pasted.js');
+      const words = goal.inHarness && text ? await fullWords(goal.root, goal.id, text) : text;
+      return { goal: goal.slug, folder, text: words };
     }),
   );
 }
@@ -708,6 +891,55 @@ export async function goalTexts(projectRoot: string, name: string): Promise<Goal
  */
 export async function goalsNotRead(projectRoot: string): Promise<string[]> {
   return goalReadProblems(realpathSync(projectRoot));
+}
+
+/** The task the calling session works on, when one is bound and has a focus. */
+async function taskInFocus(root: string): Promise<string | undefined> {
+  try {
+    const { resolveBoundSession } = await import('../store/session-store.js');
+    const bound = await resolveBoundSession(root, undefined, { readOnly: true });
+    return bound?.session.taskWork?.taskId ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The open goals in the order they matter to the caller (T16692): the one its session holds, those
+ * of the task in focus, those nobody drives, those another session drives now, and last the ones
+ * whose run cannot go on. Within a group the newest turn comes first.
+ */
+async function forReader(
+  root: string,
+  open: readonly OpenGoal[],
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<OpenGoal[]> {
+  const sessions = new Set(
+    TERMINAL_KEY_SOURCES.filter(({ kind }) => kind === 'provider').map(({ envVar }) => env[envVar]),
+  );
+  const focus = await taskInFocus(root);
+  const served = new Set<OpenGoal>();
+  if (focus) {
+    const { withTasks } = await import('./task-goals.js');
+    for (const { goal, tasks } of await withTasks(open))
+      if (tasks.includes(focus)) served.add(goal);
+  }
+  const lastTurn = ({ activeAt, run }: OpenGoal): number => activeAt ?? run.updatedAt;
+  const goesOn = ({ run, files }: OpenGoal): boolean =>
+    run.status !== 'aborted' && run.status !== 'failed' && (!files || files === 'missing');
+  const rank = (goal: OpenGoal): number => {
+    const { run } = goal;
+    if (run.harnessSessionId && sessions.has(run.harnessSessionId)) return 0;
+    if (served.has(goal)) return 1;
+    if (!goesOn(goal)) return 4;
+    const driven =
+      Date.now() - lastTurn(goal) < GOAL_QUIET_MS && !STOPPED_STATES.includes(run.status);
+    return driven && !isUsedUp(goal) ? 3 : 2;
+  };
+  return [...open].sort(
+    (a, b) =>
+      rank(a) - rank(b) || Number(!goesOn(a)) - Number(!goesOn(b)) || lastTurn(b) - lastTurn(a),
+  );
 }
 
 type ShownGoal = Extract<ResumeGoal, { runId: string }>;
@@ -726,14 +958,7 @@ export async function currentGoal(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<ResumeGoal | null> {
   const { open, ended: all } = await goalsToShow(root);
-  // The goal this session holds comes before one the owner set later.
-  const sessions = new Set(
-    TERMINAL_KEY_SOURCES.filter(({ kind }) => kind === 'provider').map(({ envVar }) => env[envVar]),
-  );
-  const mine = open.findIndex(
-    ({ run }) => run.harnessSessionId && sessions.has(run.harnessSessionId),
-  );
-  open.unshift(...open.splice(mine, mine < 0 ? 0 : 1));
+  if (open.length > 1) open.splice(0, open.length, ...(await forReader(root, open, env)));
   const news = all.filter((each) => !each.run.ended?.shown);
   // With no goal open, the one that was just ended is named once, on the next resume.
   const [goal, ...rest] = open.length > 0 ? open : news;
@@ -744,7 +969,8 @@ export async function currentGoal(
     last &&
     `${last.slug} ${endOf(last)}${earlier.length > 0 ? `, ${earlier.length} more ended` : ''}`;
   // Only the list has the full text of a goal the runtime does not know.
-  const read = goal.inHarness ? 'cleo goal status --open' : 'cleo goal status';
+  // With several open, "cleo goal status" shows the one written last, which can be another one.
+  const read = goal.inHarness || open.length > 1 ? 'cleo goal status --open' : 'cleo goal status';
   const { slug, runId } = goal;
   const run = await withStatements(goal);
   // A state this CLEO does not know leaves the goal open, and the line names it.
@@ -772,14 +998,23 @@ export async function currentGoal(
       ? goalStalledSince(run.status, await readGoalTurns(goal.root, slug, runId, env, 500))
       : null;
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
-  const line = goalLine(
-    goal,
-    why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
-    (why && !goal.run.ended && continueWith(goal, root)) || read,
-    open.length > 0 ? rest : [],
-    ends,
-  );
-
+  // A changed plan is said, never a reason to lose the goal.
+  const { change: planChange, unread } =
+    goal.inHarness || ended
+      ? { change: null, unread: undefined }
+      : await (await import('../plan/change.js')).checkedPlanChange(() =>
+          runPlanChange(root, goal),
+        );
+  const matches = why && goal.inHarness && !ended ? (await linksByGoal(open)).get(goal) : undefined;
+  const changes =
+    !ended && run.criteria.some((c) => c.proves?.length)
+      ? await (await import('./criterion-changes.js')).criterionChanges(
+          root,
+          slug,
+          run.criteria,
+          run,
+        )
+      : undefined;
   let shown: ShownGoal = {
     status,
     goal: slug,
@@ -792,22 +1027,45 @@ export async function currentGoal(
   };
   const fits = (candidate: ShownGoal): boolean =>
     Buffer.byteLength(JSON.stringify(candidate)) <= RESUME_GOAL_BYTES;
-  if (!fits(shown)) return { status, line, read };
+  const roomy = fits(shown);
+  const { from, became } = run;
+  // `cleo plan <slug>` in the line opens it, so the version it replaced is not named here.
+  const plan = planChange
+    ? { plan: planChange.plan, to: planChange.to, next: planChange.next }
+    : undefined;
   // In order of need. A prefix of the criteria would hide unproven work: all of them or none.
-  const parts: (Partial<ShownGoal> | false | undefined)[] = [
+  const parts: (Partial<ShownGoal> | false | null | undefined)[] = [
     next && { next },
+    plan && { planChange: plan },
     stalledSince !== null && { stalledSince },
     next && !!first?.statement && { next: { ...next, statement: first.statement } },
-    !ended && run.next !== null && { step: run.next },
+    !ended && !planChange && run.next !== null && { step: run.next },
+    from && { from },
+    became && { became },
     // The line cuts a long text; the list has it whole, also where it finds no room here.
     goal.inHarness && run.usage && { usage: run.usage },
     goal.inHarness && goal.title !== null && { text: goal.title },
     { byCriterion: Object.fromEntries(run.criteria.map((row) => [row.id, row.status])) },
     { selection: ended ? 'latest-finished' : why || byHand ? 'latest-open' : 'latest-live' },
   ];
-  for (const part of parts) {
+  for (const part of roomy ? parts : []) {
     const candidate = part ? { ...shown, ...part } : shown;
     if (fits(candidate)) shown = candidate;
   }
-  return { ...shown, line };
+  const line = goalLine(
+    goal,
+    why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
+    (why && !goal.run.ended && continueWith(goal, root, matches)) || read,
+    open.length > 0 ? rest : [],
+    [planChange && `PLAN CHANGED: ${planChange.read}`, unread && 'PLAN NOT CHECKED', ends]
+      .filter(Boolean)
+      .join(' | '),
+    changes,
+    {
+      ...(!shown.planChange && plan && { plan }),
+      ...(!shown.from && from && { from }),
+      ...(!shown.became && became && { became }),
+    },
+  );
+  return roomy ? { ...shown, line } : { status, line, read };
 }

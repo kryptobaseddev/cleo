@@ -175,6 +175,7 @@ describe('agentmbx/core transport seam', () => {
     const result = await createAgentMbxCoreTransport(open).send({
       as: 'cleo-rpc',
       to: 'task:T14981',
+      project: '/work/shop',
       subject: 'task/v1 T14981 handoff applied',
       body: 'CLEO handoff applied',
       kind: 'task',
@@ -191,6 +192,7 @@ describe('agentmbx/core transport seam', () => {
       {
         from: 'cleo-rpc',
         to: ['task:T14981'],
+        project: '/work/shop',
         subject: 'task/v1 T14981 handoff applied',
         body: 'CLEO handoff applied',
         kind: 'task',

@@ -82,6 +82,10 @@ describe('copies of files', () => {
       replaces: first.id,
     });
     expect((await listSaves(root, { history: true })).copies).toHaveLength(3);
+    expect(await listSaves(root, { taskId: 'T1', history: true })).toEqual({
+      states: [],
+      copies: [],
+    });
     expect((await readSavedState(root, first.id))?.text).toBe('one');
   });
 

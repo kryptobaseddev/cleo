@@ -57,6 +57,18 @@ export interface TaskRecordRelationCounts {
   docs: number;
 }
 
+/** One goal of a task that a split or combine made or ended (T16624). */
+export interface TaskRecordGoalMove {
+  /** The goal's id. */
+  goal: string;
+  /** The runtime's state of its run. */
+  status: string;
+  /** Goals its criteria stood in first. */
+  from?: string[];
+  /** Goals its criteria moved to. */
+  became?: string[];
+}
+
 /** String-widened Task for JSON serialization in dispatch/LAFS layer. */
 export interface TaskRecord extends RecordProjectionDisclosure {
   /** Search provenance when this full record is returned by task search. */
@@ -108,6 +120,8 @@ export interface TaskRecord extends RecordProjectionDisclosure {
   blockedBy?: string[];
   /** Compact counts for relationships and docs, kept in default MVI projection. */
   relationCounts?: TaskRecordRelationCounts;
+  /** Goals for this task that were split or combined: where they came from, what they became (T16624). */
+  goalMoves?: TaskRecordGoalMove[];
   cancellationReason?: string;
   /** Why the task was cancelled (T14267). */
   cancellationKind?: string;

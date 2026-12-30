@@ -36,6 +36,7 @@ import { bindTerminalToSession } from '../../store/session-store.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
 import { checkGoalStopHooks } from '../../system/health.js';
+import { taskShow } from '../../tasks/show.js';
 import { copyGoals, copyGoalsEverywhere, isGoalStored, restoreGoal } from '../copy.js';
 import {
   copyGoalsNow,
@@ -154,7 +155,7 @@ if (verb === 'export') {
     console.log(JSON.stringify({ ok: false, code: 'E_TAKEOVER_HOLDER_LIVE', reason, holder: run.bound }));
     process.exit(1);
   }
-  run.bound.sessionID = 'native-2';
+  run.bound = { harness: 'claude', ...run.bound, sessionID: 'native-2' };
   run.bound.harness = process.env.GOAL_HARNESS ?? run.bound.harness;
   run.revision++;
   fs.writeFileSync(file, JSON.stringify(run));
@@ -827,12 +828,29 @@ describe('the current goal on resume and briefing (T16589)', () => {
     });
   });
 
-  it('puts the goal the owner set last first, and names the others', async () => {
+  // Before T16692 the goal set last came first, whoever read it: often one that was not theirs.
+  it('puts the goal with the newest turn that nobody drives first, and names the others', async () => {
     other({ status: 'budget_limited', createdAt: RUN.createdAt - 1, updatedAt: RUN.updatedAt + 9 });
-    const others = '1 other open goal: lead-continuity; all: cleo goal status --open';
     expect(await lineOf()).toBe(
-      `OWNER GOAL Ship A | ship-a | 1/2 | claude | cleo goal status | ${others}`,
+      'OWNER GOAL Ship A | lead-continuity | 1/2 | its run is used up, nobody drives it | cleo goal resume lead-continuity | 1 other open goal: ship-a; all: cleo goal status --open',
     );
+    // One another session drives right now is not the one to pick up. "cleo goal status" would show
+    // that one, since it was written last, so the line names the list.
+    other({ createdAt: RUN.createdAt - 1 });
+    putRun({ updatedAt: Date.now() });
+    expect(await currentGoal(root)).toMatchObject({
+      goal: 'lead-continuity',
+      status: 'running',
+      read: 'cleo goal status --open',
+      line: expect.stringMatching(
+        /\| lead-continuity \|.* \| cleo goal status --open \| 1 other open goal: ship-a/,
+      ),
+    });
+    // One whose run was aborted comes after both.
+    other({ status: 'aborted', updatedAt: RUN.updatedAt + 9 });
+    expect(await currentGoal(root)).toMatchObject({ goal: 'ship-a' });
+    other({ status: 'budget_limited', createdAt: RUN.createdAt - 1, updatedAt: RUN.updatedAt + 9 });
+    putRun();
     expect((await listOpenGoals(root)).map((row) => [row.goal, row.status])).toEqual([
       ['ship-a', 'running'],
       ['lead-continuity', 'budget_limited'],
@@ -845,6 +863,35 @@ describe('the current goal on resume and briefing (T16589)', () => {
       goal: 'ship-a',
       line: expect.stringContaining('1 other open goal: lead-continuity; all: '),
     });
+  });
+
+  it('names the goal of the task in focus before one with a newer turn (T16692)', async () => {
+    other({ status: 'budget_limited', updatedAt: RUN.updatedAt + 9 });
+    const file = join(root, '.cleo', 'goals', 'lead-continuity', 'goal.yaml');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('[T1]', '[T7]').replace('T3#', 'T7#'));
+    const accessor = await getTaskAccessor(root);
+    await seedTasks(accessor, [{ id: 'T1', title: 'Of ship-a', status: 'pending' }]);
+    const id = 'ses_20260929000001_aaaaaa';
+    const at = new Date().toISOString();
+    await accessor.upsertSingleSession({
+      id,
+      name: id,
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: 'T1', setAt: at },
+      startedAt: at,
+      lastActivity: at,
+    });
+    vi.stubEnv('CLEO_SESSION_ID', id);
+    expect(await lineOf()).toMatch(/\| ship-a \|.*1 other open goal: lead-continuity; all: /);
+    // Of two that serve the task, the one that can go on, though the other has the newer turn.
+    other({ status: 'aborted', updatedAt: RUN.updatedAt + 9 });
+    expect(await currentGoal(root)).toMatchObject({ goal: 'ship-a' });
+    // The goal this session holds itself still comes first.
+    other({ bound: { ...RUN.bound, sessionID: 'native-9' } });
+    writeFileSync(file, readFileSync(file, 'utf8').replace('[T1]', '[T7]').replace('T3#', 'T7#'));
+    const holder = { ...process.env, CLAUDE_CODE_SESSION_ID: 'native-9' };
+    expect(await currentGoal(root, holder)).toMatchObject({ goal: 'lead-continuity' });
   });
 
   it('names as many of many goals as fit, and counts the rest (T16630)', async () => {
@@ -928,6 +975,89 @@ describe('the current goal on resume and briefing (T16589)', () => {
     ]);
     await copyGoals(root);
     expect((await stored()).run?.reason).toBe(reason);
+  });
+
+  it('shows where a split goal came from and what it became, also on its task (T16624)', async () => {
+    await seedTasks(await getTaskAccessor(root), [
+      { id: 'T1', title: 'Ship A', status: 'pending' },
+    ]);
+    putRun({
+      status: 'paused',
+      reason: 'waits for its first session (from ship-all)',
+      sessionID: 'unheld:m1',
+      bound: undefined,
+      harness: { name: 'claude' },
+      criteria: {
+        C1: { status: 'pass', from: { goal: 'ship-all', run: 'r0', criterion: 'C4' } },
+        C2: { status: 'unknown', from: { goal: 'ship-all', run: 'r0', criterion: 'C5' } },
+      },
+    });
+    const waits = 'waits for its first session';
+    expect(await lineOf()).toContain(`| ${waits} | cleo goal resume ship-a`);
+    expect(await currentGoal(root)).toMatchObject({ from: ['ship-all'] });
+    const moves = { from: ['ship-all'], trace: 'cleo trace ship-a' };
+    expect(await listOpenGoals(root)).toMatchObject([{ state: waits, harness: null, moves }]);
+    await copyGoals(root);
+    const shown = async () => {
+      const result = await taskShow(root, 'T1');
+      return result.success ? result.data.task.goalMoves : result.error;
+    };
+    expect(await shown()).toEqual([{ goal: 'ship-a', status: 'paused', from: ['ship-all'] }]);
+    // Also when its files are gone, and in the answer that brings them back.
+    rmSync(goal, { recursive: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ status: 'files-missing', moves }]);
+    expect(await resumeGoal(root)).toMatchObject({
+      success: true,
+      data: { restored: true, moves },
+    });
+
+    // A goal that was split up is over, and still says what it became.
+    putRun({
+      revision: 9,
+      status: 'superseded',
+      became: [
+        { move: 'm2', goal: 'ship-b', run: 'r1', criteria: { C1: 'C1' } },
+        { move: 'm2', goal: 'ship-c', run: 'r2', criteria: { C2: 'C1' } },
+      ],
+    });
+    await copyGoals(root);
+    expect(await listOpenGoals(root)).toEqual([]);
+    expect(await shown()).toEqual([
+      { goal: 'ship-a', status: 'superseded', became: ['ship-b', 'ship-c'] },
+    ]);
+
+    // The archive has a row of its own; the run is still one goal, with its last state.
+    putRun({
+      revision: 12,
+      status: 'complete',
+      criteria: { C1: { status: 'pass', from: { goal: 'ship-all' } }, C2: { status: 'pass' } },
+    });
+    const archive = join(root, '.cleo', 'goals-archive', 'ship-a');
+    mkdirSync(dirname(archive), { recursive: true });
+    renameSync(goal, archive);
+    await copyGoals(root);
+    expect(await listGoals(root, NOBODY)).toHaveLength(2);
+    expect(await shown()).toEqual([{ goal: 'ship-a', status: 'complete', from: ['ship-all'] }]);
+  });
+
+  it('says on the task that a goal was ended, also after its archive was copied (T16685)', async () => {
+    await seedTasks(await getTaskAccessor(root), [
+      { id: 'T1', title: 'Ship A', status: 'pending' },
+    ]);
+    putRun({
+      status: 'paused',
+      criteria: { C1: { status: 'pass', from: { goal: 'ship-all' } }, C2: { status: 'pass' } },
+    });
+    await copyGoals(root);
+    expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({ success: true });
+    const archive = join(root, '.cleo', 'goals-archive', 'ship-a');
+    mkdirSync(dirname(archive), { recursive: true });
+    renameSync(goal, archive);
+    await copyGoals(root);
+    expect(await taskShow(root, 'T1')).toMatchObject({
+      success: true,
+      data: { task: { goalMoves: [{ goal: 'ship-a', status: 'ended', from: ['ship-all'] }] } },
+    });
   });
 
   it('gives the full words of the owner in one read, with and without the files (T16651)', async () => {
@@ -1127,6 +1257,25 @@ describe('the current goal on resume and briefing (T16589)', () => {
     } finally {
       closeDb();
       rmSync(linked, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('what a takeover brings along (T16618)', () => {
+  it('names the plan, the finished steps and the next one', async () => {
+    const plan = '{ref: reader-plan, version: x, task: T1, title: The reader plan}';
+    put('goal.yaml', `${YAML}meta: {plan: ${plan}}\n`);
+    try {
+      expect(await resumeGoal(root)).toMatchObject({
+        success: true,
+        data: {
+          // The document is not in this store; the goal still says which plan it is.
+          plans: [{ ref: 'reader-plan', title: 'The reader plan', tasks: ['T1'], state: null }],
+          steps: { finished: ['C1'], next: { id: 'C2', statement: 'It is safe.' } },
+        },
+      });
+    } finally {
+      closeDb();
     }
   });
 });
@@ -1455,6 +1604,26 @@ describe('cleo goal resume (T16589)', () => {
     expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
   });
 
+  it('T16670 warns on briefing, lost files and transfer without revising the contract or proofs', async () => {
+    const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
+    const yaml = YAML.replace('T3#AC1', ref);
+    put('goal.yaml', yaml);
+    const before = folder();
+    const warning = `1 missing (${ref})`;
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(folder()).toEqual(before);
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    closeDb();
+    expect(await currentGoal(root)).toMatchObject({ line: expect.stringContaining(warning) });
+    expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: { criterionChanges: expect.stringContaining(warning) },
+    });
+    expect(readFileSync(join(goal, 'goal.yaml'), 'utf8')).toBe(yaml);
+    expect(JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).criteria).toEqual(RUN.criteria);
+  });
+
   it('brings a deleted folder back, binds it to the new session and stores that', async () => {
     await copyGoals(root);
     rmSync(goal, { recursive: true });
@@ -1593,6 +1762,21 @@ describe('cleo goal resume (T16589)', () => {
     });
   });
 
+  it('names the protection that keeps a goal from finishing, and the way out (T16662)', async () => {
+    const file = join(goal, 'goal.yaml');
+    // As CLEO wrote it.
+    put('goal.yaml', `${YAML}protect:\n  - .cleo/**\nassumptions: []\n`);
+    const named = await resumeGoal(root);
+    const [limit = ''] = (named.success && named.data.limits) || [];
+    const [, repair = ''] = /run: (grep .*) \| cleo-goal amend ship-a --file - /.exec(limit) ?? [];
+    const { stdout } = spawnSync('sh', ['-c', repair], { encoding: 'utf8' });
+    expect(stdout).toBe(`${YAML}protect:\nassumptions: []\n`);
+    expect(readFileSync(file, 'utf8')).toContain('.cleo/**');
+    put('goal.yaml', `${YAML}protect: [packages/secret]\n`);
+    const taken = await resumeGoal(root, { from: 'native-2' });
+    expect(taken.success && taken.data).not.toHaveProperty('limits');
+  });
+
   it('names the first open criterion when only later ones find room (T16639)', async () => {
     const { criteria } = largeGoal();
     const long = criteria.map((row, i) =>
@@ -1671,6 +1855,31 @@ describe('cleo goal resume (T16589)', () => {
         code: 'E_GOAL_TAKEOVER_FAILED',
         message: expect.stringContaining('cannot take a goal over yet'),
         fix: expect.stringContaining('npm i -g @cleocode/goal'),
+      },
+    });
+  });
+
+  it('takes the id of a task for the goal that serves it, in either case (T16683)', async () => {
+    for (const slug of ['T1', 't1'])
+      expect(await resumeGoal(root, { slug })).toMatchObject({
+        success: true,
+        data: { dir: goal },
+      });
+    // A criterion that proves another task links it too, as in cleo goal status --task.
+    expect(await resumeGoal(root, { slug: 't3' })).toMatchObject({ data: { dir: goal } });
+    expect(await resumeGoal(root, { slug: 'T9' })).toMatchObject({
+      error: { code: 'E_NOT_FOUND' },
+    });
+    const draft = join(root, '.cleo', 'goals', 'ship-c');
+    mkdirSync(draft);
+    writeFileSync(
+      join(draft, 'goal.yaml'),
+      YAML.replace('ship-a', 'ship-c').replace('[T1]', '[T7]').replace('T3#', 'T7#'),
+    );
+    expect(await resumeGoal(root, { slug: 'T7' })).toMatchObject({
+      error: {
+        message: expect.stringContaining('ship-c is drafted'),
+        fix: 'cleo goal start ship-c',
       },
     });
   });

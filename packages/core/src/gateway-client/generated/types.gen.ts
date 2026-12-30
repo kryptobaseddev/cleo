@@ -1435,6 +1435,39 @@ export type QueryTasksPlanResponses = {
 
 export type QueryTasksPlanResponse = QueryTasksPlanResponses[keyof QueryTasksPlanResponses];
 
+export type QueryTasksPlansData = {
+    body?: {
+        /**
+         * Task id, slug or plain words; every open plan without it
+         */
+        query?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tasks/plans';
+};
+
+export type QueryTasksPlansResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryTasksPlansResponse = QueryTasksPlansResponses[keyof QueryTasksPlansResponses];
+
 export type QueryTasksCompletionListData = {
     body: {
         /**

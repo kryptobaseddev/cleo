@@ -107,6 +107,105 @@ afterEach(() => {
 });
 
 describe('hostedGoalStatus (T16332)', () => {
+  it('keeps all valid drafts when no runtime is installed and skips backup folders', async () => {
+    for (const name of ['other', 'ship-a.bak']) {
+      const dir = join(root, '.opencode/goals', name);
+      mkdirSync(dir);
+      writeFileSync(join(dir, 'goal.yaml'), YAML.replaceAll('ship-a', name));
+    }
+    const result = await goalStatus({ projectRoot: root, env: { PATH: bin }, taskId: 'T1' });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        runtime: 'not-installed',
+        live: null,
+        goals: [{ slug: 'other' }, { slug: 'ship-a' }],
+      },
+    });
+  });
+
+  function installReader(full: boolean) {
+    // Exercise the installed-package boundary. The aggregate read names a different run.
+    fakeBin({ schemaVersion: 1, error: 'the bin should not run' });
+    writeFileSync(
+      join(bin, 'package.json'),
+      JSON.stringify({
+        name: '@cleocode/goal',
+        type: 'module',
+        exports: { './status': './status.js' },
+      }),
+    );
+    writeFileSync(
+      join(bin, 'status.js'),
+      `
+      const a = ${JSON.stringify(LIVE)}
+      const b = { ...a, goal: 'other', runId: 'r2' }
+      export async function readStatus(root, {slug, env}) {
+        if (!slug) return b
+        const live = slug === a.goal || env.BOTH
+        return {schema:'open-goal.status/v1', slug, state:live?'live':'missing',
+          runId:live?(slug === a.goal ? a : b).runId:null, holds:[]}
+      }
+      ${full ? 'export' : ''} async function readStatusForGoal(root, slug, {env}) {
+        if (env.WRONG) return b
+        if (env.ARCHIVE) return { ...a, archived:true }
+        if (env.DRAFT) return {schemaVersion:1, goal:null, runId:null, status:'none'}
+        return slug === a.goal ? a : b
+      }
+    `,
+    );
+  }
+
+  it('refuses to hide a live run on older runtimes and redacts the refusal on a host', async () => {
+    installReader(false);
+    const task = { projectRoot: root, env: { PATH: bin }, taskId: 'T1' };
+    expect(await goalStatus(task)).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_RUNTIME_FAILED',
+        message: expect.stringContaining('ship-a'),
+        fix: expect.stringMatching(/^Upgrade CLEO Goal/),
+      },
+    });
+    for (const result of [await hostedGoalStatus(task), await goalProgress(task)]) {
+      expect(result).toMatchObject({ success: false, error: { code: 'E_GOAL_RUNTIME_FAILED' } });
+      expect(JSON.stringify(result)).not.toMatch(/ship-a|other|secret/);
+    }
+  });
+
+  it('uses the task run on CLI and host, even when a different goal is current (T16691)', async () => {
+    installReader(true);
+    const opts = { projectRoot: root, env: { PATH: bin } };
+    const task = { ...opts, taskId: 'T3' };
+    expect(await goalStatus(opts)).toMatchObject({ data: { live: { runId: 'r2' } } });
+    expect(await goalStatus(task)).toMatchObject({ data: { live: LIVE } });
+    const hosted = await hostedGoalStatus(task);
+    expect(hosted).toMatchObject({ data: { live: { runId: 'r1', proven: 1, total: 4 } } });
+    expect(JSON.stringify(hosted)).not.toContain('secret');
+    expect(await goalProgress(task)).toMatchObject({ data: { run: { runId: 'r1', next: 'C3' } } });
+    expect(await goalProgress({ ...task, env: { ...opts.env, DRAFT: '1' } })).toMatchObject({
+      data: { run: null },
+    });
+    const reused = { ...task, env: { ...opts.env, ARCHIVE: '1' } };
+    expect(await goalStatus(reused)).toMatchObject({ data: { live: null } });
+    expect(await hostedGoalStatus(reused)).toMatchObject({ data: { live: null } });
+    expect(await goalProgress(reused)).toMatchObject({ data: { run: null } });
+    expect(await goalStatus({ ...task, env: { ...opts.env, WRONG: '1' } })).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_RUNTIME_FAILED' },
+    });
+    const other = join(root, '.opencode', 'goals', 'other');
+    mkdirSync(other);
+    writeFileSync(join(other, 'goal.yaml'), YAML.replaceAll('ship-a', 'other'));
+    expect(await goalProgress(task)).toMatchObject({ data: { run: { runId: 'r1' } } });
+    expect(await goalProgress({ ...task, env: { ...opts.env, BOTH: '1' } })).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_AMBIGUOUS' },
+    });
+    expect(readdirSync(other)).toEqual(['goal.yaml']);
+    expect(readdirSync(join(root, '.opencode/goals/ship-a'))).toEqual(['goal.yaml']);
+  });
+
   it('leaves out check output and fields the contract does not list, which the local status keeps', async () => {
     const bound = {
       harness: 'claude',
