@@ -29,8 +29,7 @@ import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
-import { unreadCodexGoals } from './codex-goal.js';
-import { goalFolders, storeMark } from './copy-stamp.js';
+import { goalFolders, goalReadProblems } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS, goalStalledSince, isGoalMoving } from './driver.js';
 import { harnessGoals } from './harness-copy.js';
@@ -153,7 +152,8 @@ async function openInHarness(root: string): Promise<(OpenGoal & { readonly over:
     if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return [];
     return (await harnessGoals(root)).map(({ id, sessionId, text, run, stored, activeAt }) => ({
       id,
-      slug: `${run.harness}:${sessionId.slice(0, 8)}`,
+      // Kimi puts the same word before each id.
+      slug: `${run.harness}:${sessionId.replace(/^session_/, '').slice(0, 8)}`,
       runId: id.slice(id.lastIndexOf(':') + 1),
       title: text,
       run,
@@ -315,10 +315,14 @@ const OPEN_STATES = ['running', 'waiting', 'verifying', 'paused', 'blocked', 'ne
 const isSessionActive = ({ activeAt = 0 }: OpenGoal): boolean =>
   Date.now() - activeAt < GOAL_QUIET_MS;
 
+/** Bytes of the reason a harness gives for a stop, so that the line keeps its limit. */
+const REASON_BYTES = 120;
+
 /** Name and resume command of a harness with goals of its own. */
 const GOAL_KEEPERS: Readonly<Record<string, { readonly name: string; readonly resume: string }>> = {
   claude: { name: 'Claude Code', resume: 'claude --resume' },
   codex: { name: 'Codex', resume: 'codex resume' },
+  kimi: { name: 'Kimi', resume: 'kimi --session' },
 };
 
 /** The harness that keeps a goal set in it. */
@@ -335,9 +339,9 @@ function judgedInHarness(goal: OpenGoal): string {
   const seen = isSessionActive(goal)
     ? `its session was active in the last ${GOAL_QUIET_MS / 60_000} minutes`
     : `no judged turn since ${minuteOf(run.updatedAt)}`;
-  // Codex can stop driving a goal that stays set: paused, blocked or out of tokens.
+  // Codex and Kimi can stop driving a goal that stays set: paused, blocked or out of tokens.
   if (run.status !== 'running')
-    return `${run.status} in ${keeperOf(run).name}${run.next ? `: ${run.next}` : ''}, ${seen}${unstored}`;
+    return `${run.status} in ${keeperOf(run).name}${run.next ? `: ${shorten(run.next, REASON_BYTES)}` : ''}, ${seen}${unstored}`;
   return `judged by ${run.harness} itself, ${seen}${unstored}`;
 }
 
@@ -514,9 +518,7 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
  * @returns Empty when everything was read.
  */
 export function goalsNotRead(projectRoot: string): string[] {
-  const root = realpathSync(projectRoot);
-  const { problem } = unreadCodexGoals(root, storeMark(root));
-  return problem ? [problem] : [];
+  return goalReadProblems(realpathSync(projectRoot));
 }
 
 type ShownGoal = Extract<ResumeGoal, { runId: string }>;

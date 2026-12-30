@@ -103,7 +103,13 @@ const goal: z.ZodType<ResumeGoal> = z
       step: z.string().optional(),
       text: z.string().optional(),
       usage: z
-        .object({ tokenBudget: count.nullable(), tokensUsed: count, secondsUsed: count })
+        .object({
+          tokenBudget: count.nullable(),
+          tokensUsed: count,
+          secondsUsed: count,
+          turnBudget: count.optional(),
+          secondsBudget: count.optional(),
+        })
         .optional(),
       runId: z.string().min(1),
       proven: count,

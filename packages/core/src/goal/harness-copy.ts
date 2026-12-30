@@ -14,6 +14,7 @@ import { getDb } from '../store/sqlite.js';
 import { codexActiveAt, codexGoalsAfter, unreadCodexGoals } from './codex-goal.js';
 import { sessionActiveAt, storeMark, unreadGoals } from './copy-stamp.js';
 import { goalsAfter, type HarnessGoal, markRead } from './harness-goal.js';
+import { kimiActiveAt, kimiGoalsAfter, markKimiRead, unreadKimiGoals } from './kimi-goal.js';
 import { goalStatusOf } from './run-file.js';
 
 /** Every harness goal the store holds. */
@@ -31,6 +32,12 @@ function storedGoals(db: Pick<NodeSQLiteDatabase, 'select'>): HarnessGoal[] {
       kind.kind === 'harness' && run ? [{ id, sessionId: kind.harnessSessionId, text, run }] : [],
     );
 }
+
+/** When a session last wrote, for harnesses other than Claude Code. */
+const ACTIVE_AT: Readonly<Record<string, (root: string, sessionId: string) => number>> = {
+  codex: codexActiveAt,
+  kimi: kimiActiveAt,
+};
 
 /**
  * Every goal set in a harness, with what its session recorded since the last copy.
@@ -50,13 +57,17 @@ export async function harnessGoals(
   const inCodex = stored.filter(({ run }) => run.harness === 'codex');
   for (const goal of codexGoalsAfter(unreadCodexGoals(root, storeMark(root)), inCodex))
     now.set(goal.id, goal);
+  for (const { sessionId, records } of unreadKimiGoals(root, storeMark(root)).sessions) {
+    const before = stored.filter((goal) => goal.sessionId === sessionId);
+    for (const goal of kimiGoalsAfter(sessionId, records, before)) now.set(goal.id, goal);
+  }
   const held = new Set(stored.map(({ id }) => id));
   return [...now.values()].map((goal) => ({
     ...goal,
     stored: held.has(goal.id),
     activeAt: Math.max(
       goal.run.updatedAt,
-      (goal.run.harness === 'codex' ? codexActiveAt : sessionActiveAt)(root, goal.sessionId),
+      (ACTIVE_AT[goal.run.harness ?? ''] ?? sessionActiveAt)(root, goal.sessionId),
     ),
   }));
 }
@@ -138,6 +149,18 @@ export async function storeHarnessGoals(root: string): Promise<string[]> {
       { behavior: 'immediate' },
     );
     codex.stored();
+  }
+  for (const { sessionId, path, records, end } of unreadKimiGoals(root, storeMark(root), true)
+    .sessions) {
+    db.transaction(
+      // @sync-invariant none:local-only a goal's rows stay on this device
+      (tx) => {
+        const before = storedGoals(tx).filter((goal) => goal.sessionId === sessionId);
+        changed.push(...saveGoals(tx, kimiGoalsAfter(sessionId, records, before), before));
+      },
+      { behavior: 'immediate' },
+    );
+    markKimiRead(root, path, end, storeMark(root));
   }
   return changed;
 }

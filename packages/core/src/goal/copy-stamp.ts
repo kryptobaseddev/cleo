@@ -36,6 +36,7 @@ import {
   readTail,
   TAIL_BYTES,
 } from './harness-goal.js';
+import { unreadKimiGoals } from './kimi-goal.js';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -288,13 +289,26 @@ export function sessionActiveAt(root: string, sessionId: string, env: Env = proc
  * Whether a goal was set or changed in a harness itself since the store last took them (T16652).
  *
  * @param root - Real path of a checkout.
- * @returns `true` when a copy would take something from Claude Code or Codex.
+ * @returns `true` when a copy would take something from Claude Code, Codex or Kimi.
  */
 export function hasUnreadGoals(root: string): boolean {
   const store = storeMark(root);
   if (unreadGoals(root, store).length > 0) return true;
   const { rows, cleared } = unreadCodexGoals(root, store);
-  return rows.length + cleared.length > 0;
+  return rows.length + cleared.length > 0 || unreadKimiGoals(root, store).sessions.length > 0;
+}
+
+/**
+ * What of the goals set in a harness itself could not be read, one line each (T16652).
+ *
+ * @param root - Real path of a checkout.
+ * @returns Empty when everything was read.
+ */
+export function goalReadProblems(root: string): string[] {
+  const store = storeMark(root);
+  return [unreadCodexGoals(root, store).problem, unreadKimiGoals(root, store).problem].flatMap(
+    (problem) => problem ?? [],
+  );
 }
 
 /** Whether a goal changed since its last finished copy, or one was set in a harness itself. */
@@ -335,8 +349,7 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
         if (gap) missing.push(`${slug}${at}: ${gap}`);
       }
     }
-    const { problem } = unreadCodexGoals(here, storeMark(here));
-    if (problem) missing.push(problem);
+    missing.push(...goalReadProblems(here));
     return missing.length > 0 ? missing.join('; ') : null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);

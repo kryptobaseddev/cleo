@@ -2610,12 +2610,11 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
 
 /** Whether a harness session of the project has a goal the store has not seen, or may have one (T16589). */
 async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
-  const { claudeSessionFolder, hasCodexHome } = await import('../paths.js');
-  if (!existsSync(claudeSessionFolder(root)) && !hasCodexHome()) return false;
-  const { hasUnreadGoals, storeMark } = await import('../goal/copy-stamp.js');
-  if (hasUnreadGoals(root)) return true;
-  const { unreadCodexGoals } = await import('../goal/codex-goal.js');
-  return unreadCodexGoals(root, storeMark(root)).problem !== null;
+  const { claudeSessionFolder, hasCodexHome, kimiHomes } = await import('../paths.js');
+  if (!existsSync(claudeSessionFolder(root)) && !hasCodexHome() && kimiHomes(root).length === 0)
+    return false;
+  const { goalReadProblems, hasUnreadGoals } = await import('../goal/copy-stamp.js');
+  return hasUnreadGoals(root) || goalReadProblems(root).length > 0;
 }
 
 /** Whether the store holds a goal without a folder here: gone, in another checkout or set in a harness (T16589). */

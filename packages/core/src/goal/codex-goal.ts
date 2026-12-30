@@ -234,7 +234,10 @@ function originOf(home: string): string | null {
  * @returns `null` when the folder does not say: nothing there belongs to CLEO, or it is gone
  *   and has another or no `origin`. Such a goal is left out, and looked at again each time.
  */
-function placeOf(root: string, { cwd, origin }: Pick<Thread, 'cwd' | 'origin'>): boolean | null {
+export function placeOf(
+  root: string,
+  { cwd, origin }: Pick<Thread, 'cwd' | 'origin'>,
+): boolean | null {
   const home = realpathSync(resolveStoreOwnerRoot(root));
   if (!existsSync(cwd))
     return isWithin(home, cwd) || (origin !== null && origin === originOf(home)) ? true : null;
