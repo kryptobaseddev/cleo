@@ -1,0 +1,46 @@
+name: Targeted check T16459
+on:
+  push:
+    branches: [verify/t16459-review]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.16.0' }
+      - uses: pnpm/action-setup@v4
+        with: { version: '10.30.0', run_install: false }
+      - run: |
+          cargo build --release -p worktree-napi
+          cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @cleocode/cant run build:napi
+      - run: pnpm run build
+      - name: own tests
+        if: always()
+        run: |
+          set -e
+          (cd packages/core && pnpm vitest run src/cloud/__tests__/nexus-vault.test.ts -t T16459)
+          (cd packages/cleo && pnpm vitest run src/cli/lib/__tests__/nexus-cloud-cli-sync.test.ts)
+      - name: red without the fix
+        if: always()
+        run: |
+          base=$(git merge-base origin/main HEAD~1)
+          files=$(git diff --name-only --diff-filter=M $base...HEAD~1 -- packages/core/src | grep -v __tests__)
+          echo "$files"
+          git checkout $base -- $files
+          if (cd packages/core && pnpm vitest run src/cloud/__tests__/nexus-vault.test.ts -t 'a push stopped with'); then echo "PASSED WITHOUT THE FIX"; code=1; else echo "RED AS EXPECTED"; code=0; fi
+          git checkout HEAD -- $files
+          exit $code
+      - name: neighbours
+        if: always()
+        run: |
+          (cd packages/core && pnpm vitest run src/store/sync src/cloud); (cd packages/cleo && pnpm vitest run src/cli/lib/__tests__)
+      - name: types
+        if: always()
+        run: pnpm exec tsc -b packages/core packages/cleo
