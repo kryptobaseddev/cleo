@@ -302,7 +302,7 @@ const statusCommand = defineCommand({
       const { goalsNotRead, listOpenGoals } = await import('@cleocode/core/goal/current.js');
       const root = callerCheckout();
       const goals = await listOpenGoals(root);
-      const notRead = goalsNotRead(root);
+      const notRead = await goalsNotRead(root);
       cliOutput(
         { goals, ...(notRead.length > 0 && { notRead }) },
         { command: 'goal status', operation: 'goal.status' },

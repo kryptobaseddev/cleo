@@ -30,8 +30,7 @@ import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from '../sessions/terminal-
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
-import { unreadCodexGoals } from './codex-goal.js';
-import { goalFolders, storeMark } from './copy-stamp.js';
+import { goalFolders, goalReadProblems } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
 import {
   GOAL_QUIET_MS,
@@ -179,18 +178,22 @@ async function storedRuns(root: string): Promise<ReadonlyMap<string, StoredRun>>
   return runs;
 }
 
+/** A session id without the word Kimi puts before each of its own. */
+const ownPart = (sessionId: string): string => sessionId.replace(/^session_/, '');
+
 /** The goals set in a harness itself, as open goals. Without a store that can be read: none. */
 async function openInHarness(root: string): Promise<(OpenGoal & { readonly over: boolean })[]> {
   try {
     if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return [];
     const goals = await harnessGoals(root);
     // A Codex id starts with the time, so two sessions of one minute begin alike.
-    const short = Map.groupBy(new Set(goals.map((goal) => goal.sessionId)), (id) => id.slice(0, 8));
+    const ids = new Set(goals.map((goal) => ownPart(goal.sessionId)));
+    const short = Map.groupBy(ids, (id) => id.slice(0, 8));
     const nameOf = (id: string): string =>
       (short.get(id.slice(0, 8))?.length ?? 0) > 1 ? id : id.slice(0, 8);
     return goals.map(({ id, sessionId, text, run, stored, activeAt, root: at }) => ({
       id,
-      slug: `${run.harness}:${nameOf(sessionId)}`,
+      slug: `${run.harness}:${nameOf(ownPart(sessionId))}`,
       runId: id.slice(id.lastIndexOf(':') + 1),
       title: text,
       intent: text,
@@ -394,7 +397,7 @@ const OPEN_STATES = ['running', 'waiting', 'verifying', 'paused', 'blocked', 'ne
 /** Those of them in which the run takes no turn until somebody continues it. */
 const STOPPED_STATES = ['paused', 'blocked', 'needs_review'];
 
-/** Most bytes of the engine's reason in the line. */
+/** Most bytes in the line of the reason an engine or a harness gives for a stop. */
 const REASON_BYTES = 80;
 
 /** Whether the session of a goal set in a harness itself may still be working. */
@@ -405,6 +408,7 @@ export const isSessionActive = ({ activeAt = 0 }: OpenGoal): boolean =>
 const GOAL_KEEPERS: Readonly<Record<string, { readonly name: string; readonly resume: string }>> = {
   claude: { name: 'Claude Code', resume: 'claude --resume' },
   codex: { name: 'Codex', resume: 'codex resume' },
+  kimi: { name: 'Kimi', resume: 'kimi --session' },
 };
 
 /** The harness that keeps a goal set in it. */
@@ -423,9 +427,9 @@ function judgedInHarness(goal: OpenGoal): string {
   const seen = isSessionActive(goal)
     ? `its session was active in the last ${GOAL_QUIET_MS / 60_000} minutes`
     : `no judged turn since ${minuteOf(run.updatedAt)}`;
-  // Codex can stop driving a goal that stays set: paused, blocked or out of tokens.
+  // Codex and Kimi can stop driving a goal that stays set: paused, blocked or out of tokens.
   if (run.status !== 'running')
-    return `${run.status} in ${keeperOf(run).name}${run.next ? `: ${run.next}` : ''}, ${seen}${unstored}`;
+    return `${run.status} in ${keeperOf(run).name}${run.next ? `: ${shorten(run.next, REASON_BYTES)}` : ''}, ${seen}${unstored}`;
   return `judged by ${run.harness} itself, ${seen}${unstored}`;
 }
 
@@ -669,7 +673,9 @@ export const isNamed = ({ slug, same, inHarness, run }: OpenGoal, name: string):
   same?.includes(name) === true ||
   (inHarness === true &&
     name.length >= `${run.harness}:`.length + 8 &&
-    `${run.harness}:${run.harnessSessionId}`.startsWith(name));
+    `${run.harness}:${ownPart(run.harnessSessionId ?? '')}`.startsWith(
+      name.replace(':session_', ':'),
+    ));
 
 /** The goal that continues one of a harness that was moved to CLEO Goal (T16662). */
 export async function continuedBy(root: string, name: string): Promise<string | undefined> {
@@ -717,10 +723,8 @@ export async function goalTexts(projectRoot: string, name: string): Promise<Goal
  * @param projectRoot - Project root.
  * @returns Empty when everything was read.
  */
-export function goalsNotRead(projectRoot: string): string[] {
-  const root = realpathSync(projectRoot);
-  const { problem } = unreadCodexGoals(root, storeMark(root));
-  return problem ? [problem] : [];
+export async function goalsNotRead(projectRoot: string): Promise<string[]> {
+  return goalReadProblems(realpathSync(projectRoot));
 }
 
 type ShownGoal = Extract<ResumeGoal, { runId: string }>;

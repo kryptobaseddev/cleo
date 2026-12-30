@@ -495,7 +495,7 @@ export async function copyGoals(
     (await goalFolders(root)).filter(({ slug, dir, stamp }) =>
       options.slug === undefined ? copied.get(dir)?.stamp !== stamp : slug === options.slug,
     );
-  const unread = options.slug === undefined && hasUnreadGoals(root);
+  const unread = options.slug === undefined && (await hasUnreadGoals(root));
   if (!unread && (await changedFolders(copiedStamps(root))).length === 0) return [];
   const lock = await lockCopy(root, options.wait ?? 0);
   if (!lock) return null;

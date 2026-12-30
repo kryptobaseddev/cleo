@@ -263,7 +263,10 @@ export async function adoptHarnessGoal(
       `Nothing was taken over: a goal set in ${name} goes on only there for now`,
       {
         exitCode: ExitCode.VALIDATION_ERROR,
-        fix: reopen ?? `Open ${name} session ${sessionId} again`,
+        // A second process on a session that still works would drive the goal twice.
+        fix: isSessionActive(goal)
+          ? `Its session was active in the last ${GOAL_QUIET_MS / 60_000} minutes: go on there`
+          : (reopen ?? `Open ${name} session ${sessionId} again`),
         details: { holder },
       },
     );

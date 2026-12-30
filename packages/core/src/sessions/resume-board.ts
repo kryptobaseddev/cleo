@@ -2622,7 +2622,7 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
     if (goal.status !== 'none') return goal;
     // Files that could not be read are no proof that there is no goal (T16652).
     const { goalsNotRead } = await import('../goal/current.js');
-    return goalsNotRead(root).length > 0
+    return (await goalsNotRead(root)).length > 0
       ? { status: 'unknown', read: 'cleo goal status --open' }
       : goal;
   } catch {
@@ -2632,12 +2632,11 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
 
 /** Whether a harness session of the project has a goal the store has not seen, or may have one (T16589). */
 async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
-  const { claudeSessionFolder, hasCodexHome } = await import('../paths.js');
-  if (!existsSync(claudeSessionFolder(root)) && !hasCodexHome()) return false;
-  const { hasUnreadGoals, storeMark } = await import('../goal/copy-stamp.js');
-  if (hasUnreadGoals(root)) return true;
-  const { unreadCodexGoals } = await import('../goal/codex-goal.js');
-  return unreadCodexGoals(root, storeMark(root)).problem !== null;
+  const { claudeSessionFolder, hasCodexHome, kimiHomes } = await import('../paths.js');
+  if (!existsSync(claudeSessionFolder(root)) && !hasCodexHome() && kimiHomes(root).length === 0)
+    return false;
+  const { goalReadProblems, hasUnreadGoals } = await import('../goal/copy-stamp.js');
+  return (await hasUnreadGoals(root)) || (await goalReadProblems(root)).length > 0;
 }
 
 /** Whether the store holds a goal without a folder here: gone, in another checkout or set in a harness (T16589). */
@@ -5186,7 +5185,10 @@ function expandLeadView(
  * Name the command that installs the Claude question hooks when a missing one
  * may be why the wait is unknown (T15705). The state itself stays unknown.
  */
-async function withQuestionHookFix<T extends { state: string }>(projectRoot: string, wait: T) {
+async function withQuestionHookFix<T extends { state: string }>(
+  projectRoot: string,
+  wait: T,
+): Promise<T & { hooks?: string; fix?: string }> {
   if (wait.state !== 'unknown') return wait;
   try {
     const { inspectHeavyCommandHooks, isHeavyHookProblem } = await import(
@@ -5255,7 +5257,12 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     checkpoint: null,
     ownerWait: await withQuestionHookFix(projectRoot, read.observedWait),
   };
-  const unavailable = (reason: string, fix = 'cleo session board --lead') => ({
+  // Prefer a specific recovery read. Only replace the generic board hint.
+  const hookFix =
+    live?.ownerWait.hooks === 'missing' || live?.ownerWait.hooks === 'outdated'
+      ? live.ownerWait.fix
+      : undefined;
+  const unavailable = (reason: string, fix = hookFix ?? 'cleo session board --lead') => ({
     source: 'unavailable' as const,
     ...live,
     reason,

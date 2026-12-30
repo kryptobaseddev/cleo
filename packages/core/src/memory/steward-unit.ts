@@ -48,9 +48,10 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir, uptime, userInfo } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { getCleoHome, getCleoStateDir, getDefaultCleoHome } from '@cleocode/paths';
+import { hostBootMs } from '../store/pid-alive.js';
 
 /** launchd label of the steward agent. */
 export const STEWARD_LAUNCHD_LABEL = 'io.cleocode.maintain';
@@ -1011,9 +1012,11 @@ function runProblem(rec: StewardUnitRecord, stateDir: string, now: number): stri
   if (run !== null && run.finishedAt === undefined && now - started > STEWARD_STUCK_MS)
     return `the last pass (${run.startedAt}) never finished: it was killed or hangs`;
   const since = run === null ? installed : started;
-  // Nothing runs while the machine is off, so silence counts from the last boot.
-  const booted = Date.now() - uptime() * 1000;
-  if (since === 0 || now - Math.max(since, booted) <= STEWARD_SILENT_MS) return null;
+  // Nothing runs while the machine is off, so silence counts from the last boot. Without
+  // that time, nobody can say how long the pass was silent.
+  const booted = hostBootMs();
+  if (since === 0 || booted === null || now - Math.max(since, booted) <= STEWARD_SILENT_MS)
+    return null;
   return run === null
     ? `no pass has run since the unit was installed (${rec.installedAt})`
     : `no pass has run since ${run.startedAt}`;
