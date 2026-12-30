@@ -42,8 +42,9 @@
  * - **Conflicts are never dropped:** a concurrent divergent edit (the op's
  *   before-image differs from the current value, or it has none and its own
  *   value differs, T16717) is recorded whichever side wins, as is every
- *   typed-rule refusal or override, rank-max included. A device's own older
- *   values are none: it saw them when it wrote on (T16716).
+ *   typed-rule refusal or override, rank-max included. A replica's own older
+ *   values are none: it saw them when it wrote on. Under a new id only the
+ *   before-image shows that, because the file may have been put back (T16716).
  * - **Schema skew is refused** explicitly: an op naming a column this schema
  *   lacks is `refused-schema`, never partly applied ({@link checkSchemaVersion}
  *   covers the segment level).
@@ -479,23 +480,24 @@ function ruleVerdict(
   }
 }
 
-/** Whether one device wrote both HLCs, itself or a replica it succeeded: it had seen the older. */
-function sameDevice(a: string, b: string, ctx: MergeContext): boolean {
-  const [x, y] = [parseHlc(a).replica, parseHlc(b).replica];
-  return x === y || (ctx.heirOf !== undefined && ctx.heirOf(x) === ctx.heirOf(y));
+/** Whether one replica wrote both HLCs: it had seen the older. A successor may not have (a file put back). */
+function sameReplica(a: string, b: string): boolean {
+  return parseHlc(a).replica === parseHlc(b).replica;
 }
 
 /**
- * Whether the op repeats a write that another replica sent itself (a rebind's
- * pinned field): that write's own op is judged. A write the stream never had,
- * such as an unsent one a new replica id sends on, is judged here.
+ * Whether the op repeats a write that another replica sent itself and that was
+ * judged then (a rebind's pinned field). A write the stream never had, such as
+ * an unsent one a new replica id sends on, is judged here.
  */
-function relayed(op: LedgerOp, col: string, ctx: MergeContext): boolean {
-  const hlc = opFieldHlc(op, col);
+function relayed(op: LedgerOp, column: string, ctx: MergeContext): boolean {
+  const hlc = opFieldHlc(op, column);
+  const value = op.a?.[column];
   return (
+    value !== undefined &&
     ctx.writer !== undefined &&
     parseHlc(hlc).replica !== ctx.writer &&
-    ctx.sentByItself?.(hlc) === true
+    ctx.sentByItself?.({ table: op.t, uid: op.u, column, hlc, value }) === true
   );
 }
 
@@ -506,9 +508,11 @@ function isTally(col: string, ctx: MergeContext): boolean {
 
 /** Whether a delete removes a live value that its writer had not seen (T16716). */
 function unseenByDelete(op: LedgerOp, col: string, live: FieldState, ctx: MergeContext): boolean {
-  if (sameDevice(op.h, live.hlc, ctx)) return false;
-  if (cmp(live.hlc, op.h) > 0) return true;
-  if (!op.b || isTally(col, ctx)) return false;
+  const own = sameReplica(op.h, live.hlc);
+  if (!own && cmp(live.hlc, op.h) > 0) return true;
+  if (isTally(col, ctx)) return false;
+  // Without a before-image nothing shows that another replica's value was seen.
+  if (!op.b) return !own;
   const before = op.b[col];
   if (before !== undefined) return !same(before, live.value);
   // Left out: NULL for the writer, a column its schema lacks, or one never sent.
@@ -524,7 +528,7 @@ function lostToDelete(op: LedgerOp, tombstone: string, ctx: MergeContext): strin
       if (op.o === 'I' ? v === null || ctx.table.stamps?.includes(c) : same(op.b?.[c], v)) {
         return false;
       }
-      return !sameDevice(opFieldHlc(op, c), tombstone, ctx) && !relayed(op, c, ctx);
+      return !sameReplica(opFieldHlc(op, c), tombstone) && !relayed(op, c, ctx);
     })
     .map(([c]) => c)
     .sort();
@@ -614,7 +618,7 @@ function mergeFields(d: Draft, base: RowState, op: LedgerOp, ctx: MergeContext):
       // Filling a NULL replaces nothing.
       if (wins ? cur === undefined || cur === null : relayed(op, c, ctx)) return false;
       const held = d.fields[c]?.hlc;
-      return held === undefined || !sameDevice(opFieldHlc(op, c), held, ctx);
+      return held === undefined || !sameReplica(opFieldHlc(op, c), held);
     });
     if (wins) {
       for (const c of unit) {

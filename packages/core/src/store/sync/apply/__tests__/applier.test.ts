@@ -165,7 +165,14 @@ const update = (
   a,
   ...(b ? { b } : {}),
 });
-const del = (uid: string, at: string): LedgerOp => ({ t: 'tasks_tasks', u: uid, o: 'D', h: at });
+/** A delete with the before-image a sealed one carries: the row as {@link insert} made it, but for `b`. */
+const del = (uid: string, at: string, b: Record<string, string> = {}): LedgerOp => ({
+  t: 'tasks_tasks',
+  u: uid,
+  o: 'D',
+  h: at,
+  b: { ...(insert(uid, at).a as Record<string, string>), ...b },
+});
 
 function stage(db: DatabaseSync, s: InboxSegment): number {
   return stageTxns(db, STREAM, s, new Date(clock).toISOString());
@@ -315,7 +322,7 @@ describe('applyStagedTxns: insert, update, delete (§3.2)', () => {
     expect(JSON.parse(meta?.fhlc ?? '{}')).toMatchObject({ status: h(1) });
     expect(seal(db).txns, 'the applied update was echoed').toBe(0);
 
-    stage(db, segment(R1, [txn('R1:2', [del('r1', h(9))])]));
+    stage(db, segment(R1, [txn('R1:2', [del('r1', h(9), { title: 'renamed' })])]));
     expect(apply(db).applied).toBe(1);
     expect(task(db, 'r1')).toBeUndefined();
     expect(readRowMeta(db, 'tasks_tasks', 'r1')).toMatchObject({ hlc: h(9), deleted: 1 });

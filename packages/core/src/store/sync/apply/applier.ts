@@ -123,7 +123,6 @@ import {
   markTxns,
   reopenRefusedSchema,
   type StagedTxn,
-  sentByItself,
   stagedWindows,
 } from '../inbox.js';
 import { inheritRetiredTxns } from '../inherit.js';
@@ -139,7 +138,7 @@ import {
   UNSEEN_ROW,
 } from '../merge/types.js';
 import { remapPending } from '../remap.js';
-import { heirOf, isInheritedHistory } from '../retire.js';
+import { isInheritedHistory } from '../retire.js';
 import { fieldHlcsOf, type RowMetaFull, readRowMetaFull, restoreRowMeta } from '../row-meta.js';
 import { hasTable } from '../schema.js';
 import { canonicalJson } from '../sealer-values.js';
@@ -181,6 +180,7 @@ import { type ApplyApi, withApplyFrame } from './frame.js';
 import { parentDeletePolicy } from './parent-delete.js';
 import { checkApplyPreconditions, checkTaskTreeShape, type PageRow } from './post-apply.js';
 import { resolveRef, uidOfKey } from './refs.js';
+import { sentByItself } from './sent-writes.js';
 import { type ApplyWriteApi, wireToSql } from './write-api.js';
 
 /** How {@link applyStagedTxns} runs. */
@@ -1339,8 +1339,7 @@ export function applyOne(
         table: mergeSpecFor(op.t, def.columns),
         actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
         writer: c.replay ? c.replica : c.st.replicaId,
-        sentByItself: (hlc) => sentByItself(c.db, c.st.key.stream, hlc),
-        heirOf: (replica) => heirOf(c.db, c.st.key.stream, replica),
+        sentByItself: (w) => sentByItself(c.db, c.st.key.stream, w),
       },
     ),
     c.trade,
@@ -2303,8 +2302,7 @@ function mergeTakesWhole(
     table: spec,
     actorOp: st.txn.actor?.op ?? null,
     writer: st.replicaId,
-    sentByItself: (hlc) => sentByItself(db, st.key.stream, hlc),
-    heirOf: (r) => heirOf(db, st.key.stream, r),
+    sentByItself: (w) => sentByItself(db, st.key.stream, w),
   });
   // A rebind also journals rows that were gone already: gone is gone, whatever the stamps.
   if (op.o === 'D') {

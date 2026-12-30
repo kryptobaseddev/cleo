@@ -240,7 +240,7 @@ describe('tombstones (§1.7)', () => {
     ]);
   });
 
-  it("a device's own older writes are no conflict, whatever id it had then (T16716)", () => {
+  it("a replica's own older writes are no conflict, those under another id are (T16716)", () => {
     const dead: RowState = { live: false, tombstone: h(20), fields: {} };
     const own: RowState = live({ title: 'new' }, h(20));
     const none = (row: RowState, o: LedgerOp, ctx = PLAIN) =>
@@ -248,16 +248,31 @@ describe('tombstones (§1.7)', () => {
     none(dead, op('U', h(10), { title: 'x' }, { title: 'w' }));
     none(own, op('I', h(10), { title: 'x' }));
     none(own, op('D', h(30), undefined, { title: 'x' }));
-    // R2 went on as R1: a rebind of one store.
-    const heir = { ...PLAIN, heirOf: () => R1 };
-    none(dead, op('I', h(10, R2), { title: 'x' }), heir);
-    none(own, op('I', h(10, R2), { title: 'x' }), heir);
-    // A rebind repeats a write of R2 under its time: R2's own op is judged, not this one.
+    // Under a new id nothing says that the older write was seen: the file may have been put back.
+    expect(applyOp(dead, op('I', h(10, R2), { title: 'x' }), PLAIN).conflicts).toHaveLength(1);
+    expect(applyOp(own, op('D', h(30, R2)), PLAIN).conflicts).toHaveLength(1);
+    expect(applyOp(own, op('D', h(30, R2), undefined, { title: 'old' }), PLAIN).conflicts).toEqual([
+      expect.objectContaining({ kind: 'delete-vs-edit', columns: ['title'] }),
+    ]);
+    none(own, op('D', h(30, R2), undefined, { title: 'new' }));
+
+    // A new id repeats a write of R2 under its time: R2's own op is judged, not this one.
     const again = op('U', h(10, R2), { title: 'x' });
     const successor = { ...PLAIN, writer: '33333333-3333-4333-8333-333333333333' };
-    none(own, again, { ...successor, sentByItself: () => true });
+    const asked: unknown[] = [];
+    const sent = (answer: boolean): MergeContext => ({
+      ...successor,
+      sentByItself: (w) => {
+        asked.push(w);
+        return answer;
+      },
+    });
+    none(own, again, sent(true));
+    expect(asked).toEqual([
+      { table: again.t, uid: again.u, column: 'title', hlc: h(10, R2), value: 'x' },
+    ]);
     // Not proven to be on the stream: it may be the only trace of the write.
-    for (const ctx of [successor, { ...successor, sentByItself: () => false }]) {
+    for (const ctx of [successor, sent(false)]) {
       expect(applyOp(own, again, ctx).conflicts).toHaveLength(1);
       expect(applyOp(dead, again, ctx).conflicts).toHaveLength(1);
     }

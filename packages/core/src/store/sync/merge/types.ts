@@ -11,7 +11,7 @@
  * @task T12344
  */
 
-import type { LedgerWireValue } from '@cleocode/contracts/ledger';
+import type { LedgerValue, LedgerWireValue } from '@cleocode/contracts/ledger';
 
 /** One column's merged value and the HLC of the write that set it. */
 export interface FieldState {
@@ -162,6 +162,15 @@ export interface TableMergeSpec {
   readonly immutable?: string;
 }
 
+/** One column a transaction wrote. */
+export interface FieldWrite {
+  readonly table: string;
+  readonly uid: string;
+  readonly column: string;
+  readonly hlc: string;
+  readonly value: LedgerValue;
+}
+
 /** The transaction-level context an op is applied in. */
 export interface MergeContext {
   readonly table: TableMergeSpec;
@@ -170,13 +179,11 @@ export interface MergeContext {
   /** The replica that wrote the transaction. */
   readonly writer?: string;
   /**
-   * Whether the write at this HLC is on the stream from the very replica the
-   * HLC names; another writer's op that carries it is then a repeat. Without
-   * it, or in doubt, nothing counts as a repeat and a conflict is recorded.
+   * Whether exactly this write is on the stream from the very replica its HLC
+   * names, and was judged then; another writer's op that carries it is a
+   * repeat. Without it, or in doubt, a conflict is recorded.
    */
-  readonly sentByItself?: (hlc: string) => boolean;
-  /** The replica that stands for one a rebind retired; without it each replica is a device of its own. */
-  readonly heirOf?: (replica: string) => string;
+  readonly sentByItself?: (write: FieldWrite) => boolean;
 }
 
 /** The kinds of conflict the engine records (`ConflictSummary.byKind`, §3.2). */

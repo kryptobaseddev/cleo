@@ -235,29 +235,6 @@ export function isInheritedHistory(
 }
 
 /**
- * The replica that stands for `replica` now: itself, or the last of its
- * confirmed successors on `stream` when a rebind retired it.
- *
- * @param db - The store.
- * @param stream - The stream.
- * @param replica - A replica id.
- * @returns The replica that carries its history on.
- */
-export function heirOf(db: DatabaseSync, stream: string, replica: string): string {
-  if (!hasTable(db, '_sync_retired')) return replica;
-  const next = db.prepare(
-    'SELECT successor FROM _sync_retired WHERE stream = ? AND replica_id = ? AND confirmed_at IS NOT NULL',
-  );
-  const seen = new Set<string>();
-  let at = replica;
-  while (!seen.has(at)) {
-    seen.add(at);
-    at = (next.get(stream, at) as { successor: string } | undefined)?.successor ?? at;
-  }
-  return at;
-}
-
-/**
  * The fold horizon's input over live replicas only (§1.7, §1.5): the lowest
  * HLC among `heads` once every retired replica is left out, or null when no
  * live replica remains. A retired replica never holds the horizon back.

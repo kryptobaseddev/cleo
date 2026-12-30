@@ -2607,6 +2607,160 @@ describe('no value is lost without a conflict (T16716, T16717)', () => {
     expect(lost(b.db, 'title')).toEqual(['words of A']);
   });
 
+  /** Two devices with `ids`, and a way for A to send ops under a new replica id. */
+  async function withSuccessor(ids: readonly string[]) {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    for (const id of ids) {
+      write(
+        a.db,
+        `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+         VALUES ('${id}', 'shared', 'task', 'pending', 'medium', 'uid-${id}', 'fp-${id}')`,
+      );
+    }
+    await push(a, stream);
+    await pull(b, stream);
+    const sent = () =>
+      stream.segments.flatMap(
+        (x) => JSON.parse(inflateRawSync(x.plaintext).toString('utf8')) as LedgerTxn[],
+      );
+    const [base] = sent();
+    if (!base) throw new Error('nothing was sent');
+    const successor = randomUUID();
+    let n = 0;
+    return {
+      a,
+      b,
+      stream,
+      now: (replica = successor) => encodeHlc({ phys: nextClock(), ctr: 0, replica }),
+      /** The clock of the newest op sent for a row. */
+      clockOf: (id: string) =>
+        sent()
+          .flatMap((t) => t.ops)
+          .findLast((op) => op.u === `uid-${id}`)?.h ?? '',
+      send: (ops: LedgerTxn['ops']) => {
+        n += 1;
+        const hlc = encodeHlc({ phys: nextClock(), ctr: 0, replica: successor });
+        const txn = signTxn(KEYS['dev-a'], STREAM, { ...base, txn: `${successor}:${n}`, hlc, ops });
+        const body = deflateRawSync(Buffer.from(JSON.stringify([txn])));
+        stream.append(body, n - 1, successor, 'dev-a');
+      },
+    };
+  }
+  const retitle = (id: string, title: string) =>
+    `UPDATE tasks_tasks SET title = '${title}' WHERE id = '${id}'`;
+
+  it('the clock of another row proves nothing about this one', async () => {
+    const { a, b, stream, now, clockOf, send } = await withSuccessor(['T1', 'T2']);
+    write(a.db, retitle('T2', 'sent'));
+    await push(a, stream);
+    await pull(b, stream);
+    write(b.db, retitle('T1', 'words of B'));
+    await push(b, stream);
+    send([
+      {
+        t: 'tasks_tasks',
+        u: 'uid-T1',
+        o: 'U',
+        h: now(),
+        fh: { title: clockOf('T2') },
+        a: { title: 'words of A' },
+      },
+    ]);
+    await pull(b, stream);
+    expect(lost(b.db, 'title')).toEqual(['words of A']);
+  });
+
+  it.each([
+    'void',
+    'refused-schema',
+  ])('an original that was %s here proves nothing', async (status) => {
+    const { a, b, stream, now, clockOf, send } = await withSuccessor(['T1']);
+    write(a.db, retitle('T1', 'words of A'));
+    await push(a, stream);
+    await pull(b, stream);
+    write(b.db, retitle('T1', 'words of B'));
+    await push(b, stream);
+    await pull(b, stream);
+    const at = clockOf('T1') && stream.segments.findLast((x) => x.replicaId === replicaOf(a))?.seq;
+    b.db.prepare('UPDATE _sync_inbox SET status = ? WHERE seq = ?').run('void', at ?? -1);
+    if (status === 'refused-schema') {
+      // Refused for a newer format: it stays so, whatever the pull tries again.
+      b.db
+        .prepare('UPDATE _sync_inbox SET status = ?, schema_version = 9999 WHERE seq = ?')
+        .run(status, at ?? -1);
+    }
+    const words = stream.segments
+      .filter((x) => x.replicaId === replicaOf(a))
+      .flatMap((x) => JSON.parse(inflateRawSync(x.plaintext).toString('utf8')) as LedgerTxn[])
+      .flatMap((t) => t.ops)
+      .find((op) => op.a?.title === 'words of A');
+    send([
+      {
+        t: 'tasks_tasks',
+        u: 'uid-T1',
+        o: 'U',
+        h: now(),
+        fh: { title: words?.h ?? '' },
+        a: { title: 'words of A' },
+      },
+    ]);
+    await pull(b, stream);
+    expect(lost(b.db, 'title')).toEqual(['words of A']);
+  });
+
+  it('a delete from a file that was put back records the edit it does not know', async () => {
+    const { a, b, stream, now, send } = await withSuccessor(['T1']);
+    write(a.db, retitle('T1', 'words of A'));
+    await push(a, stream);
+    send([
+      {
+        t: 'tasks_tasks',
+        u: 'uid-T1',
+        o: 'D',
+        h: now(),
+        b: { title: 'shared', type: 'task', status: 'pending', priority: 'medium' },
+      },
+    ]);
+    await pull(b, stream);
+    expect(task(b.db, 'T1')).toBeUndefined();
+    expect(lost(b.db, 'title')).toEqual(['words of A']);
+  });
+
+  it('a normal pull opens no conflict; after an id change only what never left opens one', async () => {
+    const ids = Array.from({ length: 55 }, (_, i) => `T${i + 1}`);
+    const { a, b, stream, now, clockOf, send } = await withSuccessor(ids);
+    const sentIds = ids.slice(0, 50);
+    for (const id of sentIds) write(a.db, retitle(id, `A ${id}`));
+    await push(a, stream);
+    await pull(b, stream);
+    const clocks = new Map(sentIds.map((id) => [id, clockOf(id)]));
+    const unsent = now(replicaOf(a));
+    for (const id of ids) write(b.db, retitle(id, `B ${id}`));
+    await push(b, stream);
+    await pull(b, stream);
+    expect(lost(b.db, 'title')).toEqual([]);
+
+    // The new id sends all 55 again: 50 are on the stream, 5 never left.
+    send(
+      ids.map((id) => ({
+        t: 'tasks_tasks',
+        u: `uid-${id}`,
+        o: 'U' as const,
+        h: now(),
+        fh: { title: clocks.get(id) ?? unsent },
+        a: { title: `A ${id}` },
+      })),
+    );
+    await pull(b, stream);
+    expect(lost(b.db, 'title').sort()).toEqual(
+      ids
+        .slice(50)
+        .map((id) => `A ${id}`)
+        .sort(),
+    );
+  }, 120_000);
+
   it('a device that takes back 1,000 changes of its own opens no conflict', async () => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();

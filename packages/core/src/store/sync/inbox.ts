@@ -28,7 +28,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import { LEDGER_TXN_VERSION, LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { withImmediateTransaction } from './clock-store.js';
-import { parseHlc } from './hlc.js';
 import { hasTable } from './schema.js';
 
 /** A transaction's apply status in the inbox. */
@@ -193,51 +192,6 @@ function parseStaged(r: InboxRow): LedgerTxn | string {
     return `E_SCHEMA_AHEAD: transaction format v${v} (segment schemaVersion ${r.schema_version}) is newer than this build; upgrade CLEO to apply it`;
   }
   return `malformed transaction: ${ok.error.issues[0]?.message ?? 'invalid'}`;
-}
-
-/** Per store and `stream|replica`: the HLCs of its own ops, read up to a seq. */
-const ownWrites = new WeakMap<DatabaseSync, Map<string, { upTo: number; hlcs: Set<string> }>>();
-
-/**
- * Whether the replica an HLC names sent the write itself: one of its own
- * transactions in the inbox has an op or field at it. The inbox is read once
- * per replica and then only where it grew, and only when a merge asks. False
- * when the row is no longer there.
- *
- * @param db - The store.
- * @param stream - The stream id.
- * @param hlc - The HLC of a write.
- * @returns Whether that write is proven to be on the stream.
- */
-export function sentByItself(db: DatabaseSync, stream: string, hlc: string): boolean {
-  const { replica } = parseHlc(hlc);
-  const byKey = ownWrites.get(db) ?? new Map<string, { upTo: number; hlcs: Set<string> }>();
-  ownWrites.set(db, byKey);
-  const key = `${stream}|${replica}`;
-  const seen = byKey.get(key) ?? { upTo: -1, hlcs: new Set<string>() };
-  byKey.set(key, seen);
-  if (seen.hlcs.has(hlc)) return true;
-  const { last } = db
-    .prepare('SELECT coalesce(max(seq), -1) AS last FROM _sync_inbox WHERE stream = ?')
-    .get(stream) as { last: number };
-  if (last <= seen.upTo) return false;
-  const rows = db
-    .prepare('SELECT txn_json FROM _sync_inbox WHERE stream = ? AND seq > ? AND replica_id = ?')
-    .iterate(stream, seen.upTo, replica) as Iterable<{ txn_json: string }>;
-  for (const r of rows) {
-    let ops: LedgerTxn['ops'];
-    try {
-      ops = (JSON.parse(r.txn_json) as LedgerTxn).ops;
-    } catch {
-      continue; // malformed: it proves nothing
-    }
-    for (const op of ops ?? []) {
-      seen.hlcs.add(op.h);
-      for (const at of Object.values(op.fh ?? {})) seen.hlcs.add(at);
-    }
-  }
-  seen.upTo = last;
-  return seen.hlcs.has(hlc);
 }
 
 /**
