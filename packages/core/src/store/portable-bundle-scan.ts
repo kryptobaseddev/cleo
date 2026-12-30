@@ -21,7 +21,7 @@ import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { RESTORE_MARKER_SUFFIX } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { TRIGGER_SUSPEND_TABLE, withTriggersSuspended } from './sync/trigger-classes.js';
-import { WITHDRAWN_TABLES } from './table-classification.js';
+import { DEVICE_ONLY_TABLES } from './table-classification.js';
 
 // node:sqlite interop (createRequire — Vitest strips `node:` prefix)
 const _require = createRequire(import.meta.url);
@@ -120,6 +120,8 @@ export const PROJECT_SECTION_RULES: SectionRules = {
     cache: 'cache (regenerable)',
     logs: 'logs (machine-local)',
     locks: 'lock directory (machine-local runtime state)',
+    goals: 'goals with their evidence (they stay on this device; T16694)',
+    'goals-archive': 'goals with their evidence (they stay on this device; T16694)',
   },
   excludedDirNamesAnywhere: {
     worktrees: 'git worktrees (recreated per machine)',
@@ -959,7 +961,7 @@ const JOURNAL_VALUE_TABLES = [
 ];
 
 /**
- * Take the {@link WITHDRAWN_TABLES} out of a SNAPSHOT (never a live store):
+ * Take the {@link DEVICE_ONLY_TABLES} out of a SNAPSHOT (never a live store):
  * their rows, and what its journal still holds of them (T16694). The export
  * runs it on every database it carries, since an older copy of the store holds
  * the same rows as the live one.
@@ -969,9 +971,9 @@ const JOURNAL_VALUE_TABLES = [
  * @throws {Error} When rows cannot be removed; the caller must not ship the snapshot.
  * @task T16694
  */
-export function clearWithdrawnTables(snapshotPath: string): ClearedSnapshotTable[] {
-  const withdrawn = Object.values(WITHDRAWN_TABLES).flat();
-  const marks = withdrawn.map(() => '?').join(', ');
+export function clearDeviceOnlyTables(snapshotPath: string): ClearedSnapshotTable[] {
+  const deviceOnly = Object.values(DEVICE_ONLY_TABLES).flat();
+  const marks = deviceOnly.map(() => '?').join(', ');
   const out: ClearedSnapshotTable[] = [];
   const db = new DatabaseSync(snapshotPath); // schema-guard-exempt: a snapshot copy this step owns; removing device-only rows is DML only
   try {
@@ -982,11 +984,11 @@ export function clearWithdrawnTables(snapshotPath: string): ClearedSnapshotTable
         .map((r) => String(r.name)),
     );
     const held = [
-      ...withdrawn.map((table) => ({ table, where: '', args: [] as string[] })),
+      ...deviceOnly.map((table) => ({ table, where: '', args: [] as string[] })),
       ...JOURNAL_VALUE_TABLES.map((table) => ({
         table,
         where: ` WHERE tbl IN (${marks})`,
-        args: withdrawn,
+        args: deviceOnly,
       })),
     ].filter(
       ({ table, where, args }) =>

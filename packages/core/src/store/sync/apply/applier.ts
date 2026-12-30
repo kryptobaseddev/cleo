@@ -74,7 +74,7 @@ import {
   placeOf,
   UID_COLUMN,
 } from '../../row-identity-registry.js';
-import { WITHDRAWN_TABLES } from '../../table-classification.js';
+import { DEVICE_ONLY_TABLES } from '../../table-classification.js';
 import { type CaptureTableDef, captureTableDef } from '../capture.js';
 import {
   announcePlacedRekeys,
@@ -1631,7 +1631,7 @@ function adoptNaturalRows(
  * that dropped a column never gains it back, so refusing an older peer's op
  * would hold the stream forever. Any other unknown column is still refused.
  *
- * An op on one of the {@link WITHDRAWN_TABLES} is left out whole (T16694): an
+ * An op on one of the {@link DEVICE_ONLY_TABLES} is left out whole (T16694): an
  * older release still sends them, and they have no place in the stream.
  */
 function withoutLocalColumns(
@@ -1643,16 +1643,16 @@ function withoutLocalColumns(
   return same ? st : { ...st, txn: { ...st.txn, ops } };
 }
 
-/** Whether the op names a table that no longer leaves its device. */
-const isWithdrawn = (op: LedgerOp): boolean =>
-  WITHDRAWN_TABLES.project.includes(op.t) || WITHDRAWN_TABLES.global.includes(op.t);
+/** Whether the op names a table that never leaves its device. */
+const isDeviceOnly = (op: LedgerOp): boolean =>
+  DEVICE_ONLY_TABLES.project.includes(op.t) || DEVICE_ONLY_TABLES.global.includes(op.t);
 
 /** The ops of {@link withoutLocalColumns}; one that names no such column is returned as is. */
 function withoutLocalValues(
   all: readonly LedgerOp[],
   defs: (table: string) => CaptureTableDef | null,
 ): LedgerOp[] {
-  const kept = all.some(isWithdrawn) ? all.filter((op) => !isWithdrawn(op)) : all;
+  const kept = all.some(isDeviceOnly) ? all.filter((op) => !isDeviceOnly(op)) : all;
   return kept.map((op): LedgerOp => {
     const def = defs(op.t);
     const local = new Set([

@@ -69,9 +69,9 @@ import {
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import {
   CONFIG_HOME_RULES,
+  clearDeviceOnlyTables,
   clearSnapshotColumns,
   clearSnapshotTables,
-  clearWithdrawnTables,
   countRows,
   GLOBAL_HOME_RULES,
   keepSnapshotRows,
@@ -590,7 +590,7 @@ async function stageSection(
     // T16694: a local safety copy keeps them, or undoing a restore would lose them.
     if (state.sharesIdentity) {
       try {
-        clearWithdrawnTables(staged);
+        clearDeviceOnlyTables(staged);
       } catch (err) {
         throw new PortableBundleError(
           'E_REDACTION_FAILED',

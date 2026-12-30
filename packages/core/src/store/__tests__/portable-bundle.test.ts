@@ -391,15 +391,23 @@ describe('portable bundle v2 (T12318)', () => {
     else expect(fs.readFileSync(path.join(dest, 'RUN', 'warm.token'), 'utf8')).toBe('fixture');
   });
 
-  it('no bundle carries what agents saved, not even in an old copy of the store; a local safety copy does (T16694)', async () => {
+  it('no bundle carries what agents saved or a goal, not even in an old copy of the store; a local safety copy does (T16694)', async () => {
     const cleo = path.join(projectRoot, '.cleo');
     for (const name of ['cleo.db', 'tasks.db']) {
       const db = new DatabaseSync(path.join(cleo, name));
       db.exec(`CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
         INSERT INTO tasks_saved_records VALUES ('s1', 'PRIVATE-SAVED-TEXT');
+        CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);
+        INSERT INTO tasks_goal VALUES ('g1', 'PRIVATE-SAVED-TEXT');
+        CREATE TABLE tasks_goal_file (id TEXT PRIMARY KEY, body BLOB);
+        INSERT INTO tasks_goal_file VALUES ('g1/ledger#0', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
         CREATE TABLE _sync_op (tbl TEXT, body TEXT);
         INSERT INTO _sync_op VALUES ('tasks_saved_records', 'PRIVATE-SAVED-TEXT'), ('tasks_tasks', 'kept');`);
       db.close();
+    }
+    for (const folder of ['goals', 'goals-archive']) {
+      fs.mkdirSync(path.join(cleo, folder, 'g1'), { recursive: true });
+      fs.writeFileSync(path.join(cleo, folder, 'g1', 'ledger.jsonl'), 'PRIVATE-SAVED-TEXT');
     }
     const databases = async (sharesIdentity: boolean): Promise<string[]> => {
       const label = sharesIdentity ? 'shared' : 'safety';
@@ -417,6 +425,9 @@ describe('portable bundle v2 (T12318)', () => {
         .map((f) => path.join(cwd, f));
     };
     const shared = await databases(true);
+    expect((await archiveEntries(path.join(tmp, 'shared.tar.gz'))).join('\n')).not.toContain(
+      'goals',
+    );
     expect(shared.map((f) => path.basename(f)).sort()).toEqual(['cleo.db', 'tasks.db']);
     for (const file of shared) {
       expect(fs.readFileSync(file).includes('PRIVATE-SAVED-TEXT'), file).toBe(false);

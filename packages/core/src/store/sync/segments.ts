@@ -38,7 +38,7 @@ import type { SegmentMetaFields } from '../../cloud/signing.js';
 import { ROW_IDENTITY_META_TABLE, ROW_IDENTITY_SYNCED_KEY } from '../row-identity.js';
 import { persistStoreSeq, storeHwm } from './replica.js';
 import { hasTable } from './schema.js';
-import { completeLegacyGroupsBeforePack, dropWithdrawnChanges } from './sealer.js';
+import { completeLegacyGroupsBeforePack, dropDeviceOnlyChanges } from './sealer.js';
 import { canonicalJson } from './sealer-values.js';
 
 /** Encrypts a segment for one stream (the journal client's `sealSegment`). */
@@ -226,7 +226,7 @@ export function buildSegment(db: DatabaseSync, o: BuildSegmentOptions): Persiste
   const budget = o.maxPlaintextBytes ?? SEGMENT_PLAINTEXT_BUDGET;
   db.exec('BEGIN IMMEDIATE');
   try {
-    dropWithdrawnChanges(db, o.scope);
+    dropDeviceOnlyChanges(db, o.scope);
     // T13287: complete pre-T13222 partial groups before anything is packed.
     const partial = completeLegacyGroupsBeforePack(db, o.scope, o.nowIso);
     const rows = db

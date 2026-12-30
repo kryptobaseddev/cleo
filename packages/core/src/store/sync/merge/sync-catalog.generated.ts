@@ -1362,11 +1362,6 @@ export const SYNC_CATALOG: SyncCatalog = {
       "class": "portable-project",
       "task": "T12920"
     },
-    "tasks_goal": {
-      "sync": "not-sent",
-      "class": "portable-project",
-      "task": "T12920"
-    },
     "tasks_goal_wait": {
       "sync": "rows",
       "class": "portable-project",

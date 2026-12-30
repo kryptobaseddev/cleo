@@ -1222,10 +1222,11 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'table-classification-draft.md',
   },
   tasks_goal: {
-    class: 'portable-project',
+    class: 'local-only',
     status: 'resolved',
-    source: 'cleo-dev ruling 2026-09-28 (round 2)',
-    note: 'per-agent goal state (turn budget, verdict); an agent resuming on another device needs it. No bare `goal` twin exists',
+    source:
+      'T16694, lead ruling 2026-12-30 (before: cleo-dev ruling 2026-09-28, project; never sent)',
+    note: 'a goal with its criteria and its run (T16589); goal files and evidence do not go to Nexus. No bare `goal` twin exists',
   },
   tasks_goal_file: {
     class: 'local-only',
@@ -1367,7 +1368,7 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     class: 'local-only',
     status: 'resolved',
     source: 'T16694, lead ruling 2026-12-30 (before: T16577, personal)',
-    note: 'what agents save and copies of files a hook made, private folders among them; it leaves the device only when somebody publishes it. In WITHDRAWN_TABLES: v2026.12.29 and .30 synced it',
+    note: 'what agents save and copies of files a hook made, private folders among them; it leaves the device only when somebody publishes it. v2026.12.29 and .30 synced it',
   },
   tasks_session_handoff_entries: {
     class: 'portable-personal',
@@ -2497,13 +2498,14 @@ export function classifyTable(scope: TableScope, name: string): TableClassificat
 }
 
 /**
- * Tables an earlier release synced and this one keeps on the device (T16694).
- * Their class alone is not enough: the change journal, an older copy of the
- * store and an older release can still hold or send their rows. Sealing and
+ * Tables whose rows leave the device on no way (T16694). Their class
+ * (`local-only`) alone is not enough: a cloud snapshot and a bundle copy the
+ * whole store, and the journal, an older copy of the store or an older release
+ * can still hold or send rows of a table that synced before. Sealing and
  * packing drop those, the apply leaves them out, and no exported copy has them.
  */
-export const WITHDRAWN_TABLES: Readonly<Record<TableScope, readonly string[]>> = {
-  project: ['tasks_saved_records'],
+export const DEVICE_ONLY_TABLES: Readonly<Record<TableScope, readonly string[]>> = {
+  project: ['tasks_saved_records', 'tasks_goal', 'tasks_goal_file'],
   global: [],
 };
 

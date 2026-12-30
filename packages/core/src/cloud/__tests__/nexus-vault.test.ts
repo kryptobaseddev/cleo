@@ -3815,27 +3815,34 @@ describe('cloud vault round 3 (#1773)', () => {
     ]);
   });
 
-  it('no snapshot takes what agents saved, and a pull keeps what this machine has of it (T16694)', async () => {
+  it('no snapshot takes what agents saved or a goal, and a pull keeps what this machine has (T16694)', async () => {
     const { a, b } = await twoMachines();
     const saved = (m: Machine) => sql(m, 'SELECT id, text FROM tasks_saved_records');
+    const goals = (m: Machine) => sql(m, 'SELECT idempotency_key AS id, intent FROM tasks_goal');
     exec(
       a,
       `CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
-       INSERT INTO tasks_saved_records VALUES ('s-a', 'private of a');`,
+       INSERT INTO tasks_saved_records VALUES ('s-a', 'private of a');
+       CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);
+       INSERT INTO tasks_goal VALUES ('g-a', 'goal of a');`,
     );
     await on(a, () => pushNexusVault(vopts(a)));
-    expect(
-      Object.keys(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {}),
-    ).not.toContain('tasks_saved_records');
+    const listed = Object.keys(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {});
+    expect(listed.filter((t) => /saved_records|goal/.test(t))).toEqual([]);
     await restoreOntoB(b);
-    expect(saved(b)).toEqual([]);
-    exec(b, "INSERT INTO tasks_saved_records VALUES ('s-b', 'private of b')");
+    expect([saved(b), goals(b)]).toEqual([[], []]);
+    exec(
+      b,
+      `INSERT INTO tasks_saved_records VALUES ('s-b', 'private of b');
+       INSERT INTO tasks_goal VALUES ('g-b', 'goal of b');`,
+    );
     insertTask(a, 'A1');
     await on(a, () => pushNexusVault(vopts(a)));
     const pulled = await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
     expect(pulled.status).toBe('restored');
     expect(sql(b, "SELECT id FROM tasks_tasks WHERE id = 'A1'")).toEqual([{ id: 'A1' }]);
     expect(saved(b)).toEqual([{ id: 's-b', text: 'private of b' }]);
+    expect(goals(b)).toEqual([{ id: 'g-b', intent: 'goal of b' }]);
     expect(saved(a)).toEqual([{ id: 's-a', text: 'private of a' }]);
     expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
   });

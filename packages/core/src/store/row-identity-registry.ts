@@ -1071,7 +1071,6 @@ export const ROW_IDENTITY_EXEMPT: Readonly<
         'tasks_acceptance_projection_state',
         'tasks_agent_credentials',
         'tasks_external_task_links',
-        'tasks_goal',
         'tasks_task_work_history',
       ],
       PROJECT_MISC,
@@ -1118,6 +1117,7 @@ export const ROW_IDENTITY_EXEMPT: Readonly<
  * usage, handoff entries; 1 global: the Nexus audit log),
  * and T12535 the project sticky tables and the playbook tables (2 + 4
  * project: the bare playbook twins became frozen-legacy and not syncing)
+ * and T16694 kept the goal table on its device (1 project)
  * ({@link rowIdentityExemptionSummary} prints the live numbers):
  *
  * | category             | task   | project | global |
@@ -1129,14 +1129,14 @@ export const ROW_IDENTITY_EXEMPT: Readonly<
  * | planned (lifecycle…) | T12914 | 0       | 0      |
  * | planned (nexus)      | T12916 | 0       | 7      |
  * | planned (skills)     | T12917 | 0       | 4      |
- * | planned (misc)       | T12920 | 11      | 0      |
+ * | planned (misc)       | T12920 | 10      | 0      |
  * | twin-collapse        | T12535 | 22      | 0      |
- * | total                |        | 41      | 11     |
+ * | total                |        | 40      | 11     |
  *
  * @task T12897
  */
 export const ROW_IDENTITY_EXEMPT_PINNED: Readonly<Record<TableScope, number>> = {
-  project: 41,
+  project: 40,
   global: 11,
 };
 
@@ -1149,7 +1149,7 @@ export const ROW_IDENTITY_EXEMPT_PINNED: Readonly<Record<TableScope, number>> = 
  * @task T12897
  */
 export const ROW_IDENTITY_EXEMPT_NAMES_SHA256: Readonly<Record<TableScope, string>> = {
-  project: '7084ba7ec76d64abe52b5b1e1cbade75708d43814b82b215f4d2156a8f1ca530',
+  project: '837db87dd37d43b7600e6e1088c2ddbb99a13a0cd5135f96a30b03351a6af39e',
   global: '2c46fe6fed00b5e15dc9323b48d448d51d2f475fe6c9480703830efb0dc63cfb',
 };
 
