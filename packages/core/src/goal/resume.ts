@@ -24,7 +24,15 @@ import { resolveStoreOwnerRoot } from '../project-scope.js';
 import type { AdoptedFrom } from './adopt.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
-import { continuedBy, isGone, isNamed, type OpenGoal, openGoals } from './current.js';
+import {
+  continuedBy,
+  type GoalMoves,
+  isGone,
+  isNamed,
+  movesOf,
+  type OpenGoal,
+  openGoals,
+} from './current.js';
 import { GOAL_QUIET_MS, goalHarnessHook } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
@@ -94,6 +102,8 @@ export interface GoalResumeResult {
   readonly limits?: readonly string[];
   /** Claims on the goal's tasks that were not this session's: the old holder's moved, others kept. */
   readonly claims?: GoalClaims;
+  /** Where a split or combine brought its criteria from and to, when one did. */
+  readonly moves?: GoalMoves;
   /** The goal's folder. */
   readonly dir: string;
   /** Whether its files came back from the store. */
@@ -507,8 +517,10 @@ export async function resumeGoal(
   const taskState = await claimsOf(root, goal, run);
   const { limits = [] } = taken.data;
   const gap = await copyGoalsNow(root);
+  const moves = movesOf(goal);
   return engineSuccess({
     driver,
+    ...(moves && { moves }),
     ...(limits.length > 0 && { limits }),
     ...taskState,
     dir: join(root, goal.dir),

@@ -155,11 +155,23 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'type',
     'kind',
     'relationCounts',
+    // T16624: goals that were split or combined name the ones that go on.
+    'goalMoves',
     'notePage',
     // T16616: the plan a task search found on the task.
     'plan',
   ]),
-  epic: new Set(['id', 'title', 'status', 'priority', 'parentId', 'type', 'kind', 'childRollup']),
+  epic: new Set([
+    'id',
+    'title',
+    'status',
+    'priority',
+    'parentId',
+    'type',
+    'kind',
+    'childRollup',
+    'goalMoves',
+  ]),
   saga: new Set(['id', 'title', 'status', 'priority', 'type', 'label', 'childRollup']),
   doc: new Set([
     'id',

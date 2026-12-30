@@ -3075,6 +3075,7 @@ export type {
   RecordProjectionDisclosure,
   TaskMatch,
   TaskRecord,
+  TaskRecordGoalMove,
   TaskRecordRelation,
   TaskRecordRelationCounts,
   ValidationHistoryEntry,
