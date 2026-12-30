@@ -111,6 +111,7 @@ const NOT_A_FILE: ReadonlySet<string> = new Set([
   'brain_patterns.content_hash',
   'tasks_task_acceptance_criteria.content_hash',
   'tasks_evidence_ac_bindings.ac_text_hash',
+  'tasks_saved_records.digest',
   // What was sent, received or run.
   'tasks_token_usage.request_hash',
   'tasks_token_usage.response_hash',

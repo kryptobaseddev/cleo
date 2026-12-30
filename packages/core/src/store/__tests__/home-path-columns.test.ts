@@ -24,6 +24,7 @@ const KEPT: Readonly<Record<string, readonly string[]>> = {
     'brain_plasticity_events.target_node',
   ],
   'ids and numbers only': ['tasks_saved_records.links_json'],
+  'a hash or a fixed word': ['tasks_saved_records.digest', 'tasks_saved_records.visibility'],
   'a path inside the repository': ['tasks_commit_files.old_path', 'tasks_commit_files.path'],
 };
 
