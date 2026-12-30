@@ -2520,3 +2520,88 @@ describe('a local write made while an apply runs keeps its value (T16452)', () =
     expect(titleOf(b, 'T1')).toBe('during the pull');
   });
 });
+
+describe('no value is lost without a conflict (T16716, T16717)', () => {
+  /** What the conflicts of a device say was lost of one column. */
+  const lost = (db: DatabaseSync, column: string) =>
+    listConflicts(db, { stream: STREAM })
+      .filter((c) => c.columns.includes(column))
+      .map((c) => (c.incoming ?? c.local)?.[column]);
+
+  it.each([
+    ['delete', true],
+    ['edit', false],
+  ])('an edit older than the delete is recorded on both devices, the %s synced first', async (_, deleteFirst) => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'shared', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    await pull(a, stream);
+    write(a.db, "UPDATE tasks_tasks SET title = 'words of A' WHERE id = 'T1'");
+    write(b.db, "DELETE FROM tasks_tasks WHERE id = 'T1'");
+    for (const r of deleteFirst ? [b, a] : [a, b]) await push(r, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    for (const r of [a, b]) {
+      expect(task(r.db, 'T1')).toBeUndefined();
+      expect(lost(r.db, 'title')).toEqual(['words of A']);
+    }
+  });
+
+  const SHA = 'c'.repeat(64);
+  const row = {
+    docs_attachments: {
+      column: 'type',
+      values: ['note', 'spec'],
+      sql: (id: string, type: string, at: string) =>
+        `INSERT INTO docs_attachments (id, sha256, attachment_json, created_at, ref_count, type)
+         VALUES ('${id}', '${SHA}', '{"kind":"blob"}', '${at}', 1, '${type}')`,
+    },
+    tasks_releases: {
+      column: 'notes',
+      values: ['notes of A', 'notes of B'],
+      sql: (id: string, notes: string, at: string) =>
+        `INSERT INTO tasks_releases (id, version, status, planned_at, created_at, notes)
+         VALUES ('${id}', 'v1.0.0', 'planned', '${at}', '${at}', '${notes}')`,
+    },
+    docs_publications: {
+      column: 'last_blob_sha',
+      values: ['a'.repeat(64), 'b'.repeat(64)],
+      sql: (_id: string, sha: string, at: string) =>
+        `INSERT INTO docs_publications (owner_id, blob_name, published_path, last_blob_sha, published_at)
+         VALUES ('T1', 'plan', 'docs/plan/plan.md', '${sha}', '${at}')`,
+    },
+  };
+
+  it.each(
+    Object.entries(row).flatMap(([table, x]) => [
+      { table, first: 'A', ...x },
+      { table, first: 'B', ...x },
+    ]),
+  )('two devices create one $table row, $first synced first: the lost value is in a conflict', async ({
+    table,
+    first,
+    column,
+    values: [ofA = '', ofB = ''],
+    sql,
+  }) => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(a.db, sql('id-a', ofA, '2026-12-01T10:00:00.000Z'));
+    write(b.db, sql('id-b', ofB, '2026-12-02T10:00:00.000Z'));
+    for (const r of first === 'A' ? [a, b] : [b, a]) await push(r, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    for (const r of [a, b]) {
+      // B wrote later, so its value stands everywhere; the two times are no conflict.
+      expect(r.db.prepare(`SELECT ${column} AS v FROM ${table}`).all()).toEqual([{ v: ofB }]);
+      expect(lost(r.db, column)).toEqual([ofA]);
+      expect(listConflicts(r.db, { stream: STREAM }).map((c) => c.columns)).toEqual([[column]]);
+    }
+  });
+});
