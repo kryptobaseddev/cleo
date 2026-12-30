@@ -12,6 +12,10 @@
  *   `pending`. The label is the only authority for the park: a task whose label
  *   was removed by hand is refused rather than silently unblocked.
  *
+ * - {@link decideRoutine} (`cleo ask --decide`, T16550) records a choice an agent
+ *   makes itself, in the same question shape. It parks nothing, asks nobody and is
+ *   stored as `decidedBy: agent`; no code path turns it into an owner answer.
+ *
  * Who may answer (D11232): an owner-marked session answers directly. An agent
  * that put the question to the owner through its ask tool relays the answer
  * with `via: 'ask-tool'`; an agent acting on a signed mbx OWNER message relays
@@ -49,6 +53,9 @@ export const OWNER_QUESTION_PHASE = 'owner-question';
 
 /** `contextPhase` of a stored owner answer. */
 export const OWNER_ANSWER_PHASE = 'owner-answer';
+
+/** `contextPhase` of a routine choice an agent made itself (T16550). */
+export const AGENT_DECISION_PHASE = 'agent-decision';
 
 /** Separator between an option's label and its description in `alternatives`. */
 const OPTION_SEPARATOR = ' — ';
@@ -122,6 +129,28 @@ export interface AskOwnerResult {
   readonly taskId: string;
   /** What the asker does next. */
   readonly next: string;
+}
+
+/** Input to {@link decideRoutine}. */
+export interface RoutineDecisionInput extends Omit<OwnerQuestionRequest, 'recommended'> {
+  /** Label of the chosen option. */
+  readonly option: string;
+  /** Why this option. */
+  readonly reason: string;
+}
+
+/** Result of {@link decideRoutine}. */
+export interface RoutineDecisionResult {
+  /** The D-record id. */
+  readonly decisionId: string;
+  /** The task it is about. */
+  readonly taskId: string;
+  /** The chosen option's label. */
+  readonly option: string;
+  /** Always an agent: the owner answers with {@link answerOwner}. */
+  readonly decidedBy: 'agent';
+  /** The earlier agent decision on the same question that this one replaces. */
+  readonly replaces?: string;
 }
 
 /** Result of {@link answerOwner}. */
@@ -225,7 +254,7 @@ function validateRequest(request: OwnerQuestionRequest): void {
   })();
   if (problem !== null) {
     // @sync-invariant none:input-shape a malformed owner question is refused before anything is written
-    throw new CleoError(ExitCode.VALIDATION_ERROR, `Owner question refused: ${problem}`, {
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `Question refused: ${problem}`, {
       fix: 'Pass {"question","options":[{"label","description"}],"recommended"} with 2-4 options.',
     });
   }
@@ -628,6 +657,84 @@ export async function askOwner(
     decisionId: stored.id,
     taskId,
     next: `${taskId} is parked until the owner answers ${stored.id}; run \`cleo next\` and continue with other work.`,
+  };
+}
+
+/**
+ * Record a routine choice an agent made itself (`cleo ask <taskId> --decide`, T16550).
+ *
+ * The task is not parked. A different choice on the same question of the same task
+ * replaces the earlier one; the same choice again only updates its reason.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - The task the choice is about.
+ * @param input - The question, its options, the choice and the reason.
+ * @param env - Process env (session binding, agent id).
+ * @returns The D-record id.
+ */
+export async function decideRoutine(
+  projectRoot: string,
+  taskId: string,
+  input: RoutineDecisionInput,
+  env: Env = process.env,
+): Promise<RoutineDecisionResult> {
+  const option = input.option.trim().toLowerCase();
+  const chosen = input.options.find((o) => String(o?.label).trim().toLowerCase() === option);
+  if (chosen === undefined || input.reason.trim() === '') {
+    // @sync-invariant none:input-shape a choice without a listed option or a reason is refused before anything is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      chosen === undefined
+        ? `"${input.option}" is not one of the options`
+        : 'A decision needs the reason for it',
+      { fix: 'Pass --decide "<label of one option>" and --reason "<why this one>".' },
+    );
+  }
+  validateRequest({ ...input, recommended: chosen.label });
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  if ((await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId)) === null) {
+    // @sync-invariant none:input-shape a missing task is refused before the decision is stored
+    throw new CleoError(ExitCode.NOT_FOUND, `Task ${taskId} not found`);
+  }
+  const label = chosen.label.trim();
+  // The choice comes before the question, so a shortened line still shows it.
+  const asked = `. Question: ${input.question.trim()}`;
+  const decision = `Agent decision on ${taskId}: ${label}${asked}`;
+  const earlier = (
+    await (
+      await getBrainAccessor(projectRoot)
+    ).findDecisions({
+      contextTaskId: taskId,
+      confirmationState: 'accepted',
+    })
+  ).find(
+    (r) =>
+      r.contextPhase === AGENT_DECISION_PHASE &&
+      r.decision.endsWith(asked) &&
+      r.decision.toLowerCase() !== decision.toLowerCase(),
+  );
+  const { storeDecision } = await import('../memory/decisions.js');
+  const stored = await storeDecision(projectRoot, {
+    type: 'process',
+    decision,
+    rationale: input.reason,
+    confidence: 'medium',
+    alternatives: input.options.map(
+      (o) => `${o.label.trim()}${OPTION_SEPARATOR}${o.description.trim()}`,
+    ),
+    contextTaskId: taskId,
+    contextPhase: AGENT_DECISION_PHASE,
+    confirmationState: 'accepted',
+    decidedBy: 'agent',
+    ...(earlier && { supersedes: earlier.id }),
+    env,
+  });
+  return {
+    decisionId: stored.id,
+    taskId,
+    option: label,
+    decidedBy: 'agent',
+    ...(earlier && { replaces: earlier.id }),
   };
 }
 
@@ -1153,7 +1260,7 @@ export function leadDecisionRows(
           ELSE d.confirmation_state END AS status
       FROM evidence s LEFT JOIN main.brain_decisions d
         ON s.id = d.id AND d.decision_category != 'agent_dispatch'
-      ORDER BY s.id IN cited DESC, julianday(d.created_at) DESC, d.rowid DESC, s.id`)
+      ORDER BY s.id IN cited DESC, d.context_phase IS '${AGENT_DECISION_PHASE}', julianday(d.created_at) DESC, d.rowid DESC, s.id`)
     .all(JSON.stringify(roots), JSON.stringify(citations));
   return rows.map((row) => ({
     id: String(row.id),

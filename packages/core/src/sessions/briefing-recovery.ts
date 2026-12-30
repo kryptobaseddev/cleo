@@ -103,7 +103,7 @@ export function withheldRecoveryCommands(
     original && typeof original === 'object' && 'stuckAgents' in original
       ? original.stuckAgents
       : undefined;
-  for (const key of ['lessons', 'currentGuidance', 'stuckAgents']) {
+  for (const key of ['lessons', 'currentGuidance', 'agentDecisions', 'stuckAgents']) {
     const rows = data[key];
     const cut = trimmed.some(
       (path) =>

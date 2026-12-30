@@ -682,6 +682,9 @@ subagent question with thin options gets filled in before you ask, never passed 
   When the owner answers through your ask tool, record it with
   `cleo ask answer <decisionId> --option <label> --via ask-tool`; the task returns
   to pending.
+- **Routine choices you make yourself.** Record them in one command: `cleo ask <taskId> --request
+  '{question, options[{label, description}]}' --decide <label> --reason "<why>"`. Nobody is asked, the
+  task is not parked, and the record says an agent decided. Never use it for the closed list above.
 
 ## Handoff Chain Protocol
 
