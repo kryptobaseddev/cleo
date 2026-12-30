@@ -991,7 +991,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       statusReason: expect.stringContaining('Held by a STOP or HOLD note.'),
       holds: [{ taskId: 'T4009', text: stop }],
     });
-    await updateTask({ taskId: 'T4009', retireHandoff: true }, root);
+    // The handoff carries the STOP, so that one is ended first and by name (T16632).
+    const withdraw = { taskId: 'T4009', retireHandoff: true, reason: 'Signed off' };
+    await expect(updateTask(withdraw, root)).rejects.toThrow(stop);
+    const saved = (await getTaskAccessor(root)).loadSingleTask('T4009');
+    const last = (await saved)?.notes?.length;
+    await retireLeadDirective(root, { id: `T4009#${last}`, reason: 'Signed off' });
+    await updateTask(withdraw, root);
     expect(await read(false)).toBeNull();
   });
 
@@ -1169,13 +1175,17 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     );
   });
 
+  const GOAL_LINE =
+    'OWNER GOAL Release the store | release | 0/1 | its run is used up, nobody drives it | cleo goal resume release';
+  /** An open goal whose run is used up. */
   const activeGoal = async () => {
     await mkdir(join(root, '.cleo', 'goals'));
     const runtime = await import('../../goal/runtime.js');
     const goal = {
-      status: 'running',
+      status: 'budget_limited',
       runId: 'active-run',
       goal: 'release',
+      line: GOAL_LINE,
       updatedAt: 123,
       proven: 0,
       total: 1,
@@ -1183,31 +1193,55 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       next: { id: 'C1', status: 'fail', statement: 'Δ'.repeat(85) },
       read: 'cleo goal status',
     } as const;
-    expect(bytes(goal)).toBeLessThanOrEqual(384);
     vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
   };
+  /** Every hold is listed, whole or as the start of its first line, newest first. */
+  const expectListed = (view: Awaited<ReturnType<typeof read>>, count: number, padding = '') => {
+    expect(view?.holds).toHaveLength(count);
+    for (const [i, hold] of view!.holds.entries()) {
+      const whole = stopText(count - 1 - i) + padding;
+      const shown = hold.text.replace(/…$/, '');
+      expect(shown.length).toBeGreaterThan(20);
+      expect(whole.startsWith(shown)).toBe(true);
+    }
+  };
 
-  it('T15374 keeps a goal read on resume before cutting a STOP', async () => {
+  // T16589, owner order: the goal line always has its place. A hold may be cut to its first
+  // line for it, but every one stays in the list and in the count.
+  it.each([
+    [60, ' Record approval in the log.', 0],
+    [40, ` ${'x'.repeat(400)}`, 20],
+  ])('T16589 names the goal above %i holds, and lists every one of them', async (count, padding, claimed) => {
     await activeGoal();
-    const padding = ' Record approval in the log.';
-    await addStops(0, 60, padding);
-    const resumed = await read();
-    expect(resumed?.holds.map((hold) => hold.text)).toEqual(
-      Array.from({ length: 60 }, (_, i) => stopText(i) + padding).toReversed(),
+    await addStops(0, count, padding);
+    const claim = getNativeTasksDb(root)!.prepare(
+      `UPDATE tasks_tasks SET status = 'active', claimed_by_session = 'ses_worker',
+         claimed_by_agent = 'agent-one', claimed_at = ?, lease_expires_at = ? WHERE id = ?`,
     );
-    expect(resumed?.goal).toEqual({ status: 'withheld', read: 'cleo goal status' });
-    expect(bytes(resumed)).toBeLessThanOrEqual(8192);
+    for (let i = 0; i < claimed; i++) claim.run(AT, FUTURE, `T${20000 + i}`);
+    const view = await read();
+    expect(view?.goal).toMatchObject({ line: GOAL_LINE });
+    const keys = Object.keys(view ?? {});
+    expect(keys.indexOf('goal')).toBeLessThan(keys.indexOf('holds'));
+    expectListed(view, count, padding);
+    expect(view?.savedNextAction).toBe(ACTION);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const board = await readResumeLead(root, false, true);
+    expect(board.goal).toMatchObject({ line: GOAL_LINE });
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+    const { current, omitted } = board.directives!;
+    expect(current.length + (omitted?.holds ?? 0)).toBe(count);
   });
 
-  it('T15374 keeps a goal read on a full board without displacing STOPs', async () => {
+  it('T16589 names the goal on a full board, and counts every STOP', async () => {
     await activeGoal();
     await addStops(0, 75);
     const full = await readResumeLead(root, false, true);
     expect(bytes(full)).toBeLessThanOrEqual(8192);
-    expect(full.directives?.current.map((d) => d.text)).toEqual(
-      Array.from({ length: 75 }, (_, i) => stopText(i)),
-    );
-    expect(full.goal).toEqual({ status: 'withheld', read: 'cleo goal status' });
+    expect(full.goal).toMatchObject({ line: GOAL_LINE });
+    const { current, omitted } = full.directives!;
+    expect([current.length, omitted]).toEqual([75, undefined]);
+    expectListed(await read(), 75);
   });
 
   it('calls the board and resume partial, with no cursor, when a STOP does not fit (T15642)', async () => {

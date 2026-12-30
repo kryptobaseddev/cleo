@@ -16,6 +16,7 @@
  *     `cleo goal start` makes by itself (T13820, T15908).
  *   - `cleo goal status [--task T123]` — the drafted goals and the live run
  *     from `cleo-goal status --json`, read-only (T13821).
+ *   - `cleo goal store [<slug>]` — copy changed goals into the CLEO store (T16589).
  *   - `cleo goal wait record|show|due|outcome|resume|cancel` — durable external waits
  *     evaluated by OpenGoal without model-turn polling (T15869).
  *
@@ -30,6 +31,20 @@ import { getProjectRoot } from '@cleocode/core/paths.js';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { emitGoalStatus } from '../lib/emit-goal-status.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
+
+/** Parse `--generation`, refusing anything but a non-negative integer. */
+async function generationArg(value: unknown): Promise<number> {
+  const generation = Number(value);
+  if (!Number.isInteger(generation) || generation < 0) {
+    const { GoalWaitStoreError } = await import('@cleocode/core/goal/wait-store.js');
+    // @sync-invariant none:input-shape a malformed generation is refused before any store read
+    throw new GoalWaitStoreError(
+      'E_WAIT_INPUT_INVALID',
+      '--generation must be a non-negative integer.',
+    );
+  }
+  return generation;
+}
 
 function failGoalWait(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
@@ -49,6 +64,13 @@ function failGoalWait(error: unknown): void {
       : 'Run `cleo goal wait --help`, correct the input, and retry.';
   cliError(message, code, { fix });
   process.exitCode = 1;
+}
+
+/** Store the goal a command just changed. The command did its work, so a failure only warns. */
+async function storeChangedGoals(projectRoot: string): Promise<void> {
+  const { copyGoalsNow } = await import('@cleocode/core/goal/copy-stamp.js');
+  const missing = await copyGoalsNow(projectRoot);
+  if (missing) humanWarn(`The CLEO store does not hold every goal in full: ${missing}`);
 }
 
 /**
@@ -122,6 +144,7 @@ const startCommand = defineCommand({
       process.exitCode = exitCode ?? 1;
       return;
     }
+    await storeChangedGoals(getProjectRoot());
     cliOutput(result.data, { command: 'goal start', operation: 'goal.start' });
   },
 });
@@ -164,6 +187,7 @@ const closeCommand = defineCommand({
       process.exitCode = closed.error.exitCode ?? 1;
       return;
     }
+    await storeChangedGoals(projectRoot);
     const ready = closed.data.tasks.filter((t) => t.ready);
     const completions: Array<Record<string, unknown>> = [];
     if (ready.length > 0) {
@@ -250,10 +274,156 @@ const statusCommand = defineCommand({
   },
   args: {
     task: { type: 'string', description: 'Only goals serving this task (T123)' },
+    open: {
+      type: 'boolean',
+      description:
+        'List every open goal with its state, holder and criteria counts, also when its run is used up or its folder is gone',
+    },
   },
   async run({ args }) {
+    if (args.open === true) {
+      const { listOpenGoals } = await import('@cleocode/core/goal/current.js');
+      cliOutput(
+        { goals: await listOpenGoals(getProjectRoot()) },
+        { command: 'goal status', operation: 'goal.status' },
+      );
+      return;
+    }
     // bin/cleo.js answers the plain form through goal-status-entry.ts, without this CLI (T15623).
     await emitGoalStatus(typeof args.task === 'string' ? args.task : undefined);
+  },
+});
+
+/**
+ * `cleo goal store [<slug>] [--run <id> --revision <n>]` — copy goals into the
+ * CLEO store. The goal runtime calls it in the background after each write; the
+ * arguments are a hint, and the state comes from the runtime's export.
+ *
+ * @task T16589
+ */
+const storeCommand = defineCommand({
+  meta: {
+    name: 'store',
+    description:
+      'Copy goals into the CLEO store, so a deleted goal folder loses nothing and backups carry it. Without a slug: every goal that changed.',
+  },
+  args: {
+    slug: {
+      type: 'positional',
+      description: 'Only this goal (optional; default: every goal that changed)',
+      required: false,
+    },
+    run: { type: 'string', description: 'Run that changed; with --revision, a hint' },
+    revision: {
+      type: 'string',
+      description: 'Revision of that run; nothing is done when the store already holds it',
+    },
+  },
+  async run({ args }) {
+    const projectRoot = getProjectRoot();
+    const slug = typeof args.slug === 'string' && args.slug ? args.slug : undefined;
+    const revision = Number(args.revision);
+    const { copyGoals, isGoalStored } = await import('@cleocode/core/goal/copy.js');
+    const meta = { command: 'goal store', operation: 'goal.store' };
+    if (
+      slug &&
+      typeof args.run === 'string' &&
+      args.revision !== undefined &&
+      Number.isSafeInteger(revision) &&
+      (await isGoalStored(projectRoot, slug, args.run, revision))
+    ) {
+      cliOutput({ goals: [], alreadyStored: true }, meta);
+      return;
+    }
+    const goals = await copyGoals(projectRoot, { ...(slug && { slug }), wait: true });
+    const failed = goals?.filter((goal) => goal.state === 'failed') ?? [];
+    if (goals === null || failed.length > 0 || (slug && goals.length === 0)) {
+      const message =
+        goals === null
+          ? 'Another process is still copying the goals of this project'
+          : failed.map((goal) => `${goal.slug}: ${goal.problem}`).join('; ') ||
+            `This project has no goal ${slug}`;
+      cliError(message, 'E_GOAL_NOT_STORED', {
+        fix: 'Run cleo goal status, then cleo goal store again. The goal files are unchanged.',
+        details: { goals },
+      });
+      process.exitCode = 1;
+      return;
+    }
+    cliOutput({ goals }, meta);
+  },
+});
+
+/**
+ * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>]` — continue an open goal in this
+ * harness session. The runtime decides about the take-over, and its refusal is
+ * passed on unchanged.
+ *
+ * @task T16589
+ */
+const resumeCommand = defineCommand({
+  meta: {
+    name: 'resume',
+    description:
+      'Continue an open goal in this harness session: take it over from the session that held it, and bring its files back from the CLEO store when the goal folder is gone.',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Goal (default: the only open one)', required: false },
+    folder: { type: 'string', description: 'Its folder, when two checkouts have this goal' },
+    from: {
+      type: 'string',
+      description:
+        'Session it is taken from; needed when that session was seen in the last 30 minutes',
+    },
+  },
+  async run({ args }) {
+    const { resumeGoal } = await import('@cleocode/core/goal/resume.js');
+    const result = await resumeGoal(getProjectRoot(), {
+      ...(typeof args.slug === 'string' && args.slug && { slug: args.slug }),
+      ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
+      ...(typeof args.from === 'string' && args.from && { from: args.from }),
+    });
+    if (!result.success) {
+      const { message, code, fix, details, exitCode } = result.error;
+      cliError(message, code, { fix, details });
+      process.exitCode = exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal resume', operation: 'goal.resume' });
+  },
+});
+
+/**
+ * `cleo goal end <slug> [--folder <dir>] [--reason <text>]` — give an open goal up, one set in a
+ * harness itself too. The store keeps who and when; the next `cleo resume` says it once.
+ *
+ * @task T16589
+ */
+const endCommand = defineCommand({
+  meta: {
+    name: 'end',
+    description:
+      'Give an open goal up and take it off resume: records who and when, and works for a goal set with /goal in Claude Code too. No goal file changes.',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Goal, as cleo goal status --open names it' },
+    folder: { type: 'string', description: 'Its folder, when two checkouts have this goal' },
+    reason: { type: 'string', description: 'Why it ends' },
+  },
+  async run({ args }) {
+    const { endGoal } = await import('@cleocode/core/goal/end.js');
+    const result = await endGoal(getProjectRoot(), {
+      slug: String(args.slug),
+      ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
+      ...(typeof args.reason === 'string' && args.reason && { reason: args.reason }),
+    });
+    if (!result.success) {
+      const { message, code, fix, details, exitCode } = result.error;
+      cliError(message, code, { fix, details });
+      process.exitCode = exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal end', operation: 'goal.end' });
   },
 });
 
@@ -264,18 +434,50 @@ const waitRecordCommand = defineCommand({
   },
   args: {
     descriptor: { type: 'string', description: 'Descriptor JSON or @file', required: true },
+    wait: { type: 'string', description: "Wait identity; replaces the descriptor's waitId" },
+    generation: {
+      type: 'string',
+      description: "Generation; replaces the descriptor's. Without either, the next one is taken",
+    },
   },
   async run({ args }) {
+    const { GoalWaitStoreError, nextGoalWaitGeneration, recordGoalWait } = await import(
+      '@cleocode/core/goal/wait-store.js'
+    );
+    const input = String(args.descriptor ?? '');
+    const named = typeof args.wait === 'string' ? { waitId: args.wait } : {};
     try {
       const projectRoot = getProjectRoot();
       const { readGoalWaitDescriptorInput } = await import('@cleocode/core/goal/wait-input.js');
-      const { recordGoalWait } = await import('@cleocode/core/goal/wait-store.js');
       const wait = await recordGoalWait(
-        readGoalWaitDescriptorInput(String(args.descriptor ?? ''), projectRoot),
+        {
+          ...readGoalWaitDescriptorInput(input, projectRoot),
+          ...named,
+          ...(args.generation === undefined
+            ? {}
+            : { generation: await generationArg(args.generation) }),
+        },
         projectRoot,
       );
-      cliOutput({ wait }, { command: 'goal wait record', operation: 'goal.wait.record' });
+      const nextGeneration = await nextGoalWaitGeneration(wait.holder, projectRoot);
+      cliOutput(
+        { wait, nextGeneration },
+        { command: 'goal wait record', operation: 'goal.wait.record' },
+      );
     } catch (error) {
+      if (error instanceof GoalWaitStoreError && error.nextGeneration !== undefined) {
+        const { joinCommandLine } = await import('@cleocode/core/tasks/command-line.js');
+        const { nextGeneration } = error;
+        const command = ['cleo', 'goal', 'wait', 'record', '--descriptor', input];
+        if (named.waitId) command.push('--wait', named.waitId);
+        command.push('--generation', String(nextGeneration));
+        cliError(error.message, error.code, {
+          fix: joinCommandLine(command),
+          details: { nextGeneration },
+        });
+        process.exitCode = 1;
+        return;
+      }
       failGoalWait(error);
     }
   },
@@ -287,18 +489,35 @@ const waitShowCommand = defineCommand({
     description: 'Show a durable external wait and its terminal outcome, when present.',
   },
   args: {
-    waitId: { type: 'positional', description: 'Stable wait identity', required: true },
+    waitId: {
+      type: 'positional',
+      description: 'Wait to show (optional with --wait)',
+      required: false,
+    },
+    wait: { type: 'string', description: 'Stable wait identity' },
   },
   async run({ args }) {
     try {
-      const { GoalWaitStoreError, getGoalWaitSnapshot } = await import(
+      const { GoalWaitStoreError, getGoalWaitSnapshot, nextGoalWaitGeneration } = await import(
         '@cleocode/core/goal/wait-store.js'
       );
-      const waitId = String(args.waitId ?? '');
-      const snapshot = await getGoalWaitSnapshot(waitId, getProjectRoot());
+      const projectRoot = getProjectRoot();
+      const waitId = String(args.wait ?? args.waitId ?? '');
+      if (!waitId)
+        // @sync-invariant none:input-shape no wait was named; nothing is read
+        throw new GoalWaitStoreError(
+          'E_WAIT_INPUT_INVALID',
+          'Name the wait to show.',
+          'cleo goal wait show --wait <waitId>',
+        );
+      const snapshot = await getGoalWaitSnapshot(waitId, projectRoot);
       if (!snapshot)
         throw new GoalWaitStoreError('E_WAIT_NOT_FOUND', `Goal wait ${waitId} does not exist.`);
-      cliOutput(snapshot, { command: 'goal wait show', operation: 'goal.wait.show' });
+      const nextGeneration = await nextGoalWaitGeneration(snapshot.wait.holder, projectRoot);
+      cliOutput(
+        { ...snapshot, nextGeneration },
+        { command: 'goal wait show', operation: 'goal.wait.show' },
+      );
     } catch (error) {
       failGoalWait(error);
     }
@@ -374,16 +593,8 @@ const waitResumeCommand = defineCommand({
   },
   async run({ args }) {
     try {
-      const { GoalWaitStoreError, resumeGoalWait } = await import(
-        '@cleocode/core/goal/wait-store.js'
-      );
-      const generation = Number(args.generation);
-      if (!Number.isInteger(generation) || generation < 0) {
-        throw new GoalWaitStoreError(
-          'E_WAIT_INPUT_INVALID',
-          '--generation must be a non-negative integer.',
-        );
-      }
+      const { resumeGoalWait } = await import('@cleocode/core/goal/wait-store.js');
+      const generation = await generationArg(args.generation);
       const result = await resumeGoalWait(
         { version: 1, waitId: String(args.wait ?? ''), generation },
         getProjectRoot(),
@@ -404,6 +615,7 @@ const waitResumeCommand = defineCommand({
           holder: result.holder,
           outcome: result.outcome,
           generation: result.generation,
+          nextGeneration: result.generation + 1,
         },
         { command: 'goal wait resume', operation: 'goal.wait.resume' },
       );
@@ -429,16 +641,8 @@ const waitCancelCommand = defineCommand({
   },
   async run({ args }) {
     try {
-      const { GoalWaitStoreError, cancelGoalWait } = await import(
-        '@cleocode/core/goal/wait-store.js'
-      );
-      const generation = Number(args.generation);
-      if (!Number.isInteger(generation) || generation < 0) {
-        throw new GoalWaitStoreError(
-          'E_WAIT_INPUT_INVALID',
-          '--generation must be a non-negative integer.',
-        );
-      }
+      const { cancelGoalWait } = await import('@cleocode/core/goal/wait-store.js');
+      const generation = await generationArg(args.generation);
       const result = await cancelGoalWait(
         {
           version: 1,
@@ -494,7 +698,7 @@ const waitCommand = defineCommand({
 
 /**
  * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
- * `install`, `status` and `wait`; prints usage when invoked bare.
+ * `end`, `install`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
  *
  * @task T13797
  */
@@ -502,14 +706,17 @@ export const goalCommand = defineCommand({
   meta: {
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, resume or end a goal, install CLEO Goal, show status or manage durable external waits.',
   },
   subCommands: {
     draft: draftCommand,
     start: startCommand,
     close: closeCommand,
+    end: endCommand,
     install: installCommand,
+    resume: resumeCommand,
     status: statusCommand,
+    store: storeCommand,
     wait: waitCommand,
   },
   async run({ cmd, rawArgs }) {

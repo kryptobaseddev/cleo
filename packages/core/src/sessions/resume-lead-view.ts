@@ -14,7 +14,7 @@ import type {
 import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { cutChanges } from '../tasks/owner-ask.js';
 import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, recoveredMark } from './handoff.js';
-import { HOLD_CHECK_BRIEF, unshownHolds } from './task-holds.js';
+import { HOLD_CHECK_BRIEF, isOwnerHold, unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -353,11 +353,10 @@ function build(
       ({ section }) =>
         section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
     );
-  // Those of other sessions stand last, after the rules of the lead too (T16129).
-  const ordered = [
-    ...holds.filter((hold) => !hold.foreign),
-    ...holds.filter((hold) => hold.foreign),
-  ];
+  // Those of other sessions stand last, after the rules of the lead too (T16129), but the
+  // owner's stand first whoever wrote them down (T16632).
+  const last = (hold: LeadHoldSource) => hold.foreign && !isOwnerHold(hold.text);
+  const ordered = [...holds.filter((hold) => !last(hold)), ...holds.filter(last)];
   const shown = ordered.map(
     ({ noteNumber: _, rule: _rule, foreign: _foreign, below: _below, ...hold }) => {
       const { directiveId, text } = hold;
@@ -372,6 +371,7 @@ function build(
   );
   return {
     ...(source.notice && { notice: source.notice }),
+    ...(source.goal && { goal: source.goal }),
     // An unretired hold may cover the action, so it is read before it (T15717).
     // Neither the count nor the state makes way for anything.
     ...(source.holdsCheck && { holdsCheck: source.holdsCheck }),
@@ -423,7 +423,6 @@ function build(
         ? { ...prs, heads: heads.slice(0, kept.heads) }
         : prs,
     incumbent: source.incumbent,
-    goal: source.goal,
     transferAuthorized: false,
     ...(recovery && {
       recovery: {

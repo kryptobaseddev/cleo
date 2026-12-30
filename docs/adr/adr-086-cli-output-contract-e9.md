@@ -109,7 +109,7 @@ wrong pointer also leaves stdout empty but exits 0, because the change is made:
 (`review check` not ready, `show` with one unknown id among several, a partly
 done prune) still prints the value asked for and exits nonzero. The same holds for `--output`
 `id`, `count`, `table` and `silent` (§2.3), for every command. This is the one
-exception to §2.7. It applies from the version that contains T16627; older
+exception to §2.1 and §2.7. It applies from the version that contains T16627; older
 versions still print the envelope on stdout.
 
 The reason: a scalar form is made for a shell variable, and a variable must never

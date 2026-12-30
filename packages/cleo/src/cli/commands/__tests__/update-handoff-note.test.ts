@@ -872,7 +872,7 @@ it('orders a STOP on another root by its position, not by the second it was writ
 });
 
 it('reports a retired handoff when the same update starts the task', async () => {
-  expect(await update('--status', 'active', '--retire-handoff')).toMatchObject({
+  expect(await update('--status', 'active', '--retire-handoff', '--reason', 'Done')).toMatchObject({
     changes: ['notes', 'status'],
     handoff: 'retired',
   });
@@ -895,7 +895,7 @@ it('replaces or retires the handoff only with an explicit flag and says so', asy
     handoff: { success: true, data: { savedNextAction: 'Wait', blockers: [] } },
   });
 
-  expect(await update('--retire-handoff', '--note', 'Merged')).toMatchObject({
+  expect(await update('--retire-handoff', '--reason', 'Done', '--note', 'Merged')).toMatchObject({
     handoff: 'retired',
   });
   expect(await lead()).toMatchObject({
@@ -903,7 +903,7 @@ it('replaces or retires the handoff only with an explicit flag and says so', asy
   });
   await update('--note', 'Plain after retiring');
   expect(await lead()).toMatchObject({ handoff: { success: false } });
-  await expect(update('--retire-handoff')).rejects.toThrow('process.exit(6)');
+  await expect(update('--retire-handoff', '--reason', 'Done')).rejects.toThrow('process.exit(6)');
 });
 
 it.each([

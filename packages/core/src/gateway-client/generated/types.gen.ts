@@ -422,11 +422,12 @@ export type QueryTasksTraverseData = {
 
 export type QueryTasksTraverseResponses = {
     /**
-     * Workgraph result — top-level keys: rootId, direction, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
+     * Workgraph result — top-level keys: truncated, rootId, direction, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
      */
     200: {
         success: true;
         data: {
+            truncated?: true;
             rootId: string;
             direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
             nodes: Array<{
@@ -728,6 +729,7 @@ export type QueryTasksWorkgraphAuditResponses = {
         data: {
             rootId: string;
             hierarchy: {
+                truncated?: true;
                 valid: boolean;
                 violations: Array<{
                     code: 'E_WORKGRAPH_PARENT_TYPE_MATRIX';
@@ -739,6 +741,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                 }>;
             };
             traversal: {
+                truncated?: true;
                 rootId: string;
                 direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
                 nodes: Array<{
@@ -853,6 +856,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                 }>;
             };
             relationEdges?: {
+                truncated?: true;
                 rootId: string;
                 direction: 'out' | 'in' | 'both';
                 edges: Array<{
@@ -7693,7 +7697,7 @@ export type MutateSessionDirectiveReplaceData = {
         /**
          * Why it changed
          */
-        reason?: string;
+        reason: string;
     };
     path?: never;
     query?: never;
@@ -19219,3 +19223,148 @@ export type MutateAdminJanitorRunResponses = {
 };
 
 export type MutateAdminJanitorRunResponse = MutateAdminJanitorRunResponses[keyof MutateAdminJanitorRunResponses];
+
+export type QueryGoalStatusData = {
+    body?: {
+        /**
+         * Only goals serving this task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/status';
+};
+
+export type QueryGoalStatusResponses = {
+    /**
+     * goals[] are the drafted goals and the tasks they serve; live is the live run, else the newest finished one, or null.
+     */
+    200: {
+        success: true;
+        data: {
+            runtime: 'installed' | 'not-installed';
+            live: {
+                [key: string]: unknown;
+            } | null;
+            goals: Array<{
+                slug: string;
+                title: string | null;
+                tasks: Array<string>;
+                problem?: string;
+                [key: string]: unknown;
+            }>;
+            continuationWarning?: string;
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalStatusResponse = QueryGoalStatusResponses[keyof QueryGoalStatusResponses];
+
+export type QueryGoalProgressData = {
+    body?: {
+        /**
+         * Only a goal serving this task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/progress';
+};
+
+export type QueryGoalProgressResponses = {
+    /**
+     * run is the live run, else the newest finished one, or null when there is none; next is the first essential criterion not met.
+     */
+    200: {
+        success: true;
+        data: {
+            runtime: 'installed' | 'not-installed';
+            run: {
+                goal: string;
+                runId: string | null;
+                title?: string;
+                status: string;
+                reason?: string | null;
+                harness?: string | null;
+                tasks: Array<string>;
+                turn?: number;
+                proven: number;
+                total: number;
+                criteria: Array<{
+                    id: string;
+                    statement: string;
+                    status: string;
+                    essential: boolean;
+                    invariant: boolean;
+                }>;
+                next: string | null;
+                budgetRatio?: number;
+                blocker?: string | null;
+                updatedAt?: number;
+            } | null;
+            continuationWarning?: string;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalProgressResponse = QueryGoalProgressResponses[keyof QueryGoalProgressResponses];
+
+export type QueryGoalDraftShowData = {
+    body: {
+        /**
+         * Goal slug, as goal.status lists it
+         */
+        slug: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/draft.show';
+};
+
+export type QueryGoalDraftShowResponses = {
+    /**
+     * contract is the goal/v1 contract, or null when an error in issues[] refuses it.
+     */
+    200: {
+        success: true;
+        data: {
+            slug: string;
+            tasks: Array<string>;
+            lock: string;
+            contract: {
+                [key: string]: unknown;
+            } | null;
+            issues: Array<{
+                level: 'error' | 'warning';
+                path: string;
+                message: string;
+            }>;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalDraftShowResponse = QueryGoalDraftShowResponses[keyof QueryGoalDraftShowResponses];

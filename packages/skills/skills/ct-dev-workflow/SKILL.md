@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.36.0
+version: 3.37.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.36.0
+  version: 3.37.0
   tier: core
   install: harness
   covers:
@@ -550,12 +550,16 @@ task to PR to release (spec: `cleo docs fetch pr-cadence`):
   runs the nearest tests, the module budgets and the type check on one machine:
   `gh workflow run repeat-run.yml -f commit=<head sha> -f base=main`. The result
   is the status `Member tests` on that commit; every new head needs a new check.
+  A change to Studio, the packing scripts or the install smoke also runs that smoke.
   With more than 300 test files near the change it runs only the changed ones, and
   the group's full run is the proof.
   Only a joint branch (`train/…`), which the lead's builder makes from green
   members, and a PR the lead names as an exception leave draft and get the full
-  run. Never mark another PR ready yourself. At most three entry checks run at
-  once; the others wait.
+  run. Never mark another PR ready yourself. A head that stands on another branch
+  names that branch's commit as `base`: with `main` that branch's files count too
+  (the log says `Own change: n files, tests: m`). At most three entry checks run
+  at once; the others wait. The lead's builder adds `-f extra=true` for three more
+  while no joint run or release waits for a machine.
 - **Batch at release time, not in PRs.** PRs merge one at a time on green
   `CI`; `cleo release cut` ships everything merged since the last tag.
 
@@ -756,7 +760,9 @@ allows 250 ms for cleanup before SIGKILL. Two consecutive interruptions can bloc
 The third warns and falls through to ask-enforce, as do missing and failed ticks.
 `cleo goal start <slug>` installs this Stop hook itself and reports it under `data.wiring`;
 `cleo goal install --harness <h>` only repairs it. Follow `wiring.nextStep` when present: Codex
-skips a new hook until a person trusts it in `/hooks`.
+skips a new hook until a person trusts it in `/hooks`. For an unfinished run, `cleo goal status`
+says under `data.driver` whether a host drives it, when its last turn ended and the next step
+(T16503); follow `driver.fix`. `cleo doctor hooks` lists the same Stop hook under `goalStop`.
 For Kimi, the first start prepares the launch home and refuses with the launch command.
 It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
 one continuation. Check `cleo goal status` for goals that need another prompt.
