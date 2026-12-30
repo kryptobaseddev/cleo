@@ -221,6 +221,69 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     return stdoutSpy.mock.calls.map((c) => String(c[0])).join('');
   }
 
+  it('T16669 counts repeated AgentMBX findings without disclosing their subjects or fixes', () => {
+    setSummaryMode(true);
+    const checks = Array.from({ length: 107 }, (_, i) => ({
+      severity: i === 0 ? 'fail' : i < 20 ? 'warn' : 'ok',
+      id: i === 0 ? 'relay-unconfirmed' : i < 20 ? 'stranded-mail' : 'health',
+      subject: 'private mailbox',
+      label: 'x'.repeat(300),
+      fix: 'private repair',
+    }));
+    const data = {
+      check: 'agentmbx',
+      status: 'warning',
+      message: 'private',
+      details: {
+        plan: { version: '0.5.130', action: 'adopt', secondInstalls: [] },
+        agentmbxDoctor: { status: 'fail', checks },
+      },
+    };
+    cliOutput(data, { command: 'doctor', operation: 'doctor.agentmbx.run' });
+    expect(captured()).toBe(
+      'AgentMBX 0.5.130 [warning] | plan=adopt | doctor=fail checks=107 | fail=1 relay-unconfirmed | warn=19 stranded-mail | Details via cleo agentmbx --json\n',
+    );
+    expect(Buffer.byteLength(captured()) * 100).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(data)),
+    );
+    expect(renderSummary(data, 'other').text).toBe('');
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(data, { command: 'doctor', operation: 'doctor.agentmbx.run' });
+    expect(JSON.parse(captured()).data.details.agentmbxDoctor.checks).toEqual(checks);
+  });
+
+  it('T16669 distinguishes an absent host from a failed doctor and counts extra installs', () => {
+    const check = {
+      check: 'agentmbx',
+      status: 'ok',
+      details: { plan: { action: 'absent', version: null, secondInstalls: [] } },
+    };
+    expect(renderSummary(check, 'doctor.agentmbx.run').text).toContain(
+      '[ok] | plan=absent | doctor=not-run',
+    );
+    const details = {
+      plan: { action: 'upgrade-manually', version: '0.3.0', secondInstalls: ['private'] },
+      agentmbxDoctor: null,
+    };
+    expect(renderSummary({ ...check, status: 'error', details }, 'doctor.agentmbx.run').text).toBe(
+      'AgentMBX 0.3.0 [error] | plan=upgrade-manually | additional installs=1 | doctor=unavailable | Details via cleo agentmbx --json',
+    );
+  });
+
+  it('T16669 bounds unique family names and keeps totals on one line', () => {
+    const checks = Array.from({ length: 107 }, (_, i) => ({ id: `issue\n${i}`, severity: 'warn' }));
+    const data = {
+      check: 'agentmbx',
+      status: 'warning',
+      details: { agentmbxDoctor: { status: 'warn', checks } },
+    };
+    const { text } = renderSummary(data, 'doctor.agentmbx.run');
+    expect(text).toContain('checks=107 | warn=107 issue 0, issue 1');
+    expect(text).not.toMatch(/\n|issue 106/);
+    expect(text.length).toBeLessThan(300);
+  });
+
   it('summarizes a large selected run without repeating its criteria or hiding a failed continuation', () => {
     setSummaryMode(true);
     const criteria = Array.from({ length: 254 }, (_, i) => ({
@@ -273,6 +336,52 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     expect(renderSummary(open, 'goal.status').text).toBe('work [paused] Plan');
     const list = { goals: [{ slug: 'work', state: 'waiting', title: 'Plan' }] };
     expect(renderSummary(list, 'goal.list').text).toBe('work [waiting] Plan');
+  });
+
+  it('T16684 keeps board totals separate from ranked tasks and points to saved plans', () => {
+    const metrics = {
+      totalTasks: 4844,
+      activeEpics: 2,
+      totalEpics: 181,
+      actionable: 3101,
+      blocked: 602,
+      openBugs: 5,
+    };
+    const ready = Array.from({ length: 349 }, (_, i) => ({
+      id: `T${i + 1}`,
+      title: 'Check\nplans',
+      priority: 'high',
+      reasons: ['x'.repeat(160)],
+    }));
+    const data = { metrics, ready };
+    setSummaryMode(true);
+    cliOutput(data, { command: 'plan', operation: 'tasks.plan' });
+    expect(captured()).toBe(
+      '4844 tasks | 2/181 active epics | 3101 actionable | 602 blocked | 5 open bugs | 349 ranked | Top T1 [high] Check plans | Saved plans via cleo briefing --field /data/resume/plans | Board via cleo plan\n',
+    );
+    expect(Buffer.byteLength(captured()) * 100).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(data)),
+    );
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(data, { command: 'plan', operation: 'tasks.plan' });
+    expect(JSON.parse(captured()).data).toEqual(data);
+  });
+
+  it('T16684 shows zeros for an empty board without making up a candidate', () => {
+    const metrics = {
+      totalTasks: 0,
+      activeEpics: 0,
+      totalEpics: 0,
+      actionable: 0,
+      blocked: 0,
+      openBugs: 0,
+    };
+    const { text } = renderSummary({ metrics, ready: [] }, 'tasks.plan');
+    expect(text).toContain(
+      '0 tasks | 0/0 active epics | 0 actionable | 0 blocked | 0 open bugs | 0 ranked',
+    );
+    expect(text).not.toContain('Top');
   });
 
   it('--summary alone renders 1-line-per-record (envelope mode default)', () => {

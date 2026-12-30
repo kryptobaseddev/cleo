@@ -672,6 +672,8 @@ export interface GoalStatusReport {
   install?: string[];
   /** The live run, from `cleo-goal status --json`; null when not installed. */
   live: GoalRuntimeStatus | null;
+  /** A bounded comparison with the live board. No proof is changed. */
+  criterionChanges?: string;
   /** Why the harness cannot continue this goal, or why that is unproven, and how to proceed. */
   continuationWarning?: string;
   /** Whether a host drives the run now; absent when no unfinished run is reported. */
