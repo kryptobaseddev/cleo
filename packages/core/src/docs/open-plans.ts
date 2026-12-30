@@ -23,11 +23,11 @@ const MAX_PLAN_TITLE = 80;
 const CLOSED_PLAN_STATES = new Set(['superseded', 'archived', 'deprecated']);
 
 /**
- * List open plans, those that wait for the owner first, then the newest.
+ * Show proposed plans, then plans with task questions, newest first in each group.
  *
  * A plan is open while it is not superseded, archived or deprecated and a task
- * that owns it is unfinished. It waits for the owner while it is `proposed`, or
- * while its task has an open owner question or waits on the owner. An earlier
+ * that owns it is unfinished. Only proposed plans await owner review. Questions
+ * on the task stay visible even when they concern something else. An earlier
  * revision has no slug and is not named beside the current one.
  *
  * @param projectRoot - Project root.
@@ -83,16 +83,16 @@ export async function readOpenPlans(
   const questions = native ? openOwnerQuestionTasks(native) : null;
   const rows = [...plans.values()].map((row) => {
     const question = questions?.get(row.ownerId);
-    const waits =
-      row.lifecycleStatus === 'proposed' ||
-      question !== undefined ||
-      taskOf.get(row.ownerId)?.waitingOn === 'owner';
-    return { ...row, question, waits };
+    const waits = row.lifecycleStatus === 'proposed';
+    const taskWaits = question !== undefined || taskOf.get(row.ownerId)?.waitingOn === 'owner';
+    return { ...row, question, waits, taskWaits };
   });
   const waiting = rows.filter((row) => row.waits);
 
   const lines: string[] = [];
-  for (const row of [...waiting, ...rows.filter((r) => !r.waits)].slice(0, MAX_PLAN_LINES)) {
+  const parked = rows.filter((row) => !row.waits && row.taskWaits);
+  const rest = rows.filter((row) => !row.waits && !row.taskWaits);
+  for (const row of [...waiting, ...parked, ...rest].slice(0, MAX_PLAN_LINES)) {
     const body = await store.get(row.metadata.sha256, projectRoot).catch(() => null);
     const heading = body && /^#[ \t]+(\S.*?)[ \t\r]*$/m.exec(body.bytes.toString('utf-8'))?.[1];
     const title = heading || row.summary || row.slug || 'Plan';
@@ -101,7 +101,8 @@ export async function readOpenPlans(
       ...(taskOf.has(row.ownerId) ? [row.ownerId] : []),
       row.lifecycleStatus,
       ...(row.waits ? ['waits for the owner'] : []),
-      ...(row.question ? [`cleo ask show ${row.question}`] : []),
+      ...(row.taskWaits && !row.question ? ['task waits for the owner'] : []),
+      ...(row.question ? [`task question, cleo ask show ${row.question}`] : []),
     ].join(', ');
     lines.push(`${short} (${facts}): cleo docs fetch ${row.slug ?? row.metadata.id}`);
   }
