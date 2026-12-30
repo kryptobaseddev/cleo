@@ -937,23 +937,22 @@ export async function readGoalStatus(
   const selected = async () => {
     if (slug && goal.readStatusForGoal) {
       const status = await goal.readStatusForGoal(root, slug, options);
-      if (status.goal !== null && status.goal !== slug)
+      if (status.goal !== null && status.goal !== slug) {
+        // @sync-invariant none:local-only the installed reader returned another goal, no write
         throw Error('Unexpected goal in named status');
+      }
       return status;
     }
     const status = await goal.readStatus(root, options);
     if (slug && status.goal !== slug) {
       const row = await goal.readStatus(root, { slug, env });
-      if (row.state === 'live') {
-        throw Error(
-          `Goal ${slug} is live. Upgrade CLEO Goal for its full status or use cleo goal status --open`,
-        );
-      }
+      if (row.state === 'live') return null;
     }
     return status;
   };
   const read = selected().then(
-    (status): GoalReply => {
+    (status): GoalReply | null => {
+      if (!status) return null;
       const rollup = status.cleo && { ...status.cleo, unread: asSpawned(status.cleo.unread) };
       return { status: 0, stdout: JSON.stringify(rollup ? { ...status, cleo: rollup } : status) };
     },
@@ -965,8 +964,19 @@ export async function readGoalStatus(
       }),
     }),
   );
-  const reply = (await within(read, deadline)) ?? timedOut;
-  return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
+  const reply = await within(read, deadline);
+  if (reply === null) {
+    // @sync-invariant none:local-only the installed runtime cannot read this live run in full
+    return engineError(
+      'E_GOAL_RUNTIME_FAILED',
+      `Goal ${slug} is live but its full status is unknown`,
+      {
+        exitCode: ExitCode.DEPENDENCY_ERROR,
+        fix: 'Upgrade CLEO Goal to 0.16.1 or later. For a list now, use cleo goal status --open.',
+      },
+    );
+  }
+  return readGoalReply<GoalRuntimeStatus>(reply ?? timedOut, bin, args, projectRoot, timeoutMs);
 }
 
 /** Turn evidence from a per-goal read, shared by the project list and local status. */

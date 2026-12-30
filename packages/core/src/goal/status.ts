@@ -26,6 +26,7 @@ import {
   projectGoalReader,
   readGoalStatus,
   readGoalTurns,
+  resolveGoalBin,
 } from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -68,6 +69,7 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
     for (const d of readdirSync(dir, { withFileTypes: true })) {
       const contractPath = join(dir, d.name, 'goal.yaml');
       if (
+        !GOAL_ID.test(d.name) ||
         entries.has(d.name) ||
         (!d.isDirectory() && !d.isSymbolicLink()) ||
         !existsSync(contractPath)
@@ -96,14 +98,9 @@ async function taskGoal(
   goals: readonly GoalDraftEntry[],
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<EngineResult<string | undefined>> {
-  if (goals.some((g) => !GOAL_ID.test(g.slug))) {
-    // @sync-invariant none:input-shape only valid goal ids may reach the runtime
-    return engineError('E_VALIDATION', 'Invalid goal id for this task', {
-      exitCode: ExitCode.VALIDATION_ERROR,
-    });
-  }
   if (goals.length <= 1) return engineSuccess(goals[0]?.slug);
   const read = await projectGoalReader(env);
+  if (!read && !resolveGoalBin(env)) return engineSuccess(undefined);
   if (read) {
     try {
       const home = realpathSync(root);
@@ -179,6 +176,10 @@ export async function goalStatus(
       live: null,
       goals,
     });
+  }
+  // A new draft can reuse an archived name. Its predecessor's proof belongs to the archive.
+  if (opts.taskId && 'archived' in live.data && live.data.archived === true) {
+    return engineSuccess({ runtime: 'installed', live: null, goals });
   }
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
