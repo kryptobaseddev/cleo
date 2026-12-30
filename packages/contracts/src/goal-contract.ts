@@ -36,6 +36,7 @@
  */
 
 import type { GoalRuntimeStatus } from './goal-runtime.js';
+import type { PlanChange } from './plan.js';
 
 /** The schema tag every goal/v1 contract carries. */
 export const GOAL_CONTRACT_SCHEMA = 'goal/v1' as const;
@@ -627,8 +628,6 @@ export interface GoalPlanView {
   state: string | null;
   /** Prints it. */
   read: string;
-  /** Set when the plan was changed after the goal was made from it. */
-  changed?: true;
   /** Makes a goal from it; set when it has none. */
   start?: string;
 }
@@ -643,6 +642,8 @@ export interface PlanStartResult {
   status: string;
   /** The plan. */
   plan: GoalPlanView;
+  /** Set when the plan was edited since the goal was made from it. */
+  planChange?: PlanChange;
   /** Task whose criteria the goal proves. */
   task: string;
   /** Number of criteria. */
@@ -731,8 +732,8 @@ export interface GoalDraftEntry {
   title: string | null;
   /** CLEO tasks the goal serves: `cleo.tasks` plus every task a criterion proves. */
   tasks: string[];
-  /** Plans it was made from. With `--task`, also whether they changed since. */
-  plans?: (GoalPlanLink & { changed?: true })[];
+  /** Plans it was made from. */
+  plans?: GoalPlanLink[];
   /** Why the contract could not be read, when it could not. */
   problem?: string;
 }
@@ -797,10 +798,17 @@ export interface GoalStatusReport {
   install?: string[];
   /** The live run, from `cleo-goal status --json`; null when not installed. */
   live: GoalRuntimeStatus | null;
+  /** A bounded comparison with the live board. No proof is changed. */
+  criterionChanges?: string;
   /** Why the harness cannot continue this goal, or why that is unproven, and how to proceed. */
   continuationWarning?: string;
   /** Whether a host drives the run now; absent when no unfinished run is reported. */
   driver?: GoalDriver;
+  /**
+   * Set when the plan of the live goal was edited after the run started (T16617), or that of a
+   * draft of the task since it was made (T16618).
+   */
+  planChange?: PlanChange;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
   /** With `--task`: the plans of the task, and how to make a goal from one that has none. */
@@ -812,6 +820,12 @@ export interface GoalStatusReport {
    * empty one with this field is not "no goal" (T16656).
    */
   elsewhere?: { folders: string[]; read: string };
+  /** Set when the task asked for is unknown here: the id can belong to another project (T16683). */
+  unknownTask?: {
+    note: string;
+    /** Projects of this computer with a goal for that id. */
+    projects: { project: string; goals: string[]; read: string }[];
+  };
   /** Open goals whose folder is gone: the stored copy has them (T16651). */
   filesMissing?: { goal: string; folder: string; continue?: string }[];
 }

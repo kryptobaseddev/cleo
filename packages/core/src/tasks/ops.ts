@@ -348,6 +348,7 @@ export declare const tasksCoreOps: {
   readonly impact: TaskCoreOperation<'impact'>;
   readonly next: TaskCoreOperation<'next'>;
   readonly plan: TaskCoreOperation<'plan'>;
+  readonly plans: TaskCoreOperation<'plans'>;
   readonly relates: TaskCoreOperation<'relates'>;
   readonly 'complexity.estimate': TaskCoreOperation<'complexity.estimate'>;
   readonly history: TaskCoreOperation<'history'>;

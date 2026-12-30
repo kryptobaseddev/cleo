@@ -10,8 +10,8 @@
 
 import type { GoalContract, GoalPlanLink, GoalPlanView } from '@cleocode/contracts';
 import { z } from 'zod';
+import { openPlanRows } from '../docs/open-plans.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
-import { CLOSED_PLAN_STATES, currentPlanRows } from './open-plans.js';
 
 const TASK_ID = /^T\d+$/;
 
@@ -84,10 +84,8 @@ export async function planByRef(projectRoot: string, ref: string): Promise<Curre
  * @returns The plans; empty when it has none.
  */
 export async function plansOfTask(projectRoot: string, taskId: string): Promise<CurrentPlan[]> {
-  const filter = { type: 'plan', ownerId: taskId };
-  const all = await createAttachmentStore().listAllInProject(projectRoot, filter);
   const plans: CurrentPlan[] = [];
-  for (const { slug, metadata } of currentPlanRows(all)) {
+  for (const { slug, metadata } of (await openPlanRows(projectRoot, taskId)).rows) {
     const plan = await planByRef(projectRoot, slug ?? metadata.id);
     if (plan) plans.push(plan);
   }
@@ -103,21 +101,13 @@ export const linkTo = (plan: CurrentPlan, task: string): GoalPlanLink => ({
 });
 
 /** A plan as a goal or task names it. */
-export function planView(plan: CurrentPlan, link?: GoalPlanLink): GoalPlanView {
-  const { ref, title, tasks, state, version } = plan;
-  return {
-    ref,
-    title,
-    tasks: [...tasks],
-    state,
-    read: `cleo docs fetch ${ref}`,
-    ...(link && link.version !== version && { changed: true }),
-  };
-}
-
-/** Whether a goal may be made from a plan: nobody follows a closed one, and a proposed one waits. */
-export const isStartable = ({ state }: CurrentPlan): boolean =>
-  state !== 'proposed' && !CLOSED_PLAN_STATES.has(state);
+export const planView = ({ ref, title, tasks, state }: CurrentPlan): GoalPlanView => ({
+  ref,
+  title,
+  tasks: [...tasks],
+  state,
+  read: `cleo plan ${ref}`,
+});
 
 /**
  * The plans of a goal: those it was made from, else those of its tasks.
@@ -140,9 +130,9 @@ export async function plansOfGoal(
   return Promise.all(
     links.map(async (link) => {
       const plan = await planByRef(projectRoot, link.ref);
-      if (plan) return planView(plan, link);
+      if (plan) return planView(plan);
       const { ref, title, task } = link;
-      return { ref, title, tasks: [task], state: null, read: `cleo docs fetch ${ref}` };
+      return { ref, title, tasks: [task], state: null, read: `cleo plan ${ref}` };
     }),
   );
 }

@@ -217,6 +217,10 @@ export interface GoalRuntimeStatus {
   readonly turn: number;
   readonly reason: string | null;
   readonly criteria: readonly GoalRuntimeCriterion[];
+  /** Task links of the running contract, when the runtime returned its CLEO rollup. */
+  readonly cleo?: {
+    readonly goal?: readonly { readonly statement: string; readonly proves: readonly string[] }[];
+  };
   readonly proven: number;
   readonly total: number;
   readonly budget: { readonly ratio: number; readonly parts: readonly GoalRuntimeBudgetPart[] };

@@ -133,7 +133,7 @@ export function runCopy(
   const listed = contract
     ? [...contract.criteria, ...contract.invariants]
     : (stored?.criteria ?? []);
-  const statements = new Map(listed.map((c) => [c.id, c.statement]));
+  const statements = new Map(listed.map((c) => [c.id, c]));
   const ids = new Set([...statements.keys(), ...Object.keys(run?.criteria ?? {})]);
   // Work after the end opens the goal again.
   const ended = (run?.revision ?? 0) <= (stored?.ended?.revision ?? -1) ? stored?.ended : undefined;
@@ -145,7 +145,8 @@ export function runCopy(
     harnessSessionId: run?.bound?.sessionID ?? run?.sessionID ?? null,
     criteria: [...ids].map((id) => ({
       id,
-      statement: statements.get(id) ?? '',
+      statement: statements.get(id)?.statement ?? '',
+      ...(statements.get(id)?.proves?.length && { proves: statements.get(id)?.proves }),
       status: run?.criteria[id]?.status ?? 'unknown',
     })),
     next: run?.progress?.next ?? null,

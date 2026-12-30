@@ -1109,7 +1109,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'planCommand',
     name: 'plan',
     description:
-      'Task prioritization view: in-progress epics, ready tasks, blocked tasks, open bugs with scoring. Use when deciding what to work on next.',
+      'Show the plans of this project with state, progress, people and next step; open one by task, slug or words; save one from stdin (plan save); make its goal (plan start); work on one together (plan join|leave|handoff|done). What to work on next is: cleo next --all',
     load: async () => (await import('../commands/plan.js')).planCommand as CommandDef,
   },
   {

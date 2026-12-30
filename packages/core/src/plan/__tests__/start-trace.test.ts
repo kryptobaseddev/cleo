@@ -9,15 +9,15 @@ import { join } from 'node:path';
 import type { GoalContract, GoalPlanLink } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
-import { updateDocBySlug } from '../../docs/docs-update.js';
+import { recordNewDocIdentity, updateDocBySlug } from '../../docs/docs-update.js';
+import { buildGoalDraft, draftGoal, renderGoalYaml } from '../../goal/draft.js';
+import { goalStatus } from '../../goal/status.js';
+import { trace } from '../../goal/trace.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { closeBrainDb } from '../../store/memory-sqlite.js';
 import { addTask } from '../../tasks/add.js';
-import { buildGoalDraft, draftGoal, renderGoalYaml } from '../draft.js';
-import { startPlan } from '../plan-start.js';
-import { goalStatus } from '../status.js';
-import { trace } from '../trace.js';
+import { startPlan } from '../start.js';
 
 let env: TestDbEnv;
 let root: string;
@@ -38,7 +38,18 @@ async function plan(owner: string, body: string, slug?: string): Promise<string>
   const bytes = Buffer.from(body, 'utf-8');
   const blob = { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length } as const;
   const extras = { ...(slug && { slug }), type: 'plan' };
-  return (await createAttachmentStore().put(bytes, blob, 'task', owner, 'test', root, extras)).id;
+  const { id } = await createAttachmentStore().put(
+    bytes,
+    blob,
+    'task',
+    owner,
+    'test',
+    root,
+    extras,
+  );
+  // The first version, as cleo docs add records it.
+  if (slug) await recordNewDocIdentity(root, { slug, authorAgentId: 'test', bytes });
+  return id;
 }
 
 const update = async (slug: string, change: { content?: string; status?: string }) => {
@@ -135,7 +146,7 @@ describe('cleo plan start (T16618)', () => {
     await update('plan-one', { status: 'proposed' });
     expect(await code(id)).toBe('E_PLAN_NOT_STARTABLE');
     await plan(id, '# Two\n', 'plan-two');
-    expect(await code(id)).toBe('E_PLAN_AMBIGUOUS');
+    expect(await code(id)).toBe('E_VALIDATION');
     expect((await trace(root, id)).success).toBe(true);
     expect(ok(await trace(root, id)).goals).toEqual([]);
     expect(await code('plan-two')).toBe('made');
@@ -148,7 +159,7 @@ describe('cleo goal status --task (T16618)', () => {
     await plan(id, '# Plan\n', 'reader-plan');
     const read = async () =>
       ok(await goalStatus({ projectRoot: root, taskId: id, env: NO_RUNTIME }));
-    const view = { ref: 'reader-plan', title: 'Plan', read: 'cleo docs fetch reader-plan' };
+    const view = { ref: 'reader-plan', title: 'Plan', read: 'cleo plan reader-plan' };
     expect(await read()).toMatchObject({
       goals: [],
       plans: [{ ...view, start: 'cleo plan start reader-plan' }],
@@ -157,14 +168,14 @@ describe('cleo goal status --task (T16618)', () => {
     ok(await startPlan(root, id));
     const started = await read();
     expect(started.goals).toMatchObject([{ plans: [{ ref: 'reader-plan' }] }]);
-    expect(started.goals[0]?.plans?.[0]).not.toHaveProperty('changed');
+    expect(started).not.toHaveProperty('planChange');
     expect(started.plans?.[0]).not.toHaveProperty('start');
 
+    // A draft has no run, so only the version in its link can show the edit.
     await update('reader-plan', { content: '# Plan\n\nAnother step.\n' });
-    expect((await read()).goals).toMatchObject([
-      { plans: [{ ref: 'reader-plan', changed: true }] },
-    ]);
-    expect(ok(await startPlan(root, id)).plan).toMatchObject({ changed: true });
+    const planChange = { plan: 'reader-plan', read: 'cleo plan reader-plan' };
+    expect(await read()).toMatchObject({ planChange });
+    expect(ok(await startPlan(root, id))).toMatchObject({ created: false, planChange });
   });
 
   it('offers no second goal for a task whose goal names no plan', async () => {

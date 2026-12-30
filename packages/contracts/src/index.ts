@@ -2381,6 +2381,21 @@ export {
   type PeerIdentity,
   type PeerKind,
 } from './peer.js';
+// === Plans (T16617) ===
+export type {
+  PlanChange,
+  PlanEvent,
+  PlanGoal,
+  PlanHolder,
+  PlanLine,
+  PlanLogEntry,
+  PlanNext,
+  PlanState,
+  PlanStep,
+  PlansParams,
+  PlansResult,
+  PlanView,
+} from './plan.js';
 // === Playbook DSL Types (T889 / T904 / W4-6) ===
 export type {
   ContractViolationRecord,
@@ -2685,6 +2700,7 @@ export type {
   TaskSummary,
 } from './results.js';
 export type {
+  CurrentPlanWork,
   ImplicitSessionStart,
   LeadDirective,
   LeadOutsideHolds,

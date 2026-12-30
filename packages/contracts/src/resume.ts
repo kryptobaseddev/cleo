@@ -17,6 +17,7 @@ import type {
   SessionEndResult,
   SessionRegisteredJobs,
 } from './operations/session.js';
+import type { PlanChange } from './plan.js';
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
 import type { UnownedClaim, UnownedClaimsReport } from './unowned-claims.js';
@@ -1775,8 +1776,10 @@ export type ResumeGoal =
        * lists them. Absent for a goal that is over.
        */
       line?: string;
-      /** Next action the holder recorded. */
+      /** Next action the holder recorded. Left out when a later edit of the plan replaced it. */
       step?: string;
+      /** The plan was edited after the run started: go on with its `next` (T16617). */
+      planChange?: PlanChange;
       /** The owner's whole text of a goal set in a harness itself, or nothing (T16652). */
       text?: string;
       /** What a goal set in Codex may use and has used (T16652). */
@@ -1804,10 +1807,26 @@ export interface OpenPlans {
   count: number | null;
   /** How many of them wait for the owner. Null when that could not be read. */
   waitingOnOwner: number | null;
-  /** Title, owner task, state and the command that opens it. Those waiting for the owner first. */
+  /** What goes on with the plan of the first line. Without it no goal or step is known. */
+  current?: CurrentPlanWork;
+  /**
+   * Title, owner task, state and the command that opens it. Those whose task has an open goal
+   * first, then those waiting for the owner.
+   */
   lines: string[];
   /** The command that lists every plan. */
   read: string;
+}
+
+/** The goal that carries a plan and the one next step, one line each (T16683). */
+export interface CurrentPlanWork {
+  /**
+   * The goal, its state, its project when it is another one, and the command to continue. Only an
+   * answer that stays on this computer names a goal of another project.
+   */
+  goal?: string;
+  /** The step, then where it comes from: the last save, or the first open criterion. */
+  next?: string;
 }
 
 /**

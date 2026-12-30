@@ -29,14 +29,8 @@ import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { z } from 'zod';
-import {
-  type CurrentPlan,
-  planByRef,
-  planLinks,
-  plansOfTask,
-  planView,
-} from '../docs/plan-goal.js';
 import { goalCheckouts, resolveStoreCleoDir } from '../paths.js';
+import { type CurrentPlan, planByRef, planLinks, plansOfTask, planView } from '../plan/links.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
@@ -288,7 +282,7 @@ export async function trace(projectRoot: string, what: string): Promise<EngineRe
           title: link.title,
           tasks: [link.task],
           state: null,
-          read: `cleo docs fetch ${link.ref}`,
+          read: `cleo plan ${link.ref}`,
         });
     }
     if (links.length === 0)

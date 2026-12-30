@@ -267,7 +267,8 @@ export function buildGoalDraft(
         )
         .join('\n\n'),
     },
-    outcome: `Every acceptance criterion of ${ids.join(', ')} holds and its check proves it`,
+    // Goal compares outcomes independently of intent. Boilerplate blocks unrelated work.
+    outcome: tasks.map(({ task }) => `${task.id}: ${task.title}`).join('\n'),
     scope: { in: [], out: [] },
     non_goals: [`Changes outside the acceptance criteria of ${ids.join(', ')}`],
     constraints: [],
