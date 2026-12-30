@@ -11,6 +11,7 @@ import type {
   DocsListResult,
   DocsRemoveResult,
 } from '@cleocode/contracts/operations/docs';
+import { renameDocSlug } from '@cleocode/core/docs/slug-rename';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { CleoBlobStore } from '@cleocode/core/store/llmtxt-blob-adapter';
 import { yieldedDocSlug } from '@cleocode/core/store/row-identity';
@@ -194,7 +195,8 @@ it('a version that yielded its slug to another device is a version, and goes wit
   expect(bytesOnDisk(first.sha256)).toBe(true);
 });
 
-it('a document whose slug only looks like a yielded one stays, also when its text was a version', async () => {
+// A guard: no release took such a document; a rule that only looks at the shape of the slug would.
+it('guard: a document whose slug only looks like a yielded one stays, also when its text was a version', async () => {
   await add('T100', 'courier', COURIER);
   const real = await add('T100', 'courier-deadbeef', PRINTER);
   for (const text of [PRINTER, `${COURIER}\nLate parcels wait.\n`]) {
@@ -240,6 +242,72 @@ it('a file synced with a later text of its document is a copy; another text of t
   const kept = await blobs.get('T200', 'notes.md');
   await blobs.close();
   expect(Buffer.from(kept?.data ?? []).toString()).toBe(PRINTER);
+});
+
+it('a version that yielded its slug before the document was renamed goes with the document', async () => {
+  const first = await add('T100', 'courier', COURIER);
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  yieldSlug(first.attachmentId, 'courier');
+  const names = { oldSlug: 'courier', newSlug: 'pickup', reason: 'test', authorAgentId: 'test' };
+  await renameDocSlug(env.tempDir, names);
+  expect(await listed('--task', 'T100')).toEqual(['pickup']);
+
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  expect((await remove(current, 'T100')).versionsRemoved).toEqual([first.attachmentId]);
+  expect(await listed('--task', 'T100')).toEqual([]);
+});
+
+it.each([
+  'first.md',
+  'second.md',
+])('two texts of a removed document added again as files are two files; removing %s leaves the other', async (gone) => {
+  const later = `${COURIER}\nLate parcels wait.\n`;
+  await add('T100', 'courier', COURIER);
+  await docs('update', 'courier', '--content', later);
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  await remove(current, 'T100');
+
+  const files = [
+    await addFile('T100', 'first.md', COURIER),
+    await addFile('T100', 'second.md', later),
+  ];
+  const [removed, kept] = gone === 'first.md' ? files : files.reverse();
+  expect(await listed('--task', 'T100')).toHaveLength(2);
+  expect(await listed('--project')).toHaveLength(2);
+
+  expect(await remove(removed?.attachmentId ?? '', 'T100')).toMatchObject({
+    removed: true,
+    versionsRemoved: [],
+  });
+  for (const scope of [['--task', 'T100'], ['--project']]) {
+    const { attachments } = await docs<DocsListResult>('list', ...scope);
+    expect(attachments.map((doc) => doc.id)).toEqual([kept?.attachmentId]);
+  }
+  await docs('fetch', kept?.sha256 ?? '');
+  const blobs = new CleoBlobStore({ projectRoot: env.tempDir });
+  await blobs.open();
+  expect((await blobs.list('T100')).map((blob) => blob.hash)).toEqual([kept?.sha256]);
+  await blobs.close();
+});
+
+it.each([
+  ['before', ['T200', 'T100']],
+  ['after', ['T100', 'T200']],
+])('a file of its own that a task synced stays when the task leaves the document %s its first owner', async (_, leaving) => {
+  const later = `${COURIER}\nLate parcels wait.\n`;
+  await addFile('T100', 'notes.md', COURIER, '--slug', 'courier', '--type', 'note');
+  await docs('update', 'courier', '--content', later);
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  writeFileSync(join(env.tempDir, 'notes.md'), later);
+  await docs('sync', '--from', 'notes.md', '--for', 'T200');
+  await createAttachmentStore().ref(current, 'task', 'T200', 'test', env.tempDir);
+  expect(await listed('--task', 'T200')).toEqual(['courier', 'notes']);
+
+  for (const owner of leaving) await remove(current, owner);
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await listed('--task', 'T200')).toEqual(['notes']);
+  expect(await listed('--project')).toEqual(['notes']);
+  expect(JSON.stringify(await docs('fetch', 'notes'))).toContain('Late parcels wait.');
 });
 
 it('the text of a removed document added again as a file is listed', async () => {
@@ -359,7 +427,7 @@ it('an update that lands just before the removal does not lose the version it re
     return prepare(sql);
   });
 
-  const keep = { keepVersions: 'all' } as const;
+  const keep = { keepVersions: true };
   await store.deref(first.attachmentId, 'task', 'T100', env.tempDir, keep);
   expect(landed).toBe(true);
   expect(await store.getMetadata(first.attachmentId, env.tempDir)).not.toBeNull();

@@ -33,8 +33,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { DocsMigrateRekeySkip } from '@cleocode/contracts/operations/docs.js';
-import { and, asc, desc, eq, isNull, or, sql } from 'drizzle-orm';
-import { alias } from 'drizzle-orm/sqlite-core';
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import {
   birthFingerprint,
@@ -525,8 +524,13 @@ export async function resolveRegistryRowDocSlug(
     .where(eq(conduitAttachments.uid, only.uid))
     .get();
   if (!doc?.slug) return own;
-  // A yielded row is a version of the doc whose slug it yielded, of no other.
-  if (own !== null && row.uid != null && own !== yieldedDocSlug(doc.slug, row.uid)) return own;
+  // A yielded row is a version of the doc whose slug it yielded, of no other. The doc can have
+  // been renamed since (T16544).
+  const uid = row.uid;
+  if (own !== null && uid != null && own !== yieldedDocSlug(doc.slug, uid)) {
+    const earlier = (await listConduitDocAliases(db)).get(only.uid) ?? [];
+    if (!earlier.some((slug) => own === yieldedDocSlug(slug, uid))) return own;
+  }
   return doc.slug;
 }
 
@@ -857,12 +861,14 @@ export async function listConduitVersionDocs(
 /**
  * The earlier slugs of each doc.
  *
- * @param projectRoot - Project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @returns Doc uid to its old slugs.
  * @task T16544
  */
-export async function listConduitDocAliases(projectRoot: string): Promise<Map<string, string[]>> {
-  const db = await getDb(projectRoot);
+export async function listConduitDocAliases(
+  projectRoot: string | NodeSQLiteDatabase,
+): Promise<Map<string, string[]>> {
+  const db = await dbForDocRead(projectRoot);
   const aliases = new Map<string, string[]>();
   for (const { slug, docUid } of await db.select().from(conduitDocSlugAliases).all()) {
     aliases.set(docUid, [...(aliases.get(docUid) ?? []), slug]);
@@ -876,44 +882,24 @@ export async function listConduitDocAliases(projectRoot: string): Promise<Map<st
  *
  * @param db - The caller's transaction handle.
  * @param sha256 - Content hash of the version.
- * @param leaving - An owner giving up the doc, who counts only while holding its live row.
- * @returns The owner, or undefined when no such doc has one.
+ * @returns The owner, or undefined when no doc that still has a row with its slug has one.
  * @task T16544
  */
 export async function findOwnerOfVersion(
   db: NodeSQLiteDatabase,
   sha256: string,
-  leaving?: { ownerType: string; ownerId: string },
 ): Promise<Pick<typeof docsAttachmentRefs.$inferSelect, 'ownerType' | 'ownerId'> | undefined> {
-  const head = alias(conduitAttachmentVersions, 'head');
-  return (
-    db
-      .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
-      .from(conduitAttachmentVersions)
-      .innerJoin(
-        conduitAttachments,
-        eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
-      )
-      .leftJoin(conduitDocHeads, eq(conduitDocHeads.attachmentUid, conduitAttachments.uid))
-      .leftJoin(head, eq(head.uid, conduitDocHeads.headVersionUid))
-      // The doc's row: the one with its slug, or a slugless one with its current bytes.
-      .innerJoin(
-        docsAttachments,
-        or(
-          eq(docsAttachments.slug, conduitAttachments.slug),
-          and(isNull(docsAttachments.slug), eq(docsAttachments.sha256, head.contentHash)),
-        ),
-      )
-      .innerJoin(docsAttachmentRefs, eq(docsAttachmentRefs.attachmentId, docsAttachments.id))
-      .where(
-        and(
-          eq(conduitAttachmentVersions.contentHash, sha256),
-          leaving &&
-            sql`(${docsAttachments.slug} IS NOT NULL OR ${docsAttachmentRefs.ownerType} <> ${leaving.ownerType} OR ${docsAttachmentRefs.ownerId} <> ${leaving.ownerId})`,
-        ),
-      )
-      .get()
-  );
+  return db
+    .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
+    .from(conduitAttachmentVersions)
+    .innerJoin(
+      conduitAttachments,
+      eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+    )
+    .innerJoin(docsAttachments, eq(docsAttachments.slug, conduitAttachments.slug))
+    .innerJoin(docsAttachmentRefs, eq(docsAttachmentRefs.attachmentId, docsAttachments.id))
+    .where(eq(conduitAttachmentVersions.contentHash, sha256))
+    .get();
 }
 
 /**

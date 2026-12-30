@@ -206,6 +206,9 @@ function mimeFromAttachment(attachment: Attachment): string {
 
 // ─── Public interface ──────────────────────────────────────────────────────────
 
+/** `attached_by` of a version row that `deref` gave to an owner who stays (T16544). */
+const HANDED_OVER = 'docs-remove:handed-over';
+
 /**
  * Content-addressed attachment store backed by tasks.db + the filesystem.
  *
@@ -319,6 +322,8 @@ export interface AttachmentStore {
       lifecycleStatus: AttachmentLifecycleStatus;
       /** Stored display-alias number (T11875), or `null` when unset. */
       displayAlias: number | null;
+      /** The owner got this row when the last other owner left the document (T16544). */
+      handedOver?: true;
     }>
   >;
 
@@ -402,9 +407,7 @@ export interface AttachmentStore {
    * @param cwd          - Optional working directory for path resolution
    * @param opts         - `keepVersions`: a row that is a version of a document (it has no
    *   slug, or the one it yielded) which still has an owner goes to that owner, in the same
-   *   transaction, instead of being deleted with its last ref (T16544). With `'leaving'` the
-   *   owner is giving up the document itself, and counts as its owner only while holding its
-   *   live row
+   *   transaction, instead of being deleted with its last ref (T16544)
    * @returns Discriminated union:
    *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
    *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
@@ -419,7 +422,7 @@ export interface AttachmentStore {
     ownerType: string,
     ownerId: string,
     cwd?: string,
-    opts?: { keepVersions?: 'all' | 'leaving' },
+    opts?: { keepVersions?: boolean },
   ): Promise<DerefResult>;
 }
 
@@ -1030,6 +1033,7 @@ export function createAttachmentStore(): AttachmentStore {
           row: attachments,
           ownerType: attachmentRefs.ownerType,
           ownerId: attachmentRefs.ownerId,
+          attachedBy: attachmentRefs.attachedBy,
         })
         .from(attachmentRefs)
         .innerJoin(attachments, eq(attachments.id, attachmentRefs.attachmentId))
@@ -1041,7 +1045,8 @@ export function createAttachmentStore(): AttachmentStore {
         )
         .all();
 
-      return rows.map(({ row, ownerId, ownerType }) => ({
+      return rows.map(({ row, ownerId, ownerType, attachedBy }) => ({
+        ...(attachedBy === HANDED_OVER ? { handedOver: true as const } : {}),
         metadata: rowToMetadata(row),
         slug: row.slug ?? null,
         type: row.type ?? null,
@@ -1202,7 +1207,8 @@ export function createAttachmentStore(): AttachmentStore {
             eq(attachmentRefs.ownerId, ownerId),
           );
           // T16262: an owner without a ref removes nothing, not even a doc no owner holds.
-          if (!(await db.select().from(attachmentRefs).where(ownRef).get())) {
+          const removed = await db.select().from(attachmentRefs).where(ownRef).get();
+          if (!removed) {
             nativeDb.prepare('ROLLBACK').run();
             return { status: 'not-attached' };
           }
@@ -1235,17 +1241,21 @@ export function createAttachmentStore(): AttachmentStore {
               './conduit-doc-history.js'
             );
             const isVersion = !slug || (await resolveRegistryRowDocSlug(db, attachmentId)) !== slug;
-            const heir = isVersion
-              ? await findOwnerOfVersion(
-                  db,
-                  existing.sha256,
-                  opts.keepVersions === 'leaving' ? { ownerType, ownerId } : undefined,
-                )
-              : undefined;
+            const heir = isVersion ? await findOwnerOfVersion(db, existing.sha256) : undefined;
             if (heir) {
+              const same = heir.ownerType === ownerType && heir.ownerId === ownerId;
               await db
                 .insert(attachmentRefs)
-                .values({ ...heir, attachmentId, attachedAt: new Date().toISOString() })
+                .values(
+                  same
+                    ? removed
+                    : {
+                        ...heir,
+                        attachmentId,
+                        attachedAt: new Date().toISOString(),
+                        attachedBy: HANDED_OVER,
+                      },
+                )
                 .run();
               newCount = 1;
             }

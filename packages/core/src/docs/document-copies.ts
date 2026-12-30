@@ -35,10 +35,10 @@ export interface DocumentCopies {
    * its own, also when its bytes are the same.
    */
   isCopy(ownerId: string, name: string, sha256: string): boolean;
-  /** Whether a mirror entry is a copy of the document at this registry row. */
-  isCopyOf(attachmentId: string, name: string, sha256: string): boolean;
-  /** Whether the document at this row has these bytes under this name by itself, not by a sync. */
-  isNameOf(attachmentId: string, name: string, sha256: string): boolean;
+  /** Whether this owner's mirror entry is a copy of the document at this registry row. */
+  isCopyOf(ownerId: string, attachmentId: string, name: string, sha256: string): boolean;
+  /** Whether the store gives the bytes of this row this name by itself, not by a sync. */
+  isNameOf(attachmentId: string, name: string): boolean;
   /** Whether this owner's row is a version of a document the owner also has. */
   isVersionRow(ownerId: string, attachmentId: string): boolean;
   /** The owner's rows that are versions of the document at this row, and of no other it has. */
@@ -68,16 +68,17 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
   for (const [hash, docs] of docsByHash) {
     for (const doc of docs) hashesByDoc.set(doc, [...(hashesByDoc.get(doc) ?? []), hash]);
   }
-  const refByRow = new Map(refs.map((ref) => [ref.ownRow.id, ref]));
-  const rowById = new Map(rows.map((row) => [row.metadata.id, row]));
-  const fileNames = new Map(
-    rows.map((row) => [row.metadata.sha256, extractBlobName(row.metadata)]),
+  // A document counts while a row still has its slug. One that was removed keeps its history, but
+  // rows with its texts are then files of their own (or a synced head, which is listed apart).
+  const refByRow = new Map(
+    refs.filter((ref) => ref.ownRow.slug === ref.slug).map((ref) => [ref.ownRow.id, ref]),
   );
+  const rowById = new Map(rows.map((row) => [row.metadata.id, row]));
   const key = (...parts: string[]): string => parts.join('\0');
 
-  // Every (bytes, name) the writers of the mirror give the document at a row: `docs add` the
-  // file name, the slug or the start of the hash, `docs update` the slug, the consolidation
-  // the slug or the row id with `.md`.
+  // The (bytes, name) pairs the writers of the mirror give the document at a row, but for the
+  // file name `docs add` uses: the slug or the start of the hash, `docs update` the slug, the
+  // consolidation the slug or the row id with `.md`.
   const namesByRow = new Map<string, Set<string>>();
   for (const [id, { metadata, slug }] of rowById) {
     const { sha256 } = metadata;
@@ -91,9 +92,7 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
     const history = (ref?.docUid && hashesByDoc.get(ref.docUid)) || [];
     const copies = new Set<string>();
     for (const hash of [sha256, ...(ref ? [ref.sha256] : []), ...history]) {
-      for (const name of [...names, hash.slice(0, 12), fileNames.get(hash)]) {
-        if (name) copies.add(key(hash, name));
-      }
+      for (const name of [...names, hash.slice(0, 12)]) copies.add(key(hash, name));
     }
     namesByRow.set(id, copies);
   }
@@ -107,34 +106,42 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
     docsByVersionRow.set(id, [...(docsByHash.get(metadata.sha256) ?? [])]);
   }
 
-  // `docs sync` keeps the name of the file, so a file a version was added from can hold the text
-  // of any other version. A row that several documents record gives none of them its name.
-  const rowsByDoc = new Map<string, string[]>();
-  for (const [id, { metadata }] of rowById) {
-    const [doc, ...others] = docsByHash.get(metadata.sha256) ?? [];
-    if (!doc || others.length > 0) continue;
-    if (refByRow.get(id)?.docUid === doc || docsByVersionRow.has(id)) {
-      rowsByDoc.set(doc, [...(rowsByDoc.get(doc) ?? []), id]);
+  // What each owner has of each document. The name of the file a version was added from counts
+  // for the owner of that version's row only, and not when the row was handed to it: the file
+  // was another owner's, and this one can have its own under the same name.
+  const rowsByDoc = new Map<string, typeof rows>();
+  const copiesByRow = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const { id, sha256 } = row.metadata;
+    const file = row.handedOver ? null : extractBlobName(row.metadata);
+    const copies = new Set(namesByRow.get(id));
+    if (file) copies.add(key(sha256, file));
+    copiesByRow.set(key(row.ownerId, id), copies);
+    for (const doc of docsByHash.get(sha256) ?? []) {
+      if (refByRow.get(id)?.docUid !== doc && !docsByVersionRow.has(id)) continue;
+      const held = key(row.ownerId, doc);
+      rowsByDoc.set(held, [...(rowsByDoc.get(held) ?? []), row]);
     }
   }
-  const copiesByRow = new Map<string, Set<string>>();
-  for (const [id, own] of namesByRow) {
-    const copies = new Set(own);
-    const docUid = refByRow.get(id)?.docUid ?? '';
-    for (const rowId of rowsByDoc.get(docUid) ?? []) {
-      for (const copy of namesByRow.get(rowId) ?? []) copies.add(copy);
-      const added = rowById.get(rowId)?.metadata;
-      const file = added?.attachment.kind === 'local-file' ? extractBlobName(added) : null;
-      if (!file) continue;
-      for (const hash of hashesByDoc.get(docUid) ?? []) copies.add(key(hash, file));
+  for (const { metadata, ownerId: owner } of rows) {
+    const docUid = refByRow.get(metadata.id)?.docUid;
+    if (!docUid) continue;
+    const copies = copiesByRow.get(key(owner, metadata.id));
+    for (const { metadata: version, handedOver } of rowsByDoc.get(key(owner, docUid)) ?? []) {
+      for (const copy of copiesByRow.get(key(owner, version.id)) ?? []) copies?.add(copy);
+      // `docs sync` keeps the name of the file, so that file can hold the text of any other
+      // version. A row that several documents record gives none of them its name.
+      if (handedOver || version.attachment.kind !== 'local-file') continue;
+      if (docsByHash.get(version.sha256)?.size !== 1) continue;
+      const file = extractBlobName(version);
+      for (const hash of hashesByDoc.get(docUid) ?? []) if (file) copies?.add(key(hash, file));
     }
-    copiesByRow.set(id, copies);
   }
 
   const held = new Set<string>();
   const documentsHeld = new Map<string, Set<string>>();
   for (const { metadata, ownerId: owner } of rows) {
-    for (const copy of copiesByRow.get(metadata.id) ?? []) held.add(key(owner, copy));
+    for (const copy of copiesByRow.get(key(owner, metadata.id)) ?? []) held.add(key(owner, copy));
     const docUid = refByRow.get(metadata.id)?.docUid;
     if (docUid)
       documentsHeld.set(owner, (documentsHeld.get(owner) ?? new Set<string>()).add(docUid));
@@ -151,10 +158,16 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
 
   return {
     isCopy: (owner, name, sha256) => held.has(key(owner, sha256, name)),
-    isCopyOf: (attachmentId, name, sha256) =>
-      copiesByRow.get(attachmentId)?.has(key(sha256, name)) ?? false,
-    isNameOf: (attachmentId, name, sha256) =>
-      namesByRow.get(attachmentId)?.has(key(sha256, name)) ?? false,
+    isCopyOf: (owner, attachmentId, name, sha256) =>
+      copiesByRow.get(key(owner, attachmentId))?.has(key(sha256, name)) ?? false,
+    isNameOf: (attachmentId, name) => {
+      const row = rowById.get(attachmentId)?.metadata;
+      if (!row) return false;
+      return (
+        name === extractBlobName(row) ||
+        (namesByRow.get(attachmentId)?.has(key(row.sha256, name)) ?? false)
+      );
+    },
     isVersionRow: (owner, attachmentId) => versionRows.has(key(owner, attachmentId)),
     versionRowsOf: (owner, attachmentId) => {
       const docUid = refByRow.get(attachmentId)?.docUid;
@@ -191,7 +204,7 @@ export async function mirrorNameOf(
   fileName: string,
 ): Promise<string> {
   const copies = await readDocumentCopies(projectRoot);
-  if (copies.isNameOf(attachmentId, fileName, sha256)) return fileName;
+  if (copies.isNameOf(attachmentId, fileName)) return fileName;
   const start = sha256.slice(0, 12);
   const own = copies.nameOf(attachmentId) ?? start;
   const taken = (await blobList(ownerId, projectRoot)).some(
@@ -246,10 +259,10 @@ export async function removeDocument(
   // The document first: only then does each version's own transaction see who still has it.
   // Stopping half way leaves rows too many, never too few.
   const deref = await store.deref(attachmentId, ownerType, ownerId, projectRoot, {
-    keepVersions: 'all',
+    keepVersions: true,
   });
   for (const id of versionsRemoved) {
-    await store.deref(id, ownerType, ownerId, projectRoot, { keepVersions: 'leaving' });
+    await store.deref(id, ownerType, ownerId, projectRoot, { keepVersions: true });
   }
 
   const after = await readDocumentCopies(projectRoot);
@@ -257,7 +270,10 @@ export async function removeDocument(
     const mirror = createAttachmentBlobStore(projectRoot);
     for (const entry of await mirror.list(ownerId)) {
       const { name, sha256 } = entry;
-      if (before.isCopyOf(attachmentId, name, sha256) && !after.isCopy(ownerId, name, sha256)) {
+      if (
+        before.isCopyOf(ownerId, attachmentId, name, sha256) &&
+        !after.isCopy(ownerId, name, sha256)
+      ) {
         await mirror.remove(entry.attachmentId);
       }
     }
