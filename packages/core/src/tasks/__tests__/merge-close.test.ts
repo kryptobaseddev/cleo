@@ -4419,8 +4419,10 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
       const losers = parsed.filter((p) => !p.won);
       expect(winners).toHaveLength(1);
       expect(losers).toHaveLength(1);
-      expect(winners[0]?.reclaimed?.reason).toBe('pid-dead');
-      expect(winners[0]?.reclaimed?.pid).toBe(dead.pid);
+      // One racer can clear the dead lock and the other take the free path first. The one that
+      // cleared it then lost, and only a winner reports a reclaim, so there may be no note.
+      for (const { reclaimed } of parsed)
+        if (reclaimed) expect(reclaimed).toMatchObject({ reason: 'pid-dead', pid: dead.pid });
       expect(existsSync(lockPath())).toBe(false);
     },
     30_000,

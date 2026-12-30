@@ -18,7 +18,7 @@
  */
 
 import { createHash, hash } from 'node:crypto';
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
@@ -2608,25 +2608,35 @@ function leadSourceGap(
 /** Keep the runtime off the cold path without a store or custom location (Goal ADR-001). */
 async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goal']>> {
   try {
-    const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
-    const kept = locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false }));
-    if (!kept && !hasStoredGoal(root) && !(await hasUnstoredHarnessGoal(root)))
+    const { goalCheckouts } = await import('../paths.js');
+    if (
+      goalCheckouts(root).length === 0 &&
+      !hasStoredGoal(root) &&
+      !(await hasUnstoredHarnessGoal(root))
+    )
       return { status: 'none' };
     const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
     await copyChangedGoalsInBackground(root);
     const { readResumeGoal } = await import('../goal/runtime.js');
-    return await readResumeGoal(root);
+    const goal = await readResumeGoal(root);
+    if (goal.status !== 'none') return goal;
+    // Files that could not be read are no proof that there is no goal (T16652).
+    const { goalsNotRead } = await import('../goal/current.js');
+    return (await goalsNotRead(root)).length > 0
+      ? { status: 'unknown', read: 'cleo goal status --open' }
+      : goal;
   } catch {
     return { status: 'unknown', read: 'cleo goal status' };
   }
 }
 
-/** Whether a harness session of the project recorded a goal the store has not seen (T16589). */
+/** Whether a harness session of the project has a goal the store has not seen, or may have one (T16589). */
 async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
-  const { claudeSessionFolder } = await import('../paths.js');
-  if (!existsSync(claudeSessionFolder(root))) return false;
-  const { storeMark, unreadGoals } = await import('../goal/copy-stamp.js');
-  return unreadGoals(root, storeMark(root)).length > 0;
+  const { claudeSessionFolder, hasCodexHome, kimiHomes } = await import('../paths.js');
+  if (!existsSync(claudeSessionFolder(root)) && !hasCodexHome() && kimiHomes(root).length === 0)
+    return false;
+  const { goalReadProblems, hasUnreadGoals } = await import('../goal/copy-stamp.js');
+  return (await hasUnreadGoals(root)) || (await goalReadProblems(root)).length > 0;
 }
 
 /** Whether the store holds a goal without a folder here: gone, in another checkout or set in a harness (T16589). */
@@ -5175,7 +5185,10 @@ function expandLeadView(
  * Name the command that installs the Claude question hooks when a missing one
  * may be why the wait is unknown (T15705). The state itself stays unknown.
  */
-async function withQuestionHookFix<T extends { state: string }>(projectRoot: string, wait: T) {
+async function withQuestionHookFix<T extends { state: string }>(
+  projectRoot: string,
+  wait: T,
+): Promise<T & { hooks?: string; fix?: string }> {
   if (wait.state !== 'unknown') return wait;
   try {
     const { inspectHeavyCommandHooks, isHeavyHookProblem } = await import(
@@ -5244,7 +5257,12 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     checkpoint: null,
     ownerWait: await withQuestionHookFix(projectRoot, read.observedWait),
   };
-  const unavailable = (reason: string, fix = 'cleo session board --lead') => ({
+  // Prefer a specific recovery read. Only replace the generic board hint.
+  const hookFix =
+    live?.ownerWait.hooks === 'missing' || live?.ownerWait.hooks === 'outdated'
+      ? live.ownerWait.fix
+      : undefined;
+  const unavailable = (reason: string, fix = hookFix ?? 'cleo session board --lead') => ({
     source: 'unavailable' as const,
     ...live,
     reason,

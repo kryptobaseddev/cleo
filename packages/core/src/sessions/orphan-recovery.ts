@@ -350,8 +350,7 @@ const BOOT_SLACK_MS = 5000;
 async function readBootMs(): Promise<number | null> {
   try {
     const { hostBackgroundJobProbe } = await import('./background-jobs.js');
-    const at = hostBackgroundJobProbe.bootAtMs();
-    return Number.isFinite(at) ? at : null;
+    return hostBackgroundJobProbe.bootAtMs();
   } catch {
     return null;
   }

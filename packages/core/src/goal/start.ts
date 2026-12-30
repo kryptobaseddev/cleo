@@ -18,6 +18,7 @@ import type {
   GoalStartRecord,
   GoalStartRefusalRecord,
   GoalStartWiring,
+  GoalTakeoverRecord,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -129,6 +130,45 @@ function openJournal(root: string): number {
 }
 
 /**
+ * Note in the goal-start journal which session a goal went over to, with the hook file that
+ * session reads (T16655). The goal has moved either way, so a failed write is only reported.
+ *
+ * @param root - Checkout of the goal.
+ * @param takeover - The run, its new session and its hook file.
+ */
+export function recordTakeover(
+  root: string,
+  takeover: Omit<GoalTakeoverRecord, 'timestamp' | 'type'>,
+): void {
+  const entry: GoalTakeoverRecord = {
+    timestamp: new Date().toISOString(),
+    type: 'taken-over',
+    ...takeover,
+  };
+  appendEntry(root, entry, 'Takeover');
+}
+
+/** Append one line to the journal, or say on stderr that it is not there. */
+function appendEntry(
+  root: string,
+  entry: GoalStartRefusalRecord | GoalTakeoverRecord,
+  what: string,
+  open?: number,
+): void {
+  let journal: number | undefined;
+  try {
+    if (open === undefined) journal = openJournal(root);
+    appendFileSync(open ?? journal!, `${JSON.stringify(entry)}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `${what} not recorded in .cleo/audit/goal-start.jsonl: ${error instanceof Error ? error.message : 'write failed'}\n`,
+    );
+  } finally {
+    if (journal !== undefined) closeSync(journal);
+  }
+}
+
+/**
  * Append a refusal to the goal-start journal. The start is refused either way,
  * so a journal that cannot be written is reported without hiding the refusal.
  * `open` is the journal the caller already holds, which stays open.
@@ -143,17 +183,7 @@ function recordRefusal(
     type: 'refused',
     ...refusal,
   };
-  let journal: number | undefined;
-  try {
-    if (open === undefined) journal = openJournal(root);
-    appendFileSync(open ?? journal!, `${JSON.stringify(entry)}\n`);
-  } catch (error) {
-    process.stderr.write(
-      `Refusal not recorded in .cleo/audit/goal-start.jsonl: ${error instanceof Error ? error.message : 'write failed'}\n`,
-    );
-  } finally {
-    if (journal !== undefined) closeSync(journal);
-  }
+  appendEntry(root, entry, 'Refusal', open);
 }
 
 const receipt = z.object({

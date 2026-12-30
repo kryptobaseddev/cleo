@@ -33,7 +33,7 @@ import { and, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { z } from 'zod';
 import { getLogger } from '../logger.js';
-import { allocateScratch, getProjectRoot, releaseScratch } from '../paths.js';
+import { allocateScratch, getProjectRoot, goalCheckouts, releaseScratch } from '../paths.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
 import { type AbandonableLock, acquireAbandonableLock } from '../store/lock.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
@@ -42,15 +42,17 @@ import { getDb } from '../store/sqlite.js';
 import { mergeFiles, type ReadFile } from './copy-merge.js';
 import {
   type CopiedGoal,
+  clearCopyHolder,
   copiedStamps,
+  freeDeadCopyLock,
   GOAL_COPY_LOCK_STALE_MS,
   goalCopyLock,
   goalFolders,
+  hasUnreadGoals,
+  noteCopyHolder,
   saveCopiedStamps,
-  storeMark,
-  unreadGoals,
 } from './copy-stamp.js';
-import { storedBody } from './current.js';
+import { isNamed, openGoals, storedBody } from './current.js';
 import { archiveDirectories } from './draft-paths.js';
 import { storeHarnessGoals } from './harness-copy.js';
 import {
@@ -442,18 +444,28 @@ function gapOf({ problem, kept, notStored }: GoalCopyResult): string | undefined
   return gaps.length > 0 ? gaps.join('; ') : undefined;
 }
 
-/** Take the project's copy lock; `null` while another process copies. */
-async function lockCopy(root: string, retries: number): Promise<AbandonableLock | null> {
-  try {
-    return await acquireAbandonableLock(goalCopyLock(root), {
-      stale: GOAL_COPY_LOCK_STALE_MS,
-      update: 10_000,
-      retries,
-      // The transaction and the revision check protect the rows without the lock.
-      onCompromised: () => {},
-    });
-  } catch {
-    return null;
+/** How long a command waits for a copy that already runs. */
+export const COPY_WAIT_MS = 8_000;
+
+/** Take the project's copy lock; `null` when another process still copies after the wait. */
+async function lockCopy(root: string, wait: number): Promise<AbandonableLock | null> {
+  const until = Date.now() + wait;
+  for (;;) {
+    freeDeadCopyLock(root);
+    try {
+      const lock = await acquireAbandonableLock(goalCopyLock(root), {
+        stale: GOAL_COPY_LOCK_STALE_MS,
+        update: 10_000,
+        retries: 0,
+        // The transaction and the revision check protect the rows without the lock.
+        onCompromised: () => {},
+      });
+      noteCopyHolder(root);
+      return lock;
+    } catch {
+      if (Date.now() >= until) return null;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   }
 }
 
@@ -461,8 +473,8 @@ async function lockCopy(root: string, retries: number): Promise<AbandonableLock 
 export interface CopyGoalsOptions {
   /** Copy this goal even when its files look unchanged. */
   readonly slug?: string;
-  /** Wait for a copy that already runs, instead of leaving the work to it. */
-  readonly wait?: boolean;
+  /** Milliseconds to wait for a copy that already runs. */
+  readonly wait?: number;
 }
 
 /**
@@ -483,9 +495,9 @@ export async function copyGoals(
     (await goalFolders(root)).filter(({ slug, dir, stamp }) =>
       options.slug === undefined ? copied.get(dir)?.stamp !== stamp : slug === options.slug,
     );
-  const unread = options.slug === undefined && unreadGoals(root, storeMark(root)).length > 0;
+  const unread = options.slug === undefined && (await hasUnreadGoals(root));
   if (!unread && (await changedFolders(copiedStamps(root))).length === 0) return [];
-  const lock = await lockCopy(root, options.wait ? 10 : 0);
+  const lock = await lockCopy(root, options.wait ?? 0);
   if (!lock) return null;
   try {
     const copied = new Map(copiedStamps(root));
@@ -529,8 +541,72 @@ export async function copyGoals(
         results.push({ slug: id, id, state: 'stored', notStored: [], kept: [] });
     return results;
   } finally {
+    clearCopyHolder(root);
     await lock.release().catch(() => lock.abandon());
   }
+}
+
+/**
+ * Store goals the list names that have no folder (T16651): those set in a harness, and
+ * those of which only the stored copy is left.
+ */
+async function copyListed(
+  here: string,
+  { slug = '', wait }: CopyGoalsOptions,
+): Promise<GoalCopyResult[] | null> {
+  const results: GoalCopyResult[] = [];
+  for (const { id, root, inHarness } of (await openGoals(here)).filter((goal) =>
+    isNamed(goal, slug),
+  )) {
+    const copied = inHarness ? await copyGoals(root, { wait }) : [];
+    if (copied === null) return null;
+    const mine = copied.find((goal) => goal.id === id);
+    const held = mine !== undefined || (await isRowStored(here, id));
+    results.push({
+      slug,
+      id,
+      state: mine ? 'stored' : held ? 'unchanged' : 'failed',
+      notStored: [],
+      kept: [],
+      ...(!held && { problem: 'its session could not be read to the end' }),
+    });
+  }
+  return results;
+}
+
+/** Whether the store has this row. */
+async function isRowStored(root: string, id: string): Promise<boolean> {
+  const db = (await getDb(root)) as NodeSQLiteDatabase;
+  const row = db
+    .select({ id: tasksGoal.idempotencyKey })
+    .from(tasksGoal)
+    .where(eq(tasksGoal.idempotencyKey, id))
+    .get();
+  return row !== undefined;
+}
+
+/**
+ * {@link copyGoals} for every checkout of the project that has goals (T16656).
+ *
+ * @param checkout - The checkout the caller stands in.
+ * @param options - As for {@link copyGoals}. A goal that is in this checkout is copied from
+ *   here only, else from wherever it is.
+ * @returns One result per goal looked at, or `null` when another process holds the copy.
+ */
+export async function copyGoalsEverywhere(
+  checkout: string,
+  options: CopyGoalsOptions = {},
+): Promise<GoalCopyResult[] | null> {
+  const here = realpathSync(checkout);
+  const results: GoalCopyResult[] = [];
+  for (const root of new Set([here, ...goalCheckouts(here)])) {
+    const copied = await copyGoals(root, options);
+    if (copied === null) return null;
+    results.push(...copied);
+    if (options.slug !== undefined && root === here && copied.length > 0) break;
+  }
+  if (options.slug !== undefined && results.length === 0) return copyListed(here, options);
+  return results;
 }
 
 /**
