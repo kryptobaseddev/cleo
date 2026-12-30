@@ -141,7 +141,8 @@ export const planCommand = defineCommand({
           if (added.success)
             return engineSuccess((added.data ?? {}) as { headVersionUid?: string });
           const { code = 'E_GENERAL', message = 'The document was not added' } = added.error ?? {};
-          return { success: false, error: { ...added.error, code, message } };
+          const fix = added.error?.fix ?? undefined;
+          return { success: false, error: { ...added.error, code, message, fix } };
         },
       );
       answer(saved, 'plan.save');

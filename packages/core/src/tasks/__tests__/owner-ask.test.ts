@@ -186,6 +186,29 @@ describe('cleo ask', () => {
     });
   });
 
+  it("T16617 asks a second question on a parked task, and keeps a block that is not the owner's", async () => {
+    await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const second = await askOwner(
+      env.tempDir,
+      'T001',
+      { ...request, question: 'And which queue?' },
+      headless(ASKER),
+    );
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy: `owner decision ${second.decisionId}`,
+    });
+
+    const block = { taskId: 'T002', status: 'blocked' as const, blockedBy: 'the vendor' };
+    await updateTask(block, env.tempDir);
+    const asked = await askOwner(env.tempDir, 'T002', request, headless(ASKER));
+    const answer = { decisionId: asked.decisionId, option: 'SQLite', via: 'ask-tool' as const };
+    expect(await answerOwner(env.tempDir, answer, claudeCode(RELAY))).toMatchObject({
+      taskId: null,
+      stillBlocked: { blockedBy: 'the vendor' },
+    });
+  });
+
   it('refuses a malformed question before anything is written', async () => {
     await expect(
       askOwner(env.tempDir, 'T001', { ...request, recommended: 'Postgres' }, headless(ASKER)),
