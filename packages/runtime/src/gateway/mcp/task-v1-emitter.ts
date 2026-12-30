@@ -20,6 +20,7 @@ import {
   projectTaskV1Result,
   type TaskV1Codec,
   taskV1CodecFrom,
+  UnaddressedHolderError,
 } from './task-v1-projection.js';
 
 /** Dependencies of {@link createTaskV1ProjectionEmitter}. */
@@ -38,6 +39,8 @@ export interface TaskV1ProjectionEmitterOptions {
   as?: string;
   /** Relay project slug, when the host is linked to one. */
   project?: string;
+  /** Ask AgentMBX for the address of a claim holder with a bare name; null when it has none. */
+  holderAddress?: (name: string) => Promise<string | null>;
 }
 
 /** Dependencies of {@link createTaskV1ResultReporter}. */
@@ -99,7 +102,15 @@ export function createTaskV1ProjectionEmitter(
   const as = options.as ?? 'cleo-rpc';
   return async (request, response) => {
     if (isTaskV1ProjectionSuppressed()) return;
-    const draft = projectTaskV1Result(request, response, 1);
+    let draft: ReturnType<typeof projectTaskV1Result>;
+    try {
+      draft = projectTaskV1Result(request, response, 1);
+    } catch (error) {
+      if (!(error instanceof UnaddressedHolderError) || !error.holder) throw error;
+      const address = await options.holderAddress?.(error.holder);
+      if (!address) throw error;
+      draft = projectTaskV1Result(request, response, 1, address);
+    }
     if (!draft) return;
     const task = draft.task;
     const retryId =
@@ -169,9 +180,59 @@ export function createTaskV1ProjectionEmitter(
   };
 }
 
+/** What `identityList` of agentmbx/core says about one mailbox, as far as it is read here. */
+interface ListedMailbox {
+  name: string;
+  state: string;
+  registered: boolean;
+  retired: boolean;
+  holder: { cli: string; session_id: string } | null;
+}
+
 interface AgentMbxEmitterModule extends AgentMbxTaskModule {
   taskAddress(task: string): string;
   openMailbox: AgentMbxCoreOpener;
+  /** Mailboxes of this computer. `releaseFor` narrows it to one; a version without it lists all. */
+  identityList?(
+    home: string | undefined,
+    options: { project: string; releaseFor: string },
+  ): { host: string; identities: ListedMailbox[] };
+}
+
+/**
+ * The address of a claim holder with a bare name, from AgentMBX and never from the name alone:
+ * the notice is signed (T16708). The name must be a mailbox registered for this project on this
+ * computer. While a session holds it, that must be the session that made the claim: another
+ * agent may use the same name.
+ *
+ * @param module - agentmbx/core.
+ * @param projectRoot - Project of the task.
+ * @param sources - The variable that names the caller's session, by harness.
+ * @param name - The bare name.
+ * @returns `name@host`, or null when AgentMBX does not show that the mailbox is the holder's.
+ */
+export function holderAddressOf(
+  module: Pick<AgentMbxEmitterModule, 'identityList'>,
+  projectRoot: string,
+  sources: readonly { envVar: string; mailboxCli?: string }[],
+  name: string,
+): string | null {
+  let listed: ReturnType<NonNullable<AgentMbxEmitterModule['identityList']>> | undefined;
+  try {
+    listed = module.identityList?.(undefined, { project: projectRoot, releaseFor: name });
+  } catch {
+    // Not set up here, busy or unreadable: nothing is known, so nothing is claimed.
+  }
+  const mailbox = listed?.identities.find((row) => row.name === name);
+  if (!listed || !mailbox?.registered || mailbox.retired) return null;
+  if (mailbox.state !== 'available' && mailbox.state !== 'legacy') {
+    const { holder } = mailbox;
+    const source = sources.find(
+      (row) => row.mailboxCli !== undefined && row.mailboxCli === holder?.cli,
+    );
+    if (!holder || !source || process.env[source.envVar] !== holder.session_id) return null;
+  }
+  return `${name}@${listed.host}`;
 }
 
 let localTaskProject: string | undefined;
@@ -192,16 +253,19 @@ export async function emitLocalTaskV1Projection(
   const choice = await chooseAgentMbxModule('core', process.env.CLEO_AGENTMBX_CORE);
   if (!choice.ok) throw new Error(choice.reason);
   const module = (await import(choice.specifier)) as AgentMbxEmitterModule;
-  const [{ createAgentMbxCoreTransport }, { createTaskV1Outbox }] = await Promise.all([
-    import('@cleocode/core/orchestrate/agentmbx'),
-    import('@cleocode/core/store/task-v1-outbox.js'),
-  ]);
+  const [{ createAgentMbxCoreTransport }, { createTaskV1Outbox }, { TERMINAL_KEY_SOURCES }] =
+    await Promise.all([
+      import('@cleocode/core/orchestrate/agentmbx'),
+      import('@cleocode/core/store/task-v1-outbox.js'),
+      import('@cleocode/core/sessions/terminal-identity'),
+    ]);
   const emit = createTaskV1ProjectionEmitter({
     codec: taskV1CodecFrom(module),
     taskAddress: (task) => module.taskAddress(task),
     projectRoot,
     transport: createAgentMbxCoreTransport(module.openMailbox),
     outbox: createTaskV1Outbox(projectRoot),
+    holderAddress: async (name) => holderAddressOf(module, projectRoot, TERMINAL_KEY_SOURCES, name),
     ...(localTaskProject === undefined ? {} : { project: localTaskProject }),
   });
   await emit(request, response);

@@ -14,13 +14,14 @@ import type {
   TaskV1OutboxEnqueueInput,
 } from '@cleocode/core/store/task-v1-outbox.js';
 import { createTaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type AgentMbxTaskModule, type TaskV1Codec, withoutTaskV1Projection } from '../task-v1.js';
 import {
   configureLocalTaskV1Projection,
   createTaskV1ProjectionEmitter,
   createTaskV1ResultReporter,
   emitLocalTaskV1Projection,
+  holderAddressOf,
 } from '../task-v1-emitter.js';
 
 const codec: TaskV1Codec = {
@@ -74,7 +75,24 @@ function response(req: DispatchRequest): DispatchResponse {
   };
 }
 
-function fixture(sendWarning?: string) {
+/** A successful claim by this holder. */
+function claimedBy(agentId: string, req: DispatchRequest): DispatchResponse {
+  return {
+    ...response(req),
+    data: {
+      taskId: 'T100',
+      agentId,
+      claim: {
+        agentId,
+        sessionId: 'ses-worker',
+        leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+        epoch: 1,
+      },
+    },
+  };
+}
+
+function fixture(sendWarning?: string, holderAddress?: (name: string) => Promise<string | null>) {
   const sent: MbxSendInput[] = [];
   const facts = new Map<string, TaskV1ResultMessage>();
   const receipts: string[] = [];
@@ -99,6 +117,7 @@ function fixture(sendWarning?: string) {
   };
   const emit = createTaskV1ProjectionEmitter({
     codec,
+    ...(holderAddress ? { holderAddress } : {}),
     taskAddress: (task) => `task:${task}`,
     projectRoot: '/work/shop',
     outbox,
@@ -279,21 +298,82 @@ describe('task/v1 local projection emitter', () => {
   it('refuses a bare holder identity before allocating a fact', async () => {
     const { emit, facts } = fixture();
     const req = request();
-    const res: DispatchResponse = {
-      ...response(req),
-      data: {
-        taskId: 'T100',
-        agentId: 'cleo-worker',
-        claim: {
-          agentId: 'cleo-worker',
-          sessionId: 'ses-worker',
-          leaseExpiresAt: '2099-01-01T00:00:00.000Z',
-          epoch: 1,
-        },
-      },
-    };
-    await expect(emit(req, res)).rejects.toThrow('no verified name@host AgentMBX address');
+    await expect(emit(req, claimedBy('cleo-worker', req))).rejects.toThrow(
+      'no verified name@host AgentMBX address',
+    );
     expect(facts.size).toBe(0);
+  });
+
+  it('names a bare holder by the address AgentMBX gives, and asks for nobody else', async () => {
+    const asked: string[] = [];
+    const { emit, sent } = fixture(undefined, async (name) => {
+      asked.push(name);
+      return `${name}@host-b`;
+    });
+    const req = request();
+    await emit(req, claimedBy('cleo-worker', req));
+    expect(sent[0]?.metadata?.task.holder).toEqual({
+      agent: 'cleo-worker@host-b',
+      session: 'ses-worker',
+    });
+    const full = request('claim', { requestId: 'req-2' });
+    await emit(full, claimedBy('worker@host-a', full));
+    expect(sent[1]?.metadata?.task.holder?.agent).toBe('worker@host-a');
+    expect(asked).toEqual(['cleo-worker']);
+  });
+
+  describe('the address of a bare holder (T16708)', () => {
+    const SOURCES = [{ envVar: 'TRIAL_SESSION_ID', mailboxCli: 'claude' }];
+    const mailbox = {
+      name: 'worker',
+      state: 'available',
+      registered: true,
+      retired: false,
+      holder: null as { cli: string; session_id: string } | null,
+    };
+    const mine = { cli: 'claude', session_id: 'mine' };
+    const addressOf = (identities: (typeof mailbox)[]) =>
+      holderAddressOf(
+        { identityList: () => ({ host: 'host-b', identities }) },
+        '/work/shop',
+        SOURCES,
+        'worker',
+      );
+    beforeEach(() => vi.stubEnv('TRIAL_SESSION_ID', 'mine'));
+    afterEach(() => vi.unstubAllEnvs());
+
+    it.each([
+      ['registered, held by nobody', mailbox],
+      ['held by the session that claimed', { ...mailbox, state: 'held', holder: mine }],
+    ])('comes from a mailbox %s', (_, row) => {
+      expect(addressOf([row])).toBe('worker@host-b');
+    });
+
+    it.each([
+      ['no such mailbox', []],
+      ['another name', [{ ...mailbox, name: 'worker-2' }]],
+      ['one nobody registered', [{ ...mailbox, registered: false }]],
+      ['a retired one', [{ ...mailbox, retired: true }]],
+      [
+        'one another session holds',
+        [{ ...mailbox, state: 'held', holder: { ...mine, session_id: 'other' } }],
+      ],
+      [
+        'one another harness holds',
+        [{ ...mailbox, state: 'idle', holder: { ...mine, cli: 'codex' } }],
+      ],
+      ['one whose owner is in dispute', [{ ...mailbox, state: 'conflict' }]],
+    ])('is never made up for %s', (_, rows) => {
+      expect(addressOf(rows)).toBeNull();
+    });
+
+    it('is unknown when AgentMBX cannot say', () => {
+      const fails = () => {
+        throw new Error('mailbox is not initialized');
+      };
+      expect(holderAddressOf({ identityList: fails }, '/work/shop', SOURCES, 'worker')).toBeNull();
+      expect(holderAddressOf({}, '/work/shop', SOURCES, 'worker')).toBeNull();
+    });
   });
 
   it('delivers signed metadata through real CLEO and AgentMBX stores', async () => {
@@ -384,6 +464,25 @@ describe('task/v1 local projection emitter', () => {
         seq: 1,
         project: 'cleo',
       });
+
+      // A bare name gets its address from the registered mailbox; a name nobody registered gets none.
+      const registry = new DatabaseSync(join(process.env.MBX_HOME, 'mbx.db'));
+      registry
+        .prepare('INSERT INTO identities (name, role, registered_at) VALUES (?, ?, ?)')
+        .run('worker', 'worker', '2026-01-01T00:00:00.000Z');
+      registry.close();
+      const bare = request('claim', { requestId: 'req-bare' });
+      await emitLocalTaskV1Projection(bare, claimedBy('worker', bare), env.tempDir);
+      const [latest] = node
+        .inbox('worker', { all: true })
+        .map(({ id }) => JSON.parse(node.read(id, 'worker').envelope))
+        .filter((envelope) => envelope.metadata?.task?.seq === 2);
+      expect(latest?.metadata.task.holder.agent).toBe('worker@test-host');
+      const unknown = request('claim', { requestId: 'req-unknown' });
+      await expect(
+        emitLocalTaskV1Projection(unknown, claimedBy('stranger', unknown), env.tempDir),
+      ).rejects.toThrow('no verified name@host');
+      expect(node.inbox('worker', { all: true })).toHaveLength(2);
     } finally {
       configureLocalTaskV1Projection({});
       await mailbox?.close();
