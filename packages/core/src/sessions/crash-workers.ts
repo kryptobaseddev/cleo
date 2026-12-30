@@ -82,8 +82,8 @@ export interface CrashWorkerCheckoutEntry {
 export interface CrashWorkersDeps {
   /** Current wall-clock time in epoch ms. */
   nowMs?: number;
-  /** Current host boot time in epoch ms. */
-  bootAtMs?: () => number;
+  /** Current host boot time in epoch ms, or null when the host does not say. */
+  bootAtMs?: () => number | null;
   /** Local PID liveness probe (`false` = confirmed exited, `null` = unknown). */
   isPidAlive?: (pid: number) => boolean | null;
   /** OS process start (UTC ps lstart or ISO), or null when unavailable. */
@@ -543,10 +543,15 @@ interface UncleanStopCandidate {
   priority: number;
 }
 
+/** Whether a time is surely before the last boot. An unknown boot proves nothing. */
+function isBeforeBoot(at: number | null, bootAtMs: number | null): boolean {
+  return at !== null && bootAtMs !== null && at < bootAtMs - SAME_BOOT_TOLERANCE_MS;
+}
+
 function detectLastUncleanStop(
   records: readonly WorkerRecord[],
   store: StoreSnapshot,
-  bootAtMs: number,
+  bootAtMs: number | null,
   liveRuntimeId: string | null,
 ): CrashWorkersUncleanStop {
   const candidates: UncleanStopCandidate[] = [];
@@ -570,7 +575,7 @@ function detectLastUncleanStop(
       holder?.status === 'orphaned' ||
       (holder ? parseOrphanClosedAt(holder.handoffJson) !== null : false);
     const cpMs = parseIsoMs(cp.at);
-    const predatesBoot = cpMs !== null && cpMs < bootAtMs - SAME_BOOT_TOLERANCE_MS;
+    const predatesBoot = isBeforeBoot(cpMs, bootAtMs);
     if (cp.phase !== 'ended' && (holderOrphaned || predatesBoot || !holder)) {
       push(
         cp.at,
@@ -625,9 +630,9 @@ function detectLastUncleanStop(
   const rebootedWorkers = records.filter((record) => {
     if (record.stoppedAt !== null) return false;
     const startedMs = parseIsoMs(record.startedAt);
-    return startedMs !== null && startedMs < bootAtMs - SAME_BOOT_TOLERANCE_MS;
+    return isBeforeBoot(startedMs, bootAtMs);
   });
-  if (rebootedWorkers.length > 0) {
+  if (bootAtMs !== null && rebootedWorkers.length > 0) {
     push(
       new Date(bootAtMs).toISOString(),
       'host-reboot',
@@ -795,6 +800,7 @@ export async function inspectCrashWorkers(
   const root = resolve(projectRoot);
   const gaps = new Set<string>();
   const bootAtMs = (options.bootAtMs ?? hostBackgroundJobProbe.bootAtMs)();
+  if (bootAtMs === null) gaps.add('host-boot-time-unavailable');
   const isPidAlive = options.isPidAlive ?? hostBackgroundJobProbe.isAlive;
   const pidStartedAt = options.pidStartedAt ?? hostBackgroundJobProbe.startedAt;
   const projectId = readDeclaredProjectIdentity(root)?.projectId ?? null;
@@ -1015,7 +1021,7 @@ export async function inspectCrashWorkers(
     };
 
     // Determine terminal / process liveness.
-    const predatesBoot = startedMs !== null && startedMs < bootAtMs - SAME_BOOT_TOLERANCE_MS;
+    const predatesBoot = isBeforeBoot(startedMs, bootAtMs);
     let liveTerminal: boolean | null = null;
     let pidReused = false;
     if (execution) {

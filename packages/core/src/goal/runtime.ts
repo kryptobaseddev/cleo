@@ -522,6 +522,10 @@ function runGoalJson<T>(
 /** First runtime that imports goals and takes them over. */
 const GOAL_TRANSFER_VERSION = '0.15.0';
 
+// A concurrent restore or a lost reply can leave a new holder on disk (T16661).
+const CHECK_GOAL_TRANSFER =
+  'Check the run and revision with cleo goal status --open. Before retrying, confirm the same run’s holder with cleo goal status. If another session holds it, coordinate with that session first.';
+
 /** Longest one goal's export or import may take. */
 const GOAL_TRANSFER_MS = 30_000;
 
@@ -575,10 +579,13 @@ export function importGoal(
     r.status === 2
       ? `${bin} cannot import a goal yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
-  // @sync-invariant none:local-only the runtime refused to write goal files; no cleo.db write
+  // @sync-invariant none:local-only the runtime may have written goal files; no cleo.db write
   return engineError('E_GOAL_IMPORT_REFUSED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
-    fix: `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`,
+    fix:
+      r.status === 2
+        ? `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`
+        : `Another session may have restored the folder. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
@@ -600,12 +607,20 @@ export type GoalTakeover =
         readonly statement: string;
         readonly status: string;
         readonly detail?: string;
+        /** How it is checked. From CLEO Goal 0.15.4, whose `brief` lists no criteria. */
+        readonly check?: string;
+        /** The task criteria it proves, from the same version. */
+        readonly proves?: readonly string[];
+        /** Set when the goal can be met without it, from the same version. */
+        readonly optional?: true;
       }[];
       /** The contract and the rules of work as the runtime tells them to a model. */
       readonly brief?: string;
       readonly progress?: object;
       readonly blocker?: object;
       readonly claim?: object;
+      /** What will not work for the new holder, a missing or untrusted Stop hook included. */
+      readonly limits?: readonly string[];
     }
   | {
       readonly ok: false;
@@ -624,7 +639,8 @@ const TAKEOVER_COMMAND = /cleo-goal takeover (\S+)( --from \S+)?(?: --project ('
  * @param projectRoot - Directory the caller works in.
  * @param goalRoot - Checkout that holds the goal.
  * @param slug - The goal.
- * @param from - Session it is taken from.
+ * @param who - The session it is taken from, and the caller's own harness and session where
+ *   the environment does not tell them.
  * @param retry - The `cleo goal resume` command that means this goal. It stands in a refusal
  *   for the runtime's own command, which skips the checks of the folder and the copy.
  * @param env - Environment for the bin lookup and spawn; it names the calling session.
@@ -634,13 +650,17 @@ export function takeoverGoal(
   projectRoot: string,
   goalRoot: string,
   slug: string,
-  from: string | undefined,
+  who: { readonly from?: string; readonly harness?: string; readonly session?: string },
   retry: string,
   env: Env = process.env,
 ): EngineResult<Extract<GoalTakeover, { ok: true }>> {
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
-  const args = ['takeover', slug, '--project', goalRoot, ...(from ? ['--from', from] : [])];
+  const flags = (['from', 'harness', 'session'] as const).flatMap((name) => {
+    const value = who[name];
+    return value ? [`--${name}`, value] : [];
+  });
+  const args = ['takeover', slug, '--project', goalRoot, ...flags];
   const r = spawnSync(bin, args, {
     cwd: projectRoot,
     encoding: 'utf-8',
@@ -661,7 +681,9 @@ export function takeoverGoal(
     const fix =
       code === 'E_TAKEOVER_HOLDER_LIVE' && holder
         ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
-        : undefined;
+        : code === 'E_TAKEOVER_CALLER'
+          ? `Say which harness you are: ${retry}${who.from ? ` --from ${who.from}` : ''} --harness <claude|codex|kimi|antigravity>`
+          : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
     return engineError(code, said, {
       exitCode: ExitCode.GENERAL_ERROR,
@@ -674,10 +696,13 @@ export function takeoverGoal(
     r.status === 2
       ? `${bin} cannot take a goal over yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
-  // @sync-invariant none:local-only the runtime did not change the run; no cleo.db write
+  // @sync-invariant none:local-only the runtime may have changed the run; no cleo.db write
   return engineError('E_GOAL_TAKEOVER_FAILED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
-    fix: `Nothing was taken over. Install the current runtime: ${GOAL_INSTALL_COMMAND}`,
+    fix:
+      r.status === 2
+        ? `Nothing was taken over. Install the current runtime: ${GOAL_INSTALL_COMMAND}`
+        : `The takeover may have succeeded. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
@@ -752,7 +777,7 @@ function readGoalReply<T>(
 }
 
 /** A missing executable may be a PATH issue even with a compatible runtime installed. */
-function goalRuntimeMissing<T>(): EngineResult<T> {
+export function goalRuntimeMissing<T>(): EngineResult<T> {
   // @sync-invariant none:local-only the goal bin is absent on this machine; nothing is written
   return engineError(
     'E_GOAL_RUNTIME_MISSING',

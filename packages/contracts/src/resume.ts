@@ -10,6 +10,7 @@
  */
 
 import type { BrainSourceConfidence } from './brain.js';
+import type { GoalRunCopy } from './goal.js';
 import type { GoalRuntimeCriterion, GoalRuntimeRunStatus } from './goal-runtime.js';
 import type {
   SessionBackgroundJobStatus,
@@ -1734,11 +1735,13 @@ export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
 
 /**
  * State of the current goal. `files-missing`: only the stored copy is left, so no state of
- * the run is live. `unrecognized`: this CLEO does not know the state; the line names it.
+ * the run is live. `not-driven`: the run is open, but its harness has no Stop hook that
+ * continues it (T16655). `unrecognized`: this CLEO does not know the state; the line names it.
  */
 export type ResumeGoalState =
   | Exclude<GoalRuntimeRunStatus, 'none'>
   | 'files-missing'
+  | 'not-driven'
   | 'unrecognized';
 
 /**
@@ -1774,6 +1777,10 @@ export type ResumeGoal =
       line?: string;
       /** Next action the holder recorded. */
       step?: string;
+      /** The owner's whole text of a goal set in a harness itself, or nothing (T16652). */
+      text?: string;
+      /** What a goal set in Codex may use and has used (T16652). */
+      usage?: GoalRunCopy['usage'];
       runId: string;
       proven: number;
       total: number;

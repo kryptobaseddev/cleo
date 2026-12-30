@@ -6,6 +6,7 @@
 
 import {
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -39,6 +40,7 @@ import { warnUnencryptedHost } from '../lib/unencrypted-host.js';
 import {
   createWebSubsystem,
   findRunningStudio,
+  getWebPaths,
   refuseWildcardHost,
   webOrigin,
 } from '../web-subsystem.js';
@@ -78,6 +80,29 @@ describe('cleo web and the sign-in to Studio (T16144)', () => {
     // Two keys: the browser uses up the one in the page.
     expect(printed).toMatch(/^http:\/\/127\.0\.0\.1:3456\/login\?key=/);
     expect(printed).not.toBe(inPage);
+  });
+
+  it('closes its log file when the server cannot be started (T16653)', async () => {
+    stubStudio();
+    const { logFile } = getWebPaths();
+    let fd = -1;
+    // Another test may get the same number next, so compare the file behind it.
+    const holdsLog = () => {
+      try {
+        return fstatSync(fd).ino === statSync(logFile).ino;
+      } catch {
+        return false;
+      }
+    };
+    let heldAtStart = false;
+    spawn.mockImplementation((_cmd, _args, options) => {
+      fd = options.stdio[1];
+      heldAtStart = holdsLog();
+      throw new Error('no process');
+    });
+    await expect(createWebSubsystem({ port: 4567 }).start()).rejects.toThrow('no process');
+    expect(heldAtStart).toBe(true);
+    expect(holdsLog()).toBe(false);
   });
 
   it('tells Studio its own address', async () => {

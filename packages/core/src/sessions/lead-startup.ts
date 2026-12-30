@@ -84,7 +84,7 @@ const harnessJobs = z.object({
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
 const goalRead = z.enum(['cleo goal status', 'cleo goal status --open']);
-const goalState = z.enum([...GOAL_RUN_STATES, 'files-missing', 'unrecognized']);
+const goalState = z.enum([...GOAL_RUN_STATES, 'files-missing', 'not-driven', 'unrecognized']);
 const goal: z.ZodType<ResumeGoal> = z
   .union([
     z.object({ status: z.literal('none') }),
@@ -101,6 +101,16 @@ const goal: z.ZodType<ResumeGoal> = z
       goal: z.string().min(1),
       line: z.string().optional(),
       step: z.string().optional(),
+      text: z.string().optional(),
+      usage: z
+        .object({
+          tokenBudget: count.nullable(),
+          tokensUsed: count,
+          secondsUsed: count,
+          turnBudget: count.optional(),
+          secondsBudget: count.optional(),
+        })
+        .optional(),
       runId: z.string().min(1),
       proven: count,
       total: count,

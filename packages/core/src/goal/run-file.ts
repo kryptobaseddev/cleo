@@ -17,6 +17,7 @@ const runFile = z.object({
   runId: z.string().min(1),
   lock: z.string().optional(),
   status: z.string().min(1),
+  reason: z.string().optional(),
   revision: z.number().int().nonnegative().optional(),
   updatedAt: z.number(),
   createdAt: z.number().optional(),
@@ -144,6 +145,9 @@ export function runCopy(
     endedBy,
     startedAt: run?.createdAt ?? 0,
     updatedAt: run?.updatedAt ?? 0,
+    ...(run?.reason && goalStatusOf({ status: run.status, endedBy }) === 'paused'
+      ? { reason: run.reason }
+      : {}),
     ...(ended && { ended }),
   };
 }

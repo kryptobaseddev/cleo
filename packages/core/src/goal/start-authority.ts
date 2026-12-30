@@ -23,6 +23,7 @@ import {
   isChildSession,
   isImplicitSession,
   listProviderSessions,
+  readProviderBinding,
   resolveBoundSession,
 } from '../store/session-store.js';
 
@@ -275,6 +276,36 @@ export async function goalHolder(
 ): Promise<string | null> {
   const matches = await goalSessions(root, target, harness);
   return matches.length === 1 ? (matches[0]?.session.agentHandle ?? null) : null;
+}
+
+/**
+ * The CLEO session of the harness session that held a goal, gone or not (T16660). A session of
+ * an agent that only shared the harness is not the holder, so an agent-qualified binding never
+ * answers here.
+ *
+ * @param root - Project whose sessions and lead records are read.
+ * @param harness - The harness, as the goal runtime names it.
+ * @param target - Its session id.
+ * @returns The session, or `null` when none or several are recorded.
+ */
+export async function formerGoalHolder(
+  root: string,
+  harness: string,
+  target: string,
+): Promise<string | null> {
+  if (!target || target.includes('|')) return null;
+  const { goalHarnessOf } = await import('./start-wiring.js');
+  const found = new Set<string>();
+  for (const source of TERMINAL_KEY_SOURCES) {
+    if (source.kind !== 'provider' || goalHarnessOf(source.origin) !== harness) continue;
+    for (const lead of listLeadRecords(root))
+      if (lead.providerSessionId === target && lead.providerCli === source.mailboxCli)
+        found.add(lead.cleoSessionId);
+    const bound = await readProviderBinding(`env:${source.envVar}=${target}`, root);
+    if (bound) found.add(bound);
+  }
+  const [only] = found;
+  return found.size === 1 && only !== undefined ? only : null;
 }
 
 /**

@@ -7,6 +7,7 @@
  * @epic T4454
  */
 
+import type { GoalHarnessHook } from './goal-contract.js';
 import type { ResumeSavedStates } from './saved-state.js';
 import type { SessionStatus } from './status-registry.js';
 
@@ -239,6 +240,8 @@ export interface SessionStartWarnings {
   storeSafetyWarnings?: string[];
   /** What the starting agent saved last, in one line (T16577). `cleo resume` prints it whole. */
   savedStates?: ResumeSavedStates;
+  /** With an open goal: whether the program that continues it is in place in this harness (T16655). */
+  goalDriver?: GoalHarnessHook;
 }
 
 /**
