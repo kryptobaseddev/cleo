@@ -13,7 +13,7 @@ import { readHeldWork } from '../../sessions/orphan-recovery.js';
 import { readProcessEntry, TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
-import { formerGoalHolder } from '../start-authority.js';
+import { formerGoalHolder, goalHolderSeenAt } from '../start-authority.js';
 import { moveGoalClaims } from '../task-claims.js';
 
 const OLD = 'ses_20260929000001_aaaaaa';
@@ -166,6 +166,12 @@ describe('moveGoalClaims (T16660)', () => {
     await bindTerminalToSession(OLD, env.tempDir, [{ key, source, kind: 'provider' }]);
     expect(await formerGoalHolder(env.tempDir, 'codex', 'native-1')).toBe(OLD);
     expect(await formerGoalHolder(env.tempDir, 'claude', 'native-1')).toBeNull();
+    // When that session last worked, while it is open (T16686).
+    const seen = await goalHolderSeenAt(env.tempDir, 'codex', 'native-1');
+    expect(Date.now() - (seen ?? 0)).toBeLessThan(60_000);
+    expect(await goalHolderSeenAt(env.tempDir, 'codex', 'native-2')).toBeNull();
+    await session(OLD, 'ended');
+    expect(await goalHolderSeenAt(env.tempDir, 'codex', 'native-1')).toBeNull();
     expect(await formerGoalHolder(env.tempDir, 'codex', 'native-2')).toBeNull();
   });
 

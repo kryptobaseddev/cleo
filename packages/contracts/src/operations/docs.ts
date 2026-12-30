@@ -1237,6 +1237,7 @@ export interface DocsDoctorDiagnostic {
     | 'stale-drafts'
     | 'conduit-history-gaps'
     | 'publication-ledger-drift'
+    | 'returned-text'
     | 'old-identity-stuck'
     | 'reverted-section';
   /** `error` should be fixed promptly; `info` is observational. */

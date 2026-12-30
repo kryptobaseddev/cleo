@@ -865,6 +865,26 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tasks',
+    operation: 'plans',
+    description:
+      'tasks.plans (query) — open plans with state, progress, people, next step and goal, or the plans a task id, slug or words name',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Task id, slug or plain words; every open plan without it',
+        cli: { positional: true },
+      },
+    ],
+  },
+  {
+    gateway: 'query',
+    domain: 'tasks',
     operation: 'completion.list',
     description: 'tasks.completion.list (query) — list typed completion criteria results',
     tier: 1,

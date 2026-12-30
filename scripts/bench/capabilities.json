@@ -29,6 +29,7 @@
   },
   "retirements": {
     "flag:safestop --commit": { "task": "T16411", "reason": "The flag had no effect. It once ran git add -A and git commit --no-verify; commit with git instead.", "successor": "flag:safestop --handoff" },
-    "flag:safestop --no-commit": { "task": "T16411", "reason": "The flag had no effect. It once ran git add -A and git commit --no-verify; commit with git instead.", "successor": "flag:safestop --handoff" }
+    "flag:safestop --no-commit": { "task": "T16411", "reason": "The flag had no effect. It once ran git add -A and git commit --no-verify; commit with git instead.", "successor": "flag:safestop --handoff" },
+    "dispatch:plan query tasks.plan": { "task": "T16617", "reason": "cleo plan now shows the plans of the project; the priority list it printed before is cleo next --all.", "successor": "dispatch:next query tasks.plan" }
   }
 }

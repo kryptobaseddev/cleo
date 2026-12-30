@@ -533,6 +533,23 @@ const boardCommand = defineCommand({
   },
 });
 
+/** cleo session ready — whether a fresh session could go on, and what is missing (T16612). */
+const readyCommand = defineCommand({
+  meta: {
+    name: 'ready',
+    description:
+      'Before you end: would a fresh session find everything? Lists what is stored, what would be lost with the command that stores it, and what the next session reads first. Read only',
+  },
+  async run() {
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    const { readSessionReady } = await import('@cleocode/core/sessions/session-ready.js');
+    cliOutput(await readSessionReady(getProjectRoot()), {
+      command: 'session ready',
+      operation: 'session.ready',
+    });
+  },
+});
+
 /** cleo session resume — resume an existing session */
 const resumeCommand = defineCommand({
   meta: { name: 'resume', description: 'Resume an existing session' },
@@ -1431,6 +1448,7 @@ export const sessionCommand = defineCommand({
         },
       },
     }),
+    ready: readyCommand,
     resume: resumeCommand,
     find: findCommand,
     list: listCommand,

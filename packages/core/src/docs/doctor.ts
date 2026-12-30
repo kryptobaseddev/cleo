@@ -64,6 +64,10 @@
  *                             doc whose remaining positions are
  *                             unrecoverable stays listed at `info` level —
  *                             visibility only, no invented repair (T13843).
+ *   - `returned-text`       — a doc that went back to an earlier text while its
+ *                             name stayed on the row of the later one (T16705).
+ *                             Repair moves name, owners and links to the row of
+ *                             the current text; the other stays as a version.
  *   - `publication-ledger-drift` — `docs_publications` rows whose mirror is not
  *                             in sync (T14117): the file is gone (`deleted`;
  *                             outside the project root this is a dead
@@ -168,6 +172,7 @@ import type { DocsDriftItem, DocsPublicationRecord } from './docs-ops.js';
 import { DOCS_VERSIONING_AUDIT_FILE } from './docs-update.js';
 import { assertCheckoutOfProject } from './modernize/guard.js';
 import { deleteDocsPublication, readDocsPublications } from './publications-store.js';
+import { findReturnedDocs, type ReturnedDoc, settleReturnedDoc } from './returned-row.js';
 import { findRevertedSections } from './reverted-sections.js';
 import type { DocRef } from './slug-rename.js';
 import { readDerivedDocWikilinks, rebuildDocsWikilinks, type WikilinkEdge } from './wikilinks.js';
@@ -239,6 +244,8 @@ export type DocsDoctorDiagnosticKind =
   | 'stale-drafts'
   | 'conduit-history-gaps'
   | 'publication-ledger-drift'
+  /** T16705: a doc named by the row of a text it no longer has. */
+  | 'returned-text'
   /** T14336: a doc `docs migrate` cannot move off the pre-T14332 identity. */
   | 'old-identity-stuck'
   /** T16725: a section whose current text an earlier version had replaced. */
@@ -279,6 +286,7 @@ export const DOCS_DOCTOR_REPAIR_CLASSES = [
   'legacy-blob-coverage',
   'conduit-history-gaps',
   'publication-ledger-drift',
+  'returned-text',
 ] as const satisfies readonly DocsDoctorDiagnosticKind[];
 
 /**
@@ -765,6 +773,8 @@ interface DoctorScan {
   readonly conduitBackfill: readonly ConduitDocBackfillPlan[];
   /** T14117 — ledger rows out of sync with their mirror, with planned repairs. */
   readonly ledger: readonly LedgerFinding[];
+  /** Docs named by the row of a text they no longer have (T16705). */
+  readonly returned: readonly ReturnedDoc[];
 }
 
 /**
@@ -1529,6 +1539,7 @@ async function scanStore(
   // and writes nothing.
   const conduitBackfill = await planConduitHistoryBackfill(projectRoot);
   const ledger = await scanPublicationLedger(projectRoot, rows, checkoutRoot, archiveInto);
+  const returned = await findReturnedDocs(projectRoot);
   // T14336: docs left on the pre-T14332 identity because the shared uid is held.
   const { planOldMigrateRekeys } = await import('../store/conduit-doc-history.js');
   const { skipped: stuck } = await planOldMigrateRekeys(projectRoot);
@@ -1628,6 +1639,13 @@ async function scanStore(
       truncated: ledger.length > ledgerItems.length,
     },
     {
+      kind: 'returned-text',
+      severity: returned.length > 0 ? 'warn' : 'info',
+      count: returned.length,
+      items: returned.slice(0, DOCS_DOCTOR_MAX_DETAIL_ITEMS).map((d) => ({ ...d })),
+      truncated: returned.length > DOCS_DOCTOR_MAX_DETAIL_ITEMS,
+    },
+    {
       kind: 'old-identity-stuck',
       severity: stuck.length > 0 ? 'warn' : 'info',
       count: stuck.length,
@@ -1654,6 +1672,7 @@ async function scanStore(
     needsWikilinksRebuild: missingEdges.length > 0 || backfillChangesLinks,
     conduitBackfill,
     ledger,
+    returned,
   };
 }
 
@@ -1910,6 +1929,16 @@ export async function runDocsDoctor(
     }
     // T14117 — publication-ledger drift: prune protected deleted rows; every
     // other finding is a plan-only proposal.
+    for (const { slug, from, to } of inScope('returned-text') ? pre.returned : []) {
+      repairs.push({
+        kind: 'returned-text',
+        action: 'name-current-row',
+        applied: apply,
+        slug,
+        attachmentId: to,
+        detail: `the doc returned to an earlier text, but its name is still on ${from}: move it to ${to}; ${from} stays as an earlier version`,
+      });
+    }
     for (const finding of inScope('publication-ledger-drift') ? pre.ledger : []) {
       repairs.push({
         kind: 'publication-ledger-drift',
@@ -1981,6 +2010,8 @@ export async function runDocsDoctor(
           detail: `${repair.detail} → executed: ${outcome.inserted} row(s) inserted, ${outcome.gaps} gap(s)`,
         };
       }
+      for (const doc of inScope('returned-text') ? pre.returned : [])
+        await settleReturnedDoc(projectRoot, doc);
       for (const { row, expected } of inScope('doc-version-skew') ? pre.skewed : []) {
         await db
           .update(docsAttachments)
