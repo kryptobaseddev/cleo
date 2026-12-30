@@ -2167,12 +2167,13 @@ export interface RewoundUnsent {
  * written, with its own clocks, actor and before-image: the store ends where
  * every receiver will, and the echoes decide as after any pull.
  *
- * A transaction without row undo or on a row `o.stays` names is not rewound,
- * and neither is any earlier one that meets its rows.
+ * A transaction without row undo is not rewound, and neither is any earlier
+ * one that meets its rows: their echoes are applied in place, merged with the
+ * rows as they are then.
  *
  * @param db - The store, inside the apply frame.
  * @param api - The frame's API.
- * @param o - Scope, stream, this replica, the time, and the rows left as they are.
+ * @param o - Scope, stream, this replica, the time, and `sees`, called with each row they write before anything is rewound.
  * @returns What the caller needs, and the replay it must run in the same frame.
  * @task T16418
  */
@@ -2184,7 +2185,7 @@ export function rewindUnsent(
     readonly stream: string;
     readonly replica: string;
     readonly nowIso: string;
-    readonly stays: (table: string, uid: string) => boolean;
+    readonly sees: (table: string, uid: string) => void;
   },
 ): RewoundUnsent {
   const defCache = new Map<string, CaptureTableDef | null>();
@@ -2200,10 +2201,9 @@ export function rewindUnsent(
   const streamUids = new Map<string, string>();
   const rewind: UnsequencedTxn[] = [];
   for (const l of [...locals].reverse()) {
+    for (const op of l.ops) o.sees(op.t, op.u);
     const rows = [...footprintOf(db, l.ops, defs).keys()];
-    const stays =
-      rows.some((k) => kept.has(k)) ||
-      l.ops.some((op, i) => o.stays(op.t, op.u) || !readRowUndo(db, l.txn, i));
+    const stays = rows.some((k) => kept.has(k)) || l.ops.some((_, i) => !readRowUndo(db, l.txn, i));
     if (stays) {
       for (const k of rows) kept.add(k);
       for (const op of l.ops) {

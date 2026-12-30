@@ -1,6 +1,6 @@
 ---
 id: t16418-unsent-work-survives-replica-change
-tasks: [T16418]
+tasks: [T16418, T16721]
 kind: fix
 summary: Changes not sent yet keep their dates, reasons and old values when a store gets a new replica
 ---
@@ -12,3 +12,5 @@ When a store was copied, restored or enrolled again, the changes it had not sent
 Changes that an older CLEO had not sealed when it gave the store a new replica have no saved date; they are dated no earlier than the changes sealed since.
 
 A store whose undo log is full (256 MiB) no longer takes a new replica at the next pull. That freed nothing while a push was held, and it sent older edits as new ones. Its unsent changes now go out unchanged under the same replica once the push works. `cleo cloud status`, `cleo cloud sync` and `cleo doctor sync-journal` say how many changes wait, why, and which command helps; the warning ends once the undo has drained. What an older CLEO already sent after such a change keeps its dates; `cleo doctor sync-journal` names those replicas in `undoBudgetRebinds`.
+
+A store that takes over the stream's state no longer leaves out rows that do not fit yet, such as a task whose number another unsent task holds here, or a row whose parent comes later. They used to stay away for good without a word. Now they are tried again until they fit; what still waits is named by `cleo cloud sync` and `cleo cloud status`, and every sync tries it again. While a row waits, this store writes no snapshot.

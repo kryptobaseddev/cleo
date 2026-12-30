@@ -143,7 +143,7 @@ import {
   joinStream,
   readGenesisCut,
 } from '../store/sync/genesis.js';
-import { inboxCounts, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
+import { inboxCounts, leftOutRows, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
 import {
   type PullStreamReport,
   pullStream,
@@ -1765,7 +1765,12 @@ async function pushJournalCheckpoint(
         cursor: StreamCursor | null;
         unsent: number;
         /** Read before the export prunes the snapshot's resolved inbox rows. */
-        read: { window: JournalWindow; tallies: JournalTallies; pin: ReplayPin } | null;
+        read: {
+          window: JournalWindow;
+          tallies: JournalTallies;
+          pin: ReplayPin;
+          leftOut: ReturnType<typeof leftOutRows>;
+        } | null;
       };
       let snap: Taken | null = null;
       const { bundlePath, vault, gitTracked, files } = await exportAndRead(
@@ -1794,6 +1799,7 @@ async function pushJournalCheckpoint(
               read = {
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
+                leftOut: leftOutRows(snapDb, t.streamId),
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
                   snapDb,
@@ -1832,7 +1838,15 @@ async function pushJournalCheckpoint(
         // @sync-invariant none:local-only unreachable: a clean snapshot at or past the parent was read
         throw new Error('pushJournalCheckpoint: the snapshot was not read');
       }
-      const { window, pin } = taken.read;
+      const { window, pin, leftOut } = taken.read;
+      if (leftOut.length > 0) {
+        // T16721: a snapshot without them would tell every new device they are gone.
+        throw vaultError(
+          'E_NEXUS_SYNC_REFUSED',
+          `${leftOut.length} row(s) of ${t.streamId} wait here to be placed (${namedRows(leftOut)}), so this store cannot stand for the stream`,
+          'no snapshot was written; run `cleo cloud sync` again once what they wait for has come',
+        );
+      }
       const names = await deviceNames(conn);
       if (
         window.txns.length === 0 &&
@@ -2469,12 +2483,7 @@ async function enableSyncPushImpl(
             .join(', ')}; the store as it was is kept at ${safetyBackup}`,
         });
       }
-      if (merged !== null && merged.unresolved > 0) {
-        warnings.push({
-          code: 'W_SYNC_MERGE_UNRESOLVED',
-          message: `${merged.unresolved} stream row(s) were not placed here (a key this store's own row already holds, or a reference that does not resolve); this store kept its own`,
-        });
-      }
+      if (merged !== null) warnings.push(...leftOutWarnings(merged));
       warnings.push(...conn.state.drainWarnings());
       return {
         ...base,
@@ -2492,7 +2501,7 @@ async function enableSyncPushImpl(
             : {
                 adopted: merged.adoptedInserts,
                 emitted: merged.frame.inserts,
-                unresolved: merged.unresolved,
+                unresolved: merged.unresolved.length,
                 overwritten: [...merged.overwritten],
                 replaced: [...merged.replaced],
                 deleted: [...merged.deleted],
@@ -2770,6 +2779,7 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
   // §1.5 N7 (T13335): a store the open pass rebound reconciles before it
   // pushes or pulls; push stays refused until this commits.
   const reconciled = await reconcileOwedCopy(session, db);
+  if (reconciled !== null) conn.warnings.push(...leftOutWarnings(reconciled));
   if (reconciled !== null && reconciled.undecided > 0) {
     conn.warnings.push({
       code: 'W_SYNC_RECEIVED_UNDECIDED',
@@ -2777,6 +2787,25 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
     });
   }
   return done === null ? session : { ...session, t: { ...t, replicaId: done.to } };
+}
+
+/** At most this many waiting rows are named in one message; `cleo cloud status` lists all. */
+const NAMED_ROWS = 5;
+const namedRows = (rows: ReadonlyArray<{ readonly reason: string }>): string =>
+  rows
+    .slice(0, NAMED_ROWS)
+    .map((r) => r.reason)
+    .join('; ') + (rows.length > NAMED_ROWS ? `; and ${rows.length - NAMED_ROWS} more` : '');
+
+/** What a reconcile could not place yet, named (T16721). */
+function leftOutWarnings({ unresolved }: ReconcileCopyReport): CloudWarning[] {
+  if (unresolved.length === 0) return [];
+  return [
+    {
+      code: 'W_SYNC_MERGE_UNRESOLVED',
+      message: `${unresolved.length} stream row(s) do not fit here yet and wait; every sync tries them again: ${namedRows(unresolved)}`,
+    },
+  ];
 }
 
 /** Pages the stream's verified segments for {@link pullStream}. */

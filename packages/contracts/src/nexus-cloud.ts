@@ -812,6 +812,15 @@ export interface CloudStatusIncoming {
   readonly heldSkew: number;
   /** Written by a newer CLEO, waiting for an upgrade here. */
   readonly refusedSchema: number;
+  /**
+   * Of the pending ones: rows of the stream that did not fit when this store
+   * took over the stream's state, each with the reason (T16721). Absent when none.
+   */
+  readonly rows?: ReadonlyArray<{
+    readonly table: string;
+    readonly uid: string;
+    readonly reason: string;
+  }>;
 }
 
 /** Who turned a store's sync off with `cleo sync disable`, when and why (T16333). */

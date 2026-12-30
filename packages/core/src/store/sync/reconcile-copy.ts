@@ -49,7 +49,9 @@
  * Reference columns are compared by the uid of the row they point at, and an
  * adopted reference is resolved to this store's local key ({@link resolveRef}).
  * A merged row whose reference does not resolve here, or whose insert hits a
- * local constraint, is left out and counted in `unresolved`. In a merge join
+ * local constraint, is tried again after all others. What still does not fit is
+ * listed in `unresolved` and waits in the inbox, where each apply tries it
+ * (T16721): the stream does not send it again. In a merge join
  * (T13466) a local constraint refuses the whole reconcile instead
  * ({@link MergeKeyCollisionError}, T13504).
  *
@@ -76,6 +78,7 @@ import {
 } from './field-leave.js';
 import { readSyncFlags, syncSetTables } from './flags.js';
 import { encodeHlc } from './hlc.js';
+import { keepWaitingTxns, type LeftOutOp, stageLeftOut } from './inbox.js';
 import { adoptUnsentTxns, inheritRetiredTxns, releaseInheritedCaptures } from './inherit.js';
 import { type StreamCursor, writeStreamCursor } from './pull.js';
 import { readOrphanedReceived, settleOrphanedReceived } from './received.js';
@@ -135,8 +138,11 @@ export interface ReconcileCopyReport {
   readonly adoptedDeletes: number;
   /** Rule-3 emits with pinned HLCs. */
   readonly pinned: number;
-  /** Merged rows left out: a reference that does not resolve here, or a local constraint. */
-  readonly unresolved: number;
+  /**
+   * Merged rows and fields that do not fit here yet: a reference that does not
+   * resolve, or a local constraint. Each waits in the inbox (T16721).
+   */
+  readonly unresolved: ReadonlyArray<{ table: string; uid: string; reason: string }>;
   /**
    * Fields of a row this store held with no row meta (a merge join, T13466)
    * whose local value lost to a newer merged one: the local value was
@@ -240,7 +246,8 @@ export function reconcileCopy(
   let unsealed: string | null = null;
   if (!merge) {
     releaseInheritedCaptures(db);
-    // Each write gets its own transaction first; one that cannot seal yet stays as it is.
+    // Each write gets its own transaction first; one that cannot seal yet stays as it is. One pass
+    // takes a bounded batch, so go on while it takes any: a later edit left here would be dated late.
     for (;;) {
       const r = sealPending(db, {
         scope: o.scope,
@@ -250,7 +257,7 @@ export function reconcileCopy(
         ...(o.allowUnreleased ? { allowUnreleased: true } : {}),
       });
       unsealed = r.refused ?? r.pending[0]?.reason ?? null;
-      if (unsealed !== null || r.captures === 0) break;
+      if (r.captures === 0) break;
     }
   }
   const received = merge ? null : readOrphanedReceived(db, merged, o.scope);
@@ -267,6 +274,8 @@ export function reconcileCopy(
     // written. The rows are compared as they stood before them.
     let resent = 0;
     let unsent: RewoundUnsent | null = null;
+    // Rows edited here after the stream deleted them, with that edit's HLC (T13392).
+    const revived = new Map<string, string>();
     // The replay may put an older value over a field that waits: read them first, put them back after.
     const waiting = merge ? null : waitingFields(db, o.scope);
     const latest = [...(waiting ?? [])].flatMap(([key, cols]) => {
@@ -282,16 +291,17 @@ export function reconcileCopy(
         stream: o.stream,
         replica,
         nowIso,
-        // A row edited here after the stream deleted it is inserted again below, as it stands (T13392).
-        stays: (table, uid) => {
+        sees: (table, uid) => {
           if (waiting?.get(touchedRowKey(table, uid)) === null) {
             // @sync-invariant none:local-only refused locally before anything is adopted or emitted; the frame rolls back
             throw new UnsealedRowError(table, uid, unsealed);
           }
           const theirs = readRowMetaFull(merged, table, uid);
-          if (!theirs?.deleted) return false;
+          if (!theirs?.deleted) return;
           const mine = api.rowMeta(table, uid);
-          return mine !== undefined && !mine.deleted && (rowHlc(mine) ?? '') >= theirs.hlc;
+          if (mine && !mine.deleted && mine.hlc >= theirs.hlc) {
+            revived.set(touchedRowKey(table, uid), mine.hlc);
+          }
         },
       });
     }
@@ -330,7 +340,9 @@ export function reconcileCopy(
     let adoptedFields = 0;
     let adoptedInserts = 0;
     let adoptedDeletes = 0;
-    let unresolved = 0;
+    /** Merged fields and rows that did not fit; each row is tried again below. */
+    const leftFields: LeftOut[] = [];
+    let leftRows: LeftOut[] = [];
     const overwritten: Array<{ table: string; uid: string; column: string }> = [];
     const replaced: Array<{ table: string; uid: string; column: string }> = [];
     const deleted: Array<{ table: string; uid: string }> = [];
@@ -341,6 +353,45 @@ export function reconcileCopy(
         (d): d is CaptureTableDef =>
           d?.identity.includes(UID_COLUMN) === true && hasTable(merged, d.table),
       );
+    /** A merged value as this store must hold it, or undefined when its reference does not resolve here. */
+    const localValue = (
+      def: CaptureTableDef,
+      col: string,
+      v: LedgerWireValue,
+    ): LedgerWireValue | undefined => {
+      const ref = def.refs.get(col);
+      if (ref === undefined || v === null) return v;
+      const target = uidOfKey(merged, ref, v);
+      if (target === null) return undefined;
+      const here = resolveRef(db, ref, target);
+      return here.kind === 'row' ? here.key : undefined;
+    };
+    /** Insert a row only the merged state has; what keeps it out, or null once it is in. */
+    const place = (def: CaptureTableDef, uid: string, from: string): string | null => {
+      const theirs = mergedApi.readRow(def.table, from);
+      if (theirs === null) return null;
+      const values: Record<string, LedgerWireValue> = {};
+      for (const col of def.columns) {
+        if (col === UID_COLUMN || (def.secret.has(col) && o.adoptSecrets !== true)) continue;
+        const v = localValue(def, col, theirs[col] ?? null);
+        if (v === undefined) return missingRef(def, col);
+        values[col] = v;
+      }
+      // An unsent row here has its number: the re-mint of one of them settles it.
+      if (unsent?.keyTaken(def.table, uid, theirs)) return KEY_HELD;
+      const refused = insertAdopted(
+        api,
+        def,
+        uid,
+        values,
+        readRowMetaFull(merged, def.table, from),
+      );
+      if (refused !== null) return refused;
+      adoptState(def.table, uid, from, def.columns);
+      adoptedInserts += 1;
+      return null;
+    };
+
     const deletes: Array<{
       def: CaptureTableDef;
       uid: string;
@@ -359,16 +410,6 @@ export function reconcileCopy(
         }
         return uidOfKey(db, ref, a) === uidOfKey(merged, ref, b);
       };
-      /** A merged value as this store must hold it, or undefined when its reference does not resolve here. */
-      const localValue = (col: string, v: LedgerWireValue): LedgerWireValue | undefined => {
-        const ref = def.refs.get(col);
-        if (ref === undefined || v === null) return v;
-        const target = uidOfKey(merged, ref, v);
-        if (target === null) return undefined;
-        const here = resolveRef(db, ref, target);
-        return here.kind === 'row' ? here.key : undefined;
-      };
-
       /** A never-synced row's genesis HLC (§1.2): its modification column, counter 0, this replica. */
       const genesisOf = (
         lMeta: RowMetaRow | undefined,
@@ -413,6 +454,7 @@ export function reconcileCopy(
           const bH = bMeta && !bMeta.deleted ? fieldHlcsOf(def, bMeta) : {};
           const adopt: Record<string, LedgerWireValue> = {};
           const adoptH: Record<string, string> = {};
+          const left: string[] = [];
           const pinCols = new Set<string>();
           const pinH: Record<string, string> = {};
           for (const col of fields) {
@@ -443,9 +485,9 @@ export function reconcileCopy(
                 ? 'adopt-merged'
                 : decideReconcileField({ touchedByInherited: false, localHlc, mergedHlc });
             if (rule === 'adopt-merged') {
-              const v = localValue(col, b);
+              const v = localValue(def, col, b);
               if (v === undefined) {
-                unresolved += 1;
+                left.push(col);
                 continue;
               }
               adopt[col] = v;
@@ -459,17 +501,29 @@ export function reconcileCopy(
           }
           // A row with no local meta (a never-synced store merging in, T13466)
           // takes the merged meta even when its values already match.
+          if (left.length > 0) {
+            leftFields.push({ def, uid, from, cols: left, reason: missingRef(def, left[0] ?? '') });
+          }
           if (Object.keys(adoptH).length > 0 || (lMeta === undefined && mMeta && !mMeta.deleted)) {
             if (Object.keys(adopt).length > 0) api.writeFields(def.table, uid, adopt);
             adoptState(def.table, uid, from, Object.keys(adoptH));
             if (mMeta) {
               api.setMergedRowMeta(def.table, uid, {
-                fieldHlc: lMeta && !lMeta.deleted ? adoptH : { ...mH, ...adoptH, ...pinH },
+                // A field left out keeps this store's clock, or its value would never come.
+                fieldHlc:
+                  lMeta && !lMeta.deleted
+                    ? adoptH
+                    : {
+                        ...mH,
+                        ...adoptH,
+                        ...pinH,
+                        ...Object.fromEntries(left.map((c) => [c, genesis as string])),
+                      },
                 tombstone: null,
                 origin: mMeta.origin,
                 actor: mMeta.actor,
                 // Values already equal the merged row's: so does its content hash.
-                ...(Object.keys(adopt).length === 0 && pinCols.size === 0
+                ...(Object.keys(adopt).length === 0 && pinCols.size === 0 && left.length === 0
                   ? { chash: mMeta.chash }
                   : {}),
               });
@@ -488,7 +542,8 @@ export function reconcileCopy(
           if (mMeta?.deleted) {
             // A never-synced row is dated at genesis too (T13508): a newer local edit survives the delete.
             const genesis = genesisOf(lMeta, local);
-            const localH = rowHlc(lMeta) ?? genesis;
+            // Its newer edit is replayed on it below; the insert then sends the row as it stands.
+            const localH = revived.get(touchedRowKey(def.table, uid)) ?? rowHlc(lMeta) ?? genesis;
             // The re-insert's op HLC must be above the tombstone: a clock
             // that merged it issues one. A tombstone beyond the skew bound
             // cannot be passed, so the delete is adopted.
@@ -528,40 +583,10 @@ export function reconcileCopy(
             pinned.push({ tbl: def.table, uid, op: 'D', pin: { h: lMeta.hlc }, atMs });
             continue;
           }
-          const values: Record<string, LedgerWireValue> = {};
-          let resolvable = true;
-          for (const col of def.columns) {
-            if (col === UID_COLUMN || (def.secret.has(col) && o.adoptSecrets !== true)) continue;
-            const v = localValue(col, theirs[col] ?? null);
-            if (v === undefined) {
-              resolvable = false;
-              break;
-            }
-            values[col] = v;
-          }
-          // An unsent row here has its number: as before, the stream's row is left out.
-          if (!resolvable || unsent?.keyTaken(def.table, uid, theirs)) {
-            unresolved += 1;
-            continue;
-          }
-          if (!insertAdopted(api, def, uid, values, mMeta)) {
-            if (merge)
-              collisions.push({
-                table: def.table,
-                uid,
-                key: def.key.map((k) => theirs[k] ?? null),
-              });
-            unresolved += 1;
-            continue;
-          }
-          adoptState(def.table, uid, from, def.columns);
-          adoptedInserts += 1;
+          const reason = place(def, uid, from);
+          if (reason !== null) leftRows.push({ def, uid, from, reason });
         }
       }
-    }
-    if (collisions.length > 0) {
-      // @sync-invariant none:local-only a merge join is refused locally before anything is adopted or emitted; the frame rolls back
-      throw new MergeKeyCollisionError(collisions);
     }
     // Deletes after every insert and update, children first.
     for (const d of deletes.reverse()) {
@@ -576,6 +601,50 @@ export function reconcileCopy(
       adoptedDeletes += 1;
     }
 
+    // A row may need one that came later, or a key that has moved on since.
+    for (let more = true; more; ) {
+      const before = leftRows.length;
+      leftRows = leftRows.flatMap((l) => {
+        const reason = place(l.def, l.uid, l.from);
+        return reason === null ? [] : [{ ...l, reason }];
+      });
+      more = leftRows.length > 0 && leftRows.length < before;
+    }
+    const fieldsLeft = leftFields.filter(({ def, uid, from, cols = [] }) => {
+      const theirs = mergedApi.readRow(def.table, from);
+      const mMeta = readRowMetaFull(merged, def.table, from);
+      if (theirs === null || !mMeta || mMeta.deleted) return false;
+      const values: Record<string, LedgerWireValue> = {};
+      for (const col of cols) {
+        const v = localValue(def, col, theirs[col] ?? null);
+        if (v === undefined) return true;
+        values[col] = v;
+      }
+      const clocks = fieldHlcsOf(def, mMeta);
+      api.writeFields(def.table, uid, values);
+      adoptState(def.table, uid, from, cols);
+      api.setMergedRowMeta(def.table, uid, {
+        fieldHlc: Object.fromEntries(
+          cols.flatMap((c) => (clocks[c] === undefined ? [] : [[c, clocks[c]]])),
+        ),
+        tombstone: null,
+        origin: mMeta.origin,
+        actor: mMeta.actor,
+      });
+      adoptedFields += cols.length;
+      return false;
+    });
+    if (merge) {
+      for (const { def, uid, from, reason } of leftRows) {
+        if (reason.startsWith(MISSING_REF)) continue;
+        const theirs = mergedApi.readRow(def.table, from);
+        collisions.push({ table: def.table, uid, key: def.key.map((k) => theirs?.[k] ?? null) });
+      }
+    }
+    if (collisions.length > 0) {
+      // @sync-invariant none:local-only a merge join is refused locally before anything is adopted or emitted; the frame rolls back
+      throw new MergeKeyCollisionError(collisions);
+    }
     unsent?.replay(wrote);
     for (const { table, uid, cols, row } of latest) {
       const replayed = api.readRow(table, uid);
@@ -598,6 +667,13 @@ export function reconcileCopy(
       gathered ?? { rows: new Map(), rekeys: [], ledger: new Map(), captures: 0, txns: 0 },
       unsent ? pinned.flatMap((p) => pinAfterReplay(db, tables, p)) : pinned,
     );
+    const left = [...leftRows, ...fieldsLeft];
+    stageLeftOut(
+      db,
+      { stream: o.stream, scope: o.scope, nowIso },
+      left.flatMap((l) => leftOutOp(merged, mergedApi, l, o.mergedCursor)),
+    );
+    keepWaitingTxns(db, merged, o.stream);
     writeStreamCursor(db, o.stream, o.mergedCursor, nowIso);
     db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(RECONCILE_DUE_KEY);
     return {
@@ -605,7 +681,7 @@ export function reconcileCopy(
       adoptedInserts,
       adoptedDeletes,
       pinned: pinned.length,
-      unresolved,
+      unresolved: left.map(({ def, uid, reason }) => ({ table: def.table, uid, reason })),
       overwritten,
       replaced,
       deleted,
@@ -634,6 +710,59 @@ function pinAfterReplay(
   if (p.op === 'I') return [{ ...p, pin: { ...p.pin, fh: now } }];
   const cols = [...(p.cols ?? [])].filter((c) => now[c] === p.pin.fh?.[c]);
   return cols.length > 0 ? [{ ...p, cols: new Set(cols) }] : [];
+}
+
+/** A merged row, or some of its fields, this store cannot hold yet (T16721). */
+interface LeftOut {
+  readonly def: CaptureTableDef;
+  readonly uid: string;
+  /** The uid the merged state knows the row by. */
+  readonly from: string;
+  /** The fields; absent for a whole row. */
+  readonly cols?: string[];
+  readonly reason: string;
+}
+
+const MISSING_REF = 'reference';
+const KEY_HELD = 'its local key id is held by a row of this store that is not sent yet';
+const missingRef = (def: CaptureTableDef, col: string): string =>
+  `${MISSING_REF} ${col} to a row of ${def.refs.get(col)?.table ?? '?'} this store does not have`;
+
+/** What was left out as the stream would send it: references as uids, with the merged clocks. */
+function leftOutOp(
+  merged: DatabaseSync,
+  mergedApi: ApplyWriteApi,
+  { def, uid, from, cols, reason }: LeftOut,
+  cursor: StreamCursor,
+): LeftOutOp[] {
+  const row = mergedApi.readRow(def.table, from);
+  const meta = readRowMetaFull(merged, def.table, from);
+  if (row === null || !meta || meta.deleted) return [];
+  const wire = (col: string): LedgerWireValue => {
+    const v = row[col] ?? null;
+    const ref = def.refs.get(col);
+    return ref && v !== null ? (uidOfKey(merged, ref, v) ?? v) : v;
+  };
+  const sent = (cols ?? def.columns).filter((c) => !def.identity.includes(c) && !def.secret.has(c));
+  const clocks = fieldHlcsOf(def, meta);
+  const fh = Object.fromEntries(sent.flatMap((c) => (clocks[c] ? [[c, clocks[c]]] : [])));
+  return [
+    {
+      op: {
+        t: def.table,
+        u: uid,
+        o: cols ? 'U' : 'I',
+        h: meta.hlc,
+        ...(meta.bfp !== null ? { bfp: meta.bfp } : {}),
+        ...(meta.key_json !== null ? { k: JSON.parse(meta.key_json) } : {}),
+        fh,
+        a: Object.fromEntries(sent.map((c) => [c, wire(c)])),
+      },
+      origin: meta.origin,
+      deviceId: cursor.replicas[meta.origin]?.deviceId ?? '',
+      reason: `${def.table}/${uid}: ${reason}`,
+    },
+  ];
 }
 
 const qid = (id: string): string => `"${id.replaceAll('"', '""')}"`;
@@ -705,7 +834,7 @@ function uidsOf(db: DatabaseSync, merged: DatabaseSync, table: string): string[]
  * constraint (a key another local row holds) leaves it out: the statement
  * is undone and nothing is recorded.
  *
- * @returns Whether the row was inserted.
+ * @returns Null once inserted, else the constraint's message.
  */
 function insertAdopted(
   api: ApplyWriteApi,
@@ -713,11 +842,11 @@ function insertAdopted(
   uid: string,
   values: Readonly<Record<string, LedgerWireValue>>,
   mMeta: RowMetaFull | undefined,
-): boolean {
+): string | null {
   try {
     api.insertRow(def.table, uid, values);
   } catch (err) {
-    if (err instanceof Error && /constraint/i.test(err.message)) return false;
+    if (err instanceof Error && /constraint/i.test(err.message)) return err.message;
     throw err;
   }
   if (mMeta && !mMeta.deleted) {
@@ -728,5 +857,5 @@ function insertAdopted(
       actor: mMeta.actor,
     });
   }
-  return true;
+  return null;
 }

@@ -72,7 +72,8 @@ interface Sent {
  * Read the inherited apply captures whose frame is gone, and decide each value
  * (module docs). A value the row still holds must come from the change its
  * field clock names: the same value sent earlier does not explain it. A re-key
- * is left to the sealer, and what names no known row stays inherited. Read-only.
+ * is left to the sealer. What names no row this store ever knew says nothing and
+ * goes with the reconcile. Read-only.
  *
  * @param db - The rebound store.
  * @param merged - The merged state.

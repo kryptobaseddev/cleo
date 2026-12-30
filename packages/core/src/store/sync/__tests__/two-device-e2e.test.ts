@@ -27,7 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { inflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -937,6 +937,21 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
   });
 
+  it('a reopen sealed between the rebind of an older CLEO and its reconcile is sent as it was written', async () => {
+    const { a, b, stream } = await sharedRows();
+    offlineWork(a);
+    settle(a);
+    const want = opened(a);
+    // That reconcile added its `rebind` transaction, and nothing was pushed since.
+    a.db.exec(`INSERT INTO _sync_txn (txn, local_seq, replica, hlc, scope, via, kind, op_count, state, sealed_at_ms)
+      SELECT replica || ':' || (local_seq + 1), local_seq + 1, replica, hlc, scope, 'rebind', 'repair', 0, 'sealed', sealed_at_ms
+        FROM _sync_txn ORDER BY local_seq DESC LIMIT 1;
+      UPDATE _sync_meta SET value = value + 1 WHERE key = 'sealer.local_seq'`);
+    await (WAYS[1] as (typeof WAYS)[number]).change(a, stream);
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) expect(opened(r)).toEqual(want);
+  });
+
   it('a credential that cannot be sealed dates no later edit at the reconcile', async () => {
     const { a, b, stream } = await sharedRows();
     const { change } = WAYS[1] as (typeof WAYS)[number];
@@ -992,7 +1007,30 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       expect(hundreds(a)).toEqual(hundreds(b));
       expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
       const after = await readStoreSyncStream(a.db, 'project', STREAM, 'cleo.db');
-      expect(after.incoming).toMatchObject({ waiting: 0, rows: [] });
+      expect(after.incoming?.waiting).toBe(0);
+      expect(after.incoming?.rows).toBeUndefined();
+    });
+
+    it('a received change the merged state itself could not apply waits here too', async () => {
+      const { a, b, stream } = await sharedRows();
+      retitle(b, 'T1', 'from B');
+      await push(b, stream);
+      const last = stream.segments.at(-1) as PulledStreamSegment;
+      const [txn] = decode(last);
+      const later = {
+        ...(txn as LedgerTxn),
+        txn: `${last.replicaId}:999`,
+        ops: [{ t: 'tasks_of_a_newer_cleo', u: 'uid-X', o: 'I', h: txn?.hlc, a: { x: 1 } }],
+      };
+      stream.segments.push({
+        ...last,
+        seq: last.seq + 1,
+        replicaSeq: last.replicaSeq + 1,
+        plaintext: deflateRawSync(Buffer.from(JSON.stringify([later]))),
+      });
+      await change(a, stream);
+      const { incoming } = await readStoreSyncStream(a.db, 'project', STREAM, 'cleo.db');
+      expect(incoming).toMatchObject({ waiting: 1, refusedSchema: 1 });
     });
 
     it('a row or a field whose reference comes later in the same pass is applied', async () => {
