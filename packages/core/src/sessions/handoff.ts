@@ -1087,7 +1087,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
         marker &&
           typeof marker === 'object' &&
           'reason' in marker &&
-          (marker.reason === 'harness-gone' || marker.reason === 'host-restart') &&
+          marker.reason === 'harness-gone' &&
           'closedAt' in marker &&
           marker.closedAt === session.endedAt &&
           'claims' in marker &&

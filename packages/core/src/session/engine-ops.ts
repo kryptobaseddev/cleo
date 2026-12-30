@@ -102,9 +102,11 @@ import {
   findSessionStartConflicts,
   hasActiveSession,
   hasEndInputs,
+  isStillSilent,
   leadSessionFix,
   linkSessionSuccessor,
   readSessionEnd,
+  recordSilentHolders,
   refuseAmbiguousHarness,
   resolveBoundSession,
   resolveHarnessParent,
@@ -112,6 +114,7 @@ import {
   type SessionBindingSource,
   type SessionEndCommitted,
   type SessionStartConflicts,
+  type SilentHolders,
   savedSessionEndKey,
   sessionAdoptedEndMessage,
   sessionUnboundFix,
@@ -643,35 +646,52 @@ async function sessionStartConflictError(
   );
 }
 
+/** Most earlier sessions a start names. The rest is a number. */
+const EARLIER_SHOWN = 3;
+
+/** The first few entries, and how many more there are. */
+const firstFew = (entries: readonly string[]): string =>
+  `${entries.slice(0, EARLIER_SHOWN).join(', ')}${entries.length > EARLIER_SHOWN ? ` and ${entries.length - EARLIER_SHOWN} more` : ''}`;
+
 /**
- * Free an agent's name from its earlier sessions, and say how to take their tasks. A failure frees
+ * Free an agent's name from its earlier sessions, and say what became of them. A failure frees
  * nothing more: the start then meets the session that is left and names it.
  *
- * @returns Ids of sessions that stay as they are and yet hold the name no more.
+ * @returns The sessions left as they are that do not stop the start.
  */
-async function freeEarlierName(projectRoot: string, agent: string): Promise<ReadonlySet<string>> {
+async function freeEarlierName(projectRoot: string, agent: string): Promise<SilentHolders> {
   try {
     const { freeAgentName } = await import('../sessions/orphan-recovery.js');
     const { closed, silent } = await freeAgentName(projectRoot, agent);
-    if (closed.length === 0) return new Set(silent);
-    const tasks = closed
-      .filter(({ claims }) => claims.length > 0)
-      .map(({ claims, adopt }) => `${claims.join(', ')}: ${adopt}`);
-    pushWarning({
-      // @sync-invariant none:local-only a process that ended on this machine; the record of each session stays
-      code: 'W_SESSION_CLOSED',
-      message:
-        `The program of ${closed.map(({ sessionId }) => sessionId).join(', ')} is gone, so CLEO closed ${closed.length === 1 ? 'that session' : 'those sessions'} of agent '${agent}'. ` +
-        (tasks.length > 0 ? `Take the tasks back with ${tasks.join('; ')}.` : 'No task was held.'),
-    });
-    return new Set(silent);
+    const said: string[] = [];
+    if (closed.length > 0) {
+      const held = closed.filter(({ claims }) => claims.length > 0);
+      const back = held.map(({ claims, adopt }) => `'${adopt}' (${firstFew(claims)})`);
+      said.push(
+        `The program of ${firstFew(closed.map(({ sessionId }) => sessionId))} is gone, so CLEO closed ${closed.length === 1 ? 'it' : 'them'}. ` +
+          (back.length > 0 ? `Take tasks back with ${firstFew(back)}.` : 'No task was held.'),
+      );
+    }
+    if (silent.size > 0) {
+      const newest = [...silent].sort(([, a], [, b]) => b - a);
+      said.push(
+        `Left as they are, silent since before this computer started: ${firstFew(newest.map(([id]) => `'cleo session resume ${id}'`))}. Their tasks stay with them.`,
+      );
+    }
+    if (said.length > 0)
+      pushWarning({
+        // @sync-invariant none:local-only what this machine knows of its processes; every record stays
+        code: 'W_EARLIER_SESSIONS',
+        message: `Earlier sessions of agent '${agent}'. ${said.join(' ')}`,
+      });
+    return silent;
   } catch (error) {
     pushWarning({
-      // @sync-invariant none:local-only advisory; nothing was started or closed by this failure
-      code: 'W_SESSION_CLOSE_FAILED',
+      // @sync-invariant none:local-only advisory; nothing was started by this failure
+      code: 'W_EARLIER_SESSIONS_UNREAD',
       message: `Earlier sessions of agent '${agent}' could not be checked: ${error instanceof Error ? error.message : String(error)}`,
     });
-    return new Set();
+    return new Map();
   }
 }
 
@@ -737,9 +757,9 @@ export async function sessionStart(
     }
 
     // T16742: an earlier session of this name whose program is gone holds it no longer.
-    const silent = params.agentHandle
+    const earlier: SilentHolders = params.agentHandle
       ? await freeEarlierName(projectRoot, params.agentHandle)
-      : new Set<string>();
+      : new Map();
 
     // T15876: one immediate transaction from the conflict check to the binding, so of two
     // concurrent starts one wins, and a refused start leaves nothing behind.
@@ -755,6 +775,12 @@ export async function sessionStart(
       // step exhausted a 1.5 GB heap on a store with thousands of sessions.
       const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
         (s: Session) => s.status === 'active',
+      );
+      // Judged again here: one that worked in between is no longer silent.
+      const silent: SilentHolders = new Map(
+        [...earlier].filter(([id]) =>
+          allActive.some((s) => s.id === id && isStillSilent(earlier, s)),
+        ),
       );
       let conflict = params.agentHandle
         ? {
@@ -799,6 +825,8 @@ export async function sessionStart(
       const { parentSessionId: harnessParent, owner } = await resolveHarnessParent(
         sessionId,
         projectRoot,
+        undefined,
+        silent,
       );
       let seatDoubt: string | null = null;
       if (owner === 'unknown' || owner?.adopted) {
@@ -911,6 +939,7 @@ export async function sessionStart(
       // Insert new session FIRST — FK constraints require the target row to exist
       // before predecessor.nextSessionId can reference it.
       await accessor.upsertSingleSession(newSession);
+      await recordSilentHolders(sessionId, silent, projectRoot);
       const previousSessionId =
         predecessor && (await linkSessionSuccessor(predecessor, sessionId, projectRoot))
           ? predecessor
@@ -923,7 +952,7 @@ export async function sessionStart(
       // T14869: report what binds the caller; an env export is needed only
       // when nothing does.
       // T15876: refuses, rolling the start back, when the caller's agent key names another live session.
-      const boundTo = await bindStartedSession(sessionId, projectRoot, agentIdentifier);
+      const boundTo = await bindStartedSession(sessionId, projectRoot, agentIdentifier, silent);
       // Said only now: a refused start has not started.
       if (seatDoubt)
         pushWarning({

@@ -1982,6 +1982,7 @@ export async function bindCallingTerminalKinds(
  * @param sessionId - The inserted session.
  * @param root - Project root.
  * @param name - The agent name the session was started under.
+ * @param silent - Sessions of that name without a sign of life, which hold no key against it (T16742).
  * @returns Bound key kinds, most specific first.
  * @throws CleoError `E_SESSION_CONFLICT` naming both identities and the command to run.
  * @task T15876
@@ -1990,10 +1991,12 @@ export async function bindStartedSession(
   sessionId: string,
   root: string,
   name: string | null,
+  silent: SilentHolders = new Map(),
 ): Promise<TerminalKeyKind[]> {
   const db = await getDb(root);
   let keys: readonly TerminalKey[] = resolveTerminalKeys();
-  const current = await currentHolder(db, keys, sessionId, root);
+  const found = await currentHolder(db, keys, sessionId, root);
+  const current = found && isStillSilent(silent, found.session) ? null : found;
   const provider = keys.find((k) => k.kind === 'provider');
   const own = name?.trim();
   if (current?.keeps && provider && own) {
@@ -2006,7 +2009,8 @@ export async function bindStartedSession(
     keys = [agent, ...keys.map(scoped)];
   }
   const key = ownAgentKey(keys);
-  const holder = key ? await otherLiveHolder(db, key, sessionId, root) : null;
+  const other = key ? await otherLiveHolder(db, key, sessionId, root) : null;
+  const holder = other && isStillSilent(silent, other) ? null : other;
   // While serving a connection the keys are the host's: leave a held one alone.
   if (isServingConnection())
     return holder || current ? [] : bindCallingTerminalKinds(sessionId, root);
@@ -3896,6 +3900,58 @@ export function leadSessionFix(options: {
     : `${forget}If this is the lead, run 'cleo session resume ${other.id}' to continue in that session, or lead from a new one: run ${end}.`;
 }
 
+/** Sessions that were silent when a session of the same name started, by when they were last seen. */
+export type SilentHolders = ReadonlyMap<string, number>;
+
+/** Whether a session is one of `silent` and has shown no sign of life since. */
+export function isStillSilent(
+  silent: SilentHolders,
+  session: Pick<Session, 'id' | 'startedAt' | 'lastActivity'>,
+): boolean {
+  return silent.get(session.id) === sessionLastSeenMs(session);
+}
+
+/** Where the silent holders of a session stand. */
+const silentHoldersKey = (sessionId: string): string => `silent_holders:${sessionId}`;
+
+/**
+ * Record, for a session that starts, the silent ones of its name (T16742). They stay as they are;
+ * until one works again it holds neither the name nor the conversation against this session.
+ *
+ * @param sessionId - The session that starts.
+ * @param silent - The silent ones.
+ * @param cwd - Working directory for DB resolution.
+ * @task T16742
+ */
+export async function recordSilentHolders(
+  sessionId: string,
+  silent: SilentHolders,
+  cwd: string,
+): Promise<void> {
+  if (silent.size === 0) return;
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  await (await getTaskAccessor(cwd)).setMetaValue(
+    silentHoldersKey(sessionId),
+    Object.fromEntries(silent),
+  );
+}
+
+/**
+ * The silent sessions a session named when it started (T16742).
+ *
+ * @param sessionId - The session.
+ * @param cwd - Working directory for DB resolution.
+ * @returns When each was last seen then, by its id. Judge one with {@link isStillSilent}.
+ * @task T16742
+ */
+export async function readSilentHolders(sessionId: string, cwd: string): Promise<SilentHolders> {
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  const stored = await (await getTaskAccessor(cwd)).getMetaValue<Record<string, number>>(
+    silentHoldersKey(sessionId),
+  );
+  return new Map(Object.entries(stored ?? {}));
+}
+
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
 export interface HarnessOwner {
   /** The other session. */
@@ -3915,6 +3971,7 @@ export interface HarnessOwner {
  *   whose parent ended yields to any session that is not a child, and to an older such child.
  * @param leadName - With `own`: an ended parent's child counts only under this name.
  * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @param silent - Sessions that own nothing while they are silent. With `own`: those it recorded.
  * @returns The owner, or `null` when no other live session shares the provider id.
  * @throws When the bindings cannot be read: an unknown owner is not the same as none.
  * @task T15649
@@ -3924,6 +3981,7 @@ export async function findHarnessOwner(
   own?: Pick<Session, 'id' | 'startedAt' | 'parentSessionId'>,
   leadName?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  silent?: SilentHolders,
 ): Promise<HarnessOwner | null> {
   const provider = splitTerminalKeys(keys).provider?.key;
   if (!provider) return null;
@@ -3942,10 +4000,13 @@ export async function findHarnessOwner(
     // The id may be the whole key or one `|` part of an agent, harness or session key.
     const shared = rows.filter((r) => `|${r.key}|`.includes(`|${provider}|`));
     let owner: HarnessOwner | null = null;
-    for (const id of new Set(shared.map((r) => r.sessionId))) {
-      if (id === own?.id) continue;
+    const others = [...new Set(shared.map((r) => r.sessionId))].filter((id) => id !== own?.id);
+    const quiet =
+      silent ??
+      (own && others.length > 0 ? await readSilentHolders(own.id, scope.worktreeRoot) : new Map());
+    for (const id of others) {
       const session = await getSession(id, scope.worktreeRoot);
-      if (session?.status !== 'active') continue;
+      if (session?.status !== 'active' || isStillSilent(quiet, session)) continue;
       if (isChildSession(session)) {
         const name = session.agentHandle || session.agentIdentifier;
         if (!own?.parentSessionId || !name || name !== leadName) continue;
@@ -3972,6 +4033,7 @@ export async function findHarnessOwner(
  * @param sessionId - The new session.
  * @param cwd - Working directory for DB resolution.
  * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @param silent - Sessions that cannot be the parent while they are silent (T16742).
  * @returns The parent to store, and the owner found, or `'unknown'`.
  * @task T15649
  */
@@ -3979,8 +4041,9 @@ export async function resolveHarnessParent(
   sessionId: string,
   cwd?: string,
   keys?: readonly TerminalKey[],
+  silent?: SilentHolders,
 ): Promise<{ parentSessionId: string | null; owner: HarnessOwner | 'unknown' | null }> {
-  const owner = await findHarnessOwner(cwd, undefined, undefined, keys).catch(
+  const owner = await findHarnessOwner(cwd, undefined, undefined, keys, silent).catch(
     () => 'unknown' as const,
   );
   if (owner === 'unknown') return { parentSessionId: sessionId, owner };
@@ -4542,29 +4605,6 @@ export async function isSessionProvenGone(
   if (held.has(sessionId)) return false;
   const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId) ?? [];
   return keys.some((k) => bindingProcess(k.key) !== null);
-}
-
-/**
- * When a terminal on this computer was last bound to a session (T16742). The
- * binding table never leaves the device, so a session with a row was used here.
- *
- * @param sessionId - Session to read.
- * @param cwd - Working directory for DB resolution.
- * @returns Epoch ms, or `null` without a binding or with an unreadable time.
- * @task T16742
- */
-export async function lastBoundMs(sessionId: string, cwd?: string): Promise<number | null> {
-  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
-    const t = sessionTerminalBindings;
-    const db = await getDb(scope.worktreeRoot);
-    const rows = await db.select({ at: t.boundAt }).from(t).where(eq(t.sessionId, sessionId)).all();
-    // The column's own default writes UTC without a zone.
-    const last = Math.max(
-      ...rows.map(({ at }) => Date.parse(at.includes('T') ? at : `${at.replace(' ', 'T')}Z`)),
-    );
-    return Number.isFinite(last) ? last : null;
-  });
 }
 
 /** Every terminal key kind a binding row may record. */

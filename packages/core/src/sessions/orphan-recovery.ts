@@ -48,6 +48,7 @@ import {
   lockWorkerLeaseForClose,
   readAgentLeasesForCleanup,
 } from '../resources/agent-lease.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import {
   claimTerminalForSession,
   commitUncommittedEnd,
@@ -59,7 +60,6 @@ import {
   insertHandoffEntry,
   isImplicitSession,
   isSessionProvenGone,
-  lastBoundMs,
   linkSessionSuccessor,
   listLiveAgentsUnderProvider,
   listSessionBindingKeys,
@@ -67,7 +67,6 @@ import {
   resolveBoundSession,
   resolveHarnessParent,
   resolveTerminalBinding,
-  SESSION_LIVE_TTL_MS,
   sessionLastSeenMs,
   sessionsHeldByBindings,
   type UncommittedSessionEnd,
@@ -390,11 +389,6 @@ function workerLeases(projectRoot: string, now: number): Map<string, string | nu
  * A session last active before this boot needs no wait. A session that
  * recorded no process is never closed, however long it was silent: it is
  * reported as `liveness-unknown` (idle past the threshold, or on request).
- *
- * One exception (T16742): asked for one session or one agent, a session bound on
- * this computer with no sign of life since the computer started is closed as
- * `host-restart`. A general sweep leaves it: its conversation may come back and
- * go on in it. A session without a local binding may run on another computer.
  */
 async function findOrphanedSessions(
   projectRoot: string,
@@ -431,12 +425,6 @@ async function findOrphanedSessions(
   const offlineMs = unownedThresholdMs(opts.offlineMinutes);
   const { candidates, waiting, kept, reserved } = found;
   let bootMs: number | null | undefined;
-  /** Whether a time is surely before this boot. No process outlives a reboot. */
-  const isBeforeBoot = async (at: number | null): Promise<boolean> => {
-    if (bootMs === undefined) bootMs = await readBootMs();
-    return at !== null && bootMs !== null && at < bootMs - BOOT_SLACK_MS;
-  };
-  const named = opts.onlySessionId !== undefined || opts.onlyAgent !== undefined;
   let workers: Map<string, string | null> | undefined;
   for (const session of active) {
     const verdict = byBinding.get(session.id);
@@ -447,16 +435,7 @@ async function findOrphanedSessions(
     }
     const idleMs = now - sessionLastSeenMs(session);
     if (verdict === 'liveness-unknown') {
-      workers ??= workerLeases(projectRoot, now);
-      if (
-        named &&
-        !workers.has(session.id) &&
-        (await isBeforeBoot(sessionLastSeenMs(session))) &&
-        (await isBeforeBoot(await lastBoundMs(session.id, projectRoot)))
-      ) {
-        const keys = keysBySession.get(session.id) ?? [];
-        candidates.push({ session, reason: 'host-restart', keys });
-      } else if (opts.explicit || idleMs >= offlineMs) {
+      if (opts.explicit || idleMs >= offlineMs) {
         kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
       }
       continue;
@@ -473,7 +452,12 @@ async function findOrphanedSessions(
     const restarted = caller !== null && sameHarness(harnessSignature(keys), caller);
     if (harnessGone) {
       const seenMs = sessionLastSeenMs(session);
-      const free = restarted || idleMs >= ORPHAN_HARNESS_GRACE_MS || (await isBeforeBoot(seenMs));
+      let free = restarted || idleMs >= ORPHAN_HARNESS_GRACE_MS;
+      if (!free) {
+        // No process outlives a reboot.
+        if (bootMs === undefined) bootMs = await readBootMs();
+        free = bootMs !== null && seenMs < bootMs - BOOT_SLACK_MS;
+      }
       if (free) candidates.push({ session, reason: 'harness-gone', keys, workerLease });
       else waiting.push({ session, until: seenMs + ORPHAN_HARNESS_GRACE_MS });
     } else if (opts.explicit || (idleMs >= offlineMs && !liveClaims.has(session.id))) {
@@ -559,8 +543,7 @@ async function stillOrphaned(
   opts: OrphanProbeOptions,
 ): Promise<boolean> {
   if (!(await unchangedSince(projectRoot, candidate.session, leases))) return false;
-  if (candidate.workerLease || candidate.reason === 'host-restart')
-    return stillDeadWorker(projectRoot, candidate, opts);
+  if (candidate.workerLease) return stillDeadWorker(projectRoot, candidate, opts);
   return isSessionProvenGone(candidate.session.id, projectRoot, opts.isHarnessLive);
 }
 
@@ -851,32 +834,39 @@ export async function closeOrphanedSessions(
 }
 
 /**
- * Free the name of an agent that starts again (T16742). Its sessions that are
- * proven gone are closed: each keeps its record, and its claims wait for
- * `cleo claim adopt`. One that is live, or that nothing proves gone, stays as it
- * is. Of these, one without a local binding, silent since before this boot and
- * for longer than {@link SESSION_LIVE_TTL_MS}, holds the name no more, as
- * `role-guard` already rules; it may belong to another computer, so it is not ended.
+ * Free the name of an agent that starts again (T16742). Its sessions whose recorded
+ * process is gone are closed: each keeps its record, and its claims wait for
+ * `cleo claim adopt`. Every other one stays as it is. One that nothing can check, and
+ * that shows no sign of life since this computer started, is named as silent: it does
+ * not stop the start. The start time is calculated and can be wrong after a jump of the
+ * clock, so nothing is ended by it.
  *
  * @param projectRoot - Project root.
  * @param agent - The agent's name.
- * @returns The sessions closed, and the ids of the untouched ones that hold the name no more.
+ * @returns The sessions closed, and when each silent one was last seen, by its id.
  * @task T16742
  */
 export async function freeAgentName(
   projectRoot: string,
   agent: string,
-): Promise<{ closed: ResumeOrphanSession[]; silent: string[] }> {
-  const { closed, kept } = await closeOrphans(projectRoot, { onlyAgent: agent }, null);
-  const silent: string[] = [];
+): Promise<{ closed: ResumeOrphanSession[]; silent: Map<string, number> }> {
+  const { closed, kept } = await closeOrphans(
+    projectRoot,
+    {
+      onlyAgent: agent,
+      explicit: true,
+      // A process nobody can probe may run: only its confirmed absence is a proof.
+      isHarnessLive: (key) => isBindingProcessLive(key, (pid) => probePidLiveness(pid) !== 'gone'),
+    },
+    null,
+  );
+  const silent = new Map<string, number>();
   const bootMs = kept.length > 0 ? await readBootMs() : null;
   if (bootMs !== null) {
-    const since = Math.min(Date.now() - SESSION_LIVE_TTL_MS, bootMs - BOOT_SLACK_MS);
     for (const { sessionId } of kept) {
       const session = await getSession(sessionId, projectRoot);
-      if (!session || sessionLastSeenMs(session) >= since) continue;
-      const bound = (await listSessionBindingKeys([sessionId], projectRoot)).has(sessionId);
-      if (!bound) silent.push(sessionId);
+      const seenMs = session ? sessionLastSeenMs(session) : bootMs;
+      if (seenMs < bootMs - BOOT_SLACK_MS) silent.set(sessionId, seenMs);
     }
   }
   return { closed: closed.map(({ view }) => view), silent };
