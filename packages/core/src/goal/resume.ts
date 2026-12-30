@@ -41,7 +41,7 @@ interface HandoverRules {
   readonly constraints: readonly string[];
   readonly nonGoals: readonly string[];
   readonly stop: GoalContract['stop'];
-  /** Level, delegated acts and own decisions, in the runtime's words: CLEO does not read all of them. */
+  /** Level, delegated acts and own decisions, and what still stops for the owner. */
   readonly autonomy: readonly string[];
   readonly tasks: {
     readonly ids: readonly string[];
@@ -70,6 +70,8 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
     readonly parts: readonly string[];
     /** Prints everything, for the session that holds the goal; it takes over like `cleo goal resume`. */
     readonly read: string;
+    /** Keys of the goal.yaml that CLEO does not know. Their text is in that file. */
+    readonly unread?: readonly string[];
     /** Set when a rule or the outcome is missing. */
     readonly first?: string;
   };
@@ -97,13 +99,10 @@ const folderOf = (goal: OpenGoal): string => join(goal.root, goal.dir);
 const described = (goal: OpenGoal): string =>
   `${goal.slug} in ${folderOf(goal)} (revision ${goal.run.engineRevision}, last active ${new Date(goal.run.updatedAt).toISOString()})`;
 
-/** Lines of the runtime's brief that say what the session may decide and what stops for the owner. */
-const AUTONOMY = /^(?:Autonomy level \(owner-set\)|Delegated owner acts|Decided inside the system)/;
-
-/** The rules of a goal, from the contract its run locked and the runtime's brief. */
+/** The rules of a goal, from the contract its run locked. */
 function rulesOf(
   contract: GoalContract,
-  brief: string,
+  autonomy: readonly string[],
   criteria: readonly HandoverCriterion[],
 ): Partial<HandoverRules> {
   const states = new Map(criteria.map(({ id, status }) => [id, status]));
@@ -119,7 +118,7 @@ function rulesOf(
     constraints: contract.constraints,
     nonGoals: contract.non_goals,
     stop: contract.stop,
-    autonomy: brief.split('\n').filter((line) => AUTONOMY.test(line)),
+    autonomy,
     ...(cleo && {
       tasks: {
         ids,
@@ -150,7 +149,10 @@ async function fitHandover(
   if (fits(full)) return full;
   const { criteria = [], brief = '', outcome, progress, blocker, claim, ...facts } = full;
   const contract = await contractIn(root, full.slug, folder, readRun(folder));
-  const rules: Partial<HandoverRules> = contract ? rulesOf(contract, brief, criteria) : {};
+  const { autonomyLines } = await import('./contract/render.js');
+  const rules: Partial<HandoverRules> = contract
+    ? rulesOf(contract.contract, autonomyLines(contract.contract), criteria)
+    : {};
   const at = brief.lastIndexOf('<goal_protocol>');
   const protocol = at < 0 ? undefined : brief.slice(at);
   // In order of need.
@@ -171,6 +173,7 @@ async function fitHandover(
     openCriteria,
     parts: missing,
     read,
+    ...(contract?.unread && { unread: contract.unread }),
     ...(missing.some((name) => binding.has(name)) && {
       first:
         'Run the command in read before your first step: a part that binds you is missing here.',

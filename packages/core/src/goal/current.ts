@@ -426,8 +426,8 @@ async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
   if (goal.files || goal.run.criteria.every(({ statement }) => statement)) return goal.run;
   const folder = join(goal.root, goal.dir);
   const run = readRun(folder);
-  const contract = await contractIn(goal.root, goal.slug, folder, run);
-  return contract ? runCopy(run, contract, null, goal.run.endedBy) : goal.run;
+  const read = await contractIn(goal.root, goal.slug, folder, run);
+  return read ? runCopy(run, read.contract, null, goal.run.endedBy) : goal.run;
 }
 
 /** One open goal as `cleo goal status --open` lists it. */

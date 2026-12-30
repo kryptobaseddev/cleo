@@ -1218,23 +1218,24 @@ describe('cleo goal resume (T16589)', () => {
         'invariants:',
         '  - {id: I1, statement: No order is lost, check: {kind: file, path: orders.txt}}',
         'protect: [packages/secret]',
+        'autonomy: {level: standard, decide: [stuck], launch: {decision: D1, question: Start?}}',
+        'review_by: {who: the owner}',
         ...more,
       ].join('\n'),
     );
-    const autonomy = 'Autonomy level (owner-set): standard. Human criteria still stop and ask.';
     const protocol = '<goal_protocol>\n- Never edit the contract.\n</goal_protocol>';
     const full = {
       ownerText: OWNER_TEXT.repeat(200),
       outcome: 'The shop answers in 100 ms.',
       criteria: [...criteria, invariant],
-      brief: `<goal_contract>\n${JSON.stringify(criteria)}\n${autonomy}\n</goal_contract>\n\n${protocol}`,
+      brief: `<goal_contract>\n${JSON.stringify(criteria)}\n</goal_contract>\n\n${protocol}`,
       progress: { note: 'half way', next: 'Measure the cart' },
       next: 'Go on with: Measure the cart',
       ...over,
     };
     vi.stubEnv('GOAL_HANDOVER', join(bin, 'handover.json'));
     writeFileSync(join(bin, 'handover.json'), JSON.stringify(full));
-    return { full, criteria, invariant, autonomy, protocol };
+    return { full, criteria, invariant, protocol };
   }
   /** The short hand-over, checked for its size. */
   const shortOf = async (owner: string) => {
@@ -1247,7 +1248,7 @@ describe('cleo goal resume (T16589)', () => {
   };
 
   it('hands a goal with 254 criteria over within 8192 bytes, and prints all of it on demand (T16639)', async () => {
-    const { full, criteria, invariant, autonomy, protocol } = largeGoal();
+    const { full, criteria, invariant, protocol } = largeGoal();
     const short = await shortOf(full.ownerText);
     const shown = short.criteria ?? [];
     expect(shown.length).toBeGreaterThan(5);
@@ -1264,7 +1265,12 @@ describe('cleo goal resume (T16589)', () => {
         // It holds, and still binds from the first step.
         invariants: [invariant],
         nonGoals: ['A new design'],
-        autonomy: [autonomy],
+        autonomy: [
+          expect.stringMatching(/^Autonomy level \(owner-set\): standard\./),
+          expect.stringMatching(
+            /^Decided inside the system \(owner-set\): stuck\..*stop for the owner/,
+          ),
+        ],
         tasks: { ids: ['T1', 'T2'], commits: expect.stringContaining('all of these tasks') },
       },
       counts: { pass: 101, fail: 154 },
@@ -1272,6 +1278,8 @@ describe('cleo goal resume (T16589)', () => {
         openCriteria: 154 - shown.length,
         parts: ['plan', 'checks', 'details'],
         read: 'cleo goal resume ship-a --full',
+        // CLEO does not know these, and says so.
+        unread: ['autonomy.launch', 'review_by'],
       },
     });
     expect(short).not.toHaveProperty('omitted.first');
