@@ -884,7 +884,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, resume or end a goal, install CLEO Goal, show status or manage durable external waits.',
     dispatches: [],
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
@@ -939,7 +939,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start|side-file --provider <harness>',
     dispatches: [],
     load: async () => (await import('../commands/hook.js')).hookCommand as CommandDef,
   },
@@ -1198,7 +1198,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'next',
     description: 'Suggest next task to work on based on priority and dependencies',
-    dispatches: ['tasks.next'],
+    dispatches: ['tasks.next', 'tasks.plan'],
     load: async () => (await import('../commands/next.js')).nextCommand as CommandDef,
   },
   {
@@ -1350,8 +1350,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'plan',
     description:
-      'Task prioritization view: in-progress epics, ready tasks, blocked tasks, open bugs with scoring. Use when deciding what to work on next.',
-    dispatches: ['tasks.plan'],
+      'Show the plans of this project with state, progress, people and next step; open one by task, slug or words; save one from stdin (plan save); make its goal (plan start); work on one together (plan join|leave|handoff|done). What to work on next is: cleo next --all',
+    dispatches: ['docs.add', 'tasks.plans'],
     load: async () => (await import('../commands/plan.js')).planCommand as CommandDef,
   },
   {
@@ -1510,7 +1510,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
+      "Your last saved state first (cleo save). Then the lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
     dispatches: [],
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
@@ -1561,6 +1561,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'tasks.saga.rollup',
     ],
     load: async () => (await import('../commands/saga.js')).sagaCommand as CommandDef,
+  },
+  {
+    name: 'save',
+    description:
+      'Save your whole present state in one step: what runs, what is next, what binds you. Any text, no session needed. The next save replaces it and keeps the history',
+    dispatches: [],
+    load: async () => (await import('../commands/save.js')).saveCommand as CommandDef,
   },
   {
     name: 'schema',
@@ -1763,6 +1770,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'Provider-aware token telemetry from tasks.db (historical, per-operation tracking)',
     dispatches: ['admin.token'],
     load: async () => (await import('../commands/token.js')).tokenCommand as CommandDef,
+  },
+  {
+    name: 'trace',
+    description:
+      'Show in one call what belongs to a task, criterion, goal or plan of this project, both ways: its tasks, criteria with what proves them, goals and plans, also across a split or combine. Read-only.',
+    dispatches: [],
+    load: async () => (await import('../commands/trace.js')).traceCommand as CommandDef,
   },
   {
     name: 'transcript',

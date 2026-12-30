@@ -298,7 +298,7 @@ it('recovers the .19 stamped note and queue after a lead disappears before sessi
   });
 });
 
-it('names the command that installs missing question hooks, and that command installs them (T15705)', async () => {
+it('names the question hook fix until the hooks are installed (T15705, T15984)', async () => {
   const settings = join(root, '.claude', 'settings.local.json');
   const mine = { matcher: 'Write', hooks: [{ type: 'command', command: 'mine' }] };
   mkdirSync(join(root, '.claude'));
@@ -311,17 +311,19 @@ it('names the command that installs missing question hooks, and that command ins
 
   const command = 'cleo doctor heavy-command-hook --fix';
   expect(await board(crash)).toMatchObject({
-    data: { ownerWait: { state: 'unknown', hooks: 'missing', fix: command } },
+    data: {
+      checkpoint: null,
+      fix: command,
+      ownerWait: { state: 'unknown', hooks: 'missing', fix: command },
+      transferAuthorized: false,
+    },
   });
   expect(JSON.stringify(await board({ lead: true, mbx: false, prs: false }))).not.toContain(
     command,
   );
-  expect(await board({ ...crash, cursor: 'previous' })).not.toHaveProperty('data.ownerWait');
-  // A saved snapshot names it as well.
-  await (await getTaskAccessor(root)).setMetaValue(LEAD_CHECKPOINT_KEY, stored);
-  expect(await board(crash)).toMatchObject({
-    data: { intent, ownerWait: { state: 'unknown', hooks: 'missing', fix: command } },
-  });
+  const previous = await board({ ...crash, cursor: 'previous' });
+  expect(previous).not.toHaveProperty('data.ownerWait');
+  expect(previous).toHaveProperty('data.fix', 'cleo session board --lead --crash-checkpoint');
 
   vi.spyOn(process.stdout, 'write').mockReturnValue(true);
   const exitCode = process.exitCode;
@@ -337,8 +339,32 @@ it('names the command that installs missing question hooks, and that command ins
   expect(JSON.stringify(hooks)).toContain('# cleo-owner-wait');
   // Still unknown: installed hooks do not prove that no question is waiting.
   const after = await board(crash);
-  expect(after).toMatchObject({ data: { ownerWait: { state: 'unknown' } } });
+  expect(after).toMatchObject({
+    data: {
+      checkpoint: null,
+      fix: 'cleo session board --lead',
+      ownerWait: { state: 'unknown' },
+      transferAuthorized: false,
+    },
+  });
   expect(after).not.toHaveProperty('data.ownerWait.fix');
+
+  // An incomplete installation needs the same repair.
+  writeFileSync(settings, JSON.stringify({ hooks: { ...hooks, PostToolUse: [] } }));
+  expect(await board(crash)).toMatchObject({
+    data: { fix: command, ownerWait: { state: 'unknown', hooks: 'outdated', fix: command } },
+  });
+
+  // A saved snapshot keeps its intent with or without the hooks.
+  writeFileSync(settings, JSON.stringify({ hooks: { PreToolUse: [mine] } }));
+  await (await getTaskAccessor(root)).setMetaValue(LEAD_CHECKPOINT_KEY, stored);
+  expect(await board(crash)).toMatchObject({
+    data: { intent, ownerWait: { state: 'unknown', hooks: 'missing', fix: command } },
+  });
+  writeFileSync(settings, JSON.stringify({ hooks }));
+  const restored = await board(crash);
+  expect(restored).toMatchObject({ data: { intent, ownerWait: { state: 'unknown' } } });
+  expect(restored).not.toHaveProperty('data.ownerWait.fix');
 });
 
 it('explains an absent or unreadable checkpoint and gives an executable recovery read', async () => {

@@ -49,11 +49,22 @@ export function createTaskV1Projection(emit?: TaskV1ProjectionEmit): Middleware 
         await emitLocalTaskV1Projection(request, response, getProjectRoot());
       }
     } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
       const { getLogger } = await import('@cleocode/core/logger');
       getLogger('task-v1').warn(
-        { error: error instanceof Error ? error.message : String(error) },
+        { error: reason },
         'task/v1 reverse projection failed; the CLEO result is unchanged',
       );
+      // A claim by an agent without a mailbox address never becomes a notice: nothing was refused,
+      // and to warn on each such claim would say so also when nobody else works on the task.
+      if (!(error instanceof Error && error.name === 'UnaddressedHolderError')) {
+        const { pushWarning } = await import('@cleocode/core/output');
+        pushWarning({
+          // @sync-invariant none:local-only the command is done; only the notice about it was not delivered
+          code: 'W_TASK_NOTICE_FAILED',
+          message: `The agents working on the task were not told of this change: ${reason}`,
+        });
+      }
     }
     return response;
   };

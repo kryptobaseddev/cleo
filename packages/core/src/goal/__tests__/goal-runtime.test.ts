@@ -260,6 +260,10 @@ describe('cleo goal install --harness', () => {
     const config = readFileSync(join(where === 'home' ? home : project, file), 'utf-8');
     expect(config).toContain('cleo hook stop');
     expect(config).not.toContain('PreToolUse');
+    // The answer says at once that Codex skips the entry until it is trusted (T16503).
+    const notice = result.success ? result.data.notice : undefined;
+    if (harness === 'codex') expect(notice).toMatch(/skips.*\/hooks/);
+    else expect(notice).toBeUndefined();
     const others = ['.claude', '.codex', '.config'].filter((global) => !file.startsWith(global));
     for (const global of where === 'home' ? others : [...others, file.split('/')[0] ?? '']) {
       expect(existsSync(join(home, global))).toBe(false);

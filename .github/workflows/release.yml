@@ -801,6 +801,11 @@ jobs:
         id: macos
         if: "!contains(inputs.version || github.ref_name, '-') && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')"
         run: node scripts/macos-main-fresh.mjs
+      # T16537: a candidate starts it, so that it is done before the stable tag.
+      - name: Start it early for a candidate
+        if: contains(inputs.version || github.ref_name, '-rc.candidate.')
+        continue-on-error: true
+        run: node scripts/macos-main-fresh.mjs
       - name: Wait for it
         if: steps.macos.outputs.run != ''
         env:

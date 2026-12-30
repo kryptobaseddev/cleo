@@ -717,7 +717,7 @@ export interface DisposeWorktreeOptions {
    */
   force?: boolean;
   /**
-   * Someone asked for this one worktree (`cleo worktree destroy`, or a spawn undoing its own):
+   * Someone asked for this one worktree (`cleo worktree destroy`):
    * the `worktree.holdRemoval` setting does not keep it (T16296).
    */
   requested?: boolean;

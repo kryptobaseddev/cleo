@@ -880,8 +880,8 @@ export interface SessionBackgroundJob {
   sessionId: string;
   /** ISO time of registration. */
   registeredAt: string;
-  /** ISO boot time of the machine at registration. */
-  bootAt: string;
+  /** ISO boot time of the machine at registration, or null when the host did not say. */
+  bootAt: string | null;
   /** Set for a server started under supervision by `cleo run --class server` (T15059). */
   server?: SessionSupervisedServer;
 }
@@ -1205,7 +1205,7 @@ export type SessionOps = {
   ];
   /** Replace a current directive; the old one stays recorded as superseded. */
   readonly 'directive.replace': readonly [
-    { id: string; text: string; reason?: string },
+    { id: string; text: string; reason: string },
     { directive: LeadDirective; superseded: LeadDirective },
   ];
   /** Withdraw a current directive or one task note's hold (`<taskId>#<note>`); it stays recorded as retired. */

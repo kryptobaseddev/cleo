@@ -1,0 +1,5 @@
+{"type":"goal.create","agentId":"main","goalId":"107358dd-c5a2-43bc-ac6c-c2b8f89280dd","objective":"Say the word blue once per turn and never complete the goal. Use no tools except the goal tools. Hard limit: 1 turn.","wallClockResumedAt":1798578060684,"time":1798578060684}
+{"type":"goal.update","agentId":"main","turnsUsed":1,"time":1798578061405}
+{"type":"goal.update","agentId":"main","tokensUsed":250,"time":1798578065735}
+{"type":"goal.update","agentId":"main","budgetLimits":{"turnBudget":1},"time":1798578065761}
+{"type":"goal.update","agentId":"main","status":"blocked","reason":"Blocked after goal budget reached: turn budget 1","wallClockMs":5078,"actor":"runtime","time":1798578065762}

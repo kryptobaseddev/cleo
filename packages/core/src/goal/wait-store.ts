@@ -12,6 +12,7 @@
 
 import type {
   GoalExternalWait,
+  GoalWaitDescriptor,
   GoalWaitHolder,
   GoalWaitOutcome,
   GoalWaitResumeRefusal,
@@ -30,17 +31,21 @@ export class GoalWaitStoreError extends Error {
   readonly code: string;
   /** Exact next step shown in the CLI error envelope. */
   readonly fix: string;
+  /** Lowest generation the run still accepts, when a stale one was refused. */
+  readonly nextGeneration?: number;
 
   /** Create a durable-wait store failure. */
   constructor(
     code: string,
     message: string,
     fix = 'Run `cleo goal wait --help`, correct the input, and retry.',
+    nextGeneration?: number,
   ) {
     super(message);
     this.name = 'GoalWaitStoreError';
     this.code = code;
     this.fix = fix;
+    if (nextGeneration !== undefined) this.nextGeneration = nextGeneration;
   }
 }
 
@@ -325,7 +330,7 @@ function enumField(
 }
 
 /** Validate every persisted field against the versioned goal-wait contract. */
-function assertSupportedWait(wait: GoalExternalWait): void {
+function assertSupportedWait(wait: GoalWaitDescriptor): void {
   const value = objectValue(wait, 'Goal wait');
   if (value.version !== 1) {
     // @sync-invariant none:input-shape only the reviewed contract version may persist
@@ -341,7 +346,7 @@ function assertSupportedWait(wait: GoalExternalWait): void {
   }
   textField(value, 'waitId');
   textField(value, 'reason');
-  integerField(value, 'generation');
+  integerField(value, 'generation', true);
   integerField(value, 'checks');
   integerField(value, 'maxChecks', true);
   for (const field of ['createdAt', 'nextCheckAt']) timestampField(value, field);
@@ -433,22 +438,61 @@ function assertSupportedOutcome(outcome: GoalWaitOutcome): void {
   }
 }
 
+/** The highest generation a goal run has used; `0` before its first wait. */
+function highestGeneration(rows: readonly GoalWaitSelectRow[]): number {
+  return rows.reduce((value, row) => Math.max(value, row.generation), 0);
+}
+
+/** Refuse a generation the run has already passed, naming the one that works. */
+function staleGeneration(holder: GoalWaitHolder, highest: number): GoalWaitStoreError {
+  const next = highest + 1;
+  // @sync-invariant none:input-shape a new wait must advance the holder's generation fence
+  return new GoalWaitStoreError(
+    'E_WAIT_STALE_GENERATION',
+    `Goal run ${holder.goalSlug}/${holder.runId} is at generation ${highest}.`,
+    `Record it with generation ${next}, or without a generation to take the next one.`,
+    next,
+  );
+}
+
+/**
+ * The generation the next new wait of a goal run takes.
+ *
+ * @param holder - Goal and run.
+ * @param cwd - Project root override.
+ * @returns One above every generation the run has used.
+ */
+export async function nextGoalWaitGeneration(
+  holder: GoalWaitHolder,
+  cwd?: string,
+): Promise<number> {
+  const db = await getDb(cwd);
+  return highestGeneration(getHolderWaitRows(db, holder.goalSlug, holder.runId)) + 1;
+}
+
 /**
  * Persist a descriptor idempotently by `waitId`.
  *
- * @param wait - Versioned external-wait descriptor.
+ * @param input - Versioned external-wait descriptor; without a generation it takes the run's next.
  * @param cwd - Project root override.
  * @returns The stored descriptor, including one persisted by an earlier retry.
  */
 export async function recordGoalWait(
-  wait: GoalExternalWait,
+  input: GoalWaitDescriptor,
   cwd?: string,
 ): Promise<GoalExternalWait> {
-  assertSupportedWait(wait);
+  assertSupportedWait(input);
   const db = await getDb(cwd);
   return db.transaction(
     (tx) => {
-      const existing = getWaitRow(tx, wait.waitId);
+      const existing = getWaitRow(tx, input.waitId);
+      const holderRows = getHolderWaitRows(tx, input.holder.goalSlug, input.holder.runId);
+      const highest = highestGeneration(holderRows);
+      // A retry without a generation must match what the first call stored.
+      const wait: GoalExternalWait = {
+        ...input,
+        generation: input.generation ?? existing?.descriptor.generation ?? highest + 1,
+      };
       if (existing) {
         if (canonical(existing.descriptor) === canonical(wait)) return existing.descriptor;
         // @sync-invariant none:input-shape an idempotency key cannot be reused for a different descriptor
@@ -479,8 +523,6 @@ export async function recordGoalWait(
           );
         }
       }
-      const holderRows = getHolderWaitRows(tx, wait.holder.goalSlug, wait.holder.runId);
-      const highest = holderRows.reduce((value, row) => Math.max(value, row.generation), 0);
       const live = holderRows.filter((row) => row.status === 'waiting' || row.status === 'outcome');
       const current = live[0];
       if (current) {
@@ -493,10 +535,7 @@ export async function recordGoalWait(
         }
         if (wait.generation <= highest) {
           // @sync-invariant none:input-shape a successor must advance the holder's generation fence
-          throw new GoalWaitStoreError(
-            'E_WAIT_STALE_GENERATION',
-            `Goal run ${wait.holder.goalSlug}/${wait.holder.runId} is at generation ${highest}.`,
-          );
+          throw staleGeneration(wait.holder, highest);
         }
         const changedAt = Date.now();
         const superseded: GoalWaitOutcome | null = current.outcome
@@ -545,10 +584,7 @@ export async function recordGoalWait(
         }
       } else if (wait.generation <= highest) {
         // @sync-invariant none:input-shape a new wait cannot move the holder's generation fence backwards
-        throw new GoalWaitStoreError(
-          'E_WAIT_STALE_GENERATION',
-          `Goal run ${wait.holder.goalSlug}/${wait.holder.runId} is at generation ${highest}.`,
-        );
+        throw staleGeneration(wait.holder, highest);
       }
       const inserted = tx
         .insert(tasksGoalWait)

@@ -251,12 +251,41 @@ const subagentStartSubcommand = defineCommand({
   },
 });
 
+const sideFileSubcommand = defineCommand({
+  meta: {
+    name: 'side-file',
+    description:
+      'PreToolUse hook (T16578): store a state, handoff, plan or to-do file in CLEO before an agent writes it, and refuse the clear ones with the id of the record. Mode: sideFiles.mode or CLEO_SIDE_FILES, enforce|observe|off. Any failure lets the write through. Reads the hook JSON on stdin; prints the harness answer.',
+  },
+  args: {
+    provider: {
+      type: 'string',
+      description: 'Harness protocol to answer in: claude-code (default) | codex | kimi | opencode',
+    },
+    commit: {
+      type: 'boolean',
+      description:
+        'For the pre-commit hook: check the added files named on stdin. Exits 3 when an agent must not commit one',
+    },
+  },
+  async run({ args }) {
+    const { runHookCli } = await import('../hook-entry.js');
+    const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
+    process.exitCode = await runHookCli([
+      'side-file',
+      '--provider',
+      provider,
+      ...(args.commit === true ? ['--commit'] : []),
+    ]);
+  },
+});
+
 /** cleo hook — agent-harness hooks (stdout is the harness protocol). */
 export const hookCommand = defineCommand({
   meta: {
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start|side-file --provider <harness>',
   },
   subCommands: {
     'heavy-command': heavyCommandSubcommand,
@@ -264,6 +293,7 @@ export const hookCommand = defineCommand({
     stop: stopSubcommand,
     'session-end': sessionEndSubcommand,
     'subagent-start': subagentStartSubcommand,
+    'side-file': sideFileSubcommand,
     sync: syncSubcommand,
     run: runSubcommand,
     check: checkSubcommand,
