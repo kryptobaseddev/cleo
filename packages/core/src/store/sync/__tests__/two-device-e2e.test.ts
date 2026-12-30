@@ -1928,7 +1928,21 @@ describe('what agents save stays on its device (T16694)', () => {
     expect(b.db.prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get()).toEqual({
       title: 'renamed',
     });
-    expect(inboxCounts(b.db, STREAM)).not.toHaveProperty('refused-schema');
+    const inbox = () => JSON.stringify(b.db.prepare('SELECT txn_json FROM _sync_inbox').all());
+    expect(inbox()).not.toContain('private of');
+
+    // As v2026.12.30 staged it, before the upgrade.
+    const staged = b.db
+      .prepare(
+        `UPDATE _sync_inbox SET status = 'staged', txn_json = json_insert(txn_json, '$.ops[#]', json(?))
+          WHERE json_extract(txn_json, '$.txn') = ?`,
+      )
+      .run(JSON.stringify(saved(txns[0]?.hlc ?? '')), txns[0]?.txn ?? '');
+    expect(staged.changes).toBe(1);
+    expect(inbox()).toContain('private of');
+    await pull(b, stream);
+    expect(savedIn(b)).toEqual([]);
+    expect(Object.keys(inboxCounts(b.db, STREAM))).toEqual(['applied']);
     expect(listConflicts(b.db)).toEqual([]);
   });
 });

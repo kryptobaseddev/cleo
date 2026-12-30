@@ -1927,7 +1927,7 @@ async function pushJournalCheckpoint(
               pending: tallies.pending,
               voided: normalRefDeltas(tallies.voided),
               revived: [],
-              pruned: formatPruned.pruned,
+              pruned: { ...tallies.pruned, ...formatPruned.pruned },
               replayPin: pin,
               ...(authoritative.list !== null ? { snapshotAuthoritative: authoritative.list } : {}),
             },

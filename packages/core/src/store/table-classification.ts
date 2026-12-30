@@ -2509,6 +2509,19 @@ export const DEVICE_ONLY_TABLES: Readonly<Record<TableScope, readonly string[]>>
   global: [],
 };
 
+const DEVICE_ONLY = new Set(Object.values(DEVICE_ONLY_TABLES).flat());
+
+/**
+ * Whether a table is one of the {@link DEVICE_ONLY_TABLES}, of either store.
+ *
+ * @param name - The table's name, as an op or a snapshot gives it.
+ * @returns `true` when its rows never leave the device.
+ * @task T16694
+ */
+export function isDeviceOnlyTable(name: string): boolean {
+  return DEVICE_ONLY.has(name);
+}
+
 /**
  * Whether a class syncs across devices (tier 2; sealed for secrets).
  *

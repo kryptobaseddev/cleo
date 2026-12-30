@@ -60,6 +60,7 @@ import {
   type FileStateKeyRule,
   fileStateKeyRule,
   getTableRegistry,
+  isDeviceOnlyTable,
   isFileStateKey,
   isPortableTableClass,
   isSchemaStateTable,
@@ -659,7 +660,8 @@ export function isVaultForkManifest(manifest: Pick<VaultManifest, 'tables'>): bo
  * table one side does not list and the other lists with 0 rows is the same
  * (an emptied table stays listed on the cloud side); the annotations
  * ({@link isVaultAnnotationKey}: fork label, format record) are not tables
- * and are left out.
+ * and are left out. So is a table that never leaves its device (T16694): a
+ * snapshot of an older release still counts its rows.
  *
  * @param local - This side.
  * @param cloud - The other side.
@@ -670,7 +672,7 @@ export function compareVaultManifests(
   cloud: Pick<VaultManifest, 'tables'>,
 ): VaultTableComparison[] {
   const names = [...new Set([...Object.keys(local.tables), ...Object.keys(cloud.tables)])]
-    .filter((table) => !isVaultAnnotationKey(table))
+    .filter((table) => !isVaultAnnotationKey(table) && !isDeviceOnlyTable(table))
     .sort();
   return names.map((table) => {
     const l = local.tables[table];

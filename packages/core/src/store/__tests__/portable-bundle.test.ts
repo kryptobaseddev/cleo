@@ -402,7 +402,12 @@ describe('portable bundle v2 (T12318)', () => {
         CREATE TABLE tasks_goal_file (id TEXT PRIMARY KEY, body BLOB);
         INSERT INTO tasks_goal_file VALUES ('g1/ledger#0', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
         CREATE TABLE _sync_op (tbl TEXT, body TEXT);
-        INSERT INTO _sync_op VALUES ('tasks_saved_records', 'PRIVATE-SAVED-TEXT'), ('tasks_tasks', 'kept');`);
+        INSERT INTO _sync_op VALUES ('tasks_saved_records', 'PRIVATE-SAVED-TEXT'), ('tasks_tasks', 'kept');
+        CREATE TABLE _sync_row_undo (tbl TEXT, kept_json TEXT);
+        INSERT INTO _sync_row_undo VALUES ('tasks_saved_records', 'PRIVATE-SAVED-TEXT');
+        CREATE TABLE _sync_inbox (txn_json TEXT);
+        INSERT INTO _sync_inbox VALUES ('{"txn":"r:1","ops":[{"t":"tasks_saved_records","a":{"text":"PRIVATE-SAVED-TEXT"}},{"t":"tasks_tasks","a":{"n":1.50}}]}'),
+          ('not json');`);
       db.close();
     }
     for (const folder of ['goals', 'goals-archive']) {
@@ -434,6 +439,10 @@ describe('portable bundle v2 (T12318)', () => {
       const db = new DatabaseSync(file, { readOnly: true });
       expect(db.prepare('SELECT * FROM _sync_op').all()).toEqual([
         { tbl: 'tasks_tasks', body: 'kept' },
+      ]);
+      expect(db.prepare('SELECT txn_json AS t FROM _sync_inbox').all()).toEqual([
+        { t: '{"txn":"r:1","ops":[{"t":"tasks_tasks","a":{"n":1.50}}]}' },
+        { t: 'not json' },
       ]);
       db.close();
     }

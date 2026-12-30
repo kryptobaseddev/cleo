@@ -7722,7 +7722,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
 
     it('T13808: a parent of an older vault format counted local rows; the next checkpoint names them pruned and the row rule holds', () => {
-      const tallies = { rows: { t: 5, u: 3 }, pending: [], voided: [], applied: [] };
+      const tallies = { rows: { t: 5, u: 3 }, pending: [], voided: [], applied: [], pruned: {} };
       // The store holds 3 synced rows of t and 2 local ones the old format counted; u has none.
       const moved = formatTransitionPruned(2, tallies, { t: 3, u: 3 }, { t: 2 });
       expect(moved.pruned).toEqual({ t: 2 });
@@ -7735,7 +7735,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       // parent counted are pruned, leaving 3 rows short for the settle to refuse.
       const probe = formatTransitionPruned(
         2,
-        { rows: { t: 100 }, pending: [], voided: [], applied: [] },
+        { rows: { t: 100 }, pending: [], voided: [], applied: [], pruned: {} },
         { t: 95 },
         { t: 2 },
       );

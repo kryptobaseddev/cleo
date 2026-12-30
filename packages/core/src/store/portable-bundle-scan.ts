@@ -951,10 +951,11 @@ export function clearSnapshotTables(
   return out;
 }
 
-/** Journal tables that name in `tbl` the table a kept value belongs to. */
+/** Journal tables whose rows name in `tbl` the table a kept value belongs to. */
 const JOURNAL_VALUE_TABLES = [
   '_sync_capture',
   '_sync_undo',
+  '_sync_row_undo',
   '_sync_quarantine',
   '_sync_op',
   '_sync_conflict',
@@ -967,7 +968,7 @@ const JOURNAL_VALUE_TABLES = [
  * the same rows as the live one.
  *
  * @param snapshotPath - A VACUUM snapshot owned by the export staging area.
- * @returns The tables that lost rows, with the count deleted.
+ * @returns The tables that lost something, with the count of their rows changed.
  * @throws {Error} When rows cannot be removed; the caller must not ship the snapshot.
  * @task T16694
  */
@@ -983,23 +984,40 @@ export function clearDeviceOnlyTables(snapshotPath: string): ClearedSnapshotTabl
         .all()
         .map((r) => String(r.name)),
     );
-    const held = [
-      ...deviceOnly.map((table) => ({ table, where: '', args: [] as string[] })),
+    const steps = [
+      ...deviceOnly.map((table) => ({ table, where: '1', args: [] as string[], drop: true })),
       ...JOURNAL_VALUE_TABLES.map((table) => ({
         table,
-        where: ` WHERE tbl IN (${marks})`,
+        where: `tbl IN (${marks})`,
         args: deviceOnly,
+        drop: true,
       })),
+      // A received transaction stays, without these ops.
+      {
+        table: '_sync_inbox',
+        where: `CASE WHEN json_valid(txn_json) THEN EXISTS (
+          SELECT 1 FROM json_each(txn_json, '$.ops') e WHERE e.value ->> '$.t' IN (${marks})) END`,
+        args: deviceOnly,
+        drop: false,
+      },
     ].filter(
       ({ table, where, args }) =>
         present.has(table) &&
-        db.prepare(`SELECT 1 FROM "${table}"${where} LIMIT 1`).get(...args) !== undefined,
+        db.prepare(`SELECT 1 FROM "${table}" WHERE ${where} LIMIT 1`).get(...args) !== undefined,
     );
-    if (held.length === 0) return out;
+    if (steps.length === 0) return out;
     db.exec('PRAGMA secure_delete = ON');
     inSnapshotWriteBracket(db, () => {
-      for (const { table, where, args } of held) {
-        const r = db.prepare(`DELETE FROM "${table}"${where}`).run(...args);
+      for (const { table, where, args, drop } of steps) {
+        const r = drop
+          ? db.prepare(`DELETE FROM "${table}" WHERE ${where}`).run(...args)
+          : db
+              .prepare(
+                `UPDATE "${table}" SET txn_json = json_set(txn_json, '$.ops', json((
+                   SELECT json_group_array(json(e.value)) FROM json_each(txn_json, '$.ops') e
+                    WHERE e.value ->> '$.t' NOT IN (${marks})))) WHERE ${where}`,
+              )
+              .run(...args, ...args);
         out.push({ table, rows: Number(r.changes) });
       }
     });

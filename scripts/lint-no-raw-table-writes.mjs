@@ -533,12 +533,19 @@ export const EXEMPT = {
     _sync_ledger: { count: 1, reason: SEALER },
     _sync_meta: { count: 1, reason: SEALER },
     _sync_op: {
-      count: 3,
+      count: 5,
       reason: `${SEALER}; plus the one-time T13233 completion of pre-T13222 partial-group ops not yet sent; plus the T16694 drop of what an older release recorded of a table that stays here`,
     },
     _sync_quarantine: { count: 1, reason: SEALER },
     _sync_row_meta: { count: 4, reason: SEALER },
-    _sync_txn: { count: 1, reason: SEALER },
+    _sync_row_undo: {
+      count: 3,
+      reason: `${SEALER}; the T16694 drop of what an older release recorded of a table that stays here`,
+    },
+    _sync_txn: {
+      count: 3,
+      reason: `${SEALER}; plus the T16694 drop of what an older release recorded of a table that stays here`,
+    },
   },
   'packages/core/src/store/sync/genesis.ts': {
     _sync_meta: {
