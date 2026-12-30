@@ -605,6 +605,18 @@ describe('syncOpencodeHeavyCommandPlugin', () => {
     expect(heard).toContain('"prompt":"write c.md"');
     expect(heard).not.toContain('b.md');
 
+    // A page is written, and the agent hears of the copy after the call.
+    fakeCleo(`cat > /dev/null\necho '{"context":"stored as sr-2"}'`);
+    const page = { filePath: 'plan.html', content: '<p>a</p>' };
+    await first('write', page);
+    const output = { output: 'written' };
+    await v1['tool.execute.after']?.({ tool: 'write', callID: 'c' }, output);
+    expect(output.output).toBe('written\n\nstored as sr-2');
+    await second('write', page);
+    const event = { tool: 'write', id: 'c', status: 'completed', result: { content: 'written' } };
+    await v2.get('execute.after')?.(event);
+    expect(event.result.content).toBe('written\n\nstored as sr-2');
+
     fakeCleo('cat > /dev/null\nexit 3');
     for (const run of [first, second]) await run('write', args);
   });

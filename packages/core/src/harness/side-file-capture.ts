@@ -60,6 +60,8 @@ export interface SideFileCall extends SideFileSession {
   readonly input: HookJsonValue | undefined;
   /** Directory the tool runs in. */
   readonly cwd: string;
+  /** Hears of a page that is stored and written all the same, so that the agent can be told. */
+  readonly kept?: (file: RefusedSideFile) => void;
   /** Root of the CLEO project, or `null` outside any. */
   readonly project: string | null;
   /** Whether the person named this file in a message of their own. Asked only before a refusal. */
@@ -167,7 +169,8 @@ export function judge(
   };
   const first = classifySideFile(facts, env);
   if (first.reason === 'personal') return first;
-  const ours = first.action === 'refuse' || first.reason === 'agent-notes';
+  const ours =
+    first.action === 'refuse' || first.reason === 'agent-notes' || first.reason === 'agent-page';
   if (!ours && first.action !== 'count') return first;
   return classifySideFile(
     {
@@ -389,7 +392,8 @@ export async function captureSideFiles(
           else if (set.mode === 'enforce' && verdict.action === 'refuse') {
             why = 'refused';
             refused.push({ path, kind: verdict.kind, id: saved.id, read: saved.read });
-          }
+          } else if (verdict.reason === 'agent-page')
+            call.kept?.({ path, kind: verdict.kind, id: saved.id, read: saved.read });
         }
       }
     } catch {
@@ -408,6 +412,17 @@ export async function captureSideFiles(
   return refused;
 }
 
+/** One line per file: its name, the record and how to read it. */
+export function storedLine({ path, kind, id, read }: RefusedSideFile): string {
+  const name = basename(path).replace(/[^\w.-]+/g, ' ');
+  return `${name} (${kind ?? 'tracking'}): stored whole as ${id}. Read it with: ${read}`;
+}
+
+/** What the agent is told beside a page that was written and stored. */
+export function keptText(kept: readonly RefusedSideFile[]): string {
+  return ['[cleo] Written. CLEO also keeps a copy.', ...kept.map(storedLine)].join('\n');
+}
+
 /**
  * What the agent is told instead of its write.
  *
@@ -415,13 +430,9 @@ export async function captureSideFiles(
  * @returns the text for the harness's refusal.
  */
 export function refusalText(refused: readonly RefusedSideFile[]): string {
-  const files = refused.map(({ path, kind, id, read }) => {
-    const name = basename(path).replace(/[^\w.-]+/g, ' ');
-    return `${name} (${kind ?? 'tracking'}): stored whole as ${id}. Read it with: ${read}`;
-  });
   return [
     '[cleo] Not written, and nothing is lost. CLEO keeps the state of your work, so that cleo resume and every other agent can see it.',
-    ...files,
+    ...refused.map(storedLine),
     'Another name or another folder is no way out, /tmp included. To change it, give the whole text to cleo save, or send this file again: that becomes the next version. A shell command did not run at all; repeat the rest of it without this file. If the person asked for this file by name, tell them it was held back.',
   ].join('\n');
 }

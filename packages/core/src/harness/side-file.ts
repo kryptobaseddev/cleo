@@ -28,6 +28,7 @@ export type SideFileKind =
   | 'handoff'
   | 'resume'
   | 'receipt'
+  | 'report'
   | 'plan'
   | 'state'
   | 'status';
@@ -37,8 +38,8 @@ export type SideFileKind =
  *
  * - `pass`: not ours, keep nothing.
  * - `count`: let it through and count it; nobody can tell from outside.
- * - `mirror`: let it through and store its text: the harness itself demands the file, or only
- *   its place speaks against it.
+ * - `mirror`: let it through and store its text: the harness itself demands the file, only
+ *   its place speaks against it, or it is a page, which may be a product all the same.
  * - `refuse`: store its text, then refuse the write and name the record.
  */
 export type SideFileAction = 'pass' | 'count' | 'mirror' | 'refuse';
@@ -56,6 +57,7 @@ export type SideFileReason =
   | 'data'
   | 'tracking-name'
   | 'agent-notes'
+  | 'agent-page'
   | 'unclear';
 
 /** The answer of {@link classifySideFile}. */
@@ -104,6 +106,12 @@ const QUALIFIER =
 
 const ANY_KIND = KINDS.map(([, words]) => words).join('|');
 const TRACKING_NAME = new RegExp(`^(?:(?:${QUALIFIER}|${ANY_KIND})(?:-|$))+$`);
+
+/** What a page of an agent is about. HTML is also product code, so it is stored and never refused. */
+const PAGE_KINDS: readonly SideFileKind[] = ['state', 'handoff', 'plan', 'receipt'];
+const REPORT_NAME = new RegExp(
+  `^(?:(?:${QUALIFIER}|${ANY_KIND})-)*reports?(?:-(?:${QUALIFIER}))*$`,
+);
 
 /** A date, a number, a version or a task id: `2026`, `05`, `v3`, `t1566`. */
 const STAMP = /^[tv]?\d+$/;
@@ -182,6 +190,23 @@ function placeOf(path: string, root: string | null): string {
   return (inside.startsWith('..') || isAbsolute(inside) ? path : inside).split(sep).join('/');
 }
 
+/** The words of a name, all of them and joined without dates, numbers and task ids. */
+function wordsOf(name: string): { readonly parts: readonly string[]; readonly words: string } {
+  const parts = name
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word !== '');
+  return { parts, words: parts.filter((word) => !STAMP.test(word)).join('-') };
+}
+
+/** What an HTML page of an agent is about, or `null` for every other file. */
+function pageKind(file: string, kind: SideFileKind | null): SideFileKind | null {
+  const name = /^(.+)\.html?$/i.exec(file)?.[1];
+  if (name === undefined) return null;
+  if (kind !== null) return PAGE_KINDS.includes(kind) ? kind : null;
+  return REPORT_NAME.test(wordsOf(name).words) ? 'report' : null;
+}
+
 /**
  * What a file tracks, judged by its name and folder.
  *
@@ -206,11 +231,7 @@ export function sideFileKind(path: string, root: string | null): SideFileKind | 
     /^(.+)\.(?:md|markdown|txt|html?|ya?ml|json)$/i.exec(file)?.[1] ??
     /^[A-Z0-9_-]+$/.exec(file)?.[0];
   if (name === undefined) return null;
-  const parts = name
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((word) => word !== '');
-  const words = parts.filter((word) => !STAMP.test(word)).join('-');
+  const { parts, words } = wordsOf(name);
   if (!TRACKING_NAME.test(words)) return null;
   const kind = KINDS.find(([, kindWords]) =>
     new RegExp(`(?:^|-)(?:${kindWords})(?:-|$)`).test(words),
@@ -339,8 +360,11 @@ export function classifySideFile(
   if (write.named) return pass('named-by-person');
   if (PRODUCT_NAME.test(file)) return pass('product');
 
-  const product =
-    repo !== null && (DEFINITIONS.test(place) || DOCS.test(place) || PRODUCT.test(place));
+  const productPlace = DEFINITIONS.test(place) || DOCS.test(place) || PRODUCT.test(place);
+  const product = repo !== null && productPlace;
+  const page = pageKind(file, kind);
+  if (page !== null && !productPlace && !write.tracked && !write.generated)
+    return { action: 'mirror', reason: 'agent-page', kind: page };
   if (kind !== null) {
     // A page is mostly a product, and `status.json` the output of a program.
     const clear =

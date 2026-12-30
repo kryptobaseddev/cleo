@@ -24,6 +24,8 @@ import {
   isVault,
   isWorkspace,
   judge,
+  keptText,
+  type RefusedSideFile,
   readText,
   recordKind,
   refusalText,
@@ -69,6 +71,7 @@ const capture = (
     save?: typeof save;
     project?: string | null;
     named?: (file: string) => boolean;
+    kept?: (file: RefusedSideFile) => void;
   } = {},
 ) =>
   captureSideFiles(
@@ -79,6 +82,7 @@ const capture = (
       cwd: repo,
       project: more.project === undefined ? repo : more.project,
       named: more.named ?? (() => false),
+      kept: more.kept,
     },
     { HOME: home, ...(more.mode !== undefined && { CLEO_SIDE_FILES: more.mode }) },
     more.save ?? save,
@@ -262,6 +266,16 @@ describe('captureSideFiles', () => {
     expect(judged(false)).toMatchObject({ action: 'mirror', reason: 'agent-notes' });
     expect(recordKind(judged(false))).toBe('notes');
     expect(judged(true).reason).toBe('named-by-person');
+  });
+
+  it('stores a page of an agent, lets it through and says so', async () => {
+    const kept: RefusedSideFile[] = [];
+    const page = { file_path: join(repo, 'project-plan.html'), content: '<p>step one</p>' };
+    expect(await capture(page, { kept: (file) => kept.push(file) })).toEqual([]);
+    expect(saved).toMatchObject([{ text: '<p>step one</p>', kind: 'plan' }]);
+    expect(keptText(kept)).toContain('project-plan.html (plan): stored whole as id1');
+    await capture({ ...page, file_path: join(repo, 'src', 'plan.html') });
+    expect(saved).toHaveLength(1);
   });
 
   it('mirrors a plan the harness demands', async () => {

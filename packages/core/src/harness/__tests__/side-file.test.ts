@@ -64,8 +64,10 @@ describe('classifySideFile', () => {
     ['my-resume.md', 'tracking-name'],
     ['resume-2026.md', 'tracking-name'],
     ['todo-list.html', 'tracking-name'],
-    ['project-plan.html', 'tracking-name'],
-    ['project-state.html', 'tracking-name'],
+    ['resume.html', 'tracking-name'],
+    ['site/plan.html', 'tracking-name'],
+    ['/tmp/x/site/receipt.html', 'tracking-name'],
+    ['audit.html', 'unclear'],
     ['website/pages/status.md', 'tracking-name'],
     ['pages/plans.md', 'tracking-name'],
     ['testdata/plan.txt', 'tracking-name'],
@@ -116,7 +118,22 @@ describe('classifySideFile', () => {
   });
 
   it.each([
+    ['project-state.html', 'state'],
+    ['T1566-plan.html', 'plan'],
+    ['/tmp/scratch/session-report-2026-12-29.html', 'report'],
+    ['/home/a/keep/lead-handoff.htm', 'handoff'],
+    ['receipts.html', 'receipt'],
+  ])('stores the page %s and never refuses it', (file, kind) => {
+    const page = { action: 'mirror', reason: 'agent-page', kind };
+    expect(verdict(file)).toEqual(page);
+    expect(verdict(file, { tracked: true }).action).not.toBe('mirror');
+    expect(verdict(file, { named: true }).action).toBe('pass');
+    expect(verdict(file, { vault: true }).reason).toBe('personal');
+  });
+
+  it.each([
     '/home/a/Documents/RESUME.md',
+    '/home/a/Documents/project-plan.html',
     '/home/a/Desktop/todo-list.txt',
     '/home/a/Library/Mobile Documents/notes/open-items.md',
     '/home/a/private/lead-handover.md',
