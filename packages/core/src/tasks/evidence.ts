@@ -2316,6 +2316,14 @@ async function validateTestRun(
     typecheckDirs = binding.typecheckDirs ?? [];
     untrackedSetAside = binding.untrackedSetAside ?? [];
   }
+  if (testFiles.length > TEST_RUN_MAX_RECORDED_FILES)
+    pushWarning({
+      // @sync-invariant none:input-shape a warning only; nothing is refused or written
+      code: 'W_TEST_RUN_LIST_CUT',
+      severity: 'warn',
+      message: `test-run:${path} passed ${testFiles.length} test files; only the first ${TEST_RUN_MAX_RECORDED_FILES} names are recorded. cleo complete reads the full list from the report, so keep it unchanged on this device until the task is done.`,
+      context: { path: abs },
+    });
   return {
     ok: true,
     atom: {
