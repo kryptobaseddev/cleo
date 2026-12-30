@@ -10,10 +10,17 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { MAX_REPEAT_RUNS, runCounts, validateRepeatInputs } from '../ci-repeat-run.mjs';
+import {
+  failureLines,
+  MAX_REPEAT_RUNS,
+  runCounts,
+  validateRepeatInputs,
+} from '../ci-repeat-run.mjs';
 
 const WORKFLOW = '.github/workflows/repeat-run.yml';
 const doc = () => parseYaml(readFileSync(WORKFLOW, 'utf8'));
@@ -172,5 +179,170 @@ describe('runCounts (T14149)', () => {
       numFailedTests: 0,
       files: [],
     });
+  });
+});
+
+describe('failed tests by name (T16753)', () => {
+  const failed = (fullName, message) => ({
+    status: 'failed',
+    fullName,
+    failureMessages: [message],
+  });
+  const suite = (assertionResults, message = '') => ({
+    name: '/w/scripts/a.test.ts',
+    status: 'failed',
+    message,
+    assertionResults,
+  });
+  const lines = (...testResults) => failureLines({ testResults }, '/w');
+
+  const MIXED = {
+    numTotalTests: 2,
+    numPassedTests: 1,
+    numFailedTests: 1,
+    testResults: [
+      {
+        name: join(process.cwd(), 'scripts/a.test.ts'),
+        status: 'failed',
+        message: '',
+        assertionResults: [
+          { status: 'passed', fullName: 'adds', failureMessages: [] },
+          failed('subtracts', 'AssertionError: expected 1 to be 2\n    at a.test.ts:3:1'),
+        ],
+      },
+    ],
+  };
+  const LINE = '- `subtracts` in `scripts/a.test.ts`: `AssertionError: expected 1 to be 2`';
+
+  it('names only the failed test, with its file and the first line of its message', () => {
+    expect(failureLines(MIXED)).toEqual([LINE]);
+    expect(lines({ ...suite([{ status: 'passed', fullName: 'adds' }]), status: 'passed' })).toEqual(
+      [],
+    );
+    expect(failureLines(null)).toEqual([]);
+  });
+
+  it('names a file that failed before any test ran, with its message', () => {
+    expect(lines(suite([], "Cannot find module './gone.js'\nmore"))).toEqual([
+      "- `scripts/a.test.ts` failed as a file: `Cannot find module './gone.js'`",
+    ]);
+    expect(lines(suite([]))).toEqual([
+      '- `scripts/a.test.ts` failed as a file: `no message in the report`',
+    ]);
+  });
+
+  it('masks secret values in names and messages before it shortens them', () => {
+    const token = `ghp_${'a1B2'.repeat(9)}`;
+    const [line] = lines(
+      suite([failed(`reads ${token}`, `Error: ${'x '.repeat(140)}${token} password: hunter2`)]),
+    );
+    expect(line).toContain('reads [REDACTED]');
+    expect(line).not.toContain('ghp_');
+    expect(lines(suite([failed('b', 'Error: password: hunter2')]))[0]).not.toContain('hunter2');
+  });
+
+  it('shortens a long message', () => {
+    const [line] = lines(suite([failed('b', `Error: ${'x '.repeat(5000)}`)]));
+    expect(line).toMatch(/…`$/);
+    expect(line.length).toBeLessThan(400);
+  });
+
+  it('gives GitHub no workflow command and keeps the Markdown whole', () => {
+    const out = lines(
+      suite([
+        failed('::error::a\n::add-mask::b', '::stop-commands::x'),
+        failed('##[error]c', 'Error: `</code>\r::d'),
+      ]),
+    );
+    expect(out).toHaveLength(2);
+    for (const line of out) {
+      expect(line).toMatch(/^- `[^`]+` in `[^`]+`: `[^`]+`$/);
+      expect(line).not.toMatch(/[\r\n]|##\[/);
+    }
+  });
+
+  describe('as a command', () => {
+    let dir;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'repeat-run-'));
+    });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+    /** Run the script with a `pnpm` that writes `report` and exits with `exit`. */
+    const run = (args, report, exit = 0) => {
+      const bin = join(dir, 'bin');
+      mkdirSync(bin);
+      writeFileSync(join(dir, 'in.json'), JSON.stringify(report));
+      writeFileSync(
+        join(bin, 'pnpm'),
+        `#!/bin/sh\nfor a in "$@"; do case "$a" in --outputFile=*) cp "$FAKE_REPORT" "\${a#--outputFile=}";; esac; done\nexit ${exit}\n`,
+        { mode: 0o755 },
+      );
+      const child = spawnSync(process.execPath, ['scripts/ci-repeat-run.mjs', ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${bin}${delimiter}${process.env.PATH}`,
+          FAKE_REPORT: join(dir, 'in.json'),
+          GITHUB_REF: 'refs/heads/main',
+          GITHUB_STEP_SUMMARY: join(dir, 'summary.md'),
+          REPEAT_OUT: join(dir, 'out'),
+          REPEAT_TEST: 'scripts/__tests__/ci-repeat-run.test.mjs',
+          REPEAT_RUNS: '2',
+          REPEAT_TEST_NAME: '',
+        },
+      });
+      const summary = join(dir, 'summary.md');
+      return { ...child, summary: existsSync(summary) ? readFileSync(summary, 'utf8') : '' };
+    };
+
+    it('a failed repeat names the test in the log and the summary, and still exits 1', () => {
+      const r = run(['run'], MIXED, 1);
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.stdout).toContain(LINE);
+      expect(r.summary).toBe(`### Failed tests\n\n${LINE}\n`);
+      expect(r.stderr).toContain('run 1 of 2 failed (exit 1, 1 failed, 1 passed)');
+      const saved = JSON.parse(readFileSync(join(dir, 'out/repeat-report.json'), 'utf8'));
+      expect(saved.iterations).toEqual([
+        {
+          run: 1,
+          exitCode: 1,
+          numTotalTests: 2,
+          numPassedTests: 1,
+          numFailedTests: 1,
+          files: [MIXED.testResults[0].name],
+        },
+      ]);
+    });
+
+    it('a passing repeat prints only its counts', () => {
+      const r = run(['run'], { numTotalTests: 1, numPassedTests: 1, numFailedTests: 0 });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toBe(
+        'repeat-run: run 1/2 passed (1 tests)\nrepeat-run: run 2/2 passed (1 tests)\n' +
+          'repeat-run: all 2 runs of scripts/__tests__/ci-repeat-run.test.mjs passed\n',
+      );
+      expect(r.summary).toBe('');
+    });
+
+    it('names the failures of the report it is given, as the changed-tests mode does', () => {
+      const r = run(['failures', join(dir, 'in.json')], MIXED);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toContain(LINE);
+      expect(r.summary).toContain(LINE);
+    });
+  });
+
+  it('the changed-tests mode writes the report that its next step reads', () => {
+    const { steps } = doc().jobs['changed-tests'];
+    const at = steps.findIndex((s) => s.id === 'tests');
+    expect(steps[at].run).toContain('--outputFile.json="$RUNNER_TEMP/changed-tests.json"');
+    expect(steps[at + 1].if).toContain("steps.tests.outcome == 'failure'");
+    expect(steps[at + 1].run).toBe(
+      'node "$RUNNER_TEMP/selection/scripts/ci-repeat-run.mjs" failures "$RUNNER_TEMP/changed-tests.json"',
+    );
+    // The script runs from the partial checkout, so what it imports must be in there.
+    const selection = steps.find((s) => s.with?.path === '.selection');
+    expect(selection.with['sparse-checkout'].split('\n')).toContain('packages/utils/src');
   });
 });
