@@ -1068,7 +1068,9 @@ function unreadKeys(value: unknown, kept: unknown, path = ''): string[] {
   const held = new Map<string, unknown>(Object.entries(kept));
   return Object.entries(value).flatMap(([key, item]) => {
     const at = Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key;
-    const [name] = Array.isArray(kept) && isRecord(item) ? Object.keys(item) : [];
+    const pairs = Array.isArray(kept) && isRecord(item) ? Object.entries(item) : [];
+    // The same condition as in asSentence: any other mapping was not read back.
+    const name = pairs.length === 1 && !isNested(pairs[0]?.[1]) ? pairs[0]?.[0] : undefined;
     if (name && [...held.values()].some((v) => typeof v === 'string' && v.startsWith(`${name}:`)))
       return [];
     return unreadKeys(item, held.get(key), at);

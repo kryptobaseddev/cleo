@@ -555,6 +555,10 @@ describe('open-goal test/unit/autonomy-level.test.ts', () => {
       const two = parse(rule, `  - Never: this\n    nor: that\n  - ${colon}`);
       expect(two.contract?.constraints).toEqual([colon]);
       expect(two.unread).toEqual(['constraints[0]']);
+      // Also beside an entry that starts with the same word.
+      const alike = parse(rule, '  - Never: this\n    nor: that\n  - Never: change the API');
+      expect(alike.contract?.constraints).toEqual(['Never: change the API']);
+      expect(alike.unread).toEqual(['constraints[0]']);
     });
 
     test('names a block written as plain text, and nothing that may be one', () => {
