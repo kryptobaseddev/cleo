@@ -58,6 +58,7 @@ import { runMergeTrain } from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { resolveReviewer } from '../../tasks/review-verdict.js';
 import {
+  hostBackgroundJobProbe,
   isNonDurableJob,
   listGoneBackgroundJobs,
   registerBackgroundJob,
@@ -661,6 +662,110 @@ describe('crash-safe sessions (T14996)', () => {
       .all();
     expect(adoptedRow?.sessionId).toBe(explicitId);
     expect(adoptedRow?.details).toContain(implicitId);
+  });
+
+  describe('a start after the computer restarted (T16742)', () => {
+    const AGENT = 'shop-lead';
+    const HOUR = 60 * MINUTE;
+    const agentKey = (id: string): TerminalKey => ({
+      key: `env:CLAUDE_CODE_SESSION_ID=${id}|agent:${AGENT}`,
+      source: 'CLAUDE_CODE_SESSION_ID',
+      kind: 'agent',
+    });
+    const seed = async (id: string, seen: number, keys: TerminalKey[], boundAt = seen) => {
+      await env.accessor.upsertSingleSession({
+        ...session(id, seen),
+        agentHandle: AGENT,
+        agentIdentifier: AGENT,
+      });
+      if (keys.length === 0) return;
+      await bindTerminalToSession(id, env.tempDir, keys);
+      (await getDb(env.tempDir))
+        .update(sessionTerminalBindings)
+        .set({ boundAt: new Date(boundAt).toISOString() })
+        .where(eq(sessionTerminalBindings.sessionId, id))
+        .run();
+    };
+    const start = () =>
+      sessionStart(env.tempDir, { scope: 'global', name: AGENT, agentHandle: AGENT });
+    const status = async (id: string) => (await getSession(id, env.tempDir))?.status;
+
+    beforeEach(() => {
+      vi.stubEnv('TERM_SESSION_ID', 'w0t0p0:t16742');
+      vi.spyOn(hostBackgroundJobProbe, 'bootAtMs').mockReturnValue(now - MINUTE);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('frees the name of three old sessions, keeps their records and claims, and leaves a live one', async () => {
+      const [process1, noProcess, unbound, live] = ['aaa1', 'aaa2', 'aaa3', 'live'].map(
+        (end) => `ses_20261216100000_${end}`,
+      ) as [string, string, string, string];
+      const claude = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'one', 900001, '/w/T1');
+      await seed(process1, now - 3 * MINUTE, claude);
+      await seed(noProcess, now - 2 * HOUR, [agentKey('two')]);
+      await seed(unbound, now - 40 * HOUR, []);
+      await env.accessor.claimTask('T001', {
+        sessionId: noProcess,
+        agentId: AGENT,
+        mode: 'acquire',
+      });
+      const own = readProcessEntry(process.pid);
+      assert(own);
+      await env.accessor.upsertSingleSession({
+        ...session(live, now - 2 * HOUR),
+        agentHandle: 'shop-helper',
+      });
+      await bindTerminalToSession(live, env.tempDir, [
+        { key: `harness:claude:${own.pid}@${own.startedAt}`, source: 'process', kind: 'harness' },
+      ]);
+
+      const started = await start();
+      expect(started.error?.message).toBeUndefined();
+      expect(started.data?.agentHandle).toBe(AGENT);
+      expect(await Promise.all([process1, noProcess, unbound, live].map(status))).toEqual([
+        'ended',
+        'ended',
+        'active',
+        'active',
+      ]);
+      expect(await listOrphanSessions(env.tempDir)).toMatchObject([
+        { sessionId: noProcess, reason: 'host-restart', claims: ['T001'] },
+      ]);
+      const adopted = await adoptOrphanClaims(env.tempDir, noProcess, {
+        sessionId: started.data?.id ?? '',
+        agentId: AGENT,
+      });
+      expect(adopted.adopted).toEqual(['T001']);
+    });
+
+    it('touches no session that may still run: another computer, a binding since the start, an unknown start', async () => {
+      const id = 'ses_20261216100000_keep';
+      const refused = async () => {
+        expect((await start()).error).toMatchObject({ code: 'E_SESSION_CONFLICT' });
+        expect(await status(id)).toBe('active');
+      };
+      // No terminal of this computer was ever bound to it, and it worked today.
+      await seed(id, now - 2 * HOUR, []);
+      await refused();
+      await seed(id, now - 2 * HOUR, [agentKey('keep')], now);
+      await refused();
+      await seed(id, now - 2 * HOUR, [agentKey('keep')]);
+      vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(null);
+      await refused();
+      // Everything of it is older than the last start of this computer.
+      vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(now - MINUTE);
+      expect((await start()).success).toBe(true);
+      expect(await status(id)).toBe('ended');
+    });
+
+    it('a general sweep leaves a session without a process record to its conversation', async () => {
+      const id = 'ses_20261216100000_back';
+      await seed(id, now - 2 * HOUR, [agentKey('back')]);
+      await closeOrphanedSessions(env.tempDir);
+      expect(await status(id)).toBe('active');
+    });
   });
 
   it('AC4: an explicit session is never replaced by a second explicit start', async () => {

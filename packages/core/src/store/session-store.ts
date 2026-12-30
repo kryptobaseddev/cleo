@@ -4544,6 +4544,29 @@ export async function isSessionProvenGone(
   return keys.some((k) => bindingProcess(k.key) !== null);
 }
 
+/**
+ * When a terminal on this computer was last bound to a session (T16742). The
+ * binding table never leaves the device, so a session with a row was used here.
+ *
+ * @param sessionId - Session to read.
+ * @param cwd - Working directory for DB resolution.
+ * @returns Epoch ms, or `null` without a binding or with an unreadable time.
+ * @task T16742
+ */
+export async function lastBoundMs(sessionId: string, cwd?: string): Promise<number | null> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const t = sessionTerminalBindings;
+    const db = await getDb(scope.worktreeRoot);
+    const rows = await db.select({ at: t.boundAt }).from(t).where(eq(t.sessionId, sessionId)).all();
+    // The column's own default writes UTC without a zone.
+    const last = Math.max(
+      ...rows.map(({ at }) => Date.parse(at.includes('T') ? at : `${at.replace(' ', 'T')}Z`)),
+    );
+    return Number.isFinite(last) ? last : null;
+  });
+}
+
 /** Every terminal key kind a binding row may record. */
 const BINDING_KEY_KINDS: readonly TerminalKey['kind'][] = [
   'agent',

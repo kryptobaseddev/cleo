@@ -644,6 +644,38 @@ async function sessionStartConflictError(
 }
 
 /**
+ * Free an agent's name from its earlier sessions, and say how to take their tasks. A failure frees
+ * nothing more: the start then meets the session that is left and names it.
+ *
+ * @returns Ids of sessions that stay as they are and yet hold the name no more.
+ */
+async function freeEarlierName(projectRoot: string, agent: string): Promise<ReadonlySet<string>> {
+  try {
+    const { freeAgentName } = await import('../sessions/orphan-recovery.js');
+    const { closed, silent } = await freeAgentName(projectRoot, agent);
+    if (closed.length === 0) return new Set(silent);
+    const tasks = closed
+      .filter(({ claims }) => claims.length > 0)
+      .map(({ claims, adopt }) => `${claims.join(', ')}: ${adopt}`);
+    pushWarning({
+      // @sync-invariant none:local-only a process that ended on this machine; the record of each session stays
+      code: 'W_SESSION_CLOSED',
+      message:
+        `The program of ${closed.map(({ sessionId }) => sessionId).join(', ')} is gone, so CLEO closed ${closed.length === 1 ? 'that session' : 'those sessions'} of agent '${agent}'. ` +
+        (tasks.length > 0 ? `Take the tasks back with ${tasks.join('; ')}.` : 'No task was held.'),
+    });
+    return new Set(silent);
+  } catch (error) {
+    pushWarning({
+      // @sync-invariant none:local-only advisory; nothing was started or closed by this failure
+      code: 'W_SESSION_CLOSE_FAILED',
+      message: `Earlier sessions of agent '${agent}' could not be checked: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    return new Set();
+  }
+}
+
+/**
  * Start a new session.
  *
  * Validates scope, guards against active session conflicts, chains session
@@ -704,6 +736,11 @@ export async function sessionStart(
       }
     }
 
+    // T16742: an earlier session of this name whose program is gone holds it no longer.
+    const silent = params.agentHandle
+      ? await freeEarlierName(projectRoot, params.agentHandle)
+      : new Set<string>();
+
     // T15876: one immediate transaction from the conflict check to the binding, so of two
     // concurrent starts one wins, and a refused start leaves nothing behind.
     const opened = await accessor.transaction(async () => {
@@ -720,7 +757,12 @@ export async function sessionStart(
         (s: Session) => s.status === 'active',
       );
       let conflict = params.agentHandle
-        ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
+        ? {
+            held: null,
+            blocking: allActive.filter(
+              (s) => s.agentHandle === params.agentHandle && !silent.has(s.id),
+            ),
+          }
         : await findSessionStartConflicts(allActive, projectRoot);
       // T14996: a session CLEO started implicitly that this caller's terminal
       // owns, and that no other live process runs, is replaced by the explicit
