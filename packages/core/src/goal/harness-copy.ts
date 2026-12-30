@@ -5,9 +5,11 @@
  * @task T16589
  */
 
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import type { GoalKind, GoalRunCopy } from '@cleocode/contracts';
 import { sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
+import { claudeSessionFolder, sessionCheckouts } from '../paths.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
@@ -43,33 +45,50 @@ const ACTIVE_AT: Readonly<Record<string, (root: string, sessionId: string) => nu
  * Every goal set in a harness, with what its session recorded since the last copy.
  *
  * @param root - Real path of the project root.
- * @returns The goals, whether the store holds each, and when its session last wrote anything.
+ * @returns The goals, whether the store holds each, when its session last wrote anything, and
+ *   the checkout that session works in.
  */
 export async function harnessGoals(
   root: string,
-): Promise<(HarnessGoal & { readonly stored: boolean; readonly activeAt: number })[]> {
+): Promise<
+  (HarnessGoal & { readonly stored: boolean; readonly activeAt: number; readonly root: string })[]
+> {
   const stored = storedGoals((await getDb(root)) as NodeSQLiteDatabase);
   const now = new Map(stored.map((goal) => [goal.id, goal]));
-  for (const { sessionId, records } of unreadGoals(root, storeMark(root))) {
-    const before = stored.filter((goal) => goal.sessionId === sessionId);
-    for (const goal of goalsAfter(sessionId, records, before)) now.set(goal.id, goal);
+  // Claude Code keeps its sessions by the folder they work in.
+  const homes = new Map<string, string>();
+  for (const at of new Set([root, ...sessionCheckouts(root)])) {
+    const folder = claudeSessionFolder(at);
+    for (const name of existsSync(folder) ? readdirSync(folder) : [])
+      if (name.endsWith('.jsonl')) homes.set(name.slice(0, -'.jsonl'.length), at);
+    for (const { sessionId, records } of unreadGoals(at, storeMark(at))) {
+      const before = stored.filter((goal) => goal.sessionId === sessionId);
+      for (const goal of goalsAfter(sessionId, records, before)) now.set(goal.id, goal);
+    }
   }
   const inCodex = stored.filter(({ run }) => run.harness === 'codex');
   for (const goal of codexGoalsAfter(unreadCodexGoals(root, storeMark(root)), inCodex))
     now.set(goal.id, goal);
-  for (const { sessionId, records } of unreadKimiGoals(root, storeMark(root)).sessions) {
+  const files = new Map<string, string>();
+  for (const { sessionId, path, records } of unreadKimiGoals(root, storeMark(root)).sessions) {
+    files.set(sessionId, path);
     const before = stored.filter((goal) => goal.sessionId === sessionId);
     for (const goal of kimiGoalsAfter(sessionId, records, before)) now.set(goal.id, goal);
   }
   const held = new Set(stored.map(({ id }) => id));
-  return [...now.values()].map((goal) => ({
-    ...goal,
-    stored: held.has(goal.id),
-    activeAt: Math.max(
-      goal.run.updatedAt,
-      (ACTIVE_AT[goal.run.harness ?? ''] ?? sessionActiveAt)(root, goal.sessionId),
-    ),
-  }));
+  return [...now.values()].map((goal) => {
+    const at = homes.get(goal.sessionId) ?? root;
+    const activeAt = ACTIVE_AT[goal.run.harness ?? ''] ?? sessionActiveAt;
+    // The file of a session that is not stored yet is only known from this read.
+    const file = files.get(goal.sessionId);
+    const written = file ? (statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0) : 0;
+    return {
+      ...goal,
+      stored: held.has(goal.id),
+      root: at,
+      activeAt: Math.max(goal.run.updatedAt, written, activeAt(at, goal.sessionId)),
+    };
+  });
 }
 
 /** Write the goals that differ from what the store holds. */

@@ -11,7 +11,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { GoalDriver, GoalHookState } from '@cleocode/contracts';
+import type { GoalDriver, GoalHarnessHook, GoalHookState } from '@cleocode/contracts';
 import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
 import { safeParseJson } from '../store/parsers.js';
 
@@ -61,6 +61,16 @@ export function goalQuietSince(turns: GoalTurns): number | null {
   return lastTurnAt === null || boundAt === null
     ? (lastTurnAt ?? boundAt)
     : Math.max(lastTurnAt, boundAt);
+}
+
+/** Whether a Stop has come since the run was bound to its session. */
+function stopCame({ lastTurnAt, boundAt }: GoalTurns): boolean {
+  return lastTurnAt !== null && lastTurnAt >= (boundAt ?? 0);
+}
+
+/** Whether nobody can say if a turn ended: the turns were not read, or a Stop came at an unknown time. */
+function turnsUnknown({ lastTurnAt, boundAt }: GoalTurns): boolean {
+  return lastTurnAt === null && boundAt === null;
 }
 
 /** Whether a run in this state is meant to take turns now. */
@@ -116,6 +126,8 @@ export function inspectStopHook(
       : 'unknown';
   }
   if (!text.includes(STOP_COMMAND)) return 'not-configured';
+  if (harness === 'kimi')
+    return /^\s*command\s*=.*cleo hook stop/m.test(text) ? 'installed' : 'not-configured';
   if (harness !== 'codex') return 'installed';
   const stop = safeParseJson<{
     hooks?: { Stop?: Array<{ hooks?: Array<{ command?: string }> }> };
@@ -149,6 +161,117 @@ export function codexCopyWarning(file: string, env: Env = process.env): string |
 export const CODEX_TRUST_STEP =
   'Codex skips a new or changed hook until a person trusts it: open /hooks in Codex and trust the "cleo hook stop" entry.';
 
+/** The harnesses whose turns reach a goal through a Stop hook file, by the name a person knows. */
+const HARNESS_NAMES = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  kimi: 'Kimi',
+  antigravity: 'Antigravity',
+} as const;
+
+/** One of those harnesses, as `cleo goal install --harness` names it. */
+export type StopHookHarness = keyof typeof HARNESS_NAMES;
+
+const isStopHookHarness = (harness: string | null | undefined): harness is StopHookHarness =>
+  harness != null && Object.hasOwn(HARNESS_NAMES, harness);
+
+/** Where a harness that can keep its hook outside the project names its session to its commands. */
+const OWN_SESSIONS = {
+  claude: 'CLAUDE_CODE_SESSION_ID',
+  codex: 'CODEX_THREAD_ID',
+  kimi: 'KIMI_CODE_SESSION_ID',
+} as const;
+
+/**
+ * The file in which a harness of this environment looks for CLEO's Stop hook: the one
+ * `cleo goal install` writes. Claude Code also reads two others, which count when they have it.
+ *
+ * @param projectRoot - Project of the goal.
+ * @param harness - The harness.
+ * @param env - Environment naming its home.
+ * @returns The file, whether it exists or not.
+ */
+export function stopHookFile(
+  projectRoot: string,
+  harness: StopHookHarness,
+  env: Env = process.env,
+): string {
+  const home = env.HOME || homedir();
+  if (harness === 'claude') {
+    const local = join(projectRoot, '.claude', 'settings.local.json');
+    const others = [join(projectRoot, '.claude'), env.CLAUDE_CONFIG_DIR || join(home, '.claude')];
+    return (
+      [local, ...others.map((dir) => join(dir, 'settings.json'))].find(
+        (file) => inspectStopHook(file, harness) === 'installed',
+      ) ?? local
+    );
+  }
+  if (harness === 'codex') return join(env.CODEX_HOME || join(home, '.codex'), 'hooks.json');
+  if (harness === 'kimi')
+    return join(env.KIMI_CODE_HOME || join(home, '.kimi-code'), 'config.toml');
+  return join(projectRoot, '.agents', 'hooks.json');
+}
+
+/** What a person does about a missing or untrusted hook; CLEO writes no harness file by itself. */
+function hookFix(harness: string, hook: GoalHookState, file: string): string | undefined {
+  if (hook === 'untrusted') return CODEX_TRUST_STEP;
+  if (hook !== 'not-configured') return undefined;
+  const copy = harness === 'codex' ? codexCopyWarning(file) : null;
+  const after =
+    harness === 'codex'
+      ? CODEX_TRUST_STEP
+      : harness === 'kimi'
+        ? 'Then start Kimi with the command it prints, and resume the goal there'
+        : harness === 'antigravity'
+          ? 'Then restart the session'
+          : undefined;
+  return [`In the goal session, run: cleo goal install --harness ${harness}`, after, copy]
+    .filter(Boolean)
+    .join('. ');
+}
+
+/**
+ * Whether the program that continues a goal is in place in a harness (T16655). Read-only.
+ *
+ * @param projectRoot - Project of the goal.
+ * @param harness - The harness, as the runtime or `cleo goal install` names it.
+ * @param env - Environment of a process of that harness: it names its home.
+ * @returns What its hook file says, what happens to a goal there, and the step a person takes.
+ */
+export function goalHarnessHook(
+  projectRoot: string,
+  harness: string | null | undefined,
+  env: Env = process.env,
+): GoalHarnessHook {
+  if (!isStopHookHarness(harness))
+    return {
+      driven: 'unknown',
+      harness: harness ?? null,
+      hook: 'unknown',
+      line: `CLEO cannot tell whether a goal goes on by itself in ${harness ?? 'this harness'}. The first finished turn shows it; if the goal stops there, send a prompt.`,
+      file: null,
+    };
+  const name = HARNESS_NAMES[harness];
+  const file = stopHookFile(projectRoot, harness, env);
+  const hook = inspectStopHook(file, harness);
+  const stops = 'a goal stops after each turn here and waits until somebody sends a prompt';
+  const line = {
+    'not-configured': `NOT DRIVEN: ${name} has no CLEO Stop hook in ${file}, so ${stops}.`,
+    untrusted: `NOT DRIVEN: ${name} does not trust the CLEO Stop hook in ${file} and skips it, so ${stops}.`,
+    installed: `${name} has the CLEO Stop hook${harness === 'codex' ? ', and nothing says that it is not trusted' : ''}: a goal goes on after each turn.${harness === 'kimi' ? ' Kimi does that only once per prompt.' : ''} The first finished turn proves it.`,
+    unknown: `CLEO cannot read ${file}, so it cannot tell whether a goal goes on by itself in ${name}.`,
+  }[hook];
+  const fix = hookFix(harness, hook, file);
+  return {
+    driven: hook === 'not-configured' || hook === 'untrusted' ? 'no' : 'unknown',
+    harness,
+    hook,
+    line,
+    ...(fix && { fix }),
+    file,
+  };
+}
+
 /** The command that opens the harness session a run is bound to. */
 function reopen(harness: string, sessionId: string | null): string {
   if (sessionId !== null && /^[\w.-]+$/.test(sessionId)) {
@@ -179,10 +302,16 @@ export function goalDriver(
   const harness = run.bound?.harness ?? run.harness?.name ?? 'the harness';
   const moving = isGoalMoving(run.status);
   const stalled = goalStalledSince(run.status, turns, now) !== null;
-  const found = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
-  const delivered = seen && found !== 'not-configured' && !(stalled && found === 'untrusted');
-  const hook: GoalHookState = delivered ? 'delivered' : found;
+  const inFile = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
+  const unproven = harness === 'claude' && inFile === 'not-configured' && turnsUnknown(turns);
+  const found = unproven ? 'unknown' : inFile;
   const recent = seen && lastTurnAt !== null && now - lastTurnAt <= GOAL_QUIET_MS;
+  // Claude Code reads hooks from more places than CLEO does, so a Stop beats a missing file.
+  const delivered =
+    found === 'not-configured'
+      ? harness === 'claude' && recent && stopCame(turns)
+      : seen && !(stalled && found === 'untrusted');
+  const hook: GoalHookState = delivered ? 'delivered' : found;
   const broken = hook === 'not-configured' || hook === 'untrusted';
   const driven = !moving ? 'held' : broken ? 'no' : recent ? 'yes' : 'unknown';
 
@@ -207,16 +336,9 @@ export function goalDriver(
   else if (stalled) line = `Goal ${run.goal} is quiet: its host is gone or still in one long turn.`;
   else line = `No host is proven to drive goal ${run.goal} now.`;
 
-  const copy = harness === 'codex' && hookFile !== null ? codexCopyWarning(hookFile) : null;
-  let fix: string | undefined;
-  if (hook === 'not-configured')
-    fix = [
-      `In the goal session, run: cleo goal install --harness ${harness}`,
-      ...(harness === 'codex' ? [CODEX_TRUST_STEP] : []),
-      ...(copy ? [copy] : []),
-    ].join('. ');
-  else if (hook === 'untrusted') fix = CODEX_TRUST_STEP;
-  else if (stalled) fix = reopen(harness, turns.sessionId);
+  const fix =
+    (hookFile !== null && hookFix(harness, hook, hookFile)) ||
+    (stalled && !broken ? reopen(harness, turns.sessionId) : undefined);
 
   return {
     driven,
@@ -229,22 +351,44 @@ export function goalDriver(
 }
 
 /**
- * The hook file `cleo goal start` wired for a run, from the project's start journal.
- *
- * A run can be bound to another session later. The file of the session that
- * started it then says nothing about the one that drives it now.
+ * The hook file of the session a run is bound to: the one the project's start journal has for
+ * it, from `cleo goal start` or `cleo goal resume`. The file of an earlier session says nothing
+ * about the one that drives the run now. Without a line (T16655), Antigravity has its file in the
+ * project, and only the session itself can name the one of Codex, Kimi or Claude Code. For another
+ * reader a Claude Code hook in the project proves the hook, a missing one proves nothing: the
+ * settings of the user, a plugin or a managed setting can have it.
  *
  * @param projectRoot - Project root.
  * @param runId - The run.
  * @param binding - The harness and session the run is bound to now.
- * @returns The file, or `null` when the start recorded none for this binding.
+ * @param env - Environment of the reader, which may be that session.
+ * @returns The file, or `null` when neither tells it.
  */
-export function recordedHookFile(
+export function boundHookFile(
   projectRoot: string,
   runId: string | null,
   binding: { readonly harness: string | null; readonly sessionId: string | null },
+  env: Env = process.env,
 ): string | null {
-  if (runId === null || binding.harness === null || binding.sessionId === null) return null;
+  const { harness, sessionId } = binding;
+  if (runId === null || harness === null || sessionId === null) return null;
+  const recorded = recordedHookFile(projectRoot, runId, { harness, sessionId });
+  if (recorded !== null || !isStopHookHarness(harness)) return recorded;
+  if (harness === 'antigravity' || env[OWN_SESSIONS[harness]] === sessionId)
+    return stopHookFile(projectRoot, harness, env);
+  if (harness !== 'claude') return null;
+  const project = ['settings.local.json', 'settings.json'].map((name) =>
+    join(projectRoot, '.claude', name),
+  );
+  return project.find((file) => inspectStopHook(file, harness) === 'installed') ?? null;
+}
+
+/** The hook file the start journal has for a run and the session it is bound to. */
+function recordedHookFile(
+  projectRoot: string,
+  runId: string,
+  binding: { readonly harness: string; readonly sessionId: string },
+): string | null {
   let text: string;
   try {
     text = readFileSync(join(projectRoot, '.cleo', 'audit', 'goal-start.jsonl'), 'utf8');
@@ -266,10 +410,43 @@ export function recordedHookFile(
   return null;
 }
 
+/**
+ * Why the run a harness holds goes on only by hand, or `undefined` when nothing says so (T16655).
+ *
+ * @param projectRoot - Checkout that holds the goal.
+ * @param run - The run and the session it is bound to.
+ * @param turns - Its recorded turns. A Stop that came since the binding, not long ago, outweighs a
+ *   missing trust record, and for Claude Code a missing hook: it reads more places than CLEO does.
+ *   There, turns that were not read ({@link NO_TURNS}) leave a missing hook unproven too.
+ * @param env - Environment of the reader.
+ */
+export function missingGoalHook(
+  projectRoot: string,
+  run: {
+    readonly runId: string;
+    readonly status: string;
+    readonly harness: string | null;
+    readonly sessionId: string | null;
+  },
+  turns: GoalTurns,
+  env: Env = process.env,
+): string | undefined {
+  const { harness } = run;
+  const file = isGoalMoving(run.status) ? boundHookFile(projectRoot, run.runId, run, env) : null;
+  if (file === null || !isStopHookHarness(harness)) return undefined;
+  const hook = inspectStopHook(file, harness);
+  const arrives = stopCame(turns) && goalStalledSince(run.status, turns) === null;
+  if (hook === 'not-configured' && !(harness === 'claude' && (arrives || turnsUnknown(turns))))
+    return `not driven: ${HARNESS_NAMES[harness]} has no CLEO Stop hook`;
+  if (hook === 'untrusted' && !arrives)
+    return `not driven: ${HARNESS_NAMES[harness]} does not trust the CLEO Stop hook`;
+  return undefined;
+}
+
 /** One harness's CLEO Stop hook, as `cleo doctor hooks` lists it. */
 export interface GoalStopHook {
   /** The harness. */
-  readonly harness: 'claude' | 'codex';
+  readonly harness: StopHookHarness;
   /** Its hook file for this project and environment. */
   readonly file: string;
   /** What the file, and a Stop that arrived, prove. */
@@ -279,11 +456,11 @@ export interface GoalStopHook {
 }
 
 /**
- * The goal Stop hook of Claude Code and Codex as this environment sees them.
+ * The goal Stop hook of every harness that has one, as this environment sees them.
  *
  * @param projectRoot - Project root.
  * @param driver - The live goal's driver and harness, when there is one.
- * @param env - Environment naming the Codex home.
+ * @param env - Environment naming the homes of Codex and Kimi.
  * @returns One row per harness.
  */
 export function goalStopHooks(
@@ -291,19 +468,20 @@ export function goalStopHooks(
   live: { readonly harness: string | null; readonly driver: GoalDriver } | null = null,
   env: Env = process.env,
 ): GoalStopHook[] {
-  const codexHome = env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
-  const files = [
-    ['claude', join(projectRoot, '.claude', 'settings.local.json')],
-    ['codex', join(codexHome, 'hooks.json')],
-  ] as const;
-  return files.map(([harness, file]) => {
-    const found = inspectStopHook(file, harness);
-    const mine = live?.harness === harness ? live.driver : null;
-    return {
-      harness,
-      file,
-      state: found !== 'not-configured' && mine?.hook === 'delivered' ? 'delivered' : found,
-      lastTurnAt: mine?.lastTurnAt ?? null,
-    };
-  });
+  return Object.keys(HARNESS_NAMES)
+    .filter(isStopHookHarness)
+    .map((harness) => {
+      const file = stopHookFile(projectRoot, harness, env);
+      const found = inspectStopHook(file, harness);
+      const mine = live?.harness === harness ? live.driver : null;
+      return {
+        harness,
+        file,
+        state:
+          mine?.hook === 'delivered' && (found !== 'not-configured' || harness === 'claude')
+            ? 'delivered'
+            : found,
+        lastTurnAt: mine?.lastTurnAt ?? null,
+      };
+    });
 }

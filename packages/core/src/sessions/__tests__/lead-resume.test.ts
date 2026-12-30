@@ -11,6 +11,7 @@ import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
+import { createAttachmentStore } from '../../store/attachment-store.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
@@ -991,7 +992,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       statusReason: expect.stringContaining('Held by a STOP or HOLD note.'),
       holds: [{ taskId: 'T4009', text: stop }],
     });
-    await updateTask({ taskId: 'T4009', retireHandoff: true }, root);
+    // The handoff carries the STOP, so that one is ended first and by name (T16632).
+    const withdraw = { taskId: 'T4009', retireHandoff: true, reason: 'Signed off' };
+    await expect(updateTask(withdraw, root)).rejects.toThrow(stop);
+    const saved = (await getTaskAccessor(root)).loadSingleTask('T4009');
+    const last = (await saved)?.notes?.length;
+    await retireLeadDirective(root, { id: `T4009#${last}`, reason: 'Signed off' });
+    await updateTask(withdraw, root);
     expect(await read(false)).toBeNull();
   });
 
@@ -1262,6 +1269,69 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       expect(bytes(shown)).toBeLessThanOrEqual(8192);
     }
     expect(view?.holds).toHaveLength(40);
+  });
+
+  const addPlans = async () => {
+    for (const n of [1, 2]) {
+      const body = Buffer.from(`# Plan number ${n}\n`);
+      await createAttachmentStore().put(
+        body,
+        { kind: 'blob', storageKey: '', mime: 'text/markdown', size: body.byteLength },
+        'task',
+        'T4009',
+        'test',
+        root,
+        { slug: `plan-${n}`, type: 'plan' },
+      );
+    }
+  };
+
+  it('names the open plans on resume and in the briefing beside the goal (T16615)', async () => {
+    await activeGoal();
+    await addPlans();
+    const lines = [1, 2].map((n) => `Plan number ${n} (T4009, draft): cleo docs fetch plan-${n}`);
+    const view = await read();
+    expect(view?.goal).toMatchObject({ runId: 'active-run' });
+    expect(view?.plans).toMatchObject({ count: 2, waitingOnOwner: 0 });
+    expect([...(view?.plans?.lines ?? [])].sort()).toEqual(lines);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const brief = await computeBriefing(root, { prs: false });
+    expect(brief.resume?.goal).toMatchObject({ runId: 'active-run' });
+    expect([...(brief.resume?.plans?.lines ?? [])].sort()).toEqual(lines);
+  });
+
+  it.each([
+    0, 20, 40, 60,
+  ])('plans take no goal, hold, action or decision from resume with %i STOPs (T16615)', async (stops) => {
+    await activeGoal();
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (const n of [1, 2, 3])
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Rule number ${n} ${'in force '.repeat(20)}`,
+        rationale: 'Synthetic decision',
+        confidence: 'medium',
+        contextTaskId: 'T4009',
+        confirmationState: 'accepted',
+        decidedBy: 'agent',
+        _skipGate: true,
+      });
+    await addStops(0, stops, ' Record approval in the log.');
+    const before = await read();
+    await addPlans();
+    const after = await read();
+    for (const key of [
+      'goal',
+      'holds',
+      'savedNextAction',
+      'blockers',
+      'status',
+      'prs',
+      'decisions',
+    ] as const)
+      expect(after?.[key], key).toEqual(before?.[key]);
+    if (stops === 0) expect(before?.decisions?.items).toHaveLength(3);
+    expect(bytes(after)).toBeLessThanOrEqual(8192);
   });
 
   it('T16589 names the goal on a full board, and counts every STOP', async () => {

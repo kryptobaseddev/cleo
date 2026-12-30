@@ -41,7 +41,7 @@ import {
   RESUME_GOAL_BYTES,
 } from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
-import type { CleoReader } from '@cleocode/goal/status';
+import type { CleoReader, GoalStateJson } from '@cleocode/goal/status';
 import { findOnPath } from '@cleocode/paths';
 import type { JsonLike } from '@cleocode/utils';
 import { treePids } from '../resources/process-footprint.js';
@@ -222,6 +222,19 @@ async function importGoalExport<T>(bin: string, name: string, env: Env): Promise
   } catch {
     return null;
   }
+}
+
+/** Load the installed runtime for project-only reads. Never spawn a host process. */
+export async function projectGoalReader(
+  env: Env = process.env,
+): Promise<typeof import('@cleocode/goal/status').readStatus | null> {
+  const bin = resolveGoalBin(env);
+  if (!bin) return null;
+  const goal = await within(
+    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
+    Date.now() + 15_000,
+  );
+  return goal?.readStatus ?? null;
 }
 
 /** The runtime's `cleo:` reads answered from core; see {@link coreCleoReads}. */
@@ -587,12 +600,20 @@ export type GoalTakeover =
         readonly statement: string;
         readonly status: string;
         readonly detail?: string;
+        /** How it is checked. From CLEO Goal 0.15.4, whose `brief` lists no criteria. */
+        readonly check?: string;
+        /** The task criteria it proves, from the same version. */
+        readonly proves?: readonly string[];
+        /** Set when the goal can be met without it, from the same version. */
+        readonly optional?: true;
       }[];
       /** The contract and the rules of work as the runtime tells them to a model. */
       readonly brief?: string;
       readonly progress?: object;
       readonly blocker?: object;
       readonly claim?: object;
+      /** What will not work for the new holder, a missing or untrusted Stop hook included. */
+      readonly limits?: readonly string[];
     }
   | {
       readonly ok: false;
@@ -746,7 +767,7 @@ function readGoalReply<T>(
 }
 
 /** A missing executable may be a PATH issue even with a compatible runtime installed. */
-function goalRuntimeMissing<T>(): EngineResult<T> {
+export function goalRuntimeMissing<T>(): EngineResult<T> {
   // @sync-invariant none:local-only the goal bin is absent on this machine; nothing is written
   return engineError(
     'E_GOAL_RUNTIME_MISSING',
@@ -911,6 +932,20 @@ export async function readGoalStatus(
   return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
 }
 
+/** Turn evidence from a per-goal read, shared by the project list and local status. */
+export function recordedTurns(state: GoalStateJson): GoalTurns {
+  const wait = state.holds.find((hold) => hold.kind === 'wait');
+  return knownGoalTurns(
+    {
+      lastTurnAt: state.lastTick?.at ?? null,
+      boundAt: state.bound?.at ?? null,
+      sessionId: state.bound?.sessionID ?? null,
+      waitUntil: wait?.until ?? null,
+    },
+    state.bound?.seen === true,
+  );
+}
+
 /** One run's recorded turns, through the runtime's per-goal status. */
 async function turnsOf(
   api: typeof import('@cleocode/goal/status'),
@@ -921,15 +956,7 @@ async function turnsOf(
 ): Promise<GoalTurns> {
   try {
     const state = await api.readStatus(root, { slug, env });
-    if (state.runId !== runId) return NO_TURNS;
-    const wait = state.holds.find((hold) => hold.kind === 'wait');
-    const turns = {
-      lastTurnAt: state.lastTick?.at ?? null,
-      boundAt: state.bound?.at ?? null,
-      sessionId: state.bound?.sessionID ?? null,
-      waitUntil: wait?.until ?? null,
-    };
-    return knownGoalTurns(turns, state.bound?.seen === true);
+    return state.runId === runId ? recordedTurns(state) : NO_TURNS;
   } catch {
     return NO_TURNS;
   }

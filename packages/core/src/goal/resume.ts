@@ -12,7 +12,7 @@
 
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { GoalContract } from '@cleocode/contracts';
+import type { GoalContract, GoalHarnessHook } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -21,12 +21,14 @@ import {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
+import type { AdoptedFrom } from './adopt.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
-import { isGone, type OpenGoal, openGoals } from './current.js';
-import { GOAL_QUIET_MS } from './driver.js';
+import { continuedBy, isGone, isNamed, type OpenGoal, openGoals } from './current.js';
+import { GOAL_QUIET_MS, goalHarnessHook } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
+import type { GoalClaims } from './task-claims.js';
 
 /** Most bytes of a hand-over, the owner's text apart: that one is always whole. */
 export const GOAL_HANDOVER_BYTES = 8192;
@@ -84,6 +86,12 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
 
 /** What {@link resumeGoal} did. */
 export interface GoalResumeResult {
+  /** First: whether the program that continues the goal is in place in this harness (T16655). */
+  readonly driver: GoalHarnessHook;
+  /** What the runtime says will not work here, when anything. */
+  readonly limits?: readonly string[];
+  /** Claims on the goal's tasks that were not this session's: the old holder's moved, others kept. */
+  readonly claims?: GoalClaims;
   /** The goal's folder. */
   readonly dir: string;
   /** Whether its files came back from the store. */
@@ -96,6 +104,8 @@ export interface GoalResumeResult {
   readonly handover: Handover | ShortHandover;
   /** What the store does not hold of the goal now, when anything. */
   readonly gap?: string;
+  /** Set when the goal was set in a harness itself until now (T16662). */
+  readonly continuedFrom?: AdoptedFrom;
 }
 
 const folderOf = (goal: OpenGoal): string => join(goal.root, goal.dir);
@@ -201,7 +211,9 @@ async function fitHandover(
     }),
   });
   // Until a part is in, its name stays in the list of what is missing.
-  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan', 'checks'];
+  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan'];
+  // From CLEO Goal 0.15.4 each criterion says how it is checked.
+  if (!criteria.some(({ check }) => check)) missing.push('checks');
   let short: ShortHandover = {
     ok,
     slug,
@@ -231,10 +243,13 @@ async function fitHandover(
   const shown: HandoverCriterion[] = [];
   const before: string[] = [];
   for (const row of open) {
-    // A long detail makes way before its criterion does.
-    const { detail, ...bare } = row;
+    // A long detail makes way before its criterion does, and then its check.
+    const { detail, ...noDetail } = row;
+    const { check, ...bare } = noDetail;
     const tries = [{ row, left: missing }];
-    if (detail) tries.push({ row: bare, left: [...new Set([...missing, 'details'])] });
+    const without = (name: string) => [...new Set([...(tries.at(-1)?.left ?? []), name])];
+    if (detail) tries.push({ row: noDetail, left: without('details') });
+    if (check) tries.push({ row: bare, left: without('checks') });
     for (const { row: shownRow, left } of tries) {
       const candidate = {
         ...short,
@@ -269,7 +284,7 @@ export function chooseGoal(
   const { slug, folder } = options;
   const open = goals.filter(
     (goal) =>
-      (!slug || goal.slug === slug) && (!folder || folderOf(goal) === resolve(root, folder)),
+      (!slug || isNamed(goal, slug)) && (!folder || folderOf(goal) === resolve(root, folder)),
   );
   const [goal] = open;
   if (!goal) {
@@ -295,6 +310,32 @@ export function chooseGoal(
   );
 }
 
+/** Move the claims of the old holder with the goal. It has moved already, so a failure is only named. */
+async function claimsOf(
+  root: string,
+  goal: OpenGoal,
+  run: ReturnType<typeof readRun>,
+): Promise<GoalClaims | undefined> {
+  try {
+    const read = await contractIn(root, goal.slug, join(root, goal.dir), run);
+    const tasks = read?.contract.cleo?.tasks.map(({ id }) => id) ?? [];
+    if (tasks.length === 0) return undefined;
+    const { moveGoalClaims } = await import('./task-claims.js');
+    const { formerGoalHolder } = await import('./start-authority.js');
+    // As the goal was read before the takeover.
+    const { harness, harnessSessionId } = goal.run;
+    const former =
+      harness && harnessSessionId ? await formerGoalHolder(root, harness, harnessSessionId) : null;
+    return await moveGoalClaims(root, tasks, former);
+  } catch (error) {
+    return {
+      moved: [],
+      kept: [],
+      unread: `${error instanceof Error ? error.message : String(error)}. Look at each task with cleo claim show <id>`,
+    };
+  }
+}
+
 /**
  * Continue an open goal in the calling harness session.
  *
@@ -318,11 +359,30 @@ export async function resumeGoal(
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
   const { folder: wanted } = options;
-  // A goal of the harness itself goes on in its own session only.
-  const named = (await openGoals(root)).filter((goal) => !goal.inHarness);
+  const open = await openGoals(root);
+  const driven = open.filter((goal) => !goal.inHarness);
+  // Without a name, a goal CLEO started comes before one set in a harness.
+  const named = options.slug || driven.length === 0 ? open : driven;
   const chosen = chooseGoal(named, root, 'resume', options);
-  if (!chosen.success) return chosen;
+  if (!chosen.success) {
+    const next = options.slug && (await continuedBy(root, options.slug));
+    // The session that held the old goal does not hold this one.
+    return next
+      ? resumeGoal(root, { ...options, slug: next, folder: undefined, from: undefined })
+      : chosen;
+  }
   const goal = chosen.data;
+  if (goal.inHarness && goal.root === root) {
+    const { adoptHarnessGoal } = await import('./adopt.js');
+    const adopted = await adoptHarnessGoal(root, goal, options);
+    if (!adopted.success) return adopted;
+    const { slug, held, from } = adopted.data;
+    const holder = held ? from.sessionId : undefined;
+    // The folder named the project; the new goal has one of its own.
+    const next = { ...options, slug, folder: undefined, from: holder };
+    const taken = await resumeGoal(root, next);
+    return taken.success ? engineSuccess({ ...taken.data, continuedFrom: from }) : taken;
+  }
   const busy = named.find(
     (other) =>
       other !== goal &&
@@ -400,8 +460,26 @@ export async function resumeGoal(
   const handover = options.full
     ? taken.data
     : await fitHandover(taken.data, root, join(root, goal.dir), `${retry} --full`);
+  const run = readRun(join(root, goal.dir));
+  const harness = run?.bound?.harness ?? null;
+  const driver = goalHarnessHook(root, harness);
+  if (run?.bound) {
+    const { recordTakeover } = await import('./start.js');
+    recordTakeover(root, {
+      slug: goal.slug,
+      runId: run.runId,
+      harness,
+      harnessSessionId: run.bound.sessionID,
+      ...(driver.file !== null && { hookFile: driver.file }),
+    });
+  }
+  const claims = await claimsOf(root, goal, run);
+  const { limits = [] } = taken.data;
   const gap = await copyGoalsNow(root);
   return engineSuccess({
+    driver,
+    ...(limits.length > 0 && { limits }),
+    ...(claims && { claims }),
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],

@@ -20,11 +20,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mayHaveGoals } from '../../paths.js';
-import { closeDb } from '../../store/sqlite.js';
+import { closeDb, getDb } from '../../store/sqlite.js';
 import { copyGoals } from '../copy.js';
 import { copyGoalsNow, hasUnreadGoals, storeMark } from '../copy-stamp.js';
-import { goalsNotRead, listOpenGoals } from '../current.js';
+import { goalsNotRead, goalTexts, listOpenGoals } from '../current.js';
 import { kimiGoalsAfter, unreadKimiGoals } from '../kimi-goal.js';
+import { resumeGoal } from '../resume.js';
 import { listGoals } from '../store.js';
 
 const recorded = (name: string): string =>
@@ -106,6 +107,37 @@ describe('goals set in Kimi (T16664)', () => {
     expect(goal?.state).toMatch(
       /^blocked in Kimi: Blocked after goal budget reached: turn budget 1, no judged turn since /,
     );
+  });
+
+  it('have names that differ, although every id of Kimi begins alike', async () => {
+    const other = (text: string): string => BLOCKED.replaceAll('Say the word blue', text);
+    session('session_aaaaaaaa-1', root, other('Say red'));
+    session('session_aaaaaaaa-2', root, other('Say green'));
+    await copyGoals(root);
+    const names = (await listOpenGoals(root)).map(({ goal }) => goal);
+    expect(names.sort()).toEqual(['kimi:7e749323', 'kimi:aaaaaaaa-1', 'kimi:aaaaaaaa-2']);
+    for (const name of ['kimi:7e749323', `kimi:${SESSION}`])
+      expect(await goalTexts(root, name)).toMatchObject([{ goal: 'kimi:7e749323', text: TEXT }]);
+  });
+
+  it('go on only in Kimi for now: resume names the command and writes nothing', async () => {
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    utimesSync(wire, old, old);
+    await copyGoals(root);
+    const before = await rows();
+    expect(await resumeGoal(root, { slug: 'kimi:7e749323' })).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_NOT_MOVABLE', fix: `kimi --session ${SESSION}` },
+    });
+    expect(await rows()).toEqual(before);
+    expect(await listOpenGoals(root)).toMatchObject([{ continue: `kimi --session ${SESSION}` }]);
+  });
+
+  it('name no command while their session works, also before they are stored', async () => {
+    await getDb(root);
+    const [goal] = await listOpenGoals(root);
+    expect(goal?.state).toContain('its session was active in the last 30 minutes; not stored');
+    expect(goal).not.toHaveProperty('continue');
   });
 
   it('are over when Kimi completed and then cleared them', async () => {
