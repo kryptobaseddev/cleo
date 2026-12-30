@@ -257,12 +257,19 @@ describe('T15793 — verify the Linux build before sharing it', () => {
       expect(step.if).toBe(id === 'build' ? linux : undefined);
       expect(step['continue-on-error']).toBeUndefined();
     }
-    const startup = checks.filter((s) => s.run === 'node scripts/check-cli-startup-graph.mjs');
-    expect(startup).toHaveLength(id === 'build' ? 1 : 0);
-    if (id === 'build') {
-      expect(startup[0].if).toBe(linux);
-      expect(startup[0]['continue-on-error']).toBeUndefined();
-    }
+  });
+
+  it('gate 39 fails its own required job, and no test waits for it (T16610)', () => {
+    const gate = 'node scripts/check-cli-startup-graph.mjs';
+    const users = Object.keys(jobs).filter((id) => jobs[id].steps?.some((s) => s.run === gate));
+    expect(users).toEqual(['cli-budgets']);
+    const { steps, needs } = jobs['cli-budgets'];
+    expect(needs).toEqual(['changes', 'build']);
+    expect(steps.at(-1)).toEqual({ name: expect.stringContaining('gate 39'), run: gate });
+    // The gate refuses a build older than its sources, and the checkout is newer than the artifact.
+    expect(steps.find((s) => s.name === 'Restore shared build output').run).toContain('tar -xzmf');
+    const waiting = Object.keys(jobs).filter((id) => jobs[id].needs?.includes('cli-budgets'));
+    expect(waiting.sort()).toEqual(['ci', 'stop-failed-main']);
   });
 
   it('keeps the required checks and evidence jobs in the CI aggregate', () => {
@@ -277,6 +284,7 @@ describe('T15793 — verify the Linux build before sharing it', () => {
       'typecheck',
       'unit-tests',
       'build',
+      'cli-budgets',
       'build-verify',
       'post-build-checks',
     ]) {
