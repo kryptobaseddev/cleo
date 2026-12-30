@@ -611,12 +611,16 @@ export async function askOwner(
   }
   const stored = await storeOwnerQuestion(projectRoot, taskId, taskId, request, env);
   const { updateTask } = await import('./update.js');
+  // A task that is blocked already stays so: by an earlier question, which this one follows, or
+  // by something else, whose reason an answer of the owner must not clear.
+  const blocked = task.status === 'blocked';
+  const other = blocked && task.blockedBy && !task.blockedBy.startsWith(ownerDecisionBlock(''));
   await updateTask(
     {
       taskId,
-      status: 'blocked',
+      ...(!blocked && { status: 'blocked' }),
       addLabels: [OWNER_DECISION_LABEL],
-      blockedBy: ownerDecisionBlock(stored.id),
+      ...(!other && { blockedBy: ownerDecisionBlock(stored.id) }),
     },
     projectRoot,
   );
@@ -899,7 +903,7 @@ function parseOptions(row: BrainDecisionRow): OwnerQuestionOption[] {
 }
 
 /** The question as asked, without the subject and time its D-record adds. */
-function questionText(row: BrainDecisionRow): string {
+function questionText(row: Pick<BrainDecisionRow, 'decision'>): string {
   return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
 }
 
@@ -1061,19 +1065,27 @@ export async function openOwnerQuestionIds(
 }
 
 /**
- * The tasks an open owner question parks, each with its newest question (T16615).
+ * The tasks an open owner question parks, each with its questions, newest first (T16615).
  *
  * @param db - The existing project connection, without initializing the memory domain.
- * @returns Task id to question id, or null when the questions cannot be read.
+ * @returns Task id to its questions as asked, or null when they cannot be read.
  */
-export function openOwnerQuestionTasks(db: DatabaseSync): Map<string, string> | null {
+export function openOwnerQuestionTasks(
+  db: DatabaseSync,
+): Map<string, { readonly id: string; readonly question: string }[]> | null {
   try {
     const rows = db
-      .prepare(`SELECT id, context_task_id FROM main.brain_decisions WHERE context_phase = ?
+      .prepare(`SELECT id, context_task_id, decision FROM main.brain_decisions WHERE context_phase = ?
       AND confirmation_state = 'proposed' AND context_task_id IS NOT NULL
-      ${memoryEligibilityClause('decisions')} ORDER BY created_at, id`)
+      ${memoryEligibilityClause('decisions')} ORDER BY created_at DESC, id DESC`)
       .all(OWNER_QUESTION_PHASE);
-    return new Map(rows.map((row) => [String(row.context_task_id), String(row.id)]));
+    const byTask = new Map<string, { id: string; question: string }[]>();
+    for (const row of rows) {
+      const task = String(row.context_task_id);
+      const question = questionText({ decision: String(row.decision) });
+      byTask.set(task, [...(byTask.get(task) ?? []), { id: String(row.id), question }]);
+    }
+    return byTask;
   } catch {
     return null;
   }

@@ -116,7 +116,7 @@ it('refuses stray words and flags on argument-free commands and next before disp
   }
   const { cli } = await buildToolTree();
   const paths = cli.filter((c) => !c.subcommands.length && c.args?.length === 0).map((c) => c.path);
-  expect(paths).toEqual(expect.arrayContaining(['plan', 'pipeline list', 'version']));
+  expect(paths).toEqual(expect.arrayContaining(['stop', 'pipeline list', 'version']));
 
   const error = vi.spyOn(renderers, 'cliError').mockReturnValue(undefined);
   const refused = new Error('validation stopped dispatch');
@@ -157,17 +157,18 @@ it('refuses stray words and flags on argument-free commands and next before disp
         fix: 'cleo next',
       });
     }
-    await expect(preflightCommand(commands, ['plan', 'show', 'T4873'])).rejects.toBe(refused);
-    expect(error.mock.lastCall?.[0]).toContain('cleo plan, cleo show T4873');
+    // Words after cleo plan name a plan since T16617; an unknown flag is still refused.
+    await preflightCommand(commands, ['plan', 'show', 'T4873']);
+    await expect(preflightCommand(commands, ['plan', 'lab', '--bogus'])).rejects.toBe(refused);
     expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
     await expect(preflightCommand(commands, ['stop', 'T485'])).rejects.toBe(refused);
     expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo stop.');
     expect(error.mock.lastCall?.[2]?.fix).toBe('cleo stop --help');
     for (const args of [['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
-      await expect(preflightCommand(commands, ['plan', ...args])).rejects.toBe(refused);
-      expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
+      await expect(preflightCommand(commands, ['stop', ...args])).rejects.toBe(refused);
+      expect(error.mock.lastCall?.[2]?.fix).toBe('cleo stop --help');
     }
-    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo plan.');
+    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo stop.');
   } finally {
     exit.mockRestore();
     error.mockRestore();

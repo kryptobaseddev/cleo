@@ -222,6 +222,7 @@ const taskLabelList = lazyOperation(
 );
 const taskList = lazyOperation(async () => (await import('@cleocode/core/tasks/list')).taskList);
 const taskPlan = lazyOperation(async () => (await import('@cleocode/core/tasks/plan')).taskPlan);
+const readPlans = lazyOperation(async () => (await import('@cleocode/core/plan/view')).readPlans);
 const taskReconcileScope = lazyOperation(
   async () => (await import('@cleocode/core/tasks/reconcile-scope')).taskReconcileScope,
 );
@@ -445,6 +446,11 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
   plan: async (_params) => {
     const projectRoot = getProjectRoot();
     return wrapCoreResult(await taskPlan(projectRoot), 'plan');
+  },
+
+  plans: async (params) => {
+    const projectRoot = getProjectRoot();
+    return wrapCoreResult(await readPlans(projectRoot, params), 'plans');
   },
 
   relates: async (params) => {
@@ -845,6 +851,7 @@ const QUERY_OPS = new Set<string>([
   'impact',
   'next',
   'plan',
+  'plans',
   'relates',
   'complexity.estimate',
   'history',

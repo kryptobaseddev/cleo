@@ -675,13 +675,26 @@ export async function setConfigValue(
     ? await import('./harness/side-file-setting.js')
     : null;
   if (sideFiles) {
-    const mode =
-      key === sideFiles.SIDE_FILE_SETTING
-        ? parsed
-        : key === 'sideFiles' && typeof parsed === 'object' && parsed !== null && 'mode' in parsed
-          ? parsed.mode
-          : undefined;
-    if (!sideFiles.SIDE_FILE_MODES.some((known) => known === mode))
+    const { SIDE_FILE_EXCLUDE, SIDE_FILE_SETTING } = sideFiles;
+    const given: Record<string, unknown> =
+      key === 'sideFiles' && typeof parsed === 'object' && parsed !== null
+        ? { ...parsed }
+        : { [key.slice('sideFiles.'.length)]: parsed };
+    const { mode, exclude, ...unknown } = given;
+    if (
+      Object.keys(unknown).length > 0 ||
+      (exclude !== undefined && !sideFiles.isFolderList(exclude))
+    )
+      // @sync-invariant none:input-shape a broken list would exclude nothing without a word
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${SIDE_FILE_EXCLUDE} must be a list of folders; ${SIDE_FILE_SETTING} is the only other setting. Nothing was changed.`,
+        { fix: `cleo config set ${SIDE_FILE_EXCLUDE} '[".capture"]'` },
+      );
+    if (
+      (mode !== undefined || exclude === undefined) &&
+      !sideFiles.SIDE_FILE_MODES.some((known) => known === mode)
+    )
       // @sync-invariant none:input-shape an unknown mode is refused before any write
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
@@ -708,13 +721,15 @@ export async function setConfigValue(
   migrateLegacyConfigKeys(config);
   const targetKey = resolveLegacyConfigKey(key);
 
-  const switched = sideFiles && getNestedValue(config, sideFiles.SIDE_FILE_SETTING);
+  const changed = sideFiles && key === sideFiles.SIDE_FILE_EXCLUDE ? key : 'sideFiles.mode';
+  const switched = sideFiles && getNestedValue(config, changed);
   setNestedValue(config, targetKey, parsed);
   // T16578: recorded before the write, so the check on side files is never turned off unseen.
   sideFiles?.recordSideFileSwitch(opts?.global ? getCleoHome() : dirname(configPath), {
     scope: opts?.global ? 'global' : 'project',
+    ...(changed === sideFiles.SIDE_FILE_EXCLUDE && { key: changed }),
     from: switched,
-    to: getNestedValue(config, sideFiles.SIDE_FILE_SETTING),
+    to: getNestedValue(config, changed),
   });
 
   await saveJson(configPath, config, { mode });

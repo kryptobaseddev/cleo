@@ -123,19 +123,24 @@ async function callerOf(
   env: Env,
   cwd: string,
 ): Promise<SideFileTurn> {
-  const [{ isNamedFile }, { heavyHookProjectRoot }, { readTranscriptTail }] = await Promise.all([
-    import('@cleocode/core/harness/side-file-capture.js'),
-    import('@cleocode/core/resources/heavy-command.js'),
-    import('./ask-enforce-entry.js'),
-  ]);
+  const [{ isNamedFile, projectOfSession }, { heavyHookProjectRoot }, { readTranscriptTail }] =
+    await Promise.all([
+      import('@cleocode/core/harness/side-file-capture.js'),
+      import('@cleocode/core/resources/heavy-command.js'),
+      import('./ask-enforce-entry.js'),
+    ]);
   const dir = typeof event.cwd === 'string' ? event.cwd : cwd;
-  const root = heavyHookProjectRoot((provider === 'claude-code' && env.CLAUDE_PROJECT_DIR) || dir);
+  const folders = [provider === 'claude-code' && env.CLAUDE_PROJECT_DIR, dir];
+  const here = folders
+    .map((folder) => folder && heavyHookProjectRoot(folder))
+    // `~/.cleo` is CLEO's own home, not a project.
+    .find((root) => root && root !== env.HOME && existsSync(join(root, '.cleo')));
   const transcript = event.transcript_path;
   const session = { provider, sessionId };
   return {
     ...session,
     cwd: dir,
-    project: existsSync(join(root, '.cleo')) ? root : null,
+    project: projectOfSession(session, here || null, env),
     named: (file) =>
       typeof transcript === 'string'
         ? personNamed(readTranscriptTail(transcript, TRANSCRIPT_BYTES), file)
