@@ -44,6 +44,7 @@ import {
   type Http,
   isSecureUrl,
   NexusError,
+  type ResponseSchema,
 } from './http.js';
 import { liveKeys, type SignerKey, signerKeys, type TrustedSigners } from './keys.js';
 import { manifestVersion } from './manifest-check.js';
