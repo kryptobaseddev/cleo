@@ -153,7 +153,11 @@ export async function readSavedState(project: string, id: string): Promise<Saved
  * Who saves or asks: the given name, `CLEO_AGENT_ID`, the name in the session record, the session
  * id, else nobody known. A name outlives the session, so the next one finds the state again.
  */
-async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessionId'>) {
+async function author(
+  root: string,
+  input: Pick<SaveStateInput, 'agent' | 'sessionId'>,
+  readOnly = false,
+) {
   let name = input.agent?.trim() || process.env['CLEO_AGENT_ID']?.trim();
   let sessionId = input.sessionId ?? null;
   if (!name || !sessionId) {
@@ -161,7 +165,7 @@ async function author(root: string, input: Pick<SaveStateInput, 'agent' | 'sessi
       const { getSession, resolveBoundSession } = await import('../store/session-store.js');
       const session = sessionId
         ? await getSession(sessionId, root)
-        : (await resolveBoundSession(root))?.session;
+        : (await resolveBoundSession(root, undefined, { readOnly }))?.session;
       sessionId ??= session?.id ?? null;
       name ||= session?.agentIdentifier?.trim() || session?.agentHandle?.trim();
     } catch {
@@ -384,8 +388,19 @@ const RESUME_OWN_CHARS = 6000;
 /** Other states that `cleo resume` lists. */
 const RESUME_OTHERS = 12;
 
-/** Whether the caller holds the lead's seat. A helper in the lead's session has another name. */
-async function holdsLeadSeat(root: string, sessionId: string | null, name: string | undefined) {
+/**
+ * Whether the caller holds the lead's seat. A helper in the lead's session has another name.
+ *
+ * @param root - Project root.
+ * @param sessionId - The caller's session.
+ * @param name - The caller's agent name.
+ * @returns True for the lead alone.
+ */
+export async function holdsLeadSeat(
+  root: string,
+  sessionId: string | null,
+  name: string | undefined,
+): Promise<boolean> {
   if (!sessionId) return false;
   const { leadSeatAgent, leadSeatSession } = await import('./role-guard.js');
   if ((await leadSeatSession(root)) !== sessionId) return false;
@@ -413,7 +428,7 @@ export async function savedStatesForResume(
   // The project as it was named: the root above is already the one the environment is bound to.
   const all = (await listSavedStates(project)).filter((state) => state.kind !== MIRRORED_FILE_KIND);
   if (!all.length) return undefined;
-  const { agent, sessionId } = await author(root, options);
+  const { agent, sessionId } = await author(root, options, true);
   const mine = all.filter(
     (state) => state.agent !== UNNAMED_AGENT && [agent, sessionId].includes(state.agent),
   );
@@ -448,6 +463,34 @@ export async function savedStatesForResume(
     ...(others.length && { others: others.map(line) }),
     ...(rest && { more: { count: rest, read: 'cleo save --list' } }),
   };
+}
+
+/** What stays above the saved states: a read-only notice, and the goal (in the board's summary). */
+const ABOVE_SAVED_STATES = ['notice', 'goal', 'summary'];
+
+/**
+ * The board or lead view with the saved states ahead of it, as `cleo resume` prints it (T16577).
+ *
+ * @param projectRoot - Any directory of the project.
+ * @param view - The board or lead view.
+ * @returns The view, unchanged when nothing was saved or the states cannot be read.
+ */
+export async function withSavedStates(projectRoot: string, view: object): Promise<object> {
+  try {
+    const savedStates = await savedStatesForResume(projectRoot);
+    if (!savedStates) return view;
+    const above = Object.entries(view).filter(([key]) => ABOVE_SAVED_STATES.includes(key));
+    return { ...Object.fromEntries(above), savedStates, ...view };
+  } catch (error) {
+    // The rest of the board must still come, and it must not look as if nothing was saved.
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:local-only a failed read is reported, nothing is refused or written
+      code: 'W_SAVED_STATE_UNREAD',
+      message: `Saved states could not be read: ${messageOf(error)}. Run cleo save --list.`,
+    });
+    return view;
+  }
 }
 
 /**
