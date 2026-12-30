@@ -623,7 +623,13 @@
         {
           "status": "applied",
           "effect": "update",
-          "conflicts": []
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-applied"
+            ]
+          ]
         },
         {
           "status": "applied",
@@ -747,7 +753,13 @@
         {
           "status": "applied",
           "effect": "update",
-          "conflicts": []
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-applied"
+            ]
+          ]
         }
       ],
       "row": {
@@ -849,7 +861,13 @@
         {
           "status": "applied",
           "effect": "update",
-          "conflicts": []
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-applied"
+            ]
+          ]
         },
         {
           "status": "applied",
@@ -1499,7 +1517,13 @@
         {
           "status": "applied",
           "effect": "update",
-          "conflicts": []
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-applied"
+            ]
+          ]
         },
         {
           "status": "applied",
@@ -1576,8 +1600,34 @@
           }
         }
       ],
-      "outcomes": [],
-      "row": {}
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "delete",
+          "conflicts": []
+        },
+        {
+          "status": "skipped",
+          "effect": "none",
+          "conflicts": [
+            [
+              "edit-vs-delete",
+              null,
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": false,
+        "tombstone": "1700000000003-000000-11111111-1111-4111-8111-111111111111",
+        "fields": {}
+      }
     },
     {
       "name": "delete against an older edit, other order",
@@ -1636,8 +1686,34 @@
           }
         }
       ],
-      "outcomes": [],
-      "row": {}
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "delete",
+          "conflicts": [
+            [
+              "delete-vs-edit",
+              null,
+              "row-deleted"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": false,
+        "tombstone": "1700000000003-000000-11111111-1111-4111-8111-111111111111",
+        "fields": {}
+      }
     },
     {
       "name": "two devices insert one row",
@@ -1674,8 +1750,38 @@
           }
         }
       ],
-      "outcomes": [],
-      "row": {}
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "last_blob_sha": {
+            "value": "b",
+            "hlc": "1700000000002-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "published_at": {
+            "value": "2026-01-02T00:00:00.000Z",
+            "hlc": "1700000000002-000000-22222222-2222-4222-8222-222222222222"
+          }
+        }
+      }
     },
     {
       "name": "two devices insert one row, other order",
@@ -1712,8 +1818,38 @@
           }
         }
       ],
-      "outcomes": [],
-      "row": {}
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "skipped",
+          "effect": "none",
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "last_blob_sha": {
+            "value": "b",
+            "hlc": "1700000000002-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "published_at": {
+            "value": "2026-01-02T00:00:00.000Z",
+            "hlc": "1700000000002-000000-22222222-2222-4222-8222-222222222222"
+          }
+        }
+      }
     },
     {
       "name": "an update of a row never seen waits",
@@ -3050,7 +3186,13 @@
         {
           "status": "applied",
           "effect": "update",
-          "conflicts": []
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-applied"
+            ]
+          ]
         },
         {
           "status": "applied",
