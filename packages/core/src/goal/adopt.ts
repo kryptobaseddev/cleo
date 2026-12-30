@@ -100,7 +100,9 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
       },
     ],
     invariants: [],
-    protect: ['.cleo/**'],
+    // The owner named none. CLEO writes in .cleo itself, and a goal cannot finish after a change
+    // in a protected path; the runtime guards the goal's own folder without this.
+    protect: [],
     assumptions: [],
     plan: [],
     budget: {},

@@ -413,6 +413,21 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(folders.filter((name) => name.startsWith('claude-'))).toEqual([goal]);
   }, 120_000);
 
+  it('can be judged in a project whose .cleo files are not in git', () => {
+    setInClaude(3);
+    expect(cleo(main, NEXT, 'goal', 'resume', 'claude:aaaaaaaa').success).toBe(true);
+    const untracked = git('status', '--porcelain', '--untracked-files=all', '.cleo').toString();
+    expect(untracked).toContain('?? .cleo/.gitignore');
+    const claim = ['claim', '--summary', 'done', '--evidence', 'C1=shop.txt'];
+    expect(run(main, NEXT, 'cleo-goal', claim).stdout).toContain('"ok":true');
+    const turnEnd = { session_id: NEXT, transcript_path: '', cwd: main, stop_hook_active: false };
+    const hook = ['hook', 'stop', '--provider', 'claude-code'];
+    const { stdout } = run(main, NEXT, 'cleo', hook, JSON.stringify(turnEnd));
+    // No verifier runs here, so C1 stays open; the files of CLEO are no reason for that.
+    expect(stdout).toContain('C1');
+    expect(stdout).not.toContain('INTEGRITY');
+  }, 120_000);
+
   it('stays with a session that may still work, until the caller names it', () => {
     setInClaude(0);
     const session = { CODEX_THREAD_ID: NEXT };
