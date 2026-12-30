@@ -2262,12 +2262,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           : 'text/plain';
         const store = createAttachmentStore();
         const rows = await store.listAllInProject(projectRoot);
+        // The owners of this document: `attachmentId` can be the row of another one that has the
+        // same text, and its owners get no entry with this name (T16544).
         const ownerIds = Array.from(
-          new Set(
-            rows
-              .filter((row) => row.metadata.id === outcome.result.attachmentId)
-              .map((row) => row.ownerId),
-          ),
+          new Set(rows.filter((row) => row.slug === outcome.result.slug).map((row) => row.ownerId)),
         );
         const mirrorOwnerIds = ownerIds.length > 0 ? ownerIds : [`slug:${outcome.result.slug}`];
         for (const mirrorOwnerId of mirrorOwnerIds) {
