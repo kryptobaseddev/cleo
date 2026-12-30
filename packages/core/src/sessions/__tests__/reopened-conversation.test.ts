@@ -15,6 +15,7 @@ import {
   getSession,
   setSessionSpawnedBy,
 } from '../../store/session-store.js';
+import { getNativeDb } from '../../store/sqlite.js';
 import { hostBackgroundJobProbe } from '../background-jobs.js';
 import * as resumeLead from '../resume-lead.js';
 import * as terminal from '../terminal-identity.js';
@@ -196,6 +197,20 @@ describe('a conversation that is opened again (T16745)', () => {
       }
     });
 
+    it('stays one even when AgentMBX names it the lead', async () => {
+      await save(SPAWNER, opened - 3 * HOUR);
+      await save(OLD, opened - HOUR, named(WORKER));
+      await bindOld();
+      expect(await setSessionSpawnedBy(OLD, SPAWNER, env.tempDir)).toBe(true);
+      const proof = leadIs(WORKER);
+      drainWarnings();
+      const started = await start(WORKER);
+      expect(started.data?.parentSessionId).toBe(OLD);
+      expect(proof).not.toHaveBeenCalled();
+      expect(JSON.stringify(drainWarnings())).toContain('was spawned');
+      expect(await mayStartGoal(started.data?.id ?? '')).toBe(false);
+    });
+
     it('does not make its lead a worker', async () => {
       await save(OLD, opened - HOUR, named(LEAD));
       await bindOld();
@@ -227,6 +242,11 @@ describe('a conversation that is opened again (T16745)', () => {
     expect(await mayStartGoal(helper.data?.id ?? '')).toBe(false);
     expect(JSON.stringify(drainWarnings())).toContain('cleo session board --lead');
     leadIs(LEAD);
+    // Asked before the start opens its write transaction, never inside.
+    vi.mocked(resumeLead.isVerifiedLead).mockImplementation(async (_root, asked) => {
+      expect(getNativeDb(env.tempDir)?.isTransaction).toBe(false);
+      return asked === LEAD;
+    });
     expect(await mayStartGoal(helper.data?.id ?? '')).toBe(true);
     await sessionEnd(env.tempDir, undefined, { sessionId: helper.data?.id ?? '' });
     const lead = await start(LEAD);
