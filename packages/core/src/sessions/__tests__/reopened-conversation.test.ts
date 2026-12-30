@@ -62,6 +62,19 @@ describe('a conversation that is opened again (T16745)', () => {
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     return decision.allowed;
   };
+  /** The caller runs in this program, which started when the conversation was opened. */
+  const runIn = (program: string | null) => {
+    const [, day, month, year, time] =
+      /, (\d+) (\w+) (\d+) (\S+)/.exec(new Date(opened).toUTCString()) ?? [];
+    const own: terminal.TerminalKey = {
+      key: `harness:${program}:${process.pid}@Mon ${month} ${Number(day)} ${time} ${year}|${PROVIDER.key}`,
+      source: 'process',
+      kind: 'harness',
+    };
+    vi.spyOn(terminal, 'resolveTerminalKeys').mockReturnValue(
+      program ? [PROVIDER, own] : [PROVIDER],
+    );
+  };
   const leadIs = (name: string) =>
     vi
       .spyOn(resumeLead, 'isVerifiedLead')
@@ -74,15 +87,7 @@ describe('a conversation that is opened again (T16745)', () => {
       vi.stubEnv(name, undefined);
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'conversation');
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
-    const [, day, month, year, time] = /, (\d+) (\w+) (\d+) (\S+)/.exec(
-      new Date(opened).toUTCString(),
-    ) ?? ['', '', '', '', ''];
-    const own: terminal.TerminalKey = {
-      key: `harness:claude:${process.pid}@Mon ${month} ${Number(day)} ${time} ${year}|${PROVIDER.key}`,
-      source: 'process',
-      kind: 'harness',
-    };
-    vi.spyOn(terminal, 'resolveTerminalKeys').mockReturnValue([PROVIDER, own]);
+    runIn('claude');
     // The computer runs since long before: only the program is new.
     vi.spyOn(hostBackgroundJobProbe, 'bootAtMs').mockReturnValue(opened - 240 * HOUR);
   });
@@ -122,6 +127,53 @@ describe('a conversation that is opened again (T16745)', () => {
     expect(await mayStartGoal(id)).toBe(false);
   });
 
+  describe('a spawned worker whose conversation is opened again', () => {
+    const SPAWNER = 'ses_20261229000000_5pawn2';
+    const WORKER = 'task-worker';
+    const dead: terminal.TerminalKey = {
+      key: `harness:claude:900001@Thu Jan 1 00:00:00 1970|${PROVIDER.key}`,
+      source: 'process',
+      kind: 'harness',
+    };
+
+    it.each([
+      ['passed over, since the program is new', 'claude', [PROVIDER], 240, 'active'],
+      ['passed over, since the computer was restarted', null, [PROVIDER], 0, 'active'],
+      ['closed, since its process is gone', null, [PROVIDER, dead], 240, 'ended'],
+    ] as const)('stays a worker when its old session is %s', async (_, program, keys, up, state) => {
+      vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(opened - up * HOUR);
+      runIn(program);
+      await save(SPAWNER, opened - 3 * HOUR);
+      await save(OLD, opened - HOUR, named(WORKER));
+      await bindTerminalToSession(OLD, env.tempDir, keys);
+      expect(await setSessionSpawnedBy(OLD, SPAWNER, env.tempDir)).toBe(true);
+      const started = await start(WORKER);
+      expect(started.error?.message).toBeUndefined();
+      const id = started.data?.id ?? '';
+      expect((await getSession(OLD, env.tempDir))?.status).toBe(state);
+      expect((await getSession(id, env.tempDir))?.parentSessionId).toBe(OLD);
+      expect(await mayStartGoal(id)).toBe(false);
+      const child = 'ses_20261229000000_ch1ld1';
+      await save(child, opened);
+      expect(await setSessionSpawnedBy(child, id, env.tempDir)).toBe(true);
+      expect(await mayStartGoal(id)).toBe(false);
+    });
+
+    it('does not make its lead a worker', async () => {
+      await save(OLD, opened - HOUR, named(LEAD));
+      await bindOld();
+      const helper = 'ses_20261229000000_he1per';
+      await save(helper, opened - HOUR, named('helper'));
+      await bindTerminalToSession(helper, env.tempDir, [
+        { ...PROVIDER, key: `${PROVIDER.key}|agent:helper`, kind: 'agent' },
+      ]);
+      expect(await setSessionSpawnedBy(helper, OLD, env.tempDir)).toBe(true);
+      const started = await start(LEAD);
+      expect(started.data?.parentSessionId ?? null).toBeNull();
+      expect(await mayStartGoal(started.data?.id ?? '')).toBe(true);
+    });
+  });
+
   describe('resuming an old session that has a parent', () => {
     const ended = (at: number) => ({
       ...named(LEAD),
@@ -146,6 +198,27 @@ describe('a conversation that is opened again (T16745)', () => {
       expect(await mayStartGoal(OWN)).toBe(false);
       // The parent may live in another conversation.
       await save(OLD, opened - HOUR, { ...named('helper'), endedAt: undefined });
+      expect(await mayStartGoal(OWN)).toBe(false);
+    });
+
+    it('gives a helper nothing when its lead ended before the program started', async () => {
+      await save(OLD, opened - 2 * HOUR, ended(opened - HOUR));
+      await save(OWN, opened - 2 * HOUR, { ...named('helper'), parentSessionId: OLD });
+      expect(await mayStartGoal(OWN)).toBe(false);
+      // Nor when it once spawned a worker, beside the lead's living new session.
+      const next = 'ses_20261229000000_1ead02';
+      await save(next, opened + 60_000, named(LEAD));
+      await bindTerminalToSession(next, env.tempDir, [PROVIDER]);
+      const worker = 'ses_20261229000000_w0rk01';
+      await save(worker, opened - HOUR);
+      expect(await setSessionSpawnedBy(worker, OWN, env.tempDir)).toBe(true);
+      expect(await mayStartGoal(OWN)).toBe(false);
+    });
+
+    it('takes no start time from a program that is no known harness', async () => {
+      await save(OLD, opened - 2 * HOUR, ended(opened - HOUR));
+      await save(OWN, opened - 2 * HOUR, { ...named(LEAD), parentSessionId: OLD });
+      runIn('sshd');
       expect(await mayStartGoal(OWN)).toBe(false);
     });
 
