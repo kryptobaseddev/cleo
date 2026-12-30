@@ -14,13 +14,18 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { GoalFileCopy, GoalKind, GoalRunCopy } from '@cleocode/contracts';
-import { GOAL_RUN_STATES, RESUME_GOAL_BYTES } from '@cleocode/contracts/goal-runtime.js';
+import {
+  GOAL_RUN_STATES,
+  RESUME_GOAL_BYTES,
+  RESUME_GOAL_LINE_BYTES,
+} from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
+import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
@@ -353,16 +358,44 @@ function continueWith(goal: OpenGoal): string | undefined {
   return finished ? `cleo goal start ${slug}; ${end}` : `cleo goal resume ${slug}`;
 }
 
-/** The other open goals in a few words, with the command that lists them. */
-function countOthers(goal: OpenGoal, others: readonly OpenGoal[]): string | undefined {
+/** A text in one line, cut after so many bytes. */
+function shorten(text: string, limit: number): string {
+  let short = '';
+  for (const char of text.replace(/\s+/g, ' ').trim()) {
+    if (Buffer.byteLength(short + char) > limit) return `${short}…`;
+    short += char;
+  }
+  return short;
+}
+
+/**
+ * The other open goals: how many, their ids as far as they fit, and the command that lists
+ * them all. A goal set in a harness has no id a person knows, so its text stands beside it.
+ */
+function nameOthers(goal: OpenGoal, others: readonly OpenGoal[], room: number): string | undefined {
   if (others.length === 0) return undefined;
   const twin = others.some(({ slug }) => slug === goal.slug) ? ', this one in two checkouts' : '';
-  return `${others.length} other open goal${others.length === 1 ? '' : 's'}${twin}: cleo goal status --open`;
+  const total = `${others.length} other open goal${others.length === 1 ? '' : 's'}${twin}`;
+  const names = others
+    .filter(({ slug }, i) => slug !== goal.slug && others.findIndex((o) => o.slug === slug) === i)
+    .map(({ slug, title, inHarness }) =>
+      inHarness ? `${slug} "${shorten(title ?? '', 30)}"` : slug,
+    );
+  for (let shown = names.length; shown > 0; shown--) {
+    const left = names.length - shown;
+    const more = left > 0 ? ` and ${left} more` : '';
+    const said = `${total}: ${names.slice(0, shown).join(', ')}${more}; all: cleo goal status --open`;
+    if (Buffer.byteLength(said) <= room) return said;
+  }
+  return `${total}: cleo goal status --open`;
 }
 
 /** Who ended a goal and when, as the next resume says once. */
 const endOf = ({ run }: OpenGoal): string | undefined =>
   run.ended && `ended by ${run.ended.by} at ${minuteOf(run.ended.at)}`;
+
+/** Most bytes of the other goals in the line, so that they leave the holds of a full board their room. */
+const OTHERS_BYTES = 256;
 
 /** Bytes of a title in {@link goalLine}. */
 const TITLE_BYTES = 60;
@@ -375,20 +408,17 @@ function goalLine(
   goal: OpenGoal,
   holder: string,
   command: string,
-  more: readonly (string | undefined)[],
+  others: readonly OpenGoal[],
+  ends: string | undefined,
 ): string {
   const { slug, run } = goal;
-  let title = '';
-  for (const char of (goal.title ?? '').replace(/\s+/g, ' ').trim()) {
-    if (Buffer.byteLength(title + char) > TITLE_BYTES) {
-      title += '…';
-      break;
-    }
-    title += char;
-  }
+  const title = shorten(goal.title ?? '', TITLE_BYTES);
   const proven = run.criteria.filter(({ status }) => status === 'pass').length;
   const facts = [title || slug, slug, `${proven}/${run.criteria.length}`, holder, command];
-  return `OWNER GOAL ${[...facts, ...more].filter(Boolean).join(' | ')}`;
+  const line = (more?: string): string =>
+    `OWNER GOAL ${[...facts, more, ends].filter(Boolean).join(' | ')}`;
+  const spare = RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line()) - 3;
+  return line(nameOthers(goal, others, Math.min(OTHERS_BYTES, spare)));
 }
 
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
@@ -475,6 +505,14 @@ export async function currentGoal(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<ResumeGoal | null> {
   const { open, ended: all } = await goalsToShow(root);
+  // The goal this session holds comes before one the owner set later.
+  const sessions = new Set(
+    TERMINAL_KEY_SOURCES.filter(({ kind }) => kind === 'provider').map(({ envVar }) => env[envVar]),
+  );
+  const mine = open.findIndex(
+    ({ run }) => run.harnessSessionId && sessions.has(run.harnessSessionId),
+  );
+  open.unshift(...open.splice(mine, mine < 0 ? 0 : 1));
   const news = all.filter((each) => !each.run.ended?.shown);
   // With no goal open, the one that was just ended is named once, on the next resume.
   const [goal, ...rest] = open.length > 0 ? open : news;
@@ -514,7 +552,8 @@ export async function currentGoal(
     goal,
     why ?? `${run.harness ?? 'driven'}${quiet}`,
     (why && !goal.run.ended && continueWith(goal)) || read,
-    [open.length > 0 ? countOthers(goal, rest) : undefined, ends],
+    open.length > 0 ? rest : [],
+    ends,
   );
 
   let shown: ShownGoal = {
@@ -529,7 +568,7 @@ export async function currentGoal(
   };
   const fits = (candidate: ShownGoal): boolean =>
     Buffer.byteLength(JSON.stringify(candidate)) <= RESUME_GOAL_BYTES;
-  if (!fits(shown)) return { status: 'withheld', line, read };
+  if (!fits(shown)) return { status, line, read };
   // In order of need. A prefix of the criteria would hide unproven work: all of them or none.
   const parts: (Partial<ShownGoal> | false | undefined)[] = [
     next && { next },
