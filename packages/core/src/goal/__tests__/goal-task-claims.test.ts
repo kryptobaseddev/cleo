@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import type { Session, SessionStatus } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readHeldWork } from '../../sessions/orphan-recovery.js';
 import { readProcessEntry, TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
@@ -150,6 +151,8 @@ describe('moveGoalClaims (T16660)', () => {
       ],
     });
     expect(await holderOf('T001')).toBe(OLD);
+    // It stays visible on resume, with the command that adopts all its work.
+    expect(JSON.stringify(await readHeldWork(env.tempDir))).toContain(`cleo claim adopt ${OLD}`);
     expect(await takeOvers()).toEqual([]);
   });
 
