@@ -1781,6 +1781,10 @@ export type ResumeGoal =
       text?: string;
       /** What a goal set in Codex may use and has used (T16652). */
       usage?: GoalRunCopy['usage'];
+      /** Goals its criteria came from by a split or combine (T16624). */
+      from?: readonly string[];
+      /** Goals its criteria moved to. */
+      became?: readonly string[];
       runId: string;
       proven: number;
       total: number;
