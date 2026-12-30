@@ -17,12 +17,7 @@
  *   loses, as a recorded conflict, to any later edit or reopen;
  * - a live row with no meta, or with a tombstone: I, dated as genesis dates an
  *   existing row, or just above the tombstone, so it loses to a newer value;
- * - a live meta row with no live row: the row is missing. Nobody recorded its
- *   deletion, and damage looks the same, so nothing is sent: the table stays
- *   suspect and the report names the rows (T16720). `cleo doctor sync-journal
- *   --repair` first brings back what the journal still holds
- *   (`apply/restore-missing.ts`). Only {@link RepairOptions.deleteMissing},
- *   with their exact number, writes a D for each, dated just above the last
+ * - a live meta row with no live row (an orphan): D, dated just above the last
  *   journaled change, so a later edit or reopen it removes is recorded as a
  *   conflict.
  *
@@ -138,7 +133,7 @@ export interface RepairPlan {
   readonly inserts: readonly RepairRow[];
   /** Live rows whose `chash` differs: U. */
   readonly updates: readonly RepairRow[];
-  /** Live meta rows without a live row: missing, a D only when confirmed (T16720). */
+  /** Live meta rows without a live row: D. */
   readonly deletes: readonly string[];
   /** Live rows without meta in a table never baselined: baselined, no op. */
   readonly unbaselined: readonly RepairRow[];
@@ -157,10 +152,7 @@ export interface RepairTableResult {
   readonly counts: {
     readonly inserts: number;
     readonly updates: number;
-    /** Missing rows journaled as deleted, on {@link RepairOptions.deleteMissing} only. */
     readonly deletes: number;
-    /** Rows that are gone without a recorded deletion and were left as they are (T16720). */
-    readonly missing: number;
     readonly baselinedRows: number;
     readonly held: number;
     readonly unidentified: number;
@@ -170,7 +162,6 @@ export interface RepairTableResult {
     readonly inserts: readonly string[];
     readonly updates: readonly string[];
     readonly deletes: readonly string[];
-    readonly missing: readonly string[];
   };
   /** The repair frame written, or null (dry run, nothing to emit, skipped). */
   readonly frame: string | null;
@@ -200,11 +191,6 @@ export interface RepairOptions {
   /** Restrict to these suspect tables (default: every suspect table). */
   readonly tables?: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
-  /**
-   * Journal the missing rows as deleted, on every device (T16720). It must be
-   * their exact number over the repaired tables, or nothing is deleted.
-   */
-  readonly deleteMissing?: number;
   /** The replica to seal as (default: the store's bound replica). */
   readonly replica?: string;
   /** Seal while `sync.seal` is unreleased (tests and Gate B only). */
@@ -705,17 +691,14 @@ function resultOf(
   plan: RepairPlan,
   frame: string | null,
   { reason, ledger = null }: Verdict,
-  confirmed = false,
 ): RepairTableResult {
-  const [deletes, missing] = confirmed ? [plan.deletes, []] : [[], plan.deletes];
   return {
     table: plan.table,
     baselined: plan.baselined,
     counts: {
       inserts: plan.inserts.length,
       updates: plan.updates.length,
-      deletes: deletes.length,
-      missing: missing.length,
+      deletes: plan.deletes.length,
       baselinedRows: plan.unbaselined.length,
       held: plan.held,
       unidentified: plan.unidentified,
@@ -723,8 +706,7 @@ function resultOf(
     sample: {
       inserts: plan.inserts.slice(0, REPAIR_SAMPLE_SIZE).map((r) => r.uid),
       updates: plan.updates.slice(0, REPAIR_SAMPLE_SIZE).map((r) => r.uid),
-      deletes: deletes.slice(0, REPAIR_SAMPLE_SIZE),
-      missing: missing.slice(0, REPAIR_SAMPLE_SIZE),
+      deletes: plan.deletes.slice(0, REPAIR_SAMPLE_SIZE),
     },
     frame,
     ledger,
@@ -760,14 +742,7 @@ function verifyAndClear(
         reason: `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`,
       };
     }
-    if (plan.deletes.length > 0) {
-      return {
-        reason:
-          `${plan.deletes.length} row(s) are missing here and nobody recorded their deletion: nothing was sent, other devices keep them. ` +
-          `\`${syncJournalRepairCommand(scope)}\` brings back what the journal holds; only if they were deleted on purpose, add \`--delete-missing <number of missing rows>\``,
-      };
-    }
-    const left = plan.inserts.length + plan.updates.length;
+    const left = plan.inserts.length + plan.updates.length + plan.deletes.length;
     if (left > 0) return { reason: `the rescan still finds ${left} row(s) to repair` };
     const count = (db.prepare(`SELECT count(*) AS n FROM ${q(table)}`).get() as { n: number }).n;
     const ledger = db.prepare('SELECT live, held FROM _sync_ledger WHERE tbl = ?').get(table) as
@@ -854,38 +829,17 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
   sealAll();
   if (suspect.length === 0) return { refused: null, dryRun, tables: [], sealed };
 
-  // What the caller confirmed, by name: a row that goes missing after this stays missing.
-  const confirmed = new Set<string>();
-  if (opts.deleteMissing !== undefined) {
-    for (const table of suspect) {
-      for (const uid of planRepair(db, opts.scope, table).deletes) confirmed.add(`${table}/${uid}`);
-    }
-    if (confirmed.size !== opts.deleteMissing) {
-      return {
-        ...empty(
-          `${confirmed.size} row(s) are missing, not ${opts.deleteMissing}: nothing was deleted; look at them again with \`cleo doctor sync-journal${opts.scope === 'global' ? ' --scope global' : ''}\``,
-          dryRun,
-        ),
-        sealed,
-      };
-    }
-  }
-
   const results: RepairTableResult[] = [];
   const written: Array<{ plan: RepairPlan; frame: string | null; mark: string }> = [];
   for (const table of suspect) {
     const out = withImmediateTransaction(db, () => {
       const mark = metaValue(db, `suspect:${table}`);
-      const found = planRepair(db, opts.scope, table);
-      const yes = found.deletes.filter((uid) => confirmed.has(`${table}/${uid}`));
-      const plan = opts.deleteMissing === undefined ? found : { ...found, deletes: yes };
+      const plan = planRepair(db, opts.scope, table);
       if (mark === undefined || plan.skipped !== null) return { plan, frame: null, mark };
       const def = captureTableDef(db, opts.scope, table);
       return {
         plan,
-        frame: def
-          ? writeRepairFrame(db, opts.scope, def, { ...plan, deletes: yes }, replica, now())
-          : null,
+        frame: def ? writeRepairFrame(db, opts.scope, def, plan, replica, now()) : null,
         mark,
       };
     });
@@ -899,7 +853,7 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
   sealAll();
   for (const w of written) {
     const verdict = verifyAndClear(db, opts.scope, w.plan.table, w.mark, replica, now());
-    results.push(resultOf(w.plan, w.frame, verdict, opts.deleteMissing !== undefined));
+    results.push(resultOf(w.plan, w.frame, verdict));
   }
   return { refused: null, dryRun, tables: results, sealed };
 }

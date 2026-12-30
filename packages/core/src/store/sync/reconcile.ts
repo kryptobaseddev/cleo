@@ -41,7 +41,6 @@ import { readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { undoEnabled } from './sequencing.js';
-import { markSuspect } from './structural.js';
 
 /** A row an unsent `rebind` transaction of an older CLEO could change wrongly ({@link unsentRebindRows}). */
 export interface UnsentRebindRow {
@@ -522,12 +521,6 @@ export function emitRebindFrame(
       if (r.sealedInsert && !r.deleted && readRowMetaFull(db, r.tbl, r.uid)?.held) continue;
       // Step 3 forgot that insert already; the D's seal takes one off again.
       if (r.sealedInsert) forget?.run(-1, r.tbl);
-      // Gone without a recorded deletion: damage looks the same, so nothing is
-      // sent and the repair looks at the table (T16720).
-      if (!r.deletion && !r.deleted) {
-        markSuspect(db, scope, [r.tbl]);
-        continue;
-      }
       // A D with its real before-image (T15089): the inherited delete's own
       // capture, else (sealed) the sealer reads it from the journal. A row the
       // journal never held is forgotten here, never sent with an empty image.

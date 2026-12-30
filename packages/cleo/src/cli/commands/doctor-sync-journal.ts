@@ -7,9 +7,7 @@
  * ops it would emit) and writes nothing. `--repair` seals pending captures,
  * emits the repair ops in a `repair` frame per table, seals them, verifies
  * the table (a clean rescan, the ledger equal to the count) and clears its
- * suspect key. A row that is gone without a recorded deletion is brought back
- * from the journal or named, never sent as deleted, unless `--delete-missing`
- * confirms the exact number (T16720).
+ * suspect key.
  *
  * @task T12987
  */
@@ -40,13 +38,6 @@ export const doctorSyncJournalCommand = defineCommand({
         'repair frame, seal them, verify (clean rescan, row counter set to the count) and clear the ' +
         'suspect mark. Opens the store like any cleo command, so pending migrations are applied',
     },
-    'delete-missing': {
-      type: 'string',
-      description:
-        'With --repair: rows are missing here because they were deleted on purpose. Send their deletion ' +
-        'to every device. Takes the exact number of missing rows; another number deletes nothing. ' +
-        'Without it, missing rows are brought back from the journal where possible, else only named',
-    },
     scope: {
       type: 'string',
       description: "Which store: 'project' (default) or 'global' (runs outside a project too)",
@@ -64,25 +55,9 @@ export const doctorSyncJournalCommand = defineCommand({
       process.exitCode = 6;
       return;
     }
-    const missing = args['delete-missing'] as string | undefined;
-    if (missing !== undefined && (args.repair !== true || !/^[1-9]\d*$/.test(missing))) {
-      cliError(
-        `--delete-missing takes the number of missing rows and needs --repair (received: ${missing})`,
-        'E_INVALID_INPUT',
-        {
-          fix: "Run 'cleo doctor sync-journal' to see which rows are missing and how many.",
-        },
-      );
-      process.exitCode = 6;
-      return;
-    }
     // The global store needs no project: never resolve one for it (T15146).
     const root = scope === 'global' ? undefined : getProjectRoot();
-    const result = await runSyncRepair(root, {
-      repair: args.repair === true,
-      scope,
-      ...(missing !== undefined ? { deleteMissing: Number(missing) } : {}),
-    });
+    const result = await runSyncRepair(root, { repair: args.repair === true, scope });
     cliOutput(result, { command: 'doctor', operation: 'doctor.sync-journal.run' });
     if (args.repair === true && (result.report.refused !== null || result.suspect.length > 0)) {
       process.exitCode = 1;
