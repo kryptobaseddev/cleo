@@ -220,7 +220,7 @@ export async function savePlan(
         // @sync-invariant none:local-only without a version nobody can say what they read; nothing was written
         return engineError('E_CONFLICT', `Plan ${slug} has no version history yet`, {
           exitCode: ExitCode.VERSION_CONFLICT,
-          fix: `cleo docs migrate, then: cleo plan ${slug}`,
+          fix: `Run \`cleo docs migrate\`, then \`cleo plan ${slug}\`.`,
         });
       if (differs && input.base !== head)
         // @sync-invariant none:local-only the writer has not read the current text; nothing was written
@@ -231,7 +231,7 @@ export async function savePlan(
             : `Plan ${slug} exists; name the version you changed`,
           {
             exitCode: ExitCode.VERSION_CONFLICT,
-            fix: `Read it with cleo docs fetch ${slug} --content, then: cleo plan save ${slug} --base ${head}`,
+            fix: `Read it with \`cleo docs fetch ${slug} --content\`, then run \`cleo plan save ${slug} --base ${head}\`.`,
           },
         );
       await ask(taskId);
