@@ -49,7 +49,12 @@ describe('replayTaskHolds input (T15688)', () => {
 });
 
 /** A task checkpoint on T001 as it is stored. */
-const checkpoint = (action: string, unverified: boolean, blockers: string[] = []) =>
+const checkpoint = (
+  action: string,
+  unverified: boolean,
+  blockers: string[] = [],
+  marks: { keepsHolds?: true } = {},
+) =>
   `2026-12-26 11:00:00 UTC: ${JSON.stringify({
     leadHandoff: {
       kind: 'task',
@@ -59,6 +64,7 @@ const checkpoint = (action: string, unverified: boolean, blockers: string[] = []
       blockers,
       savedNextAction: action,
     },
+    ...marks,
     ...(unverified && { unverified: true }),
   })}`;
 
@@ -99,6 +105,24 @@ describe('a checkpoint never loses a hold (T15688)', () => {
         expect(row.retirement).toMatchObject({ noteNumber: 3, digest: expect.any(String) });
       if (kept) expect(after.standing).toEqual([{ ...before.standing[0], keptBy: 3 }]);
     }
+  });
+
+  it.each(cases)('a save from T16632 on: $who saves $action over $hold', ({
+    hold,
+    action,
+    who,
+  }) => {
+    const notes = [`2026-12-26 10:00:00 UTC: ${hold}`, 'HOLD: a second note'];
+    const before = replayTaskHolds('T001', notes).standing;
+    const save = checkpoint(action, who === 'worker', ['HOLD: its own'], { keepsHolds: true });
+    const after = replayTaskHolds('T001', [...notes, save, save.replace('its own', 'the next')]);
+    expect(after.retired).toEqual([]);
+    expect(after.standing.slice(0, before.length)).toMatchObject(before);
+    const keys = after.standing.map(({ key }) => key);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(after.standing.map(({ text }) => text)).toEqual(
+      expect.arrayContaining(['HOLD: its own', 'HOLD: the next']),
+    );
   });
 
   it('a worker who repeats a STOP as a blocker does not become its author', () => {
