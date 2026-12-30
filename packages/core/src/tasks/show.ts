@@ -489,8 +489,8 @@ async function readShowPlanChange(
   attachments: readonly TaskShowAttachmentEntry[],
 ): Promise<PlanChange | null> {
   if (!attachments.some((a) => a.type === 'plan')) return null;
-  const { taskPlanChange } = await import('../plan/change.js');
-  return taskPlanChange(projectRoot, taskId).catch(() => null);
+  const { checkedPlanChange, taskPlanChange } = await import('../plan/change.js');
+  return (await checkedPlanChange(() => taskPlanChange(projectRoot, taskId))).change;
 }
 
 /**

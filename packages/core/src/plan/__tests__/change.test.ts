@@ -4,15 +4,17 @@
  * @task T16617
  */
 
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { WarningCollector, withWarningCollector } from '@cleocode/lafs/envelope';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordNewDocIdentity, updateDocBySlug } from '../../docs/docs-update.js';
 import { currentGoal } from '../../goal/current.js';
+import { goalStatus } from '../../goal/status.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { taskShowOperation } from '../../tasks/show.js';
-import { taskPlanChange } from '../change.js';
+import { checkedPlanChange, taskPlanChange } from '../change.js';
 import { nextStepAfterEdit, planSteps } from '../steps.js';
 
 const BEFORE = '# Recover the marker\n\n## Steps\n1. Write marker one\n2. Write marker two\n';
@@ -111,6 +113,84 @@ describe('the plan of a running goal (T16617)', () => {
       data: { planChange: change },
     });
     expect(readFileSync(join(goal, 'run.json'), 'utf8')).toBe(run);
+  });
+
+  it('shows the edit of a second session to the session that runs the goal', async () => {
+    const at = new Date().toISOString();
+    for (const id of ['ses_20261230000000_aaaaaa', 'ses_20261230000000_bbbbbb'])
+      await env.accessor.upsertSingleSession({
+        id,
+        name: id,
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: 'T001', setAt: at },
+        startedAt: at,
+        lastActivity: at,
+      });
+    const bin = join(env.tempDir, 'bin');
+    mkdirSync(bin);
+    const live = {
+      schemaVersion: 1,
+      goal: 't001',
+      runId: 'r1',
+      title: 'Markers',
+      status: 'running',
+      turn: 2,
+      reason: null,
+      criteria: [],
+      proven: 1,
+      total: 2,
+      budget: { ratio: 0, parts: [] },
+      verdict: null,
+      blocker: null,
+      updatedAt: Date.now(),
+    };
+    writeFileSync(join(bin, 'cleo-goal'), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(live)}'\n`);
+    chmodSync(join(bin, 'cleo-goal'), 0o755);
+    const readInFirst = () => {
+      vi.stubEnv('CLEO_SESSION_ID', 'ses_20261230000000_aaaaaa');
+      return goalStatus({ projectRoot: env.tempDir, env: { PATH: bin } });
+    };
+
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261230000000_aaaaaa');
+    await addPlan(BEFORE);
+    startRun(Date.now() + 5);
+    await new Promise((done) => setTimeout(done, 10));
+    expect(await readInFirst()).not.toHaveProperty('data.planChange');
+
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261230000000_bbbbbb');
+    const saved = await editPlan(AFTER);
+    const version = saved.ok ? saved.result.headVersionUid : undefined;
+    expect(await readInFirst()).toMatchObject({
+      success: true,
+      data: {
+        live: { proven: 1, total: 2 },
+        planChange: { plan: 'marker-plan', to: version, next: 'Write marker three' },
+      },
+    });
+  });
+
+  it('notices the plan of the epic above the task, and says when it cannot check', async () => {
+    await seedTasks(env.accessor, [
+      { id: 'T001', title: 'Epic', type: 'epic' },
+      { id: 'T002', title: 'Markers', parentId: 'T001' },
+    ]);
+    await addPlan(BEFORE);
+    startRun(Date.now() + 5);
+    writeFileSync(
+      join(goal, 'goal.yaml'),
+      'schema: goal/v1\nid: t001\ntitle: Markers\ncleo: {tasks: [{id: T002}]}\ncriteria: []\n',
+    );
+    await new Promise((done) => setTimeout(done, 10));
+    await editPlan(AFTER);
+    expect(await taskPlanChange(env.tempDir, 'T002')).toMatchObject({ plan: 'marker-plan' });
+
+    const warnings = new WarningCollector();
+    const failed = await withWarningCollector(warnings, () =>
+      checkedPlanChange(() => Promise.reject(new Error('disk error'))),
+    );
+    expect(failed).toEqual({ change: null, unread: 'disk error' });
+    expect(JSON.stringify(warnings)).toContain('W_PLAN_NOT_CHECKED');
   });
 
   it('is silent again when the edit is taken back, and for a plan written after the start', async () => {

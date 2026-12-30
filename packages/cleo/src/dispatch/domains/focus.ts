@@ -568,7 +568,8 @@ async function buildFocusEnvelope(
   const plans = attachedDocs?.some((doc) => doc.type === 'plan')
     ? await fetchPlans(projectRoot, id, sourceDiagnostics)
     : undefined;
-  const planChange = plans ? await fetchPlanChange(projectRoot, id, sourceDiagnostics) : null;
+  // Also without a plan of its own: the plan can be on the epic above.
+  const planChange = await fetchPlanChange(projectRoot, id, sourceDiagnostics);
   const envelope: FocusShowResult = {
     identity,
     scope,

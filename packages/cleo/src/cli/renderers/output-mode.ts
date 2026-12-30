@@ -553,7 +553,8 @@ function goalSummary({
     !ended && `driven=${driver?.driven ?? 'unknown'} stops=${live.bound?.stops ?? 'unknown'}`,
     planChange &&
       `plan changed ${planChange.next ? `next ${short(planChange.next, 200)} ` : ''}${planChange.read}`,
-    open && `open ${short(open.id, 24)} ${short(open.statement, 240)}`,
+    open &&
+      `${planChange ? 'goal criterion ' : ''}open ${short(open.id, 24)} ${short(open.statement, 240)}`,
     live.blocker && `blocked ${short(live.blocker.reason, 100)}`,
     continuationWarning && short(continuationWarning, 200),
     goals.length > 1 && `${goals.length} contracts`,

@@ -368,6 +368,53 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     expect(JSON.parse(captured()).data).toEqual(data);
   });
 
+  it('T16617 gives a line per plan, one for a single plan and a text for none', () => {
+    const line = {
+      ref: 'read-lab-reports',
+      title: 'Read lab\nreports',
+      state: 'active',
+      progress: { proven: 1, total: 3 },
+      people: ['anna (claude)'],
+      next: { text: 'Name the values', source: 'criterion' },
+      waitsFor: null,
+    };
+    const one =
+      'read-lab-reports [active] Read lab reports | 1/3 | anna (claude) | next Name the values';
+    setSummaryMode(true);
+    cliOutput(
+      { total: 1, plans: [line], plan: line },
+      { command: 'plan', operation: 'tasks.plans' },
+    );
+    expect(captured()).toBe(`${one}\n`);
+    const waits = { ...line, ref: 'b', people: [], waitsFor: { what: 'an answer of the owner' } };
+    expect(
+      renderSummary({ total: 3, plans: [line, waits] }, 'tasks.plans').text.split('\n'),
+    ).toEqual([
+      one,
+      'b [active] Read lab reports | 1/3 | nobody | next Name the values | waits for an answer of the owner',
+      '1 more',
+    ]);
+    expect(renderSummary({ total: 0, plans: [] }, 'tasks.plans').text).toContain('No open plan');
+  });
+
+  it('T16617 tells the step of a changed plan from the open criterion of the locked goal', () => {
+    const live = {
+      goal: 't001',
+      status: 'running',
+      runId: 'r1',
+      proven: 1,
+      total: 2,
+      criteria: [{ id: 'C2', statement: 'Write two', essential: true, status: 'fail' }],
+    };
+    const planChange = { next: 'Write three', read: 'cleo plan marker-plan' };
+    const { text } = renderSummary(
+      { runtime: 'installed', live, goals: [], planChange },
+      'goal.status',
+    );
+    expect(text).toContain('plan changed next Write three cleo plan marker-plan');
+    expect(text).toContain('goal criterion open C2 Write two');
+  });
+
   it('T16684 shows zeros for an empty board without making up a candidate', () => {
     const metrics = {
       totalTasks: 0,

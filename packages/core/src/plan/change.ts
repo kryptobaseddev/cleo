@@ -12,7 +12,7 @@ import type { PlanChange } from '@cleocode/contracts';
 
 /** What is needed of a goal run. */
 export interface PlannedRun {
-  /** Tasks the goal serves; their plans are its plans. */
+  /** Tasks the goal serves; their plans and those of the tasks above them are its plans. */
   readonly tasks: readonly string[];
   /** Start of the run, epoch milliseconds. */
   readonly startedAt: number;
@@ -39,7 +39,14 @@ export async function planChangeOf(
   const store = createAttachmentStore();
   const changes: PlanChange[] = [];
   const seen = new Set<string>();
-  for (const ownerId of run.tasks) {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const owners = new Set(run.tasks);
+  for (const id of run.tasks) {
+    const parent = (await accessor.loadSingleTask(id))?.parentId;
+    if (parent) owners.add(parent);
+  }
+  for (const ownerId of owners) {
     for (const { slug, metadata } of await store.listAllInProject(projectRoot, {
       type: 'plan',
       ownerId,
@@ -60,7 +67,10 @@ export async function planChangeOf(
       dated.sort((a, b) => a.at - b.at || a.version.versionNumber - b.version.versionNumber);
       const from = dated.findLast(({ at }) => at <= run.startedAt);
       const to = dated.findLast(({ version }) => version.contentHash === metadata.sha256);
-      if (!from?.bytes || !to?.bytes || from.version.contentHash === metadata.sha256) continue;
+      if (!from || !to || from.version.contentHash === metadata.sha256) continue;
+      if (!from.bytes || !to.bytes)
+        // @sync-invariant none:input-shape a read that cannot compare; nothing is written
+        throw new Error(`a version of plan ${slug} has no text here`);
       const { nextStepAfterEdit, planSteps } = await import('./steps.js');
       changes.push({
         plan: slug,
@@ -107,12 +117,24 @@ export async function taskPlanChange(
 }
 
 /**
- * The change in one sentence, for the line of a goal.
+ * Run a check for an edited plan. One that cannot be read is said, never taken for "no change".
  *
- * @param change - The change.
- * @returns Which plan, its version, the step to go on with and the command that opens it.
+ * @param check - {@link planChangeOf} or {@link taskPlanChange}.
+ * @returns The change, null without one, or the reason it was not checked.
  */
-export function planChangeText(change: PlanChange): string {
-  const step = change.next === null ? '' : `; next step now: ${change.next}`;
-  return `plan ${change.plan} changed at ${change.at} (version ${change.to})${step}: ${change.read}`;
+export async function checkedPlanChange(
+  check: () => Promise<PlanChange | null>,
+): Promise<{ change: PlanChange | null; unread?: string }> {
+  try {
+    return { change: await check() };
+  } catch (error) {
+    const unread = error instanceof Error ? error.message : String(error);
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:input-shape a note on a read; it refuses nothing
+      code: 'W_PLAN_NOT_CHECKED',
+      message: `Not checked whether the plan changed since the goal started: ${unread}`,
+    });
+    return { change: null, unread };
+  }
 }

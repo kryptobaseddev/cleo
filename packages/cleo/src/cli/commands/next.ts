@@ -46,7 +46,7 @@ export const nextCommand = defineCommand({
         'tasks',
         'plan',
         {},
-        { command: 'next', operation: 'tasks.plan' },
+        { command: 'next --all', operation: 'tasks.plan' },
       );
       return;
     }

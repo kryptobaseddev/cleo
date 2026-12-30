@@ -4,6 +4,7 @@
  * @task T16617
  */
 
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import type { EngineResult } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
@@ -18,9 +19,9 @@ import { resolveBoundSession } from '../store/session-store.js';
 import { resolveClaimAgent } from '../task-work/claims.js';
 import { addTask } from '../tasks/add.js';
 import { updateTask } from '../tasks/update.js';
-import { harnessesOf, planLogNote } from './log.js';
+import { harnessesOf, planLogNote, readPlanLog } from './log.js';
 import { planSteps } from './steps.js';
-import { APPROVE_PLAN } from './view.js';
+import { APPROVE_PLAN, planQuestionMark, readApproval } from './view.js';
 
 /** Label of a task that `cleo plan save` made for its plan. */
 const PLAN_LABEL = 'plan';
@@ -129,6 +130,27 @@ async function logSave(root: string, taskId: string, slug: string, text: string)
   await updateTask({ taskId, notes: planLogNote(slug, by, 'saved', { text }) }, root);
 }
 
+/** Ask the owner about this text of the plan, once: a repeat gives the question that is there. */
+async function askAbout(
+  root: string,
+  plan: { taskId: string; slug: string; title: string; text: string },
+): Promise<string> {
+  const sha256 = createHash('sha256').update(plan.text).digest('hex');
+  const asked = await readApproval(root, plan.taskId, plan.slug, sha256);
+  if (asked?.id && asked.current && (asked.answer === null || asked.answer === APPROVE_PLAN))
+    return asked.id;
+  const { askOwner } = await import('../tasks/owner-ask.js');
+  const { decisionId } = await askOwner(root, plan.taskId, {
+    question: `Start the plan "${plan.title}"? ${planQuestionMark(plan.slug, sha256)}`,
+    options: [
+      { label: APPROVE_PLAN, description: 'Agents carry the plan out as it is now.' },
+      { label: 'Change', description: 'Nothing starts; the plan is changed and asked again.' },
+    ],
+    recommended: APPROVE_PLAN,
+  });
+  return decisionId;
+}
+
 /**
  * Create or change a plan with its task and links. A repeat of a save that was cut off goes on
  * where it stopped: the task is found by its key, the document by its slug.
@@ -171,6 +193,12 @@ export async function savePlan(
     let taskId: string;
     let version: string | null = null;
     let changed = true;
+    let question: string | undefined;
+    // Asked before the document is written: a save that is cut off never leaves a plan that waits for nobody.
+    const ask = async (owner: string) => {
+      if (input.owner)
+        question = await askAbout(root, { taskId: owner, slug, title, text: input.text });
+    };
     const added: string[] = [];
     const left: string[] = [];
     if (existing) {
@@ -198,9 +226,12 @@ export async function savePlan(
             fix: `Read it with cleo docs fetch ${slug} --content, then: cleo plan save ${slug} --base ${head}`,
           },
         );
+      await ask(taskId);
       const saved = await updateDocBySlug(root, {
         slug,
         content: input.text,
+        // Without a status the update would make a proposed plan a draft again.
+        status: existing.lifecycleStatus,
         ...(input.base && { baseVersionUid: input.base }),
       });
       if (!saved.ok)
@@ -211,7 +242,8 @@ export async function savePlan(
       // Only a task made for the plan follows its steps. What is there stays, with its proofs.
       const have = (task?.acceptance ?? []).filter((each) => typeof each === 'string');
       const plain = have.length === (task?.acceptance ?? []).length;
-      if (changed && plain && task?.labels?.includes(PLAN_LABEL)) {
+      // Also when the text is the same: an earlier save may have been cut off before this.
+      if (plain && task?.labels?.includes(PLAN_LABEL)) {
         added.push(...steps.filter((step) => !have.includes(step)));
         const fill = criteriaOf(title, []);
         left.push(...have.filter((each) => !steps.includes(each) && !fill.includes(each)));
@@ -250,24 +282,14 @@ export async function savePlan(
         );
         taskId = made.task.id;
       }
+      await ask(taskId);
       const doc = await addDoc({ ownerId: taskId, slug, content: input.text });
       if (!doc.success) return doc;
       version = doc.data.headVersionUid ?? null;
     }
-    if (changed) await logSave(root, taskId, slug, title);
-    let question: string | undefined;
-    if (input.owner) {
-      const { askOwner } = await import('../tasks/owner-ask.js');
-      const asked = await askOwner(root, taskId, {
-        question: `Start the plan "${title}"? (cleo plan ${slug})`,
-        options: [
-          { label: APPROVE_PLAN, description: 'Agents carry the plan out as it is now.' },
-          { label: 'Change', description: 'Nothing starts; the plan is changed and asked again.' },
-        ],
-        recommended: APPROVE_PLAN,
-      });
-      question = asked.decisionId;
-    }
+    const notes = (await accessor.loadSingleTask(taskId))?.notes ?? [];
+    if (changed || !readPlanLog(notes, slug).some((entry) => entry.event === 'saved'))
+      await logSave(root, taskId, slug, title);
     return engineSuccess({
       plan: slug,
       created: !existing,

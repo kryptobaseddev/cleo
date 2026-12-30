@@ -23,7 +23,7 @@ import type {
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isWithin } from '../nexus/stored-roots.js';
-import { getProjectRoot } from '../paths.js';
+import { getProjectRoot, resolveStoreCleoDir } from '../paths.js';
 import { draftDirectories, readDraftFile } from './draft-paths.js';
 import { boundHookFile, goalDriver } from './driver.js';
 import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
@@ -100,16 +100,15 @@ async function livePlanChange(
 ): Promise<PlanChange | null> {
   const tasks = goals.find((goal) => goal.slug === slug)?.tasks ?? [];
   if (tasks.length === 0) return null;
-  try {
-    const { openGoals } = await import('./current.js');
-    const { planChangeOf } = await import('../plan/change.js');
-    onStoreRead?.();
+  if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return null;
+  onStoreRead?.();
+  const { openGoals } = await import('./current.js');
+  const { checkedPlanChange, planChangeOf } = await import('../plan/change.js');
+  const { change } = await checkedPlanChange(async () => {
     const run = (await openGoals(realpathSync(root))).find((goal) => goal.slug === slug)?.run;
-    return run ? await planChangeOf(root, { ...run, tasks }) : null;
-  } catch {
-    // An unreadable docs store is no change; the run is reported either way.
-    return null;
-  }
+    return run ? planChangeOf(root, { ...run, tasks }) : null;
+  });
+  return change;
 }
 
 /**

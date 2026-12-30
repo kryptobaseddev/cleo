@@ -12,7 +12,6 @@ import type {
   AcRow,
   EngineResult,
   PlanGoal,
-  PlanHolder,
   PlanLine,
   PlanState,
   PlanStep,
@@ -34,13 +33,23 @@ import { sessionLastSeenMs } from '../store/session-store.js';
 import { isLiveClaim } from '../store/task-claim.js';
 import { uncoveredAcRows } from '../tasks/ac-coverage-gate.js';
 import { planChangeOf } from './change.js';
-import { criterionHolder, harnessesOf, type PlanLogRow, readPlanLog } from './log.js';
+import { criterionHolder, type HeldBy, harnessesOf, type PlanLogRow, readPlanLog } from './log.js';
 
 /** Plans listed at most; `total` carries the number. */
 const PLAN_LIMIT = 20;
 
 /** Log entries one plan shows. */
 const LOG_LIMIT = 20;
+
+/** A step with the session that holds it. */
+export interface HeldStep extends PlanStep {
+  readonly holder: HeldBy | null;
+}
+
+/** A plan as core reads it; {@link publicView} is what leaves it. */
+export interface HeldPlan extends PlanView {
+  readonly steps: HeldStep[];
+}
 
 /** What several plans share, read once. */
 interface Shared {
@@ -69,7 +78,7 @@ function claimHolder(
   sessions: ReadonlyMap<string, Session>,
   harnesses: ReadonlyMap<string, string>,
   now: number,
-): PlanHolder | null {
+): HeldBy | null {
   const { claim } = task;
   if (!claim) return null;
   const session = sessions.get(claim.sessionId);
@@ -101,7 +110,7 @@ async function readSteps(
   task: Task,
   log: readonly PlanLogRow[],
   goalCriteria: readonly { readonly statement: string; readonly status: string }[],
-): Promise<PlanStep[]> {
+): Promise<HeldStep[]> {
   const accessor = await getTaskAccessor(shared.root);
   const children = await accessor.getChildren(task.id);
   const rows: AcRow[] = (await accessor.getAcRows(task.id)).filter((r) => r.kind !== 'child_task');
@@ -119,13 +128,18 @@ async function readSteps(
   ]);
   const harnesses = await harnessesOf(shared.root, [...sessions.keys()]);
   const finished = TERMINAL_TASK_STATUSES.has(task.status);
-  const step = (id: string, text: string, done: boolean, holder: PlanHolder | null): PlanStep => ({
-    ref: id,
-    text,
-    done,
-    holder: done ? null : holder,
-    ...(!done && !holder?.live && { take: `cleo plan join ${ref} --step ${id}` }),
-  });
+  const step = (id: string, text: string, done: boolean, holder: HeldBy | null): HeldStep => {
+    const last = log.findLast((entry) => entry.step === id);
+    const reported = !done && !holder?.live && last?.event === 'done';
+    return {
+      ref: id,
+      text,
+      done,
+      holder: done ? null : holder,
+      ...(reported && last && { reported: { agent: last.agent, at: last.at } }),
+      ...(!done && !holder?.live && { take: `cleo plan join ${ref} --step ${id}` }),
+    };
+  };
   return [
     ...rows.map((row) =>
       step(
@@ -164,32 +178,65 @@ function readGoal(shared: Shared, taskId: string) {
   return { goal, tasks: draft.tasks, run: run?.run };
 }
 
-/** Whether the owner approved the plan, when it was put to them (`cleo plan save --owner`). */
-async function readApproval(
+/** Label of the option with which the owner approves a plan. */
+export const APPROVE_PLAN = 'Start';
+
+/** The end of an owner question about a plan: which plan, and the text the owner is asked about. */
+export const planQuestionMark = (slug: string, sha256: string): string =>
+  `(cleo plan ${slug}, text ${sha256.slice(0, 12)})`;
+
+/** The newest owner question about a plan (`cleo plan save --owner`). */
+export interface PlanApproval {
+  /** The question; null when it could not be read. */
+  readonly id: string | null;
+  /** The chosen option, null while it is open. */
+  readonly answer: string | null;
+  /** Whether it was asked about the text the plan has now. */
+  readonly current: boolean;
+}
+
+/**
+ * Whether the owner approved a plan that was put to them.
+ *
+ * @param root - Project root.
+ * @param taskId - The plan's task.
+ * @param slug - The plan.
+ * @param sha256 - Hash of its text.
+ * @returns The newest question about it, null when none was asked.
+ */
+export async function readApproval(
   root: string,
   taskId: string,
   slug: string,
-): Promise<{ id: string; answer: string | null } | null> {
-  const { getNativeTasksDb } = await import('../store/sqlite.js');
+  sha256: string,
+): Promise<PlanApproval | null> {
+  const { getDb, getNativeTasksDb } = await import('../store/sqlite.js');
   const { OWNER_QUESTION_PHASE, ownerAnswerOption } = await import('../tasks/owner-ask.js');
-  const native = getNativeTasksDb(root);
-  if (!native) return null;
   try {
-    const row = native
-      .prepare(`SELECT id FROM main.brain_decisions WHERE context_phase = ? AND context_task_id = ?
-        AND decision LIKE ? ORDER BY created_at DESC, id DESC LIMIT 1`)
-      .get(OWNER_QUESTION_PHASE, taskId, `%(cleo plan ${slug})`);
+    await getDb(root);
+    const row = getNativeTasksDb(root)
+      ?.prepare(`SELECT id, decision FROM main.brain_decisions WHERE context_phase = ?
+        AND context_task_id = ? AND decision LIKE ? ORDER BY created_at DESC, id DESC LIMIT 1`)
+      .get(OWNER_QUESTION_PHASE, taskId, `%(cleo plan ${slug}, text %)`);
     if (!row) return null;
     const id = String(row['id']);
-    return { id, answer: await ownerAnswerOption(root, id) };
-  } catch {
-    // A project that never opened its memory has asked nothing.
-    return null;
+    const current = String(row['decision']).endsWith(planQuestionMark(slug, sha256));
+    return { id, answer: await ownerAnswerOption(root, id), current };
+  } catch (error) {
+    // A project that never opened its memory has asked nothing. Any other failure is no approval.
+    if (error instanceof Error && /no such table/i.test(error.message)) return null;
+    return { id: null, answer: null, current: false };
   }
 }
 
-/** Label of the option with which the owner approves a plan. */
-export const APPROVE_PLAN = 'Start';
+/** What a plan waits for from the owner, null when it may be started. */
+function ownerWait(proposed: boolean, approval: PlanApproval | null): string | null {
+  if (approval === null) return proposed ? 'an answer of the owner' : null;
+  if (approval.id === null) return 'the owner: whether they approved it could not be read';
+  if (approval.answer === null) return 'an answer of the owner';
+  if (approval.answer !== APPROVE_PLAN) return 'the owner asked for a change of the plan';
+  return approval.current ? null : 'the owner: the plan was changed since they approved it';
+}
 
 function stateOf(facts: {
   task: Task | null;
@@ -208,7 +255,7 @@ function stateOf(facts: {
 }
 
 /** Read one plan. */
-async function readView(shared: Shared, row: OpenPlanRow): Promise<PlanView> {
+async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
   const { root } = shared;
   const ref = row.slug ?? row.metadata.id;
   const accessor = await getTaskAccessor(root);
@@ -222,15 +269,15 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<PlanView> {
   const log = readPlanLog(task?.notes ?? [], ref);
   const found = task && readGoal(shared, task.id);
   const steps = task ? await readSteps(shared, ref, task, log, found?.run?.criteria ?? []) : [];
-  const approval = task && row.slug ? await readApproval(root, task.id, row.slug) : null;
-  const refused = approval !== null && approval.answer !== null && approval.answer !== APPROVE_PLAN;
-  const waits = row.waits || (approval !== null && approval.answer !== APPROVE_PLAN);
+  const approval =
+    task && row.slug ? await readApproval(root, task.id, row.slug, row.metadata.sha256) : null;
+  const waits = ownerWait(row.waits, approval);
   const change = found?.run
     ? await planChangeOf(root, { ...found.run, tasks: found.tasks }).catch(() => null)
     : null;
   const live = steps.flatMap((step) => (step.holder?.live ? [step.holder] : []));
   const people = [...new Set(live.map((h) => `${h.agent} (${h.harness ?? 'harness unknown'})`))];
-  const first = steps.find((step) => !step.done && !step.holder?.live);
+  const first = steps.find((step) => isFree(step));
   const text = body?.bytes.toString('utf8') ?? '';
   const about = task && { taskId: task.id, slug: row.slug, text };
   const { planGoal, planNext } = await import('./context.js');
@@ -251,20 +298,18 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<PlanView> {
     taskId: task?.id ?? null,
     state: stateOf({
       task,
-      waits,
-      approved: approval?.answer === APPROVE_PLAN,
+      waits: waits !== null,
+      approved: approval !== null && waits === null,
       people: people.length,
       goalStatus: found?.goal.status,
     }),
     progress: { proven: steps.filter((step) => step.done).length, total: steps.length },
     people,
     next: task && TERMINAL_TASK_STATUSES.has(task.status) ? null : next,
-    waitsFor: waits
-      ? {
-          what: refused ? 'the owner asked for a change of the plan' : 'an answer of the owner',
-          ...(approval && { read: `cleo ask show ${approval.id}` }),
-        }
-      : null,
+    waitsFor:
+      waits === null
+        ? null
+        : { what: waits, ...(approval?.id && { read: `cleo ask show ${approval.id}` }) },
     goal: running ? goalOf(running) : (found?.goal ?? null),
     change,
     open: `cleo plan ${ref}`,
@@ -276,6 +321,10 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<PlanView> {
   };
 }
 
+/** Whether a step may be handed out: open, held by nobody, and not reported done. */
+export const isFree = (step: PlanStep): boolean =>
+  !step.done && !step.holder?.live && !step.reported;
+
 const goalOf = ({ found: _found, ...goal }: PlanGoal & { found: OpenGoal }): PlanGoal => goal;
 
 const lineOf = ({
@@ -286,6 +335,23 @@ const lineOf = ({
   read: _read,
   ...line
 }: PlanView): PlanLine => line;
+
+/**
+ * A plan as it leaves core: without the ids of sessions.
+ *
+ * @param plan - The plan.
+ * @returns The same plan.
+ */
+export function publicView(plan: HeldPlan): PlanView {
+  return {
+    ...plan,
+    steps: plan.steps.map(({ holder, ...step }) => {
+      if (!holder) return { ...step, holder };
+      const { sessionId: _session, ...shown } = holder;
+      return { ...step, holder: shown };
+    }),
+  };
+}
 
 /** The plans a query names, best first, and whether it names exactly the first. */
 async function findPlans(
@@ -311,14 +377,22 @@ async function findPlans(
   };
   const exact = /^\S+$/.test(query) ? await named(query.toLowerCase()) : undefined;
   if (exact) return { rows: [exact], one: true };
+  // A slug or an id that is not there names nothing else.
+  if (/^\S*[-_\d]\S*$/.test(query)) return { rows: [], one: false };
   const { searchAllProjectDocs } = await import('../docs/docs-ops.js');
   const { hits } = await searchAllProjectDocs(query, { projectRoot: root, type: 'plan' });
   const rows: OpenPlanRow[] = [];
+  const words = foldDocName(query).split(' ');
+  const telling = words.filter((word) => word.length > 2);
   for (const { slug, revisionOf } of hits) {
     const row = slug && !revisionOf ? await named(slug) : undefined;
-    if (row && !rows.includes(row)) rows.push(row);
+    if (!row || rows.includes(row)) continue;
+    // The search also returns texts that only look alike. Half of the words must be in the plan.
+    const body = (await store.get(row.metadata.sha256, root))?.bytes.toString('utf8') ?? '';
+    const text = foldDocName(`${row.slug} ${row.summary ?? ''} ${body}`);
+    if (telling.filter((word) => text.includes(word)).length * 2 >= Math.max(1, telling.length))
+      rows.push(row);
   }
-  const words = foldDocName(query).split(' ');
   const hasAll = (row: OpenPlanRow) => {
     const name = new Set(foldDocName(`${row.slug ?? ''} ${row.summary ?? ''}`).split(' '));
     return words.every((word) => name.has(word));
@@ -344,8 +418,22 @@ export async function readPlans(
   projectRoot: string,
   params: PlansParams = {},
 ): Promise<EngineResult<PlansResult>> {
+  const found = await readHeldPlans(projectRoot, params.query?.trim());
+  if (!found.success) return found;
+  const { total, views, one } = found.data;
+  const [first] = views;
+  return engineSuccess({
+    total,
+    plans: views.map((plan) => lineOf(plan)),
+    ...(one && first && { plan: publicView(first) }),
+  });
+}
+
+async function readHeldPlans(
+  projectRoot: string,
+  query: string | undefined,
+): Promise<EngineResult<{ total: number; views: HeldPlan[]; one: boolean }>> {
   const root = realpathSync(projectRoot);
-  const query = params.query?.trim();
   const { rows, one } = query
     ? await findPlans(root, query)
     : { rows: (await openPlanRows(root)).rows, one: false };
@@ -356,15 +444,10 @@ export async function readPlans(
       fix: 'cleo plan',
     });
   const shared = await readShared(root);
-  const ordered = query ? rows : [...rows].sort((a, b) => Number(b.waits) - Number(a.waits));
-  const views: PlanView[] = [];
-  for (const row of ordered.slice(0, PLAN_LIMIT)) views.push(await readView(shared, row));
-  const [first] = views;
-  return engineSuccess({
-    total: rows.length,
-    plans: views.map(lineOf),
-    ...(one && first && { plan: first }),
-  });
+  const views: HeldPlan[] = [];
+  for (const row of rows.slice(0, PLAN_LIMIT)) views.push(await readView(shared, row));
+  if (!query) views.sort((a, b) => Number(b.waitsFor !== null) - Number(a.waitsFor !== null));
+  return engineSuccess({ total: rows.length, views, one });
 }
 
 /**
@@ -372,15 +455,17 @@ export async function readPlans(
  *
  * @param projectRoot - Project root.
  * @param ref - Task id, slug or words.
- * @returns The plan, or the refusal: none, or several with the command for each.
+ * @returns The plan, or the refusal: none, or several with the name of each.
  */
-export async function readPlan(projectRoot: string, ref: string): Promise<EngineResult<PlanView>> {
-  const found = await readPlans(projectRoot, { query: ref });
+export async function readPlan(projectRoot: string, ref: string): Promise<EngineResult<HeldPlan>> {
+  const found = await readHeldPlans(projectRoot, ref.trim());
   if (!found.success) return found;
-  if (found.data.plan) return engineSuccess(found.data.plan);
+  const { total, views, one } = found.data;
+  const [first] = views;
+  if (one && first) return engineSuccess(first);
   // @sync-invariant none:input-shape an ambiguous reference is refused before anything is written
-  return engineError('E_VALIDATION', `"${ref}" matches ${found.data.total} plans`, {
+  return engineError('E_VALIDATION', `"${ref}" matches ${total} plans`, {
     exitCode: ExitCode.VALIDATION_ERROR,
-    fix: `Name one: ${found.data.plans.map((plan) => plan.ref).join(', ')}`,
+    fix: `Name one: ${views.map((plan) => plan.ref).join(', ')}`,
   });
 }

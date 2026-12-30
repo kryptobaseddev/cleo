@@ -22,6 +22,11 @@ export interface PlanLogRow extends PlanLogEntry {
   readonly sessionId: string;
 }
 
+/** A holder with the session that holds; the session never leaves this computer's core. */
+export interface HeldBy extends PlanHolder {
+  readonly sessionId: string;
+}
+
 /** Who acts on a plan. */
 export interface PlanActor {
   readonly agent: string;
@@ -109,7 +114,7 @@ export function criterionHolder(
   step: string,
   sessions: ReadonlyMap<string, Session>,
   now: number,
-): PlanHolder | null {
+): HeldBy | null {
   const last = log.findLast((entry) => entry.step === step);
   if (last?.event !== 'joined') return null;
   const session = sessions.get(last.sessionId);
