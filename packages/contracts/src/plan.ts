@@ -106,6 +106,8 @@ export interface PlanLine {
   /** What it waits for, and the command that shows it. */
   waitsFor: { what: string; read?: string } | null;
   goal: PlanGoal | null;
+  /** Said when the plan names a goal of another project that is not there, with the read command. */
+  goalMissing?: string;
   change: PlanChange | null;
   /** The command that opens it. */
   open: string;
