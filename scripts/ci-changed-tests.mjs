@@ -73,7 +73,7 @@ export function changedTests(tracked, changed, read) {
 }
 
 /** A margin: one machine ran 332 files of #4016 in 29 minutes, and 797 of 835 of #3860 in 60. */
-export const MOST = 400;
+export const MOST = 480;
 
 /**
  * What one machine runs of the near files: all, or above {@link MOST} only the
