@@ -1,6 +1,6 @@
 ---
-id: t16655-takeover-moves-claims
-tasks: [T16655]
+id: t16660-takeover-moves-claims
+tasks: [T16660]
 kind: fix
 summary: cleo goal resume moves the task claims of a holder that is gone, and shows the limits of the new harness first
 ---

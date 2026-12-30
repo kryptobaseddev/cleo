@@ -1,11 +1,11 @@
 /**
- * The claims on the tasks of a goal that another session continues (T16655).
+ * The claims on the tasks of a goal that another session continues (T16660).
  *
  * A takeover gives the goal a new holder, while its tasks stay claimed by the old one. A claim
  * whose holder is proven gone moves with the goal, by the same audited take-over as
  * `cleo claim <id> --take-over`. Any other claim stays, and is named with its holder.
  *
- * @task T16655
+ * @task T16660
  */
 
 import type { TaskClaim } from '@cleocode/contracts';

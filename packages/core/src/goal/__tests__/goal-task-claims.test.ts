@@ -1,7 +1,7 @@
 /**
- * The claims on the tasks of a goal that another session took over (T16655).
+ * The claims on the tasks of a goal that another session took over (T16660).
  *
- * @task T16655
+ * @task T16660
  */
 
 import type { Session, SessionStatus } from '@cleocode/contracts';
@@ -56,7 +56,7 @@ afterEach(async () => {
   await env.cleanup();
 });
 
-describe('moveGoalClaims (T16655)', () => {
+describe('moveGoalClaims (T16660)', () => {
   it('moves the claims of an ended session with the audit of a take-over, and no other task', async () => {
     for (const id of ['T001', 'T003']) await claimBy(id, OLD);
     await session(OLD, 'ended');
