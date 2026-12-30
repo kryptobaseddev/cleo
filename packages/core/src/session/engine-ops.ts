@@ -977,6 +977,13 @@ export async function sessionStart(
       }
     }
 
+    // T16651: goals of ended sessions can be in a harness's transcript only.
+    const { mayHaveGoals } = await import('../paths.js');
+    if (mayHaveGoals(projectRoot)) {
+      const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
+      await copyChangedGoalsInBackground(projectRoot);
+    }
+
     const enrichedSession = {
       ...newSession,
       ...(briefing && { briefing }),

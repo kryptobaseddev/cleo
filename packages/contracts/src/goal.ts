@@ -160,6 +160,8 @@ export type GoalKind = TaskCompletionGoal | FuzzyGoal | ContractGoal | HarnessSe
 export interface GoalRunCopy {
   /** The engine's own state, such as `running`; `draft` before the first start. */
   readonly status: string;
+  /** Why the run stopped, in the engine's words; absent while it goes on (T16651). */
+  readonly reason?: string;
   /** The engine's generation of the run; a copy never goes back to a lower one. */
   readonly engineRevision: number;
   /** Turns taken. */

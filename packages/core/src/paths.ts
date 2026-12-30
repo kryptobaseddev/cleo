@@ -2748,10 +2748,20 @@ export function hasCodexHome(
 export function mayHaveGoals(root: string): boolean {
   const stores = [...GOAL_STORES, '.cleo/goals-archive', '.opencode/goals-archive'];
   return (
-    existsSync(claudeSessionFolder(root)) ||
     hasCodexHome() ||
+    sessionCheckouts(root).length > 0 ||
     checkoutsOf(root).some((dir) => stores.some((path) => existsSync(join(dir, path))))
   );
+}
+
+/**
+ * The checkouts of a project that Claude Code has sessions of (T16651).
+ *
+ * @param root - Any checkout of the project.
+ * @returns Real paths, the main checkout first when it has some.
+ */
+export function sessionCheckouts(root: string): string[] {
+  return checkoutsOf(root).filter((dir) => existsSync(claudeSessionFolder(dir)));
 }
 
 /** Where a checkout keeps the goals that are not archived. */

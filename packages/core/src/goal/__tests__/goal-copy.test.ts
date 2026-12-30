@@ -31,9 +31,16 @@ import { acquireLock } from '../../store/lock.js';
 import { tasksGoalFile } from '../../store/schema/goal.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
-import { copyGoals, isGoalStored, restoreGoal } from '../copy.js';
-import { copyGoalsNow, copyHolder, goalCopyLock, storeMark, unreadGoals } from '../copy-stamp.js';
-import { currentGoal, listOpenGoals } from '../current.js';
+import { copyGoals, copyGoalsEverywhere, isGoalStored, restoreGoal } from '../copy.js';
+import {
+  copyGoalsNow,
+  copyHolder,
+  goalCopyLock,
+  hasLostFolder,
+  storeMark,
+  unreadGoals,
+} from '../copy-stamp.js';
+import { currentGoal, goalTexts, listOpenGoals } from '../current.js';
 import { endGoal, markEndsShown } from '../end.js';
 import { noteSession } from '../harness-goal.js';
 import { resumeGoal } from '../resume.js';
@@ -873,6 +880,36 @@ describe('the current goal on resume and briefing (T16589)', () => {
     });
   });
 
+  it('says why a run stopped, and gives the command that continues it (T16651)', async () => {
+    const reason = 'stalled: no change the host could see for 4 turns';
+    putRun({ status: 'paused', reason });
+    const said = `paused (${reason})`;
+    expect(await lineOf()).toContain(`| ${said} | cleo goal resume ship-a`);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { status: 'paused', state: said, continue: 'cleo goal resume ship-a' },
+    ]);
+    await copyGoals(root);
+    expect((await stored()).run?.reason).toBe(reason);
+  });
+
+  it('gives the full words of the owner in one read, with and without the files (T16651)', async () => {
+    const said = [{ goal: 'ship-a', folder: goal, text: OWNER_TEXT }];
+    expect(await listOpenGoals(root)).toMatchObject([{ text: 'cleo goal status --text ship-a' }]);
+    expect(await goalTexts(root, 'ship-a')).toEqual(said);
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    expect(await goalTexts(root, 'ship-a')).toEqual(said);
+    // A take-over that was killed before it wrote anything leaves it in the list.
+    expect(hasLostFolder(root)).toBe(true);
+    expect(await listOpenGoals(root)).toMatchObject([
+      { status: 'files-missing', continue: 'cleo goal resume ship-a' },
+    ]);
+    expect(await copyGoalsEverywhere(root, { slug: 'ship-a' })).toMatchObject([
+      { slug: 'ship-a', state: 'unchanged' },
+    ]);
+    expect(await goalTexts(root, 'ship-b')).toEqual([]);
+  });
+
   it('shows the stored state when the files are behind it', async () => {
     putRun({ revision: 9, status: 'paused' });
     await copyGoals(root);
@@ -1084,6 +1121,71 @@ describe('a goal set in Claude Code itself (T16589)', () => {
   });
 
   afterEach(() => rmSync(config, { recursive: true, force: true }));
+
+  /** The same project in another session, whose file was last written so many hours ago. */
+  function another(id: string, hours: number, text: string): void {
+    session = join(dirname(session), `${id}.jsonl`);
+    clock = Date.now() - hours * 3_600_000;
+    const at = new Date(clock);
+    writeFileSync(session, '');
+    set(text);
+    utimesSync(session, at, at);
+  }
+
+  it('is stored by the name the list gives it (T16651)', async () => {
+    await getDb(root);
+    set(OWNER_TEXT);
+    const slug = 'claude:11111111';
+    expect(await listOpenGoals(root)).toMatchObject([{ goal: slug }]);
+    expect(await copyGoalsEverywhere(root, { slug })).toMatchObject([{ slug, state: 'stored' }]);
+    expect(await copyGoalsEverywhere(root, { slug })).toMatchObject([{ slug, state: 'unchanged' }]);
+    expect(await copyGoalsEverywhere(root, { slug: 'claude:none' })).toEqual([]);
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it('is one entry for all sessions with the same text, and hides no other goal (T16651)', async () => {
+    another('aaaaaaaa-1', 5, OWNER_TEXT);
+    another('bbbbbbbb-1', 3, OWNER_TEXT);
+    another('cccccccc-1', 4, OWNER_TEXT);
+    another('dddddddd-1', 6, `${OWNER_TEXT} And safe.`);
+    await copyGoals(root);
+    const list = await listOpenGoals(root);
+    expect(list).toHaveLength(2);
+    expect(list).toMatchObject([
+      {
+        goal: 'claude:bbbbbbbb',
+        title: OWNER_TEXT,
+        state: expect.stringContaining('; also in 2 other sessions'),
+        sameText: { count: 2, goals: ['claude:cccccccc', 'claude:aaaaaaaa'] },
+      },
+      { goal: 'claude:dddddddd' },
+    ]);
+    expect(list[1]).not.toHaveProperty('sameText');
+    // Any of the names means the entry, and its end is the end of all of them.
+    expect(await goalTexts(root, 'claude:aaaaaaaa')).toMatchObject([{ text: OWNER_TEXT }]);
+    expect(await endGoal(root, { slug: 'claude:cccccccc' })).toMatchObject({ success: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ goal: 'claude:dddddddd' }]);
+  });
+
+  it('is found in the sessions of another worktree, and goes on there (T16651)', async () => {
+    await getDb(root);
+    mkdirSync(goal, { recursive: true });
+    const { linked } = moveToWorktree();
+    try {
+      const files = join(config, 'projects', linked.replace(/[^a-zA-Z0-9]/g, '-'));
+      mkdirSync(files, { recursive: true });
+      session = join(files, 'x.jsonl');
+      another('eeeeeeee-1', 2, OWNER_TEXT);
+      expect(await listOpenGoals(root)).toMatchObject([
+        { folder: linked, continue: `cd ${linked} && claude --resume eeeeeeee-1` },
+      ]);
+      expect(await copyGoalsNow(root)).toBeNull();
+      expect(await rows()).toMatchObject([{ intent: OWNER_TEXT }]);
+    } finally {
+      closeDb();
+      rmSync(linked, { recursive: true, force: true });
+    }
+  });
 
   it('takes the full text and the last judgement into the store, and nothing else', async () => {
     expect(await copyGoals(root)).toEqual([]);
@@ -1326,6 +1428,28 @@ describe('cleo goal resume (T16589)', () => {
     });
     expect(short).not.toHaveProperty('omitted.first');
     expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+  });
+
+  it('reads the hand-over of CLEO Goal 0.15.4, where each criterion says how it is checked', async () => {
+    const { criteria, protocol } = largeGoal();
+    const rows = criteria.map((row, i) => ({
+      ...row,
+      check: i === 101 ? 'c'.repeat(9000) : `runs test ${i}`,
+      ...(i === 102 && { proves: ['T1#AC1'], optional: true }),
+    }));
+    const brief = `<goal_contract>\nCriteria (254): the rows under "criteria"\n</goal_contract>\n\n${protocol}`;
+    const { full } = largeGoal([], { criteria: rows, brief });
+    const short = await shortOf(full.ownerText);
+    const { detail: _long, ...first } = rows[100]!;
+    const { check: _check, ...second } = rows[101]!;
+    expect(short.criteria?.slice(0, 3)).toEqual([first, second, rows[102]]);
+    expect(short).toMatchObject({ protocol, omitted: { parts: ['plan', 'details', 'checks'] } });
+    expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+    // One that fits stays as it is.
+    largeGoal([], { criteria: rows.slice(102, 104), brief });
+    expect(await resumeGoal(root)).toMatchObject({
+      data: { handover: { criteria: rows.slice(102, 104), brief } },
+    });
   });
 
   it('names each rule that finds no room, and keeps the others (T16639)', async () => {

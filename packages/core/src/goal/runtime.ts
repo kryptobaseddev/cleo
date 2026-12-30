@@ -587,6 +587,12 @@ export type GoalTakeover =
         readonly statement: string;
         readonly status: string;
         readonly detail?: string;
+        /** How it is checked. From CLEO Goal 0.15.4, whose `brief` lists no criteria. */
+        readonly check?: string;
+        /** The task criteria it proves, from the same version. */
+        readonly proves?: readonly string[];
+        /** Set when the goal can be met without it, from the same version. */
+        readonly optional?: true;
       }[];
       /** The contract and the rules of work as the runtime tells them to a model. */
       readonly brief?: string;

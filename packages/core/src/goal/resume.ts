@@ -23,7 +23,7 @@ import { shellQuote } from '../lib/shell-quote.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
-import { isGone, type OpenGoal, openGoals } from './current.js';
+import { isGone, isNamed, type OpenGoal, openGoals } from './current.js';
 import { GOAL_QUIET_MS } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
@@ -201,7 +201,9 @@ async function fitHandover(
     }),
   });
   // Until a part is in, its name stays in the list of what is missing.
-  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan', 'checks'];
+  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan'];
+  // From CLEO Goal 0.15.4 each criterion says how it is checked.
+  if (!criteria.some(({ check }) => check)) missing.push('checks');
   let short: ShortHandover = {
     ok,
     slug,
@@ -231,10 +233,13 @@ async function fitHandover(
   const shown: HandoverCriterion[] = [];
   const before: string[] = [];
   for (const row of open) {
-    // A long detail makes way before its criterion does.
-    const { detail, ...bare } = row;
+    // A long detail makes way before its criterion does, and then its check.
+    const { detail, ...noDetail } = row;
+    const { check, ...bare } = noDetail;
     const tries = [{ row, left: missing }];
-    if (detail) tries.push({ row: bare, left: [...new Set([...missing, 'details'])] });
+    const without = (name: string) => [...new Set([...(tries.at(-1)?.left ?? []), name])];
+    if (detail) tries.push({ row: noDetail, left: without('details') });
+    if (check) tries.push({ row: bare, left: without('checks') });
     for (const { row: shownRow, left } of tries) {
       const candidate = {
         ...short,
@@ -269,7 +274,7 @@ export function chooseGoal(
   const { slug, folder } = options;
   const open = goals.filter(
     (goal) =>
-      (!slug || goal.slug === slug) && (!folder || folderOf(goal) === resolve(root, folder)),
+      (!slug || isNamed(goal, slug)) && (!folder || folderOf(goal) === resolve(root, folder)),
   );
   const [goal] = open;
   if (!goal) {

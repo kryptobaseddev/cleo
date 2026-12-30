@@ -23,7 +23,12 @@ import { createRequire } from 'node:module';
 import { hostname } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { isWithin } from '../nexus/stored-roots.js';
-import { claudeSessionFolder, goalCheckouts, resolveStoreCleoDir } from '../paths.js';
+import {
+  claudeSessionFolder,
+  goalCheckouts,
+  resolveStoreCleoDir,
+  sessionCheckouts,
+} from '../paths.js';
 import { withoutWorktreeScope } from '../project-scope.js';
 import { probePidLiveness } from '../store/pid-alive.js';
 import { unreadCodexGoals } from './codex-goal.js';
@@ -304,8 +309,14 @@ async function hasChangedGoal(root: string): Promise<boolean> {
   return (await goalFolders(root)).some(({ dir, stamp }) => copied.get(dir)?.stamp !== stamp);
 }
 
-/** The given checkout, and every other one of the project that has goals. */
-const checkoutsToCopy = (root: string): string[] => [...new Set([root, ...goalCheckouts(root)])];
+/** The given checkout, and every other one of the project that has goals or sessions. */
+const checkoutsToCopy = (root: string): string[] => [
+  ...new Set([root, ...goalCheckouts(root), ...sessionCheckouts(root)]),
+];
+
+/** Whether a goal folder of this checkout that was copied is gone. Opens no store. */
+export const hasLostFolder = (root: string): boolean =>
+  [...copiedStamps(root).keys()].some((dir) => !existsSync(join(root, dir)));
 
 /**
  * Bring the stored copy of every checkout up to date before a backup or a session end,
@@ -335,7 +346,6 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
         if (gap) missing.push(`${slug}${at}: ${gap}`);
       }
     }
-    const here = realpathSync(projectRoot);
     const { problem } = unreadCodexGoals(here, storeMark(here));
     if (problem) missing.push(problem);
     return missing.length > 0 ? missing.join('; ') : null;
