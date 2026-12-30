@@ -852,8 +852,6 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
   // §4.4 prerequisite: sealing idle. Captured writes seal first (NEW-8),
   // whether or not any table is suspect.
   sealAll();
-  if (suspect.length === 0) return { refused: null, dryRun, tables: [], sealed };
-
   // What the caller confirmed, by name: a row that goes missing after this stays missing.
   const confirmed = new Set<string>();
   if (opts.deleteMissing !== undefined) {
@@ -870,6 +868,8 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
       };
     }
   }
+
+  if (suspect.length === 0) return { refused: null, dryRun, tables: [], sealed };
 
   const results: RepairTableResult[] = [];
   const written: Array<{ plan: RepairPlan; frame: string | null; mark: string }> = [];

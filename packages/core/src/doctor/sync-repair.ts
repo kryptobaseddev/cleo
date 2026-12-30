@@ -142,26 +142,21 @@ export async function runSyncRepair(
     }
   }
   const db = await openLive(scope, projectRoot);
-  const first = repairSuspectTables(db, { scope });
+  const { deleteMissing } = options;
+  const first = repairSuspectTables(db, {
+    scope,
+    ...(deleteMissing !== undefined ? { deleteMissing } : {}),
+  });
   const lost = first.tables.filter((t) => t.counts.missing > 0).map((t) => t.table);
   const replica = activeReplica(db, scope)?.replicaId;
-  if (lost.length === 0 || replica === undefined) {
-    // A number was confirmed, but nothing is missing: refuse it, as any other wrong one.
-    return read(
-      db,
-      options.deleteMissing === undefined || first.refused !== null
-        ? first
-        : { ...first, refused: `0 row(s) are missing, not ${options.deleteMissing}` },
-    );
+  // Rows somebody confirmed as deleted are not brought back.
+  if (deleteMissing !== undefined || lost.length === 0 || replica === undefined) {
+    return read(db, first);
   }
   const { restoreMissingRows } = await import('../store/sync/apply/restore-missing.js');
   const nowIso = new Date(nowMs).toISOString();
   const restored = restoreMissingRows(db, { scope, replica, nowIso, tables: lost });
-  const second = repairSuspectTables(db, {
-    scope,
-    tables: lost,
-    ...(options.deleteMissing !== undefined ? { deleteMissing: options.deleteMissing } : {}),
-  });
+  const second = repairSuspectTables(db, { scope, tables: lost });
   return read(db, joined(first, second), restored);
 }
 
@@ -173,11 +168,10 @@ function joined(first: RepairReport, second: RepairReport): RepairReport {
     tables: first.tables.map((t) => {
       const u = after.get(t.table);
       if (u === undefined) return t;
-      const { deletes, missing } = u.counts;
       return {
         ...u,
-        counts: { ...t.counts, deletes, missing },
-        sample: { ...t.sample, deletes: u.sample.deletes, missing: u.sample.missing },
+        counts: { ...t.counts, missing: u.counts.missing },
+        sample: { ...t.sample, missing: u.sample.missing },
         frame: u.frame ?? t.frame,
       };
     }),
