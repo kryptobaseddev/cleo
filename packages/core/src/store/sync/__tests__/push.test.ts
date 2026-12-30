@@ -28,7 +28,7 @@ import { setSyncFlag } from '../flags.js';
 import { completeGenesis, cutGenesis } from '../genesis.js';
 import { MAX_DRIFT_MS, parseHlc } from '../hlc.js';
 import { CLOCK_AHEAD_KEY, pushStream, type SegmentUploader } from '../push.js';
-import { ensureProjectReplica, storeHwm } from '../replica.js';
+import { ensureProjectReplica, storeHwm, unsentDeviceOnlyRows } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { sealPending } from '../sealer.js';
 import { type PersistedSegment, unpushedSegments } from '../segments.js';
@@ -188,7 +188,9 @@ describe('pushStream (S4-2)', () => {
       const r = await pushStream(db, opts(replica, server));
       expect(r).toMatchObject({ refusedKind: 'private-rows', pushed: 0 });
       expect(r.refused).toContain('packed 1 row(s) of saves or goals into change package 0');
-      expect(r.refused).toContain('cleo project link --rebind');
+      expect(r.refused).toContain('changes of other computers still arrive');
+      expect(r.refused).not.toContain('--rebind');
+      expect(unsentDeviceOnlyRows(db, 'project')).toBe(1);
     }
     expect(server.sent).toEqual([]);
     expect(
@@ -202,6 +204,7 @@ describe('pushStream (S4-2)', () => {
     server.storeThenLose(first);
     const known = opts(replica, server, { serverLastReplicaSeq: 0 });
     expect(await pushStream(db, known)).toMatchObject({ refused: null, pushed: 2, duplicates: 1 });
+    expect(unsentDeviceOnlyRows(db, 'project')).toBe(0);
   });
 
   it('an upload that fails is resent next run with the same bytes; a stored-but-lost one counts as a duplicate', async () => {

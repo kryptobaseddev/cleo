@@ -42,6 +42,8 @@ export const NEXUS_ATTACH_TIMEOUT_MS = 15_000;
 export interface ProjectReplicaBinder {
   /** Bind the store if it is unbound; return the active replica id. */
   ensure(): Promise<{ replicaId: string; reboundFrom?: string }>;
+  /** Rows of saves or goals ready to send; a new id would then stop receiving, too (T16694). */
+  unsentPrivateRows?(): Promise<number>;
   /** Retire the active replica and mint a new id (contract §3.7, R6). */
   rebindReenrolled(): Promise<{ replicaId: string; previousReplicaId: string }>;
 }
@@ -99,7 +101,9 @@ export function requireProjectReplicaHome(binding: ProjectReplicaBinding, apiUrl
   throw new NexusAccountError(
     'E_NEXUS_REPLICA_HOME',
     `cannot confirm that ${binding.currentHome} (${binding.currentDeviceId ?? 'no readable device-id'}) owns the project replica bound to local device ${binding.boundDeviceId}`,
-    `${retry}. Only run \`cleo project link --rebind ${origin}\` to deliberately create a new replica in this home`,
+    binding.unsentPrivateRows
+      ? retry
+      : `${retry}. Only run \`cleo project link --rebind ${origin}\` to deliberately create a new replica in this home`,
   );
 }
 
@@ -141,6 +145,10 @@ export function canonicalReplicaBinder(
     async ensure() {
       const { ensureProjectReplica } = await import('../store/sync/replica.js');
       return withStore(ensureProjectReplica);
+    },
+    async unsentPrivateRows() {
+      const { unsentDeviceOnlyRows } = await import('../store/sync/replica.js');
+      return withStore((db) => unsentDeviceOnlyRows(db, 'project'));
     },
     async rebindReenrolled() {
       const { rebindReplica } = await import('../store/sync/replica.js');
@@ -398,6 +406,16 @@ async function attachReplicaAt(
   const attach = (replicaId: string) =>
     http.request('POST', path, attachAnswer, { deviceId: opts.deviceId, replicaId });
 
+  // Asked before the store is bound: that alone can give a copied store a new id.
+  const waiting = (await binder.unsentPrivateRows?.()) ?? 0;
+  const keepsItsId = (receives: boolean): NexusAccountError =>
+    new NexusAccountError(
+      'E_NEXUS_SYNC_REFUSED',
+      `${opts.what} keeps its replica id: an older CLEO left ${waiting} row(s) of saves or goals ready to send, and with a new id it could no longer take changes in`,
+      `nothing was changed in the store and nothing is lost: ${receives ? 'sending stays stopped, and changes of other computers still arrive' : 'this copy neither sends nor receives for now'}. A later CLEO sends the rest without these rows (T16747)`,
+    );
+  // @sync-invariant none:local-only a refused rebind changes nothing in the store
+  if (opts.rebind === true && waiting > 0) throw keepsItsId(true);
   const bound = await binder.ensure();
   let replicaId = bound.replicaId;
   let reboundFrom = bound.reboundFrom ?? null;
@@ -417,13 +435,17 @@ async function attachReplicaAt(
         throw new NexusAccountError(
           'E_NEXUS_REPLICA_COPIED',
           `${opts.what} (replica ${replicaId}) is already attached from another Nexus device: either this machine was re-enrolled as a new device (after a revoke), or the store was copied from another machine`,
-          opts.kind === 'project'
-            ? `run \`cleo project link --rebind --api-url ${shellQuote(opts.apiUrl)}\` to give this copy a new replica id and attach it. The original machine keeps its own`
-            : 'revoke the stale device on cleocode.dev, then run `cleo login nexus` again',
+          waiting > 0
+            ? keepsItsId(false).fix
+            : opts.kind === 'project'
+              ? `run \`cleo project link --rebind --api-url ${shellQuote(opts.apiUrl)}\` to give this copy a new replica id and attach it. The original machine keeps its own`
+              : 'revoke the stale device on cleocode.dev, then run `cleo login nexus` again',
         );
       }
       throw err;
     }
+    // @sync-invariant none:local-only a refused rebind changes nothing in the store
+    if (waiting > 0) throw keepsItsId(false);
     const rebound = await binder.rebindReenrolled();
     replicaId = rebound.replicaId;
     reboundFrom = rebound.previousReplicaId;
