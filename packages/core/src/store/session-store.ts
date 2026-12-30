@@ -4139,7 +4139,9 @@ async function inheritedParent(
     const old = id ? await getSession(id, root) : null;
     if (!old || (await isRootSession(old, root))) return null;
     const above = old.spawnedBySessionId || old.parentSessionId;
-    return above === old.id ? sessionId : above || null;
+    if (!above) return null;
+    // A parent nobody can read is an unknown one, as {@link resolveHarnessParent} records it.
+    return above !== old.id && (await getSession(above, root)) ? above : sessionId;
   };
   let origin: string | null = null;
   const [same] = name

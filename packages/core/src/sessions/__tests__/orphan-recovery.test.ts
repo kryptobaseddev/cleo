@@ -814,16 +814,18 @@ describe('crash-safe sessions (T14996)', () => {
       expect(await status(old)).toBe('active');
     });
 
-    it("is nobody's child after the same conversation was opened again beside an old child session", async () => {
-      const old = id('chld');
+    it('stays the child its old session was after the same conversation was opened again (T16745)', async () => {
+      const [old, above] = [id('chld'), id('prnt')];
+      await save(above, now - 3 * HOUR, { agentHandle: 'boss', agentIdentifier: 'boss' });
       vi.stubEnv('TERM_SESSION_ID', undefined);
       vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'back');
       vi.stubEnv('CLEO_AGENT_ID', AGENT);
-      await save(old, now - 2 * HOUR, { parentSessionId: id('prnt') });
+      await save(old, now - 2 * HOUR, { parentSessionId: above });
       await bindTerminalToSession(old, env.tempDir, [agentKey('back')]);
       const started = await start();
       expect(started.error?.message).toBeUndefined();
-      expect(started.data?.parentSessionId ?? null).toBeNull();
+      // Only its own root or AgentMBX's proof of the lead sets the origin aside.
+      expect(started.data?.parentSessionId).toBe(above);
       expect(await status(old)).toBe('active');
       expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toBeUndefined();
       expect((await env.accessor.loadSingleTask('T003'))?.claim?.sessionId).toBe(started.data?.id);
