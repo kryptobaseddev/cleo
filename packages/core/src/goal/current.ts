@@ -366,7 +366,7 @@ const STOPPED_STATES = ['paused', 'blocked', 'needs_review'];
 const REASON_BYTES = 80;
 
 /** Whether the session of a goal set in a harness itself may still be working. */
-const isSessionActive = ({ activeAt = 0 }: OpenGoal): boolean =>
+export const isSessionActive = ({ activeAt = 0 }: OpenGoal): boolean =>
   Date.now() - activeAt < GOAL_QUIET_MS;
 
 /** Name and resume command of a harness with goals of its own. */
@@ -376,7 +376,7 @@ const GOAL_KEEPERS: Readonly<Record<string, { readonly name: string; readonly re
 };
 
 /** The harness that keeps a goal set in it. */
-const keeperOf = ({ harness }: GoalRunCopy) =>
+export const keeperOf = ({ harness }: GoalRunCopy) =>
   GOAL_KEEPERS[harness ?? ''] ?? { name: harness ?? 'a harness', resume: undefined };
 
 /** Who judges a goal set in a harness itself, and when its session was last seen. */
@@ -416,6 +416,14 @@ export function undriven(goal: OpenGoal): string | undefined {
   return undefined;
 }
 
+/** The command that opens the conversation of a harness goal again, in its own harness. */
+export function reopenCommand({ root, run }: OpenGoal, here: string): string | undefined {
+  const { resume } = keeperOf(run);
+  // Claude Code finds a session only from the folder it worked in.
+  const there = root === here ? '' : `cd ${shellQuote(root)} && `;
+  return resume && `${there}${resume} ${run.harnessSessionId}`;
+}
+
 /**
  * The command that continues a goal nobody drives; for an aborted one also the command that
  * ends it.
@@ -425,14 +433,11 @@ function continueWith(goal: OpenGoal, here: string): string | undefined {
   const end = `to end it: cleo goal end ${slug}`;
   if (files === 'interrupted') return `cleo-goal import --finish ${slug}`;
   if (goal.inHarness) {
-    // A second process on a session that still works would drive the goal twice.
-    const { resume } = keeperOf(run);
-    // Claude Code finds a session only from the folder it worked in.
-    const there = goal.root === here ? '' : `cd ${shellQuote(goal.root)} && `;
-    const go =
-      isSessionActive(goal) || !resume ? undefined : `${there}${resume} ${run.harnessSessionId}`;
-    if (run.status !== 'aborted') return go;
-    return go ? `${go} and set it again; ${end}` : end;
+    // Two sessions would drive the goal of one that still works.
+    if (isSessionActive(goal)) return run.status === 'aborted' ? end : undefined;
+    const reopen = reopenCommand(goal, here);
+    const go = `cleo goal resume ${slug}${reopen ? `; or in ${keeperOf(run).name}: ${reopen}` : ''}`;
+    return run.status === 'aborted' ? `${go}; ${end}` : go;
   }
   const finished = run.status === 'aborted' || run.status === 'failed';
   if (files === 'missing') return finished ? end : `cleo goal resume ${slug}`;
@@ -441,7 +446,7 @@ function continueWith(goal: OpenGoal, here: string): string | undefined {
 }
 
 /** A text in one line, cut after so many bytes. */
-function shorten(text: string, limit: number): string {
+export function shorten(text: string, limit: number): string {
   let short = '';
   for (const char of text.replace(/\s+/g, ' ').trim()) {
     if (Buffer.byteLength(short + char) > limit) return `${short}…`;
@@ -581,6 +586,13 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
 /** Whether a name from the list means this goal: its own, or one of the same text. */
 export const isNamed = ({ slug, same }: OpenGoal, name: string): boolean =>
   slug === name || same?.includes(name) === true;
+
+/** The goal that continues one of a harness that was moved to CLEO Goal (T16662). */
+export async function continuedBy(root: string, name: string): Promise<string | undefined> {
+  const { ended } = await goalsToShow(root);
+  return ended.find((goal) => goal.slug === name && goal.run.ended?.continuedBy)?.run.ended
+    ?.continuedBy;
+}
 
 /** The owner's words of one open goal. */
 export interface GoalText {

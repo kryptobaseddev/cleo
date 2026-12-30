@@ -158,7 +158,7 @@ describe('goals set in Codex, in the store and the list (T16652)', () => {
         updatedAt: 1798577987998,
         usage: { tokenBudget: 90000, tokensUsed: 22531, secondsUsed: 7 },
         state: expect.stringMatching(/^judged by codex itself, no judged turn since /),
-        continue: `codex resume ${THREAD}`,
+        continue: `cleo goal resume codex:01a2c39a; or in Codex: codex resume ${THREAD}`,
       },
     ]);
   });

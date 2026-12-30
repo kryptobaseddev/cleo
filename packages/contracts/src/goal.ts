@@ -193,6 +193,8 @@ export interface GoalRunCopy {
     readonly reason: string | null;
     readonly revision: number;
     readonly shown?: true;
+    /** The goal that goes on with this one, when it was moved to CLEO Goal (T16662). */
+    readonly continuedBy?: string;
   };
   /** What a goal set in Codex may use and has used (T16652). */
   readonly usage?: {

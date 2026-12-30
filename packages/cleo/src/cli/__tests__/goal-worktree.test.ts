@@ -16,11 +16,13 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { goalCopyLock } from '@cleocode/core/goal/copy-stamp.js';
 import { acquireLock } from '@cleocode/core/store/lock.js';
@@ -39,11 +41,16 @@ const RUNTIME = join(
 const HOLDER = 'aaaaaaaa-1111-4111-8111-111111111111';
 const NEXT = 'bbbbbbbb-2222-4222-8222-222222222222';
 
+const RUNS_HERE = BUILT && process.platform !== 'win32';
+
 let dir: string;
 let main: string;
 
+/** A session of Claude Code by its id, or of another harness by the variable it sets. */
+type Session = string | null | Readonly<Record<string, string>>;
+
 /** Run something in `cwd`, with every path of CLEO inside the temp folder. */
-function run(cwd: string, session: string | null, command: string, args: string[], input = '') {
+function run(cwd: string, session: Session, command: string, args: string[], input = '') {
   return spawnSync(command, args, {
     cwd,
     input,
@@ -57,13 +64,13 @@ function run(cwd: string, session: string | null, command: string, args: string[
       XDG_CACHE_HOME: join(dir, 'cache'),
       CLEO_STEWARD_UNIT_DISABLE: '1',
       CLEO_AGENTMBX_DISABLE: '1',
-      ...(session && { CLAUDE_CODE_SESSION_ID: session }),
+      ...(typeof session === 'string' ? { CLAUDE_CODE_SESSION_ID: session } : session),
     },
   });
 }
 
 /** The answer of a cleo command. */
-function cleo(cwd: string, session: string | null, ...args: string[]) {
+function cleo(cwd: string, session: Session, ...args: string[]) {
   const { stdout, stderr } = run(cwd, session, 'cleo', args);
   const line = stdout.trim().split('\n').at(-1) ?? '';
   try {
@@ -119,26 +126,29 @@ async function stored(checkout: string): Promise<void> {
   throw new Error(`the goal in ${checkout} was not stored`);
 }
 
-describe.skipIf(!BUILT || process.platform === 'win32')('a goal in a git worktree (T16656)', () => {
-  beforeEach(() => {
-    dir = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-t16656-')));
-    main = join(dir, 'project');
-    for (const path of ['project', 'home', 'bin']) mkdirSync(join(dir, path));
-    for (const [name, script] of [
-      ['cleo', CLI],
-      ['cleo-goal', RUNTIME],
-    ] as const) {
-      const file = join(dir, 'bin', name);
-      writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
-      chmodSync(file, 0o755);
-    }
-    git('init', '-q', '-b', 'main');
-    expect(cleo(main, null, 'init').success).toBe(true);
-    git('add', '-f', '.cleo/project.json', '.cleo/project-id');
-    git('commit', '-qm', 'project');
-  });
-  afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+beforeEach(() => {
+  if (!RUNS_HERE) return;
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-t16656-')));
+  main = join(dir, 'project');
+  for (const path of ['project', 'home', 'bin']) mkdirSync(join(dir, path));
+  for (const [name, script] of [
+    ['cleo', CLI],
+    ['cleo-goal', RUNTIME],
+  ] as const) {
+    const file = join(dir, 'bin', name);
+    writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+    chmodSync(file, 0o755);
+  }
+  git('init', '-q', '-b', 'main');
+  expect(cleo(main, null, 'init').success).toBe(true);
+  git('add', '-f', '.cleo/project.json', '.cleo/project-id');
+  git('commit', '-qm', 'project');
+});
+afterEach(
+  () => RUNS_HERE && rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
+);
 
+describe.runIf(RUNS_HERE)('a goal in a git worktree (T16656)', () => {
   /** A real worktree with a goal that the published runtime started in it. */
   function worktreeWithGoal(where: string): string {
     const tree = join(dir, where);
@@ -237,4 +247,103 @@ describe.skipIf(!BUILT || process.platform === 'win32')('a goal in a git worktre
     });
     expect(runOf(main)).toMatchObject({ runId: last.runId, turn: last.turn });
   }, 180_000);
+});
+
+describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', () => {
+  const TEXT = 'Make the shop fast: "really" fast,\n  not just faster. # Ünïcode';
+
+  /** What Claude Code writes when a goal is set and judged once, so many hours ago. */
+  function setInClaude(hours: number): void {
+    const at = new Date(Date.now() - hours * 3_600_000);
+    const folder = join(dir, 'home', '.claude', 'projects', main.replace(/[^a-zA-Z0-9]/g, '-'));
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, `${HOLDER}.jsonl`);
+    const records = [{ sentinel: true }, { reason: 'The cart is still slow' }].map((more) => ({
+      type: 'attachment',
+      sessionId: HOLDER,
+      timestamp: at.toISOString(),
+      attachment: { type: 'goal_status', met: false, condition: TEXT, ...more },
+    }));
+    writeFileSync(file, records.map((record) => `${JSON.stringify(record)}\n`).join(''));
+    utimesSync(file, at, at);
+  }
+
+  /** What Codex keeps of a goal, from a recording of it. */
+  function setInCodex(): string {
+    const fixture = '../../../../core/src/goal/__tests__/fixtures/codex-0.180.0.sql';
+    const parts = readFileSync(new URL(fixture, import.meta.url), 'utf8').split(
+      '\n-- state_5.sqlite\n',
+    );
+    const home = join(dir, 'home', '.codex');
+    mkdirSync(home);
+    for (const [i, name] of ['goals_1.sqlite', 'state_5.sqlite'].entries()) {
+      const db = new DatabaseSync(join(home, name));
+      db.exec(parts[i] ?? '');
+      if (i === 0) db.prepare("UPDATE thread_goals SET status = 'active', objective = ?").run(TEXT);
+      else db.prepare('UPDATE threads SET cwd = ?, rollout_path = ?').run(main, join(dir, 'none'));
+      db.close();
+    }
+    return '01a2c39a-0155-7662-a9ab-be49b85bd6ac';
+  }
+
+  /** The one open goal, and its run. */
+  function theGoal() {
+    const { goals } = cleo(main, null, 'goal', 'status', '--open').data;
+    expect(goals).toHaveLength(1);
+    const { goal, folder } = goals[0];
+    return { goal, folder, run: JSON.parse(readFileSync(join(folder, 'run.json'), 'utf8')) };
+  }
+
+  it.each([
+    ['claude', 'codex', { CODEX_THREAD_ID: NEXT }],
+    ['claude', 'kimi', { KIMI_CODE_SESSION_ID: NEXT }],
+    ['claude', 'antigravity', { ANTIGRAVITY_CONVERSATION_ID: NEXT }],
+    ['codex', 'claude', { CLAUDE_CODE_SESSION_ID: NEXT }],
+  ] as const)(
+    'goes on from %s in %s with the words of the owner',
+    (from, to, session) => {
+      const old = from === 'codex' ? setInCodex() : HOLDER;
+      if (from === 'claude') setInClaude(3);
+      const name = `${from}:${old.slice(0, 8)}`;
+      const answer = cleo(main, session, 'goal', 'resume', name);
+      expect(answer.success, JSON.stringify(answer.error)).toBe(true);
+      expect(answer.data.handover.ownerText.trim()).toBe(TEXT);
+      expect(answer.data.continuedFrom).toMatchObject({
+        goal: name,
+        harness: from,
+        sessionId: old,
+        status: 'running',
+        progress: from === 'claude' ? 'The cart is still slow' : null,
+        reopen: from === 'claude' ? `claude --resume ${old}` : `codex resume ${old}`,
+        note: expect.stringContaining('/goal clear'),
+      });
+      // CLEO Goal drives it now, bound to this session, and it is the only one left.
+      const { goal, folder, run } = theGoal();
+      expect(goal).toMatch(new RegExp(`^${from}-${old.slice(0, 8)}-[0-9a-f]{6}$`));
+      expect(run).toMatchObject({ status: 'running', bound: { harness: to, sessionID: NEXT } });
+      expect(run.parentSessionID).toBeUndefined();
+      const contract = readFileSync(join(folder, 'goal.yaml'), 'utf8');
+      expect(contract).toContain('gave no criteria');
+      expect(contract).toContain(old);
+      // The old name leads to the new goal, whose holder is protected like any other.
+      expect(cleo(main, { CODEX_THREAD_ID: 'other' }, 'goal', 'resume', name).error).toMatchObject({
+        code: 'E_TAKEOVER_HOLDER_LIVE',
+        message: expect.stringContaining(NEXT),
+      });
+    },
+    120_000,
+  );
+
+  it('stays with a session that may still work, until the caller names it', () => {
+    setInClaude(0);
+    const session = { CODEX_THREAD_ID: NEXT };
+    const command = ['goal', 'resume', 'claude:aaaaaaaa'];
+    expect(cleo(main, session, ...command).error).toMatchObject({
+      code: 'E_TAKEOVER_HOLDER_LIVE',
+      message: expect.stringContaining(HOLDER),
+    });
+    expect(existsSync(join(main, '.cleo', 'goals'))).toBe(false);
+    expect(cleo(main, session, ...command, '--from', HOLDER).success).toBe(true);
+    expect(theGoal().run.bound).toMatchObject({ harness: 'codex', sessionID: NEXT });
+  }, 120_000);
 });

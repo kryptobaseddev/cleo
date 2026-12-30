@@ -66,6 +66,10 @@ async function callerSession(root: string): Promise<string> {
     : 'somebody without a session';
 }
 
+/** Who asks, as the store records it. */
+export const callerName = async (root: string): Promise<string> =>
+  resolveAgentIdFromEnv() ?? (await callerSession(root));
+
 /**
  * End an open goal. One that a run still drives is refused: the runtime stops its own runs.
  * A run that goes on afterwards opens its goal again.
@@ -100,32 +104,43 @@ export async function endGoal(
   // The end is kept beside the full text, so the goal must be stored first.
   const gap = goal.storedRevision === null ? await copyGoalsNow(goal.root) : null;
   const ended: GoalEnd = {
-    by: resolveAgentIdFromEnv() ?? (await callerSession(root)),
+    by: await callerName(root),
     at: Date.now(),
     reason: options.reason ?? null,
     revision: goal.run.engineRevision,
   };
-  const db = (await getDb(root)) as NodeSQLiteDatabase;
-  const done = db.transaction(
-    // @sync-invariant none:local-only a goal's rows stay on this device
-    (tx) => {
-      const row = tx
-        .select({ run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`) })
-        .from(tasksGoal)
-        .where(eq(tasksGoal.idempotencyKey, goal.id))
-        .get();
-      if (!row?.run) return false;
-      saveRun(tx, goal.id, { ...row.run, ended }, { status: 'abandoned', pausedReason: null });
-      return true;
-    },
-    { behavior: 'immediate' },
-  );
-  if (done) return engineSuccess({ goal: goal.slug, ...ended });
+  if (await closeGoal(root, goal.id, ended)) return engineSuccess({ goal: goal.slug, ...ended });
   // @sync-invariant none:local-only the store does not hold the goal; nothing is written
   return engineError('E_GOAL_NOT_STORED', `${goal.slug} was not ended: ${gap ?? 'not stored'}`, {
     exitCode: ExitCode.GENERAL_ERROR,
     fix: 'cleo goal store',
   });
+}
+
+/**
+ * Write the end of a goal into its row.
+ *
+ * @param root - Any checkout of the project.
+ * @param id - The row.
+ * @param ended - Who ended it, when and why.
+ * @returns `false` when the store does not hold the goal.
+ */
+export async function closeGoal(root: string, id: string, ended: GoalEnd): Promise<boolean> {
+  const db = (await getDb(root)) as NodeSQLiteDatabase;
+  return db.transaction(
+    // @sync-invariant none:local-only a goal's rows stay on this device
+    (tx) => {
+      const row = tx
+        .select({ run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`) })
+        .from(tasksGoal)
+        .where(eq(tasksGoal.idempotencyKey, id))
+        .get();
+      if (!row?.run) return false;
+      saveRun(tx, id, { ...row.run, ended }, { status: 'abandoned', pausedReason: null });
+      return true;
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /**

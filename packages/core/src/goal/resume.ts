@@ -21,9 +21,10 @@ import {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
+import type { AdoptedFrom } from './adopt.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
-import { isGone, isNamed, type OpenGoal, openGoals } from './current.js';
+import { continuedBy, isGone, isNamed, type OpenGoal, openGoals } from './current.js';
 import { GOAL_QUIET_MS } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
@@ -96,6 +97,8 @@ export interface GoalResumeResult {
   readonly handover: Handover | ShortHandover;
   /** What the store does not hold of the goal now, when anything. */
   readonly gap?: string;
+  /** Set when the goal was set in a harness itself until now (T16662). */
+  readonly continuedFrom?: AdoptedFrom;
 }
 
 const folderOf = (goal: OpenGoal): string => join(goal.root, goal.dir);
@@ -323,11 +326,26 @@ export async function resumeGoal(
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
   const { folder: wanted } = options;
-  // A goal of the harness itself goes on in its own session only.
-  const named = (await openGoals(root)).filter((goal) => !goal.inHarness);
+  const open = await openGoals(root);
+  const driven = open.filter((goal) => !goal.inHarness);
+  // Without a name, a goal CLEO started comes before one set in a harness.
+  const named = options.slug || driven.length === 0 ? open : driven;
   const chosen = chooseGoal(named, root, 'resume', options);
-  if (!chosen.success) return chosen;
+  if (!chosen.success) {
+    const next = options.slug && (await continuedBy(root, options.slug));
+    // The session that held the old goal does not hold this one.
+    return next ? resumeGoal(root, { ...options, slug: next, from: undefined }) : chosen;
+  }
   const goal = chosen.data;
+  if (goal.inHarness && goal.root === root) {
+    const { adoptHarnessGoal } = await import('./adopt.js');
+    const adopted = await adoptHarnessGoal(root, goal, options);
+    if (!adopted.success) return adopted;
+    const { slug, held, from } = adopted.data;
+    const holder = held ? from.sessionId : undefined;
+    const taken = await resumeGoal(root, { ...options, slug, from: holder });
+    return taken.success ? engineSuccess({ ...taken.data, continuedFrom: from }) : taken;
+  }
   const busy = named.find(
     (other) =>
       other !== goal &&

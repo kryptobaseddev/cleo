@@ -1177,7 +1177,10 @@ describe('a goal set in Claude Code itself (T16589)', () => {
       session = join(files, 'x.jsonl');
       another('eeeeeeee-1', 2, OWNER_TEXT);
       expect(await listOpenGoals(root)).toMatchObject([
-        { folder: linked, continue: `cd ${linked} && claude --resume eeeeeeee-1` },
+        {
+          folder: linked,
+          continue: expect.stringContaining(`: cd ${linked} && claude --resume eeeeeeee-1`),
+        },
       ]);
       expect(await copyGoalsNow(root)).toBeNull();
       expect(await rows()).toMatchObject([{ intent: OWNER_TEXT }]);
@@ -1247,8 +1250,17 @@ describe('a goal set in Claude Code itself (T16589)', () => {
       line: expect.stringContaining('in the last 30 minutes | cleo goal status --open'),
     });
     expect(await listOpenGoals(root)).toMatchObject([{ title: OWNER_TEXT }]);
-    // cleo-goal cannot take it over.
-    expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_NOT_FOUND' } });
+    // Its session may still work: nothing is started (T16662).
+    expect(await resumeGoal(root)).toMatchObject({
+      error: {
+        code: 'E_TAKEOVER_HOLDER_LIVE',
+        fix: expect.stringContaining(`cleo goal resume claude:11111111 --from ${SESSION}`),
+      },
+    });
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
+    expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_GOAL_HELD_HERE' } });
+    expect(existsSync(join(root, '.cleo', 'goals', 'claude-11111111'))).toBe(false);
+    expect(calls()).toEqual([]);
   });
 
   it('offers to go on in the session only when it is quiet, also when a long turn writes no record', async () => {
@@ -1257,15 +1269,13 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     set(OWNER_TEXT);
     utimesSync(session, old, old);
     await copyGoals(root);
-    const go = `claude --resume ${SESSION}`;
+    const go = `cleo goal resume claude:11111111; or in Claude Code: claude --resume ${SESSION}`;
     expect(await lineOf()).toContain(
       `| judged by claude itself, no judged turn since ${minuteOf(old.getTime())} | ${go}`,
     );
     say({ type: 'goal_status', met: true, sentinel: true, condition: OWNER_TEXT });
     utimesSync(session, old, old);
-    expect(await lineOf()).toContain(
-      `| ${go} and set it again; to end it: cleo goal end claude:11111111`,
-    );
+    expect(await lineOf()).toContain(`| ${go}; to end it: cleo goal end claude:11111111`);
     appendFileSync(session, '{"type":"assistant"}\n');
     expect(await lineOf()).not.toContain(go);
   });
