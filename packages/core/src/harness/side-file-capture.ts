@@ -185,6 +185,8 @@ function isIgnoredAbove(path: string): boolean {
   let below = path;
   for (let repo = repositoryOf(below); repo !== null; repo = repositoryOf(below)) {
     if (isIgnored(repo, file, below !== path)) return true;
+    // A repository at the root of the disk, as in some containers: nothing lies above it.
+    if (dirname(repo) === repo) return false;
     below = repo;
     // A worktree of CLEO is an ordinary checkout, although its project ignores the folder: what
     // lies above the project is asked as if the file lay in the project itself.
