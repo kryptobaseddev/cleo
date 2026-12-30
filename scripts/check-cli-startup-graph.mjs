@@ -127,6 +127,8 @@ const DOC_READ_FORBIDDEN = [
   YAML_PARSERS,
   DOC_WRITERS,
 ];
+/** Reads the goal records of a Claude Code session file at every turn end (T16589). */
+const HARNESS_GOAL = /\/core\/dist\/goal\/harness-goal\.js$/;
 /** Lead handoff / crash-checkpoint modules plain `update --note` must never load (T15739). */
 const RESUME_LEAD = /\/core\/dist\/sessions\/resume-lead\.js$/;
 const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
@@ -670,6 +672,21 @@ export const PROBES = Object.freeze([
     maxRssMb: 120,
   },
   {
+    // T16589: the same turn end of a real session, whose file is searched for a goal
+    // set with `/goal`. The probe above names no file, so it skips that search.
+    name: 'hook-stop-with-transcript',
+    entry: 'bin',
+    args: ['hook', 'stop', '--provider', 'claude-code'],
+    input:
+      '{"session_id":"probe","transcript_path":"{project}/probe-session.jsonl","cwd":"{project}","hook_event_name":"Stop","stop_hook_active":false}',
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    require: [HARNESS_GOAL],
+    expectExit: 0,
+    maxModules: 30,
+    maxRssMb: 120,
+  },
+  {
     // T15623: `bin/cleo.js` answers a plain `cleo goal status` itself; with no
     // goal it opens no store, loads no barrel and never parses YAML.
     name: 'goal-status-no-goal',
@@ -961,6 +978,8 @@ function initSandboxProject(sandbox, name = 'project') {
   if (init.status !== 0) {
     throw new Error(`cleo init failed in the sandbox (exit ${init.status}):\n${init.stderr}`);
   }
+  // The session file the hook-stop-with-transcript probe names.
+  writeFileSync(join(project, 'probe-session.jsonl'), '{"type":"user"}\n');
   return project;
 }
 

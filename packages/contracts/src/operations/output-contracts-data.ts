@@ -799,6 +799,139 @@ const adminConfigUnsetOutputContract: OperationOutputContract = {
 };
 
 // ---------------------------------------------------------------------------
+// goal.* — read a project's goals (T16332)
+// ---------------------------------------------------------------------------
+
+/**
+ * OUTPUT contract for `goal.status`. The three goal contracts live here, not in
+ * `./goal.ts`: that file is types only, so it adds no module to CLI startup.
+ */
+const goalStatusOutputContract: OperationOutputContract = {
+  operation: 'goal.status',
+  shapeNote:
+    'goals[] are the drafted goals and the tasks they serve; live is the live run, else the newest finished one, or null.',
+  dataSchema: {
+    type: 'object',
+    required: ['runtime', 'live', 'goals'],
+    additionalProperties: true,
+    properties: {
+      runtime: { type: 'string', enum: ['installed', 'not-installed'] },
+      live: { type: ['object', 'null'], additionalProperties: true },
+      goals: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['slug', 'title', 'tasks'],
+          additionalProperties: true,
+          properties: {
+            slug: { type: 'string' },
+            title: { type: ['string', 'null'] },
+            tasks: { type: 'array', items: { type: 'string' } },
+            problem: { type: 'string' },
+          },
+        },
+      },
+      continuationWarning: { type: 'string' },
+    },
+  },
+  fieldPointers: ['/data/runtime', '/data/live', '/data/goals', '/data/goals/0/slug'],
+};
+
+/** OUTPUT contract for `goal.progress`. */
+const goalProgressOutputContract: OperationOutputContract = {
+  operation: 'goal.progress',
+  shapeNote:
+    'run is the live run, else the newest finished one, or null when there is none; next is the first essential criterion not met.',
+  dataSchema: {
+    type: 'object',
+    required: ['runtime', 'run'],
+    additionalProperties: false,
+    properties: {
+      runtime: { type: 'string', enum: ['installed', 'not-installed'] },
+      run: {
+        type: ['object', 'null'],
+        required: ['goal', 'runId', 'status', 'tasks', 'proven', 'total', 'criteria', 'next'],
+        additionalProperties: false,
+        properties: {
+          goal: { type: 'string' },
+          runId: { type: ['string', 'null'] },
+          title: { type: 'string' },
+          status: { type: 'string' },
+          reason: { type: ['string', 'null'] },
+          harness: { type: ['string', 'null'] },
+          tasks: { type: 'array', items: { type: 'string' } },
+          turn: { type: 'number' },
+          proven: { type: 'number' },
+          total: { type: 'number' },
+          criteria: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['id', 'statement', 'status', 'essential', 'invariant'],
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string' },
+                statement: { type: 'string' },
+                status: { type: 'string' },
+                essential: { type: 'boolean' },
+                invariant: { type: 'boolean' },
+              },
+            },
+          },
+          next: { type: ['string', 'null'] },
+          budgetRatio: { type: 'number' },
+          blocker: { type: ['string', 'null'] },
+          updatedAt: { type: 'number' },
+        },
+      },
+      continuationWarning: { type: 'string' },
+    },
+  },
+  fieldPointers: [
+    '/data/runtime',
+    '/data/run',
+    '/data/run/goal',
+    '/data/run/runId',
+    '/data/run/status',
+    '/data/run/tasks',
+    '/data/run/proven',
+    '/data/run/total',
+    '/data/run/next',
+  ],
+};
+
+/** OUTPUT contract for `goal.draft.show`. */
+const goalDraftShowOutputContract: OperationOutputContract = {
+  operation: 'goal.draft.show',
+  shapeNote: 'contract is the goal/v1 contract, or null when an error in issues[] refuses it.',
+  dataSchema: {
+    type: 'object',
+    required: ['slug', 'tasks', 'lock', 'contract', 'issues'],
+    additionalProperties: false,
+    properties: {
+      slug: { type: 'string' },
+      tasks: { type: 'array', items: { type: 'string' } },
+      lock: { type: 'string' },
+      contract: { type: ['object', 'null'], additionalProperties: true },
+      issues: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['level', 'path', 'message'],
+          additionalProperties: false,
+          properties: {
+            level: { type: 'string', enum: ['error', 'warning'] },
+            path: { type: 'string' },
+            message: { type: 'string' },
+          },
+        },
+      },
+    },
+  },
+  fieldPointers: ['/data/slug', '/data/tasks', '/data/lock', '/data/contract', '/data/issues'],
+};
+
+// ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 
@@ -852,4 +985,8 @@ export const OUTPUT_CONTRACTS: OperationOutputContractRegistry = {
   'profile.list': profileListOutputContract,
   'profile.pin': profilePinOutputContract,
   'profile.use': profileUseOutputContract,
+  // goal.* — read a project's goals (T16332)
+  'goal.status': goalStatusOutputContract,
+  'goal.progress': goalProgressOutputContract,
+  'goal.draft.show': goalDraftShowOutputContract,
 };

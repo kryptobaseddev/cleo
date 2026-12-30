@@ -18,7 +18,7 @@
  */
 
 import { createHash, hash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
@@ -2587,8 +2587,11 @@ function leadSourceGap(
 async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goal']>> {
   try {
     const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
-    if (!locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false })))
+    const kept = locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false }));
+    if (!kept && !hasStoredGoal(root) && !(await hasUnstoredHarnessGoal(root)))
       return { status: 'none' };
+    const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
+    await copyChangedGoalsInBackground(root);
     const { readResumeGoal } = await import('../goal/runtime.js');
     return await readResumeGoal(root);
   } catch {
@@ -2596,10 +2599,30 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
   }
 }
 
-/** Both views reserve only a lookup until STOPs and PR heads have taken their space. */
+/** Whether a harness session of the project recorded a goal the store has not seen (T16589). */
+async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
+  const { claudeSessionFolder } = await import('../paths.js');
+  if (!existsSync(claudeSessionFolder(root))) return false;
+  const { storeMark, unreadGoals } = await import('../goal/copy-stamp.js');
+  return unreadGoals(root, storeMark(root)).length > 0;
+}
+
+/** Whether the store holds a goal without a folder here: gone, in another checkout or set in a harness (T16589). */
+function hasStoredGoal(root: string): boolean {
+  try {
+    const copied = "json_extract(goal_kind, '$.kind') IN ('contract', 'harness')";
+    return !!nativeDb(root).prepare(`SELECT 1 FROM tasks_goal WHERE ${copied} LIMIT 1`).get();
+  } catch {
+    return false;
+  }
+}
+
+/** The goal's line has its place from the start, in every view. Its other facts take spare bytes. */
 function goalRead(goal: NonNullable<ResumeSummary['goal']>) {
   if (goal.status === 'none') return {};
-  return { goal: 'runId' in goal ? { status: 'withheld' as const, read: goal.read } : goal };
+  if (!('runId' in goal)) return { goal };
+  const { line, read } = goal;
+  return { goal: { status: 'withheld' as const, ...(line && { line }), read } };
 }
 
 /** Only the saved action and blockers can name decisions outside a lead's roots. */
@@ -2913,6 +2936,7 @@ async function projectLeadSnapshot(
       ? 'GitHub could not be read. Check gh auth status, then retry.'
       : (sourceGap ?? seatGap);
   const result = {
+    ...goalRead(input.goal),
     // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
     ...(taskHolds && holdFields(taskHolds, HOLD_CHECK_BRIEF)),
@@ -2979,7 +3003,6 @@ async function projectLeadSnapshot(
     ),
     projectId,
     anchors: a.status,
-    ...goalRead(input.goal),
     ...(input.questions?.length !== 0 && {
       pendingQuestions: pendingOwnerQuestions(input.questions),
     }),
@@ -6810,7 +6833,10 @@ async function readResumeBoardSnapshot(
     );
   const hasWork = (row: PageRow) =>
     (row.state !== 'ready' && row.state !== 'proposed') || row.waiting_on !== null;
-  const readMailbox = (targetIds: string[]) =>
+  const readMailbox = (
+    targetIds: string[],
+    deadline?: number,
+  ): ReturnType<typeof readMbxIntents> =>
     options.mbx === false
       ? Promise.resolve({
           byTask: new Map<string, ResumeIntentEntry>(),
@@ -6820,7 +6846,7 @@ async function readResumeBoardSnapshot(
       : guarded(
           warnings,
           'mbx threads',
-          () => readMbxIntents(targetIds, options.readMbxIntent, projectRoot),
+          () => readMbxIntents(targetIds, options.readMbxIntent, projectRoot, deadline),
           { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: true },
         );
 
@@ -7080,20 +7106,16 @@ async function readResumeBoardSnapshot(
     new Map<string, HeadCommit>(),
   );
   const mbxRead = (async () => {
-    if (options.mbx === false) {
-      return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
-    }
-    const targetIds = inFlight.slice(0, MBX_TASKS_MAX);
-    if (targetIds.length === 0) {
+    if (options.mbx === false || inFlight.length === 0) {
       return { byTask: new Map<string, ResumeIntentEntry>(), warnings: [] as string[] };
     }
     const earlySet = new Set(earlyMbxIds);
-    const missingIds = targetIds.filter((id) => !earlySet.has(id));
-    const base = earlyMailbox
+    const missingIds = inFlight.filter((id) => !earlySet.has(id));
+    const base: Awaited<ReturnType<typeof readMbxIntents>> = earlyMailbox
       ? await earlyMailbox
       : { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: false };
     const byTask = new Map<string, ResumeIntentEntry>();
-    for (const id of targetIds) {
+    for (const id of inFlight) {
       const hit = base.byTask.get(id);
       if (hit) byTask.set(id, hit);
     }
@@ -7102,6 +7124,11 @@ async function readResumeBoardSnapshot(
       if (w && !mbxWarnings.includes(w)) mbxWarnings.push(w);
     };
     pushWarning(base.warning);
+    const unchecked = (count: number, reason: string) =>
+      pushWarning(
+        `mbx threads: ${reason} with ${count} tasks unchecked. Retry with --limit ${MBX_TASKS_MAX} and follow the task cursor.`,
+      );
+    if (base.unavailable && !base.accessDenied) unchecked(inFlight.length, 'interrupted');
     // Only skip the follow-up fetch on a global mailbox outage; a non-fatal
     // warning (such as legacy AgentMBX scope limitations) must still read mail
     // for branch- or PR-backed ready and proposed tasks (T15265).
@@ -7109,9 +7136,30 @@ async function readResumeBoardSnapshot(
       missingIds.length > 0 &&
       (!earlyMailbox || !base.unavailable || options.readMbxIntent !== undefined);
     if (shouldFetchMissing) {
-      const extra = await readMailbox(missingIds);
-      for (const [id, hit] of extra.byTask) byTask.set(id, hit);
-      pushWarning(extra.warning);
+      // AgentMBX accepts ten IDs per request. All follow-up batches share one deadline.
+      const { withDeadline } = await import('../git/bounded-git.js');
+      const deadline = Date.now() + 2000;
+      for (let i = 0; i < missingIds.length; i += MBX_TASKS_MAX) {
+        const extra =
+          Date.now() >= deadline
+            ? undefined
+            : await withDeadline(
+                readMailbox(missingIds.slice(i, i + MBX_TASKS_MAX), deadline),
+                deadline,
+              );
+        if (!extra || typeof extra === 'symbol') {
+          unchecked(missingIds.length - i, 'deadline exceeded');
+          break;
+        }
+        pushWarning(extra.warning);
+        if (extra.unavailable) {
+          // Only a refused lease or grant invalidates the earlier authorized pages.
+          if (extra.accessDenied) byTask.clear();
+          else unchecked(missingIds.length - i, 'interrupted');
+          break;
+        }
+        for (const [id, hit] of extra.byTask) byTask.set(id, hit);
+      }
     }
     return { byTask, warnings: mbxWarnings };
   })();

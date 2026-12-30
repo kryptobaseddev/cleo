@@ -36,8 +36,15 @@
   @task T990
   @wave 1A — Agent B overhaul
 -->
+<script module lang="ts">
+  /** A still map has no animation ticks to finish the layout after first paint. */
+  export function initialLayoutTicks(reducedMotion: boolean, paused: boolean): number {
+    return reducedMotion || paused ? 300 : 1;
+  }
+</script>
+
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import * as THREE from 'three';
   import {
     CSS2DObject,
@@ -734,7 +741,8 @@
     // The render loop owns the clock. D3's timer would otherwise advance the
     // layout a second time per frame, including when the canvas is hidden.
     simulation.stop();
-    simulation.tick(1);
+    // Toggling pause should freeze the current positions without rebuilding the graph.
+    simulation.tick(untrack(() => initialLayoutTicks(prefersReducedMotion, breathingPaused)));
     // The tick guard owns pause and reduced motion. Keep the same target on resume.
     simulation.alphaTarget(IDLE_ALPHA);
 

@@ -11,7 +11,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
-  copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -123,6 +123,25 @@ function deps(
     } satisfies StopDispatchDeps,
   };
 }
+
+describe('goal copy after the tick (T16589)', () => {
+  it('starts after the tick, and a copy that fails changes no answer', async () => {
+    const tick: TickRun = { started: true, status: 0, stdout: '' };
+    const { deps: base, runTick } = deps(tick);
+    const without = await stopDispatch(STOP, {}, base);
+    const order: string[] = [];
+    runTick.mockImplementation(async () => {
+      order.push('tick');
+      return tick;
+    });
+    const copyGoals = async () => {
+      order.push('copy');
+      throw new Error('no store');
+    };
+    expect(await stopDispatch(STOP, {}, { ...base, copyGoals })).toEqual(without);
+    expect(order).toEqual(['tick', 'copy']);
+  });
+});
 
 describe('long goal continuations (T15711)', () => {
   const header = '<goal_status turn="23" run="2a63e611a001">';
@@ -404,7 +423,7 @@ describe('long goal continuations (T15711)', () => {
       passed: 131,
       turns: 23,
       note: 'pending '.repeat(700),
-      blocker: 'STOP. Await review.'.padEnd(1450, 'x'),
+      blocker: 'STOP. Await review.'.padEnd(1294, 'x'),
     });
     const original: string = JSON.parse(run.stdout).reason;
     const parsed = parseTick(run, 'codex');
@@ -1645,14 +1664,12 @@ describe('stopDispatch (T13796)', () => {
     const dist = dirname(core.resolve('@cleocode/goal/status'));
     const pkg = join(stateDir, 'node_modules', '@cleocode', 'goal');
     const bin = join(stateDir, 'bin');
-    mkdirSync(join(pkg, 'dist'), { recursive: true });
+    // The whole folder: how the package splits its files is its own business.
+    cpSync(dist, join(pkg, 'dist'), { recursive: true });
     mkdirSync(bin);
     const manifest = JSON.parse(readFileSync(join(dist, '..', 'package.json'), 'utf8'));
     if (mode === 'spawned') delete manifest.exports;
     writeFileSync(join(pkg, 'package.json'), JSON.stringify(manifest));
-    for (const file of ['status.js', 'tick.js', 'cli.js']) {
-      copyFileSync(join(dist, file), join(pkg, 'dist', file));
-    }
     const cli = join(pkg, 'dist', 'cli.js');
     chmodSync(cli, 0o755);
     symlinkSync(cli, join(bin, 'cleo-goal'));
