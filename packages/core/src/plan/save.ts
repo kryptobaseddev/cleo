@@ -231,7 +231,7 @@ export async function savePlan(
             : `Plan ${slug} exists; name the version you changed`,
           {
             exitCode: ExitCode.VERSION_CONFLICT,
-            fix: `Read it with cleo docs fetch ${slug} --content, then: cleo plan save ${slug} --base ${head}`,
+            fix: `Read it with cleo docs fetch ${slug} --content; then run cleo plan save ${slug} --base ${head}`,
           },
         );
       await ask(taskId);
