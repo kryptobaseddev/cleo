@@ -1672,13 +1672,14 @@ describe('cleo goal resume (T16589)', () => {
 
   it('names the protection that keeps a goal from finishing, and the way out (T16662)', async () => {
     const file = join(goal, 'goal.yaml');
-    put('goal.yaml', `${YAML}protect: [".cleo/**"]\n`);
-    expect(await resumeGoal(root)).toMatchObject({
-      success: true,
-      data: {
-        limits: [expect.stringContaining(`out of protect in ${file} and run: cleo-goal amend`)],
-      },
-    });
+    // As CLEO wrote it.
+    put('goal.yaml', `${YAML}protect:\n  - .cleo/**\nassumptions: []\n`);
+    const named = await resumeGoal(root);
+    const [limit = ''] = (named.success && named.data.limits) || [];
+    const [, repair = ''] = /run: (grep .*) \| cleo-goal amend ship-a --file - /.exec(limit) ?? [];
+    const { stdout } = spawnSync('sh', ['-c', repair], { encoding: 'utf8' });
+    expect(stdout).toBe(`${YAML}protect:\nassumptions: []\n`);
+    expect(readFileSync(file, 'utf8')).toContain('.cleo/**');
     put('goal.yaml', `${YAML}protect: [packages/secret]\n`);
     const taken = await resumeGoal(root, { from: 'native-2' });
     expect(taken.success && taken.data).not.toHaveProperty('limits');
