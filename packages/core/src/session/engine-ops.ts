@@ -837,7 +837,7 @@ export async function sessionStart(
         pushWarning({
           // @sync-invariant none:local-only the session starts; the line says how a lead proves itself
           code: 'W_SESSION_HELPER',
-          message: `Session ${sessionId} starts as a helper below ${harnessParent}, as the last session of this agent did. If you lead this project, claim its lead in AgentMBX under this name (cleo session board --lead shows who holds it), then start again.`,
+          message: `Session ${sessionId} starts as a helper${harnessParent === sessionId ? ', because the session above the last one cannot be read' : ` below ${harnessParent}, as the session before it was one`}. If you lead this project, claim its lead in AgentMBX under this name (cleo session board --lead shows who holds it), then start again.`,
         });
       let seatDoubt: string | null = null;
       if (owner === 'unknown' || owner?.adopted) {

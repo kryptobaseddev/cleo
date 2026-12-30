@@ -4118,9 +4118,10 @@ export async function isParentOver(
 
 /**
  * Who stands above a session that is about to start, by the origin of the one it follows (T16745):
- * the newest session of the same name, ended or not, else a spawned one that owns this conversation.
- * A new start alone makes no helper a lead, so a parent or spawner is inherited, also one that has
- * ended. Only AgentMBX's proof of the project's lead sets it aside.
+ * a spawned one that owns this conversation, else the newest session of the same name, ended or not.
+ * A spawned session itself becomes the parent, so that its mark stays above every later one; else
+ * the old parent is inherited, also when it has ended. Only AgentMBX's proof of the project's lead
+ * sets it aside, and only here: a spawned session that is resumed stays a worker.
  *
  * @param sessionId - The new session.
  * @param root - Project root.
@@ -4139,29 +4140,29 @@ async function inheritedParent(
   const originOf = async (id: string | undefined): Promise<string | null> => {
     const old = id ? await getSession(id, root) : null;
     if (!old || (await isRootSession(old, root))) return null;
-    const above = old.spawnedBySessionId || old.parentSessionId;
+    const above = old.spawnedBySessionId ? old.id : old.parentSessionId;
     if (!above) return null;
     // A parent nobody can read is an unknown one, as {@link resolveHarnessParent} records it.
-    return above !== old.id && (await getSession(above, root)) ? above : sessionId;
+    const isKnown = old.spawnedBySessionId || above !== old.id;
+    return isKnown && (await getSession(above, root)) ? above : sessionId;
   };
-  let origin: string | null = null;
-  const [same] = name
-    ? db
-        .select({ id: t.id })
-        .from(t)
-        .where(or(eq(t.agentHandle, name), eq(t.agentIdentifier, name)))
-        .orderBy(desc(t.startedAt), desc(t.id))
-        .limit(1)
-        .all()
-    : [];
-  if (same) origin = await originOf(same.id);
-  else {
-    // A helper has a key of its own in the conversation of its lead. The bare one is the owner's.
-    const provider = keys.find((k) => k.kind === 'provider');
-    const owner = provider && (await readBinding(db, provider));
-    const session = owner ? await getSession(owner.sessionId, root) : null;
-    if (session && (session.spawnedBySessionId || (await hasSpawnedAncestor(root, session))))
-      origin = await originOf(session.id);
+  // A helper has a key of its own in the conversation of its lead. The bare one is the owner's.
+  const provider = keys.find((k) => k.kind === 'provider');
+  const owner = provider && (await readBinding(db, provider));
+  const session = owner ? await getSession(owner.sessionId, root) : null;
+  let origin =
+    session && (session.spawnedBySessionId || (await hasSpawnedAncestor(root, session)))
+      ? await originOf(session.id)
+      : null;
+  if (origin === null && name) {
+    const [same] = db
+      .select({ id: t.id })
+      .from(t)
+      .where(or(eq(t.agentHandle, name), eq(t.agentIdentifier, name)))
+      .orderBy(desc(t.startedAt), desc(t.id))
+      .limit(1)
+      .all();
+    origin = await originOf(same?.id);
   }
   return origin && name && (await leadProof(root, name)()) ? null : origin;
 }
