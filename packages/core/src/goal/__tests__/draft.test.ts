@@ -19,12 +19,16 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AcceptanceGate, GoalCommandCheck } from '@cleocode/contracts';
+import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { resetDbState } from '../../store/sqlite.js';
+import { getDb, resetDbState } from '../../store/sqlite.js';
+import { taskAcceptanceCriteria } from '../../store/tasks-schema.js';
 import { addTask } from '../../tasks/add.js';
 import { reqAdd } from '../../tasks/req.js';
+import { updateTask } from '../../tasks/update.js';
+import { criterionChanges } from '../criterion-changes.js';
 import { buildGoalDraft, draftGoal } from '../draft.js';
 
 let env: TestDbEnv;
@@ -71,6 +75,53 @@ async function rowIds(id: string): Promise<string[]> {
 }
 
 describe('draftGoal (T13793)', () => {
+  it('T16670 follows actual task edits and ignores pre-existing rows outside a partial goal', async () => {
+    const id = await seed('Axiom recovery', ['First', 'Second', 'Outside scope', 'Remove'], []);
+    const [one, two, , four] = await rowIds(id);
+    const locked = [one, two, one, four].map((row) => ({
+      statement: 'A custom check',
+      proves: [`${id}#${row}`],
+    }));
+    const before = structuredClone(locked);
+    const run = { startedAt: Date.now() };
+    const check = () => criterionChanges(env.tempDir, 'ship-a', locked, run);
+    const edit = async (acceptance: string[]) =>
+      updateTask(
+        { taskId: id, acceptance, reason: 'Exercise edits during recovery' },
+        env.tempDir,
+        env.accessor,
+      );
+    expect(await check()).toBeUndefined();
+    const old = (await env.accessor.getAcRows(id)).find((r) => r.id === two);
+    expect(old?.uid).toBeTruthy();
+    await edit(['First', 'Revised', 'Outside scope', 'Remove']);
+    const revised = (await env.accessor.getAcRows(id)).find((r) => r.uid === old?.uid);
+    expect(revised?.id).not.toBe(two);
+    expect(revised?.text).toBe('Revised');
+    expect(await check()).toContain('0 unlinked, 1 changed, 0 missing');
+    await edit(['First', 'Second', 'Outside scope', 'Remove']);
+    expect(await check()).toBeUndefined();
+    await edit(['First', 'New wording', 'Outside scope']);
+    await edit(['First', 'New wording', 'Outside scope', 'Late']);
+    const atRead = await rowIds(id);
+    const difference = await check();
+    expect(difference).toContain('1 unlinked, 1 changed, 1 missing');
+    expect(difference).toContain('cleo-goal amend ship-a');
+    expect(locked).toEqual(before);
+    expect(await rowIds(id)).toEqual(atRead);
+    // A migrated row can predate both its assigned UID and the goal.
+    const db = await getDb(env.tempDir);
+    await db
+      .update(taskAcceptanceCriteria)
+      .set({ createdAt: '2020-01-01 00:00:00' })
+      .where(eq(taskAcceptanceCriteria.id, atRead[3] ?? ''))
+      .run();
+    expect(await check()).toContain('0 unlinked, 1 changed, 1 missing');
+    expect(await criterionChanges(env.tempDir, 'ship-a', [{ proves: ['bad'] }], run)).toContain(
+      'could not be compared',
+    );
+  });
+
   it('maps expressible gates to host checks, others to the gate itself, proving by uuid', async () => {
     const id = await seed(
       'goal draft fixture',
@@ -98,6 +149,11 @@ describe('draftGoal (T13793)', () => {
     const result = await draftGoal([id, other], { projectRoot: env.tempDir });
     if (!result.success) throw new Error(result.error.message);
     const { contract, path } = result.data;
+    expect(
+      await criterionChanges(env.tempDir, contract.id, contract.criteria, {
+        startedAt: Date.now(),
+      }),
+    ).toBeUndefined();
     const [ac1, ac2, ac3, ac4, ac5] = await rowIds(id);
     const [otherAc1] = await rowIds(other);
 
@@ -105,6 +161,7 @@ describe('draftGoal (T13793)', () => {
       path.endsWith(join('.opencode', 'goals', `${id}-${other}`.toLowerCase(), 'goal.yaml')),
     ).toBe(true);
     expect(contract.cleo).toEqual({ tasks: [{ id }, { id: other }] });
+    expect(contract.outcome).toBe(`${id}: goal draft fixture\n${other}: second task`);
     expect(contract.criteria.map((c) => [c.check.kind, c.proves])).toEqual([
       ['verifier', [`${id}#${ac1}`]],
       ['command', [`${id}#${ac2}`]],
@@ -137,7 +194,8 @@ describe('draftGoal (T13793)', () => {
       'biome check',
       'tsc -b',
     ]);
-    expect(contract.protect).toContain('.cleo/**');
+    // CLEO writes in .cleo itself: protected, such a goal could never finish (T16662).
+    expect(contract.protect).toEqual([]);
     expect(contract.budget).toEqual({ turns: 20, wallMs: 3_600_000 });
 
     const yaml = parse(readFileSync(path, 'utf8'));

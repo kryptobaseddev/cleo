@@ -1317,6 +1317,14 @@ function providerArg(rest: readonly string[]): string | undefined {
   return flag === -1 ? 'claude-code' : (rest[flag]?.split('=')[1] ?? rest[flag + 1]);
 }
 
+/** Say why an owner question that opens now was not saved. */
+function warnQuestionNotSaved(io: HookIo, err: unknown): void {
+  const reason = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
+  io.writeStderr(
+    `CLEO warning: could not save the owner question: ${reason}. Opening without saving it.\n`,
+  );
+}
+
 // A native question is observable before Stop. Only a matching tool from
 // a bound harness is eligible. Never read an identity from stdin.
 async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
@@ -1375,11 +1383,9 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
       if (!saved) return 'unbound';
       if (saved === 'empty')
         io.writeStderr('CLEO warning: no owner questions supplied. Opening without saving.\n');
-    } catch {
-      io.writeStderr(
-        'CLEO could not save the owner question. Check the request with cleo ask before retrying.\n',
-      );
-      return 'blocked';
+    } catch (err) {
+      // T16711: a question CLEO cannot save still reaches the owner.
+      warnQuestionNotSaved(io, err);
     }
   } else {
     const answered = await finishAskToolQuestions(
@@ -1412,7 +1418,7 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
 
 /**
  * `cleo hook ask-enforce` (T13420): the Stop hook in `./ask-enforce-entry.ts`.
- * Stop is advisory. A failed pre-dialog write returns 2 to block the ask.
+ * Stop is advisory. Before a dialog, 2 refuses a subagent's question; a failed save only warns.
  */
 async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./ask-enforce-entry.js');
@@ -1437,7 +1443,7 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
           io.writeStderr('Subagents must relay owner questions to the main session.\n');
         return observed === 'parked' ? 0 : 2;
       }
-      if (observed) return observed === 'blocked' ? 2 : 0;
+      if (observed) return 0;
     }
     const lookup = await entry.caampAskToolLookup();
     const answer = await entry.askEnforceHook(provider, stdin, io.env, lookup);
@@ -1445,7 +1451,10 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     if (answer.stderr !== '') io.writeStderr(answer.stderr);
     return answer.exitCode;
   } catch (err) {
-    if (rest.includes('--park')) return 2;
+    if (rest.includes('--park')) {
+      warnQuestionNotSaved(io, err);
+      return 0;
+    }
     io.writeStderr(
       `[cleo hook] ask-enforce skipped: ${err instanceof Error ? err.message : String(err)}\n`,
     );
