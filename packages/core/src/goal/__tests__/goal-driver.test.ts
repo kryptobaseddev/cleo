@@ -313,7 +313,16 @@ describe('a Claude Code hook that is not where CLEO looks (T16655)', () => {
 
   it('counts as there while turns end, and as missing after 30 quiet minutes', () => {
     const missing = 'not driven: Claude Code has no CLEO Stop hook';
-    expect(missingGoalHook(dir, held, NO_TURNS, own())).toBe(missing);
+    // Bound, read, and no turn yet.
+    const bound = turns({ boundAt: Date.now() - 60_000 });
+    expect(missingGoalHook(dir, held, bound, own())).toBe(missing);
+    expect(goalDriver(run('running', false, 'claude'), bound, local()).driven).toBe('no');
+    // Turns that were not read, or a Stop at an unknown time, prove nothing.
+    expect(missingGoalHook(dir, held, NO_TURNS, own())).toBeUndefined();
+    expect(goalDriver(run('running', true, 'claude'), bound, local())).toMatchObject({
+      driven: 'unknown',
+      hook: 'unknown',
+    });
     expect(missingGoalHook(dir, held, minutesAgo(1), own())).toBeUndefined();
     expect(missingGoalHook(dir, held, minutesAgo(31), own())).toBe(missing);
     const driver = (minutes: number) =>

@@ -359,7 +359,8 @@ async function withoutHook(
 ): Promise<string | undefined> {
   const { runId, slug, run } = goal;
   const at = { runId, status: run.status, harness: run.harness, sessionId: run.harnessSessionId };
-  if (missingGoalHook(goal.root, at, NO_TURNS, env) === undefined) return undefined;
+  const noTurnYet = { ...NO_TURNS, boundAt: Date.now() };
+  if (missingGoalHook(goal.root, at, noTurnYet, env) === undefined) return undefined;
   const turns = await readGoalTurns(goal.root, slug, runId, env, 500);
   return missingGoalHook(goal.root, at, turns, env);
 }

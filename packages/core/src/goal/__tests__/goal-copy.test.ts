@@ -1439,13 +1439,17 @@ describe('a goal whose harness has no Stop hook (T16655)', () => {
     expect(existsSync(at)).toBe(false);
     // From any other process, which knows the file from the journal.
     const holder = `not driven: ${name} has no CLEO Stop hook`;
-    const status = 'not-driven';
-    expect(await readResumeGoal(root)).toMatchObject({
-      status,
-      selection: 'latest-open',
-      line: `OWNER GOAL Ship A | ship-a | 1/2 | ${holder} | cleo goal status`,
-    });
-    expect(await listOpenGoals(root)).toMatchObject([{ status, state: holder }]);
+    // This stand-in runtime cannot be asked for turns. Without them a missing file proves nothing
+    // for Claude Code; goal-in-process.test.ts has that case with the real runtime.
+    if (harness !== 'claude') {
+      const status = 'not-driven';
+      expect(await readResumeGoal(root)).toMatchObject({
+        status,
+        selection: 'latest-open',
+        line: `OWNER GOAL Ship A | ship-a | 1/2 | ${holder} | cleo goal status`,
+      });
+      expect(await listOpenGoals(root)).toMatchObject([{ status, state: holder }]);
+    }
     // The session starts in that harness, with the goal open.
     vi.stubEnv(session, 'native-3');
     expect(await sessionGoalHook(root)).toMatchObject({ driven: 'no', harness });

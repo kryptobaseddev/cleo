@@ -68,6 +68,11 @@ function stopCame({ lastTurnAt, boundAt }: GoalTurns): boolean {
   return lastTurnAt !== null && lastTurnAt >= (boundAt ?? 0);
 }
 
+/** Whether nobody can say if a turn ended: the turns were not read, or a Stop came at an unknown time. */
+function turnsUnknown({ lastTurnAt, boundAt }: GoalTurns): boolean {
+  return lastTurnAt === null && boundAt === null;
+}
+
 /** Whether a run in this state is meant to take turns now. */
 export function isGoalMoving(status: string): boolean {
   return status === 'running' || status === 'verifying';
@@ -297,7 +302,9 @@ export function goalDriver(
   const harness = run.bound?.harness ?? run.harness?.name ?? 'the harness';
   const moving = isGoalMoving(run.status);
   const stalled = goalStalledSince(run.status, turns, now) !== null;
-  const found = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
+  const inFile = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
+  const unproven = harness === 'claude' && inFile === 'not-configured' && turnsUnknown(turns);
+  const found = unproven ? 'unknown' : inFile;
   const recent = seen && lastTurnAt !== null && now - lastTurnAt <= GOAL_QUIET_MS;
   // Claude Code reads hooks from more places than CLEO does, so a Stop beats a missing file.
   const delivered =
@@ -410,6 +417,7 @@ function recordedHookFile(
  * @param run - The run and the session it is bound to.
  * @param turns - Its recorded turns. A Stop that came since the binding, not long ago, outweighs a
  *   missing trust record, and for Claude Code a missing hook: it reads more places than CLEO does.
+ *   There, turns that were not read ({@link NO_TURNS}) leave a missing hook unproven too.
  * @param env - Environment of the reader.
  */
 export function missingGoalHook(
@@ -428,7 +436,7 @@ export function missingGoalHook(
   if (file === null || !isStopHookHarness(harness)) return undefined;
   const hook = inspectStopHook(file, harness);
   const arrives = stopCame(turns) && goalStalledSince(run.status, turns) === null;
-  if (hook === 'not-configured' && !(harness === 'claude' && arrives))
+  if (hook === 'not-configured' && !(harness === 'claude' && (arrives || turnsUnknown(turns))))
     return `not driven: ${HARNESS_NAMES[harness]} has no CLEO Stop hook`;
   if (hook === 'untrusted' && !arrives)
     return `not driven: ${HARNESS_NAMES[harness]} does not trust the CLEO Stop hook`;
