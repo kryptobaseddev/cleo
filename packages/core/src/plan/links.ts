@@ -56,6 +56,7 @@ export function planLinks(meta: { readonly plan?: unknown } | null | undefined):
  */
 export async function planByRef(projectRoot: string, ref: string): Promise<CurrentPlan | null> {
   const store = createAttachmentStore();
+  // By slug the hash is that of the document's head, also after an edit was taken back.
   const named = await store.findBySlug(ref, projectRoot);
   const rows = named ? [] : await store.listAllInProject(projectRoot, { type: 'plan' });
   const unnamed = rows.find(({ metadata }) => metadata.id === ref);
