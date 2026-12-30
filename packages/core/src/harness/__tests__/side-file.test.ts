@@ -177,6 +177,20 @@ describe('classifySideFile', () => {
     expect(verdict('plan.html', { ignored: true })).toMatchObject({ action: 'count', ...hidden });
     expect(verdict('.capture/plan.html')).toMatchObject({ action: 'count', ...hidden });
     expect(verdict('.capture/result.txt', { text: SENTENCE }).action).toBe('count');
+    const nested = { path: '/w/.capture/clone/RESUME.md', repo: '/w/.capture/clone' };
+    expect(classifySideFile({ ...nested, tracked: false, named: false }, ENV)).toMatchObject({
+      action: 'refuse',
+      ...hidden,
+    });
+    for (const root of ['.cleo', '.local/share/cleo']) {
+      const tree = `/home/a/${root}/worktrees/p/T1`;
+      const write = { repo: tree, tracked: false, named: false };
+      const kept = { action: 'refuse', reason: 'tracking-name' };
+      expect(classifySideFile({ ...write, path: `${tree}/RESUME.md` }, ENV)).toMatchObject(kept);
+      expect(classifySideFile({ ...write, path: `${tree}/.x/RESUME.md` }, ENV)).toMatchObject(
+        hidden,
+      );
+    }
     // CLEO's own worktrees are ordinary checkouts, and a harness keeps its files as before.
     expect(verdict('/x/.cleo/worktrees/p/T1/RESUME.md').reason).toBe('tracking-name');
     expect(verdict('.opencode/plans/plan.md', { ignored: true }).action).toBe('mirror');

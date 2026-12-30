@@ -165,6 +165,28 @@ describe('captureSideFiles', () => {
     expect(saved).toEqual([]);
   });
 
+  it('keeps nothing of a repository inside a folder git ignores', async () => {
+    writeFileSync(join(repo, '.gitignore'), 'clones/\n');
+    const clone = join(repo, 'clones', 'other');
+    mkdirSync(join(clone, 'sub'), { recursive: true });
+    execFileSync('git', ['init', '-q', clone]);
+    expect(await capture({ file_path: join(clone, 'sub', 'RESUME.md'), content: 'x' })).toEqual([
+      { path: join(clone, 'sub', 'RESUME.md'), kind: 'resume' },
+    ]);
+    expect(saved).toEqual([]);
+  });
+
+  it.each([
+    '{"sideFiles":{"exclude":"notes"}}',
+    '{"sideFiles":{"exclude":[1]}}',
+    '{ broken',
+  ])('stores nothing while the list of excluded folders cannot be read: %s', async (config) => {
+    mkdirSync(join(repo, '.cleo'));
+    writeFileSync(join(repo, '.cleo', 'config.json'), config);
+    expect(await capture(resume())).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
   it('leaves the excluded folders of the project and of the person alone', async () => {
     vi.stubEnv('CLEO_CONFIG_HOME', join(home, 'config'));
     const config = (dir: string, exclude: string[]) => {
@@ -244,6 +266,9 @@ describe('captureSideFiles', () => {
     '. ../.env; echo "$ANY" > TODO.md',
     `python3 -c "open('TODO.md','w').write(open('../.env').read())"`,
     'echo "$API_TOKEN" > TODO.md',
+    'cat <<< "$API_TOKEN" > TODO.md',
+    'tee TODO.md <<< "$(cat ../.env)"',
+    'cat <<< "$(< ../.env)" > TODO.md',
   ])('never reads what a secret file went into: %s', async (command) => {
     writeFileSync(join(root, '.env'), 'A=1');
     expect(await capture({ command })).toEqual([]);

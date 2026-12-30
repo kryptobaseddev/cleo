@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import type { TaskV1ResultMessage } from '@cleocode/contracts/task-v1.js';
@@ -98,6 +100,7 @@ function fixture(sendWarning?: string) {
   const emit = createTaskV1ProjectionEmitter({
     codec,
     taskAddress: (task) => `task:${task}`,
+    projectRoot: '/work/shop',
     outbox,
     transport: {
       send: async (input) => {
@@ -122,6 +125,7 @@ describe('task/v1 local projection emitter', () => {
           [task.project ?? '-', task.task, task.op, task.stage, task.seq].join(':'),
       },
       taskAddress: (task) => `task:${task}`,
+      projectRoot: '/work/shop',
       transport: {
         send: async (input) => {
           sent.push(input);
@@ -152,7 +156,11 @@ describe('task/v1 local projection emitter', () => {
       'orchestrator:-:T100:claim:applied:1',
       'orchestrator:other-project:T100:claim:applied:1',
     ]);
-    expect(sent[0]).toMatchObject({ to: 'task:T100', metadata: result.metadata });
+    expect(sent[0]).toMatchObject({
+      to: 'task:T100',
+      project: '/work/shop',
+      metadata: result.metadata,
+    });
   });
 
   it('durably enqueues before sending and records acceptance once', async () => {
@@ -164,6 +172,7 @@ describe('task/v1 local projection emitter', () => {
     expect(facts.size).toBe(1);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({
+      project: '/work/shop',
       as: 'cleo-rpc',
       to: 'task:T100',
       idempotencyKey: 'T100-claim-applied-1',
@@ -248,6 +257,17 @@ describe('task/v1 local projection emitter', () => {
     expect(facts.size).toBe(0);
   });
 
+  it.each([
+    'agentmbx/core send failed: TASK_PROJECT_NO_MATCH: task:T100 has no unique live binding',
+    'agentmbx/core send failed: NOT_FOUND: mailbox is not initialized at /h; run agentmbx setup',
+  ])('is no failure when there is nobody to tell: %s', async (refusal) => {
+    const { emit, facts, receipts } = fixture(refusal);
+    const req = request();
+    await emit(req, response(req));
+    expect(facts.size).toBe(1);
+    expect(receipts).toHaveLength(0);
+  });
+
   it('keeps the durable fact pending when transport refuses it', async () => {
     const { emit, facts, receipts } = fixture('relay unavailable');
     const req = request();
@@ -300,6 +320,13 @@ describe('task/v1 local projection emitter', () => {
     let mailbox:
       | (AgentMbxCoreMailbox & {
           node?: NonNullable<AgentMbxCoreMailbox['node']> & {
+            registerAgent(agent: string): void;
+            bindSession(session: {
+              agent: string;
+              cli: string;
+              session_id: string;
+              pid: number;
+            }): void;
             inbox(agent: string, opts: { all: boolean }): { id: string }[];
             read(id: string, agent: string): { envelope: string };
           };
@@ -317,12 +344,29 @@ describe('task/v1 local projection emitter', () => {
       configureLocalTaskV1Projection({ project: 'cleo' });
       process.env.CLEO_AGENTMBX_CORE = choice.specifier;
       const req = request();
+      // Nobody works on the task yet: that is no failure, and the fact is kept.
       await emitLocalTaskV1Projection(req, response(req), env.tempDir);
-      expect(await outbox.pending('cleo-rpc')).toEqual([]);
+      expect(await outbox.pending('cleo-rpc')).toHaveLength(1);
       mailbox = module.openMailbox({ as: 'cleo-rpc' });
       if (!mailbox) throw new Error('mailbox did not open');
       const node = mailbox.node;
       if (!node) throw new Error('signed node is unavailable');
+      node.registerAgent('worker');
+      node.bindSession({ agent: 'worker', cli: 'claude', session_id: 's-1', pid: process.pid });
+      // AgentMBX keys a project by its tracked id, else by its folder.
+      const tracked = join(env.tempDir, '.cleo', 'project.json');
+      const key = existsSync(tracked) ? JSON.parse(readFileSync(tracked, 'utf8')).id : null;
+      const store = new DatabaseSync(join(process.env.MBX_HOME, 'mbx.db'));
+      store.exec("UPDATE sessions SET task = 'T100' WHERE session_id = 's-1'");
+      store
+        .prepare(
+          'INSERT INTO identity_projects (name, project, project_key, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('worker', env.tempDir, key, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+      store.close();
+      await emitLocalTaskV1Projection(req, response(req), env.tempDir);
+      expect(await outbox.pending('cleo-rpc')).toEqual([]);
+      expect(node.inbox('worker', { all: true })).toHaveLength(1);
       const native = getNativeTasksDb(env.tempDir);
       if (!native) throw new Error('test database is not open');
       const stored = native

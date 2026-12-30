@@ -34,7 +34,8 @@ export const SIDE_FILE_EXCLUDE = 'sideFiles.exclude';
 
 /** The mode in effect, what set it, and the excluded folders, absolute. */
 export interface SideFileSwitch {
-  readonly exclude: readonly string[];
+  /** `null` when a list could not be read: then nobody knows what is private, and nothing is stored. */
+  readonly exclude: readonly string[] | null;
   readonly mode: SideFileMode;
   readonly by: 'CLEO_SIDE_FILES' | typeof SIDE_FILE_SETTING | 'default';
 }
@@ -55,17 +56,15 @@ export function isFolderList(value: unknown): value is readonly string[] {
  * The excluded folders of the global and the project config together. A
  * relative one lies below the project, `~` is the home folder.
  */
-async function excludedFolders(env: Env, project: string | null): Promise<string[]> {
+async function excludedFolders(env: Env, project: string | null): Promise<string[] | null> {
   const { getConfigValue } = await import('../config/registry.js');
   const base = project ?? getCleoHome();
   const folders: string[] = [];
   for (const scope of project === null ? (['global'] as const) : (['global', 'project'] as const)) {
-    try {
-      const list = await getConfigValue(SIDE_FILE_EXCLUDE, { projectRoot: base, scope });
-      if (isFolderList(list)) folders.push(...list);
-    } catch {
-      // The other list still counts.
-    }
+    const list = await getConfigValue(SIDE_FILE_EXCLUDE, { projectRoot: base, scope });
+    if (list === undefined) continue;
+    if (!isFolderList(list)) return null;
+    folders.push(...list);
   }
   return folders.map((folder) => {
     const path = folder.trim();
@@ -85,7 +84,7 @@ export async function resolveSideFileMode(
   env: Env,
   project: string | null,
 ): Promise<SideFileSwitch> {
-  const exclude = await excludedFolders(env, project).catch(() => []);
+  const exclude = await excludedFolders(env, project).catch(() => null);
   const own = modeOf(env.CLEO_SIDE_FILES);
   if (own !== undefined) return { mode: own, by: 'CLEO_SIDE_FILES', exclude };
   try {

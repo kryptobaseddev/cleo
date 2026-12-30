@@ -279,7 +279,8 @@ describe('goalStatus (T13821)', () => {
     const status = async (stops: number, trusted: 'recorded' | 'awaiting', extra: object = {}) => {
       fakeBin({
         ...LIVE,
-        bound: { harness: 'codex', at: 1700000000000, stops, seen: stops > 0 },
+        // Bound just now: a goal that is quiet for longer gets a step of its own.
+        bound: { harness: 'codex', at: Date.now(), stops, seen: stops > 0 },
         stopHook: { state: 'installed', trust: trusted, file },
         ...extra,
       });

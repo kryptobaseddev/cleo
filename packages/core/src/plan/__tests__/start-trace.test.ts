@@ -4,6 +4,7 @@
  * @task T16618
  */
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalContract, GoalPlanLink } from '@cleocode/contracts';
@@ -151,6 +152,33 @@ describe('cleo plan start (T16618)', () => {
     expect(ok(await trace(root, id)).goals).toEqual([]);
     expect(await code('plan-two')).toBe('made');
   });
+});
+
+it('links the text the plan has after an edit was taken back, and names a goal in the way (T16618)', async () => {
+  const id = await task('Reader', ['It reads']);
+  const first = '# Plan\n\nThe first text.\n';
+  await plan(id, first, 'plan-one');
+  await update('plan-one', { content: '# Plan\n\nAn edit.\n' });
+  await update('plan-one', { content: first });
+  ok(await startPlan(root, 'plan-one'));
+  const file = goalFile(id.toLowerCase(), 'goal.yaml');
+  const before = readFileSync(file, 'utf8');
+  const contract: GoalContract = parse(before);
+  const version = createHash('sha256').update(first).digest('hex');
+  expect(contract.meta.plan).toMatchObject({ ref: 'plan-one', version });
+  const status = await goalStatus({ projectRoot: root, taskId: id, env: NO_RUNTIME });
+  expect(ok(status)).not.toHaveProperty('planChange');
+
+  // The task has one goal folder, so a second plan of it gets none.
+  await plan(id, '# Two\n', 'plan-two');
+  expect(await startPlan(root, 'plan-two')).toMatchObject({
+    error: {
+      code: 'E_PLAN_GOAL_TAKEN',
+      message: expect.stringContaining('made from plan plan-one'),
+      fix: `cleo goal status --task ${id}`,
+    },
+  });
+  expect(readFileSync(file, 'utf8')).toBe(before);
 });
 
 describe('cleo goal status --task (T16618)', () => {

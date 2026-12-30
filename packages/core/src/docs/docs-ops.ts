@@ -570,13 +570,19 @@ async function searchProjectText(
   const revisions = await olderRevisions(snapshot ?? (await getDb(root)));
   // Read the docs that may carry this very title first, so the rest can stop at the limit.
   // A plan is always read: how its words are bent must not decide whether it is found.
-  const { askedWork, planFit } = await import('./plan-wording.js');
+  const { askedWork, isAbout, planScores, planWords } = await import('./plan-wording.js');
   const work = askedWork(query);
-  const plans = new Map<number, number>();
+  // Whoever asks for plans gets every current one that has a word of the question; in a search
+  // over all documents only those about the work itself come before the others.
+  const onlyPlans = opts.type === 'plan';
+  const plans = new Map<number, ReturnType<typeof planWords>>();
   const current =
-    work.length > 1 ? await plansOfOpenWork(snapshot ?? (await getDb(root)), rows) : null;
+    work.length > (onlyPlans ? 0 : 1)
+      ? await plansOfOpenWork(snapshot ?? (await getDb(root)), rows)
+      : new Set<string>();
   const mayAnswer = (row: (typeof deduped)[number]) =>
-    row.slug !== null && current?.has(row.metadata.id) === true;
+    row.slug !== null &&
+    (current.has(row.metadata.id) || (onlyPlans && work.length > 0 && row.type === 'plan'));
   const { docsMaybeTitled } = await import('./docs-fts.js');
   const maybe = wanted === '' ? [] : await docsMaybeTitled(root, wanted, peer);
   const likely = new Set(maybe ?? []);
@@ -606,14 +612,16 @@ async function searchProjectText(
       const older = isOlderDoc({ lifecycleStatus: row.lifecycleStatus, revisionOf });
       const exactTitle =
         !older && wanted !== '' && foldDocName(markdownTitle(text) ?? '') === wanted;
-      const fit =
+      const held =
         !older && !exactTitle && mayAnswer(row)
-          ? planFit(work, `${markdownTitle(text) ?? ''} ${row.slug}`, text)
-          : 0;
+          ? planWords(work, `${markdownTitle(text) ?? ''} ${row.slug}`, text)
+          : null;
+      const answers =
+        held !== null && (isAbout(held) || (onlyPlans && held.title.length + held.text.length > 0));
       // Enough literal matches: only such a title or such a plan can still outrank them.
-      if (enough && !exactTitle && fit === 0) continue;
+      if (enough && !exactTitle && !answers) continue;
       if (exactTitle) titled.add(candidates.length);
-      else if (fit > 0) plans.set(candidates.length, fit);
+      else if (held && answers) plans.set(candidates.length, held);
       else if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text))
         (older ? olderLiteral : literal).add(candidates.length);
       candidates.push({ row, content: text, revisionOf, older });
@@ -657,11 +665,14 @@ async function searchProjectText(
         (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
     )
     .map(({ index }): SimilarityRankResult => ({ index, score: 1 }));
-  // The plan whose title says more of the work comes first, then the newest.
-  const byPlan = [...plans]
-    .map(([index, fit]) => ({ index, fit, row: candidates[index]?.row }))
+  // Plans of open work first, then those that hold more and rarer words, then the newest.
+  const scores = planScores([...plans.values()]);
+  const isOpen = (row?: (typeof deduped)[number]) => current.has(row?.metadata.id ?? '');
+  const byPlan = [...plans.keys()]
+    .map((index, i) => ({ index, fit: scores[i] ?? 0, row: candidates[index]?.row }))
     .sort(
       (a, b) =>
+        Number(isOpen(b.row)) - Number(isOpen(a.row)) ||
         b.fit - a.fit ||
         (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
     )

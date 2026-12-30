@@ -24,6 +24,7 @@ import { createAttachmentStore } from '../../store/attachment-store.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
 import { searchAllProjectDocs } from '../docs-ops.js';
+import { updateDocBySlug } from '../docs-update.js';
 
 let tmpRoot: string;
 let prevCwd: string;
@@ -170,6 +171,43 @@ describe('T9647 — searchAllProjectDocs', () => {
       limit: 2,
     });
     expect(other.hits.map(({ slug }) => slug)).not.toContain('plan-goal-recovery');
+  });
+
+  it('never loses a current plan over a word it lacks, and puts it before old versions (T16683)', async () => {
+    const store = createAttachmentStore();
+    const accessor = await getTaskAccessor(tmpRoot);
+    await seedTasks(accessor, [
+      { id: 'T1', title: 'Finished', status: 'done', completedAt: '2026-12-01T00:00:00Z' },
+    ]);
+    const query = 'recover goals after a crash';
+    // Seen on v2026.12.30: only the old version still says "crash".
+    await publishDoc(store, '# Goal recovery\n\nAfter a crash.\n', 'plan-goal-recovery', 'plan');
+    const update = await updateDocBySlug(tmpRoot, {
+      slug: 'plan-goal-recovery',
+      content: '# Goal recovery\n\nAfter a killed writer.\n',
+    });
+    expect(update.ok, JSON.stringify(update)).toBe(true);
+    await publishDoc(store, '# Agent-first recovery and durable goals\n', 'agent-first', 'plan');
+    await publishDoc(store, '# Machines\n\nWhat a crash costs.\n', 'machines', 'plan');
+    await publishDoc(store, '# Colours\n\nNothing of it.\n', 'colours', 'plan');
+    const done = '# Goal recovery, first try\n\nAfter a crash.\n';
+    await publishDoc(store, done, 'first-try', 'plan', 'text/markdown', 'T1');
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+
+    const { hits } = await searchAllProjectDocs(query, {
+      projectRoot: tmpRoot,
+      type: 'plan',
+      limit: 30,
+    });
+    const slugs = hits.map(({ slug, revisionOf }) => (revisionOf ? 'old version' : slug));
+    // Open work by its words, then finished work; what only an old version says comes last.
+    expect(slugs.slice(0, 2).sort()).toEqual(['agent-first', 'plan-goal-recovery']);
+    expect(slugs.slice(2, 4)).toEqual(['machines', 'first-try']);
+    expect(slugs.slice(4)).not.toContain('plan-goal-recovery');
+    expect(slugs).not.toContain('colours');
+    // Over all documents too, the plans of that work lead.
+    const all = await searchAllProjectDocs(query, { projectRoot: tmpRoot, limit: 2 });
+    expect(all.hits.map(({ slug }) => slug).sort()).toEqual(['agent-first', 'plan-goal-recovery']);
   });
 
   it('leaves a plan of finished or other work to the ordinary rules (T16683)', async () => {

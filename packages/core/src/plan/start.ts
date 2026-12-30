@@ -16,7 +16,7 @@ import {
 } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { copyGoalsNow } from '../goal/copy-stamp.js';
-import { draftGoal } from '../goal/draft.js';
+import { draftGoal, goalSlug } from '../goal/draft.js';
 import { goalsOfPlan, goalTasks, type ReadGoal, readGoals } from '../goal/trace.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { checkedPlanChange, planChangeOf } from './change.js';
@@ -104,5 +104,15 @@ export async function startPlan(
     return answer({ slug: drafted.data.slug, run: null, contract: drafted.data.contract }, true);
   // Two starts at once: the file is written once, and the second shows that goal.
   const other = await open();
-  return other ? answer(other, false) : drafted;
+  if (other) return answer(other, false);
+  // A task has one goal folder.
+  const there = (await readGoals(root)).goals.find(({ slug }) => slug === goalSlug([task]));
+  if (!there) return drafted;
+  const from = planLinks(there.contract.meta).map((link) => link.ref);
+  // @sync-invariant none:input-shape the goal that is there stays; nothing is written
+  return engineError(
+    'E_PLAN_GOAL_TAKEN',
+    `${task} already has goal ${there.slug} (${there.run?.status ?? 'draft'}), made from ${from.length > 0 ? `plan ${from.join(', ')}` : 'no plan'}`,
+    { exitCode: ExitCode.VALIDATION_ERROR, fix: `cleo goal status --task ${task}` },
+  );
 }
