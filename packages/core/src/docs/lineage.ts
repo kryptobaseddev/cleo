@@ -17,7 +17,7 @@ import type {
   SearchBrainCompactResult,
 } from '@cleocode/contracts/memory/search.js';
 import type { DocsLineage } from '@cleocode/contracts/operations/docs.js';
-import { countDistinct, eq, inArray } from 'drizzle-orm';
+import { and, countDistinct, eq, inArray } from 'drizzle-orm';
 import { resolveCleoDir } from '../paths.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
 import {
@@ -26,6 +26,7 @@ import {
 } from '../store/schema/cleo-project/conduit.js';
 import { getDb, type NodeSQLiteDatabase } from '../store/sqlite.js';
 import { attachmentRefs, attachments } from '../store/tasks-schema.js';
+import { isOlderDoc } from './older-revisions.js';
 import type { DocRef } from './slug-rename.js';
 
 /** Hops followed along `superseded_by` before giving up (a cycle guard). */
@@ -202,6 +203,32 @@ export async function currentDocsForTask(projectRoot: string, taskId: string): P
     if (!out.includes(current)) out.push(current);
   }
   return out;
+}
+
+/**
+ * The plan of each task that has a current one (T16616), so a task search can
+ * name it. One read: a project has few plans, a search can print many tasks.
+ *
+ * @param projectRoot - Project root.
+ * @returns Task id to the slug of its newest current plan.
+ */
+export async function plansByTask(projectRoot: string): Promise<Map<string, string>> {
+  const db = await getDb(projectRoot);
+  const rows = await db
+    .select({
+      taskId: attachmentRefs.ownerId,
+      slug: attachments.slug,
+      lifecycleStatus: attachments.lifecycleStatus,
+    })
+    .from(attachmentRefs)
+    .innerJoin(attachments, eq(attachments.id, attachmentRefs.attachmentId))
+    .where(and(eq(attachmentRefs.ownerType, 'task'), eq(attachments.type, 'plan')))
+    .orderBy(attachments.createdAt)
+    .all();
+  // An earlier version has no slug. The newest plan is read last, so it stays.
+  return new Map(
+    rows.flatMap((row) => (row.slug && !isOlderDoc(row) ? [[row.taskId, row.slug] as const] : [])),
+  );
 }
 
 /**

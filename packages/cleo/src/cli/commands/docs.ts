@@ -657,6 +657,7 @@ const fetchCommand = defineCommand({
     name: 'fetch',
     description:
       'Retrieve attachment metadata and bytes by slug, attachment ID (att_*), or SHA-256 hex. ' +
+      'The words of a slug or title open the doc when they name exactly one, and list the docs when they name several. ' +
       'Files <= 1 MB carry decoded text or base64 binary inline; larger files report the storage path only. ' +
       'Pass --no-content for a metadata-only envelope; it takes precedence over --content/--decoded in either order. ' +
       'Pass --content (alias --decoded) to emit the decoded UTF-8 document body to stdout instead ' +
@@ -739,6 +740,11 @@ const fetchCommand = defineCommand({
           });
         }
         process.exit(ExitCode.NOT_FOUND);
+      }
+
+      // T16616: the body goes to stdout, so say on stderr which doc some words opened.
+      if (result.note) {
+        process.stderr.write(`${result.note}\n`); // json-stream-hygiene-allowed: raw-body mode emits no envelope to carry the note (T16616)
       }
 
       // Raw document body is the user-requested output of this mode —

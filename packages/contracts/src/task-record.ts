@@ -61,6 +61,8 @@ export interface TaskRecordRelationCounts {
 export interface TaskRecord extends RecordProjectionDisclosure {
   /** Search provenance when this full record is returned by task search. */
   match?: TaskMatch;
+  /** Slug of the task's current plan, when task search found one: `cleo docs fetch <slug>`. */
+  plan?: string;
   id: string;
   title: string;
   description: string;
@@ -157,6 +159,8 @@ export interface TaskRecord extends RecordProjectionDisclosure {
 export interface MinimalTaskRecord extends RecordProjectionDisclosure {
   /** Search provenance when this record is a search result. */
   match?: TaskMatch;
+  /** Slug of the task's current plan, when it has one: `cleo docs fetch <slug>` (T16616). */
+  plan?: string;
   id: string;
   title: string;
   status: string;

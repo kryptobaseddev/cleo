@@ -40,7 +40,9 @@ import {
   isAttachmentLifecycleStatus,
 } from '../store/schema/attachments.js';
 import type { DocsPublicationRecord, DocsStatusResult } from './docs-ops.js';
+import { isTextMime } from './fetch-result.js';
 import { resolveDisplayNumber } from './numbering.js';
+import { foldDocName, isOlderDoc, olderRevisions } from './older-revisions.js';
 import { readDocsPublications } from './publications-store.js';
 import { similarityScore } from './slug-similarity.js';
 
@@ -116,6 +118,8 @@ export interface ResolvedDoc {
   readonly identity?: 'uid' | 'legacy';
   /** The immutable doc uid when {@link identity} is `uid`. */
   readonly docUid?: string;
+  /** The slug of the current doc, when this row is an earlier version of it (T16616). */
+  readonly revisionOf?: string;
 }
 
 /**
@@ -156,6 +160,9 @@ export interface DocRefMiss {
 export type DocRefResolution =
   | { readonly ok: true; readonly doc: ResolvedDoc; readonly note?: string }
   | ({ readonly ok: false } & DocRefMiss);
+
+/** Docs whose title is read to find the one some words name (T16616). */
+const TITLE_PROBE = 32;
 
 /** The most nearest-slug candidates a doc-ref miss reports (T14872). */
 export const MAX_DOC_REF_CANDIDATES = 5;
@@ -509,10 +516,11 @@ export class DocsReadModel {
    * ID / SHA-256 ({@link resolveByAttachmentId}). Only on a miss does it read
    * {@link listProjectDocs}, so every slug `cleo docs list` shows resolves,
    * including manifest-only blob entries with no registry row; a unique
-   * case-insensitive slug match resolves too, with a `note`. Otherwise it
-   * returns the nearest listed slugs.
+   * case-insensitive slug match resolves too, with a `note`. Plain words
+   * resolve the same way when they name one current doc (T16616). Otherwise it
+   * returns the docs the words fit, or the nearest listed slugs.
    *
-   * @param ref - Slug, attachment UUID, or 64-char hex SHA-256.
+   * @param ref - Slug, attachment UUID, 64-char hex SHA-256, or the words of a name.
    * @returns The resolved doc, or the miss with nearest-slug candidates.
    */
   async resolveRef(ref: string): Promise<DocRefResolution> {
@@ -538,6 +546,15 @@ export class DocsReadModel {
     }
 
     const isFilePath = isFilePathRef(ref);
+    // Only words, never a mistyped slug: `adr-12` must not open `adr-123`.
+    const fits = !isFilePath && /\S\s+\S/.test(ref) ? await this.docsNamed(ref, listed) : [];
+    const [only] = fits;
+    if (only !== undefined && fits.length === 1) {
+      const doc = (await this.resolveBySlug(only)) ?? listed.find((d) => d.slug === only);
+      if (doc) return { ok: true, doc, note: `resolved '${ref}' to slug '${only}' (its name)` };
+    }
+    if (fits.length > 1)
+      return { ok: false, candidates: fits.slice(0, MAX_DOC_REF_CANDIDATES), isFilePath };
     return {
       ok: false,
       candidates: nearestDocSlugs(
@@ -546,6 +563,51 @@ export class DocsReadModel {
       ),
       isFilePath,
     };
+  }
+
+  /**
+   * The current docs whose name holds every word (T16616): the one whose slug
+   * or title is exactly these words, else those with all of them in the slug
+   * or in the title.
+   */
+  private async docsNamed(
+    words: string,
+    listed: ReadonlyArray<ResolvedDoc & { slug: string }>,
+  ): Promise<string[]> {
+    const wanted = foldDocName(words);
+    const parts = wanted.split(' ');
+    const holds = (name: string): boolean => {
+      const has = new Set(foldDocName(name).split(' '));
+      return parts.every((part) => has.has(part));
+    };
+    const live = new Map(listed.flatMap((d) => (isOlderDoc(d) ? [] : [[d.slug, d] as const])));
+    const slugs = [...live.keys()];
+    const exact = slugs.filter((slug) => foldDocName(slug) === wanted);
+    if (exact.length > 0) return exact;
+    const { searchDocsFts } = await import('./docs-fts.js');
+    const titles = new Map<string, string>();
+    for (const slug of (await searchDocsFts(this.projectRoot, words, TITLE_PROBE)) ?? []) {
+      const doc = live.get(slug);
+      if (doc) titles.set(slug, await this.titleOf(doc));
+    }
+    const titled = [...titles].filter(([, title]) => foldDocName(title) === wanted);
+    if (titled.length > 0) return titled.map(([slug]) => slug);
+    const byTitle = [...titles].flatMap(([slug, title]) => (holds(title) ? [slug] : []));
+    return [...new Set([...slugs.filter(holds), ...byTitle])];
+  }
+
+  /**
+   * What to call a doc (T16616): its first heading, else its summary, else its
+   * slug or file name.
+   *
+   * @param doc - A resolved doc.
+   * @returns The title; the attachment id when nothing else names it.
+   */
+  async titleOf(doc: ResolvedDoc): Promise<string> {
+    const text = isTextMime(doc.mimeType) ? await this.fetchContent(doc).catch(() => null) : null;
+    const { markdownTitle } = await import('./duplicate-check.js');
+    const heading = text === null ? null : markdownTitle(text);
+    return heading ?? doc.summary ?? doc.title ?? doc.id;
   }
 
   /**
@@ -625,6 +687,12 @@ export class DocsReadModel {
     const refByRowId = new Map(
       (metas.length > 0 ? await listDocRefs(this.projectRoot) : []).map((r) => [r.ownRow.id, r]),
     );
+    const owned = new Map(
+      (metas.length > 0 ? await store.listAllInProject(this.projectRoot, { ownerId }) : []).map(
+        (row) => [row.metadata.id, row],
+      ),
+    );
+    const revisions = metas.length > 0 ? await this.revisions() : new Map<string, string>();
     const results: ResolvedDoc[] = [];
     for (const meta of metas) {
       const ref = refByRowId.get(meta.id);
@@ -633,10 +701,12 @@ export class DocsReadModel {
         slug: ref?.slug ?? extras?.slug ?? null,
         type: ref ? ref.meta.docType : (extras?.type ?? null),
         summary: ref?.meta.summary ?? null,
-        lifecycleStatus: 'active',
+        lifecycleStatus:
+          ref?.meta.lifecycleStatus ?? owned.get(meta.id)?.lifecycleStatus ?? 'active',
         displayAlias: ref ? ref.meta.displayAlias : (extras?.displayAlias ?? null),
       });
-      results.push(doc);
+      const revisionOf = revisions.get(meta.id);
+      results.push(revisionOf === undefined ? doc : { ...doc, revisionOf });
     }
     return results;
   }
@@ -674,7 +744,9 @@ export class DocsReadModel {
     for (const row of all) {
       if (row.slug === null && !headRowIds.has(row.metadata.id)) rows.push(row);
     }
+    const revisions = await this.revisions();
     return rows.map((row) => {
+      const revisionOf = revisions.get(row.metadata.id);
       const name = extractBlobName(row.metadata);
       const size = extractBlobSize(row.metadata);
       const mime = extractBlobMime(row.metadata);
@@ -699,8 +771,15 @@ export class DocsReadModel {
         lastPublishedBlobSha: null,
         publicationDrift: 'unpublished' as const,
         source: 'tasks-db' as const,
+        ...(revisionOf !== undefined ? { revisionOf } : {}),
       };
     });
+  }
+
+  /** The rows that are an earlier version of a doc, with its slug. */
+  private async revisions(): Promise<Map<string, string>> {
+    const { getDb } = await import('../store/sqlite.js');
+    return olderRevisions(await getDb(this.projectRoot));
   }
 
   /**
