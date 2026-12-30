@@ -168,9 +168,25 @@ describe('GoalHandler (T16332)', () => {
     );
     if (answer.status !== 'ok') throw Error('RPC refused');
     const data = answer.response.data;
-    expect(data).toMatchObject({
+    expect(data).toStrictEqual({
+      version: 1,
+      view: 'project',
       total: 1,
-      goals: [{ slug: 'ship-a', state: 'running', title: 'CI/CD' }],
+      truncated: false,
+      goals: [
+        {
+          slug: 'ship-a',
+          state: 'running',
+          title: 'CI/CD',
+          progress: { proven: 0, total: 1 },
+          harness: 'claude',
+          startedBy: null,
+          holder: null,
+          driven: 'unknown',
+          lastTurnAt: null,
+          quietSince: expect.any(Number),
+        },
+      ],
     });
     const mcp = await callTool(gateway, 'cleo_goal_list', {});
     expect(JSON.parse(mcp.content[0]!.text).data).toEqual(data);

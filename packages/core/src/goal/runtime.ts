@@ -41,7 +41,7 @@ import {
   RESUME_GOAL_BYTES,
 } from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
-import type { CleoReader } from '@cleocode/goal/status';
+import type { CleoReader, GoalStateJson } from '@cleocode/goal/status';
 import { findOnPath } from '@cleocode/paths';
 import type { JsonLike } from '@cleocode/utils';
 import { treePids } from '../resources/process-footprint.js';
@@ -872,6 +872,20 @@ export async function readGoalStatus(
   return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
 }
 
+/** Turn evidence from a per-goal read, shared by the project list and local status. */
+export function recordedTurns(state: GoalStateJson): GoalTurns {
+  const wait = state.holds.find((hold) => hold.kind === 'wait');
+  return knownGoalTurns(
+    {
+      lastTurnAt: state.lastTick?.at ?? null,
+      boundAt: state.bound?.at ?? null,
+      sessionId: state.bound?.sessionID ?? null,
+      waitUntil: wait?.until ?? null,
+    },
+    state.bound?.seen === true,
+  );
+}
+
 /** One run's recorded turns, through the runtime's per-goal status. */
 async function turnsOf(
   api: typeof import('@cleocode/goal/status'),
@@ -882,15 +896,7 @@ async function turnsOf(
 ): Promise<GoalTurns> {
   try {
     const state = await api.readStatus(root, { slug, env });
-    if (state.runId !== runId) return NO_TURNS;
-    const wait = state.holds.find((hold) => hold.kind === 'wait');
-    const turns = {
-      lastTurnAt: state.lastTick?.at ?? null,
-      boundAt: state.bound?.at ?? null,
-      sessionId: state.bound?.sessionID ?? null,
-      waitUntil: wait?.until ?? null,
-    };
-    return knownGoalTurns(turns, state.bound?.seen === true);
+    return state.runId === runId ? recordedTurns(state) : NO_TURNS;
   } catch {
     return NO_TURNS;
   }

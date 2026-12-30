@@ -7,7 +7,12 @@
  * @task T16332
  */
 
-import type { GoalContract, GoalContractIssue, GoalStatusReport } from '../goal-contract.js';
+import type {
+  GoalContract,
+  GoalContractIssue,
+  GoalDriver,
+  GoalStatusReport,
+} from '../goal-contract.js';
 import type {
   GoalRuntimeCriterion,
   GoalRuntimeRunStatus,
@@ -21,23 +26,27 @@ export interface GoalListParams {
 }
 
 /** A live run without session details, check output or verdicts. */
-export interface ProjectGoal {
+export interface ProjectGoal extends Pick<GoalDriver, 'driven' | 'lastTurnAt' | 'quietSince'> {
   /** Project-local goal name. */
   slug: string;
   /** Contract title or the slug when no display title is available. */
   title: string;
-  /** Runtime state, draft for an unstarted slug, or unreadable for a damaged run. */
+  /** Runtime state, draft, unreadable or linked when a goal contains a symlink. */
   state: string;
   /** Only counts reported for this exact run. */
   progress: { proven: number; total: number } | null;
   /** Recorded harness, when available. */
   harness: string | null;
-  /** Agent that started the run, if recorded. This does not identify its current holder. */
-  agent: string | null;
+  /** Agent that started the run, if recorded. */
+  startedBy: string | null;
+  /** Agent driving this run, only when the current binding identifies one. */
+  holder: string | null;
 }
 
 /** Bounded view of the enrolled project's live goals. */
 export interface GoalListResult {
+  /** Project view schema version. */
+  version: 1;
   /** Independent of the caller's session. */
   view: 'project';
   /** Matches before applying the response cap, including unreadable runs. */

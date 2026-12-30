@@ -841,12 +841,13 @@ const goalStatusOutputContract: OperationOutputContract = {
 const goalListOutputContract: OperationOutputContract = {
   operation: 'goal.list',
   shapeNote:
-    'Up to 25 live goals in slug order, or one named goal in any state. Damaged runs are unreadable. Null progress means unknown. Agent identifies the starter.',
+    'Up to 25 live project goals in slug order, or one named goal. The starter and current holder can differ. Linked files are never followed.',
   dataSchema: {
     type: 'object',
-    required: ['view', 'total', 'truncated', 'goals'],
+    required: ['version', 'view', 'total', 'truncated', 'goals'],
     additionalProperties: false,
     properties: {
+      version: { type: 'integer', enum: [1] },
       view: { type: 'string', enum: ['project'] },
       total: { type: 'integer', minimum: 0 },
       truncated: { type: 'boolean' },
@@ -855,17 +856,29 @@ const goalListOutputContract: OperationOutputContract = {
         maxItems: 25,
         items: {
           type: 'object',
-          required: ['slug', 'title', 'state', 'progress', 'agent', 'harness'],
+          required: [
+            'slug',
+            'title',
+            'state',
+            'progress',
+            'harness',
+            'startedBy',
+            'holder',
+            'driven',
+            'lastTurnAt',
+            'quietSince',
+          ],
           additionalProperties: false,
           properties: {
             slug: { type: 'string' },
             title: { type: 'string' },
             state: { type: 'string' },
             harness: { type: ['string', 'null'] },
-            agent: {
-              type: ['string', 'null'],
-              description: 'Starting agent, not necessarily the current holder.',
-            },
+            startedBy: { type: ['string', 'null'] },
+            holder: { type: ['string', 'null'] },
+            driven: { type: 'string', enum: ['yes', 'held', 'no', 'unknown'] },
+            lastTurnAt: { type: ['integer', 'null'], minimum: 0 },
+            quietSince: { type: ['integer', 'null'], minimum: 0 },
             progress: {
               type: ['object', 'null'],
               additionalProperties: false,
@@ -881,6 +894,7 @@ const goalListOutputContract: OperationOutputContract = {
     },
   },
   fieldPointers: [
+    '/data/version',
     '/data/view',
     '/data/total',
     '/data/truncated',

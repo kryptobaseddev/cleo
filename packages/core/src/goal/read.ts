@@ -17,10 +17,12 @@ import type {
   GoalListResult,
   GoalProgressResult,
   GoalStatusResult,
+  ProjectGoal,
 } from '@cleocode/contracts/operations/goal';
 import { getProjectRoot } from '../paths.js';
-import { draftDirectories, isStoredDraft, readDraft } from './draft-paths.js';
-import { GOAL_PACKAGE, projectGoalReader } from './runtime.js';
+import { draftDirectories, GOAL_ID, isStoredDraft, readDraft } from './draft-paths.js';
+import { goalDriver, recordedHookFile } from './driver.js';
+import { GOAL_PACKAGE, projectGoalReader, recordedTurns } from './runtime.js';
 import { draftedGoals, goalStatus } from './status.js';
 
 /**
@@ -62,28 +64,52 @@ async function readStatus(
 }
 
 const PROJECT_LIMIT = 25;
-const goalId = /^[a-z0-9][a-z0-9-]*$/;
 
 /** Check paths before the runtime reads them. A current draft shadows a legacy run. */
 async function projectFolders(root: string) {
-  const folders = new Map<string, 'draft' | 'run' | 'linked'>();
+  const folders = new Map<string, 'draft' | 'run' | 'linked' | 'external'>();
   for (const dir of new Set(await draftDirectories(root))) {
     if (!lstatSync(dir, { throwIfNoEntry: false })) continue;
     if (dir === root || realpathSync(dir) !== dir) throw Error('Linked goal store');
     for (const item of readdirSync(dir, { withFileTypes: true })) {
-      if (!goalId.test(item.name) || folders.has(item.name)) continue;
+      if (!GOAL_ID.test(item.name) || folders.has(item.name)) continue;
       if (item.isSymbolicLink()) {
-        folders.set(item.name, 'linked');
+        folders.set(item.name, 'external');
         continue;
       }
       if (!item.isDirectory()) continue;
       const files = readdirSync(join(dir, item.name), { withFileTypes: true });
-      if (files.some((file) => file.isSymbolicLink())) throw Error('Linked goal file');
-      if (files.some((file) => file.name === 'run.json')) folders.set(item.name, 'run');
+      if (files.some((file) => file.isSymbolicLink())) folders.set(item.name, 'linked');
+      else if (files.some((file) => file.name === 'run.json')) folders.set(item.name, 'run');
       else if (files.some((file) => file.name === 'goal.yaml')) folders.set(item.name, 'draft');
     }
   }
   return folders;
+}
+
+function emptyGoal(slug: string, state: 'linked' | 'draft' | 'unreadable'): ProjectGoal {
+  return {
+    slug,
+    title: slug,
+    state,
+    progress: null,
+    harness: null,
+    startedBy: null,
+    holder: null,
+    driven: 'unknown',
+    lastTurnAt: null,
+    quietSince: null,
+  };
+}
+
+function agentName(name: unknown, session: string | null) {
+  return typeof name === 'string' &&
+    name !== session &&
+    /^[\w.@-]{1,96}$/.test(name) &&
+    !name.startsWith('ses_') &&
+    !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(name)
+    ? name
+    : null;
 }
 
 async function goalTitle(root: string, slug: string, title: unknown) {
@@ -114,52 +140,46 @@ export async function listProjectGoals(
     engineError<GoalListResult>('E_NOT_FOUND', 'No such goal in this project', {
       exitCode: ExitCode.NOT_FOUND,
     });
-  if (opts.slug !== undefined && !goalId.test(opts.slug)) return missing();
+  if (opts.slug !== undefined && !GOAL_ID.test(opts.slug)) return missing();
   try {
     const root = realpathSync(opts.projectRoot ?? getProjectRoot());
     const folders = await projectFolders(root);
     const goals: GoalListResult['goals'] = [];
-    if (opts.slug !== undefined) {
-      const kind = folders.get(opts.slug);
-      if (!kind || kind === 'linked') return missing();
-      if (kind === 'draft') {
-        goals.push({
-          slug: opts.slug,
-          title: await goalTitle(root, opts.slug, null),
-          state: 'draft',
-          progress: null,
-          agent: null,
-          harness: null,
-        });
-        return engineSuccess<GoalListResult>({
-          view: 'project',
-          total: 1,
-          truncated: false,
-          goals,
-        });
-      }
-    }
-    const runs =
-      opts.slug === undefined
-        ? [...folders.keys()].filter((slug) => folders.get(slug) === 'run').sort()
-        : [opts.slug];
-    if (!runs.length)
-      return engineSuccess<GoalListResult>({ view: 'project', total: 0, truncated: false, goals });
-    const read = await projectGoalReader(opts.env);
-    if (!read)
-      return engineError(
-        'E_GOAL_RUNTIME_MISSING',
-        'Project goals require the in-process goal runtime',
-        { exitCode: ExitCode.DEPENDENCY_ERROR },
-      );
-    // The aggregate reader scans all runs. Avoid linked folders and keep individual
-    // states available when one broken run prevents the optional progress read.
-    const live = [...folders.values()].includes('linked')
-      ? null
-      : await read(root, { env: {}, cleo: skipRollup }).catch(() => null);
+    const runs = [...folders.keys()]
+      .filter((slug) => {
+        const kind = folders.get(slug);
+        return (
+          kind !== 'external' && (opts.slug === undefined ? kind !== 'draft' : slug === opts.slug)
+        );
+      })
+      .sort();
+    if (opts.slug !== undefined && !runs.length) return missing();
+    const read = runs.some((slug) => folders.get(slug) === 'run')
+      ? await projectGoalReader(opts.env)
+      : null;
+    // The aggregate reader scans every folder, even for a named query.
+    const live =
+      read && ![...folders.values()].some((kind) => kind === 'linked' || kind === 'external')
+        ? await read(root, { env: {}, cleo: skipRollup }).catch(() => null)
+        : null;
     if (live && live.schemaVersion !== GOAL_RUNTIME_SCHEMA_VERSION) return refusal();
     let total = 0;
     for (const slug of runs) {
+      const kind = folders.get(slug);
+      if (kind === 'draft' || kind === 'linked') {
+        total++;
+        if (goals.length >= PROJECT_LIMIT) continue;
+        const goal = emptyGoal(slug, kind);
+        if (kind === 'draft') goal.title = await goalTitle(root, slug, null);
+        goals.push(goal);
+        continue;
+      }
+      if (!read)
+        return engineError(
+          'E_GOAL_RUNTIME_MISSING',
+          'Project goals require the in-process goal runtime',
+          { exitCode: ExitCode.DEPENDENCY_ERROR },
+        );
       const row = await read(root, { slug, env: {} }).catch(() => null);
       if (
         !row ||
@@ -176,15 +196,7 @@ export async function listProjectGoals(
             exitCode: ExitCode.DEPENDENCY_ERROR,
           });
         total++;
-        if (goals.length < PROJECT_LIMIT)
-          goals.push({
-            slug,
-            title: slug,
-            state: 'unreadable',
-            progress: null,
-            harness: null,
-            agent: null,
-          });
+        if (goals.length < PROJECT_LIMIT) goals.push(emptyGoal(slug, 'unreadable'));
         continue;
       }
       if (row.state === 'finished' && opts.slug === undefined) continue;
@@ -192,23 +204,37 @@ export async function listProjectGoals(
       if (goals.length >= PROJECT_LIMIT) continue;
       const selected =
         live?.goal === slug && live.runId === row.runId && live.updatedAt === row.updatedAt;
-      const agent = row.provenance?.agent;
+      const turns = recordedTurns(row);
+      const bound = row.bound ?? null;
+      const harness = bound?.harness ?? row.harness;
+      const { driven, lastTurnAt, quietSince } = goalDriver(
+        { goal: slug, status: row.status, bound },
+        turns,
+        recordedHookFile(root, row.runId, {
+          harness: bound?.harness ?? null,
+          sessionId: turns.sessionId,
+        }),
+      );
+      let holder: string | null = null;
+      if (driven === 'yes' && bound?.harness && bound.sessionID) {
+        const { goalHolder } = await import('./start-authority.js');
+        holder = await goalHolder(root, bound.harness, bound.sessionID).catch(() => null);
+      }
       goals.push({
         slug,
         title: await goalTitle(root, slug, selected ? live.title : null).catch(() => slug),
         state: row.status,
         progress: selected ? { proven: live.proven, total: live.total } : null,
-        harness:
-          typeof row.harness === 'string' && /^[\w.-]{1,64}$/.test(row.harness)
-            ? row.harness
-            : null,
-        agent:
-          typeof agent === 'string' && /^[\w.@-]{1,96}$/.test(agent) && !agent.startsWith('ses_')
-            ? agent
-            : null,
+        harness: typeof harness === 'string' && /^[\w.-]{1,64}$/.test(harness) ? harness : null,
+        startedBy: agentName(row.provenance?.agent, turns.sessionId),
+        holder: agentName(holder, turns.sessionId),
+        driven,
+        lastTurnAt,
+        quietSince,
       });
     }
     return engineSuccess<GoalListResult>({
+      version: 1,
       view: 'project',
       total,
       truncated: total > goals.length,

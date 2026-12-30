@@ -27,6 +27,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runWithConnectionHandle } from '../../sessions/connection-session-handle.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { taskList } from '../../tasks/list.js';
 import { taskShow } from '../../tasks/show.js';
@@ -202,32 +203,27 @@ describe('T16416 project goals without a session', () => {
     const read = (projectRoot: string, slug?: string) =>
       listProjectGoals({ projectRoot, env, slug });
     const result = await read(root);
-    expect(result).toMatchObject({
-      success: true,
-      data: {
-        view: 'project',
-        total: 1,
-        truncated: false,
-        goals: [
-          {
-            slug: 'ship-a',
-            title: 'Ship A',
-            state: 'running',
-            progress: { proven: 0, total: 1 },
-            agent: null,
-          },
-        ],
-      },
-    });
     if (!result.success) throw Error('expected a project listing');
-    expect(Object.keys(result.data.goals[0]!).sort()).toEqual([
-      'agent',
-      'harness',
-      'progress',
-      'slug',
-      'state',
-      'title',
-    ]);
+    expect(result.data).toStrictEqual({
+      version: 1,
+      view: 'project',
+      total: 1,
+      truncated: false,
+      goals: [
+        {
+          slug: 'ship-a',
+          title: 'Ship A',
+          state: 'running',
+          progress: { proven: 0, total: 1 },
+          harness: 'claude',
+          startedBy: null,
+          holder: null,
+          driven: 'unknown',
+          lastTurnAt: null,
+          quietSince: expect.any(Number),
+        },
+      ],
+    });
     expect(JSON.stringify(result.data)).not.toMatch(
       /secret-session|host-persona|runId|sessionID|criterion|done\.txt/,
     );
@@ -239,12 +235,89 @@ describe('T16416 project goals without a session', () => {
       success: false,
       error: { code: 'E_NOT_FOUND' },
     });
-    const path = join(root, '.opencode/goals/ship-a/goal.yaml');
-    rmSync(path);
-    symlinkSync(join(aux, 'foreign.yaml'), path);
+    const linked = join(root, '.cleo/goals/linked-goal');
+    mkdirSync(linked, { recursive: true });
     writeFileSync(join(aux, 'foreign.yaml'), 'title: Foreign');
-    expect((await read(root)).success).toBe(false);
+    symlinkSync(join(aux, 'foreign.yaml'), join(linked, 'goal.yaml'));
+    const expected = {
+      slug: 'linked-goal',
+      title: 'linked-goal',
+      state: 'linked',
+      progress: null,
+      harness: null,
+      startedBy: null,
+      holder: null,
+      driven: 'unknown',
+      lastTurnAt: null,
+      quietSince: null,
+    };
+    const both = await read(root);
+    if (!both.success) throw Error('expected the other goal to remain visible');
+    expect(both.data.goals).toStrictEqual([
+      expected,
+      expect.objectContaining({ slug: 'ship-a', state: 'running', title: 'Ship A' }),
+    ]);
+    expect(await read(root, 'linked-goal')).toMatchObject({ data: { goals: [expected] } });
+    expect(JSON.stringify(both)).not.toContain('Foreign');
   });
+
+  it('distinguishes the starter from a proven driver and withholds an ambiguous holder', async () => {
+    liveGoal();
+    const installed = runtime('exports');
+    const file = join(root, '.opencode/goals/ship-a/run.json');
+    const run = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify({ ...run, provenance: { agent: 'starter' } }));
+    const bind = async (id: string, agentHandle: string, suffix: string) => {
+      const at = new Date().toISOString();
+      await env.accessor.upsertSingleSession({
+        id,
+        name: id,
+        agentHandle,
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: at,
+        lastActivity: at,
+      });
+      await bindTerminalToSession(id, root, [
+        {
+          key: 'env:CLAUDE_CODE_SESSION_ID=s1' + suffix,
+          kind: suffix ? 'agent' : 'provider',
+          source: 'CLAUDE_CODE_SESSION_ID',
+        },
+      ]);
+    };
+    const list = () => listProjectGoals({ projectRoot: root, env: installed });
+    await bind('ses_driver', 'driver', '');
+    expect(await list()).toMatchObject({
+      data: { goals: [{ startedBy: 'starter', holder: null, driven: 'unknown' }] },
+    });
+    await runGoalTick(STOP, {
+      projectRoot: root,
+      provider: PROVIDER,
+      timeoutMs: 20_000,
+      env: installed,
+    });
+    const active = await list();
+    expect(active).toMatchObject({
+      data: {
+        goals: [
+          {
+            startedBy: 'starter',
+            holder: 'driver',
+            driven: 'yes',
+            lastTurnAt: expect.any(Number),
+            quietSince: expect.any(Number),
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(active)).not.toMatch(/ses_driver|\bs1\b/);
+    await bind('ses_helper', 'helper', '|agent:helper');
+    expect(await list()).toMatchObject({
+      data: { goals: [{ startedBy: 'starter', holder: null, driven: 'yes' }] },
+    });
+  }, 30_000);
 
   it('counts all live goals and finds a slug past the cap without borrowing progress', async () => {
     liveGoal();
@@ -285,7 +358,7 @@ describe('T16416 project goals without a session', () => {
       success: true,
       data: { total: 1, goals: [{ slug: 'job-0', state: 'complete', progress: null }] },
     });
-    expect(result.data.goals.find((g) => g.slug === 'job-1')?.agent).toBe('worker-1');
+    expect(result.data.goals.find((g) => g.slug === 'job-1')?.startedBy).toBe('worker-1');
     expect(await listProjectGoals({ projectRoot: root, env, slug: 'ship-a' })).toMatchObject({
       success: true,
       data: { total: 1, truncated: false, goals: [{ slug: 'ship-a' }] },
