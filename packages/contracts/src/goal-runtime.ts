@@ -187,6 +187,17 @@ export interface GoalRuntimeStatus {
     /** Whether any Stop has arrived. */
     readonly seen?: boolean;
   } | null;
+  /** Set when an old runtime left the run verifying, so that no tick recovers it. */
+  readonly recovery?: {
+    readonly reason: string;
+    /** Epoch milliseconds; `null` when unknown. */
+    readonly since: number | null;
+    readonly note: string;
+    /** The command that returns the run to running. */
+    readonly resume: string;
+    /** The command that stops the run. */
+    readonly abort: string;
+  };
   /** The tick's continuation refusal, when the runtime includes it in status. */
   readonly refusal?: {
     readonly harness: string;

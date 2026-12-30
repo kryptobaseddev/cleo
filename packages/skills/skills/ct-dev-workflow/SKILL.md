@@ -550,12 +550,16 @@ task to PR to release (spec: `cleo docs fetch pr-cadence`):
   runs the nearest tests, the module budgets and the type check on one machine:
   `gh workflow run repeat-run.yml -f commit=<head sha> -f base=main`. The result
   is the status `Member tests` on that commit; every new head needs a new check.
+  A change to Studio, the packing scripts or the install smoke also runs that smoke.
   With more than 300 test files near the change it runs only the changed ones, and
   the group's full run is the proof.
   Only a joint branch (`train/…`), which the lead's builder makes from green
   members, and a PR the lead names as an exception leave draft and get the full
-  run. Never mark another PR ready yourself. At most three entry checks run at
-  once; the others wait.
+  run. Never mark another PR ready yourself. A head that stands on another branch
+  names that branch's commit as `base`: with `main` that branch's files count too
+  (the log says `Own change: n files, tests: m`). At most three entry checks run
+  at once; the others wait. The lead's builder adds `-f extra=true` for three more
+  while no joint run or release waits for a machine.
 - **Batch at release time, not in PRs.** PRs merge one at a time on green
   `CI`; `cleo release cut` ships everything merged since the last tag.
 

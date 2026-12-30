@@ -46,6 +46,7 @@ import { findOnPath } from '@cleocode/paths';
 import type { JsonLike } from '@cleocode/utils';
 import { treePids } from '../resources/process-footprint.js';
 import { isSafeSignalTarget } from '../resources/safe-signal.js';
+import { isServingConnection } from '../sessions/connection-session-handle.js';
 import { safeParseJson } from '../store/parsers.js';
 import { joinCommandLine } from '../tasks/command-line.js';
 import {
@@ -836,6 +837,7 @@ export async function resolveGoalStartBin(
  * Read the live goal as `cleo-goal status --json` reports it, in-process when
  * the installed runtime exports `@cleocode/goal/status` (T15534), else by
  * running the bin. A project with no goal is a success with `status: 'none'`.
+ * For a served connection it never runs a program: it is refused instead (T16332).
  *
  * @param projectRoot - absolute project root (the bin's cwd)
  * @param env - environment for the bin lookup and the read (default `process.env`)
@@ -865,6 +867,14 @@ export async function readGoalStatus(
     deadline,
   );
   if (goal === undefined) return readGoalReply(timedOut, bin, args, projectRoot, timeoutMs);
+  if (isServingConnection() && (goal === null || env.OCGOAL_CLEO_BIN !== undefined)) {
+    // A program started here gets the host's environment, so its cleo reads would run as the host's session.
+    // @sync-invariant none:local-only a hosted read never starts the goal bin or another cleo; nothing is written
+    return engineError('E_GOAL_RUNTIME_FAILED', 'A host reads goals only in its own process', {
+      exitCode: ExitCode.DEPENDENCY_ERROR,
+      fix: `On the host, install ${GOAL_PACKAGE}@latest and unset OCGOAL_CLEO_BIN`,
+    });
+  }
   if (goal === null) {
     return runGoalJson<GoalRuntimeStatus>(
       bin,
