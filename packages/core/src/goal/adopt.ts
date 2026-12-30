@@ -36,8 +36,8 @@ import {
 import { renderGoalYaml } from './draft.js';
 import { draftDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS } from './driver.js';
-import { callerName, closeGoal } from './end.js';
-import { minuteOf, readRun } from './run-file.js';
+import { callerName, closeGoal, reopenGoal } from './end.js';
+import { goalRowId, minuteOf, readRun } from './run-file.js';
 import { goalRuntimeMissing, resolveGoalBin } from './runtime.js';
 
 /** What a goal was before CLEO Goal drove it. */
@@ -62,6 +62,9 @@ export interface AdoptedFrom {
   readonly note: string;
 }
 
+/** States of a run that nobody can take over any more. */
+const FINISHED = ['complete', 'failed', 'aborted', 'superseded'];
+
 /** The slug of the goal that continues a harness goal: the same one at every try. */
 const slugFor = ({ id, run }: OpenGoal): string => {
   const [, session = '', digest = ''] = id.split(':');
@@ -78,7 +81,8 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
     id: slug,
     title: shorten(text, 72),
     intent: { verbatim: text },
-    outcome: "The owner's words in intent are met",
+    // CLEO Goal compares outcomes to find the same work twice, so it is the owner's own.
+    outcome: shorten(text, 400),
     scope: { in: [], out: [] },
     non_goals: ["Anything the owner's words do not ask for"],
     constraints: [
@@ -123,20 +127,22 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
 }
 
 /**
- * Start the run as held by the old session. Its harness has the verifier that CLEO Goal asks
- * for at a start; that of the caller may have none.
+ * Start the run in the name of the old harness: it has the verifier that CLEO Goal asks for
+ * at a start; that of the caller may have none. The session is a stand-in until the take-over.
+ * CLEO Goal starts no second goal for one session, and the owner can set several in one.
  */
 function startAs(
   root: string,
   slug: string,
-  { goal, harness, sessionId }: AdoptedFrom,
+  { goal, harness }: AdoptedFrom,
+  session: string,
   by: string,
 ): EngineResult<{ readonly runId: string }> {
   const bin = resolveGoalBin();
   if (bin === null) return goalRuntimeMissing();
   const provider = harness === 'codex' ? 'codex' : 'claude-code';
   const flags = {
-    session: sessionId,
+    session,
     actor: by,
     'on-behalf-of': 'owner',
     delegation: goal,
@@ -175,7 +181,7 @@ function startAs(
     `${goal} was not continued: ${said}`,
     {
       exitCode: ExitCode.GENERAL_ERROR,
-      fix: `The goal is unchanged. Its contract is ${slug}/goal.yaml in the goal store; try cleo goal resume ${goal} again.`,
+      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? 'If the goal named here is given up, remove it with cleo-goal archive <its name> --abort. Then' : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
     },
   );
 }
@@ -188,7 +194,7 @@ function startAs(
  * @param goal - The goal.
  * @param options - The session it is taken from, when the caller says it is lost, and the
  *   caller's own harness and session where the environment does not name them.
- * @returns The new goal's slug, whether the old session still holds it, and what the old goal
+ * @returns The new goal's slug, the stand-in that holds it when nobody else does, and what the old goal
  *   was; or why nothing was started.
  */
 export async function adoptHarnessGoal(
@@ -196,7 +202,7 @@ export async function adoptHarnessGoal(
   goal: OpenGoal,
   options: { readonly from?: string; readonly harness?: string; readonly session?: string },
 ): Promise<
-  EngineResult<{ readonly slug: string; readonly held: boolean; readonly from: AdoptedFrom }>
+  EngineResult<{ readonly slug: string; readonly holder?: string; readonly from: AdoptedFrom }>
 > {
   const { run, activeAt = run.updatedAt } = goal;
   const { name } = keeperOf(run);
@@ -259,15 +265,20 @@ export async function adoptHarnessGoal(
     note: `CLEO cannot stop the goal in ${name}. If that session is opened again, run /goal clear there first, or two sessions drive the same goal.`,
   };
   const [store] = await draftDirectories(root);
-  // The owner can set a goal again whose first run is over, also by cleo goal end. Only an
-  // open run may stand for this goal.
+  // The owner can set a goal again. Its run goes on, also after cleo goal end; one that is
+  // finished stays, and the goal gets another.
   let slug = slugFor(goal);
-  // Read anew: another caller may have started it since this one chose the goal.
-  const isOver = async (): Promise<boolean> =>
-    readRun(join(store, slug)) !== null &&
-    !(await openGoals(root)).some((other) => other.slug === slug && other.root === root);
-  for (let n = 2; await isOver(); n++) slug = `${slugFor(goal)}-${n}`;
+  const canGoOn = async (): Promise<boolean> => {
+    const there = readRun(join(store, slug));
+    if (!there) return true;
+    if (FINISHED.includes(there.status)) return false;
+    // Read anew: another caller may have started it since this one chose the goal.
+    const isOpen = (await openGoals(root)).some((at) => at.slug === slug && at.root === root);
+    return isOpen || (await reopenGoal(root, goalRowId(slug, there.runId, join(store, slug))));
+  };
+  for (let n = 2; !(await canGoOn()); n++) slug = `${slugFor(goal)}-${n}`;
   const folder = join(store, slug);
+  const standIn = `${sessionId}-${slug}`;
   const by = await callerName(root);
   if (!readRun(folder)) {
     mkdirSync(folder, { recursive: true });
@@ -278,7 +289,7 @@ export async function adoptHarnessGoal(
       writeFileSync(pending, renderGoalYaml(contractFor(goal, slug, from)));
       renameSync(pending, file);
     }
-    const started = startAs(root, slug, from, by);
+    const started = startAs(root, slug, from, standIn, by);
     // Another caller may have started it at the same moment.
     if (!started.success && !readRun(folder)) return started;
   }
@@ -293,7 +304,11 @@ export async function adoptHarnessGoal(
     shown: true,
   });
   const now = readRun(folder);
-  const held = (now?.bound?.sessionID ?? now?.sessionID) === sessionId;
+  const isFree = (now?.bound?.sessionID ?? now?.sessionID) === standIn;
   const left = closed ? '' : ` ${goal.slug} is still in the list: cleo goal end ${goal.slug}`;
-  return engineSuccess({ slug, held, from: { ...from, note: `${from.note}${left}` } });
+  return engineSuccess({
+    slug,
+    ...(isFree && { holder: standIn }),
+    from: { ...from, note: `${from.note}${left}` },
+  });
 }

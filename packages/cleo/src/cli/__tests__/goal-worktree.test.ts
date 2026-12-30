@@ -258,7 +258,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
   const TEXT = 'Make the shop fast: "really" fast,\n  not just faster. # Ünïcode';
 
   /** What Claude Code writes when a goal is set and judged once, so many hours ago. */
-  function setInClaude(hours: number, session = HOLDER): void {
+  function setInClaude(hours: number, session = HOLDER, condition = TEXT): void {
     const at = new Date(Date.now() - hours * 3_600_000);
     const folder = join(dir, 'home', '.claude', 'projects', main.replace(/[^a-zA-Z0-9]/g, '-'));
     mkdirSync(folder, { recursive: true });
@@ -267,7 +267,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
       type: 'attachment',
       sessionId: session,
       timestamp: at.toISOString(),
-      attachment: { type: 'goal_status', met: false, condition: TEXT, ...more },
+      attachment: { type: 'goal_status', met: false, condition, ...more },
     }));
     appendFileSync(file, records.map((record) => `${JSON.stringify(record)}\n`).join(''));
     utimesSync(file, at, at);
@@ -339,7 +339,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     120_000,
   );
 
-  it('takes every copy of the text along, and starts anew when the owner sets it again', () => {
+  it('takes every copy of the text along, and goes on when the owner sets it again', () => {
     setInClaude(3);
     setInClaude(4, 'cccccccc-3333-4333-8333-333333333333');
     const session = { CODEX_THREAD_ID: NEXT };
@@ -353,10 +353,32 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     writeFileSync(file, JSON.stringify({ ...first.run, status: 'paused' }));
     expect(cleo(main, session, 'goal', 'end', first.goal).success).toBe(true);
     expect(cleo(main, null, 'goal', 'status', '--open').data.goals).toEqual([]);
-    setInClaude(-0.01);
+    setInClaude(0);
     const again = cleo(main, session, ...command.slice(0, 3), '--from', HOLDER);
     expect(again.success, JSON.stringify(again.error)).toBe(true);
+    // The same run, with all it had.
+    expect(theGoal()).toMatchObject({ goal: first.goal, run: { runId: first.run.runId } });
+
+    // Once that run is finished, the goal gets a new one.
+    writeFileSync(file, JSON.stringify({ ...first.run, status: 'complete', revision: 99 }));
+    setInClaude(0);
+    const anew = cleo(main, session, ...command.slice(0, 3), '--from', HOLDER);
+    expect(anew.success, JSON.stringify(anew.error)).toBe(true);
     expect(theGoal().goal).toBe(`${first.goal}-2`);
+  }, 120_000);
+
+  it('takes two goals of one session over, each into a session of its own', () => {
+    setInClaude(3);
+    setInClaude(2, HOLDER, 'Paint the garden door green');
+    const door = cleo(main, { CODEX_THREAD_ID: NEXT }, 'goal', 'resume', 'claude:aaaaaaaa');
+    expect(door.success, JSON.stringify(door.error)).toBe(true);
+    // The owner turns back to the first one in the old session.
+    setInClaude(1);
+    const shop = cleo(main, { CODEX_THREAD_ID: 'third' }, 'goal', 'resume', 'claude:aaaaaaaa');
+    expect(shop.success, JSON.stringify(shop.error)).toBe(true);
+    const { goals } = cleo(main, null, 'goal', 'status', '--open').data;
+    expect(goals).toHaveLength(2);
+    expect(new Set(goals.map(({ folder }: { folder: string }) => folder)).size).toBe(2);
   }, 120_000);
 
   it('is taken by a harness that was started from the shell of the old session', () => {
