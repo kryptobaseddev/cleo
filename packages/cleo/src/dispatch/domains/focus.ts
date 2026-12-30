@@ -6,7 +6,7 @@
  *   1. tasks.show              → identity + scope + blockers
  *   2. tasks.saga.members/rollup → members (saga only), via taskRelates
  *   3. orchestrate.ready       → readyWave (epic / task with parent epic)
- *   4. docs store              → attachedDocs
+ *   4. docs store              → attachedDocs, plans
  *   5. memory.find             → brainContext (scope-filtered, ≤ 3 each)
  *   6. git log --grep          → recentActivity (last 5 commits)
  *
@@ -33,6 +33,7 @@ import type {
 } from '@cleocode/contracts/operations/focus';
 import type { MemoryCompactHit } from '@cleocode/contracts/operations/memory';
 import type { TaskRunbook } from '@cleocode/contracts/operations/tasks';
+import type { OpenPlans } from '@cleocode/contracts/resume';
 import { runKnowledgeDoctor } from '@cleocode/core/doctor/knowledge';
 import {
   compactKnowledgeCoverage,
@@ -189,6 +190,29 @@ async function fetchRunbook(
   } catch (error) {
     diagnostics['runbook'] = { status: 'failed', reasons: [String(error)], evidence: [] };
     return null;
+  }
+}
+
+/**
+ * Read the focused task's current plans (T16615).
+ *
+ * @param projectRoot - Absolute project root.
+ * @param taskId - The focused task.
+ * @param diagnostics - Source diagnostics; a failed read is recorded as `plans`.
+ *
+ * @internal
+ */
+async function fetchPlans(
+  projectRoot: string,
+  taskId: string,
+  diagnostics: Record<string, KnowledgeDiagnostic>,
+): Promise<OpenPlans | undefined> {
+  try {
+    const { readOpenPlans } = await import('@cleocode/core/docs/open-plans');
+    return await readOpenPlans(projectRoot, taskId);
+  } catch (error) {
+    diagnostics['plans'] = { status: 'failed', reasons: [String(error)], evidence: [] };
+    return undefined;
   }
 }
 
@@ -526,10 +550,14 @@ async function buildFocusEnvelope(
     };
   }
   const runbook = await fetchRunbook(projectRoot, id, attachedDocs, sourceDiagnostics);
+  const plans = attachedDocs?.some((doc) => doc.type === 'plan')
+    ? await fetchPlans(projectRoot, id, sourceDiagnostics)
+    : undefined;
   const envelope: FocusShowResult = {
     identity,
     scope,
     // Early in the envelope: the token budget drops trailing fields first.
+    ...(plans != null ? { plans } : {}),
     ...(runbook != null ? { runbook } : {}),
     coverage: compactKnowledgeCoverage(knowledge.health.coverage),
     ...(brainContext != null ? { brainContext } : {}),

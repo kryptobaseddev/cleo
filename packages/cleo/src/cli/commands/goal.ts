@@ -14,6 +14,7 @@
  *     evidence and complete fully proven tasks via `cleo done` (T13794).
  *   - `cleo goal install --harness <h>` — repair the harness registration that
  *     `cleo goal start` makes by itself (T13820, T15908).
+ *   - `cleo goal list [--slug <id>]` — live goals in this project (T16416).
  *   - `cleo goal status [--task T123]` — the drafted goals and the live run
  *     from `cleo-goal status --json`, read-only (T13821).
  *   - `cleo goal store [<slug>]` — copy changed goals into the CLEO store (T16589).
@@ -294,6 +295,24 @@ const statusCommand = defineCommand({
   },
 });
 
+const listCommand = defineCommand({
+  meta: { name: 'list', description: 'List live goals for this project without a host session' },
+  args: { slug: { type: 'string', description: 'Only this project goal' } },
+  async run({ args }) {
+    const { listProjectGoals } = await import('@cleocode/core/goal/read.js');
+    const result = await listProjectGoals({
+      projectRoot: getProjectRoot(),
+      slug: typeof args.slug === 'string' ? args.slug : undefined,
+    });
+    if (!result.success) {
+      cliError(result.error.message, result.error.code, { fix: result.error.fix });
+      process.exitCode = result.error.exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal list', operation: 'goal.list' });
+  },
+});
+
 /**
  * `cleo goal store [<slug>] [--run <id> --revision <n>]` — copy goals into the
  * CLEO store. The goal runtime calls it in the background after each write; the
@@ -355,9 +374,9 @@ const storeCommand = defineCommand({
 });
 
 /**
- * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>]` — continue an open goal in this
- * harness session. The runtime decides about the take-over, and its refusal is
- * passed on unchanged.
+ * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>] [--full]` — continue an open goal
+ * in this harness session. The runtime decides about the take-over; its refusal is passed on
+ * with this command where it names its own.
  *
  * @task T16589
  */
@@ -375,6 +394,11 @@ const resumeCommand = defineCommand({
       description:
         'Session it is taken from; needed when that session was seen in the last 30 minutes',
     },
+    full: {
+      type: 'boolean',
+      description:
+        'Print the whole hand-over, every criterion included. For the session that holds the goal; it takes over like cleo goal resume',
+    },
   },
   async run({ args }) {
     const { resumeGoal } = await import('@cleocode/core/goal/resume.js');
@@ -382,6 +406,7 @@ const resumeCommand = defineCommand({
       ...(typeof args.slug === 'string' && args.slug && { slug: args.slug }),
       ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
       ...(typeof args.from === 'string' && args.from && { from: args.from }),
+      ...(args.full === true && { full: true }),
     });
     if (!result.success) {
       const { message, code, fix, details, exitCode } = result.error;
@@ -698,7 +723,7 @@ const waitCommand = defineCommand({
 
 /**
  * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
- * `end`, `install`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
+ * `end`, `install`, `list`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
  *
  * @task T13797
  */
@@ -714,6 +739,7 @@ export const goalCommand = defineCommand({
     close: closeCommand,
     end: endCommand,
     install: installCommand,
+    list: listCommand,
     resume: resumeCommand,
     status: statusCommand,
     store: storeCommand,

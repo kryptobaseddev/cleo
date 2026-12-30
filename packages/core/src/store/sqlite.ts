@@ -521,6 +521,19 @@ export async function getDb(cwd?: string): Promise<NodeSQLiteDatabase> {
 }
 
 /**
+ * Whether a project has any saved record (`cleo save`), so that a caller loads
+ * `sessions/save-state.js` only when there is something to read.
+ *
+ * @param cwd - Project directory.
+ * @returns False for a store that never kept one.
+ * @task T16577
+ */
+export async function hasSavedRecords(cwd?: string): Promise<boolean> {
+  const { savedRecords } = schema;
+  return !!(await getDb(cwd)).select({ id: savedRecords.id }).from(savedRecords).limit(1).get();
+}
+
+/**
  * Bind the legacy tasks-schema to the {@link ProjectStore} for `cwd` and
  * return the full binding (store + native handle + typed Drizzle instance).
  *

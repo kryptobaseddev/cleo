@@ -653,7 +653,14 @@ function encodeCheckpoint(
   headsDigest?: string,
   headsUnverified?: true,
 ) {
-  return JSON.stringify({ leadHandoff, queueDigest, headsDigest, headsUnverified, rootNotes });
+  return JSON.stringify({
+    leadHandoff,
+    queueDigest,
+    headsDigest,
+    headsUnverified,
+    rootNotes,
+    keepsHolds: true,
+  });
 }
 
 /** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */

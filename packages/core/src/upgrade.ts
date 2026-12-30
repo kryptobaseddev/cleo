@@ -1477,28 +1477,6 @@ export async function runUpgrade(
       });
     }
 
-    // Ensure global CLEOOS-IDENTITY.md is present (T631 — single SSoT).
-    // Self-heals if file is missing on existing projects after upgrade.
-    try {
-      const { ensureGlobalIdentity } = await import('./scaffold.js');
-      const identityResult = await ensureGlobalIdentity();
-      actions.push({
-        action: 'global_identity',
-        status:
-          identityResult.action === 'created' || identityResult.action === 'repaired'
-            ? 'applied'
-            : 'skipped',
-        details: `${identityResult.path} (${identityResult.details ?? identityResult.action})`,
-      });
-    } catch (err) {
-      actions.push({
-        action: 'global_identity',
-        status: 'error',
-        details: `Global identity ensure failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo upgrade',
-      });
-    }
-
     // Install core skills. T13409: provider skill dirs only gain or refresh
     // links into CLEO's own store; a user's file or foreign link is reported.
     try {

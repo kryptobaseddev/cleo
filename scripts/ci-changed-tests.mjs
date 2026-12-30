@@ -72,8 +72,8 @@ export function changedTests(tracked, changed, read) {
   return tracked.filter((f) => TEST_FILE.test(f) && (isChanged.has(f) || near(f))).sort();
 }
 
-/** A margin, not the measured capacity: one machine ran 797 of 835 files of #3860 in 60 minutes. */
-export const MOST = 300;
+/** A margin: one machine ran 332 files of #4016 in 29 minutes, and 797 of 835 of #3860 in 60. */
+export const MOST = 400;
 
 /**
  * What one machine runs of the near files: all, or above {@link MOST} only the

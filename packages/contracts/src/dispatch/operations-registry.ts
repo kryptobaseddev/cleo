@@ -4952,11 +4952,11 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: ['id', 'text'],
+    requiredParams: ['id', 'text', 'reason'],
     params: [
       { name: 'id', type: 'string', required: true, description: 'Current directive id' },
       { name: 'text', type: 'string', required: true, description: 'The whole new instruction' },
-      { name: 'reason', type: 'string', required: false, description: 'Why it changed' },
+      { name: 'reason', type: 'string', required: true, description: 'Why it changed' },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },
@@ -12761,6 +12761,21 @@ export const OPERATIONS: OperationDef[] = [
     ] satisfies ParamDef[],
   },
   // T16332 — goal domain: read a project's goals. No start, close or approval here.
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'list',
+    description:
+      'goal.list (query) — live project goals or one named goal in any state, independent of a host session.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'slug', type: 'string', required: false, description: 'Only this project goal' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
   {
     gateway: 'query',
     domain: 'goal',

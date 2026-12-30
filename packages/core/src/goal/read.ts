@@ -5,18 +5,24 @@
  * @task T16332
  */
 
-import { realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { GOAL_RUN_STATES, GOAL_RUNTIME_SCHEMA_VERSION } from '@cleocode/contracts/goal-runtime.js';
 import type {
   GoalDraftShowResult,
+  GoalListParams,
+  GoalListResult,
   GoalProgressResult,
   GoalStatusResult,
+  ProjectGoal,
 } from '@cleocode/contracts/operations/goal';
 import { getProjectRoot } from '../paths.js';
-import { isStoredDraft, readDraft } from './draft-paths.js';
-import { GOAL_PACKAGE } from './runtime.js';
+import { draftDirectories, GOAL_ID, isStoredDraft, readDraft } from './draft-paths.js';
+import { goalDriver, recordedHookFile } from './driver.js';
+import { GOAL_PACKAGE, projectGoalReader, recordedTurns } from './runtime.js';
 import { draftedGoals, goalStatus } from './status.js';
 
 /**
@@ -55,6 +61,190 @@ async function readStatus(
     return refusal();
   }
   return engineSuccess({ ...status.data, goals });
+}
+
+const PROJECT_LIMIT = 25;
+
+/** Check paths before the runtime reads them. A current draft shadows a legacy run. */
+async function projectFolders(root: string) {
+  const folders = new Map<string, 'draft' | 'run' | 'linked' | 'external'>();
+  for (const dir of new Set(await draftDirectories(root))) {
+    if (!lstatSync(dir, { throwIfNoEntry: false })) continue;
+    if (dir === root || realpathSync(dir) !== dir) throw Error('Linked goal store');
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      if (!GOAL_ID.test(item.name) || folders.has(item.name)) continue;
+      if (item.isSymbolicLink()) {
+        folders.set(item.name, 'external');
+        continue;
+      }
+      if (!item.isDirectory()) continue;
+      const files = readdirSync(join(dir, item.name), { withFileTypes: true });
+      if (files.some((file) => file.isSymbolicLink())) folders.set(item.name, 'linked');
+      else if (files.some((file) => file.name === 'run.json')) folders.set(item.name, 'run');
+      else if (files.some((file) => file.name === 'goal.yaml')) folders.set(item.name, 'draft');
+    }
+  }
+  return folders;
+}
+
+function emptyGoal(slug: string, state: 'linked' | 'draft' | 'unreadable'): ProjectGoal {
+  return {
+    slug,
+    title: slug,
+    state,
+    progress: null,
+    harness: null,
+    startedBy: null,
+    holder: null,
+    driven: 'unknown',
+    lastTurnAt: null,
+    quietSince: null,
+  };
+}
+
+function agentName(name: unknown, session: string | null) {
+  return typeof name === 'string' &&
+    name !== session &&
+    /^[\w.@-]{1,96}$/.test(name) &&
+    !name.startsWith('ses_') &&
+    !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(name)
+    ? name
+    : null;
+}
+
+async function goalTitle(root: string, slug: string, title: unknown) {
+  if (!title && (await isStoredDraft(root, slug))) {
+    const { parse } = await import('yaml');
+    title = parse(await readDraft(root, slug))?.title;
+  }
+  const chars = [...(typeof title === 'string' ? title.replace(/\p{Cc}/gu, ' ').trim() : '')];
+  return chars.length > 80 ? chars.slice(0, 79).join('') + '…' : chars.join('') || slug;
+}
+
+// A project read must never start a CLI or ask the host session for its task rollup.
+const skipRollup = {
+  task: () => null,
+  children: () => null,
+  sagaMembers: () => null,
+  rollup: () => null,
+};
+
+/** List live goals in one project without a session, evidence, paths or command output. */
+export async function listProjectGoals(
+  opts: GoalListParams & {
+    projectRoot?: string;
+    env?: Readonly<Record<string, string | undefined>>;
+  } = {},
+): Promise<EngineResult<GoalListResult>> {
+  const missing = () =>
+    engineError<GoalListResult>('E_NOT_FOUND', 'No such goal in this project', {
+      exitCode: ExitCode.NOT_FOUND,
+    });
+  if (opts.slug !== undefined && !GOAL_ID.test(opts.slug)) return missing();
+  try {
+    const root = realpathSync(opts.projectRoot ?? getProjectRoot());
+    const folders = await projectFolders(root);
+    const goals: GoalListResult['goals'] = [];
+    const runs = [...folders.keys()]
+      .filter((slug) => {
+        const kind = folders.get(slug);
+        return (
+          kind !== 'external' && (opts.slug === undefined ? kind !== 'draft' : slug === opts.slug)
+        );
+      })
+      .sort();
+    if (opts.slug !== undefined && !runs.length) return missing();
+    const read = runs.some((slug) => folders.get(slug) === 'run')
+      ? await projectGoalReader(opts.env)
+      : null;
+    // The aggregate reader scans every folder, even for a named query.
+    const live =
+      read && ![...folders.values()].some((kind) => kind === 'linked' || kind === 'external')
+        ? await read(root, { env: {}, cleo: skipRollup }).catch(() => null)
+        : null;
+    if (live && live.schemaVersion !== GOAL_RUNTIME_SCHEMA_VERSION) return refusal();
+    let total = 0;
+    for (const slug of runs) {
+      const kind = folders.get(slug);
+      if (kind === 'draft' || kind === 'linked') {
+        total++;
+        if (goals.length >= PROJECT_LIMIT) continue;
+        const goal = emptyGoal(slug, kind);
+        if (kind === 'draft') goal.title = await goalTitle(root, slug, null);
+        goals.push(goal);
+        continue;
+      }
+      if (!read)
+        return engineError(
+          'E_GOAL_RUNTIME_MISSING',
+          'Project goals require the in-process goal runtime',
+          { exitCode: ExitCode.DEPENDENCY_ERROR },
+        );
+      const row = await read(root, { slug, env: {} }).catch(() => null);
+      if (
+        !row ||
+        row.schema !== 'open-goal.status/v1' ||
+        row.slug !== slug ||
+        !row.runId ||
+        !row.status ||
+        row.status === 'draft' ||
+        !GOAL_RUN_STATES.includes(row.status) ||
+        (row.state !== 'live' && row.state !== 'finished')
+      ) {
+        if (runs.length === 1)
+          return engineError('E_GOAL_RUNTIME_FAILED', 'Cannot read goal ' + slug, {
+            exitCode: ExitCode.DEPENDENCY_ERROR,
+          });
+        total++;
+        if (goals.length < PROJECT_LIMIT) goals.push(emptyGoal(slug, 'unreadable'));
+        continue;
+      }
+      if (row.state === 'finished' && opts.slug === undefined) continue;
+      total++;
+      if (goals.length >= PROJECT_LIMIT) continue;
+      const selected =
+        live?.goal === slug && live.runId === row.runId && live.updatedAt === row.updatedAt;
+      const turns = recordedTurns(row);
+      const bound = row.bound ?? null;
+      const harness = bound?.harness ?? row.harness;
+      const { driven, lastTurnAt, quietSince } = goalDriver(
+        { goal: slug, status: row.status, bound },
+        turns,
+        recordedHookFile(root, row.runId, {
+          harness: bound?.harness ?? null,
+          sessionId: turns.sessionId,
+        }),
+      );
+      let holder: string | null = null;
+      if (driven === 'yes' && bound?.harness && bound.sessionID) {
+        const { goalHolder } = await import('./start-authority.js');
+        holder = await goalHolder(root, bound.harness, bound.sessionID).catch(() => null);
+      }
+      goals.push({
+        slug,
+        title: await goalTitle(root, slug, selected ? live.title : null).catch(() => slug),
+        state: row.status,
+        progress: selected ? { proven: live.proven, total: live.total } : null,
+        harness: typeof harness === 'string' && /^[\w.-]{1,64}$/.test(harness) ? harness : null,
+        startedBy: agentName(row.provenance?.agent, turns.sessionId),
+        holder: agentName(holder, turns.sessionId),
+        driven,
+        lastTurnAt,
+        quietSince,
+      });
+    }
+    return engineSuccess<GoalListResult>({
+      version: 1,
+      view: 'project',
+      total,
+      truncated: total > goals.length,
+      goals,
+    });
+  } catch {
+    return engineError('E_GOAL_RUNTIME_FAILED', 'The project goal store could not be read', {
+      exitCode: ExitCode.DEPENDENCY_ERROR,
+    });
+  }
 }
 
 /**

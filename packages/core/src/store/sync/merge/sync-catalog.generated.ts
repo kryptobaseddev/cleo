@@ -1941,6 +1941,42 @@ export const SYNC_CATALOG: SyncCatalog = {
         {"columns":["jti"],"onClash":"same-row"}
       ]
     },
+    "tasks_saved_records": {
+      "sync": "rows",
+      "class": "portable-personal",
+      "identity": {
+        "kind": "natural",
+        "key": ["id"]
+      },
+      "columns": {
+        "id": {"type":"TEXT"},
+        "kind": {"type":"TEXT","notNull":true},
+        "agent": {"type":"TEXT","notNull":true},
+        "source": {"type":"TEXT","notNull":true},
+        "revision": {"type":"INTEGER","notNull":true},
+        "supersedes": {"type":"TEXT"},
+        "digest": {"type":"TEXT","notNull":true},
+        "text": {"type":"TEXT","notNull":true},
+        "links_json": {"type":"TEXT","notNull":true},
+        "parts_json": {"type":"TEXT","notNull":true},
+        "origin_json": {"type":"TEXT","notNull":true},
+        "visibility": {"type":"TEXT","notNull":true},
+        "project_id": {"type":"TEXT"},
+        "task_id": {"type":"TEXT"},
+        "session_id": {"type":"TEXT"},
+        "created_at": {"type":"TEXT","notNull":true,"timestamp":true},
+        "uid": {"type":"TEXT"}
+      },
+      "references": [
+        {"column":"task_id","kind":"ref","table":"tasks_tasks","targetColumn":"id"}
+      ],
+      "foreignKeys": [
+        {"columns":["task_id"],"table":"tasks_tasks","targetColumns":["id"],"onDelete":"SET NULL"}
+      ],
+      "uniqueKeys": [
+        {"columns":["id"],"onClash":"same-row"}
+      ]
+    },
     "tasks_session_handoff_entries": {
       "sync": "rows",
       "class": "portable-personal",

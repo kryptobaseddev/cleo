@@ -7,6 +7,7 @@
  * @epic T4454
  */
 
+import type { ResumeSavedStates } from './saved-state.js';
 import type { SessionStatus } from './status-registry.js';
 
 export type { SessionStatus };
@@ -236,6 +237,8 @@ export interface SessionStartResult {
 export interface SessionStartWarnings {
   /** One line per finding, each naming the files and the fix. */
   storeSafetyWarnings?: string[];
+  /** What the starting agent saved last, in one line (T16577). `cleo resume` prints it whole. */
+  savedStates?: ResumeSavedStates;
 }
 
 /**

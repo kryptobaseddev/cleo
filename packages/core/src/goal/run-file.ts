@@ -148,6 +148,13 @@ export function runCopy(
   };
 }
 
+/** A contract as CLEO read it. */
+export interface ReadContract {
+  readonly contract: GoalContract;
+  /** Keys of the file that have a value and that CLEO does not know. */
+  readonly unread?: readonly string[];
+}
+
 /**
  * The contract a goal is judged by. A run has the one it locked, first the
  * snapshot named after its lock (an approved amendment writes a new one), as the
@@ -157,14 +164,14 @@ export function runCopy(
  * @param slug - The goal.
  * @param run - The run, or `null` for a draft.
  * @param text - The text of a file of the goal, `undefined` when there is none.
- * @returns The contract, or `undefined` when none can be read.
+ * @returns The contract with the keys CLEO does not know, or `undefined` when none can be read.
  */
 export async function contractOf(
   root: string,
   slug: string,
   run: RunFile | null,
   text: (path: string) => string | undefined,
-): Promise<GoalContract | undefined> {
+): Promise<ReadContract | undefined> {
   const { parseContract } = await import('./contract/parse.js');
   const paths = run
     ? [
@@ -174,8 +181,29 @@ export async function contractOf(
       ]
     : ['goal.yaml'];
   for (const path of paths) {
-    const parsed = parseContract(text(path) ?? '', { slug, projectRoot: root });
-    if (parsed.contract && (!run?.lock || parsed.lock === run.lock)) return parsed.contract;
+    const { contract, unread, lock } = parseContract(text(path) ?? '', { slug, projectRoot: root });
+    if (contract && (!run?.lock || lock === run.lock)) return { contract, unread };
   }
   return undefined;
+}
+
+/**
+ * {@link contractOf} for a goal whose files are on disk.
+ *
+ * @param root - Project root.
+ * @param slug - The goal.
+ * @param folder - Its folder.
+ * @param run - The run in it, or `null` for a draft.
+ * @returns As {@link contractOf}.
+ */
+export function contractIn(
+  root: string,
+  slug: string,
+  folder: string,
+  run: RunFile | null,
+): Promise<ReadContract | undefined> {
+  return contractOf(root, slug, run, (path) => {
+    const file = join(folder, path);
+    return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  });
 }
