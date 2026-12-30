@@ -670,7 +670,8 @@ describe('goal copy (T16589)', () => {
   it('takes the copy lock of a dead process at once, and names a holder it cannot judge (T16656)', async () => {
     const lock = `${goalCopyLock(root)}.lock`;
     mkdirSync(lock);
-    const held = { host: hostname(), since: Date.now(), lock: statSync(lock).ino };
+    const { ino, birthtimeMs } = statSync(lock);
+    const held = { host: hostname(), since: Date.now(), lock: `${ino}:${birthtimeMs}` };
     const note = (holder: object): void =>
       writeFileSync(`${goalCopyLock(root)}.holder.json`, JSON.stringify({ ...held, ...holder }));
     // Alive here, or on another computer: only its age frees the lock.
@@ -684,6 +685,8 @@ describe('goal copy (T16589)', () => {
     note({ pid });
     expect((await copyGoals(root))?.[0]?.state).toBe('stored');
     expect(copyHolder(root)).toBeNull();
+    // The note goes with its lock, so the next lock cannot match it.
+    expect(existsSync(`${goalCopyLock(root)}.holder.json`)).toBe(false);
   });
 
   it('waits for a copy of another checkout, which does nothing for this one (T16656)', async () => {

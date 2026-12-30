@@ -139,10 +139,8 @@ describe.skipIf(!BUILT || process.platform === 'win32')('a goal in a git worktre
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 
-  it.each([
-    'elsewhere/tree',
-    'cleo-home/worktrees/p/T1',
-  ])('is stored at each turn end, found from everywhere and got back when %s is removed', async (where) => {
+  /** A real worktree with a goal that the published runtime started in it. */
+  function worktreeWithGoal(where: string): string {
     const tree = join(dir, where);
     mkdirSync(dirname(tree), { recursive: true });
     git('worktree', 'add', '-q', '-b', 'other', tree);
@@ -162,14 +160,28 @@ describe.skipIf(!BUILT || process.platform === 'win32')('a goal in a git worktre
         '',
       ].join('\n'),
     );
-    const started = run(tree, HOLDER, 'cleo-goal', [
-      'start',
-      'ship-a',
-      '--session',
-      HOLDER,
-      '--json',
-    ]);
+    const args = ['start', 'ship-a', '--session', HOLDER, '--json'];
+    const started = run(tree, HOLDER, 'cleo-goal', args);
     expect(started.stdout, started.stderr).toContain('"ok":true');
+    return tree;
+  }
+
+  it('is ended in the worktree once the runtime has paused it', () => {
+    const tree = worktreeWithGoal('elsewhere/tree');
+    expect(cleo(tree, NEXT, 'goal', 'end', 'ship-a').error.code).toBe('E_GOAL_DRIVEN');
+    // Turns that change nothing: the runtime pauses the goal by itself.
+    for (let i = 0; i < 12 && runOf(tree).status !== 'paused'; i++) stop(tree);
+    expect(runOf(tree).status).toBe('paused');
+    expect(cleo(tree, NEXT, 'goal', 'end', 'ship-a').data).toMatchObject({ goal: 'ship-a' });
+    for (const from of [main, tree])
+      expect(cleo(from, null, 'goal', 'status', '--open').data.goals).toEqual([]);
+  }, 180_000);
+
+  it.each([
+    'elsewhere/tree',
+    'cleo-home/worktrees/p/T1',
+  ])('is stored at each turn end, found from everywhere and got back when %s is removed', async (where) => {
+    const tree = worktreeWithGoal(where);
 
     // The copy waits while another checkout is copied.
     const release = await acquireLock(goalCopyLock(main));
@@ -183,9 +195,24 @@ describe.skipIf(!BUILT || process.platform === 'win32')('a goal in a git worktre
     const row = { goal: 'ship-a', folder: goalIn(tree), revision };
     for (const from of [main, tree])
       expect(cleo(from, null, 'goal', 'status', '--open').data.goals).toMatchObject([row]);
-    expect(cleo(main, null, 'resume', '--no-prs').data.summary.goal.line).toContain(
-      '| ship-a | 0/1 |',
-    );
+    for (const from of [main, tree])
+      expect(cleo(from, null, 'resume', '--no-prs').data.summary.goal.line).toContain(
+        '| ship-a | 0/1 |',
+      );
+    for (const from of [main, tree])
+      expect(cleo(from, null, 'goal', 'store', 'ship-a').data.goals).toMatchObject([
+        { slug: 'ship-a' },
+      ]);
+    // Bare status is about one checkout; from another one it never passes for "no goal".
+    const inside = cleo(tree, null, 'goal', 'status').data;
+    expect(inside).toMatchObject({ live: { goal: 'ship-a' }, goals: [{ slug: 'ship-a' }] });
+    expect(inside.elsewhere).toBeUndefined();
+    const outside = cleo(main, null, 'goal', 'status').data;
+    expect(outside.live?.goal ?? null).toBeNull();
+    expect(outside).toMatchObject({
+      goals: [],
+      elsewhere: { folders: [tree], read: 'cleo goal status --open' },
+    });
     expect(cleo(main, NEXT, 'goal', 'resume', 'ship-a').error).toMatchObject({
       code: 'E_TAKEOVER_ELSEWHERE',
       fix: expect.stringContaining(`cd ${tree} && cleo goal resume ship-a`),

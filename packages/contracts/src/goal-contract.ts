@@ -659,6 +659,11 @@ export interface GoalStatusReport {
   driver?: GoalDriver;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
+  /**
+   * Other checkouts of the project that keep goals. This report is about one checkout, so an
+   * empty one with this field is not "no goal" (T16656).
+   */
+  elsewhere?: { folders: string[]; read: string };
 }
 
 /**
