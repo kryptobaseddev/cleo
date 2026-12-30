@@ -861,7 +861,9 @@ export async function commitSessionEnd(
     } catch (err) {
       captureFailure = err instanceof Error ? err.message : String(err);
     }
-    db.delete(schema.schemaMeta).where(eq(schema.schemaMeta.key, end.savedKey)).run();
+    db.delete(schema.schemaMeta)
+      .where(inArray(schema.schemaMeta.key, [end.savedKey, silentHoldersKey(sessionId)]))
+      .run();
     await noteSessionStatusWritten(getNativeTasksDb(scope.worktreeRoot), sessionId, 'ended');
     return { ...json, claimedTaskIds, ...(captureFailure && { captureFailure }) };
   });

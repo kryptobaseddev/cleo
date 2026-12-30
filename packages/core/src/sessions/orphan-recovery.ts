@@ -81,6 +81,7 @@ import {
   conversationKey,
   hintId,
   isBindingProcessLive,
+  KNOWN_HARNESSES,
   resolveTerminalKeys,
   TERMINAL_KEY_SOURCES,
   type TerminalKey,
@@ -349,6 +350,12 @@ interface OrphanFindings {
 /** Slack for the boot-time estimate, so an unsure case keeps the grace window. */
 const BOOT_SLACK_MS = 5000;
 
+/** Whether a key names no process, or that of a known harness. */
+function isHarnessOrNoProcess(key: string): boolean {
+  const program = /^harness:([^:]+):/.exec(key)?.[1];
+  return bindingProcess(key) === null || (program !== undefined && KNOWN_HARNESSES.has(program));
+}
+
 /** When this machine booted, epoch ms, or null when it cannot be read. */
 async function readBootMs(): Promise<number | null> {
   try {
@@ -445,6 +452,12 @@ async function findOrphanedSessions(
     const workerLease = workers.get(session.id);
     if (workerLease === null) {
       reserved.push(session.id);
+      continue;
+    }
+    // T16742: another recorded program, such as the sshd of a single remote call, ends while the
+    // agent works on. When a name is freed, only a known harness that is gone proves an end.
+    if (opts.onlyAgent !== undefined && !keys.every((k) => isHarnessOrNoProcess(k.key))) {
+      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
       continue;
     }
     const harnessGone =
@@ -835,7 +848,7 @@ export async function closeOrphanedSessions(
 
 /**
  * Free the name of an agent that starts again (T16742). Its sessions whose recorded
- * process is gone are closed: each keeps its record, and its claims wait for
+ * harness process is gone are closed: each keeps its record, and its claims wait for
  * `cleo claim adopt`. Every other one stays as it is. One that nothing can check, and
  * that shows no sign of life since this computer started, is named as silent: it does
  * not stop the start. The start time is calculated and can be wrong after a jump of the
