@@ -12,7 +12,6 @@
  */
 
 import type { EngineResult, PlanEvent } from '@cleocode/contracts';
-import type { CommandDef } from 'citty';
 import { dispatchFromCli, dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
@@ -52,7 +51,7 @@ async function readStdin(): Promise<string> {
 }
 
 /** `cleo plan` root command. */
-export const planCommand: CommandDef = defineCommand({
+export const planCommand = defineCommand({
   meta: {
     name: 'plan',
     description:
@@ -63,7 +62,7 @@ export const planCommand: CommandDef = defineCommand({
       type: 'positional',
       required: false,
       description:
-        'A task id, a slug or plain words. Or save, join, leave, handoff or done, then the plan. Save reads Markdown from stdin and adds each step the task lacks as a criterion, also one taken off before',
+        'A task id, a slug or plain words. Or save, join, leave, handoff or done, then the plan. Omit it to list every open plan. Save reads Markdown from stdin and adds each step the task lacks as a criterion, also one taken off before',
     },
     step: {
       type: 'string',
