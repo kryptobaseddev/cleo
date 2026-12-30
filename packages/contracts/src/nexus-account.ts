@@ -445,6 +445,10 @@ export interface NexusAgentMbxSetupResult {
   restart: string[];
   /** The one next step; absent when done. */
   fix?: string;
+  /** Path of the agentmbx command that was installed; absent when nothing was. */
+  command?: string;
+  /** Takes the tools out of the agents and stops the service; messages and keys stay. */
+  undo?: string;
 }
 
 /**

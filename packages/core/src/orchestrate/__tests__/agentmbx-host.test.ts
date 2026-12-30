@@ -680,6 +680,10 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       version: '0.5.131',
       reason: null,
       restart: ['Claude Code', 'Codex'],
+      command: expect.stringMatching(/agentmbx$/),
+      undo: expect.stringMatching(
+        /agentmbx" setup --uninstall --yes && ".*agentmbx" daemon uninstall$/,
+      ),
     });
   });
 

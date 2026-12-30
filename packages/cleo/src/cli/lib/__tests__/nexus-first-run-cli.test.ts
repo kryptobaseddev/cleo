@@ -372,6 +372,8 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     version: '0.5.131',
     reason: null,
     restart: ['Claude Code', 'Codex'],
+    command: '/h/agentmbx',
+    undo: '"/h/agentmbx" setup --uninstall --yes',
   } as const;
   const LINKED = { state: 'linked', reason: null, hostId: 'hst_01' } as const;
   type Confirm = { confirm: () => Promise<boolean> };
@@ -404,6 +406,9 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     });
     expect(summary).toContain('AgentMBX is set up and linked to the same account (host hst_01).');
     expect(summary).toContain(note);
+    expect(summary).toContain(
+      'AgentMBX 0.5.131 was installed: its command at /h/agentmbx, a background service, mail tools in Claude Code, Codex. To undo it: "/h/agentmbx" setup --uninstall --yes',
+    );
   });
 
   it('a terminal is asked once, and a no installs and links nothing', async () => {

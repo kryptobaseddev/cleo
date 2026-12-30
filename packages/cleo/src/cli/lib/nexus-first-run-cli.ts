@@ -335,24 +335,33 @@ export async function runAgentMbxDoctorFix(): Promise<void> {
 }
 
 /**
- * What the person must still do in their agents after a first set-up (T16649).
+ * What a first set-up installed, how to undo it, and what the person must still do in their
+ * agents (T16649).
  *
  * @param r - The link result, or `null` when nothing was tried.
- * @returns One or two sentences; `''` when no agent was changed.
+ * @returns A few sentences; `''` when nothing was installed.
  */
-export function agentMbxRestartNote(r: NexusAgentMbxLinkResult | null): string {
-  const agents = r?.setup?.restart ?? [];
-  if (agents.length === 0) return '';
+export function agentMbxSetupNote(r: NexusAgentMbxLinkResult | null): string {
+  const setup = r?.setup;
+  if (!setup?.command) return '';
+  const agents = setup.restart;
+  const parts = [
+    `its command at ${terminalSafe(setup.command)}`,
+    ...(setup.state === 'done' ? ['a background service'] : []),
+    ...(agents.length > 0 ? [`mail tools in ${agents.join(', ')}`] : []),
+  ];
+  const installed = `AgentMBX ${terminalSafe(setup.version ?? '')} was installed: ${parts.join(', ')}. To undo it: ${terminalSafe(setup.undo ?? '')}`;
+  if (agents.length === 0) return installed;
   const trust = agents.includes('Codex')
     ? ' Codex asks once whether to trust the new AgentMBX hooks: review and accept them there.'
     : '';
-  return `Restart these agents if they are running, so that they load AgentMBX: ${agents.join(', ')}.${trust}`;
+  return `Restart these agents if they are running, so that they load AgentMBX: ${agents.join(', ')}.${trust} ${installed}`;
 }
 
 /** The AgentMBX sentence of the human summary; `''` when nothing was tried. */
 export function agentMbxLinkSummary(r: NexusAgentMbxLinkResult | null): string {
   if (r === null) return '';
-  const note = agentMbxRestartNote(r);
+  const note = agentMbxSetupNote(r);
   const after = note && ` ${note}`;
   if (r.state === 'linked') {
     const done = r.setup?.state === 'done' ? 'set up and linked' : 'linked';
@@ -391,7 +400,7 @@ export async function runNexusLoginCommand(
     if (firstRun.nextCommand) process.stderr.write(`next: ${terminalSafe(firstRun.nextCommand)}\n`);
     for (const c of firstRun.choices)
       process.stderr.write(`choice: ${terminalSafe(c.command)}  (${terminalSafe(c.effect)})\n`);
-    const note = agentMbxRestartNote(agentmbx);
+    const note = agentMbxSetupNote(agentmbx);
     if (note) process.stderr.write(`note: ${note}\n`);
   }
   emitNexusResult(

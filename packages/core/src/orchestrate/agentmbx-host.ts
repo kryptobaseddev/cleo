@@ -1003,12 +1003,14 @@ export async function setUpBundledAgentMbx(
         ),
         restart,
       };
+    const command = resolveAgentMbxBin(env);
+    const undo = `"${command}" setup --uninstall --yes && "${command}" daemon uninstall`;
     if (r.exitCode !== 0) {
       // The command is there now, so a second sign-in would take it for the person's own.
-      const again = `"${resolveAgentMbxBin(env)}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
-      return { ...no('failed', setupFailure(r), again, true), restart };
+      const again = `"${command}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
+      return { ...no('failed', setupFailure(r), again, true), restart, command, undo };
     }
-    return { state: 'done', installed: true, version, reason: null, restart };
+    return { state: 'done', installed: true, version, reason: null, restart, command, undo };
   } catch (err) {
     return no('failed', err instanceof Error ? err.message : String(err), SETUP_AGAIN);
   }
