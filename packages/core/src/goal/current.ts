@@ -431,6 +431,10 @@ export function undriven(goal: OpenGoal): string | undefined {
   return undefined;
 }
 
+/** Whether another harness can go on with a goal that was set in this one: CLEO Goal must start in it. */
+export const isMovable = ({ harness }: GoalRunCopy): boolean =>
+  harness === 'claude' || harness === 'codex';
+
 /** The command that opens the conversation of a harness goal again, in its own harness. */
 export function reopenCommand({ root, run }: OpenGoal, here: string): string | undefined {
   const { resume } = keeperOf(run);
@@ -467,6 +471,7 @@ function continueWith(goal: OpenGoal, here: string): string | undefined {
     // Two sessions would drive the goal of one that still works.
     if (isSessionActive(goal)) return run.status === 'aborted' ? end : undefined;
     const reopen = reopenCommand(goal, here);
+    if (!isMovable(run)) return run.status === 'aborted' ? end : reopen;
     const go = `cleo goal resume ${slug}${reopen ? `; or in ${keeperOf(run).name}: ${reopen}` : ''}`;
     return run.status === 'aborted' ? `${go}; ${end}` : go;
   }

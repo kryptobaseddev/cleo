@@ -24,6 +24,7 @@ import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { safeParseJson } from '../store/parsers.js';
 import { copyGoals } from './copy.js';
 import {
+  isMovable,
   isSessionActive,
   keeperOf,
   type OpenGoal,
@@ -121,9 +122,8 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
 }
 
 /**
- * Start the run as held by the old session. CLEO Goal starts such a goal only in a harness
- * with a verifier, so any other than Codex goes through the adapter of Claude Code; the
- * delegation names the real one.
+ * Start the run as held by the old session. Its harness has the verifier that CLEO Goal asks
+ * for at a start; that of the caller may have none.
  */
 function startAs(
   root: string,
@@ -202,6 +202,18 @@ export async function adoptHarnessGoal(
   const harness = run.harness ?? '';
   const sessionId = run.harnessSessionId ?? '';
   const holder = { harness, sessionID: sessionId };
+  const reopen = reopenCommand(goal, root);
+  if (!isMovable(run))
+    // @sync-invariant none:input-shape CLEO Goal cannot start in that harness; nothing is written
+    return engineError(
+      'E_GOAL_NOT_MOVABLE',
+      `Nothing was taken over: a goal set in ${name} goes on only there for now`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: reopen ?? `Open ${name} session ${sessionId} again`,
+        details: { holder },
+      },
+    );
   // A harness started from the shell of another inherits its session id, so --harness decides.
   const mine = TERMINAL_KEY_SOURCES.filter(
     ({ kind, origin }) => kind === 'provider' && origin.startsWith(options.harness ?? ''),
@@ -231,7 +243,6 @@ export async function adoptHarnessGoal(
         details: { holder },
       },
     );
-  const reopen = reopenCommand(goal, root);
   const from: AdoptedFrom = {
     goal: goal.slug,
     harness,
