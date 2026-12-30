@@ -111,8 +111,8 @@ export function repositoryOf(path: string): string | null {
   }
 }
 
-/** What the folder of an Obsidian or Logseq vault holds. */
-const VAULT_MARKS = ['.obsidian', 'logseq'];
+/** What an Obsidian or Logseq vault holds. A folder named `logseq` alone may be the vault itself. */
+const VAULT_MARKS = ['.obsidian', join('logseq', 'config.edn')];
 
 /** Whether the file lies in a person's notes vault, also when git keeps it. */
 export function isVault(path: string): boolean {
