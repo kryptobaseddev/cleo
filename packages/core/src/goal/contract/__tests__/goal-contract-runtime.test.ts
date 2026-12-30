@@ -535,6 +535,28 @@ describe('open-goal test/unit/autonomy-level.test.ts', () => {
       ]);
     });
 
+    test('names an entry YAML read as a mapping, and a block written as plain text', () => {
+      const unread = (from: string, to: string) => {
+        expect(valid).toContain(from);
+        return parseContract(valid.replace(from, () => to)).unread;
+      };
+      const rule = '  - No new runtime dependencies';
+      expect(unread(rule, '  - Never change the API: other teams use it')).toEqual([
+        'constraints[0]',
+      ]);
+      expect(unread(rule, `${rule}\n  - Never change the API: other teams use it`)).toEqual([
+        'constraints[1]',
+      ]);
+      expect(
+        unread(/^scope:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?', 'scope: only the shop\n'),
+      ).toEqual(['scope']);
+      // These may be plain text: the owner's words, a list of one, a linked task.
+      const intent = /^intent:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      expect(unread(intent, 'intent: Make checkout fast\n')).toBeUndefined();
+      expect(unread(`constraints:\n${rule}`, 'constraints: No new dependencies')).toBeUndefined();
+      expect(unread('invariants:', 'cleo: {tasks: [T1]}\ninvariants:')).toBeUndefined();
+    });
+
     test('an unknown level is an error, not a silent fallback', () => {
       expect(errors('autonomy: {level: wild}')).toEqual([
         `autonomy.level: must be one of ${AUTONOMY_LEVELS.join(', ')}`,

@@ -1022,25 +1022,31 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   return { contract, issues, lock, ...(unread.length ? { unread } : {}) };
 }
 
-/** Keys the parsed contract holds under another name. */
-const RENAMED = new Set(['budget.wall']);
+/** Read under another name (`wall`), or as text where the contract holds a mapping. */
+const READ_OTHERWISE = /^(?:budget\.wall|intent|cleo\.tasks\[\d+\])$/;
 
-/** Every key of a mapping that has a value and is not in what was parsed from it. */
-function unreadKeys(raw: object, parsed: object, at = ''): string[] {
-  const held = new Map<string, unknown>(Object.entries(parsed));
-  return Object.entries(raw).flatMap(([key, value]) => {
-    const path = Array.isArray(raw) ? `${at}[${key}]` : at ? `${at}.${key}` : key;
-    const empty =
-      value === null ||
-      value === false ||
-      value === '' ||
-      (typeof value === 'object' && Object.keys(value).length === 0);
-    if (empty || RENAMED.has(path)) return [];
-    // A list only loses entries with an error, and then there is no contract.
-    if (!held.has(key)) return Array.isArray(raw) ? [] : [path];
-    const kept = held.get(key);
-    const nested = (v: unknown): v is object => typeof v === 'object' && v !== null;
-    return nested(value) && nested(kept) ? unreadKeys(value, kept, path) : [];
+const isNested = (v: unknown): v is object => typeof v === 'object' && v !== null;
+
+/**
+ * The paths of every value in the file that the parsed contract does not hold. YAML reads a
+ * line of text with a colon as a mapping, so an entry of a plain list can be lost that way.
+ */
+function unreadKeys(value: unknown, kept: unknown, path = ''): string[] {
+  if (value === null || value === false || value === '') return [];
+  if (!isNested(value)) {
+    if (READ_OTHERWISE.test(path)) return [];
+    // One text may stand for a list of one. An entry of a list that is text is always read.
+    const lost = isNested(kept)
+      ? !Array.isArray(kept) || kept.length === 0
+      : kept === undefined && !path.endsWith(']');
+    return lost || (value === true && kept !== true && path.endsWith(']')) ? [path] : [];
+  }
+  if (Object.keys(value).length === 0) return [];
+  if (!isNested(kept) || Array.isArray(value) !== Array.isArray(kept)) return [path];
+  const held = new Map<string, unknown>(Object.entries(kept));
+  return Object.entries(value).flatMap(([key, item]) => {
+    const at = Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key;
+    return unreadKeys(item, held.get(key), at);
   });
 }
 
