@@ -50,7 +50,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.30.1",
-    "agentmbx": "^0.5.131",
+    "agentmbx": "^0.5.132",
     "tsup": "^8.0.0",
     "vitest": "^4.1.4"
   },
