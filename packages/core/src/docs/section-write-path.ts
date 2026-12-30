@@ -666,8 +666,14 @@ async function projectDocUpdate(
         const row = await readSectionCrdtState(projectRoot, docUid, id);
         // T16725: a state counts only for the version it was made for. Sync and
         // restore move the head without touching the states, so an older one
-        // would put its text back over the synced section.
-        const stored = row !== null && row.baseVersionUid === previousHeadUid ? row : null;
+        // would put its text back over the synced section. Releases before this
+        // also marked states they had not read as current, so the text decides too.
+        const stored =
+          row !== null &&
+          row.baseVersionUid === previousHeadUid &&
+          (step.headText === null || sectionStateText(row.snapshot) === step.headText)
+            ? row
+            : null;
         // A section with no such state under its id (also a doc whose states
         // were written under pre-T13584 positional ids) starts from the head's
         // text: a committed projection leaves state equal to the head, so

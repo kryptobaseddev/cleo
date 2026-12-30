@@ -1396,6 +1396,16 @@ describe('docs reach a second device (T12919)', () => {
       expect(current(b, 'b').text).toBe(doc('alpha from A', 'beta from B'));
     }, 120_000);
 
+    it('an older state that an earlier release marked as current does not count', async () => {
+      const { b } = await pulledOnB();
+      b.db.prepare('UPDATE section_crdt_states SET base_version_uid = ?').run(current(b, 'b').uid);
+      await edit('b', doc('alpha from A', 'beta from B'));
+      expect(current(b, 'b')).toMatchObject({
+        text: doc('alpha from A', 'beta from B'),
+        conflicts: 0,
+      });
+    }, 120_000);
+
     it('a store restored from a backup keeps the newer version it caught up with', async () => {
       const { a, b, stream } = await syncedOverOlderState();
       // B's copy from before A's version, restored on a new disk.
