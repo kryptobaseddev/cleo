@@ -485,6 +485,7 @@ export async function withSavedStates(projectRoot: string, view: object): Promis
     // The rest of the board must still come, and it must not look as if nothing was saved.
     const { pushWarning } = await import('../output.js');
     pushWarning({
+      // @sync-invariant none:local-only a failed read is reported, nothing is refused or written
       code: 'W_SAVED_STATE_UNREAD',
       message: `Saved states could not be read: ${messageOf(error)}. Run cleo save --list.`,
     });
