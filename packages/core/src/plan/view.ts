@@ -272,6 +272,7 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
   const approval =
     task && row.slug ? await readApproval(root, task.id, row.slug, row.metadata.sha256) : null;
   const waits = ownerWait(row.waits, approval);
+  const question = approval?.id ?? row.about?.id;
   const change = found?.run
     ? await planChangeOf(root, { ...found.run, tasks: found.tasks }).catch(() => null)
     : null;
@@ -309,7 +310,7 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
     waitsFor:
       waits === null
         ? null
-        : { what: waits, ...(approval?.id && { read: `cleo ask show ${approval.id}` }) },
+        : { what: waits, ...(question && { read: `cleo ask show ${question}` }) },
     goal: running ? goalOf(running) : (found?.goal ?? null),
     change,
     open: `cleo plan ${ref}`,

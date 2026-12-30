@@ -214,7 +214,14 @@ export async function savePlan(
       const { readDocHeadVersionUid } = await import('../docs/fetch-result.js');
       const head = await readDocHeadVersionUid(root, slug);
       const now = await store.get(existing.metadata.sha256, root);
-      if (head && input.base !== head && now?.bytes.toString('utf8') !== input.text)
+      const differs = now?.bytes.toString('utf8') !== input.text;
+      if (differs && !head)
+        // @sync-invariant none:local-only without a version nobody can say what they read; nothing was written
+        return engineError('E_CONFLICT', `Plan ${slug} has no version history yet`, {
+          exitCode: ExitCode.VERSION_CONFLICT,
+          fix: `cleo docs migrate, then: cleo plan ${slug}`,
+        });
+      if (differs && input.base !== head)
         // @sync-invariant none:local-only the writer has not read the current text; nothing was written
         return engineError(
           'E_CONFLICT',

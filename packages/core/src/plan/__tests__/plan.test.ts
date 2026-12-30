@@ -189,6 +189,24 @@ describe('cleo plan save (T16617 AC1)', () => {
     expect((await env.accessor.loadSingleTask(taskId))?.acceptance).toContain('Print them');
   });
 
+  it('writes no other text over a plan without a version history', async () => {
+    const { taskId } = await save({ text: '# Other work\n\n1. Do\n' });
+    const bytes = Buffer.from(TEXT);
+    await createAttachmentStore().put(
+      bytes,
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.byteLength },
+      'task',
+      taskId,
+      'test',
+      env.tempDir,
+      { slug: 'read-lab-reports', type: 'plan' },
+    );
+    expect(await savePlan(env.tempDir, { text: MORE }, addDoc)).toMatchObject({
+      success: false,
+      error: { code: 'E_CONFLICT', fix: expect.stringContaining('cleo docs migrate') },
+    });
+  });
+
   it('keeps a plan that waits for the owner waiting', async () => {
     const { plan, version } = await save();
     const set = await updateDocBySlug(env.tempDir, { slug: plan, status: 'proposed' });

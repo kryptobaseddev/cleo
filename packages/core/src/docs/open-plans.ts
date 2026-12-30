@@ -14,6 +14,7 @@ import { createAttachmentStore } from '../store/attachment-store.js';
 import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import { tasks } from '../store/tasks-schema.js';
 import { openOwnerQuestionTasks } from '../tasks/owner-ask.js';
+import { plansAsked } from './plan-question.js';
 
 /** Lines shown at most; `count` carries the total. */
 const MAX_PLAN_LINES = 3;
@@ -21,8 +22,20 @@ const MAX_PLAN_LINES = 3;
 /** Longest title in a line. */
 const MAX_PLAN_TITLE = 80;
 
+/** Longest question in a line. */
+const MAX_PLAN_QUESTION = 100;
+
 /** Lifecycle states of a plan nobody follows any more. */
 const CLOSED_PLAN_STATES = new Set(['superseded', 'archived', 'deprecated']);
+
+/** A text in one line, cut after so many characters. */
+function cut(text: string, limit: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+}
+
+/** The first heading of a document. */
+const headingOf = (text: string): string | undefined => /^#[ \t]+(\S.*?)[ \t\r]*$/m.exec(text)?.[1];
 
 /** Goal and next step of a plan, a line each. The plan is worth more: a failure leaves them out. */
 async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current']> {
@@ -46,6 +59,14 @@ async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current'
   } catch {
     return undefined;
   }
+}
+
+/** The text of a plan, empty when it cannot be read. */
+async function planText(projectRoot: string, sha256: string): Promise<string> {
+  const body = await createAttachmentStore()
+    .get(sha256, projectRoot)
+    .catch(() => null);
+  return body?.bytes.toString('utf-8') ?? '';
 }
 
 /** One open plan with what its line needs. */
@@ -96,24 +117,39 @@ export async function openPlanRows(projectRoot: string, taskId?: string) {
 
   const native = getNativeTasksDb(projectRoot);
   const questions = native ? openOwnerQuestionTasks(native) : null;
+  const textOf = (row: (typeof all)[number]) => planText(projectRoot, row.metadata.sha256);
+  // Titles are read here only for tasks with a question, which may name them.
+  const asked = new Map<string, { readonly id: string; readonly question: string }>();
+  for (const [owner, list] of questions ?? []) {
+    const own = [...plans.values()].filter((row) => row.ownerId === owner);
+    if (own.length === 0) continue;
+    const names = await Promise.all(
+      own.map(async (row) => ({
+        id: row.metadata.id,
+        slug: row.slug,
+        title: headingOf(await textOf(row)),
+      })),
+    );
+    for (const one of list)
+      for (const id of plansAsked(one.question, names)) if (!asked.has(id)) asked.set(id, one);
+  }
   const rows = [...plans.values()].map((row) => {
-    const question = questions?.get(row.ownerId);
-    const waits = row.lifecycleStatus === 'proposed';
-    const taskWaits = question !== undefined || taskOf.get(row.ownerId)?.waitingOn === 'owner';
-    return { ...row, question, waits, taskWaits };
+    const about = asked.get(row.metadata.id);
+    const other = about ? undefined : questions?.get(row.ownerId)?.[0];
+    const waits = row.lifecycleStatus === 'proposed' || about !== undefined;
+    return { ...row, about, other, waits };
   });
   return { rows, taskOf, questionsRead: questions !== null };
 }
 
 /**
- * Show proposed plans, then plans with task questions, newest first in each group. Before all of
- * them stand plans whose task has a goal that can go on. The first plan shown comes with its goal
- * and next step (T16683).
+ * List open plans: those whose task has a goal that can go on, then those that wait for the owner,
+ * then the newest. The first one comes with its goal and next step (T16683).
  *
  * A plan is open while it is not superseded, archived or deprecated and a task
- * that owns it is unfinished. Only proposed plans await owner review. Questions
- * on the task stay visible even when they concern something else. An earlier
- * revision has no slug and is not named beside the current one.
+ * that owns it is unfinished. It waits for the owner while it is `proposed` or an open owner
+ * question names it ({@link plansAsked}). Any other question of its task stays visible as the
+ * task's. An earlier revision has no slug and is not named beside the current one.
  *
  * @param projectRoot - Project root.
  * @param taskId - Only this task's plans, also when the task is finished.
@@ -131,36 +167,38 @@ export async function readOpenPlans(
 ): Promise<OpenPlans | undefined> {
   const { rows, taskOf, questionsRead } = await openPlanRows(projectRoot, taskId);
   if (rows.length === 0) return undefined;
-  const store = createAttachmentStore();
   const waiting = rows.filter((row) => row.waits);
 
   const lines: string[] = [];
   let current: OpenPlans['current'];
-  const parked = rows.filter((row) => !row.waits && row.taskWaits);
-  const rest = rows.filter((row) => !row.waits && !row.taskWaits);
   // What somebody can go on with stands first (T16683).
   const goals = mayHaveGoals(projectRoot)
     ? await import('../plan/context.js')
         .then(({ tasksWithGoal }) => tasksWithGoal(projectRoot))
         .catch(() => new Set<string>())
     : new Set<string>();
-  const ordered = [...waiting, ...parked, ...rest];
+  const ordered = [...waiting, ...rows.filter((row) => !row.waits)];
   const shown = [
     ...ordered.filter((row) => goals.has(row.ownerId)),
     ...ordered.filter((row) => !goals.has(row.ownerId)),
   ].slice(0, MAX_PLAN_LINES);
   for (const row of shown) {
-    const body = await store.get(row.metadata.sha256, projectRoot).catch(() => null);
-    const text = body?.bytes.toString('utf-8') ?? '';
-    const heading = /^#[ \t]+(\S.*?)[ \t\r]*$/m.exec(text)?.[1];
-    const title = heading || row.summary || row.slug || 'Plan';
-    const short = title.length > MAX_PLAN_TITLE ? `${title.slice(0, MAX_PLAN_TITLE - 1)}…` : title;
+    const text = await planText(projectRoot, row.metadata.sha256);
+    const short = cut(headingOf(text) || row.summary || row.slug || 'Plan', MAX_PLAN_TITLE);
     const facts = [
       ...(taskOf.has(row.ownerId) ? [row.ownerId] : []),
       row.lifecycleStatus,
-      ...(row.waits ? ['waits for the owner'] : []),
-      ...(row.taskWaits && !row.question ? ['task waits for the owner'] : []),
-      ...(row.question ? [`task question, cleo ask show ${row.question}`] : []),
+      ...(row.about
+        ? [
+            `waits for the owner: "${cut(row.about.question, MAX_PLAN_QUESTION)}" cleo ask show ${row.about.id}`,
+          ]
+        : row.waits
+          ? ['waits for the owner to accept it']
+          : []),
+      ...(row.other ? [`its task has another question: cleo ask show ${row.other.id}`] : []),
+      ...(!row.about && !row.other && taskOf.get(row.ownerId)?.waitingOn === 'owner'
+        ? ['its task waits for the owner']
+        : []),
     ].join(', ');
     lines.push(`${short} (${facts}): cleo docs fetch ${row.slug ?? row.metadata.id}`);
     if (lines.length === 1)
