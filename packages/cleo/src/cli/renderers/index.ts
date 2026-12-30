@@ -477,7 +477,7 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
   //   `--output {id|table|count|silent}` wins (handled above)
   //   `--summary` runs here, BEFORE the default JSON/human paths.
   if (summary && !fieldCtx.field) {
-    const out = renderSummary(data);
+    const out = renderSummary(data, opts.operation);
     if (out.text !== null) {
       writeMachineOutput(out.text, out.emptyReason);
     }
