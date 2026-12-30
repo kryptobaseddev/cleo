@@ -111,7 +111,18 @@ if [ "$cleo_rc" -eq 134 ]; then
   # T14856: never hand an agent a bare SIGABRT / exit 134.
   cleo_msg="the CLI process (pid $cleo_pid) aborted. If the output above reads \\\"Reached heap limit\\\", it exhausted its $cleo_mb MB V8 heap cap (chosen from this machine's RAM)."
   cleo_fix='Run \"cleo doctor\" to check the project store size; if it reports a bloated store, run \"cleo session archive\" to move old session payloads out of the database (reversible with \"cleo session archive-restore <file>\"), then retry.'
-  printf '{"success":false,"error":{"code":1,"codeName":"E_CLI_ABORTED","message":"%s","fix":"%s","retryable":false}}\n' "$cleo_msg" "$cleo_fix"
+  # ADR-086 §2.2 (T16627): with a scalar form stdout stays empty; the envelope goes to stderr.
+  cleo_out=1
+  cleo_prev=
+  for cleo_arg in "$@"; do
+    case "$cleo_prev$cleo_arg" in
+      --) break ;;
+      --field | --field=* | --output=id | --output=table | --output=count | --output=silent) cleo_out=2 ;;
+    esac
+    cleo_prev=
+    [ "$cleo_arg" = --output ] && cleo_prev=--output=
+  done
+  printf '{"success":false,"error":{"code":1,"codeName":"E_CLI_ABORTED","message":"%s","fix":"%s","retryable":false}}\n' "$cleo_msg" "$cleo_fix" >&"$cleo_out"
   printf 'cleo: E_CLI_ABORTED: %s %s\n' "$cleo_msg" "$cleo_fix" | sed 's/\\"/"/g' >&2
   exit 1
 fi

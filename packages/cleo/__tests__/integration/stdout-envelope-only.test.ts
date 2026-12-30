@@ -333,11 +333,40 @@ describe.skipIf(!HAS_BUNDLE)('mutation exit and persistence contract (T12258)', 
         expect(result.stdout).toBe('');
         expect(result.stderr).toContain('Task not found');
       } else {
-        expect(JSON.parse(result.stdout)).toMatchObject({
+        // ADR-086 §2.2 (T16627): stdout made for a shell variable never holds an error.
+        const scalar = mode === 'id' || mode === 'table' || mode === 'count';
+        if (scalar) expect(result.stdout).toBe('');
+        const envelope = scalar
+          ? result.stderr.split('\n').find((line) => line.startsWith('{"success"'))
+          : result.stdout;
+        expect(JSON.parse(envelope ?? '')).toMatchObject({
           success: false,
           error: { code: 4 },
         });
       }
+    }
+  });
+
+  it.each([
+    ['add', '--type', 'epic', '--title', 'No acceptance', '--no-such-flag'],
+    ['add'],
+    ['complete', 'T999999'],
+    ['delete', 'T999999'],
+    ['cancel', 'T999999', '--reason', 'gone'],
+    ['claim', 'T999999'],
+    ['saga', 'create', '--title', 'No acceptance'],
+    ['show', 'T999999'],
+  ])('a refused %s %s leaves stdout empty with --field and --output id, also with = (T16627)', (...args) => {
+    for (const form of [
+      ['--field', '/data/created/0'],
+      ['--output', 'id'],
+      ['--field=/data/created/0'],
+      ['--output=id'],
+    ]) {
+      const result = runCli([...args, ...form]);
+      expect(result.status, result.stderr).not.toBe(0);
+      expect(result.stdout, result.stderr).toBe('');
+      expect(result.stderr).toContain('"success":false');
     }
   });
 
@@ -391,6 +420,70 @@ describe.skipIf(!HAS_BUNDLE)('mutation exit and persistence contract (T12258)', 
       expect(runCli(['show', taskId, '--field', '/data/task/title']).stdout.trim()).toBe(title);
       return taskId;
     }
+
+    /** What `id=$(cleo …)` leaves in the variable, and the exit code. */
+    function shellVariable(args: readonly string[]): { id: string; code: string; stderr: string } {
+      const run = spawnSync(
+        'sh',
+        [
+          '-c',
+          'id=$("$@"); code=$?; printf "%s\n%s" "$code" "$id"',
+          'sh',
+          process.execPath,
+          '--disable-warning=ExperimentalWarning',
+          '--import',
+          guardPath,
+          CLI_BUNDLE,
+          ...args,
+        ],
+        { encoding: 'utf-8', cwd: project, env: childEnv, timeout: 30_000 },
+      );
+      const [code = '', ...id] = run.stdout.split('\n');
+      return { id: id.join('\n'), code, stderr: run.stderr };
+    }
+
+    it('never leaves an error in the variable that takes a new number (T16627)', () => {
+      // The command of the report: an epic below a parent, high priority, with a waiver. Its
+      // waiver was refused, and the script took the parent's number out of the envelope.
+      const reported = (title: string, waiver: string) => [
+        'add',
+        '--type',
+        'epic',
+        '--parent',
+        'T001',
+        '--priority',
+        'high',
+        '--depends-waiver',
+        waiver,
+        '--title',
+        title,
+        '--description',
+        'Synthetic fixture for the number a script takes',
+        '--acceptance',
+        'a|b|c|d|e',
+      ];
+      for (const form of [
+        ['--field', '/data/created/0'],
+        ['--output', 'id'],
+        ['--field=/data/created/0'],
+        ['--output=id'],
+      ]) {
+        // An empty waiver is still refused, with the same rule and exit code as in the report.
+        const refused = shellVariable([...reported('Refused epic', ' '), ...form]);
+        expect(refused.code, refused.stderr).toBe('6');
+        expect(refused.id).toBe('');
+        expect(refused.stderr).toContain('"success":false');
+
+        const title = `Reported epic ${form[0]}`;
+        const created = shellVariable([...reported(title, 'Waits on nothing'), ...form]);
+        expect(created.code, created.stderr).toBe('0');
+        expect(created.id).toMatch(/^T\d+$/);
+        expect(created.stderr).toContain('dependency waiver was dropped');
+        expect(runCli(['show', created.id, '--field', '/data/task/title']).stdout).toBe(
+          `${title}\n`,
+        );
+      }
+    }, 120_000);
 
     it('returns update and delete IDs with fresh-process postconditions', () => {
       const taskId = createFixtureEpic('Mutation ID receipt epic');

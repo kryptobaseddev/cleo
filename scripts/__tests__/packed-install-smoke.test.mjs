@@ -117,7 +117,6 @@ describe('T16481 packed init', () => {
     const warnings = [
       'No git repository found, skipping git hook installation',
       'Instruction delivery failed: missing-reference: /tmp/home/.agents/AGENTS.md',
-      'identity skipped: CLEOOS-IDENTITY.md source not found in monorepo or installed package',
     ];
     expect(assertPackedInit(init(warnings))).toEqual({ created: 1, warnings });
     expect(

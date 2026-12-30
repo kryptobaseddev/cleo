@@ -353,24 +353,18 @@ function rebaseTaskUpdate(
   return next;
 }
 
-/** A STOP or HOLD this save retired, and how to put it back (T15717). */
-export interface RetiredHoldReceipt {
-  /** `<taskId>#<note number>` of the note that held it. */
+/** A STOP or HOLD that still stands and that the checkpoint just saved does not name (T16632). */
+export interface KeptHold {
+  /** The id `cleo session directive retire` takes. */
   id: string;
-  /** The hold in full. */
+  /** The hold, cut like task intent. */
   text: string;
-  /** Who wrote it, or that nobody was recorded. */
-  author: string;
-  /** Options that keep it: save the checkpoint again with them added. Absent for `--retire-handoff`. */
-  keep?: string;
-  /** Puts it back at once, as a standing directive. */
-  undo: string;
 }
 
 /** Result of updating a task. */
 export interface UpdateTaskResult {
-  /** Holds this update retired. Listed before anything else in the reply. */
-  retiredHolds?: RetiredHoldReceipt[];
+  /** Holds a new checkpoint left standing. Listed before anything else in the reply. */
+  keptHolds?: KeptHold[];
   noteHolds?: TasksUpdateQueryResult['noteHolds'];
   task: Task;
   changes: string[];
@@ -478,7 +472,7 @@ export async function updateTask(
     return {
       task,
       changes: [...(written?.changes ?? []), 'status'],
-      ...(written?.retiredHolds && { retiredHolds: written.retiredHolds }),
+      ...(written?.keptHolds && { keptHolds: written.keptHolds }),
       ...(written?.noteHolds && { noteHolds: written.noteHolds }),
       ...(written?.handoff && { handoff: written.handoff }),
     };
@@ -541,6 +535,14 @@ export async function updateTask(
           { fix: `${writer.fix} Then retry --retire-handoff. Use --note alone to add a note.` },
         );
       }
+      if (!options.reason?.trim()) {
+        // @sync-invariant none:input-shape a withdrawal without a reason is refused before anything is written
+        throw new CleoError(ExitCode.VALIDATION_ERROR, '--retire-handoff needs a reason.', {
+          fix: `cleo update ${options.taskId} --retire-handoff --reason "<why it no longer applies>"`,
+          details: { field: 'reason' },
+        });
+      }
+      await refuseHeldHandoff(resolveOrCwd(cwd), options.taskId, history);
       const { markUnverified } = await import('../sessions/resume-lead.js');
       options = {
         ...options,
@@ -778,10 +780,10 @@ export async function updateTask(
   const stamp = now.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
   let timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
   applyCollectionOps(task, options, timestampedNotes);
-  let retiredHolds =
-    checkpoint || options.retireHandoff
-      ? await holdsRetiredBySave(resolveOrCwd(cwd), options.taskId, history, timestampedNotes)
-      : [];
+  // A checkpoint retires no hold, and a withdrawn handoff must not carry one (T16632).
+  const keptHolds = checkpoint
+    ? await holdsBesideSave(resolveOrCwd(cwd), options.taskId, history, timestampedNotes)
+    : [];
   let noteAuthor = timestampedNotes.length
     ? await noteAuthorOf(cwd, options.taskId, timestampedNotes)
     : undefined;
@@ -1060,10 +1062,9 @@ export async function updateTask(
     if (durableCheckpoint) {
       const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
       if (!(await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint))) {
-        // Another session leads now, so this save retires nothing and stays beside (T16164).
+        // Another session leads now, so this save stays beside (T16164).
         await markSave('beside');
         timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
-        retiredHolds = [];
         noteAuthor = await noteAuthorOf(cwd, options.taskId, timestampedNotes);
       }
     }
@@ -1303,7 +1304,7 @@ export async function updateTask(
       noteHolds.ifHold = `cleo session directive add 'HOLD: <restriction and expiry>' --task ${written.id}`;
   }
   return {
-    ...(retiredHolds.length && { retiredHolds }),
+    ...(keptHolds.length && { keptHolds }),
     ...(noteHolds && { noteHolds }),
     task: written,
     changes,
@@ -1323,37 +1324,59 @@ async function noteAuthorOf(cwd: string | undefined, taskId: string, notes: read
   };
 }
 
-/** The holds that `added` retires on its task, each with the way to keep it or put it back. */
-async function holdsRetiredBySave(
+/** The task's notes replayed after `added`. */
+async function holdsAfter(
   projectRoot: string,
   taskId: string,
   history: readonly string[],
   added: readonly string[],
-): Promise<RetiredHoldReceipt[]> {
-  const [{ replayTaskHolds, authorName }, directives, { shellQuoteAlways }] = await Promise.all([
-    import('../sessions/task-holds.js'),
-    import('../store/lead-directives.js'),
-    import('../lib/shell-quote.js'),
-  ]);
-  const { retired } = replayTaskHolds(
-    taskId,
-    [...history, ...added],
-    await directives.readNoteRetirements(projectRoot),
+) {
+  const { replayTaskHolds } = await import('../sessions/task-holds.js');
+  const { readNoteRetirements } = await import('../store/lead-directives.js');
+  return replayTaskHolds(taskId, [...history, ...added], await readNoteRetirements(projectRoot));
+}
+
+/** The holds that stand beside the checkpoint `added` saves, because it does not name them. */
+async function holdsBesideSave(
+  projectRoot: string,
+  taskId: string,
+  history: readonly string[],
+  added: readonly string[],
+): Promise<KeptHold[]> {
+  const { holdId } = await import('../sessions/task-holds.js');
+  const { holdQuote } = await import('../sessions/resume-intent.js');
+  const { standing } = await holdsAfter(projectRoot, taskId, history, added);
+  return standing
+    .filter((hold) => (hold.keptBy ?? hold.noteNumber) <= history.length)
+    .map((hold) => ({ id: holdId(hold), text: holdQuote(hold.text) }));
+}
+
+/**
+ * Refuse to withdraw a handoff while a STOP or HOLD of its own still stands (T16632). Nothing
+ * stored says whose a hold is, so each one is treated as the owner's and is ended by name.
+ */
+async function refuseHeldHandoff(
+  projectRoot: string,
+  taskId: string,
+  history: readonly string[],
+): Promise<void> {
+  const { holdId } = await import('../sessions/task-holds.js');
+  const { standing } = await holdsAfter(projectRoot, taskId, history, []);
+  const [first, ...others] = standing.filter((hold) => hold.field);
+  if (!first) return;
+  // @sync-invariant none:local-only a handoff that still holds something is not withdrawn
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `The handoff on ${taskId} still carries ${others.length + 1} hold(s). Nothing was changed. ${[
+      first,
+      ...others,
+    ]
+      .map((hold) => `${holdId(hold)}: ${hold.text}`)
+      .join('\n')}`,
+    {
+      fix: `Retire each one that is settled first: cleo session directive retire ${holdId(first)} --reason "<the decision that ends it>". Then retry.`,
+    },
   );
-  const now = retired.filter((hold) => (hold.retirement.noteNumber ?? 0) > history.length);
-  const authors = await directives.readNoteAuthors(projectRoot, now);
-  const { holdExcerpts } = await import('../sessions/handoff.js');
-  return now.map(({ noteNumber, text, digest, retirement }) => {
-    const words = holdExcerpts(text).join('\n');
-    const quoted = shellQuoteAlways(words);
-    return {
-      id: `${taskId}#${noteNumber}`,
-      text: words,
-      author: authorName(authors.get(digest)),
-      ...(!retirement.withdrawn && { keep: `--blocker ${quoted}` }),
-      undo: `cleo session directive add ${quoted} --task ${taskId}`,
-    };
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,7 +1433,7 @@ export async function taskUpdate(
   updates: Omit<TasksUpdateQueryParams, 'taskId'>,
 ): Promise<
   EngineResult<
-    Pick<UpdateTaskResult, 'retiredHolds' | 'noteHolds' | 'handoff'> & {
+    Pick<UpdateTaskResult, 'keptHolds' | 'noteHolds' | 'handoff'> & {
       task: TaskRecord;
       changes?: string[];
     }
@@ -1429,7 +1452,7 @@ export async function taskUpdate(
     const accessor = await getTaskAccessor(projectRoot);
     const result = await updateTask(options, projectRoot, accessor);
     return engineSuccess({
-      ...(result.retiredHolds && { retiredHolds: result.retiredHolds }),
+      ...(result.keptHolds && { keptHolds: result.keptHolds }),
       ...(result.noteHolds && { noteHolds: result.noteHolds }),
       task: taskToRecord(result.task),
       changes: result.changes,

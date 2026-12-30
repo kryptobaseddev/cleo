@@ -409,7 +409,41 @@ describe('credit for work shipped under another task (T14094)', () => {
 
   it('refuses a credited AC that names no file', async () => {
     t622([ac('AC1', 'Cross-site POSTs are rejected')]);
+    const why = await reason();
+    expect(why).toMatch(/T622#AC1 names no file/);
+    expect(why).toContain('Closes: T622 AC1');
+    expect(why).toContain('cleo review verdict 42');
+    expect(why).toContain('cleo merge-close --pr 42');
+  });
+
+  it('T16532: reads the PR again when only its cached text lacks the Closes: line', async () => {
+    t622([ac('AC1', 'Cross-site POSTs are rejected')]);
+    const current = { ...pr, body: 'Closes: T622 AC1' };
+    vi.mocked(resolvePrEvidenceAtom).mockImplementation(async (_n, _roots, opts) =>
+      opts?.bypassCache ? current : { ...pr, cacheHit: true },
+    );
+    expect(await run()).toMatchObject({ ok: true, atom: { taskId: 'T622', citesTask: true } });
+    expect(resolvePrEvidenceAtom).toHaveBeenCalledTimes(2);
+
+    // The second reading decides: no line there, or checks no longer green, stays refused.
+    current.body = 'Closes T680';
     expect(await reason()).toMatch(/T622#AC1 names no file/);
+    vi.mocked(resolvePrEvidenceAtom).mockImplementation(async (_n, _roots, opts) =>
+      opts?.bypassCache
+        ? { ok: false, codeName: 'E_EVIDENCE_TESTS_FAILED', reason: 'CI is red' }
+        : { ...pr, cacheHit: true },
+    );
+    expect(await reason()).toBe('CI is red');
+
+    // Offline or over the limit: the cached copy's refusal stands and says so.
+    vi.mocked(resolvePrEvidenceAtom).mockImplementation(async (_n, _roots, opts) =>
+      opts?.bypassCache
+        ? { ok: false, codeName: 'E_EVIDENCE_TOOL_FAILED', reason: 'gh is offline' }
+        : { ...pr, cacheHit: true },
+    );
+    const why = await reason();
+    expect(why).toMatch(/T622#AC1 names no file/);
+    expect(why).toContain('GitHub could not be read again: gh is offline');
   });
 
   it('refuses an AC written or edited after the PR merged, naming the edit', async () => {

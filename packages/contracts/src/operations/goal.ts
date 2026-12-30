@@ -1,18 +1,61 @@
 /**
  * Goal domain operations: read a project's goals over a host (T16332).
  *
- * All three are queries. Starting, closing or approving a goal is not an
+ * All operations are queries. Starting, closing or approving a goal is not an
  * operation here.
  *
  * @task T16332
  */
 
-import type { GoalContract, GoalContractIssue, GoalStatusReport } from '../goal-contract.js';
+import type {
+  GoalContract,
+  GoalContractIssue,
+  GoalDriver,
+  GoalStatusReport,
+} from '../goal-contract.js';
 import type {
   GoalRuntimeCriterion,
   GoalRuntimeRunStatus,
   GoalRuntimeStatus,
 } from '../goal-runtime.js';
+
+/** Project goals can be read by slug without a host session. */
+export interface GoalListParams {
+  /** Restrict the result to one project goal. */
+  slug?: string;
+}
+
+/** A live run without session details, check output or verdicts. */
+export interface ProjectGoal extends Pick<GoalDriver, 'driven' | 'lastTurnAt' | 'quietSince'> {
+  /** Project-local goal name. */
+  slug: string;
+  /** Contract title or the slug when no display title is available. */
+  title: string;
+  /** Runtime state, draft, unreadable or linked when a goal contains a symlink. */
+  state: string;
+  /** Only counts reported for this exact run. */
+  progress: { proven: number; total: number } | null;
+  /** Recorded harness, when available. */
+  harness: string | null;
+  /** Agent that started the run, if recorded. */
+  startedBy: string | null;
+  /** Agent driving this run, only when the current binding identifies one. */
+  holder: string | null;
+}
+
+/** Bounded view of the enrolled project's live goals. */
+export interface GoalListResult {
+  /** Project view schema version. */
+  version: 1;
+  /** Independent of the caller's session. */
+  view: 'project';
+  /** Matches before applying the response cap, including unreadable runs. */
+  total: number;
+  /** Whether more goals matched than fit. */
+  truncated: boolean;
+  /** Goals in slug order. */
+  goals: ProjectGoal[];
+}
 
 /** Parameters for `goal.status` and `goal.progress`. */
 export interface GoalReadParams {

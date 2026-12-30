@@ -6,6 +6,7 @@ import {
   redactJsonText,
   redactSecretFields,
   redactWithFlag,
+  redactWrittenText,
 } from '../redact.js';
 
 describe('redact (superset of both prior credential scrubbers)', () => {
@@ -81,6 +82,71 @@ describe('redact (superset of both prior credential scrubbers)', () => {
 
   it('passes undefined through unchanged (optional-field scrubbing)', () => {
     expect(redact(undefined)).toBeUndefined();
+  });
+});
+
+describe('private keys and AWS key ids (T16577)', () => {
+  const line = (edge: string, kind = 'PRIVATE KEY') => `-----${edge} ${kind}-----`;
+  const body = 'MIIabcdefghijklmnop+/==';
+
+  it.each(['PRIVATE KEY', 'RSA PRIVATE KEY', 'PGP PRIVATE KEY BLOCK'])('redacts a %s', (kind) => {
+    const text = `a\n${line('BEGIN', kind)}\n${body}\nx1\n${line('END', kind)}\nb`;
+    expect(redact(text)).toBe('a\n[REDACTED]\nb');
+    expect(containsSecret(text)).toBe(true);
+  });
+
+  it('redacts the lines of a block that was cut off, and nothing after them', () => {
+    expect(redact(`${line('BEGIN')}\n${body}\n${body}\nnext: merge`)).toBe(
+      '[REDACTED]\nnext: merge',
+    );
+  });
+
+  it('redacts AWS access key ids', () => {
+    expect(redact(`id AKIA${'A1'.repeat(8)} or ASIA${'B2'.repeat(8)}.`)).toBe(
+      'id [REDACTED] or [REDACTED].',
+    );
+    expect(redact('AKIA is a prefix')).toBe('AKIA is a prefix');
+  });
+});
+
+describe('redactWrittenText (T16577)', () => {
+  it.each([
+    ['password: hunter2 and more', 'password: [REDACTED] and more'],
+    ['dbPassword=hunter2', 'dbPassword=[REDACTED]'],
+    ['**Passphrase:** "two words" next', '**Passphrase:** [REDACTED] next'],
+    ['{"note":"password: hunter2"}', '{"note":"password: [REDACTED]"}'],
+    ['{"password":"hunter2"}', '{"password":"[REDACTED]"}'],
+    // A quotation mark inside the password does not end it.
+    ['password: hun"ter2, next', 'password: [REDACTED] next'],
+    ["password: it's,a`b next", 'password: [REDACTED] next'],
+    ['password: "ab"cd next', 'password: [REDACTED] next'],
+    ['password: "a\\"b c" next', 'password: [REDACTED] next'],
+    ['password: "open next', 'password: [REDACTED] next'],
+    ['password: *star next', 'password: [REDACTED] next'],
+    // One that closes the text around it does.
+    ['use `password: hunter2`.', 'use `password: [REDACTED]`.'],
+    [
+      'log {"note":"password: hunter2","next":"x"}',
+      'log {"note":"password: [REDACTED]","next":"x"}',
+    ],
+  ])('masks %s', (text, expected) => {
+    expect(redactWrittenText(text)).toBe(expected);
+    expect(redactWrittenText(expected)).toBe(expected);
+  });
+
+  it.each([
+    'reset the password, then go on',
+    'password:\nnext line',
+    'passwordless: yes',
+    'the label "password:" is',
+    '**Password:**\nnext line',
+    '**Password:** ',
+    'log {"password":"","user":"bob"}',
+  ])('keeps %s', (text) => expect(redactWrittenText(text)).toBe(text));
+
+  it('leaves audit text alone', () => {
+    const text = 'password: reset link sent';
+    expect(redactJsonText(text)).toBe(text);
   });
 });
 

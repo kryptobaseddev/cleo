@@ -355,6 +355,25 @@ describe('readMemoryBackendSetting (T16115)', () => {
     expect(await getRawConfigValue('brain.autoCapture', projectDir)).toBe(false);
   });
 
+  it('records who changes the check on side files, and refuses an unknown mode (T16578)', async () => {
+    await writeProject('{}');
+    await expect(setConfigValue('sideFiles.mode', 'false', projectDir)).rejects.toThrow(
+      'sideFiles.mode must be one of enforce, observe, off',
+    );
+    await setConfigValue('sideFiles.mode', 'off', projectDir);
+    await setConfigValue('sideFiles', { mode: 'observe' }, projectDir);
+    const audit = await readFile(join(projectDir, '.cleo', 'audit', 'side-files.jsonl'), 'utf8');
+    expect(
+      audit
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    ).toMatchObject([
+      { who: expect.any(String), scope: 'project', from: null, to: 'off' },
+      { scope: 'project', from: 'off', to: 'observe' },
+    ]);
+  });
+
   it('adds nothing to the config the CLI shows while it is unset', async () => {
     expect((await loadConfig(projectDir)).brain).not.toHaveProperty('backend');
     expect(await getConfigValue('brain.backend', projectDir)).toEqual({

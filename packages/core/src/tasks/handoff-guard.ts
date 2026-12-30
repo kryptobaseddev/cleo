@@ -26,7 +26,7 @@ export function refuseHandoffText(...notes: readonly (string | undefined)[]): vo
     ExitCode.VALIDATION_ERROR,
     'A plain note cannot save or retire a lead handoff.',
     {
-      fix: 'Use cleo update <taskId> with --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
+      fix: 'Use cleo update <taskId> with --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff --reason "<why>" to retire it.',
     },
   );
 }
