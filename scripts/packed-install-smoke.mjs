@@ -1328,6 +1328,24 @@ export async function runPackedEmbedding(probe, deadlineAt) {
   }
 }
 
+// The synchronous CLI restart blocks the event loop while the old server closes.
+// A pooled connection can still look usable when the new server takes the port.
+async function fetchStudio(url, headers = {}, timeoutMs = 15_000) {
+  try {
+    return await fetch(url, {
+      headers: { ...headers, Connection: 'close' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    const { origin, pathname, search } = new URL(url);
+    const cause = error.cause;
+    const detail = search
+      ? (cause?.code ?? error.name)
+      : [error.message, cause?.code, cause?.message].filter(Boolean).join(' ');
+    throw new Error(`Studio GET ${origin}${pathname} failed: ${detail}`, { cause: error });
+  }
+}
+
 /**
  * Reproduce a package update against a disposable Studio installation.
  * @param {string} bundle - Installed studio-dist folder.
@@ -1336,8 +1354,7 @@ export async function runPackedEmbedding(probe, deadlineAt) {
  */
 export async function verifyStudioUpdate(bundle, port, runCli) {
   const origin = `http://127.0.0.1:${port}`;
-  const request = (path, headers) =>
-    fetch(origin + path, { headers, signal: AbortSignal.timeout(5000) });
+  const request = (path, headers) => fetchStudio(origin + path, headers, 5000);
   const probe = async () => {
     const response = await request('/api/health');
     assert.equal(response.status, 200);
@@ -1394,9 +1411,13 @@ export async function verifyStudioUpdate(bundle, port, runCli) {
     await unavailable('/docs');
     assert.deepEqual(await probe(), outdated);
     assert.equal(runCli('web-restart', ['web', 'restart', '--field', '/data/url']).trim(), origin);
-    const after = await probe();
-    assert.ok(after.ok && after.run && after.run !== before.run);
-    assert.equal((await request('/api/tasks')).status, 401);
+    try {
+      const after = await probe();
+      assert.ok(after.ok && after.run && after.run !== before.run);
+      assert.equal((await request('/api/tasks')).status, 401);
+    } catch (error) {
+      throw new Error(`After Studio restart: ${error.message}`, { cause: error });
+    }
   } finally {
     renameSync(parked, handler);
   }
@@ -1447,9 +1468,12 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         env: runtimeEnv,
         timeout: 45_000,
       });
-      writeFileSync(join(root, `${name}.stdout`), output);
+      // The sign-in URL is single-use and must stay out of uploaded artifacts.
+      if (name !== 'web-start') writeFileSync(join(root, `${name}.stdout`), output);
       return output;
     } catch (error) {
+      if (name === 'web-start')
+        throw new Error(`Studio start failed (exit ${error.status})`, { cause: error });
       writeFileSync(
         join(root, `${name}.stderr`),
         `${error.stdout ?? ''}\n${error.stderr ?? ''}\n${error.message}`,
@@ -1552,22 +1576,17 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
       '--field',
       '/data/loginUrl',
     ]).trim();
-    const login = await fetch(loginUrl, { signal: AbortSignal.timeout(15_000) });
+    const login = await fetchStudio(loginUrl);
     const cookie = login.headers.get('set-cookie')?.split(';')[0];
     if (login.status !== 200 || !cookie) throw new Error(`Studio login returned ${login.status}`);
-    const locked = await fetch(`http://127.0.0.1:${port}/api/tasks`, {
-      signal: AbortSignal.timeout(15_000),
-    });
+    const locked = await fetchStudio(`http://127.0.0.1:${port}/api/tasks`);
     if (locked.status !== 401)
       throw new Error(`Studio answered ${locked.status} to a request without a login`);
     for (const [label, path] of [
       ['health', '/api/health'],
       ['tasks', '/api/tasks'],
     ]) {
-      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-        headers: { cookie },
-        signal: AbortSignal.timeout(15_000),
-      });
+      const response = await fetchStudio(`http://127.0.0.1:${port}${path}`, { cookie });
       const bytes = Buffer.from(await response.arrayBuffer());
       writeFileSync(join(root, `${label}.body`), bytes);
       writeFileSync(

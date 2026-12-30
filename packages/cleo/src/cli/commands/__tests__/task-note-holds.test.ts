@@ -30,7 +30,7 @@ import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
 import { SessionHandler } from '../../../dispatch/domains/session.js';
 import { TasksHandler } from '../../../dispatch/domains/tasks.js';
-import { cliOutput } from '../../renderers/index.js';
+import { cliError, cliOutput } from '../../renderers/index.js';
 import { briefingCommand } from '../briefing.js';
 import { resumeCommand } from '../resume.js';
 import { sessionCommand } from '../session.js';
@@ -61,7 +61,7 @@ async function cli(command: Parameters<typeof runCommand>[0], ...rawArgs: string
 const note = (task: string, text: string) => cli(updateCommand, task, '--note', text);
 const save = (task: string, text = ACTION, ...more: string[]) =>
   cli(updateCommand, task, '--checkpoint-pr', '317', '--note', text, ...more);
-const retire = (id: string, reason = 'The review is done') =>
+const retire = (id: string, reason = 'The owner said it is done') =>
   cli(sessionCommand, 'directive', 'retire', id, '--reason', reason);
 type Anchors = { resume: { projectAnchors: ResumeProjectAnchors } };
 const surfaces = {
@@ -1165,7 +1165,8 @@ describe('outside the roots', () => {
       standingHolds: { total: 2 },
     });
     const listed = (await directives()) as Listed;
-    expect(listed.directives.map(({ id }) => id)).toEqual(['T001#1', 'T005#1', 'T011#1']);
+    // One checkpoint can carry several holds, so its ids also name the text (T16632).
+    expect(listed.directives.map(({ id }) => id)).toEqual(['T001#1.2', 'T005#1', 'T011#1']);
     expect(listed.outside).toMatchObject({ total: 1, holds: [{ id: 'T012#1' }] });
     // Without a saved copy the crash checkpoint is read from the note, and says the same.
     const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
@@ -1230,10 +1231,9 @@ describe('outside the roots', () => {
       env.accessor,
       [...moving, 'T006'].map((id) => ({ id, title: `Work ${id}` })),
     );
-    /** The lead's own checkpoint retires the holds on its task. */
+    /** The lead's own checkpoint retires no hold (T16632). */
     const resave = async () => {
       await save('T001');
-      standing.splice(0, standing.length, ...standing.filter((id) => !id.startsWith('T001#')));
       saved = JSON.stringify([source, roots]);
       queueNoted = false;
     };
@@ -1419,47 +1419,108 @@ describe('with more holds than one answer can print', () => {
 });
 
 describe('retirement', () => {
-  it("a lead's checkpoint names the STOP first, with a way to keep it and one to undo", async () => {
+  it("a lead's checkpoint keeps the STOP it does not name, until the command retires it (T16632)", async () => {
     asWorker(0);
     await note('T001', STOP);
     asLead();
-    const reply = (await save('T001')) as { retiredHolds: { keep: string; undo: string }[] };
-    expect(Object.keys(reply)[0]).toBe('retiredHolds');
-    expect(reply.retiredHolds).toEqual([
-      {
-        id: 'T001#1',
-        text: STOP,
-        author: expect.stringContaining(WORKERS[0]),
-        keep: `--blocker '${STOP}'`,
-        undo: `cleo session directive add '${STOP}' --task T001`,
-      },
-    ]);
-    const retired = {
-      retiredHolds: {
-        total: 1,
-        notes: [
-          {
-            taskId: 'T001',
-            beforeNote: 1,
-            text: STOP,
-            author: expect.stringContaining(WORKERS[0]),
-            retiredBy: expect.stringMatching(new RegExp(`^checkpoint note 2 \\(.*${LEAD}`)),
-          },
-        ],
-        read: 'cleo session directive list',
-      },
-    };
-    for (const name of names) expect(await surfaces[name](), name).toMatchObject(retired);
-    // It stays retired through routine notes.
+    for (const action of [ACTION, 'Write the next notes']) {
+      const reply = (await save('T001', action)) as object;
+      expect(Object.keys(reply)[0]).toBe('keptHolds');
+      expect(reply).toMatchObject({ keptHolds: [{ id: 'T001#1', text: STOP }] });
+      await expectShown(STOP);
+    }
+    await retire('T001#1', 'The owner checked the export');
+    for (const name of names)
+      expect(await surfaces[name](), name).toMatchObject({
+        retiredHolds: {
+          total: 1,
+          notes: [
+            {
+              taskId: 'T001',
+              beforeNote: 1,
+              text: STOP,
+              author: expect.stringContaining(WORKERS[0]),
+              retiredBy: expect.stringMatching(/The owner checked the export$/),
+            },
+          ],
+          read: 'cleo session directive list',
+        },
+      });
+    // It stays retired through routine notes and the next save.
     await note('T001', 'Progress');
-    expect(await surfaces.board()).toMatchObject({ handoffState: 'current', ...retired });
-
-    // The offered undo works.
-    await cli(sessionCommand, 'directive', 'add', STOP, '--task', 'T001');
-    expect(await surfaces.board()).toMatchObject({ directives: { current: [{ text: STOP }] } });
+    await save('T001');
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
   });
 
-  it('the offered keep option leaves the STOP standing', async () => {
+  it('the case of 2026-12-29: the next session still finds the hold of the owner, first (T16632)', async () => {
+    const blockers = ['no sync pull', 'no mailbox release', 'no worktree removal'].flatMap(
+      (text) => ['--blocker', `HOLD: ${text} before the review`],
+    );
+    const owner =
+      'Hold extended by the owner on 2026-12-29: no session end and no restart until the proof list has passed.';
+    await save('T001', 'Write the goal notes', ...blockers);
+    await note('T001', owner);
+    expect(await save('T001', ACTION, ...blockers)).toMatchObject({
+      keptHolds: [{ id: 'T001#2', text: owner }],
+    });
+    asWorker(1);
+    await expectShown(owner);
+    const { holds } = (await surfaces.resume()) as ResumeLeadView;
+    expect(holds.map((hold) => hold.text)).toEqual([
+      owner,
+      ...blockers.filter((text) => text !== '--blocker'),
+    ]);
+  });
+
+  it('--retire-handoff needs a reason and is refused with the text of every hold it carries (T16632)', async () => {
+    await save('T001', ACTION, '--blocker', HOLD, '--blocker', STOP);
+    vi.mocked(cliError).mockClear();
+    const said = () => String(vi.mocked(cliError).mock.calls.at(-1)?.[0]);
+    const withdraw = (...why: string[]) => cli(updateCommand, 'T001', '--retire-handoff', ...why);
+    await expect(withdraw()).rejects.toThrow('process.exit(6)');
+    expect(said()).toContain('needs a reason');
+    await expect(withdraw('--reason', 'Done')).rejects.toThrow('process.exit(6)');
+    expect(said()).toContain(STOP);
+    expect(said()).toContain(HOLD);
+    await expectShown(STOP, HOLD);
+    // One checkpoint carries two, so the note alone names neither.
+    await expect(retire('T001#1')).rejects.toThrow('process.exit(6)');
+    expect(said()).toContain('T001#1.2, T001#1.3');
+    // Only the reason can say that the owner ended it.
+    await expect(retire('T001#1.3', 'Looked fine to me')).rejects.toThrow('process.exit(6)');
+    expect(said()).toContain(STOP);
+    await retire('T001#1.3', 'The owner checked the export');
+    expect(await surfaces.board()).toMatchObject({ holds: { total: 1, notes: [{ text: HOLD }] } });
+    await retire('T001#1.2', 'The schema review passed');
+    expect(await withdraw('--reason', 'Done')).toMatchObject({ handoff: 'retired' });
+    // The withdrawal does not take the place of what ended each hold.
+    const { directives } = (await cli(sessionCommand, 'directive', 'list')) as {
+      directives: { id: string; state: string; reason: string }[];
+    };
+    expect(directives.map(({ id, state, reason }) => [id, state, reason]).sort()).toEqual([
+      ['T001#1.2', 'retired', 'The schema review passed'],
+      ['T001#1.3', 'retired', 'The owner checked the export'],
+    ]);
+  });
+
+  it('a hold in new words stands beside the old one, and no handoff takes either away (T16632)', async () => {
+    const [first, second] = ['HOLD: no release before Monday', 'HOLD: no release before Tuesday'];
+    await save('T001', ACTION, '--blocker', first);
+    expect(await save('T001', ACTION, '--blocker', second)).toMatchObject({
+      keptHolds: [{ id: 'T001#1.2', text: first }],
+    });
+    await expectShown(first, second);
+    // Neither names the owner, and the first belongs to an older checkpoint.
+    vi.mocked(cliError).mockClear();
+    await expect(
+      cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done'),
+    ).rejects.toThrow('process.exit(6)');
+    const said = String(vi.mocked(cliError).mock.calls.at(-1)?.[0]);
+    for (const text of [`T001#1.2: ${first}`, `T001#2.2: ${second}`]) expect(said).toContain(text);
+    await expectShown(first, second);
+  });
+
+  it('a STOP repeated as a blocker stands once', async () => {
     await note('T001', STOP);
     expect(await save('T001', ACTION, '--blocker', STOP)).not.toHaveProperty('retiredHolds');
     await expectShown(STOP);
@@ -1492,26 +1553,18 @@ describe('retirement', () => {
     const reply = await save('T001', row.action);
     asLead();
     const listed = await cli(sessionCommand, 'directive', 'list');
-    if (row.who === 'worker') {
-      expect(reply).not.toHaveProperty('retiredHolds');
-      expect(listed).toMatchObject({
-        directives: [{ id: 'T001#1', state: 'current', sessionId: LEAD }],
-      });
-      expect(await surfaces.board()).toMatchObject({
-        handoffState: 'held',
-        holds: { total: 1, notes: [{ taskId: 'T001', beforeNote: 1 }] },
-      });
-      for (const name of names)
-        expect(JSON.stringify(await surfaces[name]()), name).not.toMatch(
-          /"handoffState":"current"|"status":"checked"/,
-        );
-      return;
-    }
-    const retired = { retiredHolds: [{ id: 'T001#1', text: row.hold }] };
-    expect(reply).toMatchObject(retired);
-    expect(listed).toMatchObject({ directives: [{ id: 'T001#1', state: 'retired' }] });
+    expect(reply).not.toHaveProperty('retiredHolds');
+    expect(listed).toMatchObject({
+      directives: [{ id: 'T001#1', state: 'current', sessionId: LEAD }],
+    });
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'held',
+      holds: { total: 1, notes: [{ taskId: 'T001', beforeNote: 1 }] },
+    });
     for (const name of names)
-      expect(await surfaces[name](), name).toMatchObject({ retiredHolds: { total: 1 } });
+      expect(JSON.stringify(await surfaces[name]()), name).not.toMatch(
+        /"handoffState":"current"|"status":"checked"/,
+      );
   });
 
   it('a worker who repeats the STOP as a blocker cannot withdraw it', async () => {
@@ -1520,7 +1573,7 @@ describe('retirement', () => {
     await note('T001', STOP);
     asWorker(0);
     await save('T001', ACTION, '--blocker', STOP);
-    await cli(updateCommand, 'T001', '--retire-handoff');
+    await cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done');
     asLead();
     await expectShown(STOP);
     expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({
@@ -1528,14 +1581,13 @@ describe('retirement', () => {
     });
   });
 
-  it('--retire-handoff withdraws only what the checkpoint said', async () => {
+  it('--retire-handoff leaves every plain note standing', async () => {
     await note('T005', HOLD);
     await note('T001', STOP);
-    await save('T001', ACTION, '--blocker', STOP, '--blocker', 'STOP: wait for legal');
+    await save('T001', ACTION, '--blocker', STOP);
     await note('T001', 'HOLD: a later plain note');
-    const reply = await cli(updateCommand, 'T001', '--retire-handoff');
-    expect(Object.keys(reply as object)[0]).toBe('retiredHolds');
-    await expectShown(HOLD, 'HOLD: a later plain note');
+    await cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done');
+    await expectShown(HOLD, STOP, 'HOLD: a later plain note');
   });
 
   it('the command works without AgentMBX and records who, what and why', async () => {
@@ -1543,7 +1595,7 @@ describe('retirement', () => {
     vi.stubEnv('CLEO_AGENTMBX_BIN', join(env.tempDir, 'absent'));
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     await note('T001', STOP);
-    // Nobody is a verified lead here, so a save cannot do it.
+    // A save never does it.
     expect(await save('T001')).not.toHaveProperty('retiredHolds');
     await expectShown(STOP);
     await retire('T001#1', 'The owner checked the export');
@@ -1565,7 +1617,7 @@ describe('retirement', () => {
     await save('T001');
     await note('T001', STOP);
     asWorker(0);
-    await retire('T001#2', 'Looked fine to me');
+    await retire('T001#2', 'The owner looked fine to me');
     asLead();
     const seen = {
       retiredHolds: {
@@ -1574,7 +1626,9 @@ describe('retirement', () => {
           {
             text: STOP,
             author: expect.stringContaining(LEAD),
-            retiredBy: expect.stringMatching(new RegExp(`${WORKERS[0]}.*Looked fine to me$`)),
+            retiredBy: expect.stringMatching(
+              new RegExp(`${WORKERS[0]}.*The owner looked fine to me$`),
+            ),
           },
         ],
       },
@@ -1582,23 +1636,6 @@ describe('retirement', () => {
     for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
     await save('T001');
     for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
-  });
-
-  it("a worker's --retire-handoff shows the lead which STOP it withdrew", async () => {
-    // Only a project that never had an AgentMBX lead lets another session withdraw one (T16164).
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
-    asWorker(0);
-    await save('T001', ACTION, '--blocker', STOP);
-    await cli(updateCommand, 'T001', '--retire-handoff');
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
-    asLead();
-    await save('T001');
-    for (const name of names)
-      expect(await surfaces[name](), name).toMatchObject({
-        retiredHolds: {
-          notes: [{ text: STOP, retiredBy: expect.stringContaining(WORKERS[0]) }],
-        },
-      });
   });
 
   it('the command retires one note, on record, and never a later identical STOP', async () => {
@@ -1643,7 +1680,7 @@ describe('a save by a session that is not the verified lead (T16164)', () => {
     (_, i) => `B${String(i + 1).padStart(2, '0')}: open point ${i + 1}`,
   );
   const leadSave = () => save('T001', ACTION, ...BLOCKERS.flatMap((text) => ['--blocker', text]));
-  const retireHandoff = () => cli(updateCommand, 'T001', '--retire-handoff');
+  const retireHandoff = () => cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done');
   /** AgentMBX is installed and cannot answer. */
   const breakMbx = () => writeFileSync(join(env.tempDir, 'agentmbx'), '#!/bin/sh\nexit 3\n');
   const storeNotes = (...values: object[]) =>

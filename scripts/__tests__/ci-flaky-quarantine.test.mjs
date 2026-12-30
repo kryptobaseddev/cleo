@@ -1019,6 +1019,15 @@ describe('ci.yml wiring (T13145)', () => {
     expect(upload?.if).toBe('always()');
   });
 
+  it('the macOS suite can read the quarantine too', () => {
+    const file = path.resolve(path.dirname(SCRIPT), '../.github/workflows/macos-main.yml');
+    const job = parseYaml(readFileSync(file, 'utf8')).jobs['unit-tests'];
+    const run = job.steps.find((s) => s.run?.includes('ci-flaky-quarantine.mjs run'));
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally
+    expect(run.env.GH_TOKEN).toBe('${{ github.token }}');
+    expect(job.permissions).toEqual({ contents: 'read', issues: 'read' });
+  });
+
   it('runs no budget step inside a Unit Tests or Build job (T14257)', () => {
     const budgetStep = (s) =>
       typeof s.run === 'string' &&

@@ -710,13 +710,28 @@ export async function runUpgrade(
             });
           }
         }
+        // T16705: docs an earlier version left named by a text they no longer have.
+        // Also after a halted migration (T16739): it rolled back, this repair is its own.
+        if (!isDryRun) {
+          const { findReturnedDocs, settleReturnedDoc } = await import('./docs/returned-row.js');
+          let settled = 0;
+          for (const doc of await findReturnedDocs(docsRoot))
+            if (await settleReturnedDoc(docsRoot, doc)) settled++;
+          if (settled > 0) {
+            actions.push({
+              action: 'docs_returned_text',
+              status: 'applied',
+              details: `Named ${settled} doc(s) by their current text again`,
+            });
+          }
+        }
       }
     } catch (err) {
       actions.push({
         action: 'docs_migrate',
         status: 'error',
         details: `docs identity migration failed: ${String(err)}`,
-        fix: 'Run `cleo docs migrate --dry-run` to inspect the plan.',
+        fix: 'Run `cleo docs migrate --dry-run` to inspect the plan, and `cleo docs doctor --only returned-text --apply` for the repair that did not run.',
       });
       errors.push(`docs migrate: ${String(err)}`);
     }
@@ -1474,28 +1489,6 @@ export async function runUpgrade(
         status: 'error',
         details: `Agent registry reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
         fix: 'Run: cleo agent doctor --repair --import-legacy-json',
-      });
-    }
-
-    // Ensure global CLEOOS-IDENTITY.md is present (T631 — single SSoT).
-    // Self-heals if file is missing on existing projects after upgrade.
-    try {
-      const { ensureGlobalIdentity } = await import('./scaffold.js');
-      const identityResult = await ensureGlobalIdentity();
-      actions.push({
-        action: 'global_identity',
-        status:
-          identityResult.action === 'created' || identityResult.action === 'repaired'
-            ? 'applied'
-            : 'skipped',
-        details: `${identityResult.path} (${identityResult.details ?? identityResult.action})`,
-      });
-    } catch (err) {
-      actions.push({
-        action: 'global_identity',
-        status: 'error',
-        details: `Global identity ensure failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo upgrade',
       });
     }
 

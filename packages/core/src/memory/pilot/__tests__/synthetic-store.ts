@@ -565,6 +565,23 @@ function templates(src: Source): Readonly<Record<string, Template>> {
       agent: AGENT,
       created_at: iso(ms(i === 0 ? 5 : i)),
     }),
+    // Row 0 takes the place of row 1, as the next save of an agent does.
+    tasks_saved_records: (i) => ({
+      id: key('saved', i),
+      kind: 'state',
+      agent: AGENT,
+      source: 'save',
+      revision: i === 0 ? 2 : 1,
+      ...(i === 0 ? { supersedes: key('saved', 1) } : {}),
+      digest: sha256(Buffer.from(src.text(`saved:${i}`), 'utf8')),
+      text: src.text(`saved:${i}`),
+      links_json: JSON.stringify({ tasks: [TASK], prs: [], runs: [] }),
+      parts_json: '[]',
+      origin_json: '{}',
+      visibility: 'owner',
+      session_id: key('session', i),
+      created_at: iso(ms(i === 0 ? 5 : i)),
+    }),
     nexus_user_profile: (i) => ({
       trait_key: key('trait', i),
       trait_value: JSON.stringify(src.text(`trait:${i}`)),

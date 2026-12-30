@@ -44,7 +44,7 @@ import {
 } from '../store/schema/cleo-project/conduit.js';
 import { resolveBoundSession } from '../store/session-store.js';
 import { getDb, getNativeTasksDb } from '../store/sqlite.js';
-import { attachmentRefs, docsAttachments } from '../store/tasks-schema.js';
+import { docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
 import { writeFileAtomic } from '../tools/fs.js';
 import {
@@ -54,12 +54,9 @@ import {
   linksJsonOrNull,
 } from './derive-links.js';
 import { textAttachmentMime } from './docs-fts.js';
+import { carryDocToRow, isOwnEarlierRow } from './returned-row.js';
 import type { DocUpdatePreview, ProjectDocUpdateInput } from './section-write-path.js';
-import {
-  preserveIncomingSupersessionOnReuse,
-  rehomeSupersessionEdges,
-  supersedeDoc,
-} from './supersede.js';
+import { preserveIncomingSupersessionOnReuse, supersedeDoc } from './supersede.js';
 import { validateDocBody } from './validate-body.js';
 import { getCanonicalCleoVersion } from './version-ssot.js';
 
@@ -1117,14 +1114,6 @@ export async function updateDocBySlug(
     };
   }
 
-  // Refs to migrate. We pull them BEFORE the transaction so a failure
-  // does not partially drain the table.
-  const oldRefs = await db
-    .select()
-    .from(attachmentRefs)
-    .where(eq(attachmentRefs.attachmentId, oldRow.id))
-    .all();
-
   // T14288 AC2: the new bytes may already be ANOTHER doc's content (two docs
   // whose heads are identical). Moving this slug onto that row would take it
   // from the other doc. A text doc resolves through its identity and head
@@ -1136,12 +1125,13 @@ export async function updateDocBySlug(
     .from(docsAttachments)
     .where(eq(docsAttachments.sha256, newSha256))
     .get();
-  // Returning to shared historical bytes keeps the live identity row too:
-  // re-slugging those bytes could redirect another doc's stale incoming edges.
+  // Returning to historical bytes that another doc holds too keeps the live row: re-slugging
+  // them could redirect that doc's stale incoming edges. Bytes of this doc's history alone take
+  // the slug back, or the doc would be named and searched by the text it left (T16705).
   const ownHistory =
     projectionInput !== null && sharedRow !== undefined
       ? await db
-          .select({ uid: conduitAttachmentVersions.uid })
+          .select({ uid: conduitAttachments.uid })
           .from(conduitAttachmentVersions)
           .innerJoin(
             conduitAttachments,
@@ -1158,7 +1148,9 @@ export async function updateDocBySlug(
   const keepsOwnRow =
     projectionInput !== null &&
     sharedRow !== undefined &&
-    (ownHistory !== undefined || (sharedRow.slug !== null && sharedRow.slug !== slug));
+    (ownHistory !== undefined
+      ? !(ownHistory.uid !== null && (await isOwnEarlierRow(db, ownHistory.uid, sharedRow)))
+      : sharedRow.slug !== null && sharedRow.slug !== slug);
 
   // T16080: bytes that are not text have no section projection, so their version and
   // head are recorded with the row. Loaded first: the transaction must not wait on I/O.
@@ -1217,6 +1209,10 @@ export async function updateDocBySlug(
             docVersion: oldRow.docVersion + 1,
             topics: oldRow.topics ?? null,
             relatedTasks: derivedRelatedTasks,
+            summary: oldRow.summary ?? existingNewRow.summary,
+            keywords: oldRow.keywords ?? existingNewRow.keywords,
+            displayAlias: oldRow.displayAlias ?? existingNewRow.displayAlias,
+            ownerVersion: getCanonicalCleoVersion(projectRoot),
           })
           .where(eq(docsAttachments.id, existingNewRow.id))
           .run();
@@ -1241,57 +1237,12 @@ export async function updateDocBySlug(
           .run();
       }
 
-      // 3. Carry every existing ref over to the new row so the slug stays
-      //    reachable from the same owners. We skip rows that already exist
-      //    on the new row (idempotent re-runs).
-      let refsAdded = 0;
-      for (const ref of oldRefs) {
-        const dup = await db
-          .select()
-          .from(attachmentRefs)
-          .where(
-            and(
-              eq(attachmentRefs.attachmentId, newAttachmentId),
-              eq(attachmentRefs.ownerType, ref.ownerType),
-              eq(attachmentRefs.ownerId, ref.ownerId),
-            ),
-          )
-          .get();
-        if (dup) continue;
-        await db
-          .insert(attachmentRefs)
-          .values({
-            attachmentId: newAttachmentId,
-            ownerType: ref.ownerType,
-            ownerId: ref.ownerId,
-            attachedAt: nowIso,
-            attachedBy,
-          })
-          .run();
-        refsAdded += 1;
-      }
-      if (refsAdded > 0) {
-        await db
-          .update(docsAttachments)
-          .set({
-            refCount: (existingNewRow?.refCount ?? 0) + refsAdded,
-          })
-          .where(eq(docsAttachments.id, newAttachmentId))
-          .run();
-      }
-
-      // T14565: the doc's supersession edges move with its slug. The new row
-      // takes the old row's pointers, and every doc that names this one (the
-      // docs it superseded, the doc that superseded it) names the new row.
-      const repointed = rehomeSupersessionEdges(db, oldRow.id, newAttachmentId);
-
-      // T14288: the doc's identity row carries the new row's metadata, in the
-      // same transaction (a first update adopts the doc later, in the
-      // projection, with this metadata). T14565: so do the identity rows of
-      // the docs whose pointer just moved.
-      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
-      await mirrorConduitDocMeta(projectRoot, { rowId: newAttachmentId });
-      for (const rowId of repointed) await mirrorConduitDocMeta(projectRoot, { rowId });
+      // 3. Carry every owner over to the new row, so the slug stays reachable from the same
+      //    owners, and the supersession links and identity metadata with it.
+      await carryDocToRow(db, projectRoot, oldRow.id, newAttachmentId, {
+        at: nowIso,
+        agent: attachedBy,
+      });
 
       if (recordBinary !== null) {
         await recordPriorVersionOnAdopt(projectRoot, slug, oldRow, attachedBy);

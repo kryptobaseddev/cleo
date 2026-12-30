@@ -37,6 +37,7 @@ import {
   _setNativeDbResolverForTest,
   acquireWriterLease,
   assertWriterLeaseHeld,
+  extendColdOpenClaim,
   hasActiveGrant,
   type LeaseHandle,
   type LeaseScope,
@@ -496,6 +497,46 @@ describe('Seam 0 — withColdOpenLease (cold-open critical section)', () => {
 });
 
 // ── T9 — dual-scope independence ───────────────────────────────────────────────
+
+describe('a cold open that copies the store for longer than others wait (T16672)', () => {
+  it('is waited for once it extended its claim, and the others never run beside it', async () => {
+    const dbPath = join(testRoot, 'copy', 'cleo.db');
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const [holder, waiter] = [0, 1].map(() => {
+      const db = new DatabaseSync(dbPath, { allowExtension: true });
+      applyPerfPragmas(db, { mmapSizeBytes: 0, cacheSizeKb: 8000 });
+      return db;
+    }) as [DatabaseSync, DatabaseSync];
+    const order: string[] = [];
+    let started = (): void => {};
+    const copying = new Promise<void>((done) => {
+      started = done;
+    });
+    const first = withColdOpenLease('project', holder, async () => {
+      extendColdOpenClaim(holder, 120_000);
+      started();
+      await new Promise((done) => setTimeout(done, 400));
+      order.push('copied');
+    });
+    await copying;
+    // Its own window is 50 ms: before T16672 it went on without the lease after that.
+    const second = withColdOpenLease(
+      'project',
+      waiter,
+      async () => {
+        order.push('second');
+      },
+      { ttlMs: 50 },
+    );
+    await Promise.all([first, second]);
+    expect(order).toEqual(['copied', 'second']);
+    expect(countActive(holder, 'project', 'tasks')).toBe(0);
+    // Without a claim there is nothing to extend.
+    expect(() => extendColdOpenClaim(holder, 120_000)).not.toThrow();
+    holder.close();
+    waiter.close();
+  });
+});
 
 describe('T9 — dual-scope cold-open leases are independent', () => {
   it('a project and a global cold-open lease do not serialize against each other', async () => {

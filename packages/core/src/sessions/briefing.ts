@@ -33,13 +33,14 @@ import type {
   KnowledgeReplacement,
   ProjectHandoff,
   ResumeBoard,
+  ResumeSavedStates,
   ResumeSummary,
   RetrievalBundle,
   SessionBriefingShowParams,
   Task,
 } from '@cleocode/contracts';
 import type { WorktreeRecoverySummary } from '@cleocode/contracts/doctor.js';
-import { computeProjectHash, getCleoStateDir } from '@cleocode/paths';
+import { computeProjectHash, getCleoStateDir, MERGE_SWEEP_STATE_FILE } from '@cleocode/paths';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
   compactKnowledgeCorrections,
@@ -51,6 +52,7 @@ import type { SessionMemoryContext } from '../memory/session-memory.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import type { MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { pushWarning } from '../output.js';
+import { resolveCleoDir } from '../paths.js';
 import { truncateString } from '../render/helpers.js';
 import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -310,6 +312,8 @@ export interface SessionBriefing {
    * the store could not be read (a warning says so).
    */
   resume?: ResumeSummary;
+  /** What the caller saved last, in one line, and how many other texts there are (T16577). */
+  savedStates?: ResumeSavedStates;
   /** Checkout counts on the first briefing after an interrupted session. */
   worktreeRecovery?: WorktreeRecoverySummary;
   /**
@@ -468,7 +472,7 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
   const current = [];
   for (const session of active) {
     const at = sessionLastSeenMs(session);
-    if (at < boot) latest = Math.max(latest, at);
+    if (boot !== null && at < boot) latest = Math.max(latest, at);
     else if (at > seen) current.push(session.id);
   }
   // Before resume closes an orphan, require process evidence. Unknown or live bindings keep it.
@@ -773,6 +777,20 @@ async function composeBriefing(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // T16577: what the caller saved last. `cleo resume` prints it whole.
+  let savedStates: ResumeSavedStates | undefined;
+  try {
+    // Most stores have none, and then its module stays out of the briefing (gate 39).
+    const { hasSavedRecords } = await import('../store/sqlite.js');
+    if (await hasSavedRecords(projectRoot)) {
+      const { savedStatesForResume } = await import('./save-state.js');
+      savedStates = await savedStatesForResume(projectRoot, { brief: true });
+    }
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Saved states unavailable: ${error instanceof Error ? error.message : String(error)}. Run cleo save --list`,
+    );
+  }
   // T14926: claims whose agent went offline past the threshold strand their
   // tasks. Include checks before advising any release.
   let unownedClaims: ResumeBoard['unowned'] | undefined;
@@ -987,9 +1005,17 @@ async function composeBriefing(
   }
   // T14275: one line when the machine's last worktree census kept worktrees.
   try {
-    const { censusBriefingLine } = await import('../hygiene/census.js');
-    const census = censusBriefingLine(undefined, projectRoot);
-    if (census !== null) warnings.push(census);
+    // Nothing to say without a hold or a census. The folder name inline: the module and the five
+    // it needs would load for every project (gate 39).
+    const { getCleoHome, worktreeRemovalHeld } = await import('@cleocode/paths');
+    if (
+      existsSync(join(getCleoHome(), 'hygiene', 'census')) ||
+      worktreeRemovalHeld(projectRoot) !== null
+    ) {
+      const { censusBriefingLine } = await import('../hygiene/census.js');
+      const census = censusBriefingLine(undefined, projectRoot);
+      if (census !== null) warnings.push(census);
+    }
   } catch {
     // Advisory only; the census record may not exist yet.
   }
@@ -1000,6 +1026,15 @@ async function composeBriefing(
     if (steward !== null) warnings.push(steward);
   } catch {
     // Advisory only; the unit record may not exist yet.
+  }
+  // T15925: what the steward self-check found and could not repair, and what it repaired.
+  try {
+    const { stewardCheckLines } = await import('../memory/maintain-health.js');
+    // Another project's damaged store is for doctor and that project's briefing.
+    const store = join(resolveCleoDir(projectRoot), 'cleo.db');
+    warnings.push(...stewardCheckLines(undefined, undefined, store));
+  } catch {
+    // Advisory only.
   }
   // T14751: one line when this store's BRAIN maintenance is failing or
   // storeless. Overdue is doctor's to note, not every session's to run (T15928).
@@ -1014,6 +1049,20 @@ async function composeBriefing(
   } catch (error) {
     warnings.push(
       `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  // T16543: merged PRs whose tasks are still open.
+  try {
+    const { resolveStoreCleoDir } = await import('../paths.js');
+    // The module loads only where a sweep ran (gate 39).
+    if (existsSync(join(resolveStoreCleoDir(projectRoot), MERGE_SWEEP_STATE_FILE))) {
+      const { unclosedMerges } = await import('../tasks/unclosed-merges.js');
+      const merges = await unclosedMerges(projectRoot);
+      if (merges) warnings.push(merges.full);
+    }
+  } catch (error) {
+    warnings.push(
+      `Merged PR check unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   // T16060: numbers two devices both gave out, and rows a sync holds.
@@ -1161,6 +1210,7 @@ async function composeBriefing(
   // Build partial briefing for contract assertion
   const partialBriefing: SessionBriefing = {
     ...(resume && { resume }),
+    ...(savedStates && { savedStates }),
     ...(worktreeRecovery && { worktreeRecovery }),
     ...(unownedClaims && { unownedClaims }),
     lastSession: cleanedLastSession,

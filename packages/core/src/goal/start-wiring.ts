@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import type { EngineResult, GoalStartWiring } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { codexCopyWarning, hasTrustRecord } from './driver.js';
 import { GOAL_HARNESSES, type GoalHarness, installGoalForHarness } from './runtime.js';
 
 /** Set by a launcher whose external driver re-prompts the agent (open-goal T401). */
@@ -40,8 +41,13 @@ function remainingStep(
   launch: string | undefined,
   delegated: boolean,
 ): string | undefined {
-  if (harness === 'codex')
-    return `Codex skips a new or changed hook until a person trusts it, and CLEO cannot see or grant that trust. Open /hooks in Codex and trust the "cleo hook stop" entry of ${target}; the goal cannot continue before that.${delegated ? ` CLEO wrote that file under this session's own CODEX_HOME. If the target session uses another CODEX_HOME it never reads it: run cleo goal install --harness codex in the target session.` : ''}`;
+  if (harness === 'codex') {
+    const copy = codexCopyWarning(target);
+    // An entry this start did not change, with a trust record: nothing is left to trust (T16686).
+    const recorded = !changed && hasTrustRecord(target);
+    if (recorded && !delegated) return copy ?? undefined;
+    return `Codex skips a new or changed hook until a person trusts it, and CLEO cannot see or grant that trust. Open /hooks in Codex and trust the "cleo hook stop" entry of ${target}; the goal cannot continue before that.${delegated ? ` CLEO wrote that file under this session's own CODEX_HOME. If the target session uses another CODEX_HOME it never reads it: run cleo goal install --harness codex in the target session.` : ''}${copy ? ` ${copy}` : ''}`;
+  }
   if (harness === 'kimi')
     return `Kimi reads hooks only from its launch home. The goal continues only in a session launched with: ${launch}`;
   if (harness === 'antigravity')

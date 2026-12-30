@@ -1,0 +1,67 @@
+/**
+ * Which registry rows are an earlier version of a doc (T16616). An update moves the slug to a new
+ * row and keeps the old one without a slug, so it looks like an ordinary unnamed attachment. The
+ * doc's version history tells them apart.
+ */
+
+import { eq, isNull } from 'drizzle-orm';
+import { conduitAttachmentVersions } from '../store/schema/cleo-project/conduit.js';
+import type { NodeSQLiteDatabase } from '../store/sqlite.js';
+import { attachments } from '../store/tasks-schema.js';
+
+/** Lifecycle states of a doc nobody should follow any more. */
+const RETIRED: ReadonlySet<string> = new Set(['superseded', 'archived', 'deprecated']);
+
+/**
+ * Map each earlier version to the doc it belongs to.
+ *
+ * @param db - The project store, or a read snapshot of one.
+ * @returns Attachment id to the live slug of its doc.
+ */
+export async function olderRevisions(db: NodeSQLiteDatabase): Promise<Map<string, string>> {
+  const rows = await db
+    .select({ id: attachments.id, uid: conduitAttachmentVersions.attachmentUid })
+    .from(attachments)
+    .innerJoin(
+      conduitAttachmentVersions,
+      eq(conduitAttachmentVersions.contentHash, attachments.sha256),
+    )
+    .where(isNull(attachments.slug))
+    .all();
+  if (rows.length === 0) return new Map();
+  const { listDocRefsFromDb } = await import('./slug-rename.js');
+  const refs = await listDocRefsFromDb(db);
+  const slugs = new Map(refs.flatMap((r) => (r.docUid ? [[r.docUid, r.slug] as const] : [])));
+  // A head moved by sync can sit on a row without a slug: that row is current.
+  const heads = new Set(refs.flatMap((r) => [r.row.id, r.ownRow.id]));
+  return new Map(
+    rows.flatMap(({ id, uid }) => {
+      const slug = uid === null ? undefined : slugs.get(uid);
+      return slug === undefined || heads.has(id) ? [] : [[id, slug] as const];
+    }),
+  );
+}
+
+/**
+ * Whether a doc belongs under the current ones: an earlier version, or a retired doc.
+ *
+ * @param doc - Its lifecycle state, and the doc it is an earlier version of, if any.
+ * @returns True when a current doc must stand before it.
+ */
+export function isOlderDoc(doc: { lifecycleStatus: string; revisionOf?: string }): boolean {
+  return doc.revisionOf !== undefined || RETIRED.has(doc.lifecycleStatus);
+}
+
+/**
+ * A doc name as a person types it: lower case, words split by one space.
+ *
+ * @param name - A slug, a title or a query.
+ * @returns The folded name, comparable across the three.
+ */
+export function foldDocName(name: string): string {
+  return name
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .join(' ');
+}
