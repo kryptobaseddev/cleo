@@ -40,9 +40,7 @@ import {
   isAttachmentLifecycleStatus,
 } from '../store/schema/attachments.js';
 import type { DocsPublicationRecord, DocsStatusResult } from './docs-ops.js';
-import { isTextMime } from './fetch-result.js';
 import { resolveDisplayNumber } from './numbering.js';
-import { foldDocName, isOlderDoc, olderRevisions } from './older-revisions.js';
 import { readDocsPublications } from './publications-store.js';
 import { similarityScore } from './slug-similarity.js';
 
@@ -574,6 +572,7 @@ export class DocsReadModel {
     words: string,
     listed: ReadonlyArray<ResolvedDoc & { slug: string }>,
   ): Promise<string[]> {
+    const { foldDocName, isOlderDoc } = await import('./older-revisions.js');
     const wanted = foldDocName(words);
     const parts = wanted.split(' ');
     const holds = (name: string): boolean => {
@@ -604,6 +603,7 @@ export class DocsReadModel {
    * @returns The title; the attachment id when nothing else names it.
    */
   async titleOf(doc: ResolvedDoc): Promise<string> {
+    const { isTextMime } = await import('./fetch-result.js');
     const text = isTextMime(doc.mimeType) ? await this.fetchContent(doc).catch(() => null) : null;
     const { markdownTitle } = await import('./duplicate-check.js');
     const heading = text === null ? null : markdownTitle(text);
@@ -779,6 +779,7 @@ export class DocsReadModel {
   /** The rows that are an earlier version of a doc, with its slug. */
   private async revisions(): Promise<Map<string, string>> {
     const { getDb } = await import('../store/sqlite.js');
+    const { olderRevisions } = await import('./older-revisions.js');
     return olderRevisions(await getDb(this.projectRoot));
   }
 

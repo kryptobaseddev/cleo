@@ -26,7 +26,6 @@ import {
 } from '../store/schema/cleo-project/conduit.js';
 import { getDb, type NodeSQLiteDatabase } from '../store/sqlite.js';
 import { attachmentRefs, attachments } from '../store/tasks-schema.js';
-import { isOlderDoc } from './older-revisions.js';
 import type { DocRef } from './slug-rename.js';
 
 /** Hops followed along `superseded_by` before giving up (a cycle guard). */
@@ -225,6 +224,7 @@ export async function plansByTask(projectRoot: string): Promise<Map<string, stri
     .where(and(eq(attachmentRefs.ownerType, 'task'), eq(attachments.type, 'plan')))
     .orderBy(attachments.createdAt)
     .all();
+  const { isOlderDoc } = await import('./older-revisions.js');
   // An earlier version has no slug. The newest plan is read last, so it stays.
   return new Map(
     rows.flatMap((row) => (row.slug && !isOlderDoc(row) ? [[row.taskId, row.slug] as const] : [])),
