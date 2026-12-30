@@ -42,6 +42,7 @@ import { getDb } from '../store/sqlite.js';
 import { mergeFiles, type ReadFile } from './copy-merge.js';
 import {
   type CopiedGoal,
+  clearCopyHolder,
   copiedStamps,
   freeDeadCopyLock,
   GOAL_COPY_LOCK_STALE_MS,
@@ -541,6 +542,7 @@ export async function copyGoals(
         results.push({ slug: id, id, state: 'stored', notStored: [], kept: [] });
     return results;
   } finally {
+    clearCopyHolder(root);
     await lock.release().catch(() => lock.abandon());
   }
 }

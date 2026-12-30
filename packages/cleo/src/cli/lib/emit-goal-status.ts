@@ -6,6 +6,9 @@
  * @task T15623
  */
 
+import { realpathSync } from 'node:fs';
+import type { GoalStatusReport } from '@cleocode/contracts';
+
 /**
  * Read the goal status and print it: the body of `cleo goal status`, shared by
  * the command and `runGoalStatusFast` so both answer alike.
@@ -29,7 +32,8 @@ export async function emitGoalStatus(task?: string, onStoreRead?: () => void): P
   // T16656: a worktree with goals of its own shows those.
   const project = getProjectRoot();
   const here = callerCheckout(project);
-  const root = goalCheckouts(project).includes(here) ? here : project;
+  const withGoals = goalCheckouts(project);
+  const root = withGoals.includes(here) ? here : project;
   const result = await goalStatus({
     projectRoot: root,
     ...(task ? { taskId: task } : {}),
@@ -40,7 +44,12 @@ export async function emitGoalStatus(task?: string, onStoreRead?: () => void): P
     process.exitCode = result.error.exitCode ?? 1;
     return;
   }
-  cliOutput(result.data, { command: 'goal status', operation: 'goal.status' });
+  const folders = withGoals.filter((dir) => dir !== realpathSync(root));
+  const report = {
+    ...result.data,
+    ...(folders.length > 0 && { elsewhere: { folders, read: 'cleo goal status --open' } }),
+  } satisfies GoalStatusReport;
+  cliOutput(report, { command: 'goal status', operation: 'goal.status' });
   // T16589: a copy that died is made up here; it runs in its own process.
   if (!mayHaveGoals(root)) return;
   const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');

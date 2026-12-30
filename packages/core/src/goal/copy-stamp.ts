@@ -74,20 +74,27 @@ export interface GoalCopyHolder {
   /** When it took the lock, epoch milliseconds. */
   readonly since: number;
   /** The lock it took: another one is not its own. */
-  readonly lock: number;
+  readonly lock: string;
 }
 
 const holderFile = (root: string): string => `${goalCopyLock(root)}.holder.json`;
 const lockStat = (root: string) =>
   statSync(`${goalCopyLock(root)}.lock`, { throwIfNoEntry: false });
 
+/** One taking of the lock: file systems hand a freed inode out again. */
+const lockId = ({ ino, birthtimeMs }: { ino: number; birthtimeMs: number }): string =>
+  `${ino}:${birthtimeMs}`;
+
 /** Write down who holds the copy lock. Call it right after taking it. */
 export function noteCopyHolder(root: string): void {
   const lock = lockStat(root);
   if (!lock) return;
-  const holder = { pid: process.pid, host: hostname(), since: Date.now(), lock: lock.ino };
+  const holder = { pid: process.pid, host: hostname(), since: Date.now(), lock: lockId(lock) };
   writeFileSync(holderFile(root), JSON.stringify(holder satisfies GoalCopyHolder));
 }
+
+/** Take the note back. Call it right before releasing the lock. */
+export const clearCopyHolder = (root: string): void => rmSync(holderFile(root), { force: true });
 
 /**
  * The process that holds the copy lock, and when the lock is free at the latest if it died
@@ -105,7 +112,7 @@ export function copyHolder(
   let holder: GoalCopyHolder | null = null;
   try {
     const noted: GoalCopyHolder = JSON.parse(readFileSync(holderFile(root), 'utf8'));
-    if (noted.lock === lock.ino) holder = noted;
+    if (noted.lock === lockId(lock)) holder = noted;
   } catch {
     // Taken a moment ago, or by an older CLEO.
   }
@@ -297,19 +304,21 @@ const checkoutsToCopy = (root: string): string[] => [...new Set([root, ...goalCh
 export async function copyGoalsNow(projectRoot: string): Promise<string | null> {
   try {
     const missing: string[] = [];
-    for (const root of checkoutsToCopy(realpathSync(projectRoot))) {
+    const here = realpathSync(projectRoot);
+    for (const root of checkoutsToCopy(here)) {
+      const at = root === here ? '' : ` in ${root}`;
       if (await hasChangedGoal(root)) {
         const { copyGoals, COPY_WAIT_MS } = await import('./copy.js');
         const results = await copyGoals(root, { wait: COPY_WAIT_MS });
         if (results === null) return 'another process was still copying the goals';
         for (const { slug, state, problem } of results)
-          if (state === 'failed') missing.push(`${slug}: ${problem}`);
+          if (state === 'failed') missing.push(`${slug}${at}: ${problem}`);
       }
       // A gap found by an earlier copy is still one.
       const copied = copiedStamps(root);
       for (const { slug, dir } of await goalFolders(root)) {
         const gap = copied.get(dir)?.gap;
-        if (gap) missing.push(`${slug}: ${gap}`);
+        if (gap) missing.push(`${slug}${at}: ${gap}`);
       }
     }
     return missing.length > 0 ? missing.join('; ') : null;
