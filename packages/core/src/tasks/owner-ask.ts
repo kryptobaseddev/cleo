@@ -899,7 +899,7 @@ function parseOptions(row: BrainDecisionRow): OwnerQuestionOption[] {
 }
 
 /** The question as asked, without the subject and time its D-record adds. */
-function questionText(row: Pick<BrainDecisionRow, 'decision'>): string {
+function questionText(row: BrainDecisionRow): string {
   return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
 }
 
@@ -1061,27 +1061,19 @@ export async function openOwnerQuestionIds(
 }
 
 /**
- * The tasks an open owner question parks, each with its questions, newest first (T16615).
+ * The tasks an open owner question parks, each with its newest question (T16615).
  *
  * @param db - The existing project connection, without initializing the memory domain.
- * @returns Task id to its questions as asked, or null when they cannot be read.
+ * @returns Task id to question id, or null when the questions cannot be read.
  */
-export function openOwnerQuestionTasks(
-  db: DatabaseSync,
-): Map<string, { readonly id: string; readonly question: string }[]> | null {
+export function openOwnerQuestionTasks(db: DatabaseSync): Map<string, string> | null {
   try {
     const rows = db
-      .prepare(`SELECT id, context_task_id, decision FROM main.brain_decisions WHERE context_phase = ?
+      .prepare(`SELECT id, context_task_id FROM main.brain_decisions WHERE context_phase = ?
       AND confirmation_state = 'proposed' AND context_task_id IS NOT NULL
-      ${memoryEligibilityClause('decisions')} ORDER BY created_at DESC, id DESC`)
+      ${memoryEligibilityClause('decisions')} ORDER BY created_at, id`)
       .all(OWNER_QUESTION_PHASE);
-    const byTask = new Map<string, { id: string; question: string }[]>();
-    for (const row of rows) {
-      const task = String(row.context_task_id);
-      const question = questionText({ decision: String(row.decision) });
-      byTask.set(task, [...(byTask.get(task) ?? []), { id: String(row.id), question }]);
-    }
-    return byTask;
+    return new Map(rows.map((row) => [String(row.context_task_id), String(row.id)]));
   } catch {
     return null;
   }
