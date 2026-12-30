@@ -632,16 +632,22 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
 
   const WAYS: ReadonlyArray<{
     readonly way: string;
-    readonly change: (a: Replica, stream: Stream, env?: NodeJS.ProcessEnv) => Promise<void>;
+    readonly change: (
+      a: Replica,
+      stream: Stream,
+      env?: NodeJS.ProcessEnv,
+      openSecrets?: (merged: DatabaseSync) => ReturnType<typeof prepareSecretOpens>,
+    ) => Promise<void>;
   }> = [
     { way: 'the same replica', change: async () => {} },
     {
       way: 'a copy that reconciles with the stream',
-      change: async (a, stream, env) => {
+      change: async (a, stream, env, openSecrets) => {
         rebindReplica(a.db, openOptions(a, 'a'), 'device-reenrolled');
-        mkdirSync(join(dir, 'scratch'), { recursive: true });
+        const scratch = join(dir, `scratch-${randomUUID()}`);
+        mkdirSync(scratch, { recursive: true });
         const merged = getDualScopeNativeDb(
-          await openDualScopeDbAtPath('project', join(dir, 'scratch', 'cleo.db'), undefined, {
+          await openDualScopeDbAtPath('project', join(scratch, 'cleo.db'), undefined, {
             dedicated: true,
             syncMode: 'off',
           }),
@@ -657,6 +663,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
           now: nextClock,
           env: {},
           seal: () => {},
+          ...(openSecrets ? { openSecrets: () => openSecrets(merged) } : {}),
         });
         expect(pulled.refused).toBeNull();
         const report = reconcileCopy(a.db, merged, {
@@ -1009,6 +1016,115 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       const after = await readStoreSyncStream(a.db, 'project', STREAM, 'cleo.db');
       expect(after.incoming?.waiting).toBe(0);
       expect(after.incoming?.rows).toBeUndefined();
+    });
+
+    const waitingAt = async (r: Replica) =>
+      (await readStoreSyncStream(r.db, 'project', STREAM, 'cleo.db')).incoming?.rows ?? [];
+    const has = (r: Replica, uid: string): boolean =>
+      r.db.prepare('SELECT 1 FROM tasks_tasks WHERE uid = ?').get(uid) !== undefined;
+    /** A holds an unsent task under the number of B's, whose row therefore waits on A. */
+    async function clash() {
+      const s = await sharedRows();
+      const numbered = (on: string): string =>
+        newTask('T100').replace("'uid-T100', 'fp-T100'", `'uid-${on}100', 'fp-${on}100'`);
+      write(s.a.db, numbered('A'));
+      settle(s.a);
+      write(s.b.db, numbered('B'));
+      await push(s.b, s.stream);
+      await change(s.a, s.stream);
+      expect((await waitingAt(s.a)).map((r) => r.uid)).toEqual(['uid-B100']);
+      return s;
+    }
+
+    it('a waiting row has a number no transaction has', async () => {
+      const { a } = await clash();
+      const [row] = a.db
+        .prepare("SELECT seq, replica_seq FROM _sync_inbox WHERE status = 'pending'")
+        .all() as Array<{ seq: number; replica_seq: number }>;
+      expect(row?.seq).toBeLessThan(0);
+      expect(row?.replica_seq).toBe(row?.seq);
+    });
+
+    it('a row a constraint refuses is tried again at every sync, and named until it is in', async () => {
+      const { a, b, stream } = await sharedRows();
+      write(a.db, "INSERT INTO tasks_task_labels (task_id, label) VALUES ('T1', 'one')");
+      settle(a);
+      a.db.exec('CREATE UNIQUE INDEX only_here ON tasks_task_labels (label)');
+      write(b.db, "INSERT INTO tasks_task_labels (task_id, label) VALUES ('T4', 'one')");
+      await push(b, stream);
+      await change(a, stream);
+      for (let sync = 0; sync < 3; sync++) {
+        const rows = await waitingAt(a);
+        expect(rows.map((r) => r.table)).toEqual(['tasks_task_labels']);
+        expect(rows[0]?.reason).toMatch(/UNIQUE constraint failed/);
+        await push(a, stream);
+        await pull(a, stream);
+      }
+      expect(listConflicts(a.db, { stream: STREAM, open: true })).toEqual([]);
+      a.db.exec('DROP INDEX only_here');
+      await settleAll(a, b, stream);
+      expect(await waitingAt(a)).toEqual([]);
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    });
+
+    it('a row deleted on the stream while it waits never comes', async () => {
+      const { a, b, stream } = await clash();
+      write(b.db, "DELETE FROM tasks_tasks WHERE uid = 'uid-B100'");
+      await push(b, stream);
+      await pull(a, stream);
+      expect(await waitingAt(a)).toEqual([]);
+      write(a.db, "DELETE FROM tasks_tasks WHERE uid = 'uid-A100'");
+      await settleAll(a, b, stream);
+      for (const r of [a, b]) expect(has(r, 'uid-B100')).toBe(false);
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    });
+
+    it('nor after a second replica change', async () => {
+      const { a, b, stream } = await clash();
+      write(b.db, "DELETE FROM tasks_tasks WHERE uid = 'uid-B100'");
+      await push(b, stream);
+      await change(a, stream);
+      expect(await waitingAt(a)).toEqual([]);
+      await settleAll(a, b, stream);
+      for (const r of [a, b]) expect(has(r, 'uid-B100')).toBe(false);
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    });
+
+    it('a newer change of the stream to a waiting row is there once the row comes', async () => {
+      const { a, b, stream } = await clash();
+      write(b.db, "UPDATE tasks_tasks SET title = 'newer on B' WHERE uid = 'uid-B100'");
+      await push(b, stream);
+      await settleAll(a, b, stream);
+      expect(await waitingAt(a)).toEqual([]);
+      for (const r of [a, b]) {
+        expect(r.db.prepare("SELECT title FROM tasks_tasks WHERE uid = 'uid-B100'").get()).toEqual({
+          title: 'newer on B',
+        });
+      }
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    });
+
+    it('a waiting row whose table has a secret is not applied without it', async () => {
+      const { a, b, stream } = await sharedRows();
+      const secretKey = secretValuesKey(randomBytes(32));
+      retitle(a, 'T5', 'unsent on A');
+      write(
+        b.db,
+        `INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash, started_at)
+           VALUES ('run-1', 'rcasd', 'hash-1', '2026-10-14 17:42:00');
+         INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
+           VALUES ('appr-1', 'run-1', 'gate', 'tok-1', '2026-10-14 17:42:01');`,
+      );
+      await push(b, stream, await prepareSecretSeals(b.db, 'project', secretKey));
+      await change(a, stream, undefined, (db) =>
+        prepareSecretOpens(db, 'project', STREAM, secretKey),
+      );
+      for (let sync = 0; sync < 2; sync++) {
+        const rows = await waitingAt(a);
+        expect(rows.map((r) => r.table)).toEqual(['tasks_playbook_approvals']);
+        expect(rows[0]?.reason).toMatch(/secret/);
+        await pull(a, stream);
+      }
     });
 
     it('a received change the merged state itself could not apply waits here too', async () => {
