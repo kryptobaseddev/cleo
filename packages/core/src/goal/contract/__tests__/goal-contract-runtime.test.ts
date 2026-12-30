@@ -561,6 +561,26 @@ describe('open-goal test/unit/autonomy-level.test.ts', () => {
       expect(alike.unread).toEqual(['constraints[0]']);
     });
 
+    test('names an assumption or a step written as plain text, and what follows by its own place', () => {
+      const plan = /^plan:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      const assumptions = /^assumptions:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      const text = valid
+        .replace(
+          assumptions,
+          () => 'assumptions:\n  - Everybody has an account\n  - {id: A1, text: t, since: May}\n',
+        )
+        .replace(plan, () => 'plan:\n  - Measure first\n  - {id: S1, title: Do it, by: me}\n');
+      const { contract, unread } = parseContract(text);
+      expect(contract?.assumptions).toHaveLength(1);
+      expect(contract?.plan).toHaveLength(1);
+      expect(unread?.toSorted()).toEqual([
+        'assumptions[0]',
+        'assumptions[1].since',
+        'plan[0]',
+        'plan[1].by',
+      ]);
+    });
+
     test('names a block written as plain text, and nothing that may be one', () => {
       const unread = (from: string, to: string) => {
         expect(valid).toContain(from);

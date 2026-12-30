@@ -1289,14 +1289,42 @@ describe('cleo goal resume (T16589)', () => {
   it('names each rule that finds no room, and keeps the others (T16639)', async () => {
     const { full } = largeGoal(
       [`assumptions: [{id: A1, text: ${'a'.repeat(9000)}, status: assumed}]`],
-      { outcome: 'o'.repeat(9000) },
+      { outcome: 'o'.repeat(9000), title: 't'.repeat(9000), turn: 0 },
     );
     expect(await shortOf(full.ownerText)).toMatchObject({
+      turn: 0,
+      next: full.next,
       rules: { protect: ['packages/secret'], invariants: [{ id: 'I1' }] },
       omitted: {
-        parts: ['outcome', 'assumptions', 'plan', 'checks', 'details'],
+        parts: ['title', 'outcome', 'assumptions', 'plan', 'checks', 'details'],
         first: expect.stringContaining('before your first step'),
       },
+    });
+  });
+
+  it('names the first open criterion when only later ones find room (T16639)', async () => {
+    const { criteria } = largeGoal();
+    const long = criteria.map((row, i) =>
+      i === 100 ? { ...row, statement: 's'.repeat(9000) } : row,
+    );
+    const { full } = largeGoal([], {
+      criteria: long,
+      next: 'Go on with the first criterion below',
+    });
+    const short = await shortOf(full.ownerText);
+    expect(short.criteria?.[0]?.id).toBe('C102');
+    expect(short).toMatchObject({
+      omitted: {
+        before: ['C101'],
+        openCriteria: 154 - (short.criteria?.length ?? 0),
+        first: expect.stringContaining('before your first step'),
+      },
+    });
+    // A next step without room is not cut either.
+    largeGoal([], { next: 'n'.repeat(9000) });
+    expect(await shortOf(full.ownerText)).toMatchObject({
+      next: 'Read the next step first: cleo goal resume ship-a --full',
+      omitted: { parts: expect.arrayContaining(['next']) },
     });
   });
 
