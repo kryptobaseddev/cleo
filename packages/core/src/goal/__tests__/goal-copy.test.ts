@@ -227,6 +227,12 @@ function moveToWorktree(): { linked: string; there: string } {
   return { linked, there };
 }
 
+/** Goal folders that begin so: the name of an adopted goal ends in a digest of its text. */
+const goalsNamed = (start: string): string[] => {
+  const folder = join(root, '.cleo', 'goals');
+  return existsSync(folder) ? readdirSync(folder).filter((name) => name.startsWith(start)) : [];
+};
+
 const lineOf = async (): Promise<string> => {
   const shown = await currentGoal(root);
   if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
@@ -1337,7 +1343,7 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     });
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
     expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_GOAL_HELD_HERE' } });
-    expect(existsSync(join(root, '.cleo', 'goals', 'claude-11111111'))).toBe(false);
+    expect(goalsNamed('claude-')).toEqual([]);
     expect(calls()).toEqual([]);
   });
 
@@ -1369,7 +1375,7 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     expect(await resumeGoal(root)).toMatchObject({
       error: { code: 'E_GOAL_NOT_MOVABLE', fix: 'Open other session aaaaaaaa-1 again' },
     });
-    expect(existsSync(join(root, '.cleo', 'goals', 'other-aaaaaaaa'))).toBe(false);
+    expect(goalsNamed('other-')).toEqual([]);
   });
 
   it('skips no goal that stands before a long turn', async () => {

@@ -2739,16 +2739,34 @@ export function hasCodexHome(
 }
 
 /**
+ * The folders where Kimi keeps its sessions (T16664): the usual one, the one named by the
+ * environment, and the one `cleo goal start` makes for a project.
+ *
+ * @param root - Project root.
+ * @param env - Environment that says where Kimi keeps its files.
+ * @returns Those that exist.
+ */
+export function kimiHomes(
+  root: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  const usual = join(env.HOME || homedir(), '.kimi-code');
+  const homes = [env.KIMI_CODE_HOME || usual, usual, join(root, '.cleo-kimi')];
+  return [...new Set(homes.flatMap((home) => (existsSync(home) ? [realpathSync(home)] : [])))];
+}
+
+/**
  * Whether a project can have goals that the store does not hold yet (T16589). Cheap:
  * a caller asks this before it loads the goal modules.
  *
  * @param root - Project root.
- * @returns `true` with a goal store, a goal archive, a Claude Code session folder or Codex.
+ * @returns `true` with a goal store, a goal archive, a Claude Code session folder, Codex or Kimi.
  */
 export function mayHaveGoals(root: string): boolean {
   const stores = [...GOAL_STORES, '.cleo/goals-archive', '.opencode/goals-archive'];
   return (
     hasCodexHome() ||
+    kimiHomes(root).length > 0 ||
     sessionCheckouts(root).length > 0 ||
     checkoutsOf(root).some((dir) => stores.some((path) => existsSync(join(dir, path))))
   );

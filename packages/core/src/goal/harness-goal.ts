@@ -61,12 +61,14 @@ interface ReadMarks {
   readonly read: Readonly<Record<string, number>>;
 }
 
-const marksFile = (root: string): string => join(root, '.cleo', 'cache', 'harness-goals.json');
+const MARKS = 'harness-goals.json';
+
+const marksFile = (root: string, name: string): string => join(root, '.cleo', 'cache', name);
 
 /** How far the session files of a project were read. Empty when nothing was. */
-export function loadMarks(root: string): ReadMarks {
+export function loadMarks(root: string, name = MARKS): ReadMarks {
   try {
-    const saved: Partial<ReadMarks> = JSON.parse(readFileSync(marksFile(root), 'utf8'));
+    const saved: Partial<ReadMarks> = JSON.parse(readFileSync(marksFile(root, name), 'utf8'));
     return { store: saved.store ?? '', read: saved.read ?? {} };
   } catch {
     return { store: '', read: {} };
@@ -80,14 +82,21 @@ export function loadMarks(root: string): ReadMarks {
  * @param path - The session file.
  * @param offset - Bytes read.
  * @param store - The store file that holds what was read; without one, the recorded one stays.
+ * @param name - The cache file: another harness has one of its own.
  */
-export function markRead(root: string, path: string, offset: number, store?: string): void {
-  const marks = loadMarks(root);
+export function markRead(
+  root: string,
+  path: string,
+  offset: number,
+  store?: string,
+  name = MARKS,
+): void {
+  const marks = loadMarks(root, name);
   const kept = Object.entries(marks.read).filter(([file]) => existsSync(file));
   const same = store === undefined || store === marks.store;
   // Into another store file, nothing was read yet.
   const read = Object.fromEntries(kept.map(([file, at]) => [file, same ? at : 0]));
-  const file = marksFile(root);
+  const file = marksFile(root, name);
   mkdirSync(dirname(file), { recursive: true });
   const pending = `${file}.${process.pid}.tmp`;
   writeFileSync(
@@ -120,18 +129,22 @@ function goalRecord(line: string): GoalRecordLine | null {
 }
 
 /**
- * The goal records of a session file from an offset on. Session files can exceed a
- * gigabyte, so it is read in parts, and only lines that can be a goal record are parsed.
+ * The records of one kind in a session file from an offset on. Session files can exceed a
+ * gigabyte, so it is read in parts, and only lines that can be such a record are parsed.
  *
  * @param path - The session file.
  * @param from - Offset to start at.
+ * @param needle - Text every such line has.
+ * @param parse - One line as a record, or `null` for anything else.
  * @returns The records, and the offset after the last whole line.
  */
-export function readGoalRecords(
+export function readRecords<T>(
   path: string,
   from: number,
-): { readonly records: readonly GoalRecordLine[]; readonly end: number } {
-  const records: GoalRecordLine[] = [];
+  needle: string,
+  parse: (line: string) => T | null,
+): { readonly records: readonly T[]; readonly end: number } {
+  const records: T[] = [];
   const fd = openSync(path, 'r');
   try {
     const { size } = fstatSync(fd);
@@ -145,18 +158,32 @@ export function readGoalRecords(
       const data = Buffer.concat([carry, part.subarray(0, got)]);
       const last = data.lastIndexOf(10);
       carry = data.subarray(last + 1);
-      let hit = last < 0 ? -1 : data.indexOf('"goal_status"');
+      let hit = last < 0 ? -1 : data.indexOf(needle);
       while (hit >= 0 && hit < last) {
         const end = data.indexOf(10, hit);
-        const record = goalRecord(data.toString('utf8', data.lastIndexOf(10, hit) + 1, end));
+        const record = parse(data.toString('utf8', data.lastIndexOf(10, hit) + 1, end));
         if (record) records.push(record);
-        hit = data.indexOf('"goal_status"', end);
+        hit = data.indexOf(needle, end);
       }
     }
     return { records, end: at - carry.length };
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * The goal records of a Claude Code session file from an offset on.
+ *
+ * @param path - The session file.
+ * @param from - Offset to start at.
+ * @returns The records, and the offset after the last whole line.
+ */
+export function readGoalRecords(
+  path: string,
+  from: number,
+): { readonly records: readonly GoalRecordLine[]; readonly end: number } {
+  return readRecords(path, from, '"goal_status"', goalRecord);
 }
 
 /**
