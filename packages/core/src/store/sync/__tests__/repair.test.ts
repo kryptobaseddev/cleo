@@ -280,7 +280,9 @@ describe('repair diff re-checks every row of a suspect table (T12987)', () => {
     const db = await baselinedStore();
     uncaptured(db, "DELETE FROM tasks_tasks WHERE id = 'T2'");
     markSuspect(db, 'project', ['tasks_tasks']);
-    expect(repair(db, { deleteMissing: 2 }).refused).toMatch(/^1 row\(s\) are missing, not 2/);
+    expect(repair(db, { deleteMissing: 2 }).refused).toMatch(
+      /^1 missing row\(s\) exist nowhere else, not 2: nothing was deleted \(tasks_tasks 1\)/,
+    );
     expect(repairOps(db).filter((o) => o.o === 'D')).toEqual([]);
     const r = repair(db, { deleteMissing: 1 });
     expect(r.tables[0]?.counts).toMatchObject({ deletes: 1, missing: 0 });

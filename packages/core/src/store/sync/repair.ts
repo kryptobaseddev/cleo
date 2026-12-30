@@ -121,20 +121,80 @@ export function identityFillAdvice(scope: TableScope): string {
 }
 
 /**
+ * Whether no other place has a missing row (T16720): this store never synced,
+ * or the row's own insert still waits unpacked. Any other row is, or may be, on
+ * the stream, and deleting it would destroy the good copy. A row with a secret
+ * counts as held too: it may be missing only because its secret cannot be read.
+ */
+function nothingElseHolds(db: DatabaseSync, def: CaptureTableDef, uid: string): boolean {
+  if (def.secret.size > 0) return false;
+  if (!streamStarted(db)) return true;
+  return (
+    hasTable(db, '_sync_op') &&
+    db
+      .prepare(
+        `SELECT 1 FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+          WHERE o.tbl = ? AND o.uid = ? AND o.o = 'I' AND t.state = 'sealed' LIMIT 1`,
+      )
+      .get(def.table, uid) !== undefined
+  );
+}
+
+/** Whether a table's rows cannot be fetched whole: a project store opens no secrets of the stream. */
+const secretUnreadable = (scope: TableScope, def: CaptureTableDef): boolean =>
+  scope === 'project' && def.secret.size > 0;
+
+/** What is known of a table's missing rows, and what happens to them. */
+function describeMissing(scope: TableScope, def: CaptureTableDef, plan: RepairPlan): string {
+  const total = plan.deletes.length;
+  const head = `${total} row(s) are missing here and nobody recorded their deletion; nothing was sent for them`;
+  if (secretUnreadable(scope, def)) {
+    return `${head}. They hold a secret this computer cannot fetch, so they stay missing here for now. Other computers keep them and sync goes on, but this store writes no snapshot. Do not delete them: a later CLEO brings them back (T16757)`;
+  }
+  const only = plan.onlyHere.length;
+  const parts = [
+    ...(total > only
+      ? [
+          `${total - only} are held by the stream or by other devices: \`${syncJournalRepairCommand(scope)}\` brings back what this store's journal holds, and \`cleo cloud sync\` the others`,
+        ]
+      : []),
+    ...(only > 0 ? [`${only} were never sent, so nothing else holds them`] : []),
+  ];
+  return `${head}. ${parts.join('. ')}`;
+}
+
+/** The missing rows of one table ({@link missingRows}). */
+export interface MissingRows {
+  readonly table: string;
+  readonly uids: readonly string[];
+  /** Whether `cleo cloud sync` can bring any of them back from the stream. */
+  readonly fetchable: boolean;
+  /** What is known of them, for a person. */
+  readonly why: string;
+}
+
+/**
  * The rows that are gone without a recorded deletion, in the tables marked
  * suspect (T16720). Read-only.
  *
  * @param db - The store.
  * @param scope - The store's scope.
- * @returns Per table with any, their uids.
+ * @returns Per table with any, their uids and whether the stream can give them back.
  */
-export function missingRows(
-  db: DatabaseSync,
-  scope: TableScope,
-): Array<{ table: string; uids: readonly string[] }> {
-  return suspectTables(db)
-    .map((table) => ({ table, uids: planRepair(db, scope, table).deletes }))
-    .filter((t) => t.uids.length > 0);
+export function missingRows(db: DatabaseSync, scope: TableScope): MissingRows[] {
+  return suspectTables(db).flatMap((table) => {
+    const def = captureTableDef(db, scope, table);
+    const plan = planRepair(db, scope, table);
+    if (!def || plan.deletes.length === 0) return [];
+    return [
+      {
+        table,
+        uids: plan.deletes,
+        fetchable: !secretUnreadable(scope, def) && plan.deletes.length > plan.onlyHere.length,
+        why: describeMissing(scope, def, plan),
+      },
+    ];
+  });
 }
 
 /** How many uids a report lists per kind (the counts are always complete). */
@@ -157,6 +217,8 @@ export interface RepairPlan {
   readonly updates: readonly RepairRow[];
   /** Live meta rows without a live row: missing, a D only when confirmed (T16720). */
   readonly deletes: readonly string[];
+  /** Of those, the ones nothing else holds: only these can be deleted. */
+  readonly onlyHere: readonly string[];
   /** Live rows without meta in a table never baselined: baselined, no op. */
   readonly unbaselined: readonly RepairRow[];
   /** Rows a rebase holds (skipped). */
@@ -178,6 +240,8 @@ export interface RepairTableResult {
     readonly deletes: number;
     /** Rows that are gone without a recorded deletion and were left as they are (T16720). */
     readonly missing: number;
+    /** Of the missing ones, those nothing else holds: the number `--delete-missing` takes. */
+    readonly onlyHere: number;
     readonly baselinedRows: number;
     readonly held: number;
     readonly unidentified: number;
@@ -219,8 +283,8 @@ export interface RepairOptions {
   readonly tables?: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
   /**
-   * Journal the missing rows as deleted, on every device (T16720). It must be
-   * their exact number over the repaired tables, or nothing is deleted.
+   * Journal the missing rows that nothing else holds as deleted (T16720). It
+   * must be their exact number over the repaired tables, or nothing is deleted.
    */
   readonly deleteMissing?: number;
   /** The replica to seal as (default: the store's bound replica). */
@@ -300,6 +364,7 @@ export function planRepair(
     inserts: [],
     updates: [],
     deletes: [],
+    onlyHere: [],
     unbaselined: [],
     held: 0,
     unidentified: 0,
@@ -363,6 +428,7 @@ export function planRepair(
     inserts,
     updates,
     deletes,
+    onlyHere: deletes.filter((uid) => nothingElseHolds(db, def, uid)),
     unbaselined,
     held,
     unidentified,
@@ -423,7 +489,8 @@ function writeRepairFrame(
   replica: string,
   now: number,
 ): string | null {
-  if (plan.inserts.length + plan.updates.length + plan.deletes.length === 0) return null;
+  const deletes = plan.deletes.filter((uid) => !forgetUnjournaledOrphan(db, def.table, uid));
+  if (plan.inserts.length + plan.updates.length + deletes.length === 0) return null;
   const frame = randomUUID();
   const first = (
     db.prepare('SELECT coalesce(max(seq), 0) + 1 AS n FROM main._sync_capture').get() as {
@@ -466,7 +533,7 @@ function writeRepairFrame(
     pin.run(repairPin(db, def, r.uid, replica) ?? canonicalJson({ h: genesis(r.rk) }));
     undo('I');
   }
-  for (const uid of plan.deletes) {
+  for (const uid of deletes) {
     del.run(def.table, JSON.stringify(['<orphan>', uid]), uid, frame);
     pin.run(repairPin(db, def, uid, replica));
     undo('D');
@@ -734,6 +801,7 @@ function resultOf(
       updates: plan.updates.length,
       deletes: sent.length,
       missing: missing.length,
+      onlyHere: missing.filter((uid) => plan.onlyHere.includes(uid)).length,
       baselinedRows: plan.unbaselined.length,
       held: plan.held,
       unidentified: plan.unidentified,
@@ -778,13 +846,7 @@ function verifyAndClear(
         reason: `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`,
       };
     }
-    if (plan.deletes.length > 0) {
-      return {
-        reason:
-          `${plan.deletes.length} row(s) are missing here and nobody recorded their deletion: nothing was sent, other devices keep them. ` +
-          `\`${syncJournalRepairCommand(scope)}\` brings back what this store's journal holds, and \`cleo cloud sync\` what the stream holds`,
-      };
-    }
+    if (plan.deletes.length > 0) return { reason: describeMissing(scope, def, plan) };
     const left = plan.inserts.length + plan.updates.length;
     if (left > 0) return { reason: `the rescan still finds ${left} row(s) to repair` };
     const count = (db.prepare(`SELECT count(*) AS n FROM ${q(table)}`).get() as { n: number }).n;
@@ -874,15 +936,22 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
   const confirmed = new Set<string>();
   if (opts.deleteMissing !== undefined) {
     const found: string[] = [];
+    let kept = 0;
     for (const table of suspect) {
-      const { deletes } = planRepair(db, opts.scope, table);
-      if (deletes.length > 0) found.push(`${table} ${deletes.length}`);
-      for (const uid of deletes) confirmed.add(`${table}/${uid}`);
+      const { deletes, onlyHere } = planRepair(db, opts.scope, table);
+      if (onlyHere.length > 0) found.push(`${table} ${onlyHere.length}`);
+      kept += deletes.length - onlyHere.length;
+      for (const uid of onlyHere) confirmed.add(`${table}/${uid}`);
     }
     if (confirmed.size !== opts.deleteMissing) {
+      const names = found.length > 0 ? ` (${found.join(', ')})` : '';
+      const others =
+        kept > 0
+          ? `. ${kept} other missing row(s) are held by the stream or by other devices, or hold a secret: deleting them would destroy the good copy, so that is refused`
+          : '';
       return {
         ...empty(
-          `${confirmed.size} row(s) are missing, not ${opts.deleteMissing}: nothing was deleted${found.length > 0 ? ` (${found.join(', ')})` : ''}; look at them again with \`cleo doctor sync-journal${opts.scope === 'global' ? ' --scope global' : ''}\``,
+          `${confirmed.size} missing row(s) exist nowhere else, not ${opts.deleteMissing}: nothing was deleted${names}${others}. \`cleo doctor sync-journal${opts.scope === 'global' ? ' --scope global' : ''}\` shows them`,
           dryRun,
         ),
         sealed,
@@ -903,10 +972,7 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
     const out = withImmediateTransaction(db, () => {
       const mark = metaValue(db, `suspect:${table}`);
       const plan = planRepair(db, opts.scope, table);
-      // A delete never travels without a before-image (T15089): a row this store holds none of stays missing.
-      const sent = plan.deletes.filter(
-        (uid) => confirmed.has(`${table}/${uid}`) && journaledRowImage(db, table, uid) !== null,
-      );
+      const sent = plan.onlyHere.filter((uid) => confirmed.has(`${table}/${uid}`));
       if (mark === undefined || plan.skipped !== null) return { plan, sent: [], frame: null, mark };
       const def = captureTableDef(db, opts.scope, table);
       return {
@@ -928,12 +994,7 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
   sealAll();
   for (const w of written) {
     const verdict = verifyAndClear(db, opts.scope, w.plan.table, w.mark, replica, now());
-    const kept = opts.deleteMissing === undefined ? 0 : w.plan.deletes.length - w.sent.length;
-    const reason =
-      kept > 0
-        ? `${kept} missing row(s) were not deleted: this store holds no copy of them, so no device could bring them back. \`cleo cloud sync\` fetches them; delete them then`
-        : verdict.reason;
-    results.push(resultOf(w.plan, w.frame, { ...verdict, reason }, w.sent));
+    results.push(resultOf(w.plan, w.frame, verdict, w.sent));
   }
   return { refused: null, dryRun, tables: results, sealed };
 }

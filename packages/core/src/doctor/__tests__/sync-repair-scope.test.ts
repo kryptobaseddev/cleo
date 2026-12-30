@@ -124,14 +124,14 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
     lose();
     expect((await run({ repair: false })).report.tables[0]?.counts.missing).toBe(2);
     const wrong = await run({ deleteMissing: 1 });
-    expect(wrong.report.refused).toMatch(/^2 row\(s\) are missing, not 1/);
+    expect(wrong.report.refused).toMatch(/^2 missing row\(s\) exist nowhere else, not 1/);
     expect([ids(), suspectKeys(db), deletes()]).toEqual([[], [SUSPECT], 0]);
 
     const back = await run();
     expect(back.restored.map((t) => [t.table, t.uids.length])).toEqual([['nexus_audit_log', 2]]);
     expect(back.report.tables[0]).toMatchObject({ counts: { missing: 0 }, cleared: true });
     expect([ids(), suspectKeys(db), deletes()]).toEqual([all, [], 0]);
-    expect((await run({ deleteMissing: 2 })).report.refused).toMatch(/^0 row\(s\) are missing/);
+    expect((await run({ deleteMissing: 2 })).report.refused).toMatch(/^0 missing row\(s\)/);
 
     lose();
     const gone = await run({ deleteMissing: 2 });

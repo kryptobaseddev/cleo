@@ -99,6 +99,7 @@ import {
   readGenesisCut,
 } from '../../store/sync/genesis.js';
 import { encodeHlc } from '../../store/sync/hlc.js';
+import { stageLeftOut } from '../../store/sync/inbox.js';
 import * as journalPull from '../../store/sync/pull.js';
 import { type PullStreamReport, readStreamCursor } from '../../store/sync/pull.js';
 import { missingRows } from '../../store/sync/repair.js';
@@ -8091,9 +8092,51 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     );
     const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
     expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
-    expect(refused.message).toContain('tasks_tasks/uid-T2: missing here');
+    expect(refused.message).toMatch(/tasks_tasks\/uid-T2: 1 row\(s\) are missing here/);
     expect(fake.stream(STREAM).segments).toHaveLength(segments);
     expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+  });
+
+  it('every sync names the rows that wait to fit, and no snapshot is written without them (T16721)', async () => {
+    const { m: a } = await journalMachine();
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    expect((await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })))).status).toBe(
+      'joined',
+    );
+    await on(b, async () => {
+      const at = { stream: STREAM, scope: 'project' as const, nowIso: new Date().toISOString() };
+      const hlc = encodeHlc({ phys: Date.now(), ctr: 0, replica: a.replicaId });
+      stageLeftOut(
+        await storeOf(bDb),
+        at,
+        Array.from({ length: 7 }, (_, i) => ({
+          op: {
+            t: 'tasks_tasks',
+            u: `uid-W${i}`,
+            o: 'I' as const,
+            h: hlc,
+            a: { parent_id: 'uid-none' },
+          },
+          origin: a.replicaId,
+          deviceId: DEVICE_A,
+          reason: 'not placed yet',
+        })),
+      );
+    });
+    for (let run = 0; run < 2; run++) {
+      const report = await on(b, () =>
+        cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })),
+      );
+      const named = report.warnings.filter((w) => w.code === 'W_SYNC_MERGE_UNRESOLVED');
+      expect(named).toHaveLength(1);
+      expect(named[0]?.message).toMatch(
+        /^7 row\(s\).*uid-W0: reference parent_id.*and 2 more.*cleo cloud status/,
+      );
+    }
+    const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
+    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
+    expect(refused.message).toContain('uid-W0');
   });
 
   it('a joined store with push off syncs pull-only: synced, the push leg skipped (T13312)', async () => {

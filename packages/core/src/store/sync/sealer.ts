@@ -54,7 +54,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
-import type { LedgerOp } from '@cleocode/contracts/ledger';
 import { naturalRowUid } from '../row-identity.js';
 import {
   BIRTH_FP_COLUMN,
@@ -841,13 +840,11 @@ function orphanImage(ctx: TableContext, table: string, uid: string): Record<stri
  * insert with every later update over it, or the before-image of the delete
  * that removed it. A repair or rebind D of a row gone without a capture (an
  * orphan) carries it, so no op ever travels with an empty before-image.
- * A row this replica never inserted or deleted itself is known from what it
- * received: the newest value of each field there and here (T16720).
  *
  * @param db - The store.
  * @param table - The row's table.
  * @param uid - The row's uid.
- * @returns The wire image, or null when neither the journal nor the inbox has one.
+ * @returns The wire image, or null when no sealed op of the row has one.
  */
 export function journaledRowImage(
   db: DatabaseSync,
@@ -880,41 +877,7 @@ export function journaledRowImage(
     }
     img = next;
   }
-  return img !== null && Object.keys(img).length > 0 ? img : receivedRowImage(db, table, uid);
-}
-
-/** The newest value of each field of a row a received transaction inserted, or null when none did. */
-function receivedRowImage(
-  db: DatabaseSync,
-  table: string,
-  uid: string,
-): Record<string, WireValue> | null {
-  if (!hasTable(db, '_sync_inbox')) return null;
-  const received = db
-    .prepare(
-      `SELECT e.value AS body FROM _sync_inbox i, json_each(i.txn_json, '$.ops') e
-        WHERE i.status IN ('applied', 'conflict') AND instr(i.txn_json, ?)
-          AND json_extract(e.value, '$.t') = ? AND json_extract(e.value, '$.u') = ?`,
-    )
-    .all(uid, table, uid) as Array<{ body: string }>;
-  const ops = [
-    ...received,
-    ...(db.prepare('SELECT body FROM _sync_op WHERE tbl = ? AND uid = ?').all(table, uid) as Array<{
-      body: string;
-    }>),
-  ].map((r) => JSON.parse(r.body) as LedgerOp);
-  if (!ops.some((op) => op.o === 'I')) return null;
-  const newest = new Map<string, { h: string; v: WireValue }>();
-  for (const op of ops) {
-    for (const [col, v] of Object.entries(op.a ?? {})) {
-      const h = op.fh?.[col] ?? op.h;
-      const known = newest.get(col);
-      if (!isIncrement(v) && (known === undefined || known.h < h)) newest.set(col, { h, v });
-    }
-  }
-  return newest.size > 0
-    ? Object.fromEntries([...newest].map(([col, { v }]) => [col, v] as const))
-    : null;
+  return img !== null && Object.keys(img).length > 0 ? img : null;
 }
 
 /** A counter delta (`{ $inc }`, §2.6) rather than a value. */

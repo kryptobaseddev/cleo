@@ -1806,11 +1806,9 @@ async function pushJournalCheckpoint(
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
                 leftOut: [
                   ...leftOutRows(snapDb, t.streamId),
-                  ...missingRows(snapDb, tableScopeOf(t)).flatMap(({ table, uids }) =>
-                    uids.map((uid) => ({
-                      reason: `${table}/${uid}: missing here without a recorded deletion`,
-                    })),
-                  ),
+                  ...missingRows(snapDb, tableScopeOf(t)).map((l) => ({
+                    reason: `${l.uids.map((uid) => `${l.table}/${uid}`).join(', ')}: ${l.why}`,
+                  })),
                 ],
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
@@ -1856,7 +1854,7 @@ async function pushJournalCheckpoint(
         throw vaultError(
           'E_NEXUS_SYNC_REFUSED',
           `${leftOut.length} row(s) of ${t.streamId} are not in this store yet (${namedRows(leftOut)}), so this store cannot stand for the stream`,
-          'no snapshot was written; run `cleo cloud sync` again',
+          'no snapshot was written, and changes are still sent and received; each row above says what it waits for',
         );
       }
       const names = await deviceNames(conn);
@@ -2495,7 +2493,7 @@ async function enableSyncPushImpl(
             .join(', ')}; the store as it was is kept at ${safetyBackup}`,
         });
       }
-      if (merged !== null) warnings.push(...leftOutWarnings(merged));
+      if (merged !== null) warnings.push(...leftOutWarnings(merged.unresolved));
       warnings.push(...conn.state.drainWarnings());
       return {
         ...base,
@@ -2791,7 +2789,6 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
   // §1.5 N7 (T13335): a store the open pass rebound reconciles before it
   // pushes or pulls; push stays refused until this commits.
   const reconciled = await reconcileOwedCopy(session, db);
-  if (reconciled !== null) conn.warnings.push(...leftOutWarnings(reconciled));
   if (reconciled !== null && reconciled.undecided > 0) {
     conn.warnings.push({
       code: 'W_SYNC_RECEIVED_UNDECIDED',
@@ -2809,13 +2806,13 @@ const namedRows = (rows: ReadonlyArray<{ readonly reason: string }>): string =>
     .map((r) => r.reason)
     .join('; ') + (rows.length > NAMED_ROWS ? `; and ${rows.length - NAMED_ROWS} more` : '');
 
-/** What a reconcile could not place yet, named (T16721). */
-function leftOutWarnings({ unresolved }: ReconcileCopyReport): CloudWarning[] {
-  if (unresolved.length === 0) return [];
+/** Rows of the stream that do not fit here yet, named until they do (T16721). */
+function leftOutWarnings(rows: ReadonlyArray<{ readonly reason: string }>): CloudWarning[] {
+  if (rows.length === 0) return [];
   return [
     {
       code: 'W_SYNC_MERGE_UNRESOLVED',
-      message: `${unresolved.length} stream row(s) do not fit here yet and wait; every sync tries them again: ${namedRows(unresolved)}`,
+      message: `${rows.length} row(s) of the stream do not fit here yet and wait; every sync tries them again, and until then this store writes no snapshot: ${namedRows(rows)}. All of them: \`cleo cloud status\``,
     },
   ];
 }
@@ -3310,41 +3307,42 @@ async function bringBackMissing(
 ): Promise<void> {
   const { conn, t } = session;
   const scope = tableScopeOf(t);
-  const lost = missingRows(db, scope);
-  if (lost.length === 0) return;
-  const tables = lost.map((l) => l.table);
+  // Building the merged state costs a download: only for rows it can give back.
+  const tables = missingRows(db, scope).flatMap((l) => (l.fetchable ? [l.table] : []));
   let cause = '';
-  try {
-    const { restoreMissingRows } = await import('../store/sync/apply/restore-missing.js');
-    const back = await withMergedScratch(session, (scratch) =>
-      restoreMissingRows(db, {
-        scope,
-        replica,
-        nowIso: new Date().toISOString(),
-        tables,
-        merged: { db: scratch, secrets: t.scope === 'global' },
-      }),
-    );
-    if (back.length > 0) {
-      conn.warnings.push({
-        code: 'W_SYNC_ROWS_RESTORED',
-        message: `${back.reduce((n, b) => n + b.uids.length, 0)} row(s) this store had lost came back from the stream: ${back.map((b) => `${b.table} ${b.uids.length}`).join(', ')}`,
+  if (tables.length > 0) {
+    try {
+      const { restoreMissingRows } = await import('../store/sync/apply/restore-missing.js');
+      const back = await withMergedScratch(session, (scratch) =>
+        restoreMissingRows(db, {
+          scope,
+          replica,
+          nowIso: new Date().toISOString(),
+          tables,
+          merged: { db: scratch, secrets: t.scope === 'global' },
+        }),
+      );
+      if (back.length > 0) {
+        conn.warnings.push({
+          code: 'W_SYNC_ROWS_RESTORED',
+          message: `${back.reduce((n, b) => n + b.uids.length, 0)} row(s) this store had lost came back from the stream: ${back.map((b) => `${b.table} ${b.uids.length}`).join(', ')}`,
+        });
+      }
+      // Clear the mark where nothing else is left to repair: other repairs stay a command of their own.
+      const done = tables.filter((table) => {
+        const plan = planRepair(db, scope, table);
+        return plan.inserts.length + plan.updates.length + plan.deletes.length === 0;
       });
+      if (done.length > 0) repairSuspectTables(db, { scope, tables: done });
+    } catch (err) {
+      cause = `; they could not be fetched: ${err instanceof Error ? err.message : String(err)}`;
     }
-    // Clear the mark where nothing else is left to repair: other repairs stay a command of their own.
-    const done = tables.filter((table) => {
-      const plan = planRepair(db, scope, table);
-      return plan.inserts.length + plan.updates.length + plan.deletes.length === 0;
-    });
-    if (done.length > 0) repairSuspectTables(db, { scope, tables: done });
-  } catch (err) {
-    cause = `; they could not be fetched: ${err instanceof Error ? err.message : String(err)}`;
   }
   const left = missingRows(db, scope);
   if (left.length > 0) {
     conn.warnings.push({
       code: 'W_SYNC_ROWS_MISSING',
-      message: `rows are missing here and nobody recorded their deletion; other devices keep them${cause}: ${left.map((l) => `${l.table} ${l.uids.join(', ')}`).join('; ')}`,
+      message: `${left.map((l) => `${l.table} (${l.uids.join(', ')}): ${l.why}`).join('; ')}${cause}`,
     });
   }
 }
@@ -3378,6 +3376,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
   }
   // With sync.pull off, pullStream refuses at once: no network round trip.
   if (!isSyncFlagOn(db, 'sync.pull')) {
+    conn.warnings.push(...leftOutWarnings(leftOutRows(db, t.streamId)));
     return pullStream(db, {
       scope: tableScopeOf(t),
       stream: t.streamId,
@@ -3458,6 +3457,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
   if (report.refused === null) await bringBackMissing(session, db, replicaId);
+  conn.warnings.push(...leftOutWarnings(leftOutRows(db, t.streamId)));
   // T13721: the bodies of doc rows this pull brought, from the stream's blobs.
   if (t.scope === 'project' && report.refused === null) {
     const { pullDocBytes } = await import('./doc-bytes.js');
