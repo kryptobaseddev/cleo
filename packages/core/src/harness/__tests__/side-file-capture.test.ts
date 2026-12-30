@@ -25,6 +25,7 @@ import {
   isWorkspace,
   judge,
   keptText,
+  projectOfSession,
   type RefusedSideFile,
   readText,
   recordKind,
@@ -303,6 +304,20 @@ describe('captureSideFiles', () => {
     expect(isNamedFile({ ...session, sessionId: 's2' }, 'notes.md', env)).toBe(false);
     const kept = readFileSync(join(home, '.cache/cleo/side-files/kimi-s1.names'), 'utf-8');
     expect(kept).toBe('notes.md\ntodo\n');
+  });
+
+  it('keeps files written beside every project in the last one the session worked in', async () => {
+    const session = { provider: 'codex', sessionId: 's1' };
+    const env = { HOME: home };
+    const other = join(root, 'other');
+    for (const project of [repo, other]) mkdirSync(join(project, '.cleo'), { recursive: true });
+    expect(projectOfSession(session, null, env)).toBeNull();
+    expect(projectOfSession(session, repo, env)).toBe(repo);
+    expect(projectOfSession(session, other, env)).toBe(other);
+    expect(projectOfSession(session, null, env)).toBe(other);
+    expect(projectOfSession({ ...session, sessionId: 's2' }, null, env)).toBeNull();
+    rmSync(other, { recursive: true });
+    expect(projectOfSession(session, null, env)).toBeNull();
   });
 
   it('stores nothing from a notes vault that git keeps', async () => {
