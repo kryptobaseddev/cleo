@@ -1362,60 +1362,6 @@ export const SYNC_CATALOG: SyncCatalog = {
       "class": "portable-project",
       "task": "T12920"
     },
-    "tasks_goal_wait": {
-      "sync": "rows",
-      "class": "portable-project",
-      "identity": {
-        "kind": "natural",
-        "key": ["wait_id"]
-      },
-      "columns": {
-        "wait_id": {"type":"TEXT","notNull":true},
-        "goal_slug": {"type":"TEXT","notNull":true},
-        "run_id": {"type":"TEXT","notNull":true},
-        "generation": {"type":"INTEGER","notNull":true},
-        "kind": {"type":"TEXT","notNull":true},
-        "descriptor": {"type":"BLOB","notNull":true},
-        "status": {"type":"TEXT","notNull":true,"default":"'waiting'"},
-        "outcome": {"type":"BLOB"},
-        "abandonment_reason": {"type":"TEXT"},
-        "next_check_at": {"type":"INTEGER","notNull":true},
-        "created_at": {"type":"INTEGER","notNull":true},
-        "updated_at": {"type":"INTEGER","notNull":true},
-        "uid": {"type":"TEXT"},
-        "birth_fp": {"type":"TEXT"}
-      },
-      "references": [],
-      "foreignKeys": [],
-      "uniqueKeys": [
-        {"columns":["goal_slug","run_id"],"where":"`status` IN ('waiting', 'outcome')","onClash":"refuse"},
-        {"columns":["wait_id"],"onClash":"same-row"}
-      ]
-    },
-    "tasks_goal_wait_outcome": {
-      "sync": "rows",
-      "class": "portable-project",
-      "identity": {
-        "kind": "natural",
-        "key": ["event_id"]
-      },
-      "columns": {
-        "event_id": {"type":"TEXT","notNull":true},
-        "wait_id": {"type":"TEXT","notNull":true},
-        "generation": {"type":"INTEGER","notNull":true},
-        "outcome_kind": {"type":"TEXT","notNull":true},
-        "observed_at": {"type":"INTEGER","notNull":true},
-        "payload": {"type":"BLOB","notNull":true},
-        "uid": {"type":"TEXT"},
-        "birth_fp": {"type":"TEXT"}
-      },
-      "references": [],
-      "foreignKeys": [],
-      "uniqueKeys": [
-        {"columns":["event_id"],"onClash":"same-row"},
-        {"columns":["wait_id","generation"],"onClash":"refuse"}
-      ]
-    },
     "tasks_lead_records": {
       "sync": "rows",
       "class": "portable-project",

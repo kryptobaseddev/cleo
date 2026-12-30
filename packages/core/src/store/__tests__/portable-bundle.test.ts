@@ -401,6 +401,10 @@ describe('portable bundle v2 (T12318)', () => {
         INSERT INTO tasks_goal VALUES ('g1', 'PRIVATE-SAVED-TEXT');
         CREATE TABLE tasks_goal_file (id TEXT PRIMARY KEY, body BLOB);
         INSERT INTO tasks_goal_file VALUES ('g1/ledger#0', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
+        CREATE TABLE tasks_goal_wait (wait_id TEXT PRIMARY KEY, descriptor BLOB);
+        INSERT INTO tasks_goal_wait VALUES ('w1', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
+        CREATE TABLE tasks_goal_wait_outcome (event_id TEXT PRIMARY KEY, payload BLOB);
+        INSERT INTO tasks_goal_wait_outcome VALUES ('e1', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
         CREATE TABLE _sync_op (tbl TEXT, body TEXT);
         INSERT INTO _sync_op VALUES ('tasks_saved_records', 'PRIVATE-SAVED-TEXT'), ('tasks_tasks', 'kept');
         CREATE TABLE _sync_row_undo (tbl TEXT, kept_json TEXT);

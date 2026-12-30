@@ -1235,16 +1235,16 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     note: 'the bytes of a goal, whose ledger and evidence hold home paths and command output; backups carry them, sync does not until those paths are taken out (T16413)',
   },
   tasks_goal_wait: {
-    class: 'portable-project',
+    class: 'local-only',
     status: 'resolved',
-    source: 'T15869 CLEO/OpenGoal durable-wait contract',
-    note: 'goal waits must survive harness and device transitions without losing the holder or generation fence',
+    source: 'T16694, lead ruling 2026-12-30 (before: T15869, project)',
+    note: 'what a goal run waits for; it stays with the goal, which does not leave the device. v2026.12.30 synced it. Opening it again: T16709',
   },
   tasks_goal_wait_outcome: {
-    class: 'portable-project',
+    class: 'local-only',
     status: 'resolved',
-    source: 'T15869 CLEO/OpenGoal durable-wait contract',
-    note: 'terminal wait observations are portable evidence and must replay once after a restart or device move',
+    source: 'T16694, lead ruling 2026-12-30 (before: T15869, project)',
+    note: 'the observed result of a goal wait is evidence, which does not go to Nexus. v2026.12.30 synced it. Opening it again: T16709',
   },
   tasks_identity_quarantine: {
     class: 'local-only',
@@ -2505,7 +2505,13 @@ export function classifyTable(scope: TableScope, name: string): TableClassificat
  * packing drop those, the apply leaves them out, and no exported copy has them.
  */
 export const DEVICE_ONLY_TABLES: Readonly<Record<TableScope, readonly string[]>> = {
-  project: ['tasks_saved_records', 'tasks_goal', 'tasks_goal_file'],
+  project: [
+    'tasks_saved_records',
+    'tasks_goal',
+    'tasks_goal_file',
+    'tasks_goal_wait',
+    'tasks_goal_wait_outcome',
+  ],
   global: [],
 };
 
