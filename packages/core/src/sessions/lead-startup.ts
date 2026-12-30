@@ -84,17 +84,19 @@ const harnessJobs = z.object({
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
 const goalRead = z.enum(['cleo goal status', 'cleo goal status --open']);
+const goalState = z.enum([...GOAL_RUN_STATES, 'files-missing', 'unrecognized']);
 const goal: z.ZodType<ResumeGoal> = z
-  .discriminatedUnion('status', [
+  .union([
     z.object({ status: z.literal('none') }),
     z.object({
-      status: z.enum(['unknown', 'withheld']),
-      line: z.string().optional(),
+      status: z.literal('unknown'),
       state: z.string().optional(),
       read: goalRead,
     }),
+    // Strict: a goal with a damaged fact must not pass as one whose facts were left out.
+    z.strictObject({ status: goalState, line: z.string().optional(), read: goalRead }),
     z.object({
-      status: z.enum([...GOAL_RUN_STATES, 'files-missing', 'unrecognized']),
+      status: goalState,
       selection: z.enum(['latest-live', 'latest-open', 'latest-finished']).optional(),
       goal: z.string().min(1),
       line: z.string().optional(),
@@ -336,7 +338,7 @@ function projectEvidence(value: Board) {
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
-  if (data.goal?.status === 'unknown' || data.goal?.status === 'withheld') incomplete.push('goal');
+  if (data.goal && data.goal.status !== 'none' && !('runId' in data.goal)) incomplete.push('goal');
   if (data.changedSinceSave?.count === null) incomplete.push('decision changes');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
