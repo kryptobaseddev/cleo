@@ -1403,7 +1403,8 @@ describe('session end mailbox (T15648)', () => {
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
   });
 
-  it('finds the lead mailbox through CLEO_SESSION_ID in a harness the store never saw', async () => {
+  // Changed by T16760: this released it, for the agent name alone. A successor has the same name.
+  it('T16760: leaves a mailbox of its agent name in a harness the store never saw', async () => {
     exec('DELETE FROM session_terminal_bindings');
     await setAgent(SID, MAILBOX);
     const box = agentmbx({
@@ -1411,8 +1412,108 @@ describe('session end mailbox (T15648)', () => {
       session: 'kimi-9',
       answer: { ...RECEIPT, target: { ...RECEIPT.target, cli: 'kimi', session_id: 'kimi-9' } },
     });
-    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
-    expect(box.released).toEqual(['kimi:kimi-9']);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(
+      endedLeaving(`${MAILBOX} is held by kimi session kimi-9`),
+    );
+    expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
+  });
+
+  describe('a successor claimed the mailbox of the same name since (T16760)', () => {
+    const NEXT = 'ses_20261224000009_abcdef';
+    const THERE = 'harness-9';
+    const THERE_KEY = `env:CLAUDE_CODE_SESSION_ID=${THERE}`;
+    /** The mailbox in the hands of `session`, where a release of that claim would succeed. */
+    const held = (session: string) => {
+      const target = { ...RECEIPT.target, session_id: session };
+      const box = agentmbx({ session, answer: { ...RECEIPT, target } });
+      const runner = box.runner;
+      if (!runner) throw new Error('no runner');
+      const missing = { missing: false, exitCode: 3, stdout: '' };
+      fault.mbx = async (args) =>
+        args[1] === 'result'
+          ? { ...missing, stderr: 'no identity request with that id' }
+          : runner(args);
+      return box;
+    };
+    /** The claim of the holder, as v2026.12.31 saved it for the old session. */
+    const saveClaim = async (session: string) =>
+      (await getTaskAccessor(root)).setMetaValue(`session_end:${SID}`, {
+        inputs: { note: NOTE },
+        savedAt: '2026-12-24T01:00:00.000Z',
+        mailboxes: [
+          {
+            name: MAILBOX,
+            cli: 'claude',
+            session,
+            proof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
+            receiptId: RECEIPT.id,
+          },
+        ],
+      });
+    const expectLeft = async (box: ReturnType<typeof agentmbx>) => {
+      const ended = await sessionEnd(root, NOTE);
+      expect(ended.success ? null : ended.error).toBeNull();
+      expect(ended.data?.mailbox?.state).toBe('unchecked');
+      expect(ended.data?.warnings?.join(' ')).toContain('Left untouched');
+      expect(box.released).toEqual([]);
+      expect(box.held).toBe(true);
+      expect(await status()).toBe('ended');
+      return ended.data?.mailbox?.left?.join(' ') ?? '';
+    };
+
+    it.each(['without', 'with'])('never asks for its release, %s a saved claim', async (saved) => {
+      // The new session has no provider binding, only its agent key and its process.
+      await setAgent(NEXT, 'office-lead');
+      bind(`${THERE_KEY}|agent:office-lead`, NEXT, 'agent');
+      bind(`harness:claude:${process.pid}@now|${THERE_KEY}`, NEXT, 'harness');
+      const box = held(THERE);
+      if (saved === 'with') await saveClaim(THERE);
+      expect(await expectLeft(box)).toContain(`claude session ${THERE}`);
+    });
+
+    it.each([
+      'without',
+      'with',
+    ])('never releases it from inside the successor, %s a saved claim', async (saved) => {
+      exec('DELETE FROM session_terminal_bindings');
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', THERE);
+      // What a write with the id of the old session records is no proof of a claim either.
+      bind(`harness:claude:${process.pid}@now|${THERE_KEY}|session:${SID}`, SID, 'harness');
+      const box = held(THERE);
+      if (saved === 'with') await saveClaim(THERE);
+      expect(await expectLeft(box)).toContain(`claude session ${THERE}`);
+    });
+
+    it('never uses a saved claim that the same harness made again for its successor', async () => {
+      await setAgent(NEXT, MAILBOX);
+      bind(`${KEY}|agent:${MAILBOX}`, NEXT, 'agent');
+      const box = held(HARNESS);
+      await saveClaim(HARNESS);
+      expect(await expectLeft(box)).toContain(NEXT);
+    });
+
+    it('leaves the mailbox of a worker to the session that runs in the holding conversation', async () => {
+      exec('DELETE FROM session_terminal_bindings');
+      await recordWorker(
+        {
+          taskId: 'T001',
+          instanceId: 'inst-1',
+          agentId: 'agent-t001',
+          provider: 'claude-code',
+          pid: null,
+          pgid: null,
+          worktree: root,
+          leadMailbox: null,
+          mailbox: MAILBOX,
+          sessionId: SID,
+        },
+        root,
+      );
+      await setAgent(NEXT, 'office-lead');
+      bind(`${KEY}|agent:office-lead`, NEXT, 'agent');
+      expect(await expectLeft(held(HARNESS))).toContain(NEXT);
+    });
   });
 
   // The caller has no conversation of its own, so only the binding leads to the holder.
