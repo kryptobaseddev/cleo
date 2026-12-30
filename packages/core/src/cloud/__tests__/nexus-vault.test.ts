@@ -423,6 +423,8 @@ class FakeNexus {
    * without it, the field is stripped like any unknown one.
    */
   features: string[] | undefined = undefined;
+  /** E3's `project.syncHold` (T16381); `undefined` omits it, as servers before it do. */
+  syncHold: { held: boolean; reason?: string; since?: string } | null | undefined = undefined;
   /** `false` plays a server without E3 (`GET /v1/status` is not a route). */
   statusRoute = true;
   /** An HTTP status E3 fails with (a transient server error), or `null`. */
@@ -476,6 +478,17 @@ class FakeNexus {
 
   addDevice(d: FakeDevice): void {
     this.devices.set(d.deviceId, d);
+  }
+
+  /** E3 fails from now on. */
+  stopStatus(): void {
+    this.statusFailure = 503;
+  }
+
+  /** E3 answers `registered: false, syncHold: null`, as for a project the caller cannot see (T16381). */
+  hideProject(projectId: string): void {
+    this.registrants.set(projectId, 'someone-else');
+    this.syncHold = null;
   }
 
   addProject(projectId: string, replicas: Record<string, string>, registrant = USER): void {
@@ -751,6 +764,7 @@ class FakeNexus {
               organizationId: visible ? ORG : null,
               organizationName: visible ? 'Personal' : null,
               role: visible ? (this.writerProjects.has(projectId) ? 'writer' : 'owner') : null,
+              ...(this.syncHold === undefined ? {} : { syncHold: this.syncHold }),
             },
       replica: null,
       stream: null,
@@ -6292,6 +6306,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(isSyncFlagOn(db, 'sync.push', {})).toBe(true);
       expect(isSyncFlagOn(db, 'sync.pull', {})).toBe(true);
     });
+    // A server that knows holds and has none for this project (T16381).
+    fake.syncHold = null;
     const { m: b, dbPath: bDb } = await journalMachine('b', { bare: true });
     const rb = await on(b, () =>
       runNexusFirstRun({ ...vopts(b), consent: 'unattended', deviceId: DEVICE_B }),
@@ -8447,9 +8463,129 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       vi.stubEnv('NODE_ENV', 'production');
       vi.stubEnv('CI', '');
       vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '');
+      // A server that knows holds and has none for this project; the hold cases change it (T16381).
+      fake.syncHold = null;
     });
     afterEach(() => {
       vi.unstubAllEnvs();
+      fake.statusFailure = null;
+    });
+
+    const uploads = () => fake.writes.filter((w) => /segments|checkpoints|blobs/.test(w)).length;
+    const autoEnable = (b: Machine) =>
+      on(b, () =>
+        enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true, keepDisabled: true })),
+      );
+    const flagsOf = (b: Machine, bDb: string) =>
+      on(b, async () => {
+        const db = await storeOf(bDb);
+        return (['sync.push', 'sync.pull'] as const).map((f) => isSyncFlagOn(db, f, {}));
+      });
+    const HELD = { held: true, reason: 'first-upload', since: NOW };
+    const HELD_LINE = `Sync of this project is on hold in Cleo Nexus since ${NOW.slice(0, 10)}: first upload review.`;
+    const UNCONFIRMED_LINE = 'Cleo Nexus has not confirmed that it is released';
+
+    it.each([
+      ['held', HELD, null, HELD_LINE],
+      ['unknown to an older server', undefined, null, UNCONFIRMED_LINE],
+      ['not answered', null, 503, UNCONFIRMED_LINE],
+    ])('a hold that is %s: the restored project stays off, sends nothing and says why, until released (T16381)', async (_label, syncHold, statusFailure, says) => {
+      await syncingA();
+      const sent = uploads();
+      fake.syncHold = syncHold;
+      fake.statusFailure = statusFailure;
+      const { b, bDb, warnings } = await restoreJoin();
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'title T1' });
+      expect(warnings.find((w) => w.code === 'W_SYNC_HELD')?.message).toContain(says);
+      expect(warnings.find((w) => w.code === UNREAD)?.message).not.toContain('sync enable push');
+      // The next login does not turn it on either.
+      expect((await autoEnable(b)).status).toBe('kept-off');
+      expect(await flagsOf(b, bDb)).toEqual([false, false]);
+      expect(uploads()).toBe(sent);
+      fake.statusFailure = null;
+      fake.syncHold = { held: false };
+      expect((await autoEnable(b)).status).toBe('joined');
+      expect(await flagsOf(b, bDb)).toEqual([true, true]);
+    });
+
+    it.each([
+      ['a server that stops answering', () => fake.stopStatus()],
+      ['a project this account no longer sees', () => fake.hideProject(REMOTE_PROJECT)],
+    ])('%s does not end a hold it reported (T16381)', async (_label, change) => {
+      await syncingA();
+      fake.syncHold = HELD;
+      const { b } = await restoreJoin();
+      change();
+      const again = await autoEnable(b);
+      expect(again.status).toBe('kept-off');
+      expect(again.warnings.map((w) => w.message)).toContain(HELD_LINE);
+    });
+
+    it('cleo sync enable push by hand works during a hold and names it first (T16381)', async () => {
+      await syncingA();
+      fake.syncHold = HELD;
+      const { b, bDb } = await restoreJoin();
+      const byHand = await on(b, () =>
+        enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true })),
+      );
+      expect(byHand.status).toBe('joined');
+      expect(byHand.warnings[0]).toEqual({ code: 'W_SYNC_HELD', message: HELD_LINE });
+      expect(await flagsOf(b, bDb)).toEqual([true, true]);
+    });
+
+    it('a restore over a store that already joined stays off without an answer about a hold (T16381)', async () => {
+      await syncingA();
+      const { b, bDb } = await restoreJoin();
+      expect(await flagsOf(b, bDb)).toEqual([true, true]);
+      // Off with its cut in place and no mark, as an older CLEO left it.
+      const { disableSyncFlags } = await import('../../store/sync/disable.js');
+      await on(b, async () => disableSyncFlags(await storeOf(bDb)));
+      fake.syncHold = undefined;
+      const again = await on(b, () =>
+        restoreNexusVault(
+          vopts(b, {
+            mode: 'restore',
+            projectId: REMOTE_PROJECT,
+            into: b.root,
+            force: true,
+            allowUnreleased: true,
+            relink: async () => {
+              b.replicaId = ensureProjectReplica(await storeOf(bDb), {
+                dbPath: bDb,
+                mode: 'live',
+              }).replicaId;
+              fake.replicas.get(REMOTE_PROJECT)?.set(b.replicaId, DEVICE_B);
+              link(b);
+              return [];
+            },
+          }),
+        ),
+      );
+      expect(again.status).toBe('restored');
+      expect(again.warnings.find((w) => w.code === 'W_SYNC_HELD')?.message).toContain(
+        UNCONFIRMED_LINE,
+      );
+      expect(await flagsOf(b, bDb)).toEqual([false, false]);
+      expect((await autoEnable(b)).status).toBe('kept-off');
+    });
+
+    it('cleo sync disable on the first computer rules only there, not on the second (T16381)', async () => {
+      const a = await syncingA();
+      const aDb = path.join(a.root, '.cleo', 'cleo.db');
+      const { disableSyncFlags, isSyncDisabledByOperator, markSyncDisabled } = await import(
+        '../../store/sync/disable.js'
+      );
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        markSyncDisabled(db, { reason: 'large backlog' });
+        disableSyncFlags(db);
+      });
+      const { b, bDb, warnings } = await restoreJoin();
+      expect(warnings.map((w) => w.code)).not.toContain('W_SYNC_HELD');
+      expect(await on(b, async () => isSyncDisabledByOperator(await storeOf(bDb)))).toBe(false);
+      expect(await flagsOf(b, bDb)).toEqual([true, true]);
+      expect(await on(a, async () => isSyncDisabledByOperator(await storeOf(aDb)))).toBe(true);
+      expect(await flagsOf(a, aDb)).toEqual([false, false]);
     });
 
     it("a fresh device restores, and cloud sync applies the other device's ops with no enable step", async () => {

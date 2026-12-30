@@ -3593,6 +3593,8 @@ export type {
   NexusDeviceListState,
   NexusErrorMapping,
   NexusStatusCheckId,
+  NexusSyncHold,
+  SyncHold,
 } from './nexus-cloud.js';
 export {
   CLOUD_STATUS_VERDICTS,
@@ -3630,6 +3632,7 @@ export {
   nexusCloudStatusSchema,
   nexusCloudUserSchema,
   nexusCloudWhoamiSchema,
+  nexusSyncHoldSchema,
 } from './nexus-cloud.js';
 // === Guided first run of `cleo login nexus` (T13102) ===
 export {

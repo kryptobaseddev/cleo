@@ -75,6 +75,7 @@ import type {
   CloudVerifyResult,
   CloudWarning,
   PortableBundleManifest,
+  SyncHold,
 } from '@cleocode/contracts';
 import {
   type Checkpoint,
@@ -89,6 +90,7 @@ import {
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
   NEXUS_PAGE_LIMIT_MAX,
   type NexusCloudReplica,
+  type NexusSyncHold,
   nexusCloudDevicePageSchema,
   nexusCloudReplicaPageSchema,
   nexusCloudStatusSchema,
@@ -127,12 +129,13 @@ import { localBacklog } from '../store/sync/apply-intent.js';
 import { setCaptureEnabled } from '../store/sync/capture.js';
 import {
   clearSyncDisabled,
+  describeSyncDisabled,
   isSyncDisabledByOperator,
   readSyncDisabled,
   reenableSyncFlags,
   syncOffAdvice,
 } from '../store/sync/disable.js';
-import { isSyncFlagOn, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
+import { isSyncFlagOn, readSyncFlags, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
 import {
   completeGenesis,
   cutGenesisWithSnapshot,
@@ -143,6 +146,7 @@ import {
   joinStream,
   readGenesisCut,
 } from '../store/sync/genesis.js';
+import { clearSyncHold, readSyncHold, setSyncHold, syncHoldLine } from '../store/sync/hold.js';
 import { inboxCounts, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
 import {
   type PullStreamReport,
@@ -224,6 +228,7 @@ import { NexusAccountError } from './nexus-auth.js';
 import { nexusQueryPath } from './nexus-cloud.js';
 import { nexusApiErrorToAccountError } from './nexus-enrol.js';
 import { readNexusProjectLink } from './nexus-link.js';
+import { safeNexusProjectName } from './nexus-project-names.js';
 import {
   connectNexusVault,
   type NexusAccountKey,
@@ -2227,9 +2232,42 @@ export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
 const SYNC_DISABLED_KEPT_MESSAGE =
   'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on';
 
+/** Warning code: the project is on hold, or a restore could not learn whether it is (T16381). */
+export const W_SYNC_HELD = 'W_SYNC_HELD';
+
 /** The warnings an automatic enable reports back to its caller's envelope (T14911). */
 export function keptOffWarnings(r: { warnings?: readonly CloudWarning[] }): CloudWarning[] {
-  return (r.warnings ?? []).filter((w) => w.code === W_SYNC_DISABLED_KEPT);
+  return (r.warnings ?? []).filter(
+    (w) => w.code === W_SYNC_DISABLED_KEPT || w.code === W_SYNC_HELD,
+  );
+}
+
+/** The mark of a store that could not learn whether its project is on hold. */
+const unconfirmedHold = (): SyncHold => ({
+  source: 'unconfirmed',
+  reason: null,
+  since: null,
+  checkedAt: new Date().toISOString(),
+});
+
+/**
+ * What Cleo Nexus says about a hold on the project: `null` when it never had one, `undefined` when
+ * Nexus did not say (an older server, no answer, or a project this account cannot see, for which the
+ * server's `null` means nothing).
+ */
+async function askSyncHold(
+  conn: NexusVaultConnection,
+  projectId: string,
+): Promise<NexusSyncHold | null | undefined> {
+  try {
+    const status = await conn.find(
+      nexusQueryPath('/v1/status', { projectId }),
+      nexusCloudStatusSchema,
+    );
+    return status?.project?.registered === true ? status.project.syncHold : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function enableSyncPushImpl(
@@ -2238,6 +2276,8 @@ async function enableSyncPushImpl(
     allowUnreleased?: boolean;
     /** Automatic callers (login, cloud restore): do not turn back on a store the operator disabled. */
     keepDisabled?: boolean;
+    /** A restore just placed this store: without an answer about a hold it stays off (T16381). */
+    afterRestore?: boolean;
   } = {},
 ): Promise<CloudSyncPushEnableResult> {
   if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) {
@@ -2265,26 +2305,33 @@ async function enableSyncPushImpl(
       ? await openDualScopeDbAtPath('global', t.dbPath)
       : await openDualScopeDbAtPath('project', t.dbPath),
   );
+  const keptOff = (warning: CloudWarning): CloudSyncPushEnableResult => ({
+    apiUrl: conn.apiUrl,
+    scope: t.scope,
+    streamId: t.streamId,
+    status: 'kept-off',
+    cut: genesisCutOf(db, t.streamId) ?? 0,
+    sealed: 0,
+    folded: 0,
+    baselined: {},
+    snapshot: null,
+    deltaSegmentSeq: null,
+    replicaSeqFloor: null,
+    warnings: [...warnings, warning],
+  });
   // T14911: a store the operator turned off with `cleo sync disable` stays off for the automatic
   // callers (login, cloud restore), whatever its cut state; only an explicit enable turns it back on.
   if (opts.keepDisabled === true && isSyncDisabledByOperator(db)) {
-    warnings.push({ code: W_SYNC_DISABLED_KEPT, message: SYNC_DISABLED_KEPT_MESSAGE });
-    return {
-      apiUrl: conn.apiUrl,
-      scope: t.scope,
-      streamId: t.streamId,
-      status: 'kept-off',
-      cut: genesisCutOf(db, t.streamId) ?? 0,
-      sealed: 0,
-      folded: 0,
-      baselined: {},
-      snapshot: null,
-      deltaSegmentSeq: null,
-      replicaSeqFloor: null,
-      warnings,
-    };
+    return keptOff({ code: W_SYNC_DISABLED_KEPT, message: SYNC_DISABLED_KEPT_MESSAGE });
   }
-  if (opts.keepDisabled !== true) clearSyncDisabled(db);
+  if (opts.keepDisabled !== true) {
+    // The hold is named before sync goes on (T16381): the person decides knowing it.
+    const disabled = readSyncDisabled(db);
+    if (disabled !== null) {
+      warnings.unshift({ code: W_SYNC_HELD, message: describeSyncDisabled(disabled) });
+    }
+    clearSyncDisabled(db);
+  }
   // The cut seals as the store's bound replica; the stream knows it by the link's.
   const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
   if (bound !== replicaId) {
@@ -2293,6 +2340,33 @@ async function enableSyncPushImpl(
       `this store is bound to replica ${bound ?? '(none)'}, but ${t.streamId} knows it as ${replicaId}`,
       'nothing was cut; relink the project (`cleo project link`) so both name one replica',
     );
+  }
+  // T16381: turning a project's push on asks Cleo Nexus for a hold first. The mark a hold leaves in
+  // another computer's store never reaches this one, so only the server can say.
+  let holdUnknown = false;
+  if (t.projectId !== null && !readSyncFlags(db)['sync.push']) {
+    const answer = await askSyncHold(conn, t.projectId);
+    if (answer?.held === true) {
+      setSyncHold(db, {
+        source: 'server',
+        reason: safeNexusProjectName(answer.reason),
+        since: answer.since,
+        checkedAt: new Date().toISOString(),
+      });
+    } else if (answer !== undefined) {
+      clearSyncHold(db);
+    }
+    holdUnknown = answer === undefined;
+    if (holdUnknown && opts.afterRestore === true && readSyncHold(db) === null) {
+      setSyncHold(db, unconfirmedHold());
+    }
+    const hold = readSyncHold(db);
+    if (hold !== null) {
+      const warning = { code: W_SYNC_HELD, message: syncHoldLine(hold) };
+      if (opts.keepDisabled === true) return keptOff(warning);
+      warnings.unshift(warning);
+      clearSyncHold(db);
+    }
   }
   const saved = genesisBundlePaths(t);
   const cutBefore = genesisCutOf(db, t.streamId);
@@ -2341,6 +2415,19 @@ async function enableSyncPushImpl(
     parent,
   );
   if (ahead) throw ahead;
+  // T16381: without an answer about a hold, an automatic enable never joins data another computer
+  // put in the cloud. A project of this store's own goes on as before.
+  if (
+    opts.keepDisabled === true &&
+    holdUnknown &&
+    cutBefore === undefined &&
+    parent !== null &&
+    parent.replicaId !== replicaId
+  ) {
+    const hold = unconfirmedHold();
+    setSyncHold(db, hold);
+    return keptOff({ code: W_SYNC_HELD, message: syncHoldLine(hold) });
+  }
   // T13302: `genesis_pending` means "not confirmed stored", not "never
   // pushed". A push the server accepted before this process died left the
   // genesis checkpoint on the stream: adopt it, never cut a second genesis.
@@ -4967,7 +5054,11 @@ export function pushNexusVault(
  *   `E_NEXUS_VAULT_NOT_LINKED`, or a mapped API error.
  */
 export function enableSyncPush(
-  opts: NexusVaultCommandOptions & { allowUnreleased?: boolean; keepDisabled?: boolean } = {},
+  opts: NexusVaultCommandOptions & {
+    allowUnreleased?: boolean;
+    keepDisabled?: boolean;
+    afterRestore?: boolean;
+  } = {},
 ): Promise<CloudSyncPushEnableResult> {
   return mapped(() => enableSyncPushImpl(opts));
 }
@@ -5080,7 +5171,8 @@ async function acquireCloudSyncLock(): Promise<() => Promise<void>> {
 /**
  * `cleo cloud pull` / `cleo cloud restore`: verify and activate a snapshot.
  * A restore then turns sync on for the store it restored (T13718), never the
- * other scope, and leaves a store disabled with `cleo sync disable` off (T14911).
+ * other scope, and leaves a store disabled with `cleo sync disable` off (T14911)
+ * and a project on hold in Cleo Nexus, or without an answer about it, too (T16381).
  *
  * @param opts - Mode, snapshot, project and target overrides;
  *   `allowUnreleased` for tests and staging only.
@@ -5106,8 +5198,19 @@ export async function restoreNexusVault(
     ...vault
   } = opts;
   const sync = await turnSyncOnAfterJoin(vault, result);
-  const joined = { ...result, warnings: [...result.warnings, ...sync.warnings] };
   const behind = result.warnings.some((w) => w.code === W_JOURNAL_UNREAD);
+  // T16381: that warning's remedy turns sync on, which nobody should be told during a hold.
+  const held = sync.warnings.some((w) => w.code === W_SYNC_HELD);
+  const restored = result.warnings.map((w) =>
+    held && w.code === W_JOURNAL_UNREAD
+      ? {
+          ...w,
+          message:
+            'the snapshot is restored, but Cleo Nexus holds newer changes; they arrive once sync is on',
+        }
+      : w,
+  );
+  const joined = { ...result, warnings: [...restored, ...sync.warnings] };
   return sync.on && behind ? readJournalAfterRestore(vault, joined, seen.headSeq) : joined;
 }
 
@@ -5214,7 +5317,13 @@ async function turnSyncOnAfterJoin(
   for (const scope of scopes) {
     try {
       const kept = keptOffWarnings(
-        await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
+        await enableSyncPush({
+          ...opts,
+          projectRoot,
+          scope,
+          keepDisabled: true,
+          afterRestore: true,
+        }),
       );
       warnings.push(...kept);
       if (kept.length > 0) on = false;
