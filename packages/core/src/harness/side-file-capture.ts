@@ -26,7 +26,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, join, relative } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import {
@@ -73,13 +73,13 @@ export interface SideFileCall extends SideFileCaller {
   readonly input: HookJsonValue | undefined;
 }
 
-/** A write that must not happen; its text is stored. */
+/** A write that must not happen, or a page beside it, and where its text is. */
 export interface RefusedSideFile {
   readonly path: string;
   readonly kind: SideFileKind | null;
-  readonly id: string;
-  /** Command that prints the stored text. */
-  readonly read: string;
+  /** The stored copy and the command that prints it. Neither, when nothing was kept. */
+  readonly id?: string;
+  readonly read?: string;
 }
 
 /** The store function, injectable for tests. */
@@ -156,6 +156,28 @@ function isTracked(repo: string, path: string): boolean {
   }
 }
 
+/** Whether git ignores the file. No answer counts as yes: then nothing is copied. */
+function isIgnored(repo: string, path: string): boolean {
+  try {
+    execFileSync(
+      'git',
+      ['-C', repo, 'check-ignore', '-q', '--', path],
+      boundedExecOptions({ stdio: 'ignore', timeout: 1000 }),
+    );
+    return true;
+  } catch (error) {
+    return !(error instanceof Error && 'status' in error && error.status === 1);
+  }
+}
+
+/** Whether the file lies in one of the folders the project or the person excluded. */
+export function isExcluded(path: string, folders: readonly string[]): boolean {
+  return folders.some((folder) => {
+    const inside = relative(realPath(folder), path);
+    return inside === '' || !(inside.startsWith('..') || isAbsolute(inside));
+  });
+}
+
 /** Whether the person named the file. Kept for the check at commit, which sees no transcript. */
 function isAskedFor(call: SideFileCaller, path: string, env: Env): boolean {
   const name = basename(path);
@@ -202,6 +224,7 @@ export function judge(
       ...facts,
       tracked: !staged && repo !== null && isTracked(repo, path),
       named: ours && isAskedFor(call, path, env),
+      ignored: ours && repo !== null && isIgnored(repo, path),
     },
     env,
   );
@@ -452,14 +475,19 @@ export async function captureSideFiles(
           return [];
         }
         const text = file.text();
-        if (call.project === null) why = 'no-project';
-        else if (text === null || Buffer.byteLength(text) > MAX_BYTES) why = 'text-not-seen';
+        if (isExcluded(path, set.exclude)) why = 'excluded';
+        else if (set.mode === 'observe') why = 'counted';
+        else if (call.project === null) why = 'no-project';
+        else if (verdict.reason === 'private-folder') {
+          why = 'refused-unkept';
+          refused.push({ path, kind: verdict.kind });
+        } else if (text === null || Buffer.byteLength(text) > MAX_BYTES) why = 'text-not-seen';
         else if (text.trim() !== '') {
           const { project } = call;
           const saved = await storeSideFile({ ...call, project }, path, text, verdict, env, save);
           // A masked copy is not the whole text, so the file must be written too.
           if (saved.masked) why = 'stored-masked';
-          else if (set.mode === 'enforce' && verdict.action === 'refuse') {
+          else if (verdict.action === 'refuse') {
             why = 'refused';
             refused.push({ path, kind: verdict.kind, id: saved.id, read: saved.read });
           } else if (verdict.reason === 'agent-page')
@@ -482,10 +510,12 @@ export async function captureSideFiles(
   return refused;
 }
 
-/** One line per file: its name, the record and how to read it. */
+/** One line per file: its name, the copy and how to read it, or that there is none. */
 export function storedLine({ path, kind, id, read }: RefusedSideFile): string {
-  const name = basename(path).replace(/[^\w.-]+/g, ' ');
-  return `${name} (${kind ?? 'tracking'}): stored whole as ${id}. Read it with: ${read}`;
+  const name = `${basename(path).replace(/[^\w.-]+/g, ' ')} (${kind ?? 'tracking'})`;
+  return id === undefined
+    ? `${name}: NOTHING of it was kept. Its folder is private (git ignores it, or a folder name begins with a dot), so CLEO takes no copy. Save what the next agent needs yourself, with cleo save.`
+    : `${name}: stored whole as ${id}. Read it with: ${read}`;
 }
 
 /** What the agent is told beside a page that was written and stored. */
@@ -501,7 +531,7 @@ export function keptText(kept: readonly RefusedSideFile[]): string {
  */
 export function refusalText(refused: readonly RefusedSideFile[]): string {
   return [
-    '[cleo] Not written, and nothing is lost. CLEO keeps the state of your work, so that cleo resume and every other agent can see it.',
+    '[cleo] Not written. CLEO keeps the state of your work, so that cleo resume and every other agent can see it.',
     ...refused.map(storedLine),
     'Another name or another folder is no way out, /tmp included. To change it, give the whole text to cleo save, or send this file again: that becomes the next version. A shell command did not run at all; repeat the rest of it without this file. If the person asked for this file by name, tell them it was held back.',
   ].join('\n');

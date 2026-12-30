@@ -17,7 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   captureSideFiles,
   isNamedFile,
@@ -28,7 +28,6 @@ import {
   projectOfSession,
   type RefusedSideFile,
   readText,
-  recordKind,
   refusalText,
   rememberNamedFiles,
 } from '../side-file-capture.js';
@@ -48,6 +47,7 @@ beforeEach(() => {
   saved = [];
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -148,9 +148,40 @@ describe('captureSideFiles', () => {
     expect(JSON.stringify(lines())).not.toContain(repo);
   });
 
-  it('stores but does not refuse in observe mode', async () => {
+  it('only counts in observe mode', async () => {
     expect(await capture(resume(), { mode: 'observe' })).toEqual([]);
-    expect(saved).toHaveLength(1);
+    expect(saved).toEqual([]);
+    expect(lines()).toMatchObject([{ action: 'refuse', result: 'counted' }]);
+  });
+
+  it('refuses a clear name in a folder git ignores, keeps nothing and says so', async () => {
+    writeFileSync(join(repo, '.gitignore'), 'machine-notes/\n');
+    mkdirSync(join(repo, 'machine-notes'));
+    const files = ['machine-notes/RESUME.md', '.capture/RESUME.md'];
+    for (const name of files) {
+      const refused = await capture({ file_path: join(repo, name), content: 'mine' });
+      expect(refused).toEqual([{ path: join(repo, name), kind: 'resume' }]);
+      expect(refusalText(refused)).toContain('NOTHING of it was kept');
+      expect(refusalText(refused)).toContain('with cleo save');
+    }
+    await capture({ file_path: join(repo, 'machine-notes', 'result.txt'), content: 'a b c' });
+    expect(saved).toEqual([]);
+  });
+
+  it('leaves the excluded folders of the project and of the person alone', async () => {
+    vi.stubEnv('CLEO_CONFIG_HOME', join(home, 'config'));
+    const config = (dir: string, exclude: string[]) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'config.json'), JSON.stringify({ sideFiles: { exclude } }));
+    };
+    config(join(repo, '.cleo'), ['notes', '~/own']);
+    config(join(home, 'config'), ['drafts']);
+    for (const path of ['notes/a/TODO.md', 'drafts/TODO.md', '../home/own/TODO.md'])
+      expect(await capture({ file_path: join(repo, path), content: 'x' })).toEqual([]);
+    expect(saved).toEqual([]);
+    expect(await capture({ file_path: join(repo, 'notes-2/TODO.md'), content: 'x' })).toHaveLength(
+      1,
+    );
   });
 
   it('does nothing when off, and says once who runs without it', async () => {
@@ -250,7 +281,7 @@ describe('captureSideFiles', () => {
     expect(lines()).toMatchObject([{ result: 'failed' }]);
   });
 
-  it("stores an agent's notes as notes, and not when the person named the file", () => {
+  it("only counts an agent's notes, and not when the person named the file", () => {
     const text = 'the third run failed because the lease of the other lead was still alive';
     // Not below the test's own folder: that one is temporary, where nothing is kept.
     const judged = (named: boolean) =>
@@ -266,8 +297,7 @@ describe('captureSideFiles', () => {
         },
         { HOME: home },
       );
-    expect(judged(false)).toMatchObject({ action: 'mirror', reason: 'agent-notes' });
-    expect(recordKind(judged(false))).toBe('notes');
+    expect(judged(false)).toMatchObject({ action: 'count', reason: 'agent-notes' });
     expect(judged(true).reason).toBe('named-by-person');
   });
 
