@@ -12760,4 +12760,65 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
   },
+  // T16332 — goal domain: read a project's goals. No start, close or approval here.
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'status',
+    description:
+      'goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one), without check output.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Only goals serving this task',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'progress',
+    description:
+      'goal.progress (query) — compact progress of the goal run: tasks served, state of each criterion, the next one open, budget and blocker.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Only a goal serving this task',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'draft.show',
+    description:
+      'goal.draft.show (query) — one drafted goal contract with its lock and any issues. Writes nothing.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['slug'],
+    params: [
+      {
+        name: 'slug',
+        type: 'string',
+        required: true,
+        description: 'Goal slug, as goal.status lists it',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
 ];

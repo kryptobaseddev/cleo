@@ -556,8 +556,8 @@ importers:
         version: 4.3.6
     devDependencies:
       '@cleocode/goal':
-        specifier: ^0.14.5
-        version: 0.14.5
+        specifier: ^0.15.0
+        version: 0.15.0
       '@cleocode/utils':
         specifier: workspace:*
         version: link:../utils
@@ -1456,8 +1456,8 @@ packages:
       react:
         optional: true
 
-  '@cleocode/goal@0.14.5':
-    resolution: {integrity: sha512-IbccWhoByHXeAOiclzcit9XfQDGi7Ql1opaPy+StfMFCEfyI3SLHeyXAChnK01REj+EWsFxk1NgAhWN9WS6rGQ==}
+  '@cleocode/goal@0.15.0':
+    resolution: {integrity: sha512-4HczHMAFvjit3PiqBC/e/9bkZ7ue+nwt6NFBiI8kYK3TsiNoZfM0dXz2x7Qqyu0GbnbU2eBLIkrCdtLNnSF41g==}
     engines: {node: '>=22.14.0', opencode: '>=2.0.22'}
     hasBin: true
     peerDependencies:
@@ -7181,7 +7181,7 @@ snapshots:
       yaml: 2.8.3
       zod: 4.6.7
 
-  '@cleocode/goal@0.14.5': {}
+  '@cleocode/goal@0.15.0': {}
 
   '@cleocode/lafs-protocol@1.8.0':
     dependencies:
