@@ -437,7 +437,11 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(open).toHaveLength(2);
     expect(open).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ goal: name, sameWords: ['ship-a'] }),
+        expect.objectContaining({
+          goal: name,
+          sameWords: ['ship-a'],
+          continue: 'cleo goal resume ship-a',
+        }),
         expect.objectContaining({ goal: 'ship-a', runId: before.runId, sameWords: [name] }),
       ]),
     );

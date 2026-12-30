@@ -484,7 +484,11 @@ async function withoutHook(
  * The command that continues a goal nobody drives; for an aborted one also the command that
  * ends it.
  */
-function continueWith(goal: OpenGoal, here: string): string | undefined {
+function continueWith(
+  goal: OpenGoal,
+  here: string,
+  matches?: readonly string[],
+): string | undefined {
   const { slug, files, run } = goal;
   const end = `to end it: cleo goal end ${slug}`;
   if (files === 'interrupted') return `cleo-goal import --finish ${slug}`;
@@ -493,6 +497,8 @@ function continueWith(goal: OpenGoal, here: string): string | undefined {
     if (isSessionActive(goal)) return run.status === 'aborted' ? end : undefined;
     const reopen = reopenCommand(goal, here);
     if (!isMovable(run)) return run.status === 'aborted' ? end : reopen;
+    if (matches?.length)
+      return matches.length === 1 ? `cleo goal resume ${matches[0]}` : 'cleo goal status --open';
     const go = `cleo goal resume ${slug}${reopen ? `; or in ${keeperOf(run).name}: ${reopen}` : ''}`;
     return run.status === 'aborted' ? `${go}; ${end}` : go;
   }
@@ -635,6 +641,17 @@ export async function* matchingOwnerWords(goals: readonly OpenGoal[]) {
   }
 }
 
+async function linksByGoal(open: readonly OpenGoal[]) {
+  const links = new Map<OpenGoal, string[]>();
+  for await (const { native, managed } of matchingOwnerWords(open)) {
+    const names = links.get(native) ?? [];
+    names.push(managed.slug);
+    links.set(native, names);
+    links.set(managed, [native.slug]);
+  }
+  return links;
+}
+
 /**
  * Every open goal of a project, the one the owner set last first.
  *
@@ -644,19 +661,13 @@ export async function* matchingOwnerWords(goals: readonly OpenGoal[]) {
 export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]> {
   const root = realpathSync(projectRoot);
   const open = await openGoals(root);
-  const links = new Map<OpenGoal, string[]>();
-  for await (const { native, managed } of matchingOwnerWords(open)) {
-    const names = links.get(native) ?? [];
-    names.push(managed.slug);
-    links.set(native, names);
-    links.set(managed, [native.slug]);
-  }
+  const links = await linksByGoal(open);
   const rows = open.map(async (goal): Promise<OpenGoalRow> => {
     const { slug, runId, title, run, same } = goal;
     const stopped = undriven(goal);
     const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
     const state = stopped ?? byHand;
-    const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root);
+    const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root, links.get(goal));
     return {
       goal: slug,
       runId,
@@ -822,10 +833,11 @@ export async function currentGoal(
       ? goalStalledSince(run.status, await readGoalTurns(goal.root, slug, runId, env, 500))
       : null;
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
+  const matches = why && goal.inHarness && !ended ? (await linksByGoal(open)).get(goal) : undefined;
   const line = goalLine(
     goal,
     why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
-    (why && !goal.run.ended && continueWith(goal, root)) || read,
+    (why && !goal.run.ended && continueWith(goal, root, matches)) || read,
     open.length > 0 ? rest : [],
     ends,
   );
