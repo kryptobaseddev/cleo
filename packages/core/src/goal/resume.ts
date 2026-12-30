@@ -334,16 +334,20 @@ export async function resumeGoal(
   if (!chosen.success) {
     const next = options.slug && (await continuedBy(root, options.slug));
     // The session that held the old goal does not hold this one.
-    return next ? resumeGoal(root, { ...options, slug: next, from: undefined }) : chosen;
+    return next
+      ? resumeGoal(root, { ...options, slug: next, folder: undefined, from: undefined })
+      : chosen;
   }
   const goal = chosen.data;
   if (goal.inHarness && goal.root === root) {
     const { adoptHarnessGoal } = await import('./adopt.js');
-    const adopted = await adoptHarnessGoal(root, goal, options);
+    const adopted = await adoptHarnessGoal(root, goal, options, open);
     if (!adopted.success) return adopted;
     const { slug, held, from } = adopted.data;
     const holder = held ? from.sessionId : undefined;
-    const taken = await resumeGoal(root, { ...options, slug, from: holder });
+    // The folder named the project; the new goal has one of its own.
+    const next = { ...options, slug, folder: undefined, from: holder };
+    const taken = await resumeGoal(root, next);
     return taken.success ? engineSuccess({ ...taken.data, continuedFrom: from }) : taken;
   }
   const busy = named.find(

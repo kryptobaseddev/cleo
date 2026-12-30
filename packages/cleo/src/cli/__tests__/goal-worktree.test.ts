@@ -8,6 +8,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
@@ -253,18 +254,18 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
   const TEXT = 'Make the shop fast: "really" fast,\n  not just faster. # Ünïcode';
 
   /** What Claude Code writes when a goal is set and judged once, so many hours ago. */
-  function setInClaude(hours: number): void {
+  function setInClaude(hours: number, session = HOLDER): void {
     const at = new Date(Date.now() - hours * 3_600_000);
     const folder = join(dir, 'home', '.claude', 'projects', main.replace(/[^a-zA-Z0-9]/g, '-'));
     mkdirSync(folder, { recursive: true });
-    const file = join(folder, `${HOLDER}.jsonl`);
+    const file = join(folder, `${session}.jsonl`);
     const records = [{ sentinel: true }, { reason: 'The cart is still slow' }].map((more) => ({
       type: 'attachment',
-      sessionId: HOLDER,
+      sessionId: session,
       timestamp: at.toISOString(),
       attachment: { type: 'goal_status', met: false, condition: TEXT, ...more },
     }));
-    writeFileSync(file, records.map((record) => `${JSON.stringify(record)}\n`).join(''));
+    appendFileSync(file, records.map((record) => `${JSON.stringify(record)}\n`).join(''));
     utimesSync(file, at, at);
   }
 
@@ -333,6 +334,26 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     },
     120_000,
   );
+
+  it('takes every copy of the text along, and starts anew when the owner sets it again', () => {
+    setInClaude(3);
+    setInClaude(4, 'cccccccc-3333-4333-8333-333333333333');
+    const session = { CODEX_THREAD_ID: NEXT };
+    const command = ['goal', 'resume', 'claude:aaaaaaaa', '--folder', main];
+    const moved = cleo(main, session, ...command);
+    expect(moved.success, JSON.stringify(moved.error)).toBe(true);
+    const first = theGoal();
+
+    // Paused, so that it can be ended at once; its run file stays as it is.
+    const file = join(first.folder, 'run.json');
+    writeFileSync(file, JSON.stringify({ ...first.run, status: 'paused' }));
+    expect(cleo(main, session, 'goal', 'end', first.goal).success).toBe(true);
+    expect(cleo(main, null, 'goal', 'status', '--open').data.goals).toEqual([]);
+    setInClaude(-0.01);
+    const again = cleo(main, session, ...command.slice(0, 3), '--from', HOLDER);
+    expect(again.success, JSON.stringify(again.error)).toBe(true);
+    expect(theGoal().goal).toBe(`${first.goal}-2`);
+  }, 120_000);
 
   it('stays with a session that may still work, until the caller names it', () => {
     setInClaude(0);

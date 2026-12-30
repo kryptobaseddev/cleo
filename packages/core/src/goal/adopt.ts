@@ -10,7 +10,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GOAL_CONTRACT_SCHEMA, type GoalContract, type GoalRunCopy } from '@cleocode/contracts';
 import {
@@ -53,9 +53,6 @@ export interface AdoptedFrom {
   readonly note: string;
 }
 
-/** States of a run that nobody can take over any more. */
-const FINISHED = ['complete', 'failed', 'aborted', 'superseded'];
-
 /** The slug of the goal that continues a harness goal: the same one at every try. */
 const slugFor = ({ id, run }: OpenGoal): string => {
   const [, session = '', digest = ''] = id.split(':');
@@ -76,7 +73,7 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
     scope: { in: [], out: [] },
     non_goals: ["Anything the owner's words do not ask for"],
     constraints: [
-      `The owner set this goal with /goal in ${keeperOf(goal.run).name} and gave no criteria. C1 is no criterion of the owner: it only asks whether the owner's words are met. Before the first step, propose criteria for the task to the owner or the lead. Until they accept some, the words alone decide.`,
+      `The owner set this goal with /goal in ${keeperOf(goal.run).name} and gave no criteria. C1 is no criterion of the owner: it only asks whether the owner's words are met. The non-goal is not from the owner either. Before the first step, propose criteria for the task to the owner or the lead. Until they accept some, the words alone decide.`,
     ],
     criteria: [
       {
@@ -181,6 +178,7 @@ function startAs(
  * @param goal - The goal.
  * @param options - The session it is taken from, when the caller says it is lost, and the
  *   caller's own session where the environment does not name it.
+ * @param open - The open goals of the project.
  * @returns The new goal's slug, whether the old session still holds it, and what the old goal
  *   was; or why nothing was started.
  */
@@ -188,6 +186,7 @@ export async function adoptHarnessGoal(
   root: string,
   goal: OpenGoal,
   options: { readonly from?: string; readonly session?: string },
+  open: readonly OpenGoal[],
 ): Promise<
   EngineResult<{ readonly slug: string; readonly held: boolean; readonly from: AdoptedFrom }>
 > {
@@ -240,19 +239,27 @@ export async function adoptHarnessGoal(
     note: `CLEO cannot stop the goal in ${name}. If that session is opened again, run /goal clear there first, or two sessions drive the same goal.`,
   };
   const [store] = await draftDirectories(root);
-  // The owner can set a goal again whose first run is finished.
+  // The owner can set a goal again whose first run is over, also by cleo goal end. Only an
+  // open run may stand for this goal.
   let slug = slugFor(goal);
-  for (let n = 2; FINISHED.includes(readRun(join(store, slug))?.status ?? ''); n++)
-    slug = `${slugFor(goal)}-${n}`;
+  const isOver = (): boolean =>
+    readRun(join(store, slug)) !== null &&
+    !open.some((other) => other.slug === slug && other.root === root);
+  for (let n = 2; isOver(); n++) slug = `${slugFor(goal)}-${n}`;
   const folder = join(store, slug);
   const by = await callerName(root);
   if (!readRun(folder)) {
     mkdirSync(folder, { recursive: true });
     const file = join(folder, 'goal.yaml');
-    if (!existsSync(file))
-      writeFileSync(file, renderGoalYaml(contractFor(goal, slug, from)), { flag: 'wx' });
+    if (!existsSync(file)) {
+      // Whole or not at all: half a contract would fail every later try.
+      const pending = `${file}.${process.pid}.tmp`;
+      writeFileSync(pending, renderGoalYaml(contractFor(goal, slug, from)));
+      renameSync(pending, file);
+    }
     const started = startAs(root, slug, from, by);
-    if (!started.success) return started;
+    // Another caller may have started it at the same moment.
+    if (!started.success && !readRun(folder)) return started;
   }
   // The run exists: from here on it stands for the goal, also when the take-over is refused.
   if (goal.storedRevision === null) await copyGoals(goal.root, { wait: 8_000 });
@@ -266,6 +273,6 @@ export async function adoptHarnessGoal(
   });
   const now = readRun(folder);
   const held = (now?.bound?.sessionID ?? now?.sessionID) === sessionId;
-  const open = closed ? '' : ` ${goal.slug} is still in the list: cleo goal end ${goal.slug}`;
-  return engineSuccess({ slug, held, from: { ...from, note: `${from.note}${open}` } });
+  const left = closed ? '' : ` ${goal.slug} is still in the list: cleo goal end ${goal.slug}`;
+  return engineSuccess({ slug, held, from: { ...from, note: `${from.note}${left}` } });
 }

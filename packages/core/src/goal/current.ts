@@ -604,7 +604,7 @@ export const isNamed = ({ slug, same, inHarness, run }: OpenGoal, name: string):
 /** The goal that continues one of a harness that was moved to CLEO Goal (T16662). */
 export async function continuedBy(root: string, name: string): Promise<string | undefined> {
   const { ended } = await goalsToShow(root);
-  return ended.find((goal) => goal.slug === name && goal.run.ended?.continuedBy)?.run.ended
+  return ended.find((goal) => isNamed(goal, name) && goal.run.ended?.continuedBy)?.run.ended
     ?.continuedBy;
 }
 
