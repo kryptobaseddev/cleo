@@ -95,18 +95,18 @@ export const saveCommand = defineCommand({
       }
       const { whoSwitches } = await import('@cleocode/core/harness/side-file-setting.js');
       const { resolve } = await import('node:path');
-      const copies = await core.forgetCopies(
+      const { copies, removed, logCleared } = await core.forgetCopies(
         project,
         folder ? { folder: resolve(folder) } : { id: args.forget ?? '' },
         { apply: args.yes, who: args.agent ?? whoSwitches(process.env) },
       );
       cliOutput(
-        { count: copies.length, removed: args.yes === true && copies.length > 0, copies },
+        { count: copies.length, removed, ...(removed && { logCleared }), copies },
         {
           ...out,
-          message: args.yes
-            ? `Removed ${copies.length} copies. Snapshots and backups made before still hold them.`
-            : `${copies.length} copies would go. Repeat with --yes to remove them.`,
+          message: !removed
+            ? `${copies.length} copies found, none removed.${copies.length ? ' Repeat with --yes to remove them.' : ''}`
+            : `Removed ${copies.length} copies from this project. Snapshots and backups made before still hold them.${logCleared ? '' : ' Another process has the store open, so their text can still be in the log file beside it (cleo.db-wal) until the last one closes it.'}`,
         },
       );
       return;
