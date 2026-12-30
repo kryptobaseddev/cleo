@@ -632,6 +632,9 @@ const PRINTS_ENVIRONMENT = /^(?:env|printenv|export|set|declare)$/;
 /** Commands that put what they read into variables. */
 const FILLS_VARIABLES = /^(?:\.|source|for|read|export|declare|local|mapfile|readarray)$/;
 
+/** What the shell replaces by names or a list in an unquoted word. */
+const WILDCARD = /[*?]|\[.+\]|\{.*(?:,|\.\.).*\}|^~/;
+
 const ESCAPES: Readonly<Record<string, string>> = { n: '\n', t: '\t', r: '\r', '\\': '\\' };
 
 /** The text with `\n`, `\t`, `\r` and `\\` resolved, or `null` when it holds another escape. */
@@ -742,6 +745,9 @@ function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite
       : word.value;
     return known ? value : null;
   };
+  /** A word as part of a text. The shell replaces a wildcard by names nobody can know here. */
+  const spoken = (word: Word): string | null =>
+    word.globby && WILDCARD.test(word.value) ? null : fill(word, texts);
   const target = (word: Word | undefined): string | null => {
     const value = word === undefined ? null : fill(word);
     if (!value || value.startsWith('/dev/')) return null;
@@ -777,6 +783,7 @@ function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite
       const targets: { word: Word; append: boolean }[] = [];
       const inputs: Word[] = [];
       let body: Heredoc | undefined;
+      let hereWord: Word | undefined;
       for (let k = 0; k < stage.length; k++) {
         const token = stage[k] as Token;
         if (token.kind === 'word') {
@@ -787,7 +794,8 @@ function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite
         const word = stage[++k];
         if (token.op === '<<' || token.op === '<<-') body = lexed.heredocs[nextHeredoc++];
         if (token.op === '<<<' && word?.kind === 'word') {
-          const said = fill(word, texts);
+          const said = spoken(word);
+          hereWord = word;
           body = { text: said === null ? word.value : `${said}\n`, literal: said !== null };
         }
         if (token.op === '<' && word?.kind === 'word') inputs.push(word);
@@ -807,14 +815,16 @@ function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite
       }
       const name = words[first]?.value.split('/').pop() ?? '';
       const args = words.slice(first + 1);
+      const said = hereWord ? [...words, hereWord] : words;
       const plain = args.filter((word) => !word.value.startsWith('-'));
       const input: string | null = body ? (body.literal ? body.text : null) : piped;
       let output: string | null = null;
       if (name === 'cat' && args.length === 0) output = input;
       else if (name === 'echo' || name === 'printf') {
-        const said = args.map((word) => fill(word, texts));
-        const known = said.filter((word) => word !== null);
-        if (known.length === said.length) output = name === 'echo' ? echoed(known) : printed(known);
+        const texted = args.map(spoken);
+        const known = texted.filter((word) => word !== null);
+        if (known.length === texted.length)
+          output = name === 'echo' ? echoed(known) : printed(known);
       }
       const written = body !== undefined || name === 'echo' || name === 'printf';
 
@@ -830,10 +840,10 @@ function writesOf(lexed: Lexed, startDir: string, outer: ShellScope): ShellWrite
         readsSecret([...inputs, ...(speaks ? [] : args)]) ||
         opened.some((path) => holdsSecret(resolve(cwd, path))) ||
         (inner !== null && readsSecret(allWords(inner))) ||
-        words.some((word) => word.expands && SECRET_VARIABLE.test(word.value)) ||
+        said.some((word) => word.expands && SECRET_VARIABLE.test(word.value)) ||
         (body !== undefined && !body.literal && SECRET_VARIABLE.test(body.text)) ||
         (PRINTS_ENVIRONMENT.test(name) && args.length === 0) ||
-        (words.some((word) => /\$\(|`/.test(word.value)) &&
+        (said.some((word) => /\$\(|`/.test(word.value)) &&
           readsSecret(lexed.substitutions.flatMap(allWords)));
       if (secret && (name === '' || FILLS_VARIABLES.test(name))) sourced = true;
 
