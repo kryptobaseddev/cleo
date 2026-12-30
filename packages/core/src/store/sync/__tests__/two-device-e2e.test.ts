@@ -788,10 +788,25 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       write(b.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'", by('tasks.update'));
       retitle(b, 'T4', 'newer on B');
       await push(b, stream);
+      const wroteAt = nextClock();
       retitle(a, 'T1', 'then on A');
+      const before = stream.segments.length;
       await change(a, stream, NO_SEAL);
       expect(titleOf(a, 'T1')).toBe('then on A');
       await settleAll(a, b, stream);
+      // Both are sent with their own old value, and the waiting one is dated after it was written.
+      const sent = stream.segments
+        .slice(before)
+        .flatMap(decode)
+        .flatMap((t) => t.ops)
+        .filter((o) => o.u === 'uid-T1');
+      expect(sent.map((o) => [o.b?.title, o.a?.title])).toEqual([
+        ['shared', 'first on A'],
+        ['first on A', 'then on A'],
+      ]);
+      const [first = '', second = ''] = sent.map((o) => o.h);
+      expect(second > first).toBe(true);
+      expect(parseHlc(second).phys).toBeGreaterThanOrEqual(wroteAt);
       for (const r of [a, b]) {
         expect(
           r.db
@@ -821,6 +836,50 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       expect(titleOf(a, 'T1')).toBe(titleOf(b, 'T1'));
       expect(metaOf(a, 'T1')).toEqual(metaOf(b, 'T1'));
     });
+  });
+
+  it.each([
+    ...WAYS.flatMap((w) => [
+      { ...w, env: {}, frames: true },
+      { ...w, way: `${w.way} while no seal can run`, env: NO_SEAL, frames: true },
+    ]),
+    // Its rebind marked them, and its next seal forgot what the apply had written.
+    {
+      ...(WAYS[1] as (typeof WAYS)[number]),
+      way: 'a copy an older CLEO made',
+      env: {},
+      frames: false,
+    },
+  ])('$way: received values not sealed yet are never sent as own changes', async (w) => {
+    const { a, b, stream } = await sharedRows();
+    retitle(b, 'T1', 'from B');
+    write(b.db, `${newTask('T9')} DELETE FROM tasks_tasks WHERE id = 'T5'`);
+    await push(b, stream);
+    settle(a);
+    await pull(a, stream, undefined, undefined, { seal: () => {} });
+    const received = a.db
+      .prepare("SELECT DISTINCT op FROM _sync_capture WHERE state = 'live' AND kind = 'apply'")
+      .all();
+    expect(received).toHaveLength(3);
+    retitle(b, 'T1', 'later from B');
+    await push(b, stream);
+    if (!w.frames) {
+      a.db.exec(`UPDATE _sync_capture SET state = 'inherited';
+        DELETE FROM _sync_frame; DELETE FROM _sync_apply_intent;`);
+    }
+    const before = stream.segments.length;
+    await w.change(a, stream, w.env);
+    await settleAll(a, b, stream);
+    expect(stream.segments.slice(before).flatMap(decode)).toEqual([]);
+    for (const r of [a, b]) {
+      expect(['T1', 'T5', 'T9'].map((id) => titleOf(r, id))).toEqual([
+        'later from B',
+        undefined,
+        'shared',
+      ]);
+    }
+    expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    expect(metaOf(a, 'T1')).toEqual(metaOf(b, 'T1'));
   });
 
   it('a delete not sealed yet refuses the reconcile, and a later one finishes it', async () => {
