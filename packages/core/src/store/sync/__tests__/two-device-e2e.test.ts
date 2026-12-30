@@ -1013,6 +1013,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
 
     it('a received change the merged state itself could not apply waits here too', async () => {
       const { a, b, stream } = await sharedRows();
+      retitle(a, 'T4', 'unsent on A');
       retitle(b, 'T1', 'from B');
       await push(b, stream);
       const last = stream.segments.at(-1) as PulledStreamSegment;
@@ -1035,6 +1036,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
 
     it('a row or a field whose reference comes later in the same pass is applied', async () => {
       const { a, b, stream } = await sharedRows();
+      retitle(a, 'T5', 'unsent on A');
       const epic = newTask('T90').replace("'task'", "'epic'").replace("'uid-T90'", "'uid-z90'");
       write(
         b.db,
@@ -1075,8 +1077,8 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       await change(a, stream);
       await settleAll(a, b, stream);
       const slugs = (r: Replica) =>
-        r.db.prepare('SELECT id, slug FROM docs_attachments ORDER BY id').all();
-      expect(slugs(b)).toContainEqual({ id: `att-${now}`, slug: 'gate' });
+        r.db.prepare('SELECT sha256, slug FROM docs_attachments ORDER BY sha256').all();
+      expect(slugs(b)).toContainEqual({ sha256: now.repeat(64), slug: 'gate' });
       expect(slugs(a)).toEqual(slugs(b));
       expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
     });
