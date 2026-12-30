@@ -19,7 +19,9 @@ vi.mock('llmtxt/similarity', () => ({
 }));
 
 import * as simMod from 'llmtxt/similarity';
+import { seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
+import { getTaskAccessor } from '../../store/data-accessor.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
 import { searchAllProjectDocs } from '../docs-ops.js';
 
@@ -135,6 +137,66 @@ describe('T9647 — searchAllProjectDocs', () => {
     expect(totalDocs).toBe(61);
     expect(read).toHaveLength(1);
     expect(read[0]).toBeLessThan(10);
+  });
+
+  it('ranks the current plan of the work first when it is asked for in everyday words (T16683)', async () => {
+    const store = createAttachmentStore();
+    const query = 'recover goals after a crash';
+    // The words as asked stand in other docs, and more of them than the limit.
+    for (const n of [1, 2, 3])
+      await publishDoc(store, `# Audit ${n}\n\nCan an agent ${query}?\n`, `audit-${n}`, 'research');
+    await publishDoc(store, '# Goal wording\n\nNothing about it.\n', 'goal-wording', 'plan');
+    await publishDoc(
+      store,
+      '# Plan and goal recovery across providers\n\nWhat to do when a machine crashed.\n',
+      'plan-goal-recovery',
+      'plan',
+    );
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+    for (const asked of [
+      query,
+      'how do we recover a goal when it crashes',
+      'goal recovery crash',
+    ]) {
+      const { hits } = await searchAllProjectDocs(asked, { projectRoot: tmpRoot, limit: 2 });
+      expect(hits[0]?.slug, asked).toBe('plan-goal-recovery');
+      expect(hits.map(({ slug }) => slug)).not.toContain('goal-wording');
+    }
+    // An exact name still wins, and a plan about other work never does.
+    const named = await searchAllProjectDocs('audit-2', { projectRoot: tmpRoot, limit: 2 });
+    expect(named.hits[0]?.slug).toBe('audit-2');
+    const other = await searchAllProjectDocs('recover mail after a crash', {
+      projectRoot: tmpRoot,
+      limit: 2,
+    });
+    expect(other.hits.map(({ slug }) => slug)).not.toContain('plan-goal-recovery');
+  });
+
+  it('leaves a plan of finished or other work to the ordinary rules (T16683)', async () => {
+    const store = createAttachmentStore();
+    const accessor = await getTaskAccessor(tmpRoot);
+    await seedTasks(accessor, [
+      { id: 'T1', title: 'Finished', status: 'done', completedAt: '2026-12-01T00:00:00Z' },
+      { id: 'T2', title: 'Going on', status: 'pending' },
+    ]);
+    const publish = (body: string, slug: string, type: string, owner: string) =>
+      publishDoc(store, body, slug, type, 'text/markdown', owner);
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+    const first = async (query: string) =>
+      (await searchAllProjectDocs(query, { projectRoot: tmpRoot, limit: 1 })).hits[0]?.slug;
+
+    await publish('# Audit\n\nHow to recover goals after a crash.\n', 'audit', 'research', 'T2');
+    const done = '# Goal recovery\n\nAfter a crash.\n';
+    await publish(done, 'goal-recovery', 'plan', 'T1');
+    expect(await first('recover goals after a crash')).toBe('audit');
+    // The same plan also belongs to work that goes on.
+    await publish(done, 'goal-recovery', 'plan', 'T2');
+    expect(await first('recover goals after a crash')).toBe('goal-recovery');
+
+    // Every plan is a plan: the word says nothing about the work.
+    await publish('# Notes\n\nWe plan the mailbox cleanup.\n', 'notes', 'note', 'T2');
+    await publish('# Plan and mailbox rights\n\nNo cleanup.\n', 'mailbox-rights', 'plan', 'T2');
+    expect(await first('plan the mailbox cleanup')).toBe('notes');
   });
 
   it('filters before ranking words, phrases and exact slugs, including multi-owner docs', async () => {
