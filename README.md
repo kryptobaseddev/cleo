@@ -71,7 +71,11 @@ to manage devices and see which coding agents are working.
 | **What it is** | The open source tool in this repo | The hosted workspace for your projects and agents |
 | **Where it runs** | On each of your machines, as many as you like | In your browser, or on your phone's Home Screen |
 | **What you get** | Tasks, memory, docs, code intelligence and multi-agent work | Your projects, devices and live agents in one place |
+| **On your phone** | | See the agents and machines reporting to your account |
+| **Price** | Free | $20 a month or $200 a year for up to 25 projects and 5 machines. [Try it 14 days free](https://cleocode.dev/start), no card needed |
 | **Account** | None | `cleo login nexus`, or sign in at cleocode.dev |
+
+A plan for teams isn't on sale yet.
 
 Inside a project, `cleo login nexus` asks whether to link that project and upload
 an encrypted copy to your Cleo Nexus account. When an agent runs it without a
