@@ -194,7 +194,7 @@ export function unprovenContinuation(
   // Only a runtime that reports the hook would also report a binding.
   if (!bound)
     return run.stopHook
-      ? `Goal ${goal} is bound to no harness session, so no turn can continue it. In the session that works on it, run: cleo goal resume ${goal}`
+      ? `Goal ${goal} is not bound to a session yet: the end of the next turn in its session binds it. To take it over in this one, run: cleo goal resume ${goal}`
       : undefined;
   if (bound.stops !== 0 || bound.seen === true) return undefined;
   const { harness } = bound;
@@ -204,7 +204,7 @@ export function unprovenContinuation(
     'not-configured': `Its hook file has no CLEO Stop hook. ${install}`,
     untrusted: `Codex has no trust record for the hook. ${CODEX_TRUST_STEP}`,
     installed: codex
-      ? 'The hook is there and Codex has a trust record for it, so this is normal until the first turn ends. Only if a turn has ended since, look at "cleo hook stop" under /hooks in Codex: the record may be for an older entry, or the thread older than the hook.'
+      ? 'The hook is there and, as seen from here, Codex has a trust record for it, so this is normal until the first turn ends. Only if a turn has ended since, look at "cleo hook stop" under /hooks in Codex: the record may be for an older entry, or the thread older than the hook.'
       : 'This is normal until the first turn ends.',
     unknown: codex
       ? `CLEO cannot see from here whether Codex trusts the hook. If a turn has ended since: ${CODEX_TRUST_STEP}`

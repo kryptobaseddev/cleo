@@ -317,9 +317,9 @@ describe('goalStatus (T13821)', () => {
       line: expect.stringContaining('ship-a is paused, so no host is driving it'),
     });
 
-    // The session was never bound: trust is not what is missing.
+    // No turn of its session has ended yet: trust is not what is missing.
     const unbound = await status(0, 'recorded', { bound: undefined });
-    expect(unbound.warning).toMatch(/bound to no harness session.*cleo goal resume ship-a$/);
+    expect(unbound.warning).toMatch(/is not bound to a session yet.*cleo goal resume ship-a$/);
   });
 
   it('never calls an unfinished goal running without saying who drives it (T16503)', async () => {
