@@ -50,6 +50,9 @@ const originList = z
   .array(z.object({ goal: z.string(), run: z.string(), criterion: z.string(), as: z.string() }))
   .catch([]);
 
+/** Where one criterion of a contract stood before a split or combine. */
+type Origin = z.infer<typeof originList>[number];
+
 /** One goal of the project with its contract, open or not. */
 export interface ReadGoal {
   readonly slug: string;
@@ -169,7 +172,10 @@ function cameFrom(goal: ReadGoal, criterion: string, all: readonly ReadGoal[]): 
   const places: string[] = [];
   let [at, id]: [ReadGoal | undefined, string] = [goal, criterion];
   while (at) {
-    const origin = originList.parse(at.contract.meta.origin ?? []).find(({ as }) => as === id);
+    // Typed, because the next `at` is read from it.
+    const origin: Origin | undefined = originList
+      .parse(at.contract.meta.origin ?? [])
+      .find(({ as }) => as === id);
     if (!origin || places.includes(`${origin.goal}#${origin.criterion}`)) break;
     places.unshift(`${origin.goal}#${origin.criterion}`);
     id = origin.criterion;
