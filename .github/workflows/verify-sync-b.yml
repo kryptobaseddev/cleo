@@ -1,0 +1,21 @@
+name: Targeted check sync-b
+on:
+  push:
+    branches: ['verify/sync-b-c13550a1bc-1559']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.16.0' }
+      - uses: pnpm/action-setup@v4
+        with: { version: '10.30.0', run_install: false }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @cleocode/cant run build:napi
+      - run: pnpm run build
+      - run: pnpm exec vitest run packages/core/src/store/sync/apply/__tests__/applier.test.ts packages/core/src/store/sync/__tests__/rebind-at-head.test.ts packages/core/src/store/sync/merge/__tests__ packages/core/src/store/sync/__tests__/two-device-e2e.test.ts
