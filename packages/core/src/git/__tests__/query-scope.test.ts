@@ -3,7 +3,13 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { execGitSync, prependPathEntry, withQueryCache } from '@cleocode/paths';
+import {
+  execGitSync,
+  execQuerySync,
+  forgetGhAnswers,
+  prependPathEntry,
+  withQueryCache,
+} from '@cleocode/paths';
 import { getGitRoot } from '@cleocode/worktree';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { collectCheckoutEvidence, projectPathFingerprint } from '../../nexus/identity.js';
@@ -185,6 +191,72 @@ it('invalidates negative answers on a git write, and retries failed spawns', asy
     expect(queries()).toHaveLength(2);
   });
 });
+
+it.skipIf(process.platform === 'win32')(
+  'only: gh shares GitHub answers, reads git afresh and asks a failed question again (T16533)',
+  async () => {
+    const head = () => execGitSync(['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' });
+    const ask = () => execQuerySync('gh', ['repo', 'view'], { cwd: root, encoding: 'utf-8' });
+    vi.stubEnv('PATH', prependPathEntry(root, process.env['PATH']));
+    writeFileSync(join(root, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await withQueryCache(
+      async () => {
+        expect(ask).toThrow();
+        writeFileSync(join(root, 'gh'), '#!/bin/sh\necho ok\n');
+        const before = head();
+        vi.clearAllMocks();
+        expect(ask()).toBe('ok\n');
+        git('commit', '--allow-empty', '-qm', 'next');
+        execGitSync(['update-ref', 'refs/heads/other', 'HEAD'], { cwd: root });
+        expect(head()).not.toBe(before);
+        expect(await withQueryCache(async () => ask())).toBe('ok\n');
+        expect(queries().filter((q) => q === 'gh repo view')).toHaveLength(1);
+      },
+      { only: 'gh' },
+    );
+  },
+);
+
+it.skipIf(process.platform === 'win32')(
+  'only: gh shares an answer for two minutes, asks once more on request, and keeps nothing after (T16533)',
+  async () => {
+    const ask = () => execQuerySync('gh', ['api', 'runs/abc'], { cwd: root, encoding: 'utf-8' });
+    const answer = (status: string) =>
+      writeFileSync(join(root, 'gh'), `#!/bin/sh\necho '{"status":"${status}"}'\n`, {
+        mode: 0o755,
+      });
+    const count = () => queries().filter((q) => q === 'gh api runs/abc').length;
+    vi.stubEnv('PATH', prependPathEntry(root, process.env['PATH']));
+    await withQueryCache(
+      async () => {
+        vi.clearAllMocks();
+        answer('in_progress');
+        ask();
+        answer('completed');
+        expect(ask()).toContain('in_progress');
+        expect(count()).toBe(1);
+        forgetGhAnswers('abc');
+        expect(ask()).toContain('completed');
+        forgetGhAnswers('abc');
+        ask();
+        expect(count()).toBe(2);
+        // Two minutes on, the answer may have changed.
+        const now = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 119_000);
+        ask();
+        expect(count()).toBe(2);
+        clock.mockReturnValue(now + 121_000);
+        ask();
+        ask();
+        expect(count()).toBe(3);
+        clock.mockRestore();
+      },
+      { only: 'gh' },
+    );
+    await withQueryCache(async () => ask(), { only: 'gh' });
+    expect(count()).toBe(4);
+  },
+);
 
 it('shares in-flight tree fingerprints across nested plans', async () => {
   vi.clearAllMocks();
