@@ -42,21 +42,32 @@ describe('repeat-run.yml structure (T14149)', () => {
     expect(doc().concurrency.group).toMatch(/^repeat-run-/);
   });
 
-  it('runs at most three changed-tests runs at once and drops none (T16451)', () => {
+  it('runs at most three changed-tests runs at once, three more with extra, and drops none (T16451)', () => {
     const { group, queue } = doc().concurrency;
-    const expression = /^repeat-run-\$\{\{(.*)\}\}$/.exec(group)[1];
-    const line = (runNumber, commit, test = '') =>
-      new Function('inputs', 'github', 'format', 'endsWith', `return ${expression}`)(
-        { commit, test },
-        { sha: 'sha', run_number: String(runNumber) },
-        (_, a, b) => `${a}-${b}`,
-        (text, end) => text.endsWith(end),
-      );
-    const lines = Array.from({ length: 30 }, (_, n) => line(n + 100, `commit${n}`));
-    expect([...new Set(lines)].sort()).toEqual(['commit-1', 'commit-2', 'commit-3']);
+    const expressions = [...group.matchAll(/\$\{\{(.*?)\}\}/gs)].map((m) => m[1]);
+    const line = (runNumber, commit, test = '', extra = false) =>
+      expressions
+        .map((expression) =>
+          new Function('inputs', 'github', 'format', 'endsWith', `return ${expression}`)(
+            { commit, test, extra },
+            { sha: 'sha', run_number: String(runNumber) },
+            (_, a, b) => `${a}-${b}`,
+            (text, end) => text.endsWith(end),
+          ),
+        )
+        .join('');
+    const lines = (extra) =>
+      new Set(Array.from({ length: 30 }, (_, n) => line(n + 100, `commit${n}`, '', extra)));
+    expect([...lines(false)].sort()).toEqual(['commit-1', 'commit-2', 'commit-3']);
+    expect([...lines(true)].sort()).toEqual(['extra-commit-1', 'extra-commit-2', 'extra-commit-3']);
     expect(queue).toBe('max');
     // A repeated test keeps its own line.
     expect(line(7, '', 'x.test.ts')).toBe('sha-x.test.ts');
+  });
+
+  it('hands main to the selection, so that files only main changed never count (T16451)', () => {
+    const select = doc().jobs['changed-tests'].steps.find((s) => s.id === 'select');
+    expect(select.run).toMatch(/ci-changed-tests\.mjs" FETCH_HEAD HEAD origin\/main$/m);
   });
 
   it('names the test and count in the run title, which cleo cross-checks with the report', () => {

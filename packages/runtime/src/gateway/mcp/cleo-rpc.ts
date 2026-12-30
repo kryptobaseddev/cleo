@@ -170,6 +170,10 @@ export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
   'memory.learning.find',
   'memory.recent',
   'memory.lessons',
+  // T16332: read a project's goals; bound to the caller's session (below).
+  'goal.status',
+  'goal.progress',
+  'goal.draft.show',
 ]);
 
 /**
@@ -208,6 +212,10 @@ export const CLEO_RPC_SESSION_BOUND_OPERATIONS: readonly string[] = Object.freez
   'pipeline.stage.skip',
   // T14879: a verdict is recorded under the reviewer's own session; never the host's.
   'check.review.verdict',
+  // T16332: a goal is read as the calling session, never as the host's.
+  'goal.status',
+  'goal.progress',
+  'goal.draft.show',
 ]);
 
 /**

@@ -95,7 +95,7 @@ const ORIGIN = new RegExp(
  *
  * @task T16246
  */
-export const MEMORY_PLAN_RULES = 'd60e56bd7300c285347a50362a2040c9d532fe7a0031425659c7229d0aaaf29b';
+export const MEMORY_PLAN_RULES = '0c37eefc3f60a5c9d44551b40ab7dcc05dc1189fc74ea81cacfc75017c3c5a13';
 
 /**
  * Whether a device label looks opaque. That it is not the machine's own id,

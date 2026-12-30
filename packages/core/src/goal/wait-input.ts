@@ -7,7 +7,7 @@
 
 import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import type { GoalExternalWait, GoalWaitOutcome } from '@cleocode/contracts/goal-wait.js';
+import type { GoalWaitDescriptor, GoalWaitOutcome } from '@cleocode/contracts/goal-wait.js';
 import { safeParseJson } from '../store/parsers.js';
 import { GoalWaitStoreError } from './wait-store.js';
 
@@ -39,8 +39,11 @@ function readInput<T>(input: string, projectRoot: string, label: string): T {
  * @param projectRoot - Project root used to resolve a relative file reference.
  * @returns The parsed descriptor; storage validates its version and targets.
  */
-export function readGoalWaitDescriptorInput(input: string, projectRoot: string): GoalExternalWait {
-  return readInput<GoalExternalWait>(input, projectRoot, 'Goal wait descriptor');
+export function readGoalWaitDescriptorInput(
+  input: string,
+  projectRoot: string,
+): GoalWaitDescriptor {
+  return readInput<GoalWaitDescriptor>(input, projectRoot, 'Goal wait descriptor');
 }
 
 /**

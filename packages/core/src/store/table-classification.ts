@@ -1322,6 +1322,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'cleo-dev ruling 2026-09-28 (round 2)',
     note: 'per-agent goal state (turn budget, verdict); an agent resuming on another device needs it. No bare `goal` twin exists',
   },
+  tasks_goal_file: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T16589 (a goal lives in the CLEO store)',
+    note: 'the bytes of a goal, whose ledger and evidence hold home paths and command output; backups carry them, sync does not until those paths are taken out (T16413)',
+  },
   tasks_goal_wait: {
     class: 'portable-project',
     status: 'resolved',
