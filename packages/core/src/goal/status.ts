@@ -172,7 +172,8 @@ export async function goalStatus(
       { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null },
       boundHookFile(root, run.runId, {
         harness: bound?.harness ?? null,
-        sessionId: turns.sessionId,
+        // An older runtime names the session only in its status, not beside the turns.
+        sessionId: turns.sessionId ?? bound?.sessionID ?? null,
       }),
     );
   }
