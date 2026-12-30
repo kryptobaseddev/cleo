@@ -19,7 +19,7 @@
  * @epic T9855
  */
 
-import type { GoalStatusReport, TaskPopulation } from '@cleocode/contracts';
+import type { GoalStatusReport, TaskPlanResult, TaskPopulation } from '@cleocode/contracts';
 import {
   COLLECTION_IDENTITY_FIELDS,
   COLLECTION_KEYS as CONTRACT_COLLECTION_KEYS,
@@ -595,6 +595,26 @@ export function renderSummary(data: unknown, operation?: string): OutputModeResu
         title: g.title,
       })),
     );
+  }
+
+  if (operation === 'tasks.plan' && rec['metrics'] && Array.isArray(rec['ready'])) {
+    const { metrics, ready } = data as TaskPlanResult;
+    const first = ready[0];
+    // Ranked candidates are a subset of the board. A rank is never a claim.
+    const parts = [
+      `${metrics.totalTasks} tasks`,
+      `${metrics.activeEpics}/${metrics.totalEpics} active epics`,
+      `${metrics.actionable} actionable`,
+      `${metrics.blocked} blocked`,
+      `${metrics.openBugs} open bugs`,
+      `${ready.length} ranked`,
+    ];
+    if (first)
+      parts.push(
+        `Top ${first.id} [${first.priority}] ${truncateString(first.title.replace(/\s+/gu, ' '), 100)}`,
+      );
+    parts.push('Saved plans via cleo briefing --field /data/resume/plans', 'Board via cleo plan');
+    return { text: parts.join(' | ') };
   }
 
   // 1. List shapes — {tasks}, {items}, {results}, {sagas}, {worktrees}, ...
