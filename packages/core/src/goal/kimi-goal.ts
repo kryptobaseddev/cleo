@@ -254,7 +254,8 @@ export function kimiGoalsAfter(
     if (event === 'create' && record.text) {
       const digest = createHash('sha256').update(record.text).digest('hex').slice(0, 12);
       const id = `kimi:${sessionId}:${digest}`;
-      const old = cleared && at - cleared.at < REPLACED_MS ? cleared.id : current;
+      const old: string | undefined =
+        cleared && at - cleared.at < REPLACED_MS ? cleared.id : current;
       if (old && old !== id) change(old, { status: 'superseded', endedBy: null });
       const ended = goals.get(id)?.run.ended;
       goals.set(id, {
