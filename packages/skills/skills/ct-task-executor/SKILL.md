@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.32.0
+version: 2.33.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.32.0
+  version: 2.33.0
   tier: core
   install: harness
   covers:
@@ -162,7 +162,7 @@ Start a dev server, watcher or browser only with `cleo run --class server -- <co
    absolute path into a removed worktree, say) is fixed in place with
    `cleo req replace <id> <REQ-ID> --gate '<json>'`. Prefer a repo-relative command and
    `cwd`; a locked stage also needs `--reason`. Then verify that gate again.
-2. **Document completion** - Write detailed output file
+2. **Document completion** - Record the details with `cleo docs add <id>`
 3. **Update manifest** - Append summary entry
 4. **Complete task** - PR work: put `Closes: <id> AC1,AC2` (or `Refs:` for partial
    delivery) in the PR body and check it with `cleo done --from-merge <pr> --dry-run`.
@@ -510,7 +510,7 @@ cleo session gc --max-age 1
 |---------|---------|----------|
 | Skipping acceptance check | Incomplete work | Verify every criterion |
 | Partial deliverables | Missing outputs | Complete all or report partial |
-| Undocumented changes | Lost context | Write detailed output file |
+| Undocumented changes | Lost context | Record the details with `cleo docs add <id>` |
 | Silent failures | Orchestrator unaware | Report via manifest status |
 
 ---

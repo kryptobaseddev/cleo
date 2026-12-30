@@ -156,6 +156,9 @@ function mb(bytes: number): number {
 /** Size from which the line is a warning. */
 const LARGE_EVIDENCE_BYTES = 10 * 1024 ** 3;
 
+/** Entries read at most for all tasks together, so that `cleo doctor` stays quick. */
+const EVIDENCE_ENTRY_BUDGET = 50_000;
+
 /** Tasks named in the line, largest first. */
 const NAMED_TASKS = 3;
 
@@ -178,9 +181,14 @@ export function evidenceSizeHealthCheck(home: string = getCleoHome()): HealthChe
       .filter((entry) => entry.isDirectory())
       .map((entry) => join(dir, entry.name));
   try {
+    let left = EVIDENCE_ENTRY_BUDGET;
     const tasks = folders(root)
       .flatMap(folders)
-      .map((path) => ({ path, ...measureDir(path) }))
+      .map((path) => {
+        const size = measureDir(path, left);
+        left = Math.max(0, left - size.fileCount);
+        return { path, ...size };
+      })
       .sort((a, b) => b.bytes - a.bytes);
     if (tasks.length === 0) return null;
     const bytes = tasks.reduce((sum, task) => sum + task.bytes, 0);

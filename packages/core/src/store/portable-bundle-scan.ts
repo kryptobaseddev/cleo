@@ -289,9 +289,13 @@ export function isSqliteFile(absPath: string): boolean {
  * Measure bytes and files under a directory, stopping at a budget.
  *
  * @param absDir - Directory to measure (symlinks are not followed).
+ * @param budget - Entries read at most.
  * @returns Totals and whether the walk completed.
  */
-export function measureDir(absDir: string): {
+export function measureDir(
+  absDir: string,
+  budget: number = EXCLUSION_MEASURE_BUDGET,
+): {
   bytes: number;
   fileCount: number;
   complete: boolean;
@@ -310,7 +314,7 @@ export function measureDir(absDir: string): {
     }
     for (const entry of entries) {
       visited += 1;
-      if (visited > EXCLUSION_MEASURE_BUDGET) return { bytes, fileCount, complete: false };
+      if (visited > budget) return { bytes, fileCount, complete: false };
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         stack.push(abs);

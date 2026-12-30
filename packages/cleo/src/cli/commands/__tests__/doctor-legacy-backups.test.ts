@@ -186,7 +186,9 @@ describe('doctor legacy-backups (T10309)', () => {
       expect(roots).toContain(join(projectRoot, '.cleo', 'backups', 'safety'));
       expect(roots).toContain(join(projectRoot, '.cleo', 'backups', 'snapshot'));
       expect(roots).toContain(join(projectRoot, '.cleo', 'backups'));
-      expect(roots).toContain(cleoHomeOverride);
+      // T16581: the home itself is no longer walked, only its backup folders.
+      expect(roots).not.toContain(cleoHomeOverride);
+      expect(roots).toContain(join(cleoHomeOverride, 'backups'));
       expect(roots).toContain(join(cleoHomeOverride, 'nexus'));
     });
   });
