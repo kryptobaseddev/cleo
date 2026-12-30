@@ -331,6 +331,11 @@
       "import": "./dist/docs/*.js",
       "require": "./dist/docs/*.js"
     },
+    "./plan/*": {
+      "types": "./dist/plan/*.d.ts",
+      "import": "./dist/plan/*.js",
+      "require": "./dist/plan/*.js"
+    },
     "./tools/fs.js": {
       "types": "./dist/tools/fs.d.ts",
       "import": "./dist/tools/fs.js",
@@ -355,6 +360,11 @@
       "types": "./dist/docs/*.d.ts",
       "import": "./dist/docs/*.js",
       "require": "./dist/docs/*.js"
+    },
+    "./plan/*.js": {
+      "types": "./dist/plan/*.d.ts",
+      "import": "./dist/plan/*.js",
+      "require": "./dist/plan/*.js"
     },
     "./audit/*.js": {
       "types": "./dist/audit/*.d.ts",

@@ -685,6 +685,12 @@ export interface GoalStatusReport {
    * empty one with this field is not "no goal" (T16656).
    */
   elsewhere?: { folders: string[]; read: string };
+  /** Set when the task asked for is unknown here: the id can belong to another project (T16683). */
+  unknownTask?: {
+    note: string;
+    /** Projects of this computer with a goal for that id. */
+    projects: { project: string; goals: string[]; read: string }[];
+  };
   /** Open goals whose folder is gone: the stored copy has them (T16651). */
   filesMissing?: { goal: string; folder: string; continue?: string }[];
 }

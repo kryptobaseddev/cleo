@@ -493,7 +493,7 @@ async function withoutHook(
  * The command that continues a goal nobody drives; for an aborted one also the command that
  * ends it.
  */
-function continueWith(
+export function continueWith(
   goal: OpenGoal,
   here: string,
   matches?: readonly string[],
@@ -584,7 +584,7 @@ function goalLine(
 }
 
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
-async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
+export async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
   if (
     goal.files ||
     goal.inHarness ||
