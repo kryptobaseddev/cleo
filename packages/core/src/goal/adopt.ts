@@ -12,7 +12,8 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { GOAL_CONTRACT_SCHEMA, type GoalContract, type GoalRunCopy } from '@cleocode/contracts';
+import type { GoalContract, GoalRunCopy } from '@cleocode/contracts';
+import { GOAL_CONTRACT_SCHEMA } from '@cleocode/contracts/goal-contract.js';
 import {
   type EngineResult,
   engineError,
