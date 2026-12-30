@@ -243,6 +243,44 @@ describe('the work of the current plan (T16683)', () => {
       );
     });
 
+    it('is meant by a line that names its project, also when this project has the same name or number', async () => {
+      await seedTasks(env.accessor, [{ id: 'T2', title: 'Has a goal here too' }]);
+      goal(root, 'local-goal', 'T2');
+      goal(root, 't15098', 'T002');
+      goal(other, 'move-the-shop', 'T2');
+      const found = async (text: string, slug: string) => {
+        await plan('T001', `# Recovery\n\n${text}\n`, slug);
+        return (await local('T001'))?.goal;
+      };
+      expect(await found(`cd ${other} && cleo goal status --task T2`, 'number')).toMatch(
+        /^move-the-shop \(running, project that/,
+      );
+      expect(await found(`cd ${other} && cleo goal resume t15098`, 'name')).toContain(
+        `cd ${other} && cleo goal resume t15098`,
+      );
+      // Without the other project on the line it is the goal of this one.
+      expect(await found('That Project did so.\n\nRun cleo goal status --task T2.', 'mine')).toBe(
+        'local-goal (running): cleo goal resume local-goal',
+      );
+      // The project on the line has no such goal: no other one stands in for it.
+      const none = `none found in project thatproject: cd ${other} && cleo goal status --open`;
+      expect(await found(`cd ${other} && cleo goal resume local-goal`, 'nowhere')).toBe(none);
+      const registry = await import('../../nexus/registry.js');
+      const third = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-plan-third-')));
+      extra.push(third);
+      goal(third, 'count-the-stock', 'T777');
+      const rows = [
+        { name: 'thatproject', path: other },
+        { name: 'thirdproject', path: third },
+      ];
+      vi.mocked(registry.nexusList).mockImplementation(
+        async () => rows as Awaited<ReturnType<typeof registry.nexusList>>,
+      );
+      expect(
+        await found(`Like Third Project.\n\ncd ${other} && cleo goal status --task T777`, 'third'),
+      ).toBe(none);
+    });
+
     it('is told to somebody who asks for a task number that is not one of this project', async () => {
       expect(await projectsWithGoalFor(root, 't15098')).toEqual([
         {
