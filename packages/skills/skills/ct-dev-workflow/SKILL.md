@@ -703,7 +703,9 @@ Adapters do not acquire a runtime dependency on core for these utilities.
 
 CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-command`
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
-(SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
+(SessionEnd), `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) and `cleo hook side-file`
+(PreToolUse, stores a state, handoff, plan or to-do file in CLEO before it is written and refuses the clear ones with the id of the record;
+`cleo config set sideFiles.mode enforce|observe|off`, `CLEO_SIDE_FILES` on top; turning it off is recorded; `cleo hook stop` and `session-end` take in what a script wrote, and the pre-commit hook holds such a file back in an agent's commit) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
 Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
 saves the question or finds its existing decision before display. A failed write or a subagent

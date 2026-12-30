@@ -1,0 +1,469 @@
+/**
+ * Take the text of a side file into CLEO before it is written (T16578, T16621).
+ *
+ * Every adapter hands one tool call to {@link captureSideFiles} and carries out
+ * its answer. The order never changes: decide, store, and only then refuse. A
+ * write is refused only when its whole text is stored under an id. Whatever goes
+ * wrong (no project, a busy store, a text nobody can see yet) lets the write
+ * through and leaves a line for the later take-in, so nothing is lost and no
+ * tool hangs.
+ *
+ * What stays on this machine is one line per write under
+ * `~/.cache/cleo/side-files/`: action, reason, kind and ending. Only a file that
+ * still has to be taken in is named there.
+ *
+ * @task T16578
+ * @task T16621
+ */
+
+import { execFileSync } from 'node:child_process';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { basename, dirname, extname, join, relative } from 'node:path';
+import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
+import { boundedExecOptions } from '@cleocode/paths';
+import {
+  classifySideFile,
+  isHarnessFile,
+  isSecretFile,
+  type SideFileKind,
+  type SideFileVerdict,
+} from './side-file.js';
+import { resolveSideFileMode, type SideFileSwitch, whoSwitches } from './side-file-setting.js';
+import { applyTextEdits, type ToolWrite, toolWrites } from './side-file-writes.js';
+
+/** How long storing one file may take before the write goes through. */
+export const SIDE_FILE_SAVE_MS = 2000;
+
+/** Larger files are left for the later take-in. */
+const MAX_BYTES = 1024 * 1024;
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+/** The session a write belongs to. */
+export interface SideFileSession {
+  /** Harness id, such as `claude-code`. */
+  readonly provider: string;
+  /** The harness's own session id. */
+  readonly sessionId: string;
+}
+
+/** A session with what its files are judged by. */
+export interface SideFileCaller extends SideFileSession {
+  /** Directory the session or its tool works in. */
+  readonly cwd: string;
+  /** Root of the CLEO project, or `null` outside any. */
+  readonly project: string | null;
+  /** Whether the person named this file in a message of their own. Asked only before a refusal. */
+  readonly named: (file: string) => boolean;
+}
+
+/** One tool call, as an adapter hands it over. */
+export interface SideFileCall extends SideFileCaller {
+  /** Input of the tool, unchanged. */
+  readonly input: HookJsonValue | undefined;
+}
+
+/** A write that must not happen; its text is stored. */
+export interface RefusedSideFile {
+  readonly path: string;
+  readonly kind: SideFileKind | null;
+  readonly id: string;
+  /** Command that prints the stored text. */
+  readonly read: string;
+}
+
+/** The store function, injectable for tests. */
+export type SaveSideFile = (input: SaveStateInput) => Promise<SaveStateResult>;
+
+/** Save under the task the session is working on; the store itself links the tasks the text names. */
+const saveToCleo: SaveSideFile = async (input) => {
+  const { saveState } = await import('../sessions/save-state.js');
+  let task: string | undefined;
+  try {
+    const { resolveBoundSession } = await import('../store/session-store.js');
+    const bound = await resolveBoundSession(input.project, undefined, { readOnly: true });
+    task = bound?.session.taskWork?.taskId ?? undefined;
+  } catch {
+    // Without a session it is a record of the agent and the project.
+  }
+  return saveState({ ...input, ...(task !== undefined && { task }) });
+};
+
+/** The path with links resolved as far as it exists. */
+export function realPath(path: string): string {
+  let there = path;
+  while (!existsSync(there) && dirname(there) !== there) there = dirname(there);
+  return join(realpathSync(there), relative(there, path));
+}
+
+/** The nearest folder above the file with a `.git`, or `null`. */
+export function repositoryOf(path: string): string | null {
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+/** What the folder of an Obsidian or Logseq vault holds. */
+const VAULT_MARKS = ['.obsidian', 'logseq'];
+
+/** Whether the file lies in a person's notes vault, also when git keeps it. */
+export function isVault(path: string): boolean {
+  for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir))
+    if (VAULT_MARKS.some((mark) => existsSync(join(dir, mark)))) return true;
+  return false;
+}
+
+/** Whether the file lies in one of the session's folders. */
+export function isWorkspace(path: string, folders: readonly (string | null)[], env: Env): boolean {
+  const home = env.HOME ? realPath(env.HOME) : undefined;
+  const own = folders.flatMap((folder) => (folder ? [realPath(folder)] : []));
+  for (let dir = dirname(path); dir !== home && dirname(dir) !== dir; dir = dirname(dir))
+    if (own.includes(dir)) return true;
+  return false;
+}
+
+/** Kind of the stored record. The harness's own files are not what `cleo resume` starts from. */
+export function recordKind(verdict: SideFileVerdict): string {
+  return verdict.reason === 'harness' ? 'harness' : (verdict.kind ?? 'notes');
+}
+
+/** Whether git tracks the file. No answer counts as yes: it must not lead to a refusal. */
+function isTracked(repo: string, path: string): boolean {
+  try {
+    const found = execFileSync(
+      'git',
+      ['-C', repo, 'ls-files', '--', `:(literal)${relative(repo, path)}`],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 1000,
+      }),
+    );
+    return found.trim() !== '';
+  } catch {
+    return true;
+  }
+}
+
+/** Whether the person named the file. Kept for the check at commit, which sees no transcript. */
+function isAskedFor(call: SideFileCaller, path: string, env: Env): boolean {
+  const name = basename(path);
+  const named = call.named(name);
+  if (named) rememberNames(call, [name], env);
+  return named;
+}
+
+/** Several writes of one call to a file, judged as one: the words of all of them count. */
+function inOne(writes: readonly ToolWrite[]): Pick<ToolWrite, 'text' | 'generated'> {
+  const said = writes.flatMap(({ text, edits }) => text ?? edits?.map((edit) => edit.next) ?? []);
+  return {
+    text: said.length > 0 ? said.join('\n') : null,
+    generated: writes.every((write) => write.generated),
+  };
+}
+
+/** Decide one write; git and the person's messages are asked only when it matters. */
+export function judge(
+  write: Pick<ToolWrite, 'text' | 'generated'>,
+  path: string,
+  call: SideFileCaller,
+  env: Env,
+  staged = false,
+): SideFileVerdict {
+  const repo = repositoryOf(path);
+  const facts = {
+    path,
+    repo,
+    tracked: false,
+    named: false,
+    workspace: isWorkspace(path, [call.cwd, call.project], env),
+    vault: isVault(path),
+    generated: write.generated,
+    ...(write.text !== null && { text: write.text }),
+  };
+  const first = classifySideFile(facts, env);
+  if (first.reason === 'personal') return first;
+  const ours = first.action === 'refuse' || first.reason === 'agent-notes';
+  if (!ours && first.action !== 'count') return first;
+  return classifySideFile(
+    {
+      ...facts,
+      tracked: !staged && repo !== null && isTracked(repo, path),
+      named: ours && isAskedFor(call, path, env),
+    },
+    env,
+  );
+}
+
+/** The file's text, or `null` for a secret, too large or missing file. */
+export function readText(path: string, env: Env): string | null {
+  if (mayHoldSecret(path, env)) return null;
+  const info = statSync(path, { throwIfNoEntry: false });
+  return info?.isFile() && info.size <= MAX_BYTES ? readFileSync(path, 'utf-8') : null;
+}
+
+/**
+ * The whole text a file will hold after this write, or `null` when only the
+ * write itself would tell.
+ *
+ * @param read - a file as it is just before the write; `undefined` when there is none.
+ */
+function wholeText(
+  write: ToolWrite,
+  path: string,
+  read: (path: string) => string | null | undefined,
+): string | null {
+  if (write.secret) return null;
+  if (write.from !== undefined) return read(realPath(write.from)) ?? null;
+  if (!write.edits && (write.text === null || !write.append)) return write.text;
+  const current = read(path);
+  if (current === null) return null;
+  return write.edits
+    ? applyTextEdits(current ?? '', write.edits)
+    : (current ?? '') + (write.text ?? '');
+}
+
+/** All writes of one call to one file. */
+interface FileWrites {
+  readonly writes: readonly ToolWrite[];
+  /** Its text when the call is done. Read only when it matters. */
+  readonly text: () => string | null;
+}
+
+/** The writes of a call by file. A later write starts from what an earlier one left. */
+function writesByFile(writes: readonly ToolWrite[], env: Env): ReadonlyMap<string, FileWrites> {
+  const files = new Map<string, FileWrites>();
+  for (const write of writes) {
+    const path = isHarnessFile(write.path, env) ? write.path : realPath(write.path);
+    const before = new Map(files);
+    const read = (name: string): string | null | undefined => {
+      const earlier = before.get(name);
+      if (earlier) return earlier.text();
+      return existsSync(name) ? readText(name, env) : undefined;
+    };
+    files.set(path, {
+      writes: [...(before.get(path)?.writes ?? []), write],
+      text: () => wholeText(write, path, read),
+    });
+  }
+  return files;
+}
+
+/** Where the files are named that a secret was written into, for every session. */
+const secretMarks = (env: Env): string | null =>
+  env.HOME ? join(env.HOME, '.cache', 'cleo', 'side-files', 'from-secret') : null;
+
+/** Whether the file must not be read: by its own name, as a link, or for what was copied into it. */
+function mayHoldSecret(path: string, env: Env): boolean {
+  if (isSecretFile(path)) return true;
+  if (!existsSync(path)) return false;
+  const real = realPath(path);
+  if (isSecretFile(real)) return true;
+  const marks = secretMarks(env);
+  return (
+    marks !== null && existsSync(marks) && readFileSync(marks, 'utf-8').split('\n').includes(real)
+  );
+}
+
+/** Remember that a secret goes into this file, so that no later check reads it. */
+function markSecret(path: string, env: Env): void {
+  const marks = secretMarks(env);
+  if (marks === null) return;
+  mkdirSync(dirname(marks), { recursive: true, mode: 0o700 });
+  appendFileSync(marks, `${path}\n`, { mode: 0o600 });
+}
+
+/** Store the text of one side file, with a hard time limit. */
+export function storeSideFile(
+  call: SideFileSession & { readonly project: string },
+  path: string,
+  text: string,
+  verdict: SideFileVerdict,
+  env: Env,
+  save: SaveSideFile = saveToCleo,
+): Promise<SaveStateResult> {
+  return saveInTime(save, {
+    project: call.project,
+    text,
+    agent: env.CLEO_AGENT_ID?.trim() || `${call.provider}:${call.sessionId}`,
+    source: `file:${path}`,
+    kind: recordKind(verdict),
+    origin: { harness: call.provider, path },
+    timeoutMs: SIDE_FILE_SAVE_MS,
+  });
+}
+
+async function saveInTime(save: SaveSideFile, input: SaveStateInput): Promise<SaveStateResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      save(input),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('CLEO took too long')), SIDE_FILE_SAVE_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** This session's file of counts, or `null` without a home. */
+export function countFile(session: SideFileSession, env: Env): string | null {
+  if (!env.HOME) return null;
+  const name = `${session.provider}-${session.sessionId}`.replace(/[^\w-]/g, '_').slice(0, 160);
+  return join(env.HOME, '.cache', 'cleo', 'side-files', `${name}.jsonl`);
+}
+
+/** Add one line to this session's count. Never fails a write. */
+export function note(
+  session: SideFileSession,
+  env: Env,
+  line: Readonly<Record<string, string | null>>,
+): void {
+  const file = countFile(session, env);
+  if (file === null) return;
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const entry = { at: new Date().toISOString(), provider: session.provider, ...line };
+    appendFileSync(file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  } catch {
+    // Counting is not worth a failed tool call.
+  }
+}
+
+/** Words of a message that may be the name of a text file, such as `notes.md` or `TODO`. */
+const FILE_NAME = /[\w.-]+\.(?:md|markdown|txt|html?|ya?ml|json)\b|\b[A-Z][A-Z0-9_-]{2,}\b/g;
+
+const namesFile = (session: SideFileSession, env: Env): string | null =>
+  countFile(session, env)?.replace(/jsonl$/, 'names') ?? null;
+
+/**
+ * Keep the names of the files a person mentions, for a harness whose tool
+ * events do not show the person's words. Only the names are kept, not the text.
+ *
+ * @param session - the session the message was sent to.
+ * @param said - the person's own words.
+ * @param env - environment of the hook (`HOME`).
+ */
+export function rememberNamedFiles(session: SideFileSession, said: string, env: Env): void {
+  rememberNames(session, [...new Set(said.match(FILE_NAME))].slice(0, 100), env);
+}
+
+function rememberNames(session: SideFileSession, names: readonly string[], env: Env): void {
+  const file = namesFile(session, env);
+  if (file === null || names.length === 0) return;
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  appendFileSync(file, `${names.join('\n').toLowerCase()}\n`, { mode: 0o600 });
+}
+
+/** Whether {@link rememberNamedFiles} has seen this file name in the session. */
+export function isNamedFile(session: SideFileSession, name: string, env: Env): boolean {
+  const file = namesFile(session, env);
+  return (
+    file !== null &&
+    existsSync(file) &&
+    readFileSync(file, 'utf-8').split('\n').includes(name.toLowerCase())
+  );
+}
+
+/** Say once in a row that this session runs with the check off, by whom and by what. */
+export function noteOff(session: SideFileSession, env: Env, by: string): void {
+  const file = countFile(session, env);
+  const last =
+    file && existsSync(file) ? readFileSync(file, 'utf-8').trimEnd().split('\n').pop() : '';
+  if (!last?.includes('"result":"off"'))
+    note(session, env, { who: whoSwitches(env), by, result: 'off' });
+}
+
+/**
+ * Look at one tool call before it runs, store the side files it writes, and say
+ * which of them must not be written.
+ *
+ * @param call - the tool call and what the adapter knows about it.
+ * @param env - environment of the hook (`HOME`, `CLEO_SIDE_FILES`, `CLEO_AGENT_ID`).
+ * @param save - store function (tests inject).
+ * @returns the refused files, each already stored; empty lets the call run.
+ */
+export async function captureSideFiles(
+  call: SideFileCall,
+  env: Env,
+  save?: SaveSideFile,
+): Promise<RefusedSideFile[]> {
+  // Read before the first store only: the config reader is most of what this hook would load.
+  let set: SideFileSwitch | undefined;
+  const refused: RefusedSideFile[] = [];
+  const writes = toolWrites(call.input, call.cwd, env, (path) => mayHoldSecret(path, env));
+  // Marked first, for all of them: whatever happens below, nobody may read these files.
+  for (const write of writes)
+    if (write.secret && !isSecretFile(write.path)) markSecret(realPath(write.path), env);
+  for (const [path, file] of writesByFile(writes, env)) {
+    if (isSecretFile(path) || file.writes.some((write) => write.secret)) continue;
+    let verdict: SideFileVerdict | null = null;
+    let why = 'stored';
+    try {
+      verdict = judge(inOne(file.writes), path, call, env);
+      if (verdict.action === 'pass') continue;
+      if (verdict.action === 'count') why = 'counted';
+      else {
+        set ??= await resolveSideFileMode(env, call.project);
+        if (set.mode === 'off') {
+          noteOff(call, env, set.by);
+          return [];
+        }
+        const text = file.text();
+        if (call.project === null) why = 'no-project';
+        else if (text === null || Buffer.byteLength(text) > MAX_BYTES) why = 'text-not-seen';
+        else if (text.trim() !== '') {
+          const { project } = call;
+          const saved = await storeSideFile({ ...call, project }, path, text, verdict, env, save);
+          // A masked copy is not the whole text, so the file must be written too.
+          if (saved.masked) why = 'stored-masked';
+          else if (set.mode === 'enforce' && verdict.action === 'refuse') {
+            why = 'refused';
+            refused.push({ path, kind: verdict.kind, id: saved.id, read: saved.read });
+          }
+        }
+      }
+    } catch {
+      why = 'failed';
+    }
+    const open = why === 'failed' || why === 'text-not-seen' || why === 'no-project';
+    note(call, env, {
+      action: verdict?.action ?? null,
+      reason: verdict?.reason ?? null,
+      kind: verdict?.kind ?? null,
+      ending: extname(path).toLowerCase(),
+      result: why,
+      ...(open && { path }),
+    });
+  }
+  return refused;
+}
+
+/** One line per file: its name, the record and how to read it. */
+export function storedLine({ path, kind, id, read }: RefusedSideFile): string {
+  const name = basename(path).replace(/[^\w.-]+/g, ' ');
+  return `${name} (${kind ?? 'tracking'}): stored whole as ${id}. Read it with: ${read}`;
+}
+
+/**
+ * What the agent is told instead of its write.
+ *
+ * @param refused - the refused files, at least one.
+ * @returns the text for the harness's refusal.
+ */
+export function refusalText(refused: readonly RefusedSideFile[]): string {
+  return [
+    '[cleo] Not written, and nothing is lost. CLEO keeps the state of your work, so that cleo resume and every other agent can see it.',
+    ...refused.map(storedLine),
+    'Another name or another folder is no way out, /tmp included. To change it, give the whole text to cleo save, or send this file again: that becomes the next version. A shell command did not run at all; repeat the rest of it without this file. If the person asked for this file by name, tell them it was held back.',
+  ].join('\n');
+}
