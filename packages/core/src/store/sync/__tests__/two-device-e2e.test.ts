@@ -2553,6 +2553,41 @@ describe('no value is lost without a conflict (T16716, T16717)', () => {
     }
   });
 
+  it('a device that takes back 1,000 changes of its own opens no conflict', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    for (let i = 0; i < 200; i++) {
+      const at = new Date(nextClock()).toISOString();
+      const add = (sha: string) =>
+        `INSERT INTO docs_publications (owner_id, blob_name, published_path, last_blob_sha, published_at)
+         VALUES ('T1', 'doc-${i}', 'docs/${i}.md', '${sha}', '${at}')`;
+      write(a.db, add('first'));
+      write(
+        a.db,
+        `UPDATE docs_publications SET last_blob_sha = 'second' WHERE blob_name = 'doc-${i}'`,
+      );
+      write(a.db, `DELETE FROM docs_publications WHERE blob_name = 'doc-${i}'`);
+      write(a.db, add('third'));
+      write(
+        a.db,
+        i % 2 === 0
+          ? `DELETE FROM docs_publications WHERE blob_name = 'doc-${i}'`
+          : `UPDATE docs_publications SET last_blob_sha = 'last' WHERE blob_name = 'doc-${i}'`,
+      );
+    }
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    for (const r of [a, b]) {
+      expect(conflictKeys(r.db)).toEqual([]);
+      expect(
+        r.db
+          .prepare('SELECT DISTINCT last_blob_sha AS v, count(*) AS n FROM docs_publications')
+          .all(),
+      ).toEqual([{ v: 'last', n: 100 }]);
+    }
+  }, 120_000);
+
   const SHA = 'c'.repeat(64);
   const row = {
     docs_attachments: {

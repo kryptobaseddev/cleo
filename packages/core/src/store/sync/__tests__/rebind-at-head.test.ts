@@ -437,6 +437,29 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     ).toBe(successor);
   });
 
+  it('the changes of one computer are no conflict across its replica change (T16716)', async () => {
+    const { a, stream, old, late } = await offlineOverBudget();
+    write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T1'");
+    expect((await pullStream(a.db, pullOpts(a, stream))).rebind).not.toBeNull();
+    const successor = replicaOf(a);
+    write(a.db, "UPDATE tasks_tasks SET title = 'edited as the successor' WHERE id = 'T2'");
+    write(a.db, addTask('T3'));
+    write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T3'");
+    await push(a, stream);
+    stream.append(late.sealed, late.rs, old, DEV_A);
+    const serverRetirements = [{ replicaId: old, successor, retiredAt: RETIRED_AT }];
+    confirmRetirements(a.db, STREAM, serverRetirements);
+    await pullStream(a.db, pullOpts(a, stream));
+    // Another device reads the whole stream from its start.
+    const c = await open('c', DEV_B);
+    await pullStream(c.db, pullOpts(c, stream, { rebind: undefined, serverRetirements }));
+    for (const r of [a, c]) {
+      expect(n(r.db, 'SELECT count(*) AS n FROM _sync_conflict')).toBe(0);
+      expect(title(r.db, 'T1')).toBeUndefined();
+      expect(title(r.db, 'T2')).toBe('edited as the successor');
+    }
+  });
+
   it('a held insert is not sent as deleted at the rebind, so it still lands late (T15709)', async () => {
     const a = await author();
     const b = await open('b', DEV_B);

@@ -229,18 +229,38 @@ describe('tombstones (§1.7)', () => {
   });
 
   // It was skipped without a word until T16716: the edit's writer never learned it was lost.
-  it.each(['I', 'U'] as const)('an older %s of a deleted row is voided and recorded', (o) => {
+  // It stays `skipped`: a void transaction is taken off the stream's row tallies.
+  it.each(['I', 'U'] as const)('an older %s of a deleted row is skipped and recorded', (o) => {
     const dead: RowState = { live: false, tombstone: h(20), fields: {} };
     const out = applyOp(dead, op(o, h(10, R2), { title: 'x' }), PLAIN);
-    expect(out.status).toBe('void');
+    expect(out.status).toBe('skipped');
     expect(out.next).toEqual(dead);
     expect(out.conflicts).toEqual([
       expect.objectContaining({
         kind: 'edit-vs-delete',
         columns: ['title'],
-        resolution: 'op-voided',
+        resolution: 'incoming-dropped',
       }),
     ]);
+  });
+
+  it("a device's own older writes are no conflict, whatever id it had then (T16716)", () => {
+    const dead: RowState = { live: false, tombstone: h(20), fields: {} };
+    const own: RowState = live({ title: 'new' }, h(20));
+    const none = (row: RowState, o: LedgerOp, ctx = PLAIN) =>
+      expect(applyOp(row, o, ctx).conflicts).toEqual([]);
+    none(dead, op('U', h(10), { title: 'x' }, { title: 'w' }));
+    none(own, op('I', h(10), { title: 'x' }));
+    none(own, op('D', h(30), undefined, { title: 'x' }));
+    // R2 went on as R1: a rebind of one store.
+    const heir = { ...PLAIN, heirOf: () => R1 };
+    none(dead, op('I', h(10, R2), { title: 'x' }), heir);
+    none(own, op('I', h(10, R2), { title: 'x' }), heir);
+    // A rebind repeats a write of R2 under its time: R2's own op is judged, not this one.
+    none(own, op('U', h(10, R2), { title: 'x' }), {
+      ...PLAIN,
+      writer: '33333333-3333-4333-8333-333333333333',
+    });
   });
 
   it('a delete records the older values its writer had not seen (T16716)', () => {
@@ -256,9 +276,11 @@ describe('tombstones (§1.7)', () => {
     expect(applyOp(reason, op('D', h(20, R2), undefined, { title: 'a' }), TASKS).conflicts).toEqual(
       [expect.objectContaining({ columns: ['cancellation_reason'] })],
     );
-    expect(applyOp(reason, op('D', h(20, R2), undefined, {}), TASKS).conflicts).toEqual([
-      expect.objectContaining({ columns: ['cancellation_reason'] }),
-    ]);
+    // The default of a column that the writer's older schema lacks is no loss.
+    const byDefault = live({ title: 'a', priority: 'medium' }, h(10));
+    expect(
+      applyOp(byDefault, op('D', h(20, R2), undefined, { title: 'a' }), TASKS).conflicts,
+    ).toEqual([]);
   });
 
   it('an insert newer than the delete re-creates the row (a natural-key re-add)', () => {

@@ -137,7 +137,7 @@ import {
   UNSEEN_ROW,
 } from '../merge/types.js';
 import { remapPending } from '../remap.js';
-import { isInheritedHistory } from '../retire.js';
+import { heirOf, isInheritedHistory } from '../retire.js';
 import { fieldHlcsOf, type RowMetaFull, readRowMetaFull, restoreRowMeta } from '../row-meta.js';
 import { hasTable } from '../schema.js';
 import { canonicalJson } from '../sealer-values.js';
@@ -1336,6 +1336,8 @@ export function applyOne(
       {
         table: mergeSpecFor(op.t, def.columns),
         actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
+        writer: c.replay ? c.replica : c.st.replicaId,
+        heirOf: (replica) => heirOf(c.db, c.st.key.stream, replica),
       },
     ),
     c.trade,
@@ -2294,7 +2296,12 @@ function mergeTakesWhole(
     before = { live: true, tombstone: null, fields };
   }
   const echo = journalGroups(ownEcho(op, st, replica), st, before, def.columns);
-  const out = applyOp(before, echo, { table: spec, actorOp: st.txn.actor?.op ?? null });
+  const out = applyOp(before, echo, {
+    table: spec,
+    actorOp: st.txn.actor?.op ?? null,
+    writer: st.replicaId,
+    heirOf: (r) => heirOf(db, st.key.stream, r),
+  });
   // A rebind also journals rows that were gone already: gone is gone, whatever the stamps.
   if (op.o === 'D') {
     return !out.next.live && (out.conflicts.length === 0 || isJournalVia(st.txn.via));

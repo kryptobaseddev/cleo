@@ -135,10 +135,11 @@ export interface TableMergeSpec {
    */
   readonly stamps?: readonly string[];
   /**
-   * Columns an op carries that may be NULL: one that a delete's before-image
-   * leaves out was NULL for its writer (T16716).
+   * What a column that a delete's before-image leaves out held for its writer:
+   * NULL, or the column's default when the writer's schema was older (T16716).
+   * Columns that never travel, and those whose default is computed, are not listed.
    */
-  readonly nullable?: readonly string[];
+  readonly unsent?: Readonly<Record<string, LedgerWireValue>>;
   /**
    * Columns a terminal status fixes (T13243): whenever the merged `status`
    * column holds a key of `map`, `column` shows the mapped value, so the two
@@ -166,6 +167,10 @@ export interface MergeContext {
   readonly table: TableMergeSpec;
   /** The transaction's `actor.op` (command), which explicit-leave rules read. */
   readonly actorOp?: string | null;
+  /** The replica that wrote the transaction; a field with another replica's HLC is a repeat of that one's write. */
+  readonly writer?: string;
+  /** The replica that stands for one a rebind retired; without it each replica is a device of its own. */
+  readonly heirOf?: (replica: string) => string;
 }
 
 /** The kinds of conflict the engine records (`ConflictSummary.byKind`, §3.2). */
@@ -174,7 +179,7 @@ export type MergeConflictKind =
   | 'field'
   /** A typed merge rule refused or overrode a write. */
   | 'typed-rule'
-  /** An update of a row the stream has deleted, or an older insert of it: voided, stays revivable. */
+  /** An update of a row the stream has deleted (voided, stays revivable), or any op older than the delete (skipped). */
   | 'edit-vs-delete'
   /** A delete of a row that holds values its writer had not seen. */
   | 'delete-vs-edit'

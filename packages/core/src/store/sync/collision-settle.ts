@@ -65,6 +65,7 @@ import {
   openCaptureFrame,
 } from './capture.js';
 import { type StagedTxn, stagedTxns } from './inbox.js';
+import { heirOf } from './retire.js';
 import { fieldHlcsOf, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import {
@@ -147,24 +148,6 @@ function authoredHere(
       )
       .get(table, uid, replica, fp) !== undefined
   );
-}
-
-/**
- * The replica that stands for `replica` now: itself, or the last of its
- * confirmed successors on `stream` when a rebind retired it.
- */
-function heirOf(db: DatabaseSync, stream: string, replica: string): string {
-  if (!hasTable(db, '_sync_retired')) return replica;
-  const next = db.prepare(
-    'SELECT successor FROM _sync_retired WHERE stream = ? AND replica_id = ? AND confirmed_at IS NOT NULL',
-  );
-  const seen = new Set<string>();
-  let at = replica;
-  while (!seen.has(at)) {
-    seen.add(at);
-    at = (next.get(stream, at) as { successor: string } | undefined)?.successor ?? at;
-  }
-  return at;
 }
 
 /**
