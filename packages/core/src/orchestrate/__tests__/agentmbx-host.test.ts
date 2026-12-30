@@ -750,6 +750,22 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     ).toBe(false);
   });
 
+  it.each([
+    ['0.5.131', 0, ''],
+    ['0.5.132', 1, '\nSetup is not complete.'],
+  ])('without a user service manager names the start command, not a second set-up (%s)', async (_, exitCode, end) => {
+    const line =
+      'daemon: this computer has no systemd user session, so no background service was installed. Start it yourself';
+    const { result } = await setUp({ exitCode, stdout: `${TABLE}\n${line}${end}` });
+    expect(result).toMatchObject({
+      state: 'failed',
+      installed: true,
+      reason: expect.stringMatching(/no background service was installed$/),
+      fix: expect.stringMatching(/agentmbx" daemon$/),
+      undo: expect.not.stringContaining('daemon uninstall'),
+    });
+  });
+
   it('names why a set-up failed, and one next step that works', async () => {
     const stdout = `app: warning: could not refresh the app\n${TABLE}\ndaemon: install failed (no systemd); run 'agentmbx daemon install' later`;
     const partly = await setUp({ exitCode: 1, stdout });
@@ -760,15 +776,16 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       restart: ['Claude Code', 'Codex'],
       fix: expect.stringContaining('setup --yes --no-owner'),
     });
-    const server = await setUp({
-      stdout: `${TABLE}\ndaemon: this computer has no systemd user session, so no background service was installed. Start it yourself`,
+    // 0.5.132: the service is there, but nothing answers.
+    const silent = await setUp({
+      exitCode: 1,
+      stdout: `${TABLE}\ndaemon: the service was installed, but no daemon answers on port 7373; see /h/daemon.log\nSetup is not complete.`,
     });
-    expect(server.result).toMatchObject({
+    expect(silent.result).toMatchObject({
       state: 'failed',
       installed: true,
-      reason: expect.stringMatching(/no background service was installed$/),
-      fix: expect.stringMatching(/agentmbx" daemon$/),
-      undo: expect.not.stringContaining('daemon uninstall'),
+      reason: expect.stringMatching(/^daemon: .*no daemon answers on port 7373/),
+      fix: expect.stringContaining('setup --yes'),
     });
     const late = await setUp({ exitCode: null, stdout: '', leaves: null });
     expect(late.result).toMatchObject({
