@@ -9,6 +9,7 @@ import {
   type CiTestResults,
   type CiTestResultsArtifact,
   proveTypedGatesByCi,
+  type ReviewedLaterTest,
   readTestResultsArtifacts,
   typedGateCiObstacle,
   typedGateTestTarget,
@@ -312,6 +313,7 @@ describe('typed test gate proven by merged CI (T14484)', () => {
         head?: string;
         /** HEAD's results cannot be downloaded. */
         headUnread?: boolean;
+        reviewed?: ReviewedLaterTest[];
       } = {},
     ) => {
       const shas = [SHA, OLD, NEW, HEAD];
@@ -349,13 +351,15 @@ describe('typed test gate proven by merged CI (T14484)', () => {
               : { ok: false, reason: 'no valid artifacts found to download' };
           },
           laterCommits: () => [HEAD, NEW, OLD],
-          touchingCommits: () =>
-            extra.touched === null
-              ? null
-              : extra.touched
-                ? [{ sha: extra.touched, parents: 2 }]
-                : [],
+          touchingCommits: (from, to) => {
+            if (extra.touched === null) return null;
+            const at = extra.touched ? shas.indexOf(extra.touched) : -1;
+            return at > shas.indexOf(from) && at <= shas.indexOf(to)
+              ? [{ sha: shas[at]!, parents: 2 }]
+              : [];
+          },
         },
+        extra.reviewed,
       );
       return { ...out, asked };
     };
@@ -411,6 +415,37 @@ describe('typed test gate proven by merged CI (T14484)', () => {
       ]);
       expect((await prove(green, { touched: null })).proven.size).toBe(0);
       expect((await prove(green, { event: 'pull_request' })).proven.size).toBe(0);
+    });
+
+    it('takes the newer result of a changed test only for a reviewed criterion, file and commit (T15622)', async () => {
+      const green = { [HEAD]: { 'a.test.ts': pass(3) } };
+      const review = { ac: 'AC1', commit: NEW, files: ['a.test.ts'], verdictId: 'v1' };
+      const prove1 = (change: Partial<ReviewedLaterTest>, touched = OLD, results = green) =>
+        prove(results, { touched, reviewed: [{ ...review, ...change }] });
+
+      for (const out of [await prove1({}), await prove1({ commit: HEAD })]) {
+        expect(out.proven.get('T1#A-1')).toContain('accepted for AC1 on ');
+        expect(out.proven.get('T1#A-1')).toContain('by verdict v1');
+        expect([out.problems, out.changed]).toEqual([[], []]);
+      }
+      const refused = {
+        'another criterion': await prove1({ ac: 'AC2' }),
+        'another file': await prove1({ files: ['b.test.ts'] }),
+        'a commit that is not on main': await prove1({ commit: 'e'.repeat(40) }),
+        'a version before the last change': await prove1({}, HEAD),
+      };
+      for (const [what, out] of Object.entries(refused)) {
+        expect(out.proven.size, what).toBe(0);
+        expect(out.problems, what).toEqual([expect.stringContaining('changed before the later')]);
+        expect(out.changed, what).toEqual([
+          { label: 'A-1', ac: 'AC1', commit: HEAD, files: ['a.test.ts'] },
+        ]);
+      }
+      // A review cannot help while the newer test does not pass, so none is asked for.
+      const red = { [HEAD]: { 'a.test.ts': { status: 'failed', passed: 2, failed: 1 } } };
+      expect((await prove1({}, OLD, red)).proven.size).toBe(0);
+      const unreviewed = await prove(red, { touched: OLD });
+      expect([unreviewed.proven.size, unreviewed.changed]).toEqual([0, []]);
     });
 
     it('stays with the merge commit when its own run kept results or could not be read', async () => {

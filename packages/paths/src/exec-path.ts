@@ -802,23 +802,47 @@ export function execGitSync(
 }
 
 type QueryAnswer = string | Error | Promise<string | null>;
-let queryScope: AsyncLocalStorage<Map<string, QueryAnswer>> | undefined;
+interface QueryScope {
+  answers: Map<string, QueryAnswer>;
+  ghOnly: boolean;
+  /** When each shared `gh` answer was read (ms). */
+  readAt: Map<string, number>;
+  /** What {@link forgetGhAnswers} already dropped once. */
+  forgotten: Set<string>;
+}
+/** How long an operation that also writes may share one `gh` answer: a check can turn red (T16533). */
+const GH_ANSWER_MAX_AGE_MS = 2 * 60_000;
+let queryScope: AsyncLocalStorage<QueryScope> | undefined;
+
+function sharedAnswers(file: 'git' | 'gh'): Map<string, QueryAnswer> | undefined {
+  const scope = queryScope?.getStore();
+  return scope && (file === 'gh' || !scope.ghOnly) ? scope.answers : undefined;
+}
 
 /**
  * Share read-only Git and GitHub answers for one command, including nested plans.
  * @remarks Outside this scope even a warm process reads the checkout afresh.
+ * With `only: 'gh'` (an operation that also writes, T16533) every Git read stays
+ * fresh, and a `gh` read that failed or is two minutes old is asked again.
  *
  * @typeParam T - Result of the operation.
- * @param read - Plan or resume operation.
+ * @param read - Plan, resume or merge sweep operation.
+ * @param opts - `only: 'gh'` shares GitHub answers alone.
  * @returns The operation's result.
  * @example
  * ```ts
  * await withQueryCache(() => planTaskDone(taskId));
  * ```
  */
-export function withQueryCache<T>(read: () => Promise<T>): Promise<T> {
+export function withQueryCache<T>(read: () => Promise<T>, opts: { only?: 'gh' } = {}): Promise<T> {
   queryScope ??= new (process.getBuiltinModule('node:async_hooks').AsyncLocalStorage)();
-  return queryScope.getStore() ? read() : queryScope.run(new Map(), read);
+  const ghOnly = opts.only === 'gh';
+  const outer = queryScope.getStore();
+  if (outer && (outer.ghOnly || !ghOnly)) return read();
+  return queryScope.run(
+    { answers: new Map(), ghOnly, readAt: new Map(), forgotten: new Set() },
+    read,
+  );
 }
 
 function queryKey(
@@ -861,6 +885,8 @@ function exited(error: Error): boolean {
  * @param file - Query executable.
  * @param args - Arguments without the executable.
  * @param options - Bounded exec options for this probe.
+ * @param ask - Asks the question when no shared answer stands. Pass one for an answer that is
+ *   no stdout, such as a downloaded file; `args` still name the question. @defaultValue run it
  * @returns The original stdout, without trimming.
  * @throws The child process error on failure.
  * @example
@@ -872,9 +898,10 @@ export function execQuerySync(
   file: 'git' | 'gh',
   args: readonly string[],
   options: ExecFileSyncOptionsWithStringEncoding,
+  ask: () => string = () => execFileSync(file, args, options),
 ): string {
-  const cache = queryScope?.getStore();
-  if (!cache) return execFileSync(file, args, options);
+  const cache = sharedAnswers(file);
+  if (!cache) return ask();
   if (file === 'git' && isGitWriteInvocation(args)) {
     cache.clear();
     return execFileSync(file, args, options);
@@ -891,16 +918,22 @@ export function execQuerySync(
     String(options.cwd ?? process.cwd()),
     options.env ?? process.env,
   );
+  const scope = queryScope?.getStore();
+  const readAt = scope?.ghOnly ? scope.readAt : undefined;
+  if (Date.now() - (readAt?.get(key) ?? Infinity) >= GH_ANSWER_MAX_AGE_MS) cache.delete(key);
   const hit = cache.get(key);
   if (hit instanceof Error) throw hit;
   if (typeof hit === 'string' && Buffer.byteLength(hit) <= (options.maxBuffer ?? 1024 * 1024))
     return hit;
   try {
-    const out = execFileSync(file, args, options);
+    // An answer is as old as its question.
+    const askedAt = Date.now();
+    const out = ask();
     cache.set(key, out);
+    readAt?.set(key, askedAt);
     return out;
   } catch (error) {
-    if (error instanceof Error) {
+    if (error instanceof Error && !readAt) {
       const unavailable =
         file === 'gh' && args[0] === '--version' && 'code' in error && error.code === 'ENOENT';
       if (unavailable || exited(error)) cache.set(key, error);
@@ -927,7 +960,7 @@ export async function cachedGitRead(
   args: readonly string[] | 'tree',
   read: () => Promise<string | null>,
 ): Promise<string | null> {
-  const cache = queryScope?.getStore();
+  const cache = sharedAnswers('git');
   if (!cache) return read();
   const key =
     args === 'tree'
@@ -961,7 +994,7 @@ export async function cachedGitRead(
  * ```
  */
 export async function settleGitReads(): Promise<void> {
-  const cache = queryScope?.getStore();
+  const cache = sharedAnswers('git');
   if (cache) await Promise.allSettled(cache.values());
 }
 
@@ -975,5 +1008,23 @@ export async function settleGitReads(): Promise<void> {
  * ```
  */
 export function clearQueryCache(): void {
-  queryScope?.getStore()?.clear();
+  sharedAnswers('git')?.clear();
+}
+
+/**
+ * Drop the shared `gh` answers whose request names `text`, once per scope, so that a
+ * deliberate second question reaches GitHub (T16533).
+ *
+ * @param text - Part of the request, e.g. a commit SHA.
+ * @example
+ * ```ts
+ * forgetGhAnswers(sha);
+ * ```
+ */
+export function forgetGhAnswers(text: string): void {
+  const scope = queryScope?.getStore();
+  if (!scope || scope.forgotten.has(text)) return;
+  scope.forgotten.add(text);
+  for (const key of scope.answers.keys())
+    if (key.startsWith('["gh"') && key.includes(text)) scope.answers.delete(key);
 }

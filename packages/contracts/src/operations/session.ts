@@ -1202,7 +1202,7 @@ export type SessionOps = {
   ];
   /** Replace a current directive; the old one stays recorded as superseded. */
   readonly 'directive.replace': readonly [
-    { id: string; text: string; reason?: string },
+    { id: string; text: string; reason: string },
     { directive: LeadDirective; superseded: LeadDirective },
   ];
   /** Withdraw a current directive or one task note's hold (`<taskId>#<note>`); it stays recorded as retired. */

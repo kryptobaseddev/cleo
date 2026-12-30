@@ -267,6 +267,10 @@
                   "ask": {
                     "type": "string",
                     "minLength": 1
+                  },
+                  "owner": {
+                    "type": "boolean",
+                    "const": true
                   }
                 },
                 "required": [
@@ -765,6 +769,29 @@
               "bless"
             ]
           }
+        },
+        "decide": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "flag",
+              "block",
+              "dispute",
+              "stuck",
+              "amend",
+              "supersede",
+              "resume",
+              "complete",
+              "retire"
+            ]
+          }
+        },
+        "decide_threshold": {
+          "type": "number",
+          "minimum": 0.5,
+          "exclusiveMaximum": 1
         }
       },
       "required": [

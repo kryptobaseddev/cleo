@@ -126,6 +126,9 @@ jobs:
     name: Unit Tests (macos-latest, shard ${{ matrix.shard }})
     needs: [build]
     runs-on: macos-latest
+    permissions:
+      contents: read
+      issues: read
     timeout-minutes: 55
     strategy:
       # T16537: all five macOS runners, or three when another job waits for one (T16231).
@@ -169,6 +172,8 @@ jobs:
         shell: bash
         env:
           VITEST_SHARD_TIMINGS: ${{ runner.temp }}/build-output/shard-timings.json
+          # Reads the open `flaky-quarantine` issues, as in ci.yml (T13145).
+          GH_TOKEN: ${{ github.token }}
         # retry=2 as in ci.yml's macOS shards (T10490).
         # T14902 nit 5: through the same wrapper as ci.yml, so a hung shard is
         # killed after 10 silent minutes with the hung file named, and a runner

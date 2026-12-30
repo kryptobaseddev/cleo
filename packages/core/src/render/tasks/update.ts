@@ -9,7 +9,7 @@
  */
 
 import type { Task, TasksUpdateQueryResult } from '@cleocode/contracts';
-import type { RetiredHoldReceipt } from '../../tasks/update.js';
+import type { KeptHold } from '../../tasks/update.js';
 import { BOLD, DIM, GREEN, NC } from './colors.js';
 
 /** Render update result. */
@@ -20,13 +20,13 @@ export function renderUpdate(data: Record<string, unknown>, quiet: boolean): str
   if (!task) return 'No task updated.';
   if (quiet) return task.id;
 
-  // A STOP or HOLD this save retired comes before anything else it reports (T15717).
-  const retired = data['retiredHolds'] as RetiredHoldReceipt[] | undefined;
-  const lines = (retired ?? []).flatMap(({ id, text, author, keep, undo }) => [
-    `${BOLD}Retired hold ${id}${NC} (${author}): ${text}`,
-    ...(keep ? [`  Keep it: save the checkpoint again with ${keep}`] : []),
-    `  Put it back: ${undo}`,
-  ]);
+  // A STOP or HOLD the new checkpoint does not name still stands (T16632).
+  const kept = data['keptHolds'] as KeptHold[] | undefined;
+  const lines = (kept ?? []).map(({ id, text }) => `${BOLD}Still held ${id}${NC}: ${text}`);
+  if (kept?.length)
+    lines.push(
+      '  End one: cleo session directive retire <id> --reason "<the decision that ends it>"',
+    );
   lines.push(`${GREEN}Updated:${NC} ${BOLD}${task.id}${NC} ${task.title}`);
 
   if (Array.isArray(changes) && changes.length > 0) {

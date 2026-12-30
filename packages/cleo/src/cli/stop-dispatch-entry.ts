@@ -27,6 +27,9 @@
  *    The third interruption warns and falls through to ask-enforce (T13420),
  *    as do absent, failed and malformed ticks. Ask-enforce errors fail open.
  *
+ * 5. With no other answer, side files the turn left behind go into CLEO, and
+ *    the agent is told once per file (T16578).
+ *
  * `CLEO_GOAL_TICK=off` skips the tick. Claude Code and Codex answer a Stop
  * hook in the same `{"decision":"block","reason"}` shape. A spawned tick runs in
  * its own process group. At the stated deadline (`CLEO_GOAL_TICK_DEADLINE_MS`),
@@ -88,6 +91,9 @@ const TICK_KILL_GRACE_MS = 250;
  */
 export const ASK_ENFORCE_DEADLINE_MS = 5_000;
 
+/** Longest a turn's end may take to store its side files (T16578); the rest waits for the next. */
+const SIDE_FILES_DEADLINE_MS = 5_000;
+
 /**
  * Longest the session-end hook waits for `cleo session end` (T13890, T13893).
  * Past it the session end is left to finish in the background, detached, so a
@@ -140,6 +146,8 @@ export interface StopDispatchDeps {
   readonly runTick: (command: string, input: string, timeoutMs: number) => Promise<TickRun>;
   /** The ask-enforce hook's stdout for this Stop (empty when it does not answer). */
   readonly askEnforce: (input: string) => Promise<string>;
+  /** Take in side files (T16578); what the agent is to be told of them, else empty. */
+  readonly sideFiles?: (input: string) => Promise<string>;
   /** Start a detached refresh. Only a previously queued local reminder reaches this turn. */
   readonly refreshCheckpoint?: (input: string) => undefined | Promise<string | undefined>;
   /** One diagnostic line to stderr (a deadline hit). */
@@ -697,6 +705,13 @@ export async function stopDispatch(
     if (message)
       notice = `${JSON.stringify({ systemMessage: message.slice(0, MAX_REASON_CHARS) })}\n`;
   }
+  // Last: a turn that has another answer leaves its files to the next one.
+  if (canContinue && !asked && !notice && !idle && deps.sideFiles) {
+    const left = await withDeadline(deps.sideFiles(stdin), SIDE_FILES_DEADLINE_MS, '').catch(
+      () => '',
+    );
+    if (left) return { stdout: blockAnswer(left, deps.provider), ...abandoned };
+  }
   return { stdout: canContinue ? asked || idle || notice : idle, ...abandoned };
 }
 
@@ -901,6 +916,11 @@ export function processStopDispatchDeps(
       const lookup = await entry.caampAskToolLookup();
       const answer = await entry.askEnforceHook(provider, input, env, lookup);
       return answer.exitCode === 2 ? blockAnswer(answer.stderr.trim(), provider) : answer.stdout;
+    },
+    sideFiles: async (input) => {
+      if (!stopInsideCleoProject(input, env)) return '';
+      const { sideFilesLeft } = await import('./side-file-entry.js');
+      return sideFilesLeft(provider, input, env, process.cwd());
     },
     goalTick: async () => {
       const { goalTickCommand } = await import('@cleocode/core/goal/runtime.js');
