@@ -6,13 +6,14 @@
  * @task T16656
  */
 
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -50,12 +51,11 @@ let main: string;
 /** A session of Claude Code by its id, or of another harness by the variable it sets. */
 type Session = string | null | Readonly<Record<string, string>>;
 
-/** Run something in `cwd`, with every path of CLEO inside the temp folder. */
-function run(cwd: string, session: Session, command: string, args: string[], input = '') {
-  return spawnSync(command, args, {
+/** A command in `cwd`, with every path of CLEO inside the temp folder. */
+function optionsFor(cwd: string, session: Session) {
+  return {
     cwd,
-    input,
-    encoding: 'utf8',
+    encoding: 'utf8' as const,
     timeout: 60_000,
     env: {
       PATH: `${join(dir, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`,
@@ -67,8 +67,12 @@ function run(cwd: string, session: Session, command: string, args: string[], inp
       CLEO_AGENTMBX_DISABLE: '1',
       ...(typeof session === 'string' ? { CLAUDE_CODE_SESSION_ID: session } : session),
     },
-  });
+  };
 }
+
+/** Run something there and wait for it. */
+const run = (cwd: string, session: Session, command: string, args: string[], input = '') =>
+  spawnSync(command, args, { ...optionsFor(cwd, session), input });
 
 /** The answer of a cleo command. */
 function cleo(cwd: string, session: Session, ...args: string[]) {
@@ -367,6 +371,23 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     const taken = cleo(main, session, ...command, '--harness', 'codex');
     expect(taken.success, JSON.stringify(taken.error)).toBe(true);
     expect(theGoal().run.bound).toMatchObject({ harness: 'codex', sessionID: NEXT });
+  }, 120_000);
+
+  it('has one run when two sessions continue it at the same moment', async () => {
+    setInClaude(3);
+    const command = ['goal', 'resume', 'claude:aaaaaaaa'];
+    // Which of them holds it then is decided by the take-over, as for every goal.
+    await Promise.all(
+      [{ CODEX_THREAD_ID: NEXT }, { KIMI_CODE_SESSION_ID: 'another' }].map(
+        (session) =>
+          new Promise<void>((resolve) => {
+            execFile('cleo', command, optionsFor(main, session), () => resolve());
+          }),
+      ),
+    );
+    const { goal, run: held } = theGoal();
+    expect(held.status).toBe('running');
+    expect(readdirSync(join(main, '.cleo', 'goals'))).toEqual([goal]);
   }, 120_000);
 
   it('stays with a session that may still work, until the caller names it', () => {

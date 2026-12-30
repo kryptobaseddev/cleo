@@ -23,7 +23,14 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { safeParseJson } from '../store/parsers.js';
 import { copyGoals } from './copy.js';
-import { isSessionActive, keeperOf, type OpenGoal, reopenCommand, shorten } from './current.js';
+import {
+  isSessionActive,
+  keeperOf,
+  type OpenGoal,
+  openGoals,
+  reopenCommand,
+  shorten,
+} from './current.js';
 import { renderGoalYaml } from './draft.js';
 import { draftDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS } from './driver.js';
@@ -113,7 +120,11 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
   };
 }
 
-/** Start the run as held by the old session, whose harness can drive every such goal. */
+/**
+ * Start the run as held by the old session. CLEO Goal starts such a goal only in a harness
+ * with a verifier, so any other than Codex goes through the adapter of Claude Code; the
+ * delegation names the real one.
+ */
 function startAs(
   root: string,
   slug: string,
@@ -122,9 +133,7 @@ function startAs(
 ): EngineResult<{ readonly runId: string }> {
   const bin = resolveGoalBin();
   if (bin === null) return goalRuntimeMissing();
-  const provider = TERMINAL_KEY_SOURCES.find(
-    ({ kind, origin }) => kind === 'provider' && origin.startsWith(harness),
-  )?.origin;
+  const provider = harness === 'codex' ? 'codex' : 'claude-code';
   const flags = {
     session: sessionId,
     actor: by,
@@ -178,7 +187,6 @@ function startAs(
  * @param goal - The goal.
  * @param options - The session it is taken from, when the caller says it is lost, and the
  *   caller's own harness and session where the environment does not name them.
- * @param open - The open goals of the project.
  * @returns The new goal's slug, whether the old session still holds it, and what the old goal
  *   was; or why nothing was started.
  */
@@ -186,7 +194,6 @@ export async function adoptHarnessGoal(
   root: string,
   goal: OpenGoal,
   options: { readonly from?: string; readonly harness?: string; readonly session?: string },
-  open: readonly OpenGoal[],
 ): Promise<
   EngineResult<{ readonly slug: string; readonly held: boolean; readonly from: AdoptedFrom }>
 > {
@@ -240,10 +247,11 @@ export async function adoptHarnessGoal(
   // The owner can set a goal again whose first run is over, also by cleo goal end. Only an
   // open run may stand for this goal.
   let slug = slugFor(goal);
-  const isOver = (): boolean =>
+  // Read anew: another caller may have started it since this one chose the goal.
+  const isOver = async (): Promise<boolean> =>
     readRun(join(store, slug)) !== null &&
-    !open.some((other) => other.slug === slug && other.root === root);
-  for (let n = 2; isOver(); n++) slug = `${slugFor(goal)}-${n}`;
+    !(await openGoals(root)).some((other) => other.slug === slug && other.root === root);
+  for (let n = 2; await isOver(); n++) slug = `${slugFor(goal)}-${n}`;
   const folder = join(store, slug);
   const by = await callerName(root);
   if (!readRun(folder)) {

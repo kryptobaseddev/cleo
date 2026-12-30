@@ -374,7 +374,7 @@ export async function resumeGoal(
   const goal = chosen.data;
   if (goal.inHarness && goal.root === root) {
     const { adoptHarnessGoal } = await import('./adopt.js');
-    const adopted = await adoptHarnessGoal(root, goal, options, open);
+    const adopted = await adoptHarnessGoal(root, goal, options);
     if (!adopted.success) return adopted;
     const { slug, held, from } = adopted.data;
     const holder = held ? from.sessionId : undefined;
