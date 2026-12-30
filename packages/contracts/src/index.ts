@@ -867,11 +867,14 @@ export type {
   GoalDraftEntry,
   GoalDriver,
   GoalFileCheck,
+  GoalHarnessHook,
   GoalHookState,
   GoalHumanCheck,
   GoalHumanEvidence,
   GoalOutcome,
   GoalPathEvidence,
+  GoalPlanLink,
+  GoalPlanView,
   GoalPriority,
   GoalRuntimeHandoff,
   GoalStatusReport,
@@ -883,6 +886,11 @@ export type {
   GoalVerifierEvidence,
   GoalVerifierQuote,
   GoalWorkstream,
+  PlanStartResult,
+  TracedGoal,
+  TracedGoalCriterion,
+  TracedTask,
+  TraceResult,
 } from './goal-contract.js';
 export {
   GOAL_AMEND_CLASSES,
@@ -913,6 +921,7 @@ export type {
   GoalStartRefusalRecord,
   GoalStartRole,
   GoalStartWiring,
+  GoalTakeoverRecord,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Durable external goal waits (T15869) ===
@@ -2372,6 +2381,21 @@ export {
   type PeerIdentity,
   type PeerKind,
 } from './peer.js';
+// === Plans (T16617) ===
+export type {
+  PlanChange,
+  PlanEvent,
+  PlanGoal,
+  PlanHolder,
+  PlanLine,
+  PlanLogEntry,
+  PlanNext,
+  PlanState,
+  PlanStep,
+  PlansParams,
+  PlansResult,
+  PlanView,
+} from './plan.js';
 // === Playbook DSL Types (T889 / T904 / W4-6) ===
 export type {
   ContractViolationRecord,
@@ -2676,6 +2700,7 @@ export type {
   TaskSummary,
 } from './results.js';
 export type {
+  CurrentPlanWork,
   ImplicitSessionStart,
   LeadDirective,
   LeadOutsideHolds,
@@ -2742,6 +2767,7 @@ export type {
 // === Saved agent state (T16577) ===
 export type {
   ResumeSavedStates,
+  SavedCopy,
   SavedState,
   SavedStateLine,
   SavedStateLinks,
@@ -2792,6 +2818,13 @@ export {
   sessionJournalEntrySchema,
   sessionJournalMemorySummarySchema,
 } from './session-journal.js';
+// === Whether a fresh session could go on (T16612) ===
+export type {
+  SessionReady,
+  SessionReadyItem,
+  SessionReadySeat,
+  SessionReadyState,
+} from './session-ready.js';
 // === Skills Hermes Import (T9691 — SG-CLEO-SKILLS Sphere B) ===
 export type {
   SkillImportHermesRequest,
@@ -3057,6 +3090,7 @@ export type {
   RecordProjectionDisclosure,
   TaskMatch,
   TaskRecord,
+  TaskRecordGoalMove,
   TaskRecordRelation,
   TaskRecordRelationCounts,
   ValidationHistoryEntry,

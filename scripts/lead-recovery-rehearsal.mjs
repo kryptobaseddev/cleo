@@ -25,6 +25,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   utimesSync,
   writeFileSync,
   writeSync,
@@ -1381,12 +1382,29 @@ async function startWorker(agent, name, tasks) {
  * closed it, three times each. One takes every task. The other takes none, fails,
  * and is told who won.
  */
-/** The next Git command that lists worktrees outlasts the board's two seconds. */
-function slowGitOnce(project) {
-  const [git, slow] = ['git', 'slow-git'].map((name) => join(project, 'bin', name));
-  const wait = `case "$*" in *worktree*) rm "${slow}" 2>/dev/null && exec sleep 3;; esac`;
-  writeFileSync(git, `#!/bin/sh\n${wait}\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
-  writeFileSync(slow, '');
+/**
+ * Until the returned function is called, the recovery of a session that held one of these tasks
+ * cannot end in time, however fast the machine is: Git names a branch of the task, and the read
+ * of its commits hangs. That read is limited by the deadline of the recovery itself. A slow
+ * list of worktrees proves nothing, its own two seconds are over before the recovery's are.
+ */
+function hangRecoveryGit(project, tasks) {
+  const git = join(project, 'bin', 'git');
+  const trees = tasks.map(
+    (task) => `worktree ${project}\nHEAD ${oldHead}\nbranch refs/heads/task/${task}\n\n`,
+  );
+  writeFileSync(
+    git,
+    `#!/bin/sh
+case "$*" in
+  *"worktree list"*) /usr/bin/git "$@" && printf '%s\\n\\n' '${trees.join('').trimEnd()}' ;;
+  *--since=*) exec sleep 3 ;;
+  *) exec /usr/bin/git "$@" ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return () => rmSync(git);
 }
 
 /** A board whose recovery ran out of time still shows every hold, and how to go on. */
@@ -1443,10 +1461,14 @@ async function raceLane(root) {
       // unnamed one would also continue the newest crash as its own.
       // One board gives this two seconds, so a slow Git leaves sessions open. The first
       // board always meets one. Without the warning, a session left open is a failure.
-      if (state === 'closed') slowGitOnce(closer.CLEO_ROOT);
+      const crashedTasks = rounds.map(({ tasks }) => tasks[0]);
+      let release =
+        state === 'closed' ? hangRecoveryGit(closer.CLEO_ROOT, crashedTasks) : undefined;
       for (let late = state === 'closed'; late; closing++) {
         if (closing === 20) throw Error('Crashed sessions still open after 20 boards');
         const { data } = await invoke(closer, ['resume', '--board', '--no-prs']);
+        release?.();
+        release = undefined;
         late = data.warnings.includes('session recovery: deadline exceeded');
         if (!late) break;
         const reads = await followHolds(closer, data);

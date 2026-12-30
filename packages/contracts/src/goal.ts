@@ -160,6 +160,8 @@ export type GoalKind = TaskCompletionGoal | FuzzyGoal | ContractGoal | HarnessSe
 export interface GoalRunCopy {
   /** The engine's own state, such as `running`; `draft` before the first start. */
   readonly status: string;
+  /** Why the run stopped, in the engine's words; absent while it goes on (T16651). */
+  readonly reason?: string;
   /** The engine's generation of the run; a copy never goes back to a lower one. */
   readonly engineRevision: number;
   /** Turns taken. */
@@ -173,6 +175,8 @@ export interface GoalRunCopy {
     readonly id: string;
     readonly statement: string;
     readonly status: string;
+    /** Locked AC targets, also when only the stored run survives. */
+    readonly proves?: readonly string[];
   }[];
   /** The next step the worker recorded. */
   readonly next: string | null;
@@ -191,7 +195,24 @@ export interface GoalRunCopy {
     readonly reason: string | null;
     readonly revision: number;
     readonly shown?: true;
+    /** The goal that goes on with this one, when it was moved to CLEO Goal (T16662). */
+    readonly continuedBy?: string;
   };
+  /** What a goal set in Codex or Kimi may use and has used (T16652, T16664). */
+  readonly usage?: {
+    /** Most tokens, `null` without a limit. */
+    readonly tokenBudget: number | null;
+    readonly tokensUsed: number;
+    readonly secondsUsed: number;
+    /** Most turns, when Kimi has such a limit. */
+    readonly turnBudget?: number;
+    /** Most seconds, when Kimi has such a limit. */
+    readonly secondsBudget?: number;
+  };
+  /** Goals its criteria stood in first, when a split or combine brought them here (T16624). */
+  readonly from?: readonly string[];
+  /** Goals its criteria moved to by a split or combine. `cleo trace` names each one. */
+  readonly became?: readonly string[];
   /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
   readonly startedAt: number;
   /** When the engine last wrote the run, epoch milliseconds. */

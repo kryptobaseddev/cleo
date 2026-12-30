@@ -290,6 +290,47 @@ fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dy
 }
 
 #[test]
+fn falls_back_when_a_goal_of_the_task_was_split() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.execute_batch(
+            r#"INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'Split', '', 'pending', 'medium', 'work', 'feature', '2026-12-30T00:00:00.000Z', 0),
+                    ('T2', 'Whole', '', 'pending', 'medium', 'work', 'feature', '2026-12-30T00:00:00.000Z', 0);
+             CREATE TABLE IF NOT EXISTS main.tasks_goal (goal_kind BLOB, run BLOB);
+             INSERT INTO main.tasks_goal (goal_kind, run)
+             VALUES (jsonb('{"kind":"contract","tasks":["T1"]}'), jsonb('{"became":["b"]}')),
+                    (jsonb('{"kind":"contract","tasks":["T2"]}'), jsonb('{"status":"running"}'));"#,
+        )?;
+    }
+    let store = ProjectStore::open_readonly(&db_path)?;
+    let show = |id: &str| {
+        execute_show_with_env(
+            &store,
+            &ShowRequest {
+                raw_task_id: id,
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                cleo_dir: &cleo_dir,
+                caller_worktree_root: None,
+            },
+            |_| None,
+        )
+    };
+    assert!(matches!(
+        show("T1"),
+        Err(StoreError::Unsupported("goal-moves"))
+    ));
+    assert!(show("T2").is_ok());
+    Ok(())
+}
+
+#[test]
 fn falls_back_when_the_number_was_two_tasks() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let cleo_dir = dir.path().join(".cleo");

@@ -257,6 +257,17 @@ describe('task/v1 local projection emitter', () => {
     expect(facts.size).toBe(0);
   });
 
+  it.each([
+    'agentmbx/core send failed: TASK_PROJECT_NO_MATCH: task:T100 has no unique live binding',
+    'agentmbx/core send failed: NOT_FOUND: mailbox is not initialized at /h; run agentmbx setup',
+  ])('is no failure when there is nobody to tell: %s', async (refusal) => {
+    const { emit, facts, receipts } = fixture(refusal);
+    const req = request();
+    await emit(req, response(req));
+    expect(facts.size).toBe(1);
+    expect(receipts).toHaveLength(0);
+  });
+
   it('keeps the durable fact pending when transport refuses it', async () => {
     const { emit, facts, receipts } = fixture('relay unavailable');
     const req = request();

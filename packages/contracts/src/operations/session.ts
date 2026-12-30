@@ -877,8 +877,8 @@ export interface SessionBackgroundJob {
   sessionId: string;
   /** ISO time of registration. */
   registeredAt: string;
-  /** ISO boot time of the machine at registration. */
-  bootAt: string;
+  /** ISO boot time of the machine at registration, or null when the host did not say. */
+  bootAt: string | null;
   /** Set for a server started under supervision by `cleo run --class server` (T15059). */
   server?: SessionSupervisedServer;
 }

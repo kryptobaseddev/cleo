@@ -17,6 +17,7 @@ const runFile = z.object({
   runId: z.string().min(1),
   lock: z.string().optional(),
   status: z.string().min(1),
+  reason: z.string().optional(),
   revision: z.number().int().nonnegative().optional(),
   updatedAt: z.number(),
   createdAt: z.number().optional(),
@@ -24,11 +25,35 @@ const runFile = z.object({
   sessionID: z.string().optional(),
   harness: z.object({ name: z.string() }).optional(),
   bound: z.object({ harness: z.string(), sessionID: z.string() }).optional(),
-  criteria: z.record(z.string(), z.object({ status: z.string() })),
+  criteria: z.record(
+    z.string(),
+    z.object({
+      status: z.string(),
+      from: z.object({ goal: z.string() }).optional().catch(undefined),
+    }),
+  ),
   progress: z.object({ next: z.string().optional() }).optional(),
+  /** Where its criteria went in a split or combine, from CLEO Goal 0.16 on. */
+  became: z
+    .array(
+      z.object({
+        goal: z.string(),
+        run: z.string().default(''),
+        criteria: z.record(z.string(), z.string()).default({}),
+      }),
+    )
+    .optional()
+    .catch(undefined),
 });
 /** One run as its run.json records it. */
 export type RunFile = z.infer<typeof runFile>;
+
+/** The session CLEO Goal names for a goal made by a split or combine that nobody took yet. */
+const UNHELD = 'unheld:';
+
+const goalsIn = (places: readonly ({ readonly goal: string } | undefined)[]): string[] => [
+  ...new Set(places.flatMap((place) => place?.goal ?? [])),
+];
 
 /**
  * The id of a stored goal. Every folder has rows of its own, so the copy of one
@@ -125,28 +150,47 @@ export function runCopy(
   const listed = contract
     ? [...contract.criteria, ...contract.invariants]
     : (stored?.criteria ?? []);
-  const statements = new Map(listed.map((c) => [c.id, c.statement]));
+  const statements = new Map(listed.map((c) => [c.id, c]));
   const ids = new Set([...statements.keys(), ...Object.keys(run?.criteria ?? {})]);
+  const session = run?.bound?.sessionID ?? run?.sessionID ?? null;
+  const unheld = session?.startsWith(UNHELD) === true;
+  const from = goalsIn(Object.values(run?.criteria ?? {}).map((criterion) => criterion.from));
+  const became = goalsIn(run?.became ?? []);
   // Work after the end opens the goal again.
   const ended = (run?.revision ?? 0) <= (stored?.ended?.revision ?? -1) ? stored?.ended : undefined;
   return {
     status: run?.status ?? 'draft',
     engineRevision: run?.revision ?? 0,
     turn: run?.turn ?? 0,
-    harness: run?.bound?.harness ?? run?.harness?.name ?? null,
-    harnessSessionId: run?.bound?.sessionID ?? run?.sessionID ?? null,
+    harness: unheld ? null : (run?.bound?.harness ?? run?.harness?.name ?? null),
+    harnessSessionId: unheld ? null : session,
     criteria: [...ids].map((id) => ({
       id,
-      statement: statements.get(id) ?? '',
+      statement: statements.get(id)?.statement ?? '',
+      ...(statements.get(id)?.proves?.length && { proves: statements.get(id)?.proves }),
       status: run?.criteria[id]?.status ?? 'unknown',
     })),
     next: run?.progress?.next ?? null,
     endedBy,
     startedAt: run?.createdAt ?? 0,
     updatedAt: run?.updatedAt ?? 0,
+    ...(run?.reason && goalStatusOf({ status: run.status, endedBy }) === 'paused'
+      ? { reason: run.reason }
+      : {}),
     ...(ended && { ended }),
+    ...(from.length > 0 && { from }),
+    ...(became.length > 0 && { became }),
   };
 }
+
+/**
+ * Whether a goal made by a split or combine still waits for the first session to take it.
+ *
+ * @param run - The run.
+ * @returns `true` until somebody holds it.
+ */
+export const isUnheld = ({ status, harnessSessionId, from }: GoalRunCopy): boolean =>
+  status === 'paused' && harnessSessionId === null && from !== undefined;
 
 /** A contract as CLEO read it. */
 export interface ReadContract {
