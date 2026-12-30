@@ -204,7 +204,7 @@ export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunRe
 
 /**
  * Set up the bundled AgentMBX on a computer that has none (T16649). A terminal is asked once;
- * `--yes` and an unattended run (an agent) go on; CI, a redirected stderr, a read-only sign-in and
+ * `--yes` (also in CI) and an unattended run (an agent) go on; else CI, a redirected stderr, a read-only sign-in and
  * an unattended run with a redirected CLEO home install nothing.
  */
 async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult | null> {
@@ -363,7 +363,7 @@ export function agentMbxSetupNote(r: NexusAgentMbxLinkResult | null): string {
     ...(setup.app ? [`the app ${terminalSafe(setup.app)}`] : []),
     ...(agents.length > 0 ? [`mail tools in ${agents.join(', ')}`] : []),
   ];
-  const installed = `AgentMBX ${terminalSafe(setup.version ?? '')} was installed: ${parts.join(', ')}. To undo it: ${terminalSafe(setup.undo ?? '')}`;
+  const installed = `AgentMBX ${terminalSafe(setup.version ?? '')} was installed: ${parts.join(', ')}. To undo it: ${terminalSafe(setup.undo ?? '')}, then delete that command${setup.app ? ' and the app' : ''}`;
   if (agents.length === 0) return installed;
   const trust = agents.includes('Codex')
     ? ' Codex asks once whether to trust the new AgentMBX hooks: review and accept them there.'

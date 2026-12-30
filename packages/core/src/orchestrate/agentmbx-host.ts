@@ -972,11 +972,16 @@ export function isHomeRedirected(
 
 /** The line of a failed set-up that says why. It reports most failures on stdout. */
 function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
-  // The app on macOS is only a helper for an owner key: that it was not updated stops nothing.
+  // The app on macOS is only a helper for an owner key: that it was not updated stops nothing. Of the
+  // result table only an error is a reason: a row "claude  skipped  -  -  not found" is no failure.
   const lines = `${r.stdout}\n${r.stderr}`
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => !line.startsWith('app: '));
+    .filter(
+      (line) =>
+        !line.startsWith('app: ') &&
+        !/^\w+ +(?:added|updated|removed|unchanged|skipped|manual) /.test(line),
+    );
   const line =
     lines.find((text) => /fail|error|could not|cannot|skipped|no daemon answers/i.test(text)) ??
     lines.findLast((text) => text !== '');
