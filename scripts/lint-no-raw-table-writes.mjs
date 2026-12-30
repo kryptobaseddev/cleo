@@ -389,7 +389,10 @@ export const EXEMPT = {
     _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING },
   },
   'packages/core/src/store/sync/inherit.ts': {
-    _sync_capture: { count: 1, reason: SEALER },
+    _sync_capture: {
+      count: 2,
+      reason: `${SEALER}; what an apply wrote and an older CLEO's rebind left without its frame is dropped, never sent (T16418)`,
+    },
     _sync_txn: {
       count: 4,
       reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), the apply inherits a retired replica's unsequenced transactions (T15148), and the copy reconcile takes the unsent ones over (T16418)`,

@@ -378,7 +378,8 @@ export function gatherInherited(
 /**
  * The rows and fields captures still wait to be sealed for (T16418), such as a
  * credential no key could seal yet: the sealer sends them later, so a
- * reconcile leaves them as they are. Read-only.
+ * reconcile leaves them as they are. What an apply wrote is not such a change:
+ * the stream has it already. Read-only.
  *
  * @param db - The store.
  * @param scope - The store's scope.
@@ -391,7 +392,10 @@ export function waitingFields(
   const out = new Map<string, Set<string> | null>();
   if (!hasTable(db, '_sync_capture')) return out;
   const rows = db
-    .prepare("SELECT tbl, op, rk, uid, img FROM _sync_capture WHERE state = 'live' ORDER BY seq")
+    .prepare(
+      `SELECT tbl, op, rk, uid, img FROM _sync_capture
+        WHERE state = 'live' AND kind IS NOT 'apply' ORDER BY seq`,
+    )
     .all() as Array<{ tbl: string; op: string; rk: string; uid: string | null; img: string }>;
   for (const c of rows) {
     const def = captureTableDef(db, scope, c.tbl);

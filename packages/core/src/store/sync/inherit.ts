@@ -30,6 +30,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
+import { withImmediateTransaction } from './clock-store.js';
 import { hasTable, UID_ALIAS_JOURNAL_TABLE } from './schema.js';
 
 /** What of the old replica's work a rebind found unsent. */
@@ -116,13 +117,27 @@ const RESENT_BELOW_KEY = 'sync.resent_below';
 /**
  * Turn captures an older CLEO's rebind marked `inherited` back to `live`, so
  * the sealer takes them (T16418). They carry no clock of their own, and their
- * kind and actor are gone when something was sealed since that rebind.
+ * kind and actor are gone when something was sealed since that rebind. What an
+ * apply wrote is then dropped, and only counted: nothing tells any more that the
+ * values were received, and they would be sent as this store's own.
  *
  * @param db - The store.
  */
 export function releaseInheritedCaptures(db: DatabaseSync): void {
   if (!hasTable(db, '_sync_capture')) return;
-  db.prepare("UPDATE _sync_capture SET state = 'live' WHERE state = 'inherited'").run();
+  const orphaned = `state = 'inherited' AND kind = 'apply'
+    AND NOT EXISTS (SELECT 1 FROM _sync_frame f WHERE f.frame = _sync_capture.frame)`;
+  withImmediateTransaction(db, () => {
+    if (hasTable(db, '_sync_ledger')) {
+      db.exec(
+        `UPDATE _sync_ledger SET live = live + (
+         SELECT coalesce(sum((op = 'I') - (op = 'D')), 0) FROM _sync_capture
+          WHERE tbl = _sync_ledger.tbl AND ${orphaned})`,
+      );
+    }
+    db.exec(`DELETE FROM _sync_capture WHERE ${orphaned}`);
+    db.prepare("UPDATE _sync_capture SET state = 'live' WHERE state = 'inherited'").run();
+  });
 }
 
 /**
