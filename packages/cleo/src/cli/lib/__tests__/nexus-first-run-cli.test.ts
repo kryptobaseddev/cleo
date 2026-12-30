@@ -39,7 +39,7 @@ const ensureAgentMbxLinked = vi.fn();
 vi.mock('@cleocode/core/cloud/nexus-agentmbx-link.js', () => ({ ensureAgentMbxLinked }));
 
 const setUpBundledAgentMbx = vi.fn();
-vi.mock('@cleocode/core/orchestrate/agentmbx-host.js', () => ({ setUpBundledAgentMbx }));
+vi.mock('@cleocode/core/orchestrate/agentmbx-host', () => ({ setUpBundledAgentMbx }));
 
 const runNexusLogin = vi.fn();
 vi.mock('../nexus-account-cli.js', async (importOriginal) => {
@@ -412,7 +412,8 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     setUpBundledAgentMbx.mockImplementationOnce(asks);
     await login();
     expect(confirm).toHaveBeenCalledTimes(1);
-    expect(close).toHaveBeenCalledTimes(1);
+    // The first run opened a prompt of its own; both are closed.
+    expect(close).toHaveBeenCalledTimes(ioCreated.mock.calls.length);
     expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
     expect(exit).not.toHaveBeenCalled();
     expect(envelope()).toMatchObject({ success: true, data: { agentmbx: { state: 'skipped' } } });

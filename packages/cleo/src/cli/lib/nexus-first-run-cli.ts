@@ -208,9 +208,7 @@ export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunRe
  * install nothing.
  */
 async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult | null> {
-  const { setUpBundledAgentMbx } = await import(
-    /* webpackIgnore: true */ '@cleocode/core/orchestrate/agentmbx-host.js'
-  );
+  const { setUpBundledAgentMbx } = await import('@cleocode/core/orchestrate/agentmbx-host');
   const consent = args['read-only'] === true ? 'never' : consentOf(args);
   const setup = await setUpBundledAgentMbx({
     confirm: async () => {
