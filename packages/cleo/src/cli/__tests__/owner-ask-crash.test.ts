@@ -193,18 +193,18 @@ it('T15872 reuses an explicit park, stores each additional question once and ref
       { ...question, question: 'Do not write' },
       { ...question, options: [] },
     ]),
-  ).toBe(2);
+  ).toBe(0);
   vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
   expect(await preToolUse([{ ...question, question: 'Worker must relay' }])).toBe(2);
   expect(await listOpenOwnerQuestions(root)).toEqual(open);
 });
 
 it.each([
-  ['missing tool input', undefined, 0],
-  ['missing questions', {}, 0],
-  ['no questions', { questions: [] }, 0],
-  ['a malformed list', { questions: 'PRIVATE' }, 2],
-  ['a malformed question', { questions: [question, { question: 'PRIVATE' }] }, 2],
+  ['missing tool input', undefined, /no owner questions/],
+  ['missing questions', {}, /no owner questions/],
+  ['no questions', { questions: [] }, /no owner questions/],
+  ['a malformed list', { questions: 'PRIVATE' }, /could not save/],
+  ['a malformed question', { questions: [question, { question: 'PRIVATE' }] }, /could not save/],
 ] as const)('handles %s on a bound main session without a partial park', async (_, tool_input, expected) => {
   const stderr: string[] = [];
   const stdout: string[] = [];
@@ -215,10 +215,23 @@ it.each([
     writeStdout: (s) => stdout.push(s),
     writeStderr: (s) => stderr.push(s),
   });
-  expect(code).toBe(expected);
+  expect(code).toBe(0);
   expect(stdout).toEqual([]);
-  expect(stderr).toEqual([expect.stringMatching(expected === 0 ? /warning/ : /could not save/)]);
+  expect(stderr).toEqual([expect.stringMatching(expected)]);
   expect(stderr[0]).not.toContain('PRIVATE');
+  expect(await listOpenOwnerQuestions(fixture.tempDir)).toEqual([]);
+});
+
+it('T16711 opens and says why when a helper session has taken the conversation', async () => {
+  vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+  const [session] = await fixture.accessor.loadSessions({ id: asker });
+  await fixture.accessor.upsertSingleSession({
+    ...session!,
+    parentSessionId: 'ses_20261225000009_1ead00',
+  });
+  const result = await runDialog('PreToolUse');
+  expect(result.code).toBe(0);
+  expect(result.message).toContain('could not save the owner question: Subagents must relay');
   expect(await listOpenOwnerQuestions(fixture.tempDir)).toEqual([]);
 });
 

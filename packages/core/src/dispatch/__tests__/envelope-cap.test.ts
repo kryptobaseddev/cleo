@@ -78,6 +78,7 @@ describe('capEnvelopeData (T15046)', () => {
     const plans = {
       count: 3,
       waitingOnOwner: 1,
+      current: { goal: 'ship-a (running): cleo goal resume ship-a', next: 'n'.repeat(300) },
       lines: [1, 2, 3].map((n) => `Plan ${n} ${'p'.repeat(120)}: cleo docs fetch plan-${n}`),
       read: 'cleo docs list --type plan',
     };
@@ -107,6 +108,11 @@ describe('capEnvelopeData (T15046)', () => {
     expect(after?.projectAnchors).toEqual(before?.projectAnchors);
     // Whole lines or none: a cut line would lose the command that opens the plan.
     for (const line of after?.plans?.lines ?? []) expect(plans.lines).toContain(line);
+    // T16683: goal and step whole or not at all, and only beside the first plan.
+    if (after?.plans?.current) {
+      expect(after.plans.current).toEqual(plans.current);
+      expect(after.plans.lines[0]).toBe(plans.lines[0]);
+    }
     if (size <= 4000) expect(after?.plans).toEqual(plans);
   });
 
