@@ -175,6 +175,8 @@ export interface GoalRunCopy {
     readonly id: string;
     readonly statement: string;
     readonly status: string;
+    /** Locked AC targets, also when only the stored run survives. */
+    readonly proves?: readonly string[];
   }[];
   /** The next step the worker recorded. */
   readonly next: string | null;

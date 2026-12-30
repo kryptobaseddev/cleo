@@ -2,7 +2,7 @@
  * `cleo goal status` (T13821): drafted goals come from their goal.yaml; the
  * live run comes only from `cleo-goal status --json` (an unknown schema
  * version is refused); a missing bin reports `not-installed` with the install
- * commands; runtime internals such as run.json are never read.
+ * commands; a matching run file supplies only the clock for linked criteria.
  *
  * @task T13821
  */
@@ -11,6 +11,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { closeDb } from '../../store/sqlite.js';
 import { draftedGoals, goalStatus } from '../status.js';
 
 let base: string;
@@ -76,6 +77,37 @@ describe('goalStatus (T13821)', () => {
       ].join('\n'),
     );
     goal('later', 'schema: goal/v1\nid: later\ntitle: Later\ncleo: {tasks: [T9]}\n');
+  });
+
+  it('T16670 compares only the selected running goal using its proof links, never the working draft', async () => {
+    const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
+    const live = { ...LIVE, cleo: { goal: [{ statement: 'Old', proves: [ref] }] } };
+    writeFileSync(
+      join(root, '.opencode', 'goals', 'ship-a', 'run.json'),
+      JSON.stringify({
+        runId: LIVE.runId,
+        status: 'aborted',
+        createdAt: LIVE.updatedAt - 2000,
+        updatedAt: LIVE.updatedAt,
+        turn: 0,
+        criteria: {},
+      }),
+    );
+    fakeBin(live);
+    try {
+      const opts = { projectRoot: root, env: { PATH: bin } };
+      expect(await goalStatus({ ...opts, taskId: 'T3' })).toMatchObject({
+        success: true,
+        data: { live, criterionChanges: expect.stringContaining(`1 missing (${ref})`) },
+      });
+      expect(await goalStatus({ ...opts, taskId: 'T9' })).not.toHaveProperty(
+        'data.criterionChanges',
+      );
+      fakeBin({ ...live, status: 'complete' });
+      expect(await goalStatus(opts)).not.toHaveProperty('data.criterionChanges');
+    } finally {
+      closeDb();
+    }
   });
 
   it('drafted goals list the tasks from cleo.tasks and proves', async () => {
