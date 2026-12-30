@@ -101,6 +101,10 @@ const goal: z.ZodType<ResumeGoal> = z
       goal: z.string().min(1),
       line: z.string().optional(),
       step: z.string().optional(),
+      text: z.string().optional(),
+      usage: z
+        .object({ tokenBudget: count.nullable(), tokensUsed: count, secondsUsed: count })
+        .optional(),
       runId: z.string().min(1),
       proven: count,
       total: count,

@@ -335,7 +335,6 @@ export async function copyGoalsNow(projectRoot: string): Promise<string | null> 
         if (gap) missing.push(`${slug}${at}: ${gap}`);
       }
     }
-    const here = realpathSync(projectRoot);
     const { problem } = unreadCodexGoals(here, storeMark(here));
     if (problem) missing.push(problem);
     return missing.length > 0 ? missing.join('; ') : null;

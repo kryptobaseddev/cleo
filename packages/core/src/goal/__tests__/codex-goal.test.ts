@@ -13,6 +13,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
 } from 'node:fs';
@@ -33,6 +34,25 @@ import { copyGoalsNow, hasUnreadGoals } from '../copy-stamp.js';
 import { currentGoal, goalsNotRead, listOpenGoals } from '../current.js';
 import type { HarnessGoal } from '../harness-goal.js';
 import { listGoals } from '../store.js';
+
+/** Runs once, right before or after the journal of a database is copied. */
+const atJournal = vi.hoisted(() => ({
+  before: null as (() => void) | null,
+  after: null as (() => void) | null,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const copyFileSync: typeof actual.copyFileSync = (from, to, mode) => {
+    const { before, after } = atJournal;
+    const journal = String(from).endsWith('goals_1.sqlite-wal');
+    if (journal) Object.assign(atJournal, { before: null, after: null });
+    if (journal) before?.();
+    actual.copyFileSync(from, to, mode);
+    if (journal) after?.();
+  };
+  return { ...actual, default: { ...actual, copyFileSync }, copyFileSync };
+});
 
 const THREAD = '01a2c39a-0155-7662-a9ab-be49b85bd6ac';
 const TEXT = 'Say the word blue once. Then the goal is complete.';
@@ -154,6 +174,7 @@ describe('goals set in Codex, in the store and the list (T16652)', () => {
     expect(row?.state?.startsWith(said), row?.state).toBe(true);
     expect(row?.state).toContain('not stored: cleo goal store');
     expect(await currentGoal(root)).toMatchObject({
+      text: TEXT,
       line: expect.stringMatching(/^OWNER GOAL Say the word blue once.* \| codex:01a2c39a \| /),
     });
   });
@@ -230,6 +251,96 @@ describe('goals set in Codex (T16652)', () => {
     mkdirSync(join(root, 'packages', 'shop'), { recursive: true });
     state.prepare('UPDATE threads SET cwd = ?').run(join(root, 'packages', 'shop'));
     expect(unread().rows).toHaveLength(1);
+  });
+
+  it.each([
+    'before',
+    'after',
+  ] as const)('reads the new state when the last session closes %s the journal is copied', (when) => {
+    goals.exec("UPDATE thread_goals SET status = 'active'");
+    atJournal[when] = () => {
+      goals.exec("UPDATE thread_goals SET status = 'paused'");
+      // The last connection moves the journal into the database and removes it.
+      goals.close();
+    };
+    const [goal] = take();
+    goals = new DatabaseSync(join(home, 'goals_1.sqlite'));
+    expect(goal?.run.status).toBe('paused');
+  });
+
+  it('finds a session in a linked worktree that has no .cleo of its own', () => {
+    const linked = join(base, 'linked');
+    const meta = join(root, '.git', 'worktrees', 'linked');
+    mkdirSync(meta, { recursive: true });
+    mkdirSync(linked);
+    writeFileSync(join(meta, 'commondir'), '../..\n');
+    writeFileSync(join(meta, 'gitdir'), `${join(linked, '.git')}\n`);
+    writeFileSync(join(linked, '.git'), `gitdir: ${meta}\n`);
+    writeFileSync(
+      join(root, '.cleo', 'project-info.json'),
+      JSON.stringify({ projectId: 'b4dc1054-2283-40e9-9adf-534bb17791be' }),
+    );
+    state.prepare('UPDATE threads SET cwd = ?').run(linked);
+    expect(unread().rows).toHaveLength(1);
+  });
+
+  it('knows a removed worktree by its origin, and leaves out a folder that is gone without one', () => {
+    mkdirSync(join(root, '.git'));
+    writeFileSync(
+      join(root, '.git', 'config'),
+      '[core]\n\tbare = false\n[remote "origin"]\n\turl = git@example.com:a/shop.git\n\tfetch = x\n[branch "main"]\n\tremote = origin\n',
+    );
+    const place = state.prepare('UPDATE threads SET cwd = ?, git_origin_url = ?');
+    place.run(join(base, 'gone'), 'git@example.com:a/other.git');
+    expect(unread()).toMatchObject({ rows: [], problem: null });
+    rmSync(join(root, '.cleo', 'cache'), { recursive: true });
+    place.run(join(base, 'gone'), 'git@example.com:a/shop.git');
+    expect(unread().rows).toHaveLength(1);
+  });
+
+  it('asks again about a folder that was no project yet', () => {
+    const parent = join(base, 'later');
+    root = join(parent, 'project');
+    mkdirSync(root, { recursive: true });
+    state.prepare('UPDATE threads SET cwd = ?').run(join(parent, 'work'));
+    mkdirSync(join(parent, 'work'));
+    expect(unread().rows).toEqual([]);
+    rmSync(join(parent, 'work'), { recursive: true });
+    // The same thread, once its folder is in the project.
+    mkdirSync(join(root, '.cleo'), { recursive: true });
+    symlinkSync(root, join(parent, 'work'));
+    expect(unread().rows).toHaveLength(1);
+  });
+
+  it('says that the sessions are missing, each time, and still gives what it knows', () => {
+    take();
+    state.close();
+    for (const name of readdirSync(home).filter((file) => file.startsWith('state_')))
+      rmSync(join(home, name));
+    goals.exec("UPDATE thread_goals SET updated_at_ms = updated_at_ms + 1, status = 'active'");
+    goals.exec(
+      "INSERT INTO thread_goals SELECT 'other', goal_id, objective, status, token_budget, 0, 0, 1, 1 FROM thread_goals",
+    );
+    const said = {
+      rows: [{ threadId: THREAD }],
+      problem: expect.stringMatching(
+        /^Codex goals could not be read: .* no database of its sessions/,
+      ),
+    };
+    expect(unread()).toMatchObject(said);
+    unread().stored();
+    expect(unread()).toMatchObject({ ...said, rows: [] });
+    state = database('state_5.sqlite', STATE);
+  });
+
+  it('does not copy again for a thread Codex deleted, until its sessions change', () => {
+    state.exec('DELETE FROM threads');
+    expect(unread().rows).toEqual([]);
+    let copies = 0;
+    atJournal.after = () => copies++;
+    expect(unread().rows).toEqual([]);
+    expect(copies).toBe(0);
+    atJournal.after = null;
   });
 
   it('looks for a thread again that Codex did not know yet', () => {
