@@ -247,7 +247,12 @@ describe('tombstones (§1.7)', () => {
       expect(applyOp(row, o, ctx).conflicts).toEqual([]);
     none(dead, op('U', h(10), { title: 'x' }, { title: 'w' }));
     none(own, op('I', h(10), { title: 'x' }));
-    none(own, op('D', h(30), undefined, { title: 'x' }));
+    none(own, op('D', h(30), undefined, { title: 'new' }));
+    none(own, op('D', h(30)));
+    // A before-image that shows another value decides, also for the same id.
+    expect(applyOp(own, op('D', h(30), undefined, { title: 'x' }), PLAIN).conflicts).toHaveLength(
+      1,
+    );
     // Under a new id nothing says that the older write was seen: the file may have been put back.
     expect(applyOp(dead, op('I', h(10, R2), { title: 'x' }), PLAIN).conflicts).toHaveLength(1);
     expect(applyOp(own, op('D', h(30, R2)), PLAIN).conflicts).toHaveLength(1);
