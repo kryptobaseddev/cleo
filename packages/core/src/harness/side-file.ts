@@ -307,10 +307,15 @@ function holdsProse(text: string): boolean {
  */
 export const AGENT_NOTES_ACTION: 'count' | 'refuse' = 'count';
 
+/** The folder of CLEO's own worktrees, which are ordinary checkouts, up to the worktree. */
+export const CLEO_WORKTREE =
+  /^.*\/(?:\.cleo|\.local\/share\/cleo|Library\/Application Support\/cleo)\/worktrees\/[^/]+(?:\/|$)/;
+
 /** Whether the file lies where nothing is copied from: git ignores it, or a folder begins with a dot. */
-function isPrivateFolder(write: SideFileWrite, place: string): boolean {
-  // A worktree of CLEO is an ordinary checkout.
-  return write.ignored === true || /(?:^|\/)\.(?!cleo\/worktrees\/)[^/]+\//.test(place);
+function isPrivateFolder(write: SideFileWrite): boolean {
+  // Every folder on the way up counts, also above a repository.
+  const place = write.path.split(sep).join('/').replace(CLEO_WORKTREE, '/');
+  return write.ignored === true || /\/\.[^/]+\//.test(place);
 }
 
 /**
@@ -376,7 +381,7 @@ export function classifySideFile(
   const productPlace = DEFINITIONS.test(place) || DOCS.test(place) || PRODUCT.test(place);
   const product = repo !== null && productPlace;
   const page = pageKind(file, kind);
-  const hidden = isPrivateFolder(write, place);
+  const hidden = isPrivateFolder(write);
   if (page !== null && !productPlace && !write.tracked && !write.generated)
     return hidden
       ? { action: 'count', reason: 'private-folder', kind: page }

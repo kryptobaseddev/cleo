@@ -12,10 +12,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GLOBAL_HOME_RULES, scanSection } from '../../store/portable-bundle-scan.js';
-import { closeAllDatabases, getDb } from '../../store/sqlite.js';
+import { bindTasksDomain, closeAllDatabases, getDb } from '../../store/sqlite.js';
 import {
   forgetCopies,
   listSaves,
@@ -134,11 +135,14 @@ describe('copies of files', () => {
       text: 'old row text',
     });
     const mine = await saveState({ project: root, agent: 'lead', text: 'my state' });
-    expect(await forgetCopies(root, { folder: '/r/a' })).toHaveLength(3);
+    const shown = await forgetCopies(root, { folder: '/r/a' });
+    expect(shown).toMatchObject({ removed: false });
+    expect(shown.copies).toHaveLength(3);
     expect((await listSaves(root)).copies).toHaveLength(3);
 
     const gone = await forgetCopies(root, { folder: '/r/a' }, { apply: true, who: 'lead' });
-    expect(gone.map((copy) => copy.path).sort()).toEqual([
+    expect(gone).toMatchObject({ removed: true, logCleared: true });
+    expect(gone.copies.map((copy) => copy.path).sort()).toEqual([
       '/r/a/RESUME.md',
       '/r/a/RESUME.md',
       '/r/a/result.txt',
@@ -162,6 +166,38 @@ describe('copies of files', () => {
     for (const text of ['first text', 'second text', 'old row text']) {
       expect(holding(root, text)).toEqual([]);
       expect(holding(home, text)).toEqual([]);
+    }
+  });
+
+  /** A row an earlier version put into the store. */
+  const oldRow = () =>
+    saveState({ project: root, agent: 'x', source: 'file:/r/a.txt', kind: 'notes', text: 'old' });
+
+  it('removes nothing from a store with a change journal, and says why', async () => {
+    await oldRow();
+    const { id } = keep('/r/RESUME.md', 'a file');
+    const { native } = await bindTasksDomain(root);
+    native.exec('CREATE TABLE _sync_capture (seq INTEGER PRIMARY KEY)');
+    await expect(forgetCopies(root, { folder: '/r' }, { apply: true })).rejects.toThrow(
+      'Nothing was removed',
+    );
+    expect((await listSaves(root)).copies).toHaveLength(2);
+    // A copy beside the store is in no journal.
+    expect(await forgetCopies(root, { id }, { apply: true })).toMatchObject({ removed: true });
+    expect((await listSaves(root)).copies).toHaveLength(1);
+  });
+
+  it('says so when another process keeps the text in the log of the store', async () => {
+    await oldRow();
+    const reader = new DatabaseSync(join(root, '.cleo', 'cleo.db'));
+    reader.exec('BEGIN');
+    reader.prepare('SELECT count(*) FROM tasks_saved_records').get();
+    try {
+      const gone = await forgetCopies(root, { folder: '/r' }, { apply: true });
+      expect(gone).toMatchObject({ removed: true, logCleared: false });
+    } finally {
+      reader.exec('ROLLBACK');
+      reader.close();
     }
   });
 

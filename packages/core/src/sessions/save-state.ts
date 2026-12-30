@@ -176,6 +176,17 @@ export async function listSaves(
   return { states, copies: [...kept, ...old] };
 }
 
+/** What {@link forgetCopies} found, and what it did. */
+export interface ForgottenCopies {
+  readonly copies: SavedCopy[];
+  readonly removed: boolean;
+  /**
+   * After a removal: false when another process had the store open, so that the text can still be
+   * in the store's log file until the last one closes it.
+   */
+  readonly logCleared?: boolean;
+}
+
 /**
  * Forget copies the side-file hook kept, with every revision. A state of `cleo save` is never
  * touched. Without `apply` it only says what would go.
@@ -183,14 +194,15 @@ export async function listSaves(
  * @param project - Any directory of the project.
  * @param target - One copy by its id, or all below a folder.
  * @param options - `apply`: remove them. `who`: who asks, for the record.
- * @returns The copies, one line for each revision.
- * @throws CleoError when the id is a state an agent saved.
+ * @returns The copies, one line for each revision, and whether their text is gone.
+ * @throws CleoError when the id is a state an agent saved, or a copy is in the store of a project
+ *   with a change journal: the journal would keep the text. Nothing was removed then.
  */
 export async function forgetCopies(
   project: string,
   target: ForgetTarget,
   options: { apply?: boolean; who?: string } = {},
-): Promise<SavedCopy[]> {
+): Promise<ForgottenCopies> {
   const { states, copies } = await listSaves(project, { history: true });
   if ('folder' in target) {
     const { realPath } = await import('../harness/side-file-capture.js');
@@ -207,21 +219,33 @@ export async function forgetCopies(
     );
   const meant = copies.filter((copy) => isMeant(copy, target, copies));
   const lines = meant.map(copyLine);
-  if (!options.apply || meant.length === 0) return lines;
+  if (!options.apply || meant.length === 0) return { copies: lines, removed: false };
   const root = storeRoot(project);
-  recordForgotten(root, options.who ?? 'unknown', lines);
   const [files, rows] = [true, false].map((file) =>
     meant.filter((copy) => copy.id.startsWith('copy-') === file).map((copy) => copy.id),
   );
-  removeCopies(root, files ?? []);
+  let logCleared = true;
   if (rows?.length) {
     const { db, native } = await bindTasksDomain(root);
-    // Overwritten with zeros, and no longer in the write-ahead log.
+    const journal = native
+      .prepare("SELECT 1 FROM sqlite_master WHERE name LIKE '\\_sync\\_%' ESCAPE '\\' LIMIT 1")
+      .get();
+    if (journal)
+      // @sync-invariant none:input-shape the change journal would keep the text, and record it once more
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `Nothing was removed. ${rows.length} of these copies are in the store, and this store has a change journal for sync. The journal holds their text, and removing them would write it there once more.`,
+        { fix: 'cleo save --forget <id> for a copy whose id begins with copy-' },
+      );
+    // Overwritten with zeros, and then out of the write-ahead log, which a reader can prevent.
     native.exec('PRAGMA secure_delete=ON');
     db.delete(saved).where(inArray(saved.id, rows)).run();
-    native.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const { busy } = { busy: 1, ...native.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() };
+    logCleared = busy === 0;
   }
-  return lines;
+  removeCopies(root, files ?? []);
+  recordForgotten(root, options.who ?? 'unknown', lines);
+  return { copies: lines, removed: true, logCleared };
 }
 
 /**
