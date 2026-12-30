@@ -58,7 +58,7 @@ import {
   timelineBrain,
 } from './brain-retrieval.js';
 import { isMemoryQuestion, recallEligibleDate, respellQuery } from './brain-search.js';
-import { searchSimilarOnDemand } from './brain-similarity.js';
+import { MEANING_DISTANCE, searchSimilarOnDemand } from './brain-similarity.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -1132,15 +1132,6 @@ export async function memoryFind(
 
 /** At most this many entries near in meaning, so that they never fill a page. */
 const MEANING_HITS = 5;
-
-/**
- * An entry further than this from the question is not shown for its meaning (T16150).
- * L2 distance of Xenova/all-MiniLM-L6-v2@onnx-sha256:759c3cd2b7fe:fp32; another model
- * needs its own. Chosen by scripts/bench/memory-meaning-distance.mjs on half of its
- * questions. On the other half 11 of 15 answers were kept, and 2 of 15 questions
- * without an answer still showed an entry (all 15 without a limit).
- */
-const MEANING_DISTANCE = 1.1893;
 
 /** Nearest entries read to fill {@link MEANING_HITS} after hidden and filtered ones are left out. */
 const MEANING_POOL = 50;
@@ -2823,8 +2814,8 @@ export async function memoryReasonSimilar(
   try {
     const root = resolveRoot(projectRoot);
     const { reasonSimilar } = await import('./brain-reasoning.js');
-    const results = await reasonSimilar(params.entryId, root, params.limit);
-    return { success: true, data: { results, total: results.length } };
+    const found = await reasonSimilar(params.entryId, root, params.limit);
+    return { success: true, data: { ...found, total: found.results.length } };
   } catch (error) {
     return {
       success: false,
@@ -2883,11 +2874,11 @@ export async function memorySearchHybrid(
 
   try {
     const root = resolveRoot(projectRoot);
-    const { hybridSearch } = await import('./brain-search.js');
-    const results = await hybridSearch(params.query, root, {
+    const { hybridSearchWithStatus } = await import('./brain-search.js');
+    const found = await hybridSearchWithStatus(params.query, root, {
       limit: params.limit,
     });
-    return { success: true, data: { results, total: results.length } };
+    return { success: true, data: { ...found, total: found.results.length } };
   } catch (error) {
     return {
       success: false,

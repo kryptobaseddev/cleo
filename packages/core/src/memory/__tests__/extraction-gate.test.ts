@@ -78,9 +78,11 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
   // Deterministic comparison boundary: the gate, hash lookup and writes remain native.
   vi.spyOn(embedding, 'isEmbeddingAvailable').mockReturnValue(true);
-  vi.spyOn(similarity, 'searchSimilar').mockResolvedValue([
-    { id: 'L-related', distance: 0.1, type: 'learning', title: 'Related', text: 'Related claim' },
-  ]);
+  vi.spyOn(similarity, 'searchSimilarWithStatus').mockResolvedValue({
+    results: [
+      { id: 'L-related', distance: 0.1, type: 'learning', title: 'Related', text: 'Related claim' },
+    ],
+  });
   vi.spyOn(backfill, 'scheduleEmbedding').mockImplementation(() => {});
   vi.spyOn(graph, 'upsertGraphNode').mockResolvedValue();
   await brain.getBrainDb(project);
@@ -108,15 +110,17 @@ afterEach(async () => {
 
 describe('memory admission labels', () => {
   it.each(comparisons)('keeps manual confidence 0.2 pending despite $label', async (comparison) => {
-    vi.mocked(similarity.searchSimilar).mockResolvedValue([
-      {
-        id: 'L-related',
-        distance: comparison.distance,
-        type: 'learning',
-        title: 'Related',
-        text: comparison.previous,
-      },
-    ]);
+    vi.mocked(similarity.searchSimilarWithStatus).mockResolvedValue({
+      results: [
+        {
+          id: 'L-related',
+          distance: comparison.distance,
+          type: 'learning',
+          title: 'Related',
+          text: comparison.previous,
+        },
+      ],
+    });
     const result = await scoped(() =>
       verifyCandidate(project, {
         ...candidate,
@@ -129,7 +133,7 @@ describe('memory admission labels', () => {
       id: null,
       reason: expect.stringContaining('below minimum'),
     });
-    expect(similarity.searchSimilar).not.toHaveBeenCalled();
+    expect(similarity.searchSimilarWithStatus).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -145,19 +149,21 @@ describe('memory admission labels', () => {
       }),
     );
     expect(result).toMatchObject({ action: 'pending', id: null });
-    expect(similarity.searchSimilar).not.toHaveBeenCalled();
+    expect(similarity.searchSimilarWithStatus).not.toHaveBeenCalled();
   });
 
   it.each(comparisons)('keeps confidence 0.4 eligible for $label review', async (comparison) => {
-    vi.mocked(similarity.searchSimilar).mockResolvedValue([
-      {
-        id: 'L-related',
-        distance: comparison.distance,
-        type: 'learning',
-        title: 'Related',
-        text: comparison.previous,
-      },
-    ]);
+    vi.mocked(similarity.searchSimilarWithStatus).mockResolvedValue({
+      results: [
+        {
+          id: 'L-related',
+          distance: comparison.distance,
+          type: 'learning',
+          title: 'Related',
+          text: comparison.previous,
+        },
+      ],
+    });
     const result = await scoped(() =>
       verifyCandidate(project, {
         ...candidate,
@@ -170,7 +176,7 @@ describe('memory admission labels', () => {
       id: null,
       reason: expect.stringContaining(comparison.reason),
     });
-    expect(similarity.searchSimilar).toHaveBeenCalledWith(comparison.current, project, 5);
+    expect(similarity.searchSimilarWithStatus).toHaveBeenCalledWith(comparison.current, project, 5);
   });
 
   it('keeps noise and exact-hash citation ordering ahead of low confidence', async () => {
@@ -199,14 +205,27 @@ describe('memory admission labels', () => {
         confidence: 0.8,
         citationCount: 6,
       });
-      expect(similarity.searchSimilar).not.toHaveBeenCalled();
+      expect(similarity.searchSimilarWithStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  it('says why it could not compare by meaning (T16150)', async () => {
+    vi.mocked(similarity.searchSimilarWithStatus).mockResolvedValue({
+      results: [],
+      unavailable: 'sqlite-vec extension not loaded',
+    });
+    expect(await scoped(() => verifyCandidate(project, candidate))).toEqual({
+      action: 'stored',
+      id: null,
+      reason: 'verified-new',
+      vectorUnavailable: 'sqlite-vec extension not loaded',
     });
   });
 
   it('does not skip comparison for the manual capture label', async () => {
     const result = await scoped(() => verifyCandidate(project, candidate));
     expect(result).toMatchObject({ action: 'stored', candidateIds: ['L-related'] });
-    expect(similarity.searchSimilar).toHaveBeenCalledWith(text, project, 5);
+    expect(similarity.searchSimilarWithStatus).toHaveBeenCalledWith(text, project, 5);
   });
 
   it.each([
@@ -221,7 +240,7 @@ describe('memory admission labels', () => {
       }),
     );
     expect(result).toMatchObject({ action: 'stored', candidateIds: ['L-related'] });
-    expect(similarity.searchSimilar).toHaveBeenCalledOnce();
+    expect(similarity.searchSimilarWithStatus).toHaveBeenCalledOnce();
   });
 
   it('retains explicit trusted:true comparison bypass while enforcing noise and confidence', async () => {
@@ -235,7 +254,7 @@ describe('memory admission labels', () => {
       expect(
         await verifyCandidate(project, { ...candidate, trusted: true, title: 'Task start: noise' }),
       ).toEqual({ action: 'rejected', id: null, reason: 'noise-prefix' });
-      expect(similarity.searchSimilar).not.toHaveBeenCalled();
+      expect(similarity.searchSimilarWithStatus).not.toHaveBeenCalled();
     });
   });
 
@@ -251,7 +270,7 @@ describe('memory admission labels', () => {
       }),
     );
     expect(result).toEqual({ action: 'stored', id: null, reason: 'verified-new' });
-    expect(similarity.searchSimilar).not.toHaveBeenCalled();
+    expect(similarity.searchSimilarWithStatus).not.toHaveBeenCalled();
   });
 
   it('keeps exact-hash citations and refuses unavailable required storage even for explicit trust', async () => {
@@ -283,7 +302,7 @@ describe('memory admission labels', () => {
         reason: expect.stringContaining('E_DEDUP_STORAGE_UNAVAILABLE'),
       });
       expect(await accessor.findLearnings()).toHaveLength(1);
-      expect(similarity.searchSimilar).not.toHaveBeenCalled();
+      expect(similarity.searchSimilarWithStatus).not.toHaveBeenCalled();
     });
   });
 
@@ -307,7 +326,7 @@ describe('memory admission labels', () => {
               : await accessor.getObservation(result.id);
         expect(row).toMatchObject({ sourceConfidence: 'agent', verified: false });
       }
-      expect(similarity.searchSimilar).not.toHaveBeenCalled();
+      expect(similarity.searchSimilarWithStatus).not.toHaveBeenCalled();
       const global = getDualScopeNativeDb(await openDualScopeDb('global'));
       for (const table of ['brain_learnings', 'brain_patterns', 'brain_observations']) {
         expect(global.prepare(`SELECT id FROM main.${table}`).all()).toEqual([]);

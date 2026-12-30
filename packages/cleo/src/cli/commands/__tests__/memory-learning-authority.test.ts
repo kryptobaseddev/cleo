@@ -400,15 +400,17 @@ describe('native learning CLI', () => {
   it('T15308 does not persist a default manual confidence 0.2 learning despite a similar candidate', async () => {
     await scoped(async () => {
       vi.mocked(embedding.isEmbeddingAvailable).mockReturnValue(true);
-      const comparison = vi.spyOn(similarity, 'searchSimilar').mockResolvedValue([
-        {
-          id: 'L-related',
-          distance: 0.1,
-          type: 'learning',
-          title: 'Related',
-          text: 'Related claim',
-        },
-      ]);
+      const comparison = vi.spyOn(similarity, 'searchSimilarWithStatus').mockResolvedValue({
+        results: [
+          {
+            id: 'L-related',
+            distance: 0.1,
+            type: 'learning',
+            title: 'Related',
+            text: 'Related claim',
+          },
+        ],
+      });
       const writes: string[] = [];
       const stdout = vi
         .spyOn(process.stdout, 'write')

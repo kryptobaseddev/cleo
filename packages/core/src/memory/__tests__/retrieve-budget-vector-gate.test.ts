@@ -16,8 +16,7 @@ const { mockSearchSimilar } = vi.hoisted(() => ({
   mockSearchSimilar: vi.fn<() => Promise<SimilarityResult[]>>(),
 }));
 vi.mock('../brain-similarity.js', () => ({
-  searchSimilar: mockSearchSimilar,
-  searchSimilarWithStatus: vi.fn(async () => ({ results: await mockSearchSimilar() })),
+  searchSimilarAfterWords: vi.fn(async () => ({ results: await mockSearchSimilar() })),
 }));
 
 import { closeBrainDb, getBrainDb, getBrainNativeDb } from '../../store/memory-sqlite.js';

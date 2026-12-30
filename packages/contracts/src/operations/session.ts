@@ -11,6 +11,7 @@
  */
 
 import type { WorktreeRecoverySummary } from '../doctor.js';
+import type { MeaningSearchStatus } from '../memory/search.js';
 import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { SessionJournalMemorySummary } from '../session-journal.js';
@@ -494,6 +495,8 @@ export interface SessionBriefingMemoryContext {
   recentLearnings: MemoryCompactHit[];
   /** Estimated token weight of this context block. */
   tokensEstimated: number;
+  /** What became of the stored vectors; absent where every search uses them (T16150). */
+  meaningSearch?: MeaningSearchStatus;
 }
 
 /** Info about the last ended session, for session-start continuity. */

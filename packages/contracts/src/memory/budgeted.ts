@@ -14,6 +14,8 @@
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 
+import type { MeaningSearchStatus } from './search.js';
+
 // ── BudgetedRetrievalOptions ────────────────────────────────────────
 
 /**
@@ -72,4 +74,9 @@ export interface BudgetedResult {
   tokensRemaining: number;
   /** Number of entries excluded due to budget constraints. */
   excluded: number;
+  /**
+   * What became of the search by meaning. Absent in a process with an embedding provider,
+   * where every search uses the vectors and a warning says when one could not (T16150).
+   */
+  meaningSearch?: MeaningSearchStatus;
 }

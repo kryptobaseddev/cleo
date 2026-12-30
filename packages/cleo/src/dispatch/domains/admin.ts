@@ -545,12 +545,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       const query = queryParts.join(' ');
       const TOKEN_BUDGET = 800;
       const [memoriesResult, lastHandoffResult] = await Promise.all([
-        retrieveWithBudget(projectRoot, query, TOKEN_BUDGET).catch(() => ({
-          entries: [] as import('@cleocode/contracts').BudgetedEntry[],
-          tokensUsed: 0,
-          tokensRemaining: TOKEN_BUDGET,
-          excluded: 0,
-        })),
+        retrieveWithBudget(projectRoot, query, TOKEN_BUDGET).catch(
+          (): import('@cleocode/contracts').BudgetedResult => ({
+            entries: [],
+            tokensUsed: 0,
+            tokensRemaining: TOKEN_BUDGET,
+            excluded: 0,
+          }),
+        ),
         getLastHandoff(projectRoot).catch(() => null),
       ]);
 
@@ -573,6 +575,9 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
           meta: {
             memoryTokensUsed: memoriesResult.tokensUsed,
             memoryEntriesExcluded: memoriesResult.excluded,
+            ...(memoriesResult.meaningSearch
+              ? { meaningSearch: memoriesResult.meaningSearch }
+              : {}),
           },
         },
         'context.pull',

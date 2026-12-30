@@ -20,8 +20,14 @@ import type {
 import { memoryFindHitNext } from '../../mvi-helpers.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { ISO_UTC_SQL_FORMAT, isoBound, toIsoUtc } from '../brain-dates.js';
-import { hybridSearch, recallEligibleDate, searchBrain } from '../brain-search.js';
-import { searchSimilar } from '../brain-similarity.js';
+import {
+  hybridSearchWithStatus,
+  recallEligibleDate,
+  searchBrain,
+  warnNotByMeaning,
+  wordsFoundEnough,
+} from '../brain-search.js';
+import { searchesWithProvider, searchSimilarAfterWords } from '../brain-similarity.js';
 import {
   autoRowExclusionClause,
   EXCLUDE_SESSION_GRADES,
@@ -355,16 +361,20 @@ async function searchBrainCompactCurrent(
     ((useRRF && !agentFilter && mode !== 'lexical') || (mode === 'hybrid' && !agentFilter))
   ) {
     // One fused list (T13948): FTS of all tables ranked together by recency and
-    // source, plus vector and graph hits. hybridSearch applies quality, peer,
+    // source, plus vector and graph hits. The hybrid search applies quality, peer,
     // lifecycle and auto-row gating to every source and returns row dates.
-    const rrfResults = await hybridSearch(query, projectRoot, {
+    // T16150: nearness is no whole match, so the model is not loaded for exact hits only.
+    const exactOnly = !skipVectors && !params.includePartial && !searchesWithProvider();
+    const hybrid = await hybridSearchWithStatus(query, projectRoot, {
       questionFallback: params.includePartial,
       limit: effectiveLimit * 2,
       tables,
       peerId,
       includeGlobal,
-      skipVectors,
+      skipVectors: skipVectors || exactOnly,
     });
+    const rrfResults = hybrid.results;
+    const meaningSearch = exactOnly ? 'exact-only' : hybrid.meaningSearch;
 
     // Apply table filter when specified (map singular type names to plural table names)
     const singularToTable: Record<string, string> = {
@@ -393,6 +403,9 @@ async function searchBrainCompactCurrent(
         return {
           id: r.id,
           ...(r.partial ? { partial: true as const } : {}),
+          ...(meaningSearch === 'used' && r.vecRank !== undefined
+            ? { byMeaning: true as const }
+            : {}),
           type: r.type as 'decision' | 'pattern' | 'learning' | 'observation',
           title: r.title.slice(0, 80),
           date: toIsoUtc(r.date ?? ''),
@@ -422,7 +435,12 @@ async function searchBrainCompactCurrent(
       hit._next = memoryFindHitNext(hit.id);
     }
 
-    return { results, total: results.length, tokensEstimated: results.length * 50 };
+    return {
+      ...(meaningSearch ? { meaningSearch } : {}),
+      results,
+      total: results.length,
+      tokensEstimated: results.length * 50,
+    };
   }
 
   // ----- FTS-only path (useRRF=false or agent filter) -----
@@ -487,7 +505,9 @@ const DEFAULT_TOKEN_BUDGET = 500;
  *
  * Strategy (parallel where possible):
  *   A. FTS5 BM25 search (always)  — keyword precision (50% weight)
- *   B. Vector KNN search (optional) — semantic recall (40% weight, skipped if no embeddings)
+ *   B. Vector KNN search (optional) — semantic recall (40% weight, skipped if no embeddings;
+ *      a process without an embedding provider loads the model for it only when the words
+ *      found too little, T16150)
  *   C. Graph neighbors (optional) — associative context (10% weight, skipped if graph empty)
  *
  * Score fusion: final = (fts*0.50 + vec*0.40 + graph*0.10) × qualityScore
@@ -505,7 +525,8 @@ const DEFAULT_TOKEN_BUDGET = 500;
  * @param query - Text to search for
  * @param tokenBudget - Maximum tokens to spend on results (default 500)
  * @param options - Optional filters (types, tiers, verified)
- * @returns Retrieved entries within budget with token accounting
+ * @returns Retrieved entries within budget with token accounting, and `meaningSearch` in a
+ *   process without an embedding provider
  * @remarks Explicit project scope and inherited execution are captured before
  * reads.
  * @example
@@ -536,18 +557,18 @@ async function retrieveWithBudgetScoped(
   }
 
   // -------------------------------------------------------------------------
-  // Run search strategies in parallel
+  // Run the search strategies, the vectors after the words
   // -------------------------------------------------------------------------
-  const [ftsResult, vecResults, graphNeighbors] = await Promise.all([
+  const words = searchBrain(projectRoot, query, { limit: 30 });
+  const [ftsResult, vector, graphNeighbors] = await Promise.all([
     // A. FTS5
-    searchBrain(projectRoot, query, { limit: 30 }),
+    words,
     // B. Vector KNN (degrades gracefully when unavailable)
-    searchSimilar(query, projectRoot, 20).catch(
-      () => [] as ReturnType<typeof searchSimilar> extends Promise<infer T> ? T : never[],
-    ),
+    words.then((found) => searchSimilarAfterWords(query, projectRoot, 20, wordsFoundEnough(found))),
     // C. Graph neighbors from top FTS hit
     Promise.resolve([] as Array<{ id: string; graphScore: number }>),
   ]);
+  if (vector.unavailable) warnNotByMeaning(vector.unavailable);
 
   // -------------------------------------------------------------------------
   // Build ID → score map from FTS results
@@ -640,7 +661,7 @@ async function retrieveWithBudgetScoped(
   // A vector-only hit passes the gate FTS hits passed in searchBrain (T13968).
   const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
   const nativeDb = getBrainNativeDb(projectRoot);
-  for (const v of vecResults) {
+  for (const v of vector.results) {
     const simScore = Math.max(0, 1 - v.distance);
     const existing = candidateMap.get(v.id);
     if (existing) {
@@ -771,5 +792,6 @@ async function retrieveWithBudgetScoped(
     tokensUsed,
     tokensRemaining: tokenBudget - tokensUsed,
     excluded,
+    ...(vector.status ? { meaningSearch: vector.status } : {}),
   };
 }

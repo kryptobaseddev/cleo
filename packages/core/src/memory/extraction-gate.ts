@@ -26,8 +26,8 @@ import type {
   BrainMemoryTier,
   BrainSourceConfidence,
 } from '../store/schema/memory-schema.js';
-import { isEmbeddingAvailable } from './brain-embedding.js';
-import { searchSimilar } from './brain-similarity.js';
+import { isEmbeddingAvailable, whyNoEmbedding } from './brain-embedding.js';
+import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 
 // ============================================================================
@@ -95,6 +95,12 @@ export interface GateResult {
   similarity?: number;
   /** Similar or conflicting records requiring sourced caller review; never automatic authority. */
   candidateIds?: string[];
+  /**
+   * Why Check B could not compare by meaning, so only the content hash was compared
+   * (T16150). A write never loads the embedding model for it. Absent when it compared,
+   * and when it was not due: trusted sources, and candidates decided before it.
+   */
+  vectorUnavailable?: string;
 }
 
 // ============================================================================
@@ -416,10 +422,15 @@ export async function verifyCandidate(
       // Check B: Cosine similarity + contradiction (skip for trusted sources)
       // -----------------------------------------------------------------------
       const trusted = isTrustedSource(candidate);
+      let vectorUnavailable: string | undefined;
 
-      if (!trusted && isEmbeddingAvailable()) {
+      if (!trusted && !isEmbeddingAvailable()) {
+        vectorUnavailable = await whyNoEmbedding(scope.worktreeRoot);
+      } else if (!trusted) {
         try {
-          const similar = await searchSimilar(candidate.text, scope.worktreeRoot, 5);
+          const found = await searchSimilarWithStatus(candidate.text, scope.worktreeRoot, 5);
+          const similar = found.results;
+          vectorUnavailable = found.unavailable;
 
           if (similar.length > 0) {
             const nearest = similar[0];
@@ -457,8 +468,9 @@ export async function verifyCandidate(
               };
             }
           }
-        } catch {
+        } catch (err) {
           scope.execution?.assertActive();
+          vectorUnavailable = err instanceof Error ? err.message : String(err);
           // Embedding/similarity check failed — degrade to hash-only (already passed above)
         }
       }
@@ -469,6 +481,7 @@ export async function verifyCandidate(
         action: 'stored',
         id: null,
         reason: 'verified-new',
+        ...(vectorUnavailable ? { vectorUnavailable } : {}),
       };
     } catch (err) {
       // Unavailable verification cannot authorize a new write.

@@ -14,6 +14,7 @@
  */
 
 import type { CodeReasonTrace, ReasonTraceStep } from '@cleocode/contracts';
+import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import {
   assessKnowledgeCoverage,
   KnowledgeSymbolAmbiguityError,
@@ -32,8 +33,8 @@ import {
   loadReadinessDependencyLookup,
 } from '../tasks/dependency-check.js';
 import type { BrainDecisionNode } from './brain-row-types.js';
-import { searchBrain } from './brain-search.js';
-import { searchSimilar } from './brain-similarity.js';
+import { searchBrain, warnNotByMeaning } from './brain-search.js';
+import { searchesWithProvider, searchSimilarAfterWords } from './brain-similarity.js';
 import { isCurrentDecisionCodeEvidence } from './decision-cross-link.js';
 import { EDGE_TYPES, liveEdgeSql } from './edge-types.js';
 import { graphMemoryAuthority } from './eligibility.js';
@@ -443,20 +444,25 @@ export interface SimilarEntry {
  * Find entries similar to a given brain.db entry.
  *
  * 1. Loads the source entry's text from brain.db.
- * 2. Calls searchSimilar() for vector-based similarity if embeddings exist.
+ * 2. Searches the stored vectors if embeddings exist.
  * 3. Falls back to FTS5 keyword search if no embeddings are available.
  * 4. Filters out the source entry itself.
+ *
+ * A process without an embedding provider does step 3 first, and loads the model for
+ * step 2 only when the words found nothing else or a weak match (T16150).
  *
  * @param entryId - ID of the brain.db entry to find similar entries for
  * @param projectRoot - Project root directory
  * @param limit - Maximum results to return (default 10)
- * @returns Array of similar entries ranked by distance/relevance
+ * @returns The similar entries ranked by distance/relevance, and `meaningSearch` in a
+ *   process without an embedding provider. A warning names the reason when the vectors
+ *   could not be searched.
  */
 export async function reasonSimilar(
   entryId: string,
   projectRoot: string,
   limit?: number,
-): Promise<SimilarEntry[]> {
+): Promise<{ results: SimilarEntry[]; meaningSearch?: MeaningSearchStatus }> {
   const maxResults = limit ?? 10;
 
   // Load the source entry's text — initialize brain.db before accessor use
@@ -480,23 +486,43 @@ export async function reasonSimilar(
     if (row) sourceText = row.narrative ?? row.title;
   }
 
-  if (!sourceText) return [];
+  if (!sourceText) return { results: [] };
 
-  // Try vector similarity first
-  const vecResults = await searchSimilar(sourceText, projectRoot, maxResults + 1);
+  // Vector similarity first, unless this process would have to load the model for it.
+  const words = searchesWithProvider()
+    ? undefined
+    : await similarByWords(entryId, sourceText, projectRoot, maxResults);
+  const near = await searchSimilarAfterWords(
+    sourceText,
+    projectRoot,
+    maxResults + 1,
+    words?.enough === true,
+  );
+  if (near.unavailable) warnNotByMeaning(near.unavailable);
+  const status = near.status ? { meaningSearch: near.status } : {};
+  const others = near.results.filter((r) => r.id !== entryId).slice(0, maxResults);
+  if (others.length > 0 || (!words && near.results.length > 0))
+    return { results: others, ...status };
 
-  if (vecResults.length > 0) {
-    return vecResults.filter((r) => r.id !== entryId).slice(0, maxResults);
-  }
+  const { entries } = words ?? (await similarByWords(entryId, sourceText, projectRoot, maxResults));
+  return { results: entries, ...status };
+}
 
-  // FTS5 fallback: extract key terms and search
+/** The word search of {@link reasonSimilar}; `enough` when an entry holds all of the words. */
+async function similarByWords(
+  entryId: string,
+  sourceText: string,
+  projectRoot: string,
+  maxResults: number,
+): Promise<{ entries: SimilarEntry[]; enough: boolean }> {
+  // Extract key terms and search
   const terms = sourceText
     .split(/\s+/)
     .filter((t) => t.length > 3)
     .slice(0, 5)
     .join(' ');
 
-  if (!terms) return [];
+  if (!terms) return { entries: [], enough: false };
 
   const ftsResults = await searchBrain(projectRoot, terms, { limit: maxResults + 5 });
 
@@ -546,5 +572,8 @@ export async function reasonSimilar(
     });
   }
 
-  return entries.slice(0, maxResults);
+  return {
+    entries: entries.slice(0, maxResults),
+    enough: entries.some(({ type }) => !ftsResults.partialTypes?.some((t) => t === type)),
+  };
 }

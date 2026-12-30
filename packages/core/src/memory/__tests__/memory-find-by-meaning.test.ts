@@ -1,6 +1,7 @@
 /**
  * `memory find` in a one-shot process searches the stored vectors when the words
- * find too little, and says what became of it (T16150).
+ * find too little, and says what became of it. So does every other search; a write
+ * only says why it did not compare by meaning (T16150).
  *
  * transformers.js is a stub, so no model is needed; the vectors, the KNN query and
  * the check of the cached files are real.
@@ -15,7 +16,7 @@ import { join } from 'node:path';
 import type { SearchBrainCompactResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { memoryFind } from '../engine-compat.js';
+import { memoryFind, memoryReasonSimilar, memorySearchHybrid } from '../engine-compat.js';
 
 const state = vi.hoisted(() => ({
   imported: false,
@@ -115,7 +116,7 @@ async function observe(
   id: string,
   title: string,
   distance?: number,
-  row: { createdAt?: string; invalidAt?: string } = {},
+  row: { createdAt?: string; invalidAt?: string; narrative?: string } = {},
   model?: string,
 ) {
   const { getBrainAccessor } = await import('../../store/memory-accessor.js');
@@ -150,6 +151,20 @@ async function find(
 
 /** Shares no word with the entry it is about. */
 const OTHER_WORDS = 'forsaken scratch folders';
+
+/** The answer of a search, and the reasons its warnings give for leaving the vectors out. */
+async function heard<T>(search: () => Promise<T>): Promise<{ answer: T; reasons: unknown[] }> {
+  const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs');
+  const collector = new WarningCollector();
+  const answer = await withWarningCollector(collector, search);
+  const warnings = collector.drain() ?? [];
+  return {
+    answer,
+    reasons: warnings
+      .filter((w) => w.code === 'W_MEMORY_VECTOR_UNAVAILABLE')
+      .map((w) => w.context?.['reason']),
+  };
+}
 
 describe('memory find by meaning (T16150)', () => {
   // First in the file: a module that is loaded stays loaded.
@@ -308,6 +323,141 @@ describe('memory find by meaning (T16150)', () => {
     expect(data.results[0]).not.toHaveProperty('byMeaning');
   });
 
+  it('hybrid search loads the model only when the words found too little', async () => {
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    await observe('O-far', 'Tulips are planted in autumn', 1.2);
+    const hybrid = (query: string) => heard(() => memorySearchHybrid({ query }, env.tempDir));
+    expect(await hybrid('stale worktrees')).toMatchObject({
+      answer: { data: { results: [{ id: 'O-sweep' }], total: 1, meaningSearch: 'not-needed' } },
+      reasons: [],
+    });
+    expect(state.loads).toEqual([]);
+    expect(await hybrid(OTHER_WORDS)).toMatchObject({
+      answer: {
+        data: { results: [{ id: 'O-sweep', sources: ['vec'] }], total: 1, meaningSearch: 'used' },
+      },
+      reasons: [],
+    });
+    expect(state.loads).toEqual([expect.objectContaining({ local_files_only: true })]);
+  });
+
+  it('hybrid search as a plain list gives the true reason as a warning', async () => {
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    const { hybridSearch } = await import('../brain-search.js');
+    const list = (query: string) => heard(() => hybridSearch(query, env.tempDir));
+    expect((await list('stale worktrees')).reasons).toEqual([
+      'the words found enough, so the embedding model was not loaded',
+    ]);
+    state.embedding = { enabled: false };
+    expect(await list(OTHER_WORDS)).toEqual({
+      answer: [],
+      reasons: ['brain.embedding.enabled is false'],
+    });
+    expect(state.loads).toEqual([]);
+  });
+
+  it('compact search marks what came by meaning, and leaves it out of exact answers', async () => {
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    const { searchBrainCompact } = await import('../retrieval/search.js');
+    expect(await searchBrainCompact(env.tempDir, { query: OTHER_WORDS })).toMatchObject({
+      results: [],
+      meaningSearch: 'exact-only',
+    });
+    expect(state.loads).toEqual([]);
+    expect(
+      await searchBrainCompact(env.tempDir, { query: OTHER_WORDS, includePartial: true }),
+    ).toMatchObject({ results: [{ id: 'O-sweep', byMeaning: true }], meaningSearch: 'used' });
+  });
+
+  it('budgeted retrieval uses the vectors or says why not', async () => {
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    const { retrieveWithBudget } = await import('../retrieval/search.js');
+    const retrieve = (query: string) => heard(() => retrieveWithBudget(env.tempDir, query));
+    expect(await retrieve('stale worktrees')).toMatchObject({
+      answer: { entries: [{ id: 'O-sweep' }], meaningSearch: 'not-needed' },
+      reasons: [],
+    });
+    expect(state.loads).toEqual([]);
+    expect(await retrieve(OTHER_WORDS)).toMatchObject({
+      answer: { entries: [{ id: 'O-sweep' }], meaningSearch: 'used' },
+      reasons: [],
+    });
+    state.embedding = { enabled: false };
+    expect(await retrieve(OTHER_WORDS)).toMatchObject({
+      answer: { entries: [], meaningSearch: 'disabled' },
+      reasons: ['brain.embedding.enabled is false'],
+    });
+  });
+
+  it('session context says that it holds whole matches only', async () => {
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    const { getSessionMemoryContext } = await import('../session-memory.js');
+    for (const scope of [undefined, { type: 'epic', rootTaskId: 'T5149' }])
+      expect(await getSessionMemoryContext(env.tempDir, scope)).toMatchObject({
+        recentObservations: [{ id: 'O-sweep' }],
+        meaningSearch: 'exact-only',
+      });
+    expect(state.loads).toEqual([]);
+  });
+
+  it('similar entries come from the words first, then from the vectors', async () => {
+    await observe('O-lock', 'First', undefined, { narrative: 'Ledger rotation lock' });
+    await observe('O-lock-too', 'Second', undefined, { narrative: 'Ledger rotation lock again' });
+    await observe('O-folders', 'Third', undefined, { narrative: 'Forsaken scratch folders pile' });
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    const similar = (entryId: string) => heard(() => memoryReasonSimilar({ entryId }, env.tempDir));
+    expect(await similar('O-lock')).toMatchObject({
+      answer: { data: { results: [{ id: 'O-lock-too' }], total: 1, meaningSearch: 'not-needed' } },
+      reasons: [],
+    });
+    expect(state.loads).toEqual([]);
+    expect(await similar('O-folders')).toMatchObject({
+      answer: { data: { results: [{ id: 'O-sweep' }], total: 1, meaningSearch: 'used' } },
+      reasons: [],
+    });
+    state.embedding = { enabled: false };
+    expect(await similar('O-folders')).toMatchObject({
+      answer: { data: { results: [], total: 0, meaningSearch: 'disabled' } },
+      reasons: ['brain.embedding.enabled is false'],
+    });
+  });
+
+  it('a write never loads the model, and says that it compared without it', async () => {
+    await observe('O-sweep', 'The janitor removes stale worktrees', 0);
+    // Opening the store used to register a provider about now, so a later write loaded it.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const { checkDuplicates } = await import('../../tasks/duplicate-detector.js');
+    const { verifyCandidate } = await import('../extraction-gate.js');
+    const task = { id: 'T1', title: 'Paint the folder', description: '', status: 'pending' };
+    const accessor = { queryTasks: async () => ({ tasks: [task], total: 1 }) };
+    const add = () =>
+      checkDuplicates(
+        'Remove old worktrees',
+        '',
+        accessor as Parameters<typeof checkDuplicates>[2],
+        [],
+        env.tempDir,
+      );
+    const store = () =>
+      verifyCandidate(env.tempDir, {
+        text: 'Stale worktrees are removed by the janitor every night',
+        memoryType: 'semantic',
+        tier: 'short',
+        confidence: 0.9,
+        source: 'transcript',
+        sourceConfidence: 'agent',
+      });
+    const notLoaded = { vectorUnavailable: 'no embedding model is loaded in this process' };
+    expect(await add()).toMatchObject({ shouldReject: false, ...notLoaded });
+    expect(await store()).toMatchObject({ action: 'stored', ...notLoaded });
+    state.embedding = { enabled: false };
+    const disabled = { vectorUnavailable: 'brain.embedding.enabled is false' };
+    expect(await add()).toMatchObject(disabled);
+    expect(await store()).toMatchObject(disabled);
+    expect(state.loads).toEqual([]);
+  });
+
+  // Last in the file: the provider that a host registers stays registered.
   it('leaves a long-running host as it was', async () => {
     await observe('O-sweep', 'The janitor removes stale worktrees', 0);
     process.env['CLEO_BRAIN_WRITER_THREAD'] = '1';

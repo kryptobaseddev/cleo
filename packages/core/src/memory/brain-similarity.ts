@@ -18,6 +18,7 @@ import {
   getEmbeddingProvider,
   isEmbeddingAvailable,
 } from './brain-embedding.js';
+import { isLongLivedBrainHost } from './brain-host.js';
 import type { BrainKnnRow } from './brain-row-types.js';
 import { isCurrentMemoryEntry } from './eligibility.js';
 
@@ -307,4 +308,60 @@ export async function searchSimilarOnDemand(
   } catch (error) {
     return without('failed', error instanceof Error ? error.message : String(error));
   }
+}
+
+/**
+ * An entry further than this from the question is not shown for its meaning (T16150).
+ * L2 distance of Xenova/all-MiniLM-L6-v2@onnx-sha256:759c3cd2b7fe:fp32; another model
+ * needs its own. Chosen by scripts/bench/memory-meaning-distance.mjs on half of its
+ * questions. On the other half 11 of 15 answers were kept, and 2 of 15 questions
+ * without an answer still showed an entry (all 15 without a limit).
+ */
+export const MEANING_DISTANCE = 1.1893;
+
+/**
+ * Whether searches of this process use the registered embedding provider: always in a
+ * long-lived host, elsewhere only once something registered one (T16150).
+ *
+ * @returns `false` in a process that would have to load the model for a search.
+ * @task T16150
+ */
+export function searchesWithProvider(): boolean {
+  return isLongLivedBrainHost() || isEmbeddingAvailable();
+}
+
+/**
+ * The vector part of a search whose words were looked up first (T16150).
+ *
+ * A process with a provider searches the vectors as it always did. Any other loads the
+ * model only when the words found too little, and keeps only what is near enough.
+ *
+ * @param query - Text to find similar entries for
+ * @param projectRoot - Project root directory
+ * @param limit - Maximum results to return
+ * @param wordsFoundEnough - Whether the words found more than weak matches.
+ * @returns The hits, with `unavailable` as in {@link searchSimilarWithStatus}, and
+ *   `status` in a process without a provider. Never throws.
+ * @example
+ * ```ts
+ * const near = await searchSimilarAfterWords('worktree', root, 10, words.length > 0);
+ * ```
+ * @task T16150
+ */
+export async function searchSimilarAfterWords(
+  query: string,
+  projectRoot: string,
+  limit: number,
+  wordsFoundEnough: boolean,
+): Promise<SimilaritySearch & { status?: MeaningSearchStatus }> {
+  if (searchesWithProvider()) {
+    try {
+      return await searchSimilarWithStatus(query, projectRoot, limit);
+    } catch (error) {
+      return { results: [], unavailable: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  if (wordsFoundEnough) return { status: 'not-needed', results: [] };
+  const near = await searchSimilarOnDemand(query, projectRoot, limit);
+  return { ...near, results: near.results.filter((hit) => hit.distance <= MEANING_DISTANCE) };
 }

@@ -189,6 +189,11 @@ export interface DuplicateCheckResult {
    * ran (lexical vs vector) is tracked separately.
    */
   tier?: 'bm25' | 'jaccard' | 'llm' | 'decision';
+  /**
+   * Why Tier 1 compared by letters and not by meaning (T16150). A write never loads the
+   * embedding model for it. Absent when it used vectors or there was no task to compare.
+   */
+  vectorUnavailable?: string;
 }
 
 /**
@@ -950,8 +955,29 @@ export async function checkDuplicates(
   cwd?: string,
   options: DuplicateCheckOptions = {},
 ): Promise<DuplicateCheckResult> {
-  const incomingLabels = labels ?? [];
+  const measure: Pick<DuplicateCheckResult, 'vectorUnavailable'> = {};
+  const verdict = await compareWithActiveTasks(
+    title,
+    description,
+    accessor,
+    labels ?? [],
+    cwd,
+    options,
+    measure,
+  );
+  return { ...verdict, ...measure };
+}
 
+/** The tiers of {@link checkDuplicates}. Sets `measure` when Tier 1 has no vectors. */
+async function compareWithActiveTasks(
+  title: string,
+  description: string,
+  accessor: DataAccessor,
+  incomingLabels: string[],
+  cwd: string | undefined,
+  options: DuplicateCheckOptions,
+  measure: Pick<DuplicateCheckResult, 'vectorUnavailable'>,
+): Promise<DuplicateCheckResult> {
   // Load non-terminal tasks: pending, active, and blocked are all "active work"
   // that could duplicate the incoming task.
   const { tasks: activeTasks } = await accessor.queryTasks({
@@ -978,6 +1004,10 @@ export async function checkDuplicates(
   // active tasks embedded the same incoming text 1,126 times per `cleo add`.
   // `null` here simply means every candidate uses the lexical measure.
   const incomingVec = embeddingEnabled ? await embedIncomingOnce(incomingBlob) : null;
+  if (!incomingVec) {
+    const { whyNoEmbedding } = await import('../memory/brain-embedding.js');
+    measure.vectorUnavailable = await whyNoEmbedding(cwd);
+  }
 
   // ---- Tier 1: lexical or vector --------------------------------------------
   // Candidates that need Tier-2 Jaccard evaluation (Tier-1 ambiguous range).

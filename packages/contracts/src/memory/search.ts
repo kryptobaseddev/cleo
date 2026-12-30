@@ -216,7 +216,7 @@ export interface SearchBrainCompactResult {
    */
   searchedInstead?: Array<{ word: string; used: string }>;
   /**
-   * `memory find` only: whether stored vectors were searched after the words (T16150).
+   * Whether stored vectors were searched after the words (T16150).
    * - `used`: yes; hits that came of it carry `byMeaning`.
    * - `not-needed`: the words found enough, so the model was not loaded.
    * - `exact-only`: the caller did not allow partial matches.
@@ -227,8 +227,9 @@ export interface SearchBrainCompactResult {
    * - `model-not-cached`: the model is not on this machine; a search never downloads it.
    * - `failed`: the model or the query failed; a warning names the reason.
    *
-   * Absent in a long-running host: there every search uses the vectors, and a
-   * warning says when one could not.
+   * Absent in a process with an embedding provider, such as a long-running host: there
+   * every search uses the vectors, and a warning says when one could not. Absent too
+   * from an answer by date or by words alone, which never uses them.
    */
   meaningSearch?: MeaningSearchStatus;
   /** Ordered compact hits (best match first). */

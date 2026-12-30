@@ -300,6 +300,7 @@ type _BudgetedResultShape = {
   tokensUsed: number;
   tokensRemaining: number;
   excluded: number;
+  meaningSearch?: SearchBrainCompactResult['meaningSearch'];
 };
 
 type _AssertBudgetedResultPinned = AssertEquals1<Equals<BudgetedResult, _BudgetedResultShape>>;
