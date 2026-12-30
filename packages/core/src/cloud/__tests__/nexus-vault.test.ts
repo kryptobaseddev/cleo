@@ -98,6 +98,7 @@ import {
   genesisPending,
   readGenesisCut,
 } from '../../store/sync/genesis.js';
+import { encodeHlc } from '../../store/sync/hlc.js';
 import * as journalPull from '../../store/sync/pull.js';
 import { type PullStreamReport, readStreamCursor } from '../../store/sync/pull.js';
 import { missingRows } from '../../store/sync/repair.js';
@@ -8064,16 +8065,15 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         (await storeOf(bDb)).prepare('SELECT * FROM tasks_tasks ORDER BY id').all(),
       );
     const want = await rows();
-    await on(b, async () => {
-      const db = await storeOf(bDb);
-      dropCaptureTriggers(db);
-      db.exec("DELETE FROM tasks_tasks WHERE id = 'T1'");
-      installCaptureTriggers(db, 'project');
-      markSuspect(db, 'project', ['tasks_tasks']);
-    });
-    const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
-    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
-    expect(refused.message).toContain('tasks_tasks/uid-T1: missing here');
+    const lose = (id: string, more = ''): Promise<void> =>
+      on(b, async () => {
+        const db = await storeOf(bDb);
+        dropCaptureTriggers(db);
+        db.exec(`DELETE FROM tasks_tasks WHERE id = '${id}'; ${more}`);
+        installCaptureTriggers(db, 'project');
+        markSuspect(db, 'project', ['tasks_tasks']);
+      });
+    await lose('T1');
     const segments = fake.stream(STREAM).segments.length;
     const report = await on(b, () =>
       cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })),
@@ -8081,8 +8081,19 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(report.streams[0]?.status, report.streams[0]?.refused ?? '').toBe('synced');
     expect(report.warnings.map((w) => w.code)).toContain('W_SYNC_ROWS_RESTORED');
     expect(await rows()).toEqual(want);
-    expect(fake.stream(STREAM).segments).toHaveLength(segments);
     expect(await on(b, async () => missingRows(await storeOf(bDb), 'project'))).toEqual([]);
+
+    // A field of the row is newer here than on the stream: nothing holds that value any more.
+    const later = encodeHlc({ phys: Date.now() + 1000, ctr: 0, replica: b.replicaId });
+    await lose(
+      'T2',
+      `UPDATE _sync_row_meta SET hlc = '${later}', fhlc = NULL WHERE uid = 'uid-T2'`,
+    );
+    const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
+    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
+    expect(refused.message).toContain('tasks_tasks/uid-T2: missing here');
+    expect(fake.stream(STREAM).segments).toHaveLength(segments);
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
   });
 
   it('a joined store with push off syncs pull-only: synced, the push leg skipped (T13312)', async () => {
