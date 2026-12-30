@@ -118,8 +118,10 @@ async function taskGoal(
       for (const { slug } of goals) {
         const row = await read(home, { slug, env });
         if (row.schema !== 'open-goal.status/v1' || row.slug !== slug)
+          // @sync-invariant none:local-only an answer of the goal runtime; caught below
           throw Error('Invalid goal state');
         if (row.state === 'missing' || row.state === 'finished') continue;
+        // @sync-invariant none:local-only an answer of the goal runtime; caught below
         if (row.state !== 'live' || !row.runId) throw Error('Invalid goal state');
         if (selected) {
           // @sync-invariant none:input-shape no choice between live runs
