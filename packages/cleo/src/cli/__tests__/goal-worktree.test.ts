@@ -355,6 +355,20 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(theGoal().goal).toBe(`${first.goal}-2`);
   }, 120_000);
 
+  it('is taken by a harness that was started from the shell of the old session', () => {
+    setInClaude(3);
+    // The inner shell has the ids of both.
+    const session = { CLAUDE_CODE_SESSION_ID: HOLDER, CODEX_THREAD_ID: NEXT };
+    const command = ['goal', 'resume', 'claude:aaaaaaaa'];
+    expect(cleo(main, session, ...command).error).toMatchObject({
+      code: 'E_GOAL_HELD_HERE',
+      fix: expect.stringContaining('cleo goal resume claude:aaaaaaaa --harness <'),
+    });
+    const taken = cleo(main, session, ...command, '--harness', 'codex');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(theGoal().run.bound).toMatchObject({ harness: 'codex', sessionID: NEXT });
+  }, 120_000);
+
   it('stays with a session that may still work, until the caller names it', () => {
     setInClaude(0);
     const session = { CODEX_THREAD_ID: NEXT };

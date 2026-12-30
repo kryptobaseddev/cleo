@@ -177,7 +177,7 @@ function startAs(
  * @param root - Checkout the caller works in, which is that of the goal.
  * @param goal - The goal.
  * @param options - The session it is taken from, when the caller says it is lost, and the
- *   caller's own session where the environment does not name it.
+ *   caller's own harness and session where the environment does not name them.
  * @param open - The open goals of the project.
  * @returns The new goal's slug, whether the old session still holds it, and what the old goal
  *   was; or why nothing was started.
@@ -185,7 +185,7 @@ function startAs(
 export async function adoptHarnessGoal(
   root: string,
   goal: OpenGoal,
-  options: { readonly from?: string; readonly session?: string },
+  options: { readonly from?: string; readonly harness?: string; readonly session?: string },
   open: readonly OpenGoal[],
 ): Promise<
   EngineResult<{ readonly slug: string; readonly held: boolean; readonly from: AdoptedFrom }>
@@ -195,17 +195,15 @@ export async function adoptHarnessGoal(
   const harness = run.harness ?? '';
   const sessionId = run.harnessSessionId ?? '';
   const holder = { harness, sessionID: sessionId };
-  const mine = [
-    options.session,
-    ...TERMINAL_KEY_SOURCES.map(({ kind, envVar }) =>
-      kind === 'provider' ? process.env[envVar] : undefined,
-    ),
-  ];
-  if (mine.includes(sessionId))
+  // A harness started from the shell of another inherits its session id, so --harness decides.
+  const mine = TERMINAL_KEY_SOURCES.filter(
+    ({ kind, origin }) => kind === 'provider' && origin.startsWith(options.harness ?? ''),
+  ).map(({ envVar }) => process.env[envVar]);
+  if ([options.session, ...mine].includes(sessionId))
     // @sync-invariant none:input-shape the caller holds the goal already; nothing is written
     return engineError('E_GOAL_HELD_HERE', `${goal.slug} is set in this session, which drives it`, {
       exitCode: ExitCode.VALIDATION_ERROR,
-      fix: `Go on here. To move it, run cleo goal resume ${goal.slug} in the other session.`,
+      fix: `Go on here. To move it, run cleo goal resume ${goal.slug} in the other session. If this is another harness that was started from the shell of ${name}, say so: cleo goal resume ${goal.slug} --harness <claude|codex|kimi|antigravity>`,
       details: { holder },
     });
   if (options.from !== undefined && options.from !== sessionId)

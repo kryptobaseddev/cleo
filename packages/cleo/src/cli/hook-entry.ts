@@ -1250,7 +1250,9 @@ const USAGE =
   '       cleo hook ask-enforce [--provider claude-code|codex|copilot-cli|gemini-cli|cursor|opencode|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook stop [--provider claude-code|codex|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook session-end [--provider claude-code]\n' +
-  '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n';
+  '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n' +
+  '       cleo hook side-file [--provider claude-code|codex|kimi|opencode] < pre-tool-use-input.json\n' +
+  '       cleo hook side-file --commit < added-files.txt\n';
 
 /**
  * `cleo hook subagent-start` (T13667): the lean rules for harness-spawned
@@ -1268,6 +1270,42 @@ async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<nu
   } catch (err) {
     io.writeStderr(
       `[cleo hook] subagent-start skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
+  return 0;
+}
+
+/**
+ * `cleo hook side-file` (T16578): store the state files a tool is about to write
+ * and refuse the clear ones, in `./side-file-entry.ts`. Fail-open: any error
+ * exits 0 with nothing on stdout, so the tool runs.
+ */
+async function runSideFile(rest: readonly string[], io: HookIo): Promise<number> {
+  const entry = await import('./side-file-entry.js');
+  // Only as a process of its own; in a test it would end the test run.
+  if (io.env === process.env) entry.limitRun();
+  if (rest.includes('--commit')) {
+    try {
+      const reason = await entry.sideFilesCommitted(await io.readStdin(), io.env, io.cwd);
+      if (reason === '') return 0;
+      io.writeStderr(`${reason}\n`);
+      return entry.COMMIT_REFUSED;
+    } catch {
+      return 0; // Fail open.
+    }
+  }
+  const value = providerArg(rest);
+  const provider = entry.SIDE_FILE_PROVIDERS.find((p) => p === value);
+  if (provider === undefined) {
+    io.writeStderr(USAGE);
+    return 1;
+  }
+  try {
+    const answer = await entry.sideFileHook(provider, await io.readStdin(), io.env, io.cwd);
+    if (answer !== '') io.writeStdout(answer);
+  } catch (err) {
+    io.writeStderr(
+      `[cleo hook] side-file skipped: ${err instanceof Error ? err.message : String(err)}\n`,
     );
   }
   return 0;
@@ -1469,6 +1507,9 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
   return 0;
 }
 
+/** Longest the session end waits for its side files once the session is closed. */
+const SIDE_FILES_LEFT_MS = 5_000;
+
 /**
  * `cleo hook session-end` (T13913): the provider's real session-end event
  * ends the CLEO session, bounded and detached. Exits 2 when the end is not
@@ -1480,7 +1521,22 @@ async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<numbe
     io.writeStderr(USAGE);
     return 1;
   }
-  return (await entry.sessionEndHook((line) => io.writeStderr(line))) ? 0 : 2;
+  // T16578: beside the session end, which may take all the time the harness allows.
+  const taken = import('./side-file-entry.js')
+    .then(async ({ sideFilesLeft }) =>
+      sideFilesLeft('claude-code', await io.readStdin(), io.env, io.cwd),
+    )
+    .catch(() => '');
+  const ended = await entry.sessionEndHook((line) => io.writeStderr(line));
+  // What is not stored by now waits for the next session.
+  await new Promise<void>((done) => {
+    const timer = setTimeout(done, SIDE_FILES_LEFT_MS);
+    void taken.then(() => {
+      clearTimeout(timer);
+      done();
+    });
+  });
+  return ended ? 0 : 2;
 }
 
 /**
@@ -1500,6 +1556,7 @@ export async function runHookCli(
   if (name === 'stop') return runStopDispatch(rest, io);
   if (name === 'session-end') return runSessionEnd(rest, io);
   if (name === 'subagent-start') return runSubagentStart(rest, io);
+  if (name === 'side-file') return runSideFile(rest, io);
   if (name !== 'heavy-command') {
     io.writeStderr(USAGE);
     return 1;

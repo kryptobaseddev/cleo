@@ -9,6 +9,7 @@
  */
 
 import { existsSync, lstatSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
@@ -29,7 +30,7 @@ import {
   legacyGlobalConfigPaths,
   readGlobalConfigSync,
 } from './llm/global-config-migration.js';
-import { getConfigPath, getGlobalConfigPath } from './paths.js';
+import { getCleoHome, getConfigPath, getGlobalConfigPath } from './paths.js';
 import { atomicWriteJson } from './store/atomic.js';
 import { readJson, saveJson } from './store/json.js';
 import { resolveHierarchyPolicy } from './tasks/hierarchy-policy.js';
@@ -670,6 +671,26 @@ export async function setConfigValue(
         { fix: 'cleo config set brain.backend sqlite' },
       );
   }
+  const sideFiles = /^sideFiles(\.|$)/.test(key)
+    ? await import('./harness/side-file-setting.js')
+    : null;
+  if (sideFiles) {
+    const mode =
+      key === sideFiles.SIDE_FILE_SETTING
+        ? parsed
+        : key === 'sideFiles' && typeof parsed === 'object' && parsed !== null && 'mode' in parsed
+          ? parsed.mode
+          : undefined;
+    if (!sideFiles.SIDE_FILE_MODES.some((known) => known === mode))
+      // @sync-invariant none:input-shape an unknown mode is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${sideFiles.SIDE_FILE_SETTING} must be one of ${sideFiles.SIDE_FILE_MODES.join(', ')}. Nothing was changed.`,
+        {
+          fix: `cleo config set ${sideFiles.SIDE_FILE_SETTING} ${sideFiles.DEFAULT_SIDE_FILE_MODE}`,
+        },
+      );
+  }
   if (opts?.global) ensureGlobalConfigMigrated();
   const configPath = opts?.global ? getGlobalConfigPath() : getConfigPath(cwd);
 
@@ -687,7 +708,14 @@ export async function setConfigValue(
   migrateLegacyConfigKeys(config);
   const targetKey = resolveLegacyConfigKey(key);
 
+  const switched = sideFiles && getNestedValue(config, sideFiles.SIDE_FILE_SETTING);
   setNestedValue(config, targetKey, parsed);
+  // T16578: recorded before the write, so the check on side files is never turned off unseen.
+  sideFiles?.recordSideFileSwitch(opts?.global ? getCleoHome() : dirname(configPath), {
+    scope: opts?.global ? 'global' : 'project',
+    from: switched,
+    to: getNestedValue(config, sideFiles.SIDE_FILE_SETTING),
+  });
 
   await saveJson(configPath, config, { mode });
 

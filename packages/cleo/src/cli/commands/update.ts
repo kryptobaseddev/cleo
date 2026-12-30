@@ -173,7 +173,8 @@ export const updateCommand = defineCommand({
     },
     'retire-handoff': {
       type: 'boolean',
-      description: 'Retire the saved lead handoff. A plain --note always keeps it',
+      description:
+        'Retire the saved lead handoff, with --reason. Refused while it carries a STOP or HOLD. A plain --note always keeps it',
     },
     blocker: {
       type: 'string',

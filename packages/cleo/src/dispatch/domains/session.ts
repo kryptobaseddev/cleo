@@ -410,6 +410,7 @@ async function sessionBoardOp(
         actionPrStatus: board.actionPrStatus,
         ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
         ...(board.removedWorktrees && { removedWorktrees: board.removedWorktrees }),
+        ...(board.unclosedMerges && { unclosedMerges: board.unclosedMerges }),
       },
     };
   }

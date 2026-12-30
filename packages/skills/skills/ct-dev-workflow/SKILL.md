@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.37.0
+version: 3.38.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.37.0
+  version: 3.38.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-26
+  lastReviewed: 2026-12-29
   stability: stable
 ---
 
@@ -161,7 +161,8 @@ the commit) and `cleo init`, `cleo upgrade` and `cleo session start` warn about 
 
 `cleo init` and `cleo upgrade` no longer seed the CleoOS hub (Pi extensions, CANT
 workflows, justfile) into the global CLEO home (T13994, ADR-098); only the deprecated
-`cleo admin scaffold-hub` still does.
+`cleo admin scaffold-hub` still does. `cleo init` no longer looks for `CLEOOS-IDENTITY.md`, which
+the package stopped shipping; a file of your own is still read (T16623).
 `cleo init` and `cleo upgrade` write the canonical `cleo-lead` and `cleo-worker` agent files
 (`@cleocode/agents` `definitions/`) for every detected provider whose CAAMP registry entry
 declares `agentDefinitions` (Claude Code `.claude/agents/`, OpenCode `.opencode/agents/`); other
@@ -702,7 +703,9 @@ Adapters do not acquire a runtime dependency on core for these utilities.
 
 CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-command`
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
-(SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
+(SessionEnd), `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) and `cleo hook side-file`
+(PreToolUse, stores a state, handoff, plan or to-do file in CLEO before it is written and refuses the clear ones with the id of the record;
+`cleo config set sideFiles.mode enforce|observe|off`, `CLEO_SIDE_FILES` on top; turning it off is recorded; `cleo hook stop` and `session-end` take in what a script wrote, and the pre-commit hook holds such a file back in an agent's commit) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
 Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
 saves the question or finds its existing decision before display. A failed write or a subagent

@@ -151,14 +151,13 @@ describe('T9647 — /api/search route', () => {
       'note',
     );
 
-    vi.mocked(simMod.rankBySimilarity).mockImplementation((_q, candidates) => {
-      const idxRelease = candidates.findIndex((c) => c.includes('release pipeline'));
-      const idxOther = idxRelease === 0 ? 1 : 0;
-      return [
-        { index: idxRelease, score: 0.91 },
-        { index: idxOther, score: 0.18 },
-      ];
-    });
+    // An exact match can already have been selected before ranking.
+    vi.mocked(simMod.rankBySimilarity).mockImplementation((_q, candidates) =>
+      candidates.map((text, index) => ({
+        index,
+        score: text.includes('release pipeline') ? 0.91 : 0.18,
+      })),
+    );
 
     const handle = await startViewer({
       startPort: 0,
@@ -184,6 +183,7 @@ describe('T9647 — /api/search route', () => {
       expect(hits).toHaveLength(2);
       expect(hits[0].score).toBeGreaterThan(hits[1].score);
       expect(hits[0].slug).toBe('release-pipeline');
+      expect(hits[1]).toMatchObject({ slug: 'auth-flow', score: 0.18 });
       expect(hits[0].type).toBe('spec');
       expect(typeof hits[0].snippet).toBe('string');
       expect(hits[0].snippet.length).toBeGreaterThan(0);

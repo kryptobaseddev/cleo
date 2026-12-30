@@ -77,6 +77,7 @@ const HOMES: Readonly<Record<string, MemoryTableHome>> = {
   tasks_sessions: SESSION_TEXT,
   tasks_session_handoff_entries: SESSION_TEXT,
   tasks_lead_records: SESSION_TEXT,
+  tasks_saved_records: SESSION_TEXT,
   nexus_user_profile: privateText('personal traits inferred from conversations'),
   nexus_sigils: stays('agent identity and system prompt text, synced from the agent files'),
   brain_retrieval_log: LEARNING,
