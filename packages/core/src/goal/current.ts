@@ -634,6 +634,8 @@ export interface OpenGoalRow {
   readonly total: number;
   /** Prints the owner's full words. */
   readonly text: string;
+  /** Files with words of the goal that neither the store nor the disk has, each with the reason (T16689). */
+  readonly wordsMissing?: readonly string[];
   /** Other sessions of a harness in which the same text is set: this entry stands for them. */
   readonly sameText?: { readonly count: number; readonly goals: readonly string[] };
   /** Independent open goals with the same owner text. These names are never aliases. */
@@ -711,6 +713,7 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       ...(go !== undefined && { continue: go }),
       harness: run.harness,
       proven: run.criteria.filter(({ status }) => status === 'pass').length,
+      ...(await wordsMissing(goal)),
       total: run.criteria.length,
       text: `cleo goal status --text ${slug}`,
       ...(links.has(goal) && { sameWords: links.get(goal) }),
@@ -763,6 +766,21 @@ export async function continuedBy(root: string, name: string): Promise<string | 
     ?.continuedBy;
 }
 
+/** The files of a goal set in a harness whose words are nowhere, with the reason (T16689). */
+async function wordsMissing({
+  id,
+  root,
+  intent,
+  inHarness,
+}: OpenGoal): Promise<Pick<OpenGoalRow, 'wordsMissing'>> {
+  // The module loads only for a goal that points to files.
+  if (!inHarness || !intent || !/[\\/]attachments[\\/]/.test(intent)) return {};
+  const { pastedOf } = await import('./pasted.js');
+  const missing = (await pastedOf(root, id, intent)).filter(({ text }) => text === null);
+  if (missing.length === 0) return {};
+  return { wordsMissing: missing.map(({ path, note }) => `${path}: ${note}`) };
+}
+
 /** The owner's words of one open goal. */
 export interface GoalText {
   /** The goal's id. */
@@ -790,7 +808,9 @@ export async function goalTexts(projectRoot: string, name: string): Promise<Goal
           ? undefined
           : await contractIn(goal.root, goal.slug, folder, readRun(folder));
       const text = read?.contract.intent.verbatim ?? goal.intent ?? null;
-      return { goal: goal.slug, folder, text };
+      const { fullWords } = await import('./pasted.js');
+      const words = goal.inHarness && text ? await fullWords(goal.root, goal.id, text) : text;
+      return { goal: goal.slug, folder, text: words };
     }),
   );
 }
