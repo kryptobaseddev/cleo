@@ -16,6 +16,8 @@ import type { Checkpoint, TableDeltas, TxnRef } from '@cleocode/contracts/cloud'
 import { LedgerTxn } from '@cleocode/contracts/ledger';
 import { conflictIncomingOp, listConflicts } from '../store/sync/conflicts.js';
 import { type InboxStatus, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
+import type { RetiredReplica } from '../store/sync/replica-registry.js';
+import { heirOf } from '../store/sync/retire.js';
 import { readRowMeta } from '../store/sync/row-meta.js';
 import { hasTable } from '../store/sync/schema.js';
 import { deltasOf } from '../store/sync/segments.js';
@@ -241,6 +243,34 @@ function rowOfInsert(
   }
   const older = meta.fhlc ? Object.values(JSON.parse(meta.fhlc) as Record<string, string>) : [];
   return meta.hlc === hlc || older.includes(hlc) ? 'here' : 'none';
+}
+
+/**
+ * Which replica ids are this store: its present one and those it had before.
+ * A retirement on the stream says so, and the device registry for an id that a
+ * new enrolment or `cleo project link --rebind` replaced, which announces none.
+ * A store that a cloud restore put here, and the original of a copy, are not it.
+ *
+ * @param db - The store (read only).
+ * @param stream - The stream id.
+ * @param replicaId - The store's present replica id.
+ * @param retired - What the device registry retired at this store's path.
+ * @returns Whether an id is this store's.
+ */
+export function ownReplicaIds(
+  db: DatabaseSync,
+  stream: string,
+  replicaId: string,
+  retired: readonly Pick<RetiredReplica, 'replicaId' | 'successor' | 'reason'>[],
+): (id: string) => boolean {
+  const own = new Set([replicaId]);
+  const isOwn = (id: string): boolean => own.has(id) || own.has(heirOf(db, stream, id));
+  const replaced = retired.filter((r) => r.reason === 'device-reenrolled');
+  for (let known = 0; known < own.size; ) {
+    known = own.size;
+    for (const r of replaced) if (isOwn(r.successor)) own.add(r.replicaId);
+  }
+  return isOwn;
 }
 
 /** What one checkpoint of a lineage voided and revived, and the segments it added (T16727). */
