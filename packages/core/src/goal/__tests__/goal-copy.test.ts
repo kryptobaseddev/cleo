@@ -972,6 +972,19 @@ describe('the current goal on resume and briefing (T16589)', () => {
     expect(await shown()).toEqual([
       { goal: 'ship-a', status: 'superseded', became: ['ship-b', 'ship-c'] },
     ]);
+
+    // The archive has a row of its own; the run is still one goal, with its last state.
+    putRun({
+      revision: 12,
+      status: 'complete',
+      criteria: { C1: { status: 'pass', from: { goal: 'ship-all' } }, C2: { status: 'pass' } },
+    });
+    const archive = join(root, '.cleo', 'goals-archive', 'ship-a');
+    mkdirSync(dirname(archive), { recursive: true });
+    renameSync(goal, archive);
+    await copyGoals(root);
+    expect(await listGoals(root, NOBODY)).toHaveLength(2);
+    expect(await shown()).toEqual([{ goal: 'ship-a', status: 'complete', from: ['ship-all'] }]);
   });
 
   it('gives the full words of the owner in one read, with and without the files (T16651)', async () => {

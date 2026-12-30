@@ -310,19 +310,22 @@ function buildExpandedRelations(
 
 /**
  * Every goal for a task that a split or combine made or ended, the oldest first (T16624).
- * Ended ones are in it: they say what they became.
+ * Ended ones are in it: they say what they became. A run has a row per folder it was in, such
+ * as an archive or a second checkout; the one that went furthest speaks.
  */
 async function fetchGoalMoves(projectRoot: string, taskId: string): Promise<TaskRecordGoalMove[]> {
   try {
     const { getNativeTasksDb } = await import('../store/sqlite.js');
     const rows = getNativeTasksDb(projectRoot)
       ?.prepare(
-        `SELECT json_extract(goal_kind, '$.slug') AS goal, json_extract(run, '$.status') AS status,
-                json_extract(run, '$.from') AS origins, json_extract(run, '$.became') AS successors
+        `SELECT json_extract(goal_kind, '$.slug') AS goal, iif(json_extract(run, '$.ended') IS NULL, json_extract(run, '$.status'), 'ended') AS status,
+                json_extract(run, '$.from') AS origins, json_extract(run, '$.became') AS successors,
+                max(json_extract(run, '$.engineRevision'))
            FROM tasks_goal
           WHERE json_extract(goal_kind, '$.kind') = 'contract'
             AND (json_extract(run, '$.from') IS NOT NULL OR json_extract(run, '$.became') IS NOT NULL)
             AND EXISTS (SELECT 1 FROM json_each(goal_kind, '$.tasks') WHERE value = ?)
+          GROUP BY goal, json_extract(goal_kind, '$.runId')
           ORDER BY created_at, goal`,
       )
       .all(taskId);

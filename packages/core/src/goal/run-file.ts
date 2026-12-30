@@ -145,11 +145,11 @@ export function runCopy(
     : (stored?.criteria ?? []);
   const statements = new Map(listed.map((c) => [c.id, c]));
   const ids = new Set([...statements.keys(), ...Object.keys(run?.criteria ?? {})]);
-  // Work after the end opens the goal again.
   const session = run?.bound?.sessionID ?? run?.sessionID ?? null;
   const unheld = session?.startsWith(UNHELD) === true;
   const from = goalsIn(Object.values(run?.criteria ?? {}).map((criterion) => criterion.from));
   const became = goalsIn(run?.became ?? []);
+  // Work after the end opens the goal again.
   const ended = (run?.revision ?? 0) <= (stored?.ended?.revision ?? -1) ? stored?.ended : undefined;
   return {
     status: run?.status ?? 'draft',
