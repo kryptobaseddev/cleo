@@ -712,7 +712,9 @@ describe('syncOpencodeHeavyCommandPlugin', () => {
     for (const plugin of new Set(Object.values(mod))) {
       expect(plugin).toBeTypeOf('function');
       if (typeof plugin !== 'function') continue;
+      // Both old versions know `chat.message` too: their `session/prompt.ts` triggers it.
       expect(Object.keys(await plugin({ directory: project }))).toEqual([
+        'chat.message',
         'tool.execute.before',
         'tool.execute.after',
       ]);
