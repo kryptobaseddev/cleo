@@ -19,7 +19,7 @@ import { hasTable } from '../store/sync/schema.js';
 import { deltasOf } from '../store/sync/segments.js';
 import { cursorFromCheckpoint, type Journal } from './journal.js';
 import type { TrustedSigners } from './keys.js';
-import { type DeclaredTxn, type SchemaRise, txnRefKey } from './manifest-check.js';
+import { type DeclaredTxn, nextVoidedSet, type SchemaRise, txnRefKey } from './manifest-check.js';
 
 /** A window transaction: its ref, declared deltas and stream seq. */
 export interface WindowTxn extends DeclaredTxn {
@@ -174,11 +174,83 @@ export function journalTallies(
 }
 
 /**
+ * The inserts at or below `upTo` that this store once refused and holds now
+ * (`cleo cloud conflicts retry`, T16727), counted per table. A checkpoint that
+ * covers them may have named them voided; the retry itself sends nothing.
+ *
+ * @param db - The store (read only).
+ * @param stream - The stream id.
+ * @param upTo - The parent checkpoint's `coversSeq`; a later one is in the window.
+ * @returns Rows per table.
+ */
+export function restoredInserts(
+  db: DatabaseSync,
+  stream: string,
+  upTo: number,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!hasTable(db, '_sync_conflict')) return out;
+  const settled = db
+    .prepare(
+      `SELECT DISTINCT tbl, uid FROM _sync_conflict
+        WHERE stream = ? AND seq <= ? AND kind = 'guard' AND resolution = 'op-voided' AND resolved_at IS NOT NULL`,
+    )
+    .all(stream, upTo) as Array<{ tbl: string; uid: string }>;
+  for (const { tbl, uid } of settled) {
+    if (!hasTable(db, tbl)) continue;
+    const row = db.prepare(`SELECT 1 FROM main."${tbl}" WHERE uid = ?`).get(uid);
+    if (row !== undefined) out[tbl] = (out[tbl] ?? 0) + 1;
+  }
+  return out;
+}
+
+/** What earlier checkpoints of a lineage voided and revived (T16727). */
+export interface VoidedLineage {
+  /** Effects still voided: a checkpoint may revive only these (§2.11 §4). */
+  readonly voided: readonly DeclaredTxn[];
+  /** Creates already revived, per table. */
+  readonly revived: Readonly<Record<string, number>>;
+}
+
+/**
+ * Follow a checkpoint's parents as far as `checkpoints` goes. The server lists
+ * the newest ones only, so an older void can be missing; every entry returned
+ * is still voided there.
+ *
+ * @param head - The checkpoint to start from (included).
+ * @param checkpoints - The stream's verified checkpoints.
+ * @returns The voided effects left, and the creates revived.
+ */
+export function voidedLineage(head: Checkpoint, checkpoints: readonly Checkpoint[]): VoidedLineage {
+  const byId = new Map(checkpoints.map((c) => [c.checkpointId, c]));
+  const line: Checkpoint[] = [];
+  for (
+    let c: Checkpoint | undefined = head;
+    c !== undefined;
+    c = c.parentCheckpointId === null ? undefined : byId.get(c.parentCheckpointId)
+  ) {
+    byId.delete(c.checkpointId);
+    line.unshift(c);
+  }
+  let voided: DeclaredTxn[] = [];
+  const revived: Record<string, number> = {};
+  for (const { manifest } of line) {
+    voided = nextVoidedSet(voided, manifest.voided ?? [], manifest.revived ?? []);
+    for (const r of manifest.revived ?? []) {
+      for (const [t, c] of Object.entries(r.deltas)) revived[t] = (revived[t] ?? 0) + c.created;
+    }
+  }
+  return { voided, revived };
+}
+
+/**
  * Explain the difference between the store's rows and the tallies as voided
  * effects of applied transactions: fewer rows than tallied voids declared
  * creates, more rows voids declared deletes, never beyond a transaction's
- * declared counts (§2.11 §4). What no declared count explains is returned
- * unexplained, and the checkpoint must not be written.
+ * declared counts (§2.11 §4). Rows more that a retry restored revive creates an
+ * earlier checkpoint voided, no more than were restored since (T16727). What
+ * nothing explains is returned unexplained, and the checkpoint must not be
+ * written.
  *
  * shortcut: the applier records no per-op tallies, so a partial void is
  * attributed by count to the window's applied transactions in order, not to
@@ -188,18 +260,32 @@ export function journalTallies(
  * @param tallies - The window's tallies.
  * @param local - The store's rows per manifest key.
  * @param keys - The keys to settle (the journal's tables).
- * @returns The tallies with the extra voids, and the keys left unexplained.
+ * @param back - What may come back: {@link voidedLineage} and {@link restoredInserts}.
+ * @returns The tallies with the extra voids, the revived creates, and the keys left unexplained.
  */
 export function settleShortfalls(
   tallies: JournalTallies,
   local: Readonly<Record<string, number>>,
   keys: readonly string[],
-): { tallies: JournalTallies; unexplained: string[] } {
+  back?: VoidedLineage & { readonly restored: Readonly<Record<string, number>> },
+): { tallies: JournalTallies; revived: DeclaredTxn[]; unexplained: string[] } {
   const rows = { ...tallies.rows };
   const extra = new Map<string, DeclaredTxn>();
+  const revived = new Map<string, DeclaredTxn>();
   const unexplained: string[] = [];
   for (const table of keys) {
     let diff = (local[table] ?? 0) - (rows[table] ?? 0);
+    let restored = (back?.restored[table] ?? 0) - (back?.revived[table] ?? 0);
+    for (const v of back?.voided ?? []) {
+      const created = Math.min(v.deltas[table]?.created ?? 0, diff, restored);
+      if (created <= 0) continue;
+      const k = txnRefKey(v.ref);
+      const deltas = { ...revived.get(k)?.deltas, [table]: { created, deleted: 0 } };
+      revived.set(k, { ref: v.ref, deltas });
+      diff -= created;
+      restored -= created;
+      rows[table] = (rows[table] ?? 0) + created;
+    }
     const kind = diff < 0 ? 'created' : 'deleted';
     for (const t of tallies.applied) {
       if (diff === 0) break;
@@ -217,6 +303,7 @@ export function settleShortfalls(
   }
   return {
     tallies: { ...tallies, rows, voided: [...tallies.voided, ...extra.values()] },
+    revived: [...revived.values()],
     unexplained,
   };
 }

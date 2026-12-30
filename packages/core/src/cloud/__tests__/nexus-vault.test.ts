@@ -76,6 +76,7 @@ import {
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../store/row-identity.js';
 import type { ApplyReport } from '../../store/sync/apply/applier.js';
+import { retryRefusedInserts } from '../../store/sync/apply/retry-refused.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
 import {
   BARE_ACCOUNTS_TABLE,
@@ -7189,6 +7190,55 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       await sync(a);
       return { a, aDb, genesis, b, bDb };
     }
+
+    it('T16727: a snapshot after a retry names the restored row revived; verify matches and a new device has it', async () => {
+      const { a, aDb } = await journalDevices(false);
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T3', 'refused once')));
+      await sync(a);
+      await sync(a);
+      const s = fake.stream(STREAM);
+      // As an earlier release left it: the insert was refused, its row is not here.
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        const at = db
+          .prepare("SELECT * FROM _sync_inbox WHERE txn_json LIKE '%uid-T3%' ORDER BY seq LIMIT 1")
+          .get() as { seq: number; txn_idx: number; replica_id: string; txn_json: string };
+        const ops = (JSON.parse(at.txn_json) as { ops: Array<{ t: string; u: string; h: string }> })
+          .ops;
+        const idx = ops.findIndex((op) => op.t === 'tasks_tasks' && op.u === 'uid-T3');
+        db.exec("INSERT INTO cleo_trigger_suspend (scope) VALUES ('capture')");
+        db.exec("DELETE FROM tasks_tasks WHERE uid = 'uid-T3'");
+        db.exec("DELETE FROM cleo_trigger_suspend WHERE scope = 'capture'");
+        db.exec("DELETE FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'uid-T3'");
+        db.prepare(
+          `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, rule, resolution, op_hlc, origin, created_at)
+           VALUES (?, ?, ?, ?, 'guard', 'tasks_tasks', 'uid-T3', '["id"]', 'NOT NULL constraint failed', 'op-voided', ?, ?, ?)`,
+        ).run(STREAM, at.seq, at.txn_idx, idx, ops[idx]?.h ?? '', at.replica_id, NOW);
+      });
+      const push = () => on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+      expect((await push()).status).toBe('pushed');
+      const voided = s.checkpoints.at(-1)?.manifest.voided ?? [];
+      expect(voided.map((v) => v.deltas)).toEqual([{ tasks_tasks: { created: 1, deleted: 0 } }]);
+
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        const r = retryRefusedInserts(db, {
+          scope: 'project',
+          replica: a.replicaId,
+          nowIso: new Date().toISOString(),
+          dryRun: false,
+        });
+        expect(r.items).toMatchObject([{ uid: 'uid-T3', outcome: 'restored' }]);
+      });
+      expect((await push()).status).toBe('pushed');
+      expect(s.checkpoints.at(-1)?.manifest).toMatchObject({ voided: [], revived: voided });
+      expect(s.voided).toEqual([]);
+      expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
+      const { b } = await restoredJoiner();
+      expect(sql(b, "SELECT title FROM tasks_tasks WHERE id = 'T3'")).toEqual([
+        { title: 'refused once' },
+      ]);
+    });
 
     it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
       const { a, aDb, b, bDb } = await journalDevices(true);

@@ -5,8 +5,15 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
+import type { Checkpoint } from '@cleocode/contracts/cloud';
 import { describe, expect, it } from 'vitest';
-import { journalTallies, settleShortfalls, type WindowTxn } from '../journal-tallies.js';
+import {
+  journalTallies,
+  restoredInserts,
+  settleShortfalls,
+  voidedLineage,
+  type WindowTxn,
+} from '../journal-tallies.js';
 
 const STREAM = 'project:p';
 const ref = (replicaId: string, replicaSeq: number) => ({ replicaId, replicaSeq, txn: 0 });
@@ -65,5 +72,62 @@ describe('journalTallies (T12999)', () => {
     ]);
     // More rows than every declared delete explains: refused.
     expect(settleShortfalls(t, { tasks: 8 }, ['tasks']).unexplained).toEqual(['tasks']);
+  });
+
+  it('rows a retry restored revive earlier voids, no more than it restored (T16727)', () => {
+    const made = (r: string, created: number) => ({
+      ref: ref(r, 0),
+      deltas: { tasks: { created, deleted: 0 } },
+    });
+    const t = journalTallies(null, STREAM, parent, { txns: [] });
+    const back = { voided: [made('x', 1), made('y', 3)], revived: {}, restored: { tasks: 2 } };
+    const two = settleShortfalls(t, { tasks: 7 }, ['tasks'], back);
+    expect(two.unexplained).toEqual([]);
+    expect(two.revived).toEqual([made('x', 1), made('y', 1)]);
+    expect(two.tallies.rows).toEqual({ tasks: 7 });
+    // One row more than was restored, a restored row nothing voided, and one revived before: refused.
+    expect(settleShortfalls(t, { tasks: 8 }, ['tasks'], back).unexplained).toEqual(['tasks']);
+    expect(
+      settleShortfalls(t, { tasks: 6 }, ['tasks'], { ...back, voided: [] }).unexplained,
+    ).toEqual(['tasks']);
+    expect(
+      settleShortfalls(t, { tasks: 6 }, ['tasks'], { ...back, revived: { tasks: 2 } }).unexplained,
+    ).toEqual(['tasks']);
+  });
+
+  it('counts settled refusals whose row is here, up to the parent (T16727)', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`CREATE TABLE _sync_conflict (stream TEXT, seq INTEGER, kind TEXT, tbl TEXT, uid TEXT, resolution TEXT, resolved_at TEXT);
+      CREATE TABLE tasks (uid TEXT);
+      INSERT INTO tasks VALUES ('back'), ('later'), ('open'), ('other');
+      INSERT INTO _sync_conflict VALUES
+        ('${STREAM}', 3, 'guard', 'tasks', 'back', 'op-voided', 'now'),
+        ('${STREAM}', 4, 'guard', 'tasks', 'back', 'op-voided', 'now'),
+        ('${STREAM}', 3, 'guard', 'tasks', 'only-acknowledged', 'op-voided', 'now'),
+        ('${STREAM}', 11, 'guard', 'tasks', 'later', 'op-voided', 'now'),
+        ('${STREAM}', 3, 'guard', 'tasks', 'open', 'op-voided', NULL),
+        ('${STREAM}', 3, 'field', 'tasks', 'other', 'incoming-dropped', 'now')`);
+    expect(restoredInserts(db, STREAM, 10)).toEqual({ tasks: 1 });
+  });
+
+  it('follows the parents of a checkpoint, as far as they are listed (T16727)', () => {
+    const made = (r: string, created: number) => ({
+      ref: ref(r, 0),
+      deltas: { tasks: { created, deleted: 0 } },
+    });
+    const cp = (id: string, parentId: string | null, manifest: Partial<Checkpoint['manifest']>) =>
+      ({ checkpointId: id, parentCheckpointId: parentId, manifest }) as Checkpoint;
+    const c1 = cp('1', null, { voided: [made('x', 2)] });
+    const c2 = cp('2', '1', { voided: [made('y', 1)] });
+    const c3 = cp('3', '2', { revived: [made('x', 1)] });
+    const fork = cp('f', '1', { voided: [made('z', 9)] });
+    expect(voidedLineage(c3, [c3, fork, c2, c1])).toEqual({
+      voided: [made('x', 1), made('y', 1)],
+      revived: { tasks: 1 },
+    });
+    expect(voidedLineage(c3, [c3, c2])).toEqual({
+      voided: [made('y', 1)],
+      revived: { tasks: 1 },
+    });
   });
 });

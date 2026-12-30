@@ -210,7 +210,9 @@ import {
   type JournalWindow,
   journalTallies,
   readJournalWindow,
+  restoredInserts,
   settleShortfalls,
+  voidedLineage,
 } from './journal-tallies.js';
 import { signerKeys, type TrustedSigners } from './keys.js';
 import {
@@ -1764,7 +1766,12 @@ async function pushJournalCheckpoint(
         cursor: StreamCursor | null;
         unsent: number;
         /** Read before the export prunes the snapshot's resolved inbox rows. */
-        read: { window: JournalWindow; tallies: JournalTallies; pin: ReplayPin } | null;
+        read: {
+          window: JournalWindow;
+          tallies: JournalTallies;
+          restored: Record<string, number>;
+          pin: ReplayPin;
+        } | null;
       };
       let snap: Taken | null = null;
       const { bundlePath, vault, gitTracked, files } = await exportAndRead(
@@ -1793,6 +1800,7 @@ async function pushJournalCheckpoint(
               read = {
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
+                restored: restoredInserts(snapDb, t.streamId, parent.coversSeq),
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
                   snapDb,
@@ -1876,12 +1884,16 @@ async function pushJournalCheckpoint(
         local,
         transition ? await parentLocalRows(journal, parent, key.signers, t) : {},
       );
-      const { tallies, unexplained } = settleShortfalls(
+      const { tallies, revived, unexplained } = settleShortfalls(
         formatPruned.tallies,
         local,
         keys.filter(
           (k) => !isSnapshotAuthoritativeKey(k) && !(authoritative.list?.includes(k) ?? false),
         ),
+        {
+          ...voidedLineage(parent, trustedCheckpoints(journal, checkpoints, key.signers, null)),
+          restored: taken.read.restored,
+        },
       );
       if (unexplained.length > 0) {
         const exemptOnly =
@@ -1926,7 +1938,7 @@ async function pushJournalCheckpoint(
               tables,
               pending: tallies.pending,
               voided: normalRefDeltas(tallies.voided),
-              revived: [],
+              revived: normalRefDeltas(revived),
               pruned: formatPruned.pruned,
               replayPin: pin,
               ...(authoritative.list !== null ? { snapshotAuthoritative: authoritative.list } : {}),
@@ -1943,7 +1955,7 @@ async function pushJournalCheckpoint(
             throw vaultError(
               'E_NEXUS_VAULT_BEHIND',
               'another device pushed a snapshot while this one was uploading',
-              'run `cleo cloud sync`, then push again',
+              'run `cleo cloud pull`, then push again',
             );
           }
           if (authoritativeOmitted(err)) {
