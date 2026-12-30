@@ -2622,7 +2622,7 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
     if (goal.status !== 'none') return goal;
     // Files that could not be read are no proof that there is no goal (T16652).
     const { goalsNotRead } = await import('../goal/current.js');
-    return goalsNotRead(root).length > 0
+    return (await goalsNotRead(root)).length > 0
       ? { status: 'unknown', read: 'cleo goal status --open' }
       : goal;
   } catch {
@@ -2636,7 +2636,7 @@ async function hasUnstoredHarnessGoal(root: string): Promise<boolean> {
   if (!existsSync(claudeSessionFolder(root)) && !hasCodexHome() && kimiHomes(root).length === 0)
     return false;
   const { goalReadProblems, hasUnreadGoals } = await import('../goal/copy-stamp.js');
-  return hasUnreadGoals(root) || goalReadProblems(root).length > 0;
+  return (await hasUnreadGoals(root)) || (await goalReadProblems(root)).length > 0;
 }
 
 /** Whether the store holds a goal without a folder here: gone, in another checkout or set in a harness (T16589). */

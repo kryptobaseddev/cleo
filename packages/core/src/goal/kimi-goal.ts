@@ -14,8 +14,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalRunCopy } from '@cleocode/contracts';
 import { kimiHomes } from '../paths.js';
-import { placeOf } from './codex-goal.js';
 import { type HarnessGoal, loadMarks, markRead, readRecords } from './harness-goal.js';
+import { placeOf } from './harness-place.js';
 
 type Env = Readonly<Record<string, string | undefined>>;
 

@@ -2730,12 +2730,14 @@ export function codexHome(env: Readonly<Record<string, string | undefined>> = pr
  * Whether Codex keeps files on this machine (T16652).
  *
  * @param env - Environment that says where Codex keeps its files.
- * @returns `true` when its folder exists, the usual one or the one named by the environment.
+ * @returns `true` when its folder exists: the usual one, or one the environment names for its
+ *   files or its databases.
  */
 export function hasCodexHome(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
-  return [codexHome(env), codexHome({ HOME: env.HOME })].some((home) => existsSync(home));
+  const homes = [codexHome(env), codexHome({ HOME: env.HOME }), env.CODEX_SQLITE_HOME];
+  return homes.some((home) => !!home && existsSync(home));
 }
 
 /**

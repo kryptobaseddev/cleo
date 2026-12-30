@@ -24,14 +24,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { GoalRunCopy } from '@cleocode/contracts';
-import { isWithin } from '../nexus/stored-roots.js';
 import { allocateScratch, codexHome, releaseScratch } from '../paths.js';
-import { resolveStoreOwnerRoot } from '../project-scope.js';
 import type { HarnessGoal } from './harness-goal.js';
+import { placeOf } from './harness-place.js';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -217,46 +215,6 @@ function readGoals(database: string): CodexGoalRow[] {
         updatedAt: Number(row['updated_at_ms']),
       })),
   );
-}
-
-/** The `origin` of the project's repository, from its git settings. */
-function originOf(home: string): string | null {
-  const config = join(home, '.git', 'config');
-  if (!existsSync(config)) return null;
-  const section = /^\[remote "origin"\]\n((?:(?!\[).*\n?)*)/m.exec(readFileSync(config, 'utf8'));
-  return /^\s*url\s*=\s*(.*\S)\s*$/m.exec(section?.[1] ?? '')?.[1] ?? null;
-}
-
-/**
- * Whether a thread works in the project, also from one of its worktrees. A folder that is
- * gone, as a removed worktree is, is known by the `origin` Codex noted for it.
- *
- * @returns `null` when the folder does not say: nothing there belongs to CLEO, or it is gone
- *   and has another or no `origin`. Such a goal is left out, and looked at again each time.
- */
-export function placeOf(
-  root: string,
-  { cwd, origin }: Pick<Thread, 'cwd' | 'origin'>,
-): boolean | null {
-  const home = realpathSync(resolveStoreOwnerRoot(root));
-  if (!existsSync(cwd))
-    return isWithin(home, cwd) || (origin !== null && origin === originOf(home)) ? true : null;
-  const user = homedir();
-  for (let dir = realpathSync(cwd); ; dir = dirname(dir)) {
-    // The `.cleo` of the user's own folder is no project.
-    if (dir === user) return null;
-    if (['.cleo', '.git'].some((name) => existsSync(join(dir, name)))) {
-      try {
-        // A linked worktree need not have a `.cleo` of its own.
-        const owner = realpathSync(resolveStoreOwnerRoot(dir));
-        if (owner === home) return true;
-        if (existsSync(join(owner, '.cleo'))) return false;
-      } catch {
-        return null;
-      }
-    }
-    if (dir === dirname(dir)) return null;
-  }
 }
 
 /** The threads of these ids; one Codex does not know, such as a deleted one, is missing. */

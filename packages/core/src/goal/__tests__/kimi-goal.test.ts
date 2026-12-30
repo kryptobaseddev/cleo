@@ -80,7 +80,7 @@ describe('goals set in Kimi (T16664)', () => {
   it('are listed with text, state, limits and last turn, stored, and stay without Kimi', async () => {
     const before = [readFileSync(wire, 'utf8'), statSync(wire).mtimeMs];
     expect(mayHaveGoals(root)).toBe(true);
-    expect(hasUnreadGoals(root)).toBe(true);
+    expect(await hasUnreadGoals(root)).toBe(true);
     await copyGoals(root);
     expect(await rows()).toMatchObject([
       {
@@ -89,7 +89,7 @@ describe('goals set in Kimi (T16664)', () => {
         goalKind: { kind: 'harness', harness: 'kimi', harnessSessionId: SESSION },
       },
     ]);
-    expect(hasUnreadGoals(root)).toBe(false);
+    expect(await hasUnreadGoals(root)).toBe(false);
     expect(await copyGoals(root)).toEqual([]);
     expect([readFileSync(wire, 'utf8'), statSync(wire).mtimeMs]).toEqual(before);
 
@@ -135,6 +135,9 @@ describe('goals set in Kimi (T16664)', () => {
 
   it('name no command while their session works, also before they are stored', async () => {
     await getDb(root);
+    expect(await resumeGoal(root)).toMatchObject({
+      error: { code: 'E_GOAL_NOT_MOVABLE', fix: expect.stringMatching(/^Its session was active/) },
+    });
     const [goal] = await listOpenGoals(root);
     expect(goal?.state).toContain('its session was active in the last 30 minutes; not stored');
     expect(goal).not.toHaveProperty('continue');
@@ -229,10 +232,10 @@ describe('goals set in Kimi (T16664)', () => {
     rmSync(second);
     mkdirSync(second);
     const said = expect.stringMatching(/^Kimi goals could not be read: ./);
-    expect(goalsNotRead(root)).toEqual([said]);
+    expect(await goalsNotRead(root)).toEqual([said]);
     expect(await listOpenGoals(root)).toMatchObject([{ goal: 'kimi:7e749323' }]);
     expect(await copyGoalsNow(root)).toEqual(said);
-    expect(hasUnreadGoals(root)).toBe(false);
+    expect(await hasUnreadGoals(root)).toBe(false);
   });
 
   it('leave a very long session to the copy, and say so', () => {

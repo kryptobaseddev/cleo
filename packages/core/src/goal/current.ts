@@ -706,7 +706,7 @@ export async function goalTexts(projectRoot: string, name: string): Promise<Goal
  * @param projectRoot - Project root.
  * @returns Empty when everything was read.
  */
-export function goalsNotRead(projectRoot: string): string[] {
+export async function goalsNotRead(projectRoot: string): Promise<string[]> {
   return goalReadProblems(realpathSync(projectRoot));
 }
 
