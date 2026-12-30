@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.77.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.78.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -131,7 +131,8 @@ Anti-patterns: completing without running tests · self-attesting without progra
 - **Lean change (`ct-lean`).** Smallest complete change: reuse before writing, nothing unrequested, fix roots once, finish every caller and test it breaks. Never cut validation, data safety, security, evidence or the package boundary. Load `ct-lean` before coding
 - Subagents and teammates of one harness: built-in tool or return the result. Other agents: project AgentMBX (`mbx_*`) first; no mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail. Orca workers' final report: CLEO bridge only
 - Skip full details of other tasks
-- Never read `.cleo/*.db` directly — the store is `.cleo/cleo.db` (prefixed tables); `tasks.db` and `tasks-*.db` snapshots are decoys. Ask the CLI (`cleo doctor superseded-store`)
+- Never read `.cleo/*.db`; `tasks.db` and `tasks-*.db` are decoys. Ask the CLI (`cleo doctor superseded-store`)
+- Evidence: `cleo docs add` or the folder of `cleo save --evidence <id>`
 <!-- /CLEO-INJECTION:section=rules -->
 
 <!-- CLEO-INJECTION:section=escalation -->

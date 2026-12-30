@@ -348,6 +348,9 @@ export async function getSystemHealth(
     const { storeSizeHealthCheck } = await import('./store-size-check.js');
     checks.push(await storeSizeHealthCheck(projectRoot));
   }
+  const { evidenceSizeHealthCheck } = await import('./evidence-size-check.js');
+  const evidence = evidenceSizeHealthCheck();
+  if (evidence) checks.push(evidence);
 
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
   // a recent accidental wipe. Fires a critical warning so the operator can restore

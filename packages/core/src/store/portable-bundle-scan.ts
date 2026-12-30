@@ -186,6 +186,8 @@ export const GLOBAL_HOME_RULES: SectionRules = {
     worktrees: 'agent git worktrees (recreated per machine)',
     'side-files':
       'copies of files agents wrote, kept by the side-file hook; they never leave this computer (T16690)',
+    evidence:
+      'evidence of tasks that is no text; it never leaves this computer, its texts are on the tasks (T16581)',
     'verification-archives': 'archived verification runs (regenerable history, large)',
     _archive: 'archive of superseded state',
     logs: 'logs (machine-local)',
@@ -289,7 +291,11 @@ export function isSqliteFile(absPath: string): boolean {
  * @param absDir - Directory to measure (symlinks are not followed).
  * @returns Totals and whether the walk completed.
  */
-function measureDir(absDir: string): { bytes: number; fileCount: number; complete: boolean } {
+export function measureDir(absDir: string): {
+  bytes: number;
+  fileCount: number;
+  complete: boolean;
+} {
   let bytes = 0;
   let fileCount = 0;
   let visited = 0;

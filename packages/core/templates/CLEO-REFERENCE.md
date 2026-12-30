@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.77.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.78.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -287,6 +287,8 @@ Starters (`@cleocode/playbooks`): `rcasd`, `ivtr`, `release`.
 | Goal | Command |
 |------|---------|
 | Attach file/url to task | `cleo docs add <taskId> <repo-relative-file> --type <kind> --slug <slug>` or `--url <url>` |
+| Keep a text from outside the repo on its task | `cleo docs add <taskId> --slug <slug> --content - < <file>` |
+| Folder for evidence that is no text (screens, recordings, bundles) | `cleo save --evidence <taskId>` makes and prints `<CLEO home>/evidence/<project id>/<taskId>/`. It outlasts restarts and the scratch expiry and stays out of sync, snapshots and bundles, so it is no second copy. No store copies or key files. `cleo doctor` shows its size |
 | List task attachments | `cleo docs list --task <id>` |
 | List valid doc kinds | `cleo docs list-types` |
 | Generate llms.txt summary | `cleo docs llm-output --for <taskId> --attach` |

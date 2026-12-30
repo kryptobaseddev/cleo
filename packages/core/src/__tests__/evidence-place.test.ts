@@ -1,0 +1,105 @@
+/**
+ * One place for evidence (T16581): the folder of a task, what may take it along,
+ * the doctor line, and the texts that send an agent there.
+ *
+ * @task T16581
+ */
+
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { AGENT_SCRATCH_RULE } from '../orchestration/lean-change.js';
+import { EVIDENCE_FOLDER, evidenceDir, sweepScratch } from '../paths.js';
+import { GLOBAL_HOME_RULES, scanSection } from '../store/portable-bundle-scan.js';
+import { evidenceSizeHealthCheck } from '../system/evidence-size-check.js';
+
+const PROJECT_ID = '0f8b6c1e-6f0a-4a55-9d0b-5d7f6a1c2b3d';
+let home: string;
+let root: string;
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'cleo-evidence-home-'));
+  root = mkdtempSync(join(tmpdir(), 'cleo-evidence-project-'));
+  vi.stubEnv('CLEO_HOME', home);
+  mkdirSync(join(root, '.cleo'));
+  writeFileSync(
+    join(root, '.cleo', 'project.json'),
+    JSON.stringify({ schemaVersion: 1, id: PROJECT_ID, name: 'x' }),
+  );
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(home, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true });
+});
+
+it('gives each task one private folder, the same on every call', () => {
+  const dir = evidenceDir(root, 'T7');
+  expect(dir).toBe(join(home, EVIDENCE_FOLDER, PROJECT_ID, 'T7'));
+  writeFileSync(join(dir, 'screen.png'), 'x');
+  expect(evidenceDir(root, 'T7')).toBe(dir);
+  expect(existsSync(join(dir, 'screen.png'))).toBe(true);
+  if (process.platform !== 'win32') expect(statSync(dir).mode & 0o077).toBe(0);
+  expect(() => evidenceDir(root, '../T7')).toThrow('Not a task id');
+});
+
+it('stays out of a snapshot and a bundle, and a scratch sweep leaves it alone', () => {
+  const file = join(evidenceDir(root, 'T7'), 'screen.png');
+  writeFileSync(file, 'x');
+  writeFileSync(join(home, 'config.json'), '{}');
+  // The vault snapshot and the portable bundle take what this scan returns.
+  const scan = scanSection(home, GLOBAL_HOME_RULES);
+  const taken = [...scan.files, ...scan.sqlite, ...scan.secrets.map((secret) => secret.relPath)];
+  expect(taken).toContain('config.json');
+  expect(taken.filter((path) => path.startsWith(EVIDENCE_FOLDER))).toEqual([]);
+
+  sweepScratch({ now: Date.now() + 365 * 24 * 60 * 60 * 1000 });
+  expect(existsSync(file)).toBe(true);
+});
+
+it('has a size in cleo doctor, largest task first, and no line without evidence', () => {
+  expect(evidenceSizeHealthCheck(home)).toBeNull();
+  writeFileSync(join(evidenceDir(root, 'T7'), 'a'), Buffer.alloc(10));
+  writeFileSync(join(evidenceDir(root, 'T8'), 'b'), Buffer.alloc(2048));
+  expect(evidenceSizeHealthCheck(home)).toMatchObject({
+    name: 'evidence_size',
+    status: 'pass',
+    details: { tasks: 2, bytes: 2058, largest: [{ bytes: 2048 }, { bytes: 10 }] },
+  });
+});
+
+it('no brief, skill or always-loaded text sends an agent to a folder or a state file of its own', () => {
+  const repo = resolve(import.meta.dirname, '../../../..');
+  const texts = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) return texts(path);
+      return entry.name.endsWith('.md') ? [path] : [];
+    });
+  const own =
+    /durable folder|(?:write|create|leave|put|save)[^.|\n]{0,40}\b(?:hand-?off file|state file|HANDOFF\.md|RESUME\.md)/i;
+  const shipped = [
+    ...texts(join(repo, 'packages/skills/skills')),
+    ...texts(join(repo, 'packages/core/templates')),
+  ].map((path) => ({ path, text: readFileSync(path, 'utf8') }));
+  expect(shipped.length).toBeGreaterThan(20);
+  expect(shipped.filter(({ text }) => own.test(text)).map(({ path }) => path)).toEqual([]);
+  expect(AGENT_SCRATCH_RULE).not.toMatch(own);
+
+  const always = shipped.find(({ path }) => path.endsWith('CLEO-INJECTION.md'));
+  for (const text of [AGENT_SCRATCH_RULE, always?.text]) {
+    expect(text).toContain('cleo docs add');
+    expect(text).toContain('cleo save --evidence');
+  }
+});
