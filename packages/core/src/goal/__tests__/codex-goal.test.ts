@@ -13,13 +13,19 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { codexActiveAt, codexGoalsAfter, unreadCodexGoals } from '../codex-goal.js';
+import {
+  COPY_LIMIT_BYTES,
+  codexActiveAt,
+  codexGoalsAfter,
+  unreadCodexGoals,
+} from '../codex-goal.js';
 import type { HarnessGoal } from '../harness-goal.js';
 
 const THREAD = '01a2c39a-0155-7662-a9ab-be49b85bd6ac';
@@ -188,6 +194,9 @@ describe('goals set in Codex (T16652)', () => {
       'not a database, and longer than a header'.repeat(9),
     );
     expect(() => unread()).toThrow();
+    // A sparse file: no such amount of bytes is written.
+    truncateSync(join(home, 'goals_10.sqlite'), COPY_LIMIT_BYTES + 1);
+    expect(() => unread()).toThrow(/was not read: it has \d+ bytes/);
     rmSync(join(home, 'goals_10.sqlite'));
     expect(unread()?.rows).toHaveLength(1);
   });

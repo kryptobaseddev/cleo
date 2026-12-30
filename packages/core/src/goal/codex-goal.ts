@@ -36,6 +36,9 @@ type Env = Readonly<Record<string, string | undefined>>;
 /** Copies tried while Codex writes, before the read is given up. */
 const COPY_TRIES = 5;
 
+/** shortcut: a larger database with its journal is not copied, the read says so; raise it when one is. */
+export const COPY_LIMIT_BYTES = 256 * 1024 * 1024;
+
 /** The goal of one Codex thread, as Codex has it now. */
 export interface CodexGoalRow {
   /** The Codex session. */
@@ -119,6 +122,14 @@ function stampOf(database: string): string {
  * so they count only when neither file changed meanwhile.
  */
 function readCopy<T>(database: string, read: (db: DatabaseSync) => T): T {
+  const bytes = ['', '-wal'].reduce(
+    (sum, suffix) => sum + (statSync(`${database}${suffix}`, { throwIfNoEntry: false })?.size ?? 0),
+    0,
+  );
+  if (bytes > COPY_LIMIT_BYTES)
+    throw new Error(
+      `${database} was not read: it has ${bytes} bytes, more than the ${COPY_LIMIT_BYTES} CLEO copies`,
+    );
   const dir = allocateScratch({ owner: 'goal/codex-goal', purpose: 'read' });
   try {
     const copy = join(dir, 'copy.sqlite');
