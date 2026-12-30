@@ -629,6 +629,7 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       reportResult: createTaskV1ResultReporter({
         codec: taskV1CodecFrom(signed.module as AgentMbxTaskModule) as TaskV1Codec,
         taskAddress: (task) => signed!.module.taskAddress(task),
+        projectRoot: env.tempDir,
         transport: createAgentMbxCoreTransport(signed.module.openMailbox),
       }),
     });

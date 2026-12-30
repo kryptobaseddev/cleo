@@ -214,6 +214,8 @@ export const GLOBAL_HOME_RULES: SectionRules = {
   excludedDirs: {
     [GLOBAL_RUN_DIRECTORY]: 'machine-local jobs, queue, supervisor and warm runner state',
     worktrees: 'agent git worktrees (recreated per machine)',
+    'side-files':
+      'copies of files agents wrote, kept by the side-file hook; they never leave this computer (T16690)',
     'verification-archives': 'archived verification runs (regenerable history, large)',
     _archive: 'archive of superseded state',
     logs: 'logs (machine-local)',

@@ -1,0 +1,245 @@
+/**
+ * A plan edited while its goal runs is said wherever the goal or the task is read (T16617, row R4).
+ *
+ * @task T16617
+ */
+
+import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { recordNewDocIdentity, updateDocBySlug } from '../../docs/docs-update.js';
+import { currentGoal } from '../../goal/current.js';
+import { goalStatus } from '../../goal/status.js';
+import { drainWarnings } from '../../output.js';
+import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { createAttachmentStore } from '../../store/attachment-store.js';
+import { taskShowOperation } from '../../tasks/show.js';
+import { checkedPlanChange, taskPlanChange } from '../change.js';
+import { nextStepAfterEdit, planSteps } from '../steps.js';
+
+const BEFORE = '# Recover the marker\n\n## Steps\n1. Write marker one\n2. Write marker two\n';
+const AFTER = '# Recover the marker\n\n## Steps\n1. Write marker one\n2. Write marker three\n';
+
+let env: TestDbEnv;
+let goal: string;
+
+/** Save the plan of T001 the way `cleo docs add` does. */
+async function addPlan(body: string): Promise<void> {
+  const bytes = Buffer.from(body);
+  await createAttachmentStore().put(
+    bytes,
+    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.byteLength },
+    'task',
+    'T001',
+    'test',
+    env.tempDir,
+    { slug: 'marker-plan', type: 'plan' },
+  );
+  await recordNewDocIdentity(env.tempDir, { slug: 'marker-plan', authorAgentId: 'test', bytes });
+}
+
+/** A run of goal t001 with C1 proven and C2 open. */
+function startRun(createdAt: number): void {
+  mkdirSync(goal, { recursive: true });
+  writeFileSync(
+    join(goal, 'goal.yaml'),
+    'schema: goal/v1\nid: t001\ntitle: Markers\ncleo: {tasks: [{id: T001}]}\ncriteria: []\n',
+  );
+  writeFileSync(
+    join(goal, 'run.json'),
+    JSON.stringify({
+      runId: 'r1',
+      title: 'Markers',
+      status: 'running',
+      revision: 3,
+      turn: 2,
+      createdAt,
+      updatedAt: createdAt,
+      harness: { name: 'claude' },
+      sessionID: 'claude-1',
+      criteria: { C1: { status: 'pass' }, C2: { status: 'fail' } },
+      progress: { next: 'Write marker two' },
+    }),
+  );
+}
+
+const editPlan = (content: string) =>
+  updateDocBySlug(env.tempDir, { slug: 'marker-plan', content });
+
+beforeEach(async () => {
+  env = await createTestDb();
+  vi.stubEnv('CLEO_DIR', env.cleoDir);
+  await seedTasks(env.accessor, [{ id: 'T001', title: 'Markers', status: 'pending' }]);
+  goal = join(env.tempDir, '.cleo', 'goals', 't001');
+});
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await env.cleanup();
+});
+
+describe('the plan of a running goal (T16617)', () => {
+  it('says nothing while the plan is the one the goal started with', async () => {
+    await addPlan(BEFORE);
+    startRun(Date.now() + 5);
+    expect(await taskPlanChange(env.tempDir, 'T001')).toBeNull();
+    const shown = await currentGoal(realpathSync(env.tempDir), {});
+    expect(shown).toMatchObject({ goal: 't001', step: 'Write marker two' });
+    expect(shown).not.toHaveProperty('planChange');
+  });
+
+  it('names the new version and the new next step in briefing and show, and touches no proof', async () => {
+    await addPlan(BEFORE);
+    await new Promise((done) => setTimeout(done, 5));
+    startRun(Date.now());
+    await new Promise((done) => setTimeout(done, 5));
+    const run = readFileSync(join(goal, 'run.json'), 'utf8');
+    const saved = await editPlan(AFTER);
+    expect(saved.ok, JSON.stringify(saved)).toBe(true);
+    const version = saved.ok ? saved.result.headVersionUid : undefined;
+    const change = { plan: 'marker-plan', to: version, next: 'Write marker three' };
+
+    expect(await taskPlanChange(env.tempDir, 'T001')).toMatchObject(change);
+    const shown = await currentGoal(realpathSync(env.tempDir), {});
+    expect(shown).toMatchObject({
+      planChange: change,
+      proven: 1,
+      line: expect.stringContaining('PLAN CHANGED: cleo plan marker-plan'),
+    });
+    // The step the holder recorded before the edit is no longer the next one.
+    expect(shown).not.toHaveProperty('step');
+    expect(await taskShowOperation(env.tempDir, { taskId: 'T001' })).toMatchObject({
+      success: true,
+      data: { planChange: change },
+    });
+    expect(readFileSync(join(goal, 'run.json'), 'utf8')).toBe(run);
+  });
+
+  it('shows the edit of a second session to the session that runs the goal', async () => {
+    const at = new Date().toISOString();
+    for (const id of ['ses_20261230000000_aaaaaa', 'ses_20261230000000_bbbbbb'])
+      await env.accessor.upsertSingleSession({
+        id,
+        name: id,
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: 'T001', setAt: at },
+        startedAt: at,
+        lastActivity: at,
+      });
+    const bin = join(env.tempDir, 'bin');
+    mkdirSync(bin);
+    const live = {
+      schemaVersion: 1,
+      goal: 't001',
+      runId: 'r1',
+      title: 'Markers',
+      status: 'running',
+      turn: 2,
+      reason: null,
+      criteria: [],
+      proven: 1,
+      total: 2,
+      budget: { ratio: 0, parts: [] },
+      verdict: null,
+      blocker: null,
+      updatedAt: Date.now(),
+    };
+    writeFileSync(join(bin, 'cleo-goal'), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(live)}'\n`);
+    chmodSync(join(bin, 'cleo-goal'), 0o755);
+    const readInFirst = () => {
+      vi.stubEnv('CLEO_SESSION_ID', 'ses_20261230000000_aaaaaa');
+      return goalStatus({ projectRoot: env.tempDir, env: { PATH: bin } });
+    };
+
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261230000000_aaaaaa');
+    await addPlan(BEFORE);
+    startRun(Date.now() + 5);
+    await new Promise((done) => setTimeout(done, 10));
+    expect(await readInFirst()).not.toHaveProperty('data.planChange');
+
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_20261230000000_bbbbbb');
+    const saved = await editPlan(AFTER);
+    const version = saved.ok ? saved.result.headVersionUid : undefined;
+    expect(await readInFirst()).toMatchObject({
+      success: true,
+      data: {
+        live: { proven: 1, total: 2 },
+        planChange: { plan: 'marker-plan', to: version, next: 'Write marker three' },
+      },
+    });
+  });
+
+  it('notices the plan of the epic above the task, and says when it cannot check', async () => {
+    await seedTasks(env.accessor, [
+      { id: 'T001', title: 'Epic', type: 'epic' },
+      { id: 'T002', title: 'Markers', parentId: 'T001' },
+    ]);
+    await addPlan(BEFORE);
+    startRun(Date.now() + 5);
+    writeFileSync(
+      join(goal, 'goal.yaml'),
+      'schema: goal/v1\nid: t001\ntitle: Markers\ncleo: {tasks: [{id: T002}]}\ncriteria: []\n',
+    );
+    await new Promise((done) => setTimeout(done, 10));
+    await editPlan(AFTER);
+    expect(await taskPlanChange(env.tempDir, 'T002')).toMatchObject({ plan: 'marker-plan' });
+
+    drainWarnings();
+    const failed = await checkedPlanChange(() => Promise.reject(new Error('disk error')));
+    expect(failed).toEqual({ change: null, unread: 'disk error' });
+    expect(JSON.stringify(drainWarnings())).toContain('W_PLAN_NOT_CHECKED');
+  });
+
+  it('is silent again when the edit is taken back, and for a plan written after the start', async () => {
+    startRun(Date.now() - 60_000);
+    await addPlan(BEFORE);
+    expect(await taskPlanChange(env.tempDir, 'T001')).toBeNull();
+    startRun(Date.now() + 5);
+    await new Promise((done) => setTimeout(done, 10));
+    await editPlan(AFTER);
+    expect(await taskPlanChange(env.tempDir, 'T001')).not.toBeNull();
+    const back = await editPlan(BEFORE);
+    expect(back.ok, JSON.stringify(back)).toBe(true);
+    expect(await taskPlanChange(env.tempDir, 'T001')).toBeNull();
+  });
+});
+
+describe('a plan put back to an earlier text before the start', () => {
+  it('starts from the text that was current, not from the edit that was taken back', async () => {
+    await addPlan(BEFORE);
+    await editPlan(AFTER);
+    await editPlan(BEFORE);
+    startRun(Date.now() + 5);
+    await new Promise((done) => setTimeout(done, 10));
+    expect(await taskPlanChange(env.tempDir, 'T001')).toBeNull();
+    await editPlan(AFTER.replace('marker one', 'marker zero'));
+    expect(await taskPlanChange(env.tempDir, 'T001')).toMatchObject({ plan: 'marker-plan' });
+  });
+});
+
+describe('steps of a plan', () => {
+  it('reads the list under a steps heading, else check boxes, else numbers, never code', () => {
+    const texts = (markdown: string) => planSteps(markdown).map((step) => step.text);
+    expect(texts('1. Risk\n\n## Next steps\n- Read\n- Build\n\n## Notes\n- No\n')).toEqual([
+      'Read',
+      'Build',
+    ]);
+    expect(planSteps('- [x] Read\n- [ ] Build\n')).toEqual([
+      { text: 'Read', ticked: true },
+      { text: 'Build', ticked: false },
+    ]);
+    expect(texts('```\n1. Code\n```\n1. Read\n2) Build\n')).toEqual(['Read', 'Build']);
+    expect(texts('Only prose.\n')).toEqual([]);
+  });
+
+  it('goes on where the goal is, not at the first difference', () => {
+    const steps = (...all: string[]) => all.map((text) => ({ text, ticked: false }));
+    const at = (...proven: boolean[]) => proven.map((each) => ({ proven: each }));
+    const old = steps('a', 'b', 'c');
+    expect(nextStepAfterEdit(old, steps('a', 'b', 'x'), at(true, false, false))).toBe('b');
+    expect(nextStepAfterEdit(old, steps('a', 'x', 'c'), at(true, false, false))).toBe('x');
+    expect(nextStepAfterEdit(old, steps('a', 'b', 'c', 'd'), at(true))).toBe('d');
+    expect(nextStepAfterEdit(old, old, at(true, false, false))).toBeNull();
+  });
+});
