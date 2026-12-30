@@ -552,6 +552,26 @@ function templates(src: Source): Readonly<Record<string, Template>> {
     sessions: session,
     tasks_session_handoff_entries: handoff,
     session_handoff_entries: handoff,
+    tasks_saved_records: (i) => {
+      const text = src.text(`save:${i}`);
+      return {
+        id: key('save', i),
+        kind: 'state',
+        agent: AGENT,
+        source: 'save',
+        revision: i === 0 ? 2 : 1,
+        ...(i === 0 ? { supersedes: key('save', 1) } : {}),
+        digest: sha256(text),
+        text,
+        links_json: JSON.stringify({ tasks: [], prs: [], runs: [] }),
+        parts_json: '[]',
+        origin_json: JSON.stringify({ harness: 'synthetic' }),
+        visibility: 'owner',
+        project_id: PROJECT_ID,
+        session_id: key('session', i),
+        created_at: iso(ms(i === 0 ? 5 : i)),
+      };
+    },
     // Row 1 is retired by row 0, as a lead's directive is.
     tasks_lead_records: (i) => ({
       id: key('directive', i),
