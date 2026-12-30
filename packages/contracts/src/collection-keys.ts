@@ -53,6 +53,8 @@ export const COLLECTION_KEYS = [
   'sagas',
   'backups',
   'worktrees',
+  // The plans of a project (T16617).
+  'plans',
 ] as const;
 
 /** A key under which a payload may carry its rows. */
@@ -83,6 +85,7 @@ export type CollectionKey = (typeof COLLECTION_KEYS)[number];
 export const COLLECTION_IDENTITY_FIELDS: Readonly<Partial<Record<CollectionKey, string>>> = {
   worktrees: 'path',
   backups: 'backupId',
+  plans: 'ref',
 };
 
 /** Default identity field for collections not named in {@link COLLECTION_IDENTITY_FIELDS}. */

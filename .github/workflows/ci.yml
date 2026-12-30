@@ -1632,7 +1632,7 @@ jobs:
       # of skipping the TypeScript half. Runs only when the worktree_napi scope
       # changed, as the job did.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: ${{ !cancelled() && (needs.changes.outputs.worktree_napi == 'true' || needs.changes.outputs.cant_napi == 'true') && needs.changes.outputs.draft != 'true' }}
+        if: ${{ !cancelled() && (needs.changes.outputs.worktree_napi == 'true' || needs.changes.outputs.cant_napi == 'true' || needs.changes.outputs.warm_client == 'true') && needs.changes.outputs.draft != 'true' }}
       - name: "Worktrunk Core Tests (T14130): Build @cleocode/paths (the TypeScript side of the parity test)"
         if: ${{ !cancelled() && needs.changes.outputs.worktree_napi == 'true' && needs.changes.outputs.draft != 'true' }}
         run: pnpm --filter @cleocode/paths run build
@@ -1648,6 +1648,11 @@ jobs:
       - name: "CANT Core Tests (T14603): cargo test -p cant-core"
         if: ${{ !cancelled() && needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true' }}
         run: cargo test -p cant-core --locked
+      # The warm client's crate tests (tests/fallback.rs). The prebuild only compiles
+      # the crate, so without this step no CI job ran them (T16627).
+      - name: "Warm Client Tests (T16627): cargo test -p cleo-warm-client"
+        if: ${{ !cancelled() && needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' }}
+        run: cargo test -p cleo-warm-client --locked
 
   contracts-dep-lint:
     name: Contracts Dep Lint
@@ -1877,6 +1882,11 @@ jobs:
       - name: "Verdict Exit Smoke (T14670): built review verdict exits and reaps"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         run: node scripts/smoke-review-verdict-exit.mjs
+      - name: "Goal list (T16416) - cold CLI and sessionless RPC agree"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_GOAL_CLI: ${{ github.workspace }}/packages/cleo/bin/cleo.js
+        run: pnpm exec vitest run packages/cleo/src/dispatch/domains/__tests__/goal-dispatch.test.ts -t T16416
       # T15691 AC4: the BUILT `cleo session status` first open after an upgrade
       # (9 pending project migrations + 20k sealed untouched synced rows +
       # pre-migration snapshot) must finish within budget and never re-hash
@@ -2202,10 +2212,6 @@ jobs:
         run: &verify-shebang |
           chmod +x packages/cleo/bin/cleo.js
           ./packages/cleo/bin/cleo.js --version
-      - name: Built CLI startup graph and module budgets (arch gate 39 / T13126)
-        if: *verify-linux
-        shell: bash
-        run: node scripts/check-cli-startup-graph.mjs
       - name: Cost of the vendored AKB engine (T16148, timing is advisory)
         if: *verify-linux
         timeout-minutes: 1
@@ -2245,6 +2251,43 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+  # T16610: gate 39 beside the shards. As a step of `build` a crossed budget skipped
+  # every job that needs the build, so no test ran and its failures came a round later.
+  cli-budgets:
+    name: Built CLI Budgets
+    needs: [ changes, build ]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        run: echo "store=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output-ubuntu-latest
+          path: ${{ runner.temp }}/build-output
+      # -m: the gate refuses a build older than the sources, which this checkout just wrote.
+      - name: Restore shared build output
+        run: tar -xzmf "$RUNNER_TEMP/build-output/build-output.tgz"
+      - run: pnpm install --frozen-lockfile
+      - name: Built CLI startup graph and module budgets (arch gate 39 / T13126)
+        run: node scripts/check-cli-startup-graph.mjs
 
   # T16241: the macOS build apart from the Linux one, for the macOS shards only.
   build-macos:
@@ -3138,7 +3181,7 @@ jobs:
   # for a runner (run 52382751687 held main for 19 more minutes that way).
   stop-failed-main:
     name: Stop a failed main run
-    needs: [ biome, repo-lints, contracts-dep-lint, typecheck, build, post-build-checks, changeset-lint, scripts-tests, build-verify, packed-artifact, packed-install-arm64, worktree-napi-gate, cant-napi-gate, skills-depth-gate ]
+    needs: [ biome, repo-lints, contracts-dep-lint, typecheck, build, cli-budgets, post-build-checks, changeset-lint, scripts-tests, build-verify, packed-artifact, packed-install-arm64, worktree-napi-gate, cant-napi-gate, skills-depth-gate ]
     if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -3189,6 +3232,7 @@ jobs:
       - changeset-lint
       - typecheck
       - build
+      - cli-budgets
       - build-macos
       - unit-tests
       - unit-tests-macos

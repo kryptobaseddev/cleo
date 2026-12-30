@@ -139,6 +139,9 @@ export function scratchpads(tempRoot: string, uid: number): string[] {
     .filter((dir) => basename(dir) === 'scratchpad');
 }
 
+/** Where harnesses put scratch folders on this system. */
+export const tempRoots = (): string[] => [...new Set([tmpdir(), '/tmp'].map(canonical))]; // scratch-allowed: temp roots to report
+
 /**
  * Whether a folder is in use. Only proof changes `unknown`: an open file or a
  * live claim means live; dead needs a complete listing with no process in the
@@ -499,9 +502,8 @@ export interface CollectScratchOptions {
  */
 export async function collectScratch(opts: CollectScratchOptions): Promise<ScratchReport | null> {
   const uid = process.getuid?.();
-  const roots = [...new Set([tmpdir(), '/tmp'].map(canonical))]; // scratch-allowed: temp roots to report
   const pads = (
-    opts.pads ?? (uid === undefined ? [] : roots.flatMap((r) => scratchpads(r, uid)))
+    opts.pads ?? (uid === undefined ? [] : tempRoots().flatMap((r) => scratchpads(r, uid)))
   ).map(canonical);
   const candidates: { path: string; mtimeMs: number }[] = [];
   for (const pad of pads) {

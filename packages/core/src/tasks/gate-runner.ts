@@ -813,8 +813,16 @@ async function runGateBatch(
                     options.cacheInputs,
                   )
                 : null;
+            const { taskId } = options;
+            const mergeSha = mergedGateCommit(gateRoot);
+            const remedy =
+              mergeSha &&
+              taskId &&
+              mergedGateRemedy(taskId, parsed.req ?? String(i), () =>
+                mergedGateVerifyCommand(taskId, projectRoot, gateRoot, mergeSha, parsed.req),
+              );
             throw new Error(
-              `${gateNotCachedMessage(parsed, cacheState !== null, cacheKey !== null)}${why ? ` ${why}` : ''}${mergedGateCommit(gateRoot) && options.taskId ? ` Run \`${mergedGateVerifyCommand(options.taskId, projectRoot, gateRoot, mergedGateCommit(gateRoot)!, parsed.req)}\`.` : ''}`,
+              `${gateNotCachedMessage(parsed, cacheState !== null, cacheKey !== null)}${why ? ` ${why}` : ''}${remedy ? ` Run \`${remedy}\`.` : ''}`,
             );
           }
           if (mergedGateCommit(gateRoot) && isCacheableGate(parsed))
@@ -912,6 +920,20 @@ export function ciProofFor(
 ): string | undefined {
   if (gate.advisory) return undefined;
   return worktreeScope.getStore()?.typedGateCiProven?.get(typedGateProofKey(taskId, gate, index));
+}
+
+/**
+ * What a typed gate without proof needs in the merge sweep: the review command when its test file
+ * changed after the merge (T15622), else a run on the merge tree ({@link mergedGateVerifyCommand}).
+ *
+ * @param taskId - Task that owns the gate.
+ * @param label - Its requirement, or its acceptance index when it has none.
+ * @param run - Builds the command that runs the gate on the merge tree.
+ * @returns The command to print.
+ * @task T15622
+ */
+export function mergedGateRemedy(taskId: string, label: string, run: () => string): string {
+  return worktreeScope.getStore()?.typedGateReview?.get(`${taskId}#${label}`) ?? run();
 }
 
 /** Immutable commit only while the merge sweep is judging this project's own repository. */
@@ -1130,7 +1152,9 @@ function assertTreeEquivalent(
     // @sync-invariant none:input-shape a stored typed pass must prove the immutable merge inputs before completion
     throw new TypedRevalidationError(
       `Typed requirement ${gateLabel} ${bound.treeHash ? `inputs do not match merge commit ${mergeCommit.slice(0, 12)}` : 'has no recorded tree hash; re-run verification to migrate the stored pass'}`,
-      mergedGateVerifyCommand(task.id, projectRoot, tree, mergeCommit, gateLabel),
+      mergedGateRemedy(task.id, gateLabel, () =>
+        mergedGateVerifyCommand(task.id, projectRoot, tree, mergeCommit, gateLabel),
+      ),
     );
   }
   const real = (p: string): string => {
@@ -1700,7 +1724,9 @@ async function revalidateTypedResult(
       // @sync-invariant none:input-shape legacy receipts without a captured tree cannot prove the merge tree
       throw new TypedRevalidationError(
         `Typed requirement ${gate.req ?? index} has no clean-tree proof; re-run verification to migrate the stored pass`,
-        mergedGateVerifyCommand(task.id, root, tree, mergedGateCommit(tree)!, gate.req),
+        mergedGateRemedy(task.id, gate.req ?? String(index), () =>
+          mergedGateVerifyCommand(task.id, root, tree, mergedGateCommit(tree)!, gate.req),
+        ),
       );
     assertTreeEquivalent(
       task,

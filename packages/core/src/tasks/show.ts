@@ -5,8 +5,10 @@
  */
 
 import type {
+  PlanChange,
   Task,
   TaskRecord,
+  TaskRecordGoalMove,
   TaskRecordRelationCounts,
   TaskRef,
   TaskRunbook,
@@ -307,6 +309,39 @@ function buildExpandedRelations(
   };
 }
 
+/**
+ * Every goal for a task that a split or combine made or ended, the oldest first (T16624).
+ * Ended ones are in it: they say what they became. A run has a row per folder it was in, such
+ * as an archive or a second checkout; the one that went furthest speaks.
+ */
+async function fetchGoalMoves(projectRoot: string, taskId: string): Promise<TaskRecordGoalMove[]> {
+  try {
+    const { getNativeTasksDb } = await import('../store/sqlite.js');
+    const rows = getNativeTasksDb(projectRoot)
+      ?.prepare(
+        `SELECT json_extract(goal_kind, '$.slug') AS goal, iif(json_extract(run, '$.ended') IS NULL, json_extract(run, '$.status'), 'ended') AS status,
+                json_extract(run, '$.from') AS origins, json_extract(run, '$.became') AS successors,
+                max(json_extract(run, '$.engineRevision') * 2 + (json_extract(run, '$.ended') IS NOT NULL))
+           FROM tasks_goal
+          WHERE json_extract(goal_kind, '$.kind') = 'contract'
+            AND (json_extract(run, '$.from') IS NOT NULL OR json_extract(run, '$.became') IS NOT NULL)
+            AND EXISTS (SELECT 1 FROM json_each(goal_kind, '$.tasks') WHERE value = ?)
+          GROUP BY goal, json_extract(goal_kind, '$.runId')
+          ORDER BY created_at, goal`,
+      )
+      .all(taskId);
+    return (rows ?? []).map(({ goal, status, origins, successors }) => ({
+      goal: String(goal),
+      status: String(status),
+      ...(origins !== null && { from: JSON.parse(String(origins)) }),
+      ...(successors !== null && { became: JSON.parse(String(successors)) }),
+    }));
+  } catch {
+    // The task is shown either way; cleo goal status names a store that cannot be read.
+    return [];
+  }
+}
+
 async function taskToShowRecord(
   projectRoot: string,
   detail: TaskDetail,
@@ -315,6 +350,8 @@ async function taskToShowRecord(
   const attachmentList = attachments ?? (await fetchTaskAttachmentsForShow(projectRoot, detail.id));
   const record = taskToRecord(detail);
   record.relationCounts = buildRelationCounts(detail, attachmentList);
+  const goalMoves = await fetchGoalMoves(projectRoot, detail.id);
+  if (goalMoves.length > 0) record.goalMoves = goalMoves;
   return record;
 }
 
@@ -430,10 +467,12 @@ async function readTaskForShow(
     await noteRecoveredLegacyTasks(projectRoot, params.taskId);
     await noteStaleGates(projectRoot, detail);
     const runbook = await readShowRunbook(projectRoot, params.taskId, attachments);
+    const planChange = await readShowPlanChange(projectRoot, params.taskId, attachments);
     return engineSuccess({
       task,
       view,
       attachments,
+      ...(planChange !== null ? { planChange } : {}),
       ...(runbook !== null ? { runbook } : {}),
       ...(params.relations ? { relations: buildExpandedRelations(detail, attachments) } : {}),
       ...(detail.acRows != null && detail.acRows.length > 0 ? { acRows: detail.acRows } : {}),
@@ -477,6 +516,17 @@ export async function readShowRunbook(
     });
     return null;
   }
+}
+
+/** Whether the task's plan was edited after its goal started (T16617); loads only for a task with a plan. */
+async function readShowPlanChange(
+  projectRoot: string,
+  taskId: string,
+  attachments: readonly TaskShowAttachmentEntry[],
+): Promise<PlanChange | null> {
+  if (!attachments.some((a) => a.type === 'plan')) return null;
+  const { checkedPlanChange, taskPlanChange } = await import('../plan/change.js');
+  return (await checkedPlanChange(() => taskPlanChange(projectRoot, taskId))).change;
 }
 
 /**

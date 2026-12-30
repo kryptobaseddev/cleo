@@ -173,6 +173,9 @@ export const SCHEMA_BOOTSTRAP_PRIORITY = 0;
 /** Max wall-clock a single acquire will spin before giving up (ms). */
 const ACQUIRE_DEADLINE_MS = 30_000;
 
+/** Lease TTL of a cold open, unless it extends its claim (ms). */
+export const COLD_OPEN_TTL_MS = 60_000;
+
 /** Backoff between contended claim retries (ms). */
 const CLAIM_RETRY_DELAY_MS = 25;
 
@@ -820,6 +823,7 @@ const TTL_WAIT_SLACK_MS = 1_000;
  * When a wait for the holder of `row` ends: `windowMs` after this process first
  * met it, or after `begun` if sooner. A holder that is gone once its TTL passes
  * is waited for until then, so the wait ends in a grant and not in a refusal.
+ * So is one that extended its claim ({@link extendColdOpenClaim}).
  */
 function waitDeadline(
   row: ActiveLeaseRow,
@@ -829,7 +833,8 @@ function waitDeadline(
 ): number {
   const since = blockedSince(row);
   const window = Math.min(since, begun) + windowMs;
-  if (verdict !== 'at-ttl') return window;
+  // T16672: a holder that asked for longer than a cold open gets says how long its work may take.
+  if (verdict !== 'at-ttl' && row.ttl_ms <= COLD_OPEN_TTL_MS) return window;
   return Math.max(window, since + row.ttl_ms + TTL_WAIT_SLACK_MS);
 }
 
@@ -842,7 +847,8 @@ const _announcedWaits = new Set<string>();
 /** Say once on stderr what a wait that has lasted a moment is for, and its longest time. */
 function announceWait(scope: LeaseScope, row: ActiveLeaseRow, deadline: number): void {
   const now = Date.now();
-  const key = `${row.holder_id}:${row.epoch}`;
+  // With the TTL: an extended claim is a longer wait, so it is said again.
+  const key = `${row.holder_id}:${row.epoch}:${row.ttl_ms}`;
   if (_announcedWaits.has(key) || now - blockedSince(row) < WAIT_NOTICE_AFTER_MS) return;
   _announcedWaits.add(key);
   const line =
@@ -2227,6 +2233,39 @@ export async function withColdOpenLease<T>(
     : runColdOpenLease(scope, nativeDb, fn, opts);
 }
 
+/** The claim each cold open holds now, by the handle it opened. */
+const _coldOpenClaims = new WeakMap<
+  DatabaseSync,
+  { readonly scope: LeaseScope; readonly holderId: string; readonly epoch: number }
+>();
+
+/**
+ * Say in the lease how long the cold open on this handle may still take, before work that blocks
+ * for long (T16672). Without it the others give up after {@link ACQUIRE_DEADLINE_MS}, go on
+ * unleased and each do the same work again. A holder that dies is still replaced at once.
+ *
+ * Does nothing on a handle without a claim. A failed update is logged: it costs the others their
+ * wait, never this open.
+ *
+ * @param nativeDb - The handle {@link withColdOpenLease} runs on, outside a transaction.
+ * @param ttlMs - Longest time the work may take, from now.
+ * @task T16672
+ */
+export function extendColdOpenClaim(nativeDb: DatabaseSync, ttlMs: number): void {
+  const claim = _coldOpenClaims.get(nativeDb);
+  if (!claim) return;
+  try {
+    nativeDb
+      .prepare(
+        `UPDATE ${WRITER_LEASES_TABLE} SET ttl_ms = ?, heartbeat_at = ? ` +
+          `WHERE scope = ? AND lane = 'tasks' AND holder_id = ? AND epoch = ? AND active = 1`,
+      )
+      .run(Math.ceil(ttlMs), Date.now(), claim.scope, claim.holderId, claim.epoch);
+  } catch (error) {
+    log().warn({ err: error, scope: claim.scope }, 'cold-open claim could not be extended');
+  }
+}
+
 /** Shared row acquisition; required callers cannot take the compatibility fallback. */
 async function runColdOpenLease<T>(
   scope: LeaseScope,
@@ -2263,7 +2302,7 @@ async function runColdOpenLease<T>(
 
   const lane: LeaseLane = 'tasks';
   const holderId = makeHolderId(lane);
-  const ttlMs = opts?.ttlMs ?? 60_000;
+  const ttlMs = opts?.ttlMs ?? COLD_OPEN_TTL_MS;
   const priority = opts?.priority ?? SCHEMA_BOOTSTRAP_PRIORITY;
 
   // Bounded acquire window — never wait longer than the lease TTL. busy_timeout on
@@ -2282,6 +2321,7 @@ async function runColdOpenLease<T>(
         claim = tryClaimOnce(nativeDb, scope, lane, holderId, ttlMs, opts?.execution, claim);
       if (typeof claim === 'number') {
         epoch = claim;
+        _coldOpenClaims.set(nativeDb, { scope, holderId, epoch });
         if (enqueued) dequeueWaiter(nativeDb, scope, lane, holderId, opts?.execution !== undefined);
         break;
       }
@@ -2341,6 +2381,7 @@ async function runColdOpenLease<T>(
   } finally {
     if (enqueued) dequeueWaiter(nativeDb, scope, lane, holderId, opts?.execution !== undefined);
     if (epoch !== null) {
+      _coldOpenClaims.delete(nativeDb);
       releaseColdOpenClaim(nativeDb, scope, lane, holderId, epoch, opts?.execution !== undefined);
     }
   }

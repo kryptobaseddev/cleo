@@ -19,13 +19,23 @@
  * @epic T9855
  */
 
-import type { TaskPopulation } from '@cleocode/contracts';
+import type {
+  GoalStatusReport,
+  PlansResult,
+  TaskPlanResult,
+  TaskPopulation,
+} from '@cleocode/contracts';
 import {
   COLLECTION_IDENTITY_FIELDS,
   COLLECTION_KEYS as CONTRACT_COLLECTION_KEYS,
   DEFAULT_IDENTITY_FIELD,
 } from '@cleocode/contracts/collection-keys.js';
+import type {
+  AgentMbxAdoptionPlan,
+  AgentMbxDoctorReport,
+} from '@cleocode/core/orchestrate/agentmbx-host';
 import { truncateString } from '@cleocode/core/render/helpers';
+import type { DoctorCheck } from '@cleocode/core/system/health.js';
 import type { OutputMode } from '../output-context.js';
 
 /**
@@ -486,6 +496,74 @@ export class UnsupportedRendererError extends Error {
   }
 }
 
+/** Report counts without repeating mailbox labels, local paths or executable repair suggestions. */
+function agentMbxSummary({ status, details }: DoctorCheck): string {
+  const plan = details?.['plan'] as AgentMbxAdoptionPlan | undefined;
+  const report = details?.['agentmbxDoctor'] as AgentMbxDoctorReport | null | undefined;
+  const version = truncateString(
+    (plan?.version ?? report?.version ?? '').replace(/\s+/gu, ' '),
+    32,
+  );
+  const parts = [
+    `AgentMBX${version ? ` ${version}` : ''} [${status}]`,
+    `plan=${plan?.action ?? 'unknown'}`,
+  ];
+  if (plan?.secondInstalls.length) parts.push(`additional installs=${plan.secondInstalls.length}`);
+  if (report) {
+    parts.push(`doctor=${report.status} checks=${report.checks.length}`);
+    for (const level of ['fail', 'warn']) {
+      const findings = report.checks.filter((check) => check.severity === level);
+      if (!findings.length) continue;
+      const families = new Set(findings.map(({ id }) => id.replace(/\s+/gu, ' ')));
+      parts.push(`${level}=${findings.length} ${truncateString([...families].join(', '), 160)}`);
+    }
+  } else {
+    parts.push(plan?.action === 'absent' ? 'doctor=not-run' : 'doctor=unavailable');
+  }
+  parts.push('Details via cleo agentmbx --json');
+  return parts.join(' | ');
+}
+
+/** The selected run is separate from the contracts. A binding alone does not prove continuation. */
+function goalSummary({
+  live,
+  criterionChanges,
+  goals,
+  runtime,
+  driver,
+  continuationWarning,
+  planChange,
+}: GoalStatusReport): string {
+  const short = (value: string, limit: number) =>
+    truncateString(value.replace(/\s+/gu, ' '), limit);
+  const more = 'Omit --summary for details.';
+  if (!live?.goal || live.status === 'none') {
+    const names = goals
+      .slice(0, 3)
+      .map((g) => short(g.slug, 64))
+      .join(', ');
+    return `No matching run returned [runtime ${runtime}] ${goals.length} contracts ${names} ${more}`;
+  }
+  const ended = ['complete', 'failed', 'aborted', 'superseded'].includes(live.status);
+  const open = !ended && live.criteria.find((c) => c.essential && c.status !== 'pass');
+  return [
+    `${short(live.goal, 64)} [${live.status}] run ${short(live.runId ?? '?', 48)}`,
+    `${live.proven}/${live.total} proven`,
+    criterionChanges,
+    !ended && `driven=${driver?.driven ?? 'unknown'} stops=${live.bound?.stops ?? 'unknown'}`,
+    planChange &&
+      `plan changed ${planChange.next ? `next ${short(planChange.next, 200)} ` : ''}${planChange.read}`,
+    open &&
+      `${planChange ? 'goal criterion ' : ''}open ${short(open.id, 24)} ${short(open.statement, 240)}`,
+    live.blocker && `blocked ${short(live.blocker.reason, 100)}`,
+    continuationWarning && short(continuationWarning, 200),
+    goals.length > 1 && `${goals.length} contracts`,
+    more,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+}
+
 /**
  * Render the dispatch envelope's `data` payload as one line per record.
  *
@@ -504,11 +582,67 @@ export class UnsupportedRendererError extends Error {
  * @task T9932
  * @epic T9855
  */
-export function renderSummary(data: unknown): OutputModeResult {
+export function renderSummary(data: unknown, operation?: string): OutputModeResult {
   if (data === null || typeof data !== 'object') {
     return { text: '', emptyReason: 'no-renderable-records' };
   }
   const rec = data as Record<string, unknown>;
+
+  if (operation === 'doctor.agentmbx.run' && rec['check'] === 'agentmbx') {
+    return { text: agentMbxSummary(data as DoctorCheck) };
+  }
+
+  if (operation === 'goal.status' && 'live' in data && Array.isArray(rec['goals'])) {
+    return { text: goalSummary(data as GoalStatusReport) };
+  }
+  // goal status --open uses goal, while goal list uses slug and state.
+  if ((operation === 'goal.status' || operation === 'goal.list') && Array.isArray(rec['goals'])) {
+    return renderSummaryList(
+      rec['goals'].map((g) => ({
+        id: g.goal ?? g.slug,
+        status: g.status ?? g.state,
+        title: g.title,
+      })),
+    );
+  }
+
+  if (operation === 'tasks.plans' && Array.isArray(rec['plans'])) {
+    const { total, plans } = data as PlansResult;
+    if (total === 0) return { text: 'No open plan. Save one: cleo plan save < plan.md' };
+    const rows = plans.map((plan) =>
+      [
+        `${plan.ref} [${plan.state}] ${truncateString(plan.title.replace(/\s+/gu, ' '), 60)}`,
+        `${plan.progress.proven}/${plan.progress.total}`,
+        plan.people.join(', ') || 'nobody',
+        plan.next && `next ${truncateString(plan.next.text.replace(/\s+/gu, ' '), 80)}`,
+        plan.waitsFor && `waits for ${plan.waitsFor.what}`,
+      ]
+        .filter(Boolean)
+        .join(' | '),
+    );
+    if (total > plans.length) rows.push(`${total - plans.length} more`);
+    return { text: rows.join('\n') };
+  }
+
+  if (operation === 'tasks.plan' && rec['metrics'] && Array.isArray(rec['ready'])) {
+    const { metrics, ready } = data as TaskPlanResult;
+    const first = ready[0];
+    // Ranked candidates are a subset of the board. A rank is never a claim.
+    const parts = [
+      `${metrics.totalTasks} tasks`,
+      `${metrics.activeEpics}/${metrics.totalEpics} active epics`,
+      `${metrics.actionable} actionable`,
+      `${metrics.blocked} blocked`,
+      `${metrics.openBugs} open bugs`,
+      `${ready.length} ranked`,
+    ];
+    if (first)
+      parts.push(
+        `Top ${first.id} [${first.priority}] ${truncateString(first.title.replace(/\s+/gu, ' '), 100)}`,
+      );
+    parts.push('Saved plans via cleo plan', 'Board via cleo next --all');
+    return { text: parts.join(' | ') };
+  }
 
   // 1. List shapes — {tasks}, {items}, {results}, {sagas}, {worktrees}, ...
   const entry = pickCollectionEntry(rec);

@@ -36,6 +36,9 @@ const TEMPLATES_SUBDIR = 'templates';
 /** Machine-local background job registry, relative to the project root. */
 export const BACKGROUND_JOBS_FILE = join('.cleo', 'background-jobs.json');
 
+/** The merge sweep's throttle, cursor and waiting list, by name inside the `.cleo/` folder. */
+export const MERGE_SWEEP_STATE_FILE = 'merge-sweep.json';
+
 /**
  * Returns the `node:sqlite` `DatabaseSync` constructor, loaded on first use.
  *

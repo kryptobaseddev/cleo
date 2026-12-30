@@ -21,6 +21,7 @@
 import type { WorktreeIntegrationOutcome } from '../branch-lock.js';
 import type { TaskPopulation } from '../data-accessor.js';
 import type { ImpactReport } from '../facade.js';
+import type { PlanChange, PlansParams, PlansResult } from '../plan.js';
 import type { TaskAnalysisResult, TaskRef } from '../results.js';
 /**
  * Common task types (API contract — matches CLI src/types/task.ts)
@@ -54,9 +55,13 @@ import type {
 } from '../tasks/index.js';
 import type {
   TasksFrontierParamsInput,
+  TasksTraverseParamsInput,
   TasksTreeParamsInput,
+  TasksWorkGraphAuditParamsInput,
+  WorkGraphAuditResult,
   WorkGraphReadyFrontierResult,
   WorkGraphSubtreeSummaryResult,
+  WorkGraphTraversalResult,
   WorkGraphTreeResult,
 } from '../workgraph.js';
 import type { DocsType } from './docs.js';
@@ -367,6 +372,8 @@ export interface TasksShowResult extends RecordProjectionDisclosure {
    * @epic T10381
    */
   acRows?: TaskShowAcRowEntry[];
+  /** Set when the task's plan was edited after its running goal started (T16617). */
+  planChange?: PlanChange;
   /** The task's runbook (T15039); omitted when it carries none. */
   runbook?: TaskRunbook;
   /** Expanded relation/doc lists returned only when `cleo show --relations` is requested. */
@@ -2516,6 +2523,8 @@ export type TasksOps = {
   readonly show: readonly [TasksShowParams, TasksShowResult];
   readonly list: readonly [TasksListParams, TasksListResult];
   readonly find: readonly [TasksFindParams, TasksFindResult];
+  readonly traverse: readonly [TasksTraverseParamsInput, WorkGraphTraversalResult];
+  readonly 'workgraph.audit': readonly [TasksWorkGraphAuditParamsInput, WorkGraphAuditResult];
   readonly tree: readonly [TasksTreeDispatchParams, TasksTreeDispatchResult];
   readonly rollup: readonly [
     { rootId: string; expectedDirectRollup?: string },
@@ -2531,6 +2540,8 @@ export type TasksOps = {
   readonly impact: readonly [TasksImpactParams, TasksImpactResult];
   readonly next: readonly [TasksNextQueryParams, TasksNextQueryResult];
   readonly plan: readonly [TasksPlanParams, TasksPlanResult];
+  /** The plans of the project: `cleo plan` (T16617). */
+  readonly plans: readonly [PlansParams, PlansResult];
   readonly 'completion.list': readonly [CompletionListParams, CompletionListResult];
   readonly 'completion.evaluate': readonly [CompletionEvaluateParams, CompletionEvaluateResult];
   readonly 'completion.explain': readonly [CompletionExplainParams, CompletionExplainResult];

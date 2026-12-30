@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/studio",
-  "version": "2026.12.27",
+  "version": "2026.12.31",
   "description": "CLEO Studio — unified web portal for Nexus, Brain, and Tasks visualization",
   "type": "module",
   "private": false,

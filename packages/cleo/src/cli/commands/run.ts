@@ -93,7 +93,12 @@ import {
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
 import { defineCommand, runCommand as runCitty } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { type CliErrorDetails, cliError, cliOutput } from '../renderers/index.js';
+import {
+  type CliErrorDetails,
+  cliError,
+  cliOutput,
+  scalarOutputAsked,
+} from '../renderers/index.js';
 
 function commandAfterDashes(rawArgs: readonly string[]): string[] {
   const idx = rawArgs.indexOf('--');
@@ -159,7 +164,7 @@ function runError(
       },
     },
   );
-  return exitAfterOutput(status, stderr, line);
+  return exitAfterOutput(status, stderr || scalarOutputAsked(), line);
 }
 
 function invalid(message: string, fix: string, stderr: boolean): Promise<never> {

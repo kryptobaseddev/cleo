@@ -25,9 +25,11 @@ import {
   pendingHasDataDml,
   runBracketedMigrations,
 } from '../migration-runner.js';
-import { snapshotBeforePendingMigrations } from '../pre-repair-snapshot.js';
+import { snapshotBeforePendingMigrations, storeCopyNotice } from '../pre-repair-snapshot.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { createSqliteDataAccessor } from '../sqlite-data-accessor.js';
+import { COLD_OPEN_TTL_MS, withColdOpenLease } from '../writer-lease.js';
+import { WRITER_LEASES_TABLE } from '../writer-lease-schema.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
 
 /** #2693's grouping of a typed system backup: `<db>.<type>-<stamp>`. */
@@ -133,6 +135,19 @@ describe('snapshotBeforePendingMigrations (T14268)', () => {
     const snap = files.find((f) => f.startsWith('cleo.db.migration-'));
     expect(snap).toMatch(TYPED_BACKUP);
     expect(files).toContain(`${snap?.slice('cleo.db.'.length)}.meta.json`);
+  });
+
+  it('gives the others the time of the copy, and announces a big one (T16672)', async () => {
+    let ttl = 0;
+    await withColdOpenLease('project', db, async () => {
+      snapshotBeforePendingMigrations(db, dbPath, dml);
+      ttl = Number(
+        db.prepare(`SELECT ttl_ms FROM ${WRITER_LEASES_TABLE} WHERE active = 1`).get()?.ttl_ms,
+      );
+    });
+    expect(ttl).toBeGreaterThan(COLD_OPEN_TTL_MS);
+    expect(storeCopyNotice(5_000_000)).toBeNull();
+    expect(storeCopyNotice(4_131_078_144)).toContain('copying the project store (4.1 GB)');
   });
 
   it('refuses data DML when the snapshot fails; schema-only proceeds', () => {

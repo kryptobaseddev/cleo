@@ -127,6 +127,8 @@ const DOC_READ_FORBIDDEN = [
   YAML_PARSERS,
   DOC_WRITERS,
 ];
+/** Reads the goal records of a Claude Code session file at every turn end (T16589). */
+const HARNESS_GOAL = /\/core\/dist\/goal\/harness-goal\.js$/;
 /** Lead handoff / crash-checkpoint modules plain `update --note` must never load (T15739). */
 const RESUME_LEAD = /\/core\/dist\/sessions\/resume-lead\.js$/;
 const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
@@ -655,7 +657,38 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     expectExit: 0,
+    // T16578: the look for side files at the end of a turn, `harness/side-file*` and what it reads with.
+    maxModules: 45,
+    maxRssMb: 120,
+  },
+  {
+    // T16578: Claude Code runs `cleo hook side-file` before a text file is
+    // written. A file that is only counted opens no store.
+    name: 'hook-side-file',
+    entry: 'bin',
+    args: ['hook', 'side-file', '--provider', 'claude-code'],
+    input:
+      '{"session_id":"probe","cwd":"{project}","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"{project}/findings.md","content":"x"}}',
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    expectExit: 0,
     maxModules: 30,
+    maxRssMb: 120,
+  },
+  {
+    // T16589: the same turn end of a real session, whose file is searched for a goal
+    // set with `/goal`. The probe above names no file, so it skips that search.
+    name: 'hook-stop-with-transcript',
+    entry: 'bin',
+    args: ['hook', 'stop', '--provider', 'claude-code'],
+    input:
+      '{"session_id":"probe","transcript_path":"{project}/probe-session.jsonl","cwd":"{project}","hook_event_name":"Stop","stop_hook_active":false}',
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    require: [HARNESS_GOAL],
+    expectExit: 0,
+    // T16578: with the look for side files, as in the probe above.
+    maxModules: 45,
     maxRssMb: 120,
   },
   {
@@ -953,6 +986,8 @@ function initSandboxProject(sandbox, name = 'project') {
   if (init.status !== 0) {
     throw new Error(`cleo init failed in the sandbox (exit ${init.status}):\n${init.stderr}`);
   }
+  // The session file the hook-stop-with-transcript probe names.
+  writeFileSync(join(project, 'probe-session.jsonl'), '{"type":"user"}\n');
   return project;
 }
 
