@@ -6,7 +6,6 @@
  */
 
 import { eq, inArray, isNotNull, isNull } from 'drizzle-orm';
-import { resolveRegistryRowDocSlug } from '../store/conduit-doc-history.js';
 import { isYieldedDocSlug } from '../store/row-identity.js';
 import {
   conduitAttachments,
@@ -52,6 +51,9 @@ export async function olderRevisions(db: NodeSQLiteDatabase): Promise<Map<string
       return slug === undefined || heads.has(id) ? [] : [[id, slug] as const];
     }),
   );
+  if (yielded.length === 0) return older;
+  // Loaded here: the CLI imports this module at start.
+  const { resolveRegistryRowDocSlug } = await import('../store/conduit-doc-history.js');
   const live = new Set(slugs.values());
   for (const { id, slug: own } of yielded) {
     const slug = await resolveRegistryRowDocSlug(db, id);

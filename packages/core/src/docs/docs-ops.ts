@@ -687,13 +687,15 @@ async function searchProjectText(
   const ordered = [...byTitle, ...byPlan, ...ranked, ...remainder, ...older];
   const hits: DocsProjectSearchHit[] = ordered.slice(0, limit).map((r) => {
     const c = candidates[r.index];
+    // The slug a version yielded names no document (T16544).
+    const slug = c.revisionOf === undefined ? c.row.slug : null;
     return {
       id: c.row.metadata.id,
-      slug: c.row.slug,
+      slug,
       type: c.row.type,
       ownerType: c.row.ownerType,
       ownerId: c.row.ownerId,
-      name: c.row.slug ?? c.row.metadata.id,
+      name: slug ?? c.row.metadata.id,
       score: r.score,
       snippet: buildSnippet(c.content, query),
       ...(c.revisionOf !== undefined ? { revisionOf: c.revisionOf } : {}),

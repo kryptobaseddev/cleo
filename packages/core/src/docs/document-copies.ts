@@ -68,8 +68,14 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
   }
   // A document counts while a row still has its slug. One that was removed keeps its history, but
   // rows with its texts are then files of their own (or a synced head, which is listed apart).
+  const slugsOf = (ref: (typeof refs)[number]): string[] => [
+    ref.slug,
+    ...((ref.docUid && aliases.get(ref.docUid)) || []),
+  ];
   const refByRow = new Map(
-    refs.filter((ref) => ref.ownRow.slug === ref.slug).map((ref) => [ref.ownRow.id, ref]),
+    refs
+      .filter((ref) => ref.ownRow.slug && slugsOf(ref).includes(ref.ownRow.slug))
+      .map((ref) => [ref.ownRow.id, ref]),
   );
   const rowById = new Map(rows.map((row) => [row.metadata.id, row]));
   const key = (...parts: string[]): string => parts.join('\0');
@@ -81,11 +87,7 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
   for (const [id, { metadata, slug }] of rowById) {
     const { sha256 } = metadata;
     const ref = refByRow.get(id);
-    const slugs = ref
-      ? [ref.slug, ...((ref.docUid && aliases.get(ref.docUid)) || [])]
-      : slug !== null
-        ? [slug]
-        : [];
+    const slugs = ref ? slugsOf(ref) : slug !== null ? [slug] : [];
     const names = [...slugs, ...[...slugs, id].map((name) => `${name}.md`)];
     const history = (ref?.docUid && hashesByDoc.get(ref.docUid)) || [];
     const copies = new Set<string>();

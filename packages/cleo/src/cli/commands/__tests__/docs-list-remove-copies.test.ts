@@ -11,6 +11,7 @@ import type {
   DocsListResult,
   DocsRemoveResult,
 } from '@cleocode/contracts/operations/docs';
+import { searchAllProjectDocs } from '@cleocode/core/docs/docs-ops';
 import { renameDocSlug } from '@cleocode/core/docs/slug-rename';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { CleoBlobStore } from '@cleocode/core/store/llmtxt-blob-adapter';
@@ -131,6 +132,66 @@ it('a removed document is gone by name too when another document has its text', 
   ]);
 });
 
+/** What a rename on one device and an update on another leave: the live row has the earlier slug. */
+async function renamedElsewhere(): Promise<{ first: string; current: string }> {
+  const first = (await add('T100', 'courier', COURIER)).attachmentId;
+  await docs('update', 'courier', '--content', PRINTER);
+  const names = { oldSlug: 'courier', newSlug: 'pickup', reason: 'test', authorAgentId: 'test' };
+  await renameDocSlug(env.tempDir, names);
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  getNativeTasksDb(env.tempDir)
+    ?.prepare("UPDATE docs_attachments SET slug = 'courier' WHERE id = ?")
+    .run(current);
+  return { first, current };
+}
+
+it('a renamed document whose row still has the earlier slug is one document, reached by both names', async () => {
+  await renamedElsewhere();
+  for (const scope of [['--task', 'T100'], ['--project']]) {
+    expect(await listed(...scope)).toEqual(['pickup', 'pickup (older)']);
+  }
+  for (const name of ['pickup', 'courier']) {
+    expect(await docs('fetch', name)).toMatchObject({ content: PRINTER });
+    await docs('publish', name, '--for', 'T100', '--attachment', name, '--to', `${name}.md`);
+    expect(readFileSync(join(env.tempDir, `${name}.md`), 'utf8')).toBe(PRINTER);
+  }
+  for (const name of ['courier', 'pickup']) {
+    expect(await docs('update', name, '--content', `# By ${name}\n`)).toMatchObject({
+      slug: 'pickup',
+      changed: true,
+    });
+  }
+});
+
+it('remove takes such a document with its versions, or hands them to an owner who stays', async () => {
+  const { first, current } = await renamedElsewhere();
+  const store = createAttachmentStore();
+  await store.ref(current, 'task', 'T200', 'test', env.tempDir);
+
+  expect((await remove(current, 'T100')).versionsRemoved).toEqual([first]);
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await store.listRefs(first, env.tempDir)).toEqual([
+    { ownerType: 'task', ownerId: 'T200' },
+  ]);
+  expect((await remove(current, 'T200')).versionsRemoved).toEqual([first]);
+  expect(await listed('--project')).toEqual([]);
+});
+
+it('an update that is merged leaves no row for the text that was sent', async () => {
+  await add('T100', 'courier', COURIER);
+  const fetched = await docs<{ metadata: { headVersionUid?: string } }>('fetch', 'courier');
+  const base = fetched.metadata.headVersionUid ?? '';
+  const send = (line: string) =>
+    docs<{ staleBaseMerged?: boolean }>(
+      ...['update', 'courier', '--content', `${COURIER}\n${line}\n`, '--base-version-uid', base],
+    );
+  await send('Late parcels wait.');
+  expect((await send('Heavy parcels go by van.')).staleBaseMerged).toBe(true);
+  for (const scope of [['--task', 'T100'], ['--project']]) {
+    expect(await listed(...scope)).toEqual(['courier', 'courier (older)', 'courier (older)']);
+  }
+});
+
 it('remove leaves no copy of the document listed and says where its bytes are', async () => {
   const courier = await add('T100', 'courier', COURIER);
   await add('T100', 'printer', PRINTER);
@@ -203,6 +264,13 @@ it('a version that yielded its slug to another device is a version, and goes wit
   yieldSlug(first.attachmentId, 'courier');
   expect(await listed('--task', 'T100')).toEqual(['courier', 'courier (older)']);
   expect(await listed('--project')).toEqual(['courier', 'courier (older)']);
+  const { hits } = await searchAllProjectDocs('parcels leave at noon', {
+    projectRoot: env.tempDir,
+  });
+  expect(hits.find((hit) => hit.id === first.attachmentId)).toMatchObject({
+    slug: null,
+    revisionOf: 'courier',
+  });
 
   const store = createAttachmentStore();
   await store.ref(current, 'task', 'T200', 'test', env.tempDir);

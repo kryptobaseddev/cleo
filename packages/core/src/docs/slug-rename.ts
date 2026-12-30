@@ -241,11 +241,17 @@ export interface DocRef {
 }
 
 /**
- * Whether a row carries the slug of a doc of its own. A doc that has no row with its slug and
- * whose text stands on such a row was removed: no owner holds it (T16544).
+ * Whether a row carries the slug of another doc: neither this one's live slug nor an earlier one,
+ * which a rename on one device and an update on another can leave there. A doc that has no row
+ * with its slug and whose text stands on such a row was removed: no owner holds it (T16544).
  */
-function isOtherDocsRow(row: typeof attachments.$inferSelect): boolean {
-  return row.slug !== null && !isYieldedDocSlug(row.slug, row.uid);
+async function isOtherDocsRow(
+  db: NodeSQLiteDatabase,
+  docUid: string,
+  row: typeof attachments.$inferSelect,
+): Promise<boolean> {
+  if (row.slug === null || isYieldedDocSlug(row.slug, row.uid)) return false;
+  return (await resolveConduitDocUid(db, row.slug)) !== docUid;
 }
 
 /**
@@ -349,7 +355,7 @@ export async function resolveDocRef(
           .where(eq(attachments.sha256, version.contentHash))
           .get()) ??
         own;
-      if (row && (own || !isOtherDocsRow(row))) {
+      if (row && (own || !(await isOtherDocsRow(db, uid, row)))) {
         return {
           identity: 'uid',
           slug: liveSlug,
@@ -449,8 +455,10 @@ export async function listDocRefsFromDb(db: NodeSQLiteDatabase): Promise<DocRef[
       : ((own?.sha256 === contentHash ? own : undefined) ?? bySha.get(contentHash) ?? own);
     if (!row || !doc.uid || listed.has(doc.slug) || isYieldedDocSlug(doc.slug, (own ?? row).uid))
       continue;
-    if (!own && isOtherDocsRow(row)) continue;
+    if (!own && (await isOtherDocsRow(db, doc.uid, row))) continue;
     listed.add(doc.slug);
+    // The row's earlier slug names the same doc, which is listed once.
+    if (!own && row.slug) listed.add(row.slug);
     out.push({
       identity: 'uid',
       slug: doc.slug,

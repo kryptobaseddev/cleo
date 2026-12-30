@@ -33,7 +33,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { DocsMigrateRekeySkip } from '@cleocode/contracts/operations/docs.js';
-import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, or, sql } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import {
   birthFingerprint,
@@ -889,17 +889,27 @@ export async function findOwnerOfVersion(
   db: NodeSQLiteDatabase,
   sha256: string,
 ): Promise<Pick<typeof docsAttachmentRefs.$inferSelect, 'ownerType' | 'ownerId'> | undefined> {
-  return db
-    .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
-    .from(conduitAttachmentVersions)
-    .innerJoin(
-      conduitAttachments,
-      eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
-    )
-    .innerJoin(docsAttachments, eq(docsAttachments.slug, conduitAttachments.slug))
-    .innerJoin(docsAttachmentRefs, eq(docsAttachmentRefs.attachmentId, docsAttachments.id))
-    .where(eq(conduitAttachmentVersions.contentHash, sha256))
-    .get();
+  return (
+    db
+      .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
+      .from(conduitAttachmentVersions)
+      .innerJoin(
+        conduitAttachments,
+        eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+      )
+      .leftJoin(conduitDocSlugAliases, eq(conduitDocSlugAliases.docUid, conduitAttachments.uid))
+      // The row can still carry the slug the doc had before a rename on another device.
+      .innerJoin(
+        docsAttachments,
+        or(
+          eq(docsAttachments.slug, conduitAttachments.slug),
+          eq(docsAttachments.slug, conduitDocSlugAliases.slug),
+        ),
+      )
+      .innerJoin(docsAttachmentRefs, eq(docsAttachmentRefs.attachmentId, docsAttachments.id))
+      .where(eq(conduitAttachmentVersions.contentHash, sha256))
+      .get()
+  );
 }
 
 /**
