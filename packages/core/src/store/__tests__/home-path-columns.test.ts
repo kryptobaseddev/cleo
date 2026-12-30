@@ -23,6 +23,7 @@ const KEPT: Readonly<Record<string, readonly string[]>> = {
     'brain_plasticity_events.source_node',
     'brain_plasticity_events.target_node',
   ],
+  'ids and numbers only': ['tasks_saved_records.links_json'],
   'a path inside the repository': ['tasks_commit_files.old_path', 'tasks_commit_files.path'],
 };
 
@@ -90,6 +91,9 @@ describe('home directories in synced text (T16413)', () => {
         'tasks_tasks.verification_json',
         'docs_attachments.attachment_json',
         'brain_observations.narrative',
+        // Their names alone would pass as fixed words.
+        'tasks_saved_records.source',
+        'tasks_saved_records.origin_json',
       ]),
     );
   });

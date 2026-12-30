@@ -1243,6 +1243,8 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
         provider: 'portable-personal',
         model: 'portable-personal',
         profile: 'portable-personal',
+        // The files of a goal never leave the device, and its text is one person's.
+        goal: 'portable-personal',
         // Removed domains: old rows still carry them.
         conduit: 'portable-personal',
         issues: 'portable-personal',
@@ -1726,6 +1728,8 @@ const HOME_PATH_TEXT: Readonly<Record<string, readonly string[]>> = {
   tasks_release_changesets: ['summary', 'notes', 'breaking'],
   tasks_releases: ['failure_reason', 'tasks_json', 'changelog', 'notes'],
   tasks_rpc_grant_usage: ['response_json'],
+  // `source` can be `file:<path>`. Nothing compares `digest` with `text`.
+  tasks_saved_records: ['text', 'source', 'parts_json', 'origin_json'],
   tasks_session_handoff_entries: ['handoff_json'],
   tasks_sessions: [
     'name',
