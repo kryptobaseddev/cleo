@@ -52,6 +52,7 @@ import {
 } from '../../../cloud/secret-seal.js';
 import { DocsReadModel } from '../../../docs/docs-read-model.js';
 import { updateDocBySlug } from '../../../docs/docs-update.js';
+import { projectDocUpdateThroughSections } from '../../../docs/section-write-path.js';
 import { supersedeDoc } from '../../../docs/supersede.js';
 import { createMigratedStore } from '../../__tests__/migrated-store.js';
 import {
@@ -1448,7 +1449,15 @@ describe('docs reach a second device (T12919)', () => {
       copyBytes('a', 'c');
       expect(current(c, 'c')).toEqual(current(a, 'a'));
 
-      await edit('c', doc('alpha from A', 'beta from C'));
+      // Through the section write path itself: `docs update` does not find the slug here,
+      // because the reconcile leaves out A's registry row while B's old one holds it (T16721).
+      vi.stubEnv('CLEO_DIR', join(dir, 'c', '.cleo'));
+      await projectDocUpdateThroughSections(join(dir, 'c'), {
+        slug: 'gate-sections',
+        authorAgentId: 'agent-c',
+        content: doc('alpha from A', 'beta from C'),
+      });
+      vi.stubEnv('CLEO_DIR', undefined);
       expect(current(c, 'c')).toMatchObject({
         text: doc('alpha from A', 'beta from C'),
         conflicts: 0,
