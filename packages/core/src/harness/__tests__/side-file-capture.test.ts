@@ -101,6 +101,12 @@ describe('captureSideFiles', () => {
     mkdirSync(join(vault, '.git'));
     expect(isVault(join(vault, 'daily', 'x.md'))).toBe(true);
     expect(isVault(join(repo, 'x.md'))).toBe(false);
+    // A vault in `~/logseq` does not make a vault of the whole home folder.
+    const graph = join(home, 'logseq');
+    mkdirSync(join(graph, 'logseq'), { recursive: true });
+    writeFileSync(join(graph, 'logseq', 'config.edn'), '{}');
+    expect(isVault(join(graph, 'pages', 'x.md'))).toBe(true);
+    expect(isVault(join(home, 'work', 'x.md'))).toBe(false);
     const lies = (file: string, folder: string | null) =>
       isWorkspace(join(root, file), [folder, null], { HOME: home });
     expect(lies('vault/daily/x.md', repo)).toBe(false);
