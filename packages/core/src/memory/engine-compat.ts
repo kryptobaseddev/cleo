@@ -59,6 +59,7 @@ import {
 import { isMemoryQuestion, respellQuery } from './brain-search.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
+import { memoryEligibilityClause } from './eligibility.js';
 import {
   type DecisionGetRow,
   fetchGlobalBrain,
@@ -376,22 +377,26 @@ export async function memoryDecisionFind(
     const root = resolveRoot(projectRoot);
     const accessor = await getBrainAccessor(root);
     const includeAgentDispatch = params.includeAgentDispatch === true;
+    const taskId = params.taskId?.trim();
+    const epicId = params.epicId?.trim();
+    if (taskId === '' || epicId === '') {
+      // @sync-invariant none:input-shape a read refuses an empty scope; nothing is written
+      return {
+        success: false,
+        error: {
+          code: 'E_INVALID_INPUT',
+          message: taskId === '' ? '--task needs a task id' : '--epic needs an epic id',
+          fix:
+            taskId === ''
+              ? 'cleo memory decision-find --task <taskId>'
+              : 'cleo memory decision-find --epic <epicId>',
+        },
+      };
+    }
 
     // T14930: an epic scopes the search to the decisions linked to its subtree.
     let withinEpic: { epicId: string; taskIds: string[] } | undefined;
-    if (params.epicId !== undefined) {
-      const epicId = params.epicId.trim();
-      if (!epicId) {
-        // @sync-invariant none:input-shape a read refuses an empty epic id; nothing is written
-        return {
-          success: false,
-          error: {
-            code: 'E_INVALID_INPUT',
-            message: '--epic needs an epic id',
-            fix: 'cleo memory decision-find --epic <epicId>',
-          },
-        };
-      }
+    if (epicId !== undefined) {
       // Ids and types only: the decisions filter needs nothing else.
       const { getSubtreeIdTypes } = await import('../store/tasks-sqlite.js');
       const subtree = await getSubtreeIdTypes(epicId, root);
@@ -420,12 +425,6 @@ export async function memoryDecisionFind(
       }
       withinEpic = { epicId, taskIds: subtree.map((t) => t.id) };
     }
-    // Both SQL paths below take the same epic clause; `col` prefixes the table alias.
-    const epicClause = (col: string): string =>
-      withinEpic
-        ? `AND (${col}context_epic_id = ? OR ${col}context_task_id IN (SELECT value FROM json_each(?)))`
-        : '';
-    const epicArgs = withinEpic ? [withinEpic.epicId, JSON.stringify(withinEpic.taskIds)] : [];
 
     // T13359 — attach each D#### decision's linked ADR slugs (spec §4: the
     // decision lookup surfaces the curated ADR records). Dynamic import, the
@@ -442,7 +441,7 @@ export async function memoryDecisionFind(
       const decisions = await attachLinkedAdrs(root, rows);
       const remaining = limit - decisions.length;
       const decisionObservations =
-        nativeDb && !withinEpic && !params.taskId && remaining > 0
+        nativeDb && !withinEpic && !taskId && remaining > 0
           ? findDecisionObservations(nativeDb, { query: params.query ?? '', limit: remaining })
           : [];
       return {
@@ -461,10 +460,21 @@ export async function memoryDecisionFind(
       }
 
       const likePattern = `%${params.query}%`;
-      // T1830: exclude agent_dispatch rows unless explicitly opted-in
-      const categoryClause = includeAgentDispatch
-        ? ''
-        : "AND (decision_category IS NULL OR decision_category != 'agent_dispatch')";
+      // Both searches must exclude historical and unrelated rows before ranking and limiting.
+      let filters = memoryEligibilityClause('decisions', 'd');
+      const bindings: string[] = [];
+      if (!includeAgentDispatch) {
+        filters += " AND (d.decision_category IS NULL OR d.decision_category != 'agent_dispatch')";
+      }
+      if (taskId) {
+        filters += ' AND d.context_task_id = ?';
+        bindings.push(taskId);
+      }
+      if (withinEpic) {
+        filters +=
+          ' AND (d.context_epic_id = ? OR d.context_task_id IN (SELECT value FROM json_each(?)))';
+        bindings.push(withinEpic.epicId, JSON.stringify(withinEpic.taskIds));
+      }
       // T12073: search the FTS index, not a single LIKE over the whole query.
       //
       // `LIKE '%<entire query>%'` treats the query as ONE literal substring, so
@@ -487,13 +497,12 @@ export async function memoryDecisionFind(
           `SELECT d.* FROM brain_decisions_fts f
         JOIN brain_decisions d ON d.rowid = f.rowid
         WHERE brain_decisions_fts MATCH ?
-        ${categoryClause.replace(/\bdecision_category\b/g, 'd.decision_category')}
-        ${epicClause('d.')}
+        ${filters}
         ORDER BY bm25(brain_decisions_fts)
         LIMIT ?`,
         );
         rows = matchConjunctiveFirst<unknown>(
-          (matchExpr) => ftsStmt.all(matchExpr, ...epicArgs, limit),
+          (matchExpr) => ftsStmt.all(matchExpr, ...bindings, limit),
           ftsQueries,
         );
       } catch {
@@ -504,14 +513,13 @@ export async function memoryDecisionFind(
       if (rows.length === 0) {
         rows = nativeDb
           .prepare(
-            `SELECT * FROM brain_decisions
-        WHERE (decision LIKE ? OR rationale LIKE ?)
-        ${categoryClause}
-        ${epicClause('')}
-        ORDER BY created_at DESC
+            `SELECT d.* FROM brain_decisions d
+        WHERE (d.decision LIKE ? OR d.rationale LIKE ?)
+        ${filters}
+        ORDER BY d.created_at DESC
         LIMIT ?`,
           )
-          .all(likePattern, likePattern, ...epicArgs, limit);
+          .all(likePattern, likePattern, ...bindings, limit);
       }
 
       const shaped = rows.filter(
@@ -521,7 +529,7 @@ export async function memoryDecisionFind(
     }
 
     const decisions = await accessor.findDecisions({
-      contextTaskId: params.taskId,
+      contextTaskId: taskId,
       limit,
       includeAgentDispatch,
       withinEpic,
