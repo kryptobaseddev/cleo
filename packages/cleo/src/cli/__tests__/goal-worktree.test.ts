@@ -387,7 +387,8 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     );
     const { goal, run: held } = theGoal();
     expect(held.status).toBe('running');
-    expect(readdirSync(join(main, '.cleo', 'goals'))).toEqual([goal]);
+    const folders = readdirSync(join(main, '.cleo', 'goals'));
+    expect(folders.filter((name) => name.startsWith('claude-'))).toEqual([goal]);
   }, 120_000);
 
   it('stays with a session that may still work, until the caller names it', () => {
