@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.54.0
+version: 3.55.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.54.0
+  version: 3.55.0
   tier: core
   install: harness
   covers:
@@ -112,7 +112,8 @@ with the valid list. A gone row that is its blob's only reference is archived
 into the doc an in-sync sibling row of its stream publishes; a mirror
 `cleo docs modernize` merged or deleted has no such sibling, so name the doc:
 `cleo docs doctor --only publication-ledger-drift --apply --publication <path> --archive-into <slug>`
-archives the blob and the next run prunes the row (T14651). The named doc may
+archives the blob and the next run prunes the row (T14651). `--only returned-text` puts the name of a doc
+that went back to an earlier text on the row of that text again; `cleo upgrade` does it by itself (T16705). The named doc may
 belong to another owner than the row (a merge folds a mirror into another doc);
 an alias resolves to its live slug, and a superseded or unknown doc is refused.
 `W_DOCS_MODERNIZE_PUBLICATION_KEPT` prints that command for each kept row, with
