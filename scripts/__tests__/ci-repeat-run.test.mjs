@@ -18,6 +18,7 @@ import { parse as parseYaml } from 'yaml';
 import {
   failureLines,
   MAX_REPEAT_RUNS,
+  outputTail,
   runCounts,
   validateRepeatInputs,
 } from '../ci-repeat-run.mjs';
@@ -227,7 +228,7 @@ describe('failed tests by name (T16753)', () => {
       "- `scripts/a.test.ts` failed as a file: `Cannot find module './gone.js'`",
     ]);
     expect(lines(suite([]))).toEqual([
-      '- `scripts/a.test.ts` failed as a file: `no message in the report`',
+      '- `scripts/a.test.ts` failed as a file: `no message in the report, see the log`',
     ]);
   });
 
@@ -239,6 +240,31 @@ describe('failed tests by name (T16753)', () => {
     expect(line).toContain('reads [REDACTED]');
     expect(line).not.toContain('ghp_');
     expect(lines(suite([failed('b', 'Error: password: hunter2')]))[0]).not.toContain('hunter2');
+  });
+
+  it('masks a token that the limit on long text would cut (T16753 review)', () => {
+    const token = `ghp_${'a1B2'.repeat(9)}`;
+    const [line] = lines(suite([failed('b', `Error:${' '.repeat(9964)}${token}`)]));
+    expect(line).toBe('- `b` in `scripts/a.test.ts`: `Error: [REDACTED]`');
+    // Without blanks to shrink, the word at the cut goes.
+    const [tail] = outputTail(`Error:${' '.repeat(9964)}${token}`);
+    expect(tail).not.toContain('ghp_');
+  });
+
+  it('names at most 50 failed tests and counts the others', () => {
+    const many = (n) => lines(suite(Array.from({ length: n }, (_, i) => failed(`t${i}`, 'E'))));
+    expect(many(50)).toHaveLength(50);
+    expect(many(53)).toHaveLength(51);
+    expect(many(53).at(-1)).toBe('- … and 3 more');
+  });
+
+  it('prints the last 200 lines of the output, masked and without workflow commands', () => {
+    const token = `ghp_${'a1B2'.repeat(9)}`;
+    const out = outputTail(
+      `first\n${'x\n'.repeat(197)}\u001b[31mError: ${token}\u001b[0m\r::error::a\n  ##[error]b\n`,
+    );
+    expect(out).toHaveLength(200);
+    expect(out.slice(-3)).toEqual(['| Error: [REDACTED]', '| ::error::a', '|   ## [error]b']);
   });
 
   it('shortens a long message', () => {
@@ -268,14 +294,14 @@ describe('failed tests by name (T16753)', () => {
     });
     afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-    /** Run the script with a `pnpm` that writes `report` and exits with `exit`. */
-    const run = (args, report, exit = 0) => {
+    /** Run the script with a `pnpm` that prints, writes `report` and exits with `exit`. */
+    const run = (args, report, exit = 0, testName = '') => {
       const bin = join(dir, 'bin');
       mkdirSync(bin);
       writeFileSync(join(dir, 'in.json'), JSON.stringify(report));
       writeFileSync(
         join(bin, 'pnpm'),
-        `#!/bin/sh\nfor a in "$@"; do case "$a" in --outputFile=*) cp "$FAKE_REPORT" "\${a#--outputFile=}";; esac; done\nexit ${exit}\n`,
+        `#!/bin/sh\necho from-stdout\necho ::error::from-stderr >&2\nfor a in "$@"; do case "$a" in --outputFile=*) cp "$FAKE_REPORT" "\${a#--outputFile=}";; esac; done\nexit ${exit}\n`,
         { mode: 0o755 },
       );
       const child = spawnSync(process.execPath, ['scripts/ci-repeat-run.mjs', ...args], {
@@ -284,12 +310,12 @@ describe('failed tests by name (T16753)', () => {
           ...process.env,
           PATH: `${bin}${delimiter}${process.env.PATH}`,
           FAKE_REPORT: join(dir, 'in.json'),
-          GITHUB_REF: 'refs/heads/main',
+          GITHUB_REF: 'refs/heads/task/T16753',
           GITHUB_STEP_SUMMARY: join(dir, 'summary.md'),
           REPEAT_OUT: join(dir, 'out'),
           REPEAT_TEST: 'scripts/__tests__/ci-repeat-run.test.mjs',
           REPEAT_RUNS: '2',
-          REPEAT_TEST_NAME: '',
+          REPEAT_TEST_NAME: testName,
         },
       });
       const summary = join(dir, 'summary.md');
@@ -300,6 +326,8 @@ describe('failed tests by name (T16753)', () => {
       const r = run(['run'], MIXED, 1);
       expect(r.status, r.stderr).toBe(1);
       expect(r.stdout).toContain(LINE);
+      expect(r.stdout).toContain('| from-stdout\n| ::error::from-stderr\n');
+      expect(r.stderr).not.toContain('from-stderr');
       expect(r.summary).toBe(`### Failed tests\n\n${LINE}\n`);
       expect(r.stderr).toContain('run 1 of 2 failed (exit 1, 1 failed, 1 passed)');
       const saved = JSON.parse(readFileSync(join(dir, 'out/repeat-report.json'), 'utf8'));
@@ -322,6 +350,7 @@ describe('failed tests by name (T16753)', () => {
         'repeat-run: run 1/2 passed (1 tests)\nrepeat-run: run 2/2 passed (1 tests)\n' +
           'repeat-run: all 2 runs of scripts/__tests__/ci-repeat-run.test.mjs passed\n',
       );
+      expect(r.stderr).not.toContain('from-stderr');
       expect(r.summary).toBe('');
     });
 
@@ -334,6 +363,14 @@ describe('failed tests by name (T16753)', () => {
       expect(r.status, r.stderr).toBe(args[0] === 'run' ? 1 : 0);
       expect(r.stdout).toContain(text);
       expect(r.summary).toContain(text);
+    });
+
+    it('says that no test ran when the name pattern matches none', () => {
+      const report = { numTotalTests: 3, numPassedTests: 0, numFailedTests: 0, testResults: [] };
+      const r = run(['run'], report, 0, 'no such test');
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.summary).toContain('No test ran with the name pattern `no such test`.');
+      expect(r.stdout).not.toContain('unhandled error');
     });
 
     it('names the failures of the report it is given, as the changed-tests mode does', () => {

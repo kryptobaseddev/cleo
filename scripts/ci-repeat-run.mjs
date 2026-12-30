@@ -15,13 +15,23 @@
  * to cross-check the run's title (T14149).
  * Branch runs may set REPEAT_TEST_NAME to repeat a particular test; main
  * always runs the whole file so its ci-run evidence keeps the same coverage.
- * A failed run names its failed tests in the log and the job summary (T16753).
+ * A failed run names its failed tests in the log and the job summary, and prints
+ * the end of vitest's output, which alone has the unhandled errors (T16753).
  *
  * @task T14149
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
@@ -29,6 +39,12 @@ import { redactWrittenText } from '../packages/utils/src/redact.ts';
 
 /** Most runs one dispatch may ask for. */
 export const MAX_REPEAT_RUNS = 200;
+
+/** Most failed tests that one run names. */
+const MAX_NAMED = 50;
+
+/** Most lines of vitest's output that a failed run prints. */
+const MAX_OUTPUT_LINES = 200;
 
 /** A repo-relative test file path: no `..`, no leading `/`, a test suffix. */
 const TEST_PATH =
@@ -89,16 +105,44 @@ function codeSpan(text, max) {
   const line = text
     .replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ')
     .trim()
-    .replaceAll('`', "'")
-    // The runner reads `##[command]` anywhere in a line, `::command` only at its start.
-    .replaceAll('##[', '## [');
-  const chars = [...line];
-  return `\`${chars.length > max ? `${chars.slice(0, max).join('')}…` : line || '(empty)'}\``;
+    .replaceAll('`', "'");
+  return `\`${shorten(line, max) || '(empty)'}\``;
 }
 
-/** Without colors and secret values. The limit bounds the work on a huge message. */
-const clean = (/** @type {unknown} */ text) =>
-  redactWrittenText(stripVTControlCharacters(String(text ?? '')).slice(0, 10_000)).trim();
+/** At most `max` characters, and no `##[command]`, which the runner reads anywhere in a line. */
+function shorten(/** @type {string} */ line, /** @type {number} */ max) {
+  const chars = [...line.replaceAll('##[', '## [')];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+}
+
+/**
+ * Without colors and secret values. The limit for each line bounds the work of the patterns;
+ * the word at the cut goes too, as half a token matches no pattern.
+ */
+const clean = (/** @type {string} */ text) =>
+  redactWrittenText(
+    stripVTControlCharacters(text)
+      .split(/\r\n|[\r\n]/)
+      .map((l) => (l.length > 10_000 ? l.slice(0, 10_000).replace(/\S+$/, '') : l))
+      .join('\n'),
+  );
+
+/** {@link clean} for a name or a message: blanks shrink first, so none moves a cut into view. */
+const cleanText = (/** @type {unknown} */ text) =>
+  clean(
+    stripVTControlCharacters(String(text ?? '')).replace(/(?:(?![\r\n])[\s\p{Cc}\p{Cf}])+/gu, ' '),
+  ).trim();
+
+/**
+ * The end of vitest's output, safe to print in a workflow log.
+ *
+ * @param {string} output - The output, or its last part.
+ * @returns {string[]} Each line starts with `| `, so none is a `::command`.
+ */
+export function outputTail(output) {
+  const lines = clean(output).trimEnd().split('\n').slice(-MAX_OUTPUT_LINES);
+  return lines.map((l) => `| ${shorten(l, 500)}`);
+}
 
 /**
  * One Markdown list item for each failed test of a vitest JSON report, and for
@@ -106,40 +150,51 @@ const clean = (/** @type {unknown} */ text) =>
  *
  * @param {unknown} report - Parsed `--reporter=json` output.
  * @param {string} [root] - The directory that file paths are shown from.
- * @returns {string[]} Safe to print in a workflow log and in a job summary.
+ * @returns {string[]} Safe to print in a workflow log and in a job summary; at most
+ *   {@link MAX_NAMED} of them and a line that counts the others.
  */
 export function failureLines(report, root = process.cwd()) {
   const r = /** @type {Record<string, unknown>} */ (report ?? {});
-  return (Array.isArray(r.testResults) ? r.testResults : []).flatMap((f) => {
+  const all = (Array.isArray(r.testResults) ? r.testResults : []).flatMap((f) => {
     if (f?.status !== 'failed') return [];
     const file = codeSpan(relative(root, String(f.name ?? '')), 300);
     const item = (/** @type {string} */ what, /** @type {unknown} */ message) =>
-      `- ${what}: ${codeSpan(clean(message).split(/[\r\n]/)[0] || 'no message in the report', 300)}`;
+      `- ${what}: ${codeSpan(cleanText(message).split('\n')[0] || 'no message in the report, see the log', 300)}`;
     const lines = (Array.isArray(f.assertionResults) ? f.assertionResults : [])
       .filter((t) => t?.status === 'failed')
-      .map((t) => item(`${codeSpan(clean(t.fullName), 200)} in ${file}`, t.failureMessages?.[0]));
+      .map((t) =>
+        item(`${codeSpan(cleanText(t.fullName), 200)} in ${file}`, t.failureMessages?.[0]),
+      );
     if (f.message || lines.length === 0) lines.unshift(item(`${file} failed as a file`, f.message));
     return lines;
   });
+  const more = all.length - MAX_NAMED;
+  return more > 0 ? [...all.slice(0, MAX_NAMED), `- … and ${more} more`] : all;
+}
+
+/** Why a failed run names no failed test. */
+function nothingNamed(
+  /** @type {unknown} */ report,
+  /** @type {string} */ ended = '',
+  /** @type {string} */ testName = '',
+) {
+  const run = `The run failed${ended && ` (${ended})`}`;
+  if (!report) return `${run} and left no readable test report: vitest did not finish.`;
+  if (ended === 'exit 0')
+    return `No test ran${testName && ` with the name pattern ${codeSpan(cleanText(testName), 200)}`}.`;
+  return `${run} but its report names no failed test: look for an unhandled error in the log.`;
 }
 
 /**
- * Name the failed tests of a failed run in the log and the job summary, or say that none is named.
- * Vitest's JSON report holds no unhandled errors; vitest prints them to the log.
+ * Name the failed tests of a failed run in the log and the job summary, or say why none is named.
  *
  * @param {unknown} report - The parsed report, null when there is none.
  * @param {string} [ended] - How the run ended, when known: `exit 1`, `signal SIGKILL`.
+ * @param {string} [testName] - The name pattern that selected the tests.
  */
-function nameFailures(report, ended) {
+function nameFailures(report, ended, testName) {
   const lines = failureLines(report);
-  if (lines.length === 0)
-    lines.push(
-      `The run failed${ended ? ` (${ended})` : ''} ${
-        report
-          ? 'but its report names no failed test: look for an unhandled error in the log.'
-          : 'and left no readable test report: vitest did not finish.'
-      }`,
-    );
+  if (lines.length === 0) lines.push(nothingNamed(report, ended, testName));
   const text = `### Failed tests\n\n${lines.join('\n')}\n`;
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
@@ -151,6 +206,20 @@ function readReport(/** @type {string} */ file) {
     return JSON.parse(readFileSync(file, 'utf8'));
   } catch {
     return null;
+  }
+}
+
+/** The last megabyte of a file, from the start of a line. */
+function readEnd(/** @type {string} */ file) {
+  const fd = openSync(file, 'r');
+  try {
+    const { size } = fstatSync(fd);
+    const start = Math.max(0, size - 1024 * 1024);
+    const bytes = Buffer.alloc(size - start);
+    const text = bytes.toString('utf8', 0, readSync(fd, bytes, 0, bytes.length, start));
+    return start > 0 ? text.split('\n').slice(1).join('\n') : text;
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -197,16 +266,26 @@ function main() {
     writeFileSync(join(out, 'repeat-report.json'), `${JSON.stringify(report, null, 2)}\n`);
   for (let i = 1; i <= input.runs; i++) {
     const file = join(out, `run-${i}.json`);
-    const args = ['exec', 'vitest', 'run', input.test, '--reporter=json', `--outputFile=${file}`];
+    const args = ['exec', 'vitest', 'run', input.test, '--reporter=default', '--reporter=json'];
+    args.push(`--outputFile=${file}`);
     if (testName) args.push('--testNamePattern', testName);
-    const child = spawnSync('pnpm', args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    // Kept in a file, each run over the last: only a failed run prints it, redacted.
+    const output = join(out, 'output.log');
+    const fd = openSync(output, 'w');
+    const child = spawnSync('pnpm', args, { stdio: ['ignore', fd, fd] });
+    closeSync(fd);
     // No report counts as zero tests.
     const json = readReport(file);
     const counts = runCounts(json);
     report.iterations.push({ run: i, exitCode: child.status, ...counts });
     save();
     if (child.status !== 0 || counts.numFailedTests > 0 || counts.numPassedTests === 0) {
-      nameFailures(json, child.signal ? `signal ${child.signal}` : `exit ${child.status}`);
+      console.log(`The end of vitest's output:\n${outputTail(readEnd(output)).join('\n')}\n`);
+      nameFailures(
+        json,
+        child.signal ? `signal ${child.signal}` : `exit ${child.status}`,
+        testName,
+      );
       fail(
         `run ${i} of ${input.runs} failed (exit ${child.status}, ${counts.numFailedTests} failed, ${counts.numPassedTests} passed)`,
       );
