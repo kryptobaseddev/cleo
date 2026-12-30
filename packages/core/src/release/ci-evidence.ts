@@ -70,7 +70,7 @@ import { join } from 'node:path';
 import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/project-context.js';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync, forgetGhAnswers } from '@cleocode/paths';
 import { similarityScore } from '../docs/slug-similarity.js';
 import { resolveDefaultBranch } from '../git/base-ref.js';
 import { isGitWorkTree } from '../git/work-tree.js';
@@ -246,6 +246,14 @@ export const CI_DESCENDANT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
  */
 export const CURRENT_HEAD_STAND_IN_OPEN =
   'a green push run of the required checks on the default branch head will stand in';
+
+/**
+ * How {@link evaluateMergeCommitChecks} names a required check that had not finished on the merge
+ * commit. The merge sweep reads it: such a refusal is never final, whatever the run says since.
+ *
+ * @task T16533
+ */
+export const PENDING_ON_MERGE_COMMIT = /: pending \([^)]*\) on merge commit /;
 
 /** Merge-commit verdicts a later green main run may stand in for (T12742). */
 const SUPERSEDED_VERDICTS: ReadonlySet<string> = new Set(['cancelled', 'skipped']);
@@ -3607,6 +3615,8 @@ export function refetchIncompleteIdentity(
   return async (sha, cwd) => {
     const first = await fetchChecks(sha, cwd);
     if (!first.ok || !hasIncompleteIdentity(first.checks, required, pins)) return first;
+    // T16533: within a sweep the second question must reach GitHub, not the shared answer.
+    forgetGhAnswers(sha);
     return fetchChecks(sha, cwd);
   };
 }

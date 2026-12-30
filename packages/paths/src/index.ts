@@ -78,6 +78,7 @@ export {
   execQuerySync,
   executableNames,
   findOnPath,
+  forgetGhAnswers,
   GRACEFUL_KILL_GRACE_MS,
   GRACEFUL_KILL_TIMEOUT_STATUS,
   gracefulKillExec,
