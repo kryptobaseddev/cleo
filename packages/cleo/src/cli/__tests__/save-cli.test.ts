@@ -68,6 +68,11 @@ describe.skipIf(!existsSync(CLI))('cleo save', () => {
     expect(shown.json.data.text).toBe(text);
     expect(cleo(['save', '--list', '--agent', 'helper']).json.data.count).toBe(1);
     expect(cleo(['save', '--list', '--history', '--agent', 'helper']).json.data.count).toBe(2);
+    expect(cleo(['save', '--list', '--task', 'T999999']).json.data).toEqual({
+      count: 0,
+      states: [],
+      copies: { count: 0, files: [] },
+    });
   }, 120_000);
 
   it('lists the files the hook kept apart, and forgets them only with --yes', () => {
