@@ -1181,6 +1181,7 @@ export function createAttachmentStore(): AttachmentStore {
 
     async deref(attachmentId, ownerType, ownerId, cwd, opts): Promise<DerefResult> {
       let contents: string[] = [];
+      // @sync-side-effect docs.version-row.follows-owner a version row that loses its last owner goes, in this transaction, to an owner who still has the doc; the version history keeps the text whatever another device does (T16544)
       const result = await withWriteLock(async (): Promise<DerefResult> => {
         const db = await getDb(cwd);
         const nativeDb = getNativeTasksDb(cwd);
