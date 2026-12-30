@@ -831,7 +831,14 @@ export async function sessionStart(
         projectRoot,
         undefined,
         silent,
+        params.agentHandle ?? process.env['CLEO_AGENT_ID']?.trim() ?? null,
       );
+      if (harnessParent && !owner)
+        pushWarning({
+          // @sync-invariant none:local-only the session starts; the line says how a lead proves itself
+          code: 'W_SESSION_HELPER',
+          message: `Session ${sessionId} starts as a helper below ${harnessParent}, as the last session of this agent did. If you lead this project, claim its lead in AgentMBX under this name (cleo session board --lead shows who holds it), then start again.`,
+        });
       let seatDoubt: string | null = null;
       if (owner === 'unknown' || owner?.adopted) {
         const why =
