@@ -1359,13 +1359,17 @@ describe('docs reach a second device (T12919)', () => {
     for (const declared of [false, true]) {
       const how = declared ? 'with a declared base' : 'without a base';
       it(`an edit of another section keeps the synced one, ${how}`, async () => {
-        const { b } = await pulledOnB();
+        const { a, b, stream } = await pulledOnB();
         const base = declared ? current(b, 'b').uid : undefined;
         await edit('b', doc('alpha from A', 'beta from B'), base);
         expect(current(b, 'b')).toMatchObject({
           text: doc('alpha from A', 'beta from B'),
           conflicts: 0,
         });
+        await push(b, stream);
+        await pull(a, stream);
+        copyBytes('b', 'a');
+        expect(current(a, 'a')).toEqual(current(b, 'b'));
       }, 120_000);
 
       it(`an edit of the synced section lands without a conflict, ${how}`, async () => {
