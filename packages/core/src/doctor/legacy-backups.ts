@@ -41,7 +41,7 @@ import type {
   LegacyBackupScanResult,
 } from '@cleocode/contracts';
 import { getCleoHome } from '@cleocode/paths';
-import { readHeldBackups } from '../store/backup-sidecar.js';
+import { keptFileTest, readHeldBackups } from '../store/backup-sidecar.js';
 
 /**
  * Number of `.cleo/backups/sqlite/<prefix>-*.db` rotation snapshots to
@@ -392,11 +392,13 @@ export function scanLegacyBackups(
   const seen = new Set<string>();
   const entries: LegacyBackupEntry[] = [];
 
+  const isKept = keptFileTest();
   // Walk every search root and collect filename-pattern matches.
   for (const root of legacyBackupSearchRoots(projectRoot, cleoHome)) {
     for (const filePath of walkFiles(root)) {
       if (seen.has(filePath)) continue;
       if (!isLegacyBackupFilename(basename(filePath))) continue;
+      if (isKept(filePath)) continue;
       const entry = mintEntry(filePath, nowMs, softRetentionDays, hardRetentionDays);
       if (entry === null) continue;
       seen.add(filePath);

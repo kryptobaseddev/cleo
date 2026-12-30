@@ -1475,8 +1475,11 @@ export async function vacuumIntoGlobalBackup(
     }
     // A failed capture never costs a prior recovery point.
     try {
+      const held = readHeldBackups(backupDir);
       const existing = readdirSync(backupDir)
         .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
+        // T16713: one somebody keeps stays and does not count.
+        .filter((name) => held.reason(sessionEndIdOf(name)) === null)
         .map((name) => ({
           path: join(backupDir, name),
           mtime: statSync(join(backupDir, name)).mtimeMs,

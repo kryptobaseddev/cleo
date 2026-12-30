@@ -11,3 +11,7 @@ from the count limit, the size limit and the cleanup commands. `cleo backup rele
 
 While a project has open sync conflicts, CLEO also keeps the newest readable copy from before the
 first of them.
+
+Kept backups take no room of the normal history. `cleo doctor` shows their number, size and oldest
+date, and warns when they hold more than the limit of the normal history. Global copies can be kept
+as well, with `--scope global`.

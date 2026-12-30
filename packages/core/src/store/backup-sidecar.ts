@@ -641,6 +641,67 @@ export function releaseBackupSet(
   return 'released';
 }
 
+/** The files of every backup somebody keeps, sidecar and mark included, by backup id. */
+function keptBackupFiles(backupDir: string): Map<string, string[]> {
+  const kept = new Map<string, string[]>();
+  if (!existsSync(backupDir)) return kept;
+  for (const name of readdirSync(backupDir)) {
+    const id = /^(.+)\.(?:meta|kept)\.json$/.exec(name)?.[1];
+    if (id === undefined) continue;
+    if (name.endsWith('.meta.json') && readSidecar(backupDir, id)?.pinned !== true) continue;
+    kept.set(id, [name, ...filesOfBackup(backupDir, id)]);
+  }
+  return kept;
+}
+
+/**
+ * How many backups of a directory are kept from every rotation, and their size (T16713).
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`, or its global counterpart.
+ * @returns Number, bytes and the stamp of the oldest one.
+ * @task T16713
+ */
+export function keptBackupUsage(backupDir: string): {
+  sets: number;
+  bytes: number;
+  oldest: string | null;
+} {
+  const kept = keptBackupFiles(backupDir);
+  let bytes = 0;
+  for (const name of [...kept.values()].flat()) {
+    try {
+      bytes += lstatSync(join(backupDir, name)).size;
+    } catch {
+      // released or removed meanwhile
+    }
+  }
+  const stamps = [...kept.keys()].flatMap((id) => /\d{8}-\d{6}/.exec(id)?.[0] ?? []);
+  return { sets: kept.size, bytes, oldest: stamps.sort()[0] ?? null };
+}
+
+/**
+ * A test for files a cleanup outside the rotation must leave alone: files of a
+ * kept backup, and of one {@link readHeldBackups} holds. Reads each directory once.
+ *
+ * @task T16713
+ */
+export function keptFileTest(): (path: string) => boolean {
+  const seen = new Map<string, { names: ReadonlySet<string>; held: HeldBackups }>();
+  return (path) => {
+    const dir = dirname(path);
+    let known = seen.get(dir);
+    if (known === undefined) {
+      known = {
+        names: new Set([...keptBackupFiles(dir).values()].flat()),
+        held: readHeldBackups(dir),
+      };
+      seen.set(dir, known);
+    }
+    const id = /\.([a-z]+-\d{8}-\d{6})$/.exec(path)?.[1];
+    return known.names.has(basename(path)) || (id !== undefined && known.held.reason(id) !== null);
+  };
+}
+
 /**
  * When the oldest sync conflict that is still open was recorded, as a backup
  * stamp; `null` without one.
@@ -1044,7 +1105,8 @@ function backupSets(names: readonly string[]): Map<string, BackupSet> {
  * receipt under `.cleo/audit/` names ({@link readReceiptReferences}), and
  * every set while a receipt cannot be read. Oldest sets go
  * first, only while the directory is over the cap; each removal is appended
- * to `<backupDir>/rotation.jsonl` with its covering file per role.
+ * to `<backupDir>/rotation.jsonl` with its covering file per role. Backups
+ * somebody keeps do not count toward the cap; `cleo doctor` shows their size.
  *
  * @param backupDir - `<root>/.cleo/backups/sqlite`.
  * @param maxBytes - The cap.
@@ -1084,8 +1146,10 @@ export function enforceBackupByteCap(
     }
   };
   const sets = backupSets(names);
+  // What somebody keeps takes no room of the normal history (T16713).
+  const keptNames = new Set([...keptBackupFiles(backupDir).values()].flat());
   let total = 0;
-  for (const name of names) total += size(name);
+  for (const name of names) if (!keptNames.has(name)) total += size(name);
   for (const set of sets.values()) set.bytes = set.files.reduce((n, f) => n + size(f.name), 0);
   const totalBefore = total;
   const removed: ByteCapRemoval[] = [];
