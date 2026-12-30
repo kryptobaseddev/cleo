@@ -13,7 +13,11 @@ import { parseRun } from './run-file.js';
 // UUIDv7 records the original birth even when an edit reinserts a row with a new createdAt.
 function birth(uid: string | null | undefined, date: string) {
   const time = uid?.[14] === '7' ? Number.parseInt(uid.replaceAll('-', '').slice(0, 12), 16) : 0;
-  return time || parseStoreTimestamp(date) || 0;
+  const stored = parseStoreTimestamp(date);
+  if (!time || !stored) return time || stored || 0;
+  // SQLite rounds down to seconds. Prefer the finer time in that second, otherwise the older one.
+  if (!date.includes('.') && Math.floor(time / 1000) === Math.floor(stored / 1000)) return time;
+  return Math.min(time, stored);
 }
 
 // Runtime status lacks the start time. Its current binding time changes at takeover.
@@ -97,6 +101,7 @@ export async function criterionChanges(
     const before = await originals(
       root,
       [...targets].map((key) => key.slice(key.indexOf('#') + 1)),
+      start,
     );
     const linked = new Set<AcRow>();
     let added = 0,

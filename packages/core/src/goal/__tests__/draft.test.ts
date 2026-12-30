@@ -19,10 +19,12 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AcceptanceGate, GoalCommandCheck } from '@cleocode/contracts';
+import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { resetDbState } from '../../store/sqlite.js';
+import { getDb, resetDbState } from '../../store/sqlite.js';
+import { taskAcceptanceCriteria } from '../../store/tasks-schema.js';
 import { addTask } from '../../tasks/add.js';
 import { reqAdd } from '../../tasks/req.js';
 import { updateTask } from '../../tasks/update.js';
@@ -107,6 +109,14 @@ describe('draftGoal (T13793)', () => {
     expect(difference).toContain('cleo-goal amend ship-a');
     expect(locked).toEqual(before);
     expect(await rowIds(id)).toEqual(atRead);
+    // A migrated row can predate both its assigned UID and the goal.
+    const db = await getDb(env.tempDir);
+    await db
+      .update(taskAcceptanceCriteria)
+      .set({ createdAt: '2020-01-01 00:00:00' })
+      .where(eq(taskAcceptanceCriteria.id, atRead[3] ?? ''))
+      .run();
+    expect(await check()).toContain('0 unlinked, 1 changed, 1 missing');
     expect(await criterionChanges(env.tempDir, 'ship-a', [{ proves: ['bad'] }], run)).toContain(
       'could not be compared',
     );
