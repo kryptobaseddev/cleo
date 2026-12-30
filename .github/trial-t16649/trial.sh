@@ -34,6 +34,29 @@ check 'sign-in succeeds' data ci.json 'd.success'
 check 'declined' data ci.json 'd.data.agentmbx.setup.state==="declined"'
 check 'nothing installed' test ! -e "$launcher"
 
+echo "== a redirected CLEO home installs nothing unasked"
+login other CLEO_HOME=/tmp/other-cleo
+check 'sign-in succeeds' data other.json 'd.success'
+check 'declined, and says why' data other.json 'd.data.agentmbx.setup.state==="declined"&&/another CLEO home/.test(d.data.agentmbx.reason)'
+check 'nothing installed' test ! -e "$launcher"
+
+echo "== an AgentMBX outside the PATH is left alone"
+mkdir -p "$HOME/.local/bin" && npm install --prefix /tmp/own agentmbx > /dev/null 2>&1
+ln -s /tmp/own/node_modules/agentmbx/bin/agentmbx.js "$HOME/.local/bin/agentmbx"
+off=$(echo "$PATH" | tr : '\n' | grep -vx "$HOME/.local/bin" | paste -sd :)
+login own PATH="$off"
+check 'sign-in succeeds' data own.json 'd.success'
+check 'names it' data own.json 'd.data.agentmbx.setup.state==="failed"&&d.data.agentmbx.reason.includes(".local/bin/agentmbx")'
+check 'nothing installed' test ! -e "$launcher"
+rm "$HOME/.local/bin/agentmbx"
+
+echo "== mail of an AgentMBX without a command is left alone"
+node "$root/node_modules/agentmbx/bin/agentmbx.js" init > /dev/null
+login mail
+check 'names it' data mail.json 'd.data.agentmbx.setup.state==="failed"&&d.data.agentmbx.reason.includes("mbx.db")'
+check 'nothing installed' test ! -e "$launcher"
+rm -rf "$HOME/.local/share/agentmbx"
+
 echo "== the sign-in of an agent"
 start=$(date +%s)
 login first
@@ -49,6 +72,10 @@ if [ "$kind" = full ]; then
   check 'names Codex to restart' data first.json 'd.data.agentmbx.setup.restart.includes("Codex")'
   check 'says that Codex asks for trust' grep -q 'Codex asks once' first.err
   check 'Codex has the mail tools' grep -q 'mcp_servers.mbx' "$HOME/.codex/config.toml"
+  port=$(node -p 'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.local/share/agentmbx/config.json","utf8")).port')
+  ss -ltnuH | grep -E ":($port|5353) " || true
+  check 'listens on this computer only' bash -c 'ss -ltnH | grep ":$0 " | grep -q "127.0.0.1:" && ! ss -ltnH | grep ":$0 " | grep -vq "127.0.0.1:"' "$port"
+  check 'announces nothing' bash -c '! ss -lunpH | grep ":5353 " | grep -q node'
   check 'the service answers' bash -c '"$0" version --json | grep -q "\"reachable\": *true"' "$launcher"
 else
   check 'names what failed' data first.json 'd.data.agentmbx.setup.state==="failed"&&d.data.agentmbx.setup.reason&&d.data.agentmbx.setup.fix'
