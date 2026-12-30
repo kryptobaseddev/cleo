@@ -632,9 +632,13 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
 
   const WAYS: ReadonlyArray<{
     readonly way: string;
-    readonly change: (a: Replica, stream: Stream, env?: NodeJS.ProcessEnv) => Promise<void>;
+    readonly change: (
+      a: Replica,
+      stream: Stream,
+      env?: NodeJS.ProcessEnv,
+    ) => Promise<ReturnType<typeof reconcileCopy>>;
   }> = [
-    { way: 'the same replica', change: async () => {} },
+    { way: 'the same replica', change: async () => null },
     {
       way: 'a copy that reconciles with the stream',
       change: async (a, stream, env) => {
@@ -667,6 +671,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
           ...(env ? { env } : {}),
         });
         expect(report).not.toBeNull();
+        return report;
       },
     },
   ];
@@ -977,6 +982,98 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     await settleAll(a, b, stream);
     for (const r of [a, b]) expect(titleOf(r, 'T1')).toBe('newer on B');
     expect(metaOf(a, 'T1')).toEqual(metaOf(b, 'T1'));
+  });
+
+  describe('rows of a table that no longer syncs, packed by an older CLEO (T16703)', () => {
+    const TEXT = 'PRIVATE text';
+    /** One packed and unsent transaction: T1's title beside a save, and one with a save alone. */
+    async function packedSave(a: Replica): Promise<void> {
+      write(
+        a.db,
+        `INSERT INTO tasks_saved_records (id, kind, agent, source, revision, digest, text, links_json,
+           parts_json, origin_json, visibility, created_at)
+         SELECT 's' || value, 'state', 'lead', 'save', 1, 'd', '${TEXT}', '{}', '[]', '{}', 'owner',
+                '2026-12-29T00:00:00.000Z' FROM json_each('[1, 2]')`,
+      );
+      write(
+        a.db,
+        "UPDATE tasks_tasks SET title = 'from A' WHERE id IN ('T1', 'T4')",
+        by('tasks.update'),
+      );
+      retitle(a, 'T5', 'stands for the second save');
+      const failed = pushStream(a.db, {
+        scope: 'project',
+        stream: STREAM,
+        replica: replicaOf(a),
+        project: null,
+        sealer: (_seq, plaintext) => Buffer.from(plaintext),
+        signTxn: (s, txn) => signTxn(KEYS[a.device], s, txn),
+        upload: () => Promise.reject(new Error('down')),
+        serverOffsetMs: 0,
+        serverLastReplicaSeq: null,
+        now: nextClock,
+        env: {},
+        allowUnreleased: true,
+      });
+      await expect(failed).rejects.toThrow('down');
+      // As v2026.12.30 sealed it: the ops of T4 and T5 become saves, and their edits never were.
+      for (const [uid, id] of [
+        ['uid-T4', 's1'],
+        ['uid-T5', 's2'],
+      ] as const) {
+        const own = `txn IN (SELECT txn FROM _sync_txn t WHERE t.state = 'segmented'
+          AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn))`;
+        a.db.exec(`UPDATE _sync_op SET tbl = 'tasks_saved_records', uid = '${id}',
+            body = json_set(body, '$.t', 'tasks_saved_records', '$.u', '${id}', '$.o', 'I', '$.a.text', '${TEXT}')
+          WHERE uid = '${uid}' AND ${own};
+          UPDATE _sync_row_undo SET tbl = 'tasks_saved_records', uid = '${id}' WHERE uid = '${uid}' AND ${own}`);
+      }
+      expect(
+        a.db.prepare("SELECT count(*) AS n FROM _sync_op WHERE tbl = 'tasks_saved_records'").get(),
+      ).toEqual({ n: 2 });
+    }
+    const saves = (r: Replica) => r.db.prepare('SELECT text FROM tasks_saved_records').all();
+
+    it('a pull replays the other change of its transaction', async () => {
+      const { a, b, stream } = await sharedRows();
+      await packedSave(a);
+      write(b.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'", by('tasks.update'));
+      await push(b, stream);
+      expect((await pull(a, stream)).apply?.applied).toBeGreaterThan(0);
+      expect(a.db.prepare("SELECT title, priority FROM tasks_tasks WHERE id = 'T1'").get()).toEqual(
+        {
+          title: 'from A',
+          priority: 'high',
+        },
+      );
+      expect(saves(a)).toHaveLength(2);
+    });
+
+    it('a store put back at another place sends the rest, keeps and counts them, and syncs on', async () => {
+      const { a, b, stream } = await sharedRows();
+      await packedSave(a);
+      const path = join(dir, 'moved', '.cleo', 'cleo.db');
+      mkdirSync(join(dir, 'moved', '.cleo'), { recursive: true });
+      a.db.exec(`VACUUM INTO '${path}'`);
+      const db = getDualScopeNativeDb(await openDualScopeDbAtPath('project', path));
+      const moved: Replica = { db, device: 'dev-a' };
+      expect(replicaOf(moved), 'the open gives a moved store a new id').not.toBe(replicaOf(a));
+      const { change } = WAYS[1] as (typeof WAYS)[number];
+      const before = stream.segments.length;
+      const report = await change(moved, stream);
+      expect(report?.keptHere).toEqual([{ table: 'tasks_saved_records', rows: 2 }]);
+      await settleAll(moved, b, stream);
+      const sent = stream.segments.slice(before).flatMap(decode);
+      expect(sent.flatMap((t) => t.ops.map((o) => [o.t, o.u, o.a?.title]))).toEqual([
+        ['tasks_tasks', 'uid-T1', 'from A'],
+      ]);
+      expect(JSON.stringify(sent)).not.toContain(TEXT);
+      expect(titleOf(b, 'T1')).toBe('from A');
+      expect(saves(moved)).toEqual([{ text: TEXT }, { text: TEXT }]);
+      retitle(b, 'T1', 'back from B');
+      await settleAll(moved, b, stream);
+      expect(titleOf(moved, 'T1')).toBe('back from B');
+    });
   });
 
   describe('no row of the stream is left out by a reconcile (T16721)', () => {

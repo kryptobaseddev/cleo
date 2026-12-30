@@ -1512,19 +1512,25 @@ function capturePin(
  *
  * @param db - The store, inside the caller's transaction.
  * @param scope - Its scope.
+ * @returns Per table, how many rows a dropped op was of. The rows themselves stay.
  */
-export function dropDeviceOnlyChanges(db: DatabaseSync, scope: TableScope): void {
+export function dropDeviceOnlyChanges(
+  db: DatabaseSync,
+  scope: TableScope,
+): Array<{ table: string; rows: number }> {
   const gone: Array<{ txn: string; idx: number }> = [];
+  const kept: Array<{ table: string; rows: number }> = [];
   for (const table of DEVICE_ONLY_TABLES[scope]) {
     db.prepare('DELETE FROM _sync_capture WHERE tbl = ?').run(table);
     const ops = db
       .prepare(
-        "SELECT o.txn, o.idx FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn WHERE o.tbl = ? AND t.state = 'sealed'",
+        "SELECT o.txn, o.idx, o.uid FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn WHERE o.tbl = ? AND t.state = 'sealed'",
       )
       .all(table);
     gone.push(...ops.map((r) => ({ txn: String(r.txn), idx: Number(r.idx) })));
+    if (ops.length > 0) kept.push({ table, rows: new Set(ops.map((r) => r.uid)).size });
   }
-  if (gone.length === 0) return;
+  if (gone.length === 0) return kept;
   // From the last op to the first, so that the positions still to come hold.
   gone.sort((x, y) => y.idx - x.idx);
   const byPosition = [
@@ -1563,6 +1569,7 @@ export function dropDeviceOnlyChanges(db: DatabaseSync, scope: TableScope): void
     recount.run(txn);
     dropEmpty.run(txn);
   }
+  return kept;
 }
 
 function sealInTransaction(
