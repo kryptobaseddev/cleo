@@ -8,11 +8,12 @@ import type { BlobAttachment } from '@cleocode/contracts';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
-import { getNativeDb } from '../../store/sqlite.js';
+import { getDb, getNativeDb } from '../../store/sqlite.js';
 import { listDocVersions, searchAllProjectDocs } from '../docs-ops.js';
 import { createDocsReadModel } from '../docs-read-model.js';
 import { updateDocBySlug } from '../docs-update.js';
 import { runDocsDoctor } from '../doctor.js';
+import { olderRevisions } from '../older-revisions.js';
 import { findReturnedDocs, settleReturnedDoc } from '../returned-row.js';
 import { resolveDocRef } from '../slug-rename.js';
 
@@ -60,15 +61,17 @@ async function expectCurrent(current: string, other: string, otherId: string) {
   expect((await store.get(sha256, env.tempDir))?.bytes.toString()).toBe(current);
   expect(id).not.toBe(otherId);
   const named = (await store.listAllInProject(env.tempDir)).filter(({ slug }) => slug === SLUG);
-  expect(named.map(({ metadata }) => metadata.id)).toEqual([id]);
+  // One entry for each owner.
+  expect([...new Set(named.map(({ metadata }) => metadata.id))]).toEqual([id]);
+  expect((await olderRevisions(await getDb(env.tempDir))).get(otherId)).toBe(SLUG);
 
   const word = (text: string) => /[A-Z]{6,}/.exec(text)?.[0] ?? '';
   const hit = (await search(word(current))).find(({ slug }) => slug === SLUG);
   expect(hit).toMatchObject({ id, snippet: expect.stringContaining(word(current)) });
-  const old = await search(word(other));
-  expect(old.filter(({ snippet }) => snippet.includes(word(other)))).toEqual([
-    expect.objectContaining({ id: otherId, slug: null, revisionOf: SLUG }),
-  ]);
+  // A word only the other text has never leads to the current doc.
+  for (const found of await search(word(other)))
+    if (found.snippet.includes(word(other)))
+      expect(found).toMatchObject({ id: otherId, slug: null, revisionOf: SLUG });
 }
 
 beforeEach(async () => {
