@@ -935,6 +935,30 @@ export function readSessionEnd(
 }
 
 /**
+ * The sessions a conversation is recorded for, by any key: its own, an agent's or a process's
+ * (T16760). One that a start bound only by agent and process has no provider row.
+ *
+ * @param key - The conversation's provider key.
+ * @param cwd - Working directory for DB resolution.
+ * @returns Session ids, each once.
+ * @task T16760
+ */
+export async function sessionsOfConversation(key: string, cwd?: string): Promise<string[]> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const t = sessionTerminalBindings;
+    const rows = (await getDb(scope.worktreeRoot))
+      .select({ key: t.bindingKey, sessionId: t.sessionId })
+      .from(t)
+      .where(sql`instr(${t.bindingKey}, ${key}) > 0`)
+      .all();
+    return [
+      ...new Set(rows.filter((row) => conversationKey([row]) === key).map((row) => row.sessionId)),
+    ];
+  });
+}
+
+/**
  * The session a provider key is recorded to (T15648), whatever its status.
  *
  * @param key - The provider's binding key.

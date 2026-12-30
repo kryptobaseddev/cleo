@@ -36,6 +36,7 @@ import {
   listSessions,
   readExecutorSnapshot,
   readProviderBinding,
+  sessionsOfConversation,
 } from '../store/session-store.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
 import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from './terminal-identity.js';
@@ -190,14 +191,17 @@ export async function contestedAgentName(
 /**
  * Release every mailbox a session holds, and prove each is free.
  *
- * Only a mailbox on record for this session is ever released: the one in its
- * lead record, the one its spawn named for it as a worker (T16364), the one
- * that carries its agent name, or one that an interrupted end saved (T16349). Agents share a conversation, so holding a mailbox through
- * the same one proves nothing: any other mailbox there is left alone, and a
- * session with no such record ends without reading AgentMBX at all. The agent
- * name is no such record while it is contested ({@link contestedAgentName}).
- * The harness sessions bound to it only lead to the holder. The caller's own
- * counts only when `CLEO_SESSION_ID` names this session.
+ * A mailbox is released only when two things show that this session claimed it
+ * (T16760). It is on record: in its lead record, named by its spawn as a worker
+ * (T16364), or carrying its agent name (T16349). And a conversation that the
+ * store binds to this session holds it. Neither is enough alone: a successor has
+ * the same name, and agents share a conversation. The name is no record while it
+ * is contested ({@link contestedAgentName}). The caller's own conversation, when
+ * `CLEO_SESSION_ID` names this session, counts only for the mailbox of a worker
+ * and only while no other active session is recorded there. A claim that an
+ * interrupted end saved must pass the same test, or it is never used. Every
+ * other mailbox is left alone, and a session with no record ends without reading
+ * AgentMBX at all.
  *
  * Before a release is sent, an answer that does not prove the original claim
  * never keeps the session open (T16738): the mailbox stays as it is and `left`
@@ -229,7 +233,7 @@ export async function releaseSessionMailbox(
 ): Promise<SessionEndMailbox> {
   const client = port ?? createAgentMbxClient();
   const rerun = `cleo session end --session ${session.id}`;
-  const claims: SessionMailboxClaim[] = [...pending];
+  const claims: SessionMailboxClaim[] = [];
   /** Never a manual release or a disabled AgentMBX: neither proves whose mailbox it was. */
   const defaultFix = (): string => {
     const shared = claims.some((claim) => !claim.released)
@@ -293,26 +297,67 @@ export async function releaseSessionMailbox(
     ...workerBoxes,
     ...leads.flatMap((lead) => lead.mailbox ?? []),
   ]);
-  if (recorded.size === 0 && claims.length === 0) {
-    const doubt = contested ?? contestedBox;
-    return {
-      state: 'unchecked',
-      reason: doubt ?? 'no mailbox is on record for this session',
-      ...(doubt && { left: [doubt] }),
-    };
-  }
   for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
+    // A write under this session's id records its process, whoever made it (T16097).
+    if (kind === 'harness' && key.includes('|session:')) continue;
     const harness = harnessOf(key, kind === 'provider');
     if (harness) harnesses.push(harness);
   }
+  const at = (one: { cli: string; session: string }): string => `${one.cli}:${one.session}`;
+  /** The conversations the store binds to this session. */
+  const bound = new Set(harnesses.map(at));
   const callerKey = resolveTerminalKeys({ env }).find((key) => key.kind === 'provider');
   const caller = callerKey ? harnessOf(callerKey.key, false) : null;
-  if (caller && resolveSessionIdFromEnv(env) === session.id) harnesses.push(caller);
+  const acting = caller && resolveSessionIdFromEnv(env) === session.id ? caller : null;
+  if (acting) harnesses.push(acting);
   harnesses.sort((a, b) => Number(b.own) - Number(a.own));
+  /** Why nothing proves that this session claimed the mailbox `holder` has, or null when it did. */
+  const unproven = async (
+    name: string,
+    holder: { cli: string; session: string },
+  ): Promise<string | null> => {
+    if (!recorded.has(name))
+      return contested ?? contestedBox ?? 'it is not on record as the mailbox of this session';
+    if (bound.has(at(holder))) return null;
+    if (!workerBoxes.has(name) || !acting || at(acting) !== at(holder))
+      return 'that conversation is not recorded for this session, and the same name proves nothing';
+    const key = providerKeyOf(holder);
+    for (const id of key ? await sessionsOfConversation(key, projectRoot) : [])
+      if (id !== session.id && (await getSession(id, projectRoot))?.status === 'active')
+        return `session ${id} is active in that conversation`;
+    return null;
+  };
+  for (const claim of pending) {
+    const lead = leads.find(
+      (one) => one.providerCli === claim.cli && one.providerSessionId === claim.session,
+    );
+    const doubt =
+      claim.released || claim.receipt
+        ? null
+        : lead?.mailboxProof && lead.mailboxProof.generation !== claim.proof?.generation
+          ? 'it is not the claim this lead recorded'
+          : await unproven(claim.name, claim);
+    // An earlier release took a successor's claim for this session's own (T16760).
+    if (doubt)
+      left.push(
+        `${claim.name}: an earlier end saved a claim of ${claim.cli} session ${claim.session}, which was not used: ${doubt}`,
+      );
+    else claims.push(claim);
+  }
+  const taken = claims.length;
+  if (recorded.size === 0 && claims.length === 0) {
+    const doubt = contested ?? contestedBox;
+    if (doubt && left.length === 0) left.push(doubt);
+    return {
+      state: 'unchecked',
+      reason: left.join('; ') || 'no mailbox is on record for this session',
+      ...(left.length > 0 && { left }),
+    };
+  }
 
   const claimed = (name: string): boolean =>
     claims.some((claim) => claim.name === name && !claim.released);
-  /** Place a mailbox no record ties to this session: claim it, or leave it. */
+  /** Place a mailbox held outside this session's own conversation: claim it with proof, or leave it. */
   const place = async (name: string, holder: { cli: string; session: string }): Promise<void> => {
     const key = providerKeyOf(holder);
     const owner = key && (await readProviderBinding(key, projectRoot));
@@ -322,13 +367,9 @@ export async function releaseSessionMailbox(
         return;
       }
     }
-    if (!names.has(name) && !workerBoxes.has(name)) {
-      left.push(
-        `${name} is held by ${holder.cli} session ${holder.session}, and nothing shows that it is this session's mailbox`,
-      );
-      return;
-    }
-    claims.push({ name, cli: holder.cli, session: holder.session });
+    const doubt = await unproven(name, holder);
+    if (doubt) left.push(`${name} is held by ${holder.cli} session ${holder.session}: ${doubt}`);
+    else claims.push({ name, cli: holder.cli, session: holder.session });
   };
 
   const seen = new Set<string>();
@@ -362,7 +403,7 @@ export async function releaseSessionMailbox(
     if (own) claims.push({ name, ...holder });
     else await place(name, holder);
   }
-  // The agent's own mailbox, held through a harness the store never saw.
+  // Name who holds the mailbox of this agent name elsewhere.
   for (const name of unclear ? [] : names) {
     if (claimed(name)) continue;
     const held = await client.holder(name, projectRoot);
@@ -425,7 +466,7 @@ export async function releaseSessionMailbox(
     if (!answer.refusal) throw refuse(answer.warning);
     left.push(`${claim.name}: ${answer.warning}`);
   };
-  for (const claim of claims.slice(pending.length)) {
+  for (const claim of claims.slice(taken)) {
     /** Nothing was sent for this claim, so it can be dropped without a trace. */
     const drop = (): void => {
       claims.splice(claims.indexOf(claim), 1);
@@ -465,7 +506,7 @@ export async function releaseSessionMailbox(
     claim.proof = proof;
     if (proof.callerRequestId) claim.receiptId = randomUUID();
   }
-  if (claims.length > pending.length) await save(claims);
+  if (claims.length > taken) await save(claims);
   for (const [index, claim] of claims.entries()) {
     const { name, cli, session: id, released: proven } = claim;
     if (proven) continue;
@@ -500,11 +541,11 @@ export async function releaseSessionMailbox(
           : found?.ok
             ? `receipt ${claim.receiptId} is ${found.value}`
             : (found?.warning ?? '');
-        const unproven = `it is ${holderText(now.value)}, but no receipt proves that this session released it: ${lookup}${claim.refused ? ` (${claim.refused})` : ''}`;
+        const inDoubt = `it is ${holderText(now.value)}, but no receipt proves that this session released it: ${lookup}${claim.refused ? ` (${claim.refused})` : ''}`;
         // The claim is over, and a release still under way is fenced to it. Absence is no
         // release, so this never says released, and a later claim is never touched.
         if (!sameClaim(claim, now.value)) {
-          left.push(`${name}: this session's claim is over; ${unproven}`);
+          left.push(`${name}: this session's claim is over; ${inDoubt}`);
           continue;
         }
         // Reuse the exact ID after a miss, even if a delayed first send races this one.
@@ -518,7 +559,7 @@ export async function releaseSessionMailbox(
           return {
             state: 'unresolved',
             name,
-            reason: unproven,
+            reason: inDoubt,
             ...(claim.receiptId && { receiptId: claim.receiptId }),
           };
         }
