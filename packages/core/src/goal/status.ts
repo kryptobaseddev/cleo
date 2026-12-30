@@ -19,9 +19,14 @@ import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isWithin } from '../nexus/stored-roots.js';
 import { getProjectRoot } from '../paths.js';
-import { draftDirectories, readDraftFile } from './draft-paths.js';
+import { draftDirectories, GOAL_ID, readDraftFile } from './draft-paths.js';
 import { boundHookFile, goalDriver } from './driver.js';
-import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
+import {
+  GOAL_INSTALL_COMMAND,
+  projectGoalReader,
+  readGoalStatus,
+  readGoalTurns,
+} from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -85,6 +90,51 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
   return [...entries.values()].sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
+/** Only multiple linked contracts need a second lookup. A draft must not hide a running goal. */
+async function taskGoal(
+  root: string,
+  goals: readonly GoalDraftEntry[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<EngineResult<string | undefined>> {
+  if (goals.some((g) => !GOAL_ID.test(g.slug))) {
+    // @sync-invariant none:input-shape only valid goal ids may reach the runtime
+    return engineError('E_VALIDATION', 'Invalid goal id for this task', {
+      exitCode: ExitCode.VALIDATION_ERROR,
+    });
+  }
+  if (goals.length <= 1) return engineSuccess(goals[0]?.slug);
+  const read = await projectGoalReader(env);
+  if (read) {
+    try {
+      const home = realpathSync(root);
+      let selected: string | undefined;
+      for (const { slug } of goals) {
+        const row = await read(home, { slug, env });
+        if (row.schema !== 'open-goal.status/v1' || row.slug !== slug)
+          throw Error('Invalid goal state');
+        if (row.state === 'missing' || row.state === 'finished') continue;
+        if (row.state !== 'live' || !row.runId) throw Error('Invalid goal state');
+        if (selected) {
+          // @sync-invariant none:input-shape no choice between live runs
+          return engineError('E_GOAL_AMBIGUOUS', `Both ${selected} and ${slug} serve this task`, {
+            exitCode: ExitCode.VALIDATION_ERROR,
+            fix: 'cleo goal status --open',
+          });
+        }
+        selected = slug;
+      }
+      return engineSuccess(selected);
+    } catch {
+      // A failed read cannot rule out another live run.
+    }
+  }
+  // @sync-invariant none:local-only no reliable selection, nothing changed
+  return engineError('E_GOAL_RUNTIME_FAILED', 'Cannot tell which goal serves this task', {
+    exitCode: ExitCode.GENERAL_ERROR,
+    fix: 'cleo goal status --open',
+  });
+}
+
 /**
  * The drafted goals and the live run. A missing CLEO Goal bin is a report
  * (`runtime: 'not-installed'` with the install commands), not a failure; an
@@ -118,7 +168,9 @@ export async function goalStatus(
       fix: 'Check .cleo/goal-store.json and ensure the goal directories are readable inside this project.',
     });
   }
-  const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead);
+  const selected = opts.taskId ? await taskGoal(root, goals, opts.env) : engineSuccess(undefined);
+  if (!selected.success) return selected;
+  const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead, selected.data);
   if (!live.success) {
     if (live.error.code !== 'E_GOAL_RUNTIME_MISSING') return live;
     return engineSuccess({

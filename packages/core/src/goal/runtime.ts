@@ -41,7 +41,7 @@ import {
   RESUME_GOAL_BYTES,
 } from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
-import type { CleoReader, GoalStateJson } from '@cleocode/goal/status';
+import type { CleoReader, GoalStateJson, ReadStatusOptions } from '@cleocode/goal/status';
 import { findOnPath } from '@cleocode/paths';
 import type { JsonLike } from '@cleocode/utils';
 import { treePids } from '../resources/process-footprint.js';
@@ -871,6 +871,15 @@ export async function resolveGoalStartBin(
   });
 }
 
+// T438 adds the full named read. The older readStatus({ slug }) returns no criteria.
+type StatusApi = typeof import('@cleocode/goal/status') & {
+  readStatusForGoal?: (
+    root: string,
+    slug: string,
+    opts: Omit<ReadStatusOptions, 'slug'>,
+  ) => Promise<import('@cleocode/goal/status').GoalRuntimeStatus>;
+};
+
 /**
  * Read the live goal as `cleo-goal status --json` reports it, in-process when
  * the installed runtime exports `@cleocode/goal/status` (T15534), else by
@@ -881,6 +890,7 @@ export async function resolveGoalStartBin(
  * @param env - environment for the bin lookup and the read (default `process.env`)
  * @param timeoutMs - deadline for the read (default 15 s; `cleo doctor` passes 2 s)
  * @param onStoreRead - told when the goal's `cleo:` block needs the task store
+ * @param slug - A task's own goal, independent of the most recent run (T16691).
  * @returns the status shape, or a failure (`E_GOAL_RUNTIME_MISSING`,
  *   `E_GOAL_RUNTIME_SCHEMA`, `E_GOAL_RUNTIME_USAGE`, `E_GOAL_RUNTIME_TIMEOUT`,
  *   `E_GOAL_RUNTIME_FAILED`)
@@ -890,20 +900,18 @@ export async function readGoalStatus(
   env: Env = process.env,
   timeoutMs = 15_000,
   onStoreRead?: () => void,
+  slug?: string,
 ): Promise<EngineResult<GoalRuntimeStatus>> {
   const deadline = Date.now() + timeoutMs;
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
-  const args = ['status', '--json'];
+  const args = slug ? ['status', '--json', '--full', slug] : ['status', '--json'];
   const timedOut: GoalReply = {
     status: null,
     stdout: null,
     error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }),
   };
-  const goal = await within(
-    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
-    deadline,
-  );
+  const goal = await within(importGoalExport<StatusApi>(bin, 'status', env), deadline);
   if (goal === undefined) return readGoalReply(timedOut, bin, args, projectRoot, timeoutMs);
   if (isServingConnection() && (goal === null || env.OCGOAL_CLEO_BIN !== undefined)) {
     // A program started here gets the host's environment, so its cleo reads would run as the host's session.
@@ -925,7 +933,26 @@ export async function readGoalStatus(
   // The reply goes through the bin's own JSON contract, so both paths answer and fail alike.
   const root = realpathSync(projectRoot);
   const { cleo, asSpawned } = coreCleoReads(root, env, deadline, onStoreRead);
-  const read = goal.readStatus(root, { env, ...(cleo === undefined ? {} : { cleo }) }).then(
+  const options = { env, ...(cleo === undefined ? {} : { cleo }) };
+  const selected = async () => {
+    if (slug && goal.readStatusForGoal) {
+      const status = await goal.readStatusForGoal(root, slug, options);
+      if (status.goal !== null && status.goal !== slug)
+        throw Error('Unexpected goal in named status');
+      return status;
+    }
+    const status = await goal.readStatus(root, options);
+    if (slug && status.goal !== slug) {
+      const row = await goal.readStatus(root, { slug, env });
+      if (row.state === 'live') {
+        throw Error(
+          `Goal ${slug} is live. Upgrade CLEO Goal for its full status or use cleo goal status --open`,
+        );
+      }
+    }
+    return status;
+  };
+  const read = selected().then(
     (status): GoalReply => {
       const rollup = status.cleo && { ...status.cleo, unread: asSpawned(status.cleo.unread) };
       return { status: 0, stdout: JSON.stringify(rollup ? { ...status, cleo: rollup } : status) };
