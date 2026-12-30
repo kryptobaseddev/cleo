@@ -204,7 +204,7 @@ export function unprovenContinuation(
     'not-configured': `Its hook file has no CLEO Stop hook. ${install}`,
     untrusted: `Codex has no trust record for the hook. ${CODEX_TRUST_STEP}`,
     installed: codex
-      ? 'The hook is there and Codex has a trust record for it, so this is normal until the first turn ends. Only if a turn has ended since, the record may be for an older entry: look at "cleo hook stop" under /hooks in Codex.'
+      ? 'The hook is there and Codex has a trust record for it, so this is normal until the first turn ends. Only if a turn has ended since, look at "cleo hook stop" under /hooks in Codex: the record may be for an older entry, or the thread older than the hook.'
       : 'This is normal until the first turn ends.',
     unknown: codex
       ? `CLEO cannot see from here whether Codex trusts the hook. If a turn has ended since: ${CODEX_TRUST_STEP}`
@@ -325,6 +325,14 @@ export function goalHarnessHook(
   };
 }
 
+/** What to look at in a session that works while its hook brings nothing. It is not to be resumed. */
+const hookNotRunning = (harness: string): string =>
+  `If a turn has ended since, its Stop hook does not run. In that session: ${
+    harness === 'codex'
+      ? 'look at "cleo hook stop" under /hooks; the record of trust may be for an older entry, or the thread older than the hook'
+      : 'check that the hook is loaded; the session may be older than the hook'
+  }. Then cleo goal status shows whether a Stop arrives.`;
+
 /** The command that opens the harness session a run is bound to. */
 function reopen(harness: string, sessionId: string | null): string {
   if (sessionId !== null && /^[\w.-]+$/.test(sessionId)) {
@@ -341,6 +349,7 @@ function reopen(harness: string, sessionId: string | null): string {
  * @param recorded - Its recorded turns.
  * @param hookFile - The hook file the start recorded, or `null` when none was.
  * @param now - Epoch milliseconds.
+ * @param activeAt - When its session last did anything in CLEO, when that is known.
  * @returns The state, one plain line, and the next step when there is one.
  */
 export function goalDriver(
@@ -348,6 +357,7 @@ export function goalDriver(
   recorded: GoalTurns,
   hookFile: string | null,
   now: number = Date.now(),
+  activeAt: number | null = null,
 ): GoalDriver {
   const seen = run.bound ? run.bound.seen === true : recorded.lastTurnAt !== null;
   const turns = knownGoalTurns(recorded, seen);
@@ -358,6 +368,8 @@ export function goalDriver(
   const inFile = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
   const unproven = harness === 'claude' && inFile === 'not-configured' && turnsUnknown(turns);
   const found = unproven ? 'unknown' : inFile;
+  // At work, yet no turn end arrives: resuming it would start a second one (T16686).
+  const atWork = stalled && activeAt !== null && now - activeAt <= GOAL_QUIET_MS;
   const recent = seen && lastTurnAt !== null && now - lastTurnAt <= GOAL_QUIET_MS;
   // Claude Code reads hooks from more places than CLEO does, so a Stop beats a missing file.
   const delivered =
@@ -386,12 +398,18 @@ export function goalDriver(
   else if (driven === 'yes') line = `A host is driving goal ${run.goal}.`;
   else if (hook === 'untrusted')
     line = `Goal ${run.goal} cannot continue: Codex has no trust record for the CLEO Stop hook in ${hookFile}.`;
+  else if (atWork)
+    line = `The session of goal ${run.goal} is at work, last seen ${iso(activeAt)}, but no end of a turn reaches the goal: it is still in one long turn, or its Stop hook does not run.`;
   else if (stalled) line = `Goal ${run.goal} is quiet: its host is gone or still in one long turn.`;
   else line = `No host is proven to drive goal ${run.goal} now.`;
 
   const fix =
     (hookFile !== null && hookFix(harness, hook, hookFile)) ||
-    (stalled && !broken ? reopen(harness, turns.sessionId) : undefined);
+    (stalled && !broken
+      ? atWork
+        ? hookNotRunning(harness)
+        : reopen(harness, turns.sessionId)
+      : undefined);
 
   return {
     driven,

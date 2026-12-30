@@ -122,6 +122,32 @@ describe('goalDriver', () => {
     expect(goalDriver(run('running', true), odd, file, NOW).fix).not.toContain('rm b');
   });
 
+  it('never offers to resume a session that is at work, and says what is missing (T16686)', () => {
+    hooks(CLEO);
+    trust('0:0');
+    // Bound long ago, no Stop since, and the thread still runs CLEO commands.
+    const working = goalDriver(run('running', false), turns({}), file, NOW, RECENT);
+    expect(working).toMatchObject({
+      driven: 'unknown',
+      hook: 'installed',
+      line: expect.stringMatching(/session of goal ship-a is at work.*no end of a turn reaches/),
+      fix: expect.stringContaining('"cleo hook stop" under /hooks'),
+    });
+    expect(working.fix).not.toContain('codex resume');
+    // Last seen long ago, or not known: as before.
+    for (const seenAt of [LONG_AGO, null])
+      expect(goalDriver(run('running', false), turns({}), file, NOW, seenAt).fix).toContain(
+        'codex resume thread-1',
+      );
+    // A missing trust is still the first thing to repair.
+    trust();
+    expect(goalDriver(run('running', false), turns({}), file, NOW, RECENT)).toMatchObject({
+      driven: 'no',
+      hook: 'untrusted',
+      fix: CODEX_TRUST_STEP,
+    });
+  });
+
   it('a hook that is gone beats every earlier turn', () => {
     hooks(OTHER);
     expect(

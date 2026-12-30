@@ -19,9 +19,17 @@ import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
 import { isWithin } from '../nexus/stored-roots.js';
-import { getProjectRoot } from '../paths.js';
+import { getProjectRoot, resolveStoreCleoDir } from '../paths.js';
 import { draftDirectories, readDraftFile } from './draft-paths.js';
-import { boundHookFile, goalDriver, hasTrustRecord, unprovenContinuation } from './driver.js';
+import {
+  boundHookFile,
+  type GoalTurns,
+  goalDriver,
+  goalStalledSince,
+  hasTrustRecord,
+  knownGoalTurns,
+  unprovenContinuation,
+} from './driver.js';
 import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -94,6 +102,23 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
  */
 const shownHookFile = ({ stopHook }: GoalRuntimeStatus): string | null =>
   stopHook?.state === 'installed' && stopHook.trust !== 'awaiting' ? (stopHook.file ?? null) : null;
+
+/** When the session of a quiet goal last worked in CLEO. Only then the store is opened. */
+async function holderSeenAt(
+  root: string,
+  run: GoalRuntimeStatus,
+  turns: GoalTurns,
+  binding: { readonly harness: string | null; readonly sessionId: string | null },
+  onStoreRead?: () => void,
+): Promise<number | null> {
+  const { harness, sessionId } = binding;
+  const quiet = goalStalledSince(run.status, knownGoalTurns(turns, run.bound?.seen === true));
+  if (quiet === null || harness === null || sessionId === null) return null;
+  if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return null;
+  onStoreRead?.();
+  const { goalHolderSeenAt } = await import('./start-authority.js');
+  return goalHolderSeenAt(root, harness, sessionId).catch(() => null);
+}
 
 /**
  * The drafted goals and the live run. A missing CLEO Goal bin is a report
@@ -183,10 +208,13 @@ export async function goalStatus(
       sessionId: turns.sessionId ?? bound?.sessionID ?? null,
     };
     const hookFile = boundHookFile(root, run.runId, binding) ?? shownHookFile(run);
+    const known = { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null };
     const driver = goalDriver(
       run,
-      { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null },
+      known,
       hookFile,
+      undefined,
+      await holderSeenAt(root, run, known, binding, opts.onStoreRead),
     );
     report.driver = driver;
     const unproven = unprovenContinuation(
