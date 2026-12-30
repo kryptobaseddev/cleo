@@ -514,6 +514,27 @@ describe('open-goal test/unit/autonomy-level.test.ts', () => {
       expect(autonomyOf('autonomy: {level: full, amend: [plan]}').amend).toEqual(['plan']);
     });
 
+    // T16639: ported with open-goal's messages, which its provider compares.
+    test('keeps decide and its threshold, and refuses what only the owner decides', () => {
+      expect(
+        autonomyOf('autonomy: {decide: [stuck, resume, stuck], decide_threshold: 0.8}'),
+      ).toEqual({ ...LEGACY, decide: ['stuck', 'resume'], decide_threshold: 0.8 });
+      expect(errors('autonomy: {decide: [scope, wild], decide_threshold: 1}')).toEqual([
+        expect.stringContaining('"scope" is a core-direction class (the scope): only the owner'),
+        expect.stringContaining('unknown decision class "wild"'),
+        expect.stringContaining('from 0.5 (inclusive) to below 1 (got 1)'),
+      ]);
+    });
+
+    test('names each key it does not know, and none that it reads or that is empty', () => {
+      const unread = (line: string) => parseContract(withAutonomy(line)).unread;
+      expect(unread('autonomy: {level: full, visit_new_projects: false}')).toBeUndefined();
+      expect(unread('autonomy: {launch: {decision: D1}}\nreview_by: {who: me}\nnote: ""')).toEqual([
+        'autonomy.launch',
+        'review_by',
+      ]);
+    });
+
     test('an unknown level is an error, not a silent fallback', () => {
       expect(errors('autonomy: {level: wild}')).toEqual([
         `autonomy.level: must be one of ${AUTONOMY_LEVELS.join(', ')}`,
