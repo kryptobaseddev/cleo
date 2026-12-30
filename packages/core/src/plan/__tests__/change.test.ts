@@ -224,6 +224,7 @@ describe('the plan of a running goal (T16617)', () => {
     const version = saved.ok ? saved.result.headVersionUid : undefined;
     const shown = await currentGoal(realpathSync(env.tempDir), {});
     if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
+    console.error(`T16617-PROOF ${JSON.stringify(shown)}`);
     expect(JSON.stringify(shown)).toContain(slug);
     for (const text of [
       version,
