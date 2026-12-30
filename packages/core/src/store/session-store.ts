@@ -81,6 +81,7 @@ import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { probePidLiveness } from './pid-alive.js';
+import { processPlace } from './process-place.js';
 import type { tasksAgentInstances } from './schema/cleo-project/runtime.js';
 import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
@@ -1359,6 +1360,30 @@ const CONVERSATION_AFTER_CRASH = 'conversation-after-crash';
 /** The start named its agent only by `--agent`: nothing in the conversation says who calls later. */
 const CONVERSATION_NAMED = 'conversation-named';
 
+/** `key_source` of a process key. The place it was recorded in follows an `@` (T16749). */
+const PROCESS_SOURCE = 'process';
+
+/**
+ * Where the process of a stored key was recorded: `here`, `elsewhere`, or `unrecorded` for a row
+ * of an earlier release. When this place cannot be told, a recorded one is `elsewhere`.
+ *
+ * @param source - The row's `key_source`.
+ * @returns The place, seen from this process.
+ * @task T16749
+ */
+export function bindingPlace(source: string): 'here' | 'elsewhere' | 'unrecorded' {
+  const place = /@(.+)$/.exec(source)?.[1];
+  if (!place) return 'unrecorded';
+  return place === processPlace() ? 'here' : 'elsewhere';
+}
+
+/** The `key_source` to store for a key: with the place, when the key names a process. */
+function storedSource(key: TerminalKey, source: string = key.source): string {
+  if (source.includes('@') || bindingProcess(key.key) === null) return source;
+  const place = processPlace();
+  return place ? `${source}@${place}` : source;
+}
+
 /**
  * Read one binding row by key (T12500).
  *
@@ -1398,10 +1423,11 @@ function upsertBinding(
   boundByProvider: boolean,
 ): void {
   const boundAt = new Date().toISOString();
+  const source = storedSource(key);
   db.insert(sessionTerminalBindings)
     .values({
       bindingKey: key.key,
-      keySource: key.source,
+      keySource: source,
       keyKind: key.kind,
       sessionId,
       boundByProvider,
@@ -1410,8 +1436,8 @@ function upsertBinding(
     .onConflictDoUpdate({
       target: sessionTerminalBindings.bindingKey,
       set: {
-        // Rebinding the same session keeps STARTED_UNDER_OTHER_NAME.
-        keySource: sql`CASE WHEN ${sessionTerminalBindings.sessionId} = ${sessionId} THEN ${sessionTerminalBindings.keySource} ELSE ${key.source} END`,
+        // Rebinding the same session keeps STARTED_UNDER_OTHER_NAME, but adds a missing place.
+        keySource: sql`CASE WHEN ${sessionTerminalBindings.sessionId} = ${sessionId} AND ${sessionTerminalBindings.keySource} <> ${PROCESS_SOURCE} THEN ${sessionTerminalBindings.keySource} ELSE ${source} END`,
         keyKind: key.kind,
         sessionId,
         boundByProvider,
@@ -1679,7 +1705,13 @@ function casBinding(
   boundByProvider: boolean,
 ): boolean {
   const boundAt = new Date().toISOString();
-  const values = { keySource: key.source, keyKind: key.kind, sessionId, boundByProvider, boundAt };
+  const values = {
+    keySource: storedSource(key),
+    keyKind: key.kind,
+    sessionId,
+    boundByProvider,
+    boundAt,
+  };
   if (expected === null) {
     return (
       Number(
@@ -2035,7 +2067,7 @@ export async function bindStartedSession(
       key &&
       db
         .update(t)
-        .set({ keySource: STARTED_UNDER_OTHER_NAME })
+        .set({ keySource: storedSource(key, STARTED_UNDER_OTHER_NAME) })
         .where(and(eq(t.bindingKey, key.key), eq(t.sessionId, sessionId)))
         .run();
     if (marked && Number(marked.changes) === 1) return bound;
@@ -2351,7 +2383,7 @@ async function matchesAgent(
   // Only the row `bindStartedSession` marked proves this caller started it under that name.
   const own = ownAgentKey(keys);
   const row = own && (await readBinding(await getDb(root), own));
-  return row?.sessionId === session.id && row.keySource === STARTED_UNDER_OTHER_NAME;
+  return row?.sessionId === session.id && row.keySource.split('@')[0] === STARTED_UNDER_OTHER_NAME;
 }
 
 /** A stronger identity can corroborate a binding but cannot contradict it. */
@@ -3685,7 +3717,9 @@ async function lookupTerminalBinding(
             const holder = firstProcess(db, sessionId, keys);
             return holder && !sameProcess(holder, harnessProcess.key) ? holder : null;
           };
-          if (own?.sessionId === sessionId && !holds()) return;
+          // A row of an earlier release names no place yet (T16749).
+          const placed = own?.keySource !== PROCESS_SOURCE || processPlace() === null;
+          if (own?.sessionId === sessionId && placed && !holds()) return;
           const record = () => {
             const holder = holds();
             if (!holder || !isBindingProcessLive(holder))
@@ -3725,10 +3759,10 @@ async function lookupTerminalBinding(
         // no longer names this worktree's caller; resolution continues, so a
         // new harness recovers the crash instead of silently acting in it.
         // The caller's own harness record short-circuits the probe.
-        const own =
-          session !== null &&
-          harnessProcess !== undefined &&
-          (await readBinding(db, harnessProcess))?.sessionId === session.id;
+        const recorded =
+          session !== null && harnessProcess ? await readBinding(db, harnessProcess) : undefined;
+        const own = session !== null && recorded?.sessionId === session.id;
+        if (own && recorded?.keySource === PROCESS_SOURCE) await recordHarness(session.id);
         if (session && (own || !(await isSessionProvenGone(session.id, scope.worktreeRoot)))) {
           const shared = provider && (await readBinding(db, provider));
           if (provider && shared?.keySource === `${CONVERSATION_AFTER_CRASH}:${session.id}`)
@@ -4489,13 +4523,16 @@ export async function findSessionStartConflicts(
  * `judgeWorktreeByProcess` is set (crash recovery, T14996): then it is judged
  * by the session's process records once it has any, since a worktree names a
  * checkout, not a process. `session end --stale` keeps the default. A session
- * whose every binding names a dead process, or that has none, is not returned. Never proof of death from absence. A store without the
+ * whose every binding names a dead process, or that has none, is not returned. Never proof of death from absence.
+ * A process recorded in another place cannot be checked here, so its session counts as
+ * `liveness-unknown` (T16749). With `requirePlace` so does one whose record names no place. A store without the
  * binding table has no bindings. Read-only.
  *
  * @param sessionIds - Sessions to check.
  * @param cwd - Working directory for DB resolution.
  * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
- * @param options - `judgeWorktreeByProcess`: see above (T14996).
+ * @param options - `judgeWorktreeByProcess`: see above (T14996). `requirePlace`: set it for
+ *   whatever ends a session or frees its tasks (T16749).
  * @returns Session id to the reason a binding keeps it.
  * @task T14708
  */
@@ -4503,7 +4540,7 @@ export async function sessionsHeldByBindings(
   sessionIds: readonly string[],
   cwd?: string,
   isLive: (key: string) => boolean = isBindingProcessLive,
-  options: { judgeWorktreeByProcess?: boolean } = {},
+  options: { judgeWorktreeByProcess?: boolean; requirePlace?: boolean } = {},
 ): Promise<Map<string, 'live-harness' | 'liveness-unknown'>> {
   const held = new Map<string, 'live-harness' | 'liveness-unknown'>();
   if (sessionIds.length === 0) return held;
@@ -4513,12 +4550,14 @@ export async function sessionsHeldByBindings(
       sessionId: string;
       bindingKey: string;
       keyKind: string;
+      keySource: string;
       boundByProvider: boolean;
     }>;
     try {
       const db = await getDb(scope.worktreeRoot);
       rows = await db
         .select({
+          keySource: sessionTerminalBindings.keySource,
           sessionId: sessionTerminalBindings.sessionId,
           bindingKey: sessionTerminalBindings.bindingKey,
           keyKind: sessionTerminalBindings.keyKind,
@@ -4540,6 +4579,15 @@ export async function sessionsHeldByBindings(
       const procs = keys.filter((k) => bindingProcess(k) !== null);
       if (procs.some((k) => isLive(k))) {
         held.set(sessionId, 'live-harness');
+        continue;
+      }
+      const unchecked = sessionRows.some((r) => {
+        if (bindingProcess(r.bindingKey) === null) return false;
+        const place = bindingPlace(r.keySource);
+        return place === 'elsewhere' || (options.requirePlace === true && place === 'unrecorded');
+      });
+      if (unchecked) {
+        held.set(sessionId, 'liveness-unknown');
         continue;
       }
       // Every process key here is dead; an env key is judged by one scoped to it.
@@ -4591,6 +4639,7 @@ export async function sessionsHeldByBindings(
  * @param sessionId - Session to judge.
  * @param cwd - Working directory for DB resolution.
  * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
+ * @param options - `requirePlace`: see {@link sessionsHeldByBindings} (T16749).
  * @returns `true` only with proof that nothing runs the session.
  * @task T14996
  */
@@ -4598,10 +4647,12 @@ export async function isSessionProvenGone(
   sessionId: string,
   cwd?: string,
   isLive: (key: string) => boolean = isBindingProcessLive,
+  options: { requirePlace?: boolean } = {},
 ): Promise<boolean> {
   const root = cwd ?? getProjectRoot();
   if ((await getSession(sessionId, root))?.status !== 'active') return true;
   const held = await sessionsHeldByBindings([sessionId], root, isLive, {
+    ...options,
     judgeWorktreeByProcess: true,
   });
   if (held.has(sessionId)) return false;

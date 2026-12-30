@@ -50,6 +50,7 @@ import {
 } from '../resources/agent-lease.js';
 import { probePidLiveness } from '../store/pid-alive.js';
 import {
+  bindingPlace,
   claimTerminalForSession,
   commitUncommittedEnd,
   createSession,
@@ -395,7 +396,8 @@ function workerLeases(projectRoot: string, now: number): Map<string, string | nu
  * `CLEO_SESSION_ID`, so the window holds for an explicit request too (T15912).
  * A session last active before this boot needs no wait. A session that
  * recorded no process is never closed, however long it was silent: it is
- * reported as `liveness-unknown` (idle past the threshold, or on request).
+ * reported as `liveness-unknown` (idle past the threshold, or on request). So is
+ * one whose process was recorded in another place, or in none (T16749).
  */
 async function findOrphanedSessions(
   projectRoot: string,
@@ -425,7 +427,10 @@ async function findOrphanedSessions(
   const { unownedThresholdMs } = await import('../task-work/unowned-claims.js');
   const [keysBySession, byBinding, liveClaims, byAgent] = await Promise.all([
     listSessionBindingKeys(ids, projectRoot),
-    sessionsHeldByBindings(ids, projectRoot, opts.isHarnessLive, { judgeWorktreeByProcess: true }),
+    sessionsHeldByBindings(ids, projectRoot, opts.isHarnessLive, {
+      judgeWorktreeByProcess: true,
+      requirePlace: true,
+    }),
     sessionsHoldingLiveClaims(projectRoot, ids, new Date(now).toISOString()),
     sessionsHeldByAgents(projectRoot, now, opts.isAlive),
   ]);
@@ -557,7 +562,9 @@ async function stillOrphaned(
 ): Promise<boolean> {
   if (!(await unchangedSince(projectRoot, candidate.session, leases))) return false;
   if (candidate.workerLease) return stillDeadWorker(projectRoot, candidate, opts);
-  return isSessionProvenGone(candidate.session.id, projectRoot, opts.isHarnessLive);
+  return isSessionProvenGone(candidate.session.id, projectRoot, opts.isHarnessLive, {
+    requirePlace: true,
+  });
 }
 
 // Recheck custody, bindings and the lease after slow reads and at the final write.
@@ -1958,7 +1965,8 @@ async function startImplicitSessionLocked(
 /**
  * Whether an explicit `session start` may replace `session` (T14996): CLEO
  * started it implicitly, and no live process other than the caller's own
- * runs it (every process it recorded is the caller's or is dead). A live
+ * runs it (every process it recorded is the caller's, or was recorded in this
+ * place and is dead, T16749). A live
  * implicit session of another process is never taken over.
  *
  * @param projectRoot - Project root.
@@ -1977,7 +1985,12 @@ export async function isSupersedableImplicit(
   if (!isImplicitSession(session)) return false;
   const own = new Set(keys.map((k) => k.key));
   const bound = (await listSessionBindingKeys([session.id], projectRoot)).get(session.id) ?? [];
-  return !bound.some((k) => bindingProcess(k.key) !== null && !own.has(k.key) && isLive(k.key));
+  return !bound.some(
+    (k) =>
+      bindingProcess(k.key) !== null &&
+      !own.has(k.key) &&
+      (isLive(k.key) || bindingPlace(k.source) !== 'here'),
+  );
 }
 
 /**
@@ -2125,7 +2138,9 @@ export async function reconcileOnResume(
   for (const holder of holders) {
     if (isExpired()) return expire(kept);
     if (byAgent.has(holder)) continue;
-    if (await isSessionProvenGone(holder, projectRoot, opts.isHarnessLive)) {
+    if (
+      await isSessionProvenGone(holder, projectRoot, opts.isHarnessLive, { requirePlace: true })
+    ) {
       gone.add(holder);
       continue;
     }
@@ -2133,6 +2148,7 @@ export async function reconcileOnResume(
     const verdict = (
       await sessionsHeldByBindings([holder], projectRoot, opts.isHarnessLive, {
         judgeWorktreeByProcess: true,
+        requirePlace: true,
       })
     ).get(holder);
     if (verdict !== 'live-harness' && !kept.some((k) => k.sessionId === holder)) {

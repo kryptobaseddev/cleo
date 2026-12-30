@@ -37,7 +37,10 @@ export const sessionTerminalBindings = sqliteTable(
   {
     /** Opaque identity key (`env:<VAR>=<value>` or `ppid:<pid>@<start>`). */
     bindingKey: text('binding_key').primaryKey(),
-    /** Environment variable the key came from, or `ppid`. */
+    /**
+     * Environment variable the key came from, or `process`. For a process key the place it was
+     * recorded in follows as `@<hash>` (`store/process-place.ts`, T16749).
+     */
     keySource: text('key_source').notNull(),
     /** Identity category (`provider` | `multiplexer` | `terminal` | `ppid`). */
     keyKind: text('key_kind').notNull(),
