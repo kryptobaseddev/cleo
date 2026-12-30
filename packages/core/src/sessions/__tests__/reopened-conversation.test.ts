@@ -7,7 +7,8 @@
 import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveGoalStartAuthority } from '../../goal/start-authority.js';
-import { sessionStart } from '../../session/engine-ops.js';
+import { drainWarnings } from '../../output.js';
+import { sessionEnd, sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   bindTerminalToSession,
@@ -151,12 +152,30 @@ describe('a conversation that is opened again (T16745)', () => {
       expect(started.error?.message).toBeUndefined();
       const id = started.data?.id ?? '';
       expect((await getSession(OLD, env.tempDir))?.status).toBe(state);
-      expect((await getSession(id, env.tempDir))?.parentSessionId).toBe(OLD);
+      expect((await getSession(id, env.tempDir))?.parentSessionId).toBe(SPAWNER);
       expect(await mayStartGoal(id)).toBe(false);
       const child = 'ses_20261229000000_ch1ld1';
       await save(child, opened);
       expect(await setSessionSpawnedBy(child, id, env.tempDir)).toBe(true);
       expect(await mayStartGoal(id)).toBe(false);
+    });
+
+    it('stays one after a clean end, and under another name', async () => {
+      await save(SPAWNER, opened - 3 * HOUR);
+      await save(OLD, opened - HOUR, named(WORKER));
+      await bindOld();
+      expect(await setSessionSpawnedBy(OLD, SPAWNER, env.tempDir)).toBe(true);
+      const other = await start('another-name');
+      expect(other.data?.parentSessionId).toBe(SPAWNER);
+      expect(await mayStartGoal(other.data?.id ?? '')).toBe(false);
+      await save(OLD, opened - HOUR, {
+        ...named(WORKER),
+        status: 'ended',
+        endedAt: new Date(opened - HOUR).toISOString(),
+      });
+      const again = await start(WORKER);
+      expect(again.data?.parentSessionId).toBe(SPAWNER);
+      expect(await mayStartGoal(again.data?.id ?? '')).toBe(false);
     });
 
     it('does not make its lead a worker', async () => {
@@ -172,6 +191,29 @@ describe('a conversation that is opened again (T16745)', () => {
       expect(started.data?.parentSessionId ?? null).toBeNull();
       expect(await mayStartGoal(started.data?.id ?? '')).toBe(true);
     });
+  });
+
+  it('keeps a helper a helper in a new start, until AgentMBX proves it the lead', async () => {
+    // The seat of a lead whose old session had a parent of another name.
+    await save(OLD, opened - 3 * HOUR, named('older-name'));
+    await save(OWN, opened - 2 * HOUR, {
+      ...named(LEAD),
+      parentSessionId: OLD,
+      status: 'ended',
+      endedAt: new Date(opened - HOUR).toISOString(),
+    });
+    leadIs('');
+    drainWarnings();
+    const helper = await start(LEAD);
+    expect(helper.data?.parentSessionId).toBe(OLD);
+    expect(await mayStartGoal(helper.data?.id ?? '')).toBe(false);
+    expect(JSON.stringify(drainWarnings())).toContain('cleo session board --lead');
+    leadIs(LEAD);
+    expect(await mayStartGoal(helper.data?.id ?? '')).toBe(true);
+    await sessionEnd(env.tempDir, undefined, { sessionId: helper.data?.id ?? '' });
+    const lead = await start(LEAD);
+    expect(lead.data?.parentSessionId ?? null).toBeNull();
+    expect(await mayStartGoal(lead.data?.id ?? '')).toBe(true);
   });
 
   describe('resuming an old session that has a parent', () => {
