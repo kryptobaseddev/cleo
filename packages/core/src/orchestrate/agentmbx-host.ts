@@ -1075,13 +1075,22 @@ export async function setUpBundledAgentMbx(
         restart,
       };
     const command = resolveAgentMbxBin(env);
-    const undo = `"${command}" setup --uninstall --yes && "${command}" daemon uninstall`;
+    // A server without a user service manager: agentmbx says so and ends with 0.
+    const noService = /^daemon: (.*no background service was installed)/m.exec(r.stdout)?.[1];
     const app = /^app: installed (\S+\.app)/m.exec(r.stdout)?.[1];
+    const undo = [
+      `"${command}" setup --uninstall --yes`,
+      ...(noService ? [] : [`"${command}" daemon uninstall`]),
+    ].join(' && ');
     const made = { restart, command, ...(app && { app: `~/Applications/${app}` }), undo };
     if (r.exitCode !== 0) {
       // The command is there now, so a second sign-in would take it for the person's own.
       const again = `"${command}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
       return { ...no('failed', setupFailure(r), again, true), ...made };
+    }
+    if (noService) {
+      const keep = `start it yourself and keep it running, for example from your init system: "${command}" daemon`;
+      return { ...no('failed', noService, keep, true), ...made };
     }
     return { state: 'done', installed: true, version, reason: null, ...made };
   } catch (err) {
