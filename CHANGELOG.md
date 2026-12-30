@@ -1,5 +1,61 @@
 # Changelog
 
+## [2026.12.30] (2026-12-30)
+
+### What is new
+
+- **A goal survives a restart, whoever set it.** CLEO now also keeps the goals you set with `/goal` in Claude Code, in Codex and in Kimi: the text, the state and which session had it.
+- **A second session can take such a goal over.** `cleo goal resume` continues a goal of Claude Code or Codex in another session of Claude Code, Codex, Kimi or Antigravity. Your words stay as they are, and CLEO makes up no criteria. The old session is not stopped; CLEO tells you what to do if you open it again.
+- **Goals of every git worktree of a project are found,** also when that worktree is gone. The same goal in several worktrees is listed once.
+- **A takeover brings the tasks along.** If the old session is provably gone, its claims move to the new one. If not, CLEO says why and names the command.
+- **CLEO says when nothing will continue a goal by itself,** because the program has no CLEO Stop hook, and gives the command that installs it. `cleo doctor` checks this for each installed program.
+- **Two sessions that take over the same goal at the same moment** end with one holder, not two. This needs CLEO Goal 0.15.4, see below.
+- **`cleo briefing` works in the Codex sandbox,** and `cleo web start` no longer leaves its log file open on Node 26.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- If you come from a version before v2026.12.27 and use Studio, `cleo tui` or `cleo daemon serve`, follow the update order in the notes of v2026.12.27.
+
+### Update
+
+1. `npm install -g @cleocode/cleo`
+2. **Update CLEO Goal too:** `npm i -g @cleocode/goal@latest` (0.15.4 or newer). `cleo doctor goal-runtime` shows the installed version.
+3. `cleo upgrade` once in every project.
+
+### Known
+
+- A goal set in **Kimi** is stored and listed, but cannot be taken over yet.
+- Goals are not synced between computers yet; each computer keeps its own copy.
+- In Codex, trust the CLEO Stop hook under `/hooks` first. Kimi does not continue a goal by itself turn after turn; for Antigravity this is not confirmed.
+- `cleo web restart` started in another folder can show another project. Use `cleo web stop` and `cleo web start` in the folder of your project.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Added
+
+- Goals set with /goal in Codex are found and stored like those of Claude Code _(provenance: [T16652](https://github.com/kryptobaseddev/cleo/search?q=T16652&type=commits))_
+- A goal set with /goal in Claude Code or Codex can be continued in Claude Code, Codex, Kimi or Antigravity with `cleo goal resume <goal>`. The owner's words become the goal, word for word, and CLEO Goal drives it from then on. No criteria are made up: the goal says that it has none and asks for proposals. The old goal is closed as continued by the new one, its name leads to it, and the answer names the last state, the last progress and the command that reopens the old conversation. A session that was active in the last 30 minutes keeps its goal until you name it with `--from`. _(provenance: [T16662](https://github.com/kryptobaseddev/cleo/search?q=T16662&type=commits))_
+- Goals set with /goal in Kimi are found and stored like those of Claude Code and Codex _(provenance: [T16664](https://github.com/kryptobaseddev/cleo/search?q=T16664&type=commits))_
+
+### Changed
+
+- CLEO is built and tested against CLEO Goal 0.15.4. It reads a contract rule with a colon in it, lets another session go on with a goal that the engine paused, and lists each criterion once in a hand-over. Update your own copy to get it: `npm i -g @cleocode/goal@latest`. _(provenance: [T16589](https://github.com/kryptobaseddev/cleo/search?q=T16589&type=commits))_
+- Check that a goal restored on another harness keeps its progress and ignores late Stops from its prior session. _(provenance: [T16658](https://github.com/kryptobaseddev/cleo/search?q=T16658&type=commits))_
+
+### Fixed
+
+- Show the missing question hook repair when crash recovery has no saved checkpoint or more specific recovery read. _(provenance: [T15984](https://github.com/kryptobaseddev/cleo/search?q=T15984&type=commits))_
+- `cleo goal store <name>` takes every goal that `cleo goal status --open` lists. The same goal text in several sessions of Claude Code or Codex is one entry, with the newest session first and the number of the others; ending it ends all of them. `cleo session start` and `cleo resume` also store goals that are only in the transcript of an ended session, in every git worktree of the project. A stopped goal says why, such as `paused (stalled)`, with the command that continues it. `cleo goal status --text <name>` prints the owner's full words, and `cleo goal status` names a goal whose folder is gone. The hand-over of CLEO Goal 0.15.4 is read too. _(provenance: [T16651](https://github.com/kryptobaseddev/cleo/search?q=T16651&type=commits))_
+- `cleo web start` closes its log file right after it started the server, also when the start fails. _(provenance: [T16653](https://github.com/kryptobaseddev/cleo/search?q=T16653&type=commits))_
+- cleo goal resume, session start, briefing, board and doctor say when a harness has no Stop hook that continues the goal _(provenance: [T16655](https://github.com/kryptobaseddev/cleo/search?q=T16655&type=commits))_
+- A goal in a git worktree is stored at each turn end, and `cleo resume`, `cleo goal status --open`, `store`, `resume` and `end` know the goals of every checkout, wherever you call them. When the worktree is gone, `cleo goal resume` brings the goal back with its last stored turn. A copy that died no longer blocks the next one for 90 seconds, and a busy one is named with the time after which it is free. `cleo goal end` ends a paused goal, and one that was quiet for 30 minutes, and records the session that did it. `cleo goal resume --harness` says which harness you are when one was started from the shell of another. _(provenance: [T16656](https://github.com/kryptobaseddev/cleo/search?q=T16656&type=commits))_
+- cleo goal resume moves the task claims of the old goal holder when it is gone, and shows the limits of the new harness first _(provenance: [T16660](https://github.com/kryptobaseddev/cleo/search?q=T16660&type=commits))_
+- Direct agents to check the goal holder after a restore collision or lost takeover reply. Reserve install guidance for unsupported runtime commands. _(provenance: [T16661](https://github.com/kryptobaseddev/cleo/search?q=T16661&type=commits))_
+- cleo briefing works in a sandbox that refuses the uptime of the machine _(provenance: [T16665](https://github.com/kryptobaseddev/cleo/search?q=T16665&type=commits))_
+
 ## [2026.12.29] (2026-12-30)
 
 ### What is new
