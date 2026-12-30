@@ -15,11 +15,12 @@
  * @returns Resolves once the envelope is written (exit code set on failure).
  */
 export async function emitGoalStatus(task?: string, onStoreRead?: () => void): Promise<void> {
-  const [{ getProjectRoot }, { goalStatus }, { cliError, cliOutput }] = await Promise.all([
-    import('@cleocode/core/paths.js'),
-    import('@cleocode/core/goal/status.js'),
-    import('../renderers/index.js'),
-  ]);
+  const [{ getProjectRoot, mayHaveGoals }, { goalStatus }, { cliError, cliOutput }] =
+    await Promise.all([
+      import('@cleocode/core/paths.js'),
+      import('@cleocode/core/goal/status.js'),
+      import('../renderers/index.js'),
+    ]);
   const result = await goalStatus({
     projectRoot: getProjectRoot(),
     ...(task ? { taskId: task } : {}),
@@ -31,4 +32,9 @@ export async function emitGoalStatus(task?: string, onStoreRead?: () => void): P
     return;
   }
   cliOutput(result.data, { command: 'goal status', operation: 'goal.status' });
+  // T16589: a copy that died is made up here; it runs in its own process.
+  const root = getProjectRoot();
+  if (!mayHaveGoals(root)) return;
+  const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');
+  await copyChangedGoalsInBackground(root);
 }

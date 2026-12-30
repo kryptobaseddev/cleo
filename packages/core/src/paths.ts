@@ -21,6 +21,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -2695,4 +2696,39 @@ export function sweepScratch(options: SweepScratchOptions = {}): SweepScratchRes
     else result.kept++;
   }
   return result;
+}
+
+/**
+ * The folder where Claude Code keeps the session files of a project (T16589).
+ *
+ * @param root - Project root.
+ * @param env - Environment that says where Claude Code keeps its files.
+ * @returns The folder, which need not exist.
+ */
+export function claudeSessionFolder(
+  root: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const config = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude');
+  const real = existsSync(root) ? realpathSync(root) : root;
+  return join(config, 'projects', real.replace(/[^a-zA-Z0-9]/g, '-'));
+}
+
+/**
+ * Whether a project can have goals that the store does not hold yet (T16589). Cheap:
+ * a caller asks this before it loads the goal modules.
+ *
+ * @param root - Project root.
+ * @returns `true` with a goal store, a goal archive or a Claude Code session folder.
+ */
+export function mayHaveGoals(root: string): boolean {
+  return (
+    [
+      '.cleo/goals',
+      '.cleo/goals-archive',
+      '.cleo/goal-store.json',
+      '.opencode/goals',
+      '.opencode/goals-archive',
+    ].some((path) => existsSync(join(root, path))) || existsSync(claudeSessionFolder(root))
+  );
 }

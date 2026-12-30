@@ -412,6 +412,11 @@ export async function createBackup(
    */
   const captureErrors: BackupCaptureError[] = [];
 
+  // T16589: goals live in files and the store holds their copy: bring it up to date first.
+  const { copyGoalsNow } = await import('../goal/copy-stamp.js');
+  const goalsMissing = await copyGoalsNow(projectRoot);
+  if (goalsMissing) captureErrors.push({ target: 'goals', error: goalsMissing });
+
   // SQLite via VACUUM INTO.
   for (const target of sqliteTargets) {
     // These are compatibility labels, not source paths. Post-E6 both canonical

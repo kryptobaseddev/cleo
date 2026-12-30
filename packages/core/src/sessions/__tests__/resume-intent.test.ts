@@ -419,6 +419,20 @@ describe('project task search on resume (T15267)', () => {
     vi.unstubAllEnvs();
   });
 
+  it('does not start a legacy fallback once the board deadline passes (T16001)', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const run = vi.fn<mbx.MbxRunner>().mockImplementation(async () => {
+      now.mockReturnValue(1200);
+      return { ...ok(''), exitCode: 2, stderr: "Unknown option '--tasks'" };
+    });
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const page = await readMbxIntents(['T123'], undefined, root, 1200);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[1]).toEqual({ timeoutMs: 200 });
+    expect(page.unavailable).toBe(true);
+    expect(page.warning).toMatch(/agentmbx search timed out/);
+  });
+
   it('uses one scoped call, pairs only matching tasks and rechecks every lease', async () => {
     const tasks = Array.from({ length: 11 }, (_, i) => 'T' + (100 + i));
     const results = tasks

@@ -326,11 +326,18 @@ describe('cleo-rpc default-deny and the remote allowlist', () => {
   it('keeps sentient.* off cleo-rpc even though stdio MCP exposes it', () => {
     const stdio = exposedOperations().map((o) => o.domain + '.' + o.operation);
     expect(stdio).toContain('sentient.propose.enable');
-    expect(CLEO_RPC_REMOTE_OPERATIONS).toHaveLength(75);
+    expect(CLEO_RPC_REMOTE_OPERATIONS).toHaveLength(78);
     for (const op of CLEO_RPC_REMOTE_OPERATIONS) {
-      expect(['admin', 'tasks', 'check', 'pipeline', 'session', 'docs', 'memory']).toContain(
-        op.split('.')[0],
-      );
+      expect([
+        'admin',
+        'tasks',
+        'check',
+        'pipeline',
+        'session',
+        'docs',
+        'memory',
+        'goal',
+      ]).toContain(op.split('.')[0]);
       expect(stdio).toContain(op);
     }
   });
@@ -1632,7 +1639,7 @@ const T14879_OPS = [
 ];
 
 describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
-  it('exposes exactly the 10 Phase 1.6 ops, the 16 lifecycle ops and the 25 Phase 1.6f ops and the 22 T14879 ops, the read-only tasks.claim.show and the read-only admin.tool-tree (75)', () => {
+  it('exposes exactly the 10 Phase 1.6 ops, the 16 lifecycle ops and the 25 Phase 1.6f ops and the 22 T14879 ops, the read-only tasks.claim.show, the read-only admin.tool-tree and the 3 T16332 goal reads (78)', () => {
     expect([...CLEO_RPC_REMOTE_OPERATIONS].sort()).toEqual(
       [
         'admin.tool-tree',
@@ -1650,6 +1657,10 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         ...NEW_OPS,
         ...Object.keys(PHASE_1_6F),
         ...T14879_OPS,
+        // T16332 (pinned in t16332-goal-reads.test.ts)
+        'goal.status',
+        'goal.progress',
+        'goal.draft.show',
       ].sort(),
     );
     expect(NEW_OPS).toHaveLength(16);

@@ -1729,15 +1729,40 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
-/** Latest project goal across harnesses. Proof counts cover goal criteria, not linked tasks. */
+/** The command that shows a goal in full. The list also has the goals set in a harness itself. */
+export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
+
+/**
+ * The project's current goal, whichever harness set it: the open one the owner set last,
+ * else the last finished run. A goal stays current until it is met, ended or replaced, also when
+ * its run is used up. Proof counts cover goal criteria, not linked tasks.
+ */
 export type ResumeGoal =
   | { status: 'none' }
-  | { status: 'unknown' | 'withheld'; read: 'cleo goal status' }
   | {
-      status: Exclude<GoalRuntimeRunStatus, 'none'>;
-      /** The runtime selects one run. Other project goals can still be active. */
-      selection?: 'latest-live' | 'latest-finished';
+      status: 'unknown' | 'withheld';
+      /** The open goal in one line. It is never left out, however crowded the view is. */
+      line?: string;
+      state?: string;
+      read: ResumeGoalRead;
+    }
+  | {
+      /**
+       * `files-missing`: only the stored copy is left, so no state of the run is live.
+       * `unrecognized`: this CLEO does not know the state; `line` names it.
+       */
+      status: Exclude<GoalRuntimeRunStatus, 'none'> | 'files-missing' | 'unrecognized';
+      /** `latest-open`: the goal is open and nobody drives it. */
+      selection?: 'latest-live' | 'latest-open' | 'latest-finished';
+      /** The goal's id. */
       goal: string;
+      /**
+       * Title, id, counts, holder or why nobody drives it, the command that goes on, and
+       * the other open goals as a count. Absent for a goal that is over.
+       */
+      line?: string;
+      /** Next action the holder recorded. */
+      step?: string;
       runId: string;
       proven: number;
       total: number;
@@ -1745,9 +1770,11 @@ export type ResumeGoal =
       /** All criterion IDs and their states, or omitted as a unit. Match runId on the full read. */
       byCriterion?: Record<string, string>;
       updatedAt: number;
+      /** Set when a running goal had no finished turn for 30 minutes: since when (epoch ms). */
+      stalledSince?: number;
       /** First unproven criterion to inspect. Read the full status for long statements and holds. */
       next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
-      read: 'cleo goal status';
+      read: ResumeGoalRead;
     };
 
 /**
