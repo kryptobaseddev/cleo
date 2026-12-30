@@ -709,6 +709,18 @@ export async function runUpgrade(
               details: `Mirrored the metadata of ${mirrored} doc(s) onto their identity`,
             });
           }
+          // T16705: docs an earlier version left named by a text they no longer have.
+          const { findReturnedDocs, settleReturnedDoc } = await import('./docs/returned-row.js');
+          let settled = 0;
+          for (const doc of await findReturnedDocs(docsRoot))
+            if (await settleReturnedDoc(docsRoot, doc)) settled++;
+          if (settled > 0) {
+            actions.push({
+              action: 'docs_returned_text',
+              status: 'applied',
+              details: `Named ${settled} doc(s) by their current text again`,
+            });
+          }
         }
       }
     } catch (err) {
