@@ -118,6 +118,7 @@ import {
   type SilentHolders,
   savedSessionEndKey,
   sessionAdoptedEndMessage,
+  sessionOrigin,
   sessionUnboundFix,
   sessionUnboundMessage,
   startOwnSession,
@@ -760,6 +761,11 @@ export async function sessionStart(
       }
     }
 
+    // T16745: read first, since freeing the name drops bindings, and AgentMBX is asked outside.
+    const origin = await sessionOrigin(
+      projectRoot,
+      params.agentHandle ?? process.env['CLEO_AGENT_ID']?.trim() ?? null,
+    );
     // T16742: an earlier session of this name whose program is gone holds it no longer.
     const earlier: SilentHolders = params.agentHandle
       ? await freeEarlierName(projectRoot, params.agentHandle)
@@ -831,13 +837,15 @@ export async function sessionStart(
         projectRoot,
         undefined,
         silent,
-        params.agentHandle ?? process.env['CLEO_AGENT_ID']?.trim() ?? null,
+        origin,
       );
-      if (harnessParent && !owner)
+      if (origin && harnessParent && (origin.spawned || !owner))
         pushWarning({
           // @sync-invariant none:local-only the session starts; the line says how a lead proves itself
           code: 'W_SESSION_HELPER',
-          message: `Session ${sessionId} starts as a helper${harnessParent === sessionId ? ', because the session above the last one cannot be read' : ` below ${harnessParent}, as the session before it was one`}. If you lead this project, claim its lead in AgentMBX under this name (cleo session board --lead shows who holds it), then start again.`,
+          message: origin.spawned
+            ? `Session ${sessionId} starts as a worker below ${harnessParent}, which was spawned or follows one that was. A spawned worker never leads: ask the lead (cleo session board --lead).`
+            : `Session ${sessionId} starts as a helper${origin.parentId ? ` below ${origin.parentId}` : ''}, as the last session of this agent was one. If you lead this project, claim its lead in AgentMBX under this name (cleo session board --lead shows who holds it), then start again.`,
         });
       let seatDoubt: string | null = null;
       if (owner === 'unknown' || owner?.adopted) {

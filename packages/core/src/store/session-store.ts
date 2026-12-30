@@ -4116,55 +4116,61 @@ export async function isParentOver(
   return (parent.status !== 'active' || isSilent) && leadProof(root, name, isLead)();
 }
 
+/** What a new session inherits from the one it follows (T16745). */
+export interface SessionOrigin {
+  /** The session above it, or `null` when it is on record but cannot be read. */
+  readonly parentId: string | null;
+  /** A recorded spawn stands above it: it stays a worker, whatever else is proven. */
+  readonly spawned: boolean;
+}
+
 /**
- * Who stands above a session that is about to start, by the origin of the one it follows (T16745):
- * a spawned one that owns this conversation, else the newest session of the same name, ended or not.
- * A spawned session itself becomes the parent, so that its mark stays above every later one; else
- * the old parent is inherited, also when it has ended. Only AgentMBX's proof of the project's lead
- * sets it aside, and only here: a spawned session that is resumed stays a worker.
+ * The origin of a session that is about to start (T16745): that of a spawned session which owns
+ * this conversation, under any name, else that of the newest session of the same name, ended or
+ * not.
  *
- * @param sessionId - The new session.
+ * A spawned origin always wins, at a new start as at a resume ({@link isParentOver}). The spawned
+ * session itself becomes the parent, so no number of starts removes the mark. A mere parent is
+ * inherited too, also when it has ended; only there AgentMBX's proof of the project's lead makes a
+ * root. That proof asks another program, so call this before a write transaction.
+ *
  * @param root - Project root.
- * @param keys - The caller's identity keys.
- * @param name - The name it starts under.
- * @returns The inherited parent, or `null` for a root.
+ * @param name - The name the session starts under.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @returns The origin, or `null` for a root.
+ * @task T16745
  */
-async function inheritedParent(
-  sessionId: string,
+export async function sessionOrigin(
   root: string,
-  keys: readonly TerminalKey[],
   name: string | null,
-): Promise<string | null> {
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+): Promise<SessionOrigin | null> {
   const db = await getDb(root);
   const t = schema.sessions;
-  const originOf = async (id: string | undefined): Promise<string | null> => {
-    const old = id ? await getSession(id, root) : null;
-    if (!old || (await isRootSession(old, root))) return null;
-    const above = old.spawnedBySessionId ? old.id : old.parentSessionId;
-    if (!above) return null;
-    // A parent nobody can read is an unknown one, as {@link resolveHarnessParent} records it.
-    const isKnown = old.spawnedBySessionId || above !== old.id;
-    return isKnown && (await getSession(above, root)) ? above : sessionId;
-  };
+  const isSpawned = async (one: Session): Promise<boolean> =>
+    !!one.spawnedBySessionId || (await hasSpawnedAncestor(root, one));
   // A helper has a key of its own in the conversation of its lead. The bare one is the owner's.
   const provider = keys.find((k) => k.kind === 'provider');
-  const owner = provider && (await readBinding(db, provider));
-  const session = owner ? await getSession(owner.sessionId, root) : null;
-  let origin =
-    session && (session.spawnedBySessionId || (await hasSpawnedAncestor(root, session)))
-      ? await originOf(session.id)
-      : null;
-  if (origin === null && name) {
-    const [same] = db
-      .select({ id: t.id })
-      .from(t)
-      .where(or(eq(t.agentHandle, name), eq(t.agentIdentifier, name)))
-      .orderBy(desc(t.startedAt), desc(t.id))
-      .limit(1)
-      .all();
-    origin = await originOf(same?.id);
-  }
-  return origin && name && (await leadProof(root, name)()) ? null : origin;
+  const bound = provider && (await readBinding(db, provider));
+  const owner = bound ? await getSession(bound.sessionId, root) : null;
+  if (owner && (await isSpawned(owner))) return { parentId: owner.id, spawned: true };
+  if (!name) return null;
+  const [same] = db
+    .select({ id: t.id })
+    .from(t)
+    .where(or(eq(t.agentHandle, name), eq(t.agentIdentifier, name)))
+    .orderBy(desc(t.startedAt), desc(t.id))
+    .limit(1)
+    .all();
+  const old = same ? await getSession(same.id, root) : null;
+  if (!old) return null;
+  if (await isSpawned(old)) return { parentId: old.id, spawned: true };
+  if (await isRootSession(old, root)) return null;
+  // Inside a write transaction nobody is asked: in doubt it stays a helper.
+  if (!getNativeTasksDb(root)?.isTransaction && (await leadProof(root, name)())) return null;
+  const above = old.parentSessionId;
+  const isKnown = above && above !== old.id && (await getSession(above, root));
+  return { parentId: isKnown ? above : null, spawned: false };
 }
 
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
@@ -4254,7 +4260,7 @@ export async function findHarnessOwner(
  * @param cwd - Working directory for DB resolution.
  * @param keys - The caller's identity keys (defaults to the live terminal's).
  * @param silent - Sessions that cannot be the parent while they are silent (T16742).
- * @param name - The name the session starts under: it inherits the origin of its agent (T16745).
+ * @param origin - What the session inherits, from {@link sessionOrigin}; read here when absent.
  * @returns The parent to store, and the owner found, or `'unknown'`.
  * @task T15649
  */
@@ -4263,16 +4269,19 @@ export async function resolveHarnessParent(
   cwd?: string,
   keys?: readonly TerminalKey[],
   silent?: SilentHolders,
-  name: string | null = null,
+  origin?: SessionOrigin | null,
 ): Promise<{ parentSessionId: string | null; owner: HarnessOwner | 'unknown' | null }> {
   const owner = await findHarnessOwner(cwd, undefined, undefined, keys, silent).catch(
     () => 'unknown' as const,
   );
   if (owner === 'unknown') return { parentSessionId: sessionId, owner };
-  if (owner && !owner.adopted) return { parentSessionId: owner.session.id, owner };
-  const root = cwd ?? getProjectRoot();
-  const origin = await inheritedParent(sessionId, root, keys ?? resolveTerminalKeys(), name);
-  return { parentSessionId: origin, owner };
+  const from =
+    origin === undefined ? await sessionOrigin(cwd ?? getProjectRoot(), null, keys) : origin;
+  // A spawned origin stands before the live owner of the harness, which may be no worker.
+  if (owner && !owner.adopted && !from?.spawned)
+    return { parentSessionId: owner.session.id, owner };
+  // A parent nobody can read is an unknown one, which the session's own id says.
+  return { parentSessionId: from ? (from.parentId ?? sessionId) : null, owner };
 }
 
 /**
@@ -4512,8 +4521,15 @@ export async function ensureAgentSession(
         // An ended session may have freed the shared key while the harness's owner lives (T15649).
         parentSessionId:
           parent?.id ??
-          (await resolveHarnessParent(id, scope.worktreeRoot, keys, undefined, agentId))
-            .parentSessionId,
+          (
+            await resolveHarnessParent(
+              id,
+              scope.worktreeRoot,
+              keys,
+              undefined,
+              await sessionOrigin(scope.worktreeRoot, agentId, keys),
+            )
+          ).parentSessionId,
       },
       scope.worktreeRoot,
     );
