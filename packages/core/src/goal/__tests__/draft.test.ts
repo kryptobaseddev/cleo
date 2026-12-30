@@ -105,6 +105,7 @@ describe('draftGoal (T13793)', () => {
       path.endsWith(join('.opencode', 'goals', `${id}-${other}`.toLowerCase(), 'goal.yaml')),
     ).toBe(true);
     expect(contract.cleo).toEqual({ tasks: [{ id }, { id: other }] });
+    expect(contract.outcome).toBe(`${id}: goal draft fixture\n${other}: second task`);
     expect(contract.criteria.map((c) => [c.check.kind, c.proves])).toEqual([
       ['verifier', [`${id}#${ac1}`]],
       ['command', [`${id}#${ac2}`]],

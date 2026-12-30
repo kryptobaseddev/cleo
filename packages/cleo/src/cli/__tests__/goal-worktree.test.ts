@@ -27,6 +27,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { goalCopyLock } from '@cleocode/core/goal/copy-stamp.js';
+import { buildGoalDraft, renderGoalYaml } from '@cleocode/core/goal/draft.js';
 import { acquireLock } from '@cleocode/core/store/lock.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -151,6 +152,38 @@ beforeEach(() => {
 });
 afterEach(
   () => RUNS_HERE && rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
+);
+
+it.runIf(RUNS_HERE)(
+  'T16681 admits distinct task drafts but refuses another copy of the first',
+  () => {
+    const start = (id: string, title: string, slug: string, session: string) => {
+      const task = { id, title, description: title, size: null, acceptance: [title] };
+      const draft = buildGoalDraft([{ task, rows: [] }], [], { root: main, id: slug });
+      const folder = join(main, '.cleo', 'goals', slug);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, 'goal.yaml'), renderGoalYaml(draft));
+      return run(
+        main,
+        { CLAUDE_CODE_SESSION_ID: session, CLEO_HOOK_PROVIDER: 'claude-code' },
+        'cleo-goal',
+        ['start', slug, '--session', session, '--json'],
+      );
+    };
+    const report = start('T005', 'Send the monthly report', 'report', HOLDER);
+    expect(report.stdout, report.stderr).toContain('"ok":true');
+    const search = start('T006', 'Fix search ranking', 'search', NEXT);
+    expect(search.stdout, search.stderr).toContain('"ok":true');
+    const copy = start(
+      'T005',
+      'Send the monthly report',
+      'copy',
+      'cccccccc-3333-4333-8333-333333333333',
+    );
+    expect(copy.stdout, copy.stderr).toContain('"code":"E_TRIAGE"');
+    expect(existsSync(join(main, '.cleo', 'goals', 'copy', 'run.json'))).toBe(false);
+  },
+  60_000,
 );
 
 describe.runIf(RUNS_HERE)('a goal in a git worktree (T16656)', () => {
