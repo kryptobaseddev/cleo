@@ -535,25 +535,39 @@ describe('open-goal test/unit/autonomy-level.test.ts', () => {
       ]);
     });
 
-    test('names an entry YAML read as a mapping, and a block written as plain text', () => {
+    test('reads a rule with a colon back as the owner wrote it, and names what it cannot', () => {
+      const parse = (from: string, to: string) => {
+        expect(valid).toContain(from);
+        return parseContract(valid.replace(from, () => to));
+      };
+      const rule = '  - No new runtime dependencies';
+      const colon = 'Never change the API: other teams use it';
+      const read = parse(rule, `${rule}\n  - ${colon}\n  - Node version: 24.0 # for now`);
+      expect(read.contract?.constraints).toEqual([
+        'No new runtime dependencies',
+        colon,
+        'Node version: 24.0',
+      ]);
+      expect(read.unread).toBeUndefined();
+      const stops = parse('escalate_when: [A fix', `escalate_when: [{${colon}}, A fix`);
+      expect(stops.contract?.stop.escalate_when[0]).toBe(colon);
+      // Two lines of one entry are no sentence: it is named, and the next one is still read.
+      const two = parse(rule, `  - Never: this\n    nor: that\n  - ${colon}`);
+      expect(two.contract?.constraints).toEqual([colon]);
+      expect(two.unread).toEqual(['constraints[0]']);
+    });
+
+    test('names a block written as plain text, and nothing that may be one', () => {
       const unread = (from: string, to: string) => {
         expect(valid).toContain(from);
         return parseContract(valid.replace(from, () => to)).unread;
       };
-      const rule = '  - No new runtime dependencies';
-      expect(unread(rule, '  - Never change the API: other teams use it')).toEqual([
-        'constraints[0]',
-      ]);
-      expect(unread(rule, `${rule}\n  - Never change the API: other teams use it`)).toEqual([
-        'constraints[1]',
-      ]);
-      expect(
-        unread(/^scope:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?', 'scope: only the shop\n'),
-      ).toEqual(['scope']);
-      // These may be plain text: the owner's words, a list of one, a linked task.
+      const scope = /^scope:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      expect(unread(scope, 'scope: only the shop\n')).toEqual(['scope']);
       const intent = /^intent:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
       expect(unread(intent, 'intent: Make checkout fast\n')).toBeUndefined();
-      expect(unread(`constraints:\n${rule}`, 'constraints: No new dependencies')).toBeUndefined();
+      const constraints = 'constraints:\n  - No new runtime dependencies';
+      expect(unread(constraints, 'constraints: No new dependencies')).toBeUndefined();
       expect(unread('invariants:', 'cleo: {tasks: [T1]}\ninvariants:')).toBeUndefined();
     });
 
