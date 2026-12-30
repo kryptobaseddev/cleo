@@ -61,6 +61,7 @@ import {
   countRows,
   GLOBAL_HOME_RULES,
   integrityCheck,
+  isDeviceOnlyPath,
   isGlobalRunPath,
   KEY_COUNT_TABLES,
   sha256File,
@@ -589,6 +590,10 @@ function placeSection(
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     replacePortableFile(dst, { copyFrom: src });
   }
+  // A database in a folder that never leaves the device stays out too (T16694), of the checks as well.
+  plan.section.databases = plan.section.databases.filter(
+    (d) => !(isDeviceOnlyPath(d.relPath) && machineLocalFile?.(d.relPath) === 'skip'),
+  );
   for (const d of plan.section.databases) {
     const src = path.join(stagingDir, d.bundlePath);
     const dst = path.join(plan.destDir, d.relPath);

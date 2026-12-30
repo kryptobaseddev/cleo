@@ -446,7 +446,12 @@ describe('portable bundle v2 (T12318)', () => {
       ]);
       db.close();
     }
-    for (const file of await databases(false)) {
+    const safety = await databases(false);
+    const kept = (await archiveEntries(path.join(tmp, 'safety.tar.gz'))).join('\n');
+    for (const folder of ['goals', 'goals-archive']) {
+      expect(kept).toContain(`/cleo/${folder}/g1/ledger.jsonl`);
+    }
+    for (const file of safety) {
       expect(fs.readFileSync(file).includes('PRIVATE-SAVED-TEXT'), file).toBe(true);
     }
   });

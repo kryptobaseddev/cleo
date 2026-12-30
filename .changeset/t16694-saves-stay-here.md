@@ -7,6 +7,8 @@ summary: What agents save with cleo save, file copies of the write hook and stor
 
 v2026.12.29 and v2026.12.30 sent these texts to your other devices when a project syncs, and put them into cloud snapshots and exported bundles. Now they leave the computer on none of these ways, also not when an older version had them waiting to be sent, or when an old copy of the store lies in `.cleo`.
 
-Stored goals and the goal folders in `.cleo` never went out with a sync, but cloud snapshots and bundles had them. They no longer do.
+Stored goals and the goal folders in `.cleo` never went out with a sync, but cloud snapshots and bundles had them. They no longer do. A snapshot an older version made still restores and pulls; its goals and saves are left out, and yours stay as they are.
+
+An older version does not read snapshots this one makes. It would take the missing goals for deleted ones and remove its own, so it asks for an update instead.
 
 Backups on this computer (`cleo backup add`) keep all of this. A bundle you export or a restore on another computer does not have it.

@@ -1504,9 +1504,10 @@ function capturePin(
 /**
  * Drop what the journal still holds of the {@link DEVICE_ONLY_TABLES} (T16694):
  * captures and ops an earlier release wrote. They are never sealed, packed or
- * set aside. The other ops of such a transaction move up, their row undo with
- * them, since both are read by position. A transaction not packed yet that held
- * nothing else goes: the server takes no transaction without an op, and a
+ * set aside. A transaction already packed is left as it is: it was sent, or its
+ * sealed segment is about to be. The other ops of such a transaction move up, their row undo with
+ * them, since both are read by position. A transaction that held nothing else
+ * goes: the server takes no transaction without an op, and a
  * receiver allows a gap in the numbers. Reads by index when there is nothing.
  *
  * @param db - The store, inside the caller's transaction.
@@ -1516,7 +1517,11 @@ export function dropDeviceOnlyChanges(db: DatabaseSync, scope: TableScope): void
   const gone: Array<{ txn: string; idx: number }> = [];
   for (const table of DEVICE_ONLY_TABLES[scope]) {
     db.prepare('DELETE FROM _sync_capture WHERE tbl = ?').run(table);
-    const ops = db.prepare('SELECT txn, idx FROM _sync_op WHERE tbl = ?').all(table);
+    const ops = db
+      .prepare(
+        "SELECT o.txn, o.idx FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn WHERE o.tbl = ? AND t.state = 'sealed'",
+      )
+      .all(table);
     gone.push(...ops.map((r) => ({ txn: String(r.txn), idx: Number(r.idx) })));
   }
   if (gone.length === 0) return;
@@ -1552,7 +1557,7 @@ export function dropDeviceOnlyChanges(db: DatabaseSync, scope: TableScope): void
     'UPDATE _sync_txn SET op_count = (SELECT count(*) FROM _sync_op o WHERE o.txn = _sync_txn.txn) WHERE txn = ?',
   );
   const dropEmpty = db.prepare(
-    "DELETE FROM _sync_txn WHERE txn = ? AND op_count = 0 AND state = 'sealed' AND kind <> 'retire'",
+    "DELETE FROM _sync_txn WHERE txn = ? AND op_count = 0 AND kind <> 'retire'",
   );
   for (const txn of new Set(gone.map((r) => r.txn))) {
     recount.run(txn);

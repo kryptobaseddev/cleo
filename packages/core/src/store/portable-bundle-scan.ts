@@ -112,7 +112,7 @@ const AUDIT_SECRET_REL = 'audit/.audit-secret';
 const AUDIT_SECRET_REMEDY =
   'Docs audit checkpoint key (HMAC). Without it, the next read or write of the docs audit trail mints a new key, and checkpoints written under the old key no longer verify on this machine.';
 
-/** Walk rules for a project `.cleo/` directory. */
+/** Walk rules for a project `.cleo/` directory; what leaves the device takes {@link PROJECT_SHARED_RULES}. */
 export const PROJECT_SECTION_RULES: SectionRules = {
   excludedDirs: {
     backups: 'local snapshots (regenerable; the live stores are captured via VACUUM INTO)',
@@ -120,8 +120,6 @@ export const PROJECT_SECTION_RULES: SectionRules = {
     cache: 'cache (regenerable)',
     logs: 'logs (machine-local)',
     locks: 'lock directory (machine-local runtime state)',
-    goals: 'goals with their evidence (they stay on this device; T16694)',
-    'goals-archive': 'goals with their evidence (they stay on this device; T16694)',
   },
   excludedDirNamesAnywhere: {
     worktrees: 'git worktrees (recreated per machine)',
@@ -135,6 +133,35 @@ export const PROJECT_SECTION_RULES: SectionRules = {
         ? AUDIT_SECRET_REMEDY
         : null,
 };
+
+/** Folders of a project's `.cleo/` that never leave the device (T16694): goals with their evidence. */
+const DEVICE_ONLY_DIRS = ['goals', 'goals-archive'];
+
+/** {@link PROJECT_SECTION_RULES} for a copy that leaves the device; a local safety copy keeps every folder. */
+export const PROJECT_SHARED_RULES: SectionRules = {
+  ...PROJECT_SECTION_RULES,
+  excludedDirs: {
+    ...PROJECT_SECTION_RULES.excludedDirs,
+    ...Object.fromEntries(
+      DEVICE_ONLY_DIRS.map((dir) => [
+        dir,
+        'goals with their evidence (they stay on this device; T16694)',
+      ]),
+    ),
+  },
+};
+
+/**
+ * Whether a path is in a folder that never leaves the device. A snapshot of
+ * v2026.12.30 or older can still list one.
+ *
+ * @param relPath - Path relative to the project's `.cleo/`.
+ * @returns `true` when no snapshot may place, compare or remove it.
+ * @task T16694
+ */
+export function isDeviceOnlyPath(relPath: string): boolean {
+  return DEVICE_ONLY_DIRS.some((dir) => relPath.startsWith(`${dir}/`));
+}
 
 /** Secret files in the global CLEO home and what losing each one costs. */
 const GLOBAL_SECRETS: Readonly<Record<string, string>> = {

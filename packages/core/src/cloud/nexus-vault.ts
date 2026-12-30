@@ -115,7 +115,8 @@ import {
 } from '../store/portable-bundle-import.js';
 import {
   integrityCheck,
-  PROJECT_SECTION_RULES,
+  isDeviceOnlyPath,
+  PROJECT_SHARED_RULES,
   type SectionScan,
   scanSection,
   sha256File,
@@ -188,6 +189,7 @@ import {
   VAULT_FILES_KEY,
   VAULT_FORK_KEY,
   VAULT_FORMAT_KEY,
+  VAULT_FORMAT_WITHOUT_LOCAL_ROWS,
   VAULT_GLOBAL_CONFIG_LOCAL_KEYS,
   VAULT_MANIFEST_FORMAT_VERSION,
   type VaultManifest,
@@ -326,6 +328,10 @@ function machineLocalFile(relPath: string): 'keep' | 'skip' | null {
 
 /** A plain file outside the vault's hashed inventory ({@link machineLocalFile}). */
 const inventoryExcluded = (relPath: string): boolean => machineLocalFile(relPath) !== null;
+
+/** Whether a path of this store's section never leaves the device (T16694). */
+const staysHere = (t: VaultTarget, relPath: string): boolean =>
+  t.scope === 'project' && isDeviceOnlyPath(relPath);
 
 /** Options shared by the vault commands. */
 export interface NexusVaultCommandOptions extends NexusVaultOptions {
@@ -769,7 +775,7 @@ function formatWarning(t: VaultTarget, cp: Checkpoint | null | undefined): Cloud
   if (!cp) return null;
   const format = vaultManifestFormat(cp.manifest, hashKeyOf(t.dataKey));
   // Format 2 is compared in its own terms (local rows counted, T13808).
-  if (format === VAULT_MANIFEST_FORMAT_VERSION || format === 2) return null;
+  if (format !== 'unknown' && format >= 2) return null;
   return {
     code: 'W_NEXUS_VAULT_FORMAT',
     message:
@@ -936,7 +942,9 @@ function fileChangesSinceSync(
   const recorded = synced?.files;
   if (git.mode === 'unknown' || recorded === undefined) return null;
   const marked = new Set(syncedMarks(t, synced));
-  const skip = (p: string) => git.mode === 'known' && (git.tracked.has(p) || marked.has(p));
+  // An older CLEO recorded the goal folders too (T16694).
+  const skip = (p: string) =>
+    staysHere(t, p) || (git.mode === 'known' && (git.tracked.has(p) || marked.has(p)));
   const out = new Set<string>();
   for (const [p, digest] of local) {
     if (!skip(p) && recorded[p] !== digest.slice(0, SYNC_FILE_DIGEST_LENGTH)) out.add(p);
@@ -948,7 +956,8 @@ function fileChangesSinceSync(
 /**
  * Compare this store with a snapshot it synced, table by table (T13038): the
  * file inventory is judged path by path when `changes` is known, else by its
- * hash (without it when git cannot say, {@link comparable}).
+ * hash (without it when git cannot say, {@link comparable}). A database only
+ * the snapshot has, in a goal folder, came from an older CLEO (T16694).
  */
 function compareWithSynced(
   local: Pick<VaultManifest, 'tables'>,
@@ -956,7 +965,9 @@ function compareWithSynced(
   git: GitTracking,
   changes: readonly string[] | null,
 ): ReturnType<typeof compareVaultManifests> {
-  const rows = compareVaultManifests(local, comparable(snapshot, git));
+  const rows = compareVaultManifests(local, comparable(snapshot, git)).filter(
+    (r) => r.localRows !== null || !r.table.startsWith(vaultDatabaseKey('goals/')),
+  );
   if (changes === null) return rows;
   return rows.map((r) => (r.table === VAULT_FILES_KEY ? { ...r, match: changes.length === 0 } : r));
 }
@@ -1337,7 +1348,7 @@ function sectionScan(t: VaultTarget): {
 } {
   const sectionRoot = t.scope === 'global' ? t.storeRoot : path.join(t.storeRoot, '.cleo');
   const rules =
-    t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SECTION_RULES;
+    t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SHARED_RULES;
   return {
     sectionRoot,
     scan: scanSection(sectionRoot, rules),
@@ -1529,8 +1540,8 @@ function authoritativeOmitted(err: unknown): boolean {
  * travelled, so the journal declares no delete for them; the checkpoint names
  * them `pruned`, so the server's row rule takes them off the parent's count.
  * Per table, the shortfall against the tallies, capped by the local rows the
- * parent itself held ({@link parentLocalRows}); a parent in the current format
- * prunes nothing.
+ * parent itself held ({@link parentLocalRows}); a parent whose format already
+ * left them out prunes nothing.
  *
  * @param parentFormat - The parent's {@link vaultManifestFormat}.
  * @param tallies - The window's tallies.
@@ -1545,7 +1556,7 @@ export function formatTransitionPruned(
   localRows: Readonly<Record<string, number>>,
 ): { tallies: JournalTallies; pruned: Record<string, number> } {
   const pruned: Record<string, number> = {};
-  if (parentFormat === 'unknown' || parentFormat >= VAULT_MANIFEST_FORMAT_VERSION) {
+  if (parentFormat === 'unknown' || parentFormat >= VAULT_FORMAT_WITHOUT_LOCAL_ROWS) {
     return { tallies, pruned };
   }
   const rows = { ...tallies.rows };
@@ -1869,7 +1880,8 @@ async function pushJournalCheckpoint(
       // the manifest only to a server that takes the list; the list only shrinks along the lineage.
       const authoritative = await snapshotAuthoritativeTables(conn, t, keys, parent);
       const parentFormat = vaultManifestFormat(parent.manifest, hashKeyOf(t.dataKey));
-      const transition = parentFormat !== 'unknown' && parentFormat < VAULT_MANIFEST_FORMAT_VERSION;
+      const transition =
+        parentFormat !== 'unknown' && parentFormat < VAULT_FORMAT_WITHOUT_LOCAL_ROWS;
       const formatPruned = formatTransitionPruned(
         parentFormat,
         taken.read.tallies,
@@ -2511,7 +2523,7 @@ async function enableSyncPushImpl(
     const changed =
       local === null
         ? ['(no store)']
-        : compareVaultManifests(local.manifest, comparable(parent.manifest, git))
+        : compareWithSynced(local.manifest, parent.manifest, git, null)
             .filter(
               (r) => r.table !== VAULT_FILES_KEY && !isVaultAnnotationKey(r.table) && !r.match,
             )
@@ -4028,6 +4040,7 @@ async function pullVaultOnlyEntries(a: {
     // Never-synced local copies stay (T13020); machine-local and git-tracked paths are never placed (T13005, T13019).
     const placeable = (rel: string, gitTracked: boolean): boolean =>
       machineLocalFile(rel) === null &&
+      !staysHere(t, rel) &&
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
       (last !== undefined || !fs.existsSync(path.join(sectionRoot, rel)));
@@ -4185,7 +4198,7 @@ async function restoreNexusVaultImpl(
   const targetCp = trusted.find((c) => c.checkpointId === target);
   const format = targetCp ? vaultManifestFormat(targetCp.manifest, hashKeyOf(t.dataKey)) : null;
   // Format 2 is format 3 with local rows counted: a restore checks it that way (T13808).
-  if (format !== null && format !== VAULT_MANIFEST_FORMAT_VERSION && format !== 2) {
+  if (format === 'unknown' || (format !== null && format < 2)) {
     throw vaultError(
       'E_NEXUS_VAULT_VERIFY_FAILED',
       format === 'unknown'
@@ -4282,7 +4295,7 @@ async function restoreNexusVaultImpl(
     // Never-synced local files kept in place of the snapshot's copies (T13020).
     const keptUnsynced: string[] = [];
     const placement = (rel: string): 'keep' | 'skip' | null => {
-      const own = machineLocalFile(rel);
+      const own = staysHere(t, rel) ? 'skip' : machineLocalFile(rel);
       if (own !== null) return own;
       if (git.mode !== 'none' && (snapshotTracked.has(rel) || git.tracked.has(rel))) return 'skip';
       return git.mode === 'unknown' || keepUnsynced ? 'keep' : null;

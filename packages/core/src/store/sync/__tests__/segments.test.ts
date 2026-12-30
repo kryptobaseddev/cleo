@@ -406,6 +406,24 @@ describe('segment outbox: T13287 review fixes', () => {
       expect(pack(db)).toEqual([['c']]);
     });
 
+    it('a transaction already packed is left as it is', async () => {
+      const db = await store();
+      write(db, addTask('A', 'a'));
+      expect(pack(db)).toEqual([['a']]);
+      asSave(db, 'a');
+      write(db, addTask('B', 'b'));
+      expect(pack(db)).toEqual([['b']]);
+      expect(
+        db.prepare("SELECT uid FROM _sync_op WHERE tbl = 'tasks_saved_records'").all(),
+      ).toEqual([{ uid: 'a' }]);
+      expect(
+        db.prepare('SELECT state, op_count AS n FROM _sync_txn ORDER BY local_seq').all(),
+      ).toEqual([
+        { state: 'segmented', n: 1 },
+        { state: 'segmented', n: 1 },
+      ]);
+    });
+
     it('a captured one is neither sealed nor set aside', async () => {
       const db = await store();
       captured(db, 's1');
