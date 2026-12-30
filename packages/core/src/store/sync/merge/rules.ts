@@ -34,6 +34,7 @@
 
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { PIPELINE_STAGES } from '../../../lifecycle/stages.js';
+import { type SyncColumn, syncCatalogTable } from './sync-catalog.js';
 import type { TableMergeSpec } from './types.js';
 
 /** A table's merge rules, without its live column list. */
@@ -301,7 +302,20 @@ export function implementedMergeRuleIds(): string[] {
  * @returns The table's spec; plain per-field LWW when it has no entry.
  */
 export function mergeSpecFor(table: string, columns: readonly string[]): TableMergeSpec {
-  return { ...(SYNC_MERGE_RULES[table] ?? {}), columns };
+  const synced = syncCatalogTable('project', table) ?? syncCatalogTable('global', table);
+  const known: Readonly<Record<string, SyncColumn>> =
+    synced && 'columns' in synced ? synced.columns : {};
+  const where = (test: (c: SyncColumn) => boolean) =>
+    columns.filter((name) => {
+      const c = Object.hasOwn(known, name) ? known[name] : undefined;
+      return c !== undefined && test(c);
+    });
+  return {
+    ...(SYNC_MERGE_RULES[table] ?? {}),
+    columns,
+    stamps: where((c) => c.timestamp === true),
+    nullable: where((c) => !c.notNull && c.onWire !== false && c.class !== 'portable-secret'),
+  };
 }
 
 /**

@@ -130,6 +130,16 @@ export interface TableMergeSpec {
    */
   readonly bookkeeping?: readonly string[];
   /**
+   * Timestamp columns. In an insert they say when that device wrote the row, so
+   * two inserts of one row merge them by LWW without a conflict (T16717).
+   */
+  readonly stamps?: readonly string[];
+  /**
+   * Columns an op carries that may be NULL: one that a delete's before-image
+   * leaves out was NULL for its writer (T16716).
+   */
+  readonly nullable?: readonly string[];
+  /**
    * Columns a terminal status fixes (T13243): whenever the merged `status`
    * column holds a key of `map`, `column` shows the mapped value, so the two
    * never disagree after a race (a task done with stage `cancelled`). The
@@ -164,9 +174,9 @@ export type MergeConflictKind =
   | 'field'
   /** A typed merge rule refused or overrode a write. */
   | 'typed-rule'
-  /** An update of a row the stream has deleted: the op is voided and stays revivable. */
+  /** An update of a row the stream has deleted, or an older insert of it: voided, stays revivable. */
   | 'edit-vs-delete'
-  /** A delete of a row whose fields carry newer writes than the delete. */
+  /** A delete of a row that holds values its writer had not seen. */
   | 'delete-vs-edit'
   /** (applier) A reference to a deleted row: the op is voided and stays revivable. */
   | 'dangling-ref'
