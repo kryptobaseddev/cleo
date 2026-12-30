@@ -196,6 +196,20 @@ async function goalStatusAnswered() {
 }
 
 /**
+ * Whether stdout is made for a shell variable (`--field`, or an `--output` that is no envelope):
+ * a failure then leaves it empty (ADR-086 §2.2, T16627). launcher.sh and the native client agree.
+ */
+function scalarFormAsked() {
+  const end = args.indexOf('--');
+  const own = end === -1 ? args : args.slice(0, end);
+  return own.some(
+    (arg, i) =>
+      /^--field(=|$)/.test(arg) ||
+      /^--output=(id|table|count|silent)$/.test(own[i - 1] === '--output' ? `--output=${arg}` : arg),
+  );
+}
+
+/**
  * Run the CLI in a child process and relay its exit. A child SIGABRT becomes
  * the typed E_CLI_ABORTED envelope (exit 1), never exit 134 (T14856).
  *
@@ -239,7 +253,7 @@ async function runCliChild(capArgs) {
           'Run "cleo doctor" to check the project store size; if it reports a bloated store, ' +
           'run "cleo session archive" to move old session payloads out of the database ' +
           '(reversible with "cleo session archive-restore <file>"), then retry.';
-        process.stdout.write(
+        (scalarFormAsked() ? process.stderr : process.stdout).write(
           `${JSON.stringify({ success: false, error: { code: 1, codeName: 'E_CLI_ABORTED', message, fix, retryable: false } })}\n`,
         );
         process.stderr.write(`cleo: E_CLI_ABORTED: ${message} ${fix}\n`);
