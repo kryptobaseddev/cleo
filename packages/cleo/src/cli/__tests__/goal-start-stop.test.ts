@@ -4,7 +4,8 @@
  *
  * @task T15908
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -16,7 +17,7 @@ import {
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { copyGoals } from '@cleocode/core/goal/copy.js';
+import { COPY_WAIT_MS, copyGoals } from '@cleocode/core/goal/copy.js';
 import { resumeGoal } from '@cleocode/core/goal/resume.js';
 import { startGoal } from '@cleocode/core/goal/start.js';
 import { delegatedGoalProvider } from '@cleocode/core/goal/start-authority.js';
@@ -39,6 +40,7 @@ const cli = join(
   'cli.js',
 );
 const SESSION = 'harness-1';
+const dist = fileURLToPath(new URL('../../../dist/cli/index.js', import.meta.url));
 let env: TestDbEnv;
 let root: string;
 let goal: string;
@@ -121,10 +123,17 @@ async function deliverStop(provider: StopDispatchProvider, session: string) {
   );
   const cwd = vi.spyOn(process, 'cwd').mockReturnValue(root);
   try {
-    return await stopDispatch(input, stopEnv, {
-      ...processStopDispatchDeps(provider, stopEnv),
+    const deps = processStopDispatchDeps(provider, stopEnv);
+    const inline = vi.spyOn(deps, 'tickInProcess');
+    const external = vi.spyOn(deps, 'runTick');
+    const answer = await stopDispatch(input, stopEnv, {
+      ...deps,
       stateDir: join(root, 'state'),
     });
+    // A skipped dispatch would also return an empty answer for a late Stop.
+    const tick = external.mock.calls.length ? external : inline;
+    expect(tick).toHaveResolvedWith(expect.objectContaining({ status: 0 }));
+    return answer;
   } finally {
     cwd.mockRestore();
   }
@@ -167,7 +176,7 @@ it('T16658: only the new holder advances a goal recovered across harnesses', asy
   await deliverStop('claude-code', SESSION);
   expect(turn()).toBe(1);
   const yaml = readFileSync(join(goal, 'goal.yaml'));
-  expect(await copyGoals(root, { slug: 'ship-a', wait: true })).toMatchObject([
+  expect(await copyGoals(root, { slug: 'ship-a', wait: COPY_WAIT_MS })).toMatchObject([
     { id: expect.any(String), notStored: [] },
   ]);
   renameSync(goal, join(root, 'previous-folder'));
@@ -196,13 +205,59 @@ it('T16658: only the new holder advances a goal recovered across harnesses', asy
   expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
     error: { code: 'E_TAKEOVER_HOLDER_LIVE' },
   });
-  await deliverStop('claude-code', SESSION);
+  expect(await deliverStop('claude-code', SESSION)).toEqual({ stdout: '' });
   expect(turn()).toBe(1);
 
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
   vi.stubEnv('CODEX_THREAD_ID', 'replacement');
-  await deliverStop('codex', 'replacement');
+  const resumed = await deliverStop('codex', 'replacement');
+  expect(JSON.parse(resumed.stdout)).toMatchObject({ decision: 'block' });
   expect(turn()).toBe(2);
+}, 45_000);
+
+it('T16658: only one of two concurrent replacements can advance the run', async () => {
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
+  const started = await startGoal('ship-a', root);
+  if (!started.success) throw new Error(started.error.message);
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+
+  // resumeGoal invokes the runtime synchronously. Separate CLIs can actually contend.
+  const attempt = async (id: string) => {
+    const child = spawn(process.execPath, [dist, 'goal', 'resume', 'ship-a', '--from', SESSION], {
+      cwd: root,
+      env: {
+        ...process.env,
+        CODEX_THREAD_ID: id,
+        CLEO_ROOT: root,
+        CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+        CLEO_AGENTMBX_DISABLE: '1',
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+      timeout: 30_000,
+    });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      stdout += chunk;
+    });
+    const [code] = await once(child, 'close');
+    return { id, code, answer: JSON.parse(stdout) };
+  };
+  const [a, b] = await Promise.all([attempt('first'), attempt('second')]);
+  const [winner, loser] = a.code === 0 ? [a, b] : [b, a];
+  expect(winner.code).toBe(0);
+  expect(winner.answer).toMatchObject({
+    success: true,
+    data: { handover: { runId: started.data.runId, to: { sessionID: winner.id } } },
+  });
+  expect(loser.code).toBeGreaterThan(0);
+  expect(loser.answer.error.code).toMatch(/^E_TAKEOVER_(HOLDER_CHANGED|STALE)$/);
+  vi.stubEnv('CODEX_THREAD_ID', loser.id);
+  expect(await deliverStop('codex', loser.id)).toEqual({ stdout: '' });
+  expect(turn()).toBe(0);
+  vi.stubEnv('CODEX_THREAD_ID', winner.id);
+  const resumed = await deliverStop('codex', winner.id);
+  expect(JSON.parse(resumed.stdout)).toMatchObject({ decision: 'block' });
+  expect(turn()).toBe(1);
 }, 45_000);
 
 describe('the command that records a --session target (T15908)', () => {
@@ -221,7 +276,6 @@ describe('the command that records a --session target (T15908)', () => {
     const command = /`(\[ .*)`/.exec(refused.error.fix ?? '')?.[1] ?? '';
     expect(command).toContain('cleo session resume');
 
-    const dist = fileURLToPath(new URL('../../../dist/cli/index.js', import.meta.url));
     writeFileSync(
       join(root, 'bin', 'cleo'),
       `#!/bin/sh\necho ran >> "${join(root, 'ran')}"\nexec "${process.execPath}" "${dist}" "$@"\n`,
