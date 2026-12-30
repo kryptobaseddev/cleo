@@ -174,6 +174,56 @@ describe('readOpenPlans (T16615)', () => {
     expect(all?.lines[2]).not.toContain('waits for the owner');
   });
 
+  it.each([
+    ['Start recovery-tools-extended?', ['recovery-tools-extended']],
+    ['Start recovery-tools?', ['recovery-tools']],
+    [
+      'Review both recovery-tools and recovery-tools-extended?',
+      ['recovery-tools', 'recovery-tools-extended'],
+    ],
+    ['Read old mailboxes?', []],
+    ['Approve this plan?', []],
+  ])('%s is about the plans it names whole (T16683, T16682)', async (question, named) => {
+    const slugs = ['recovery-tools', 'recovery-tools-extended'];
+    await plan('T001', '# Alpha review\n', 'recovery-tools');
+    await plan('T001', '# Beta check\n', 'recovery-tools-extended');
+    const { decisionId } = await askOwner(
+      env.tempDir,
+      'T001',
+      {
+        question,
+        options: [
+          { label: 'Yes', description: 'Do it.' },
+          { label: 'No', description: 'Leave it.' },
+        ],
+        recommended: 'Yes',
+      },
+      { CLEO_SESSION_ID: ASKER },
+    );
+    const asked = `waits for the owner: "${question}" cleo ask show ${decisionId}`;
+    /** The slugs of the lines that say this. */
+    const saying = async (text: string) =>
+      ((await readOpenPlans(env.tempDir, 'T001'))?.lines ?? [])
+        .filter((line) => line.includes(text))
+        .map((line) => line.slice(line.lastIndexOf(' ') + 1))
+        .sort();
+    expect((await readOpenPlans(env.tempDir, 'T001'))?.waitingOnOwner).toBe(named.length);
+    expect(await saying(asked)).toEqual(named);
+    // Every plan of the task still shows the question.
+    expect(await saying(`cleo ask show ${decisionId}`)).toEqual(slugs);
+
+    // A proposed plan waits anyway; the question still stands only at the plan it names.
+    for (const slug of slugs) {
+      const proposed = await updateDocBySlug(env.tempDir, { slug, status: 'proposed' });
+      expect(proposed.ok, JSON.stringify(proposed)).toBe(true);
+    }
+    expect((await readOpenPlans(env.tempDir, 'T001'))?.waitingOnOwner).toBe(2);
+    expect(await saying(asked)).toEqual(named);
+    expect(await saying('waits for the owner to accept it')).toEqual(
+      slugs.filter((slug) => !named.includes(slug)),
+    );
+  });
+
   it('shows the plans that wait for the owner first and as such', async () => {
     await plan('T002', '# Asked\n', 'asked-plan');
     await plan('T001', '# Proposed\n', 'proposed-plan');

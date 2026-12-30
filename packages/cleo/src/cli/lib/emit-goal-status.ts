@@ -21,7 +21,12 @@ async function unknownHere(
   if (existsSync(join(project, '.cleo', 'cleo.db'))) {
     onStoreRead?.();
     const { getTaskAccessor } = await import('@cleocode/core/store/data-accessor');
-    if (await (await getTaskAccessor(project)).loadSingleTask(id)) return undefined;
+    // Without a readable store nobody knows whether the task is here; the goals still are shown.
+    const here = await getTaskAccessor(project)
+      .then((accessor) => accessor.loadSingleTask(id))
+      .then((row) => row !== null)
+      .catch(() => true);
+    if (here) return undefined;
   }
   const { projectsWithGoalFor } = await import('@cleocode/core/plan/context.js');
   const projects = await projectsWithGoalFor(project, id).catch(() => []);
