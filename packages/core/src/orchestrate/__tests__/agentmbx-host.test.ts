@@ -20,6 +20,7 @@ import {
   adoptHostAgentMbx,
   chooseAgentMbxModule,
   type HostStepRunner,
+  isHomeRedirected,
   locateAgentMbxInstall,
   npmGlobalInstallPrefix,
   npmPrefixOfBin,
@@ -619,7 +620,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
   const DIR = '/g/lib/node_modules/@cleocode/cleo/node_modules/agentmbx';
   const LAUNCHER = '/home/me/.local/share/agentmbx/bin/agentmbx';
   const TABLE = [
-    'app: warning: could not refresh /Applications/AgentMBX.app',
+    'app: installed AgentMBX.app 0.5.131 from the signed release',
     'CLI     RESULT     WHAT        FILE',
     'claude  added      mcp server  ~/.claude.json',
     'claude  updated    hooks       ~/.claude/settings.json',
@@ -689,6 +690,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       reason: null,
       restart: ['Claude Code', 'Codex'],
       command: expect.stringMatching(/agentmbx$/),
+      app: '~/Applications/AgentMBX.app',
       undo: expect.stringMatching(
         /agentmbx" setup --uninstall --yes && ".*agentmbx" daemon uninstall$/,
       ),
@@ -736,8 +738,20 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     });
   });
 
+  it('knows a redirected home, also through a link or without an account entry', () => {
+    const same = ['/h', '/h'] as const;
+    expect(isHomeRedirected(() => [same, same])).toBe(false);
+    expect(isHomeRedirected(() => [['/tmp/trial', '/h/cleo'], same])).toBe(true);
+    expect(isHomeRedirected(() => [same, ['/tmp/trial', '/h']])).toBe(true);
+    expect(
+      isHomeRedirected(() => {
+        throw new Error('no entry');
+      }),
+    ).toBe(false);
+  });
+
   it('names why a set-up failed, and one next step that works', async () => {
-    const stdout = `${TABLE}\ndaemon: install failed (no systemd); run 'agentmbx daemon install' later`;
+    const stdout = `app: warning: could not refresh the app\n${TABLE}\ndaemon: install failed (no systemd); run 'agentmbx daemon install' later`;
     const partly = await setUp({ exitCode: 1, stdout });
     expect(partly.result).toMatchObject({
       state: 'failed',

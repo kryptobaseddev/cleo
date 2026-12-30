@@ -447,6 +447,8 @@ export interface NexusAgentMbxSetupResult {
   fix?: string;
   /** Path of the agentmbx command that was installed; absent when nothing was. */
   command?: string;
+  /** The app that was downloaded, on a Mac. `undo` leaves it. */
+  app?: string;
   /** Takes the tools out of the agents and stops the service; messages and keys stay. */
   undo?: string;
 }

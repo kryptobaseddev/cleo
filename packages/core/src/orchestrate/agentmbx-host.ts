@@ -19,10 +19,11 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { NexusAgentMbxSetupResult } from '@cleocode/contracts';
+import { getCleoHome, getDefaultCleoHome } from '@cleocode/paths';
 import { type MbxRunner, mbxVersionAtLeast, resolveAgentMbxBin, runnerOf } from './agentmbx.js';
 
 /** npm range of agentmbx CLEO is tested against; `@cleocode/cleo` depends on agentmbx inside it. */
@@ -938,6 +939,37 @@ function changedAgents(stdout: string): string[] {
   return [...new Set(found)].filter((name) => name !== undefined);
 }
 
+/** A path with its links resolved, or as it is when it does not exist. */
+function resolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Whether CLEO_HOME, or HOME itself, points away from the home of this account, as in a trial or a
+ * test. A set-up still changes the agents and services of the real one.
+ *
+ * @param homes - Each home in use beside the one it should be (tests).
+ * @returns True when one differs.
+ * @task T16649
+ */
+export function isHomeRedirected(
+  homes: () => readonly (readonly [used: string, own: string])[] = () => [
+    [getCleoHome(), getDefaultCleoHome()],
+    [homedir(), userInfo().homedir],
+  ],
+): boolean {
+  try {
+    return homes().some(([used, own]) => resolved(used) !== resolved(own));
+  } catch {
+    // A container account without an entry has no other home to protect.
+    return false;
+  }
+}
+
 /** The line of a failed set-up that says why. It reports most failures on stdout. */
 function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
   // The app on macOS is only a helper for an owner key: that it was not updated stops nothing.
@@ -1044,12 +1076,14 @@ export async function setUpBundledAgentMbx(
       };
     const command = resolveAgentMbxBin(env);
     const undo = `"${command}" setup --uninstall --yes && "${command}" daemon uninstall`;
+    const app = /^app: installed (\S+\.app)/m.exec(r.stdout)?.[1];
+    const made = { restart, command, ...(app && { app: `~/Applications/${app}` }), undo };
     if (r.exitCode !== 0) {
       // The command is there now, so a second sign-in would take it for the person's own.
       const again = `"${command}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
-      return { ...no('failed', setupFailure(r), again, true), restart, command, undo };
+      return { ...no('failed', setupFailure(r), again, true), ...made };
     }
-    return { state: 'done', installed: true, version, reason: null, restart, command, undo };
+    return { state: 'done', installed: true, version, reason: null, ...made };
   } catch (err) {
     return no('failed', err instanceof Error ? err.message : String(err), SETUP_AGAIN);
   }
