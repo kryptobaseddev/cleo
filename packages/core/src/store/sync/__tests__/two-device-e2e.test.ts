@@ -85,7 +85,7 @@ import { reconcileCopy } from '../reconcile-copy.js';
 import { planRepair, repairSuspectTables } from '../repair.js';
 import { activeReplica, ensureProjectReplica, rebindReplica, reconcileDue } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
-import { readRowMetaFull } from '../row-meta.js';
+import { readRowMetaFull, restoreRowMeta } from '../row-meta.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
 import { markSuspect } from '../structural.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
@@ -995,6 +995,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
          SELECT 's' || value, 'state', 'lead', 'save', 1, 'd', '${TEXT}', '{}', '[]', '{}', 'owner',
                 '2026-12-29T00:00:00.000Z' FROM json_each('[1, 2]')`,
       );
+      const metas = ['uid-T4', 'uid-T5'].map((uid) => readRowMetaFull(a.db, 'tasks_tasks', uid));
       write(
         a.db,
         "UPDATE tasks_tasks SET title = 'from A' WHERE id IN ('T1', 'T4')",
@@ -1017,6 +1018,12 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       });
       await expect(failed).rejects.toThrow('down');
       // As v2026.12.30 sealed it: the ops of T4 and T5 become saves, and their edits never were.
+      dropCaptureTriggers(a.db);
+      a.db.exec("UPDATE tasks_tasks SET title = 'shared' WHERE id IN ('T4', 'T5')");
+      installCaptureTriggers(a.db, 'project');
+      ['uid-T4', 'uid-T5'].forEach((uid, i) => {
+        restoreRowMeta(a.db, 'tasks_tasks', uid, metas[i] ?? null);
+      });
       for (const [uid, id] of [
         ['uid-T4', 's1'],
         ['uid-T5', 's2'],
