@@ -1828,6 +1828,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     description: 'Inspect and manage CLEO-attached git worktrees. ',
     dispatches: [
       'worktree.adopt',
+      'worktree.create',
       'worktree.destroy',
       'worktree.forceUnlock',
       'worktree.list',
