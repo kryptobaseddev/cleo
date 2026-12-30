@@ -514,6 +514,87 @@ describe('open-goal test/unit/autonomy-level.test.ts', () => {
       expect(autonomyOf('autonomy: {level: full, amend: [plan]}').amend).toEqual(['plan']);
     });
 
+    // T16639: ported with open-goal's messages, which its provider compares.
+    test('keeps decide and its threshold, and refuses what only the owner decides', () => {
+      expect(
+        autonomyOf('autonomy: {decide: [stuck, resume, stuck], decide_threshold: 0.8}'),
+      ).toEqual({ ...LEGACY, decide: ['stuck', 'resume'], decide_threshold: 0.8 });
+      expect(errors('autonomy: {decide: [scope, wild], decide_threshold: 1}')).toEqual([
+        expect.stringContaining('"scope" is a core-direction class (the scope): only the owner'),
+        expect.stringContaining('unknown decision class "wild"'),
+        expect.stringContaining('from 0.5 (inclusive) to below 1 (got 1)'),
+      ]);
+    });
+
+    test('names each key it does not know, and none that it reads or that is empty', () => {
+      const unread = (line: string) => parseContract(withAutonomy(line)).unread;
+      expect(unread('autonomy: {level: full, visit_new_projects: false}')).toBeUndefined();
+      expect(unread('autonomy: {launch: {decision: D1}}\nreview_by: {who: me}\nnote: ""')).toEqual([
+        'autonomy.launch',
+        'review_by',
+      ]);
+    });
+
+    test('reads a rule with a colon back as the owner wrote it, and names what it cannot', () => {
+      const parse = (from: string, to: string) => {
+        expect(valid).toContain(from);
+        return parseContract(valid.replace(from, () => to));
+      };
+      const rule = '  - No new runtime dependencies';
+      const colon = 'Never change the API: other teams use it';
+      const read = parse(rule, `${rule}\n  - ${colon}\n  - Node version: 24.0 # for now`);
+      expect(read.contract?.constraints).toEqual([
+        'No new runtime dependencies',
+        colon,
+        'Node version: 24.0',
+      ]);
+      expect(read.unread).toBeUndefined();
+      const stops = parse('escalate_when: [A fix', `escalate_when: [{${colon}}, A fix`);
+      expect(stops.contract?.stop.escalate_when[0]).toBe(colon);
+      // Two lines of one entry are no sentence: it is named, and the next one is still read.
+      const two = parse(rule, `  - Never: this\n    nor: that\n  - ${colon}`);
+      expect(two.contract?.constraints).toEqual([colon]);
+      expect(two.unread).toEqual(['constraints[0]']);
+      // Also beside an entry that starts with the same word.
+      const alike = parse(rule, '  - Never: this\n    nor: that\n  - Never: change the API');
+      expect(alike.contract?.constraints).toEqual(['Never: change the API']);
+      expect(alike.unread).toEqual(['constraints[0]']);
+    });
+
+    test('names an assumption or a step written as plain text, and what follows by its own place', () => {
+      const plan = /^plan:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      const assumptions = /^assumptions:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      const text = valid
+        .replace(
+          assumptions,
+          () => 'assumptions:\n  - Everybody has an account\n  - {id: A1, text: t, since: May}\n',
+        )
+        .replace(plan, () => 'plan:\n  - Measure first\n  - {id: S1, title: Do it, by: me}\n');
+      const { contract, unread } = parseContract(text);
+      expect(contract?.assumptions).toHaveLength(1);
+      expect(contract?.plan).toHaveLength(1);
+      expect(unread?.toSorted()).toEqual([
+        'assumptions[0]',
+        'assumptions[1].since',
+        'plan[0]',
+        'plan[1].by',
+      ]);
+    });
+
+    test('names a block written as plain text, and nothing that may be one', () => {
+      const unread = (from: string, to: string) => {
+        expect(valid).toContain(from);
+        return parseContract(valid.replace(from, () => to)).unread;
+      };
+      const scope = /^scope:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      expect(unread(scope, 'scope: only the shop\n')).toEqual(['scope']);
+      const intent = /^intent:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      expect(unread(intent, 'intent: Make checkout fast\n')).toBeUndefined();
+      const constraints = 'constraints:\n  - No new runtime dependencies';
+      expect(unread(constraints, 'constraints: No new dependencies')).toBeUndefined();
+      expect(unread('invariants:', 'cleo: {tasks: [T1]}\ninvariants:')).toBeUndefined();
+    });
+
     test('an unknown level is an error, not a silent fallback', () => {
       expect(errors('autonomy: {level: wild}')).toEqual([
         `autonomy.level: must be one of ${AUTONOMY_LEVELS.join(', ')}`,

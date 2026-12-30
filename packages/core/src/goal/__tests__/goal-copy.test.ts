@@ -131,14 +131,15 @@ if (verb === 'export') {
   const run = JSON.parse(fs.readFileSync(file));
   const from = args.includes('--from') ? named('--from') : null;
   if (process.env.GOAL_HOLDER_LIVE && from !== run.bound.sessionID) {
-    const reason = 'claude session ' + run.bound.sessionID + ' may still be working';
+    const reason = 'claude session ' + run.bound.sessionID + ' may still be working. If that session has ended, or you mean to replace it: cleo-goal takeover ' + args[0] + ' --from ' + run.bound.sessionID;
     console.log(JSON.stringify({ ok: false, code: 'E_TAKEOVER_HOLDER_LIVE', reason, holder: run.bound }));
     process.exit(1);
   }
   run.bound.sessionID = 'native-2';
   run.revision++;
   fs.writeFileSync(file, JSON.stringify(run));
-  console.log(JSON.stringify({ ok: true, slug: args[0], runId: run.runId, next: 'Go on' }));
+  const more = process.env.GOAL_HANDOVER ? JSON.parse(fs.readFileSync(process.env.GOAL_HANDOVER)) : {};
+  console.log(JSON.stringify({ ok: true, slug: args[0], runId: run.runId, next: 'Go on', ...more }));
 }
 `;
 
@@ -1197,15 +1198,152 @@ describe('cleo goal resume (T16589)', () => {
     expect((await stored()).run).toMatchObject({ engineRevision: 4, harnessSessionId: 'native-2' });
   });
 
-  it('passes a refusal of the runtime on unchanged, and takes the session it names', async () => {
+  /** A goal with 254 criteria, 100 of them proven, and one invariant that holds. */
+  function largeGoal(more: readonly string[] = [], over: object = {}) {
+    const criteria = Array.from({ length: 254 }, (_, i) => ({
+      id: `C${i + 1}`,
+      statement: `${'The order page shows the right state '.repeat(4)}${i}`,
+      status: i < 100 ? 'pass' : 'fail',
+      ...(i === 100 && { detail: 'd'.repeat(9000) }),
+    }));
+    const line = ({ id, statement }: { id: string; statement: string }) =>
+      `  - {id: ${id}, statement: ${statement}, check: {kind: verifier, ask: q}}`;
+    const invariant = { id: 'I1', statement: 'No order is lost', status: 'pass' };
+    const head = YAML.split('\n').filter((row) => row && !row.startsWith('  - {id: '));
+    put(
+      'goal.yaml',
+      [
+        ...head.map((row) => (row.startsWith('cleo:') ? 'cleo: {tasks: [T1, T2]}' : row)),
+        ...criteria.map(line),
+        'invariants:',
+        '  - {id: I1, statement: No order is lost, check: {kind: file, path: orders.txt}}',
+        'protect: [packages/secret]',
+        'autonomy: {level: standard, decide: [stuck], launch: {decision: D1, question: Start?}}',
+        'review_by: {who: the owner}',
+        ...more,
+      ].join('\n'),
+    );
+    const protocol = '<goal_protocol>\n- Never edit the contract.\n</goal_protocol>';
+    const full = {
+      ownerText: OWNER_TEXT.repeat(200),
+      outcome: 'The shop answers in 100 ms.',
+      criteria: [...criteria, invariant],
+      brief: `<goal_contract>\n${JSON.stringify(criteria)}\n</goal_contract>\n\n${protocol}`,
+      progress: { note: 'half way', next: 'Measure the cart' },
+      next: 'Go on with: Measure the cart',
+      ...over,
+    };
+    vi.stubEnv('GOAL_HANDOVER', join(bin, 'handover.json'));
+    writeFileSync(join(bin, 'handover.json'), JSON.stringify(full));
+    return { full, criteria, invariant, protocol };
+  }
+  /** The short hand-over, checked for its size. */
+  const shortOf = async (owner: string) => {
+    const taken = await resumeGoal(root);
+    if (!taken.success) throw new Error(taken.error.message);
+    const { ownerText, ...rest } = taken.data.handover;
+    expect(ownerText).toBe(owner);
+    expect(Buffer.byteLength(JSON.stringify(rest))).toBeLessThanOrEqual(8192);
+    return rest;
+  };
+
+  it('hands a goal with 254 criteria over within 8192 bytes, and prints all of it on demand (T16639)', async () => {
+    const { full, criteria, invariant, protocol } = largeGoal();
+    const short = await shortOf(full.ownerText);
+    const shown = short.criteria ?? [];
+    expect(shown.length).toBeGreaterThan(5);
+    // Open ones first and in order; one with a detail of 9,000 bytes is there without it.
+    const { detail: _long, ...first } = criteria[100]!;
+    expect(shown).toEqual([first, ...criteria.slice(101, 100 + shown.length)]);
+    expect(short).toMatchObject({
+      next: full.next,
+      outcome: full.outcome,
+      progress: full.progress,
+      protocol,
+      rules: {
+        protect: ['packages/secret'],
+        // It holds, and still binds from the first step.
+        invariants: [invariant],
+        nonGoals: ['A new design'],
+        autonomy: [
+          expect.stringMatching(/^Autonomy level \(owner-set\): standard\./),
+          expect.stringMatching(
+            /^Decided inside the system \(owner-set\): stuck\..*stop for the owner/,
+          ),
+        ],
+        tasks: { ids: ['T1', 'T2'], commits: expect.stringContaining('all of these tasks') },
+      },
+      counts: { pass: 101, fail: 154 },
+      omitted: {
+        openCriteria: 154 - shown.length,
+        parts: ['plan', 'checks', 'details'],
+        read: 'cleo goal resume ship-a --full',
+        // CLEO does not know these, and says so.
+        unread: ['autonomy.launch', 'review_by'],
+      },
+    });
+    expect(short).not.toHaveProperty('omitted.first');
+    expect(await resumeGoal(root, { full: true })).toMatchObject({ data: { handover: full } });
+  });
+
+  it('names each rule that finds no room, and keeps the others (T16639)', async () => {
+    const { full } = largeGoal(
+      [`assumptions: [{id: A1, text: ${'a'.repeat(9000)}, status: assumed}]`],
+      { outcome: 'o'.repeat(9000), title: 't'.repeat(9000), turn: 0 },
+    );
+    expect(await shortOf(full.ownerText)).toMatchObject({
+      turn: 0,
+      next: full.next,
+      rules: { protect: ['packages/secret'], invariants: [{ id: 'I1' }] },
+      omitted: {
+        parts: ['title', 'outcome', 'assumptions', 'plan', 'checks', 'details'],
+        first: expect.stringContaining('before your first step'),
+      },
+    });
+  });
+
+  it('names the first open criterion when only later ones find room (T16639)', async () => {
+    const { criteria } = largeGoal();
+    const long = criteria.map((row, i) =>
+      i === 100 ? { ...row, statement: 's'.repeat(9000) } : row,
+    );
+    const { full } = largeGoal([], {
+      criteria: long,
+      next: 'Go on with the first criterion below',
+    });
+    const short = await shortOf(full.ownerText);
+    expect(short.criteria?.[0]?.id).toBe('C102');
+    expect(short).toMatchObject({
+      omitted: {
+        before: ['C101'],
+        openCriteria: 154 - (short.criteria?.length ?? 0),
+        first: expect.stringContaining('before your first step'),
+      },
+    });
+    // A next step without room is not cut either.
+    largeGoal([], { next: 'n'.repeat(9000) });
+    expect(await shortOf(full.ownerText)).toMatchObject({
+      next: 'Read the next step first: cleo goal resume ship-a --full',
+      omitted: { parts: expect.arrayContaining(['next']) },
+    });
+  });
+
+  it('names cleo goal resume in a refusal of the runtime, and takes the session it names', async () => {
     vi.stubEnv('GOAL_HOLDER_LIVE', '1');
     expect(await resumeGoal(root)).toMatchObject({
       success: false,
       error: {
         code: 'E_TAKEOVER_HOLDER_LIVE',
-        message: 'claude session native-1 may still be working',
+        message: expect.stringMatching(/replace it: cleo goal resume ship-a --from native-1$/),
+        fix: expect.stringMatching(
+          /^First confirm that claude session native-1 is lost: .* cleo goal resume ship-a --from native-1$/,
+        ),
         details: { holder: { sessionID: 'native-1' } },
       },
+    });
+    // The folder the caller named stays part of the command.
+    expect(await resumeGoal(root, { folder: goal })).toMatchObject({
+      error: { fix: expect.stringContaining(`ship-a --folder ${goal} --from native-1`) },
     });
     expect(holder()).toBe('native-1');
     expect(await resumeGoal(root, { from: 'native-1' })).toMatchObject({ success: true });

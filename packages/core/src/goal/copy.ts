@@ -272,7 +272,7 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
   const run = runIn(goal, runText);
   const damage = goal.head?.damage ?? null;
   const folder = join(root, dir);
-  const contract = await contractOf(root, slug, run, text);
+  const contract = (await contractOf(root, slug, run, text))?.contract;
   const { parseContract } = await import('./contract/parse.js');
   const readable =
     parseContract(text('goal.yaml') ?? '', { slug, projectRoot: root }).contract !== undefined;
