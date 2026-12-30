@@ -17,11 +17,26 @@ import { join } from 'node:path';
 import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
 import { isWithin } from '../nexus/stored-roots.js';
-import { getProjectRoot } from '../paths.js';
-import { draftDirectories, readDraftFile } from './draft-paths.js';
-import { boundHookFile, goalDriver } from './driver.js';
-import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
+import { getProjectRoot, resolveStoreCleoDir } from '../paths.js';
+import { draftDirectories, GOAL_ID, readDraftFile } from './draft-paths.js';
+import {
+  boundHookFile,
+  type GoalTurns,
+  goalDriver,
+  goalStalledSince,
+  hasTrustRecord,
+  knownGoalTurns,
+  unprovenContinuation,
+} from './driver.js';
+import {
+  GOAL_INSTALL_COMMAND,
+  projectGoalReader,
+  readGoalStatus,
+  readGoalTurns,
+  resolveGoalBin,
+} from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -64,6 +79,7 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
     for (const d of readdirSync(dir, { withFileTypes: true })) {
       const contractPath = join(dir, d.name, 'goal.yaml');
       if (
+        !GOAL_ID.test(d.name) ||
         entries.has(d.name) ||
         (!d.isDirectory() && !d.isSymbolicLink()) ||
         !existsSync(contractPath)
@@ -84,6 +100,73 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
     }
   }
   return [...entries.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+/** Only multiple linked contracts need a second lookup. A draft must not hide a running goal. */
+async function taskGoal(
+  root: string,
+  goals: readonly GoalDraftEntry[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<EngineResult<string | undefined>> {
+  if (goals.length <= 1) return engineSuccess(goals[0]?.slug);
+  const read = await projectGoalReader(env);
+  if (!read && !resolveGoalBin(env)) return engineSuccess(undefined);
+  if (read) {
+    try {
+      const home = realpathSync(root);
+      let selected: string | undefined;
+      for (const { slug } of goals) {
+        const row = await read(home, { slug, env });
+        if (row.schema !== 'open-goal.status/v1' || row.slug !== slug)
+          // @sync-invariant none:local-only an answer of the goal runtime; caught below
+          throw Error('Invalid goal state');
+        if (row.state === 'missing' || row.state === 'finished') continue;
+        // @sync-invariant none:local-only an answer of the goal runtime; caught below
+        if (row.state !== 'live' || !row.runId) throw Error('Invalid goal state');
+        if (selected) {
+          // @sync-invariant none:input-shape no choice between live runs
+          return engineError('E_GOAL_AMBIGUOUS', `Both ${selected} and ${slug} serve this task`, {
+            exitCode: ExitCode.VALIDATION_ERROR,
+            fix: 'cleo goal status --open',
+          });
+        }
+        selected = slug;
+      }
+      return engineSuccess(selected);
+    } catch {
+      // A failed read cannot rule out another live run.
+    }
+  }
+  // @sync-invariant none:local-only no reliable selection, nothing changed
+  return engineError('E_GOAL_RUNTIME_FAILED', 'Cannot tell which goal serves this task', {
+    exitCode: ExitCode.GENERAL_ERROR,
+    fix: 'cleo goal status --open',
+  });
+}
+
+/**
+ * The hook file the runtime shows in the same answer, for a session CLEO has no file of (T16686).
+ * The runtime looks in the reader's environment, so only what it finds there says something: the
+ * session itself may well read another file.
+ */
+const shownHookFile = ({ stopHook }: GoalRuntimeStatus): string | null =>
+  stopHook?.state === 'installed' && stopHook.trust !== 'awaiting' ? (stopHook.file ?? null) : null;
+
+/** When the session of a quiet goal last worked in CLEO. Only then the store is opened. */
+async function holderSeenAt(
+  root: string,
+  run: GoalRuntimeStatus,
+  turns: GoalTurns,
+  binding: { readonly harness: string | null; readonly sessionId: string | null },
+  onStoreRead?: () => void,
+): Promise<number | null> {
+  const { harness, sessionId } = binding;
+  const quiet = goalStalledSince(run.status, knownGoalTurns(turns, run.bound?.seen === true));
+  if (quiet === null || harness === null || sessionId === null) return null;
+  if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return null;
+  onStoreRead?.();
+  const { goalHolderSeenAt } = await import('./start-authority.js');
+  return goalHolderSeenAt(root, harness, sessionId).catch(() => null);
 }
 
 /**
@@ -121,7 +204,9 @@ export async function goalStatus(
       fix: 'Check .cleo/goal-store.json and ensure the goal directories are readable inside this project.',
     });
   }
-  const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead);
+  const selected = opts.taskId ? await taskGoal(root, goals, opts.env) : engineSuccess(undefined);
+  if (!selected.success) return selected;
+  const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead, selected.data);
   if (!live.success) {
     if (live.error.code !== 'E_GOAL_RUNTIME_MISSING') return live;
     return engineSuccess({
@@ -130,6 +215,10 @@ export async function goalStatus(
       live: null,
       goals,
     });
+  }
+  // A new draft can reuse an archived name. Its predecessor's proof belongs to the archive.
+  if (opts.taskId && 'archived' in live.data && live.data.archived === true) {
+    return engineSuccess({ runtime: 'installed', live: null, goals });
   }
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
@@ -165,25 +254,30 @@ export async function goalStatus(
         ? refusal.remedy
         : 'Send another prompt or use a harness that supports continuation.';
     report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically.${retries} ${remedy}`;
-  } else if (!ended && bound?.stops === 0 && bound.seen !== true) {
-    // CLEO cannot see whether a harness runs its Stop hook; a Stop that arrived is the only proof (T16352).
-    const next =
-      bound.harness === 'codex'
-        ? 'Codex skips a new or changed hook until a person trusts it: open /hooks in Codex and trust the "cleo hook stop" entry.'
-        : 'This is normal until the first turn ends.';
-    report.continuationWarning = `Continuation of goal ${run.goal} is unproven: no Stop from ${bound.harness} has arrived yet. ${next}`;
   }
   if (!ended) {
     const turns = await readGoalTurns(root, run.goal, run.runId, opts.env);
-    report.driver = goalDriver(
+    const binding = {
+      harness: bound?.harness ?? null,
+      // An older runtime names the session only in its status, not beside the turns.
+      sessionId: turns.sessionId ?? bound?.sessionID ?? null,
+    };
+    const hookFile = boundHookFile(root, run.runId, binding) ?? shownHookFile(run);
+    const known = { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null };
+    const driver = goalDriver(
       run,
-      { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null },
-      boundHookFile(root, run.runId, {
-        harness: bound?.harness ?? null,
-        // An older runtime names the session only in its status, not beside the turns.
-        sessionId: turns.sessionId ?? bound?.sessionID ?? null,
-      }),
+      known,
+      hookFile,
+      undefined,
+      await holderSeenAt(root, run, known, binding, opts.onStoreRead),
     );
+    report.driver = driver;
+    const unproven = unprovenContinuation(
+      run,
+      driver.hook,
+      hookFile !== null && hasTrustRecord(hookFile),
+    );
+    if (unproven) report.continuationWarning ??= unproven;
   }
   return engineSuccess(report);
 }
