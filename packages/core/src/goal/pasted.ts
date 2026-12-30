@@ -76,8 +76,9 @@ export function storePasted(
     })
     .from(tasksGoal)
     .all();
-  return rows.flatMap(({ id, kind, text, files }) => {
-    if (kind.kind !== 'harness' || kind.harness !== 'codex') return [];
+  const changed: string[] = [];
+  for (const { id, kind, text, files } of rows) {
+    if (kind.kind !== 'harness' || kind.harness !== 'codex') continue;
     const held = files ?? [];
     const added = pastedPaths(text).flatMap((from, n): GoalFileCopy[] => {
       const path = nameOf(n);
@@ -89,7 +90,7 @@ export function storePasted(
       writeParts(tx, id, { listed, bytes });
       return [listed];
     });
-    if (added.length === 0) return [];
+    if (added.length === 0) continue;
     tx.update(tasksGoal)
       .set({
         files: [...held, ...added],
@@ -98,8 +99,9 @@ export function storePasted(
       })
       .where(eq(tasksGoal.idempotencyKey, id))
       .run();
-    return [id];
-  });
+    changed.push(id);
+  }
+  return changed;
 }
 
 /**
