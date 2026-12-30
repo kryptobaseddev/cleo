@@ -262,9 +262,9 @@ export async function getWebStatus(): Promise<{
 
   try {
     const pidStr = (await readFile(pidFile, 'utf-8')).trim();
-    const pid = Number.parseInt(pidStr, 10);
+    const pid = Number(pidStr);
 
-    if (Number.isNaN(pid) || !isWebProcessRunning(pid)) {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !isWebProcessRunning(pid)) {
       return { running: false, pid: null, port: null, host: null, url: null };
     }
 
@@ -302,10 +302,14 @@ export async function findRunningStudio(): Promise<
     const { pid, port, host, url } = await getWebStatus();
     if (pid === null || port === null || host === null || url === null) return undefined;
     try {
-      const { run } = JSON.parse(await readFile(getWebPaths().configFile, 'utf-8')) as {
+      const { run, pid: startedPid } = JSON.parse(
+        await readFile(getWebPaths().configFile, 'utf-8'),
+      ) as {
         run?: string;
+        pid?: number;
       };
-      if (run === undefined) return undefined;
+      // Older runs predate the second PID. Never pair a fresh run with a stale PID file.
+      if (!run || (startedPid !== undefined && startedPid !== pid)) return undefined;
       const answer = await studioRun(url);
       if (answer === run) return { pid, port, host, url };
       // Another value is another Studio. No value may be ours, busy or shutting down.
@@ -500,7 +504,13 @@ export function createWebSubsystem(
       // Only now: until a new process runs, the config describes the old one (T16144).
       await writeFile(
         configFile,
-        JSON.stringify({ port, host, run, startedAt: new Date().toISOString() }),
+        JSON.stringify({
+          port,
+          host,
+          run,
+          pid: serverProcess.pid,
+          startedAt: new Date().toISOString(),
+        }),
       );
 
       // Atomically write PID file.

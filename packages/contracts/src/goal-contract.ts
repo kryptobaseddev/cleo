@@ -577,6 +577,36 @@ export interface GoalDraftEntry {
 }
 
 /**
+ * CLEO's Stop hook in the harness a goal runs in (T16503).
+ *
+ * - `not-configured`: the hook file holds no CLEO Stop hook.
+ * - `untrusted`: it does, but Codex has no trust record for it and skips it.
+ * - `installed`: it is there; no Stop of this goal has arrived yet.
+ * - `delivered`: a Stop of this goal has arrived.
+ * - `unknown`: CLEO does not know the file, or cannot read it.
+ */
+export type GoalHookState = 'not-configured' | 'untrusted' | 'installed' | 'delivered' | 'unknown';
+
+/** Whether a harness is driving an unfinished goal now (T16503). */
+export interface GoalDriver {
+  /**
+   * `yes`: a turn ended in the last 30 minutes. `held`: the run waits, is paused,
+   * blocked, in review or at a limit. `no`: its Stop hook is missing or not trusted.
+   */
+  driven: 'yes' | 'held' | 'no' | 'unknown';
+  /** End of the last recorded turn, epoch milliseconds; `null` when none is recorded. */
+  lastTurnAt: number | null;
+  /** Since when no turn has ended: the last turn or a later binding; `null` when neither is known. */
+  quietSince: number | null;
+  /** The Stop hook that continues the goal. */
+  hook: GoalHookState;
+  /** The answer in plain words. Can name a local file: not for a remote reader. */
+  line: string;
+  /** The next step. Can name a harness session: not for a remote reader. */
+  fix?: string;
+}
+
+/**
  * `cleo goal status` (T13821): the drafted goals and the live run, which CLEO
  * reads only through `cleo-goal status --json`, never the runtime's files.
  */
@@ -589,6 +619,8 @@ export interface GoalStatusReport {
   live: GoalRuntimeStatus | null;
   /** Why the harness cannot continue this goal, or why that is unproven, and how to proceed. */
   continuationWarning?: string;
+  /** Whether a host drives the run now; absent when no unfinished run is reported. */
+  driver?: GoalDriver;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
 }

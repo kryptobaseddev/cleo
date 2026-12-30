@@ -21,6 +21,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mockRunUpgrade = vi.fn();
 const mockCheckStorageMigration = vi.fn();
 const mockSpawn = vi.fn();
+const mockRunningStudio = vi.hoisted(() => vi.fn());
+vi.mock('../../web-subsystem.js', () => ({ findRunningStudio: mockRunningStudio }));
 const npmCalls: string[][] = [];
 const cleoHome = mkdtempSync(join(tmpdir(), 'self-update-child-'));
 
@@ -73,6 +75,7 @@ async function run(argv: string[]): Promise<void> {
 }
 
 beforeEach(() => {
+  mockRunningStudio.mockReset().mockResolvedValue(undefined);
   mockRunUpgrade.mockReset();
   mockCheckStorageMigration.mockReset();
   mockCheckStorageMigration.mockReturnValue({
@@ -108,6 +111,11 @@ describe('cleo self-update after installing a new version (T13489)', () => {
     await run(['--version', '2026.10.7', '--no-check-projects', '--json']);
 
     expect(npmCalls).toContainEqual(['npm', 'install', '-g', '@cleocode/cleo@2026.10.7']);
+    expect(mockRunningStudio).toHaveBeenCalledOnce();
+    expect(cliOutput).toHaveBeenCalledWith(
+      expect.not.objectContaining({ studio: expect.anything() }),
+      expect.objectContaining({ command: 'self-update' }),
+    );
     expect(mockRunUpgrade).not.toHaveBeenCalled();
     expect(mockSpawn).toHaveBeenCalledTimes(1);
     const [bin, argv] = mockSpawn.mock.calls[0] as [string, string[]];
@@ -118,6 +126,23 @@ describe('cleo self-update after installing a new version (T13489)', () => {
       '--no-check-projects',
       '--json',
     ]);
+  });
+
+  it('names the managed Studio and preserves its bind address in restart instructions', async () => {
+    mockRunningStudio.mockResolvedValue({
+      pid: 123,
+      host: '127.0.0.1',
+      port: 59139,
+      url: 'http://127.0.0.1:59139',
+    });
+    await run(['--version', '2026.10.7', '--json']);
+    expect(cliOutput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        updated: true,
+        studio: { pid: 123, restart: 'cleo web restart --host 127.0.0.1 --port 59139' },
+      }),
+      expect.objectContaining({ command: 'self-update' }),
+    );
   });
 
   it('forwards --no-auto-upgrade to the installed CLI', async () => {
