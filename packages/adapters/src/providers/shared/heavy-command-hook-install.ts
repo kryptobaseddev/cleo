@@ -905,7 +905,7 @@ const TEXT_ENDING = '[.](md|markdown|txt|html?|ya?ml|json)';
 const SIDE_FILE_PAYLOAD =
   `"(file_)?path"[[:space:]]*:[[:space:]]*"[^"]*(${TEXT_ENDING}|/[A-Z0-9_-]+)"` +
   `|"tool_name"[[:space:]]*:[[:space:]]*"Bash".*(>|(tee|cp|mv)[[:space:]]|open[(]|Path[(]|writeFile).*(${TEXT_ENDING}|TODO|HANDOFF|STATUS)` +
-  `|[*][*][*] (Add|Update) File: [^\\\\]*(${TEXT_ENDING}|TODO|HANDOFF|STATUS)`;
+  `|[*][*][*] ((Add|Update) File|Move to): ([^\\\\]*(${TEXT_ENDING}|/[A-Z0-9_-]+)|[A-Z0-9_-]+)[\\\\]n`;
 
 /**
  * CLEO's side-file hook (T16578), Claude Code and Codex, before each file or shell tool.
