@@ -575,26 +575,29 @@ interface Unsaid {
 }
 
 /**
- * {@link Unsaid} as parts of the goal line, within `room` bytes. The version and the short form of
- * the origins (their number, with the command that lists them) come first, then the step takes what
- * is left, then the names of the origins. Without `room`: the step whole and the origins short.
+ * {@link Unsaid} as parts of the goal line, within `room` bytes. A step is shortened; the names of
+ * goals are all there, or their number with the command that lists them.
  */
-function sayUnsaid(slug: string, { plan, from, became }: Unsaid, room?: number): string[] {
-  const size = (parts: readonly string[]): number =>
-    parts.reduce((sum, part) => sum + Buffer.byteLength(part) + 3, 0);
+function sayUnsaid(slug: string, { plan, from, became }: Unsaid, room: number): string[] {
   const moves = (name: (goals: readonly string[]) => string): string =>
     [from && `from ${name(from)}`, became && `became ${name(became)}`].filter(Boolean).join(', ');
   const all = moves((goals) => goals.join(' + '));
-  const counted = all && `${moves(({ length }) => `${length} goals`)}: cleo trace ${slug}`;
-  const moved = Buffer.byteLength(all) < Buffer.byteLength(counted) ? all : counted;
-  let version = plan ? `new plan version ${plan.to}` : '';
-  const said = (): string[] => [version, moved].filter(Boolean);
-  if (plan?.next) {
-    const left = (room ?? Infinity) - size(said()) - Buffer.byteLength(', next step: …');
-    if (left >= 20) version += `, next step: ${shorten(plan.next, left)}`;
+  const some = all && `${moves(({ length }) => `${length} goals`)}: cleo trace ${slug}`;
+  const fit = (text: string, limit: number): boolean => Buffer.byteLength(text) <= limit;
+  const said: string[] = [];
+  let left = room;
+  if (plan) {
+    const version = `new plan version ${plan.to}`;
+    const step = left - Buffer.byteLength(`${version}, next step: …${some && ` | ${some}`}`);
+    const text =
+      plan.next && step > 0 ? `${version}, next step: ${shorten(plan.next, step)}` : version;
+    if (fit(text, left)) {
+      said.push(text);
+      left -= Buffer.byteLength(text) + 3;
+    }
   }
-  const whole = [version, all].filter(Boolean);
-  return room !== undefined && size(whole) <= room ? whole : said();
+  const moved = [all, some].find((text) => text && fit(text, left));
+  return moved ? [...said, moved] : said;
 }
 
 /**
@@ -614,28 +617,12 @@ function goalLine(
   const title = shorten(goal.title ?? '', TITLE_BYTES);
   const proven = run.criteria.filter(({ status }) => status === 'pass').length;
   const facts = [title || slug, slug, `${proven}/${run.criteria.length}`, holder, command, changes];
-  const cut: string[] = [];
-  const line = (more?: string): string => {
-    const left = cut.length > 0 && `cut: ${cut.join(', ')}: cleo goal status --open`;
-    return `OWNER GOAL ${[...facts, more, left, ends].filter(Boolean).join(' | ')}`;
-  };
-  const room = (): number =>
-    RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line(nameOthers(goal, others, 0)));
-  // Long prose gives way to what the reader cannot do without: version, next step and origins.
-  const needed = Buffer.byteLength(sayUnsaid(slug, unsaid).join(' | '));
-  const isTight = (): boolean => needed > 0 && needed + 3 > room();
-  if (changes && (Buffer.byteLength(line()) > RESUME_GOAL_LINE_BYTES || isTight()))
-    facts[5] = 'Check task criteria with cleo goal status --summary';
-  const reason = run.reason ? ` (${shorten(run.reason, REASON_BYTES)})` : '';
-  if (reason && holder.includes(reason) && isTight()) {
-    facts[3] = holder.replace(reason, '');
-    cut.push('reason');
-  }
-  if (title && isTight()) {
-    facts[0] = '';
-    cut.push('title');
-  }
-  facts.push(...sayUnsaid(slug, unsaid, room()));
+  const line = (more?: string): string =>
+    `OWNER GOAL ${[...facts, more, ends].filter(Boolean).join(' | ')}`;
+  if (changes && Buffer.byteLength(line()) > RESUME_GOAL_LINE_BYTES)
+    facts[facts.length - 1] = 'Check task criteria with cleo goal status --summary';
+  const least = line(nameOthers(goal, others, 0));
+  facts.push(...sayUnsaid(slug, unsaid, RESUME_GOAL_LINE_BYTES - Buffer.byteLength(least) - 3));
   const spare = RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line()) - 3;
   return line(nameOthers(goal, others, Math.min(OTHERS_BYTES, spare)));
 }

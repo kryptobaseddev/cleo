@@ -189,7 +189,7 @@ describe('the plan of a running goal (T16617)', () => {
       mkdirSync(dir, { recursive: true });
       writeFileSync(
         join(dir, 'goal.yaml'),
-        `schema: goal/v1\nid: ${id}\ntitle: Markers\ncleo: {tasks: [{id: T001}]}\ncriteria:\n  - {id: C1, statement: It is found., check: {kind: verifier, ask: q}${proves}}\n`,
+        `schema: goal/v1\nid: ${id}\ntitle: Markers\nintent: {verbatim: Recover them}\noutcome: They are found.\nnon_goals: [none]\ncleo: {tasks: [{id: T001}]}\ncriteria:\n  - {id: C1, statement: It is found., check: {kind: verifier, ask: q}${proves}}\n  - {id: C2, statement: It stays found., check: {kind: verifier, ask: q}}\n`,
       );
       writeFileSync(
         join(dir, 'run.json'),
@@ -224,7 +224,6 @@ describe('the plan of a running goal (T16617)', () => {
     const version = saved.ok ? saved.result.headVersionUid : undefined;
     const shown = await currentGoal(realpathSync(env.tempDir), {});
     if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
-    console.error(`T16617-PROOF ${JSON.stringify(shown)}`);
     expect(JSON.stringify(shown)).toContain(slug);
     for (const text of [
       version,
