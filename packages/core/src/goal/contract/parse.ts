@@ -409,6 +409,21 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     return { issues, lock };
   }
 
+  // YAML reads "- Never change the API: other teams use it" as a mapping, and strings()
+  // would drop the owner's rule. Such an entry is read back as the text it stands for,
+  // from a parse that keeps every scalar as written (T16639).
+  let written: unknown;
+  const texts = (value: unknown, ...path: string[]): string[] => {
+    if (!Array.isArray(value) || !value.some(isRecord)) return strings(value);
+    written ??= parseYamlPortable(text, { schema: 'failsafe', logLevel: 'error' });
+    let list = written;
+    for (const key of path) list = isRecord(list) ? list[key] : undefined;
+    return strings(
+      value.map((entry, i) =>
+        isRecord(entry) ? asSentence(Array.isArray(list) ? list[i] : undefined) : entry,
+      ),
+    );
+  };
   const err = (path: string, message: string) => issues.push({ level: 'error', path, message });
   const warn = (path: string, message: string) => issues.push({ level: 'warning', path, message });
 
@@ -440,7 +455,7 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     if (vague.length) warn('outcome', `vague without a number: ${vague.join(', ')}`);
   }
 
-  const nonGoals = strings(raw.non_goals);
+  const nonGoals = texts(raw.non_goals, 'non_goals');
   if (!nonGoals.length)
     err('non_goals', 'list at least one non-goal so the loop does not fill the vacuum');
 
@@ -983,9 +998,9 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     intent: { verbatim: intent },
     outcome,
     ...(str(raw.why) ? { why: str(raw.why) } : {}),
-    scope: { in: strings(scopeRaw.in), out: strings(scopeRaw.out) },
+    scope: { in: texts(scopeRaw.in, 'scope', 'in'), out: texts(scopeRaw.out, 'scope', 'out') },
     non_goals: nonGoals,
-    constraints: strings(raw.constraints),
+    constraints: texts(raw.constraints, 'constraints'),
     criteria,
     invariants,
     ...(workspace ? { workspace } : {}),
@@ -999,13 +1014,13 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
         }
       : {}),
     ...(workstreams.length ? { workstreams } : {}),
-    protect: strings(raw.protect),
+    protect: texts(raw.protect, 'protect'),
     assumptions,
     plan,
     budget,
     stop: {
       ...(str(stopRaw.when) ? { when: str(stopRaw.when) } : {}),
-      escalate_when: strings(stopRaw.escalate_when),
+      escalate_when: texts(stopRaw.escalate_when, 'stop', 'escalate_when'),
     },
     autonomy,
     verification: {
@@ -1022,14 +1037,21 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
   return { contract, issues, lock, ...(unread.length ? { unread } : {}) };
 }
 
+/** The line of text behind a mapping with one key and one text, or `''` for any other mapping. */
+function asSentence(entry: unknown): string {
+  const [pair, more] = isRecord(entry) ? Object.entries(entry) : [];
+  if (!pair || more || typeof pair[1] !== 'string') return '';
+  return `${pair[0]}: ${pair[1]}`.trim();
+}
+
 /** Read under another name (`wall`), or as text where the contract holds a mapping. */
 const READ_OTHERWISE = /^(?:budget\.wall|intent|cleo\.tasks\[\d+\])$/;
 
 const isNested = (v: unknown): v is object => typeof v === 'object' && v !== null;
 
 /**
- * The paths of every value in the file that the parsed contract does not hold. YAML reads a
- * line of text with a colon as a mapping, so an entry of a plain list can be lost that way.
+ * The paths of every value in the file that the parsed contract does not hold. An entry of a
+ * text list that YAML read as a mapping counts as held when its text is in the list.
  */
 function unreadKeys(value: unknown, kept: unknown, path = ''): string[] {
   if (value === null || value === false || value === '') return [];
@@ -1046,6 +1068,11 @@ function unreadKeys(value: unknown, kept: unknown, path = ''): string[] {
   const held = new Map<string, unknown>(Object.entries(kept));
   return Object.entries(value).flatMap(([key, item]) => {
     const at = Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key;
+    const pairs = Array.isArray(kept) && isRecord(item) ? Object.entries(item) : [];
+    // The same condition as in asSentence: any other mapping was not read back.
+    const name = pairs.length === 1 && !isNested(pairs[0]?.[1]) ? pairs[0]?.[0] : undefined;
+    if (name && [...held.values()].some((v) => typeof v === 'string' && v.startsWith(`${name}:`)))
+      return [];
     return unreadKeys(item, held.get(key), at);
   });
 }
