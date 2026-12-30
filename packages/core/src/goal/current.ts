@@ -592,10 +592,11 @@ function goalLine(
 /** Whether a plan of the goal's tasks was edited since its run started (T16617). */
 async function runPlanChange(root: string, goal: OpenGoal): Promise<PlanChange | null> {
   const { draftedGoals } = await import('./status.js');
-  const tasks = (await draftedGoals(goal.root)).find(({ slug }) => slug === goal.slug)?.tasks ?? [];
+  const { tasks = [], plans } =
+    (await draftedGoals(goal.root)).find(({ slug }) => slug === goal.slug) ?? {};
   if (tasks.length === 0) return null;
   const { planChangeOf } = await import('../plan/change.js');
-  return planChangeOf(root, { ...goal.run, tasks });
+  return planChangeOf(root, { ...goal.run, tasks, plans });
 }
 
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
@@ -623,7 +624,7 @@ export type GoalMoves = Pick<GoalRunCopy, 'from' | 'became'> & {
 /** The moves of a goal, or `undefined` when it had none. */
 export const movesOf = ({ slug, run: { from, became } }: OpenGoal): GoalMoves | undefined =>
   from || became
-    ? { ...(from && { from }), ...(became && { became }), trace: `cleo-goal trace ${slug}` }
+    ? { ...(from && { from }), ...(became && { became }), trace: `cleo trace ${slug}` }
     : undefined;
 
 /** One open goal as `cleo goal status --open` lists it. */

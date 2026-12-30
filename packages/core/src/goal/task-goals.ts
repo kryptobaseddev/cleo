@@ -6,25 +6,32 @@
  */
 
 import { realpathSync } from 'node:fs';
+import type { GoalPlanLink } from '@cleocode/contracts';
 import { type OpenGoal, openGoals } from './current.js';
 import { draftedGoals } from './status.js';
+
+/** An open goal with what its contract names. */
+export interface GoalWithTasks {
+  readonly goal: OpenGoal;
+  readonly tasks: readonly string[];
+  readonly plans: readonly GoalPlanLink[];
+}
 
 /**
  * Pair each goal with the tasks its contract names. A goal set in a harness names none.
  *
  * @param goals - Open goals, of any checkout of the project.
- * @returns The same goals in the same order, each with its task ids.
+ * @returns The same goals in the same order, each with its task ids and the plans it was made from.
  */
-export async function withTasks(
-  goals: readonly OpenGoal[],
-): Promise<{ readonly goal: OpenGoal; readonly tasks: readonly string[] }[]> {
+export async function withTasks(goals: readonly OpenGoal[]): Promise<GoalWithTasks[]> {
   const drafts = new Map<string, Awaited<ReturnType<typeof draftedGoals>>>();
-  const paired: { goal: OpenGoal; tasks: readonly string[] }[] = [];
+  const paired: GoalWithTasks[] = [];
   for (const goal of goals) {
     if (!goal.inHarness && !drafts.has(goal.root))
       drafts.set(goal.root, await draftedGoals(goal.root).catch(() => []));
     const own = goal.inHarness ? [] : (drafts.get(goal.root) ?? []);
-    paired.push({ goal, tasks: own.find(({ slug }) => slug === goal.slug)?.tasks ?? [] });
+    const { tasks = [], plans = [] } = own.find(({ slug }) => slug === goal.slug) ?? {};
+    paired.push({ goal, tasks, plans });
   }
   return paired;
 }

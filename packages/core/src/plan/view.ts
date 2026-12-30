@@ -162,9 +162,13 @@ async function readSteps(
   ];
 }
 
-/** The goal that serves the plan's task: the open run, else its draft. */
-function readGoal(shared: Shared, taskId: string) {
-  const drafts = shared.drafts.filter((draft) => draft.tasks.includes(taskId));
+/** The goal made from the plan, else one that names no plan and serves its task: the open run, else its draft. */
+function readGoal(shared: Shared, taskId: string, plan: string) {
+  const made = shared.drafts.filter((draft) => draft.plans?.some(({ ref }) => ref === plan));
+  const drafts =
+    made.length > 0
+      ? made
+      : shared.drafts.filter((draft) => !draft.plans && draft.tasks.includes(taskId));
   const run = shared.open.find(
     (goal) => !goal.inHarness && drafts.some((draft) => draft.slug === goal.slug),
   );
@@ -175,7 +179,7 @@ function readGoal(shared: Shared, taskId: string) {
     status: run?.run.status ?? 'draft',
     continue: run ? `cleo goal resume ${draft.slug}` : `cleo goal start ${draft.slug}`,
   };
-  return { goal, tasks: draft.tasks, run: run?.run };
+  return { goal, tasks: draft.tasks, plans: draft.plans, run: run?.run };
 }
 
 /** Label of the option with which the owner approves a plan. */
@@ -274,13 +278,15 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
   const title =
     (body && markdownTitle(body.bytes.toString('utf8'))) || row.summary || row.slug || 'Plan';
   const log = readPlanLog(task?.notes ?? [], ref);
-  const found = task && readGoal(shared, task.id);
+  const found = task && readGoal(shared, task.id, ref);
   const steps = task ? await readSteps(shared, ref, task, log, found?.run?.criteria ?? []) : [];
   const approval = task && row.slug ? await readApproval(root, task.id, row.slug, sha256) : null;
   const waits = ownerWait(row.waits, approval, row.about?.id);
   const question = row.about?.id ?? approval?.id;
   const change = found?.run
-    ? await planChangeOf(root, { ...found.run, tasks: found.tasks }).catch(() => null)
+    ? await planChangeOf(root, { ...found.run, tasks: found.tasks, plans: found.plans }).catch(
+        () => null,
+      )
     : null;
   const live = steps.flatMap((step) => (step.holder?.live ? [step.holder] : []));
   const people = [...new Set(live.map((h) => `${h.agent} (${h.harness ?? 'harness unknown'})`))];

@@ -8,7 +8,7 @@
  * @task T16617
  */
 
-import type { PlanChange } from '@cleocode/contracts';
+import type { GoalPlanLink, PlanChange } from '@cleocode/contracts';
 
 /** What is needed of a goal run. */
 export interface PlannedRun {
@@ -18,10 +18,13 @@ export interface PlannedRun {
   readonly startedAt: number;
   /** Its criteria in order. */
   readonly criteria: readonly { readonly status: string }[];
+  /** The plans its goal was made from, each with that version; then only they count (T16618). */
+  readonly plans?: readonly GoalPlanLink[];
 }
 
 /**
- * Compare each plan of a goal's tasks with the version that was current when its run started.
+ * Compare each plan of a goal with the version the goal was made from. A goal that names no plan has
+ * those of its tasks, compared with the version that was current when its run started.
  *
  * @param projectRoot - Project root.
  * @param run - The run.
@@ -31,7 +34,8 @@ export async function planChangeOf(
   projectRoot: string,
   run: PlannedRun,
 ): Promise<PlanChange | null> {
-  if (run.tasks.length === 0 || run.startedAt <= 0) return null;
+  const links = run.plans ?? [];
+  if (run.tasks.length === 0 || (run.startedAt <= 0 && links.length === 0)) return null;
   const { createAttachmentStore } = await import('../store/attachment-store.js');
   const { listConduitAttachmentVersions, resolveConduitDocUid } = await import(
     '../store/conduit-doc-history.js'
@@ -54,6 +58,8 @@ export async function planChangeOf(
       const { slug } = row;
       if (!slug || seen.has(slug)) continue;
       seen.add(slug);
+      const link = links.find(({ ref }) => ref === slug);
+      if (links.length > 0 && !link) continue;
       const uid = await resolveConduitDocUid(projectRoot, slug);
       const versions = uid === null ? [] : await listConduitAttachmentVersions(projectRoot, uid);
       versions.sort(
@@ -70,7 +76,9 @@ export async function planChangeOf(
       );
       const { planSha } = await import('../docs/open-plans.js');
       const sha256 = await planSha(projectRoot, row);
-      const from = dated.findLast(({ at }) => at <= run.startedAt);
+      const from =
+        dated.findLast(({ version }) => version.contentHash === link?.version) ??
+        dated.findLast(({ at }) => at <= run.startedAt);
       const to = dated.findLast(({ version }) => version.contentHash === sha256);
       if (!from || !to || from.version.contentHash === sha256) continue;
       if (!from.bytes || !to.bytes)
@@ -113,9 +121,9 @@ export async function taskPlanChange(
   const { openGoals } = await import('../goal/current.js');
   const open = await openGoals(root);
   const changes: PlanChange[] = [];
-  for (const { slug, tasks } of drafts) {
+  for (const { slug, tasks, plans } of drafts) {
     const run = open.find((goal) => goal.slug === slug && !goal.inHarness)?.run;
-    const change = run && (await planChangeOf(root, { ...run, tasks }));
+    const change = run && (await planChangeOf(root, { ...run, tasks, plans }));
     if (change) changes.push(change);
   }
   return changes.sort((a, b) => b.at.localeCompare(a.at))[0] ?? null;

@@ -611,12 +611,16 @@ export async function askOwner(
   }
   const stored = await storeOwnerQuestion(projectRoot, taskId, taskId, request, env);
   const { updateTask } = await import('./update.js');
+  // A task that is blocked already stays so: by an earlier question, which this one follows, or
+  // by something else, whose reason an answer of the owner must not clear.
+  const blocked = task.status === 'blocked';
+  const other = blocked && task.blockedBy && !task.blockedBy.startsWith(ownerDecisionBlock(''));
   await updateTask(
     {
       taskId,
-      status: 'blocked',
+      ...(!blocked && { status: 'blocked' }),
       addLabels: [OWNER_DECISION_LABEL],
-      blockedBy: ownerDecisionBlock(stored.id),
+      ...(!other && { blockedBy: ownerDecisionBlock(stored.id) }),
     },
     projectRoot,
   );

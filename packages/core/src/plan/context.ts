@@ -120,7 +120,7 @@ async function goalElsewhere(
 }
 
 /**
- * The goal of a plan: the one that serves its task, else one its text names, by its name or in a
+ * The goal of a plan: the one made from it, else one that serves its task, else one its text names, by its name or in a
  * goal command with a task. A task the text only mentions is no link. Only then, and never for a
  * caller of another computer, a goal of another project.
  *
@@ -134,10 +134,14 @@ export async function planGoal(projectRoot: string, plan: PlanText): Promise<Fou
   // One that can go on stands before one that stopped short.
   const goals = [...all.filter(goesOn), ...all.filter((goal) => !goesOn(goal))];
   const served = await withTasks(goals);
+  // The plan a goal was made from is the one stored link; such a goal is no other plan's (T16618).
+  const made = served.find(({ plans }) => plans.some(({ ref }) => ref === plan.slug))?.goal;
   const serving = (ids: readonly string[]) =>
-    served.find(({ tasks }) => tasks.some((id) => ids.includes(id)))?.goal;
+    served.find(({ plans, tasks }) => plans.length === 0 && tasks.some((id) => ids.includes(id)))
+      ?.goal;
   const commands = plan.text.matchAll(/\bcleo goal [a-z]+ (?:--task[ =])?(t\d+)\b/gi);
   const own =
+    made ??
     serving([plan.taskId]) ??
     goals.find(({ slug }) => namesGoal(plan.text, slug)) ??
     serving([...commands].map((match) => match[1]?.toUpperCase() ?? ''));
@@ -198,7 +202,11 @@ export async function planNext(
   const { planChangeOf } = await import('./change.js');
   const change =
     run && goal?.found.root === root
-      ? await planChangeOf(root, { ...run, tasks: [plan.taskId] }).catch(() => null)
+      ? await planChangeOf(root, {
+          ...run,
+          tasks: [plan.taskId],
+          plans: (await withTasks([goal.found]))[0]?.plans,
+        }).catch(() => null)
       : null;
   if (change?.next && !(saved && saved.at >= Date.parse(change.at)))
     return { text: oneLine(change.next), source: 'plan-change', ref: change.to };

@@ -4,6 +4,7 @@
  *   cleo plan                              every open plan
  *   cleo plan <task, slug or words>        the plan that matches, or those that do
  *   cleo plan save [<plan> --base <version>] < plan.md   keep a plan with its task and links
+ *   cleo plan start <plan>                 draft its goal, or show the one it has (T16618)
  *   cleo plan join|leave|handoff|done <plan> [--step AC2] [--text "..."]
  *
  * Thin glue over `@cleocode/core/plan/*`. The list of work to pick up next is `cleo next --all`.
@@ -57,14 +58,14 @@ export const planCommand = defineCommand({
   meta: {
     name: 'plan',
     description:
-      'Show the plans of this project with state, progress, people and next step; open one by task, slug or words; save one from stdin (plan save); work on one together (plan join|leave|handoff|done). What to work on next is: cleo next --all',
+      'Show the plans of this project with state, progress, people and next step; open one by task, slug or words; save one from stdin (plan save); make its goal (plan start); work on one together (plan join|leave|handoff|done). What to work on next is: cleo next --all',
   },
   args: {
     query: {
       type: 'positional',
       required: false,
       description:
-        'A task id, a slug or plain words. Or save, join, leave, handoff or done, then the plan. Omit it to list every open plan. Save reads Markdown from stdin and adds each step the task lacks as a criterion, also one taken off before',
+        'A task id, a slug or plain words. Or save, start, join, leave, handoff or done, then the plan. Omit it to list every open plan. Save reads Markdown from stdin and adds each step the task lacks as a criterion, also one taken off before',
     },
     step: {
       type: 'string',
@@ -105,9 +106,14 @@ export const planCommand = defineCommand({
     }
     const { getProjectRoot } = await import('@cleocode/core/paths.js');
     const plan = words.slice(1).join(' ');
-    if (act) {
+    if (act || verb === 'start') {
       if (!plan) {
         refuse(`Name the plan: cleo plan ${verb} <plan>`, 6, 'E_VALIDATION', 'cleo plan');
+        return;
+      }
+      if (!act) {
+        const { startPlan } = await import('@cleocode/core/plan/start.js');
+        answer(await startPlan(getProjectRoot(), plan), 'plan.start');
         return;
       }
       const { actOnPlan } = await import('@cleocode/core/plan/act.js');
@@ -135,7 +141,8 @@ export const planCommand = defineCommand({
           if (added.success)
             return engineSuccess((added.data ?? {}) as { headVersionUid?: string });
           const { code = 'E_GENERAL', message = 'The document was not added' } = added.error ?? {};
-          return { success: false, error: { ...added.error, code, message } };
+          const fix = added.error?.fix ?? undefined;
+          return { success: false, error: { ...added.error, code, message, fix } };
         },
       );
       answer(saved, 'plan.save');

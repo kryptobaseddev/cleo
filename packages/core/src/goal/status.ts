@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import type {
   EngineResult,
   GoalDraftEntry,
+  GoalPlanView,
   GoalStatusReport,
   PlanChange,
 } from '@cleocode/contracts';
@@ -97,6 +98,11 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
         if (record(contract)) {
           entry.title = typeof contract.title === 'string' ? contract.title : null;
           entry.tasks = contractTasks(contract);
+          if (record(contract.meta) && contract.meta.plan) {
+            const { planLinks } = await import('../plan/links.js');
+            const plans = planLinks(contract.meta);
+            if (plans.length > 0) entry.plans = plans;
+          }
         }
       } catch (err) {
         entry.problem = `Cannot read goal.yaml: ${(err as Error).message}`;
@@ -107,6 +113,39 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
   return [...entries.values()].sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
+/** The plans of a task beside its goals: which has no goal yet, and whether a goal's was edited. */
+async function plansBeside(
+  root: string,
+  taskId: string,
+  goals: readonly GoalDraftEntry[],
+  onStoreRead?: () => void,
+): Promise<Pick<GoalStatusReport, 'plans' | 'plansUnread' | 'planChange'>> {
+  if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return {};
+  onStoreRead?.();
+  try {
+    const { plansOfTask, planView } = await import('../plan/links.js');
+    const { readPlan } = await import('../plan/view.js');
+    const { checkedPlanChange, planChangeOf } = await import('../plan/change.js');
+    // A draft has no run; the version it was made from is in its own link.
+    const made = goals.find((goal) => goal.plans);
+    const { change } = await checkedPlanChange(async () =>
+      made ? planChangeOf(root, { ...made, startedAt: 0, criteria: [] }) : null,
+    );
+    const linked = goals.flatMap((goal) => goal.plans?.map(({ ref }) => ref) ?? []);
+    // A goal that names no plan belongs to every plan of its task.
+    const covered = goals.some((goal) => !goal.plans);
+    const plans: GoalPlanView[] = [];
+    for (const plan of await plansOfTask(root, taskId)) {
+      const view = covered || linked.includes(plan.ref) ? null : await readPlan(root, plan.ref);
+      const free = view?.success && !['waiting-for-owner', 'done'].includes(view.data.state);
+      plans.push({ ...planView(plan), ...(free && { start: `cleo plan start ${plan.ref}` }) });
+    }
+    return { ...(plans.length > 0 && { plans }), ...(change && { planChange: change }) };
+  } catch (error) {
+    return { plansUnread: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** Whether the plan of the live goal was edited since; its store opens only for a goal with tasks (T16617). */
 async function livePlanChange(
   root: string,
@@ -114,7 +153,7 @@ async function livePlanChange(
   goals: readonly GoalDraftEntry[],
   onStoreRead?: () => void,
 ): Promise<PlanChange | null> {
-  const tasks = goals.find((goal) => goal.slug === slug)?.tasks ?? [];
+  const { tasks = [], plans } = goals.find((goal) => goal.slug === slug) ?? {};
   if (tasks.length === 0) return null;
   if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return null;
   onStoreRead?.();
@@ -122,7 +161,7 @@ async function livePlanChange(
   const { checkedPlanChange, planChangeOf } = await import('../plan/change.js');
   const { change } = await checkedPlanChange(async () => {
     const run = (await openGoals(realpathSync(root))).find((goal) => goal.slug === slug)?.run;
-    return run ? planChangeOf(root, { ...run, tasks }) : null;
+    return run ? planChangeOf(root, { ...run, tasks, plans }) : null;
   });
   return change;
 }
@@ -229,7 +268,8 @@ export async function goalStatus(
       fix: 'Check .cleo/goal-store.json and ensure the goal directories are readable inside this project.',
     });
   }
-  const selected = opts.taskId ? await taskGoal(root, goals, opts.env) : engineSuccess(undefined);
+  const beside = taskId ? await plansBeside(root, taskId, goals, opts.onStoreRead) : {};
+  const selected = taskId ? await taskGoal(root, goals, opts.env) : engineSuccess(undefined);
   if (!selected.success) return selected;
   const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead, selected.data);
   if (!live.success) {
@@ -239,17 +279,18 @@ export async function goalStatus(
       install: [GOAL_INSTALL_COMMAND],
       live: null,
       goals,
+      ...beside,
     });
   }
   // A new draft can reuse an archived name. Its predecessor's proof belongs to the archive.
-  if (opts.taskId && 'archived' in live.data && live.data.archived === true) {
-    return engineSuccess({ runtime: 'installed', live: null, goals });
+  if (taskId && 'archived' in live.data && live.data.archived === true) {
+    return engineSuccess({ runtime: 'installed', live: null, goals, ...beside });
   }
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
     !taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
   const run = relevant ? live.data : null;
-  const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
+  const report: GoalStatusReport = { runtime: 'installed', live: run, goals, ...beside };
   if (!run?.goal) return engineSuccess(report);
   const change = await livePlanChange(root, run.goal, goals, opts.onStoreRead);
   if (change) report.planChange = change;

@@ -873,6 +873,8 @@ export type {
   GoalHumanEvidence,
   GoalOutcome,
   GoalPathEvidence,
+  GoalPlanLink,
+  GoalPlanView,
   GoalPriority,
   GoalRuntimeHandoff,
   GoalStatusReport,
@@ -884,6 +886,11 @@ export type {
   GoalVerifierEvidence,
   GoalVerifierQuote,
   GoalWorkstream,
+  PlanStartResult,
+  TracedGoal,
+  TracedGoalCriterion,
+  TracedTask,
+  TraceResult,
 } from './goal-contract.js';
 export {
   GOAL_AMEND_CLASSES,

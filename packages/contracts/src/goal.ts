@@ -211,7 +211,7 @@ export interface GoalRunCopy {
   };
   /** Goals its criteria stood in first, when a split or combine brought them here (T16624). */
   readonly from?: readonly string[];
-  /** Goals its criteria moved to by a split or combine. `cleo-goal trace` names each one. */
+  /** Goals its criteria moved to by a split or combine. `cleo trace` names each one. */
   readonly became?: readonly string[];
   /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
   readonly startedAt: number;

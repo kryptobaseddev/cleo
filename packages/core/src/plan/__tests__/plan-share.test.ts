@@ -467,6 +467,26 @@ describe('a plan for the owner (T16617 AC3)', () => {
     expect(again.question).not.toBe(first.question);
   });
 
+  it('asks about an edited plan while the first question is still open', async () => {
+    const first = await save({ owner: true });
+    const second = await save({
+      text: MORE,
+      plan: first.plan,
+      base: first.version ?? undefined,
+      owner: true,
+    });
+    expect(second).toMatchObject({ changed: true, addedSteps: ['Print them'] });
+    expect(second.question).not.toBe(first.question);
+    as(BERT);
+    const start = (decisionId = '') =>
+      answerOwner(env.tempDir, { decisionId, option: 'Start', via: 'ask-tool' });
+    await start(second.question);
+    // The first question names the plan too, so it holds until it has an answer.
+    expect((await show(first.plan)).waitsFor?.read).toBe(`cleo ask show ${first.question}`);
+    await start(first.question);
+    expect((await show(first.plan)).state).toBe('approved');
+  });
+
   it('stays shut when the owner wants a change', async () => {
     const { plan, question = '' } = await save({ owner: true });
     as(BERT);

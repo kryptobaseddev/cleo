@@ -995,7 +995,7 @@ describe('the current goal on resume and briefing (T16589)', () => {
     const waits = 'waits for its first session';
     expect(await lineOf()).toContain(`| ${waits} | cleo goal resume ship-a`);
     expect(await currentGoal(root)).toMatchObject({ from: ['ship-all'] });
-    const moves = { from: ['ship-all'], trace: 'cleo-goal trace ship-a' };
+    const moves = { from: ['ship-all'], trace: 'cleo trace ship-a' };
     expect(await listOpenGoals(root)).toMatchObject([{ state: waits, harness: null, moves }]);
     await copyGoals(root);
     const shown = async () => {
@@ -1230,6 +1230,25 @@ describe('the current goal on resume and briefing (T16589)', () => {
     } finally {
       closeDb();
       rmSync(linked, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('what a takeover brings along (T16618)', () => {
+  it('names the plan, the finished steps and the next one', async () => {
+    const plan = '{ref: reader-plan, version: x, task: T1, title: The reader plan}';
+    put('goal.yaml', `${YAML}meta: {plan: ${plan}}\n`);
+    try {
+      expect(await resumeGoal(root)).toMatchObject({
+        success: true,
+        data: {
+          // The document is not in this store; the goal still says which plan it is.
+          plans: [{ ref: 'reader-plan', title: 'The reader plan', tasks: ['T1'], state: null }],
+          steps: { finished: ['C1'], next: { id: 'C2', statement: 'It is safe.' } },
+        },
+      });
+    } finally {
+      closeDb();
     }
   });
 });
