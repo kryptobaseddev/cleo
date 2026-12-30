@@ -1830,8 +1830,16 @@ export async function publishDocs(opts: {
       const version = ref?.headVersionUid
         ? await getConduitAttachmentVersion(root, ref.headVersionUid)
         : null;
-      const recordedAt =
-        version && version.contentHash === ref?.sha256 ? Date.parse(version.createdAt) : Number.NaN;
+      const { canonicalStoreTimestamp } = await import('../store/sync/timestamp-canon.js');
+      // A doc without a head version yet has its current text in its own row, whose
+      // date is then that text's; with one, that date can be an older text's.
+      const written =
+        ref?.identity === 'legacy'
+          ? ref.ownRow.createdAt
+          : version?.contentHash === ref?.sha256
+            ? version?.createdAt
+            : undefined;
+      const recordedAt = Date.parse(canonicalStoreTimestamp(written ?? '') ?? '');
       if (document.synced && (document.synced.uploadedAt ?? 0) > recordedAt) {
         target = document.synced;
         // The head's text can stand in another doc's row, which this owner cannot name.
