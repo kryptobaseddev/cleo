@@ -1269,18 +1269,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
 
   safestop: async (params) => {
     const projectRoot = getProjectRoot();
-    try {
-      const data = await safestop(projectRoot, {
-        reason: params.reason,
-        commit: params.commit,
-        handoff: params.handoff,
-        noSessionEnd: params.noSessionEnd,
-        dryRun: params.dryRun,
-      });
-      return lafsSuccess(data, 'safestop');
-    } catch (err) {
-      return lafsError('E_GENERAL', err instanceof Error ? err.message : String(err), 'safestop');
-    }
+    // No catch here: mutate() keeps the code and fix of a typed refusal (T16408).
+    const data = await safestop(projectRoot, {
+      reason: params.reason,
+      handoff: params.handoff,
+      noSessionEnd: params.noSessionEnd,
+      dryRun: params.dryRun,
+    });
+    return lafsSuccess(data, 'safestop');
   },
 
   'inject.generate': async (_params) => {

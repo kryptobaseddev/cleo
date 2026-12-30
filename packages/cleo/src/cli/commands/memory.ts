@@ -217,7 +217,7 @@ const findCommand = defineCommand({
   meta: {
     name: 'find',
     description:
-      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation|lesson|doc); --docs adds current docs ranked with the BRAIN hits',
+      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation|lesson|doc); --docs adds current docs ranked with the BRAIN hits. wordsCovered counts the words of the question that the best hit holds; common words and words of one or two letters (CI, DB, UI) are not counted. weakMatch marks a reply where every hit is partial and none holds enough: ask again in other words, or treat the hits as unproven. Both only compare words: they cannot tell an answer in other words, a missing detail or a missing source. searchedInstead names misspelled words that were replaced because the question found nothing as written; wordsCovered does not count those. Very large stores are searched for such words only in part (the first 100,000 words of each index, the 2,000 newest main-brain entries). --exact-only never replaces a word',
   },
   args: {
     query: {
@@ -1605,7 +1605,7 @@ const supersedeRollbackCommand = defineCommand({
   meta: {
     name: 'supersede-rollback',
     description:
-      'Reverse a consolidation dedup or summary run from its receipt (.cleo/backups/brain-supersede/*.json): ' +
+      'Reverse a consolidation dedup or summary run, or a doctor --links repair, from its receipt (.cleo/backups/brain-supersede/*.json): ' +
       'superseded observations get their pre-run state back and created summaries are deleted. Idempotent.',
   },
   args: {
@@ -1620,10 +1620,23 @@ const supersedeRollbackCommand = defineCommand({
     const s = await import('@cleocode/core/memory/observation-supersede');
     try {
       const result = await s.rollbackObservationSupersede(getProjectRoot(), String(args.receipt));
-      cliOutput({ receipt: String(args.receipt), ...result }, output);
+      const data = { receipt: String(args.receipt), ...result };
+      if (result.skipped?.length) {
+        cliError(
+          `Only partly taken back: ${result.restored} row(s) restored; ${result.skipped.join(', ')} changed since the repair and stay as they are.`,
+          6,
+          { name: 'E_SUPERSEDE_PARTIAL' },
+          { operation: output.operation },
+          { data },
+        );
+        process.exitCode = 6;
+        return;
+      }
+      cliOutput(data, output);
     } catch (err) {
       const code = err instanceof s.ObservationSupersedeError ? err.code : 'E_SUPERSEDE';
       cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+      process.exitCode = 6;
     }
   },
 });
@@ -2407,10 +2420,7 @@ function makeMemorySubcommand(opts: {
 /**
  * cleo memory precompact-flush — T1004.
  *
- * Thin wrapper around `precompactFlush()` that unblocks the bash-shim
- * `precompact-safestop.sh` hook path. This is the CRITICAL runtime bug
- * fix called out in T1013: without this command, the shim's
- * `cleo memory precompact-flush` invocation resolves to E_NO_HANDLER.
+ * Thin wrapper around `precompactFlush()`.
  */
 const precompactFlushCommand = makeMemorySubcommand({
   name: 'precompact-flush',

@@ -27,6 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -70,6 +71,7 @@ import {
 import { listConflicts } from '../conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
+import { parseHlc } from '../hlc.js';
 import { inboxCounts } from '../inbox.js';
 import {
   type PulledStreamSegment,
@@ -252,6 +254,7 @@ async function pull(
   stream: Stream,
   openSecrets?: PullStreamOptions['openSecrets'],
   apply?: PullStreamOptions['apply'],
+  over?: Partial<Pick<PullStreamOptions, 'now' | 'seal'>>,
 ) {
   const replica = replicaOf(r);
   const opts: PullStreamOptions = {
@@ -275,6 +278,7 @@ async function pull(
     },
     ...(openSecrets ? { openSecrets } : {}),
     ...(apply ? { apply } : {}),
+    ...over,
   };
   const out = await pullStream(r.db, opts);
   expect(out.refused).toBeNull();
@@ -1832,6 +1836,41 @@ describe('standing lead directives reach a second device (T15642)', () => {
   });
 });
 
+describe('what agents save reaches a second device (T16577)', () => {
+  it('brings the whole text, and merges saves of both devices as a union', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const add = (r: Replica, id: string, text: string, supersedes: string | null = null) =>
+      write(
+        r.db,
+        `INSERT INTO tasks_saved_records (id, kind, agent, source, revision, supersedes, digest, text,
+           links_json, parts_json, origin_json, visibility, created_at) VALUES
+           ('${id}', 'state', 'lead', 'save', ${supersedes ? 2 : 1}, ${supersedes ? `'${supersedes}'` : 'NULL'},
+            'digest of ${id}', '${text}', '{}', '[]', '{}', 'owner', '2026-12-29T00:00:00.000Z')`,
+      );
+    add(a, 's1', 'merge #12, then release');
+    await push(a, stream);
+    await pull(b, stream);
+    add(a, 's2', 'from a', 's1');
+    add(b, 's3', 'from b', 's1');
+    await push(a, stream);
+    await pull(b, stream);
+    await push(b, stream);
+    await pull(a, stream);
+    for (const r of [a, b]) {
+      expect(
+        r.db.prepare('SELECT id, text, supersedes FROM tasks_saved_records ORDER BY id').all(),
+      ).toEqual([
+        { id: 's1', text: 'merge #12, then release', supersedes: null },
+        { id: 's2', text: 'from a', supersedes: 's1' },
+        { id: 's3', text: 'from b', supersedes: 's1' },
+      ]);
+      expect(listConflicts(r.db)).toEqual([]);
+    }
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+});
+
 describe('legacy-format timestamps echo without conflicts (T13714)', () => {
   it("A's own echo of brain rows with 'YYYY-MM-DD HH:MM:SS' text records no conflict, and both devices list the same set", async () => {
     const { a, b } = await twoDevices();
@@ -2374,5 +2413,110 @@ describe('both devices list the same conflicts after a rebase under an unframed 
     expect(conflictKeys(a.db)).toEqual([]);
     expect(conflictKeys(b.db)).toEqual([]);
     expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+  });
+});
+
+describe('a local write made while an apply runs keeps its value (T16452)', () => {
+  const newTask = (id: string): string =>
+    `INSERT INTO tasks_tasks (id, title, type, priority, uid, birth_fp, status)
+     VALUES ('${id}', 'shared', 'task', 'medium', 'uid-${id}', 'fp-${id}', 'pending');`;
+  const retitle = (r: Replica, id: string, title: string): void =>
+    write(r.db, `UPDATE tasks_tasks SET title = '${title}' WHERE id = '${id}'`);
+  const titleOf = (r: Replica, id: string): unknown => task(r.db, id)?.title;
+  /** Every read of the clock takes 60 ms, so other writers get a turn after each page. */
+  const slowNow = (): number => {
+    clockOffsetMs += 60;
+    return nextClock();
+  };
+
+  /** A holds an unsent title of T1; the stream brings B's edits of T2, T1 and T3, one page each. */
+  async function beforePull() {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(a.db, ['T1', 'T2', 'T3', 'T4'].map(newTask).join(' '));
+    await push(a, stream);
+    await pull(b, stream);
+    await pull(a, stream);
+    retitle(a, 'T1', 'before the pull');
+    for (const id of ['T2', 'T1', 'T3']) retitle(b, id, 'from B');
+    await push(b, stream);
+    return { a, b, stream };
+  }
+
+  it('the page that rebases the same column does not write an older value over it', async () => {
+    const { a, b, stream } = await beforePull();
+    let turns = 0;
+    let wroteAt = 0;
+    const out = await pull(
+      a,
+      stream,
+      undefined,
+      {
+        pageOps: 1,
+        writerTurn: () => {
+          turns += 1;
+          if (turns === 1) {
+            wroteAt = nextClock();
+            retitle(a, 'T1', 'during the pull');
+          } else retitle(a, 'T4', `turn ${turns}`); // a writer that never rests
+        },
+      },
+      { now: slowNow },
+    );
+    expect(turns, 'a writer had its turn between the pages').toBeGreaterThanOrEqual(2);
+    expect(out.apply).toMatchObject({ deferred: 0 });
+    expect(['T1', 'T2', 'T3'].map((id) => titleOf(a, id))).toEqual([
+      'during the pull',
+      'from B',
+      'from B',
+    ]);
+
+    const before = stream.segments.length;
+    await push(a, stream);
+    const sent = stream.segments
+      .slice(before)
+      .flatMap((s) => JSON.parse(inflateRawSync(s.plaintext).toString('utf8')) as LedgerTxn[])
+      .flatMap((t) => t.ops)
+      .filter((o) => o.u === 'uid-T1');
+    expect(sent.map((o) => [o.b?.title, o.a?.title])).toEqual([
+      ['shared', 'before the pull'],
+      ['before the pull', 'during the pull'],
+    ]);
+    const [first = '', second = ''] = sent.map((o) => o.h);
+    expect(second > first, 'the later write has the later clock').toBe(true);
+    expect(parseHlc(second).phys).toBeGreaterThanOrEqual(wroteAt);
+    for (const r of [a, b, a]) await pull(r, stream);
+    for (const r of [a, b]) expect(titleOf(r, 'T1')).toBe('during the pull');
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
+  it('a write that cannot be sealed in time leaves the rest for the next apply', async () => {
+    const { a, b, stream } = await beforePull();
+    let held = false;
+    const out = await pull(
+      a,
+      stream,
+      undefined,
+      {
+        pageOps: 1,
+        writerTurn: () => {
+          held = true;
+          retitle(a, 'T1', 'during the pull');
+        },
+      },
+      { now: slowNow, seal: () => (held ? undefined : settle(a)) },
+    );
+    expect(titleOf(a, 'T1')).toBe('during the pull');
+    expect(out.apply).toMatchObject({ applied: 1, deferred: 2 });
+
+    expect((await pull(a, stream)).apply).toMatchObject({ deferred: 0 });
+    expect(['T1', 'T2', 'T3'].map((id) => titleOf(a, id))).toEqual([
+      'during the pull',
+      'from B',
+      'from B',
+    ]);
+    await push(a, stream);
+    await pull(b, stream);
+    expect(titleOf(b, 'T1')).toBe('during the pull');
   });
 });

@@ -92,9 +92,17 @@ export interface GoalStartRecord extends GoalStartProvenance {
   readonly harness: string | null;
   /** The harness session the goal is bound to (`--session`), not the CLEO session. */
   readonly harnessSessionId: string;
+  /** Hook file wired for that session; absent when CLEO cannot tell which file it reads. */
+  readonly hookFile?: string;
   /** Set when the installed runtime did not record who started the goal. */
   readonly note?: 'provenance not forwarded';
 }
+
+/** A goal another session took over, in `.cleo/audit/goal-start.jsonl` (T16655). */
+export type GoalTakeoverRecord = Pick<
+  GoalStartRecord,
+  'timestamp' | 'slug' | 'runId' | 'harness' | 'harnessSessionId' | 'hookFile'
+> & { readonly type: 'taken-over' };
 
 /** A refused start in `.cleo/audit/goal-start.jsonl`. */
 export interface GoalStartRefusalRecord {
@@ -113,20 +121,30 @@ export interface GoalStartRefusalRecord {
   readonly reason: string;
 }
 
-/** Run state reported by `cleo-goal status --json`; `none` when no goal is live. */
-export type GoalRuntimeRunStatus =
-  | 'running'
-  | 'waiting'
-  | 'verifying'
-  | 'paused'
-  | 'blocked'
-  | 'needs_review'
-  | 'budget_limited'
-  | 'complete'
-  | 'failed'
-  | 'aborted'
-  | 'superseded'
-  | 'none';
+/** Recorded run states from the project goal runtime, including its budget holds. */
+export const GOAL_RUN_STATES = [
+  'running',
+  'waiting',
+  'verifying',
+  'paused',
+  'blocked',
+  'needs_review',
+  'budget_limited',
+  'backstop_limited',
+  'complete',
+  'failed',
+  'aborted',
+  'superseded',
+] as const;
+
+/** Run state reported by `cleo-goal status --json`; `none` when there is no run. */
+export type GoalRuntimeRunStatus = (typeof GOAL_RUN_STATES)[number] | 'none';
+
+/** Maximum UTF-8 JSON size of the project goal in a startup read, its line apart. */
+export const RESUME_GOAL_BYTES = 384;
+
+/** Maximum UTF-8 size of that line. Ids and commands in it are never cut. */
+export const RESUME_GOAL_LINE_BYTES = 768;
 
 /** One criterion of the live goal. */
 export interface GoalRuntimeCriterion {
@@ -164,6 +182,29 @@ export interface GoalRuntimeStatus {
     readonly version: string | null;
     readonly capabilities: readonly string[] | null;
     readonly continuationLimit?: number;
+  };
+  /** The harness session the run is bound to; omitted by runtimes that do not report Stops (T16352). */
+  readonly bound?: {
+    readonly harness: string;
+    /** That session. Only for a local answer: never send it over a host. */
+    readonly sessionID?: string;
+    /** When it was bound, epoch milliseconds. */
+    readonly at?: number;
+    /** Stop events that have arrived from that session. */
+    readonly stops?: number;
+    /** Whether any Stop has arrived. */
+    readonly seen?: boolean;
+  } | null;
+  /** Set when an old runtime left the run verifying, so that no tick recovers it. */
+  readonly recovery?: {
+    readonly reason: string;
+    /** Epoch milliseconds; `null` when unknown. */
+    readonly since: number | null;
+    readonly note: string;
+    /** The command that returns the run to running. */
+    readonly resume: string;
+    /** The command that stops the run. */
+    readonly abort: string;
   };
   /** The tick's continuation refusal, when the runtime includes it in status. */
   readonly refusal?: {

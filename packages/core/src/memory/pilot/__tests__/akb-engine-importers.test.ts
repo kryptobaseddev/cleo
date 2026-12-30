@@ -27,12 +27,25 @@ function shippedFilesNaming(pattern: string): string[] {
   return files.trim().split('\n');
 }
 
-it('the loader and its types are named by the export alone', () => {
+it('the loader and its types are named by the export and its checks alone', () => {
   expect(shippedFilesNaming('akb-engine|engine-file')).toEqual([
     'packages/contracts/src/memory/akb-engine.ts',
+    'packages/contracts/src/memory/akb-read.ts',
+    'packages/core/src/memory/pilot/akb-compare.ts',
     'packages/core/src/memory/pilot/akb-engine.ts',
     'packages/core/src/memory/pilot/akb-export.ts',
     'packages/core/src/memory/pilot/akb-proof.ts',
+    'packages/core/src/memory/pilot/akb-read.ts',
+  ]);
+});
+
+it('only the export, its comparison and the checked reader open a file', () => {
+  // The first two read what may be old, on purpose. An answer comes from akb-read.ts
+  // alone (T16300): whoever joins this list must say which of the two it is.
+  expect(shippedFilesNaming('\\.openStore\\(')).toEqual([
+    'packages/core/src/memory/pilot/akb-compare.ts',
+    'packages/core/src/memory/pilot/akb-export.ts',
+    'packages/core/src/memory/pilot/akb-read.ts',
   ]);
 });
 

@@ -6,12 +6,17 @@
  * @epic T14723
  */
 
+import { DatabaseSync } from 'node:sqlite';
 import type {
   MemoryAkbEntry,
   MemoryAkbPlan,
   MemoryCarriedRow,
 } from '@cleocode/contracts/memory/akb-export.js';
 import { describe, expect, it } from 'vitest';
+import type { BrainDecisionRow } from '../../../store/schema/memory-schema.js';
+import { camelRow } from '../../../store/typed-query.js';
+import { isCurrentMemoryEntry, memoryEligibilityClause } from '../../eligibility.js';
+import { scanObservationSupersedeEdges } from '../../supersede-repair.js';
 import { AKB_RULES, memorySpace, planAkbEntries } from '../akb-plan.js';
 
 const PROJECT = { scope: 'project', projectId: 'synthetic-one' } as const;
@@ -202,6 +207,75 @@ describe('who may read a row', () => {
     const made = plan(observation('a', { peer_scope: 'team' }), node('observation:a'));
     expect(entry(made, 'observation:a').audience).toBe('restricted');
   });
+
+  const learning = (id: string, more: Cells = {}) =>
+    row('brain_learnings', { id, insight: `learnt ${id}`, created_at: DAY_1, ...more });
+  it.each<[string, MemoryCarriedRow[]]>([
+    [
+      'decision',
+      [decision('old', { superseded_by: 'new' }), decision('new', { created_at: DAY_2 })],
+    ],
+    [
+      'observation',
+      [observation('old', { superseded_by: 'new' }), observation('new', { created_at: DAY_2 })],
+    ],
+    // A learning names no successor: it only ends.
+    ['learning', [learning('old', { invalid_at: DAY_2 }), learning('new', { created_at: DAY_2 })]],
+  ])('closes the node of a replaced %s, which would say its words as current', (type, rows) => {
+    const made = plan(...rows, node(`${type}:old`), node(`${type}:new`));
+    expect(entry(made, `${type}:old`).audience).toBe('restricted');
+    expect(entry(made, `${type}:new`).audience).toBe('personal');
+    // The memory itself stays open for its own time.
+    expect(entry(made, 'old')).toMatchObject({ to: '2026-01-02T00:00:00.000Z' });
+    expect(entry(made, 'old').audience).toBe(entry(made, 'new').audience);
+  });
+
+  it('closes a decision that only its status calls replaced, with its node', () => {
+    const made = plan(decision('a', { confirmation_state: 'superseded' }), node('decision:a'));
+    expect(made.entries.map(({ audience }) => audience)).toEqual(['restricted', 'restricted']);
+  });
+
+  it('closes what repeats a replaced document, unless that ends by itself', () => {
+    const registry = (id: string, more: Cells = {}) =>
+      row('docs_attachments', { id, slug: `doc-${id}`, created_at: DAY_1, ...more });
+    const identity = (id: string, more: Cells = {}) =>
+      row('conduit_attachments', {
+        uid: `uid-${id}`,
+        slug: `doc-${id}`,
+        created_at: DAY_1,
+        ...more,
+      });
+    const version = (id: string, more: Cells) =>
+      row('conduit_attachment_versions', { id: `v-${id}`, created_at: DAY_1, ...more });
+    const documents = [
+      registry('old', { superseded_by: 'new' }),
+      registry('new', { created_at: DAY_2 }),
+      identity('new', { created_at: DAY_2 }),
+      version('old', { attachment_uid: 'uid-old' }),
+      version('older', { slug: 'doc-old' }),
+      version('new', { attachment_uid: 'uid-new' }),
+    ];
+    const audiences = (made: MemoryAkbPlan) =>
+      Object.fromEntries(
+        made.entries.map(({ row: { table }, id, audience }) => [`${table} ${id}`, audience]),
+      );
+    const alike = {
+      'docs_attachments old': 'internal',
+      'docs_attachments new': 'internal',
+      'conduit_attachments doc-new': 'internal',
+      'conduit_attachment_versions v-old': 'restricted',
+      'conduit_attachment_versions v-older': 'restricted',
+      'conduit_attachment_versions v-new': 'internal',
+    };
+    // The identity was not told of the successor.
+    expect(audiences(plan(...documents, identity('old')))).toEqual({
+      ...alike,
+      'conduit_attachments doc-old': 'restricted',
+    });
+    const told = plan(...documents, identity('old', { superseded_by_uid: 'uid-new' }));
+    expect(audiences(told)).toEqual({ ...alike, 'conduit_attachments doc-old': 'internal' });
+    expect(entry(told, 'doc-old').successor).toBe(entry(told, 'doc-new').key);
+  });
 });
 
 /** Stated by hand: the proof takes these from the plan, so a fault in the plan shows only here. */
@@ -315,6 +389,81 @@ describe('what replaced a row', () => {
     );
     expect(entry(ring, 'one').successor).toBeUndefined();
     expect(entry(ring, 'two')).toMatchObject({ audience: 'restricted' });
+  });
+});
+
+/** Each memory table, with the column of its words. */
+const WORDS = {
+  brain_decisions: 'decision',
+  brain_observations: 'narrative',
+  brain_patterns: 'pattern',
+  brain_learnings: 'insight',
+} as const;
+type State = readonly [state: string, cells: Cells, current: boolean];
+const STATES: readonly State[] = [
+  ['is current', {}, true],
+  ['has ended', { invalid_at: DAY_2 }, false],
+  ['has ended on what is no date', { invalid_at: 'soon' }, false],
+];
+/** Only decisions and observations have a column for these. */
+const REPLACED: readonly State[] = [
+  ['was replaced and has ended', { superseded_by: 'next', invalid_at: DAY_3 }, false],
+  ['was replaced and has no end', { superseded_by: 'next' }, false],
+  ['has an empty successor', { superseded_by: '' }, false],
+  ['has a successor that is missing', { superseded_by: 'gone' }, false],
+];
+
+describe.each([
+  ['brain_decisions', { superseded_by: null, confirmation_state: 'proposed' }],
+  ['brain_observations', { superseded_by: null }],
+  ['brain_patterns', {}],
+  ['brain_learnings', {}],
+] as const)('every statement of what is current, on a row of %s', (table, columns) => {
+  it.each([
+    ...STATES,
+    ...('superseded_by' in columns ? REPLACED : []),
+    ...('confirmation_state' in columns
+      ? [['is replaced by its status alone', { confirmation_state: 'superseded' }, false] as const]
+      : []),
+  ])('that %s', (_state, more, current) => {
+    const cellsOf = (id: string, start: string, others: Cells = {}): Cells => ({
+      id,
+      [WORDS[table]]: `words of ${id}`,
+      [table === 'brain_patterns' ? 'extracted_at' : 'created_at']: start,
+      invalid_at: null,
+      ...columns,
+      ...others,
+    });
+    const cells = cellsOf('a', DAY_1, more);
+    const db = new DatabaseSync(':memory:');
+    try {
+      const names = Object.keys(cells);
+      db.exec(`CREATE TABLE ${table} (${names.join(', ')});
+        CREATE TABLE brain_page_edges (to_id, edge_type);
+        INSERT INTO brain_page_edges VALUES ('observation:a', 'supersedes')`);
+      db.prepare(`INSERT INTO ${table} VALUES (${names.map(() => '?').join(', ')})`).run(
+        ...Object.values(cells),
+      );
+      const stored = db.prepare(`SELECT * FROM ${table}`).get() ?? {};
+      const eligible = db.prepare(
+        `SELECT id FROM ${table} WHERE id = 'a'${memoryEligibilityClause(table)}`,
+      );
+      expect(eligible.all()).toHaveLength(current ? 1 : 0);
+      expect(isCurrentMemoryEntry(camelRow(stored) as BrainDecisionRow)).toBe(current);
+      if (table === 'brain_observations') {
+        expect(scanObservationSupersedeEdges(db).sampleIds).toEqual(current ? ['a'] : []);
+      }
+    } finally {
+      db.close();
+    }
+
+    const made = plan(row(table, cells), row(table, cellsOf('next', DAY_2)));
+    const { to, audience, successor } = entry(made, 'a');
+    // Open to its ordinary readers, and without an end.
+    expect(to === null && audience !== 'restricted').toBe(current);
+    // Only a row that is there is linked to.
+    const replaced = cells['superseded_by'] === 'next';
+    expect(successor).toBe(replaced ? entry(made, 'next').key : undefined);
   });
 });
 

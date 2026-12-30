@@ -47,7 +47,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { type ChangeSetDeps, isLandedOnOriginDefault } from '../tasks/change-set.js';
 import { joinCommandLine } from '../tasks/command-line.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
-import { GOAL_ID } from './draft.js';
+import { GOAL_ID } from './draft-paths.js';
 import { GOAL_SIGNING_FIX } from './runtime.js';
 
 /** One acceptance criterion a close left open, and why. */

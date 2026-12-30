@@ -12,6 +12,7 @@
  * `--toolchain-image=<image>` then reinstalls in that image, which has the
  * toolchain, and requires every dropped grammar to come back and parse.
  */
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -21,6 +22,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -950,6 +952,44 @@ export async function verifyPackedSchemas(app, env, options = {}) {
 }
 
 /**
+ * Require that an installed `cleo init` found every packaged file it read (T16481).
+ * Init reports such a miss only as a warning and exits 0.
+ * @param {string} output - The init envelope.
+ * @returns {{created: number, warnings: string[]}} What init reported.
+ */
+export function assertPackedInit(output) {
+  const { success, data } = JSON.parse(output);
+  const warnings = data?.warnings ?? [];
+  const missing = warnings.filter((warning) =>
+    /ENOENT.*node_modules|\b(?:package|templates) not found\b/s.test(warning),
+  );
+  if (missing.length > 0)
+    throw new Error(`Installed cleo init misses packaged files: ${missing.join('; ')}`);
+  // On a fresh home the seed runs, so its line proves that the check saw it.
+  if (!success || !data?.created?.some((line) => line.startsWith('models-catalog: seeded')))
+    throw new Error('Installed cleo init did not seed the models catalog.');
+  return { created: data.created.length, warnings };
+}
+
+/**
+ * Run the installed `cleo init` in a project and home of its own.
+ * @param {string} app - Fresh npm installation containing the CLI.
+ * @param {string} root - Owned evidence directory.
+ * @param {object} [options] - Bounded process capture options.
+ * @returns {Promise<{created: number, warnings: string[]}>} What init reported.
+ */
+export async function verifyPackedInit(app, root, options = {}) {
+  const env = packedEnvironment(join(root, 'init'));
+  const output = await runPackedCommand(
+    process.execPath,
+    [join(app, 'node_modules', '.bin', 'cleo'), 'init', '--name', 'packed-init'],
+    { cwd: env.CLEO_ROOT, env, timeout: 120_000, ...options },
+  );
+  writeFileSync(join(root, 'init.json'), output);
+  return assertPackedInit(output);
+}
+
+/**
  * Select Claude Code through the installed CLI dependency graph in a plain project.
  * The executable fixture is only an availability marker; no provider is launched.
  * @param {string} app - Fresh npm installation containing the CLI.
@@ -1288,6 +1328,101 @@ export async function runPackedEmbedding(probe, deadlineAt) {
   }
 }
 
+// The synchronous CLI restart blocks the event loop while the old server closes.
+// A pooled connection can still look usable when the new server takes the port.
+async function fetchStudio(url, headers = {}, timeoutMs = 15_000) {
+  try {
+    return await fetch(url, {
+      headers: { ...headers, Connection: 'close' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    const { origin, pathname, search } = new URL(url);
+    const cause = error.cause;
+    const detail = search
+      ? (cause?.code ?? error.name)
+      : [error.message, cause?.code, cause?.message].filter(Boolean).join(' ');
+    throw new Error(`Studio GET ${origin}${pathname} failed: ${detail}`, { cause: error });
+  }
+}
+
+/**
+ * Reproduce a package update against a disposable Studio installation.
+ * @param {string} bundle - Installed studio-dist folder.
+ * @param {number} port - Port of the running loopback Studio.
+ * @param {(name: string, args: string[]) => string} runCli - Installed CLI in the same sandbox.
+ */
+export async function verifyStudioUpdate(bundle, port, runCli) {
+  const origin = `http://127.0.0.1:${port}`;
+  const request = (path, headers) => fetchStudio(origin + path, headers, 5000);
+  const probe = async () => {
+    const response = await request('/api/health');
+    assert.equal(response.status, 200);
+    const health = await response.json();
+    if (health.state === 'outdated')
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+    return health;
+  };
+  const unavailable = async (path, headers) => {
+    const response = await request(path, headers);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(await response.text(), 'CLEO was updated, restart Studio');
+  };
+  for (const [folder, extension] of [
+    ['entry', '.js'],
+    ['assets', '.css'],
+    ['chunks', '.js'],
+  ]) {
+    const prefix = '/_app/immutable/' + folder + '/';
+    const name = readdirSync(join(bundle, 'client', prefix)).find((f) => f.endsWith(extension));
+    assert.ok(name);
+    const path = prefix + name;
+    const file = join(bundle, 'client', path);
+    const parked = file + '.' + randomUUID();
+    const range = { Range: 'bytes=0-8' };
+    renameSync(file, parked);
+    try {
+      await unavailable(path);
+      await unavailable(path, range);
+    } finally {
+      renameSync(parked, file);
+    }
+    const bytes = readFileSync(file);
+    const part = await request(path, range);
+    assert.equal(part.status, 206);
+    assert.deepEqual(Buffer.from(await part.arrayBuffer()), bytes.subarray(0, 9));
+    const restored = await request(path);
+    assert.equal(restored.status, 200);
+    assert.deepEqual(Buffer.from(await restored.arrayBuffer()), bytes);
+  }
+
+  const before = await probe();
+  assert.ok(before.ok && before.run);
+  const handler = join(bundle, 'handler.js');
+  const parked = handler + '.' + randomUUID();
+  renameSync(handler, parked);
+  try {
+    const outdated = { ok: false, run: before.run, state: 'outdated' };
+    await unavailable('/docs');
+    assert.deepEqual(await probe(), outdated);
+    // A new inode at the same path must still retire the old handler.
+    writeFileSync(handler, readFileSync(parked), { flag: 'wx' });
+    await unavailable('/docs');
+    assert.deepEqual(await probe(), outdated);
+    assert.equal(runCli('web-restart', ['web', 'restart', '--field', '/data/url']).trim(), origin);
+    try {
+      const after = await probe();
+      assert.ok(after.ok && after.run && after.run !== before.run);
+      assert.equal((await request('/api/tasks')).status, 401);
+    } catch (error) {
+      throw new Error(`After Studio restart: ${error.message}`, { cause: error });
+    }
+  } finally {
+    renameSync(parked, handler);
+  }
+}
+
 /** Keep deliberate Studio descendants alive until the entire observed scope ends. */
 async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   const scope = observePackedScope();
@@ -1333,9 +1468,12 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         env: runtimeEnv,
         timeout: 45_000,
       });
-      writeFileSync(join(root, `${name}.stdout`), output);
+      // The sign-in URL is single-use and must stay out of uploaded artifacts.
+      if (name !== 'web-start') writeFileSync(join(root, `${name}.stdout`), output);
       return output;
     } catch (error) {
+      if (name === 'web-start')
+        throw new Error(`Studio start failed (exit ${error.status})`, { cause: error });
       writeFileSync(
         join(root, `${name}.stderr`),
         `${error.stdout ?? ''}\n${error.stderr ?? ''}\n${error.message}`,
@@ -1427,14 +1565,28 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     if (!/^T\d+$/.test(taskId)) throw new Error('Canonical task creation returned no exact ID.');
     if (runCli('task-read', ['show', taskId, '--field', '/data/task/title']).trim() !== title)
       throw new Error('Fresh CLI task readback differs.');
-    runCli('web-start', ['web', 'start', '--host', '127.0.0.1', '--port', String(port)]);
+    // Studio answers a signed-in browser only (T16144): use the login URL like one.
+    const loginUrl = runCli('web-start', [
+      'web',
+      'start',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--field',
+      '/data/loginUrl',
+    ]).trim();
+    const login = await fetchStudio(loginUrl);
+    const cookie = login.headers.get('set-cookie')?.split(';')[0];
+    if (login.status !== 200 || !cookie) throw new Error(`Studio login returned ${login.status}`);
+    const locked = await fetchStudio(`http://127.0.0.1:${port}/api/tasks`);
+    if (locked.status !== 401)
+      throw new Error(`Studio answered ${locked.status} to a request without a login`);
     for (const [label, path] of [
       ['health', '/api/health'],
       ['tasks', '/api/tasks'],
     ]) {
-      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-        signal: AbortSignal.timeout(15_000),
-      });
+      const response = await fetchStudio(`http://127.0.0.1:${port}${path}`, { cookie });
       const bytes = Buffer.from(await response.arrayBuffer());
       writeFileSync(join(root, `${label}.body`), bytes);
       writeFileSync(
@@ -1458,6 +1610,7 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         receipt.health = 'verified-scoped-counts-partial-realms';
       }
     }
+    await verifyStudioUpdate(dirname(entry), port, runCli);
     receipt.studio = 'verified-canonical-task-readback';
   } catch (error) {
     receipt.studio = 'failed';
@@ -1581,6 +1734,109 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   return receipt;
 }
 
+/** Bound the three extra AKB artifacts and the reference pin in the existing build stamp. */
+export function packedReferenceSize(files, stamp) {
+  const allowed = [
+    'dist/akb-reference-LICENSE',
+    'dist/akb-reference-reader.mjs',
+    'dist/cleo-reference.akb',
+  ];
+  const { reference, ...plain } = JSON.parse(stamp);
+  assert.ok(reference?.digest && reference.readerDigest, 'Missing AKB build pin');
+  const stampBytes =
+    Buffer.byteLength(stamp) - Buffer.byteLength(JSON.stringify(plain, null, 2) + '\n');
+  assert.ok(stampBytes > 0, 'Invalid AKB build stamp');
+  const sizes = {};
+  for (const { path, bytes } of files) {
+    if (path === 'templates/CLEO-REFERENCE.md') continue;
+    if (allowed.includes(path)) {
+      assert.ok(!Object.hasOwn(sizes, path) && bytes > 0, 'Duplicate or empty AKB artifact');
+      sizes[path] = bytes;
+    } else if (
+      /^dist\/akb[-.]|(^|\/)(vendor|engine-file|build-reference|akb-reference|cleo-reference)([./-]|$)|\.akb$|(^|\/)reference\.js$/i.test(
+        path,
+      )
+    ) {
+      throw new Error('Unexpected AKB artifact or vendor file');
+    }
+  }
+  assert.equal(Object.keys(sizes).length, allowed.length, 'Missing AKB artifact');
+  const addedBytes = Object.values(sizes).reduce((a, b) => a + b, stampBytes);
+  assert.ok(addedBytes <= 1_000_000, 'AKB exceeds the 1,000,000 unpacked byte budget');
+  return { sizes, stampBytes, addedBytes };
+}
+
+// The ordinary smoke has already compared all installed bytes with the actual tarballs.
+async function verifyPackedReference(app, root, files, systemdControl) {
+  const installed = join(app, 'node_modules/@cleocode/core');
+  const stamp = readFileSync(join(installed, 'dist/build-provenance.json'), 'utf8');
+  const footprint = packedReferenceSize(files, stamp);
+  const vendor = join(REPO_ROOT, 'packages/core/vendor/akb');
+  const digestOf = (file) => sha256(readFileSync(file));
+  assert.equal(
+    digestOf(join(installed, 'dist/akb-reference-LICENSE')),
+    digestOf(join(vendor, 'LICENSE')),
+  );
+  assert.equal(
+    digestOf(join(installed, 'dist/akb-reference-reader.mjs')),
+    digestOf(join(vendor, 'reference.js')),
+  );
+  const buildOnly = new Set(
+    ['engine-file.mjs', 'build-reference.js', 'manifest.json'].map((name) =>
+      digestOf(join(vendor, name)),
+    ),
+  );
+  assert.ok(!files.some((file) => buildOnly.has(file.sha256)), 'Build-only AKB input was packed');
+  const binary = join(app, 'node_modules/.bin/cleo');
+  assert.equal(realpathSync(binary), join(app, 'node_modules/@cleocode/cleo/bin/cleo.js'));
+  const env = packedEnvironment(join(root, 'reference'));
+  const sandbox = { cwd: env.CLEO_ROOT, env, systemdControl, timeout: 30_000 };
+  const section = 'nexus';
+  const source = join(installed, 'templates/CLEO-REFERENCE.md');
+  const digest = digestOf(join(REPO_ROOT, 'packages/core/templates/CLEO-REFERENCE.md'));
+  assert.equal(digestOf(source), digest);
+  const scorer = new URL('./bench/akb-reference.mjs', import.meta.url).href;
+  const { referenceBodies, scoreExact } = await import(scorer);
+  const content = referenceBodies(readFileSync(source, 'utf8')).get(section);
+  assert.ok(content, 'Missing public reference section');
+  const inject = async (childEnv) => {
+    const args = [binary, 'briefing', 'inject', '--section', section];
+    const reply = JSON.parse(
+      await runPackedCommand(process.execPath, args, { ...sandbox, env: childEnv }),
+    );
+    assert.equal(reply.success, true);
+    assert.ok(!reply.meta?.warnings?.some(({ code }) => code === 'W_AKB_REFERENCE_FALLBACK'));
+    return reply.data;
+  };
+  const baseline = await inject(env);
+  const pilot = await inject({ ...env, CLEO_AKB_REFERENCE: '1' });
+  const lookup = scoreExact({ section, source, content }, digest, baseline, pilot);
+  assert.ok(
+    lookup.injectHit && lookup.akbHit,
+    'Installed CLI route, citation, source or body differs',
+  );
+  const inspect = `const { scorePackage } = await import(process.argv[1]);
+process.stdout.write(JSON.stringify(await scorePackage(process.argv[2])));`;
+  const scores = JSON.parse(
+    await runPackedCommand(
+      process.execPath,
+      ['--input-type=module', '-e', inspect, scorer, installed],
+      sandbox,
+    ),
+  );
+  assert.equal(scores.source, digest);
+  assert.equal(scores.knownKeys.injectHitRate, 1);
+  assert.equal(scores.knownKeys.akbHitRate, 1);
+  assert.ok(scores.searchAvailable, 'Installed reader is unavailable');
+  // Ranking and abstention are empirical results, separate from invalid or missing evidence.
+  for (const suite of [scores.discovery, scores.heldOut]) {
+    for (const { error } of suite.rows) {
+      if (error) assert.ok(['forbidden', 'unexpected'].includes(error), 'Invalid search result');
+    }
+  }
+  return { footprint, lookup, citation: pilot.reference.citation, scores };
+}
+
 /**
  * Pack every published workspace package, install the CLI from the tarballs and verify it.
  * @param {{installOnly?: boolean}} [options] - `installOnly` (T14629) stops after the
@@ -1637,6 +1893,7 @@ async function main({
     coverage: {
       cliVersion: 'not-assessed',
       git: 'not-assessed',
+      init: 'not-assessed',
       studio: 'not-assessed',
       embedding: 'not-assessed',
       providers: 'not-assessed',
@@ -1787,6 +2044,9 @@ async function main({
       save();
       manifest.git = await verifyPackedGit(app, root, env, { systemdControl });
       manifest.coverage.git = 'verified-installed-version-and-initialization';
+      save();
+      manifest.init = await verifyPackedInit(app, root, { systemdControl });
+      manifest.coverage.init = 'verified-packaged-files-read';
       save();
     }
     const binary = join(app, 'node_modules', '.bin', 'cleo');
@@ -1956,6 +2216,15 @@ syncBuiltinESMExports();
         `[packed-smoke] Installed CLI version verified on ${process.platform}/${process.arch}${toolchainFreeImage ? ` in toolchain-free ${toolchainFreeImage}` : ''} (${version}); optional native: ${JSON.stringify(manifest.optionalNative)}; grammars: ${JSON.stringify(manifest.grammars)}; dropped: ${JSON.stringify(manifest.droppedGrammars ?? [])}; reinstall: ${JSON.stringify(manifest.reinstall ?? null)}. Evidence: ${root}`,
       );
       return;
+    }
+    if (process.env.CLEO_BUILD_AKB_REFERENCE === '1') {
+      const core = manifest.packages.find(({ name }) => name === '@cleocode/core');
+      assert.equal(core.installed, 'expected-packed-files-byte-verified');
+      manifest.reference = await verifyPackedReference(app, root, core.files, systemdControl);
+      save();
+      console.log(
+        `[packed-smoke] AKB reference bytes ${JSON.stringify(manifest.reference.footprint)}`,
+      );
     }
     manifest.runtime = await verifyPackedRuntime(app, root, env, { systemdControl });
     manifest.coverage.health = manifest.runtime.health;

@@ -11,6 +11,7 @@
 
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { rejectPositionals } from '../lib/strict-args.js';
 
 /**
  * cleo plan — task prioritization view with scoring.
@@ -33,3 +34,5 @@ export const planCommand = defineCommand({
     );
   },
 });
+
+rejectPositionals(planCommand, { instead: ['cleo plan', 'cleo show <taskId>'] });

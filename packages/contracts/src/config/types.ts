@@ -1190,6 +1190,23 @@ export interface ResourcesConfig {
   heavyCommandHook?: HeavyCommandHookMode;
 }
 
+/**
+ * What happens to a file an agent keeps beside CLEO (T16578): `enforce` stores
+ * its text and refuses the clear ones, `observe` stores and lets them through,
+ * `off` stores and refuses nothing.
+ */
+export type SideFileMode = 'enforce' | 'observe' | 'off';
+
+/** Files agents keep beside CLEO: state, handoff, plan, to-do (T16578). */
+export interface SideFilesConfig {
+  /**
+   * `CLEO_SIDE_FILES` overrides it at run time.
+   *
+   * @defaultValue 'enforce'
+   */
+  mode?: SideFileMode;
+}
+
 /** CLEO project configuration (config.json). */
 export interface CleoConfig {
   /**
@@ -1206,8 +1223,9 @@ export interface CleoConfig {
   worktree?: {
     /**
      * Keep every worktree and branch until someone runs `cleo worktree destroy`: the daily
-     * census, the cleanup after a merge, task completion and the daemon only report. Set in
-     * the project or the global config; either one holds.
+     * census, the cleanup after a merge, task completion and the daemon only report. A spawn
+     * that fails or times out still removes the worktree it was making, and archives unsaved
+     * work first. Set in the project or the global config; either one holds.
      *
      * @defaultValue false
      */
@@ -1335,6 +1353,12 @@ export interface CleoConfig {
    * @task T11994
    */
   resources?: ResourcesConfig;
+  /**
+   * Files agents keep beside CLEO (T16578).
+   *
+   * @defaultValue undefined (mode `enforce`)
+   */
+  sideFiles?: SideFilesConfig;
 }
 
 /**

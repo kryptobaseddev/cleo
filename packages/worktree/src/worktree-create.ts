@@ -49,7 +49,14 @@ import {
   pathEnvKey,
   prependPathEntry,
 } from '@cleocode/paths';
-import { countUnmergedCommits, getGitRoot, gitSilent, gitSync, resolveHeadRef } from './git.js';
+import {
+  countUnmergedCommits,
+  getGitRoot,
+  gitSilent,
+  gitSync,
+  resolveHeadRef,
+  unregisterMissingWorktree,
+} from './git.js';
 import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
 import {
   addWorktreeToSentinelIndex,
@@ -545,7 +552,8 @@ export async function createWorktree(
  * checkout of the task git lists first, through {@link disposeOwnedWorktree}:
  * only while `ctx.lock` still holds the task lock, checked and removed under
  * the lock's mutex (T14489). A same-holder re-spawn that re-entered replaced
- * the token and owns the worktree now, so it is kept.
+ * the token and owns the worktree now, so it is kept. So is one that
+ * `worktree.holdRemoval` or unsaved work keeps (T16591).
  *
  * @internal
  */
@@ -560,7 +568,6 @@ function removeFailedProvision(
     taskId,
     worktreeRemoved: false,
     branchDeleted: false,
-    force: true,
   };
   // T14489: the token check, path and branch match and removal all run under
   // the lock's mutex, so no re-entered or successor lock loses its worktree.
@@ -573,17 +580,17 @@ function removeFailedProvision(
     gitRoot,
     projectRoot,
     reason,
-    force: true,
   });
   const { disposal } = owned;
-  if (disposal?.archive) result.archive = disposal.archive;
   if (disposal?.kept) result.kept = disposal.kept;
   if (disposal) result.dirty = disposal.unpreserved !== undefined;
   if (owned.outcome !== 'removed') {
-    result.error = `Worktree kept: ${owned.reason}`;
+    result.error = `Worktree kept: ${worktreePath} (branch ${branch}): ${owned.reason}`;
+    // Said here, once for every caller: some go on without isolation (T16591).
+    process.stderr.write(`[worktree] ${taskId}: provisioning failed. ${result.error}\n`);
   } else {
     result.worktreeRemoved = true;
-    gitSilent(['worktree', 'prune'], gitRoot);
+    unregisterMissingWorktree(gitRoot, worktreePath);
     try {
       const exists = gitSync(['branch', '--list', branch], gitRoot).trim() !== '';
       const unmerged = exists ? countUnmergedCommits(gitRoot, branch, ['HEAD']) : 0;
@@ -830,25 +837,15 @@ async function provisionUnderLock(
 
       if (parentProjectId && parentProjectId !== worktreeProjectId) {
         // Identity mismatch — the worktree doesn't belong to this project.
-        // Unwind the worktree before returning an error to the caller.
-        try {
-          gitSilent(['worktree', 'unlock', worktreePath], gitRoot);
-          gitSilent(['worktree', 'remove', '--force', worktreePath], gitRoot);
-        } catch {
-          /* best-effort unwind */
-        }
-        try {
-          rmSync(worktreePath, { recursive: true, force: true });
-        } catch {
-          /* directory may already be gone */
-        }
-
+        // `createWorktree` unwinds it under the task lock (T16591). The wrong copy goes
+        // first: it is CLEO's own, would count as unsaved work, and a retry must not trust it.
+        rmSync(worktreeProjectInfoPath, { force: true });
         throw Object.assign(
           new Error(
             `E_WT_IDENTITY_MISMATCH: worktree projectId "${worktreeProjectId}" ` +
               `does not match parent projectId "${parentProjectId}". ` +
               `The worktree .cleo/project-info.json is corrupt or copied from a different project. ` +
-              `In the parent project run cleo doctor project-identity --resolve --dry-run, then cleo doctor project-identity --resolve, and create the worktree again.`,
+              `In the parent project run cleo doctor project-identity --resolve --dry-run, then cleo doctor project-identity --resolve. If this worktree was kept, look at it and run cleo worktree destroy ${taskId}. Then create it again.`,
           ),
           {
             code: 'E_WT_IDENTITY_MISMATCH',

@@ -220,6 +220,25 @@ async function sessionBoardOp(
     return invalid('workers must be a boolean');
   if (params.resume !== undefined && typeof params.resume !== 'boolean')
     return invalid('resume must be a boolean');
+  if (cursor === 'rules' || cursor?.startsWith('rules.')) {
+    if (Object.entries(params).some(([k, v]) => k !== 'cursor' && v !== undefined))
+      return invalid('Read current instructions with cursor alone');
+    const { readDirectivePage } = await import('@cleocode/core/store/lead-directives.js');
+    const data = await readDirectivePage(getProjectRoot(), cursor);
+    const start = cursor.startsWith('rules.all') ? 'rules.all' : 'rules';
+    return data
+      ? { success: true as const, data }
+      : {
+          success: false as const,
+          error: {
+            // @sync-invariant none:local-only A changed set cannot be paged or reused.
+            code: 'E_CURSOR_STALE',
+            exitCode: 6,
+            message: 'Discard retained instructions. This cursor is stale or invalid.',
+            fix: `Run cleo session board --cursor ${start} or cleo_session_board with cursor=${start}.`,
+          },
+        };
+  }
   if (params.resume) {
     if (Object.entries(params).some(([k, v]) => !['resume', 'prs', 'mbx'].includes(k) && v))
       return invalid('Use resume with only the prs and mbx settings');
@@ -390,6 +409,8 @@ async function sessionBoardOp(
         ...(board.headsRead && { headsRead: board.headsRead, omittedFields: board.omittedFields }),
         actionPrStatus: board.actionPrStatus,
         ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
+        ...(board.removedWorktrees && { removedWorktrees: board.removedWorktrees }),
+        ...(board.unclosedMerges && { unclosedMerges: board.unclosedMerges }),
       },
     };
   }

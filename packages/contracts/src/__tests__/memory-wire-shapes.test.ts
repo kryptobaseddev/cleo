@@ -109,6 +109,9 @@ type _SearchBrainCompactResultShape = {
     flag: '--include-partial';
     parameter: 'includePartial';
   };
+  wordsCovered?: { best: number; of: number };
+  weakMatch?: true;
+  searchedInstead?: Array<{ word: string; used: string }>;
   results: BrainCompactHit[];
   total: number;
   unavailableScopes?: Array<'project' | 'global'>;

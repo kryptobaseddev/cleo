@@ -352,6 +352,27 @@ describe('Orca canonical worker report ingress', () => {
     await expectCustody();
   });
 
+  it('keeps a blocked result the Orca worker stored itself after its resources are released (T16367)', async () => {
+    const { storeWorkerResult } = await import('../worker-result.js');
+    const text =
+      'Implementation blocked. manifest:none\nconclusion: Nothing changed.\nblocker: No registry access.\nproof: src/worker.ts';
+    expect(await storeWorkerResult(launch.workerSessionId, text, env.tempDir)).toMatchObject({
+      success: true,
+    });
+    orcaFixture.show = fixtureReleasedShow();
+    const exited = await observeOrcaWorker(
+      record.recordId,
+      env.tempDir,
+      new OrcaExecutionBackend(fixtureRunner),
+    );
+    expect(exited.report).toBeUndefined();
+    expect(exited.result).toMatchObject({
+      status: 'blocked',
+      source: 'report',
+      report: { blocker: 'No registry access.' },
+    });
+  });
+
   it('keeps report and resource evidence separate from task acceptance', async () => {
     const stop = vi.spyOn(hooks, 'dispatch');
     const settled = await ingest();
@@ -787,7 +808,14 @@ describe('Orca canonical worker report ingress', () => {
     expect(exited.stoppedAt).toBe(exited.resourceRelease?.releasedAt);
     expect(exited.resourceRelease?.receipt).toBe(orcaFixture.show.stdout);
     if (order === 'release-first') expect(exited.report).toBeUndefined();
+    // T16367: a derived result gives way to the report that arrives after the release.
+    expect(exited.result).toMatchObject(
+      order === 'release-first'
+        ? { status: 'partial', source: 'derived' }
+        : { status: 'complete', source: 'report', manifestId: 'report-fixture' },
+    );
     const settled = await ingest();
+    expect(settled.result).toMatchObject({ status: 'complete', source: 'report' });
     expect(settled.report?.reportText).toBe(REPORT);
     expect(settled.reportDelivery?.state).toBe('delivered');
     await observeOrcaWorker(record.recordId, env.tempDir, new OrcaExecutionBackend(fixtureRunner));

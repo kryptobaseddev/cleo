@@ -7,11 +7,9 @@ import {
   existsSync,
   mkdirSync,
   openSync,
-  readFileSync,
   realpathSync,
-  statSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   EngineResult,
@@ -20,14 +18,15 @@ import type {
   GoalStartRecord,
   GoalStartRefusalRecord,
   GoalStartWiring,
+  GoalTakeoverRecord,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_SLUG_REGEX } from '@cleocode/contracts/goal-contract-schema.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { z } from 'zod';
-import { isWithin } from '../nexus/stored-roots.js';
 import { safeParseJson } from '../store/parsers.js';
+import { readDraft } from './draft-paths.js';
 import { resolveGoalStartBin } from './runtime.js';
 import type { GoalRequestRoute, GoalStartDecision } from './start-authority.js';
 import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
@@ -36,7 +35,7 @@ import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
 async function linkedTasks(root: string, slug: string): Promise<string[]> {
   try {
     const { contract } = await import('./api.js');
-    const parsed = contract.parseContract(readDraft(root, slug), { slug, projectRoot: root });
+    const parsed = contract.parseContract(await readDraft(root, slug), { slug, projectRoot: root });
     return parsed.contract?.cleo?.tasks.map((t) => t.id) ?? [];
   } catch {
     return [];
@@ -131,6 +130,45 @@ function openJournal(root: string): number {
 }
 
 /**
+ * Note in the goal-start journal which session a goal went over to, with the hook file that
+ * session reads (T16655). The goal has moved either way, so a failed write is only reported.
+ *
+ * @param root - Checkout of the goal.
+ * @param takeover - The run, its new session and its hook file.
+ */
+export function recordTakeover(
+  root: string,
+  takeover: Omit<GoalTakeoverRecord, 'timestamp' | 'type'>,
+): void {
+  const entry: GoalTakeoverRecord = {
+    timestamp: new Date().toISOString(),
+    type: 'taken-over',
+    ...takeover,
+  };
+  appendEntry(root, entry, 'Takeover');
+}
+
+/** Append one line to the journal, or say on stderr that it is not there. */
+function appendEntry(
+  root: string,
+  entry: GoalStartRefusalRecord | GoalTakeoverRecord,
+  what: string,
+  open?: number,
+): void {
+  let journal: number | undefined;
+  try {
+    if (open === undefined) journal = openJournal(root);
+    appendFileSync(open ?? journal!, `${JSON.stringify(entry)}\n`);
+  } catch (error) {
+    process.stderr.write(
+      `${what} not recorded in .cleo/audit/goal-start.jsonl: ${error instanceof Error ? error.message : 'write failed'}\n`,
+    );
+  } finally {
+    if (journal !== undefined) closeSync(journal);
+  }
+}
+
+/**
  * Append a refusal to the goal-start journal. The start is refused either way,
  * so a journal that cannot be written is reported without hiding the refusal.
  * `open` is the journal the caller already holds, which stays open.
@@ -145,37 +183,7 @@ function recordRefusal(
     type: 'refused',
     ...refusal,
   };
-  let journal: number | undefined;
-  try {
-    if (open === undefined) journal = openJournal(root);
-    appendFileSync(open ?? journal!, `${JSON.stringify(entry)}\n`);
-  } catch (error) {
-    process.stderr.write(
-      `Refusal not recorded in .cleo/audit/goal-start.jsonl: ${error instanceof Error ? error.message : 'write failed'}\n`,
-    );
-  } finally {
-    if (journal !== undefined) closeSync(journal);
-  }
-}
-
-function readDraft(root: string, slug: string): string {
-  const config = join(root, '.cleo', 'goal-store.json');
-  const goals = existsSync(config)
-    ? z
-        .object({ goalsDir: z.string().trim().min(1).optional() })
-        .parse(JSON.parse(readFileSync(config, 'utf8'))).goalsDir
-    : undefined;
-  if (goals && (isAbsolute(goals) || goals.split(/[\\/]/).includes('..'))) {
-    // @sync-invariant none:input-shape a goal store must stay inside its project
-    throw new Error('Invalid goalsDir in .cleo/goal-store.json');
-  }
-  const active = join(root, goals ?? '.cleo/goals', slug, 'goal.yaml');
-  const path = existsSync(active) ? active : join(root, '.opencode/goals', slug, 'goal.yaml');
-  if (!isWithin(realpathSync(root), realpathSync(path)) || !statSync(path).isFile()) {
-    // @sync-invariant none:input-shape refuse non-files and escapes before reading
-    throw new Error('Expected a goal.yaml file inside this project');
-  }
-  return readFileSync(path, 'utf8');
+  appendEntry(root, entry, 'Refusal', open);
 }
 
 const receipt = z.object({
@@ -339,7 +347,7 @@ export async function startGoal(
     const {
       contract: { parseContract, formatIssues, isHostCheck },
     } = await import('./api.js');
-    const text = readDraft(projectRoot, slug);
+    const text = await readDraft(projectRoot, slug);
     const { contract, lock, issues } = parseContract(text, { slug, projectRoot });
     if (!contract) {
       // @sync-invariant none:input-shape invalid contracts never reach the runtime
@@ -430,7 +438,7 @@ export async function startGoal(
       formatIssues(issues),
     ];
     process.stderr.write(`${review.map((line) => line.replace(/\p{Cc}/gu, ' ')).join('\n')}\n`);
-    if (readDraft(projectRoot, slug) !== text) {
+    if ((await readDraft(projectRoot, slug)) !== text) {
       const reason = 'Goal changed during launch review.';
       refuse('E_LOCK', reason);
       // @sync-invariant none:local-only draft changed since validation
@@ -541,6 +549,10 @@ export async function startGoal(
       runId: run?.runId ?? null,
       harness: run?.harness ?? null,
       harnessSessionId: session,
+      // A delegated Codex session may read another CODEX_HOME than the one wired here.
+      ...(wiring.target && !(delegated && wiring.harness === 'codex')
+        ? { hookFile: wiring.target }
+        : {}),
       ...provenance,
       // Older runtimes ignore the flags instead of rejecting them, so only the echo proves it.
       ...(flagsRejected || (run && !isDeepStrictEqual(run.provenance, sent))

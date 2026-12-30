@@ -237,4 +237,90 @@ describe('autoCrossLinkDecision', () => {
     );
     expect(decisionsEdges.length).toBeGreaterThanOrEqual(1);
   });
+
+  describe('single capitalised words (T16327)', () => {
+    /** Open the store with an index that names `Engine` as a class and `Compare` as a folder. */
+    async function openIndexed() {
+      const { writeFile } = await import('node:fs/promises');
+      await writeFile(
+        join(cleoDir, 'config.json'),
+        JSON.stringify({ brain: { autoCapture: true } }),
+      );
+      const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      await getBrainDb(tempDir);
+      const db = getBrainNativeDb(tempDir);
+      if (!db) throw new Error('Missing store');
+      db.exec(
+        "INSERT INTO main.nexus_nodes (id, kind, name, label, file_path) VALUES ('src/engine.ts::Engine', 'class', 'Engine', 'Engine', 'src/engine.ts'), ('Compare', 'folder', 'Compare', 'Compare', 'Compare')",
+      );
+      return (decisionId: string) =>
+        db
+          .prepare('SELECT to_id FROM main.brain_page_edges WHERE from_id = ? ORDER BY to_id')
+          .all(`decision:${decisionId}`)
+          .map((row) => row.to_id);
+    }
+
+    it('links no ordinary word, whatever its place in the sentence', async () => {
+      const targets = await openIndexed();
+      const { autoCrossLinkDecision } = await import('../decision-cross-link.js');
+      await autoCrossLinkDecision(
+        tempDir,
+        'D001',
+        'Compare the project index with the store. Postpone the rest until Monday',
+        'Nobody reads it: Keeping both costs more. See T1234',
+      );
+      expect(targets('D001')).toEqual([]);
+    });
+
+    it('links a word the index names, and every name with an inner capital or two underscores', async () => {
+      const targets = await openIndexed();
+      const { autoCrossLinkDecision } = await import('../decision-cross-link.js');
+      await autoCrossLinkDecision(
+        tempDir,
+        'D002',
+        'Engine owns the write. BrainStore and storeDecision call it',
+        'Rows go to brain_page_edges',
+      );
+      expect(targets('D002')).toEqual([
+        'symbol:BrainStore',
+        'symbol:Engine',
+        'symbol:brain_page_edges',
+        'symbol:storeDecision',
+      ]);
+    });
+
+    // A guard, not a proof of the fix: it passes on the old code too. It fails when storing
+    // decisions starts to remove links that an earlier release made (T16328 is that repair).
+    it('guard: keeps the 30 links an earlier release made for ten plain decisions', async () => {
+      await openIndexed();
+      const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      const { autoCrossLinkDecision, extractReferencedSymbols, linkDecisionToTargets } =
+        await import('../decision-cross-link.js');
+      const decisions = [
+        'Compare the project index with the store before each release. Nobody noticed the drift for weeks. Checking it early is cheap',
+        'Keep one writer at a time. Two writers corrupted a table. Recovery took a day',
+        'Postpone the new dashboard until spring. Customers asked for exports first. Designers are busy',
+        'Send invoices on Monday morning. Payments arrive faster then. Accounting agrees',
+        'Store photos outside the database. Backups grew too large. Restores were slow',
+        'Review every change by a second person. Mistakes were found late. Reviews take minutes',
+        'Drop support for old browsers. Fewer than one percent use them. Testing costs time',
+        'Rename the lobby screen. Visitors confused it with the entrance. Signs already use the new name',
+        'Answer support mail within a day. Slow answers lose customers. Volume is low',
+        'Print labels in the warehouse. Couriers wait less. Printers are already there',
+      ];
+      const count = () =>
+        getBrainNativeDb(tempDir)
+          ?.prepare(
+            "SELECT (SELECT count(*) FROM main.brain_page_nodes WHERE id LIKE 'symbol:%') AS nodes, (SELECT count(*) FROM main.brain_page_edges WHERE provenance = 'auto:decision-cross-link') AS links",
+          )
+          .get();
+      // What an earlier release stored: every capitalised word of four or more letters.
+      for (const [i, text] of decisions.entries())
+        await linkDecisionToTargets(tempDir, `D${i}`, extractReferencedSymbols(text));
+      expect(count()).toMatchObject({ nodes: 30, links: 30 });
+      for (const [i, text] of decisions.entries())
+        await autoCrossLinkDecision(tempDir, `D${i}`, text, '');
+      expect(count()).toMatchObject({ nodes: 30, links: 30 });
+    });
+  });
 });

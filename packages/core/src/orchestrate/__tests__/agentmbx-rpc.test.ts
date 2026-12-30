@@ -443,10 +443,19 @@ describe('AgentMBX MBXRPC1 client', () => {
           data: { agentmbx: '0.5.99', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] },
         };
       }
+      if (request['verb'] === 'status') return { v: 1, id: request['id'], ok: true, data: {} };
       socket.pause();
       return undefined;
     }, true);
     try {
+      // The pool must be open first: a slow connect fails as a connection timeout, not as a drain.
+      await vi.waitFor(
+        async () =>
+          expect(await server.client.call({ verb: 'status', args: {} })).toMatchObject({
+            ok: true,
+          }),
+        { timeout: 5_000 },
+      );
       const results = await Promise.allSettled(
         Array.from({ length: 17 }, (_, index) =>
           server.client.call({
@@ -461,7 +470,9 @@ describe('AgentMBX MBXRPC1 client', () => {
         if (result.status !== 'rejected') throw new Error('expected a blocked-pool failure');
         return result.reason as MbxRpcTransportError;
       });
-      expect(errors.some((error) => error.message.includes('drain timed out'))).toBe(true);
+      expect(errors.map((error) => error.message)).toContainEqual(
+        expect.stringContaining('drain timed out'),
+      );
       expect(errors.some((error) => !error.requestSent)).toBe(true);
     } finally {
       await server.close();

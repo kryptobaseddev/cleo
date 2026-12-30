@@ -63,7 +63,9 @@ import {
   harnessAbove,
   isBindingProcessLive,
   isResumableProviderKey,
+  isScriptOf,
   movedOn,
+  namesNoAgent,
   parentTerminalKeys,
   readProcessEntry,
   resolveTerminalKeys,
@@ -75,32 +77,69 @@ import {
 } from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
+import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
+import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { probePidLiveness } from './pid-alive.js';
+import type { tasksAgentInstances } from './schema/cleo-project/runtime.js';
 import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
 import { taskClaimLeaseMs, unownedThresholdMs } from './task-claim.js';
 import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
+import { assertStorePathIsNotWorktreeResident } from './worktree-isolation-guard.js';
 
 // === CRUD OPERATIONS ===
 
 /**
+ * Read committed executor rows including the WAL, without migrations or recovery.
+ * @param cwd - Project root.
+ * @param openSessionId - Limit a session end to its own open executors. A board needs all rows.
+ * @returns Executor rows for the worker metadata validator.
+ */
+export async function readExecutorSnapshot(
+  cwd?: string,
+  openSessionId?: string,
+): Promise<(typeof tasksAgentInstances.$inferSelect)[]> {
+  // Loaded here: a static import would add this schema to every command that opens the store.
+  const { tasksAgentInstances: t } = await import('./schema/cleo-project/runtime.js');
+  const path = getDbPath(cwd);
+  assertStorePathIsNotWorktreeResident('tasks', path);
+  const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+  try {
+    const db = loadNodeSqliteDrizzle()({ client: snapshot.db });
+    const executor = eq(t.agentType, 'executor');
+    return db
+      .select()
+      .from(t)
+      .where(
+        openSessionId === undefined
+          ? executor
+          : and(eq(t.sessionId, openSessionId), executor, isNull(t.stoppedAt)),
+      )
+      .all();
+  } finally {
+    snapshot.close();
+  }
+}
+
+/**
  * Page the partial index in a single snapshot. A candidate can be ordinary
- * prose or a retired instruction. Only unresolved sources consume a slot.
+ * prose or a retired instruction. Only rows accepted by inspect consume a slot.
  * Keep one batch of sessions in memory and stop at the first overflow match.
  */
 export async function readSessionHoldCandidates<T>(
   projectRoot: string,
   limit: number,
   inspect: (session: Session) => T[],
+  startBefore?: { endedAt: string; id: string },
 ): Promise<T[]> {
   const db = await getDb(projectRoot);
   const t = schema.sessions;
   return db.transaction((tx) => {
     const matches: T[] = [];
-    let before: { endedAt: string; id: string } | undefined;
+    let before = startBefore;
     while (matches.length < limit) {
       const seek = before ? sql`AND (ended_at, id) < (${before.endedAt}, ${before.id})` : sql``;
       const ids = sql`(SELECT id FROM main.tasks_sessions INDEXED BY idx_tasks_sessions_hold_candidates
@@ -176,6 +215,52 @@ export async function createSession(session: Session, cwd?: string): Promise<Ses
 
     return session;
   });
+}
+
+/**
+ * Project committed task counts only on single-session reads. The session index
+ * bounds the aggregate. Dispatch attempts can be dry runs or name a parent.
+ * Older writers did not always attribute mutations, and audit rows can expire.
+ */
+export async function withSessionTaskCounts(root: string, session: Session): Promise<Session> {
+  const saved = session.stats;
+  const a = schema.auditLog;
+  try {
+    const db = await getDb(root);
+    const counts = db
+      .select({
+        created: sql<number>`count(distinct case when ${a.action} = 'task_created' then ${a.taskId} end)`,
+        completed: sql<number>`count(distinct case when ${a.action} = 'task_completed' then ${a.taskId} end)`,
+        updated: sql<number>`count(case when ${a.action} = 'task_updated' then 1 end)`,
+      })
+      .from(a)
+      .where(and(eq(a.sessionId, session.id), isNull(a.operation), isNull(a.success)))
+      .get();
+    return {
+      ...session,
+      stats: {
+        focusChanges: 0,
+        totalActiveMinutes: 0,
+        suspendCount: 0,
+        ...saved,
+        tasksCreated: Math.max(
+          saved?.tasksCreated ?? 0,
+          session.tasksCreated?.length ?? 0,
+          counts?.created ?? 0,
+        ),
+        tasksCompleted: Math.max(
+          saved?.tasksCompleted ?? 0,
+          session.tasksCompleted?.length ?? 0,
+          counts?.completed ?? 0,
+        ),
+        tasksUpdated: Math.max(saved?.tasksUpdated ?? 0, counts?.updated ?? 0),
+        taskCountCoverage: 'lower-bound',
+      },
+    };
+  } catch {
+    // Progress is optional. Keep the session and its end snapshot readable.
+    return saved ? { ...session, stats: { ...saved, taskCountCoverage: 'unavailable' } } : session;
+  }
 }
 
 /** Get a session by ID. */
@@ -2269,6 +2354,7 @@ async function matchesCaller(
     const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
     const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
     if (process && stored.some((k) => sameProcess(k.key, process))) return true;
+    if (!process && stored.some((k) => isScriptOf(k.key, keys, session.id))) return true;
     if (!process || stored.some((k) => bindingProcess(k.key))) return false;
   }
   return isOneOfItsConversations(session.id, root, keys);
@@ -2432,8 +2518,9 @@ async function isRecordedHelper(
  * inherits the id and the name, so once the program that ran a named session is gone, a caller CLEO
  * has not seen there takes it over only with an explicit `cleo session resume`.
  *
- * Never for a script without an agent program, a session nobody ran yet (a spawned worker's first
- * write), the program or conversation on record, or a session without a name whose caller gives none.
+ * Never for a script without an agent program (one that gives an agent name: in a session that only
+ * such scripts ran), a session nobody ran yet (a spawned worker's first write), the program or
+ * conversation on record, or a session without a name whose caller gives none.
  */
 async function needsHandover(
   session: Session,
@@ -2451,7 +2538,8 @@ async function needsHandover(
   if (stored.some((k) => bindingProcess(k.key))) {
     if (provider && conversations.includes(provider)) return false;
     if (!(await isLeftBehind(session.id, root, keys))) return false;
-    if (!provider) return true;
+    // Scripts without an agent program: each is a new process, and no conversation ran the session.
+    if (!provider) return ![...keys, ...stored].every(namesNoAgent);
     // The recorded lead also goes on in its second session, by the id alone. A session of its own
     // without the seat proves nothing: a helper that inherited the id has one too.
     const own = await ownBesideNamed(session, root, keys);

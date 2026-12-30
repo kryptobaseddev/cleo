@@ -170,6 +170,7 @@ export type SessionShowResult = Session | SessionDebriefData;
 export interface SessionFindParams {
   status?: string;
   scope?: string;
+  /** Substring of name or session ID, or exact agent handle or identifier. */
   query?: string;
   limit?: number;
 }
@@ -178,6 +179,17 @@ export interface SessionFindResult {
   sessions: Array<{
     id: string;
     name: string;
+    /** First match only, when an active parent and child both match. Check live authority separately. */
+    leadCheckpoint?: {
+      /** Present only when a matching parent wrote the saved checkpoint. */
+      sessionId?: string;
+      state: 'recorded' | 'unconfirmed';
+      transferAuthorized: false;
+    };
+    parentSessionId?: string;
+    agentHandle?: string;
+    /** Omitted when identical to agentHandle. */
+    agentIdentifier?: string;
     status: string;
     startedAt: string;
     /** When the session ended; present once it has (T15479). */
@@ -865,8 +877,8 @@ export interface SessionBackgroundJob {
   sessionId: string;
   /** ISO time of registration. */
   registeredAt: string;
-  /** ISO boot time of the machine at registration. */
-  bootAt: string;
+  /** ISO boot time of the machine at registration, or null when the host did not say. */
+  bootAt: string | null;
   /** Set for a server started under supervision by `cleo run --class server` (T15059). */
   server?: SessionSupervisedServer;
 }
@@ -1190,7 +1202,7 @@ export type SessionOps = {
   ];
   /** Replace a current directive; the old one stays recorded as superseded. */
   readonly 'directive.replace': readonly [
-    { id: string; text: string; reason?: string },
+    { id: string; text: string; reason: string },
     { directive: LeadDirective; superseded: LeadDirective },
   ];
   /** Withdraw a current directive or one task note's hold (`<taskId>#<note>`); it stays recorded as retired. */

@@ -145,18 +145,21 @@ import {
   capturePosition,
   echoUnchanged,
   isJournalVia,
+  type LocalTxn,
   markAllSequenced,
-  markSequenced,
   nextUnsequenced,
   ownEchoFastPath,
   readRowUndo,
   recordForeignTouches,
+  recordSequenced,
   recordUndoBudget,
   resnapshotRowUndo,
+  type SequencedAt,
+  settleSequenced,
   type TouchedRow,
   type UndoBudget,
   type UnsequencedTxn,
-  unsequencedLocalTxn,
+  unsequencedFrame,
   unsequencedLocalTxns,
 } from '../sequencing.js';
 import { canonicalStoreTimestamp } from '../timestamp-canon.js';
@@ -188,21 +191,27 @@ export interface ApplyStagedOptions {
   readonly now?: () => number;
   /**
    * Seal this replica's pending captures first (§3.2 step 1), so the row
-   * meta the merge reads covers every local write.
+   * meta the merge reads covers every local write. Called again before a page
+   * when another writer wrote since (T16452). Leave it out for a store that
+   * never seals: one that takes nothing leaves the rest staged.
    */
   readonly seal?: () => void;
   /** At most this many passes; defaults to 16. */
   readonly maxPasses?: number;
   /** Ops per page; defaults to {@link REBASE_PAGE_OPS}. */
   readonly pageOps?: number;
-  /** A page stops taking transactions after this many ms; defaults to {@link REBASE_PAGE_MS}. */
+  /**
+   * A page stops taking transactions after this many ms; defaults to {@link REBASE_PAGE_MS}, or to
+   * what planning and rewinding the page took, when that was longer.
+   */
   readonly pageMs?: number;
   /** The undo budget in bytes; defaults to 256 MiB (`UNDO_BUDGET_BYTES`). */
   readonly undoBudgetBytes?: number;
   /**
    * Start no new page once this many ms have passed (T15192): what is left
    * stays staged for the next apply, counted in {@link ApplyReport.deferred}.
-   * Every pass still applies at least one page. Unbounded by default.
+   * Every pass still applies at least one page, unless a local write cannot be
+   * sealed first (T16452). Unbounded by default.
    */
   readonly budgetMs?: number;
   /**
@@ -296,7 +305,10 @@ export interface ApplyReport {
   readonly undoBudget: UndoBudget | null;
   /** Why nothing was applied (PAC-15 apply preconditions), when so. */
   readonly blocked?: string;
-  /** Staged transactions left for the next apply once {@link ApplyStagedOptions.budgetMs} ran out (T15192). */
+  /**
+   * Staged transactions left for the next apply: {@link ApplyStagedOptions.budgetMs}
+   * ran out (T15192), or a local write made meanwhile could not be sealed (T16452).
+   */
   readonly deferred: number;
   /** New numbers since the call began and rows waiting for one; absent when none (T16060). */
   readonly numbers?: CloudNumberReport;
@@ -1931,11 +1943,15 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
     if (typeof key === 'string') claims.set(keyClaim(op.t, key), op.u);
   }
   // A re-mint need not be rewound itself: its rows may be out of the plan's reach.
-  const renamesAfter = (l: UnsequencedTxn): Array<readonly LedgerOp[]> =>
-    plan.locals
-      .slice(plan.locals.findIndex((r) => r.txn === l.txn) + 1)
-      .map((r) => r.ops)
-      .filter(isDisplayRename);
+  // Found once: every rewound and replayed transaction asks, over the whole backlog (T15193).
+  const positions = new Map(plan.locals.map((r, i) => [r.txn, i] as const));
+  const renames = plan.locals.flatMap((r, i) =>
+    isDisplayRename(r.ops) ? [{ at: i, ops: r.ops }] : [],
+  );
+  const renamesAfter = (l: UnsequencedTxn): Array<readonly LedgerOp[]> => {
+    const from = positions.get(l.txn) ?? -1;
+    return renames.filter((r) => r.at > from).map((r) => r.ops);
+  };
   // T13868: rewind skips append-only children, so undoing a parent's INSERT
   // leaves them pointing at it until the stream or the replay puts it back.
   // Rewind, apply and replay share this frame's transaction: check FKs at COMMIT.
@@ -2137,6 +2153,9 @@ export const WRITER_TURN_AFTER_MS = 100;
  * `busy_timeout` always takes the lock before the next frame does (T15192).
  */
 export const WRITER_TURN_MS = 150;
+
+/** How often one page waits for the seal of a local write before the rest is left for the next apply (T16452). */
+const PAGE_RESEALS_MAX = 3;
 
 /** Block this thread for `ms` without holding any lock (the apply is synchronous). */
 function sleepSync(ms: number): void {
@@ -2388,6 +2407,8 @@ interface PageContext {
   readonly rewound: ReadonlySet<string>;
   /** Local transactions whose echo in this page takes the fast path. */
   readonly inPlace: ReadonlySet<string>;
+  /** Mark an own echo sequenced; the page drops its undo at the end (T15193). */
+  readonly mark: (local: Pick<LocalTxn, 'txn' | 'frame'>, at: SequencedAt) => void;
   readonly rw: Rewound;
   readonly nowMs: number;
   readonly nowIso: string;
@@ -2538,7 +2559,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   // §3.5 Rule 3 (T13193): where this txn sits in the capture order.
   const touchPos = x.sequencingOn ? capturePosition(db) : 0;
   const local =
-    x.sequencingOn && st.replicaId === opts.replica ? unsequencedLocalTxn(db, st.txn.txn) : null;
+    x.sequencingOn && st.replicaId === opts.replica ? unsequencedFrame(db, st.txn.txn) : null;
   // An own echo whose transaction the page rewound applies it at its stream position.
   const rewoundEcho = local !== null && x.rewound.has(local.txn);
   const c: OpContext = {
@@ -2595,7 +2616,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     const own = local && !rewoundEcho ? planOwnRebase(db, st, defs, x.rewound) : null;
     const heldTxns = own ? replayTxns(c, own, rewindTxns(c, own)) : [];
     if (local && (rewoundEcho || own)) {
-      markSequenced(db, local, { stream: st.key.stream, seq: st.key.seq, nowIso, outcome: 'void' });
+      x.mark(local, { stream: st.key.stream, seq: st.key.seq, nowIso, outcome: 'void' });
     }
     markTxns(db, st.parts, 'void', {
       frame: api.frame,
@@ -2621,7 +2642,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     } else if (local && rewoundEcho) {
       // Rebased at its stream position: the stream decided it. A voided
       // echo stays rewound and keeps its undo (Rule 6).
-      markSequenced(db, local, {
+      x.mark(local, {
         stream: st.key.stream,
         seq: st.key.seq,
         nowIso,
@@ -2629,7 +2650,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
       });
     } else if (local && !results.includes('void') && x.inPlace.has(local.txn)) {
       // Own echo in place: the stream order agrees with ours.
-      markSequenced(db, local, { stream: st.key.stream, seq: st.key.seq, nowIso });
+      x.mark(local, { stream: st.key.stream, seq: st.key.seq, nowIso });
     }
   }
   markTxns(db, st.parts, status, {
@@ -2696,7 +2717,38 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     return { ...st, opIdx, txn: { ...st.txn, ops: st.txn.ops.filter((_, i) => only.has(i)) } };
   };
   inheritRetiredTxns(db, opts.scope, opts.replica);
-  opts.seal?.();
+  // T16452: a write made between two pages is a capture no page sees, so the
+  // merge would write an older value over it. Whatever was captured after
+  // `sealedTo` is sealed before the next page; what the seal below leaves is
+  // stuck for another reason, and never stops an apply. The protection lasts
+  // this one call: a write still unsealed when the next apply starts counts as
+  // stuck there, so an older value can go over it; its capture stays, and is
+  // sent once it can be sealed.
+  const watched = opts.seal !== undefined && hasTable(db, '_sync_capture');
+  let sealedTo = watched ? capturePosition(db) : 0;
+  const sealAll = (): void => {
+    // Only what is there now: a writer that never rests would hide what a seal took.
+    const upTo = watched ? capturePosition(db) : 0;
+    opts.seal?.();
+    if (!watched) return;
+    const live = db.prepare(
+      "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live' AND seq <= ?",
+    );
+    const left = (): number => Number((live.get(upTo) as { n: number }).n);
+    // One seal takes a bounded batch: go on while it takes any.
+    for (let n = left(); n > 0; ) {
+      opts.seal?.();
+      const rest = left();
+      if (rest >= n) return;
+      n = rest;
+    }
+  };
+  const unsealedWrite = watched
+    ? db.prepare(
+        "SELECT 1 FROM _sync_capture WHERE seq > ? AND state = 'live' AND kind IS NOT 'apply' LIMIT 1",
+      )
+    : null;
+  sealAll();
   const sequencingOn = hasTable(db, '_sync_sequenced');
   const defCache = new Map<string, CaptureTableDef | null>();
   const defs = (table: string): CaptureTableDef | null => {
@@ -2737,6 +2789,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       let next = 0;
       let at = 0;
       let started = false;
+      let reseals = 0;
       while (at < staged.length || next < windows.length) {
         if (started && now() >= deadline) {
           deferred = staged.length - at + (windows[next - 1]?.remaining ?? 0);
@@ -2756,6 +2809,8 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
         const page = takePage(staged, at, opts.pageOps ?? REBASE_PAGE_OPS, opts.replica);
         const pageStart = now();
         const done = withApplyFrame(db, opts.scope, page[0]?.actor ?? null, (api, selectActor) => {
+          // Under the write lock: no other write can follow before this page commits.
+          if (unsealedWrite?.get(sealedTo) !== undefined) return 0;
           const pageIso = new Date(pageStart).toISOString();
           if (sequencingOn && held.size === 0 && heldReplicas.size === 0) {
             const run = sequenceProven(db, staged.slice(at), opts, {
@@ -2769,6 +2824,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
               proven += run.done.length;
               for (const st of run.done) last.set(keyText(st.key), 'applied');
               progress = true;
+              if (watched) sealedTo = capturePosition(db);
               return run.done.length;
             }
           }
@@ -2798,12 +2854,18 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           const rewound = new Set(rebase?.rewind.map((l) => l.txn) ?? []);
           const decided = new Set<string>(); // rewound locals whose echo this page applied
           // The time bound covers applying, not the rewind: a large scope must
-          // not shrink every page to one transaction that rewinds it again.
+          // not shrink every page to one transaction that rewinds it again. A page
+          // that rewound may apply for as long as planning and rewinding took, since
+          // each further page pays that again (T15193).
           const applyStart = now();
+          const pageMs =
+            opts.pageMs ?? Math.max(REBASE_PAGE_MS, rebase ? applyStart - pageStart : 0);
+          const marked: string[] = [];
+          let sequenced = false;
           let taken = 0;
           for (const { st, actor } of page) {
             // The time bound cuts a page between transactions (never inside one).
-            if (taken > 0 && now() - applyStart > (opts.pageMs ?? REBASE_PAGE_MS)) break;
+            if (taken > 0 && now() - applyStart > pageMs) break;
             selectActor(actor);
             taken += 1;
             const nowMs = now();
@@ -2818,6 +2880,10 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
                 sequencingOn,
                 rewound,
                 inPlace: planned.inPlace,
+                mark: (local, at) => {
+                  sequenced = true;
+                  marked.push(...recordSequenced(db, [{ local, at }]));
+                },
                 rw,
                 nowMs,
                 nowIso,
@@ -2843,6 +2909,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
               progress = true;
             }
           }
+          if (sequenced) settleSequenced(db, marked);
           // Replay what the page rewound and did not decide by its echo.
           if (rebase) {
             const replay = rebase.rewind.filter((l) => !decided.has(l.txn));
@@ -2851,8 +2918,19 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
             }
             for (const l of rebase.rewind) wrote(l.ops);
           }
+          if (watched) sealedTo = capturePosition(db);
           return taken;
         });
+        if (done === 0) {
+          if (reseals === PAGE_RESEALS_MAX) {
+            deferred = staged.length - at + (windows[next - 1]?.remaining ?? 0);
+            break;
+          }
+          reseals += 1;
+          sealAll();
+          continue;
+        }
+        reseals = 0;
         at += done;
         // T15192: back-to-back frames starved writers waiting in busy_timeout, since
         // the next frame took the lock back at once. Leave it free for their turn.

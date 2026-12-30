@@ -235,6 +235,10 @@ export type GoalExternalWait =
   | GoalCheckWait
   | GoalTaskWait;
 
+/** A wait as a caller records it: without a generation, the store assigns the next one. */
+export type GoalWaitDescriptor<W extends GoalExternalWait = GoalExternalWait> =
+  W extends GoalExternalWait ? Omit<W, 'generation'> & { generation?: number } : never;
+
 /** External condition kinds supported by this contract version. */
 export type GoalExternalWaitKind = GoalExternalWait['kind'];
 

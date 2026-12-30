@@ -37,6 +37,13 @@ import { getLogger } from '@cleocode/core';
 import { useBrainWriterThread } from '@cleocode/core/memory/brain-writer-thread';
 import type { GatewayHandler } from '../index.js';
 import { inferGateway, resolve, resolveStreamRoute } from '../registry.js';
+import {
+  createTokenCheck,
+  refuseForeign,
+  refuseOtherProject,
+  refuseUnauthenticated,
+  type TokenCheck,
+} from './edge-guard.js';
 import { routeUnary } from './server.js';
 import { createSseStream, encodeStreamEvent, SSE_HEADERS } from './sse.js';
 import { resolveStreamSource, type StreamSourceContext } from './stream-sources.js';
@@ -76,6 +83,14 @@ export interface HttpServerOptions {
    * explicit caller decision.
    */
   host?: string;
+  /**
+   * The token every request must send as `Authorization: Bearer`, except the
+   * health probe and the Studio files (T16144). Required, so that no caller can
+   * start an open gateway by leaving it out.
+   */
+  token: string;
+  /** Reads the stored token again after a mismatch; see {@link createTokenCheck}. */
+  rereadToken?: () => string | undefined;
   /**
    * WebSocket terminal/PTY endpoint configuration (T11922 · M5 WS half). When
    * provided, a WS upgrade handler for {@link WS_PTY_PATH} (`/v1/terminal/pty`)
@@ -484,6 +499,7 @@ async function handleStreamRequest(
  * @param req - The inbound request.
  * @param res - The outbound response.
  * @param log - The adapter's pino logger.
+ * @param guard - The bound host and the token check a request must pass (T16144).
  * @param studioOpts - Studio static serving options (T11979). When provided,
  *   requests under `/studio` are served from the bundled static assets.
  */
@@ -492,8 +508,15 @@ async function handleHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
   log: ReturnType<typeof getLogger>,
+  guard: { host: string; accepts: TokenCheck },
   studioOpts?: StudioStaticOptions,
 ): Promise<void> {
+  const foreign = refuseForeign(req, guard.host);
+  if (foreign !== undefined) {
+    writeEdgeError(res, foreign.status, foreign.code, foreign.message);
+    return;
+  }
+
   // Studio static serving (T11979) — intercept /studio/* before the API gateway.
   const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
   if (studioOpts !== undefined && isStudioPath(pathname)) {
@@ -502,6 +525,14 @@ async function handleHttpRequest(
   }
 
   const route = parseHttpRoute(req.method, req.url);
+  const locked =
+    route.ok && route.kind === 'health'
+      ? undefined
+      : (refuseUnauthenticated(req, guard.accepts) ?? refuseOtherProject(req));
+  if (locked !== undefined) {
+    writeEdgeError(res, locked.status, locked.code, locked.message);
+    return;
+  }
   if (!route.ok) {
     writeEdgeError(res, route.status, route.code, route.message);
     return;
@@ -576,10 +607,13 @@ export function startHttpServer(
   handler: GatewayHandler,
   opts: HttpServerOptions,
 ): Promise<HttpServerHandle> {
+  // @sync-invariant none:local-only a start option, checked before anything listens
+  if (opts.token === '') throw new TypeError('startHttpServer: the token must not be empty');
   // A long-lived host: brain writes run on the worker thread (T13126).
   useBrainWriterThread();
   const log = getLogger('gateway-http');
   const host = opts.host ?? '127.0.0.1';
+  const accepts = createTokenCheck(opts.token, opts.rereadToken);
   // Build StudioStaticOptions from the caller-injected dir (T11979).
   // Passing `undefined` when no dir is configured keeps the gateway purely
   // as an API server (dev checkouts where no Studio build exists).
@@ -591,22 +625,27 @@ export function startHttpServer(
   }
 
   const server = createServer((req, res) => {
-    handleHttpRequest(handler, req, res, log, studioOpts).catch((err: unknown) => {
-      // handleHttpRequest traps its own failures; this guards the wire path.
-      const message = err instanceof Error ? err.message : String(err);
-      log.warn({ err }, 'http request handling failed');
-      if (!res.headersSent) {
-        writeEdgeError(res, 500, 'E_HTTP_INTERNAL', message);
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
+    handleHttpRequest(handler, req, res, log, { host, accepts }, studioOpts).catch(
+      (err: unknown) => {
+        // handleHttpRequest traps its own failures; this guards the wire path.
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn({ err }, 'http request handling failed');
+        if (!res.headersSent) {
+          writeEdgeError(res, 500, 'E_HTTP_INTERNAL', message);
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      },
+    );
   });
 
   // Attach the WS terminal/PTY endpoint (T11922) to the SAME server's `'upgrade'`
   // event when configured — the WS capability lives on the existing listener
   // (AC1), gated at the edge (AC4) and torn down with the server (AC3).
-  const wsPty = opts.wsPty !== undefined ? attachWsPtyEndpoint(server, opts.wsPty) : undefined;
+  const wsPty =
+    opts.wsPty !== undefined
+      ? attachWsPtyEndpoint(server, { ...opts.wsPty, host, token: opts.wsPty.token || accepts })
+      : undefined;
 
   return new Promise<HttpServerHandle>((resolve, reject) => {
     server.once('error', reject);

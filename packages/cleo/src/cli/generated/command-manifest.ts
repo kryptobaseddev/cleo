@@ -71,7 +71,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'agentCommand',
     name: 'agent',
-    description: 'Agent lifecycle, credentials, and messaging',
+    description: 'Agent lifecycle and credentials',
     load: async () => (await import('../commands/agent.js')).agentCommand as CommandDef,
   },
   {
@@ -413,7 +413,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'doctorAgentMbxCommand',
     name: 'agentmbx',
     description:
-      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
+      "Only checks the host's AgentMBX installation against CLEO's tested range (read-only, agentmbx doctor --json embedded). Mail is read and sent with the mbx tools of your harness; a shell can send with agentmbx send.",
     load: async () =>
       (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
   },
@@ -835,7 +835,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'goalCommand',
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, resume or end a goal, install CLEO Goal, show status or manage durable external waits.',
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
   {
@@ -860,7 +860,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'hookCommand',
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start|side-file --provider <harness>',
     load: async () => (await import('../commands/hook.js')).hookCommand as CommandDef,
   },
   {
@@ -989,7 +989,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'maintainCommand',
     name: 'maintain',
     description:
-      'Check every registered project: its store can be read and is at its current schema. Changes no memory; this is what the scheduler runs. With --consolidate, run one bounded BRAIN maintenance pass instead: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+      "Check the integrity of CLEO itself and of every registered project store. Restores CLEO's own shipped schema and template files, with a backup, and reports everything else with its fix command. Changes no memory; this is what the scheduler runs. With --consolidate, run one bounded BRAIN maintenance pass instead: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.",
     load: async () => (await import('../commands/maintain.js')).maintainCommand as CommandDef,
   },
   {
@@ -1228,7 +1228,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'resumeCommand',
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
+      "Your last saved state first (cleo save). Then the lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
   {
@@ -1269,6 +1269,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     name: 'saga',
     description: 'Saga management — above-Epic grouping tier (ADR-073)',
     load: async () => (await import('../commands/saga.js')).sagaCommand as CommandDef,
+  },
+  {
+    exportName: 'saveCommand',
+    name: 'save',
+    description:
+      'Save your whole present state in one step: what runs, what is next, what binds you. Any text, no session needed. The next save replaces it and keeps the history',
+    load: async () => (await import('../commands/save.js')).saveCommand as CommandDef,
   },
   {
     exportName: 'schemaCommand',

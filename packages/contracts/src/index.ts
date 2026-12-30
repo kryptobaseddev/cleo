@@ -338,6 +338,8 @@ export type {
   SessionSummaryInput,
   SharingConfig,
   SharingMode,
+  SideFileMode,
+  SideFilesConfig,
   SignalDockConfig,
   SignalDockMode,
   SystemBinding,
@@ -819,12 +821,16 @@ export {
 } from './facade.js';
 // === CLEO-native Goal System (T11376 · Epic T11290 · Saga T11283) ===
 export type {
+  ContractGoal,
   FuzzyGoal,
+  GoalFileCopy,
   GoalJudgeVerdict,
   GoalKind,
   GoalKindTag,
   GoalRecord,
+  GoalRunCopy,
   GoalStatus,
+  HarnessSetGoal,
   TaskCompletionGoal,
 } from './goal.js';
 export {
@@ -855,10 +861,14 @@ export type {
   GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
+  GoalDecisionClass,
   GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
+  GoalDriver,
   GoalFileCheck,
+  GoalHarnessHook,
+  GoalHookState,
   GoalHumanCheck,
   GoalHumanEvidence,
   GoalOutcome,
@@ -882,9 +892,11 @@ export {
   GOAL_CHECK_KINDS,
   GOAL_CLEO_GATES,
   GOAL_CONTRACT_SCHEMA,
+  GOAL_CORE_DIRECTION,
   GOAL_DELEGABLE_ACTS,
   GOAL_HOST_CHECK_KINDS,
   GOAL_PRIORITIES,
+  GOAL_ROUTINE_DECISIONS,
 } from './goal-contract.js';
 // === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
 export type {
@@ -902,6 +914,7 @@ export type {
   GoalStartRefusalRecord,
   GoalStartRole,
   GoalStartWiring,
+  GoalTakeoverRecord,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Durable external goal waits (T15869) ===
@@ -922,6 +935,7 @@ export type {
   GoalWaitBase,
   GoalWaitCadence,
   GoalWaitContractVersion,
+  GoalWaitDescriptor,
   GoalWaitHolder,
   GoalWaitOutcome,
   GoalWaitResumeRefusal,
@@ -1049,6 +1063,11 @@ export type {
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
   KnowledgeWithheldRepair,
+  ObservationLinkChange,
+  ObservationLinkChoice,
+  ObservationLinkChoices,
+  ObservationLinkRepairResult,
+  ObservationLinkState,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -1939,6 +1958,7 @@ export type {
 export { USER_PROFILE_SCOPES } from './operations/nexus-user-profile.js';
 // Commonly used ops types re-exported at top level for convenience
 export type {
+  AgentLifetime,
   BrainState,
   LeadCommandBinary,
   LeadCommandRule,
@@ -1951,6 +1971,8 @@ export type {
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  OrchestrateSessionWorker,
+  WorkerMailReport,
   WorkerMcpReport,
   WorkerProof,
   WorkerReport,
@@ -2309,6 +2331,8 @@ export type {
   UnexplainedBranch,
   UnexplainedWorktreesResult,
   WorktreeArchiveReceipt,
+  WorktreeAutoRemoval,
+  WorktreeAutoRemovals,
   WorktreeBinding,
   WorktreeDependentsScan,
   WorktreeDisposalBlockers,
@@ -2657,6 +2681,7 @@ export type {
   ImplicitSessionStart,
   LeadDirective,
   LeadOutsideHolds,
+  OpenPlans,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2716,6 +2741,18 @@ export type {
   StoredRefUid,
   SymmetricEdge,
 } from './row-identity.js';
+// === Saved agent state (T16577) ===
+export type {
+  ResumeSavedStates,
+  SavedState,
+  SavedStateLine,
+  SavedStateLinks,
+  SavedStateOrigin,
+  SavedStatePart,
+  SaveStateInput,
+  SaveStatePart,
+  SaveStateResult,
+} from './saved-state.js';
 // === Scaffold + Diagnostic Result Types (SG-ARCH-SOLID T9831 / E-CONTRACTS-FOUNDATION T9832) ===
 export type {
   CheckResult,

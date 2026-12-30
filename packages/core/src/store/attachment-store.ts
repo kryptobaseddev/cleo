@@ -68,7 +68,7 @@ export class AttachmentIntegrityError extends Error {
  * Discriminated union for the result of a `deref` operation.
  */
 export type DerefResult =
-  | { status: 'not-found'; linksCleared?: true }
+  | { status: 'not-found' | 'not-attached'; linksCleared?: true }
   | { status: 'derefd'; refCountAfter: number }
   | { status: 'removed' };
 
@@ -401,10 +401,13 @@ export interface AttachmentStore {
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
    * @returns Discriminated union:
-   *   - `{ status: 'not-found' }` if the attachment does not exist; `linksCleared: true`
-   *     when graph links its earlier removal left to this owner were removed now (T16080)
+   *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
+   *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
+   *     `linksCleared: true` when graph links an earlier removal left to this owner were
+   *     removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
-   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
+   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0); a doc it replaced
+   *     stays superseded (T16409)
    */
   deref(
     attachmentId: string,
@@ -1187,17 +1190,19 @@ export function createAttachmentStore(): AttachmentStore {
         try {
           nativeDb.prepare('BEGIN IMMEDIATE').run();
 
+          const ownRef = and(
+            eq(attachmentRefs.attachmentId, attachmentId),
+            eq(attachmentRefs.ownerType, assertOwnerType(ownerType)),
+            eq(attachmentRefs.ownerId, ownerId),
+          );
+          // T16262: an owner without a ref removes nothing, not even a doc no owner holds.
+          if (!(await db.select().from(attachmentRefs).where(ownRef).get())) {
+            nativeDb.prepare('ROLLBACK').run();
+            return { status: 'not-attached' };
+          }
+
           // Delete the ref row.
-          await db
-            .delete(attachmentRefs)
-            .where(
-              and(
-                eq(attachmentRefs.attachmentId, attachmentId),
-                eq(attachmentRefs.ownerType, assertOwnerType(ownerType)),
-                eq(attachmentRefs.ownerId, ownerId),
-              ),
-            )
-            .run();
+          await db.delete(attachmentRefs).where(ownRef).run();
 
           // T12535: count the refs that remain instead of trusting the stored
           // `ref_count` (a merge or an older build may have added refs).
@@ -1211,17 +1216,33 @@ export function createAttachmentStore(): AttachmentStore {
             )?.n ?? 0;
 
           if (newCount === 0) {
+            // T16409: other docs' supersession pointers reference this row (a foreign key).
+            const { releaseSupersessionOfRemovedRow } = await import('../docs/supersede.js');
+            const { getProjectRoot } = await import('../paths.js');
+            const lostNames = await releaseSupersessionOfRemovedRow(
+              db,
+              cwd ?? getProjectRoot(),
+              attachmentId,
+            );
             // No refs remain — delete the registry row.
             await db.delete(attachments).where(eq(attachments.id, attachmentId)).run();
 
             nativeDb.prepare('COMMIT').run();
 
+            if (lostNames?.length) {
+              const { pushWarning } = await import('../output.js');
+              for (const warning of lostNames) pushWarning(warning);
+            }
+
             // T14113: a removed doc's body links leave the graph with it
             // (post-commit and best-effort, like the put-path graph refresh).
             if (existing.slug) {
               try {
-                const { syncDocBodyWikilinks } = await import('../docs/wikilinks.js');
+                const { rebuildDocsWikilinks, syncDocBodyWikilinks } = await import(
+                  '../docs/wikilinks.js'
+                );
                 await syncDocBodyWikilinks(existing.slug, [], { projectRoot: cwd });
+                if (lostNames) await rebuildDocsWikilinks({ projectRoot: cwd });
               } catch {
                 // `cleo docs doctor` can re-derive the graph.
               }
@@ -1263,8 +1284,8 @@ export function createAttachmentStore(): AttachmentStore {
       // T16080: the owner's graph links go once the removal is committed; it never throws.
       const { removeDocumentLinks } = await import('../docs/projection.js');
       const unlinked = await removeDocumentLinks(cwd, { ownerType, ownerId }, contents);
-      return result.status === 'not-found' && unlinked
-        ? { status: 'not-found', linksCleared: true }
+      return unlinked && (result.status === 'not-found' || result.status === 'not-attached')
+        ? { status: result.status, linksCleared: true }
         : result;
     },
   };

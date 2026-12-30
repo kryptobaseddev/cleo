@@ -33,7 +33,7 @@ describe('repeat-run.yml structure (T14149)', () => {
   it('runs only on branches, under a bounded timeout, and only on workflow_dispatch', () => {
     const d = doc();
     expect(Object.keys(d.on)).toEqual(['workflow_dispatch']);
-    expect(d.jobs.repeat.if).toBe("startsWith(github.ref, 'refs/heads/')");
+    expect(d.jobs.repeat.if).toBe("startsWith(github.ref, 'refs/heads/') && inputs.commit == ''");
     expect(d.jobs.repeat['timeout-minutes']).toBeLessThanOrEqual(90);
     expect(d.permissions).toEqual({ contents: 'read' });
   });
@@ -42,10 +42,38 @@ describe('repeat-run.yml structure (T14149)', () => {
     expect(doc().concurrency.group).toMatch(/^repeat-run-/);
   });
 
+  it('runs at most three changed-tests runs at once, three more with extra, and drops none (T16451)', () => {
+    const { group, queue } = doc().concurrency;
+    const expressions = [...group.matchAll(/\$\{\{(.*?)\}\}/gs)].map((m) => m[1]);
+    const line = (runNumber, commit, test = '', extra = false) =>
+      expressions
+        .map((expression) =>
+          new Function('inputs', 'github', 'format', 'endsWith', `return ${expression}`)(
+            { commit, test, extra },
+            { sha: 'sha', run_number: String(runNumber) },
+            (_, a, b) => `${a}-${b}`,
+            (text, end) => text.endsWith(end),
+          ),
+        )
+        .join('');
+    const lines = (extra) =>
+      new Set(Array.from({ length: 30 }, (_, n) => line(n + 100, `commit${n}`, '', extra)));
+    expect([...lines(false)].sort()).toEqual(['commit-1', 'commit-2', 'commit-3']);
+    expect([...lines(true)].sort()).toEqual(['extra-commit-1', 'extra-commit-2', 'extra-commit-3']);
+    expect(queue).toBe('max');
+    // A repeated test keeps its own line.
+    expect(line(7, '', 'x.test.ts')).toBe('sha-x.test.ts');
+  });
+
+  it('hands main to the selection, so that files only main changed never count (T16451)', () => {
+    const select = doc().jobs['changed-tests'].steps.find((s) => s.id === 'select');
+    expect(select.run).toMatch(/ci-changed-tests\.mjs" FETCH_HEAD HEAD origin\/main$/m);
+  });
+
   it('names the test and count in the run title, which cleo cross-checks with the report', () => {
-    // Regex, not a literal: `${{ … }}` in a plain string trips biome's noTemplateCurlyInString.
+    // A run of the changed tests has another title, so it never reads as a repeat (T16448).
     expect(doc()['run-name']).toMatch(
-      /^repeat-run \$\{\{ inputs\.test \}\} x\$\{\{ inputs\.runs \}\}$/,
+      /^\$\{\{ inputs\.commit && format\('changed-tests .*\) \|\| format\('repeat-run \{0\} x\{1\}', inputs\.test, inputs\.runs\) \}\}$/,
     );
   });
 });

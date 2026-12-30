@@ -293,6 +293,10 @@ import {
   queryDocsTriage,
   queryDocsVersions,
   queryFocusShow,
+  queryGoalDraftShow,
+  queryGoalList,
+  queryGoalProgress,
+  queryGoalStatus,
   queryIntelligenceConfidence,
   queryIntelligenceLearnErrors,
   queryIntelligenceMatch,
@@ -631,6 +635,12 @@ export const GENERATED_NAMESPACES = {
   },
   focus: {
     show: queryFocusShow,
+  },
+  goal: {
+    draftShow: queryGoalDraftShow,
+    list: queryGoalList,
+    progress: queryGoalProgress,
+    status: queryGoalStatus,
   },
   intelligence: {
     confidence: queryIntelligenceConfidence,

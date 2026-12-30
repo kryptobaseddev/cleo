@@ -19,6 +19,8 @@ const fault = vi.hoisted(() => ({
   project: null as string | null,
   mbx: null as MbxRunner | null,
   rpc: null as MbxRpcClient | null,
+  /** Runs once between the lookup of the caller's session and what follows it. */
+  afterLookup: null as (() => unknown) | null,
 }));
 
 vi.mock('../../sessions/decisions.js', async (original) => {
@@ -35,6 +37,13 @@ vi.mock('../../store/session-store.js', async (original) => {
   const real = await original<typeof import('../../store/session-store.js')>();
   return {
     ...real,
+    requireBoundSession: async (...args: Parameters<typeof real.requireBoundSession>) => {
+      const bound = await real.requireBoundSession(...args);
+      const run = fault.afterLookup;
+      fault.afterLookup = null;
+      await run?.();
+      return bound;
+    },
     readSessionEnd: (...args: Parameters<typeof real.readSessionEnd>) => {
       const onDisk = real.readSessionEnd(...args);
       return ++fault.reads === fault.readBack
@@ -75,6 +84,7 @@ vi.mock('../../orchestrate/agentmbx.js', async (original) => {
 import { getTaskLinks } from '../../memory/brain-links.js';
 import { fetchBrainEntries } from '../../memory/brain-retrieval.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
+import { recordWorker } from '../../orchestrate/worker-records.js';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 import { registerBackgroundJob } from '../../sessions/background-jobs.js';
 import { recordDecision } from '../../sessions/decisions.js';
@@ -86,6 +96,7 @@ import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
 import { listLeadDirectives } from '../../store/lead-directives.js';
 import { readSessionEnd } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
+import { safestop } from '../../system/safestop.js';
 import { sessionEnd, sessionResume, sessionStatus } from '../engine-ops.js';
 
 const SID = 'ses_20261224000000_abcdef';
@@ -208,6 +219,7 @@ beforeEach(async () => {
     project: null,
     mbx: null,
     rpc: null,
+    afterLookup: null,
   });
   root = allocateScratch({ owner: 'session.end', purpose: 'atomic' });
   mkdirSync(join(root, '.cleo'));
@@ -483,6 +495,54 @@ describe('session end (T15648)', () => {
       data: { ended: true, claimsReleased: ['T001'] },
     });
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, claims: 0 });
+  });
+
+  it.each([
+    ['mail.release', true, 'is stored; the session did not end'],
+    ['save', false, 'was not stored; the session did not end'],
+  ])('T16408: a safestop whose end fails at %s says what became of the note', async (step, saved, text) => {
+    const [, inject, clear] = faults.find(([name]) => name === step) ?? [];
+    if (!inject || !clear) throw new Error(`no fault for ${step}`);
+    inject();
+    await expect(safestop(root, { handoff: NOTE })).rejects.toMatchObject({
+      message: expect.stringContaining(text),
+      fix: expect.stringContaining('cleo session end'),
+      details: { saved, ended: false, failedStep: step },
+    });
+    clear();
+    if (!saved) return;
+    expect(await sessionEnd(root)).toMatchObject({ success: true });
+    expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
+  });
+
+  const notes = async () =>
+    (await (await getTaskAccessor(root)).loadSessions({ id: SID }))[0]?.notes ?? [];
+
+  it('T16408: a note is refused when the session ended after it was looked up', async () => {
+    fault.afterLookup = () =>
+      exec(`UPDATE tasks_sessions SET status = 'ended' WHERE id = '${SID}'`);
+    await expect(safestop(root, { handoff: NOTE, noSessionEnd: true })).rejects.toMatchObject({
+      message: expect.stringContaining(`was not stored: session ${SID} is ended`),
+      fix: expect.stringContaining(`cleo session resume ${SID}`),
+    });
+    expect(await notes()).toEqual([]);
+  });
+
+  it('T16408: a note added after the lookup of another one is kept beside it', async () => {
+    fault.afterLookup = () => safestop(root, { handoff: 'other writer', noSessionEnd: true });
+    await safestop(root, { handoff: NOTE, noSessionEnd: true });
+    expect(await notes()).toEqual([
+      expect.stringContaining('other writer'),
+      expect.stringContaining(NOTE),
+    ]);
+  });
+
+  it('T16408: a safestop that should show the handoff fails when the session does not end', async () => {
+    agentmbx({ answer: PENDING_RELEASE, frees: false });
+    await expect(safestop(root, { handoff: '-' })).rejects.toMatchObject({
+      message: expect.stringContaining('no handoff document to show; the session did not end'),
+      details: { ended: false, failedStep: 'mail.release' },
+    });
   });
 
   it('names the step on a typed store refusal, keeping its code and fix', async () => {
@@ -1423,6 +1483,60 @@ describe('session end mailbox (T15648)', () => {
     expect(box.held).toBe(true);
   });
 
+  it('T16437: skips worker loading when only stopped and foreign workers exist', async () => {
+    exec(`INSERT INTO tasks_agent_instances (id, agent_type, session_id, stopped_at) VALUES
+      ('old', 'executor', '${SID}', '2026-12-24T01:00:00Z'),
+      ('other', 'executor', 'ses_20261224000001_abcdef', NULL)`);
+    const load = vi.fn(() => vi.importActual('../../orchestrate/worker-records.js'));
+    vi.doMock('../../orchestrate/worker-records.js', load);
+    try {
+      const box = agentmbx();
+      expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+      expect(box.released).toEqual([`claude:${HARNESS}`]);
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('../../orchestrate/worker-records.js');
+    }
+  });
+
+  // T16364: the store records which mailbox the spawn named for the worker of this session.
+  it.each([
+    ['releases the mailbox on its worker record', null],
+    ['leaves it when another live session goes by that name', 'proj-t001'],
+    ['leaves it when the record belongs to another session', 'other-record'],
+  ])('T16364: the end of a worker %s', async (_, other) => {
+    const name = 'proj-t001';
+    const sibling = 'ses_20261224000001_abcdef';
+    await setAgent(sibling, other ?? 'someone-else');
+    await recordWorker(
+      {
+        taskId: 'T001',
+        instanceId: 'inst-1',
+        agentId: 'lead',
+        provider: 'claude-code',
+        pid: null,
+        pgid: null,
+        worktree: root,
+        leadMailbox: null,
+        mailbox: name,
+        sessionId: other === 'other-record' ? sibling : SID,
+      },
+      root,
+    );
+    const answer = {
+      ...RECEIPT,
+      target: { ...RECEIPT.target, agent: name },
+      result: { ...RECEIPT.result, agent: name },
+    };
+    const box = agentmbx({ name, answer });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(
+      other
+        ? { success: true, data: { mailbox: { state: 'unchecked' } } }
+        : { success: true, data: { ended: true, mailbox: { state: 'released', name } } },
+    );
+    expect(box.released).toEqual(other ? [] : [`claude:${HARNESS}`]);
+  });
+
   it.each([
     'ended',
     'crashed, and is still marked active',
@@ -1459,6 +1573,29 @@ describe('session end mailbox (T15648)', () => {
     });
     expect(box.released).toEqual([`claude:${HARNESS}`]);
     expect(office().holder).toBeNull();
+  });
+
+  it('releases the mailbox its spawn named for a worker in that same harness (T16364)', async () => {
+    exec('DELETE FROM session_terminal_bindings');
+    const { recordWorker } = await import('../../orchestrate/worker-records.js');
+    await recordWorker(
+      {
+        taskId: 'T001',
+        instanceId: 'inst-1',
+        agentId: 'agent-t001',
+        provider: 'claude-code',
+        pid: null,
+        pgid: null,
+        worktree: root,
+        leadMailbox: null,
+        mailbox: MAILBOX,
+        sessionId: SID,
+      },
+      root,
+    );
+    const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
 
   it('leaves a mailbox alone when its harness session belongs to another active session', async () => {

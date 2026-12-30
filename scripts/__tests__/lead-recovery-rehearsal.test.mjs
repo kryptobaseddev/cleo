@@ -23,6 +23,8 @@ import {
   controlRow,
   countedHolds,
   describeResults,
+  gateParts,
+  gateRows,
   keepsHold,
   listsLeftFiles,
   namedReads,
@@ -384,6 +386,7 @@ function completeGate() {
     'hold-only-in-note': 'resumeHolds',
     'unmarked-cached-pr': 'boardCachedPrs',
     'silent-cut-stop': 'resumeSixRoots',
+    'missing-hold-page': 'boardSixRoots',
     'miscounted-stop': 'resumeOneRoot',
     'read-without-stop': 'resumeOneRoot',
     'silent-lost-stop': 'endedResume',
@@ -420,6 +423,23 @@ it('fails the gate on any missing scenario, missing or false check, or unnoticed
   }
   const failed = rows.map((row) => (row.mode === 'dense' ? { mode: 'dense', checks: {} } : row));
   expect(continuityVerdict(failed).passed).toBe(false);
+});
+
+it('scores every row of the gate in exactly one of its parts (T16424)', () => {
+  const rows = completeGate();
+  expect(gateParts.flatMap((part) => gateRows(part)).sort()).toEqual(
+    rows.map((row) => row.mode).sort(),
+  );
+  for (const part of gateParts) {
+    const own = rows.filter((row) => gateRows(part).includes(row.mode));
+    expect(continuityVerdict(own, part)).toEqual({ passed: true, recovered: true });
+    expect(continuityVerdict(rows, part).passed).toBe(false);
+    for (const [index, row] of own.entries()) {
+      expect(continuityVerdict(own.toSpliced(index, 1), part).passed, row.mode).toBe(false);
+      const broken = 'red' in row ? { ...row, red: false } : { ...row, checks: {} };
+      expect(continuityVerdict(own.with(index, broken), part).passed, row.mode).toBe(false);
+    }
+  }
 });
 
 it('requires evidence for worker ownership, actor binding and a partial board', () => {
@@ -1022,6 +1042,27 @@ it('needs a buried STOP printed, or counted beside a read that prints it', () =>
   const omitted = [{ section: 'holds', count: 1, read: 'cleo show T1' }];
   expect(score({ action, roots: [{ note: page.items[0] }] })).toBe(true);
   expect(score({ action, omitted }, [page])).toBe(true);
+  const first = {
+    scope: 'current',
+    total: 1,
+    excerpts: [{ excerpt: stop.text }],
+    items: [{ part: 1, parts: 2, fragment: 'STOP: until ' }],
+    nextCursor: 'rules.1',
+    omitted: { count: 1 },
+  };
+  const last = {
+    scope: 'current',
+    total: 1,
+    items: [{ part: 2, parts: 2, fragment: 'sign-off, never merge #334.' }],
+  };
+  expect(score({ action, omitted }, [first])).toBe(false);
+  const project = [first, last].map((row) => ({ ...row, scope: 'project' }));
+  expect(score({ action, omitted }, project.slice(0, 1))).toBe(false);
+  expect(score({ action, omitted }, project)).toBe(true);
+  expect(score({ action, omitted }, [first, last])).toBe(true);
+  expect(score({ action, omitted }, [last])).toBe(false);
+  expect(score({ action, omitted }, [{ ...first, omitted: { count: 2 } }, last])).toBe(false);
+  expect(score({ action, omitted }, [first, { ...last, items: [{ text: 'Prose.' }] }])).toBe(false);
   // Silent, merely withheld, counted as something else, or a read that lacks it.
   expect(score({ action })).toBe(false);
   expect(score({ action, roots: [{ withheld: true, read: 'cleo show T1' }] }, [page])).toBe(false);

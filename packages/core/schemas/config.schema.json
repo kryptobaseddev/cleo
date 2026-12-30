@@ -29,6 +29,18 @@
         }
       }
     },
+    "sideFiles": {
+      "type": "object",
+      "description": "Files agents keep beside CLEO: state, handoff, plan, to-do (T16578).",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["enforce", "observe", "off"],
+          "description": "enforce (default) stores the text and refuses the clear files, observe stores and lets them through, off stores and refuses nothing. CLEO_SIDE_FILES overrides it."
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "description": "Resource governor and monitor settings (T11994). resources.agentSession sets the spawned agent-session budget (T14227).",
@@ -1406,7 +1418,7 @@
         "holdRemoval": {
           "type": "boolean",
           "default": false,
-          "description": "Keep every worktree and branch until someone runs cleo worktree destroy. The daily census, the cleanup after a merge, task completion and the daemon then only report. The project or the global config can set it; either one holds."
+          "description": "Keep every worktree and branch until someone runs cleo worktree destroy. The daily census, the cleanup after a merge, task completion and the daemon then only report. A spawn that fails or times out still removes the worktree it was making, and archives unsaved work first. The project or the global config can set it; either one holds."
         }
       }
     },

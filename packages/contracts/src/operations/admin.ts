@@ -1850,14 +1850,12 @@ export interface AdminJobCancelResult {
 export interface AdminSafestopParams {
   /** Human-readable reason for the stop. */
   reason?: string;
-  /** Commit any staged changes before stopping. */
-  commit?: boolean;
   /**
    * Note for the next session, stored as `session.end` stores its `note` (T16277).
    * `-` stores no note and returns the handoff document of the ended session.
    */
   handoff?: string;
-  /** Skip ending the active session. Nothing is stored then, `handoff` included. */
+  /** Skip ending the active session. A `handoff` note is added to that session's `notes` (T16408). */
   noSessionEnd?: boolean;
   /** Preview the stop without performing side effects. */
   dryRun?: boolean;
@@ -1871,11 +1869,11 @@ export interface AdminSafestopResult {
   reason: string;
   /** Whether the active session was ended. */
   sessionEnded: boolean;
-  /** Handoff note given, stored when `sessionEnded` is true; for `-`, the handoff document. */
+  /** Handoff note given, stored unless `dryRun`; for `-`, the handoff document. */
   handoff?: string;
   /** Whether this was a dry run. */
   dryRun: boolean;
-  /** Why the session was not ended or the note not stored, and what the end warned about. */
+  /** Why the session was not ended, and what the end warned about. */
   warnings?: string[];
 }
 

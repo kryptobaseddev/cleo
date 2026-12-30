@@ -27,6 +27,7 @@ import {
   isSessionProvenGone,
   listSessionBindings,
   listSessions,
+  readExecutorSnapshot,
   readProviderBinding,
 } from '../store/session-store.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
@@ -111,8 +112,13 @@ function harnessOf(key: string, own: boolean): Harness | null {
     : { cli: source?.origin ?? envVar, session, own, unmapped: true };
 }
 
-/** The provider binding key of an AgentMBX holder, or null for a harness CLEO has no key for. */
-function providerKeyOf(holder: { cli: string; session: string }): string | null {
+/**
+ * The provider binding key of an AgentMBX holder, or null for a harness CLEO has no key for.
+ *
+ * @param holder - Harness and session AgentMBX names as the holder.
+ * @returns The key {@link readProviderBinding} takes.
+ */
+export function providerKeyOf(holder: { cli: string; session: string }): string | null {
   const source = TERMINAL_KEY_SOURCES.find((row) => row.mailboxCli === holder.cli);
   return source ? `env:${source.envVar}=${holder.session}` : null;
 }
@@ -180,8 +186,8 @@ export async function contestedAgentName(
  * Release every mailbox a session holds, and prove each is free.
  *
  * Only a mailbox on record for this session is ever released: the one in its
- * lead record, the one that carries its agent name, or one that an interrupted
- * end saved (T16349). Agents share a conversation, so holding a mailbox through
+ * lead record, the one its spawn named for it as a worker (T16364), the one
+ * that carries its agent name, or one that an interrupted end saved (T16349). Agents share a conversation, so holding a mailbox through
  * the same one proves nothing: any other mailbox there is left alone, and a
  * session with no such record ends without reading AgentMBX at all. The agent
  * name is no such record while it is contested ({@link contestedAgentName}).
@@ -257,11 +263,33 @@ export async function releaseSessionMailbox(
     harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
   const contested = await contestedAgentName(projectRoot, session);
   if (contested) names.clear();
-  const recorded = new Set([...names, ...leads.flatMap((lead) => lead.mailbox ?? [])]);
+  // T16364: a worker holds the mailbox its spawn named, not one with its session's name. That name
+  // passes the same check, and it counts only where a harness of this session holds it.
+  const workerBoxes = new Set<string>();
+  let contestedBox: string | null = null;
+  const rows = await readExecutorSnapshot(projectRoot, session.id);
+  const workers = rows.length
+    ? (await import('../orchestrate/worker-records.js')).workerRecordsFromRows(
+        rows,
+        () => undefined,
+      )
+    : [];
+  for (const worker of workers) {
+    if (worker.sessionId !== session.id || worker.stoppedAt !== null || !worker.mailbox) continue;
+    const box = { ...session, agentHandle: worker.mailbox, agentIdentifier: null };
+    const why = await contestedAgentName(projectRoot, box);
+    if (why) contestedBox = why;
+    else workerBoxes.add(worker.mailbox);
+  }
+  const recorded = new Set([
+    ...names,
+    ...workerBoxes,
+    ...leads.flatMap((lead) => lead.mailbox ?? []),
+  ]);
   if (recorded.size === 0 && claims.length === 0)
     return {
       state: 'unchecked',
-      reason: contested ?? 'no mailbox is on record for this session',
+      reason: contested ?? contestedBox ?? 'no mailbox is on record for this session',
     };
   for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
     const harness = harnessOf(key, kind === 'provider');
@@ -286,7 +314,7 @@ export async function releaseSessionMailbox(
       }
     }
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!names.has(name)) throw unresolved(name, holder);
+    if (!names.has(name) && !workerBoxes.has(name)) throw unresolved(name, holder);
     claims.push({ name, cli: holder.cli, session: holder.session });
   };
 

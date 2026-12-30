@@ -37,6 +37,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   DocsAddParams,
   DocsAddResult,
+  DocsAttachmentRow,
   DocsDecisionLinkParams,
   DocsDecisionLinkResult,
   DocsDoctorParams,
@@ -65,9 +66,15 @@ import type {
 } from '@cleocode/contracts/operations/docs';
 import { resolveInvokingCheckout } from '@cleocode/core/core-paths';
 import { readAuditLog, verifyAuditTrail, writeAuditEntry } from '@cleocode/core/docs/docs-audit';
-import { createDocsReadModel, describeDocRefMiss } from '@cleocode/core/docs/docs-read-model';
+import {
+  createDocsReadModel,
+  type DocsReadModel,
+  describeDocRefMiss,
+  type ResolvedDoc,
+} from '@cleocode/core/docs/docs-read-model';
 import { buildDocsFetchResult } from '@cleocode/core/docs/fetch-result';
 import { AUTO_TOKEN } from '@cleocode/core/docs/numbering';
+import { isOlderDoc } from '@cleocode/core/docs/older-revisions';
 import { CleoError } from '@cleocode/core/errors';
 import type {
   AttachmentBackend,
@@ -485,6 +492,70 @@ function compareByOrderBy(
   return (a, b) => b.createdAt.localeCompare(a.createdAt);
 }
 
+/**
+ * The rows one page shows (T16616): current docs first, earlier versions and
+ * retired docs after them, each part in the requested order. `sha` keeps the
+ * plain content order.
+ */
+function windowOf(
+  docs: readonly ResolvedDoc[],
+  orderBy: DocsListOrderBy,
+  limit: number,
+): { docs: ResolvedDoc[]; older: number } {
+  const compare = compareByOrderBy(orderBy);
+  const key = (doc: ResolvedDoc) => ({
+    sha256: doc.sha256,
+    slug: doc.slug ?? undefined,
+    createdAt: doc.createdAt,
+  });
+  const sorted = [...docs].sort(
+    (a, b) =>
+      (orderBy === 'sha' ? 0 : Number(isOlderDoc(a)) - Number(isOlderDoc(b))) ||
+      compare(key(a), key(b)),
+  );
+  const page = Number.isFinite(limit) ? sorted.slice(0, limit) : sorted;
+  return { docs: page, older: page.filter(isOlderDoc).length };
+}
+
+/** Say what the rows marked `older` are. */
+function olderHint(count: number): string {
+  return `${count} row(s) are marked older: an earlier version (revisionOf names the current doc) or a retired doc.`;
+}
+
+/** The `docs.list` rows: what each doc is called, who owns it, its state and content address. */
+async function listRows(
+  model: DocsReadModel,
+  docs: readonly ResolvedDoc[],
+): Promise<DocsAttachmentRow[]> {
+  const rows: DocsAttachmentRow[] = [];
+  // One body at a time: `--limit 0` can list thousands.
+  for (const doc of docs) rows.push(listRow(doc, await model.titleOf(doc)));
+  return rows;
+}
+
+function listRow(doc: ResolvedDoc, title: string): DocsAttachmentRow {
+  return {
+    id: doc.id,
+    // The full digest, never a display form: a consumer compares content by it (T11294).
+    sha256: doc.sha256,
+    kind: 'blob',
+    mime: doc.mimeType ?? '—',
+    size: doc.sizeBytes,
+    createdAt: doc.createdAt,
+    // The stored ref_count (T11572), so `docs list` agrees with `docs add`.
+    refCount: doc.refCount,
+    title,
+    status: doc.lifecycleStatus,
+    ...(isOlderDoc(doc) ? { older: true as const } : {}),
+    ...(doc.revisionOf !== undefined ? { revisionOf: doc.revisionOf } : {}),
+    ...(doc.slug ? { slug: doc.slug } : {}),
+    ...(doc.kind ? { type: doc.kind as DocsType } : {}),
+    ...(doc.displayNumber !== null ? { displayNumber: doc.displayNumber } : {}),
+    ownerId: doc.ownerId,
+    ownerType: doc.ownerType as AttachmentRef['ownerType'],
+  };
+}
+
 // ─── Typed inner handler ──────────────────────────────────────────────────────
 
 /**
@@ -553,7 +624,6 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     // the default. `Number.POSITIVE_INFINITY` is the "no limit" sentinel.
     const effectiveLimit = resolveListLimit(params.limit);
     const orderBy = normaliseOrderBy(params.orderBy);
-    const comparator = compareByOrderBy(orderBy);
 
     // T9792 — surface a one-line hint when the auto-promote kicked in or
     // when the limit truncated the result set, so the JSON envelope tells
@@ -578,41 +648,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       const docs = await model.listProjectDocs({ kind: typeFilter });
 
       const totalCount = docs.length;
-
-      // Build the wire projection from ResolvedDoc[] — match DocsListResult shape
-      const allProjected = docs.map((doc) => ({
-        id: doc.id,
-        // Full content hash — a SHA-256 field in a machine envelope must be the
-        // real digest, never a display-truncated form (T11294: the per-doc
-        // `docs fetch` the Manual-Write-Sweep had to spawn existed solely to
-        // recover the full hash the list previously hid). Human/table rendering
-        // abbreviates for display, not the data layer.
-        sha256: doc.sha256,
-        kind: 'blob' as const,
-        mime: doc.mimeType ?? '—',
-        size: doc.sizeBytes,
-        description: undefined,
-        labels: undefined,
-        createdAt: doc.createdAt,
-        // Surface the real attachment ref_count (T11572) so `docs list` agrees
-        // with the `docs add` response — both now read the same source of truth.
-        refCount: doc.refCount,
-        ...(doc.slug ? { slug: doc.slug } : {}),
-        ...(doc.kind ? { type: doc.kind as DocsType } : {}),
-        ...(doc.displayNumber !== null ? { displayNumber: doc.displayNumber } : {}),
-        ownerId: doc.ownerId,
-        ownerType: doc.ownerType as AttachmentRef['ownerType'],
-      }));
-
-      allProjected.sort((a, b) =>
-        comparator(
-          { sha256: a.sha256, slug: a.slug, createdAt: a.createdAt },
-          { sha256: b.sha256, slug: b.slug, createdAt: b.createdAt },
-        ),
-      );
-      const projected = Number.isFinite(effectiveLimit)
-        ? allProjected.slice(0, effectiveLimit)
-        : allProjected;
+      const window = windowOf(docs, orderBy, effectiveLimit);
+      if (window.older > 0) hintParts.push(olderHint(window.older));
+      const projected = await listRows(model, window.docs);
 
       const truncated = totalCount > projected.length;
       if (truncated) {
@@ -651,34 +689,13 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
     const ownerDocs = await model.resolveByOwner(scopedOwner, { ownerType, kind: typeFilter });
 
-    const projectedOwner = ownerDocs.map((doc) => ({
-      id: doc.id,
-      // Full content hash (see project-scope note above; T11294).
-      sha256: doc.sha256,
-      kind: 'blob' as const,
-      mime: doc.mimeType ?? '—',
-      size: doc.sizeBytes,
-      description: undefined,
-      labels: undefined,
-      createdAt: doc.createdAt,
-      // Surface the real attachment ref_count (T11572) — see project-scope note.
-      refCount: doc.refCount,
-      ...(doc.slug ? { slug: doc.slug } : {}),
-      ...(doc.kind ? { type: doc.kind as DocsType } : {}),
-      ...(doc.displayNumber !== null ? { displayNumber: doc.displayNumber } : {}),
-    }));
-
-    projectedOwner.sort((a, b) =>
-      comparator(
-        { sha256: a.sha256, slug: a.slug, createdAt: a.createdAt },
-        { sha256: b.sha256, slug: b.slug, createdAt: b.createdAt },
-      ),
+    const totalCountOwner = ownerDocs.length;
+    const windowOwner = windowOf(ownerDocs, orderBy, effectiveLimit);
+    if (windowOwner.older > 0) hintParts.push(olderHint(windowOwner.older));
+    const slicedOwner = await listRows(
+      model,
+      windowOwner.docs.map((doc) => ({ ...doc, ownerId: scopedOwner, ownerType })),
     );
-
-    const totalCountOwner = projectedOwner.length;
-    const slicedOwner = Number.isFinite(effectiveLimit)
-      ? projectedOwner.slice(0, effectiveLimit)
-      : projectedOwner;
     const truncatedOwner = totalCountOwner > slicedOwner.length;
     if (truncatedOwner) {
       hintParts.push(
@@ -864,7 +881,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       const miss = describeDocRefMiss(ref, resolved);
       return lafsError('E_NOT_FOUND', miss.message, 'fetch', miss.fix, miss.details);
     }
-    const { doc } = resolved;
+    const { doc, note } = resolved;
 
     // Fetch content through the read model
     const content = await model.fetchContent(doc);
@@ -896,6 +913,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         projectRoot: getProjectRoot(),
         attachmentBackend: backend,
         ...(linkedDecisions !== undefined ? { linkedDecisions } : {}),
+        ...(note !== undefined ? { note } : {}),
       }),
       'fetch',
     );
@@ -2078,14 +2096,26 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
     const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);
 
-    if (derefResult.status === 'not-found') {
+    if (derefResult.status === 'not-found' || derefResult.status === 'not-attached') {
+      const holders = (await store.listRefs(attachmentId)).map(
+        (r) => `${r.ownerType} ${r.ownerId}`,
+      );
       return lafsError(
         'E_NOT_FOUND',
-        `Attachment ref not found: ${attachmentId} on owner ${fromOwner}` +
+        (derefResult.status === 'not-found'
+          ? `Attachment ref not found: ${attachmentId} on owner ${fromOwner}`
+          : `Nothing removed: ${attachmentId} is not attached to ${ownerType} ${fromOwner}; ` +
+            `it is attached to ${holders.join(', ') || 'no owner'}`) +
           (derefResult.linksCleared
             ? `; graph links an earlier removal of it had left to ${fromOwner} are now cleared`
             : ''),
         'remove',
+        // The stored file holds the exact bytes, so the add finds this row again and only
+        // gives it an owner; two devices that each removed a different last owner leave none.
+        derefResult.status === 'not-attached' && holders.length === 0
+          ? `cleo docs add ${shellQuote(fromOwner)} "$(cleo docs fetch ${shellQuote(attachmentId)} --field /data/path)" && ` +
+              `cleo docs remove ${shellQuote(attachmentId)} --from ${shellQuote(fromOwner)}`
+          : undefined,
       );
     }
 
