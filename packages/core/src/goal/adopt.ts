@@ -28,6 +28,7 @@ import {
   isMovable,
   isSessionActive,
   keeperOf,
+  matchingOwnerWords,
   type OpenGoal,
   openGoals,
   reopenCommand,
@@ -37,7 +38,7 @@ import { renderGoalYaml } from './draft.js';
 import { draftDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS } from './driver.js';
 import { callerName, closeGoal, reopenGoal } from './end.js';
-import { contractIn, goalRowId, minuteOf, readRun } from './run-file.js';
+import { goalRowId, minuteOf, readRun } from './run-file.js';
 import { goalRuntimeMissing, resolveGoalBin } from './runtime.js';
 
 /** What a goal was before CLEO Goal drove it. */
@@ -188,19 +189,10 @@ function startAs(
 
 /** Equal words are a reason to offer the existing work, never permission to merge or claim it. */
 async function sameWords(root: string, goal: OpenGoal, managed: readonly OpenGoal[]) {
-  if (!goal.intent) return;
-  for (const other of managed) {
+  for await (const { managed: other, contract } of matchingOwnerWords([goal, ...managed])) {
     const { slug, run, runId } = other;
     const folder = join(other.root, other.dir);
-    // A new run or amendment may not have reached the store yet. Only its locked text counts.
-    const disk =
-      other.files || (other.intent && other.storedRevision === run.engineRevision)
-        ? undefined
-        : readRun(folder);
-    const read =
-      disk?.runId === runId ? await contractIn(other.root, slug, folder, disk) : undefined;
-    if ((read?.contract.intent.verbatim ?? other.intent) !== goal.intent) continue;
-    const tasks = read ? tasksOf(read.contract) : (other.tasks ?? []);
+    const tasks = contract ? tasksOf(contract) : (other.tasks ?? []);
     const { plansByTask } = await import('../docs/lineage.js');
     const plans = tasks.length ? await plansByTask(root) : new Map<string, string>();
     const task = tasks.find((id) => plans.has(id)) ?? tasks[0];
@@ -214,7 +206,7 @@ async function sameWords(root: string, goal: OpenGoal, managed: readonly OpenGoa
       `${goal.slug} has the same owner text as ${facts}. Both goals stay open. Nothing was started.`,
       {
         exitCode: ExitCode.VALIDATION_ERROR,
-        fix: `Continue the existing work with cleo goal resume ${slug}. To start a separate run with its own criteria, use cleo goal resume ${goal.slug} --separate.`,
+        fix: `Review both entries with cleo goal status --open. Continue the existing work with cleo goal resume ${slug}`,
         details: {
           native: goal.slug,
           managed: { goal: slug, runId, folder, task, plan, proven, total },
@@ -244,7 +236,6 @@ export async function adoptHarnessGoal(
     readonly from?: string;
     readonly harness?: string;
     readonly session?: string;
-    readonly separate?: boolean;
   },
   managed: readonly OpenGoal[],
 ): Promise<
@@ -327,10 +318,8 @@ export async function adoptHarnessGoal(
   const standIn = `${sessionId}-${slug}`;
   const by = await callerName(root);
   if (!readRun(folder)) {
-    if (!options.separate) {
-      const duplicate = await sameWords(root, goal, managed);
-      if (duplicate) return duplicate;
-    }
+    const duplicate = await sameWords(root, goal, managed);
+    if (duplicate) return duplicate;
     mkdirSync(folder, { recursive: true });
     const file = join(folder, 'goal.yaml');
     if (!existsSync(file)) {

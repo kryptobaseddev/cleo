@@ -599,6 +599,8 @@ export interface OpenGoalRow {
   readonly text: string;
   /** Other sessions of a harness in which the same text is set: this entry stands for them. */
   readonly sameText?: { readonly count: number; readonly goals: readonly string[] };
+  /** Independent open goals with the same owner text. These names are never aliases. */
+  readonly sameWords?: readonly string[];
   /** Last activity, epoch milliseconds. */
   readonly updatedAt: number;
   /** The engine's revision of the run. */
@@ -611,6 +613,28 @@ export interface OpenGoalRow {
   readonly folder: string;
 }
 
+/** Pair a harness goal with managed runs by full trimmed intent, never by title or slug. */
+export async function* matchingOwnerWords(goals: readonly OpenGoal[]) {
+  const native = new Map(goals.filter((g) => g.inHarness).map((g) => [g.intent?.trim(), g]));
+  if (!native.size) return;
+  for (const managed of goals) {
+    if (managed.inHarness) continue;
+    const folder = join(managed.root, managed.dir);
+    // A new run or amendment may not have reached the store yet. Only its locked text counts.
+    const disk =
+      managed.files || (managed.intent && managed.storedRevision === managed.run.engineRevision)
+        ? undefined
+        : readRun(folder);
+    const read =
+      disk?.runId === managed.runId
+        ? await contractIn(managed.root, managed.slug, folder, disk)
+        : undefined;
+    const text = (read?.contract.intent.verbatim ?? managed.intent)?.trim();
+    const match = text && native.get(text);
+    if (match) yield { native: match, managed, contract: read?.contract };
+  }
+}
+
 /**
  * Every open goal of a project, the one the owner set last first.
  *
@@ -619,7 +643,15 @@ export interface OpenGoalRow {
  */
 export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]> {
   const root = realpathSync(projectRoot);
-  const rows = (await openGoals(root)).map(async (goal): Promise<OpenGoalRow> => {
+  const open = await openGoals(root);
+  const links = new Map<OpenGoal, string[]>();
+  for await (const { native, managed } of matchingOwnerWords(open)) {
+    const names = links.get(native) ?? [];
+    names.push(managed.slug);
+    links.set(native, names);
+    links.set(managed, [native.slug]);
+  }
+  const rows = open.map(async (goal): Promise<OpenGoalRow> => {
     const { slug, runId, title, run, same } = goal;
     const stopped = undriven(goal);
     const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
@@ -636,6 +668,7 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       proven: run.criteria.filter(({ status }) => status === 'pass').length,
       total: run.criteria.length,
       text: `cleo goal status --text ${slug}`,
+      ...(links.has(goal) && { sameWords: links.get(goal) }),
       ...(same && { sameText: { count: same.length, goals: same } }),
       updatedAt: run.updatedAt,
       revision: run.engineRevision,

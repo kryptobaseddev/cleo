@@ -416,7 +416,7 @@ const storeCommand = defineCommand({
 });
 
 /**
- * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>] [--harness <name>] [--separate] [--full]` — continue an open goal
+ * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>] [--harness <name>] [--full]` — continue an open goal
  * in this harness session. The runtime decides about the take-over; its refusal is passed on
  * with this command where it names its own.
  *
@@ -442,11 +442,6 @@ const resumeCommand = defineCommand({
         'Your harness (claude, codex, kimi, antigravity), when a shell of one was started from another',
     },
     session: { type: 'string', description: 'Your session in it, when no variable names it' },
-    separate: {
-      type: 'boolean',
-      description:
-        'Start a separate run for a harness goal even if an open CLEO goal has the same owner text',
-    },
     full: {
       type: 'boolean',
       description:
@@ -461,7 +456,6 @@ const resumeCommand = defineCommand({
       ...(typeof args.from === 'string' && args.from && { from: args.from }),
       ...(typeof args.harness === 'string' && args.harness && { harness: args.harness }),
       ...(typeof args.session === 'string' && args.session && { session: args.session }),
-      ...(args.separate === true && { separate: true }),
       ...(args.full === true && { full: true }),
     });
     if (!result.success) {

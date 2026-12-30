@@ -405,7 +405,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     ]);
     expect(started.stdout, started.stderr).toContain('"ok":true');
     const before = runOf(main);
-    const old = setInCodex(text);
+    const old = setInCodex(`  ${text}\n`);
     const name = `codex:${old.slice(0, 8)}`;
     const command = ['goal', 'resume', name, '--from', old];
     const refused = cleo(main, NEXT, ...command);
@@ -417,21 +417,20 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
         managed: { goal: 'ship-a', runId: before.runId, task, plan, total: 254 },
       },
     });
-    expect(refused.error.fix).toContain('--separate');
+    expect(refused.error.fix).toContain('cleo goal status --open');
     expect(JSON.stringify(refused.error).length).toBeLessThan(1800);
-    const open = () =>
-      cleo(main, null, 'goal', 'status', '--open')
-        .data.goals.map((g: { goal: string }) => g.goal)
-        .sort();
-    expect(open()).toEqual([name, 'ship-a']);
+    const open = cleo(main, null, 'goal', 'status', '--open').data.goals;
+    expect(open).toHaveLength(2);
+    expect(open).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ goal: name, sameWords: ['ship-a'] }),
+        expect.objectContaining({ goal: 'ship-a', runId: before.runId, sameWords: [name] }),
+      ]),
+    );
     expect(runOf(main)).toEqual(before);
     expect(readdirSync(join(main, '.cleo', 'goals')).filter((s) => s.startsWith('codex-'))).toEqual(
       [],
     );
-    const separate = cleo(main, NEXT, ...command, '--separate');
-    expect(separate.success, JSON.stringify(separate.error)).toBe(true);
-    expect(open()).toEqual([expect.stringMatching(/^codex-/), 'ship-a']);
-    expect(runOf(main)).toEqual(before);
     expect(cleo(main, null, 'docs', 'fetch', plan).data.metadata.slug).toBe(plan);
   }, 180_000);
 

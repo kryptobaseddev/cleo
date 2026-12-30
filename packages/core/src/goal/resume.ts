@@ -354,8 +354,6 @@ export async function resumeGoal(
     readonly harness?: string;
     /** The caller's session in it. */
     readonly session?: string;
-    /** Start a distinct run even when another open goal has the same owner text. */
-    readonly separate?: boolean;
     readonly full?: boolean;
   } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
