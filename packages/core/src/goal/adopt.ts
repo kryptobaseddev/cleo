@@ -181,7 +181,7 @@ function startAs(
     `${goal} was not continued: ${said}`,
     {
       exitCode: ExitCode.GENERAL_ERROR,
-      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? `CLEO Goal takes it for the same work as the open goal it names. If both are wanted, go on with this one where it was set: ${reopen}. If the other one is given up, remove it with cleo-goal archive <its name> --abort, then` : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
+      fix: `The goal is unchanged. ${answer?.code === 'E_TRIAGE' ? `CLEO Goal takes it for the same work as the open goal it names. ${reopen ? `If both are wanted, go on with this one where it was set: ${reopen}. ` : ''}If the other one is given up, remove it with cleo-goal archive <its name> --abort, then` : `Its contract is ${slug}/goal.yaml in the goal store;`} try cleo goal resume ${goal} again.`,
     },
   );
 }
