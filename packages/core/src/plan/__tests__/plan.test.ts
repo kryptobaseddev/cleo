@@ -330,6 +330,13 @@ describe('two agents of two harnesses on one plan (T16617 AC2, AC4, row R6)', ()
     expect(await actOnPlan(env.tempDir, 'joined', { plan, step: 'AC1' })).toMatchObject({
       success: true,
     });
+    for (const step of ['AC1', 'AC2']) await actOnPlan(env.tempDir, 'done', { plan, step });
+    await actOnPlan(env.tempDir, 'joined', { plan, step: 'AC3' });
+    await actOnPlan(env.tempDir, 'done', { plan, step: 'AC3' });
+    expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('waiting for proof: AC1 (bert), AC2 (bert)') },
+    });
   });
 
   it('lets exactly one of two agents take a step they want at the same moment', async () => {

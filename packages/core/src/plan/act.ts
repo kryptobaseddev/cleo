@@ -184,11 +184,16 @@ export async function actOnPlan(
     const step = named
       ? plan.steps.find((each) => each.ref === named)
       : plan.steps.find((each) => !each.done && (mine(each) || isFree(each)));
+    const reported = plan.steps.flatMap((each) =>
+      each.reported ? [`${each.ref} (${each.reported.agent})`] : [],
+    );
     if (!step || step.done)
       // @sync-invariant none:local-only a lease is this device's; nothing was written
       return engineError(
         'E_VALIDATION',
-        step ? `Step ${step.ref} is done` : `Plan ${plan.ref} has no free step`,
+        step
+          ? `Step ${step.ref} is done`
+          : `Plan ${plan.ref} has no free step${reported.length > 0 ? `; reported done, waiting for proof: ${reported.join(', ')}` : ''}`,
         { exitCode: ExitCode.VALIDATION_ERROR, fix: plan.open },
       );
     const note = planLogNote(plan.ref, by, 'joined', {
