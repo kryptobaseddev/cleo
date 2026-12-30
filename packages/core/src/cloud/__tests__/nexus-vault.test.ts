@@ -76,7 +76,11 @@ import {
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../store/row-identity.js';
 import type { ApplyReport } from '../../store/sync/apply/applier.js';
-import { setCaptureEnabled } from '../../store/sync/capture.js';
+import {
+  dropCaptureTriggers,
+  installCaptureTriggers,
+  setCaptureEnabled,
+} from '../../store/sync/capture.js';
 import {
   BARE_ACCOUNTS_TABLE,
   bareTableDigest,
@@ -96,6 +100,7 @@ import {
 } from '../../store/sync/genesis.js';
 import * as journalPull from '../../store/sync/pull.js';
 import { type PullStreamReport, readStreamCursor } from '../../store/sync/pull.js';
+import { missingRows } from '../../store/sync/repair.js';
 import {
   activeReplica,
   ensureProjectReplica,
@@ -104,6 +109,7 @@ import {
 } from '../../store/sync/replica.js';
 import { readDeviceRegistry } from '../../store/sync/replica-registry.js';
 import { ensureSyncSchema, putSyncMeta } from '../../store/sync/schema.js';
+import { markSuspect } from '../../store/sync/structural.js';
 import { collapseTwinTables, setFreezeBuildForTests } from '../../store/twin-collapse.js';
 import {
   buildVaultManifest,
@@ -8044,6 +8050,39 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(r?.sent).toBe(0);
     expect(fake.stream(STREAM).segments).toHaveLength(before);
     expect(await on(c, async () => reconcileDue(await storeOf(cDb)))).toBeNull();
+  });
+
+  it('rows a restored store lost to damage come back at the next sync, and no snapshot is written without them (T16720)', async () => {
+    const { m: a } = await journalMachine();
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    expect((await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })))).status).toBe(
+      'joined',
+    );
+    const rows = () =>
+      on(b, async () =>
+        (await storeOf(bDb)).prepare('SELECT * FROM tasks_tasks ORDER BY id').all(),
+      );
+    const want = await rows();
+    await on(b, async () => {
+      const db = await storeOf(bDb);
+      dropCaptureTriggers(db);
+      db.exec("DELETE FROM tasks_tasks WHERE id = 'T1'");
+      installCaptureTriggers(db, 'project');
+      markSuspect(db, 'project', ['tasks_tasks']);
+    });
+    const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
+    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
+    expect(refused.message).toContain('tasks_tasks/uid-T1: missing here');
+    const segments = fake.stream(STREAM).segments.length;
+    const report = await on(b, () =>
+      cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })),
+    );
+    expect(report.streams[0]?.status, report.streams[0]?.refused ?? '').toBe('synced');
+    expect(report.warnings.map((w) => w.code)).toContain('W_SYNC_ROWS_RESTORED');
+    expect(await rows()).toEqual(want);
+    expect(fake.stream(STREAM).segments).toHaveLength(segments);
+    expect(await on(b, async () => missingRows(await storeOf(bDb), 'project'))).toEqual([]);
   });
 
   it('a joined store with push off syncs pull-only: synced, the push leg skipped (T13312)', async () => {
