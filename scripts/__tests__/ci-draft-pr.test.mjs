@@ -46,6 +46,7 @@ const HEAVY_REPO_LINT_STEPS = [
   'Exodus Real-Data Parity Gate (T11551)',
   'Row Identity Gate B (T12802)',
   'Worktrunk Core Tests (T14130)',
+  'Warm Client Tests (T16627)',
 ];
 
 describe('draft pull requests (T14385)', () => {
