@@ -136,7 +136,7 @@ describe('readOpenPlans (T16615)', () => {
     });
   });
 
-  it('makes only the plan wait that is asked about, of several under one task (T16683)', async () => {
+  it('makes only the plan wait that is asked about, of several under one task (T16683, T16682)', async () => {
     await plan('T001', '# Goal recovery\n', 'goal-recovery');
     await plan('T001', '# Goal recovery across providers\n', 'goal-recovery-v2');
     const { decisionId } = await askOwner(
@@ -159,6 +159,19 @@ describe('readOpenPlans (T16615)', () => {
         `Goal recovery (T001, draft, its task has another question: cleo ask show ${decisionId}): cleo docs fetch goal-recovery`,
       ],
     });
+    // Beside a proposed plan and an ordinary draft of another task.
+    await plan('T002', '# Proposed work\n', 'proposed-work');
+    await plan('T002', '# Ordinary work\n', 'ordinary-work');
+    const proposed = await updateDocBySlug(env.tempDir, {
+      slug: 'proposed-work',
+      status: 'proposed',
+    });
+    expect(proposed.ok, JSON.stringify(proposed)).toBe(true);
+    const all = await readOpenPlans(env.tempDir);
+    expect(all).toMatchObject({ count: 4, waitingOnOwner: 2 });
+    expect(all?.lines.slice(0, 2).join()).toContain('proposed-work');
+    expect(all?.lines.slice(0, 2).join()).toContain('goal-recovery-v2');
+    expect(all?.lines[2]).not.toContain('waits for the owner');
   });
 
   it('shows the plans that wait for the owner first and as such', async () => {
