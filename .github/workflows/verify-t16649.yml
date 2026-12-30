@@ -1,0 +1,85 @@
+# T16649 AC1: the sign-in on a clean Linux computer sets up the bundled AgentMBX. Never merge.
+# It runs on every push to this branch. After the release, write its version into
+# .github/trial-t16649/spec (for example @cleocode/cleo@2026.12.30) and push: then the published
+# package is tried instead of the build of this branch.
+name: verify T16649 clean linux
+on:
+  push:
+    branches: ['verify/T16649-clean-linux']
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      spec: ${{ steps.spec.outputs.spec }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: spec
+        run: echo "spec=$(cat .github/trial-t16649/spec)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        if: steps.spec.outputs.spec == 'build'
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        if: steps.spec.outputs.spec == 'build'
+        with:
+          version: '10.30.0'
+          run_install: false
+      - name: Build and pack
+        if: steps.spec.outputs.spec == 'build'
+        run: |
+          cargo build --release -p worktree-napi
+          cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node
+          pnpm install --frozen-lockfile
+          pnpm --filter @cleocode/cant run build:napi
+          pnpm run build
+          mkdir -p packages/worktree/native
+          cp crates/worktree-napi/index.cjs packages/worktree/native/worktree-napi.cjs
+          cp crates/worktree-napi/worktree-napi.linux-x64-gnu.node packages/worktree/native/
+          node .github/trial-t16649/pack.mjs "$RUNNER_TEMP/tarballs" /tmp/tarballs
+      - uses: actions/upload-artifact@v4
+        if: steps.spec.outputs.spec == 'build'
+        with:
+          name: tarballs
+          path: ${{ runner.temp }}/tarballs
+          retention-days: 3
+  trial:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [full, bare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/trial-t16649
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        if: needs.pack.outputs.spec == 'build'
+        with:
+          name: tarballs
+          path: /tmp/tarballs
+      - name: A user service manager, as after a normal sign-in to the computer
+        if: matrix.kind == 'full'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+      - name: No user service manager
+        if: matrix.kind == 'bare'
+        run: |
+          echo 'XDG_RUNTIME_DIR=' >> "$GITHUB_ENV"
+          echo 'DBUS_SESSION_BUS_ADDRESS=' >> "$GITHUB_ENV"
+      - name: Trial
+        env:
+          SPEC: ${{ needs.pack.outputs.spec }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          [ "$SPEC" = build ] && SPEC=/tmp/tarballs/cleo.tgz
+          bash .github/trial-t16649/trial.sh "$SPEC" "$KIND"
