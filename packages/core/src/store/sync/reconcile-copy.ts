@@ -155,6 +155,8 @@ export interface ReconcileCopyReport {
   readonly deleted: ReadonlyArray<{ table: string; uid: string }>;
   /** Unsent transactions the new replica took over, to be sent as they were written (rule 1, T16418). */
   readonly resent: number;
+  /** Rows an older CLEO left with values the stream does not explain, each kept as an open conflict (`received.ts`). */
+  readonly undecided: number;
   /** The `rebind` frame (rule 3). */
   readonly frame: ReconcileReport;
 }
@@ -608,6 +610,7 @@ export function reconcileCopy(
       replaced,
       deleted,
       resent,
+      undecided: received?.undecided.size ?? 0,
       frame,
     };
   });

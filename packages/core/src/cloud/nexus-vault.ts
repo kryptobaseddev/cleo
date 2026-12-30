@@ -2769,7 +2769,13 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
   const done = await completeOwedRebinds(conn, t, db);
   // §1.5 N7 (T13335): a store the open pass rebound reconciles before it
   // pushes or pulls; push stays refused until this commits.
-  await reconcileOwedCopy(session, db);
+  const reconciled = await reconcileOwedCopy(session, db);
+  if (reconciled !== null && reconciled.undecided > 0) {
+    conn.warnings.push({
+      code: 'W_SYNC_RECEIVED_UNDECIDED',
+      message: `${reconciled.undecided} row(s) hold values an older CLEO left that the stream does not explain; the stream's values stand, and this store's are kept as open conflicts: see \`cleo cloud conflicts\``,
+    });
+  }
   return done === null ? session : { ...session, t: { ...t, replicaId: done.to } };
 }
 
