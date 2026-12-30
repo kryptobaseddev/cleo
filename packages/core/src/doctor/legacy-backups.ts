@@ -41,6 +41,7 @@ import type {
   LegacyBackupScanResult,
 } from '@cleocode/contracts';
 import { getCleoHome } from '@cleocode/paths';
+import { readHeldBackups } from '../store/backup-sidecar.js';
 
 /**
  * Number of `.cleo/backups/sqlite/<prefix>-*.db` rotation snapshots to
@@ -311,13 +312,15 @@ function mintEntry(
 function collectSqliteRotationOverflow(dir: string): string[] {
   const entries = safeReaddir(dir);
   const groups = new Map<string, Array<{ path: string; mtimeMs: number }>>();
+  const held = readHeldBackups(dir);
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     if (!entry.name.endsWith('.db')) continue;
     // <prefix>-YYYYMMDD-HHmmss.db — anchor the prefix on the first
     // hyphen-digit segment.
-    const match = entry.name.match(/^([A-Za-z0-9_]+)-\d{8}-\d{6}\.db$/);
-    if (!match) continue;
+    const match = entry.name.match(/^([A-Za-z0-9_]+)-(\d{8}-\d{6})\.db$/);
+    // A kept run is no overflow (T16713).
+    if (!match || held.reason(`session-end-${match[2]}`) !== null) continue;
     const prefix = match[1];
     if (prefix === undefined) continue;
     const full = join(dir, entry.name);

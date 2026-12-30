@@ -224,6 +224,7 @@ Runbooks: `docs/guide/merge-runbook.md`, `docs/reference/verb-matrix.md`, `docs/
 
 - **Manual snapshot:** `cleo backup add` — `VACUUM INTO` (SQLite) + atomic tmp-then-rename (JSON).
 - **Auto snapshot:** `cleo session end` → `vacuumIntoBackupAll` writes timestamped snapshots under `.cleo/backups/sqlite/` (10 per DB, oldest rotated out).
+- **Keep:** `cleo backup add --keep "<why>"` or `cleo backup keep <id> --reason "<why>"` holds a backup back from every rotation until `cleo backup release <id> --reason "<why>"`. Never copy one into the home folder for that. While sync conflicts are open, the newest copy from before the first of them stays by itself.
 - **List:** `cleo backup list`
 - **Restore:** `cleo restore backup --id <backupId>` or `--snapshot <file>` restores `.cleo/cleo.db` (tasks and brain) after verifying the snapshot; live writers refuse it, and the replaced store is kept as a `pre-restore-*` backup (`--dry-run` first). `--file config.json` restores a config file (T13240)
 - **Fresh clones:** `cleo init` recreates config + project-info; DBs are created empty on first access. The clone keeps the original `projectId` because `init` reads it from the tracked `.cleo/project.json` (legacy: `.cleo/project-id`).
