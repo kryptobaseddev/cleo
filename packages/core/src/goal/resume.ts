@@ -12,6 +12,7 @@
 
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { GoalContract } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -24,7 +25,57 @@ import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
 import { isGone, type OpenGoal, openGoals } from './current.js';
 import { GOAL_QUIET_MS } from './driver.js';
+import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
+
+/** Most bytes of a hand-over, the owner's text apart: that one is always whole. */
+export const GOAL_HANDOVER_BYTES = 8192;
+
+type Handover = Extract<GoalTakeover, { ok: true }>;
+
+/** What binds a session from its first step, each rule whole or absent. In order of need. */
+interface HandoverRules {
+  readonly protect: readonly string[];
+  /** What must stay true the whole run, also when it holds now. A broken one is in `criteria` too. */
+  readonly invariants: readonly Omit<HandoverCriterion, 'detail'>[];
+  readonly constraints: readonly string[];
+  readonly nonGoals: readonly string[];
+  readonly stop: GoalContract['stop'];
+  /** Level, delegated acts and own decisions, and what still stops for the owner. */
+  readonly autonomy: readonly string[];
+  readonly tasks: {
+    readonly ids: readonly string[];
+    readonly commits?: string;
+    readonly saga?: string;
+    readonly epics?: readonly string[];
+  };
+  readonly scope: GoalContract['scope'];
+  /** They bind until the owner vetoes them. */
+  readonly assumptions: readonly { readonly id: string; readonly text: string }[];
+}
+
+type HandoverCriterion = NonNullable<Handover['criteria']>[number];
+
+/** A hand-over that would be too long: the facts of the run whole, and of the rest what fits. */
+export type ShortHandover = Omit<Handover, 'brief'> & {
+  readonly rules: Partial<HandoverRules>;
+  /** How to work on the goal, as the runtime says it. */
+  readonly protocol?: string;
+  /** Criteria in all, by state. Only open ones are listed in `criteria`. */
+  readonly counts: Readonly<Record<string, number>>;
+  readonly omitted: {
+    /** Open criteria that are not listed. */
+    readonly openCriteria: number;
+    /** Every other part that is missing. */
+    readonly parts: readonly string[];
+    /** Prints everything, for the session that holds the goal; it takes over like `cleo goal resume`. */
+    readonly read: string;
+    /** Keys of the goal.yaml that CLEO does not know. Their text is in that file. */
+    readonly unread?: readonly string[];
+    /** Set when a rule or the outcome is missing. */
+    readonly first?: string;
+  };
+};
 
 /** What {@link resumeGoal} did. */
 export interface GoalResumeResult {
@@ -37,7 +88,7 @@ export interface GoalResumeResult {
   /** Files of which the store holds a second version, a damaged one included; the good one came back. */
   readonly otherVersions: readonly string[];
   /** The runtime's hand-over: old and new holder, open criteria and the next step. */
-  readonly handover: Extract<GoalTakeover, { ok: true }>;
+  readonly handover: Handover | ShortHandover;
   /** What the store does not hold of the goal now, when anything. */
   readonly gap?: string;
 }
@@ -47,6 +98,126 @@ const folderOf = (goal: OpenGoal): string => join(goal.root, goal.dir);
 /** A goal's folder with what tells two of the same name apart. */
 const described = (goal: OpenGoal): string =>
   `${goal.slug} in ${folderOf(goal)} (revision ${goal.run.engineRevision}, last active ${new Date(goal.run.updatedAt).toISOString()})`;
+
+/** The rules of a goal, from the contract its run locked. */
+function rulesOf(
+  contract: GoalContract,
+  autonomy: readonly string[],
+  criteria: readonly HandoverCriterion[],
+): Partial<HandoverRules> {
+  const states = new Map(criteria.map(({ id, status }) => [id, status]));
+  const { cleo } = contract;
+  const ids = cleo?.tasks.map(({ id }) => id) ?? [];
+  return {
+    protect: contract.protect,
+    invariants: contract.invariants.map(({ id, statement }) => ({
+      id,
+      statement,
+      status: states.get(id) ?? 'pending',
+    })),
+    constraints: contract.constraints,
+    nonGoals: contract.non_goals,
+    stop: contract.stop,
+    autonomy,
+    ...(cleo && {
+      tasks: {
+        ids,
+        ...(ids.length > 1 && { commits: 'Every commit message must name all of these tasks.' }),
+        ...(cleo.saga && { saga: cleo.saga }),
+        ...(cleo.epics && { epics: cleo.epics }),
+      },
+    }),
+    scope: contract.scope,
+    assumptions: contract.assumptions
+      .filter(({ status }) => status !== 'vetoed')
+      .map(({ id, text }) => ({ id, text })),
+  };
+}
+
+/**
+ * A hand-over within {@link GOAL_HANDOVER_BYTES}. One that fits stays as it is. Nothing is
+ * cut inside: a part or a criterion is whole, or it is left out and named or counted.
+ */
+async function fitHandover(
+  full: Handover,
+  root: string,
+  folder: string,
+  read: string,
+): Promise<Handover | ShortHandover> {
+  const fits = (value: Handover | ShortHandover): boolean =>
+    Buffer.byteLength(JSON.stringify({ ...value, ownerText: undefined })) <= GOAL_HANDOVER_BYTES;
+  if (fits(full)) return full;
+  const { criteria = [], brief = '', outcome, progress, blocker, claim, ...facts } = full;
+  const contract = await contractIn(root, full.slug, folder, readRun(folder));
+  const { autonomyLines } = await import('./contract/render.js');
+  const rules: Partial<HandoverRules> = contract
+    ? rulesOf(contract.contract, autonomyLines(contract.contract), criteria)
+    : {};
+  const at = brief.lastIndexOf('<goal_protocol>');
+  const protocol = at < 0 ? undefined : brief.slice(at);
+  // In order of need.
+  const parts = Object.entries({
+    outcome,
+    ...rules,
+    protocol,
+    progress,
+    blocker,
+    claim,
+  }).filter(([, part]) => part && !(Array.isArray(part) && part.length === 0));
+  // What binds from the first step. Without a readable contract nobody knows its rules.
+  const binding = new Set(['outcome', 'rules', ...Object.keys(rules)]);
+  const counts: Record<string, number> = {};
+  for (const { status } of criteria) counts[status] = (counts[status] ?? 0) + 1;
+  const open = criteria.filter(({ status }) => status !== 'pass');
+  const omit = (openCriteria: number, missing: readonly string[]): ShortHandover['omitted'] => ({
+    openCriteria,
+    parts: missing,
+    read,
+    ...(contract?.unread && { unread: contract.unread }),
+    ...(missing.some((name) => binding.has(name)) && {
+      first:
+        'Run the command in read before your first step: a part that binds you is missing here.',
+    }),
+  });
+  // Until a part is in, its name stays in the list of what is missing.
+  let missing = [...(contract ? [] : ['rules']), ...parts.map(([name]) => name), 'plan', 'checks'];
+  let short: ShortHandover = {
+    ...facts,
+    counts,
+    rules: {},
+    criteria: [],
+    omitted: omit(open.length, missing),
+  };
+  for (const [name, part] of parts) {
+    const left = missing.filter((other) => other !== name);
+    const added = { [name]: part };
+    const candidate: ShortHandover = {
+      ...short,
+      ...(name in rules ? { rules: { ...short.rules, ...added } } : added),
+      omitted: omit(open.length, left),
+    };
+    if (fits(candidate)) [short, missing] = [candidate, left];
+  }
+  const shown: HandoverCriterion[] = [];
+  for (const row of open) {
+    // A long detail makes way before its criterion does.
+    const { detail, ...bare } = row;
+    const tries = [{ row, left: missing }];
+    if (detail) tries.push({ row: bare, left: [...new Set([...missing, 'details'])] });
+    for (const { row: shownRow, left } of tries) {
+      const candidate = {
+        ...short,
+        criteria: [...shown, shownRow],
+        omitted: omit(open.length - shown.length - 1, left),
+      };
+      if (!fits(candidate)) continue;
+      shown.push(shownRow);
+      [short, missing] = [candidate, left];
+      break;
+    }
+  }
+  return short;
+}
 
 /**
  * The one goal a caller means. CLEO never chooses between two.
@@ -97,12 +268,17 @@ export function chooseGoal(
  *
  * @param projectRoot - Directory the caller works in.
  * @param options - The goal (default: the only open one), its folder when two checkouts
- *   have it, and the session it is taken from.
+ *   have it, the session it is taken from, and `full` for a hand-over of any size.
  * @returns The hand-over, or why nothing was taken over.
  */
 export async function resumeGoal(
   projectRoot: string,
-  options: { readonly slug?: string; readonly folder?: string; readonly from?: string } = {},
+  options: {
+    readonly slug?: string;
+    readonly folder?: string;
+    readonly from?: string;
+    readonly full?: boolean;
+  } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
   const { folder: wanted, from } = options;
@@ -182,15 +358,19 @@ export async function resumeGoal(
   }
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
-  const taken = takeoverGoal(root, root, goal.slug, from);
+  const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
+  const taken = takeoverGoal(root, root, goal.slug, from, retry);
   if (!taken.success) return taken;
+  const handover = options.full
+    ? taken.data
+    : await fitHandover(taken.data, root, join(root, goal.dir), `${retry} --full`);
   const gap = await copyGoalsNow(root);
   return engineSuccess({
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],
     otherVersions: restored?.data.otherVersions ?? [],
-    handover: taken.data,
+    handover,
     ...(gap && { gap }),
   });
 }

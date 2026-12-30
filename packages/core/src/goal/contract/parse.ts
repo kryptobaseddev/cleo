@@ -26,6 +26,7 @@ import type {
   GoalTaskLink as CleoTaskLink,
   GoalContract as Contract,
   GoalCriterion as Criterion,
+  GoalDecisionClass as DecisionClass,
   GoalDelegableAct as DelegableAct,
   GoalAcRef,
   GoalContractIssue as Issue,
@@ -40,9 +41,11 @@ import {
   GOAL_AUTONOMY_LEVELS as AUTONOMY_LEVELS,
   GOAL_CHECK_KINDS as CHECK_KINDS,
   GOAL_CLEO_GATES as CLEO_GATES,
+  GOAL_CORE_DIRECTION as CORE_DIRECTION,
   GOAL_DELEGABLE_ACTS as DELEGABLE_ACTS,
   GOAL_HOST_CHECK_KINDS as HOST_KINDS,
   GOAL_PRIORITIES as PRIORITIES,
+  GOAL_ROUTINE_DECISIONS as ROUTINE_DECISIONS,
   GOAL_CONTRACT_SCHEMA as SCHEMA,
 } from '@cleocode/contracts/goal-contract.js';
 import { GOAL_AC_REF_REGEX } from '@cleocode/contracts/goal-contract-schema.js';
@@ -53,9 +56,16 @@ import { gateForCheck } from './helpers.js';
 
 /**
  * What {@link parseContract} returns: the contract when it has no error-level
- * issue, every issue found (errors and warnings), and the lock.
+ * issue, every issue found (errors and warnings), and the lock. `unread` names each
+ * key of the file that has a value and is not in the contract, so nothing the owner
+ * wrote is dropped without a word (T16639).
  */
-export type ParseResult = { contract?: Contract; issues: Issue[]; lock: string };
+export type ParseResult = {
+  contract?: Contract;
+  issues: Issue[];
+  lock: string;
+  unread?: string[];
+};
 
 /** Options for {@link parseContract}. */
 export type ParseOptions = {
@@ -290,7 +300,11 @@ function parseCheck(raw: unknown, path: string, issues: Issue[]): Check | undefi
       return { kind, paths };
     }
     default:
-      return { kind: kind as 'verifier' | 'human', ask: need('ask', str(raw.ask)) };
+      return {
+        kind: kind as 'verifier' | 'human',
+        ask: need('ask', str(raw.ask)),
+        ...(kind === 'human' && raw.owner === true ? { owner: true as const } : {}),
+      };
   }
 }
 
@@ -593,6 +607,41 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
         else if (!delegate.includes(act)) delegate.push(act);
       }
   }
+  // Routine decision classes the run decides itself; a core-direction class is
+  // refused with the reason, never dropped.
+  const decide: DecisionClass[] = [];
+  if (autonomyRaw.decide !== undefined) {
+    if (!Array.isArray(autonomyRaw.decide))
+      err('autonomy.decide', `decide must be a list of ${ROUTINE_DECISIONS.join(', ')}`);
+    else
+      for (const value of autonomyRaw.decide) {
+        const v = str(value);
+        const known = ROUTINE_DECISIONS.find((candidate) => candidate === v);
+        if (known) {
+          if (!decide.includes(known)) decide.push(known);
+        } else if (Object.hasOwn(CORE_DIRECTION, v))
+          err(
+            'autonomy.decide',
+            `"${v}" is a core-direction class (${CORE_DIRECTION[v]}): only the owner decides it, never the run; routine classes: ${ROUTINE_DECISIONS.join(', ')}`,
+          );
+        else
+          err(
+            'autonomy.decide',
+            `unknown decision class "${String(value)}"; routine classes: ${ROUTINE_DECISIONS.join(', ')}`,
+          );
+      }
+  }
+  const thresholdRaw = autonomyRaw.decide_threshold;
+  const decideThreshold =
+    typeof thresholdRaw === 'number' || typeof thresholdRaw === 'string'
+      ? Number(thresholdRaw)
+      : Number.NaN;
+  const soundThreshold = decideThreshold >= 0.5 && decideThreshold < 1;
+  if (thresholdRaw !== undefined && !soundThreshold)
+    err(
+      'autonomy.decide_threshold',
+      `decide_threshold must be a number from 0.5 (inclusive) to below 1 (got ${String(thresholdRaw)})`,
+    );
   const ceiling = level ? AUTONOMY_LEVEL_POLICY[level] : undefined;
   // Narrowing is allowed and named; widening is not possible through a level.
   for (const c of explicitAmend ?? [])
@@ -638,6 +687,8 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     ...(autonomyRaw.visit_new_projects === true ? { visit_new_projects: true } : {}),
     ...(autonomyRaw.continue_past_budget === true ? { continue_past_budget: true } : {}),
     ...(delegate.length ? { delegate } : {}),
+    ...(decide.length ? { decide } : {}),
+    ...(soundThreshold ? { decide_threshold: decideThreshold } : {}),
   };
   const verificationRaw = isRecord(raw.verification) ? raw.verification : {};
   const mode = pick<VerificationMode>(
@@ -967,7 +1018,36 @@ export function parseContract(text: string, options: ParseOptions = {}): ParseRe
     execution: str(executionRaw.agent) ? { agent: str(executionRaw.agent) } : {},
     meta: isRecord(raw.meta) ? raw.meta : {},
   };
-  return { contract, issues, lock };
+  const unread = unreadKeys(raw, contract);
+  return { contract, issues, lock, ...(unread.length ? { unread } : {}) };
+}
+
+/** Read under another name (`wall`), or as text where the contract holds a mapping. */
+const READ_OTHERWISE = /^(?:budget\.wall|intent|cleo\.tasks\[\d+\])$/;
+
+const isNested = (v: unknown): v is object => typeof v === 'object' && v !== null;
+
+/**
+ * The paths of every value in the file that the parsed contract does not hold. YAML reads a
+ * line of text with a colon as a mapping, so an entry of a plain list can be lost that way.
+ */
+function unreadKeys(value: unknown, kept: unknown, path = ''): string[] {
+  if (value === null || value === false || value === '') return [];
+  if (!isNested(value)) {
+    if (READ_OTHERWISE.test(path)) return [];
+    // One text may stand for a list of one. An entry of a list that is text is always read.
+    const lost = isNested(kept)
+      ? !Array.isArray(kept) || kept.length === 0
+      : kept === undefined && !path.endsWith(']');
+    return lost || (value === true && kept !== true && path.endsWith(']')) ? [path] : [];
+  }
+  if (Object.keys(value).length === 0) return [];
+  if (!isNested(kept) || Array.isArray(value) !== Array.isArray(kept)) return [path];
+  const held = new Map<string, unknown>(Object.entries(kept));
+  return Object.entries(value).flatMap(([key, item]) => {
+    const at = Array.isArray(value) ? `${path}[${key}]` : path ? `${path}.${key}` : key;
+    return unreadKeys(item, held.get(key), at);
+  });
 }
 
 function hasCycle(plan: Step[]): boolean {

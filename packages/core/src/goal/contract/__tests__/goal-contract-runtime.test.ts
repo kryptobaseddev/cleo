@@ -514,6 +514,49 @@ describe('open-goal test/unit/autonomy-level.test.ts', () => {
       expect(autonomyOf('autonomy: {level: full, amend: [plan]}').amend).toEqual(['plan']);
     });
 
+    // T16639: ported with open-goal's messages, which its provider compares.
+    test('keeps decide and its threshold, and refuses what only the owner decides', () => {
+      expect(
+        autonomyOf('autonomy: {decide: [stuck, resume, stuck], decide_threshold: 0.8}'),
+      ).toEqual({ ...LEGACY, decide: ['stuck', 'resume'], decide_threshold: 0.8 });
+      expect(errors('autonomy: {decide: [scope, wild], decide_threshold: 1}')).toEqual([
+        expect.stringContaining('"scope" is a core-direction class (the scope): only the owner'),
+        expect.stringContaining('unknown decision class "wild"'),
+        expect.stringContaining('from 0.5 (inclusive) to below 1 (got 1)'),
+      ]);
+    });
+
+    test('names each key it does not know, and none that it reads or that is empty', () => {
+      const unread = (line: string) => parseContract(withAutonomy(line)).unread;
+      expect(unread('autonomy: {level: full, visit_new_projects: false}')).toBeUndefined();
+      expect(unread('autonomy: {launch: {decision: D1}}\nreview_by: {who: me}\nnote: ""')).toEqual([
+        'autonomy.launch',
+        'review_by',
+      ]);
+    });
+
+    test('names an entry YAML read as a mapping, and a block written as plain text', () => {
+      const unread = (from: string, to: string) => {
+        expect(valid).toContain(from);
+        return parseContract(valid.replace(from, () => to)).unread;
+      };
+      const rule = '  - No new runtime dependencies';
+      expect(unread(rule, '  - Never change the API: other teams use it')).toEqual([
+        'constraints[0]',
+      ]);
+      expect(unread(rule, `${rule}\n  - Never change the API: other teams use it`)).toEqual([
+        'constraints[1]',
+      ]);
+      expect(
+        unread(/^scope:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?', 'scope: only the shop\n'),
+      ).toEqual(['scope']);
+      // These may be plain text: the owner's words, a list of one, a linked task.
+      const intent = /^intent:\n(?: .*\n)+/m.exec(valid)?.[0] ?? '?';
+      expect(unread(intent, 'intent: Make checkout fast\n')).toBeUndefined();
+      expect(unread(`constraints:\n${rule}`, 'constraints: No new dependencies')).toBeUndefined();
+      expect(unread('invariants:', 'cleo: {tasks: [T1]}\ninvariants:')).toBeUndefined();
+    });
+
     test('an unknown level is an error, not a silent fallback', () => {
       expect(errors('autonomy: {level: wild}')).toEqual([
         `autonomy.level: must be one of ${AUTONOMY_LEVELS.join(', ')}`,

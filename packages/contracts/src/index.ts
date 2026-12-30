@@ -859,6 +859,7 @@ export type {
   GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
+  GoalDecisionClass,
   GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
@@ -888,9 +889,11 @@ export {
   GOAL_CHECK_KINDS,
   GOAL_CLEO_GATES,
   GOAL_CONTRACT_SCHEMA,
+  GOAL_CORE_DIRECTION,
   GOAL_DELEGABLE_ACTS,
   GOAL_HOST_CHECK_KINDS,
   GOAL_PRIORITIES,
+  GOAL_ROUTINE_DECISIONS,
 } from './goal-contract.js';
 // === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
 export type {

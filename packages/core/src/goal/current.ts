@@ -33,7 +33,7 @@ import { goalFolders } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS, goalStalledSince, isGoalMoving } from './driver.js';
 import { harnessGoals } from './harness-copy.js';
-import { contractOf, endsGoal, goalRowId, minuteOf, readRun, runCopy } from './run-file.js';
+import { contractIn, endsGoal, goalRowId, minuteOf, readRun, runCopy } from './run-file.js';
 import { GOAL_RUNTIME_ABSENT, readGoalTurns, resolveGoalBin } from './runtime.js';
 
 /** A goal that is not met, given up or replaced, with its newest run. */
@@ -426,11 +426,8 @@ async function withStatements(goal: OpenGoal): Promise<GoalRunCopy> {
   if (goal.files || goal.run.criteria.every(({ statement }) => statement)) return goal.run;
   const folder = join(goal.root, goal.dir);
   const run = readRun(folder);
-  const contract = await contractOf(goal.root, goal.slug, run, (path) => {
-    const file = join(folder, path);
-    return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
-  });
-  return contract ? runCopy(run, contract, null, goal.run.endedBy) : goal.run;
+  const read = await contractIn(goal.root, goal.slug, folder, run);
+  return read ? runCopy(run, read.contract, null, goal.run.endedBy) : goal.run;
 }
 
 /** One open goal as `cleo goal status --open` lists it. */
