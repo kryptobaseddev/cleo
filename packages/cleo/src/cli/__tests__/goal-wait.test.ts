@@ -52,6 +52,9 @@ beforeEach(() => {
   vi.stubEnv('CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS', '1');
   state.root = mkdtempSync(join(tmpdir(), 'cleo-goal-wait-cli-'));
   mkdirSync(join(state.root, '.cleo'), { recursive: true });
+  // The test setup pins one store for the whole file, and that pin wins over the root.
+  vi.stubEnv('CLEO_ROOT', state.root);
+  vi.stubEnv('CLEO_DIR', join(state.root, '.cleo'));
   setFormatContext({ ...format, format: 'json', quiet: false });
   out = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
   process.exitCode = undefined;
@@ -192,6 +195,39 @@ describe('cleo goal wait', () => {
     expect(envelope()).toMatchObject({
       success: false,
       error: { code: 'E_WAIT_STALE_GENERATION', details: { currentGeneration: 5 } },
+    });
+  });
+
+  it('numbers a wait by itself and names the exact command after a stale generation (T16503)', async () => {
+    const { generation: _generation, ...unnumbered } = WAIT;
+    const descriptor = JSON.stringify(unnumbered);
+    await runWait('record', { descriptor });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { wait: { generation: 1 }, nextGeneration: 2 },
+    });
+    await runWait('outcome', { outcome: JSON.stringify({ ...OUTCOME, generation: 1 }) });
+    await runWait('resume', { wait: WAIT.waitId, generation: '1' });
+    expect(envelope()).toMatchObject({ data: { generation: 2, nextGeneration: 3 } });
+    await runWait('show', { wait: WAIT.waitId });
+    expect(envelope()).toMatchObject({ data: { wait: { generation: 2 }, nextGeneration: 3 } });
+
+    await runWait('record', { descriptor, wait: 'wait-next', generation: '2' });
+    expect(process.exitCode).toBe(1);
+    const refused = envelope();
+    expect(refused).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_WAIT_STALE_GENERATION',
+        fix: `cleo goal wait record --descriptor '${descriptor}' --wait wait-next --generation 3`,
+        details: { nextGeneration: 3 },
+      },
+    });
+    process.exitCode = undefined;
+    await runWait('record', { descriptor, wait: 'wait-next', generation: '3' });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { wait: { waitId: 'wait-next', generation: 3 }, nextGeneration: 4 },
     });
   });
 

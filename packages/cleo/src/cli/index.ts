@@ -61,7 +61,11 @@ import {
 import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
 import { isWarmDaemonProcess, settleThenExit } from './lib/settle-then-exit.js';
-import { DESCRIBE_SENTINEL, normalizeGlobalValueFlags } from './lib/strict-args.js';
+import {
+  bindDashedSaveText,
+  DESCRIBE_SENTINEL,
+  normalizeGlobalValueFlags,
+} from './lib/strict-args.js';
 import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
@@ -199,12 +203,18 @@ async function runCli(argv: string[]): Promise<void> {
     else if (arg === '--human') rawOpts['human'] = true;
     else if (arg === '--quiet') rawOpts['quiet'] = true;
     else if (arg === '--field' && i + 1 < argv.length) rawOpts['field'] = argv[++i];
+    else if (arg.startsWith('--field=')) rawOpts['field'] = arg.slice('--field='.length);
     else if (arg === '--fields' && i + 1 < argv.length) rawOpts['fields'] = argv[++i];
     else if (arg === '--mvi' && i + 1 < argv.length) rawOpts['mvi'] = argv[++i];
     // T9922: MVI record projection opt-out. --full is an alias for --verbose.
     else if (arg === '--verbose' || arg === '--full') verboseFlag = true;
     // T9930 — global --output {envelope|id|table|count|silent} flag.
     else if (arg === '--output' && i + 1 < argv.length) outputModeRaw = argv[++i];
+    // T16627: `--output=<mode>`; any other value is the file path export, inject and snapshot take.
+    else if (arg.startsWith('--output=')) {
+      const value = arg.slice('--output='.length);
+      if (resolveOutputMode(value) !== undefined) outputModeRaw = value;
+    }
     // T9932 — global --summary flag: 1-line-per-record re-render.
     else if (arg === '--summary') summaryFlag = true;
     // T11692 (DHQ-057) — global --describe flag: print the operation's INPUT +
@@ -365,7 +375,7 @@ async function runCli(argv: string[]): Promise<void> {
   // `cleo find --status pending --output id` searched for "id" and returned a
   // confident subset. Hand citty the `--flag=value` form so the value binds to
   // the flag; the scan still sees the original vector.
-  const normalizedArgv = normalizeGlobalValueFlags(argv);
+  const normalizedArgv = bindDashedSaveText(normalizeGlobalValueFlags(argv));
   // Recovery must work without opening a store or writing to the checkout.
   const [group, action] = normalizedArgv.filter((arg) => !arg.startsWith('-'));
   const worktreeInventory = group === 'worktrees' || (group === 'doctor' && action === 'worktrees');

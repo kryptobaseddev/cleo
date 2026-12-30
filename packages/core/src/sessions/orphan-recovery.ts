@@ -48,6 +48,7 @@ import {
   lockWorkerLeaseForClose,
   readAgentLeasesForCleanup,
 } from '../resources/agent-lease.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import {
   claimTerminalForSession,
   commitUncommittedEnd,
@@ -80,6 +81,7 @@ import {
   conversationKey,
   hintId,
   isBindingProcessLive,
+  KNOWN_HARNESSES,
   resolveTerminalKeys,
   TERMINAL_KEY_SOURCES,
   type TerminalKey,
@@ -296,6 +298,8 @@ export interface OrphanProbeOptions {
   keys?: readonly TerminalKey[];
   /** Judge only this session (an explicit `cleo claim adopt`). */
   onlySessionId?: string;
+  /** Judge only the sessions of this agent (`cleo session start --agent`, T16742). */
+  onlyAgent?: string;
   /** An explicit request: report every session of unknown liveness, however recently active. */
   explicit?: boolean;
   /** Start a new session only: close no orphan and continue none (T15912). */
@@ -346,12 +350,17 @@ interface OrphanFindings {
 /** Slack for the boot-time estimate, so an unsure case keeps the grace window. */
 const BOOT_SLACK_MS = 5000;
 
+/** Whether a key names no process, or that of a known harness. */
+function isHarnessOrNoProcess(key: string): boolean {
+  const program = /^harness:([^:]+):/.exec(key)?.[1];
+  return bindingProcess(key) === null || (program !== undefined && KNOWN_HARNESSES.has(program));
+}
+
 /** When this machine booted, epoch ms, or null when it cannot be read. */
 async function readBootMs(): Promise<number | null> {
   try {
     const { hostBackgroundJobProbe } = await import('./background-jobs.js');
-    const at = hostBackgroundJobProbe.bootAtMs();
-    return Number.isFinite(at) ? at : null;
+    return hostBackgroundJobProbe.bootAtMs();
   } catch {
     return null;
   }
@@ -399,7 +408,14 @@ async function findOrphanedSessions(
     await accessor.loadSessions(
       opts.onlySessionId ? { id: opts.onlySessionId } : { status: 'active' },
     )
-  ).filter((s) => s.status === 'active' && s.id !== opts.callerSessionId);
+  ).filter(
+    (s) =>
+      s.status === 'active' &&
+      s.id !== opts.callerSessionId &&
+      (opts.onlyAgent === undefined ||
+        s.agentHandle === opts.onlyAgent ||
+        s.agentIdentifier === opts.onlyAgent),
+  );
   const found: OrphanFindings = { candidates: [], waiting: [], kept: [], reserved: [] };
   if (active.length === 0) return found;
   const now = opts.now ?? Date.now();
@@ -436,6 +452,12 @@ async function findOrphanedSessions(
     const workerLease = workers.get(session.id);
     if (workerLease === null) {
       reserved.push(session.id);
+      continue;
+    }
+    // T16742: another recorded program, such as the sshd of a single remote call, ends while the
+    // agent works on. When a name is freed, only a known harness that is gone proves an end.
+    if (opts.onlyAgent !== undefined && !keys.every((k) => isHarnessOrNoProcess(k.key))) {
+      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
       continue;
     }
     const harnessGone =
@@ -822,6 +844,45 @@ export async function closeOrphanedSessions(
   const caller = harnessSignature(opts.keys ?? resolveTerminalKeys());
   const outcome = await closeOrphans(projectRoot, opts, caller);
   return { closed: outcome.closed.map((r) => r.view), kept: outcome.kept, failed: outcome.failed };
+}
+
+/**
+ * Free the name of an agent that starts again (T16742). Its sessions whose recorded
+ * harness process is gone are closed: each keeps its record, and its claims wait for
+ * `cleo claim adopt`. Every other one stays as it is. One that nothing can check, and
+ * that shows no sign of life since this computer started, is named as silent: it does
+ * not stop the start. The start time is calculated and can be wrong after a jump of the
+ * clock, so nothing is ended by it.
+ *
+ * @param projectRoot - Project root.
+ * @param agent - The agent's name.
+ * @returns The sessions closed, and when each silent one was last seen, by its id.
+ * @task T16742
+ */
+export async function freeAgentName(
+  projectRoot: string,
+  agent: string,
+): Promise<{ closed: ResumeOrphanSession[]; silent: Map<string, number> }> {
+  const { closed, kept } = await closeOrphans(
+    projectRoot,
+    {
+      onlyAgent: agent,
+      explicit: true,
+      // A process nobody can probe may run: only its confirmed absence is a proof.
+      isHarnessLive: (key) => isBindingProcessLive(key, (pid) => probePidLiveness(pid) !== 'gone'),
+    },
+    null,
+  );
+  const silent = new Map<string, number>();
+  const bootMs = kept.length > 0 ? await readBootMs() : null;
+  if (bootMs !== null) {
+    for (const { sessionId } of kept) {
+      const session = await getSession(sessionId, projectRoot);
+      const seenMs = session ? sessionLastSeenMs(session) : bootMs;
+      if (seenMs < bootMs - BOOT_SLACK_MS) silent.set(sessionId, seenMs);
+    }
+  }
+  return { closed: closed.map(({ view }) => view), silent };
 }
 
 /**

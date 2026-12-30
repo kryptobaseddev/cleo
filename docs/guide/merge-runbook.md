@@ -97,9 +97,12 @@ changes and those that import a changed Mac-specific module. For the full suite
 on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
 
 **macOS on main.** `macos-main.yml` builds and runs the full suite in ten
-shards once a night at 07:41 UTC. A push does not start this workflow. A stable
-release needs a green run not older than 24 hours with no Mac-relevant change
-after it; `release.yml` starts one on the release tag when there is none and
+shards once a night at 07:41 UTC. A push to `main` does not start this workflow.
+CI starts it on a joint (`train/`) branch once its Linux tests are green, unless a
+green run already speaks for that commit; a newer push replaces it. A candidate tag
+starts it too. The shards use all five Macs, or three when another job waits for one at the end of the build. A stable
+release needs a green run not older than 24 hours, on `main`, the tag or a merged
+joint branch, with no Mac-relevant change in `packages/` or `crates/` after it; `release.yml` starts one on the release tag when there is none and
 publishes only after it is green; its log and `cleo release cut` name the run and
 its state. Jobs that only a machine or the network failed run once more by
 themselves. To save that wait, start it right after the last merge:
@@ -202,10 +205,22 @@ vitest run <test files>`. CI cannot prove a gate with `-t`, `--config`,
 A merge commit whose run kept no results, for example one from before the step
 existed, is judged by the newest of the last three `main` commits that kept
 some. That commit contains the merge, and the receipt names it. A test file that
-is missing, skipped or failed there, or that changed since the merge, proves
-nothing. Neither does a later commit with a red test job or with results that
-could not be read, and no older commit is asked in its place; then run the gate once with the command the sweep prints. When a
-gate is not proven, the waiting reason names what is missing.
+is missing, skipped or failed there proves nothing. Neither does one that
+changed since the merge, until a reviewer who is not an author confirms that
+the newer test still covers the criterion:
+
+```bash
+cleo review packet <pr> --task T####
+cleo review verdict <pr> --task T#### --ac AC2 --met --reason "..." --packet <packetSha256> \
+  --commit <main commit> --files packages/core/src/x.test.ts
+```
+
+The waiting reason prints this command with the commit and files. Nobody who
+changed the file since the PR's base can accept it. The verdict
+counts until the file changes again on `main`. No proof comes from a later
+commit with a red test job or with results that could not be read, and no older
+commit is asked in its place; then run the gate once with the command the sweep
+prints. When a gate is not proven, the waiting reason names what is missing.
 
 ---
 

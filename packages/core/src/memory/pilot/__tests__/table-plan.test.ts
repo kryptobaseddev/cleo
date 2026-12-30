@@ -324,6 +324,7 @@ describe('AKB pilot table plan', () => {
       ['project', 'tasks_sessions'],
       ['project', 'tasks_session_handoff_entries'],
       ['project', 'tasks_lead_records'],
+      ['project', 'tasks_saved_records'],
       ['global', 'nexus_user_profile'],
     ] as const) {
       const plan = memoryTablePlan(scope, table);

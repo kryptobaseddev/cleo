@@ -661,8 +661,8 @@ describe('runHookCli', () => {
     expect(park).toHaveBeenCalledTimes(1);
   });
 
-  it('T15872 blocks the dialog on a write failure without printing private data', async () => {
-    park.mockRejectedValueOnce(new Error('PRIVATE'));
+  it('T16711 opens the dialog on a write failure and prints the real reason', async () => {
+    park.mockRejectedValueOnce(new Error('database is locked'));
     const ctx = capture(
       JSON.stringify({
         session_id: 'fixture',
@@ -673,9 +673,9 @@ describe('runHookCli', () => {
       }),
       { CLAUDE_CODE_SESSION_ID: 'fixture' },
     );
-    expect(await runHookCli(['ask-enforce'], ctx.io)).toBe(2);
+    expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(0);
     expect(ctx.out).toEqual([]);
-    expect(ctx.err.join('')).toContain('could not save');
+    expect(ctx.err.join('')).toContain('could not save the owner question: database is locked');
     expect(ctx.err.join('')).not.toContain('PRIVATE');
   });
 

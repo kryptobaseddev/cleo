@@ -256,9 +256,14 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         'cleo_session_directive_add',
         'cleo_session_directive_replace',
         'cleo_session_directive_retire',
+        // T16332: goal reads.
+        'cleo_goal_list',
+        'cleo_goal_status',
+        'cleo_goal_progress',
+        'cleo_goal_draft_show',
       ].sort(),
     );
-    expect(names).toHaveLength(87);
+    expect(names).toHaveLength(91);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -355,6 +360,19 @@ describe('R3-T4 MCP tool-name mapping', () => {
 
 describe('R3-T4 MCP tools/call — gateway routing', () => {
   /** A fake gateway handler that records the request and echoes a success envelope. */
+  it('routes a project goal read without adding an identity (T16416)', async () => {
+    const { handler, calls } = fakeHandler();
+    expect((await callTool(handler, 'cleo_goal_list', { slug: 'ship-a' })).isError).toBeFalsy();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      gateway: 'query',
+      domain: 'goal',
+      operation: 'list',
+      params: { slug: 'ship-a' },
+    });
+    expect(calls[0]).not.toHaveProperty('sessionId');
+  });
+
   function fakeHandler(): { handler: GatewayHandler; calls: DispatchRequest[] } {
     const calls: DispatchRequest[] = [];
     const handler: GatewayHandler = {
