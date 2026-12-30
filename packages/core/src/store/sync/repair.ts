@@ -882,7 +882,7 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
     if (confirmed.size !== opts.deleteMissing) {
       return {
         ...empty(
-          `${confirmed.size} row(s) are missing${found.length > 0 ? ` (${found.join(', ')})` : ''}, not ${opts.deleteMissing}: nothing was deleted; look at them again with \`cleo doctor sync-journal${opts.scope === 'global' ? ' --scope global' : ''}\``,
+          `${confirmed.size} row(s) are missing, not ${opts.deleteMissing}: nothing was deleted${found.length > 0 ? ` (${found.join(', ')})` : ''}; look at them again with \`cleo doctor sync-journal${opts.scope === 'global' ? ' --scope global' : ''}\``,
           dryRun,
         ),
         sealed,
