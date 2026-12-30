@@ -2483,7 +2483,7 @@ async function enableSyncPushImpl(
             .join(', ')}; the store as it was is kept at ${safetyBackup}`,
         });
       }
-      if (merged !== null) warnings.push(...leftOutWarnings(merged));
+      if (merged !== null) warnings.push(...leftOutWarnings(merged.unresolved));
       warnings.push(...conn.state.drainWarnings());
       return {
         ...base,
@@ -2779,7 +2779,6 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
   // §1.5 N7 (T13335): a store the open pass rebound reconciles before it
   // pushes or pulls; push stays refused until this commits.
   const reconciled = await reconcileOwedCopy(session, db);
-  if (reconciled !== null) conn.warnings.push(...leftOutWarnings(reconciled));
   if (reconciled !== null && reconciled.undecided > 0) {
     conn.warnings.push({
       code: 'W_SYNC_RECEIVED_UNDECIDED',
@@ -2797,13 +2796,13 @@ const namedRows = (rows: ReadonlyArray<{ readonly reason: string }>): string =>
     .map((r) => r.reason)
     .join('; ') + (rows.length > NAMED_ROWS ? `; and ${rows.length - NAMED_ROWS} more` : '');
 
-/** What a reconcile could not place yet, named (T16721). */
-function leftOutWarnings({ unresolved }: ReconcileCopyReport): CloudWarning[] {
-  if (unresolved.length === 0) return [];
+/** Rows of the stream that do not fit here yet, named until they do (T16721). */
+function leftOutWarnings(rows: ReadonlyArray<{ readonly reason: string }>): CloudWarning[] {
+  if (rows.length === 0) return [];
   return [
     {
       code: 'W_SYNC_MERGE_UNRESOLVED',
-      message: `${unresolved.length} stream row(s) do not fit here yet and wait; every sync tries them again: ${namedRows(unresolved)}`,
+      message: `${rows.length} row(s) of the stream do not fit here yet and wait; every sync tries them again, and until then this store writes no snapshot: ${namedRows(rows)}. All of them: \`cleo cloud status\``,
     },
   ];
 }
@@ -3314,6 +3313,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
   }
   // With sync.pull off, pullStream refuses at once: no network round trip.
   if (!isSyncFlagOn(db, 'sync.pull')) {
+    conn.warnings.push(...leftOutWarnings(leftOutRows(db, t.streamId)));
     return pullStream(db, {
       scope: tableScopeOf(t),
       stream: t.streamId,
@@ -3393,6 +3393,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     // T15192: a bounded apply; the rest stays staged for the next sync.
     apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
+  conn.warnings.push(...leftOutWarnings(leftOutRows(db, t.streamId)));
   // T13721: the bodies of doc rows this pull brought, from the stream's blobs.
   if (t.scope === 'project' && report.refused === null) {
     const { pullDocBytes } = await import('./doc-bytes.js');

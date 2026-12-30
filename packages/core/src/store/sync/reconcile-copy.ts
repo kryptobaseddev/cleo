@@ -70,6 +70,7 @@ import { withApplyFrame } from './apply/frame.js';
 import { resolveRef, uidOfKey } from './apply/refs.js';
 import { type ApplyWriteApi, createApplyWriteApi } from './apply/write-api.js';
 import { type CaptureTableDef, captureTableDef, hasCaptureStamp } from './capture.js';
+import { resolveHeldConflicts } from './conflicts.js';
 import {
   readFieldFrontiers,
   readFieldLeaves,
@@ -78,7 +79,13 @@ import {
 } from './field-leave.js';
 import { readSyncFlags, syncSetTables } from './flags.js';
 import { encodeHlc } from './hlc.js';
-import { keepWaitingTxns, type LeftOutOp, stageLeftOut } from './inbox.js';
+import {
+  forgetWaitingTxns,
+  HAS_SECRET,
+  keepWaitingTxns,
+  type LeftOutOp,
+  stageLeftOut,
+} from './inbox.js';
 import { adoptUnsentTxns, inheritRetiredTxns, releaseInheritedCaptures } from './inherit.js';
 import { type StreamCursor, writeStreamCursor } from './pull.js';
 import { readOrphanedReceived, settleOrphanedReceived } from './received.js';
@@ -386,7 +393,7 @@ export function reconcileCopy(
         values,
         readRowMetaFull(merged, def.table, from),
       );
-      if (refused !== null) return refused;
+      if (refused !== null) return def.secret.size > 0 && !o.adoptSecrets ? HAS_SECRET : refused;
       adoptState(def.table, uid, from, def.columns);
       adoptedInserts += 1;
       return null;
@@ -668,6 +675,11 @@ export function reconcileCopy(
       unsent ? pinned.flatMap((p) => pinAfterReplay(db, tables, p)) : pinned,
     );
     const left = [...leftRows, ...fieldsLeft];
+    for (const key of forgetWaitingTxns(db, o.stream, o.mergedCursor.after)) {
+      resolveHeldConflicts(db, key, nowIso);
+    }
+    // The typed-rule state waits with the row: a reopen must stay one once it is in.
+    for (const l of left) adoptState(l.def.table, l.uid, l.from, l.cols ?? l.def.columns);
     stageLeftOut(
       db,
       { stream: o.stream, scope: o.scope, nowIso },
