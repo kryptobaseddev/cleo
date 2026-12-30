@@ -325,6 +325,17 @@ describe('failed tests by name (T16753)', () => {
       expect(r.summary).toBe('');
     });
 
+    it.each([
+      [['run'], '$(kill -9 $$)', null, '(signal SIGKILL) and left no readable test report'],
+      [['run'], 1, { numPassedTests: 1 }, '(exit 1) but its report names no failed test'],
+      [['failures', 'gone.json'], 0, null, 'The run failed and left no readable test report'],
+    ])('says so when no failed test is named: %j, exit %s', (args, exit, report, text) => {
+      const r = run(args, report, exit);
+      expect(r.status, r.stderr).toBe(args[0] === 'run' ? 1 : 0);
+      expect(r.stdout).toContain(text);
+      expect(r.summary).toContain(text);
+    });
+
     it('names the failures of the report it is given, as the changed-tests mode does', () => {
       const r = run(['failures', join(dir, 'in.json')], MIXED);
       expect(r.status, r.stderr).toBe(0);

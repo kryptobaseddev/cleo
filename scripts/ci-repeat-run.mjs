@@ -123,10 +123,23 @@ export function failureLines(report, root = process.cwd()) {
   });
 }
 
-/** Name the failed tests in the log and the job summary; nothing when there are none. */
-function nameFailures(/** @type {unknown} */ report) {
+/**
+ * Name the failed tests of a failed run in the log and the job summary, or say that none is named.
+ * Vitest's JSON report holds no unhandled errors; vitest prints them to the log.
+ *
+ * @param {unknown} report - The parsed report, null when there is none.
+ * @param {string} [ended] - How the run ended, when known: `exit 1`, `signal SIGKILL`.
+ */
+function nameFailures(report, ended) {
   const lines = failureLines(report);
-  if (lines.length === 0) return;
+  if (lines.length === 0)
+    lines.push(
+      `The run failed${ended ? ` (${ended})` : ''} ${
+        report
+          ? 'but its report names no failed test: look for an unhandled error in the log.'
+          : 'and left no readable test report: vitest did not finish.'
+      }`,
+    );
   const text = `### Failed tests\n\n${lines.join('\n')}\n`;
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
@@ -193,7 +206,7 @@ function main() {
     report.iterations.push({ run: i, exitCode: child.status, ...counts });
     save();
     if (child.status !== 0 || counts.numFailedTests > 0 || counts.numPassedTests === 0) {
-      nameFailures(json);
+      nameFailures(json, child.signal ? `signal ${child.signal}` : `exit ${child.status}`);
       fail(
         `run ${i} of ${input.runs} failed (exit ${child.status}, ${counts.numFailedTests} failed, ${counts.numPassedTests} passed)`,
       );
