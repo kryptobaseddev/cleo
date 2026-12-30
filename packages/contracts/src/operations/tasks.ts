@@ -21,6 +21,7 @@
 import type { WorktreeIntegrationOutcome } from '../branch-lock.js';
 import type { TaskPopulation } from '../data-accessor.js';
 import type { ImpactReport } from '../facade.js';
+import type { PlanChange } from '../plan.js';
 import type { TaskAnalysisResult, TaskRef } from '../results.js';
 /**
  * Common task types (API contract — matches CLI src/types/task.ts)
@@ -371,6 +372,8 @@ export interface TasksShowResult extends RecordProjectionDisclosure {
    * @epic T10381
    */
   acRows?: TaskShowAcRowEntry[];
+  /** Set when the task's plan was edited after its running goal started (T16617). */
+  planChange?: PlanChange;
   /** The task's runbook (T15039); omitted when it carries none. */
   runbook?: TaskRunbook;
   /** Expanded relation/doc lists returned only when `cleo show --relations` is requested. */

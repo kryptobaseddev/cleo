@@ -13,7 +13,13 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { GoalFileCopy, GoalHarnessHook, GoalKind, GoalRunCopy } from '@cleocode/contracts';
+import type {
+  GoalFileCopy,
+  GoalHarnessHook,
+  GoalKind,
+  GoalRunCopy,
+  PlanChange,
+} from '@cleocode/contracts';
 import {
   GOAL_RUN_STATES,
   RESUME_GOAL_BYTES,
@@ -536,7 +542,7 @@ function goalLine(
   holder: string,
   command: string,
   others: readonly OpenGoal[],
-  ends: string | undefined,
+  ends: string,
 ): string {
   const { slug, run } = goal;
   const title = shorten(goal.title ?? '', TITLE_BYTES);
@@ -546,6 +552,15 @@ function goalLine(
     `OWNER GOAL ${[...facts, more, ends].filter(Boolean).join(' | ')}`;
   const spare = RESUME_GOAL_LINE_BYTES - Buffer.byteLength(line()) - 3;
   return line(nameOthers(goal, others, Math.min(OTHERS_BYTES, spare)));
+}
+
+/** Whether a plan of the goal's tasks was edited since its run started (T16617). */
+async function runPlanChange(root: string, goal: OpenGoal): Promise<PlanChange | null> {
+  const { draftedGoals } = await import('./status.js');
+  const tasks = (await draftedGoals(goal.root)).find(({ slug }) => slug === goal.slug)?.tasks ?? [];
+  if (tasks.length === 0) return null;
+  const { planChangeOf } = await import('../plan/change.js');
+  return planChangeOf(root, { ...goal.run, tasks });
 }
 
 /** Criterion texts for a run the store does not hold yet, from its own locked contract. */
@@ -772,12 +787,15 @@ export async function currentGoal(
       ? goalStalledSince(run.status, await readGoalTurns(goal.root, slug, runId, env, 500))
       : null;
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
+  // A changed plan is said, never a reason to lose the goal: an unreadable docs store is no change.
+  const planChange =
+    goal.inHarness || ended ? null : await runPlanChange(root, goal).catch(() => null);
   const line = goalLine(
     goal,
     why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
     (why && !goal.run.ended && continueWith(goal, root)) || read,
     open.length > 0 ? rest : [],
-    ends,
+    [planChange && `PLAN CHANGED: ${planChange.read}`, ends].filter(Boolean).join(' | '),
   );
 
   let shown: ShownGoal = {
@@ -794,11 +812,12 @@ export async function currentGoal(
     Buffer.byteLength(JSON.stringify(candidate)) <= RESUME_GOAL_BYTES;
   if (!fits(shown)) return { status, line, read };
   // In order of need. A prefix of the criteria would hide unproven work: all of them or none.
-  const parts: (Partial<ShownGoal> | false | undefined)[] = [
+  const parts: (Partial<ShownGoal> | false | null | undefined)[] = [
+    planChange && { planChange },
     next && { next },
     stalledSince !== null && { stalledSince },
     next && !!first?.statement && { next: { ...next, statement: first.statement } },
-    !ended && run.next !== null && { step: run.next },
+    !ended && !planChange && run.next !== null && { step: run.next },
     // The line cuts a long text; the list has it whole, also where it finds no room here.
     goal.inHarness && run.usage && { usage: run.usage },
     goal.inHarness && goal.title !== null && { text: goal.title },

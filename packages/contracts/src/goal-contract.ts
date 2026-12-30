@@ -36,6 +36,7 @@
  */
 
 import type { GoalRuntimeStatus } from './goal-runtime.js';
+import type { PlanChange } from './plan.js';
 
 /** The schema tag every goal/v1 contract carries. */
 export const GOAL_CONTRACT_SCHEMA = 'goal/v1' as const;
@@ -676,6 +677,8 @@ export interface GoalStatusReport {
   continuationWarning?: string;
   /** Whether a host drives the run now; absent when no unfinished run is reported. */
   driver?: GoalDriver;
+  /** Set when the plan of the live goal was edited after the run started (T16617). */
+  planChange?: PlanChange;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
   /**

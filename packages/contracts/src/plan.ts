@@ -78,7 +78,7 @@ export interface PlanStep {
 }
 
 /** What somebody did on a plan. */
-export type PlanEvent = 'joined' | 'left' | 'handed over' | 'blocked' | 'done' | 'saved';
+export type PlanEvent = 'joined' | 'left' | 'handed over' | 'done' | 'saved';
 
 /** One entry of the plan's log, kept as a note on its task. */
 export interface PlanLogEntry {

@@ -5,6 +5,7 @@
  */
 
 import type {
+  PlanChange,
   Task,
   TaskRecord,
   TaskRecordRelationCounts,
@@ -430,10 +431,12 @@ async function readTaskForShow(
     await noteRecoveredLegacyTasks(projectRoot, params.taskId);
     await noteStaleGates(projectRoot, detail);
     const runbook = await readShowRunbook(projectRoot, params.taskId, attachments);
+    const planChange = await readShowPlanChange(projectRoot, params.taskId, attachments);
     return engineSuccess({
       task,
       view,
       attachments,
+      ...(planChange !== null ? { planChange } : {}),
       ...(runbook !== null ? { runbook } : {}),
       ...(params.relations ? { relations: buildExpandedRelations(detail, attachments) } : {}),
       ...(detail.acRows != null && detail.acRows.length > 0 ? { acRows: detail.acRows } : {}),
@@ -477,6 +480,17 @@ export async function readShowRunbook(
     });
     return null;
   }
+}
+
+/** Whether the task's plan was edited after its goal started (T16617); loads only for a task with a plan. */
+async function readShowPlanChange(
+  projectRoot: string,
+  taskId: string,
+  attachments: readonly TaskShowAttachmentEntry[],
+): Promise<PlanChange | null> {
+  if (!attachments.some((a) => a.type === 'plan')) return null;
+  const { taskPlanChange } = await import('../plan/change.js');
+  return taskPlanChange(projectRoot, taskId).catch(() => null);
 }
 
 /**

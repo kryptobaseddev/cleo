@@ -493,6 +493,7 @@ function goalSummary({
   runtime,
   driver,
   continuationWarning,
+  planChange,
 }: GoalStatusReport): string {
   const short = (value: string, limit: number) =>
     truncateString(value.replace(/\s+/gu, ' '), limit);
@@ -510,6 +511,8 @@ function goalSummary({
     `${short(live.goal, 64)} [${live.status}] run ${short(live.runId ?? '?', 48)}`,
     `${live.proven}/${live.total} proven`,
     !ended && `driven=${driver?.driven ?? 'unknown'} stops=${live.bound?.stops ?? 'unknown'}`,
+    planChange &&
+      `plan changed ${planChange.next ? `next ${short(planChange.next, 200)} ` : ''}${planChange.read}`,
     open && `open ${short(open.id, 24)} ${short(open.statement, 240)}`,
     live.blocker && `blocked ${short(live.blocker.reason, 100)}`,
     continuationWarning && short(continuationWarning, 200),

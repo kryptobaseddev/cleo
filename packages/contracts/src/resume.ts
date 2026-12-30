@@ -17,6 +17,7 @@ import type {
   SessionEndResult,
   SessionRegisteredJobs,
 } from './operations/session.js';
+import type { PlanChange } from './plan.js';
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
 import type { UnownedClaim, UnownedClaimsReport } from './unowned-claims.js';
@@ -1775,8 +1776,10 @@ export type ResumeGoal =
        * lists them. Absent for a goal that is over.
        */
       line?: string;
-      /** Next action the holder recorded. */
+      /** Next action the holder recorded. Left out when a later edit of the plan replaced it. */
       step?: string;
+      /** The plan was edited after the run started: go on with its `next` (T16617). */
+      planChange?: PlanChange;
       /** The owner's whole text of a goal set in a harness itself, or nothing (T16652). */
       text?: string;
       /** What a goal set in Codex may use and has used (T16652). */
