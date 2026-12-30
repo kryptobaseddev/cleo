@@ -51,6 +51,7 @@ import {
   runCloudLease,
   runCloudPull,
   runCloudPush,
+  runCloudRepair,
   runCloudRestore,
   runCloudSync,
   runCloudVault,
@@ -323,6 +324,22 @@ const leaseSubCommand = defineCommand({
   },
 });
 
+const repairSubCommand = defineCommand({
+  meta: {
+    name: 'repair',
+    description:
+      'Repair this project while no other computer can write to it in Cleo Nexus. start: put the project on hold for this computer (every other computer, and the background sync of this one, keeps its changes). finish: upload the repaired store and a snapshot, check that Cleo Nexus has them, then end the hold. If finish fails, the hold stays and finish can be run again.',
+  },
+  args: {
+    action: { type: 'positional', description: "'start' or 'finish'.", required: true },
+    'api-url': NEXUS_API_URL_ARG,
+    json: JSON_ARG,
+  },
+  async run({ args }) {
+    await runCloudRepair(args as Record<string, unknown>);
+  },
+});
+
 const activitySubCommand = defineCommand({
   meta: {
     name: 'activity',
@@ -565,6 +582,7 @@ export const cloudCommand = defineCommand({
     verify: verifyVaultSubCommand,
     vault: vaultSubCommand,
     lease: leaseSubCommand,
+    repair: repairSubCommand,
     listen: listenSubCommand,
     rotate: rotateSubCommand,
   },

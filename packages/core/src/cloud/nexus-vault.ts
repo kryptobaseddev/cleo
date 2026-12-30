@@ -244,6 +244,7 @@ import {
   unlockNexusAccountKey,
 } from './nexus-vault-keys.js';
 import type { VaultStreamState } from './nexus-vault-state.js';
+import type { RepairUpload } from './repair-upload.js';
 import { completeOwedRebinds } from './replica-rebind.js';
 import {
   acceptSignedOutHistory,
@@ -475,6 +476,7 @@ function journalFor(conn: NexusVaultConnection, t: VaultTarget): Journal {
     signing: conn.keys.signing,
     key: t.dataKey,
     fetch: conn.blobFetch,
+    ...(conn.repair && t.projectId !== null ? { repair: conn.repair } : {}),
   });
 }
 
@@ -518,6 +520,22 @@ async function streamHead(conn: NexusVaultConnection, streamId: string) {
       headCheckpointId: null,
     }
   );
+}
+
+/**
+ * Whether the stream's newest snapshot is `checkpointId`, asked anew (T16391).
+ *
+ * @param conn - The connection.
+ * @param streamId - The stream.
+ * @param checkpointId - The snapshot.
+ * @returns True when it is.
+ */
+export async function isStreamHeadCheckpoint(
+  conn: NexusVaultConnection,
+  streamId: string,
+  checkpointId: string,
+): Promise<boolean> {
+  return (await streamHead(conn, streamId)).headCheckpointId === checkpointId;
 }
 
 async function leasesOf(
@@ -1731,6 +1749,7 @@ async function pushJournalCheckpoint(
 ): Promise<CloudPushResult> {
   for (let attempt = 0; ; attempt++) {
     const synced0 = await syncOneStream({ conn, key }, opts, scope, 'checkpoint');
+    conn.repair?.assertRunning();
     if (synced0.refusedKind === 'held') throw heldError(synced0.refused ?? synced0.status);
     if (synced0.status !== 'synced') {
       throw vaultError(
@@ -2035,9 +2054,13 @@ async function pushNexusVaultImpl(
     force?: boolean;
     hold?: boolean;
     allowUnreleased?: boolean;
+    repair?: RepairUpload;
   } = {},
 ): Promise<CloudPushResult> {
-  const conn = await connectNexusVault(opts);
+  const conn: NexusVaultConnection = {
+    ...(await connectNexusVault(opts)),
+    ...(opts.repair ? { repair: opts.repair } : {}),
+  };
   const key = await unlockNexusAccountKey(conn);
   const t = await resolveTarget(conn, key.masterKey, opts, 'push');
   const scope: CloudVaultScope = t.scope;
@@ -2297,10 +2320,15 @@ const heldError = (line: string): NexusAccountError =>
  * before the lease, so a held project is never asked for an upload (T16382).
  */
 async function heldNow(
-  conn: Pick<NexusVaultConnection, 'find'>,
+  conn: Pick<NexusVaultConnection, 'find' | 'repair'>,
   t: VaultTarget,
 ): Promise<string | null> {
   if (t.projectId === null) return null;
+  if (conn.repair) {
+    const path = nexusQueryPath('/v1/status', { projectId: t.projectId });
+    conn.repair.assertHeld(await conn.find(path, nexusCloudStatusSchema));
+    return null;
+  }
   const { openDualScopeDbAtPath, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
   const db = getDualScopeNativeDb(await openDualScopeDbAtPath('project', t.dbPath));
   const hold = rememberSyncHold(db, await askSyncHold(conn, t.projectId));
@@ -3242,7 +3270,10 @@ async function pushWithSession(
   }
   // T16382: a held project takes no writes; what is unsent stays, and the pull still runs.
   const lineOf = (hold: SyncHold): string => storeHoldLine(db, t.streamId, replicaId, hold);
-  const hold = t.projectId === null ? null : rememberSyncHold(db, syncHoldAnswer(status));
+  // A repair writes under its own hold instead (T16391).
+  if (t.projectId !== null) conn.repair?.assertHeld(status);
+  const hold =
+    t.projectId === null || conn.repair ? null : rememberSyncHold(db, syncHoldAnswer(status));
   // §2.5 phase A (T13467): seal the secret values the pending captures will
   // send; only here, where the master key is held, never at store open.
   const { prepareSecretSeals, secretValuesKey } = await import('./secret-seal.js');
@@ -3291,11 +3322,18 @@ async function pushWithSession(
     // T13721: doc rows travel in segments, their bodies as stream blobs.
     if (t.scope === 'project' && report.refused === null) {
       const { pushDocBytes } = await import('./doc-bytes.js');
+      const warned = conn.warnings.length;
       await pushDocBytes(db, journal, {
         stream: t.streamId,
         cleoDir: path.dirname(t.dbPath),
         warn,
       });
+      // A repair ends with everything stored; an ordinary sync tries a doc body again next time.
+      const unsent = conn.warnings
+        .slice(warned)
+        .find((w) => /^W_SYNC_DOC_BYTES_(UNAVAILABLE|CONTESTED|UNVERIFIED)$/.test(w.code));
+      conn.repair?.assertRunning();
+      if (conn.repair && unsent) throw conn.repair.stop(unsent.message);
     }
     return report;
   } catch (err) {
@@ -5117,6 +5155,8 @@ export function pushNexusVault(
     hold?: boolean;
     /** Push the journal although `sync.push` is unreleased (tests and staging only). Never set from user input. */
     allowUnreleased?: boolean;
+    /** The repair this push finishes (T16391). Set by `finishCloudRepair` only. */
+    repair?: RepairUpload;
   } = {},
 ): Promise<CloudPushResult> {
   return mapped(() => pushNexusVaultImpl(opts));

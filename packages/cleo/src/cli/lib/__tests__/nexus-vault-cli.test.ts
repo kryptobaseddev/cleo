@@ -221,6 +221,28 @@ describe('flags reach the core calls', () => {
     expect(written()).toContain('project:p');
   });
 
+  it('cloud sync shows a hold as its one line, and exits 0 (T16382)', async () => {
+    const line = 'Sync of this project is on hold in Cleo Nexus since 2026-12-30: project repair.';
+    cloudSync.mockReset().mockResolvedValue({
+      apiUrl: API,
+      streams: [
+        {
+          scope: 'project',
+          streamId: 'project:p',
+          status: 'refused',
+          refused: line,
+          refusedKind: 'held',
+          skipped: [],
+        },
+      ],
+      warnings: [],
+    });
+    await runCloudSync({});
+    expect(exits).toEqual([]);
+    expect(written()).toContain(line);
+    expect(written()).not.toContain(`refused (${line})`);
+  });
+
   it('cloud sync exits non-zero when a stream ends failed, keeping every stream in the details (T13865)', async () => {
     const stream = {
       scope: 'project',

@@ -47,6 +47,7 @@ import {
 } from './http.js';
 import { liveKeys, type SignerKey, signerKeys, type TrustedSigners } from './keys.js';
 import { manifestVersion } from './manifest-check.js';
+import type { RepairUpload } from './repair-upload.js';
 import {
   type CheckpointSigningParts,
   checkpointEndorsementMessage,
@@ -305,6 +306,8 @@ export interface JournalOptions {
   fetch?: FetchLike;
   /** The largest segment blob a pull will download. Default 256 MiB. */
   maxSegmentBlobBytes?: number;
+  /** A repair that writes under its own hold on the project (T16391). Never on the home stream. */
+  repair?: RepairUpload;
 }
 
 const DEFAULT_MAX_SEGMENT_BLOB_BYTES = 256 * 1024 * 1024;
@@ -452,7 +455,19 @@ export class Journal {
         ? { blobSha256: await this.uploadBlob(ciphertext, 'segment') }
         : { ciphertext: ciphertext.toString('base64') }),
     };
-    return this.o.http.request('POST', `${this.base}/segments`, AppendSegmentResult, body);
+    return this.write('POST', `${this.base}/segments`, AppendSegmentResult, body);
+  }
+
+  /** The writes a hold on the project refuses. A repair sends its hold id with them (T16391). */
+  private write<T>(
+    method: 'POST' | 'PUT' | 'DELETE',
+    path: string,
+    schema: ResponseSchema<T>,
+    body?: unknown,
+  ): Promise<T> {
+    const { http, repair } = this.o;
+    if (repair === undefined) return http.request(method, path, schema, body);
+    return repair.send((headers) => http.request(method, path, schema, body, headers));
   }
 
   /**
@@ -686,15 +701,10 @@ export class Journal {
       checkpointSigningMessage(checkpointParts(record)),
     ).toString('base64');
     const { streamId: _stream, ...body } = record;
-    const res = await this.o.http.request(
-      'POST',
-      `${this.base}/checkpoints`,
-      CreateCheckpointResult,
-      {
-        ...body,
-        signature,
-      },
-    );
+    const res = await this.write('POST', `${this.base}/checkpoints`, CreateCheckpointResult, {
+      ...body,
+      signature,
+    });
     if (res.checkpoint.checkpointId !== checkpointId || res.checkpoint.signature !== signature) {
       throw refuse('E_PROTOCOL', 'payload', 'the server recorded a different checkpoint');
     }
@@ -916,6 +926,7 @@ export class Journal {
     purpose: 'segment' | 'checkpoint' | 'attachment',
     put: (url: string, headers: Record<string, string>) => Promise<void>,
   ): Promise<string> {
+    this.o.repair?.assertRunning();
     const pre = await this.o.http.request('POST', '/v1/blobs/presign', PresignUploadResult, {
       sha256,
       sizeBytes,
@@ -1032,7 +1043,7 @@ export class Journal {
       attachmentContext(this.o.streamId, sha256),
     );
     const blobSha256 = await this.uploadBlob(ciphertext, 'attachment');
-    const put = await this.o.http.request('PUT', path, PutStreamAttachmentResult, {
+    const put = await this.write('PUT', path, PutStreamAttachmentResult, {
       blobSha256,
       sizeBytes: ciphertext.length,
     });
@@ -1081,11 +1092,7 @@ export class Journal {
    * @returns True when this call removed a record.
    */
   async clearAttachment(sha256: string): Promise<boolean> {
-    const r = await this.o.http.request(
-      'DELETE',
-      this.attachmentPath(sha256),
-      DeleteStreamAttachmentResult,
-    );
+    const r = await this.write('DELETE', this.attachmentPath(sha256), DeleteStreamAttachmentResult);
     return r.deleted;
   }
 

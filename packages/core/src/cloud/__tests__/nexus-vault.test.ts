@@ -426,6 +426,16 @@ class FakeNexus {
   /** E3's `project.syncHold` (T16381); `undefined` omits it, as servers before it do. */
   syncHold: { held: boolean; reason?: string; since?: string } | string | null | undefined =
     undefined;
+  /** E3's `project.syncHoldEnforced` (T16391): `true` also refuses the writes a hold forbids. */
+  syncHoldEnforced: boolean | undefined = undefined;
+  /** Who set the hold in force, and with which id (T16391). */
+  repairHold: { holdId: string; deviceId: string } | null = null;
+  /** The hold id of every write a hold covers, in order; `null` for a write without one (T16391). */
+  holdIds: Array<{ write: string; holdId: string | null }> = [];
+  /** Runs before every write a hold covers (T16391). */
+  onHeldRoute: ((write: string) => void) | null = null;
+  /** The next answered request this matches is stored, but its answer never arrives (T16391). */
+  loseAnswer: RegExp | null = null;
   /** `false` plays a server without E3 (`GET /v1/status` is not a route). */
   statusRoute = true;
   /** An HTTP status E3 fails with (a transient server error), or `null`. */
@@ -568,6 +578,7 @@ class FakeNexus {
       const body =
         typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
       if (method !== 'GET') this.writes.push(`${method} ${url.pathname}`);
+      this.assertNotHeld(device, method, url, init);
       const hook = this.beforeSegment;
       if (
         hook !== null &&
@@ -589,6 +600,10 @@ class FakeNexus {
         await cpHook.run();
       }
       const response = await this.route(device, method, url, body);
+      if (this.loseAnswer?.test(`${method} ${url.pathname}`)) {
+        this.loseAnswer = null;
+        throw new TypeError('fetch failed');
+      }
       const afterHook = this.afterCheckpoint;
       if (
         afterHook !== null &&
@@ -616,6 +631,58 @@ class FakeNexus {
       throw err;
     }
   };
+
+  /** cleo-nexus T471 and T477: the writes a hold refuses, and the repair that may send them. */
+  private assertNotHeld(dev: FakeDevice, method: string, url: URL, init?: RequestInit): void {
+    const write = `${method} ${decodeURIComponent(url.pathname)}`;
+    const covered = /^(POST .*\/(segments|checkpoints)|(PUT|DELETE) .*\/attachments\/[0-9a-f]+)$/;
+    const holdId = new Headers(init?.headers).get('x-cleo-repair-hold');
+    if (!covered.test(write)) {
+      if (holdId !== null) throw new Error(`the hold id went out on ${write}`);
+      return;
+    }
+    if (this.syncHoldEnforced !== true) return;
+    this.holdIds.push({ write, holdId });
+    this.onHeldRoute?.(write);
+    if (!write.includes(' /v1/streams/project:')) return;
+    const hold = typeof this.syncHold === 'object' ? this.syncHold : null;
+    if (holdId === null) {
+      if (hold?.held !== true) return;
+      throw new ApiFail(403, 'E_FORBIDDEN', {
+        reason: 'sync-held',
+        holdReason: hold.reason,
+        since: hold.since,
+      });
+    }
+    if (
+      hold?.held !== true ||
+      this.repairHold?.holdId !== holdId ||
+      this.repairHold.deviceId !== dev.deviceId
+    ) {
+      throw new ApiFail(403, 'E_FORBIDDEN', { reason: 'repair-hold-invalid' });
+    }
+  }
+
+  /** PATCH /v1/projects/:id with `syncHold` (cleo-nexus T471, T477). */
+  private patchHold(dev: FakeDevice, body: Record<string, unknown>): Response {
+    const change = body['syncHold'] as { held: boolean; holdId?: string; since?: string };
+    const now = typeof this.syncHold === 'object' ? this.syncHold : null;
+    const changed = () => new ApiFail(409, 'E_CONFLICT', { reason: 'sync-hold-changed' });
+    if (change.held) {
+      const mine =
+        this.repairHold?.holdId === change.holdId && this.repairHold?.deviceId === dev.deviceId;
+      if (this.repairHold?.holdId === change.holdId && !(mine && now?.held)) throw changed();
+      if (!mine) {
+        if (now?.held) throw new ApiFail(409, 'E_CONFLICT', { reason: 'sync-held' });
+        this.repairHold = { holdId: change.holdId ?? '', deviceId: dev.deviceId };
+        this.syncHold = { held: true, reason: 'repair', since: new Date().toISOString() };
+      }
+    } else {
+      if (!now || now.since !== change.since) throw changed();
+      this.syncHold = { ...now, held: false };
+    }
+    return this.ok({ project: { syncHold: this.syncHold } });
+  }
 
   /** Browser sessions the device-code login handed out (better-auth bearers). */
   sessions = new Set<string>();
@@ -766,6 +833,9 @@ class FakeNexus {
               organizationName: visible ? 'Personal' : null,
               role: visible ? (this.writerProjects.has(projectId) ? 'writer' : 'owner') : null,
               ...(this.syncHold === undefined ? {} : { syncHold: this.syncHold }),
+              ...(this.syncHoldEnforced === undefined
+                ? {}
+                : { syncHoldEnforced: this.syncHoldEnforced }),
             },
       replica: null,
       stream: null,
@@ -875,6 +945,7 @@ class FakeNexus {
     ) {
       throw new ApiFail(503, 'E_UNAVAILABLE');
     }
+    if (/^PATCH \/v1\/projects\/[^/]+$/.test(route)) return this.patchHold(dev, body);
     if (route === 'GET /v1/devices') {
       return this.ok({
         devices: [...this.devices.values()].map((d) => ({
@@ -7250,6 +7321,153 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(fake.stream(STREAM).segments).toHaveLength(before);
       fake.syncHold = null;
       expect((await sync(m)).streams[0]).toMatchObject({ status: 'synced', sent: 1 });
+    });
+
+    describe('cleo cloud repair (T16391)', () => {
+      const root = (m: Machine) => vopts(m, { allowUnreleased: true });
+      const repairFile = (m: Machine) => {
+        const dir = path.join(m.home, 'cache', 'repair-hold');
+        const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+        return names[0] === undefined ? null : path.join(dir, names[0]);
+      };
+      const start = async (m: Machine) => {
+        const { startCloudRepair } = await import('../nexus-repair-hold.js');
+        return on(m, () => startCloudRepair(root(m)));
+      };
+      const finish = async (m: Machine) => {
+        const { finishCloudRepair } = await import('../nexus-repair-hold.js');
+        return on(m, () => finishCloudRepair(root(m)));
+      };
+      const ids = () => new Set(fake.holdIds.map((h) => h.holdId));
+      /** A document body the repair has to put on the stream. */
+      const addDocBody = async (m: Machine, dbPath: string) => {
+        const sha = sha256Hex(Buffer.from('repaired doc'));
+        await on(m, async () => {
+          (await storeOf(dbPath)).exec(
+            `INSERT INTO docs_attachments (id, sha256, attachment_json, ref_count) VALUES ('doc-r', '${sha}', '{}', 0)`,
+          );
+        });
+        const dir = path.join(m.root, '.cleo', 'blobs', 'blobs');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, sha), 'repaired doc');
+      };
+      beforeEach(() => {
+        fake.syncHold = null;
+        fake.syncHoldEnforced = true;
+      });
+
+      it('uploads everything under the hold this computer set, confirms it, then ends the hold', async () => {
+        const { m, dbPath } = await syncing();
+        await addDocBody(m, dbPath);
+        const started = await start(m);
+        expect(started.status).toBe('started');
+        expect((await start(m)).status).toBe('already');
+        const file = repairFile(m) ?? '';
+        const { holdId } = JSON.parse(fs.readFileSync(file, 'utf8')) as { holdId: string };
+        expect(fake.repairHold?.holdId).toBe(holdId);
+        if (process.platform !== 'win32') expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+        // The ordinary sync of this computer sends nothing either.
+        expect((await sync(m)).streams[0]).toMatchObject({ refusedKind: 'held', sent: 0 });
+        fake.holdIds = [];
+        let heldAtCheckpoint: unknown;
+        fake.onHeldRoute = (write) => {
+          if (write.endsWith('/checkpoints')) heldAtCheckpoint = fake.syncHold;
+        };
+        const done = await finish(m);
+        expect(done).toMatchObject({ status: 'finished', since: started.since });
+        expect(done.checkpointId).toBe(fake.stream(STREAM).headCheckpointId);
+        const sent = fake.holdIds.map((h) =>
+          h.write.replace(/^(\w+) .*\/(segments|checkpoints|attachments).*$/, '$1 $2'),
+        );
+        expect(new Set(sent)).toEqual(
+          new Set(['POST segments', 'PUT attachments', 'POST checkpoints']),
+        );
+        expect([...ids()]).toEqual([holdId]);
+        expect(heldAtCheckpoint).toMatchObject({ held: true });
+        expect(fake.syncHold).toMatchObject({ held: false });
+        expect(repairFile(m)).toBeNull();
+        expect(JSON.stringify([started, done])).not.toContain(holdId);
+        // The next ordinary write carries no id.
+        fake.holdIds = [];
+        await add(m, dbPath, 'H3');
+        expect((await sync(m)).streams[0]).toMatchObject({ status: 'synced', sent: 1 });
+        expect([...ids()]).toEqual([null]);
+      });
+
+      it.each([
+        ['ended in Cleo Nexus', () => (fake.repairHold = { holdId: 'other', deviceId: DEVICE_A })],
+        [
+          'set by another device',
+          () => {
+            if (fake.repairHold) fake.repairHold.deviceId = DEVICE_B;
+          },
+        ],
+      ])('a hold %s during the upload stops the repair, which never goes on without the id', async (_label, change) => {
+        const { m } = await syncing();
+        await start(m);
+        const { holdId } = JSON.parse(fs.readFileSync(repairFile(m) ?? '', 'utf8')) as {
+          holdId: string;
+        };
+        const before = fake.stream(STREAM);
+        const [segments, checkpoints] = [before.segments.length, before.checkpoints.length];
+        fake.holdIds = [];
+        fake.onHeldRoute = () => change();
+        const err = await failure(finish(m));
+        expect(err).toMatchObject({ code: 'E_NEXUS_SYNC_REFUSED' });
+        expect(err.message).toContain('the repair stopped: the hold of this repair ended');
+        expect(`${err.message} ${err.fix} ${err.stack}`).not.toContain(holdId);
+        // One refused write, with the id. Nothing after it.
+        expect(fake.holdIds).toHaveLength(1);
+        expect([...ids()]).toEqual([holdId]);
+        expect(fake.stream(STREAM).segments).toHaveLength(segments);
+        expect(fake.stream(STREAM).checkpoints).toHaveLength(checkpoints);
+      });
+
+      it('a hold that ended before the upload, or that only another computer has, sends nothing', async () => {
+        const { m } = await syncing();
+        expect((await failure(finish(m))).message).toContain(
+          'no repair of this project was started',
+        );
+        await start(m);
+        const sent = uploads();
+        fake.syncHold = { held: true, reason: 'repair', since: '2020-01-01T00:00:00.000Z' };
+        expect((await failure(finish(m))).message).toContain('is not in force');
+        fake.syncHoldEnforced = undefined;
+        expect((await failure(finish(m))).message).toContain('does not say that it enforces');
+        expect(uploads()).toBe(sent);
+      });
+
+      it('a repair does not start on a held project or a server that does not enforce holds', async () => {
+        const { m } = await syncing();
+        fake.syncHold = { held: true, reason: 'manual', since: NOW };
+        expect((await failure(start(m))).message).toContain('manual pause');
+        fake.syncHold = null;
+        fake.syncHoldEnforced = false;
+        expect((await failure(start(m))).message).toContain('does not say that it enforces');
+        expect(repairFile(m)).toBeNull();
+        expect(fake.writes.some((w) => w.startsWith('PATCH'))).toBe(false);
+      });
+
+      it.each([
+        ['the start', /^PATCH/],
+        ['a segment', /^POST .*\/segments$/],
+        ['the snapshot', /^POST .*\/checkpoints$/],
+        ['the release', /^PATCH/],
+      ])('a lost answer to %s is asked again with the same request', async (what, lost) => {
+        const { m } = await syncing();
+        if (what === 'the start') fake.loseAnswer = lost;
+        await start(m);
+        const id = fake.repairHold?.holdId;
+        const before = fake.stream(STREAM).segments.length;
+        fake.holdIds = [];
+        if (what !== 'the start') fake.loseAnswer = lost;
+        expect((await finish(m)).status).toBe('finished');
+        expect(fake.loseAnswer).toBeNull();
+        expect([...ids()]).toEqual([id]);
+        expect(fake.stream(STREAM).segments).toHaveLength(before + 1);
+        expect(fake.syncHold).toMatchObject({ held: false });
+        expect(repairFile(m)).toBeNull();
+      });
     });
 
     it('a server without the field syncs as before', async () => {

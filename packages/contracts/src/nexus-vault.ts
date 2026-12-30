@@ -472,6 +472,19 @@ export interface CloudVaultStatusResult {
   warnings: CloudWarning[];
 }
 
+/** `cleo cloud repair start|finish` (T16391). It never carries the hold's id. */
+export interface CloudRepairResult {
+  apiUrl: string;
+  projectId: string;
+  /** `started`: the project is on hold for this computer; `already`: it was; `finished`: uploaded and released. */
+  status: 'started' | 'already' | 'finished';
+  /** Since when the hold is or was in force (ISO timestamp). */
+  since: string;
+  /** The confirmed snapshot of the repaired store; `null` before `finished`. */
+  checkpointId: string | null;
+  warnings: CloudWarning[];
+}
+
 /** `cleo cloud lease release`. */
 export interface CloudLeaseReleaseResult {
   apiUrl: string;

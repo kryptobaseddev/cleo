@@ -22,6 +22,7 @@ import type {
   CloudLeaseReleaseResult,
   CloudNumberReport,
   CloudPushResult,
+  CloudRepairResult,
   CloudRestoreNext,
   CloudRestoreResult,
   CloudSyncPushEnableResult,
@@ -101,6 +102,36 @@ export async function runCloudPush(args: Args): Promise<void> {
       r.status === 'up-to-date'
         ? `Up to date: ${r.streamId} already holds this ${r.scope} store (snapshot ${r.snapshot?.checkpointId ?? 'none'}).`
         : `Pushed ${r.scope} snapshot ${r.snapshot?.checkpointId} to ${r.streamId} (${r.snapshot?.rows ?? 0} rows${r.parentCheckpointId ? `, parent ${r.parentCheckpointId}` : ', first snapshot'}${r.forked ? ', FORK: lease taken by force' : ''}).`,
+  );
+}
+
+/**
+ * `cleo cloud repair start|finish` (T16391).
+ *
+ * @param args - Parsed args.
+ */
+export async function runCloudRepair(args: Args): Promise<void> {
+  const action = stringArg(args, 'action');
+  if (action !== 'start' && action !== 'finish') {
+    failNexus(
+      Object.assign(new Error(`unknown action '${action}'`), {
+        code: 'E_VALIDATION',
+        fix: 'use `cleo cloud repair start` or `cleo cloud repair finish`',
+      }),
+      'cloud.repair',
+    );
+  }
+  await runCloudRead<CloudRepairResult>(
+    `cloud.repair.${action}`,
+    async () => {
+      const m = await import(/* webpackIgnore: true */ '@cleocode/core/cloud/nexus-repair-hold.js');
+      const opts = { apiUrl: nexusApiUrlArg(args) };
+      return action === 'start' ? m.startCloudRepair(opts) : m.finishCloudRepair(opts);
+    },
+    (r) =>
+      r.status === 'finished'
+        ? `The repaired project is uploaded (snapshot ${r.checkpointId}) and the hold is over: other computers may sync again.`
+        : `This project is on hold in Cleo Nexus since ${r.since} for a repair on this computer. Repair it, then run \`cleo cloud repair finish\`.`,
   );
 }
 

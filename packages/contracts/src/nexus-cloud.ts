@@ -316,6 +316,8 @@ export const nexusCloudStatusSchema = z.object({
         .nullable()
         .optional()
         .catch('unreadable'),
+      /** Whether the server refuses the writes of others during a hold; absent: unknown (T16391). */
+      syncHoldEnforced: z.boolean().optional().catch(undefined),
     })
     .nullable(),
   replica: z

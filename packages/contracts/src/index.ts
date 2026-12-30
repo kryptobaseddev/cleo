@@ -3631,6 +3631,7 @@ export {
   type CloudLeaseReleaseResult,
   type CloudNumberReport,
   type CloudPushResult,
+  type CloudRepairResult,
   type CloudRestoreNext,
   type CloudRestoreResult,
   type CloudSyncPushEnableResult,

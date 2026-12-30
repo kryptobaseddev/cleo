@@ -103,8 +103,9 @@ export class Http {
     path: string,
     schema: ResponseSchema<T>,
     body?: unknown,
+    extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<T> {
-    return (await this.requestWithStatus(method, path, schema, body)).data;
+    return (await this.requestWithStatus(method, path, schema, body, extraHeaders)).data;
   }
 
   /**
@@ -116,6 +117,7 @@ export class Http {
     path: string,
     schema: ResponseSchema<T>,
     body?: unknown,
+    extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<{ data: T; status: number }> {
     const attempts = this.o.maxAttempts ?? 4;
     let lastErr: NexusError | undefined;
@@ -126,6 +128,7 @@ export class Http {
         if (this.o.deviceId) headers['x-cleo-device-id'] = this.o.deviceId;
         headers[NEXUS_STREAM_READER_HEADER.name] = NEXUS_STREAM_READER_HEADER.value;
         if (body !== undefined) headers['content-type'] = 'application/json';
+        Object.assign(headers, extraHeaders);
         res = await this.fetch(`${this.o.baseUrl}${path}`, {
           method,
           headers,
