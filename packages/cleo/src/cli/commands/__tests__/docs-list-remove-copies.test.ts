@@ -275,10 +275,10 @@ it.each([
   expect(await listed('--task', 'T100')).toHaveLength(2);
   expect(await listed('--project')).toHaveLength(2);
 
-  expect(await remove(removed?.attachmentId ?? '', 'T100')).toMatchObject({
-    removed: true,
-    versionsRemoved: [],
-  });
+  const reply = await remove(removed?.attachmentId ?? '', 'T100');
+  expect(reply.removed).toBe(true);
+  // The answer has the field only when versions went along.
+  expect(reply.versionsRemoved).toBeUndefined();
   for (const scope of [['--task', 'T100'], ['--project']]) {
     const { attachments } = await docs<DocsListResult>('list', ...scope);
     expect(attachments.map((doc) => doc.id)).toEqual([kept?.attachmentId]);
