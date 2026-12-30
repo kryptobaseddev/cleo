@@ -522,6 +522,10 @@ function runGoalJson<T>(
 /** First runtime that imports goals and takes them over. */
 const GOAL_TRANSFER_VERSION = '0.15.0';
 
+// A concurrent restore or a lost reply can leave a new holder on disk (T16661).
+const CHECK_GOAL_TRANSFER =
+  'Check the run and revision with cleo goal status --open. Before retrying, confirm the same run’s holder with cleo goal status. If another session holds it, coordinate with that session first.';
+
 /** Longest one goal's export or import may take. */
 const GOAL_TRANSFER_MS = 30_000;
 
@@ -575,10 +579,13 @@ export function importGoal(
     r.status === 2
       ? `${bin} cannot import a goal yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
-  // @sync-invariant none:local-only the runtime refused to write goal files; no cleo.db write
+  // @sync-invariant none:local-only the runtime may have written goal files; no cleo.db write
   return engineError('E_GOAL_IMPORT_REFUSED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
-    fix: `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`,
+    fix:
+      r.status === 2
+        ? `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`
+        : `Another session may have restored the folder. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
@@ -683,10 +690,13 @@ export function takeoverGoal(
     r.status === 2
       ? `${bin} cannot take a goal over yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
       : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
-  // @sync-invariant none:local-only the runtime did not change the run; no cleo.db write
+  // @sync-invariant none:local-only the runtime may have changed the run; no cleo.db write
   return engineError('E_GOAL_TAKEOVER_FAILED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
-    fix: `Nothing was taken over. Install the current runtime: ${GOAL_INSTALL_COMMAND}`,
+    fix:
+      r.status === 2
+        ? `Nothing was taken over. Install the current runtime: ${GOAL_INSTALL_COMMAND}`
+        : `The takeover may have succeeded. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
