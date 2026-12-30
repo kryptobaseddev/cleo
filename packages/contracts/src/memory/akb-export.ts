@@ -142,6 +142,41 @@ export interface MemoryExportOrigin {
 export type MemoryFileState = 'current' | 'direct predecessor' | 'not current';
 
 /**
+ * Why an export was refused or failed. The file that was there before is then as it was.
+ *
+ * @task T16557
+ */
+export type MemoryExportRefusalReason =
+  /**
+   * The pilot is off, its engine did not load, the store may be a real one, or no new file
+   * can be made at that place.
+   */
+  | 'not allowed here'
+  | 'device label not opaque'
+  /** Something is at the name, and the engine did not open it as an AKB store. */
+  | 'earlier file not opened'
+  /** The file at the name does not name one origin, or that of another store or device. */
+  | 'earlier file from elsewhere'
+  /** The store holds no row to carry. */
+  | 'nothing to carry'
+  /** AKB refused an entry, or left one waiting for a review. */
+  | 'entry not published'
+  /** The new file does not match its source. */
+  | 'proof failed'
+  /** Another writer changed what is at the name while the export ran. */
+  | 'earlier file changed'
+  /** Anything else, such as a store that cannot be read. */
+  | 'export failed';
+
+/**
+ * How often each reason was met. The host makes one, empty, and the export adds to it: one
+ * for every export that puts no file in place, also when the earlier file is still current.
+ *
+ * @task T16557
+ */
+export type MemoryExportRefusalCounts = Partial<Record<MemoryExportRefusalReason, number>>;
+
+/**
  * What one finished export did.
  *
  * @task T16181

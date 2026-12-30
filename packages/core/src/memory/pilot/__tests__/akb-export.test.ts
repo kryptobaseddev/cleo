@@ -38,6 +38,7 @@ import type {
   MemoryAkbPlan,
   MemoryAkbReport,
   MemoryCarriedRow,
+  MemoryExportRefusalCounts,
 } from '@cleocode/contracts/memory/akb-export.js';
 import type { MemoryProofReport, MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
@@ -66,6 +67,8 @@ const during = vi.hoisted(() => ({
   proof: (): void => {},
   /** The records that the engine really writes for one that it is given. */
   write: (record: AkbImportRecord): AkbImportRecord[] => [record],
+  /** Whether the engine leaves what it wrote waiting for a review. */
+  waits: false,
 }));
 
 /** An engine that may lose or change a record, and says that it wrote them all. */
@@ -82,7 +85,9 @@ vi.mock('../akb-engine.js', async (importOriginal) => {
           const done = await engine.importRecords(store, actor, batch, written, opts);
           const { results } = done;
           const lost = records.slice(written.length).flatMap(() => results?.slice(0, 1) ?? []);
-          return { ...done, results: results && [...results, ...lost] };
+          const all = results && [...results, ...lost];
+          if (!during.waits) return { ...done, results: all };
+          return { ...done, results: all?.map((one) => ({ ...one, status: 'pending' as const })) };
         },
       };
     },
@@ -201,6 +206,7 @@ beforeEach(() => {
 afterEach(() => {
   during.proof = () => {};
   during.write = (record) => [record];
+  during.waits = false;
   vi.unstubAllEnvs();
 });
 
@@ -1360,6 +1366,89 @@ describe.each(SCOPES)('the earlier file of the %s store', (scope) => {
     expect((await proveFile(file, sourceOf(store, scope))).ok).toBe(true);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
+
+  it('counts every refusal by its reason, while the file is current all along (T16557)', async () => {
+    const file = join(pilot, 'memory.akb');
+    const store = copyOf(scope);
+    const refusals: MemoryExportRefusalCounts = {};
+    const good = {
+      backend: 'akb',
+      storePath: store,
+      scope: scopeOf(scope),
+      file,
+      device: DEVICE,
+      refusals,
+    } as const;
+    await exportMemoryToAkb(good);
+    expect(refusals).toEqual({});
+    const before = readFileSync(file);
+
+    const refused = (wrong: Partial<Parameters<typeof exportMemoryToAkb>[0]>, message: RegExp) =>
+      expect(exportMemoryToAkb({ ...good, ...wrong })).rejects.toThrow(message);
+    await refused({ backend: undefined }, /pilot is off/);
+    await refused({ backend: 'sqlite' }, /pilot is off/);
+    await refused({ storePath: join(root, '.cleo', 'cleo.db') }, /may be a real store/);
+    await refused({ file: join(root, 'outside.akb') }, /outside/);
+
+    await refused({ device: 'my-laptop' }, /not a random UUID/);
+    await refused({ device: DEVICE.toUpperCase() }, /not a random UUID/);
+
+    const foreign = join(pilot, 'foreign.akb');
+    copyFileSync(store, foreign);
+    await refused({ file: foreign }, /not an AKB store/);
+
+    for (let times = 0; times < 3; times++) {
+      await refused({ device: OTHER_DEVICE }, /it is from another device/);
+    }
+
+    const empty = copyOf(scope);
+    const tables = sourceOf(empty, scope).report.tables.map(({ table }) => table);
+    change(empty, (db) => {
+      db.exec('PRAGMA foreign_keys = OFF');
+      const triggers = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger'").all();
+      for (const { name } of triggers) db.exec(`DROP TRIGGER "${name}"`);
+      for (const table of tables) db.exec(`DELETE FROM "${table}"`);
+    });
+    await refused({ storePath: empty }, /holds no row to carry/);
+
+    during.waits = true;
+    await refused({}, /did not publish every entry/);
+    during.waits = false;
+
+    const pattern = idOf(scope, 'brain_patterns:crlf');
+    const lost = sourceOf(store, scope).plan.entries.find(({ row, id, kind }) => {
+      return row.table === 'brain_patterns' && id.join() === pattern && kind !== 'memory_tie';
+    });
+    during.write = (record) => (record.id === lost?.key ? [] : [record]);
+    for (let times = 0; times < 2; times++) await refused({}, /does not match its source/);
+    during.write = (record) => [record];
+
+    during.proof = () => {
+      throw new Error('stopped before the rename');
+    };
+    await refused({}, /stopped before the rename/);
+    during.proof = () => {};
+
+    const known: MemoryExportRefusalCounts = {
+      'not allowed here': 4,
+      'device label not opaque': 2,
+      'earlier file not opened': 1,
+      'earlier file from elsewhere': 3,
+      'nothing to carry': 1,
+      'entry not published': 1,
+      'proof failed': 2,
+      'export failed': 1,
+    };
+    expect(refusals).toEqual(known);
+    // Neither the store nor its file has changed: none of these came from one that lags behind.
+    expect(readFileSync(file).equals(before)).toBe(true);
+    expect((await proveFile(file, sourceOf(store, scope))).ok).toBe(true);
+
+    // Of two at once one is put in place, and only the other counts.
+    const both = await Promise.allSettled([1, 2].map(() => exportMemoryToAkb(good)));
+    expect(both.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(refusals).toEqual({ ...known, 'earlier file changed': 1 });
+  }, 240_000);
 
   it('is replaced when only the index cannot be put beside it, which is reported', async () => {
     const file = join(pilot, 'memory.akb');

@@ -22,8 +22,12 @@
  * benchmark. It refuses to run in the default CLEO home, and to read a store
  * that lies there or in a folder named `.cleo`: no real store without the owner.
  *
+ * Every export that puts no file in place is counted by its reason, in the `refusals`
+ * that the host gives (T16557).
+ *
  * @task T16181
  * @task T16246
+ * @task T16557
  * @task T16562
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
@@ -62,6 +66,8 @@ import type {
   MemoryAkbReport,
   MemoryCarriedRow,
   MemoryExportOrigin,
+  MemoryExportRefusalCounts,
+  MemoryExportRefusalReason,
   MemoryTableAccount,
 } from '@cleocode/contracts/memory/akb-export.js';
 import type {
@@ -98,11 +104,25 @@ import { memoryTablePlan } from './table-plan.js';
 /** Entries published together. A rough balance of memory against commits, not measured. */
 const BATCH = 250;
 
-const refuse = (message: string, fix: string, details?: MemoryAkbReport['proof']): CleoError =>
-  new CleoError(ExitCode.VALIDATION_ERROR, message, {
-    fix,
-    ...(details ? { details: { field: 'file', ...details } } : {}),
-  });
+/** A refusal that knows the reason it is counted by. */
+class ExportRefusal extends CleoError {
+  readonly reason: MemoryExportRefusalReason;
+  constructor(
+    reason: MemoryExportRefusalReason,
+    message: string,
+    fix: string,
+    details?: MemoryAkbReport['proof'],
+  ) {
+    super(ExitCode.VALIDATION_ERROR, message, {
+      fix,
+      ...(details ? { details: { field: 'file', ...details } } : {}),
+    });
+    this.reason = reason;
+  }
+}
+
+const refuse = (...why: ConstructorParameters<typeof ExportRefusal>): ExportRefusal =>
+  new ExportRefusal(...why);
 
 /**
  * Refuse a store that may be a real one.
@@ -114,7 +134,11 @@ const refuse = (message: string, fix: string, details?: MemoryAkbReport['proof']
 export function refuseRealStore(storePath: string): void {
   if (liesIn(storePath, getDefaultCleoHome())) {
     // @sync-invariant none:input-shape refused before anything is opened
-    throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
+    throw refuse(
+      'not allowed here',
+      `${storePath} is in the default CLEO home`,
+      'The pilot reads other stores only.',
+    );
   }
   const folders = [storePath, canonicalizePath(storePath)].flatMap((path) =>
     resolve(path).split(sep),
@@ -122,6 +146,7 @@ export function refuseRealStore(storePath: string): void {
   if (folders.some((name) => name.toLowerCase() === '.cleo')) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(
+      'not allowed here',
       `${storePath} is in a folder named .cleo, so it may be a real store`,
       'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
     );
@@ -168,6 +193,11 @@ export interface MemoryAkbExportOptions {
   readonly device: string;
 }
 
+/** An export, and where to count why it put no file in place. */
+export interface MemoryAkbExportRequest extends MemoryAkbExportOptions {
+  readonly refusals?: MemoryExportRefusalCounts;
+}
+
 /**
  * Publish every entry of a plan into an empty AKB store.
  *
@@ -203,7 +233,11 @@ export async function writeMemoryEntries(
   const requirePublished = (results: readonly AkbSubmitResult[], count: number): void => {
     if (results.length === count && results.every(({ status }) => status === 'published')) return;
     // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
-    throw refuse('AKB did not publish every entry', 'Check the policy of the AKB schema.');
+    throw refuse(
+      'entry not published',
+      'AKB did not publish every entry',
+      'Check the policy of the AKB schema.',
+    );
   };
   const replaced = new Map<string, Array<{ space: string; key: string; base: number }>>();
   for (const { key, successor } of entries) {
@@ -377,6 +411,7 @@ async function judgeEarlier(
   }
   // @sync-invariant none:local-only the earlier AKB file stays, and no synced row is written
   throw refuse(
+    'earlier file from elsewhere',
     `${target} is not replaced: ${why}`,
     'It was left as it is, with its index. Export to another name, or move it away yourself.',
   );
@@ -441,21 +476,40 @@ async function writeStore(
  * @task T16181
  */
 export async function exportMemoryToAkb({
-  backend,
-  storePath,
-  scope,
-  file,
-  device,
-}: MemoryAkbExportOptions): Promise<MemoryAkbReport> {
+  refusals = {},
+  ...options
+}: MemoryAkbExportRequest): Promise<MemoryAkbReport> {
+  const at: ExportStep = { otherwise: 'not allowed here' };
+  try {
+    return await runExport(options, at);
+  } catch (error) {
+    const reason = error instanceof ExportRefusal ? error.reason : at.otherwise;
+    refusals[reason] = (refusals[reason] ?? 0) + 1;
+    throw error;
+  }
+}
+
+/** The reason that a failure without one of its own has at this step of an export. */
+interface ExportStep {
+  otherwise: MemoryExportRefusalReason;
+}
+
+/** The export itself. It says at each step what a failure there would mean. */
+async function runExport(
+  { backend, storePath, scope, file, device }: MemoryAkbExportOptions,
+  at: ExportStep,
+): Promise<MemoryAkbReport> {
   const engine = loadAkbEngine(backend);
   refuseRealStore(storePath);
   if (!isDeviceLabel(device)) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(
+      'device label not opaque',
       'The device label is not a random UUID (version 4) in lower case',
       'Make one with crypto.randomUUID(). Never use a name or an id of the machine.',
     );
   }
+  at.otherwise = 'export failed';
   const target = resolve(file);
   let store: string | null = null;
   if (scope.scope === 'global' && isGlobalStore(storePath)) {
@@ -464,7 +518,10 @@ export async function exportMemoryToAkb({
     store = globalStoreId(storePath);
   }
   // Before the snapshot, so that no newer export can pass for the one looked at here.
+  at.otherwise = 'earlier file not opened';
   const earlier = await judgeEarlier(engine, target, scope, device, store);
+  // Until the engine has made the new file: it refuses the place, not the store.
+  at.otherwise = 'not allowed here';
 
   const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const partial = `${partialPrefix(target)}${unique}.partial`;
@@ -475,6 +532,7 @@ export async function exportMemoryToAkb({
       scope,
       () => {
         // The loader has checked the home and the folder by now.
+        at.otherwise = 'export failed';
         removeAbandoned(target);
         const rows: MemoryCarriedRow[] = [];
         const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
@@ -482,6 +540,7 @@ export async function exportMemoryToAkb({
         if (plan.entries.length === 0) {
           // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
           throw refuse(
+            'nothing to carry',
             'The store holds no row to carry, so its export could not name its origin',
             'Export a store that holds a memory. The earlier file was kept.',
           );
@@ -502,6 +561,7 @@ export async function exportMemoryToAkb({
       const [first] = [...proof.missing, ...proof.changed, ...proof.extra];
       // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
       throw refuse(
+        'proof failed',
         `The new AKB file does not match its source: ${first?.table} ${first?.key.join(' ')} ${first?.reason}`,
         'The earlier file was kept. The details name every row that differs.',
         proof,
@@ -525,6 +585,7 @@ export async function exportMemoryToAkb({
     else if (!unchanged || !linkIfFree(partial, target)) {
       // @sync-invariant none:local-only the other writer's AKB file stays, and no synced row is written
       throw refuse(
+        'earlier file changed',
         `${target} is not replaced: it has changed since this export began`,
         'It was left as it is, with its index. Export again, from a fresh snapshot.',
       );
