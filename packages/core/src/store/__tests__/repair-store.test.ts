@@ -1054,14 +1054,22 @@ describe('copy-only whole-store repair', () => {
     );
     vi.spyOn(console, 'log').mockImplementation(() => {});
     await purgeBrainNoise(env.tempDir);
-    const replacement = await memory.addDecisionWithSequentialId({
+    const next = await memory.addDecisionWithSequentialId({
       id: '',
+      type: 'architecture',
+      decision: 'next decision',
+      rationale: 'keep',
+      confidence: 'high',
+    });
+    expect(next.id, 'a deleted number is not given out again (T16505)').not.toBe(original.id);
+    // Older releases gave it out again: such a store is healthy too.
+    const replacement = await memory.addDecision({
+      id: original.id,
       type: 'architecture',
       decision: 'new reused decision',
       rationale: 'keep',
       confidence: 'high',
     });
-    expect(replacement.id).toBe(original.id);
     resetDbState();
     expect(inspectStoreIntegrity(live).healthy).toBe(true);
     const before = hashes();

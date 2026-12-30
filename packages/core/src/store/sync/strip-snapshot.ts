@@ -71,7 +71,7 @@ function rewriteColumn(
  * @returns How many values changed.
  */
 export function stripSnapshot(snapshotPath: string, scope: TableScope): number {
-  const db = openNativeDatabase(snapshotPath, { enableWal: false });
+  const db = openNativeDatabase(snapshotPath, { enableWal: false }); // schema-guard-exempt: a staged snapshot copy the export owns; taking values out is DML only
   let changed = 0;
   try {
     const tables = Object.keys(getTableRegistry(scope).tables).filter(
