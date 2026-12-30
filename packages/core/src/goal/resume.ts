@@ -374,7 +374,7 @@ export async function resumeGoal(
   const goal = chosen.data;
   if (goal.inHarness && goal.root === root) {
     const { adoptHarnessGoal } = await import('./adopt.js');
-    const adopted = await adoptHarnessGoal(root, goal, options);
+    const adopted = await adoptHarnessGoal(root, goal, options, driven);
     if (!adopted.success) return adopted;
     const { slug, holder, from } = adopted.data;
     // The folder named the project; the new goal has one of its own.
