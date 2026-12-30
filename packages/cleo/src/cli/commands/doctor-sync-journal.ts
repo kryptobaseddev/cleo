@@ -45,7 +45,7 @@ export const doctorSyncJournalCommand = defineCommand({
       description:
         'With --repair: rows are missing here because they were deleted on purpose. Send their deletion ' +
         'to every device. Takes the exact number of missing rows; another number deletes nothing. ' +
-        'Without it, missing rows are brought back from the journal where possible, else only named',
+        'Without it, missing rows are brought back from the journal, or by `cleo cloud sync` from the stream, else only named',
     },
     scope: {
       type: 'string',

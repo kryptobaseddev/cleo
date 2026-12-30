@@ -1364,18 +1364,24 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     expect(d?.b).toMatchObject({ title: 'title Y', status: 'pending' });
   });
 
-  it('an orphan this replica never journaled is forgotten, never sent as a D with an empty image (T15089)', async () => {
+  it('an orphan this replica only received is sent as a D with the image it received (T15089, T16720)', async () => {
     const [a, b] = await threeReplicas();
     // B holds Y only from the stream: its own journal has no image of it.
     uncaptured(b, "DELETE FROM tasks_tasks WHERE uid = 'y'");
     const r = repair(b, 1);
     expect(r.tables.find((t) => t.table === 'tasks_tasks')?.cleared).toBe(true);
-    expect(n(b.db, "SELECT count(*) AS n FROM _sync_txn WHERE kind = 'repair'")).toBe(0);
+    // Reported as deleted, so it is: before, nothing was sent and the others kept Y.
+    const sent = b.db
+      .prepare("SELECT body FROM _sync_op WHERE uid = 'y' AND o = 'D'")
+      .all()
+      .map((o) => JSON.parse(String(o.body)) as LedgerOp);
+    expect(sent.map((o) => o.b)).toEqual([expect.objectContaining({ title: 'title Y' })]);
     expect(
       n(b.db, "SELECT deleted AS n FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'y'"),
     ).toBe(1);
-    // Nothing was sent: every other replica keeps Y.
-    expect(row(a, 'y')).toMatchObject({ title: 'title Y' });
+    publish(b, repairTxn(b));
+    sync(a);
+    expect(row(a, 'y')).toBeUndefined();
   });
 
   it("a rewound repair's echo of a write-once row writes nothing the row already holds (T15089)", async () => {

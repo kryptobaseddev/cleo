@@ -160,7 +160,12 @@ import {
   reconcileCopy,
   UnsealedRowError,
 } from '../store/sync/reconcile-copy.js';
-import { syncEnablePushCommand } from '../store/sync/repair.js';
+import {
+  missingRows,
+  planRepair,
+  repairSuspectTables,
+  syncEnablePushCommand,
+} from '../store/sync/repair.js';
 import { migrationJournalHash, replayPinOf } from '../store/sync/replay-pin.js';
 import {
   activeReplica,
@@ -1769,7 +1774,7 @@ async function pushJournalCheckpoint(
           window: JournalWindow;
           tallies: JournalTallies;
           pin: ReplayPin;
-          leftOut: ReturnType<typeof leftOutRows>;
+          leftOut: Array<{ readonly reason: string }>;
         } | null;
       };
       let snap: Taken | null = null;
@@ -1799,7 +1804,14 @@ async function pushJournalCheckpoint(
               read = {
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
-                leftOut: leftOutRows(snapDb, t.streamId),
+                leftOut: [
+                  ...leftOutRows(snapDb, t.streamId),
+                  ...missingRows(snapDb, tableScopeOf(t)).flatMap(({ table, uids }) =>
+                    uids.map((uid) => ({
+                      reason: `${table}/${uid}: missing here without a recorded deletion`,
+                    })),
+                  ),
+                ],
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
                   snapDb,
@@ -1840,11 +1852,11 @@ async function pushJournalCheckpoint(
       }
       const { window, pin, leftOut } = taken.read;
       if (leftOut.length > 0) {
-        // T16721: a snapshot without them would tell every new device they are gone.
+        // T16721, T16720: a snapshot without them would tell every new device they are gone.
         throw vaultError(
           'E_NEXUS_SYNC_REFUSED',
-          `${leftOut.length} row(s) of ${t.streamId} wait here to be placed (${namedRows(leftOut)}), so this store cannot stand for the stream`,
-          'no snapshot was written; run `cleo cloud sync` again once what they wait for has come',
+          `${leftOut.length} row(s) of ${t.streamId} are not in this store yet (${namedRows(leftOut)}), so this store cannot stand for the stream`,
+          'no snapshot was written; run `cleo cloud sync` again',
         );
       }
       const names = await deviceNames(conn);
@@ -3285,6 +3297,58 @@ export async function confirmableRetirements(
   }
 }
 
+/**
+ * Bring back rows that damage took from this store, from the stream's merged
+ * state (T16720): the repair names them and sends nothing, but a row that came
+ * with a snapshot is in no journal here. What stays missing is named; a failure
+ * never fails the pull.
+ */
+async function bringBackMissing(
+  session: StreamSession,
+  db: DatabaseSync,
+  replica: string,
+): Promise<void> {
+  const { conn, t } = session;
+  const scope = tableScopeOf(t);
+  const lost = missingRows(db, scope);
+  if (lost.length === 0) return;
+  const tables = lost.map((l) => l.table);
+  let cause = '';
+  try {
+    const { restoreMissingRows } = await import('../store/sync/apply/restore-missing.js');
+    const back = await withMergedScratch(session, (scratch) =>
+      restoreMissingRows(db, {
+        scope,
+        replica,
+        nowIso: new Date().toISOString(),
+        tables,
+        merged: { db: scratch, secrets: t.scope === 'global' },
+      }),
+    );
+    if (back.length > 0) {
+      conn.warnings.push({
+        code: 'W_SYNC_ROWS_RESTORED',
+        message: `${back.reduce((n, b) => n + b.uids.length, 0)} row(s) this store had lost came back from the stream: ${back.map((b) => `${b.table} ${b.uids.length}`).join(', ')}`,
+      });
+    }
+    // Clear the mark where nothing else is left to repair: other repairs stay a command of their own.
+    const done = tables.filter((table) => {
+      const plan = planRepair(db, scope, table);
+      return plan.inserts.length + plan.updates.length + plan.deletes.length === 0;
+    });
+    if (done.length > 0) repairSuspectTables(db, { scope, tables: done });
+  } catch (err) {
+    cause = `; they could not be fetched: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  const left = missingRows(db, scope);
+  if (left.length > 0) {
+    conn.warnings.push({
+      code: 'W_SYNC_ROWS_MISSING',
+      message: `rows are missing here and nobody recorded their deletion; other devices keep them${cause}: ${left.map((l) => `${l.table} ${l.uids.join(', ')}`).join('; ')}`,
+    });
+  }
+}
+
 async function pullWithSession(opened: StreamSession): Promise<PullStreamReport> {
   const session = await withCompletedRebind(opened);
   const { conn, key, t } = session;
@@ -3393,6 +3457,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     // T15192: a bounded apply; the rest stays staged for the next sync.
     apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
+  if (report.refused === null) await bringBackMissing(session, db, replicaId);
   // T13721: the bodies of doc rows this pull brought, from the stream's blobs.
   if (t.scope === 'project' && report.refused === null) {
     const { pullDocBytes } = await import('./doc-bytes.js');

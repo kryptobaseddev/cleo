@@ -631,6 +631,35 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     registry: new ReplicaRegistry(join(dir, `registry-${name}.json`), r.device),
   });
 
+  /** The stream's merged state, as the vault builds it in a scratch store. */
+  async function mergedState(
+    stream: Stream,
+    openSecrets?: (merged: DatabaseSync) => ReturnType<typeof prepareSecretOpens>,
+  ): Promise<DatabaseSync> {
+    mkdirSync(join(dir, 'scratch'), { recursive: true });
+    const merged = getDualScopeNativeDb(
+      await openDualScopeDbAtPath('project', join(dir, 'scratch', 'cleo.db'), undefined, {
+        dedicated: true,
+        syncMode: 'off',
+      }),
+    );
+    setSyncFlag(merged, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
+    const pulled = await pullStream(merged, {
+      scope: 'project',
+      stream: STREAM,
+      replica: randomUUID(),
+      pull: stream.pull,
+      verify: () => null,
+      initialCursor: START,
+      now: nextClock,
+      env: {},
+      seal: () => {},
+      ...(openSecrets ? { openSecrets: () => openSecrets(merged) } : {}),
+    });
+    expect(pulled.refused).toBeNull();
+    return merged;
+  }
+
   const WAYS: ReadonlyArray<{
     readonly way: string;
     readonly change: (a: Replica, stream: Stream, env?: NodeJS.ProcessEnv) => Promise<void>;
@@ -640,26 +669,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       way: 'a copy that reconciles with the stream',
       change: async (a, stream, env) => {
         rebindReplica(a.db, openOptions(a, 'a'), 'device-reenrolled');
-        mkdirSync(join(dir, 'scratch'), { recursive: true });
-        const merged = getDualScopeNativeDb(
-          await openDualScopeDbAtPath('project', join(dir, 'scratch', 'cleo.db'), undefined, {
-            dedicated: true,
-            syncMode: 'off',
-          }),
-        );
-        setSyncFlag(merged, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
-        const pulled = await pullStream(merged, {
-          scope: 'project',
-          stream: STREAM,
-          replica: randomUUID(),
-          pull: stream.pull,
-          verify: () => null,
-          initialCursor: START,
-          now: nextClock,
-          env: {},
-          seal: () => {},
-        });
-        expect(pulled.refused).toBeNull();
+        const merged = await mergedState(stream);
         const report = reconcileCopy(a.db, merged, {
           scope: 'project',
           stream: STREAM,
@@ -1260,6 +1270,101 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     ).toBe(sent);
     await settleAll(a, b, stream);
     for (const r of [a, b]) expect(all(r)).toEqual(want);
+  });
+
+  /** Rows gone from the table alone, as after damage. */
+  function lose(r: Replica, table: string, where: string): void {
+    dropCaptureTriggers(r.db);
+    r.db.exec(`DELETE FROM ${table} WHERE ${where}`);
+    installCaptureTriggers(r.db, 'project');
+    markSuspect(r.db, 'project', [table]);
+  }
+  const repairOf = (r: Replica, deleteMissing?: number) =>
+    repairSuspectTables(r.db, {
+      scope: 'project',
+      replica: replicaOf(r),
+      env: {},
+      allowUnreleased: true,
+      now: nextClock,
+      ...(deleteMissing !== undefined ? { deleteMissing } : {}),
+    });
+  const restoreOf = (r: Replica, table: string, merged?: DatabaseSync, secrets = false) =>
+    restoreMissingRows(r.db, {
+      scope: 'project',
+      replica: replicaOf(r),
+      nowIso: new Date(nextClock()).toISOString(),
+      tables: [table],
+      ...(merged ? { merged: { db: merged, secrets } } : {}),
+    });
+
+  it('lost rows known only from a snapshot are all named, never deleted, and come from the stream (T16720)', async () => {
+    const { a, b, stream } = await sharedRows();
+    write(b.db, Array.from({ length: 25 }, (_, i) => newTask(`T${50 + i}`)).join('\n'));
+    await push(b, stream);
+    await settleAll(a, b, stream);
+    const want = contentChecksums(b.db);
+    const meta = readRowMetaFull(a.db, 'tasks_tasks', 'uid-T50');
+    // A computer restored from a snapshot has neither op of these rows.
+    a.db.exec('DELETE FROM _sync_op; DELETE FROM _sync_inbox');
+    lose(a, 'tasks_tasks', "id BETWEEN 'T50' AND 'T74'");
+    const named = repairOf(a).tables[0];
+    expect(named?.sample.missing).toHaveLength(25);
+    expect(named?.reason).toContain('cleo cloud sync');
+    expect(named?.reason).not.toContain('delete-missing');
+    const refused = repairOf(a, 25).tables[0];
+    expect(refused).toMatchObject({ counts: { deletes: 0, missing: 25 }, cleared: false });
+    expect(refused?.reason).toMatch(/were not deleted: this store holds no copy/);
+    expect(restoreOf(a, 'tasks_tasks')).toEqual([]);
+
+    const before = stream.segments.length;
+    const back = restoreOf(a, 'tasks_tasks', await mergedState(stream));
+    expect(back[0]?.uids).toHaveLength(25);
+    expect(repairOf(a).tables[0]).toMatchObject({ cleared: true, ledger: null });
+    expect(readRowMetaFull(a.db, 'tasks_tasks', 'uid-T50')?.hlc).toBe(meta?.hlc);
+    await settleAll(a, b, stream);
+    expect(stream.segments.slice(before).flatMap(decode)).toEqual([]);
+    for (const r of [a, b]) expect(contentChecksums(r.db)).toEqual(want);
+  });
+
+  it('a confirmed delete of a row that came from another device reaches it (T16720)', async () => {
+    const { a, b, stream } = await sharedRows();
+    write(b.db, newTask('T6'));
+    await push(b, stream);
+    await settleAll(a, b, stream);
+    lose(a, 'tasks_tasks', "id = 'T6'");
+    expect(repairOf(a, 1).tables[0]).toMatchObject({
+      counts: { deletes: 1, missing: 0 },
+      cleared: true,
+    });
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) expect(titleOf(r, 'T6')).toBeUndefined();
+  });
+
+  it('a lost row with a secret comes back only with its secret (T16720)', async () => {
+    const { a, b, stream } = await sharedRows();
+    const secretKey = secretValuesKey(randomBytes(32));
+    write(
+      a.db,
+      `INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash, started_at)
+         VALUES ('run-1', 'rcasd', 'hash-1', '2026-10-14 17:42:00');
+       INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
+         VALUES ('appr-1', 'run-1', 'gate', 'tok-1', '2026-10-14 17:42:01');`,
+    );
+    await push(a, stream, await prepareSecretSeals(a.db, 'project', secretKey));
+    await pull(b, stream, () => prepareSecretOpens(b.db, 'project', STREAM, secretKey));
+    await pull(a, stream);
+    const table = 'tasks_playbook_approvals';
+    lose(a, table, "approval_id = 'appr-1'");
+    expect(repairOf(a).tables[0]?.counts.missing).toBe(1);
+    expect(restoreOf(a, table), 'its secret was not proven').toEqual([]);
+    const merged = await mergedState(stream, (db) =>
+      prepareSecretOpens(db, 'project', STREAM, secretKey),
+    );
+    expect(restoreOf(a, table, merged), 'a state without this machine secrets').toEqual([]);
+    expect(restoreOf(a, table, merged, true)).toHaveLength(1);
+    const token = (r: Replica) => r.db.prepare(`SELECT token FROM ${table}`).get();
+    expect(token(a)).toEqual({ token: 'tok-1' });
+    expect(token(a)).toEqual(token(b));
   });
 
   it('a repair of a write made behind the journal beats neither a newer edit nor a reopen, and shows both', async () => {

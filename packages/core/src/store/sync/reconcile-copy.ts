@@ -62,7 +62,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
-import type { LedgerWireValue } from '@cleocode/contracts/ledger';
+import type { LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
 import { UID_COLUMN } from '../row-identity-registry.js';
 import { transformColumnValue } from '../schema/schema-utils.js';
 import { type RewoundUnsent, rewindUnsent } from './apply/applier.js';
@@ -728,39 +728,69 @@ const KEY_HELD = 'its local key id is held by a row of this store that is not se
 const missingRef = (def: CaptureTableDef, col: string): string =>
   `${MISSING_REF} ${col} to a row of ${def.refs.get(col)?.table ?? '?'} this store does not have`;
 
-/** What was left out as the stream would send it: references as uids, with the merged clocks. */
-function leftOutOp(
+/**
+ * A merged row, or some of its fields, as the stream would send it: references
+ * as uids, with the merged clocks.
+ *
+ * @param merged - The merged state.
+ * @param mergedApi - Its read API.
+ * @param row - The row and fields, and whether its secret values go with it.
+ * @returns The op and the row's meta, or null when the merged state has no live row.
+ */
+export function mergedRowOp(
   merged: DatabaseSync,
   mergedApi: ApplyWriteApi,
-  { def, uid, from, cols, reason }: LeftOut,
-  cursor: StreamCursor,
-): LeftOutOp[] {
+  {
+    def,
+    uid,
+    from,
+    cols,
+    secrets = false,
+  }: Pick<LeftOut, 'def' | 'uid' | 'from' | 'cols'> & { readonly secrets?: boolean },
+): { readonly op: LedgerOp; readonly meta: RowMetaFull } | null {
   const row = mergedApi.readRow(def.table, from);
   const meta = readRowMetaFull(merged, def.table, from);
-  if (row === null || !meta || meta.deleted) return [];
+  if (row === null || !meta || meta.deleted) return null;
   const wire = (col: string): LedgerWireValue => {
     const v = row[col] ?? null;
     const ref = def.refs.get(col);
     return ref && v !== null ? (uidOfKey(merged, ref, v) ?? v) : v;
   };
-  const sent = (cols ?? def.columns).filter((c) => !def.identity.includes(c) && !def.secret.has(c));
+  const sent = (cols ?? def.columns).filter(
+    (c) => !def.identity.includes(c) && (secrets || !def.secret.has(c)),
+  );
   const clocks = fieldHlcsOf(def, meta);
   const fh = Object.fromEntries(sent.flatMap((c) => (clocks[c] ? [[c, clocks[c]]] : [])));
+  return {
+    meta,
+    op: {
+      t: def.table,
+      u: uid,
+      o: cols ? 'U' : 'I',
+      h: meta.hlc,
+      ...(meta.bfp !== null ? { bfp: meta.bfp } : {}),
+      ...(meta.key_json !== null ? { k: JSON.parse(meta.key_json) } : {}),
+      fh,
+      a: Object.fromEntries(sent.map((c) => [c, wire(c)])),
+    },
+  };
+}
+
+/** What was left out, ready to wait in the inbox. */
+function leftOutOp(
+  merged: DatabaseSync,
+  mergedApi: ApplyWriteApi,
+  left: LeftOut,
+  cursor: StreamCursor,
+): LeftOutOp[] {
+  const sent = mergedRowOp(merged, mergedApi, left);
+  if (sent === null) return [];
   return [
     {
-      op: {
-        t: def.table,
-        u: uid,
-        o: cols ? 'U' : 'I',
-        h: meta.hlc,
-        ...(meta.bfp !== null ? { bfp: meta.bfp } : {}),
-        ...(meta.key_json !== null ? { k: JSON.parse(meta.key_json) } : {}),
-        fh,
-        a: Object.fromEntries(sent.map((c) => [c, wire(c)])),
-      },
-      origin: meta.origin,
-      deviceId: cursor.replicas[meta.origin]?.deviceId ?? '',
-      reason: `${def.table}/${uid}: ${reason}`,
+      op: sent.op,
+      origin: sent.meta.origin,
+      deviceId: cursor.replicas[sent.meta.origin]?.deviceId ?? '',
+      reason: `${left.def.table}/${left.uid}: ${left.reason}`,
     },
   ];
 }
