@@ -1092,6 +1092,104 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
     });
 
+    describe('a delete that is older than the last edit of the row', () => {
+      /**
+       * B's epic under the number of an unsent task of A, and a third device that
+       * edits after B's delete, which B sends only once A took the stream over.
+       */
+      async function lateDelete(gone: string, edit: string) {
+        const { a, b, stream } = await sharedRows();
+        const c = await open('c', 'dev-b');
+        const joined = joinStream(c.db, {
+          scope: 'project',
+          stream: STREAM,
+          cursor: START,
+          now: nextClock,
+          allowUnreleased: true,
+        });
+        expect(joined.refused).toBeNull();
+        const hundred = (on: string): string =>
+          newTask('T100')
+            .replace("'task'", "'epic'")
+            .replace("'uid-T100', 'fp-T100'", `'uid-${on}100', 'fp-${on}100'`);
+        write(a.db, hundred('A'));
+        settle(a);
+        write(b.db, hundred('B'));
+        await push(b, stream);
+        await pull(c, stream);
+        write(b.db, `DELETE FROM tasks_tasks WHERE uid = '${gone}'`);
+        settle(b);
+        write(c.db, edit);
+        await push(c, stream);
+        await change(a, stream);
+        const settled = async (): Promise<void> => {
+          for (let round = 0; round < 3; round++) {
+            for (const r of [b, a, c]) {
+              await push(r, stream);
+              await pull(r, stream);
+            }
+          }
+        };
+        return { a, b, c, stream, settled };
+      }
+
+      it('ends a waiting row', async () => {
+        const { a, b, c, settled } = await lateDelete(
+          'uid-B100',
+          "UPDATE tasks_tasks SET title = 'later on C' WHERE uid = 'uid-B100'",
+        );
+        expect((await waitingAt(a)).map((r) => r.uid)).toEqual(['uid-B100']);
+        await settled();
+        expect(await waitingAt(a)).toEqual([]);
+        for (const r of [a, b, c]) expect(has(r, 'uid-B100')).toBe(false);
+        expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+        expect(contentChecksums(a.db)).toEqual(contentChecksums(c.db));
+      });
+
+      it('ends a waiting field', async () => {
+        const { a, b, c, stream, settled } = await lateDelete(
+          'uid-T4',
+          "UPDATE tasks_tasks SET parent_id = 'T100' WHERE id = 'T4'",
+        );
+        expect((await waitingAt(a)).map((r) => r.uid).sort()).toEqual(['uid-B100', 'uid-T4']);
+        await push(b, stream);
+        await pull(a, stream);
+        expect((await waitingAt(a)).map((r) => r.uid)).toEqual(['uid-B100']);
+        await settled();
+        expect(await waitingAt(a)).toEqual([]);
+        for (const r of [a, b, c]) expect(has(r, 'uid-T4')).toBe(false);
+        expect(contentChecksums(a.db)).toEqual(contentChecksums(c.db));
+      });
+    });
+
+    it('a waiting field holds back no change of this store to its row, nor its delete', async () => {
+      const { a, b, stream } = await sharedRows();
+      const hundred = (on: string): string =>
+        newTask('T100')
+          .replace("'task'", "'epic'")
+          .replace("'uid-T100', 'fp-T100'", `'uid-${on}100', 'fp-${on}100'`);
+      write(a.db, hundred('A'));
+      settle(a);
+      write(
+        b.db,
+        `${hundred('B')} UPDATE tasks_tasks SET parent_id = 'T100' WHERE id IN ('T1', 'T4')`,
+      );
+      await push(b, stream);
+      await change(a, stream);
+      expect(await waitingAt(a)).toHaveLength(3);
+      retitle(a, 'T1', 'edited while it waits');
+      retitle(a, 'T4', 'edited, then deleted');
+      settle(a);
+      write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T4'");
+      await settleAll(a, b, stream);
+      expect(await waitingAt(a)).toEqual([]);
+      for (const r of [a, b]) {
+        expect(titleOf(r, 'T1')).toBe('edited while it waits');
+        expect(has(r, 'uid-T4')).toBe(false);
+      }
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    });
+
     it('nor after a second replica change', async () => {
       const { a, b, stream } = await clash();
       write(b.db, "DELETE FROM tasks_tasks WHERE uid = 'uid-B100'");

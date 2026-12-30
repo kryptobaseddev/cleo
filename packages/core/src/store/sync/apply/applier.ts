@@ -120,6 +120,7 @@ import {
 import { accountRebaseRows, heldOp, holdOp, type KeptRow, txnHasHold, unholdOp } from '../held.js';
 import { encodeHlc, genesisHlc, isWithinSkew, parseHlc } from '../hlc.js';
 import {
+  endLeftOut,
   HAS_SECRET,
   type InboxKey,
   type InboxStatus,
@@ -2629,6 +2630,23 @@ function aliasWaitingRekeys(x: PageContext, st: StagedTxn): boolean {
   return added;
 }
 
+/** Whether a delete of a row by this store still waits for its place on the stream. */
+function ownDeleteWaits(
+  db: DatabaseSync,
+  row: { readonly t: string; readonly u: string },
+): boolean {
+  if (!hasTable(db, '_sync_op') || !hasTable(db, '_sync_sequenced')) return false;
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+          WHERE o.tbl = ? AND o.uid = ? AND o.o = 'D' AND t.state IN ('sealed', 'segmented')
+            AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn) LIMIT 1`,
+      )
+      .get(row.t, row.u) !== undefined
+  );
+}
+
 /**
  * Apply one staged transaction inside its page's frame: the pre-checks,
  * planning, the clock, its ops in one Gate C savepoint, the post-apply
@@ -2661,10 +2679,10 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   }
   const one = isLeftOut(st.key) ? st.txn.ops[0] : undefined;
   if (one && defs(one.t)) {
-    const meta = api.rowMeta(one.t, one.u);
-    if (meta?.deleted && meta.hlc >= one.h) {
-      resolveHeldConflicts(db, st.key, nowIso);
-      return stop('applied', 'the stream deleted the row since');
+    // A field waited on a live row, so a tombstone is later, unless the delete is this
+    // store's own and the stream has not decided it yet.
+    if (one.o === 'U' && api.rowMeta(one.t, one.u)?.deleted && !ownDeleteWaits(db, one)) {
+      return stop('applied', 'the row was deleted');
     }
     if (one.o === 'I' && defs(one.t)?.secret.size && !rowExists(api, one.t, one.u)) {
       return stop('pending', `${one.t}/${one.u}: ${HAS_SECRET}`, [rowKey(one.t, one.u)]);
@@ -2708,7 +2726,9 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
         nowIso,
       );
     }
-    return stop(plan.kind, plan.reason, plan.kind === 'pending' ? plan.holds : []);
+    // A field merges by its own clock, so one that waits holds nothing back (T16721).
+    const holds = plan.kind === 'pending' && one?.o !== 'U' ? plan.holds : [];
+    return stop(plan.kind, plan.reason, holds);
   }
   if (api.clockReceive(opts.replica, st.txn.hlc, x.nowMs).held) {
     return stop('held-skew', 'clock refused the HLC');
@@ -2761,7 +2781,8 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
         .get(st.key.stream, st.key.seq, st.key.txnIdx)?.why;
     db.exec('ROLLBACK TO apply_txn');
     db.exec('RELEASE apply_txn');
-    return stop('pending', `${one.t}/${one.u}: ${why ?? 'refused here'}`, [rowKey(one.t, one.u)]);
+    const holds = one.o === 'U' ? [] : [rowKey(one.t, one.u)];
+    return stop('pending', `${one.t}/${one.u}: ${why ?? 'refused here'}`, holds);
   }
   if (violations.length > 0) {
     db.exec('ROLLBACK TO apply_txn');
@@ -2803,6 +2824,11 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     };
   }
   db.exec('RELEASE apply_txn');
+  for (const op of st.txn.ops) {
+    if (op.o !== 'D' || rowExists(api, op.t, op.u)) continue;
+    for (const key of endLeftOut(db, st.key.stream, op, nowIso))
+      resolveHeldConflicts(db, key, nowIso);
+  }
   const status = txnStatus(results, n);
   if (x.sequencingOn) {
     if (st.replicaId !== opts.replica) {
