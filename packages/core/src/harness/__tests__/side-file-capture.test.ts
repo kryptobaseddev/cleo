@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
+import type { HookJsonValue } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   captureSideFiles,
@@ -30,12 +30,14 @@ import {
   readText,
   refusalText,
   rememberNamedFiles,
+  type SaveSideFile,
+  type SideFileCopy,
 } from '../side-file-capture.js';
 
 let root: string;
 let home: string;
 let repo: string;
-let saved: SaveStateInput[];
+let saved: SideFileCopy[];
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-side-file-')));
@@ -51,17 +53,12 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const save = async (input: SaveStateInput): Promise<SaveStateResult> => {
+const save: SaveSideFile = async (input) => {
   saved.push(input);
   return {
     id: `id${saved.length}`,
-    agent: input.agent ?? '',
     read: 'cleo save --show',
-    revision: 1,
-    digest: '',
-    changed: true,
     masked: input.text.includes('sk-ant-'),
-    notes: [],
   };
 };
 
@@ -132,10 +129,10 @@ describe('captureSideFiles', () => {
         project: repo,
         text: 'where I am',
         agent: 'claude-code:s1',
-        source: `file:${join(repo, 'RESUME.md')}`,
+        path: join(repo, 'RESUME.md'),
+        sessionId: 's1',
         kind: 'resume',
-        origin: { harness: 'claude-code', path: join(repo, 'RESUME.md') },
-        timeoutMs: 2000,
+        harness: 'claude-code',
       },
     ]);
     expect(refused).toEqual([
@@ -314,7 +311,7 @@ describe('captureSideFiles', () => {
   it('mirrors a plan the harness demands', async () => {
     const plan = join(home, '.claude', 'plans', 'x.md');
     expect(await capture({ file_path: plan, content: 'step one' })).toEqual([]);
-    expect(saved).toMatchObject([{ text: 'step one', source: `file:${plan}`, kind: 'harness' }]);
+    expect(saved).toMatchObject([{ text: 'step one', path: plan, kind: 'harness' }]);
   });
 
   it('does not refuse a tracked file or one the person named', async () => {

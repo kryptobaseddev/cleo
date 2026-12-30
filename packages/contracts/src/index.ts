@@ -2744,6 +2744,7 @@ export type {
 // === Saved agent state (T16577) ===
 export type {
   ResumeSavedStates,
+  SavedCopy,
   SavedState,
   SavedStateLine,
   SavedStateLinks,

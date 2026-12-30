@@ -27,8 +27,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
-import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
+import type { HookJsonValue } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
+import type { CopyInput } from '../sessions/saved-copies.js';
 import {
   classifySideFile,
   isHarnessFile,
@@ -82,21 +83,21 @@ export interface RefusedSideFile {
   readonly read?: string;
 }
 
-/** The store function, injectable for tests. */
-export type SaveSideFile = (input: SaveStateInput) => Promise<SaveStateResult>;
+/** What the store function gets: one file, whole. */
+export type SideFileCopy = Omit<CopyInput, 'root'> & { readonly project: string };
 
-/** Save under the task the session is working on; the store itself links the tasks the text names. */
-const saveToCleo: SaveSideFile = async (input) => {
-  const { saveState } = await import('../sessions/save-state.js');
-  let task: string | undefined;
-  try {
-    const { resolveBoundSession } = await import('../store/session-store.js');
-    const bound = await resolveBoundSession(input.project, undefined, { readOnly: true });
-    task = bound?.session.taskWork?.taskId ?? undefined;
-  } catch {
-    // Without a session it is a record of the agent and the project.
-  }
-  return saveState({ ...input, ...(task !== undefined && { task }) });
+/** The store function, injectable for tests. */
+export type SaveSideFile = (
+  copy: SideFileCopy,
+) => Promise<{ readonly id: string; readonly read: string; readonly masked: boolean }>;
+
+const saveToCleo: SaveSideFile = async ({ project, ...copy }) => {
+  const [{ storeRoot }, { saveCopy }] = await Promise.all([
+    import('../sessions/save-state.js'),
+    import('../sessions/saved-copies.js'),
+  ]);
+  const { id, masked } = saveCopy({ ...copy, root: storeRoot(project) });
+  return { id, masked, read: `cleo save --show ${id}` };
 };
 
 /** The path with links resolved as far as it exists. */
@@ -316,19 +317,19 @@ export function storeSideFile(
   verdict: SideFileVerdict,
   env: Env,
   save: SaveSideFile = saveToCleo,
-): Promise<SaveStateResult> {
+): ReturnType<SaveSideFile> {
   return saveInTime(save, {
     project: call.project,
+    path,
     text,
     agent: env.CLEO_AGENT_ID?.trim() || `${call.provider}:${call.sessionId}`,
-    source: `file:${path}`,
+    sessionId: call.sessionId,
     kind: recordKind(verdict),
-    origin: { harness: call.provider, path },
-    timeoutMs: SIDE_FILE_SAVE_MS,
+    harness: call.provider,
   });
 }
 
-async function saveInTime(save: SaveSideFile, input: SaveStateInput): Promise<SaveStateResult> {
+async function saveInTime(save: SaveSideFile, input: SideFileCopy): ReturnType<SaveSideFile> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([

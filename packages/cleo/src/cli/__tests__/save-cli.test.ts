@@ -70,6 +70,34 @@ describe.skipIf(!existsSync(CLI))('cleo save', () => {
     expect(cleo(['save', '--list', '--history', '--agent', 'helper']).json.data.count).toBe(2);
   }, 120_000);
 
+  it('lists the files the hook kept apart, and forgets them only with --yes', () => {
+    const text = 'kept from the hook';
+    const event = {
+      session_id: 's1',
+      cwd: project,
+      tool_name: 'Write',
+      tool_input: { file_path: join(project, 'notes', 'RESUME.md'), content: text },
+    };
+    const refused = cleo(['hook', 'side-file', '--provider', 'claude-code'], {
+      input: JSON.stringify(event),
+    });
+    expect(refused.json.hookSpecificOutput.permissionDecision).toBe('deny');
+    const listed = () => cleo(['save', '--list']).json.data;
+    const before = listed();
+    expect(before.copies).toMatchObject({ count: 1, files: [{ kind: 'resume', sessionId: 's1' }] });
+    expect(JSON.stringify(before.states)).not.toContain(text);
+    const [{ id }] = before.copies.files;
+    expect(cleo(['save', '--show', id]).json.data.text).toBe(text);
+    const folder = join(project, 'notes');
+    expect(cleo(['save', '--forget-folder', folder]).json.data).toMatchObject({
+      count: 1,
+      removed: false,
+    });
+    expect(listed().copies.count).toBe(1);
+    expect(cleo(['save', '--forget-folder', folder, '--yes']).json.data.removed).toBe(true);
+    expect(listed().copies.count).toBe(0);
+  }, 180_000);
+
   it('comes first in cleo resume, below the goal, and is named in briefing and session start', () => {
     const { id } = cleo(['save', 'next: release'], { agent: 'resumer' }).json.data;
     const { data } = cleo(['resume', '--no-prs', '--no-mbx'], { agent: 'resumer' }).json;

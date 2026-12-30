@@ -12,15 +12,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { SaveStateInput, SaveStateResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { captureSideFiles } from '../side-file-capture.js';
+import { captureSideFiles, type SaveSideFile, type SideFileCopy } from '../side-file-capture.js';
 import { sideFilesInCommit, takeInSideFiles } from '../side-file-take-in.js';
 
 let root: string;
 let home: string;
 let repo: string;
-let saved: SaveStateInput[];
+let saved: SideFileCopy[];
 let broken: boolean;
 
 beforeEach(() => {
@@ -37,18 +36,13 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const save = async (input: SaveStateInput): Promise<SaveStateResult> => {
+const save: SaveSideFile = async (input) => {
   if (broken) throw new Error('store is busy');
   saved.push(input);
   return {
     id: `id${saved.length}`,
-    agent: input.agent ?? '',
     read: 'cleo save --show',
-    revision: 1,
-    digest: '',
-    changed: true,
     masked: input.text.includes('sk-ant-'),
-    notes: [],
   };
 };
 
@@ -77,7 +71,7 @@ describe('takeInSideFiles', () => {
     put('findings.md');
     put('a.ts');
     expect(await turn()).toEqual([{ path, kind: 'resume', id: 'id1', read: 'cleo save --show' }]);
-    expect(saved).toMatchObject([{ text: 'where I am', source: `file:${path}` }]);
+    expect(saved).toMatchObject([{ text: 'where I am', path }]);
     expect(await turn()).toEqual([]);
     expect(saved).toHaveLength(1);
     // Written again: the next version is stored without another word.
@@ -99,7 +93,7 @@ describe('takeInSideFiles', () => {
   it('stores a page a script wrote without a word, and lets it be committed', async () => {
     const path = put('project-plan.html', '<p>step one</p>');
     expect(await turn()).toEqual([]);
-    expect(saved).toMatchObject([{ kind: 'plan', source: `file:${path}` }]);
+    expect(saved).toMatchObject([{ kind: 'plan', path }]);
     expect(await sideFilesInCommit(session(), [path], env(), save)).toEqual([]);
   });
 
