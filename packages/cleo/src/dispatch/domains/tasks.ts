@@ -156,6 +156,18 @@ const taskGraphRollup = lazyOperation(
 const taskGraphFrontier = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphFrontier,
 );
+const taskGraphTraverse = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphTraverse,
+);
+const taskGraphAudit = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphAudit,
+);
+const taskCompletionList = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskCompletionList,
+);
+const taskCompletionExplain = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskCompletionExplain,
+);
 const taskCompletionEvaluate = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskCompletionEvaluate,
 );
@@ -334,6 +346,14 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
     wrapCoreResult(await taskGraphRollup(getProjectRoot(), params), 'rollup'),
   frontier: async (params) =>
     wrapCoreResult(await taskGraphFrontier(getProjectRoot(), params), 'frontier'),
+  traverse: async (params) =>
+    wrapCoreResult(await taskGraphTraverse(getProjectRoot(), params), 'traverse'),
+  'workgraph.audit': async (params) =>
+    wrapCoreResult(await taskGraphAudit(getProjectRoot(), params), 'workgraph.audit'),
+  'completion.list': async (params) =>
+    wrapCoreResult(await taskCompletionList(getProjectRoot(), params), 'completion.list'),
+  'completion.explain': async (params) =>
+    wrapCoreResult(await taskCompletionExplain(getProjectRoot(), params), 'completion.explain'),
   'completion.evaluate': async (params) =>
     wrapCoreResult(await taskCompletionEvaluate(getProjectRoot(), params), 'completion.evaluate'),
 
@@ -802,10 +822,14 @@ const QUERY_OPS = new Set<string>([
   'show',
   'list',
   'find',
+  'traverse',
   'tree',
   'rollup',
   'frontier',
+  'workgraph.audit',
+  'completion.list',
   'completion.evaluate',
+  'completion.explain',
   'blockers',
   'claim.show',
   'depends',

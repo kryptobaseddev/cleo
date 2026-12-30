@@ -68,7 +68,7 @@ export const GOAL_STATUSES: readonly GoalStatus[] = Object.freeze([
  *
  * @public
  */
-export type GoalKindTag = 'task-completion' | 'fuzzy';
+export type GoalKindTag = 'task-completion' | 'fuzzy' | 'contract' | 'harness';
 
 /**
  * A goal whose satisfaction is decided by the **evidence-gate-aware** judge.
@@ -106,13 +106,122 @@ export interface FuzzyGoal {
 }
 
 /**
- * Discriminated union distinguishing an evidence-judged task-completion goal
- * from an LLM-judged fuzzy goal. The `kind` tag routes the judge: see
- * {@link TaskCompletionGoal} (evidence) vs {@link FuzzyGoal} (LLM fallback).
+ * A goal/v1 contract the goal runtime runs. CLEO keeps a full copy of its files
+ * (T16589); the runtime decides its criteria.
  *
  * @public
  */
-export type GoalKind = TaskCompletionGoal | FuzzyGoal;
+export interface ContractGoal {
+  /** Discriminant: run and verified by the goal runtime. */
+  readonly kind: 'contract';
+  /** The goal's name, which is its folder. */
+  readonly slug: string;
+  /** The run, or `null` for a contract that was never started. */
+  readonly runId: string | null;
+  /** Tasks the contract names or proves. */
+  readonly tasks: readonly string[];
+  /** Checkout that holds the folder, absolute: every worktree has its own, the store is shared. */
+  readonly root: string;
+  /** Goal folder from `root`, as the runtime exported it. */
+  readonly dir: string;
+  /** Which of the runtime's stores the folder is in, such as `canonical`. */
+  readonly rootKind: string;
+}
+
+/**
+ * A goal the owner set inside a harness, such as `/goal` in Claude Code (T16589).
+ *
+ * @public
+ */
+export interface HarnessSetGoal {
+  /** Discriminant: judged by the harness itself. */
+  readonly kind: 'harness';
+  /** Harness that holds the goal. */
+  readonly harness: string;
+  /** Harness session it was set in. */
+  readonly harnessSessionId: string;
+}
+
+/**
+ * What decides a goal: evidence ({@link TaskCompletionGoal}), an LLM
+ * ({@link FuzzyGoal}), the goal runtime ({@link ContractGoal}) or a harness
+ * ({@link HarnessSetGoal}).
+ *
+ * @public
+ */
+export type GoalKind = TaskCompletionGoal | FuzzyGoal | ContractGoal | HarnessSetGoal;
+
+/**
+ * A run as its engine last recorded it, kept beside the copied files so that
+ * a read needs no file and no runtime (T16589).
+ *
+ * @public
+ */
+export interface GoalRunCopy {
+  /** The engine's own state, such as `running`; `draft` before the first start. */
+  readonly status: string;
+  /** The engine's generation of the run; a copy never goes back to a lower one. */
+  readonly engineRevision: number;
+  /** Turns taken. */
+  readonly turn: number;
+  /** Harness that drives the run, or `null` when none is recorded. */
+  readonly harness: string | null;
+  /** Harness session the run is bound to. */
+  readonly harnessSessionId: string | null;
+  /** Every criterion in contract order. */
+  readonly criteria: readonly {
+    readonly id: string;
+    readonly statement: string;
+    readonly status: string;
+  }[];
+  /** The next step the worker recorded. */
+  readonly next: string | null;
+  /**
+   * Who ended the run, as the runtime's export says; `null` while it is open or when
+   * the runtime does not say. Only `owner` gives a goal up; else an aborted goal stays open.
+   */
+  readonly endedBy: string | null;
+  /**
+   * Set by `cleo goal end`: who gave the goal up and when, and the revision of the run
+   * then. A run that goes on after it is open again. `shown` once a resume named the end.
+   */
+  readonly ended?: {
+    readonly by: string;
+    readonly at: number;
+    readonly reason: string | null;
+    readonly revision: number;
+    readonly shown?: true;
+  };
+  /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
+  readonly startedAt: number;
+  /** When the engine last wrote the run, epoch milliseconds. */
+  readonly updatedAt: number;
+}
+
+/**
+ * One file of a goal folder, as the stored copy lists it (T16589).
+ *
+ * @public
+ */
+export interface GoalFileCopy {
+  /** Path inside the goal folder, with forward slashes. */
+  readonly path: string;
+  /** Size of the whole file. */
+  readonly bytes: number;
+  /** SHA-256 of the whole file. */
+  readonly sha256: string;
+  /** How many `tasks_goal_file` rows hold it; 0 for an empty file. */
+  readonly parts: number;
+  /** Target of a link. The link is kept, never what it points to. */
+  readonly symlink?: string;
+  /** Set when the file was too large to copy: the store knows its size and hash, not its bytes. */
+  readonly omitted?: true;
+  /**
+   * Path of the file this is another version of. The store keeps both when a file
+   * on disk would have replaced a fuller or a locked one.
+   */
+  readonly variantOf?: string;
+}
 
 /**
  * A DB-persisted, per-agent goal record (survives process restart).
@@ -178,6 +287,14 @@ export interface GoalRecord {
    * the first judge.
    */
   readonly lastVerdict: GoalJudgeVerdict | null;
+  /** Short name for people, when the goal has one. */
+  readonly title: string | null;
+  /** The run as its engine last recorded it; `null` for a goal without an engine. */
+  readonly run: GoalRunCopy | null;
+  /** The files this copy holds. */
+  readonly files: readonly GoalFileCopy[];
+  /** Raised by one with every change of the stored copy. */
+  readonly revision: number;
   /** ISO-8601 creation timestamp. */
   readonly createdAt: string;
   /** ISO-8601 last-update timestamp. */
