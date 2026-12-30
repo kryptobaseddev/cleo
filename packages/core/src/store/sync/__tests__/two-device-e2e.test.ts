@@ -27,7 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { inflateRawSync } from 'node:zlib';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -71,7 +71,7 @@ import {
 import { listConflicts } from '../conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
-import { parseHlc } from '../hlc.js';
+import { encodeHlc, parseHlc } from '../hlc.js';
 import { inboxCounts } from '../inbox.js';
 import {
   type PulledStreamSegment,
@@ -2551,6 +2551,60 @@ describe('no value is lost without a conflict (T16716, T16717)', () => {
       expect(task(r.db, 'T1')).toBeUndefined();
       expect(lost(r.db, 'title')).toEqual(['words of A']);
     }
+  });
+
+  it.each([
+    ['its clock, after a delete', false, 'delete'],
+    ['its clock, after a delete', true, 'delete'],
+    ['a pinned clock, against a newer edit', false, 'edit'],
+    ['a pinned clock, against a newer edit', true, 'edit'],
+  ])('an edit that a new replica id sends with %s is recorded once (the original sent: %s)', async (_, sent, against) => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'shared', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    const sentTxns = () =>
+      JSON.parse(
+        inflateRawSync(stream.segments.at(-1)?.plaintext ?? '').toString('utf8'),
+      ) as LedgerTxn[];
+    const [base] = sentTxns();
+    if (!base) throw new Error('nothing was sent');
+    // The edit of A under its old id: on the stream, or never sent.
+    let clock = encodeHlc({ phys: nextClock(), ctr: 0, replica: replicaOf(a) });
+    if (sent) {
+      write(a.db, "UPDATE tasks_tasks SET title = 'words of A' WHERE id = 'T1'");
+      await push(a, stream);
+      clock = sentTxns().at(-1)?.ops[0]?.h ?? '';
+    }
+    write(
+      b.db,
+      against === 'delete'
+        ? "DELETE FROM tasks_tasks WHERE id = 'T1'"
+        : "UPDATE tasks_tasks SET title = 'words of B' WHERE id = 'T1'",
+    );
+    await push(b, stream);
+    const successor = randomUUID();
+    const hlc = encodeHlc({ phys: nextClock(), ctr: 0, replica: successor });
+    const again = { t: 'tasks_tasks', u: 'uid-T1', o: 'U' as const, a: { title: 'words of A' } };
+    const txn = signTxn(KEYS['dev-a'], STREAM, {
+      ...base,
+      txn: `${successor}:1`,
+      hlc,
+      ops: [
+        against === 'delete'
+          ? { ...again, h: clock, b: { title: 'shared' } }
+          : { ...again, h: hlc, fh: { title: clock } },
+      ],
+    });
+    stream.append(deflateRawSync(Buffer.from(JSON.stringify([txn]))), 0, successor, 'dev-a');
+    await pull(b, stream);
+    expect(task(b.db, 'T1')?.title).toBe(against === 'delete' ? undefined : 'words of B');
+    expect(lost(b.db, 'title')).toEqual(['words of A']);
   });
 
   it('a device that takes back 1,000 changes of its own opens no conflict', async () => {
