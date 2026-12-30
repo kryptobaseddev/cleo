@@ -748,6 +748,32 @@ describe('crash-safe sessions (T14996)', () => {
       );
     });
 
+    it('ends no session for a process that is no known harness, such as the sshd of one call', async () => {
+      const old = id('remo');
+      const remote = 'env:CLAUDE_CODE_SESSION_ID=laptop';
+      for (const key of [
+        `harness:sshd:900001@Thu Jan 1 00:00:00 1970#agent=${AGENT}`,
+        `harness:cron:900001@Thu Jan 1 00:00:00 1970|${remote}`,
+        'proc:900001@Thu Jan 1 00:00:00 1970',
+      ]) {
+        await save(old, now - 2 * HOUR);
+        const kind = key.startsWith('proc:') ? 'process' : 'harness';
+        await bindTerminalToSession(old, env.tempDir, [{ key, source: 'process', kind }]);
+        const started = await start();
+        expect(started.error?.message, key).toBeUndefined();
+        expect(await status(old), key).toBe('active');
+        expect(said()).toContain(`cleo session resume ${old}`);
+        const ended = await sessionEnd(env.tempDir, undefined, {
+          sessionId: started.data?.id ?? '',
+        });
+        expect(ended.error?.message).toBeUndefined();
+        const left = getNativeTasksDb(env.tempDir)
+          ?.prepare("SELECT count(*) AS n FROM tasks_schema_meta WHERE key LIKE 'silent_holders:%'")
+          .get();
+        expect(left).toEqual({ n: 0 });
+      }
+    });
+
     it('is refused beside a session that may still run', async () => {
       const old = id('keep');
       const refused = async () => {
