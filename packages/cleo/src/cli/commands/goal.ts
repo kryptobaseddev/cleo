@@ -14,6 +14,7 @@
  *     evidence and complete fully proven tasks via `cleo done` (T13794).
  *   - `cleo goal install --harness <h>` — repair the harness registration that
  *     `cleo goal start` makes by itself (T13820, T15908).
+ *   - `cleo goal list [--slug <id>]` — live goals in this project (T16416).
  *   - `cleo goal status [--task T123]` — the drafted goals and the live run
  *     from `cleo-goal status --json`, read-only (T13821).
  *   - `cleo goal store [<slug>]` — copy changed goals into the CLEO store (T16589).
@@ -291,6 +292,24 @@ const statusCommand = defineCommand({
     }
     // bin/cleo.js answers the plain form through goal-status-entry.ts, without this CLI (T15623).
     await emitGoalStatus(typeof args.task === 'string' ? args.task : undefined);
+  },
+});
+
+const listCommand = defineCommand({
+  meta: { name: 'list', description: 'List live goals for this project without a host session' },
+  args: { slug: { type: 'string', description: 'Only this project goal' } },
+  async run({ args }) {
+    const { listProjectGoals } = await import('@cleocode/core/goal/read.js');
+    const result = await listProjectGoals({
+      projectRoot: getProjectRoot(),
+      slug: typeof args.slug === 'string' ? args.slug : undefined,
+    });
+    if (!result.success) {
+      cliError(result.error.message, result.error.code, { fix: result.error.fix });
+      process.exitCode = result.error.exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal list', operation: 'goal.list' });
   },
 });
 
@@ -698,7 +717,7 @@ const waitCommand = defineCommand({
 
 /**
  * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
- * `end`, `install`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
+ * `end`, `install`, `list`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
  *
  * @task T13797
  */
@@ -714,6 +733,7 @@ export const goalCommand = defineCommand({
     close: closeCommand,
     end: endCommand,
     install: installCommand,
+    list: listCommand,
     resume: resumeCommand,
     status: statusCommand,
     store: storeCommand,

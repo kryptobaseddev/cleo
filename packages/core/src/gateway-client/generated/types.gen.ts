@@ -19224,6 +19224,57 @@ export type MutateAdminJanitorRunResponses = {
 
 export type MutateAdminJanitorRunResponse = MutateAdminJanitorRunResponses[keyof MutateAdminJanitorRunResponses];
 
+export type QueryGoalListData = {
+    body?: {
+        /**
+         * Only this project goal
+         */
+        slug?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/list';
+};
+
+export type QueryGoalListResponses = {
+    /**
+     * Up to 25 live project goals in slug order, or one named goal. The starter and current holder can differ. Linked files are never followed.
+     */
+    200: {
+        success: true;
+        data: {
+            version: 1;
+            view: 'project';
+            total: number;
+            truncated: boolean;
+            goals: Array<{
+                slug: string;
+                title: string;
+                state: string;
+                harness: string | null;
+                startedBy: string | null;
+                holder: string | null;
+                driven: 'yes' | 'held' | 'no' | 'unknown';
+                lastTurnAt: number | null;
+                quietSince: number | null;
+                progress: {
+                    proven: number;
+                    total: number;
+                } | null;
+            }>;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalListResponse = QueryGoalListResponses[keyof QueryGoalListResponses];
+
 export type QueryGoalStatusData = {
     body?: {
         /**
