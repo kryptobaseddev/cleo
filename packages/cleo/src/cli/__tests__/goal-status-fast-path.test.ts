@@ -106,6 +106,8 @@ describe.skipIf(!existsSync(FAST))('goal status through the installed binary', (
   /** Draft a goal; `live` starts it in its own session. */
   function goal(slug: string, live: boolean): void {
     const dir = join(root, 'project', '.opencode', 'goals', slug);
+    // Two running goals on one task are refused (T16691), so each serves a task of its own.
+    const task = slug === 'ship-a' ? 'T3' : 'T4';
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, 'goal.yaml'),
@@ -117,7 +119,7 @@ describe.skipIf(!existsSync(FAST))('goal status through the installed binary', (
         `outcome: ${slug}.txt exists`,
         'non_goals: [anything else]',
         'criteria:',
-        `  - {id: C1, statement: ${slug} written, essential: true, check: {kind: command, run: "test -f ${slug}.txt"}, proves: ["T3#AC1"]}`,
+        `  - {id: C1, statement: ${slug} written, essential: true, check: {kind: command, run: "test -f ${slug}.txt"}, proves: ["${task}#AC1"]}`,
         '',
       ].join('\n'),
     );
