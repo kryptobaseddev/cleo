@@ -517,7 +517,7 @@ describe('project anchors beyond recent sessions', () => {
       ]) {
         const { id } = (await addLeadDirective(root, { text })).directive;
         await silent(text);
-        await retireLeadDirective(root, { id, reason: 'over' });
+        await retireLeadDirective(root, { id, reason: 'The owner ended it' });
         expect(await texts(), text).toEqual([said, said]);
       }
       const accessor = await getTaskAccessor(root);
