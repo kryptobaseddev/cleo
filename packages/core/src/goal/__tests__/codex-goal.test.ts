@@ -27,12 +27,14 @@ import {
   COPY_LIMIT_BYTES,
   codexActiveAt,
   codexGoalsAfter,
+  pastedPaths,
   unreadCodexGoals,
 } from '../codex-goal.js';
 import { copyGoals } from '../copy.js';
 import { copyGoalsNow, hasUnreadGoals } from '../copy-stamp.js';
-import { currentGoal, goalsNotRead, listOpenGoals } from '../current.js';
+import { currentGoal, goalsNotRead, goalTexts, listOpenGoals } from '../current.js';
 import type { HarnessGoal } from '../harness-goal.js';
+import { PASTED_LIMIT_BYTES } from '../pasted.js';
 import { listGoals } from '../store.js';
 
 /** Runs once, right before or after the journal of a database is copied. */
@@ -196,6 +198,123 @@ describe('goals set in Codex, in the store and the list (T16652)', () => {
     expect(await copyGoalsNow(root)).toEqual(said);
     // What stays unreadable starts no copy at every command.
     expect(await hasUnreadGoals(root)).toBe(false);
+  });
+});
+
+describe('a goal whose words Codex keeps in files (T16689)', () => {
+  const NAME = `codex:${THREAD.slice(0, 8)}`;
+  const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+  let first: string;
+  let second: string;
+
+  beforeEach(() => {
+    asCommand();
+    const folder = (n: number) => {
+      const at = join(home, 'attachments', `0a1b2c3d-0000-4000-8000-00000000000${n}`);
+      mkdirSync(at, { recursive: true });
+      return at;
+    };
+    first = join(folder(1), 'pasted-text-1.txt');
+    second = join(folder(2), 'goal-objective.md');
+    writeFileSync(first, 'Paint the made-up house blue.\n  Two coats.\n');
+    writeFileSync(second, 'Then plant a tree.');
+  });
+
+  const set = (text: string) => {
+    goals.prepare("UPDATE thread_goals SET objective = ?, status = 'paused'").run(text);
+    return text;
+  };
+  const one = () => set(`pasted text file: ${first}. Read this file before continuing.`);
+  const words = async () => (await goalTexts(root, NAME))[0]?.text ?? '';
+
+  it('finds the files both programs of Codex name, and no other path', () => {
+    const spaced =
+      '/Users/x/Application Support/codex/attachments/0a1b2c3d-0000-4000-8000-000000000003';
+    expect(pastedPaths(one())).toEqual([first]);
+    expect(
+      pastedPaths(`Read the Codex goal objective file at ${second} before continuing.`),
+    ).toEqual([second]);
+    expect(
+      pastedPaths(
+        `See: /etc/hosts. image file: ${spaced}/image-1.png pasted text file: ${spaced}/Pasted text.txt. Read this file before continuing. pasted text file: ${first}. Read this file before continuing.`,
+      ),
+    ).toEqual([`${spaced}/Pasted text.txt`, first]);
+    expect(pastedPaths('Read /etc/passwd, /tmp/attachments/notes.txt and fix: /src/a.txt')).toEqual(
+      [],
+    );
+  });
+
+  it('keeps the text of one file word for word when the file is gone', async () => {
+    const text = one();
+    const body = readFileSync(first, 'utf8');
+    // Before any copy the words come from the disk.
+    await getDb(root);
+    expect(await words()).toContain(body);
+    await copyGoals(root);
+    const [row] = await listGoals(root, { sessionId: null, agentId: null });
+    expect(row).toMatchObject({
+      intent: text,
+      files: [{ path: 'pasted/1.txt', bytes: Buffer.byteLength(body), sha256: hash(body) }],
+    });
+    rmSync(first);
+    expect(await words()).toBe(
+      `${text}\n\n--- file 1 of 1 of this goal: ${first}; sha256 ${hash(body)} ---\n${body}`,
+    );
+    expect((await listOpenGoals(root))[0]).not.toHaveProperty('wordsMissing');
+  });
+
+  it('keeps two files, and names one that is missing until it is back', async () => {
+    rmSync(second);
+    set(
+      `Do both. pasted text file: ${first}. Read this file before continuing. pasted text file: ${second}. Read this file before continuing.`,
+    );
+    await copyGoals(root);
+    expect(await words()).toContain(`file 2 of 2 of this goal: ${second}; the file is gone`);
+    expect((await listOpenGoals(root))[0]).toMatchObject({
+      wordsMissing: [`${second}: the file is gone`],
+    });
+    expect(await hasUnreadGoals(root)).toBe(false);
+    writeFileSync(second, 'Then plant a tree.');
+    expect(await hasUnreadGoals(root)).toBe(true);
+    await copyGoals(root);
+    rmSync(first);
+    rmSync(second);
+    expect(await words()).toMatch(/Two coats\.[\s\S]*Then plant a tree\.$/);
+  });
+
+  it('keeps the first words when the file changes, and says so', async () => {
+    one();
+    await copyGoals(root);
+    writeFileSync(first, 'Something else, and longer than the words that stood here before.');
+    await copyGoals(root);
+    expect(await words()).toMatch(/the file changed since; these are the words CLEO stored first/);
+    expect(await words()).toContain('Two coats.');
+  });
+
+  it('completes a goal an older CLEO stored without its words', async () => {
+    one();
+    rmSync(first);
+    await copyGoals(root);
+    writeFileSync(first, 'Paint the made-up house blue.');
+    // The cache of that CLEO knows nothing of such files.
+    const cache = join(root, '.cleo', 'cache', 'codex-goals.json');
+    const seen = JSON.parse(readFileSync(cache, 'utf8'));
+    for (const place of Object.values<{ pasted?: object }>(seen)) delete place.pasted;
+    writeFileSync(cache, JSON.stringify(seen));
+    await copyGoals(root);
+    rmSync(first);
+    expect(await words()).toContain('Paint the made-up house blue.');
+  });
+
+  it('stores no secret, and names the limit of size', async () => {
+    writeFileSync(first, 'password: made-up-hunter2\nPaint the house.');
+    one();
+    await copyGoals(root);
+    expect(await words()).toMatch(/password: \[REDACTED\]\nPaint the house\.$/);
+    writeFileSync(second, 'x'.repeat(PASTED_LIMIT_BYTES + 1));
+    set(`Read the Codex goal objective file at ${second} before continuing.`);
+    await copyGoals(root);
+    expect(await words()).toContain(`more than the ${PASTED_LIMIT_BYTES} CLEO keeps`);
   });
 });
 

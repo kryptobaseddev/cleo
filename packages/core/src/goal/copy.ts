@@ -68,7 +68,7 @@ import {
 import { exportGoal, importGoal } from './runtime.js';
 
 /** Bytes per stored part: a growing ledger rewrites at most this much per change. */
-const PART_BYTES = 64 * 1024;
+export const PART_BYTES = 64 * 1024;
 
 /** shortcut: a larger file is named as not copied, with its size. Raise it when evidence needs it. */
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -231,7 +231,7 @@ function runIn(goal: ExportedGoal, text: string | undefined): RunFile | null {
 }
 
 /** Write one file's changed parts, and drop the parts it no longer has. */
-function writeParts(
+export function writeParts(
   tx: Pick<NodeSQLiteDatabase, 'select' | 'insert' | 'delete'>,
   id: string,
   file: ReadFile,

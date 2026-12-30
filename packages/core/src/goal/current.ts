@@ -580,6 +580,8 @@ export interface OpenGoalRow {
   readonly total: number;
   /** Prints the owner's full words. */
   readonly text: string;
+  /** Files with words of the goal that neither the store nor the disk has, each with the reason (T16689). */
+  readonly wordsMissing?: readonly string[];
   /** Other sessions of a harness in which the same text is set: this entry stands for them. */
   readonly sameText?: { readonly count: number; readonly goals: readonly string[] };
   /** Last activity, epoch milliseconds. */
@@ -592,6 +594,15 @@ export interface OpenGoalRow {
   readonly continue?: string;
   /** Its folder, or the one it had. For a goal of the harness itself, the project. */
   readonly folder: string;
+}
+
+/** The files of a goal set in a harness whose words are nowhere, with the reason. */
+async function wordsMissing({ id, root, intent }: OpenGoal): Promise<string[]> {
+  // The module loads only for a goal that points to files.
+  if (!intent || !/[\\/]attachments[\\/]/.test(intent)) return [];
+  const { pastedOf } = await import('./pasted.js');
+  const files = await pastedOf(root, id, intent);
+  return files.flatMap(({ path, text, note }) => (text === null ? [`${path}: ${note}`] : []));
 }
 
 /**
@@ -608,6 +619,7 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
     const byHand = stopped === undefined ? await withoutHook(goal, process.env) : undefined;
     const state = stopped ?? byHand;
     const go = byHand ? 'cleo goal status' : stopped && continueWith(goal, root);
+    const missing = goal.inHarness ? await wordsMissing(goal) : [];
     return {
       goal: slug,
       runId,
@@ -619,6 +631,7 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       proven: run.criteria.filter(({ status }) => status === 'pass').length,
       total: run.criteria.length,
       text: `cleo goal status --text ${slug}`,
+      ...(missing.length > 0 && { wordsMissing: missing }),
       ...(same && { sameText: { count: same.length, goals: same } }),
       updatedAt: run.updatedAt,
       revision: run.engineRevision,
@@ -694,7 +707,9 @@ export async function goalTexts(projectRoot: string, name: string): Promise<Goal
           ? undefined
           : await contractIn(goal.root, goal.slug, folder, readRun(folder));
       const text = read?.contract.intent.verbatim ?? goal.intent ?? null;
-      return { goal: goal.slug, folder, text };
+      const { fullWords } = await import('./pasted.js');
+      const words = goal.inHarness && text ? await fullWords(goal.root, goal.id, text) : text;
+      return { goal: goal.slug, folder, text: words };
     }),
   );
 }

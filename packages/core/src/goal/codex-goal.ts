@@ -81,6 +81,8 @@ interface Seen {
   readonly threads: Readonly<Record<string, Thread>>;
   /** State of each goal of this project the store holds, by thread. */
   readonly goals: Readonly<Record<string, string>>;
+  /** State of each file those goals point to. Missing when an older CLEO read them (T16689). */
+  readonly pasted?: Readonly<Record<string, string>>;
 }
 
 const cacheFile = (root: string): string => join(root, '.cleo', 'cache', 'codex-goals.json');
@@ -141,6 +143,26 @@ function newestDatabase(home: string, kind: 'goals' | 'state'): string | null {
     })
     .sort((a, b) => b.number - a.number)[0];
   return found ? join(home, found.name) : null;
+}
+
+/**
+ * The files of Codex that hold words of a goal (T16689). Its app writes `pasted text file:
+ * <path>. Read this file before continuing.`, its terminal `Read the Codex goal objective file
+ * at <path> before continuing.` Only files in the folder it keeps for them count.
+ *
+ * @param text - The goal as Codex has it.
+ * @returns Their paths in the order the goal names them, each once.
+ */
+export function pastedPaths(text: string): string[] {
+  const named =
+    /(?:: |\bat |, |^)((?:\/|[A-Za-z]:\\)(?:(?![\\/]attachments[\\/]|: |, \/)[^\n])*[\\/]attachments[\\/][0-9a-f]{8}-[0-9a-f-]{27}[\\/][^\\/\n]+?\.(?:txt|md))(?![\w-])/gm;
+  return [...new Set([...text.matchAll(named)].flatMap(([, path]) => path ?? []))];
+}
+
+/** Changes when a file is written, goes or comes back. */
+function pastedState(path: string): string {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  return stat ? `${stat.size}:${stat.mtimeMs}` : '-';
 }
 
 /** Changes whenever Codex writes the database. */
@@ -310,6 +332,8 @@ function unreadIn(root: string, home: string, store: string): UnreadCodexGoals |
     saved?.store === store &&
     saved.stamp === stamp &&
     (saved.lacking === undefined || saved.lacking === threadStamp) &&
+    saved.pasted !== undefined &&
+    Object.entries(saved.pasted).every(([path, state]) => pastedState(path) === state) &&
     undecided.every(([, thread]) => placeOf(root, thread) === null)
   )
     return null;
@@ -337,7 +361,14 @@ function unreadIn(root: string, home: string, store: string): UnreadCodexGoals |
       `${status}:${updatedAt}:${digestOf(text)}`,
     ]),
   );
-  const rows = mine.filter(({ threadId }) => held[threadId] !== goals[threadId]);
+  const pasted = Object.fromEntries(
+    mine.flatMap(({ text }) => pastedPaths(text)).map((path) => [path, pastedState(path)]),
+  );
+  const rows = mine.filter(
+    ({ threadId, text }) =>
+      held[threadId] !== goals[threadId] ||
+      pastedPaths(text).some((path) => saved?.pasted?.[path] !== pasted[path]),
+  );
   const cleared = Object.keys(held).filter((id) => !goals[id]);
   const stored = (): void =>
     saveSeen(root, home, {
@@ -347,6 +378,7 @@ function unreadIn(root: string, home: string, store: string): UnreadCodexGoals |
       ...(missing().length > 0 && { lacking: threadStamp }),
       threads,
       goals,
+      pasted,
     });
   if (rows.length === 0 && cleared.length === 0) {
     stored();
