@@ -2715,6 +2715,16 @@ export function claudeSessionFolder(
 }
 
 /**
+ * The folder where Codex keeps its databases and sessions (T16652).
+ *
+ * @param env - Environment that says where Codex keeps its files.
+ * @returns The folder, which need not exist.
+ */
+export function codexHome(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+}
+
+/**
  * Whether a project can have goals that the store does not hold yet (T16589). Cheap:
  * a caller asks this before it loads the goal modules.
  *
