@@ -73,6 +73,7 @@ import { activeReplica, RECONCILE_DUE_KEY, reconcileDue } from './replica.js';
 import { fieldHlcsOf, type RowMetaFull, type RowMetaRow, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
+import { localizedValue, sharedValue } from './strip-values.js';
 
 /** Options for {@link reconcileCopy}. */
 export interface ReconcileCopyOptions {
@@ -218,7 +219,10 @@ export function reconcileCopy(
     }> = [];
 
     for (const def of tables) {
-      const fields = def.columns.filter((c) => !def.identity.includes(c) && !def.secret.has(c));
+      // A column that never leaves the device keeps this store's value (T16407).
+      const fields = def.columns.filter(
+        (c) => !def.identity.includes(c) && !def.secret.has(c) && def.strip?.get(c) !== null,
+      );
       const sameValue = (col: string, a: LedgerWireValue, b: LedgerWireValue): boolean => {
         const ref = def.refs.get(col);
         if (ref === undefined || a === null || b === null) {
@@ -276,7 +280,8 @@ export function reconcileCopy(
           for (const col of fields) {
             if (touched?.cols.has(col)) continue;
             const a = local[col] ?? null;
-            const b = theirs[col] ?? null;
+            const parts = def.strip?.get(col);
+            const b = localizedValue(parts, sharedValue(parts, theirs[col] ?? null), a);
             if (sameValue(col, a, b)) continue;
             const mergedHlc = mH[col] ?? UNKNOWN_HLC;
             // One HLC names one write (it carries the replica): the values

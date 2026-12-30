@@ -1464,13 +1464,35 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'draft',
     source: 'table-classification-draft.md',
     columns: [
-      {
+      ...(
+        [
+          '$.evidence.*.atoms[*].resolvedPath',
+          '$.evidence.*.atoms[*].files[*].resolvedPath',
+        ] as const
+      ).map((jsonPath) => ({
         column: 'verification_json',
-        class: 'strip',
-        jsonPath: '$.evidence.*.atoms[*].resolvedPath',
+        class: 'strip' as const,
+        jsonPath,
         reason:
           '§F.14 / PR #1570: evidence resolvedPath is an absolute path on the verifying device (ADR-094)',
-      },
+      })),
+      ...(
+        [
+          '$.evidence.*.atoms[*].path',
+          '$.evidence.*.atoms[*].files[*].path',
+          '$.evidence.*.atoms[*].testFiles[*]',
+          '$.gateResults[*].binding.identity.projectRoot',
+          '$.gateResults[*].binding.invocation.cwd',
+          '$.gateResults[*].binding.invocation.executable',
+          '$.gateResults[*].binding.artifacts[*].path',
+        ] as const
+      ).map((jsonPath) => ({
+        column: 'verification_json',
+        class: 'strip' as const,
+        jsonPath,
+        absoluteOnly: true as const,
+        reason: 'T16407: an absolute path here names a directory of the verifying device',
+      })),
       ...(
         [
           'claimed_by_session',
