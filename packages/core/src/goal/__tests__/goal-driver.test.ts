@@ -321,7 +321,7 @@ describe('a Claude Code hook that is not where CLEO looks (T16655)', () => {
     expect(missingGoalHook(dir, held, NO_TURNS, own())).toBeUndefined();
     expect(goalDriver(run('running', true, 'claude'), bound, local())).toMatchObject({
       driven: 'unknown',
-      hook: 'unknown',
+      hook: 'delivered',
     });
     expect(missingGoalHook(dir, held, minutesAgo(1), own())).toBeUndefined();
     expect(missingGoalHook(dir, held, minutesAgo(31), own())).toBe(missing);
