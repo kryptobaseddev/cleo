@@ -634,7 +634,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       has?: string | null;
       dir?: string | null;
       version?: string;
-      daemon?: { reachable: boolean; version: string | null } | null;
+      daemon?: Awaited<ReturnType<AgentMbxModuleIo['bundledDaemon']>>;
       yes?: boolean;
       exitCode?: number | null;
       stdout?: string;
@@ -706,6 +706,16 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     ['one outside the tested range', { version: '0.6.0' }, 'brings no agentmbx'],
     ['a copy npx deletes again', { dir: '/h/.npm/_npx/1/node_modules/agentmbx' }, 'temporary'],
     ['a copy that does not start', { daemon: null }, 'does not start'],
+    [
+      'an install outside the PATH whose daemon is stopped',
+      { daemon: { reachable: false, version: null, others: ['/opt/x/bin/agentmbx'] } },
+      '/opt/x/bin/agentmbx',
+    ],
+    [
+      'the mail of an install whose daemon is stopped or busy',
+      { daemon: { reachable: false, version: null, others: [], store: '/h/mbx.db' } },
+      '/h/mbx.db',
+    ],
     ['a daemon without its command', { daemon: { reachable: true, version: '0.5.131' } }, 'runs'],
   ])('with %s runs nothing, asks nothing and says what to do', async (_, o, reason) => {
     const { result, ran, asked } = await setUp(o);

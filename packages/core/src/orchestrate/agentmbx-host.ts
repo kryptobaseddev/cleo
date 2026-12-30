@@ -742,7 +742,14 @@ export interface AgentMbxModuleIo {
   /** Directory of the agentmbx copy `@cleocode/cleo` depends on, or `null`. */
   bundledDir: () => string | null;
   /** The daemon as that copy's `version --json` reports it, or `null` when it gave no document. */
-  bundledDaemon: (pkgDir: string) => Promise<{ reachable: boolean; version: string | null } | null>;
+  bundledDaemon: (pkgDir: string) => Promise<{
+    reachable: boolean;
+    version: string | null;
+    /** Other agentmbx commands it found, also outside the PATH. */
+    others?: string[];
+    /** The message store of this computer, when there is one, also while it is locked. */
+    store?: string | null;
+  } | null>;
 }
 
 /** The copy {@link chooseAgentMbxModule} picked, or why none may load. */
@@ -776,9 +783,14 @@ const realModuleIo: AgentMbxModuleIo = {
           const doc = parseObject(String(stdout));
           if (doc?.['schema'] !== AGENTMBX_VERSION_SCHEMA) return resolve(null);
           const daemon = asRecord(doc['daemon']);
+          const host = parseAgentMbxVersion(String(stdout));
+          // `schema_version` is null for a locked store too, so the file itself decides.
+          const store = host?.storePath ?? null;
           resolve({
             reachable: daemon?.['reachable'] === true,
             version: strOrNull(daemon, 'version'),
+            others: host?.otherInstalls.map(({ path }) => path) ?? [],
+            store: store !== null && existsSync(store) ? store : null,
           });
         },
       );
@@ -937,8 +949,8 @@ function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
  * CLEO's own commands on PATH, so nothing else would ever start it. Its own `setup` writes the
  * launcher CLEO then finds, the background service and the tools of the agents here.
  *
- * An install of the person, a daemon that runs without its command, `CLEO_AGENTMBX_BIN` and
- * `CLEO_AGENTMBX_DISABLE=1` are left as they are.
+ * An install of the person, also one outside the PATH, a daemon or a message store without a
+ * command, `CLEO_AGENTMBX_BIN` and `CLEO_AGENTMBX_DISABLE=1` are left as they are.
  *
  * @param opts - The question, and test seams.
  * @returns What happened, or `null` when there was nothing to set up. Never throws.
@@ -986,10 +998,25 @@ export async function setUpBundledAgentMbx(
         `agentmbx ${daemon.version ?? '(version unknown)'} already runs here, but its command is not on PATH; it was left as it is`,
         'put its command on PATH, then run cleo login nexus',
       );
+    const [other] = daemon.others ?? [];
+    if (other !== undefined)
+      return no(
+        'failed',
+        `agentmbx is installed at ${other}, but it is not on PATH; it was left as it is`,
+        `put ${dirname(other)} on PATH, then run cleo login nexus`,
+      );
+    const entry = join(dir, 'bin', 'agentmbx.js');
+    const byHand = `"${process.execPath}" "${entry}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
+    if (daemon.store)
+      return no(
+        'failed',
+        `there is AgentMBX mail at ${daemon.store}, but no agentmbx command; it was left as it is`,
+        byHand,
+      );
     if (!(await opts.confirm())) return no('declined', 'AgentMBX was not set up', SETUP_AGAIN);
     opts.onStart?.();
     const r = await stepRunner(
-      [process.execPath, join(dir, 'bin', 'agentmbx.js'), ...AGENTMBX_SETUP_ARGS],
+      [process.execPath, entry, ...AGENTMBX_SETUP_ARGS],
       AGENTMBX_ADOPT_STEP_TIMEOUT_MS,
     );
     const { bin } = io.locate();
