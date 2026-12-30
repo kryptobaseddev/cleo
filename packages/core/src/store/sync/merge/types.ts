@@ -167,8 +167,14 @@ export interface MergeContext {
   readonly table: TableMergeSpec;
   /** The transaction's `actor.op` (command), which explicit-leave rules read. */
   readonly actorOp?: string | null;
-  /** The replica that wrote the transaction; a field with another replica's HLC is a repeat of that one's write. */
+  /** The replica that wrote the transaction. */
   readonly writer?: string;
+  /**
+   * Whether the write at this HLC is on the stream from the very replica the
+   * HLC names; another writer's op that carries it is then a repeat. Without
+   * it, or in doubt, nothing counts as a repeat and a conflict is recorded.
+   */
+  readonly sentByItself?: (hlc: string) => boolean;
   /** The replica that stands for one a rebind retired; without it each replica is a device of its own. */
   readonly heirOf?: (replica: string) => string;
 }

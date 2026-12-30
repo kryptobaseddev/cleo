@@ -485,9 +485,18 @@ function sameDevice(a: string, b: string, ctx: MergeContext): boolean {
   return x === y || (ctx.heirOf !== undefined && ctx.heirOf(x) === ctx.heirOf(y));
 }
 
-/** Whether the op repeats another device's write (a rebind's pinned field): that write's own op is judged. */
+/**
+ * Whether the op repeats a write that another replica sent itself (a rebind's
+ * pinned field): that write's own op is judged. A write the stream never had,
+ * such as an unsent one a new replica id sends on, is judged here.
+ */
 function relayed(op: LedgerOp, col: string, ctx: MergeContext): boolean {
-  return ctx.writer !== undefined && parseHlc(opFieldHlc(op, col)).replica !== ctx.writer;
+  const hlc = opFieldHlc(op, col);
+  return (
+    ctx.writer !== undefined &&
+    parseHlc(hlc).replica !== ctx.writer &&
+    ctx.sentByItself?.(hlc) === true
+  );
 }
 
 /** Counters merge by delta and bookkeeping is nobody's edit: losing one is no conflict. */

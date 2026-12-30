@@ -253,10 +253,14 @@ describe('tombstones (§1.7)', () => {
     none(dead, op('I', h(10, R2), { title: 'x' }), heir);
     none(own, op('I', h(10, R2), { title: 'x' }), heir);
     // A rebind repeats a write of R2 under its time: R2's own op is judged, not this one.
-    none(own, op('U', h(10, R2), { title: 'x' }), {
-      ...PLAIN,
-      writer: '33333333-3333-4333-8333-333333333333',
-    });
+    const again = op('U', h(10, R2), { title: 'x' });
+    const successor = { ...PLAIN, writer: '33333333-3333-4333-8333-333333333333' };
+    none(own, again, { ...successor, sentByItself: () => true });
+    // Not proven to be on the stream: it may be the only trace of the write.
+    for (const ctx of [successor, { ...successor, sentByItself: () => false }]) {
+      expect(applyOp(own, again, ctx).conflicts).toHaveLength(1);
+      expect(applyOp(dead, again, ctx).conflicts).toHaveLength(1);
+    }
   });
 
   it('a delete records the older values its writer had not seen (T16716)', () => {
