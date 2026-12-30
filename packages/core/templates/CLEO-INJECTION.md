@@ -53,7 +53,7 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 |--------|--------|
 | After `cleo complete <id>` on a non-trivial task | `cleo memory observe "..." --title "..."` with what you learned |
 | Task acceptance criterion contains "test" | Propose a `kind:"test"` gate via `cleo req add` |
-| Stopping or budget ≈ 80% | No handoff: commit or `cleo update <id> --note`; `cleo resume` derives it |
+| Stopping or budget ≈ 80% | No handoff: commit, `cleo save "<state>"`; `cleo resume` derives it |
 | Related tasks ready in parallel | `cleo orchestrate ready <epicId>` lists the wave |
 | Before merging a PR | `cleo done --from-merge <pr> --dry-run` checks its `Closes:`/`Refs:` lines |
 | Before no-PR completion | `cleo done <id> --plan` → evidence → local verdicts (strict) → `cleo complete <id>` |

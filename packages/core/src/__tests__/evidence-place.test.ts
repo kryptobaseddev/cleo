@@ -98,8 +98,11 @@ it('no brief, skill or always-loaded text sends an agent to a folder or a state 
   expect(AGENT_SCRATCH_RULE).not.toMatch(own);
 
   const always = shipped.find(({ path }) => path.endsWith('CLEO-INJECTION.md'));
-  for (const text of [AGENT_SCRATCH_RULE, always?.text]) {
+  const briefing = shipped.filter(({ path }) => /ct-(?:lead|orchestrator).SKILL\.md$/.test(path));
+  expect(briefing).toHaveLength(2);
+  for (const text of [AGENT_SCRATCH_RULE, always?.text, ...briefing.map(({ text }) => text)]) {
     expect(text).toContain('cleo docs add');
+    expect(text).toMatch(/cleo save(?: "|`)/);
     expect(text).toContain('cleo save --evidence');
   }
 });
