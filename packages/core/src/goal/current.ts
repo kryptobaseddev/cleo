@@ -859,9 +859,13 @@ export async function currentGoal(
       ? goalStalledSince(run.status, await readGoalTurns(goal.root, slug, runId, env, 500))
       : null;
   const quiet = stalledSince === null ? '' : `, no turn for ${GOAL_QUIET_MS / 60_000} minutes`;
-  // A changed plan is said, never a reason to lose the goal: an unreadable docs store is no change.
-  const planChange =
-    goal.inHarness || ended ? null : await runPlanChange(root, goal).catch(() => null);
+  // A changed plan is said, never a reason to lose the goal.
+  const { change: planChange, unread } =
+    goal.inHarness || ended
+      ? { change: null, unread: undefined }
+      : await (await import('../plan/change.js')).checkedPlanChange(() =>
+          runPlanChange(root, goal),
+        );
   const matches = why && goal.inHarness && !ended ? (await linksByGoal(open)).get(goal) : undefined;
   const changes =
     !ended && run.criteria.some((c) => c.proves?.length)
@@ -877,7 +881,9 @@ export async function currentGoal(
     why ?? byHand ?? `${run.harness ?? 'driven'}${quiet}`,
     (why && !goal.run.ended && continueWith(goal, root, matches)) || read,
     open.length > 0 ? rest : [],
-    [planChange && `PLAN CHANGED: ${planChange.read}`, ends].filter(Boolean).join(' | '),
+    [planChange && `PLAN CHANGED: ${planChange.read}`, unread && 'PLAN NOT CHECKED', ends]
+      .filter(Boolean)
+      .join(' | '),
     changes,
   );
 

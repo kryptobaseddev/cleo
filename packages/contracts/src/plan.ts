@@ -56,7 +56,6 @@ export interface PlanChange {
 export interface PlanHolder {
   /** Agent name, else the session id. */
   agent: string;
-  sessionId: string;
   /** Harness of the session, null when no record names one. */
   harness: string | null;
   leaseExpiresAt: string;
@@ -73,6 +72,8 @@ export interface PlanStep {
   text: string;
   done: boolean;
   holder: PlanHolder | null;
+  /** Somebody reported it done and nothing proves it yet. It is never handed out by itself. */
+  reported?: { agent: string; at: string };
   /** The command that takes a free step. */
   take?: string;
 }

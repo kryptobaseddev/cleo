@@ -9,7 +9,7 @@
  */
 
 import { realpathSync } from 'node:fs';
-import type { EngineResult, PlanEvent, PlanStep, PlanView } from '@cleocode/contracts';
+import type { EngineResult, PlanEvent, PlanView } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { AgentMbxClient } from '../orchestrate/agentmbx.js';
@@ -19,7 +19,7 @@ import { resolveClaimant } from '../task-work/claims.js';
 import { taskClaim, taskUnclaim } from '../tasks/engine-wrap-ops.js';
 import { updateTask } from '../tasks/update.js';
 import { criterionHolder, harnessesOf, type PlanActor, planLogNote, readPlanLog } from './log.js';
-import { readPlan } from './view.js';
+import { type HeldPlan, type HeldStep, isFree, publicView, readPlan } from './view.js';
 
 /** What the caller wants to do. */
 export interface PlanActInput {
@@ -54,7 +54,7 @@ async function callerOf(root: string): Promise<PlanActor | null> {
 /** Tell the others who hold a step. A failure is reported, never thrown: the log has the entry. */
 async function tellOthers(
   root: string,
-  plan: PlanView,
+  plan: HeldPlan,
   by: PlanActor,
   body: string,
   client: AgentMbxClient | undefined,
@@ -93,10 +93,19 @@ async function tellOthers(
   }
 }
 
-/** Take a criterion: check and entry in one transaction, so of two agents one gets it. */
-async function takeCriterion(
+/**
+ * Take a criterion: check and entry in one transaction, so of two agents one gets it.
+ *
+ * @param root - Project root.
+ * @param plan - The plan and its task.
+ * @param step - Criterion alias.
+ * @param by - Who takes it.
+ * @param note - The log entry to write.
+ * @returns Null when the caller has it now, else who holds it and until when.
+ */
+export async function takeCriterion(
   root: string,
-  plan: PlanView & { taskId: string },
+  plan: { readonly ref: string; readonly taskId: string },
   step: string,
   by: PlanActor,
   note: string,
@@ -152,7 +161,7 @@ export async function actOnPlan(
       exitCode: ExitCode.SESSION_UNBOUND,
       fix: sessionUnboundFix(),
     });
-  const mine = (step: PlanStep) => step.holder?.sessionId === by.sessionId;
+  const mine = (step: HeldStep) => step.holder?.sessionId === by.sessionId;
   const named = input.step?.toUpperCase();
   if (named && !plan.steps.some((step) => step.ref === named))
     // @sync-invariant none:input-shape nothing was written
@@ -161,7 +170,7 @@ export async function actOnPlan(
       fix: plan.open,
     });
 
-  let steps: PlanStep[];
+  let steps: HeldStep[];
   if (event === 'joined') {
     if (plan.state === 'done' || plan.state === 'waiting-for-owner')
       // @sync-invariant none:input-shape nothing was written
@@ -174,7 +183,7 @@ export async function actOnPlan(
       );
     const step = named
       ? plan.steps.find((each) => each.ref === named)
-      : plan.steps.find((each) => !each.done && (mine(each) || !each.holder?.live));
+      : plan.steps.find((each) => !each.done && (mine(each) || isFree(each)));
     if (!step || step.done)
       // @sync-invariant none:local-only a lease is this device's; nothing was written
       return engineError(
@@ -241,7 +250,7 @@ export async function actOnPlan(
   return engineSuccess({
     event,
     steps: refs,
-    plan: after.data,
+    plan: publicView(after.data),
     mail,
     next:
       event === 'joined'

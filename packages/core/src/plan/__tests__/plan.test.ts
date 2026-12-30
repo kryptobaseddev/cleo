@@ -8,7 +8,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PlanView } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { recordNewDocIdentity } from '../../docs/docs-update.js';
+import { recordNewDocIdentity, updateDocBySlug } from '../../docs/docs-update.js';
 import type { AgentMbxClient } from '../../orchestrate/agentmbx.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
@@ -16,13 +16,16 @@ import { closeBrainDb } from '../../store/memory-sqlite.js';
 import { bindTerminalToSession, getSession } from '../../store/session-store.js';
 import { addTask } from '../../tasks/add.js';
 import { answerOwner } from '../../tasks/owner-ask.js';
-import { actOnPlan } from '../act.js';
+import { actOnPlan, takeCriterion } from '../act.js';
+import { planLogNote } from '../log.js';
 import { type AddDoc, type SavePlanInput, savePlan } from '../save.js';
 import { readPlans } from '../view.js';
 
 const ANNA = 'ses_20261230000000_aaaaaa';
 const BERT = 'ses_20261230000000_bbbbbb';
 const TEXT = '# Read lab reports\n\n## Steps\n1. Read the PDF\n2. Name the values\n3. Show them\n';
+
+const MORE = `${TEXT}4. Print them\n`;
 
 let env: TestDbEnv;
 
@@ -175,6 +178,43 @@ describe('cleo plan save (T16617 AC1)', () => {
     expect(await tasks()).toBe(before);
   });
 
+  it('catches up on steps when a save was cut off after the document', async () => {
+    const { plan, taskId } = await save();
+    const updated = await updateDocBySlug(env.tempDir, { slug: plan, content: MORE });
+    expect(updated.ok, JSON.stringify(updated)).toBe(true);
+    expect(await save({ text: MORE })).toMatchObject({
+      changed: false,
+      addedSteps: ['Print them'],
+    });
+    expect((await env.accessor.loadSingleTask(taskId))?.acceptance).toContain('Print them');
+  });
+
+  it('writes no other text over a plan without a version history', async () => {
+    const { taskId } = await save({ text: '# Other work\n\n1. Do\n' });
+    const bytes = Buffer.from(TEXT);
+    await createAttachmentStore().put(
+      bytes,
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.byteLength },
+      'task',
+      taskId,
+      'test',
+      env.tempDir,
+      { slug: 'read-lab-reports', type: 'plan' },
+    );
+    expect(await savePlan(env.tempDir, { text: MORE }, addDoc)).toMatchObject({
+      success: false,
+      error: { code: 'E_CONFLICT', fix: expect.stringContaining('cleo docs migrate') },
+    });
+  });
+
+  it('keeps a plan that waits for the owner waiting', async () => {
+    const { plan, version } = await save();
+    const set = await updateDocBySlug(env.tempDir, { slug: plan, status: 'proposed' });
+    expect(set.ok, JSON.stringify(set)).toBe(true);
+    await save({ text: MORE, plan, base: (await show(plan)).version ?? version ?? undefined });
+    expect((await show(plan)).state).toBe('waiting-for-owner');
+  });
+
   it('refuses an empty text, an unknown plan and a task that is not there', async () => {
     const code = async (input: SavePlanInput) => {
       const result = await savePlan(env.tempDir, input, addDoc);
@@ -198,10 +238,16 @@ describe('cleo plan <words>', () => {
       'print-lab-reports',
       'read-lab-reports',
     ]);
-    expect(await readPlans(env.tempDir, { query: 'T999' })).toMatchObject({
-      success: false,
-      error: { code: 'E_NOT_FOUND', exitCode: 4 },
-    });
+    for (const query of ['T999', 'no-such-plan', 'zebra quarry'])
+      expect(await readPlans(env.tempDir, { query })).toEqual({
+        success: false,
+        error: {
+          code: 'E_NOT_FOUND',
+          exitCode: 4,
+          message: `No plan matches "${query}"`,
+          fix: 'cleo plan',
+        },
+      });
   });
 });
 
@@ -269,6 +315,42 @@ describe('two agents of two harnesses on one plan (T16617 AC2, AC4, row R6)', ()
     });
   });
 
+  it('gives a step reported done to nobody by itself (review of #4077)', async () => {
+    const { plan } = await save();
+    await actOnPlan(env.tempDir, 'joined', { plan });
+    await actOnPlan(env.tempDir, 'done', { plan });
+    const seen = await show(plan);
+    expect(seen.steps[0]).toMatchObject({ done: false, reported: { agent: 'anna' } });
+    expect(seen.next?.ref).toBe('AC2');
+    as(BERT);
+    expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({
+      success: true,
+      data: { steps: ['AC2'] },
+    });
+    expect(await actOnPlan(env.tempDir, 'joined', { plan, step: 'AC1' })).toMatchObject({
+      success: true,
+    });
+  });
+
+  it('lets exactly one of two agents take a step they want at the same moment', async () => {
+    const { plan, taskId } = await save();
+    const take = (sessionId: string, agent: string) => {
+      const by = { sessionId, agent, harness: null };
+      const note = planLogNote(plan, by, 'joined', { step: 'AC1' });
+      return takeCriterion(env.tempDir, { ref: plan, taskId }, 'AC1', by, note);
+    };
+    const taken = await Promise.all([take(ANNA, 'anna'), take(BERT, 'bert')]);
+    expect(taken.filter((holder) => holder === null)).toHaveLength(1);
+    const lost = taken.find((holder) => holder !== null);
+    expect((await show(plan)).steps[0]?.holder?.agent).toBe(lost?.agent);
+  });
+
+  it('names no session to a reader', async () => {
+    const { plan } = await save();
+    await actOnPlan(env.tempDir, 'joined', { plan });
+    expect(JSON.stringify(await readPlans(env.tempDir, { query: plan }))).not.toContain(ANNA);
+  });
+
   it('reports a step done without calling it proven', async () => {
     const { plan, taskId } = await save();
     await actOnPlan(env.tempDir, 'joined', { plan });
@@ -329,6 +411,24 @@ describe('a plan for the owner (T16617 AC3)', () => {
     await answerOwner(env.tempDir, { decisionId: question, option: 'Start', via: 'ask-tool' });
     expect((await show(plan)).state).toBe('approved');
     expect(await actOnPlan(env.tempDir, 'joined', { plan })).toMatchObject({ success: true });
+  });
+
+  it('waits again when the text changes after the approval, and asks once per text', async () => {
+    const first = await save({ owner: true });
+    expect((await save({ owner: true })).question).toBe(first.question);
+    as(BERT);
+    await answerOwner(env.tempDir, {
+      decisionId: first.question ?? '',
+      option: 'Start',
+      via: 'ask-tool',
+    });
+    await save({ text: MORE, plan: first.plan, base: first.version ?? undefined });
+    expect(await show(first.plan)).toMatchObject({
+      state: 'waiting-for-owner',
+      waitsFor: { what: 'the owner: the plan was changed since they approved it' },
+    });
+    const again = await save({ text: MORE, owner: true });
+    expect(again.question).not.toBe(first.question);
   });
 
   it('stays shut when the owner wants a change', async () => {
