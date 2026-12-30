@@ -1751,10 +1751,18 @@ describe('a goal whose harness has no Stop hook (T16655)', () => {
       });
     const child = spawn('sleep', ['120'], { stdio: 'ignore' });
     await once(child, 'spawn');
-    const entry = readProcessEntry(child.pid as number);
+    // One `ps` call gives up after a second, which a busy runner can exceed.
+    const entry = await vi.waitFor(
+      () => {
+        const found = readProcessEntry(child.pid as number);
+        if (!found) throw new Error('ps does not show the old holder');
+        return found;
+      },
+      { timeout: 15_000 },
+    );
     await bindTerminalToSession(gone, root, [
       {
-        key: `harness:claude:${entry?.pid}@${entry?.startedAt}`,
+        key: `harness:claude:${entry.pid}@${entry.startedAt}`,
         source: 'process',
         kind: 'harness',
       },
