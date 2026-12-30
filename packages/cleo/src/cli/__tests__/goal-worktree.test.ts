@@ -625,3 +625,93 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(theGoal().run.bound).toMatchObject({ harness: 'codex', sessionID: NEXT });
   }, 120_000);
 });
+
+describe.runIf(RUNS_HERE)('a goal that CLEO Goal splits and combines (T16685)', () => {
+  it('is repaired by the command that cleo goal resume prints, once the owner agrees (T16662)', () => {
+    mkdirSync(goalIn(main), { recursive: true });
+    const file = join(goalIn(main), 'goal.yaml');
+    const contract = [
+      'schema: goal/v1',
+      'id: ship-a',
+      'title: Ship A',
+      'intent: {verbatim: Ship A}',
+      'outcome: one.txt exists',
+      'non_goals: [anything else]',
+      'criteria:',
+      '  - {id: C1, statement: one.txt exists, check: {kind: file, path: one.txt}}',
+      'protect:',
+      '  - .cleo/**',
+      'verification: {mode: host}',
+      '',
+    ].join('\n');
+    writeFileSync(file, contract);
+    const args = ['start', 'ship-a', '--session', HOLDER, '--json'];
+    expect(run(main, HOLDER, 'cleo-goal', args).stdout).toContain('"ok":true');
+    const { data } = cleo(main, NEXT, 'goal', 'resume', 'ship-a', '--from', HOLDER);
+    const [, command = ''] =
+      / run: (grep .*) \(CLEO Goal 0\.16 or later\)/.exec(data.limits?.join(' ')) ?? [];
+    const answer = JSON.parse(run(main, NEXT, 'sh', ['-c', command]).stdout);
+    expect(answer).toMatchObject({
+      ok: false,
+      code: 'E_AMEND_OWNER',
+      changes: [expect.stringMatching(/^protect: /)],
+      request: { question: expect.stringContaining('CLEO wrote this protection') },
+    });
+    expect(readFileSync(file, 'utf8')).toBe(contract);
+  }, 120_000);
+
+  it('names where each one came from and what it became, from the published runtime', () => {
+    mkdirSync(goalIn(main), { recursive: true });
+    writeFileSync(
+      join(goalIn(main), 'goal.yaml'),
+      [
+        'schema: goal/v1',
+        'id: ship-a',
+        'title: Ship A',
+        'intent: {verbatim: Ship A}',
+        'outcome: every file exists',
+        'non_goals: [anything else]',
+        'criteria:',
+        '  - {id: C1, statement: one.txt exists, check: {kind: file, path: one.txt}}',
+        '  - {id: C2, statement: two.txt exists, check: {kind: file, path: two.txt}}',
+        'verification: {mode: host}',
+        '',
+      ].join('\n'),
+    );
+    const cleoGoal = (args: string[], input = '') => {
+      const { stdout, stderr } = run(main, HOLDER, 'cleo-goal', args, input);
+      expect(stdout, stderr).toContain('"ok":true');
+    };
+    const open = () => {
+      const { goals } = cleo(main, null, 'goal', 'status', '--open').data;
+      return Object.fromEntries(goals.map((row: { goal: string }) => [row.goal, row]));
+    };
+    cleoGoal(['start', 'ship-a', '--session', HOLDER, '--json']);
+    const part = { slug: 'ship-b', title: 'Ship B', outcome: 'two.txt exists', criteria: ['C2'] };
+    const split = JSON.stringify({ goals: [part] });
+    cleoGoal(['split', 'ship-a', '--plan', '-', '--reason', 'two parts'], split);
+    expect(open()).toMatchObject({
+      'ship-a': { total: 1, moves: { became: ['ship-b'] } },
+      'ship-b': {
+        total: 1,
+        harness: null,
+        state: 'waits for its first session',
+        continue: 'cleo goal resume ship-b',
+        moves: { from: ['ship-a'] },
+      },
+    });
+
+    const whole = JSON.stringify({ title: 'Ship all', outcome: 'every file exists' });
+    const names = ['ship-a', 'ship-b', '--into', 'ship-all'];
+    cleoGoal(['combine', ...names, '--plan', '-', '--reason', 'one again'], whole);
+    const goals = open();
+    expect(Object.keys(goals)).toEqual(['ship-all']);
+    expect(goals['ship-all']).toMatchObject({ total: 2, state: 'waits for its first session' });
+    // The first session takes it at once, and is told where it came from.
+    const taken = cleo(main, NEXT, 'goal', 'resume', 'ship-all');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(taken.data.moves).toEqual(goals['ship-all'].moves);
+    // C2 stood in ship-a before it went to ship-b: "from" names the first place.
+    expect(taken.data.moves.from).toEqual(['ship-a']);
+  }, 120_000);
+});

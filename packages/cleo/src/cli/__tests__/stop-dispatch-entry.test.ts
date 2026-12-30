@@ -342,6 +342,45 @@ describe('long goal continuations (T15711)', () => {
     }
   });
 
+  it('names the goal of the session when another one is newer (T16685)', () => {
+    const fixture = { passed: 0, claim: true, note: 'HOLD until all checks pass.' };
+    // A second live goal of another session, written later.
+    const goals = join(stateDir, '.opencode', 'goals');
+    realTick(fixture);
+    cpSync(join(goals, 'demo'), join(goals, 'other'), { recursive: true });
+    const yaml = readFileSync(join(goals, 'demo', 'goal.yaml'), 'utf8').replace(
+      'id: demo',
+      'id: other',
+    );
+    const newer = { slug: 'other', sessionID: 't', runId: 'bbbbbbbbbbbb', createdAt: Date.now() };
+    const run = JSON.parse(readFileSync(join(goals, 'demo', 'run.json'), 'utf8'));
+    writeFileSync(join(goals, 'other', 'goal.yaml'), yaml);
+    writeFileSync(
+      join(goals, 'other', 'run.json'),
+      JSON.stringify({ ...run, ...newer, lock: lockOf(yaml), updatedAt: Date.now() }),
+    );
+
+    const got = parseTick(realTick(fixture), 'claude-code');
+    if (got.kind !== 'block') throw new Error('Expected a continuation');
+    const { reason } = JSON.parse(got.answer);
+    const [, command = ''] =
+      /Read cleo-goal (status --json.*) and confirm run 2a63e611a001/.exec(reason) ?? [];
+    expect(command).toBe('status --json --full demo');
+    const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
+    const cli = join(dirname(core.resolve('@cleocode/goal/tick')), 'cli.js');
+    const read = (args: string) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cli, ...args.split(' ')], {
+          cwd: stateDir,
+          encoding: 'utf8',
+          env: { PATH: process.env.PATH },
+        }),
+      );
+    expect(read(command)).toMatchObject({ goal: 'demo', runId: '2a63e611a001' });
+    // Without the name it is the other one.
+    expect(read('status --json')).toMatchObject({ goal: 'other' });
+  });
+
   it('keeps the release STOP after a 3600-character verdict', async () => {
     const { original, reasons } = await dispatchTick({
       passed: 131,

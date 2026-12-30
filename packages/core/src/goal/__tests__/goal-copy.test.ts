@@ -155,7 +155,7 @@ if (verb === 'export') {
     console.log(JSON.stringify({ ok: false, code: 'E_TAKEOVER_HOLDER_LIVE', reason, holder: run.bound }));
     process.exit(1);
   }
-  run.bound.sessionID = 'native-2';
+  run.bound = { harness: 'claude', ...run.bound, sessionID: 'native-2' };
   run.bound.harness = process.env.GOAL_HARNESS ?? run.bound.harness;
   run.revision++;
   fs.writeFileSync(file, JSON.stringify(run));
@@ -1003,6 +1003,13 @@ describe('the current goal on resume and briefing (T16589)', () => {
       return result.success ? result.data.task.goalMoves : result.error;
     };
     expect(await shown()).toEqual([{ goal: 'ship-a', status: 'paused', from: ['ship-all'] }]);
+    // Also when its files are gone, and in the answer that brings them back.
+    rmSync(goal, { recursive: true });
+    expect(await listOpenGoals(root)).toMatchObject([{ status: 'files-missing', moves }]);
+    expect(await resumeGoal(root)).toMatchObject({
+      success: true,
+      data: { restored: true, moves },
+    });
 
     // A goal that was split up is over, and still says what it became.
     putRun({
@@ -1031,6 +1038,26 @@ describe('the current goal on resume and briefing (T16589)', () => {
     await copyGoals(root);
     expect(await listGoals(root, NOBODY)).toHaveLength(2);
     expect(await shown()).toEqual([{ goal: 'ship-a', status: 'complete', from: ['ship-all'] }]);
+  });
+
+  it('says on the task that a goal was ended, also after its archive was copied (T16685)', async () => {
+    await seedTasks(await getTaskAccessor(root), [
+      { id: 'T1', title: 'Ship A', status: 'pending' },
+    ]);
+    putRun({
+      status: 'paused',
+      criteria: { C1: { status: 'pass', from: { goal: 'ship-all' } }, C2: { status: 'pass' } },
+    });
+    await copyGoals(root);
+    expect(await endGoal(root, { slug: 'ship-a' })).toMatchObject({ success: true });
+    const archive = join(root, '.cleo', 'goals-archive', 'ship-a');
+    mkdirSync(dirname(archive), { recursive: true });
+    renameSync(goal, archive);
+    await copyGoals(root);
+    expect(await taskShow(root, 'T1')).toMatchObject({
+      success: true,
+      data: { task: { goalMoves: [{ goal: 'ship-a', status: 'ended', from: ['ship-all'] }] } },
+    });
   });
 
   it('gives the full words of the owner in one read, with and without the files (T16651)', async () => {

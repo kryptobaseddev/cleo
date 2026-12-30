@@ -321,7 +321,7 @@ async function fetchGoalMoves(projectRoot: string, taskId: string): Promise<Task
       ?.prepare(
         `SELECT json_extract(goal_kind, '$.slug') AS goal, iif(json_extract(run, '$.ended') IS NULL, json_extract(run, '$.status'), 'ended') AS status,
                 json_extract(run, '$.from') AS origins, json_extract(run, '$.became') AS successors,
-                max(json_extract(run, '$.engineRevision'))
+                max(json_extract(run, '$.engineRevision') * 2 + (json_extract(run, '$.ended') IS NOT NULL))
            FROM tasks_goal
           WHERE json_extract(goal_kind, '$.kind') = 'contract'
             AND (json_extract(run, '$.from') IS NOT NULL OR json_extract(run, '$.became') IS NOT NULL)
