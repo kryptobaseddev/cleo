@@ -20,13 +20,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mayHaveGoals } from '../../paths.js';
+import { closeDb, getDb } from '../../store/sqlite.js';
 import {
   COPY_LIMIT_BYTES,
   codexActiveAt,
   codexGoalsAfter,
   unreadCodexGoals,
 } from '../codex-goal.js';
+import { copyGoals } from '../copy.js';
+import { copyGoalsNow, hasUnreadGoals } from '../copy-stamp.js';
+import { currentGoal, goalsNotRead, listOpenGoals } from '../current.js';
 import type { HarnessGoal } from '../harness-goal.js';
+import { listGoals } from '../store.js';
 
 const THREAD = '01a2c39a-0155-7662-a9ab-be49b85bd6ac';
 const TEXT = 'Say the word blue once. Then the goal is complete.';
@@ -34,7 +40,7 @@ const STORE = 'store-1';
 const [GOALS = '', STATE = ''] = readFileSync(
   new URL('./fixtures/codex-0.180.0.sql', import.meta.url),
   'utf8',
-).split('-- state_5.sqlite');
+).split('\n-- state_5.sqlite\n');
 
 let base: string;
 let root: string;
@@ -87,10 +93,82 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeDb();
   goals.close();
   state.close();
   vi.unstubAllEnvs();
   rmSync(base, { recursive: true, force: true });
+});
+
+/** The project's folder with the environment every CLEO command reads. */
+function asCommand(): void {
+  for (const key of ['CLEO_ROOT', 'CLEO_DIR', 'CODEX_SQLITE_HOME']) vi.stubEnv(key, undefined);
+  vi.stubEnv('HOME', base);
+  vi.stubEnv('CODEX_HOME', home);
+}
+
+describe('goals set in Codex, in the store and the list (T16652)', () => {
+  beforeEach(asCommand);
+
+  it('are listed at once, stored by the next copy, and stay when Codex is gone', async () => {
+    goals.exec("UPDATE thread_goals SET status = 'active'");
+    const before = files();
+    expect(mayHaveGoals(root)).toBe(true);
+    expect(hasUnreadGoals(root)).toBe(true);
+    await copyGoals(root);
+    const [row] = await listGoals(root, { sessionId: null, agentId: null });
+    expect(row).toMatchObject({
+      intent: TEXT,
+      status: 'active',
+      goalKind: { kind: 'harness', harness: 'codex', harnessSessionId: THREAD },
+      run: { usage: { tokenBudget: 90000, tokensUsed: 22531, secondsUsed: 7 } },
+    });
+    expect(hasUnreadGoals(root)).toBe(false);
+    expect(await copyGoals(root)).toEqual([]);
+    expect(files()).toEqual(before);
+
+    // Killed: its folder is gone, and nothing is lost.
+    vi.stubEnv('CODEX_HOME', join(base, 'none'));
+    expect(await listOpenGoals(root)).toMatchObject([
+      {
+        goal: 'codex:01a2c39a',
+        title: TEXT,
+        status: 'running',
+        harness: 'codex',
+        updatedAt: 1798577987998,
+        usage: { tokenBudget: 90000, tokensUsed: 22531, secondsUsed: 7 },
+        state: expect.stringMatching(/^judged by codex itself, no judged turn since /),
+        continue: `codex resume ${THREAD}`,
+      },
+    ]);
+  });
+
+  it.each([
+    ['paused', 'paused in Codex, '],
+    ['usage_limited', 'paused in Codex: the usage limit of the account was reached, '],
+    ['budget_limited', 'budget_limited in Codex, '],
+  ])('say that Codex does not drive one that is %s', async (status, said) => {
+    await getDb(root);
+    goals.prepare('UPDATE thread_goals SET status = ?').run(status);
+    const [row] = await listOpenGoals(root);
+    expect(row?.state?.startsWith(said), row?.state).toBe(true);
+    expect(row?.state).toContain('not stored: cleo goal store');
+    expect(await currentGoal(root)).toMatchObject({
+      line: expect.stringMatching(/^OWNER GOAL Say the word blue once.* \| codex:01a2c39a \| /),
+    });
+  });
+
+  it('leave out only what cannot be read, and say so', async () => {
+    goals.exec("UPDATE thread_goals SET status = 'active'");
+    await copyGoals(root);
+    writeFileSync(join(home, 'goals_2.sqlite'), 'broken, and longer than a header'.repeat(9));
+    expect(await listOpenGoals(root)).toMatchObject([{ goal: 'codex:01a2c39a' }]);
+    const said = expect.stringMatching(/^Codex goals could not be read: ./);
+    expect(goalsNotRead(root)).toEqual([said]);
+    expect(await copyGoalsNow(root)).toEqual(said);
+    // What stays unreadable starts no copy at every command.
+    expect(hasUnreadGoals(root)).toBe(false);
+  });
 });
 
 describe('goals set in Codex (T16652)', () => {

@@ -29,7 +29,8 @@ import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
-import { goalFolders } from './copy-stamp.js';
+import { unreadCodexGoals } from './codex-goal.js';
+import { goalFolders, storeMark } from './copy-stamp.js';
 import { archiveDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS, goalStalledSince, isGoalMoving } from './driver.js';
 import { harnessGoals } from './harness-copy.js';
@@ -314,17 +315,30 @@ const OPEN_STATES = ['running', 'waiting', 'verifying', 'paused', 'blocked', 'ne
 const isSessionActive = ({ activeAt = 0 }: OpenGoal): boolean =>
   Date.now() - activeAt < GOAL_QUIET_MS;
 
-/** Who judges a goal set in Claude Code itself, and when its session was last seen. */
+/** Name and resume command of a harness with goals of its own. */
+const GOAL_KEEPERS: Readonly<Record<string, { readonly name: string; readonly resume: string }>> = {
+  claude: { name: 'Claude Code', resume: 'claude --resume' },
+  codex: { name: 'Codex', resume: 'codex resume' },
+};
+
+/** The harness that keeps a goal set in it. */
+const keeperOf = ({ harness }: GoalRunCopy) =>
+  GOAL_KEEPERS[harness ?? ''] ?? { name: harness ?? 'a harness', resume: undefined };
+
+/** Who judges a goal set in a harness itself, and when its session was last seen. */
 function judgedInHarness(goal: OpenGoal): string {
   const { run, storedRevision } = goal;
   const unstored = storedRevision === null ? '; not stored: cleo goal store' : '';
   if (run.status === 'aborted')
-    return `cleared in Claude Code at ${minuteOf(run.updatedAt)}, not known by whom${unstored}`;
+    return `cleared in ${keeperOf(run).name} at ${minuteOf(run.updatedAt)}, not known by whom${unstored}`;
   // No minute count: a line that changes by itself would make every retained view stale.
   const seen = isSessionActive(goal)
     ? `its session was active in the last ${GOAL_QUIET_MS / 60_000} minutes`
     : `no judged turn since ${minuteOf(run.updatedAt)}`;
-  return `judged by claude itself, ${seen}${unstored}`;
+  // Codex can stop driving a goal that stays set: paused, blocked or out of tokens.
+  if (run.status !== 'running')
+    return `${run.status} in ${keeperOf(run).name}${run.next ? `: ${run.next}` : ''}, ${seen}${unstored}`;
+  return `judged by ${run.harness} itself, ${seen}${unstored}`;
 }
 
 /** Why nobody drives a goal, or `undefined` when its run may still be driven. */
@@ -350,7 +364,8 @@ function continueWith(goal: OpenGoal): string | undefined {
   if (files === 'interrupted') return `cleo-goal import --finish ${slug}`;
   if (goal.inHarness) {
     // A second process on a session that still works would drive the goal twice.
-    const go = isSessionActive(goal) ? undefined : `claude --resume ${run.harnessSessionId}`;
+    const { resume } = keeperOf(run);
+    const go = isSessionActive(goal) || !resume ? undefined : `${resume} ${run.harnessSessionId}`;
     if (run.status !== 'aborted') return go;
     return go ? `${go} and set it again; ${end}` : end;
   }
@@ -454,6 +469,8 @@ export interface OpenGoalRow {
   readonly updatedAt: number;
   /** The engine's revision of the run. */
   readonly revision: number;
+  /** What a goal set in Codex may use and has used. */
+  readonly usage?: GoalRunCopy['usage'];
   /** The command that goes on with it, and the one that ends it where it stopped short. */
   readonly continue?: string;
   /** Its folder, or the one it had. For a goal of the harness itself, the project. */
@@ -483,9 +500,23 @@ export async function listOpenGoals(projectRoot: string): Promise<OpenGoalRow[]>
       total: run.criteria.length,
       updatedAt: run.updatedAt,
       revision: run.engineRevision,
+      ...(run.usage && { usage: run.usage }),
       folder: join(goal.root, goal.dir),
     };
   });
+}
+
+/**
+ * What the list of open goals may lack, one line each (T16652): goals of a harness whose
+ * files cannot be read. The others are listed all the same.
+ *
+ * @param projectRoot - Project root.
+ * @returns Empty when everything was read.
+ */
+export function goalsNotRead(projectRoot: string): string[] {
+  const root = realpathSync(projectRoot);
+  const { problem } = unreadCodexGoals(root, storeMark(root));
+  return problem ? [problem] : [];
 }
 
 type ShownGoal = Extract<ResumeGoal, { runId: string }>;

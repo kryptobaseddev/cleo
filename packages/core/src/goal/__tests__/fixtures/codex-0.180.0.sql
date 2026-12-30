@@ -1,5 +1,5 @@
--- Recorded from Codex 0.180.0: the tables CLEO reads, as in goals_1.sqlite and
--- state_5.sqlite, and the row of a trial goal set over its app server on 2026-12-29.
+-- Recorded from Codex 0.180.0: the tables CLEO reads of its two databases, and the
+-- row of a trial goal set over its app server on 2026-12-29.
 -- Only columns that must have a value are filled for the thread; paths are set by the test.
 
 -- goals_1.sqlite

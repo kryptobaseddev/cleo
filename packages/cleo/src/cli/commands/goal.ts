@@ -283,9 +283,12 @@ const statusCommand = defineCommand({
   },
   async run({ args }) {
     if (args.open === true) {
-      const { listOpenGoals } = await import('@cleocode/core/goal/current.js');
+      const { goalsNotRead, listOpenGoals } = await import('@cleocode/core/goal/current.js');
+      const root = callerCheckout();
+      const goals = await listOpenGoals(root);
+      const notRead = goalsNotRead(root);
       cliOutput(
-        { goals: await listOpenGoals(callerCheckout()) },
+        { goals, ...(notRead.length > 0 && { notRead }) },
         { command: 'goal status', operation: 'goal.status' },
       );
       return;

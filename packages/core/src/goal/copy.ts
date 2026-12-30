@@ -47,10 +47,9 @@ import {
   GOAL_COPY_LOCK_STALE_MS,
   goalCopyLock,
   goalFolders,
+  hasUnreadGoals,
   noteCopyHolder,
   saveCopiedStamps,
-  storeMark,
-  unreadGoals,
 } from './copy-stamp.js';
 import { storedBody } from './current.js';
 import { archiveDirectories } from './draft-paths.js';
@@ -495,7 +494,7 @@ export async function copyGoals(
     (await goalFolders(root)).filter(({ slug, dir, stamp }) =>
       options.slug === undefined ? copied.get(dir)?.stamp !== stamp : slug === options.slug,
     );
-  const unread = options.slug === undefined && unreadGoals(root, storeMark(root)).length > 0;
+  const unread = options.slug === undefined && hasUnreadGoals(root);
   if (!unread && (await changedFolders(copiedStamps(root))).length === 0) return [];
   const lock = await lockCopy(root, options.wait ?? 0);
   if (!lock) return null;

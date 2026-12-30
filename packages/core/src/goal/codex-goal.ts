@@ -156,6 +156,7 @@ function readCopy<T>(database: string, read: (db: DatabaseSync) => T): T {
     0,
   );
   if (bytes > COPY_LIMIT_BYTES)
+    // @sync-invariant none:local-only a read of files of another program; nothing is written
     throw new Error(
       `${database} was not read: it has ${bytes} bytes, more than the ${COPY_LIMIT_BYTES} CLEO copies`,
     );
@@ -168,6 +169,7 @@ function readCopy<T>(database: string, read: (db: DatabaseSync) => T): T {
         if (existsSync(`${database}${suffix}`))
           copyFileSync(`${database}${suffix}`, `${copy}${suffix}`, constants.COPYFILE_FICLONE);
       if (stampOf(database) === before) break;
+      // @sync-invariant none:local-only a read of files of another program; nothing is written
       if (tries === COPY_TRIES) throw new Error(`Codex kept writing ${database}`);
     }
     // node:sqlite is a CJS-only built-in.

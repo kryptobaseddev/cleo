@@ -11,6 +11,7 @@ import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
+import { codexActiveAt, codexGoalsAfter, unreadCodexGoals } from './codex-goal.js';
 import { sessionActiveAt, storeMark, unreadGoals } from './copy-stamp.js';
 import { goalsAfter, type HarnessGoal, markRead } from './harness-goal.js';
 import { goalStatusOf } from './run-file.js';
@@ -46,12 +47,63 @@ export async function harnessGoals(
     const before = stored.filter((goal) => goal.sessionId === sessionId);
     for (const goal of goalsAfter(sessionId, records, before)) now.set(goal.id, goal);
   }
+  const inCodex = stored.filter(({ run }) => run.harness === 'codex');
+  for (const goal of codexGoalsAfter(unreadCodexGoals(root, storeMark(root)), inCodex))
+    now.set(goal.id, goal);
   const held = new Set(stored.map(({ id }) => id));
   return [...now.values()].map((goal) => ({
     ...goal,
     stored: held.has(goal.id),
-    activeAt: Math.max(goal.run.updatedAt, sessionActiveAt(root, goal.sessionId)),
+    activeAt: Math.max(
+      goal.run.updatedAt,
+      (goal.run.harness === 'codex' ? codexActiveAt : sessionActiveAt)(root, goal.sessionId),
+    ),
   }));
+}
+
+/** Write the goals that differ from what the store holds. */
+// @sync-invariant none:local-only a goal's rows stay on this device
+function saveGoals(
+  tx: Pick<NodeSQLiteDatabase, 'insert'>,
+  goals: readonly HarnessGoal[],
+  before: readonly HarnessGoal[],
+): string[] {
+  const changed: string[] = [];
+  for (const goal of goals) {
+    const held = before.find(({ id }) => id === goal.id);
+    if (held && JSON.stringify(held.run) === JSON.stringify(goal.run)) continue;
+    const goalKind: GoalKind = {
+      kind: 'harness',
+      harness: goal.run.harness ?? 'claude',
+      harnessSessionId: goal.sessionId,
+    };
+    const now = new Date().toISOString();
+    const values = {
+      status: goalStatusOf(goal.run),
+      turnsUsed: goal.run.turn,
+      run: goal.run,
+      updatedAt: now,
+    };
+    tx.insert(tasksGoal)
+      .values({
+        idempotencyKey: goal.id,
+        goalKind,
+        intent: goal.text,
+        criteria: [],
+        turnBudget: 0,
+        files: [],
+        revision: 1,
+        createdAt: goal.run.startedAt ? new Date(goal.run.startedAt).toISOString() : now,
+        ...values,
+      })
+      .onConflictDoUpdate({
+        target: tasksGoal.idempotencyKey,
+        set: { ...values, revision: sql`${tasksGoal.revision} + 1` },
+      })
+      .run();
+    changed.push(goal.id);
+  }
+  return changed;
 }
 
 /**
@@ -68,45 +120,24 @@ export async function storeHarnessGoals(root: string): Promise<string[]> {
       // @sync-invariant none:local-only a goal's rows stay on this device
       (tx) => {
         const before = storedGoals(tx).filter((goal) => goal.sessionId === sessionId);
-        for (const goal of goalsAfter(sessionId, records, before)) {
-          const held = before.find(({ id }) => id === goal.id);
-          if (held && JSON.stringify(held.run) === JSON.stringify(goal.run)) continue;
-          const goalKind: GoalKind = {
-            kind: 'harness',
-            harness: 'claude',
-            harnessSessionId: sessionId,
-          };
-          const now = new Date().toISOString();
-          const values = {
-            status: goalStatusOf(goal.run),
-            turnsUsed: goal.run.turn,
-            run: goal.run,
-            updatedAt: now,
-          };
-          tx.insert(tasksGoal)
-            .values({
-              idempotencyKey: goal.id,
-              goalKind,
-              intent: goal.text,
-              criteria: [],
-              turnBudget: 0,
-              files: [],
-              revision: 1,
-              createdAt: goal.run.startedAt ? new Date(goal.run.startedAt).toISOString() : now,
-              ...values,
-            })
-            .onConflictDoUpdate({
-              target: tasksGoal.idempotencyKey,
-              set: { ...values, revision: sql`${tasksGoal.revision} + 1` },
-            })
-            .run();
-          changed.push(goal.id);
-        }
+        changed.push(...saveGoals(tx, goalsAfter(sessionId, records, before), before));
       },
       { behavior: 'immediate' },
     );
     // After the commit: a copy that dies reads the same records again.
     markRead(root, path, end, storeMark(root));
+  }
+  const codex = unreadCodexGoals(root, storeMark(root));
+  if (codex.rows.length + codex.cleared.length > 0) {
+    db.transaction(
+      // @sync-invariant none:local-only a goal's rows stay on this device
+      (tx) => {
+        const before = storedGoals(tx).filter(({ run }) => run.harness === 'codex');
+        changed.push(...saveGoals(tx, codexGoalsAfter(codex, before), before));
+      },
+      { behavior: 'immediate' },
+    );
+    codex.stored();
   }
   return changed;
 }
