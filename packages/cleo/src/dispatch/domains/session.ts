@@ -165,6 +165,7 @@ async function sessionBoardOp(
     computeLeadContinuity,
     readLeadDecisionPage,
     readLeadHeadPage,
+    readLeadTaskPage,
     readLeadCheckpointRecovery,
     readResumeEpicPage,
     readResumeJobs,
@@ -321,6 +322,14 @@ async function sessionBoardOp(
       return page
         ? { success: true as const, data: page }
         : invalid('Decision scope or listing changed. Restart with --cursor decisions.focus');
+    }
+    if (cursor?.startsWith('flight.')) {
+      const page = await readLeadTaskPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : invalid(
+            'Named tasks changed or the cursor is invalid. Restart with cleo session board --resume.',
+          );
     }
     if (cursor?.startsWith('heads.')) {
       if (prs === false) return invalid('A PR head cursor requires a live PR read');

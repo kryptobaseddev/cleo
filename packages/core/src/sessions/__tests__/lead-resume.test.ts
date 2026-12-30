@@ -37,6 +37,7 @@ import {
   computeResumeBoard,
   readLeadDecisionPage,
   readLeadHeadPage,
+  readLeadTaskPage,
   readResumeLead,
 } from '../resume-board.js';
 import {
@@ -513,6 +514,35 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(unavailable?.cursor).not.toBe(after.recheckCursor);
     expect(leadViewIncomplete(unavailable!)).toContain('goal');
     expect((await readResumeLead(root, false, true)).recheckCursor).toBe(unavailable?.cursor);
+  });
+
+  it('T16646 pages only the named tasks left out of a dense resume and refuses drift', async () => {
+    const named = Array.from({ length: 120 }, (_, i) => `T${22000 + i}`);
+    await addLeadDirective(root, { text: 'HOLD release pending review.' });
+    note('T4010', `2026-12-23 09:00:00 UTC: ${DIRECTIVE} ${named.join(' ')}`);
+    const view = await read(false);
+    expect(view?.holds.some((h) => h.text.includes('HOLD release'))).toBe(true);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const omitted = view?.omitted?.find(({ section }) => section === 'tasks');
+    expect(omitted?.read).toMatch(/^cleo session board --lead --cursor flight\./);
+    const first = omitted!.read.split(' ').at(-1)!;
+    const ids = view!.inFlight.map((t) => t.id);
+    const visible = ids.length;
+    let cursor: string | null = first;
+    for (let i = 0; cursor && i < 4; i++) {
+      const page = await readLeadTaskPage(root, cursor);
+      expect(page).toMatchObject({ authority: 'evidence-only', offset: ids.length, total: 124 });
+      expect(bytes(page)).toBeLessThanOrEqual(4096);
+      ids.push(...page!.items.map((t) => t.id));
+      cursor = page!.nextCursor;
+    }
+    expect(cursor).toBeNull();
+    expect(ids.length - visible).toBe(omitted?.count);
+    expect(new Set(ids)).toEqual(new Set(['T5001', 'T5002', 'T5003', 'T5004', ...named]));
+    expect(await readLeadTaskPage(root, first + 'x')).toBeNull();
+    expect(await readLeadTaskPage(root, first.replace(/\.\d+$/, '.124'))).toBeNull();
+    note('T4010', `2026-12-23 09:00:00 UTC: ${DIRECTIVE} ${named.reverse().join(' ')}`);
+    expect(await readLeadTaskPage(root, first)).toBeNull();
   });
 
   it('prints action, blockers, PR, directives and named tasks under 4 KB on a 3477-task store', async () => {

@@ -60,6 +60,8 @@ export interface LeadViewSource
   handoffRead: string;
   /** Re-read the same open revisions when only a prefix fits. */
   headsRead?: string;
+  /** Cursor prefix for the named work, before any rows are folded away. */
+  taskCursor?: string;
   /** Most important first: the last ones are the first left out. */
   holds: LeadHoldSource[];
   directives: (LeadNoteSource & { taskId: string })[];
@@ -334,7 +336,9 @@ function build(
   omit(
     'tasks',
     hidden.length,
-    hidden.length > SHOW_IDS ? `${source.more.board} --limit 500` : `cleo show ${hidden.join(' ')}`,
+    hidden.length > SHOW_IDS && source.taskCursor
+      ? `cleo session board --lead --cursor ${source.taskCursor}.${rows}`
+      : `cleo show ${hidden.join(' ')}`,
   );
   // At the STOP boundary the board can supply the revisions or their bound cursor.
   omit(
