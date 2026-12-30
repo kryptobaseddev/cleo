@@ -5081,7 +5081,7 @@ async function addLeadFacts(
   const plans = await projectPlans(root);
   if (plans) {
     const some = (shown: number) => ({ ...plans, lines: plans.lines.slice(0, shown) });
-    const folded = leanerViews(fitted, headsPage).slice(0, 4);
+    const folded = leanerViews(fitted, taskCursor, headsPage).slice(0, 4);
     fitted = fitLeadAddition(
       fitted,
       spare,
