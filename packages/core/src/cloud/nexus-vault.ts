@@ -168,8 +168,8 @@ import {
   rebindAfterVaultRestore,
   reconcileDue,
 } from '../store/sync/replica.js';
-import { ReplicaRegistry } from '../store/sync/replica-registry.js';
-import { heirOf, type ServerRetirement } from '../store/sync/retire.js';
+import { ReplicaRegistry, readDeviceRegistry } from '../store/sync/replica-registry.js';
+import type { ServerRetirement } from '../store/sync/retire.js';
 import { hasTable } from '../store/sync/schema.js';
 import { sealBacklog } from '../store/sync/seal-backlog.js';
 import { sealPending } from '../store/sync/sealer.js';
@@ -209,6 +209,7 @@ import {
   type JournalTallies,
   type JournalWindow,
   journalTallies,
+  ownReplicaIds,
   type RefusedInsert,
   readJournalWindow,
   refusedInserts,
@@ -1810,6 +1811,12 @@ async function pushJournalCheckpoint(
             const { openNativeDatabase } = await import('../store/sqlite-native.js');
             const snapDb = openNativeDatabase(snapshotPath, { readonly: true, enableWal: false });
             try {
+              const isOwn = ownReplicaIds(
+                snapDb,
+                t.streamId,
+                replicaId,
+                readDeviceRegistry()?.retired({ dbRealpath: fs.realpathSync(t.dbPath) }) ?? [],
+              );
               read = {
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
@@ -1817,9 +1824,7 @@ async function pushJournalCheckpoint(
                 own: new Set(
                   checkpoints
                     .filter((c) =>
-                      c.replicaId === replicaId
-                        ? c.deviceId === conn.deviceId
-                        : heirOf(snapDb, t.streamId, c.replicaId) === replicaId,
+                      c.replicaId === replicaId ? c.deviceId === conn.deviceId : isOwn(c.replicaId),
                     )
                     .map((c) => c.checkpointId),
                 ),

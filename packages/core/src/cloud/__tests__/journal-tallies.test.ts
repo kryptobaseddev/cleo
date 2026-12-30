@@ -4,12 +4,18 @@
  * checkpoint settles its rows with.
  */
 
+import { copyFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Checkpoint } from '@cleocode/contracts/cloud';
 import { describe, expect, it } from 'vitest';
+import { ensureProjectReplica, rebindReplica } from '../../store/sync/replica.js';
+import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
 import {
   type CheckpointVoids,
   journalTallies,
+  ownReplicaIds,
   type RefusedInsert,
   settleShortfalls,
   voidedLineage,
@@ -201,5 +207,42 @@ describe('journalTallies (T12999)', () => {
       voided: [made('y', 1)],
       line: [voids([made('y', 1)], [], [null, 10]), voids([], [made('x', 1)], [10, 20])],
     });
+  });
+
+  it('a store knows its earlier ids after a new enrolment; a copy and a restored store are not it (T16727)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'own-replicas-'));
+    const open: DatabaseSync[] = [];
+    try {
+      const registry = new ReplicaRegistry(join(dir, 'registry.json'), 'host-1');
+      const at = (name: string) => {
+        const dbPath = join(dir, name);
+        const db = new DatabaseSync(dbPath);
+        open.push(db);
+        const opts = { dbPath, scope: 'project' as const, mode: 'test' as const, registry };
+        const isOwn = (now: string) =>
+          ownReplicaIds(db, STREAM, now, registry.retired({ dbRealpath: realpathSync(dbPath) }));
+        return { db, opts, isOwn };
+      };
+      const store = at('cleo.db');
+      const first = ensureProjectReplica(store.db, store.opts).replicaId;
+      store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      copyFileSync(store.opts.dbPath, join(dir, 'copy.db'));
+
+      const second = rebindReplica(store.db, store.opts, 'device-reenrolled').replicaId;
+      const third = rebindReplica(store.db, store.opts, 'device-reenrolled').replicaId;
+      const known = [first, second, third, 'other'].map(store.isOwn(third));
+      expect(known).toEqual([true, true, true, false]);
+
+      const copy = at('copy.db');
+      const copied = ensureProjectReplica(copy.db, copy.opts).replicaId;
+      expect(copied).not.toBe(first);
+      expect([first, copied].map(copy.isOwn(copied))).toEqual([false, true]);
+
+      const restored = rebindReplica(store.db, store.opts, 'vault-restore').replicaId;
+      expect([first, third, restored].map(store.isOwn(restored))).toEqual([false, false, true]);
+    } finally {
+      for (const db of open) db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
