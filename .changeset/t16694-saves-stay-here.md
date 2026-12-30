@@ -9,6 +9,6 @@ v2026.12.29 and v2026.12.30 sent these texts to your other devices when a projec
 
 Stored goals and the goal folders in `.cleo` never went out with a sync, but cloud snapshots and bundles had them. They no longer do. A snapshot an older version made still restores and pulls; its goals and saves are left out, and yours stay as they are.
 
-An older version does not read snapshots this one makes. It would take the missing goals for deleted ones and remove its own, so it asks for an update instead.
+An older version does not read snapshots this one makes. It would take the missing goals for deleted ones and remove its own, so it asks for an update instead. Until then it can neither restore nor push a snapshot of that project; sync goes on.
 
 Backups on this computer (`cleo backup add`) keep all of this. A bundle you export or a restore on another computer does not have it.
