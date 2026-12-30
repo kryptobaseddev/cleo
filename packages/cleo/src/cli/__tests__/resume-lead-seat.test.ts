@@ -290,7 +290,9 @@ it('T16612 session ready shows the view resume prints, and what that leaves out'
     output.mockClear();
     await runCommand(sessionCommand, { rawArgs: ['ready'] });
     expect(output).toHaveBeenCalledTimes(1);
-    const { firstRead }: SessionReady = output.mock.calls[0]![0];
+    const { firstRead, items, state }: SessionReady = output.mock.calls[0]![0];
+    expect(state).not.toBe('ready');
+    expect(items.find(({ what }) => what === 'what cleo resume shows')?.state).toBe('check');
     expect(firstRead.view).toEqual(view);
     expect(firstRead.gaps[0]).toContain(`reads as ${view.status}`);
     for (const { read } of view.omitted ?? [])

@@ -6,7 +6,15 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
@@ -15,13 +23,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as copyStamp from '../../goal/copy-stamp.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
-import { createSession } from '../../store/session-store.js';
+import { createSession, resolveBoundSession } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
 import { updateTask } from '../../tasks/update.js';
 import { saveState } from '../save-state.js';
 import { readSessionReady } from '../session-ready.js';
 
 vi.mock('../../goal/copy-stamp.js', { spy: true });
+vi.mock('../../store/session-store.js', { spy: true });
 
 const AT = '2026-01-01T00:00:00.000Z';
 let base: string;
@@ -79,6 +88,7 @@ beforeEach(async () => {
   }
   mkdirSync(join(root, '.cleo'), { recursive: true });
   writeFileSync(join(root, '.gitignore'), '.cleo/\n');
+  writeFileSync(join(root, 'work.txt'), 'first');
   writeFileSync(
     join(root, '.cleo', 'project.json'),
     formatProjectManifest({ schemaVersion: 1, id: 'one', name: 'one' }),
@@ -117,7 +127,8 @@ afterEach(async () => {
 it('names what a fresh session would not find, with the command that stores it, until all is stored', async () => {
   await claim('T1', 'helper');
   await backupFrom(new Date(Date.now() - 25 * 3_600_000));
-  writeFileSync(join(root, 'work.txt'), 'x');
+  writeFileSync(join(root, 'work.txt'), 'changed');
+  writeFileSync(join(root, 'key.pem'), 'secret');
   const before = await ask();
   expect(before).toMatchObject({ state: 'not-ready', seat: 'helper' });
   const work = `work in ${root}`;
@@ -131,10 +142,17 @@ it('names what a fresh session would not find, with the command that stores it, 
   }
   expect(before.items.slice(0, missing.length)).toEqual(missing);
 
-  // The printed command itself saves the files, and not onto the trunk.
+  // The printed command itself saves the change, not onto the trunk and without the untracked key.
   sh(before.of(work)?.fix ?? 'false');
-  expect(sh('git ls-tree -r --name-only $(git rev-parse --abbrev-ref HEAD)')).toContain('work.txt');
-  expect(sh('git ls-tree -r --name-only origin/main')).not.toContain('work.txt');
+  expect(sh('git log --all --format=%s')).toContain('(T1)');
+  expect(sh('git show origin/main:work.txt')).toBe('first');
+  const pushed = 'refs/remotes/origin/$(git rev-parse --abbrev-ref HEAD)';
+  expect(sh(`git fetch -q && git show ${pushed}:work.txt`)).toBe('changed');
+  expect(sh(`git ls-tree -r --name-only ${pushed}`)).not.toContain('key.pem');
+  const untracked = before.of(`untracked files in ${root}`);
+  expect(untracked).toMatchObject({ state: 'check', read: expect.stringContaining('status') });
+  expect(untracked).not.toHaveProperty('fix');
+  rmSync(join(root, 'key.pem'));
   await updateTask({ taskId: 'T1', notes: 'half done, the parser is next' }, root);
   await new Promise((done) => setTimeout(done, 1100));
   await saveState({ project: root, agent: 'helper', text: 'T1: the parser is next' });
@@ -158,7 +176,7 @@ it('offers a push of its commits, and asks again after a note newer than the sav
   const work = ready.of(`work in ${root}`);
   expect(work).toMatchObject({
     state: 'missing',
-    detail: '0 uncommitted files, 1 unpushed commit',
+    detail: '0 changed files, 1 unpushed commit',
   });
   sh(work?.fix ?? 'false');
   const pushed = await ask();
@@ -174,7 +192,7 @@ it('answers for the asking seat and lists the others apart', async () => {
   await claim('T1', 'helper');
   await claim('T2', 'other');
   await saveState({ project: root, agent: 'other', text: 'T2 runs' });
-  writeFileSync(join(root, 'work.txt'), 'x');
+  writeFileSync(join(root, 'work.txt'), 'changed');
   const ready = await ask();
   expect(ready.seats).toEqual([
     { seat: 'helper', own: true, savedAt: null, tasks: [{ id: 'T1', notedAt: null }] },
@@ -191,6 +209,54 @@ it('answers for the asking seat and lists the others apart', async () => {
   expect(nobody.seat).toBeNull();
   expect(nobody.of('saved state')).toMatchObject({ state: 'check' });
   expect(nobody.state).not.toBe('ready');
+});
+
+it('asks a helper about what stands under the name of the session it shares', async () => {
+  await claim('T1', 'the-lead');
+  await saveState({ project: root, agent: 'helper', text: 'helps' });
+  await backupFrom(new Date());
+  expect((await ask()).state).toBe('ready');
+  vi.mocked(resolveBoundSession).mockResolvedValueOnce({
+    session: { id: 'ses_the-lead', agentIdentifier: 'the-lead' } as Session,
+    via: 'terminal',
+  });
+  const ready = await ask();
+  expect(ready).toMatchObject({ state: 'check', seat: 'helper' });
+  expect(ready.of('tasks claimed as the-lead')).toMatchObject({
+    state: 'check',
+    detail: expect.stringContaining('T1'),
+  });
+});
+
+it('does not take a file a hook caught for a saved state, nor a cut one for a whole', async () => {
+  await backupFrom(new Date());
+  const file = { project: root, agent: 'helper', text: 'a list', source: 'file:/x/TODO.md' };
+  await saveState(file);
+  const caught = await ask();
+  expect(caught.seats[0]).toMatchObject({ seat: 'helper', savedAt: null });
+  expect(caught.of('saved state')).toMatchObject({
+    state: 'check',
+    detail: expect.stringContaining('TODO.md'),
+  });
+  expect(caught.of('next action')).toMatchObject({ state: 'missing' });
+  await saveState({ project: root, agent: 'helper', text: 'x'.repeat(6001) });
+  const cut = await ask();
+  expect(cut.of('saved state')).toMatchObject({ state: 'stored' });
+  expect(cut).toMatchObject({ state: 'check' });
+  expect(cut.of('what cleo resume shows')).toMatchObject({ state: 'check' });
+});
+
+it('looks at the checkout however the caller reached it, and says when it looked at none', async () => {
+  const real = root;
+  writeFileSync(join(real, 'work.txt'), 'changed');
+  root = join(base, 'link');
+  symlinkSync(real, root);
+  vi.mocked(process.cwd).mockReturnValue(root);
+  const linked = (await ask()).items.filter(({ what }) => what.startsWith('work in'));
+  expect(linked).toEqual([expect.objectContaining({ state: 'missing' })]);
+  rmSync(join(real, '.git'), { recursive: true });
+  const none = (await ask()).items.filter(({ what }) => what.startsWith('work in'));
+  expect(none).toEqual([expect.objectContaining({ state: 'check' })]);
 });
 
 it('names the scratch files of this harness session only', async () => {

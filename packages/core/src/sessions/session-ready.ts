@@ -10,10 +10,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readdirSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
-import type { ResumeSavedStates } from '@cleocode/contracts/saved-state.js';
+import type { ResumeSavedStates, SavedState } from '@cleocode/contracts/saved-state.js';
 import type {
   SessionReady,
   SessionReadyItem,
@@ -29,6 +29,8 @@ import {
   holdsLeadSeat,
   listSavedStates,
   MIRRORED_FILE_KIND,
+  SAVE_COMMAND_SOURCE,
+  savedStateRead,
   withSavedStates,
 } from './save-state.js';
 
@@ -45,6 +47,8 @@ type Item = Omit<SessionReadyItem, 'what'>;
 /** The caller, and whether it leads. */
 interface Seat {
   name: string | null;
+  /** The name in the session record, when the caller goes by another one. */
+  sessionName: string | null;
   sessionId: string | null;
   lead: boolean;
 }
@@ -82,13 +86,12 @@ async function callerSeat(root: string): Promise<Seat> {
     skipRestart: true,
   }).catch(() => null);
   const session = bound?.session;
-  const named =
-    process.env['CLEO_AGENT_ID']?.trim() ||
-    session?.agentIdentifier?.trim() ||
-    session?.agentHandle?.trim();
+  const recorded = session?.agentIdentifier?.trim() || session?.agentHandle?.trim() || null;
+  const named = process.env['CLEO_AGENT_ID']?.trim() || recorded;
   const sessionId = session?.id ?? null;
   return {
     name: named || sessionId,
+    sessionName: recorded === named ? null : recorded,
     sessionId,
     lead: await holdsLeadSeat(root, sessionId, named || undefined),
   };
@@ -137,15 +140,18 @@ async function openClaims(root: string): Promise<Claim[]> {
 }
 
 /** The caller's seat with all its claims, an expired one too, then the others with a running one. */
-async function seatsOf(root: string, me: Seat): Promise<SessionReadySeat[]> {
+function seatsOf(
+  me: Seat,
+  claims: readonly Claim[],
+  states: readonly SavedState[],
+): SessionReadySeat[] {
+  // A file a hook caught is kept under the same name, but nobody saved it as a state.
   const savedAt = new Map<string, string>();
-  for (const state of await listSavedStates(root))
-    if (state.kind !== MIRRORED_FILE_KIND && !savedAt.has(state.agent))
-      savedAt.set(state.agent, state.createdAt);
+  for (const { source, agent, createdAt } of states)
+    if (source === SAVE_COMMAND_SOURCE && !savedAt.has(agent)) savedAt.set(agent, createdAt);
   // Helpers share the session of their lead, so a name on the claim decides before the session.
   const isMine = ({ agent, session }: Claim) =>
     agent ? agent === me.name : session !== null && session === me.sessionId;
-  const claims = await openClaims(root);
   const seat = (name: string, held: readonly Claim[]): SessionReadySeat => ({
     seat: name,
     savedAt: savedAt.get(name) ?? null,
@@ -162,17 +168,27 @@ async function seatsOf(root: string, me: Seat): Promise<SessionReadySeat[]> {
 }
 
 /** What `cleo resume` prints, cut as it cuts it, and what that leaves out. */
-async function firstRead(root: string, own: readonly string[]) {
+async function firstRead(root: string, own: SessionReadySeat | undefined) {
   const { computeFittedResumeBoard, computeLeadContinuity } = await import('./resume-board.js');
   const lead = await computeLeadContinuity(root);
   const gaps: string[] = [];
+  /** Gaps through which the next session would miss a rule or its own work. */
+  const serious: string[] = [];
+  const gap = (text: string, isSerious = false) => {
+    gaps.push(text);
+    if (isSerious) serious.push(text);
+  };
   let view: object;
   if (lead) {
     view = await withSavedStates(root, lead);
     if (lead.status !== 'checked')
-      gaps.push(`The next action reads as ${lead.status}. ${lead.statusReason ?? ''}`.trim());
+      gap(`The next action reads as ${lead.status}. ${lead.statusReason ?? ''}`.trim());
     for (const { section, count: n, read } of lead.omitted ?? [])
-      gaps.push(`${n} ${section} left out${read ? `: ${read}` : ''}`);
+      gap(
+        `${n ?? 'An unknown number of'} ${section} left out: ${read}`,
+        section === 'holds' || section === 'directives',
+      );
+    if (lead.clipped) gap(`The next action is cut: ${lead.clipped}`, true);
   } else {
     const { board } = await computeFittedResumeBoard(root, { reconcile: false });
     const { summary, projectHandoff, tasks: rows, _truncatedFields: withheld } = board;
@@ -181,27 +197,42 @@ async function firstRead(root: string, own: readonly string[]) {
       ...(projectHandoff && { projectHandoff }),
       ...(rows && { tasks: rows.items.map(({ id }) => id) }),
     });
-    if (withheld?.length) gaps.push(`Withheld for size: ${withheld.join(', ')}. cleo resume`);
+    if (withheld?.length)
+      gap(
+        `Withheld for size: ${withheld.join(', ')}. cleo resume`,
+        withheld.includes('summary') || withheld.includes('projectHandoff'),
+      );
   }
   const { savedStates }: { savedStates?: ResumeSavedStates } = view;
-  if (savedStates?.own?.clipped) gaps.push(`Your saved state is cut: ${savedStates.own.read}`);
+  if (savedStates?.own?.clipped) gap(`Your saved state is cut: ${savedStates.own.read}`, true);
   const text = JSON.stringify(view);
-  for (const id of own)
+  for (const { id } of own?.tasks ?? [])
     if (!new RegExp(`\\b${id}\\b`).test(text))
-      gaps.push(`Your task ${id} is not named: cleo show ${id} --full`);
-  return { gaps, view, lead };
+      gap(`Your task ${id} is not named: cleo show ${id} --full`, true);
+  return { gaps, serious, view, lead };
 }
 
 function nextAction(me: Seat, lead: ResumeLeadView | null, saved?: SessionReadySeat): Item {
-  if (lead?.savedNextAction) {
+  if (lead?.savedNextAction && (me.lead || !saved?.savedAt)) {
     const at = lead.checkpoint.savedAt ?? undefined;
     const newer = lead.workNoteCheck?.newer ?? 0;
     const read = 'cleo resume';
-    if (!me.lead || newer === 0)
+    if (!me.lead)
+      return {
+        state: 'check',
+        detail: "only the lead's handoff names one, not yours",
+        read,
+        fix: SAVE,
+      };
+    if (lead.status === 'checked' && newer === 0)
       return { state: 'stored', detail: "in the lead's handoff", at, read };
+    const why = [
+      ...(lead.status === 'checked' ? [] : [`it reads as ${lead.status}`]),
+      ...(newer ? [`${count(newer, 'note')} on its tasks came later`] : []),
+    ];
     return {
       state: 'check',
-      detail: `${count(newer, 'note')} on its tasks came after the lead's handoff: is it still right?`,
+      detail: `in the lead's handoff, but ${why.join(' and ')}: is it still right?`,
       at,
       read,
       fix: `cleo update ${lead.checkpoint.taskId} --checkpoint-task <task> --note "<next action>"`,
@@ -221,14 +252,26 @@ function nextAction(me: Seat, lead: ResumeLeadView | null, saved?: SessionReadyS
   };
 }
 
-function savedState(seat: SessionReadySeat | undefined): Item {
+function savedState(seat: SessionReadySeat | undefined, states: readonly SavedState[]): Item {
   if (!seat)
     return {
       state: 'check',
       detail: 'CLEO cannot tell which seat you are, so it cannot look for your state',
       fix: 'export CLEO_AGENT_ID=<your name>',
     };
-  if (!seat.savedAt) return { state: 'missing', detail: `${seat.seat} never saved one`, fix: SAVE };
+  if (!seat.savedAt) {
+    const caught = states.find(
+      ({ agent, kind }) => agent === seat.seat && kind !== MIRRORED_FILE_KIND,
+    );
+    if (!caught) return { state: 'missing', detail: `${seat.seat} never saved one`, fix: SAVE };
+    return {
+      state: 'check',
+      detail: `${seat.seat} never ran cleo save. Only ${caught.source} was kept: does it say all?`,
+      at: caught.createdAt,
+      read: savedStateRead(caught.id),
+      fix: SAVE,
+    };
+  }
   const at = seat.savedAt;
   const read = `cleo save --list --agent ${shellQuote(seat.seat)}`;
   const later = seat.tasks.filter(({ notedAt }) => (notedAt ?? '') > at).map(({ id }) => id);
@@ -239,6 +282,23 @@ function savedState(seat: SessionReadySeat | undefined): Item {
     at,
     read,
     fix: SAVE,
+  };
+}
+
+/**
+ * A claim carries the name in the session record before `CLEO_AGENT_ID`, so what the caller claimed
+ * may stand under the name of the session it shares. Nobody can tell whose it is but the caller.
+ */
+function sessionClaims(me: Seat, claims: readonly Claim[]): Item | undefined {
+  const { sessionId, sessionName } = me;
+  const held = claims.filter(
+    ({ agent, session }) => session === sessionId && agent === sessionName,
+  );
+  if (!sessionName || !held.length) return undefined;
+  return {
+    state: 'check',
+    detail: `${held.map(({ id }) => id).join(', ')} stand under ${sessionName}, the name of your session. Are any yours? The command below answers for that name`,
+    read: 'env -u CLEO_AGENT_ID cleo session ready',
   };
 }
 
@@ -292,16 +352,15 @@ async function handoffDocument(root: string): Promise<Item> {
 }
 
 async function decisions(root: string): Promise<Item> {
-  const { openOwnerQuestionTasks } = await import('../tasks/owner-ask.js');
+  const { openOwnerQuestionIds } = await import('../tasks/owner-ask.js');
   const db = getNativeTasksDb(root);
-  const questions = db && openOwnerQuestionTasks(db);
-  if (!db || !questions) return { state: 'none', detail: 'no decision is recorded' };
+  const asked = db && (await openOwnerQuestionIds(db, root));
+  if (!db || !asked) return { state: 'none', detail: 'no decision is recorded' };
   const row = db
     .prepare(
       "SELECT count(*) AS n, max(created_at) AS at FROM main.brain_decisions WHERE confirmation_state = 'accepted'",
     )
     .get();
-  const asked = [...questions.values()];
   return {
     state: 'stored',
     detail: `${count(Number(row?.['n'] ?? 0), 'accepted decision')}${row?.['at'] ? `, the last of ${row['at']}` : ''}; ${count(asked.length, 'open question')} for the owner`,
@@ -321,46 +380,77 @@ async function backup(root: string): Promise<Item> {
 }
 
 /** Changes, untracked files and commits that exist only in the checkouts of this seat. */
-async function checkouts(root: string, me: Seat, seats: SessionReadySeat[]) {
+async function checkouts(
+  root: string,
+  me: Seat,
+  seats: readonly SessionReadySeat[],
+): Promise<SessionReadyItem[]> {
   const { auditWorktrees } = await import('../doctor/worktrees.js');
-  const here = callerCheckout(root);
-  const own = new Set(seats.find((seat) => seat.own)?.tasks.map(({ id }) => id));
+  // Git may name a checkout by another path than the caller reached it by.
+  const real = (path: string) => (existsSync(path) ? realpathSync(path) : path);
+  const here = real(callerCheckout(root));
+  const held = seats.find((seat) => seat.own)?.tasks.map(({ id }) => id) ?? [];
+  const own = new Set(held);
   const { worktrees, registered, hasRemote } = await auditWorktrees(root, {
     waitMs: GIT_WAIT_MS,
     select: (trees) =>
-      trees.filter(({ path, taskId }) => path === here || (taskId && own.has(taskId))),
+      trees.filter(({ path, taskId }) => real(path) === here || (taskId && own.has(taskId))),
   });
-  const rows = worktrees.map((tree): SessionReadyItem => {
+  const rows = worktrees.flatMap((tree): SessionReadyItem[] => {
     const { path, branch, head, unassessed } = tree;
     const what = `work in ${path}`;
     const git = `git -C ${shellQuote(path)}`;
-    const files = (tree.dirtyTracked?.length ?? 0) + (tree.untracked?.length ?? 0);
+    const files = tree.dirtyTracked?.length ?? 0;
     const commits = hasRemote ? (tree.localOnlyCommits?.length ?? 0) : 0;
-    if (!files && !commits)
-      return unassessed.length
-        ? {
-            what,
-            state: 'check',
-            detail: `not read: ${unassessed.join(', ')}`,
-            fix: `${git} status`,
-          }
-        : { what, state: 'stored', detail: 'committed and pushed' };
-    const detail = `${count(files, 'uncommitted file')}, ${count(commits, 'unpushed commit')}`;
-    if (files && seats.length > 1 && !isGitLinkedCheckout(path))
-      return {
+    const found: SessionReadyItem[] = [];
+    // Never a command that adds these: they may be keys or notes, and origin may be public.
+    if (tree.untracked?.length)
+      found.push({
+        what: `untracked files in ${path}`,
+        state: 'check',
+        detail: `${count(tree.untracked.length, 'file')} only here. Add yours by name, never all at once`,
+        read: `${git} status --short`,
+      });
+    const detail = `${count(files, 'changed file')}, ${count(commits, 'unpushed commit')}`;
+    if (unassessed.length || tree.mergeInProgress || tree.rebaseInProgress) {
+      const why = unassessed.length
+        ? `not read: ${unassessed.join(', ')}`
+        : 'a merge or rebase is unfinished';
+      found.push({ what, state: 'check', detail: `${detail}; ${why}`, read: `${git} status` });
+    } else if (!files && !commits) {
+      const where = hasRemote ? 'committed and pushed' : 'committed. This repository has no remote';
+      found.push({ what, state: 'stored', detail: where });
+    } else if (files && seats.length > 1 && !isGitLinkedCheckout(path)) {
+      found.push({
         what,
         state: 'check',
         detail: `${detail}. Several seats share this checkout: which are yours?`,
         read: `${git} status --short`,
-      };
-    // Never onto the trunk: a rescue branch takes what was done on it, or on no branch.
-    const onBranch = branch && !TRUNKS.includes(branch);
-    const target = onBranch ? branch : `rescue/wip-${(head ?? '').slice(0, 7)}`;
-    const commit = `${onBranch ? '' : `${git} switch -c ${target} && `}${git} add -A && ${git} commit -m "wip"`;
-    const push = `${git} push origin HEAD:refs/heads/${shellQuote(target)}`;
-    const fix = [...(files ? [commit] : []), ...(hasRemote ? [push] : [])].join(' && ');
-    return { what, state: 'missing', detail, fix };
+      });
+    } else {
+      // Never onto the trunk: a rescue branch takes what was done on it, or on no branch.
+      const onBranch = branch && !TRUNKS.includes(branch);
+      const target = onBranch ? branch : `rescue/wip-${(head ?? '').slice(0, 7)}`;
+      const task = tree.taskId ?? (held.length === 1 ? held[0] : undefined);
+      const message = `chore: save work in progress${task ? ` (${task})` : ''}`;
+      const commit = [
+        ...(onBranch ? [] : [`${git} switch -c ${target}`]),
+        `${git} add -u`,
+        `${git} commit -m "${message}"`,
+      ];
+      const push = `${git} push origin HEAD:refs/heads/${shellQuote(target)}`;
+      const fix = [...(files ? commit : []), ...(hasRemote ? [push] : [])].join(' && ');
+      found.push({ what, state: 'missing', detail, fix });
+    }
+    return found;
   });
+  if (!worktrees.length)
+    rows.push({
+      what: `work in ${here}`,
+      state: 'check',
+      detail: 'Git lists no checkout here, so nothing was looked at',
+      read: 'cleo doctor worktrees',
+    });
   const others = registered - worktrees.length;
   if (me.lead && others > 0)
     rows.push({
@@ -386,7 +476,8 @@ async function scratch(task: string | undefined): Promise<Item | undefined> {
     .filter((pad) => names.includes(basename(dirname(pad))));
   const entries = pads.flatMap((pad) => readdirSync(pad));
   const [pad] = pads;
-  if (!pad || !entries.length) return { state: 'none', detail: 'the scratch folder is empty' };
+  if (!pad) return { state: 'none', detail: 'no scratch folder of this session was found' };
+  if (!entries.length) return { state: 'none', detail: 'the scratch folder is empty' };
   return {
     state: 'check',
     detail: `${entries.length} files and folders in ${pads.join(', ')}. A restart may delete them: which does the next session need?`,
@@ -453,13 +544,23 @@ export async function readSessionReady(projectRoot: string): Promise<SessionRead
   const { withoutGoalCopy } = await import('../goal/copy-stamp.js');
   return withoutGoalCopy(async () => {
     const me = await callerSeat(projectRoot);
-    const seats = await seatsOf(projectRoot, me);
+    const [claims, states] = await Promise.all([
+      openClaims(projectRoot),
+      listSavedStates(projectRoot),
+    ]);
+    const seats = seatsOf(me, claims, states);
     const own = seats.find((seat) => seat.own);
-    const { gaps, view, lead } = await firstRead(projectRoot, own?.tasks.map(({ id }) => id) ?? []);
+    const { gaps, serious, view, lead } = await firstRead(projectRoot, own);
     const items = (
       await Promise.all([
         item('next action', async () => nextAction(me, lead, own)),
-        item('saved state', async () => savedState(own)),
+        item('saved state', async () => savedState(own, states)),
+        item('what cleo resume shows', async () =>
+          serious.length
+            ? { state: 'check', detail: serious.join(' | '), read: 'cleo resume' }
+            : { state: 'stored', detail: 'every rule and all of your tasks', read: 'cleo resume' },
+        ),
+        item(`tasks claimed as ${me.sessionName}`, async () => sessionClaims(me, claims)),
         item('STOP and HOLD rules', () => holds(projectRoot)),
         item('open goals', () => goals(projectRoot)),
         item('handoff document', () => handoffDocument(projectRoot)),
