@@ -364,7 +364,8 @@ describe('long goal continuations (T15711)', () => {
         ...newer,
         lock: lockOf(yaml),
         createdAt: Date.now(),
-        updatedAt: Date.now(),
+        // Later than the tick below, so that a read without a name takes this one.
+        updatedAt: Date.now() + 60_000,
       }),
     );
 
