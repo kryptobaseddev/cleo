@@ -2262,8 +2262,13 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     expect(calls.filter((c) => c.startsWith('["run","list"'))).toEqual([]);
   }, 60_000);
 
-  it('a check that turned red two minutes after it was read keeps the next task open (T16533)', async () => {
-    const { repo, named, fixture, fixturePath, sweep } = await landPrsNaming([2]);
+  it('a required check that turned red two minutes after it was read keeps the next task open (T16533)', async () => {
+    const { repo, named, fixture, fixturePath, sweep, mergeRunGoing } = await landPrsNaming(
+      [2],
+      true,
+    );
+    // The required check, not the scope gate: that verdict is kept with the merged PR (T15241).
+    mergeRunGoing().finish();
     const [first = '', second = ''] = named[0] ?? [];
     const now = Date.now;
     let later = 0;
@@ -2278,6 +2283,7 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
           const runs = [
             ...(fixture.checkRunsBySha[repo.pr224.merge] ?? []),
             ...(fixture.workflowRunsBySha[repo.pr224.merge] ?? []),
+            ...(fixture.ciRunsBySha[repo.pr224.merge] ?? []),
           ];
           for (const run of runs) run['conclusion'] = 'failure';
           writeFileSync(fixturePath, JSON.stringify(fixture));
