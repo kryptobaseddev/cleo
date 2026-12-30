@@ -25,6 +25,7 @@ import {
   listProviderSessions,
   readProviderBinding,
   resolveBoundSession,
+  sessionLastSeenMs,
 } from '../store/session-store.js';
 
 /** The recorded standing of a session that may start a goal. */
@@ -306,6 +307,27 @@ export async function formerGoalHolder(
   }
   const [only] = found;
   return found.size === 1 && only !== undefined ? only : null;
+}
+
+/**
+ * When the harness session that holds a goal last did anything in CLEO (T16686). A turn that ends
+ * without a Stop leaves no other trace here.
+ *
+ * @param root - Project whose sessions are read.
+ * @param harness - The harness, as the goal runtime names it.
+ * @param target - Its session id.
+ * @returns Epoch milliseconds, or `null` when no open session is known for it.
+ */
+export async function goalHolderSeenAt(
+  root: string,
+  harness: string,
+  target: string,
+): Promise<number | null> {
+  const id = await formerGoalHolder(root, harness, target);
+  const session = id ? await getSession(id, root) : null;
+  if (session?.status !== 'active') return null;
+  const at = sessionLastSeenMs(session);
+  return Number.isFinite(at) && at > 0 ? at : null;
 }
 
 /**

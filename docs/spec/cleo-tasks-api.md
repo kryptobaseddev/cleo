@@ -224,7 +224,8 @@ types named in `TasksOps`; this spec does not copy them.
 | `tasks.analyze` | `cleo analyze` | Leverage scoring and bottleneck detection |
 | `tasks.impact` | `cleo reason impact --change "<text>"` | Keyword-match tasks affected by a change (`change` required) |
 | `tasks.next` | `cleo next` | Next-work suggestions |
-| `tasks.plan` | `cleo plan` | Composite planning view |
+| `tasks.plan` | `cleo next --all` | Composite planning view |
+| `tasks.plans` | `cleo plan [<task, slug or words>]` | Open plans with state, progress, people, next step and goal, or the plans a query names |
 | `tasks.relates` | `cleo relates suggest` / `discover` | Related-task discovery |
 | `tasks.complexity.estimate` | `cleo complexity estimate <id>` | small / medium / large estimate |
 | `tasks.history` | `cleo history log` / `work` | Task audit and work history |

@@ -16,8 +16,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { HookJsonValue } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   captureSideFiles,
   isNamedFile,
@@ -25,17 +25,19 @@ import {
   isWorkspace,
   judge,
   keptText,
+  projectOfSession,
   type RefusedSideFile,
   readText,
-  recordKind,
   refusalText,
   rememberNamedFiles,
+  type SaveSideFile,
+  type SideFileCopy,
 } from '../side-file-capture.js';
 
 let root: string;
 let home: string;
 let repo: string;
-let saved: SaveStateInput[];
+let saved: SideFileCopy[];
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-side-file-')));
@@ -47,20 +49,16 @@ beforeEach(() => {
   saved = [];
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 
-const save = async (input: SaveStateInput): Promise<SaveStateResult> => {
+const save: SaveSideFile = async (input) => {
   saved.push(input);
   return {
     id: `id${saved.length}`,
-    agent: input.agent ?? '',
     read: 'cleo save --show',
-    revision: 1,
-    digest: '',
-    changed: true,
     masked: input.text.includes('sk-ant-'),
-    notes: [],
   };
 };
 
@@ -131,10 +129,10 @@ describe('captureSideFiles', () => {
         project: repo,
         text: 'where I am',
         agent: 'claude-code:s1',
-        source: `file:${join(repo, 'RESUME.md')}`,
+        path: join(repo, 'RESUME.md'),
+        sessionId: 's1',
         kind: 'resume',
-        origin: { harness: 'claude-code', path: join(repo, 'RESUME.md') },
-        timeoutMs: 2000,
+        harness: 'claude-code',
       },
     ]);
     expect(refused).toEqual([
@@ -147,9 +145,62 @@ describe('captureSideFiles', () => {
     expect(JSON.stringify(lines())).not.toContain(repo);
   });
 
-  it('stores but does not refuse in observe mode', async () => {
+  it('only counts in observe mode', async () => {
     expect(await capture(resume(), { mode: 'observe' })).toEqual([]);
-    expect(saved).toHaveLength(1);
+    expect(saved).toEqual([]);
+    expect(lines()).toMatchObject([{ action: 'refuse', result: 'counted' }]);
+  });
+
+  it('refuses a clear name in a folder git ignores, keeps nothing and says so', async () => {
+    writeFileSync(join(repo, '.gitignore'), 'machine-notes/\n');
+    mkdirSync(join(repo, 'machine-notes'));
+    const files = ['machine-notes/RESUME.md', '.capture/RESUME.md'];
+    for (const name of files) {
+      const refused = await capture({ file_path: join(repo, name), content: 'mine' });
+      expect(refused).toEqual([{ path: join(repo, name), kind: 'resume' }]);
+      expect(refusalText(refused)).toContain('NOTHING of it was kept');
+      expect(refusalText(refused)).toContain('with cleo save');
+    }
+    await capture({ file_path: join(repo, 'machine-notes', 'result.txt'), content: 'a b c' });
+    expect(saved).toEqual([]);
+  });
+
+  it('keeps nothing of a repository inside a folder git ignores', async () => {
+    writeFileSync(join(repo, '.gitignore'), 'clones/\n');
+    const clone = join(repo, 'clones', 'other');
+    mkdirSync(join(clone, 'sub'), { recursive: true });
+    execFileSync('git', ['init', '-q', clone]);
+    expect(await capture({ file_path: join(clone, 'sub', 'RESUME.md'), content: 'x' })).toEqual([
+      { path: join(clone, 'sub', 'RESUME.md'), kind: 'resume' },
+    ]);
+    expect(saved).toEqual([]);
+  });
+
+  it.each([
+    '{"sideFiles":{"exclude":"notes"}}',
+    '{"sideFiles":{"exclude":[1]}}',
+    '{ broken',
+  ])('stores nothing while the list of excluded folders cannot be read: %s', async (config) => {
+    mkdirSync(join(repo, '.cleo'));
+    writeFileSync(join(repo, '.cleo', 'config.json'), config);
+    expect(await capture(resume())).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
+  it('leaves the excluded folders of the project and of the person alone', async () => {
+    vi.stubEnv('CLEO_CONFIG_HOME', join(home, 'config'));
+    const config = (dir: string, exclude: string[]) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'config.json'), JSON.stringify({ sideFiles: { exclude } }));
+    };
+    config(join(repo, '.cleo'), ['notes', '~/own']);
+    config(join(home, 'config'), ['drafts']);
+    for (const path of ['notes/a/TODO.md', 'drafts/TODO.md', '../home/own/TODO.md'])
+      expect(await capture({ file_path: join(repo, path), content: 'x' })).toEqual([]);
+    expect(saved).toEqual([]);
+    expect(await capture({ file_path: join(repo, 'notes-2/TODO.md'), content: 'x' })).toHaveLength(
+      1,
+    );
   });
 
   it('does nothing when off, and says once who runs without it', async () => {
@@ -188,6 +239,7 @@ describe('captureSideFiles', () => {
 
   it.each([
     ['echo a > plan.md; echo b >> plan.md', 'plan.md', 'a\nb\n'],
+    [String.raw`printf 'a\n' > plan.md; printf '%s\n' b >> plan.md`, 'plan.md', 'a\nb\n'],
     ["cat > ../x.md <<'E'\nnew state\nE\ncp ../x.md RESUME.md", 'RESUME.md', 'new state\n'],
   ])('follows the text through %s', async (command, file, text) => {
     // What lies on the disk is older than the line.
@@ -214,6 +266,9 @@ describe('captureSideFiles', () => {
     '. ../.env; echo "$ANY" > TODO.md',
     `python3 -c "open('TODO.md','w').write(open('../.env').read())"`,
     'echo "$API_TOKEN" > TODO.md',
+    'cat <<< "$API_TOKEN" > TODO.md',
+    'tee TODO.md <<< "$(cat ../.env)"',
+    'cat <<< "$(< ../.env)" > TODO.md',
   ])('never reads what a secret file went into: %s', async (command) => {
     writeFileSync(join(root, '.env'), 'A=1');
     expect(await capture({ command })).toEqual([]);
@@ -248,7 +303,7 @@ describe('captureSideFiles', () => {
     expect(lines()).toMatchObject([{ result: 'failed' }]);
   });
 
-  it("stores an agent's notes as notes, and not when the person named the file", () => {
+  it("only counts an agent's notes, and not when the person named the file", () => {
     const text = 'the third run failed because the lease of the other lead was still alive';
     // Not below the test's own folder: that one is temporary, where nothing is kept.
     const judged = (named: boolean) =>
@@ -264,8 +319,7 @@ describe('captureSideFiles', () => {
         },
         { HOME: home },
       );
-    expect(judged(false)).toMatchObject({ action: 'mirror', reason: 'agent-notes' });
-    expect(recordKind(judged(false))).toBe('notes');
+    expect(judged(false)).toMatchObject({ action: 'count', reason: 'agent-notes' });
     expect(judged(true).reason).toBe('named-by-person');
   });
 
@@ -282,7 +336,7 @@ describe('captureSideFiles', () => {
   it('mirrors a plan the harness demands', async () => {
     const plan = join(home, '.claude', 'plans', 'x.md');
     expect(await capture({ file_path: plan, content: 'step one' })).toEqual([]);
-    expect(saved).toMatchObject([{ text: 'step one', source: `file:${plan}`, kind: 'harness' }]);
+    expect(saved).toMatchObject([{ text: 'step one', path: plan, kind: 'harness' }]);
   });
 
   it('does not refuse a tracked file or one the person named', async () => {
@@ -303,6 +357,20 @@ describe('captureSideFiles', () => {
     expect(isNamedFile({ ...session, sessionId: 's2' }, 'notes.md', env)).toBe(false);
     const kept = readFileSync(join(home, '.cache/cleo/side-files/kimi-s1.names'), 'utf-8');
     expect(kept).toBe('notes.md\ntodo\n');
+  });
+
+  it('keeps files written beside every project in the last one the session worked in', async () => {
+    const session = { provider: 'codex', sessionId: 's1' };
+    const env = { HOME: home };
+    const other = join(root, 'other');
+    for (const project of [repo, other]) mkdirSync(join(project, '.cleo'), { recursive: true });
+    expect(projectOfSession(session, null, env)).toBeNull();
+    expect(projectOfSession(session, repo, env)).toBe(repo);
+    expect(projectOfSession(session, other, env)).toBe(other);
+    expect(projectOfSession(session, null, env)).toBe(other);
+    expect(projectOfSession({ ...session, sessionId: 's2' }, null, env)).toBeNull();
+    rmSync(other, { recursive: true });
+    expect(projectOfSession(session, null, env)).toBeNull();
   });
 
   it('stores nothing from a notes vault that git keeps', async () => {

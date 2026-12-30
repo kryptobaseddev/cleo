@@ -41,28 +41,6 @@ const STATES: readonly ResumeStateClass[] = [
   'proposed',
 ];
 
-/** What stays above the saved states: a read-only notice, and the goal (in the board's summary). */
-const ABOVE_SAVED_STATES = ['notice', 'goal', 'summary'];
-
-/** The board or lead view with the saved states ahead of it (T16577). */
-async function withSavedStates(projectRoot: string, view: object): Promise<object> {
-  try {
-    const { savedStatesForResume } = await import('@cleocode/core/sessions/save-state.js');
-    const savedStates = await savedStatesForResume(projectRoot);
-    if (!savedStates) return view;
-    const above = Object.entries(view).filter(([key]) => ABOVE_SAVED_STATES.includes(key));
-    return { ...Object.fromEntries(above), savedStates, ...view };
-  } catch (error) {
-    // The rest of the board must still come, and it must not look as if nothing was saved.
-    const { pushWarning } = await import('@cleocode/lafs/envelope');
-    pushWarning({
-      code: 'W_SAVED_STATE_UNREAD',
-      message: `Saved states could not be read: ${error instanceof Error ? error.message : String(error)}. Run cleo save --list.`,
-    });
-    return view;
-  }
-}
-
 /** A goal ended with `cleo goal end` is named on one resume, then no more (T16589). */
 async function endsWereShown(goal: ResumeGoal | undefined, startedAt: number): Promise<void> {
   if (!goal || !('line' in goal) || !goal.line?.includes(' ended by ')) return;
@@ -128,6 +106,7 @@ export const resumeCommand = defineCommand({
   },
   async run({ args }) {
     const startedAt = Date.now();
+    const { withSavedStates } = await import('@cleocode/core/sessions/save-state.js');
     const state = args.state as string | undefined;
     const limit = args.limit === undefined ? undefined : Number(args.limit);
     const cursor = args.cursor as string | undefined;
