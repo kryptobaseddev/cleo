@@ -71,6 +71,45 @@ describe('capEnvelopeData (T15046)', () => {
     expect(result.data).toMatchObject({ sessionNotes, savedStates });
   });
 
+  it.each([
+    0, 2000, 4000, 5000, 5500, 6000, 6500, 7000, 7500,
+  ])('T16615: plan lines cost no goal or hold in a briefing with %i bytes of holds', (size) => {
+    const goal = { status: 'running', goal: 'release', runId: 'r1', read: 'cleo goal status' };
+    const plans = {
+      count: 3,
+      waitingOnOwner: 1,
+      lines: [1, 2, 3].map((n) => `Plan ${n} ${'p'.repeat(120)}: cleo docs fetch plan-${n}`),
+      read: 'cleo docs list --type plan',
+    };
+    const current = Array.from({ length: Math.floor(size / 100) }, (_, i) => ({
+      text: `HOLD ${i} `.padEnd(80, 'h'),
+    }));
+    const briefing = (withPlans: boolean) => ({
+      resume: {
+        goal,
+        ...(withPlans && { plans }),
+        projectAnchors: { status: 'valid', directives: { current } },
+        totals: { all: 1 },
+        open: { ready: 1 },
+        next: 'cleo resume',
+      },
+      lastSession: null,
+      nextTasks: ['x'.repeat(9000)],
+    });
+    const cut = (withPlans: boolean) => {
+      const out = capEnvelopeData(briefing(withPlans), { fullView: FULL_VIEW });
+      expect(out.bytes).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
+      return (out.data as { resume?: ReturnType<typeof briefing>['resume'] }).resume;
+    };
+    const before = cut(false);
+    const after = cut(true);
+    expect(after?.goal).toEqual(goal);
+    expect(after?.projectAnchors).toEqual(before?.projectAnchors);
+    // Whole lines or none: a cut line would lose the command that opens the plan.
+    for (const line of after?.plans?.lines ?? []) expect(plans.lines).toContain(line);
+    if (size <= 4000) expect(after?.plans).toEqual(plans);
+  });
+
   it('cuts unprotected fields before protected ones', () => {
     const data = {
       id: 'x',
