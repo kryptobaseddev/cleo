@@ -17,6 +17,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { captureTableDef } from '../capture.js';
+import { accountRebaseRows } from '../held.js';
 import type { StagedTxn } from '../inbox.js';
 import { planRepair } from '../repair.js';
 import { type RowMetaFull, readRowMetaFull, restoreRowMeta } from '../row-meta.js';
@@ -145,9 +146,6 @@ export function restoreMissingRows(
     return withApplyFrame<boolean>(db, opts.scope, null, (api) => {
       // Without a frame label the sealer would send the row as a new write.
       if (api.frame === null) return false;
-      const live = db.prepare('SELECT live FROM _sync_ledger WHERE tbl = ?').get(m.table) as
-        | { live: number }
-        | undefined;
       db.exec('SAVEPOINT restore_missing');
       const { result, conflicts } = applyOne(
         {
@@ -167,10 +165,8 @@ export function restoreMissingRows(
         rowChash(db, opts.scope, def, m.uid) === m.meta.chash;
       if (exact) {
         restoreRowMeta(db, m.table, m.uid, m.meta);
-        // The counter never stopped counting the row.
-        if (live) {
-          db.prepare('UPDATE _sync_ledger SET live = ? WHERE tbl = ?').run(live.live, m.table);
-        }
+        // The counter never stopped counting the row, and the seal of this insert counts it again.
+        accountRebaseRows(db, m.table, -1);
       } else db.exec('ROLLBACK TO restore_missing');
       db.exec('RELEASE restore_missing');
       return exact;

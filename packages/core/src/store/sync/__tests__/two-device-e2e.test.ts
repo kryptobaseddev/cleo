@@ -1040,7 +1040,8 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     const want = all(b);
     // T4 and its label are A's own, T6 came from B, and T5 has a newer title from B.
     dropCaptureTriggers(a.db);
-    a.db.exec("DELETE FROM tasks_tasks WHERE id IN ('T4', 'T5', 'T6')");
+    a.db.exec(`DELETE FROM tasks_tasks WHERE id IN ('T4', 'T5', 'T6');
+      DELETE FROM tasks_task_labels WHERE task_id = 'T4'`);
     installCaptureTriggers(a.db, 'project');
     const tables = ['tasks_tasks', 'tasks_task_labels'];
     markSuspect(a.db, 'project', tables);
@@ -1079,6 +1080,10 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       after.tables.every((t) => t.cleared),
       JSON.stringify(after.tables),
     ).toBe(true);
+    expect(
+      after.tables.map((t) => t.ledger),
+      'the row counter drifted',
+    ).toEqual([null, null]);
     expect(
       (a.db.prepare('SELECT count(*) AS n FROM _sync_txn').get() as { n: number }).n,
       'a row brought back was sealed as a new change',
