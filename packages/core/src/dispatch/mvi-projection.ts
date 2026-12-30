@@ -156,6 +156,8 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'kind',
     'relationCounts',
     'notePage',
+    // T16616: the plan a task search found on the task.
+    'plan',
   ]),
   epic: new Set(['id', 'title', 'status', 'priority', 'parentId', 'type', 'kind', 'childRollup']),
   saga: new Set(['id', 'title', 'status', 'priority', 'type', 'label', 'childRollup']),
@@ -170,6 +172,12 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'createdAt',
     'refCount',
     'description',
+    // T16616: what a list row is called, who owns it and whether it is current.
+    'title',
+    'ownerId',
+    'status',
+    'older',
+    'revisionOf',
     // T13684: the base an edit must declare (docs.update baseVersionUid).
     'headVersionUid',
   ]),
@@ -889,6 +897,7 @@ function reserveResume(
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
   // A partial proof, run id or next criterion is misleading after a restart.
   if (isRecord(summary['goal'])) paths.push(prefix + '/goal');
+  if (isRecord(summary['plans'])) paths.push(prefix + '/plans');
   // T15942: a missing action is a warning in its own right. The preview lists can shrink.
   const checkpoint = summary['leadCheckpoint'];
   if (
@@ -1231,6 +1240,7 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
   if (isRecord(root['worktreeRecovery'])) paths.push('/worktreeRecovery');
   // Bounded where the briefing reads them (T16411).
   if (isRecord(root['sessionNotes'])) paths.push('/sessionNotes');
+  if (isRecord(root['savedStates'])) paths.push('/savedStates');
   const resume = root['resume'];
   if (isRecord(resume) && Array.isArray(resume['ready'])) {
     // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.
@@ -1520,6 +1530,14 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     }
     const over = () => jsonBytes(minimal) > capBytes;
     const original = 'lastSession' in essential && isRecord(anchors) ? { ...anchors } : null;
+    // All plan lines but the first give way before a root record, that one before a hold or a
+    // rule, and the goal never does (T16615). What still fits comes back below.
+    const plans = summary['plans'];
+    const planLines = isRecord(plans) && Array.isArray(plans['lines']) ? plans['lines'] : [];
+    const showPlans = (lines: unknown[]) => {
+      if (isRecord(plans)) summary['plans'] = { ...plans, lines };
+    };
+    if (over()) showPlans(planLines.slice(0, 1));
     if (original && isRecord(anchors)) fitRootRecords(anchors, options.fullView, over);
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
@@ -1534,6 +1552,9 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
         disclosure._capped.trimmedCount = disclosure._capped.trimmed.length;
       }
     }
+    // The rows below can carry a hold, so the last plan line goes first.
+    if (over()) showPlans([]);
+    if (over()) Reflect.deleteProperty(summary, 'plans');
     const jobs = summary['registeredJobs'];
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
       jobs['preview'] = [];
@@ -1550,6 +1571,13 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     if (original && isRecord(anchors)) {
       fitResumeCore(minimal, anchors, options.fullView, over);
       restoreNewerRootReads(anchors, original, over);
+    }
+    for (let shown = planLines.length; shown >= 0; shown--) {
+      const before = summary['plans'];
+      showPlans(planLines.slice(0, shown));
+      if (!over()) break;
+      if (before === undefined) Reflect.deleteProperty(summary, 'plans');
+      else summary['plans'] = before;
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }

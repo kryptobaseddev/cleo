@@ -433,17 +433,34 @@ fn supervised_fallback_reports_sigabrt_as_cli_aborted_envelope() {
         f.root.join("bin").display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
-        .args(["show", "T1"])
-        .env_remove("NODE_OPTIONS")
-        .env("CLEO_HOME", f.root.join("home"))
-        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
-        .env("CLEO_LAUNCH_HEAP_MB", "512")
-        .env("CLEO_WARM", "0")
-        .env("CLEO_NATIVE", "0")
-        .env("PATH", path)
-        .output()
-        .unwrap();
+    let abort = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+            .args(args)
+            .env_remove("NODE_OPTIONS")
+            .env("CLEO_HOME", f.root.join("home"))
+            .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+            .env("CLEO_LAUNCH_HEAP_MB", "512")
+            .env("CLEO_WARM", "0")
+            .env("CLEO_NATIVE", "0")
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    // T16627: stdout made for a shell variable stays empty, the envelope goes to stderr.
+    for form in [
+        &["show", "T1", "--field", "/data/task/title"][..],
+        &["show", "T1", "--output=id"][..],
+        &["show", "T1", "--output", "silent"][..],
+    ] {
+        let out = abort(form);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"", "{form:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let envelope: serde_json::Value =
+            serde_json::from_str(stderr.lines().next().unwrap()).unwrap();
+        assert_eq!(envelope["error"]["codeName"], "E_CLI_ABORTED");
+    }
+    let out = abort(&["show", "T1"]);
     assert_eq!(out.status.code(), Some(1));
     let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(envelope["success"], false);

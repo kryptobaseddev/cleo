@@ -14,7 +14,7 @@ import type {
 import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { cutChanges } from '../tasks/owner-ask.js';
 import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, recoveredMark } from './handoff.js';
-import { HOLD_CHECK_BRIEF, unshownHolds } from './task-holds.js';
+import { HOLD_CHECK_BRIEF, isOwnerHold, unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -353,11 +353,10 @@ function build(
       ({ section }) =>
         section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
     );
-  // Those of other sessions stand last, after the rules of the lead too (T16129).
-  const ordered = [
-    ...holds.filter((hold) => !hold.foreign),
-    ...holds.filter((hold) => hold.foreign),
-  ];
+  // Those of other sessions stand last, after the rules of the lead too (T16129), but the
+  // owner's stand first whoever wrote them down (T16632).
+  const last = (hold: LeadHoldSource) => hold.foreign && !isOwnerHold(hold.text);
+  const ordered = [...holds.filter((hold) => !last(hold)), ...holds.filter(last)];
   const shown = ordered.map(
     ({ noteNumber: _, rule: _rule, foreign: _foreign, below: _below, ...hold }) => {
       const { directiveId, text } = hold;
@@ -799,7 +798,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
-  if (view.goal?.status === 'unknown' || view.goal?.status === 'withheld') gaps.add('goal');
+  if (view.goal && view.goal.status !== 'none' && !('runId' in view.goal)) gaps.add('goal');
   if (view.decisions?.count === null) gaps.add('decisions');
   if (view.unmetVerdicts?.count === null) gaps.add('review verdicts');
   if (view.changedSinceSave?.count === null) gaps.add('decision changes');

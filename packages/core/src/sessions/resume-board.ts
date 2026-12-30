@@ -890,7 +890,7 @@ export async function prepareLeadCheckpoint(
         'Run cleo resume and review the current direction.',
       );
     }
-    // Replacing a checkpoint retires its root holds. Carry them forward, even on a rebind.
+    // A rebind can move the checkpoint to a task without them. Carry the root holds forward.
     const { standing: holds } = await leadTaskHolds(
       projectRoot,
       nativeDb(projectRoot),
@@ -1049,6 +1049,8 @@ export interface ResumeLeadBoard
   decisionsRead?: string;
   /** Worktrees CLEO removed by itself (T16412). Absent when there was none. */
   removedWorktrees?: WorktreeAutoRemovals;
+  /** Merged PRs whose tasks are still open, with the command that closes them (T16543). */
+  unclosedMerges?: string;
 }
 
 /**
@@ -1152,6 +1154,26 @@ export async function readResumeLead(
   const unshown = await holdsCheck(taskHolds?.standing ?? []);
   const { HOLD_CHECK } = await import('./task-holds.js');
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const page = await finishRemovals(source);
+    const { unclosedMerges } = await import('../tasks/unclosed-merges.js');
+    // Every hold and count above comes first; `cleo briefing` always has this line.
+    const merges = await unclosedMerges(projectRoot).catch(() => null);
+    if (!merges) return page;
+    const brief = { ...page, unclosedMerges: merges.brief };
+    return fitLeadAddition(
+      page,
+      limit,
+      { ...page, unclosedMerges: merges.full },
+      brief,
+      { ...brief, guidance: undefined },
+      {
+        ...brief,
+        guidance: undefined,
+        roots: page.roots.map((row) => ({ ...row, title: undefined })),
+      },
+    );
+  };
+  const finishRemovals = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const page = await finishAction(source);
     const { readWorktreeAutoRemovals } = await import('../worktree/audit.js');
     const removed = readWorktreeAutoRemovals(projectRoot, saved?.at ?? null);
@@ -2167,7 +2189,7 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
       (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
     suffix &&
     ((compact && suffix === '}') ||
-      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}"|,"headsUnverified":true)?(?:,"rootNotes":\{[^{}]*\})?(?:(?:,"seat":"(?:beside|provisional|none)")?,"unverified":true)?\}$/.test(
+      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}"|,"headsUnverified":true)?(?:,"rootNotes":\{[^{}]*\})?(?:,"keepsHolds":true)?(?:(?:,"seat":"(?:beside|provisional|none)")?,"unverified":true)?\}$/.test(
         suffix,
       )) &&
     !more.length
@@ -2617,12 +2639,26 @@ function hasStoredGoal(root: string): boolean {
   }
 }
 
+/** The open plans. Their reader loads only once the project has a plan document (T16615). */
+async function projectPlans(root: string): Promise<ResumeSummary['plans']> {
+  try {
+    const plan = nativeDb(root)
+      .prepare("SELECT 1 FROM main.docs_attachments WHERE type = 'plan' LIMIT 1")
+      .get();
+    if (!plan) return undefined;
+  } catch {
+    // The reader below reports an unreadable store as an unknown count.
+  }
+  const { openPlansOrUnknown } = await import('../docs/open-plans.js');
+  return openPlansOrUnknown(root);
+}
+
 /** The goal's line has its place from the start, in every view. Its other facts take spare bytes. */
 function goalRead(goal: NonNullable<ResumeSummary['goal']>) {
   if (goal.status === 'none') return {};
   if (!('runId' in goal)) return { goal };
-  const { line, read } = goal;
-  return { goal: { status: 'withheld' as const, ...(line && { line }), read } };
+  const { status, line, read } = goal;
+  return { goal: { status, ...(line && { line }), read } };
 }
 
 /** Only the saved action and blockers can name decisions outside a lead's roots. */
@@ -3769,6 +3805,7 @@ async function leadTaskHolds(
       outsideHoldsLine,
       authorName,
       retiredBy,
+      ownerFirst,
       HOLD_CHECK,
     },
     { readNoteRetirements, readNoteAuthors },
@@ -3842,13 +3879,15 @@ async function leadTaskHolds(
   };
   const quote = (holds: readonly TaskHold[]): ResumeLeadHolds => ({
     total: holds.length,
-    notes: holds.slice(0, HOLDS_MAX).map(({ taskId, at, noteNumber, text: hold, author }) => ({
-      taskId,
-      at,
-      beforeNote: noteNumber,
-      text: holdQuote(hold),
-      ...(author && { author }),
-    })),
+    notes: ownerFirst(holds)
+      .slice(0, HOLDS_MAX)
+      .map(({ taskId, at, noteNumber, text: hold, author }) => ({
+        taskId,
+        at,
+        beforeNote: noteNumber,
+        text: holdQuote(hold),
+        ...(author && { author }),
+      })),
   });
   const lent = [...rootHolds, ...targets.flatMap((row) => row.standing)].filter(
     (hold) => hold.unverified,
@@ -3860,10 +3899,10 @@ async function leadTaskHolds(
     ...own,
     ...onRoots,
     ...onTargets(false),
-    ...below
-      .flatMap((row) => row.standing)
-      .sort(newest)
-      .map((hold) => ({ ...hold, below: true as const })),
+    ...ownerFirst(below.flatMap((row) => row.standing).sort(newest)).map((hold) => ({
+      ...hold,
+      below: true as const,
+    })),
   ];
   const held = [...kept, ...(found ? own : []), ...onRoots.filter(outranks)];
   const outranking = new Set<TaskHold>(held);
@@ -4206,7 +4245,7 @@ async function leadResumeView(
   const { directivesByAuthor, listLeadDirectives, readLeadAgent } = await import(
     '../store/lead-directives.js'
   );
-  const { HOLD_CHECK_BRIEF } = await import('./task-holds.js');
+  const { HOLD_CHECK_BRIEF, ownerFirst } = await import('./task-holds.js');
   const {
     standing: taskHolds = [],
     retired = [],
@@ -4430,19 +4469,21 @@ async function leadResumeView(
       },
     }),
     holds: [
-      ...standing.filter((hold) => !hold.rule && !hold.foreign),
-      ...taskHolds
-        .slice(0, taskHolds.length - unlisted)
-        .map(({ taskId, noteNumber, at, text, below, author }) => ({
-          taskId,
-          noteNumber,
-          at,
-          text,
-          ...(author && { author }),
-          ...(below && { below }),
-        })),
-      ...standing.filter((hold) => hold.foreign),
-      ...fromSessions.holds,
+      ...ownerFirst<LeadHoldSource>([
+        ...standing.filter((hold) => !hold.rule && !hold.foreign),
+        ...taskHolds
+          .slice(0, taskHolds.length - unlisted)
+          .map(({ taskId, noteNumber, at, text, below, author }) => ({
+            taskId,
+            noteNumber,
+            at,
+            text,
+            ...(author && { author }),
+            ...(below && { below }),
+          })),
+        ...standing.filter((hold) => hold.foreign),
+        ...fromSessions.holds,
+      ]),
       ...standing.filter((hold) => hold.rule),
     ],
     blockers: saved.blockers,
@@ -4960,6 +5001,19 @@ async function addLeadFacts(
         return { ...fitted, decisions: { count, items: shown, ...(rest && { read }) } };
       }),
       { ...fitted, decisions: { count, items: [], read } },
+    );
+  }
+  // Plans never cost a goal, hold, action, PR head or decision, so they come after those. One
+  // line may fold the sync line, task notes and titles (T16615).
+  const plans = await projectPlans(root);
+  if (plans) {
+    const some = (shown: number) => ({ ...plans, lines: plans.lines.slice(0, shown) });
+    const folded = leanerViews(fitted, headsPage).slice(0, 4);
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...plans.lines.map((_, i) => ({ ...fitted, plans: some(plans.lines.length - i) })),
+      ...[1, 0].flatMap((shown) => folded.map((page) => ({ ...page, plans: some(shown) }))),
     );
   }
   if (projectLesson !== undefined) {
@@ -5538,8 +5592,10 @@ async function summarize(
   const held = mayHoldWork(db)
     ? await (await import('./orphan-recovery.js')).readHeldWork(projectRoot)
     : {};
+  const plans = await projectPlans(projectRoot);
   const summary: ResumeSummary = {
     goal: await projectGoal(projectRoot),
+    ...(plans && { plans }),
     ...held,
     projectAnchors: {
       ...anchors,

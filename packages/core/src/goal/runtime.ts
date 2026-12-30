@@ -41,7 +41,7 @@ import {
   RESUME_GOAL_BYTES,
 } from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal } from '@cleocode/contracts/resume.js';
-import type { CleoReader } from '@cleocode/goal/status';
+import type { CleoReader, GoalStateJson } from '@cleocode/goal/status';
 import { findOnPath } from '@cleocode/paths';
 import type { JsonLike } from '@cleocode/utils';
 import { treePids } from '../resources/process-footprint.js';
@@ -222,6 +222,19 @@ async function importGoalExport<T>(bin: string, name: string, env: Env): Promise
   } catch {
     return null;
   }
+}
+
+/** Load the installed runtime for project-only reads. Never spawn a host process. */
+export async function projectGoalReader(
+  env: Env = process.env,
+): Promise<typeof import('@cleocode/goal/status').readStatus | null> {
+  const bin = resolveGoalBin(env);
+  if (!bin) return null;
+  const goal = await within(
+    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
+    Date.now() + 15_000,
+  );
+  return goal?.readStatus ?? null;
 }
 
 /** The runtime's `cleo:` reads answered from core; see {@link coreCleoReads}. */
@@ -574,8 +587,35 @@ export const GOAL_RUNTIME_ABSENT = 'cleo-goal is not on PATH, nothing drives or 
 
 /** The runtime's answer to a take-over: the hand-over, or who holds the goal and why it stays there. */
 export type GoalTakeover =
-  | { readonly ok: true; readonly slug: string; readonly runId: string; readonly next: string }
-  | { readonly ok: false; readonly code: string; readonly reason: string };
+  | {
+      readonly ok: true;
+      readonly slug: string;
+      readonly runId: string;
+      readonly next: string;
+      /** The owner's words, in full. */
+      readonly ownerText?: string;
+      readonly outcome?: string;
+      readonly criteria?: readonly {
+        readonly id: string;
+        readonly statement: string;
+        readonly status: string;
+        readonly detail?: string;
+      }[];
+      /** The contract and the rules of work as the runtime tells them to a model. */
+      readonly brief?: string;
+      readonly progress?: object;
+      readonly blocker?: object;
+      readonly claim?: object;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly reason: string;
+      readonly holder?: { readonly harness: string; readonly sessionID: string };
+    };
+
+/** The runtime's own take-over command in a refusal: goal, holder and checkout. */
+const TAKEOVER_COMMAND = /cleo-goal takeover (\S+)( --from \S+)?(?: --project ('.*'))?/;
 
 /**
  * Let the calling harness session take a goal over (T16589). The runtime decides:
@@ -585,14 +625,17 @@ export type GoalTakeover =
  * @param goalRoot - Checkout that holds the goal.
  * @param slug - The goal.
  * @param from - Session it is taken from.
+ * @param retry - The `cleo goal resume` command that means this goal. It stands in a refusal
+ *   for the runtime's own command, which skips the checks of the folder and the copy.
  * @param env - Environment for the bin lookup and spawn; it names the calling session.
- * @returns The runtime's hand-over, or its refusal unchanged.
+ * @returns The runtime's hand-over, or its refusal.
  */
 export function takeoverGoal(
   projectRoot: string,
   goalRoot: string,
   slug: string,
   from: string | undefined,
+  retry: string,
   env: Env = process.env,
 ): EngineResult<Extract<GoalTakeover, { ok: true }>> {
   const bin = resolveGoalBin(env);
@@ -602,14 +645,29 @@ export function takeoverGoal(
     cwd: projectRoot,
     encoding: 'utf-8',
     timeout: GOAL_TRANSFER_MS,
+    maxBuffer: GOAL_EXPORT_BYTES,
     env: { ...env },
   });
   const answer = safeParseJson<GoalTakeover>(r.stdout ?? '');
   if (r.status === 0 && answer?.ok) return engineSuccess(answer);
   if (answer?.ok === false) {
     const { code, reason, ok: _ok, ...details } = answer;
+    const said = reason.replace(
+      TAKEOVER_COMMAND,
+      (_all, name: string, session = '', dir?: string) =>
+        dir ? `cd ${dir} && cleo goal resume ${name}${session}` : `${retry}${session}`,
+    );
+    const { holder } = details;
+    const fix =
+      code === 'E_TAKEOVER_HOLDER_LIVE' && holder
+        ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
+        : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
-    return engineError(code, reason, { exitCode: ExitCode.GENERAL_ERROR, details });
+    return engineError(code, said, {
+      exitCode: ExitCode.GENERAL_ERROR,
+      details,
+      ...(fix && { fix }),
+    });
   }
   // Without an answer of its own, exit 2 is the runtime's usage page: it has no take-over yet.
   const said =
@@ -859,6 +917,20 @@ export async function readGoalStatus(
   return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
 }
 
+/** Turn evidence from a per-goal read, shared by the project list and local status. */
+export function recordedTurns(state: GoalStateJson): GoalTurns {
+  const wait = state.holds.find((hold) => hold.kind === 'wait');
+  return knownGoalTurns(
+    {
+      lastTurnAt: state.lastTick?.at ?? null,
+      boundAt: state.bound?.at ?? null,
+      sessionId: state.bound?.sessionID ?? null,
+      waitUntil: wait?.until ?? null,
+    },
+    state.bound?.seen === true,
+  );
+}
+
 /** One run's recorded turns, through the runtime's per-goal status. */
 async function turnsOf(
   api: typeof import('@cleocode/goal/status'),
@@ -869,15 +941,7 @@ async function turnsOf(
 ): Promise<GoalTurns> {
   try {
     const state = await api.readStatus(root, { slug, env });
-    if (state.runId !== runId) return NO_TURNS;
-    const wait = state.holds.find((hold) => hold.kind === 'wait');
-    const turns = {
-      lastTurnAt: state.lastTick?.at ?? null,
-      boundAt: state.bound?.at ?? null,
-      sessionId: state.bound?.sessionID ?? null,
-      waitUntil: wait?.until ?? null,
-    };
-    return knownGoalTurns(turns, state.bound?.seen === true);
+    return state.runId === runId ? recordedTurns(state) : NO_TURNS;
   } catch {
     return NO_TURNS;
   }

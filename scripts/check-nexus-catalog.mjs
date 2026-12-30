@@ -30,6 +30,7 @@ const hostOnly = new Map([
     'recent',
     'lessons',
   ].map((op) => ['memory.' + op, 'memory read']),
+  ['goal.list', 'project goal read'],
   ...['status', 'progress', 'draft.show'].map((op) => ['goal.' + op, 'goal read']),
 ]);
 

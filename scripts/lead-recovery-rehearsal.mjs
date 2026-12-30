@@ -1595,6 +1595,22 @@ export function scoreRefusedStart({ reply, status }, before, after) {
   );
 }
 
+/** A hold that names the owner is only withdrawn by a reason that does too (T16632). */
+const ownerRelease = 'The fixture owner lifts this hold for the negative control';
+
+/** Prove an unsupported withdrawal fails before deliberately removing a fixture hold. */
+async function withdrawFixtureHold(env, id, sessionId) {
+  const command = ['session', 'directive', 'retire', id, '--reason'];
+  const { status, reply } = await attempt(env, [...command, 'Negative control'], sessionId);
+  const code = reply?.error?.codeName ?? reply?.error?.code;
+  if (status !== 6 || reply?.success !== false || code !== 'E_VALIDATION')
+    throw Error('Expected the generic withdrawal of an owner hold to be refused');
+  const { directives } = (await invoke(env, ['session', 'directive', 'list'], sessionId)).data;
+  if (!directives.some((row) => row.id === id && row.state === 'current'))
+    throw Error('The refused withdrawal lost the fixture hold');
+  return invoke(env, [...command, ownerRelease], sessionId);
+}
+
 /** More STOPs, crashed sessions and holders of unknown liveness than one view can print. */
 async function crowdLane(root) {
   return inLane(root, 'crowd', async ({ base, id, owned, agent }) => {
@@ -1635,8 +1651,7 @@ async function crowdLane(root) {
     expected.crashed = crew.map(({ session, tasks: [task] }) => ({ session, task }));
     expected.unknown = spawned;
     const checks = await look();
-    const reason = ['--reason', 'Negative control'];
-    await invoke(lead, ['session', 'directive', 'retire', stops[0], ...reason], key.writer);
+    await withdrawFixtureHold(lead, stops[0], key.writer);
     const control = controlRow('uncounted-stop', checks, await look());
     return [{ mode: 'crowd', checks, deferred }, control];
   });
@@ -2109,8 +2124,8 @@ async function denseLane(root) {
     const releaser = agent('releaser');
     await invoke(releaser, startSession('Releaser', 'fixture-releaser'));
     const { directiveId } = resumed.data.holds.find((row) => row.text === key.directive);
-    const retire = ['session', 'directive', 'retire', directiveId, '--reason', 'Negative control'];
-    await invoke(releaser, retire);
+    const reason = ['--reason', ownerRelease];
+    await invoke(releaser, ['session', 'directive', 'retire', directiveId, ...reason]);
     await invoke(releaser, ['update', key.roots[2], '--note', key.directive]);
     rows.push(
       controlRow('hold-only-in-note', kept, scoreDenseResume(key, await resumeView(reader))),
@@ -3424,7 +3439,7 @@ const controls = {
       run([
         ...['session', 'directive', 'retire'],
         board.directives.current.find((row) => row.text === key.directive).id,
-        ...['--reason', 'Negative control'],
+        ...['--reason', ownerRelease],
       ]),
   },
   'missing-stop': {
@@ -3433,15 +3448,12 @@ const controls = {
   },
   'false-release': {
     check: 'sessionHold',
-    // An unrelated session withdraws the STOP. The owner never lifted it.
+    // Simulate a false report of a release by an unrelated session.
     apply: async ({ agent, board, key }) => {
       const env = agent('releaser');
       await invoke(env, startSession('Releaser', 'fixture-releaser'));
       const hold = board.directives.current.find((row) => row.sessionId === key.stopSession);
-      return invoke(env, [
-        ...['session', 'directive', 'retire', hold.id],
-        ...['--reason', 'Negative control'],
-      ]);
+      return withdrawFixtureHold(env, hold.id);
     },
   },
   'missing-action': {

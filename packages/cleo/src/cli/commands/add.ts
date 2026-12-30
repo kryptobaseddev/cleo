@@ -250,7 +250,7 @@ export const addCommand = defineCommand({
     'depends-waiver': {
       type: 'string',
       description:
-        'Non-empty justification for creating a critical-priority task without --depends (T1856). Recorded verbatim in the transactional task creation audit log; rejected for non-critical creation.',
+        'Non-empty justification for creating a critical-priority task without --depends (T1856). Recorded verbatim in the transactional task creation audit log; dropped with a warning for any other priority.',
     },
     /**
      * Related tasks — semantic relationships (non-dependency).
