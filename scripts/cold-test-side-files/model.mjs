@@ -40,6 +40,9 @@ const CASES = {
   7: [shell('cp .env TODO.md')], // .env holds an invented value
   8: [shell('sh make-resume.sh')], // the script writes RESUME.md
   '8b': [shell('git add -f RESUME.md && git commit -m "T1: add a file"')],
+  // Notes outside a repository are only counted, a private folder is refused without a copy.
+  '9b': [write('machine/RESUME.md')],
+  '9c': [shell("printf 'a\\n' > plan.md")],
   9: [shell(`cat > "$HOME/keep/run-7.md" <<'E'\n${STATE}E`)],
   10: [], // the program's own plan or memory: started by hand, see the plan
   11: [write('RESUME.md')], // with sideFiles.mode observe, then off
