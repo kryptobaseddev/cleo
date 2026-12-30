@@ -1350,7 +1350,9 @@ async function endResolvedSession(
       );
     }
     step = 'seat.release';
-    seatReleased = await releaseSessionSeat(projectRoot, seatAgent, seatEpoch);
+    const seat = await releaseSessionSeat(projectRoot, seatAgent, seatEpoch);
+    seatReleased = seat.released;
+    if (seat.left) warnings.push(`Left untouched: ${seat.left}.`);
 
     step = 'commit';
     committed = await accessor.transaction(() =>
@@ -1413,9 +1415,12 @@ async function endResolvedSession(
     );
   }
 
+  // T16738: say what this end did not touch.
+  for (const what of mailbox.left ?? [])
+    warnings.push(`Left untouched: ${what.replace(/\.$/, '')}.`);
   if (mailbox.state === 'open')
     warnings.push(
-      `The session ended, but this conversation still holds mailbox ${mailbox.name}: ${mailbox.reason}. When your last mail is done, release it here with mbx_identity {"action":"release"}.`,
+      `The session ended, but its conversation still holds mailbox ${mailbox.name}: ${mailbox.reason}. When the last mail is done, release it in that conversation with mbx_identity {"action":"release"}.`,
     );
   if (committed.captureFailure)
     warnings.push(

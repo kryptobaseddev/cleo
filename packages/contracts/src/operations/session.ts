@@ -749,10 +749,11 @@ export interface SessionEndStaleResult {
 /**
  * What a session end did with the harness's AgentMBX mailbox (T15648).
  * `unchecked` means nothing was released; `reason` says why. `unresolved` fails
- * the end: a release was started and the mailbox is gone, but no receipt proves
- * it, so each later end looks the receipt up again. `open` ends the session but
- * leaves the mailbox held: AgentMBX names the calling conversation as its holder
- * and cannot verify it, so only that conversation can give it up (T16186).
+ * the end: a release was sent, the mailbox is still held under the same claim and
+ * no receipt proves the outcome, so each later end looks the receipt up again.
+ * `open` ends the session but leaves its own mailbox held: AgentMBX cannot verify
+ * the calling conversation (T16186), or refuses because the lead seat moved since
+ * the claim (T16738), so only that conversation can give it up.
  */
 export interface SessionEndMailbox {
   state: 'released' | 'not-held' | 'unchecked' | 'unresolved' | 'open';
@@ -761,6 +762,8 @@ export interface SessionEndMailbox {
   reason?: string;
   /** AgentMBX's id for the release still to be proven, when it returned one. */
   receiptId?: string;
+  /** What this end did not touch because it is not provably this session's, and why (T16738). */
+  left?: string[];
 }
 
 /** A job the ended session registered, for its successor to re-arm (T15648). */

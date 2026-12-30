@@ -146,6 +146,10 @@ function agentmbx({
     /** Overrides of the listed row. */
     row: {} as Record<string, unknown>,
     receipt: answer,
+    /** Folder of the only project that knows the mailbox; null for the one asked about. */
+    elsewhere: null as string | null,
+    /** The code with which AgentMBX refuses a release. */
+    refuses: null as string | null,
     runner: null as MbxRunner | null,
   };
   const ok = (data: unknown) => ({
@@ -172,7 +176,19 @@ function agentmbx({
           release_proof: box.proof,
           release_request_id: box.callerIds,
         }),
-        identities: [{ name, registered: true, retired: false, ...state, ...box.row }],
+        ...(box.elsewhere && !args.includes('--all') && { identities: [], release_proof: null }),
+        ...((!box.elsewhere || args.includes('--all')) && {
+          identities: [
+            {
+              name,
+              registered: true,
+              retired: false,
+              projects: [box.elsewhere],
+              ...state,
+              ...box.row,
+            },
+          ],
+        }),
       });
     }
     if (args[1] === 'result') {
@@ -183,6 +199,11 @@ function agentmbx({
     box.released.push(`${arg('--cli')}:${arg('--session')}`);
     expect(arg('--expected-generation')).toBe(PROOF.generation);
     expect(arg('--expected-epoch')).toBe('0');
+    if (box.refuses) {
+      const failed = { ...RECEIPT, status: 'failed', result: undefined, error_code: box.refuses };
+      box.receipt = failed;
+      return { ...ok(failed), exitCode: 1 };
+    }
     if (mine && frees) box.held = false;
     return ok(answer);
   };
@@ -622,6 +643,15 @@ describe('session end mailbox (T15648)', () => {
   };
   const status = async () =>
     (await (await getTaskAccessor(root)).loadSessions({ id: SID }))[0]?.status;
+  /** T16738: the session ends, nothing is called released, and the reply names what stayed. */
+  const endedLeaving = (what: string) => ({
+    success: true,
+    data: {
+      ended: true,
+      mailbox: { state: 'unchecked', left: [expect.stringContaining(what)] },
+      warnings: expect.arrayContaining([expect.stringMatching(/^Left untouched: /)]),
+    },
+  });
   const BY_HAND = 'Do not claim or release the mailbox by hand';
   /** Advice that would end a session with its mailbox unproven. */
   const BYPASS = /agentmbx identity release|CLEO_AGENTMBX_DISABLE|yourself/;
@@ -641,17 +671,95 @@ describe('session end mailbox (T15648)', () => {
       tempDir: null,
       startedAt: new Date().toISOString(),
     });
-    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving(MAILBOX));
     expect(box.released).toEqual([]);
-    expect(await status()).toBe('active');
+    expect(box.held).toBe(true);
+    expect(await status()).toBe('ended');
   });
 
   it('does not release a live legacy lease when the issuing proof is missing', async () => {
     const box = agentmbx();
     box.proof = null;
-    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('could not prove'));
     expect(box.released).toEqual([]);
-    expect(await status()).toBe('active');
+    expect(box.held).toBe(true);
+    expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
+  });
+
+  it('T16738: ends a worker whose lead changed since it claimed, and says its mailbox stays held', async () => {
+    const box = agentmbx();
+    box.callerIds = true;
+    box.refuses = 'LEAD_EPOCH_STALE';
+    // The commit fails once: running the end again finishes it.
+    exec(
+      "CREATE TRIGGER probe BEFORE UPDATE OF claimed_by_session ON tasks_tasks BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    fault.mbx = async (args) => {
+      if (args[1] !== 'result') return runner(args);
+      const { receiptId } = JSON.parse(
+        readSessionEnd(SID, `session_end:${SID}`, root).savedJson ?? '{}',
+      ).mailboxes[0];
+      expect(args[2]).toBe(receiptId);
+      const failed = { ...RECEIPT, id: receiptId, status: 'failed', result: undefined };
+      return { missing: false, exitCode: 1, stdout: JSON.stringify(failed), stderr: '' };
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      error: { details: { failedStep: 'commit', ended: false, saved: true } },
+    });
+    exec('DROP TRIGGER probe');
+    expect(await sessionEnd(root)).toMatchObject({
+      success: true,
+      data: {
+        ended: true,
+        mailbox: { state: 'open', name: MAILBOX, reason: expect.stringContaining('seat moved') },
+        warnings: expect.arrayContaining([
+          expect.stringContaining(`still holds mailbox ${MAILBOX}`),
+        ]),
+      },
+    });
+    expect(box.held).toBe(true);
+    expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, claims: 0 });
+  });
+
+  it('T16738: ends when another claim took the place of the one it read', async () => {
+    const box = agentmbx();
+    box.refuses = 'LEAD_CLAIM_STALE';
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('later claim'));
+    expect(box.held).toBe(true);
+  });
+
+  it.each([
+    ['LEAD_EPOCH_STALE', 'none', true],
+    ['LEAD_EPOCH_STALE', 'unknown', false],
+    ['IDENTITY_REQUEST_FAILED', 'none', false],
+  ] as const)('T16738: takes %s with outcome %s from the daemon as final: %s', async (code, outcome, final) => {
+    const box = agentmbx();
+    fault.rpc = {
+      capabilities: async () => ({
+        agentmbx: '0.5.111',
+        rpc: [1],
+        rpcRevision: 1,
+        verbs: ['identity.release'],
+      }),
+      call: async () => ({ ok: false, code, outcome, message: `${code}: refused` }),
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(
+      final ? { success: true, data: { mailbox: { state: 'open', name: MAILBOX } } } : refused,
+    );
+    expect(box.held).toBe(true);
+  });
+
+  it('T16738: ends in this project while its conversation holds a mailbox of another one', async () => {
+    const box = agentmbx();
+    box.elsewhere = '/projects/other';
+    expect(await sessionEnd(root, NOTE)).toMatchObject(
+      endedLeaving(`${MAILBOX}: it belongs to another project (/projects/other)`),
+    );
+    expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
+    expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
   });
 
   it.each([
@@ -662,7 +770,7 @@ describe('session end mailbox (T15648)', () => {
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     box.receipt = { ...RECEIPT, status: 'failed', result: undefined };
     box.proof = next;
-    expect(await sessionEnd(root)).toMatchObject(refused);
+    expect(await sessionEnd(root)).toMatchObject(endedLeaving('claim is over'));
     expect(box.released).toHaveLength(1);
     expect(box.held).toBe(true);
   });
@@ -670,11 +778,11 @@ describe('session end mailbox (T15648)', () => {
   it('does not settle a pending release from a different lease receipt even after unbinding', async () => {
     const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
-    box.held = false;
     box.receipt = { ...RECEIPT, target: { ...RECEIPT.target, generation: 'b'.repeat(64) } };
     expect(await sessionEnd(root)).toMatchObject(refused);
-    box.receipt = RECEIPT;
-    expect(await sessionEnd(root)).toMatchObject({ success: true });
+    // Free now, so nothing keeps the session open; that receipt still proves no release.
+    box.held = false;
+    expect(await sessionEnd(root)).toMatchObject(endedLeaving('no receipt proves'));
     expect(box.released).toHaveLength(1);
   });
 
@@ -725,53 +833,28 @@ describe('session end mailbox (T15648)', () => {
     expect(await sessionEnd(root, 'A second note')).toMatchObject(refused);
   });
 
-  // One mailbox object across every call: absence is observed, never proof of a release.
+  // Absence is observed, never proof of a release. T16738: it does show that this claim is over.
   it.each<[now: string, gone: (box: ReturnType<typeof agentmbx>) => void]>([
     [
       'held by a successor',
       (box) => Object.assign(box, { holder: { cli: 'claude', session_id: 's2' } }),
     ],
     ['available', (box) => Object.assign(box, { held: false })],
-  ])('keeps a mailbox now %s unresolved after a co-use receipt until its receipt is found', async (_now, gone) => {
+  ])('ends with a mailbox now %s after a co-use receipt, and never calls it released', async (_now, gone) => {
     const answer = {
       ...RECEIPT,
       result: { agent: MAILBOX, released: false, detached: true, co_use: true },
     };
     const box = agentmbx({ answer, frees: false });
-    const ours = box.holder;
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     box.unbound = true;
     gone(box);
-    const unresolved = {
-      ...refused,
-      error: {
-        ...refused.error,
-        message: expect.stringContaining('is unresolved'),
-        details: {
-          ...refused.error.details,
-          mailbox: { state: 'unresolved', name: MAILBOX, receiptId: RECEIPT.id },
-        },
-      },
-    };
-    const failed = await sessionEnd(root);
-    expect(failed).toMatchObject(unresolved);
-    expect(failed.error?.fix).toContain('looks the receipt up again by itself');
-    expect(failed.error?.fix).not.toContain('agentmbx identity');
-
-    // A fresh claim by the same harness is not proof of the old release.
-    Object.assign(box, { held: true, holder: ours });
-    expect(await sessionEnd(root)).toMatchObject(unresolved);
-    expect(await status()).toBe('active');
+    const { held } = box;
+    expect(await sessionEnd(root)).toMatchObject(
+      endedLeaving('claim is over; it is held by '.concat(held ? 'claude session s2' : 'nobody')),
+    );
+    expect(box.held).toBe(held);
     expect(box.released).toEqual([`claude:${HARNESS}`]);
-
-    // The receipt itself settles it, with no manual step and no second release.
-    box.held = false;
-    box.receipt = RECEIPT;
-    expect(await sessionEnd(root)).toMatchObject({
-      success: true,
-      data: { ended: true, mailbox: { state: 'released', name: MAILBOX } },
-    });
-    expect(box.released).toHaveLength(1);
     expect(freshProcess()).toMatchObject({ handoff: { note: NOTE } });
   });
 
@@ -955,9 +1038,9 @@ describe('session end mailbox (T15648)', () => {
   });
 
   it.each([
-    { answer: '', frees: true },
+    { answer: '', frees: false },
     { answer: {}, frees: false },
-  ])('keeps an end without a receipt id unresolved even on retry (frees=$frees)', async (input) => {
+  ])('keeps an end without a receipt id unresolved while its claim still stands (%o)', async (input) => {
     const box = agentmbx(input);
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(await sessionEnd(root)).toMatchObject({
@@ -991,23 +1074,23 @@ describe('session end mailbox (T15648)', () => {
       { identity: { state: 'ambiguous', name: null, candidates: ['worker', 'other'] } },
     ],
     ['nothing', {}],
-  ])('refuses a harness AgentMBX reports as %s, before or after the release', async (_state, idle) => {
+  ])('releases nothing for a harness AgentMBX reports as %s, and refuses that as proof of a release', async (_state, idle) => {
     const box = agentmbx({ idle });
-    // Before the release: no name, but not an explicit "unbound" either.
-    box.unbound = true;
-    const before = await sessionEnd(root, NOTE);
-    expect(before).toMatchObject(refused);
-    expect(box.released).toEqual([]);
-    // After it: the receipt is genuine, the read that should confirm it is not.
-    box.unbound = false;
-    const after = await sessionEnd(root);
+    // The receipt is genuine, the read that should confirm it is not.
+    const after = await sessionEnd(root, NOTE);
     expect(after).toMatchObject(refused);
-    for (const failed of [before, after]) {
-      expect(failed.error?.fix).toContain(BY_HAND);
-      expect(failed.error?.fix).not.toMatch(BYPASS);
-    }
+    expect(after.error?.fix).toContain(BY_HAND);
+    expect(after.error?.fix).not.toMatch(BYPASS);
     expect(box.released).toHaveLength(1);
     expect(await status()).toBe('active');
+  });
+
+  it('T16738: ends without a release when AgentMBX cannot say what its harness holds', async () => {
+    const box = agentmbx({ idle: { identity: { name: null, state: 'ambiguous' } } });
+    box.unbound = true;
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('as ambiguous'));
+    expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
   });
 
   it('never lets a retry skip a started release by disabling AgentMBX', async () => {
@@ -1039,40 +1122,46 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toHaveLength(1);
   });
 
-  it('never releases a seat the same agent claimed again after the end began', async () => {
+  it.each([
+    'lead',
+    'successor',
+  ])('T16738: ends, and never releases a seat that %s claimed after the end began', async (next) => {
     const office = await import('../../agents/office.js');
     fault.project = 'probe-project';
     const db = await office.openOfficeStore();
     const scope = office.parseOfficeScope('project', fault.project);
     const seat = () => office.showOffice(db, scope).office;
-    const claim = () => {
+    const claim = (agent: string) => {
       const offered = office.designateOffice(db, {
         scope,
-        designee: 'lead',
+        designee: agent,
         designatedBy: 'owner',
         expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
       });
-      office.claimOffice(db, { scope, agent: 'lead', epoch: offered.offer?.epoch ?? -1 });
+      office.claimOffice(db, { scope, agent, epoch: offered.offer?.epoch ?? -1 });
     };
-    claim();
+    claim('lead');
     const epoch = seat().epoch;
     agentmbx({ answer: PENDING_RELEASE, frees: false });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(seat()).toMatchObject({ holder: 'lead', epoch });
 
     office.releaseOffice(db, { scope, agent: 'lead' });
-    claim();
+    claim(next);
     agentmbx().held = false;
-    expect(await sessionEnd(root)).toMatchObject({
-      success: false,
-      error: {
-        message: expect.stringContaining('claimed again'),
-        fix: expect.stringContaining('cleo office show project'),
-        details: { failedStep: 'seat.release', ended: false },
+    const ended = await sessionEnd(root);
+    expect(ended).toMatchObject({
+      success: true,
+      data: {
+        ended: true,
+        warnings: expect.arrayContaining([
+          expect.stringContaining(`office seat is held by ${next} at epoch ${epoch + 1}`),
+        ]),
       },
     });
-    expect(seat()).toMatchObject({ holder: 'lead', epoch: epoch + 1 });
-    expect(await status()).toBe('active');
+    expect(ended.success && ended.data.seatReleased).toBeUndefined();
+    expect(seat()).toMatchObject({ holder: next, epoch: epoch + 1 });
+    expect(await status()).toBe('ended');
   });
 
   /** The office seat of the project, held by the agent `lead`. */
@@ -1200,18 +1289,9 @@ describe('session end mailbox (T15648)', () => {
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     bind(`env:${envVar}=conv-1`, SID, 'provider');
     const box = agentmbx({ cli: 'other', session: 'conv-1' });
-    const failed = await sessionEnd(root, NOTE);
-    expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain(BY_HAND);
-    expect(failed.error?.fix).not.toMatch(BYPASS);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving('no AgentMBX name'));
     expect(box.released).toEqual([]);
-    expect(await status()).toBe('active');
-    // Without AgentMBX on the machine there is no mailbox to hold.
-    fault.mbx = async () => ({ missing: true, exitCode: null, stdout: '', stderr: '' });
-    expect(await sessionEnd(root)).toMatchObject({
-      success: true,
-      data: { ended: true, mailbox: { state: 'unchecked' } },
-    });
+    expect(box.held).toBe(true);
   });
 
   it('reports unchecked, not not-held, when no harness session is recorded', async () => {
@@ -1331,11 +1411,12 @@ describe('session end mailbox (T15648)', () => {
     ['the holder has no session', (box) => (box.row['holder'] = { cli: 'claude' })],
     // The bound harness still names the mailbox; the caller is no conversation at all.
     ['nobody calls from it', () => vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined)],
-  ])('T16186: still refuses when %s', async (_, change) => {
+  ])('T16186, T16738: ends without calling the mailbox its own when %s', async (_, change) => {
     const box = unverified();
     change(box);
-    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
-    expect(await status()).toBe('active');
+    expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving(MAILBOX));
+    expect(await status()).toBe('ended');
+    expect(box.held).toBe(true);
     expect(box.released).toEqual([]);
     expect(await openMailboxes()).toBeNull();
   });
