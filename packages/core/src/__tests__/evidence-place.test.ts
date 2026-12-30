@@ -21,7 +21,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AGENT_SCRATCH_RULE } from '../orchestration/lean-change.js';
 import { EVIDENCE_FOLDER, evidenceDir, sweepScratch } from '../paths.js';
 import { GLOBAL_HOME_RULES, scanSection } from '../store/portable-bundle-scan.js';
-import { evidenceSizeHealthCheck } from '../system/evidence-size-check.js';
+import { evidenceSizeHealthCheck } from '../system/store-size-check.js';
 
 const PROJECT_ID = '0f8b6c1e-6f0a-4a55-9d0b-5d7f6a1c2b3d';
 let home: string;

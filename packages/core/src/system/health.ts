@@ -348,7 +348,7 @@ export async function getSystemHealth(
     const { storeSizeHealthCheck } = await import('./store-size-check.js');
     checks.push(await storeSizeHealthCheck(projectRoot));
   }
-  const { evidenceSizeHealthCheck } = await import('./evidence-size-check.js');
+  const { evidenceSizeHealthCheck } = await import('./store-size-check.js');
   const evidence = evidenceSizeHealthCheck();
   if (evidence) checks.push(evidence);
 

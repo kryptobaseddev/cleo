@@ -14,12 +14,15 @@
  * @task T14856
  */
 
-import { statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { formatBytes } from '@cleocode/utils';
 import { getTableName } from 'drizzle-orm';
+import { EVIDENCE_FOLDER, getCleoHome } from '../paths.js';
 import { planSessionPayloadArchive } from '../sessions/session-payload-archive.js';
 import { automaticCopyUsage } from '../store/backup-sidecar.js';
 import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cleo-db.js';
+import { measureDir } from '../store/portable-bundle-scan.js';
 import * as schema from '../store/tasks-schema.js';
 import type { DoctorCheck, HealthCheck } from './health.js';
 
@@ -148,4 +151,54 @@ export async function storeSizeHealthCheck(projectRoot: string): Promise<HealthC
 
 function mb(bytes: number): number {
   return Math.round(bytes / MB);
+}
+
+/** Size from which the line is a warning. */
+const LARGE_EVIDENCE_BYTES = 10 * 1024 ** 3;
+
+/** Tasks named in the line, largest first. */
+const NAMED_TASKS = 3;
+
+/**
+ * `cleo doctor` line on the evidence folder (T16581): nothing removes evidence
+ * by itself, so its size has to be visible. It is here and not in a module of
+ * its own because of the start-up limit of `cleo doctor` (arch gate 39).
+ *
+ * Size of the evidence of every project on this computer, with the largest tasks.
+ *
+ * @param home - CLEO home (tests).
+ * @returns The check, or `null` when no evidence is kept.
+ * @task T16581
+ */
+export function evidenceSizeHealthCheck(home: string = getCleoHome()): HealthCheck | null {
+  const root = join(home, EVIDENCE_FOLDER);
+  if (!existsSync(root)) return null;
+  const folders = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => join(dir, entry.name));
+  try {
+    const tasks = folders(root)
+      .flatMap(folders)
+      .map((path) => ({ path, ...measureDir(path) }))
+      .sort((a, b) => b.bytes - a.bytes);
+    if (tasks.length === 0) return null;
+    const bytes = tasks.reduce((sum, task) => sum + task.bytes, 0);
+    const partial = tasks.some((task) => !task.complete);
+    const largest = tasks.slice(0, NAMED_TASKS);
+    return {
+      name: 'evidence_size',
+      status: bytes >= LARGE_EVIDENCE_BYTES ? 'warn' : 'pass',
+      message:
+        `Evidence kept for ${tasks.length} task(s): ${partial ? 'at least ' : ''}${formatBytes(bytes)} in ${root}; ` +
+        `largest: ${largest.map((task) => `${task.path} (${formatBytes(task.bytes)})`).join(', ')}`,
+      details: { root, tasks: tasks.length, bytes, partial, largest },
+    };
+  } catch (err) {
+    return {
+      name: 'evidence_size',
+      status: 'info',
+      message: `The evidence in ${root} could not be measured: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
