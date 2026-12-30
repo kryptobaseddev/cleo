@@ -20,6 +20,7 @@ import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/c
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   captureSideFiles,
+  isVault,
   isWorkspace,
   judge,
   recordKind,
@@ -94,10 +95,14 @@ const resume = (content = 'where I am') => ({ file_path: join(repo, 'RESUME.md')
 
 describe('captureSideFiles', () => {
   it('knows a folder of the session and a notes vault from any other place', () => {
-    mkdirSync(join(root, 'vault', '.obsidian'), { recursive: true });
+    const vault = join(root, 'vault');
+    mkdirSync(join(vault, '.obsidian'), { recursive: true });
+    mkdirSync(join(vault, '.git'));
+    expect(isVault(join(vault, 'daily', 'x.md'))).toBe(true);
+    expect(isVault(join(repo, 'x.md'))).toBe(false);
     const lies = (file: string, folder: string | null) =>
       isWorkspace(join(root, file), [folder, null], { HOME: home });
-    expect(lies('vault/daily/x.md', repo)).toBe(true);
+    expect(lies('vault/daily/x.md', repo)).toBe(false);
     expect(lies('work/notes/x.md', join(root, 'work'))).toBe(true);
     expect(lies('keep/x.md', repo)).toBe(false);
     // A session started at home does not own everything below it.
@@ -223,6 +228,13 @@ describe('captureSideFiles', () => {
     expect(await capture({ file_path: join(repo, 'TODO.md'), content: 'y' })).toEqual([]);
     expect(await capture(resume(), { named: (file) => file === 'RESUME.md' })).toEqual([]);
     expect(saved).toEqual([]);
+  });
+
+  it('stores nothing from a notes vault that git keeps', async () => {
+    mkdirSync(join(repo, '.obsidian'));
+    expect(await capture(resume())).toEqual([]);
+    expect(saved).toEqual([]);
+    expect(lines()).toMatchObject([{ result: 'counted', reason: 'personal' }]);
   });
 
   it('leaves source files and secret files without a trace', async () => {

@@ -48,6 +48,7 @@ export type SideFileReason =
   | 'secret'
   | 'harness'
   | 'managed'
+  | 'personal'
   | 'not-text'
   | 'named-by-person'
   | 'product'
@@ -75,8 +76,10 @@ export interface SideFileWrite {
   readonly tracked: boolean;
   /** The person named this file in a message of their own. */
   readonly named: boolean;
-  /** The file lies in the folder the session works in, or in a person's notes vault. */
+  /** The file lies in the folder the session works in. */
   readonly workspace?: boolean;
+  /** The file lies in a person's notes vault. */
+  readonly vault?: boolean;
   /** The output of a program, not text the agent wrote. */
   readonly generated?: boolean;
   /** The new text, when the harness shows it; tells prose from data in JSON and YAML. */
@@ -105,8 +108,8 @@ const TRACKING_NAME = new RegExp(`^(?:(?:${QUALIFIER}|${ANY_KIND})(?:-|$))+$`);
 /** A date, a number, a version or a task id: `2026`, `05`, `v3`, `t1566`. */
 const STAMP = /^[tv]?\d+$/;
 
-/** Written by a package manager or for a release, or thrown away. A worktree under `.cleo/worktrees` is an ordinary checkout. */
-const MANAGED = /(?:^|\/)(?:\.changeset|node_modules|\.git|\.Trash)\//;
+/** Written by a package manager, by others or for a release, or thrown away. A worktree under `.cleo/worktrees` is an ordinary checkout. */
+const MANAGED = /(?:^|\/)(?:\.changeset|node_modules|vendor|third[_-]party|\.git|\.Trash)\//;
 
 /** CLEO's own folder. The CLI writes there, an agent's file tool should not. */
 const CLEO_FOLDER = /(?:^|\/)\.cleo\/(?!worktrees\/)/;
@@ -120,21 +123,29 @@ const DOCS = /(?:^|\/)(?:docs?|documentation|runbooks?)\//i;
 
 /** Further folders of a repository that hold the product itself. */
 const PRODUCT =
-  /(?:^|\/)(?:src|lib|app|public|static|assets|content|config|locales|i18n|migrations|schemas?|\.github)\//i;
+  /(?:^|\/)(?:src|lib|app|web|www|web-?site|site|pages|testdata|public|static|assets|content|config|locales|i18n|migrations|schemas?|\.github)\//i;
 
 /** Folders for what a command reads once: a commit message, the text of a pull request. */
 const TEMPORARY =
   /^(?:\/private)?\/(?:tmp|var\/(?:tmp|folders))\/|(?:^|\/)(?:te?mp|scratch(?:pad)?)\//i;
 
-/** Below the home directory: what a person opens, and the settings of programs. */
+/** Below the home directory: where a person keeps their own files. */
 const PERSONAL =
-  /^(?:Desktop|Documents|Downloads|Library|OneDrive|Dropbox|\.config|\.claude|\.codex|\.agents|\.kimi(?:-code)?|\.opencode|\.orca)\//;
+  /^(?:Desktop|Documents|Downloads|Notes|OneDrive[^/]*|Dropbox[^/]*|Google Drive|iCloud Drive|Library\/(?:Mobile Documents|CloudStorage))\//i;
+
+/** Below the home directory: the settings of programs. */
+const SETTINGS =
+  /^(?:Library|\.config|\.claude|\.codex|\.agents|\.kimi(?:-code)?|\.opencode|\.orca)\//;
 
 /** Notes in words. A page in HTML is mostly a product, and `x.test.ts.txt` is a copy of source. */
 const NOTE_NAME = /^[^.]+(?:\.\d[^.]*)*\.(?:md|markdown|txt)$/i;
 
-/** Marked as not for others, such as a customer's case; it does not go into the store unasked. */
-const PRIVATE = /[^a-z]private(?:[^a-z]|$)/i;
+/** Marked as not for others, such as a customer's case. macOS keeps `/tmp` and `/var` in `/private`. */
+const PRIVATE = /(?!^\/private\/(?:tmp|var|etc)\/)(?:^|[^a-z])private(?:[^a-z]|$)/i;
+
+/** `resume.md` alone may be a CV; these words, a task id or capitals say that a session is meant. */
+const SESSION_RESUME =
+  /(?:^|[^a-z])(?:resume-?points?|agent|lead|session|team|task|t\d+)(?:[^a-z]|$)/i;
 
 /** Files that belong to a project or a harness by name, wherever they lie. */
 const PRODUCT_NAME =
@@ -269,6 +280,17 @@ function holdsProse(text: string): boolean {
 export const AGENT_NOTES_ACTION: 'mirror' | 'refuse' = 'mirror';
 
 /**
+ * Whether the file lies where a person keeps their own: their folders, a notes
+ * vault, or a place marked private. Nothing is stored from there, whatever the
+ * name says. A repository the session works in is work, also below `Documents`.
+ */
+function isPersonal(write: SideFileWrite, home: string | undefined): boolean {
+  const { path, repo, vault, workspace } = write;
+  if (vault || PRIVATE.test(path.split(sep).join('/'))) return true;
+  return home !== undefined && PERSONAL.test(placeOf(path, home)) && !(repo !== null && workspace);
+}
+
+/**
  * Whether an agent keeps notes for itself here: sentences, in a lasting folder
  * outside every repository, that is neither the person's nor the session's work.
  */
@@ -277,10 +299,10 @@ function isAgentNote(write: SideFileWrite, home: string | undefined): boolean {
   if (repo !== null || write.workspace || write.generated || text === undefined) return false;
   const place = path.split(sep).join('/');
   const own = home ? placeOf(path, home) : place;
-  const elsewhere = [TEMPORARY, CLEO_FOLDER, DEFINITIONS, DOCS, PRODUCT, PRIVATE].some((folder) =>
+  const elsewhere = [TEMPORARY, CLEO_FOLDER, DEFINITIONS, DOCS, PRODUCT].some((folder) =>
     folder.test(place),
   );
-  return NOTE_NAME.test(basename(path)) && !elsewhere && !PERSONAL.test(own) && holdsProse(text);
+  return NOTE_NAME.test(basename(path)) && !elsewhere && !SETTINGS.test(own) && holdsProse(text);
 }
 
 /**
@@ -308,17 +330,23 @@ export function classifySideFile(
   const place = placeOf(path, repo);
   const data = DATA_ENDING.test(file);
   const kind = sideFileKind(path, repo);
+  const isText = data || PROSE_ENDING.test(file) || kind !== null;
+  if (isPersonal(write, env.HOME))
+    return isText ? { action: 'count', reason: 'personal', kind } : pass('not-text');
   if (isHarnessFile(path, env)) return { action: 'mirror', reason: 'harness', kind };
   if (MANAGED.test(place)) return pass('managed');
-  if (!data && !PROSE_ENDING.test(file) && kind === null) return pass('not-text');
+  if (!isText) return pass('not-text');
   if (write.named) return pass('named-by-person');
   if (PRODUCT_NAME.test(file)) return pass('product');
 
   const product =
     repo !== null && (DEFINITIONS.test(place) || DOCS.test(place) || PRODUCT.test(place));
   if (kind !== null) {
-    // `resume.md` alone may be a CV, `receipt.html` a page, and `status.json` the output of a program.
-    const clear = !data && !/^resume\.|^[a-z]+\.html?$/.test(file);
+    // A page is mostly a product, and `status.json` the output of a program.
+    const clear =
+      !data &&
+      !/\.html?$/i.test(file) &&
+      (kind !== 'resume' || /RESUME/.test(file) || SESSION_RESUME.test(file));
     const refuse = clear && !product && !write.tracked && !write.generated;
     return { action: refuse ? 'refuse' : 'count', reason: 'tracking-name', kind };
   }

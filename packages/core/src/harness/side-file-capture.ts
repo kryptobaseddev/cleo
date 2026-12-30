@@ -96,12 +96,22 @@ function repositoryOf(path: string): string | null {
   }
 }
 
-/** Whether the file lies in one of the session's folders, or in an Obsidian vault. */
+/** What the folder of an Obsidian or Logseq vault holds. */
+const VAULT_MARKS = ['.obsidian', 'logseq'];
+
+/** Whether the file lies in a person's notes vault, also when git keeps it. */
+export function isVault(path: string): boolean {
+  for (let dir = dirname(path); dirname(dir) !== dir; dir = dirname(dir))
+    if (VAULT_MARKS.some((mark) => existsSync(join(dir, mark)))) return true;
+  return false;
+}
+
+/** Whether the file lies in one of the session's folders. */
 export function isWorkspace(path: string, folders: readonly (string | null)[], env: Env): boolean {
   const home = env.HOME ? realPath(env.HOME) : undefined;
   const own = folders.flatMap((folder) => (folder ? [realPath(folder)] : []));
   for (let dir = dirname(path); dir !== home && dirname(dir) !== dir; dir = dirname(dir))
-    if (own.includes(dir) || existsSync(join(dir, '.obsidian'))) return true;
+    if (own.includes(dir)) return true;
   return false;
 }
 
@@ -142,11 +152,13 @@ export function judge(
     repo,
     tracked: false,
     named: false,
-    workspace: repo === null && isWorkspace(path, [call.cwd, call.project], env),
+    workspace: isWorkspace(path, [call.cwd, call.project], env),
+    vault: isVault(path),
     generated: write.generated,
     ...(text !== undefined && { text }),
   };
   const first = classifySideFile(facts, env);
+  if (first.reason === 'personal') return first;
   const ours = first.action === 'refuse' || first.reason === 'agent-notes';
   if (!ours && first.action !== 'count') return first;
   return classifySideFile(
