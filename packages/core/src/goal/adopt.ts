@@ -13,13 +13,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalContract, GoalRunCopy } from '@cleocode/contracts';
-import { GOAL_CONTRACT_SCHEMA } from '@cleocode/contracts/goal-contract.js';
 import {
   type EngineResult,
   engineError,
   engineSuccess,
 } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { GOAL_CONTRACT_SCHEMA } from '@cleocode/contracts/goal-contract.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { safeParseJson } from '../store/parsers.js';
