@@ -10,7 +10,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),
@@ -49,6 +49,10 @@ describe('addIssue — severity/area enum validation (gh#1383)', () => {
 });
 
 describe('addIssue — public text (T16064)', () => {
+  beforeEach(() => {
+    vi.mocked(execFileSync).mockClear();
+  });
+
   it('uses the packaged templates outside a CLEO project', () => {
     const result = addIssue(base);
     expect(result.title).toBe('[Bug]: t');
@@ -87,8 +91,6 @@ describe('addIssue — public text (T16064)', () => {
     const github = `ghp_${'a1'.repeat(18)}`;
     const openai = `sk-proj-${'b2'.repeat(15)}`;
     const secrets = [github, openai, 'jane', 'hunter2pass', 'topsecretvalue'];
-    const gh = vi.mocked(execFileSync);
-    gh.mockClear();
     let shown = '';
     addIssue({
       ...base,
@@ -99,7 +101,8 @@ describe('addIssue — public text (T16064)', () => {
         shown = `${title}\n${body}`;
       },
     });
-    const sent = gh.mock.calls.find(([, args]) => args?.[1] === 'create')?.[1]?.join('\n') ?? '';
+    const { calls } = vi.mocked(execFileSync).mock;
+    const sent = calls.find(([, args]) => args?.[1] === 'create')?.[1]?.join('\n') ?? '';
     for (const text of [shown, sent]) {
       expect(text).toContain('[Bug]: push fails with [REDACTED]');
       expect(text).toContain('@example.com/x.git, API_TOKEN=[REDACTED]');
