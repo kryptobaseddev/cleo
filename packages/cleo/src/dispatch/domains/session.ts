@@ -225,6 +225,7 @@ async function sessionBoardOp(
       return invalid('Read current instructions with cursor alone');
     const { readDirectivePage } = await import('@cleocode/core/store/lead-directives.js');
     const data = await readDirectivePage(getProjectRoot(), cursor);
+    const start = cursor.startsWith('rules.all') ? 'rules.all' : 'rules';
     return data
       ? { success: true as const, data }
       : {
@@ -234,7 +235,7 @@ async function sessionBoardOp(
             code: 'E_CURSOR_STALE',
             exitCode: 6,
             message: 'Discard retained instructions. This cursor is stale or invalid.',
-            fix: 'Run cleo session board --cursor rules or cleo_session_board with cursor=rules.',
+            fix: `Run cleo session board --cursor ${start} or cleo_session_board with cursor=${start}.`,
           },
         };
   }
@@ -408,6 +409,7 @@ async function sessionBoardOp(
         ...(board.headsRead && { headsRead: board.headsRead, omittedFields: board.omittedFields }),
         actionPrStatus: board.actionPrStatus,
         ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
+        ...(board.removedWorktrees && { removedWorktrees: board.removedWorktrees }),
       },
     };
   }

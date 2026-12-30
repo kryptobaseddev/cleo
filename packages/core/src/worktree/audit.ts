@@ -25,10 +25,14 @@
  * @epic T9515
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { WorktreeLifecycleAuditEntry } from '@cleocode/contracts';
-import { WORKTREE_LIFECYCLE_AUDIT_FILE } from '@cleocode/paths';
+import type {
+  WorktreeAutoRemoval,
+  WorktreeAutoRemovals,
+  WorktreeLifecycleAuditEntry,
+} from '@cleocode/contracts';
+import { WORKTREE_AUTO_REMOVED_FILE, WORKTREE_LIFECYCLE_AUDIT_FILE } from '@cleocode/paths';
 import { getLogger } from '../logger.js';
 import { assertLiveProjectRoot } from '../paths.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
@@ -98,6 +102,53 @@ export function appendWorktreeAuditEntry(
       'Failed to append worktree lifecycle audit entry',
     );
   }
+}
+
+/** Removals the lead board shows with their details; the count covers the rest. */
+const AUTO_REMOVALS_SHOWN = 3;
+
+/**
+ * The worktrees CLEO removed without being asked (T16412), for the lead board.
+ * The window is at least a day: a checkpoint saved minutes after a removal does
+ * not prove that the lead saw it.
+ *
+ * @param projectRoot - Main checkout of the project.
+ * @param checkpointAt - ISO time of the last lead checkpoint, when there is one.
+ * @param now - Current time in ms (tests).
+ * @returns The count and the newest removals, or `null` when there was none.
+ */
+export function readWorktreeAutoRemovals(
+  projectRoot: string,
+  checkpointAt: string | null,
+  now = Date.now(),
+): WorktreeAutoRemovals | null {
+  const dayAgo = now - 24 * 60 * 60 * 1000;
+  const saved = checkpointAt === null ? Number.NaN : Date.parse(checkpointAt);
+  const since = Number.isNaN(saved) ? dayAgo : Math.min(saved, dayAgo);
+  let text: string;
+  try {
+    text = readFileSync(join(projectRoot, WORKTREE_AUTO_REMOVED_FILE), 'utf-8');
+  } catch (err) {
+    // An unreadable log must not take the lead's board away.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      log.warn({ err: String(err) }, 'Failed to read the automatic worktree removals');
+    return null;
+  }
+  const removals = text.split('\n').flatMap((line): WorktreeAutoRemoval[] => {
+    try {
+      const row = JSON.parse(line) as WorktreeAutoRemoval;
+      return Date.parse(row.at) >= since ? [row] : [];
+    } catch {
+      return []; // The empty last line, or a torn one; the others still count.
+    }
+  });
+  if (removals.length === 0) return null;
+  return {
+    count: removals.length,
+    since: new Date(since).toISOString(),
+    newest: removals.slice(-AUTO_REMOVALS_SHOWN).reverse(),
+    log: WORKTREE_AUTO_REMOVED_FILE,
+  };
 }
 
 /**

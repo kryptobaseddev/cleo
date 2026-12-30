@@ -111,6 +111,7 @@ type _SearchBrainCompactResultShape = {
   };
   wordsCovered?: { best: number; of: number };
   weakMatch?: true;
+  searchedInstead?: Array<{ word: string; used: string }>;
   results: BrainCompactHit[];
   total: number;
   unavailableScopes?: Array<'project' | 'global'>;

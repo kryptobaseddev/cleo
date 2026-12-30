@@ -16,10 +16,10 @@
  * @epic T9800
  */
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { WorktreeLifecycleAction } from '@cleocode/contracts';
-import { canonicalizePath } from '@cleocode/paths';
+import type { WorktreeAutoRemoval, WorktreeLifecycleAction } from '@cleocode/contracts';
+import { canonicalizePath, WORKTREE_AUTO_REMOVED_FILE } from '@cleocode/paths';
 
 /** Relative path within the project root for the worktree lifecycle audit log. */
 export const WORKTREE_LIFECYCLE_AUDIT_FILE = '.cleo/audit/worktree-lifecycle.jsonl';
@@ -134,6 +134,29 @@ export function appendWorktreeAuditLog(
       ...(payload.error !== undefined ? { error: payload.error } : {}),
     };
     appendFileSync(filePath, `${JSON.stringify(record)}\n`, { encoding: 'utf-8' });
+  } catch {
+    // Intentionally swallowed — audit writes must never block lifecycle ops.
+  }
+}
+
+/**
+ * Record a worktree CLEO removed without being asked for it (T16412), so the
+ * lead board can name it. Written by the disposal engine, the one place every
+ * automatic path goes through. Best-effort, like every audit write.
+ *
+ * @param roots - Checkouts that may hold the project's store; the first with a `.cleo` gets the row.
+ * @param removal - What was removed.
+ */
+export function recordWorktreeAutoRemoval(
+  roots: readonly string[],
+  removal: WorktreeAutoRemoval,
+): void {
+  try {
+    const root = roots.find((dir) => existsSync(join(dir, '.cleo')));
+    if (root === undefined) return;
+    const file = join(root, WORKTREE_AUTO_REMOVED_FILE);
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, `${JSON.stringify(removal)}\n`, { encoding: 'utf-8' });
   } catch {
     // Intentionally swallowed — audit writes must never block lifecycle ops.
   }

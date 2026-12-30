@@ -464,6 +464,7 @@ describe('who may start a goal (D001)', () => {
         runId: 'r1',
         harness: 'codex',
         harnessSessionId: HARNESS,
+        hookFile: target,
         ...provenance,
         note: 'provenance not forwarded',
       },
@@ -747,6 +748,7 @@ describe('who may start a goal (D001)', () => {
       },
     });
     expect(harnessSessions()).toEqual(['thread-9']);
+    expect(records().at(-1)).not.toHaveProperty('hookFile');
     expect(existsSync(join(root, '.claude'))).toBe(false);
   });
 
