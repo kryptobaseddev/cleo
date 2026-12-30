@@ -3554,6 +3554,19 @@ function creditRefusal(
 }
 
 /**
+ * The refusal of a cached PR whose second reading failed (T16532): offline or
+ * over the GitHub limit, the real reason must not hide behind the failed read.
+ *
+ * @param reason - Why the cached copy does not link the task.
+ * @param prNumber - The PR.
+ * @param failure - Why GitHub could not be read.
+ * @returns The reason with its limit.
+ */
+export function cachedPrRefusal(reason: string, prNumber: number, failure: string): string {
+  return `${reason} This rests on a cached copy of PR #${prNumber}, because GitHub could not be read again: ${failure}`;
+}
+
+/**
  * Validate a `pr:<number>` atom by resolving the PR via the `gh` CLI.
  *
  * Delegates to {@link resolvePrEvidenceAtom} so the network round-trip,
@@ -3640,8 +3653,12 @@ async function validatePrAtom(
     reviewed,
   );
   // T16532: a PR's text can be edited after its merge, so a cached copy never has the last word.
-  if (unlinked && result.cacheHit && !reread)
-    return validatePrAtom(prNumber, roots, context, componentPrNumber, true);
+  if (unlinked && result.cacheHit && !reread) {
+    const fresh = await validatePrAtom(prNumber, roots, context, componentPrNumber, true);
+    if (fresh.ok || fresh.codeName !== 'E_EVIDENCE_TOOL_FAILED') return fresh;
+    // GitHub did not answer: the cached refusal stands and says what it rests on.
+    return { ...unlinked, reason: cachedPrRefusal(unlinked.reason, prNumber, fresh.reason) };
+  }
   if (unlinked) return unlinked;
   const changedPaths = linked.pr.changedPaths;
   // T14024: a PR merged straight into its base records its deletions too, so

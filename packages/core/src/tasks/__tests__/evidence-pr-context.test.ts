@@ -434,6 +434,16 @@ describe('credit for work shipped under another task (T14094)', () => {
         : { ...pr, cacheHit: true },
     );
     expect(await reason()).toBe('CI is red');
+
+    // Offline or over the limit: the cached copy's refusal stands and says so.
+    vi.mocked(resolvePrEvidenceAtom).mockImplementation(async (_n, _roots, opts) =>
+      opts?.bypassCache
+        ? { ok: false, codeName: 'E_EVIDENCE_TOOL_FAILED', reason: 'gh is offline' }
+        : { ...pr, cacheHit: true },
+    );
+    const why = await reason();
+    expect(why).toMatch(/T622#AC1 names no file/);
+    expect(why).toContain('GitHub could not be read again: gh is offline');
   });
 
   it('refuses an AC written or edited after the PR merged, naming the edit', async () => {

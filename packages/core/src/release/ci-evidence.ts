@@ -76,6 +76,7 @@ import { resolveDefaultBranch } from '../git/base-ref.js';
 import { isGitWorkTree } from '../git/work-tree.js';
 import type { ViewComponentPr } from '../tasks/component-pr.js';
 import {
+  cachedPrRefusal,
   checkPrTaskLinkage,
   type EvidenceRoots,
   isDocumentArtifact,
@@ -4011,12 +4012,16 @@ export async function resolveCiEvidenceAtom(
     ));
   const unlinked = checkPrTaskLinkage(linked.prNumber, linked.pr, context, pr.mergedAt, reviewed);
   // T16532: a cached copy never has the last word on the PR's text.
-  if (unlinked && pr.cacheHit && !opts.rereadPr)
-    return resolveCiEvidenceAtom(prNumber, roots, { ...opts, rereadPr: true });
+  let reason = unlinked?.reason ?? '';
+  if (unlinked && pr.cacheHit && !opts.rereadPr) {
+    const fresh = await resolveCiEvidenceAtom(prNumber, roots, { ...opts, rereadPr: true });
+    if (fresh.ok || fresh.codeName !== 'E_EVIDENCE_TOOL_FAILED') return fresh;
+    reason = cachedPrRefusal(reason, prNumber, fresh.reason);
+  }
   if (unlinked) {
     return {
       ok: false,
-      reason: unlinked.reason,
+      reason,
       codeName:
         unlinked.codeName === 'E_EVIDENCE_CONTENT_MISMATCH'
           ? 'E_EVIDENCE_CONTENT_MISMATCH'

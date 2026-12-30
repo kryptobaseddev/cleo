@@ -848,6 +848,20 @@ describe('resolveCiEvidenceAtom', () => {
     expect(linked.ok, JSON.stringify(linked)).toBe(true);
     expect((await run('')).ok).toBe(false);
     expect(reads).toEqual([false, true, false, true]);
+
+    // A failed second reading leaves the cached copy's refusal standing.
+    const offline = await resolve({
+      context: context('T999'),
+      resolvePr: async (_n, _roots, reread) =>
+        reread
+          ? { ok: false, codeName: 'E_EVIDENCE_TOOL_FAILED', reason: 'gh is offline' }
+          : { ...merged, cacheHit: true, body: '' },
+    });
+    expect(offline).toMatchObject({
+      ok: false,
+      reason: expect.stringMatching(/does not cite task T999[\s\S]*gh is offline/),
+    });
+    expect(!offline.ok && offline.codeName).not.toBe('E_EVIDENCE_TOOL_FAILED');
   });
 
   it('ci:<component>@<integration> links the task through the component PR (T12671)', async () => {
