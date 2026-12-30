@@ -25,6 +25,7 @@ import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-help
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../../tasks/add.js';
 import { reqAdd } from '../../tasks/req.js';
+import { criterionChanges } from '../criterion-changes.js';
 import { buildGoalDraft, draftGoal } from '../draft.js';
 
 let env: TestDbEnv;
@@ -71,6 +72,38 @@ async function rowIds(id: string): Promise<string[]> {
 }
 
 describe('draftGoal (T13793)', () => {
+  it('T16670 compares by stable target, independent of counts, ordering and repeated checks', async () => {
+    const id = await seed('Axiom recovery', ['First', 'Second', 'New'], []);
+    const original = await rowIds(id);
+    const [one, two, three] = original;
+    const linked = (row: string | undefined, statement: string) => ({
+      statement,
+      proves: [`${id}#${row}`],
+    });
+    const locked = [
+      linked(one, 'First'),
+      linked(two, 'Previous'),
+      linked('aaaaaaaa-1111-4111-8111-111111111111', 'Removed'),
+    ];
+    const before = structuredClone(locked);
+    const difference = await criterionChanges(env.tempDir, 'ship-a', locked);
+    expect(difference).toContain('1 unlinked, 1 changed, 1 missing');
+    expect(difference).toContain('cleo-goal amend ship-a');
+    expect(locked).toEqual(before);
+    expect(await rowIds(id)).toEqual(original);
+    const current = [
+      linked(three, 'New'),
+      linked(one, 'First'),
+      linked(one, 'First'),
+      linked(two, 'Second'),
+      { statement: 'Invariant' },
+    ];
+    expect(await criterionChanges(env.tempDir, 'ship-a', current)).toBeUndefined();
+    expect(await criterionChanges(env.tempDir, 'ship-a', [linked('bad', 'Old')])).toContain(
+      'could not be compared',
+    );
+  });
+
   it('maps expressible gates to host checks, others to the gate itself, proving by uuid', async () => {
     const id = await seed(
       'goal draft fixture',
@@ -98,6 +131,7 @@ describe('draftGoal (T13793)', () => {
     const result = await draftGoal([id, other], { projectRoot: env.tempDir });
     if (!result.success) throw new Error(result.error.message);
     const { contract, path } = result.data;
+    expect(await criterionChanges(env.tempDir, contract.id, contract.criteria)).toBeUndefined();
     const [ac1, ac2, ac3, ac4, ac5] = await rowIds(id);
     const [otherAc1] = await rowIds(other);
 

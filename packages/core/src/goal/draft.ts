@@ -175,7 +175,7 @@ function gateChecks(taskId: string, gate: AcceptanceGate, root: string): GoalChe
 }
 
 /** A readable statement for a gate: its description, else a summary. */
-function gateStatement(gate: AcceptanceGate): string {
+export function gateStatement(gate: AcceptanceGate): string {
   if (gate.description.trim()) return gate.description.trim();
   switch (gate.kind) {
     case 'test':

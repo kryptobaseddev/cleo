@@ -489,6 +489,7 @@ export class UnsupportedRendererError extends Error {
 /** The selected run is separate from the contracts. A binding alone does not prove continuation. */
 function goalSummary({
   live,
+  criterionChanges,
   goals,
   runtime,
   driver,
@@ -509,6 +510,7 @@ function goalSummary({
   return [
     `${short(live.goal, 64)} [${live.status}] run ${short(live.runId ?? '?', 48)}`,
     `${live.proven}/${live.total} proven`,
+    criterionChanges,
     !ended && `driven=${driver?.driven ?? 'unknown'} stops=${live.bound?.stops ?? 'unknown'}`,
     open && `open ${short(open.id, 24)} ${short(open.statement, 240)}`,
     live.blocker && `blocked ${short(live.blocker.reason, 100)}`,
