@@ -13,6 +13,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { HookJsonValue } from '@cleocode/contracts';
+import type { RefusedSideFile } from '@cleocode/core/harness/side-file-capture.js';
 
 /** Harnesses `cleo hook side-file` answers for. */
 export const SIDE_FILE_PROVIDERS = ['claude-code'] as const;
@@ -95,7 +96,7 @@ export function personNamed(transcript: string, file: string): boolean {
  * @param stdin - the payload.
  * @param env - environment (`HOME`, `CLAUDE_PROJECT_DIR`, `CLEO_SIDE_FILES`).
  * @param cwd - the hook's working directory.
- * @returns a refusal in the harness's protocol, or `''` to let the tool run.
+ * @returns a refusal or a notice in the harness's protocol, or `''` to let the tool run.
  */
 export async function sideFileHook(
   stdin: string,
@@ -104,7 +105,7 @@ export async function sideFileHook(
 ): Promise<string> {
   const raw = JSON.parse(stdin) as HookJsonValue;
   if (!isRecord(raw) || typeof raw.session_id !== 'string') return '';
-  const { captureSideFiles, refusalText } = await import(
+  const { captureSideFiles, keptText, refusalText } = await import(
     '@cleocode/core/harness/side-file-capture.js'
   );
   const { heavyHookProjectRoot } = await import('@cleocode/core/resources/heavy-command.js');
@@ -112,8 +113,10 @@ export async function sideFileHook(
   const root = heavyHookProjectRoot(env.CLAUDE_PROJECT_DIR || dir);
   const transcript = raw.transcript_path;
   const { readTranscriptTail } = await import('./ask-enforce-entry.js');
+  const kept: RefusedSideFile[] = [];
   const refused = await captureSideFiles(
     {
+      kept: (file) => kept.push(file),
       provider: 'claude-code',
       sessionId: raw.session_id,
       input: raw.tool_input,
@@ -124,12 +127,13 @@ export async function sideFileHook(
     },
     env,
   );
-  if (refused.length === 0) return '';
+  if (refused.length === 0 && kept.length === 0) return '';
   const answer: HookJsonValue = {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: refusalText(refused),
+      ...(refused.length > 0
+        ? { permissionDecision: 'deny', permissionDecisionReason: refusalText(refused) }
+        : { additionalContext: keptText(kept) }),
     },
   };
   return `${JSON.stringify(answer)}\n`;
