@@ -191,6 +191,30 @@ describe('doctor legacy-backups (T10309)', () => {
     });
   });
 
+  it('never prunes a set of cleo backup add that somebody keeps (T16713)', () => {
+    const dir = join(projectRoot, '.cleo', 'backups', 'sqlite');
+    mkdirSync(dir, { recursive: true });
+    for (const [stamp, pinned] of [
+      ['20250101-000000', true],
+      ['20250102-000000', false],
+    ] as const) {
+      seedFileAged(join(dir, `config.json.snapshot-${stamp}`), 400);
+      writeFileSync(
+        join(dir, `snapshot-${stamp}.meta.json`),
+        JSON.stringify({
+          backupId: `snapshot-${stamp}`,
+          type: 'snapshot',
+          timestamp: stamp,
+          files: ['config.json'],
+          pinned,
+        }),
+      );
+    }
+    pruneLegacyBackups(projectRoot, { nowMs: FROZEN_NOW_MS, dryRun: false });
+    expect(existsSync(join(dir, 'config.json.snapshot-20250101-000000'))).toBe(true);
+    expect(existsSync(join(dir, 'config.json.snapshot-20250102-000000'))).toBe(false);
+  });
+
   describe('scanLegacyBackups', () => {
     it('finds pre-cleo, brain-dup-fix, pre-untrack, and quarantine artefacts', () => {
       // Seed canonical artefacts in their canonical locations.

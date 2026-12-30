@@ -27,6 +27,7 @@ import {
   EMPTY_COPY,
   enforceBackupByteCap,
   keepBackupSet,
+  keptBackupUsage,
   releaseBackupSet,
   resolveBackupMaxBytes,
   rotateBackupDir,
@@ -410,6 +411,29 @@ describe('kept backups (T16713)', () => {
       'snapshot-20260101-000000',
       'vacuum-20260102-000000',
     ]);
+  });
+
+  it('kept sets leave the room of the normal history alone, and are counted', () => {
+    snapshotSet('20260101-000000');
+    snapshotSet('20260102-000000');
+    for (const day of ['03', '04', '05']) fakeDb(join(dir, `tasks-202601${day}-000000.db`));
+    const copy = readFileSync(join(dir, 'tasks-20260105-000000.db')).length;
+    const cap = 3 * copy + 64;
+    expect(keptBackupUsage(dir)).toEqual({ sets: 0, bytes: 0, oldest: null });
+    keepBackupSet(dir, 'snapshot-20260101-000000', 'sync fault');
+    keepBackupSet(dir, 'snapshot-20260102-000000', 'sync fault');
+    const usage = keptBackupUsage(dir);
+    expect(usage).toMatchObject({ sets: 2, oldest: '20260101-000000' });
+    expect(usage.bytes).toBeGreaterThan(2 * copy);
+
+    const capped = enforceBackupByteCap(dir, cap);
+    expect(capped).toMatchObject({ removed: [], overCap: false, totalBefore: 3 * copy });
+    fakeDb(join(dir, 'tasks-20260106-000000.db'));
+    expect(enforceBackupByteCap(dir, cap).removed.map((r) => r.set)).toEqual([
+      'vacuum-20260103-000000',
+    ]);
+    keepBackupSet(dir, 'session-end-20260104-000000', 'x');
+    expect(keptBackupUsage(dir).sets).toBe(3);
   });
 
   it('keeps the newest readable copy from before the first open sync conflict', () => {
