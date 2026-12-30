@@ -350,6 +350,13 @@ export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TEST
  */
 export const AGENTMBX_SETUP_ARGS = ['setup', '--yes', '--no-owner', '--policy', 'ask'] as const;
 
+/**
+ * What CLEO runs before the first set-up: a new AgentMBX listens on this computer only and
+ * announces nothing in the local network. Mail between computers goes through Cleo Nexus; pairing in
+ * the local network is a step of its own. It leaves a configuration that is already there alone.
+ */
+export const AGENTMBX_INIT_ARGS = ['init', '--bind', '127.0.0.1'] as const;
+
 /** The `agentmbx setup` and `agentmbx doctor` steps that follow adoption. */
 const SETUP_STEPS: string[][] = [
   ['agentmbx', ...AGENTMBX_SETUP_ARGS],
@@ -1006,7 +1013,9 @@ export async function setUpBundledAgentMbx(
         `put ${dirname(other)} on PATH, then run cleo login nexus`,
       );
     const entry = join(dir, 'bin', 'agentmbx.js');
-    const byHand = `"${process.execPath}" "${entry}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
+    const byHand = [AGENTMBX_INIT_ARGS, AGENTMBX_SETUP_ARGS]
+      .map((args) => `"${process.execPath}" "${entry}" ${args.join(' ')}`)
+      .join(' && ');
     if (daemon.store)
       return no(
         'failed',
@@ -1015,10 +1024,12 @@ export async function setUpBundledAgentMbx(
       );
     if (!(await opts.confirm())) return no('declined', 'AgentMBX was not set up', SETUP_AGAIN);
     opts.onStart?.();
-    const r = await stepRunner(
-      [process.execPath, entry, ...AGENTMBX_SETUP_ARGS],
-      AGENTMBX_ADOPT_STEP_TIMEOUT_MS,
-    );
+    const run = (args: readonly string[]) =>
+      stepRunner([process.execPath, entry, ...args], AGENTMBX_ADOPT_STEP_TIMEOUT_MS);
+    // Without it the set-up below would open the port to the local network.
+    const init = await run(AGENTMBX_INIT_ARGS);
+    if (init.exitCode !== 0) return no('failed', setupFailure(init), byHand);
+    const r = await run(AGENTMBX_SETUP_ARGS);
     const { bin } = io.locate();
     const restart = changedAgents(r.stdout);
     if (bin === null)
@@ -1026,7 +1037,8 @@ export async function setUpBundledAgentMbx(
         ...no(
           'failed',
           r.exitCode === 0 ? 'agentmbx setup left no command CLEO can run' : setupFailure(r),
-          r.exitCode === 0 ? AGENTMBX_INSTALL_COMMAND : SETUP_AGAIN,
+          // The next sign-in would find the mail store and leave it alone.
+          r.exitCode === 0 ? AGENTMBX_INSTALL_COMMAND : byHand,
         ),
         restart,
       };

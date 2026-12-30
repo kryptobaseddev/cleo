@@ -636,6 +636,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       version?: string;
       daemon?: Awaited<ReturnType<AgentMbxModuleIo['bundledDaemon']>>;
       yes?: boolean;
+      initCode?: number;
       exitCode?: number | null;
       stdout?: string;
       leaves?: string | null;
@@ -660,6 +661,8 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       },
       stepRunner: async (argv) => {
         ran.push([...argv]);
+        if (argv[2] === 'init')
+          return { exitCode: o.initCode ?? 0, stdout: '', stderr: 'no space' };
         bin = o.leaves === undefined ? LAUNCHER : o.leaves;
         const exitCode = o.exitCode === undefined ? 0 : o.exitCode;
         return { exitCode, stdout: o.stdout ?? TABLE, stderr: '' };
@@ -671,9 +674,14 @@ describe('setUpBundledAgentMbx (T16649)', () => {
   it('sets up the bundled copy once, without an owner key, and names the changed agents', async () => {
     const { result, ran, asked } = await setUp();
     expect(asked).toBe(1);
-    expect(ran).toEqual([[process.execPath, `${DIR}/bin/agentmbx.js`, ...AGENTMBX_SETUP_ARGS]]);
+    const entry = [process.execPath, `${DIR}/bin/agentmbx.js`];
+    // First this computer only: the set-up alone would listen in the local network.
+    expect(ran).toEqual([
+      [...entry, 'init', '--bind', '127.0.0.1'],
+      [...entry, ...AGENTMBX_SETUP_ARGS],
+    ]);
     // Without these a system dialog or a passphrase prompt appears.
-    expect(ran[0]).toEqual(expect.arrayContaining(['--yes', '--no-owner', '--policy', 'ask']));
+    expect(ran[1]).toEqual(expect.arrayContaining(['--yes', '--no-owner', '--policy', 'ask']));
     expect(result).toEqual({
       state: 'done',
       installed: true,
@@ -743,7 +751,10 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       state: 'failed',
       installed: false,
       reason: expect.stringContaining('no answer in time'),
-      fix: 'cleo login nexus',
+      fix: expect.stringMatching(/init --bind 127\.0\.0\.1 && .* setup --yes/),
     });
+    const closed = await setUp({ initCode: 1 });
+    expect(closed.ran).toHaveLength(1);
+    expect(closed.result).toMatchObject({ state: 'failed', installed: false, reason: 'no space' });
   });
 });
