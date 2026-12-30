@@ -1734,11 +1734,13 @@ export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
 
 /**
  * State of the current goal. `files-missing`: only the stored copy is left, so no state of
- * the run is live. `unrecognized`: this CLEO does not know the state; the line names it.
+ * the run is live. `not-driven`: the run is open, but its harness has no Stop hook that
+ * continues it (T16655). `unrecognized`: this CLEO does not know the state; the line names it.
  */
 export type ResumeGoalState =
   | Exclude<GoalRuntimeRunStatus, 'none'>
   | 'files-missing'
+  | 'not-driven'
   | 'unrecognized';
 
 /**

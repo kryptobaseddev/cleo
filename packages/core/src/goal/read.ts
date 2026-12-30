@@ -21,7 +21,7 @@ import type {
 } from '@cleocode/contracts/operations/goal';
 import { getProjectRoot } from '../paths.js';
 import { draftDirectories, GOAL_ID, isStoredDraft, readDraft } from './draft-paths.js';
-import { goalDriver, recordedHookFile } from './driver.js';
+import { boundHookFile, goalDriver } from './driver.js';
 import { GOAL_PACKAGE, projectGoalReader, recordedTurns } from './runtime.js';
 import { draftedGoals, goalStatus } from './status.js';
 
@@ -210,7 +210,7 @@ export async function listProjectGoals(
       const { driven, lastTurnAt, quietSince } = goalDriver(
         { goal: slug, status: row.status, bound },
         turns,
-        recordedHookFile(root, row.runId, {
+        boundHookFile(root, row.runId, {
           harness: bound?.harness ?? null,
           sessionId: turns.sessionId,
         }),

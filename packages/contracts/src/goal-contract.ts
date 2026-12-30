@@ -623,6 +623,25 @@ export interface GoalDraftEntry {
  */
 export type GoalHookState = 'not-configured' | 'untrusted' | 'installed' | 'delivered' | 'unknown';
 
+/**
+ * Whether the program that continues a goal is in place in one harness (T16655): CLEO's Stop
+ * hook, which runs at the end of each turn. Read from its hook file; no Stop proves it yet.
+ */
+export interface GoalHarnessHook {
+  /** `no`: without the hook a goal stops at the end of the turn. `unknown`: only a Stop proves more. */
+  driven: 'no' | 'unknown';
+  /** The harness, as `cleo goal install --harness` names it; `null` when CLEO cannot tell. */
+  harness: string | null;
+  /** What its hook file says. */
+  hook: Exclude<GoalHookState, 'delivered'>;
+  /** What that means for a goal, in plain words. */
+  line: string;
+  /** What a person has to do. Absent when nothing is missing. */
+  fix?: string;
+  /** The hook file; `null` for a harness whose file CLEO does not know. */
+  file: string | null;
+}
+
 /** Whether a harness is driving an unfinished goal now (T16503). */
 export interface GoalDriver {
   /**

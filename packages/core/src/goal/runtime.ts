@@ -606,6 +606,8 @@ export type GoalTakeover =
       readonly progress?: object;
       readonly blocker?: object;
       readonly claim?: object;
+      /** What will not work for the new holder, a missing or untrusted Stop hook included. */
+      readonly limits?: readonly string[];
     }
   | {
       readonly ok: false;
