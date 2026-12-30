@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.38.0
+version: 3.39.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.38.0
+  version: 3.39.0
   tier: core
   install: harness
   covers:
@@ -705,7 +705,7 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
 (SessionEnd), `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) and `cleo hook side-file`
 (PreToolUse, stores a state, handoff, plan or to-do file in CLEO before it is written and refuses the clear ones with the id of the record;
-`cleo config set sideFiles.mode enforce|observe|off`, `CLEO_SIDE_FILES` on top; turning it off is recorded; `cleo hook stop` and `session-end` take in what a script wrote, and the pre-commit hook holds such a file back in an agent's commit) are installed together by
+`cleo config set sideFiles.mode enforce|observe|off` (observe only counts), `CLEO_SIDE_FILES` on top; turning it off is recorded; `cleo config set sideFiles.exclude '["<folder>"]'` leaves folders alone; its copies stay on this computer, listed by `cleo save --list` and removed by `cleo save --forget <id>` or `--forget-folder <path>`; `cleo hook stop` and `session-end` take in what a script wrote, and the pre-commit hook holds such a file back in an agent's commit) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
 Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
 saves the question or finds its existing decision before display. A failed write or a subagent

@@ -1,6 +1,6 @@
 /**
- * The one switch for side files (T16578): `sideFiles.mode` in the project or
- * global config, and `CLEO_SIDE_FILES` on top of it.
+ * The settings for side files (T16578): `sideFiles.mode` in the project or
+ * global config with `CLEO_SIDE_FILES` on top of it, and `sideFiles.exclude`.
  *
  * Turning it off is never silent. A change of the setting is recorded here with
  * who and when; a session that runs with it off says so in its own count
@@ -11,7 +11,7 @@
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { SideFileMode } from '@cleocode/contracts';
 import { getCleoHome } from '@cleocode/paths';
 
@@ -29,8 +29,12 @@ export const SIDE_FILE_MODES: readonly SideFileMode[] = ['enforce', 'observe', '
 /** Where changes of the setting are recorded, below the project or the CLEO home. */
 export const SIDE_FILE_SETTING_AUDIT = 'audit/side-files.jsonl';
 
-/** The mode in effect and what set it. */
+/** The folders in which nothing is stored or refused (T16690). */
+export const SIDE_FILE_EXCLUDE = 'sideFiles.exclude';
+
+/** The mode in effect, what set it, and the excluded folders, absolute. */
 export interface SideFileSwitch {
+  readonly exclude: readonly string[];
   readonly mode: SideFileMode;
   readonly by: 'CLEO_SIDE_FILES' | typeof SIDE_FILE_SETTING | 'default';
 }
@@ -38,6 +42,35 @@ export interface SideFileSwitch {
 function modeOf(value: unknown): SideFileMode | undefined {
   const name = typeof value === 'string' ? value.trim().toLowerCase() : undefined;
   return SIDE_FILE_MODES.find((mode) => mode === name);
+}
+
+/** Whether a value can be a list of folders. */
+export function isFolderList(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) && value.every((folder) => typeof folder === 'string' && folder.trim())
+  );
+}
+
+/**
+ * The excluded folders of the global and the project config together. A
+ * relative one lies below the project, `~` is the home folder.
+ */
+async function excludedFolders(env: Env, project: string | null): Promise<string[]> {
+  const { getConfigValue } = await import('../config/registry.js');
+  const base = project ?? getCleoHome();
+  const folders: string[] = [];
+  for (const scope of project === null ? (['global'] as const) : (['global', 'project'] as const)) {
+    try {
+      const list = await getConfigValue(SIDE_FILE_EXCLUDE, { projectRoot: base, scope });
+      if (isFolderList(list)) folders.push(...list);
+    } catch {
+      // The other list still counts.
+    }
+  }
+  return folders.map((folder) => {
+    const path = folder.trim();
+    return resolve(base, env.HOME && /^~(?=\/|$)/.test(path) ? env.HOME + path.slice(1) : path);
+  });
 }
 
 /**
@@ -52,8 +85,9 @@ export async function resolveSideFileMode(
   env: Env,
   project: string | null,
 ): Promise<SideFileSwitch> {
+  const exclude = await excludedFolders(env, project).catch(() => []);
   const own = modeOf(env.CLEO_SIDE_FILES);
-  if (own !== undefined) return { mode: own, by: 'CLEO_SIDE_FILES' };
+  if (own !== undefined) return { mode: own, by: 'CLEO_SIDE_FILES', exclude };
   try {
     const { getConfigValue } = await import('../config/registry.js');
     const set = modeOf(
@@ -62,11 +96,11 @@ export async function resolveSideFileMode(
         ...(project === null && { scope: 'global' }),
       }),
     );
-    if (set !== undefined) return { mode: set, by: SIDE_FILE_SETTING };
+    if (set !== undefined) return { mode: set, by: SIDE_FILE_SETTING, exclude };
   } catch {
     // An unreadable config never decides for less protection.
   }
-  return { mode: DEFAULT_SIDE_FILE_MODE, by: 'default' };
+  return { mode: DEFAULT_SIDE_FILE_MODE, by: 'default', exclude };
 }
 
 /** The agent, else its session, else the person at the machine. */
@@ -90,7 +124,13 @@ export function whoSwitches(env: Env): string {
  */
 export function recordSideFileSwitch(
   cleoDir: string,
-  change: { readonly scope: 'project' | 'global'; readonly from: unknown; readonly to: unknown },
+  change: {
+    readonly scope: 'project' | 'global';
+    /** What was changed, when it is not the mode. */
+    readonly key?: string;
+    readonly from: unknown;
+    readonly to: unknown;
+  },
   env: Env = process.env,
 ): void {
   const file = join(cleoDir, SIDE_FILE_SETTING_AUDIT);
@@ -99,6 +139,7 @@ export function recordSideFileSwitch(
     at: new Date().toISOString(),
     who: whoSwitches(env),
     scope: change.scope,
+    ...(change.key !== undefined && { key: change.key }),
     from: change.from ?? null,
     to: change.to ?? null,
   };
