@@ -74,6 +74,39 @@ describe('addIssue — public text (T16064)', () => {
     }
   });
 
+  it('hides home folders in lower case and of WSL and Git Bash', () => {
+    const { body } = addIssue({
+      ...base,
+      body: 'c:\\users\\jane\\a, /users/jane/b, /mnt/c/Users/jane/c, /c/Users/jane/d, \\\\wsl$\\Ubuntu\\home\\jane\\e, https://example.com/users/octocat',
+    });
+    expect(body).toContain('~\\a, ~/b, ~/c, ~/d, ~\\e, https://example.com/users/octocat');
+  });
+
+  it('masks tokens and passwords in what is shown and in what is sent', () => {
+    // Put together here, so no scanner takes the file for a leak.
+    const github = `ghp_${'a1'.repeat(18)}`;
+    const openai = `sk-proj-${'b2'.repeat(15)}`;
+    const secrets = [github, openai, 'hunter2pass', 'topsecretvalue'];
+    const gh = vi.mocked(execFileSync);
+    gh.mockClear();
+    let shown = '';
+    addIssue({
+      ...base,
+      dryRun: false,
+      title: `push fails with ${github}`,
+      body: `key ${openai}, https://jane:hunter2pass@example.com/x.git, API_TOKEN=topsecretvalue`,
+      beforeSend: ({ title, body }) => {
+        shown = `${title}\n${body}`;
+      },
+    });
+    const sent = gh.mock.calls.find(([, args]) => args?.[1] === 'create')?.[1]?.join('\n') ?? '';
+    for (const text of [shown, sent]) {
+      expect(text).toContain('[Bug]: push fails with [REDACTED]');
+      expect(text).toContain('@example.com/x.git, API_TOKEN=[REDACTED]');
+      for (const secret of secrets) expect(text).not.toContain(secret);
+    }
+  });
+
   it('shows the exact text before it is sent, and nothing on a dry run', () => {
     const gh = vi.mocked(execFileSync);
     const sent = () => gh.mock.calls.filter(([, args]) => args?.[1] === 'create');

@@ -14,6 +14,8 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { BUILD_CONFIG } from '../config/build-config.js';
 import { CleoError } from '../errors.js';
+import { redactContent } from '../memory/redaction.js';
+import { redactSecrets } from '../worktree/publish.js';
 import { collectDiagnostics, formatDiagnosticsTable } from './diagnostics.js';
 import { getTemplateForSubcommand } from './template-parser.js';
 
@@ -139,12 +141,21 @@ function hideHomePaths(text: string): string {
     const exact = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     // Agents name folders after the path: `-Users-jane-app`.
     const dashed = home.replace(/[^A-Za-z0-9]/g, '-');
-    hidden = text.replace(new RegExp(`(?:${exact}|(?<!\\w)${dashed})(?!\\w)`, 'g'), '~');
+    hidden = text.replace(new RegExp(`(?:${exact}|(?<!\\w)${dashed})(?!\\w)`, 'gi'), '~');
   }
+  // Drives can be `C:`, `/c` (Git Bash), `/mnt/c` or `\\wsl$\Ubuntu` (WSL).
   // Backslashes are doubled in pasted JSON.
   return hidden
-    .replace(/(?<![\w.])(?:[A-Za-z]:)?(?:\/|\\+)(?:Users|home)(?:\/|\\+)[^\\/\s"'`|)]+/g, '~')
+    .replace(
+      /(?<![\w.])(?:[a-z]:|(?:\/mnt)?\/[a-z]|\\+wsl[$.\w]*\\+[^\\\s]+)?(?:\/|\\+)(?:users|home)(?:\/|\\+)[^\\/\s"'`|)]+/gi,
+      '~',
+    )
     .replace(/(?<!\w)-Users-[^-\\/\s"'`|)]+/g, '~');
+}
+
+/** What may stand in a public issue: no home folder, no token, no password in a URL (T16064). */
+function publicText(text: string): string {
+  return redactSecrets(redactContent(hideHomePaths(text)).content);
 }
 
 export interface AddIssueParams {
@@ -190,10 +201,10 @@ export function addIssue(params: AddIssueParams): AddIssueResult {
   const template = getTemplateForSubcommand(issueType);
   const labels = template?.labels?.join(',') ?? issueType;
   const titlePrefix = template?.title ?? '';
-  const fullTitle = hideHomePaths(titlePrefix ? `${titlePrefix}${title}` : title);
+  const fullTitle = publicText(titlePrefix ? `${titlePrefix}${title}` : title);
 
   // Build structured body
-  const fullBody = hideHomePaths(buildIssueBody(issueType, body, severity, area));
+  const fullBody = publicText(buildIssueBody(issueType, body, severity, area));
 
   if (dryRun) {
     return {
