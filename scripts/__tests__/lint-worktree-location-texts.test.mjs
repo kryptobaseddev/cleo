@@ -42,7 +42,14 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 it('passes texts that name the current place, and the old one only as legacy', () => {
-  put('packages/skills/skills/x/SKILL.md', 'Legacy root: `<cleoHome>/worktrees/<hash>/`.\n');
+  put(
+    'packages/skills/skills/x/SKILL.md',
+    [
+      'Legacy root: `<cleoHome>/worktrees/<hash>/`.',
+      'Adopt `.claude/worktrees/<sessionId>`; the lock is `<cleoHome>/locks/worktrees/<hash>/<taskId>.lock`.',
+      'Git keeps `<admin>/worktrees/<name>/index.lock`; never `.cleo/worktrees/`.',
+    ].join('\n'),
+  );
   const run = lint();
   expect(run.stderr).toBe('');
   expect(run.status).toBe(0);
@@ -52,6 +59,10 @@ it.each([
   '`<cleoHome>/worktrees/<projectHash>/<taskId>/`',
   '~/.local/share/cleo/worktrees/<hash>/<task>/',
   '~/Library/Application Support/cleo/worktrees/<hash>/',
+  '~/Worktrees/<project>/<taskId>/',
+  '~/.cleo/worktrees/<hash>/<taskId>/',
+  '~/Worktrees.noindex/<taskId>/',
+  '$HOME/wt/worktrees/T1234/',
 ])('fails a text that names the old root as current: %s', (old) => {
   put('packages/skills/skills/x/SKILL.md', `first\ncd ${old}\n`);
   const run = lint();
@@ -67,4 +78,7 @@ it('fails when the code moves and the texts stay', () => {
   const run = lint();
   expect(run.status).toBe(1);
   expect(run.stderr).toContain('AGENTS.md does not name ~/Elsewhere.noindex/<project>/<taskId>/');
+  // A skill with the name the folder had before fails as well.
+  put('packages/skills/skills/x/SKILL.md', `cd ${PLACE}\n`);
+  expect(lint().stderr).toContain('packages/skills/skills/x/SKILL.md:1');
 });
