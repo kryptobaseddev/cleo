@@ -25,7 +25,7 @@ let env: TestDbEnv;
 let goal: string;
 
 /** Save the plan of T001 the way `cleo docs add` does. */
-async function addPlan(body: string): Promise<void> {
+async function addPlan(body: string, slug = 'marker-plan'): Promise<void> {
   const bytes = Buffer.from(body);
   await createAttachmentStore().put(
     bytes,
@@ -34,9 +34,9 @@ async function addPlan(body: string): Promise<void> {
     'T001',
     'test',
     env.tempDir,
-    { slug: 'marker-plan', type: 'plan' },
+    { slug, type: 'plan' },
   );
-  await recordNewDocIdentity(env.tempDir, { slug: 'marker-plan', authorAgentId: 'test', bytes });
+  await recordNewDocIdentity(env.tempDir, { slug, authorAgentId: 'test', bytes });
 }
 
 /** A run of goal t001 with C1 proven and C2 open. */
@@ -174,6 +174,68 @@ describe('the plan of a running goal (T16617)', () => {
     expect(all).toContain('from 12 goals: cleo trace t001');
     expect(all).toContain(version);
     expect(Buffer.byteLength(all)).toBeLessThanOrEqual(RESUME_GOAL_LINE_BYTES);
+  });
+
+  it('still names version, step and origins in the fullest line, and says what it left out', async () => {
+    const name = (word: string): string =>
+      `${word}-the-markers-of-every-shelf-in-the-shop`.padEnd(60, 'x');
+    const [slug, plan] = [name('recover'), name('plan')];
+    await addPlan(BEFORE, plan);
+    await new Promise((done) => setTimeout(done, 5));
+    startRun(Date.now());
+    const run = JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8'));
+    const put = (id: string, over: object, proves = ''): void => {
+      const dir = join(env.tempDir, '.cleo', 'goals', id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'goal.yaml'),
+        `schema: goal/v1\nid: ${id}\ntitle: Markers\ncleo: {tasks: [{id: T001}]}\ncriteria:\n  - {id: C1, statement: It is found., check: {kind: verifier, ask: q}${proves}}\n`,
+      );
+      writeFileSync(
+        join(dir, 'run.json'),
+        JSON.stringify({ ...run, runId: id.slice(0, 12), ...over }),
+      );
+    };
+    put('other-one', { updatedAt: 2 });
+    put('other-two', { updatedAt: 1 });
+    // The run proves a criterion the task no longer has, which takes the longest notice.
+    const from = (from: string) => ({ goal: from, run: 'r0', criterion: 'C1' });
+    put(
+      slug,
+      {
+        title: 'Recover every marker '.repeat(8),
+        status: 'paused',
+        reason: 'waits for the key of the second shelf '.repeat(4),
+        updatedAt: Date.now() + 1000,
+        criteria: {
+          C1: { status: 'fail', from: from(name('first')) },
+          C2: { status: 'fail', from: from(name('second')) },
+        },
+      },
+      ', proves: ["T001#AC9"]',
+    );
+    await new Promise((done) => setTimeout(done, 5));
+    const step = 'Write marker three to the second shelf and keep every reader informed'.padEnd(
+      200,
+      '.',
+    );
+    const content = BEFORE.replace('Write marker two', step);
+    const saved = await updateDocBySlug(env.tempDir, { slug: plan, content });
+    const version = saved.ok ? saved.result.headVersionUid : undefined;
+    const shown = await currentGoal(realpathSync(env.tempDir), {});
+    if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
+    expect(JSON.stringify(shown)).toContain(slug);
+    for (const text of [
+      version,
+      `next step: ${step.slice(0, 100)}`,
+      `from 2 goals: cleo trace ${slug}`,
+      `PLAN CHANGED: cleo plan ${plan}`,
+      'Check task criteria with cleo goal status --summary',
+      'cut: reason, title: cleo goal status --open',
+      'other open goals: cleo goal status --open',
+    ])
+      expect(shown.line).toContain(text);
+    expect(Buffer.byteLength(shown.line)).toBeLessThanOrEqual(RESUME_GOAL_LINE_BYTES);
   });
 
   it('shows the edit of a second session to the session that runs the goal', async () => {
