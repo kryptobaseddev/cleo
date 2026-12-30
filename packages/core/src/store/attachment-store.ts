@@ -407,7 +407,8 @@ export interface AttachmentStore {
    * @param cwd          - Optional working directory for path resolution
    * @param opts         - `keepVersions`: a row that is a version of a document (it has no
    *   slug, or the one it yielded) which still has an owner goes to that owner, in the same
-   *   transaction, instead of being deleted with its last ref (T16544)
+   *   transaction, instead of being deleted with its last ref (T16544). `docUid`: the document
+   *   being removed, whose owners come before those of another one that had the same text
    * @returns Discriminated union:
    *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
    *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
@@ -422,7 +423,7 @@ export interface AttachmentStore {
     ownerType: string,
     ownerId: string,
     cwd?: string,
-    opts?: { keepVersions?: boolean },
+    opts?: { keepVersions?: boolean; docUid?: string },
   ): Promise<DerefResult>;
 }
 
@@ -1254,7 +1255,9 @@ export function createAttachmentStore(): AttachmentStore {
               './conduit-doc-history.js'
             );
             const isVersion = !slug || (await resolveRegistryRowDocSlug(db, attachmentId)) !== slug;
-            const heir = isVersion ? await findOwnerOfVersion(db, existing.sha256) : undefined;
+            const heir = isVersion
+              ? await findOwnerOfVersion(db, existing.sha256, opts.docUid)
+              : undefined;
             if (heir) {
               const same = heir.ownerType === ownerType && heir.ownerId === ownerId;
               await db
