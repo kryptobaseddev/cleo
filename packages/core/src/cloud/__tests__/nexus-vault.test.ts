@@ -7191,53 +7191,142 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return { a, aDb, genesis, b, bDb };
     }
 
-    it('T16727: a snapshot after a retry names the restored row revived; verify matches and a new device has it', async () => {
-      const { a, aDb } = await journalDevices(false);
-      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T3', 'refused once')));
-      await sync(a);
-      await sync(a);
-      const s = fake.stream(STREAM);
-      // As an earlier release left it: the insert was refused, its row is not here.
-      await on(a, async () => {
-        const db = await storeOf(aDb);
-        const at = db
-          .prepare("SELECT * FROM _sync_inbox WHERE txn_json LIKE '%uid-T3%' ORDER BY seq LIMIT 1")
-          .get() as { seq: number; txn_idx: number; replica_id: string; txn_json: string };
-        const ops = (JSON.parse(at.txn_json) as { ops: Array<{ t: string; u: string; h: string }> })
-          .ops;
-        const idx = ops.findIndex((op) => op.t === 'tasks_tasks' && op.u === 'uid-T3');
-        db.exec("INSERT INTO cleo_trigger_suspend (scope) VALUES ('capture')");
-        db.exec("DELETE FROM tasks_tasks WHERE uid = 'uid-T3'");
-        db.exec("DELETE FROM cleo_trigger_suspend WHERE scope = 'capture'");
-        db.exec("DELETE FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'uid-T3'");
+    /** SQL that change capture does not see: a write outside the journal. */
+    const uncaptured = (db: DatabaseSync, statement: string) => {
+      db.exec("INSERT INTO cleo_trigger_suspend (scope) VALUES ('capture')");
+      db.exec(statement);
+      db.exec("DELETE FROM cleo_trigger_suspend WHERE scope = 'capture'");
+    };
+
+    /** Record that the store refused a task's op of kind `o`; a refused insert leaves no row. */
+    const refuse = (db: DatabaseSync, id: string, o: 'I' | 'U' = 'I') => {
+      const rows = db
+        .prepare("SELECT * FROM _sync_inbox WHERE txn_json LIKE '%uid-' || ? || '%' ORDER BY seq")
+        .all(id) as Array<{ seq: number; txn_idx: number; replica_id: string; txn_json: string }>;
+      for (const at of rows) {
+        const ops = (
+          JSON.parse(at.txn_json) as { ops: Array<{ t: string; u: string; o: string; h: string }> }
+        ).ops;
+        const idx = ops.findIndex(
+          (op) => op.t === 'tasks_tasks' && op.u === `uid-${id}` && op.o === o,
+        );
+        if (idx < 0) continue;
+        if (o === 'I') {
+          uncaptured(db, `DELETE FROM tasks_tasks WHERE uid = 'uid-${id}'`);
+          db.exec(`DELETE FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'uid-${id}'`);
+        }
         db.prepare(
           `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, rule, resolution, op_hlc, origin, created_at)
-           VALUES (?, ?, ?, ?, 'guard', 'tasks_tasks', 'uid-T3', '["id"]', 'NOT NULL constraint failed', 'op-voided', ?, ?, ?)`,
-        ).run(STREAM, at.seq, at.txn_idx, idx, ops[idx]?.h ?? '', at.replica_id, NOW);
-      });
-      const push = () => on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+           VALUES (?, ?, ?, ?, 'guard', 'tasks_tasks', ?, '["id"]', 'NOT NULL constraint failed', 'op-voided', ?, ?, ?)`,
+        ).run(STREAM, at.seq, at.txn_idx, idx, `uid-${id}`, ops[idx]?.h ?? '', at.replica_id, NOW);
+        return { replicaId: at.replica_id, seq: at.seq };
+      }
+      throw new Error(`fixture: no ${o} of ${id} in the inbox`);
+    };
+
+    /** Mark a task's conflict as seen, without a retry. */
+    const acknowledge = (db: DatabaseSync, id: string) =>
+      db.prepare('UPDATE _sync_conflict SET resolved_at = ? WHERE uid = ?').run(NOW, `uid-${id}`);
+
+    /** One journaling device, and what a retry story does with it. */
+    async function retryDevice() {
+      const { a, aDb } = await journalDevices(false);
+      const inStore = <T>(fn: (db: DatabaseSync) => T) => on(a, async () => fn(await storeOf(aDb)));
+      return {
+        a,
+        s: fake.stream(STREAM),
+        inStore,
+        /** Write, send it, and read it back as staged by the own pull. */
+        write: async (statement: string) => {
+          await inStore((db) => db.exec(statement));
+          await sync(a);
+          await sync(a);
+        },
+        push: () => on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true }))),
+        retry: () =>
+          inStore((db) =>
+            retryRefusedInserts(db, {
+              scope: 'project',
+              replica: a.replicaId,
+              nowIso: new Date().toISOString(),
+              dryRun: false,
+            }).items.map((i) => [i.uid, i.outcome]),
+          ),
+      };
+    }
+    const lastOf = (s: { checkpoints: Checkpoint[] }) => s.checkpoints.at(-1)?.manifest;
+
+    it('T16727: a snapshot after a retry names the restored row revived; verify matches and a new device has it', async () => {
+      const { a, s, inStore, write, push, retry } = await retryDevice();
+      await write(insertTask('T3', 'refused once'));
+      await inStore((db) => refuse(db, 'T3'));
       expect((await push()).status).toBe('pushed');
-      const voided = s.checkpoints.at(-1)?.manifest.voided ?? [];
+      const voided = lastOf(s)?.voided ?? [];
       expect(voided.map((v) => v.deltas)).toEqual([{ tasks_tasks: { created: 1, deleted: 0 } }]);
 
-      await on(a, async () => {
-        const db = await storeOf(aDb);
-        const r = retryRefusedInserts(db, {
-          scope: 'project',
-          replica: a.replicaId,
-          nowIso: new Date().toISOString(),
-          dryRun: false,
-        });
-        expect(r.items).toMatchObject([{ uid: 'uid-T3', outcome: 'restored' }]);
-      });
+      expect(await retry()).toEqual([['uid-T3', 'restored']]);
       expect((await push()).status).toBe('pushed');
-      expect(s.checkpoints.at(-1)?.manifest).toMatchObject({ voided: [], revived: voided });
+      expect(lastOf(s)).toMatchObject({ voided: [], revived: voided });
       expect(s.voided).toEqual([]);
       expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
       const { b } = await restoredJoiner();
       expect(sql(b, "SELECT title FROM tasks_tasks WHERE id = 'T3'")).toEqual([
         { title: 'refused once' },
       ]);
+    });
+
+    it('T16727: a second retry in the same table is named, after the first restored row was deleted', async () => {
+      const { a, s, inStore, write, push, retry } = await retryDevice();
+      await write(insertTask('T3', 'first'));
+      await inStore((db) => refuse(db, 'T3'));
+      await push();
+      await retry();
+      expect((await push()).status).toBe('pushed');
+      await write("DELETE FROM tasks_tasks WHERE id = 'T3'");
+      await write(insertTask('T4', 'second'));
+      await inStore((db) => refuse(db, 'T4'));
+      await push();
+      const voided = lastOf(s)?.voided ?? [];
+      expect(voided).toHaveLength(1);
+      expect(await retry()).toEqual([['uid-T4', 'restored']]);
+      expect((await push()).status).toBe('pushed');
+      expect(lastOf(s)).toMatchObject({ voided: [], revived: voided });
+      expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
+    });
+
+    it('T16727: of two refused inserts, the one a retry restored is named', async () => {
+      const { s, inStore, write, push, retry } = await retryDevice();
+      await write(insertTask('T3', 'acknowledged'));
+      await write(insertTask('T4', 'restored'));
+      const refs = await inStore((db) => ['T3', 'T4'].map((id) => refuse(db, id)));
+      await push();
+      expect(lastOf(s)?.voided).toHaveLength(2);
+      await inStore((db) => acknowledge(db, 'T3'));
+      expect(await retry()).toEqual([['uid-T4', 'restored']]);
+      expect((await push()).status).toBe('pushed');
+      const seqOf = (r: { replicaId: string; replicaSeq: number }) =>
+        s.segments.find((x) => x.replicaId === r.replicaId && x.replicaSeq === r.replicaSeq)?.seq;
+      expect((lastOf(s)?.revived ?? []).map((r) => seqOf(r.ref))).toEqual([refs[1]?.seq]);
+    });
+
+    it('T16727: an acknowledged refused update explains no row that was written outside the journal', async () => {
+      const { s, inStore, write, push } = await retryDevice();
+      await write(insertTask('T3', 'still refused'));
+      await inStore((db) => refuse(db, 'T3'));
+      await push();
+      await write(insertTask('T4', 'always here'));
+      await write("UPDATE tasks_tasks SET title = 'changed' WHERE id = 'T4'");
+      await push();
+      await inStore((db) => {
+        refuse(db, 'T4', 'U');
+        acknowledge(db, 'T4');
+        uncaptured(db, insertTask('T5', 'outside the journal'));
+      });
+      const before = s.checkpoints.length;
+      const refused = await failure(push());
+      expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+      expect(refused.message).toContain('do not reconcile');
+      expect(s.checkpoints).toHaveLength(before);
     });
 
     it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
