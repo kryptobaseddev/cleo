@@ -49,9 +49,21 @@ const oneLine = (text: string): string => {
 
 const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** Whether a text names a goal: in backticks, or after the word goal. A plain word is no name. */
+/** A goal command up to the goal or task it names, like `cleo goal status --task `. */
+const GOAL_COMMAND = String.raw`\bcleo[ -]goal[ \t]+[a-z]+[ \t]+(?:--[a-z-]+[ \t=]+)*`;
+
+/**
+ * Whether a text names a goal: in backticks, after the word goal, or in a goal command. A plain
+ * word is no name.
+ */
 const namesGoal = (text: string, slug: string): boolean =>
-  new RegExp(`(?:\`|\\bgoals?[ \\t]+)${literal(slug)}(?![\\w-])`, 'i').test(text);
+  new RegExp(`(?:\`|\\bgoals?[ \\t]+|${GOAL_COMMAND})${literal(slug)}(?![\\w-])`, 'i').test(text);
+
+/** The tasks a text names inside a goal command. */
+const commandTasks = (text: string): string[] =>
+  [...text.matchAll(new RegExp(`${GOAL_COMMAND}(t\\d+)(?![\\w-])`, 'gi'))].map(
+    (match) => match[1]?.toUpperCase() ?? '',
+  );
 
 /** Whether a goal has a run that somebody can go on with as it is. */
 const goesOn = ({ inHarness, files, run }: OpenGoal): boolean =>
@@ -96,27 +108,43 @@ async function otherProjects(root: string): Promise<{ name: string; root: string
 }
 
 /**
- * A goal the plan names in another project it names. Task numbers repeat across projects, so
- * only the name of the goal counts, or a task written with its project, like `name:T12`.
+ * A goal the plan names in another project it names. Task numbers repeat across projects, so a
+ * number counts only when it is written with its project, like `name:T12`, or stands in a goal
+ * command whose line names the project, or when this project has no such task and one project alone
+ * has a goal for it.
  */
 async function goalElsewhere(
   root: string,
   text: string,
 ): Promise<{ readonly goal: OpenGoal; readonly project: string } | undefined> {
+  const accessor = await getTaskAccessor(root);
+  const foreign: string[] = [];
+  for (const id of commandTasks(text)) if (!(await accessor.loadSingleTask(id))) foreign.push(id);
+  const byNumber: { goal: OpenGoal; project: string }[] = [];
   for (const { name, root: there } of await otherProjects(root)) {
     // "Cleo Code" and "cleocode" are one name, "lease" in "release" is none.
     const letters = [...name.toLowerCase().replace(/[^a-z0-9]/g, '')];
-    if (letters.length < 4) continue;
-    if (!new RegExp(`(?<![a-z0-9])${letters.join('[ _-]?')}(?![a-z0-9])`, 'i').test(text)) continue;
+    const named = [
+      `${literal(there)}(?![\\w-])`,
+      ...(letters.length < 4 ? [] : [`(?<![a-z0-9])${letters.join('[ _-]?')}(?![a-z0-9])`]),
+    ].join('|');
+    const names = (part: string): boolean => new RegExp(named, 'i').test(part);
+    if (!names(text)) continue;
     const goals = await goalFilesOf(there).catch(() => []);
     const own = new RegExp(`(?<![\\w-])${literal(name)}:(T\\d+)`, 'gi');
-    const ids = [...text.matchAll(own)].map((match) => match[1]?.toUpperCase());
+    const ids = [
+      ...[...text.matchAll(own)].map((match) => match[1]?.toUpperCase()),
+      ...commandTasks(text.split('\n').filter(names).join('\n')),
+    ];
+    const paired = await withTasks(goals);
     const goal =
       goals.find(({ slug }) => namesGoal(text, slug)) ??
-      (await withTasks(goals)).find(({ tasks }) => tasks.some((id) => ids.includes(id)))?.goal;
+      paired.find(({ tasks }) => tasks.some((id) => ids.includes(id)))?.goal;
     if (goal) return { goal, project: name };
+    const numbered = paired.find(({ tasks }) => tasks.some((id) => foreign.includes(id)))?.goal;
+    if (numbered) byNumber.push({ goal: numbered, project: name });
   }
-  return undefined;
+  return byNumber.length === 1 ? byNumber[0] : undefined;
 }
 
 /**
@@ -139,12 +167,11 @@ export async function planGoal(projectRoot: string, plan: PlanText): Promise<Fou
   const serving = (ids: readonly string[]) =>
     served.find(({ plans, tasks }) => plans.length === 0 && tasks.some((id) => ids.includes(id)))
       ?.goal;
-  const commands = plan.text.matchAll(/\bcleo goal [a-z]+ (?:--task[ =])?(t\d+)\b/gi);
   const own =
     made ??
     serving([plan.taskId]) ??
     goals.find(({ slug }) => namesGoal(plan.text, slug)) ??
-    serving([...commands].map((match) => match[1]?.toUpperCase() ?? ''));
+    serving(commandTasks(plan.text));
   const elsewhere =
     own || !isForThisComputer() || !/\bgoal/i.test(plan.text)
       ? undefined

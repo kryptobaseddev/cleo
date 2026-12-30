@@ -154,6 +154,23 @@ describe('the work of the current plan (T16683)', () => {
     expect((await readOpenPlans(root))?.current?.goal).toMatch(/^keep-going /);
   });
 
+  it('finds the goal a plan names in the commands CLEO prints', async () => {
+    goal(root, 'keep-going', 'T002');
+    for (const [i, text] of [
+      'cleo goal resume keep-going',
+      'cleo-goal resume keep-going.',
+      'cleo goal status --task T002',
+      'cleo goal resume t002',
+    ].entries()) {
+      await plan('T001', `# Recovery ${i}\n\nGo on with ${text}\n`, `recovery-${i}`);
+      expect((await readOpenPlans(root, 'T001'))?.current?.goal, text).toBe(
+        'keep-going (running): cleo goal resume keep-going',
+      );
+    }
+    await plan('T001', '# Last\n\nRun cleo goal resume keep-going-not.\n', 'last');
+    expect((await readOpenPlans(root, 'T001'))?.current?.goal).toBeUndefined();
+  });
+
   describe('a goal of another project', () => {
     let other: string;
     const local = (task: string) =>
@@ -196,6 +213,34 @@ describe('the work of the current plan (T16683)', () => {
       }
       await plan('T001', '# Other\n\nThe goal of thatproject:T15098 goes on.\n', 'written-out');
       expect((await local('T001'))?.goal).toMatch(/^t15098 /);
+    });
+
+    it('is found by a goal command in the plan, with its name or a task of that project', async () => {
+      const found = async (text: string, slug: string) => {
+        await plan('T001', `# Recovery\n\n${text}\n`, slug);
+        return (await local('T001'))?.goal;
+      };
+      for (const [i, text] of [
+        'In That Project: cleo goal resume t15098',
+        `cd ${other} && cleo goal resume t15098`,
+      ].entries())
+        expect(await found(text, `named-${i}`), text).toMatch(/^t15098 \(running, project that/);
+      goal(other, 'count-the-stock', 'T777');
+      for (const [i, text] of [
+        `cd ${other} && cleo goal status --task T777`,
+        'The work is in That Project.\n\nRun cleo goal status --task T777 there.',
+      ].entries())
+        expect(await found(text, `task-${i}`), text).toMatch(/^count-the-stock \(running, /);
+
+      // T2 is a task of this project too: only a line that names the other one means its T2.
+      await seedTasks(env.accessor, [{ id: 'T2', title: 'Has no goal yet' }]);
+      goal(other, 'move-the-shop', 'T2');
+      expect(
+        await found('Like That Project does.\n\nThen cleo goal start T2.', 'own-number'),
+      ).toBeUndefined();
+      expect(await found('That Project: cleo goal status --task T2', 'its-number')).toMatch(
+        /^move-the-shop /,
+      );
     });
 
     it('is told to somebody who asks for a task number that is not one of this project', async () => {
