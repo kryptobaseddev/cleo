@@ -858,17 +858,21 @@ async function forReader(
       if (tasks.includes(focus)) served.add(goal);
   }
   const lastTurn = ({ activeAt, run }: OpenGoal): number => activeAt ?? run.updatedAt;
+  const goesOn = ({ run, files }: OpenGoal): boolean =>
+    run.status !== 'aborted' && run.status !== 'failed' && (!files || files === 'missing');
   const rank = (goal: OpenGoal): number => {
-    const { run, files } = goal;
+    const { run } = goal;
     if (run.harnessSessionId && sessions.has(run.harnessSessionId)) return 0;
     if (served.has(goal)) return 1;
-    if (run.status === 'aborted' || run.status === 'failed' || (files && files !== 'missing'))
-      return 4;
+    if (!goesOn(goal)) return 4;
     const driven =
       Date.now() - lastTurn(goal) < GOAL_QUIET_MS && !STOPPED_STATES.includes(run.status);
     return driven && !isUsedUp(goal) ? 3 : 2;
   };
-  return [...open].sort((a, b) => rank(a) - rank(b) || lastTurn(b) - lastTurn(a));
+  return [...open].sort(
+    (a, b) =>
+      rank(a) - rank(b) || Number(!goesOn(a)) - Number(!goesOn(b)) || lastTurn(b) - lastTurn(a),
+  );
 }
 
 type ShownGoal = Extract<ResumeGoal, { runId: string }>;
@@ -898,7 +902,8 @@ export async function currentGoal(
     last &&
     `${last.slug} ${endOf(last)}${earlier.length > 0 ? `, ${earlier.length} more ended` : ''}`;
   // Only the list has the full text of a goal the runtime does not know.
-  const read = goal.inHarness ? 'cleo goal status --open' : 'cleo goal status';
+  // With several open, "cleo goal status" shows the one written last, which can be another one.
+  const read = goal.inHarness || open.length > 1 ? 'cleo goal status --open' : 'cleo goal status';
   const { slug, runId } = goal;
   const run = await withStatements(goal);
   // A state this CLEO does not know leaves the goal open, and the line names it.
