@@ -5190,7 +5190,14 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     checkpoint: null,
     ownerWait: await withQuestionHookFix(projectRoot, read.observedWait),
   };
-  const unavailable = (reason: string, fix = 'cleo session board --lead') => ({
+  // Prefer a specific recovery read. Only replace the generic board hint.
+  const hookFix =
+    live &&
+    'hooks' in live.ownerWait &&
+    (live.ownerWait.hooks === 'missing' || live.ownerWait.hooks === 'outdated')
+      ? live.ownerWait.fix
+      : undefined;
+  const unavailable = (reason: string, fix = hookFix ?? 'cleo session board --lead') => ({
     source: 'unavailable' as const,
     ...live,
     reason,
