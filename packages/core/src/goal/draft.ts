@@ -278,7 +278,8 @@ export function buildGoalDraft(
       check: { kind: 'command', run, expect: { exit: 0 } },
     })),
     cleo: { tasks: ids.map((id) => ({ id })) },
-    protect: ['.cleo/**'],
+    // Not .cleo: CLEO writes there itself, and a goal cannot finish after such a change (T16662).
+    protect: [],
     assumptions: [],
     plan: [],
     budget,
