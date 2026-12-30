@@ -309,8 +309,8 @@ export const kimiReader = async (root: string) =>
 export async function hasUnreadGoals(root: string): Promise<boolean> {
   const store = storeMark(root);
   if (unreadGoals(root, store).length > 0) return true;
-  const codex = (await codexReader())?.unreadCodexGoals(root, store);
-  if (codex && codex.rows.length + codex.cleared.length > 0) return true;
+  const codex = await codexReader();
+  if (codex?.hasNews(codex.unreadCodexGoals(root, store))) return true;
   const kimi = (await kimiReader(root))?.unreadKimiGoals(root, store);
   return kimi !== undefined && kimi.sessions.length > 0;
 }

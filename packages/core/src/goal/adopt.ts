@@ -38,6 +38,7 @@ import { renderGoalYaml } from './draft.js';
 import { draftDirectories } from './draft-paths.js';
 import { GOAL_QUIET_MS } from './driver.js';
 import { callerName, closeGoal, reopenGoal } from './end.js';
+import { fullWords } from './pasted.js';
 import { goalRowId, minuteOf, readRun } from './run-file.js';
 import { goalRuntimeMissing, resolveGoalBin } from './runtime.js';
 
@@ -75,13 +76,13 @@ const slugFor = ({ id, run }: OpenGoal): string => {
 };
 
 /** The owner's words as a contract. Nothing the owner did not say becomes a rule. */
-function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContract {
+function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom, words: string): GoalContract {
   const text = goal.title ?? '';
   return {
     schema: GOAL_CONTRACT_SCHEMA,
     id: slug,
     title: shorten(text, 72),
-    intent: { verbatim: text },
+    intent: { verbatim: words },
     // CLEO Goal compares outcomes to find the same work twice, so it is the owner's own.
     outcome: shorten(text, 400),
     scope: { in: [], out: [] },
@@ -96,7 +97,7 @@ function contractFor(goal: OpenGoal, slug: string, from: AdoptedFrom): GoalContr
         essential: true,
         check: {
           kind: 'verifier',
-          ask: `Are these words of the owner met in full? Name what shows it. The words: ${text}`,
+          ask: `Are these words of the owner met in full? Name what shows it. The words: ${words}`,
         },
       },
     ],
@@ -326,7 +327,8 @@ export async function adoptHarnessGoal(
     if (!existsSync(file)) {
       // Whole or not at all: half a contract would fail every later try.
       const pending = `${file}.${process.pid}.tmp`;
-      writeFileSync(pending, renderGoalYaml(contractFor(goal, slug, from)));
+      const words = await fullWords(goal.root, goal.id, goal.title ?? '');
+      writeFileSync(pending, renderGoalYaml(contractFor(goal, slug, from, words)));
       renameSync(pending, file);
     }
     const started = startAs(root, slug, from, standIn, by);
