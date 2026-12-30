@@ -12,7 +12,7 @@
 
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { GoalContract } from '@cleocode/contracts';
+import type { GoalContract, GoalHarnessHook } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -24,7 +24,7 @@ import { resolveStoreOwnerRoot } from '../project-scope.js';
 import { restoreGoal } from './copy.js';
 import { copyGoalsNow } from './copy-stamp.js';
 import { isGone, type OpenGoal, openGoals } from './current.js';
-import { GOAL_QUIET_MS } from './driver.js';
+import { GOAL_QUIET_MS, goalHarnessHook } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
 
@@ -84,6 +84,8 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
 
 /** What {@link resumeGoal} did. */
 export interface GoalResumeResult {
+  /** First: whether the program that continues the goal is in place in this harness (T16655). */
+  readonly driver: GoalHarnessHook;
   /** The goal's folder. */
   readonly dir: string;
   /** Whether its files came back from the store. */
@@ -396,8 +398,22 @@ export async function resumeGoal(
   const handover = options.full
     ? taken.data
     : await fitHandover(taken.data, root, join(root, goal.dir), `${retry} --full`);
+  const run = readRun(join(root, goal.dir));
+  const harness = run?.bound?.harness ?? null;
+  const driver = goalHarnessHook(root, harness);
+  if (run?.bound) {
+    const { recordTakeover } = await import('./start.js');
+    recordTakeover(root, {
+      slug: goal.slug,
+      runId: run.runId,
+      harness,
+      harnessSessionId: run.bound.sessionID,
+      ...(driver.file !== null && { hookFile: driver.file }),
+    });
+  }
   const gap = await copyGoalsNow(root);
   return engineSuccess({
+    driver,
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],

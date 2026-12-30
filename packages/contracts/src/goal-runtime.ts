@@ -98,6 +98,12 @@ export interface GoalStartRecord extends GoalStartProvenance {
   readonly note?: 'provenance not forwarded';
 }
 
+/** A goal another session took over, in `.cleo/audit/goal-start.jsonl` (T16655). */
+export type GoalTakeoverRecord = Pick<
+  GoalStartRecord,
+  'timestamp' | 'slug' | 'runId' | 'harness' | 'harnessSessionId' | 'hookFile'
+> & { readonly type: 'taken-over' };
+
 /** A refused start in `.cleo/audit/goal-start.jsonl`. */
 export interface GoalStartRefusalRecord {
   readonly timestamp: string;

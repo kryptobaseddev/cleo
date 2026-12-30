@@ -20,7 +20,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isWithin } from '../nexus/stored-roots.js';
 import { getProjectRoot } from '../paths.js';
 import { draftDirectories, readDraftFile } from './draft-paths.js';
-import { goalDriver, recordedHookFile } from './driver.js';
+import { boundHookFile, goalDriver } from './driver.js';
 import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -170,7 +170,7 @@ export async function goalStatus(
     report.driver = goalDriver(
       run,
       { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null },
-      recordedHookFile(root, run.runId, {
+      boundHookFile(root, run.runId, {
         harness: bound?.harness ?? null,
         sessionId: turns.sessionId,
       }),

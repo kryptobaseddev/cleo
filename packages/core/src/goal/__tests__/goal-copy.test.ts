@@ -24,13 +24,15 @@ import { delimiter, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { acquireLock } from '../../store/lock.js';
 import { tasksGoalFile } from '../../store/schema/goal.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { createBackup } from '../../system/backup.js';
+import { checkGoalStopHooks } from '../../system/health.js';
 import { copyGoals, isGoalStored, restoreGoal } from '../copy.js';
 import { copyGoalsNow, goalCopyLock, storeMark, unreadGoals } from '../copy-stamp.js';
-import { currentGoal, listOpenGoals } from '../current.js';
+import { currentGoal, listOpenGoals, sessionGoalHook } from '../current.js';
 import { endGoal, markEndsShown } from '../end.js';
 import { noteSession } from '../harness-goal.js';
 import { resumeGoal } from '../resume.js';
@@ -136,6 +138,7 @@ if (verb === 'export') {
     process.exit(1);
   }
   run.bound.sessionID = 'native-2';
+  run.bound.harness = process.env.GOAL_HARNESS ?? run.bound.harness;
   run.revision++;
   fs.writeFileSync(file, JSON.stringify(run));
   const more = process.env.GOAL_HANDOVER ? JSON.parse(fs.readFileSync(process.env.GOAL_HANDOVER)) : {};
@@ -181,6 +184,13 @@ const ledgerParts = async () =>
 const calls = (): string[] =>
   existsSync(join(bin, 'trace')) ? readFileSync(join(bin, 'trace'), 'utf8').trim().split('\n') : [];
 
+/** Claude Code's Stop hook of CLEO, as `cleo goal start` leaves it in the checkout of a goal. */
+function wireClaude(at: string): void {
+  mkdirSync(join(at, '.claude'), { recursive: true });
+  const Stop = [{ hooks: [{ type: 'command', command: 'cleo hook stop' }] }];
+  writeFileSync(join(at, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { Stop } }));
+}
+
 /** Another git worktree of the project, which holds the goal instead of the main checkout. */
 function moveToWorktree(): { linked: string; there: string } {
   const linked = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-goal-linked-')));
@@ -196,6 +206,7 @@ function moveToWorktree(): { linked: string; there: string } {
   const there = join(linked, '.cleo', 'goals', 'ship-a');
   mkdirSync(dirname(there), { recursive: true });
   renameSync(goal, there);
+  wireClaude(linked);
   return { linked, there };
 }
 
@@ -215,6 +226,7 @@ beforeEach(() => {
   vi.stubEnv('GOAL_TRACE', join(bin, 'trace'));
   goal = join(root, '.cleo', 'goals', 'ship-a');
   ID = rowId();
+  wireClaude(root);
   put('goal.yaml', YAML);
   putRun();
   put('ledger.jsonl', `${'x'.repeat(99)}\n`.repeat(1500));
@@ -1379,6 +1391,109 @@ describe('cleo goal resume (T16589)', () => {
     putRun({ status: 'complete' });
     expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
       error: { code: 'E_NOT_FOUND' },
+    });
+  });
+});
+
+describe('a goal whose harness has no Stop hook (T16655)', () => {
+  const CLEO_STOP = { hooks: [{ type: 'command', command: 'cleo hook stop' }] };
+  const JSON_HOOK = JSON.stringify({ hooks: { Stop: [CLEO_STOP] } });
+  const HARNESSES = [
+    ['claude', 'Claude Code', '.claude/settings.local.json', JSON_HOOK, 'CLAUDE_CODE_SESSION_ID'],
+    ['codex', 'Codex', 'homes/codex/hooks.json', JSON_HOOK, 'CODEX_THREAD_ID'],
+    [
+      'kimi',
+      'Kimi',
+      'homes/kimi/config.toml',
+      '[[hooks]]\ncommand = "cleo hook stop --provider kimi"\n',
+      'KIMI_CODE_SESSION_ID',
+    ],
+    ['antigravity', 'Antigravity', '.agents/hooks.json', JSON_HOOK, 'ANTIGRAVITY_CONVERSATION_ID'],
+  ] as const;
+
+  beforeEach(() => {
+    rmSync(join(root, '.claude'), { recursive: true });
+    vi.stubEnv('HOME', join(root, 'homes'));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', undefined);
+    vi.stubEnv('CODEX_HOME', join(root, 'homes', 'codex'));
+    vi.stubEnv('KIMI_CODE_HOME', join(root, 'homes', 'kimi'));
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+  });
+
+  it.each(
+    HARNESSES,
+  )('says so first when %s takes it over, and never shows it as running', async (harness, name, path, body, session) => {
+    vi.stubEnv('GOAL_HARNESS', harness);
+    const at = join(root, path);
+    const missing = await resumeGoal(root);
+    if (!missing.success) throw new Error(missing.error.message);
+    expect(Object.keys(missing.data)[0]).toBe('driver');
+    expect(missing.data.driver).toMatchObject({
+      driven: 'no',
+      harness,
+      line: expect.stringMatching(new RegExp(`^NOT DRIVEN: ${name} has no CLEO Stop hook`)),
+      fix: expect.stringContaining(`cleo goal install --harness ${harness}`),
+    });
+    // CLEO writes nothing into the harness: that is the step of the person.
+    expect(existsSync(at)).toBe(false);
+    // From any other process, which knows the file from the journal.
+    const holder = `not driven: ${name} has no CLEO Stop hook`;
+    const status = 'not-driven';
+    expect(await readResumeGoal(root)).toMatchObject({
+      status,
+      selection: 'latest-open',
+      line: `OWNER GOAL Ship A | ship-a | 1/2 | ${holder} | cleo goal status`,
+    });
+    expect(await listOpenGoals(root)).toMatchObject([{ status, state: holder }]);
+    // The session starts in that harness, with the goal open.
+    vi.stubEnv(session, 'native-3');
+    expect(await sessionGoalHook(root)).toMatchObject({ driven: 'no', harness });
+
+    mkdirSync(dirname(at), { recursive: true });
+    writeFileSync(at, body);
+    expect(await resumeGoal(root)).toMatchObject({
+      data: { driver: { driven: 'unknown', hook: 'installed', file: at } },
+    });
+    expect(await readResumeGoal(root)).toMatchObject({
+      status: 'running',
+      selection: 'latest-live',
+      line: `OWNER GOAL Ship A | ship-a | 1/2 | ${harness} | cleo goal status`,
+    });
+    expect((await listOpenGoals(root))[0]).not.toHaveProperty('state');
+    expect(await sessionGoalHook(root)).toMatchObject({ driven: 'unknown', hook: 'installed' });
+    expect(readFileSync(at, 'utf8')).toBe(body);
+  });
+
+  it('is silent at a session start without an open goal, or outside a harness', async () => {
+    expect(await sessionGoalHook(root)).toBeUndefined();
+    vi.stubEnv('CODEX_THREAD_ID', 'native-3');
+    putRun({ status: 'complete' });
+    expect(await sessionGoalHook(root)).toBeUndefined();
+  });
+
+  it('is named by cleo doctor for each installed harness, as a warning while a goal is open', async () => {
+    const ids = ['claude-code', 'codex', 'kimi', 'antigravity', 'cursor'];
+    const check = await checkGoalStopHooks(root, ids);
+    expect(check).toMatchObject({ check: 'goal_stop_hooks', status: 'warning' });
+    for (const [harness, name] of HARNESSES) {
+      expect(check.message).toContain(`NOT DRIVEN: ${name} `);
+      expect(check.fix).toContain(`cleo goal install --harness ${harness}`);
+    }
+    // Only what is installed.
+    expect((await checkGoalStopHooks(root, ['codex'])).message).not.toContain('Kimi');
+    for (const [, , path, body] of HARNESSES) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), body);
+    }
+    const wired = await checkGoalStopHooks(root, ids);
+    expect(wired).toMatchObject({ status: 'ok' });
+    expect(wired).not.toHaveProperty('fix');
+    rmSync(join(root, '.agents'), { recursive: true });
+    putRun({ status: 'complete' });
+    expect(await checkGoalStopHooks(root, ids)).toMatchObject({
+      status: 'ok',
+      message: expect.stringMatching(/^No open goal\. .*NOT DRIVEN: Antigravity/),
     });
   });
 });

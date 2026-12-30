@@ -1000,7 +1000,22 @@ export async function sessionStart(
       }
     }
 
+    // T16655: an open goal stops unnoticed in a harness without its Stop hook, so that comes first.
+    let goalDriver: SessionStartWarnings['goalDriver'];
+    try {
+      const { sessionGoalHook } = await import('../goal/current.js');
+      goalDriver = await sessionGoalHook(projectRoot);
+    } catch (error) {
+      pushWarning({
+        // @sync-invariant none:local-only advisory; the session row is already written
+        code: 'W_GOAL_DRIVER_UNREAD',
+        severity: 'warn',
+        message: `Whether an open goal goes on in this harness could not be read: ${error instanceof Error ? error.message : String(error)}. Run cleo goal status.`,
+      });
+    }
+
     const enrichedSession = {
+      ...(goalDriver && { goalDriver }),
       ...newSession,
       ...(savedStates && { savedStates }),
       ...(briefing && { briefing }),

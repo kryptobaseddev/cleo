@@ -5,21 +5,23 @@
  * @task T16503
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  boundHookFile,
   codexCopyWarning,
   GOAL_QUIET_MS,
   type GoalTurns,
   goalDriver,
+  goalHarnessHook,
   goalStalledSince,
   goalStopHooks,
   inspectStopHook,
   knownGoalTurns,
+  missingGoalHook,
   NO_TURNS,
-  recordedHookFile,
 } from '../driver.js';
 
 const NOW = 1_798_000_000_000;
@@ -49,6 +51,9 @@ const trust = (...positions: string[]) =>
       .map((at) => `[hooks.state.${JSON.stringify(`${file}:stop:${at}`)}]\ntrusted_hash = "x"\n`)
       .join('\n'),
   );
+
+/** A reader outside every harness session. */
+const NO_ENV = () => ({ HOME: dir });
 
 const run = (status: 'running' | 'waiting' | 'paused', seen: boolean, harness = 'codex') => ({
   goal: 'ship-a',
@@ -179,25 +184,125 @@ describe('goalDriver', () => {
   });
 });
 
-describe('the hook file of a start', () => {
+/** One Stop entry of CLEO, as each harness keeps it, and where. */
+const HARNESSES = [
+  ['claude', '.claude/settings.local.json', JSON.stringify({ hooks: { Stop: [CLEO] } })],
+  ['codex', 'codex-home/hooks.json', JSON.stringify({ hooks: { Stop: [CLEO] } })],
+  ['kimi', 'kimi-home/config.toml', '[[hooks]]\ncommand = "cleo hook stop --provider kimi"\n'],
+  ['antigravity', '.agents/hooks.json', JSON.stringify({ cleo: { Stop: [CLEO] } })],
+] as const;
+
+describe('goalHarnessHook (T16655)', () => {
+  const homes = () => ({
+    HOME: dir,
+    CODEX_HOME: join(dir, 'codex-home'),
+    KIMI_CODE_HOME: join(dir, 'kimi-home'),
+  });
+
+  it.each(
+    HARNESSES,
+  )('says for %s whether its Stop hook is there, and the one step when not', (harness, path, body) => {
+    const at = join(dir, path);
+    const missing = goalHarnessHook(dir, harness, homes());
+    expect(missing).toMatchObject({ driven: 'no', harness, hook: 'not-configured', file: at });
+    expect(missing.line).toMatch(/^NOT DRIVEN: .* has no CLEO Stop hook .*stops after each turn/);
+    expect(missing.fix).toContain(`cleo goal install --harness ${harness}`);
+    // Looking writes nothing.
+    expect(existsSync(dirname(at))).toBe(false);
+
+    mkdirSync(dirname(at));
+    writeFileSync(at, body);
+    const there = goalHarnessHook(dir, harness, homes());
+    // No finished turn yet, so it claims no more than the hook.
+    expect(there).toMatchObject({ driven: 'unknown', hook: 'installed', file: at });
+    expect(there.line).toMatch(/has the CLEO Stop hook/);
+    expect(there).not.toHaveProperty('fix');
+  });
+
+  it('names a Codex hook nobody trusts, with the step in Codex', () => {
+    hooks(CLEO);
+    trust();
+    expect(goalHarnessHook(dir, 'codex', { HOME: dir, CODEX_HOME: dirname(file) })).toMatchObject({
+      driven: 'no',
+      hook: 'untrusted',
+      line: expect.stringMatching(/^NOT DRIVEN: Codex does not trust/),
+      fix: expect.stringContaining('/hooks in Codex'),
+    });
+  });
+
+  it('takes a commented Kimi line for no hook, and a hook in the settings of the user for one', () => {
+    mkdirSync(join(dir, 'kimi-home'));
+    writeFileSync(join(dir, 'kimi-home', 'config.toml'), '# command = "cleo hook stop"\n');
+    expect(goalHarnessHook(dir, 'kimi', homes()).hook).toBe('not-configured');
+    const user = join(dir, 'claude-home', 'settings.json');
+    mkdirSync(dirname(user));
+    writeFileSync(user, JSON.stringify({ hooks: { Stop: [CLEO] } }));
+    const env = { ...homes(), CLAUDE_CONFIG_DIR: dirname(user) };
+    expect(goalHarnessHook(dir, 'claude', env)).toMatchObject({ hook: 'installed', file: user });
+  });
+
+  it('claims nothing about a harness whose hook it does not know', () => {
+    expect(goalHarnessHook(dir, 'hermes', homes())).toMatchObject({
+      driven: 'unknown',
+      hook: 'unknown',
+      file: null,
+    });
+  });
+});
+
+describe('missingGoalHook (T16655)', () => {
+  const held = { runId: 'r1', status: 'running', harness: 'codex', sessionId: 's1' };
+  const env = () => ({ HOME: dir, CODEX_HOME: dirname(file), CODEX_THREAD_ID: 's1' });
+
+  it('takes a Stop that arrived for trust, until the goal is quiet', () => {
+    hooks(CLEO);
+    trust();
+    const now = Date.now();
+    const came = turns({ boundAt: now - 5_000, lastTurnAt: now - 1_000 });
+    expect(missingGoalHook(dir, held, NO_TURNS, env())).toMatch(
+      /^not driven: Codex does not trust/,
+    );
+    expect(missingGoalHook(dir, held, came, env())).toBeUndefined();
+    // Only a turn of this session counts.
+    expect(missingGoalHook(dir, held, { ...came, boundAt: now }, env())).toBeDefined();
+    const quiet = now - GOAL_QUIET_MS - 1_000;
+    const gone = turns({ boundAt: quiet - 1_000, lastTurnAt: quiet });
+    expect(missingGoalHook(dir, held, gone, env())).toBeDefined();
+  });
+
+  it('says nothing of a held run, nor of a session whose home it cannot know', () => {
+    hooks(OTHER);
+    expect(missingGoalHook(dir, held, NO_TURNS, env())).toBe(
+      'not driven: Codex has no CLEO Stop hook',
+    );
+    expect(missingGoalHook(dir, { ...held, status: 'paused' }, NO_TURNS, env())).toBeUndefined();
+    const other = { ...env(), CODEX_THREAD_ID: 's2' };
+    expect(missingGoalHook(dir, held, NO_TURNS, other)).toBeUndefined();
+  });
+});
+
+describe('the hook file of a session', () => {
   it('is read from the journal line of that run and that session only', () => {
     const at = { harness: 'codex', sessionId: 's1' };
     const by = { harness: 'codex', harnessSessionId: 's1' };
     mkdirSync(join(dir, '.cleo', 'audit'), { recursive: true });
-    expect(recordedHookFile(dir, 'r1', at)).toBeNull();
+    expect(boundHookFile(dir, 'r1', at, NO_ENV())).toBeNull();
     writeFileSync(
       join(dir, '.cleo', 'audit', 'goal-start.jsonl'),
       [{ runId: 'r1', hookFile: file }, { runId: 'r2' }, { runId: 'r3', hookFile: 'x' }]
         .map((line) => `${JSON.stringify({ ...by, ...line })}\n`)
         .join(''),
     );
-    expect(recordedHookFile(dir, 'r1', at)).toBe(file);
-    expect(recordedHookFile(dir, 'r2', at)).toBeNull();
-    expect(recordedHookFile(dir, null, at)).toBeNull();
+    expect(boundHookFile(dir, 'r1', at, NO_ENV())).toBe(file);
+    expect(boundHookFile(dir, 'r2', at, NO_ENV())).toBeNull();
+    expect(boundHookFile(dir, null, at, NO_ENV())).toBeNull();
     // Bound to another session or harness since, or to one CLEO cannot read.
-    expect(recordedHookFile(dir, 'r1', { ...at, sessionId: 's2' })).toBeNull();
-    expect(recordedHookFile(dir, 'r1', { ...at, harness: 'claude' })).toBeNull();
-    expect(recordedHookFile(dir, 'r1', { ...at, sessionId: null })).toBeNull();
+    expect(boundHookFile(dir, 'r1', { ...at, sessionId: 's2' }, NO_ENV())).toBeNull();
+    // The hook file of Claude Code is in the project, so every reader can name it (T16655).
+    expect(boundHookFile(dir, 'r1', { ...at, harness: 'claude' }, NO_ENV())).toBe(
+      join(dir, '.claude', 'settings.local.json'),
+    );
+    expect(boundHookFile(dir, 'r1', { ...at, sessionId: null }, NO_ENV())).toBeNull();
   });
 });
 
@@ -221,11 +326,15 @@ describe('goalStopHooks', () => {
     expect(goalStopHooks(dir, null, env)).toMatchObject([
       { harness: 'claude', state: 'not-configured', lastTurnAt: null },
       { harness: 'codex', file, state: 'installed', lastTurnAt: null },
+      { harness: 'kimi', state: 'not-configured', lastTurnAt: null },
+      { harness: 'antigravity', state: 'not-configured', lastTurnAt: null },
     ]);
     const driver = goalDriver(run('running', true), turns({ lastTurnAt: RECENT }), file, NOW);
     expect(goalStopHooks(dir, { harness: 'codex', driver }, env)).toMatchObject([
       { harness: 'claude', state: 'not-configured', lastTurnAt: null },
       { harness: 'codex', state: 'delivered', lastTurnAt: RECENT },
+      { harness: 'kimi', state: 'not-configured', lastTurnAt: null },
+      { harness: 'antigravity', state: 'not-configured', lastTurnAt: null },
     ]);
   });
 });
