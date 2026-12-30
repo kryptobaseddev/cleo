@@ -341,9 +341,23 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
 
   it('T16668 keeps the managed goal, its plan and all 254 checks when Codex has the same words', () => {
     const text = TEXT.padEnd(795, 'x');
+    const session = cleo(
+      main,
+      HOLDER,
+      'session',
+      'start',
+      '--scope',
+      'global',
+      '--name',
+      'fixture',
+      '--agent',
+      'fixture',
+    );
+    expect(session.success, JSON.stringify(session.error)).toBe(true);
+    const setup = { CLEO_SESSION_ID: session.data.id };
     const added = cleo(
       main,
-      null,
+      setup,
       'add',
       '--type',
       'epic',
@@ -359,7 +373,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     const plan = 'recover-project';
     const doc = cleo(
       main,
-      null,
+      setup,
       'docs',
       'add',
       task,
@@ -448,7 +462,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     writeFileSync(file, JSON.stringify({ ...first.run, status: 'paused' }));
     expect(cleo(main, session, 'goal', 'end', first.goal).success).toBe(true);
     expect(cleo(main, null, 'goal', 'status', '--open').data.goals).toEqual([]);
-    setInClaude(-0.01);
+    setInClaude(0);
     const again = cleo(main, session, ...command.slice(0, 3), '--from', HOLDER);
     expect(again.success, JSON.stringify(again.error)).toBe(true);
     // The same run, with all it had.
@@ -456,7 +470,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
 
     // Once that run is finished, the goal gets a new one.
     writeFileSync(file, JSON.stringify({ ...first.run, status: 'complete', revision: 99 }));
-    setInClaude(-0.02);
+    setInClaude(0);
     const anew = cleo(main, session, ...command.slice(0, 3), '--from', HOLDER);
     expect(anew.success, JSON.stringify(anew.error)).toBe(true);
     expect(theGoal().goal).toBe(`${first.goal}-2`);
