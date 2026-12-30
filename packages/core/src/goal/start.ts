@@ -519,6 +519,10 @@ export async function startGoal(
       runId: run?.runId ?? null,
       harness: run?.harness ?? null,
       harnessSessionId: session,
+      // A delegated Codex session may read another CODEX_HOME than the one wired here.
+      ...(wiring.target && !(delegated && wiring.harness === 'codex')
+        ? { hookFile: wiring.target }
+        : {}),
       ...provenance,
       // Older runtimes ignore the flags instead of rejecting them, so only the echo proves it.
       ...(flagsRejected || (run && !isDeepStrictEqual(run.provenance, sent))

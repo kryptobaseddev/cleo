@@ -125,6 +125,18 @@ describe('cleo web and the sign-in to Studio (T16144)', () => {
       server.close();
     });
 
+    it('leaves a live foreign PID alone even when the Studio on the port still answers', async () => {
+      answer = 'this-studio';
+      writeFileSync(join(home, 'web-server.pid'), String(process.pid));
+      writeFileSync(
+        join(home, 'web-server.json'),
+        JSON.stringify({ port, run: answer, pid: child.pid }),
+      );
+      expect(await findRunningStudio()).toBeUndefined();
+      writeFileSync(join(home, 'web-server.json'), JSON.stringify({ port, run: 'another-run' }));
+      expect(await findRunningStudio()).toBeUndefined();
+    });
+
     it('takes a live PID for Studio only when Studio answers with its run value', async () => {
       vi.spyOn(process, 'kill').mockReturnValue(true); // every PID is alive
       spawn.mockImplementation((_cmd, _args, options) => {

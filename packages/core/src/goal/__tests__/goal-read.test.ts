@@ -1,0 +1,310 @@
+/**
+ * Goal reads a host serves (T16332): the run's progress and one drafted
+ * contract, both read-only.
+ *
+ * @task T16332
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { goalDraftShow, goalProgress, hostedGoalStatus } from '../read.js';
+import { goalStatus } from '../status.js';
+
+// The local report with a field no host contract lists: a host must never get it.
+vi.mock('../status.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../status.js')>();
+  return {
+    ...actual,
+    goalStatus: async (...args: Parameters<typeof actual.goalStatus>) => {
+      const r = await actual.goalStatus(...args);
+      return r.success ? { ...r, data: { ...r.data, driver: { line: 'secret line' } } } : r;
+    },
+  };
+});
+
+let base: string;
+let root: string;
+let bin: string;
+
+const YAML = [
+  'schema: goal/v1',
+  'id: ship-a',
+  'title: Ship A',
+  'cleo: {tasks: [T1]}',
+  'criteria:',
+  '  - {id: C1, statement: s, essential: true, check: {kind: verifier, ask: q}, proves: ["T3#AC1"]}',
+  '',
+].join('\n');
+
+const criterion = (id: string, status: string, essential = true) => ({
+  id,
+  statement: `${id} holds`,
+  status,
+  essential,
+  invariant: false,
+  by: 'host',
+  detail: 'secret detail',
+});
+
+const LIVE = {
+  schemaVersion: 1,
+  goal: 'ship-a',
+  runId: 'r1',
+  title: 'Ship A',
+  status: 'running',
+  turn: 4,
+  reason: null,
+  criteria: [
+    criterion('C1', 'pass'),
+    criterion('C2', 'unknown', false),
+    criterion('C3', 'fail'),
+    criterion('C4', 'unknown'),
+  ],
+  proven: 1,
+  total: 4,
+  budget: { ratio: 0.2, parts: [] },
+  verdict: { passed: false, lines: ['secret verdict'], turn: 3 },
+  blocker: null,
+  updatedAt: 1700000000000,
+};
+
+/** A fake `cleo-goal` bin answering `status --json` with `body`. */
+function fakeBin(body: object): void {
+  const path = join(bin, 'cleo-goal');
+  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(body)}'\n`);
+  chmodSync(path, 0o755);
+}
+
+async function progress(taskId?: string) {
+  const r = await goalProgress({ projectRoot: root, taskId, env: { PATH: bin } });
+  if (!r.success) throw new Error(r.error.message);
+  return r.data;
+}
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'cleo-goal-read-'));
+  root = join(base, 'project');
+  bin = join(base, 'bin');
+  mkdirSync(join(root, '.opencode', 'goals', 'ship-a'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(root, '.opencode', 'goals', 'ship-a', 'goal.yaml'), YAML);
+});
+
+afterEach(() => {
+  rmSync(base, { recursive: true, force: true });
+});
+
+describe('hostedGoalStatus (T16332)', () => {
+  it('leaves out check output and fields the contract does not list, which the local status keeps', async () => {
+    const bound = {
+      harness: 'claude',
+      sessionID: 'secret session',
+      at: 1,
+      stops: 2,
+      seen: true,
+      note: 'secret note',
+    };
+    const recovery = {
+      reason: 'legacy-verify-start',
+      since: null,
+      note: 'left verifying',
+      resume: '/goal resume ship-a',
+      abort: '/goal abort ship-a',
+    };
+    fakeBin({ ...LIVE, priority: 'high', bound, recovery });
+    const opts = { projectRoot: root, env: { PATH: bin } };
+    const hosted = await hostedGoalStatus(opts);
+    expect(hosted).toMatchObject({
+      success: true,
+      data: {
+        runtime: 'installed',
+        goals: [{ slug: 'ship-a' }],
+        live: {
+          goal: 'ship-a',
+          criteria: [{ id: 'C1', status: 'pass', by: 'host' }, {}, {}, {}],
+          verdict: { passed: false, turn: 3 },
+          priority: 'high',
+          recovery,
+          budget: LIVE.budget,
+        },
+      },
+    });
+    expect(hosted).toHaveProperty('data.live.bound', { harness: 'claude', stops: 2, seen: true });
+    expect(JSON.stringify(hosted)).not.toMatch(/secret|"detail"|"lines"|sessionID/);
+    expect(hosted).not.toHaveProperty('data.driver');
+    expect(await goalStatus(opts)).toMatchObject({
+      data: {
+        driver: { line: 'secret line' },
+        live: {
+          criteria: [{ detail: 'secret detail' }, {}, {}, {}],
+          verdict: { lines: ['secret verdict'] },
+          bound,
+        },
+      },
+    });
+  });
+});
+
+describe('goalProgress (T16332)', () => {
+  it('names the tasks served, every criterion state and the first essential one open', async () => {
+    fakeBin(LIVE);
+    const { runtime, run } = await progress();
+    expect(runtime).toBe('installed');
+    expect(run).toMatchObject({
+      goal: 'ship-a',
+      runId: 'r1',
+      tasks: ['T1', 'T3'],
+      proven: 1,
+      total: 4,
+      next: 'C3',
+      budgetRatio: 0.2,
+    });
+    expect(run?.criteria.map((c) => [c.id, c.status])).toEqual([
+      ['C1', 'pass'],
+      ['C2', 'unknown'],
+      ['C3', 'fail'],
+      ['C4', 'unknown'],
+    ]);
+    expect(JSON.stringify(run)).not.toContain('secret');
+  });
+
+  it('says when nothing proves yet that the harness continues the run', async () => {
+    fakeBin({ ...LIVE, bound: { harness: 'claude', stops: 0, seen: false } });
+    expect((await progress()).continuationWarning).toMatch(/ship-a is unproven: no Stop/);
+    fakeBin({ ...LIVE, bound: { harness: 'claude', stops: 1, seen: true } });
+    expect(await progress()).not.toHaveProperty('continuationWarning');
+  });
+
+  it('gives an ended run no next step', async () => {
+    fakeBin({ ...LIVE, status: 'aborted' });
+    expect((await progress()).run).toMatchObject({ status: 'aborted', next: null });
+  });
+
+  it('is null for a task the run does not serve, for no goal, and without a runtime', async () => {
+    expect(await progress()).toEqual({ runtime: 'not-installed', run: null });
+    fakeBin(LIVE);
+    expect((await progress('T9')).run).toBeNull();
+    expect((await progress('T3')).run?.goal).toBe('ship-a');
+    fakeBin({ ...LIVE, goal: null, runId: null, status: 'none' });
+    expect((await progress()).run).toBeNull();
+  });
+
+  it('passes on the refusal of an unknown status schema', async () => {
+    fakeBin({ ...LIVE, schemaVersion: 99 });
+    const r = await goalProgress({ projectRoot: root, env: { PATH: bin } });
+    expect(r).toMatchObject({ success: false, error: { code: 'E_GOAL_RUNTIME_SCHEMA' } });
+  });
+});
+
+describe('goalDraftShow (T16332)', () => {
+  it('returns the lock, tasks and issues of a draft and writes nothing', async () => {
+    const dir = join(root, '.opencode', 'goals', 'ship-a');
+    const r = await goalDraftShow({ projectRoot: root, slug: 'ship-a' });
+    if (!r.success) throw new Error(r.error.message);
+    expect(r.data).toMatchObject({ slug: 'ship-a', tasks: ['T1', 'T3'], contract: null });
+    expect(r.data.lock).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.data.issues.some((i) => i.level === 'error')).toBe(true);
+    expect(readdirSync(dir)).toEqual(['goal.yaml']);
+  });
+
+  it('reads the draft that goal start would: .cleo/goals or the configured store first', async () => {
+    const put = (store: string, title: string): void => {
+      mkdirSync(join(root, store, 'ship-a'), { recursive: true });
+      writeFileSync(join(root, store, 'ship-a', 'goal.yaml'), YAML.replace('Ship A', title));
+    };
+    const lock = async (): Promise<string> => {
+      const r = await goalDraftShow({ projectRoot: root, slug: 'ship-a' });
+      if (!r.success) throw new Error(r.error.message);
+      return r.data.lock;
+    };
+    const sha = (title: string) =>
+      createHash('sha256').update(YAML.replace('Ship A', title)).digest('hex');
+    put('.cleo/goals', 'Current');
+    expect(await lock()).toBe(sha('Current'));
+    put('custom/goals', 'Pinned');
+    writeFileSync(join(root, '.cleo', 'goal-store.json'), '{"goalsDir":"custom/goals"}');
+    expect(await lock()).toBe(sha('Pinned'));
+  });
+
+  it('refuses an unreadable store without saying why', async () => {
+    mkdirSync(join(root, '.cleo'));
+    writeFileSync(join(root, '.cleo', 'goal-store.json'), 'hunter2');
+    const opts = { projectRoot: root, env: { PATH: bin } };
+    for (const r of [
+      await hostedGoalStatus(opts),
+      await goalProgress(opts),
+      await goalDraftShow({ projectRoot: root, slug: 'ship-a' }),
+    ]) {
+      expect(r).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+      expect(JSON.stringify(r)).not.toMatch(/hunter2|cleo-goal-read-/);
+    }
+  });
+
+  it('gives the code of a runtime failure, not its output or the path it names', async () => {
+    writeFileSync(join(bin, 'cleo-goal'), '#!/bin/sh\necho hunter2 >&2\nexit 2\n');
+    chmodSync(join(bin, 'cleo-goal'), 0o755);
+    const opts = { projectRoot: root, env: { PATH: bin } };
+    expect(JSON.stringify(await goalStatus(opts))).toMatch(/hunter2/);
+    for (const r of [await hostedGoalStatus(opts), await goalProgress(opts)]) {
+      expect(r).toMatchObject({ success: false, error: { code: 'E_GOAL_RUNTIME_USAGE' } });
+      expect(JSON.stringify(r)).not.toMatch(/hunter2|cleo-goal-read-/);
+    }
+  });
+
+  it('refuses an unknown slug and one that is a path', async () => {
+    writeFileSync(join(root, 'goal.yaml'), YAML);
+    for (const slug of ['nope', '../..', '../goals/ship-a', '']) {
+      const r = await goalDraftShow({ projectRoot: root, slug });
+      expect(r, slug).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+    }
+  });
+
+  // Does not parse as YAML, so a parse error would quote it.
+  const ENV = 'TOKEN: "hunter2\n  - ]: {';
+  it.each([
+    ['a file outside the project', () => join(base, 'outside.env'), ENV],
+    ['a file elsewhere in the project', () => join(root, 'inside.env'), ENV],
+    [
+      'a contract elsewhere in the project',
+      () => join(root, 'other.yaml'),
+      YAML.replace('Ship A', 'hunter2'),
+    ],
+  ])('neither read shows %s through a linked goal.yaml', async (_name, target, text) => {
+    writeFileSync(target(), text);
+    mkdirSync(join(root, '.opencode', 'goals', 'linked'));
+    symlinkSync(target(), join(root, '.opencode', 'goals', 'linked', 'goal.yaml'));
+    const status = await hostedGoalStatus({ projectRoot: root, env: { PATH: bin } });
+    expect(status).toMatchObject({
+      success: true,
+      data: {
+        goals: [
+          { slug: 'linked', title: null, tasks: [], problem: 'goal.yaml cannot be read' },
+          { slug: 'ship-a', tasks: ['T1', 'T3'] },
+        ],
+      },
+    });
+    const show = await goalDraftShow({ projectRoot: root, slug: 'linked' });
+    expect(show).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+    expect(JSON.stringify([status, show])).not.toMatch(/TOKEN|hunter2|cleo-goal-read-/);
+  });
+
+  it('shows nothing through a linked goals folder', async () => {
+    const goals = join(root, '.opencode', 'goals');
+    renameSync(goals, join(base, 'goals'));
+    symlinkSync(join(base, 'goals'), goals);
+    const show = await goalDraftShow({ projectRoot: root, slug: 'ship-a' });
+    expect(show).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+  });
+});

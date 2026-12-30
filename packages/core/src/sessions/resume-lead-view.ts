@@ -371,6 +371,7 @@ function build(
   );
   return {
     ...(source.notice && { notice: source.notice }),
+    ...(source.goal && { goal: source.goal }),
     // An unretired hold may cover the action, so it is read before it (T15717).
     // Neither the count nor the state makes way for anything.
     ...(source.holdsCheck && { holdsCheck: source.holdsCheck }),
@@ -422,7 +423,6 @@ function build(
         ? { ...prs, heads: heads.slice(0, kept.heads) }
         : prs,
     incumbent: source.incumbent,
-    goal: source.goal,
     transferAuthorized: false,
     ...(recovery && {
       recovery: {

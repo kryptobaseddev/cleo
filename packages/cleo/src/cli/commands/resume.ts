@@ -20,6 +20,7 @@
  */
 
 import type { ResumeStateClass } from '@cleocode/contracts';
+import type { ResumeGoal } from '@cleocode/contracts/resume.js';
 import { allowsCompactProjection } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
@@ -39,6 +40,14 @@ const STATES: readonly ResumeStateClass[] = [
   'ready',
   'proposed',
 ];
+
+/** A goal ended with `cleo goal end` is named on one resume, then no more (T16589). */
+async function endsWereShown(goal: ResumeGoal | undefined, startedAt: number): Promise<void> {
+  if (!goal || !('line' in goal) || !goal.line?.includes(' ended by ')) return;
+  const { getProjectRoot } = await import('@cleocode/core/paths.js');
+  const { markEndsShown } = await import('@cleocode/core/goal/end.js');
+  await markEndsShown(getProjectRoot(), startedAt);
+}
 
 /** `cleo resume` root command. */
 export const resumeCommand = defineCommand({
@@ -96,6 +105,7 @@ export const resumeCommand = defineCommand({
     },
   },
   async run({ args }) {
+    const startedAt = Date.now();
     const state = args.state as string | undefined;
     const limit = args.limit === undefined ? undefined : Number(args.limit);
     const cursor = args.cursor as string | undefined;
@@ -193,6 +203,7 @@ export const resumeCommand = defineCommand({
       if (view) {
         await warnUnsavedWork(getProjectRoot());
         cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+        await endsWereShown(view.goal, startedAt);
         return;
       }
     }
@@ -243,5 +254,6 @@ export const resumeCommand = defineCommand({
         },
       },
     });
+    await endsWereShown(board.summary?.goal, startedAt);
   },
 });

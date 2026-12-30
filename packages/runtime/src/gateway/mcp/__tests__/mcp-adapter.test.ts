@@ -256,9 +256,13 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         'cleo_session_directive_add',
         'cleo_session_directive_replace',
         'cleo_session_directive_retire',
+        // T16332: goal reads.
+        'cleo_goal_status',
+        'cleo_goal_progress',
+        'cleo_goal_draft_show',
       ].sort(),
     );
-    expect(names).toHaveLength(87);
+    expect(names).toHaveLength(90);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
