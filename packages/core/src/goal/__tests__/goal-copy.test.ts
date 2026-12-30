@@ -227,6 +227,12 @@ function moveToWorktree(): { linked: string; there: string } {
   return { linked, there };
 }
 
+/** Goal folders that begin so: the name of an adopted goal ends in a digest of its text. */
+const goalsNamed = (start: string): string[] => {
+  const folder = join(root, '.cleo', 'goals');
+  return existsSync(folder) ? readdirSync(folder).filter((name) => name.startsWith(start)) : [];
+};
+
 const lineOf = async (): Promise<string> => {
   const shown = await currentGoal(root);
   if (!shown || !('line' in shown) || !shown.line) throw new Error('no goal line');
@@ -365,6 +371,22 @@ describe('goal copy (T16589)', () => {
     expect(calls()).not.toContain('import');
   });
 
+  it('T16661: checks the current run after a competing restore', async () => {
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    writeFileSync(join(bin, 'cleo-goal'), '#!/bin/sh\necho "ENOTEMPTY: rename" >&2\nexit 1\n');
+    const result = await restoreGoal(ID, root);
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_IMPORT_REFUSED',
+        message: 'ENOTEMPTY: rename',
+        fix: expect.stringContaining('cleo goal status --open'),
+      },
+    });
+    if (!result.success) expect(result.error.fix).not.toContain('npm i');
+  });
+
   it('says plainly when the runtime cannot import yet', async () => {
     await copyGoals(root);
     rmSync(goal, { recursive: true });
@@ -374,6 +396,7 @@ describe('goal copy (T16589)', () => {
       error: {
         code: 'E_GOAL_IMPORT_REFUSED',
         message: expect.stringContaining('cannot import a goal yet: it needs CLEO Goal 0.15.0'),
+        fix: expect.stringContaining('npm i -g @cleocode/goal'),
       },
     });
   });
@@ -1320,7 +1343,7 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     });
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
     expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_GOAL_HELD_HERE' } });
-    expect(existsSync(join(root, '.cleo', 'goals', 'claude-11111111'))).toBe(false);
+    expect(goalsNamed('claude-')).toEqual([]);
     expect(calls()).toEqual([]);
   });
 
@@ -1352,7 +1375,7 @@ describe('a goal set in Claude Code itself (T16589)', () => {
     expect(await resumeGoal(root)).toMatchObject({
       error: { code: 'E_GOAL_NOT_MOVABLE', fix: 'Open other session aaaaaaaa-1 again' },
     });
-    expect(existsSync(join(root, '.cleo', 'goals', 'other-aaaaaaaa'))).toBe(false);
+    expect(goalsNamed('other-')).toEqual([]);
   });
 
   it('skips no goal that stands before a long turn', async () => {
@@ -1414,6 +1437,23 @@ describe('a goal set in Claude Code itself (T16589)', () => {
 describe('cleo goal resume (T16589)', () => {
   const holder = (): string =>
     JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).bound.sessionID;
+
+  it('T16661: a missing reply after the holder changed requires a read before retry', async () => {
+    const runtime = join(bin, 'cleo-goal');
+    renameSync(runtime, runtime + '-original');
+    writeFileSync(runtime, '#!/bin/sh\nexec "$0-original" "$@" >/dev/null\n', { mode: 0o755 });
+    const result = await resumeGoal(root, { from: 'native-1' });
+    expect(holder()).toBe('native-2');
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_TAKEOVER_FAILED',
+        fix: expect.stringContaining('cleo goal status --open'),
+      },
+    });
+    if (!result.success) expect(result.error.fix).not.toMatch(/Nothing was taken over|npm i/);
+    expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
+  });
 
   it('brings a deleted folder back, binds it to the new session and stores that', async () => {
     await copyGoals(root);
@@ -1630,6 +1670,7 @@ describe('cleo goal resume (T16589)', () => {
       error: {
         code: 'E_GOAL_TAKEOVER_FAILED',
         message: expect.stringContaining('cannot take a goal over yet'),
+        fix: expect.stringContaining('npm i -g @cleocode/goal'),
       },
     });
   });
@@ -1746,16 +1787,14 @@ describe('a goal whose harness has no Stop hook (T16655)', () => {
     const child = spawn('sleep', ['120'], { stdio: 'ignore' });
     await once(child, 'spawn');
     const entry = readProcessEntry(child.pid as number);
+    // As resolveTerminalKeys writes them: the process stands under the conversation it runs.
+    const conversation = 'env:CLAUDE_CODE_SESSION_ID=native-1';
     await bindTerminalToSession(gone, root, [
+      { key: conversation, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
       {
-        key: `harness:claude:${entry?.pid}@${entry?.startedAt}`,
+        key: `harness:claude:${entry?.pid}@${entry?.startedAt}|${conversation}`,
         source: 'process',
         kind: 'harness',
-      },
-      {
-        key: 'env:CLAUDE_CODE_SESSION_ID=native-1',
-        source: 'CLAUDE_CODE_SESSION_ID',
-        kind: 'provider',
       },
     ]);
     await accessor.claimTask('T1', { sessionId: gone, agentId: null, mode: 'acquire', now });

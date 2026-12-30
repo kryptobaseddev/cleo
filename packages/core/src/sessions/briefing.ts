@@ -472,7 +472,7 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
   const current = [];
   for (const session of active) {
     const at = sessionLastSeenMs(session);
-    if (at < boot) latest = Math.max(latest, at);
+    if (boot !== null && at < boot) latest = Math.max(latest, at);
     else if (at > seen) current.push(session.id);
   }
   // Before resume closes an orphan, require process evidence. Unknown or live bindings keep it.

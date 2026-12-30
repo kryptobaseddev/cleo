@@ -134,7 +134,7 @@ describe('goals set in Codex, in the store and the list (T16652)', () => {
     goals.exec("UPDATE thread_goals SET status = 'active'");
     const before = files();
     expect(mayHaveGoals(root)).toBe(true);
-    expect(hasUnreadGoals(root)).toBe(true);
+    expect(await hasUnreadGoals(root)).toBe(true);
     await copyGoals(root);
     const [row] = await listGoals(root, { sessionId: null, agentId: null });
     expect(row).toMatchObject({
@@ -143,7 +143,7 @@ describe('goals set in Codex, in the store and the list (T16652)', () => {
       goalKind: { kind: 'harness', harness: 'codex', harnessSessionId: THREAD },
       run: { usage: { tokenBudget: 90000, tokensUsed: 22531, secondsUsed: 7 } },
     });
-    expect(hasUnreadGoals(root)).toBe(false);
+    expect(await hasUnreadGoals(root)).toBe(false);
     expect(await copyGoals(root)).toEqual([]);
     expect(files()).toEqual(before);
 
@@ -179,16 +179,23 @@ describe('goals set in Codex, in the store and the list (T16652)', () => {
     });
   });
 
+  it('are found when only the databases are elsewhere', async () => {
+    vi.stubEnv('CODEX_HOME', undefined);
+    expect(await hasUnreadGoals(root)).toBe(false);
+    vi.stubEnv('CODEX_SQLITE_HOME', home);
+    expect(await hasUnreadGoals(root)).toBe(true);
+  });
+
   it('leave out only what cannot be read, and say so', async () => {
     goals.exec("UPDATE thread_goals SET status = 'active'");
     await copyGoals(root);
     writeFileSync(join(home, 'goals_2.sqlite'), 'broken, and longer than a header'.repeat(9));
     expect(await listOpenGoals(root)).toMatchObject([{ goal: 'codex:01a2c39a' }]);
     const said = expect.stringMatching(/^Codex goals could not be read: ./);
-    expect(goalsNotRead(root)).toEqual([said]);
+    expect(await goalsNotRead(root)).toEqual([said]);
     expect(await copyGoalsNow(root)).toEqual(said);
     // What stays unreadable starts no copy at every command.
-    expect(hasUnreadGoals(root)).toBe(false);
+    expect(await hasUnreadGoals(root)).toBe(false);
   });
 });
 

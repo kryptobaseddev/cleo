@@ -5,7 +5,7 @@
  * @task T16589
  */
 
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import type { GoalKind, GoalRunCopy } from '@cleocode/contracts';
 import { sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
@@ -13,8 +13,7 @@ import { claudeSessionFolder, sessionCheckouts } from '../paths.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
-import { codexActiveAt, codexGoalsAfter, unreadCodexGoals } from './codex-goal.js';
-import { sessionActiveAt, storeMark, unreadGoals } from './copy-stamp.js';
+import { codexReader, kimiReader, sessionActiveAt, storeMark, unreadGoals } from './copy-stamp.js';
 import { goalsAfter, type HarnessGoal, markRead } from './harness-goal.js';
 import { goalStatusOf } from './run-file.js';
 
@@ -59,18 +58,39 @@ export async function harnessGoals(
       for (const goal of goalsAfter(sessionId, records, before)) now.set(goal.id, goal);
     }
   }
-  const inCodex = stored.filter(({ run }) => run.harness === 'codex');
-  for (const goal of codexGoalsAfter(unreadCodexGoals(root, storeMark(root)), inCodex))
-    now.set(goal.id, goal);
+  const codex = await codexReader();
+  if (codex) {
+    const before = stored.filter(({ run }) => run.harness === 'codex');
+    const unread = codex.unreadCodexGoals(root, storeMark(root));
+    for (const goal of codex.codexGoalsAfter(unread, before)) now.set(goal.id, goal);
+  }
+  const kimi = await kimiReader(root);
+  const files = new Map<string, string>();
+  if (kimi)
+    for (const { sessionId, path, records } of kimi.unreadKimiGoals(root, storeMark(root))
+      .sessions) {
+      files.set(sessionId, path);
+      const before = stored.filter((goal) => goal.sessionId === sessionId);
+      for (const goal of kimi.kimiGoalsAfter(sessionId, records, before)) now.set(goal.id, goal);
+    }
+  // Without its reader, a harness has no files here that could say more than the store.
+  const readers: Readonly<Record<string, typeof sessionActiveAt | undefined>> = {
+    claude: sessionActiveAt,
+    codex: codex?.codexActiveAt,
+    kimi: kimi?.kimiActiveAt,
+  };
   const held = new Set(stored.map(({ id }) => id));
   return [...now.values()].map((goal) => {
     const at = homes.get(goal.sessionId) ?? root;
-    const activeAt = goal.run.harness === 'codex' ? codexActiveAt : sessionActiveAt;
+    const seen = readers[goal.run.harness ?? '']?.(at, goal.sessionId) ?? 0;
+    // The file of a session that is not stored yet is only known from this read.
+    const file = files.get(goal.sessionId);
+    const written = file ? (statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0) : 0;
     return {
       ...goal,
       stored: held.has(goal.id),
       root: at,
-      activeAt: Math.max(goal.run.updatedAt, activeAt(at, goal.sessionId)),
+      activeAt: Math.max(goal.run.updatedAt, written, seen),
     };
   });
 }
@@ -141,17 +161,33 @@ export async function storeHarnessGoals(root: string): Promise<string[]> {
     // After the commit: a copy that dies reads the same records again.
     markRead(root, path, end, storeMark(root));
   }
-  const codex = unreadCodexGoals(root, storeMark(root));
-  if (codex.rows.length + codex.cleared.length > 0) {
+  const codex = await codexReader();
+  const inCodex = codex?.unreadCodexGoals(root, storeMark(root));
+  if (codex && inCodex && inCodex.rows.length + inCodex.cleared.length > 0) {
     db.transaction(
       // @sync-invariant none:local-only a goal's rows stay on this device
       (tx) => {
         const before = storedGoals(tx).filter(({ run }) => run.harness === 'codex');
-        changed.push(...saveGoals(tx, codexGoalsAfter(codex, before), before));
+        changed.push(...saveGoals(tx, codex.codexGoalsAfter(inCodex, before), before));
       },
       { behavior: 'immediate' },
     );
-    codex.stored();
+    inCodex.stored();
+  }
+  const kimi = await kimiReader(root);
+  const inKimi = kimi?.unreadKimiGoals(root, storeMark(root), true).sessions ?? [];
+  for (const { sessionId, path, records, end } of inKimi) {
+    db.transaction(
+      // @sync-invariant none:local-only a goal's rows stay on this device
+      (tx) => {
+        const before = storedGoals(tx).filter((goal) => goal.sessionId === sessionId);
+        changed.push(
+          ...saveGoals(tx, kimi?.kimiGoalsAfter(sessionId, records, before) ?? [], before),
+        );
+      },
+      { behavior: 'immediate' },
+    );
+    kimi?.markKimiRead(root, path, end, storeMark(root));
   }
   return changed;
 }
