@@ -17,10 +17,19 @@ import { join } from 'node:path';
 import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
 import { isWithin } from '../nexus/stored-roots.js';
-import { getProjectRoot } from '../paths.js';
+import { getProjectRoot, resolveStoreCleoDir } from '../paths.js';
 import { draftDirectories, readDraftFile } from './draft-paths.js';
-import { boundHookFile, goalDriver } from './driver.js';
+import {
+  boundHookFile,
+  type GoalTurns,
+  goalDriver,
+  goalStalledSince,
+  hasTrustRecord,
+  knownGoalTurns,
+  unprovenContinuation,
+} from './driver.js';
 import { GOAL_INSTALL_COMMAND, readGoalStatus, readGoalTurns } from './runtime.js';
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
@@ -84,6 +93,31 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
     }
   }
   return [...entries.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+/**
+ * The hook file the runtime shows in the same answer, for a session CLEO has no file of (T16686).
+ * The runtime looks in the reader's environment, so only what it finds there says something: the
+ * session itself may well read another file.
+ */
+const shownHookFile = ({ stopHook }: GoalRuntimeStatus): string | null =>
+  stopHook?.state === 'installed' && stopHook.trust !== 'awaiting' ? (stopHook.file ?? null) : null;
+
+/** When the session of a quiet goal last worked in CLEO. Only then the store is opened. */
+async function holderSeenAt(
+  root: string,
+  run: GoalRuntimeStatus,
+  turns: GoalTurns,
+  binding: { readonly harness: string | null; readonly sessionId: string | null },
+  onStoreRead?: () => void,
+): Promise<number | null> {
+  const { harness, sessionId } = binding;
+  const quiet = goalStalledSince(run.status, knownGoalTurns(turns, run.bound?.seen === true));
+  if (quiet === null || harness === null || sessionId === null) return null;
+  if (!existsSync(join(resolveStoreCleoDir(root), 'cleo.db'))) return null;
+  onStoreRead?.();
+  const { goalHolderSeenAt } = await import('./start-authority.js');
+  return goalHolderSeenAt(root, harness, sessionId).catch(() => null);
 }
 
 /**
@@ -165,25 +199,30 @@ export async function goalStatus(
         ? refusal.remedy
         : 'Send another prompt or use a harness that supports continuation.';
     report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically.${retries} ${remedy}`;
-  } else if (!ended && bound?.stops === 0 && bound.seen !== true) {
-    // CLEO cannot see whether a harness runs its Stop hook; a Stop that arrived is the only proof (T16352).
-    const next =
-      bound.harness === 'codex'
-        ? 'Codex skips a new or changed hook until a person trusts it: open /hooks in Codex and trust the "cleo hook stop" entry.'
-        : 'This is normal until the first turn ends.';
-    report.continuationWarning = `Continuation of goal ${run.goal} is unproven: no Stop from ${bound.harness} has arrived yet. ${next}`;
   }
   if (!ended) {
     const turns = await readGoalTurns(root, run.goal, run.runId, opts.env);
-    report.driver = goalDriver(
+    const binding = {
+      harness: bound?.harness ?? null,
+      // An older runtime names the session only in its status, not beside the turns.
+      sessionId: turns.sessionId ?? bound?.sessionID ?? null,
+    };
+    const hookFile = boundHookFile(root, run.runId, binding) ?? shownHookFile(run);
+    const known = { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null };
+    const driver = goalDriver(
       run,
-      { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null },
-      boundHookFile(root, run.runId, {
-        harness: bound?.harness ?? null,
-        // An older runtime names the session only in its status, not beside the turns.
-        sessionId: turns.sessionId ?? bound?.sessionID ?? null,
-      }),
+      known,
+      hookFile,
+      undefined,
+      await holderSeenAt(root, run, known, binding, opts.onStoreRead),
     );
+    report.driver = driver;
+    const unproven = unprovenContinuation(
+      run,
+      driver.hook,
+      hookFile !== null && hasTrustRecord(hookFile),
+    );
+    if (unproven) report.continuationWarning ??= unproven;
   }
   return engineSuccess(report);
 }
