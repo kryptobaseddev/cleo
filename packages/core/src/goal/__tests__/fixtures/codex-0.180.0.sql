@@ -37,6 +37,10 @@ CREATE TABLE threads (
     approval_mode TEXT NOT NULL,
     tokens_used INTEGER NOT NULL DEFAULT 0,
     has_user_event INTEGER NOT NULL DEFAULT 0,
-    archived INTEGER NOT NULL DEFAULT 0
+    archived INTEGER NOT NULL DEFAULT 0,
+    archived_at INTEGER,
+    git_sha TEXT,
+    git_branch TEXT,
+    git_origin_url TEXT
 );
 INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode) VALUES ('01a2c39a-0155-7662-a9ab-be49b85bd6ac', '', 1798577980, 1798577987, 'vscode', 'openai', '', '', '', '');

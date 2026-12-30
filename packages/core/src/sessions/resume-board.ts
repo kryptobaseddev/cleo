@@ -2600,7 +2600,9 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
     if (goal.status !== 'none') return goal;
     // Files that could not be read are no proof that there is no goal (T16652).
     const { goalsNotRead } = await import('../goal/current.js');
-    return goalsNotRead(root).length > 0 ? { status: 'unknown', read: 'cleo goal status' } : goal;
+    return goalsNotRead(root).length > 0
+      ? { status: 'unknown', read: 'cleo goal status --open' }
+      : goal;
   } catch {
     return { status: 'unknown', read: 'cleo goal status' };
   }

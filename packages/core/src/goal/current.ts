@@ -713,6 +713,9 @@ export async function currentGoal(
     stalledSince !== null && { stalledSince },
     next && !!first?.statement && { next: { ...next, statement: first.statement } },
     !ended && run.next !== null && { step: run.next },
+    // The line cuts a long text; the list has it whole, also where it finds no room here.
+    goal.inHarness && run.usage && { usage: run.usage },
+    goal.inHarness && goal.title !== null && { text: goal.title },
     { byCriterion: Object.fromEntries(run.criteria.map((row) => [row.id, row.status])) },
     { selection: ended ? 'latest-finished' : why ? 'latest-open' : 'latest-live' },
   ];

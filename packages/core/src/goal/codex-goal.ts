@@ -19,10 +19,12 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { GoalRunCopy } from '@cleocode/contracts';
@@ -61,16 +63,23 @@ export interface CodexGoalRow {
 
 /** What is known of a Codex thread that has or had a goal. */
 interface Thread {
-  /** Whether it works in this project. */
-  readonly own: boolean;
+  /** Whether it works in this project; `null` while its folder does not say. */
+  readonly own: boolean | null;
+  /** The folder it works in. */
+  readonly cwd: string;
+  /** The `origin` of its repository, as Codex noted it. */
+  readonly origin: string | null;
   /** Its session file. */
   readonly file: string;
 }
 
-/** What was read of one Codex home, for one store file. */
+/** What was read of one place with databases, for one store file. */
 interface Seen {
   readonly store: string;
+  /** The goal database then; empty when it must be read again. */
   readonly stamp: string;
+  /** The thread database when it lacked a thread that has a goal. */
+  readonly lacking?: string;
   readonly threads: Readonly<Record<string, Thread>>;
   /** State of each goal of this project the store holds, by thread. */
   readonly goals: Readonly<Record<string, string>>;
@@ -164,11 +173,18 @@ function readCopy<T>(database: string, read: (db: DatabaseSync) => T): T {
   try {
     const copy = join(dir, 'copy.sqlite');
     for (let tries = 0; ; tries++) {
+      // A journal left from an earlier try would put old pages over a newer database.
+      for (const suffix of ['', '-wal', '-shm']) rmSync(`${copy}${suffix}`, { force: true });
       const before = stampOf(database);
-      for (const suffix of ['', '-wal'])
-        if (existsSync(`${database}${suffix}`))
-          copyFileSync(`${database}${suffix}`, `${copy}${suffix}`, constants.COPYFILE_FICLONE);
-      if (stampOf(database) === before) break;
+      try {
+        for (const suffix of ['', '-wal'])
+          if (existsSync(`${database}${suffix}`))
+            copyFileSync(`${database}${suffix}`, `${copy}${suffix}`, constants.COPYFILE_FICLONE);
+        if (stampOf(database) === before) break;
+      } catch (error) {
+        // Codex removes the journal when its last session closes.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
       // @sync-invariant none:local-only a read of files of another program; nothing is written
       if (tries === COPY_TRIES) throw new Error(`Codex kept writing ${database}`);
     }
@@ -203,35 +219,55 @@ function readGoals(database: string): CodexGoalRow[] {
   );
 }
 
-/** Whether a directory belongs to the project, also from one of its worktrees. */
-function belongsTo(root: string, cwd: string): boolean {
-  if (!existsSync(cwd)) return isWithin(root, cwd);
+/** The `origin` of the project's repository, from its git settings. */
+function originOf(home: string): string | null {
+  const config = join(home, '.git', 'config');
+  if (!existsSync(config)) return null;
+  const section = /^\[remote "origin"\]\n((?:(?!\[).*\n?)*)/m.exec(readFileSync(config, 'utf8'));
+  return /^\s*url\s*=\s*(.*\S)\s*$/m.exec(section?.[1] ?? '')?.[1] ?? null;
+}
+
+/**
+ * Whether a thread works in the project, also from one of its worktrees. A folder that is
+ * gone, as a removed worktree is, is known by the `origin` Codex noted for it.
+ *
+ * @returns `null` when the folder does not say: nothing there belongs to CLEO, or it is gone
+ *   and has another or no `origin`. Such a goal is left out, and looked at again each time.
+ */
+function placeOf(root: string, { cwd, origin }: Pick<Thread, 'cwd' | 'origin'>): boolean | null {
   const home = realpathSync(resolveStoreOwnerRoot(root));
+  if (!existsSync(cwd))
+    return isWithin(home, cwd) || (origin !== null && origin === originOf(home)) ? true : null;
+  const user = homedir();
   for (let dir = realpathSync(cwd); ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.cleo'))) {
+    // The `.cleo` of the user's own folder is no project.
+    if (dir === user) return null;
+    if (['.cleo', '.git'].some((name) => existsSync(join(dir, name)))) {
       try {
-        return realpathSync(resolveStoreOwnerRoot(dir)) === home;
+        // A linked worktree need not have a `.cleo` of its own.
+        const owner = realpathSync(resolveStoreOwnerRoot(dir));
+        if (owner === home) return true;
+        if (existsSync(join(owner, '.cleo'))) return false;
       } catch {
-        // A worktree whose project is gone belongs to nobody.
-        return false;
+        return null;
       }
     }
-    if (dir === dirname(dir)) return false;
+    if (dir === dirname(dir)) return null;
   }
 }
 
-/** Where the threads work that were not looked up before. */
-function lookUp(root: string, home: string, ids: readonly string[]): Record<string, Thread> {
-  const database = ids.length > 0 ? newestDatabase(home, 'state') : null;
-  if (!database) return {};
+/** The threads of these ids; one Codex does not know, such as a deleted one, is missing. */
+function lookUp(root: string, database: string, ids: readonly string[]): Record<string, Thread> {
   return readCopy(database, (db) => {
-    const find = db.prepare('SELECT cwd, rollout_path FROM threads WHERE id = ?');
+    const find = db.prepare('SELECT * FROM threads WHERE id = ?');
     return Object.fromEntries(
       ids.flatMap((id) => {
         const row = find.get(id);
         if (!row) return [];
-        const file = String(row['rollout_path']);
-        return [[id, { own: belongsTo(root, String(row['cwd'])), file }]];
+        const cwd = String(row['cwd']);
+        const origin = row['git_origin_url'] == null ? null : String(row['git_origin_url']);
+        const own = placeOf(root, { cwd, origin });
+        return [[id, { own, cwd, origin, file: String(row['rollout_path']) }]];
       }),
     );
   });
@@ -264,7 +300,8 @@ export function unreadCodexGoals(
   env: Env = process.env,
 ): UnreadCodexGoals {
   const rows = new Map<string, CodexGoalRow>();
-  const cleared: string[] = [];
+  const cleared: { readonly id: string; readonly home: string }[] = [];
+  const homes: string[] = [];
   const saves: (() => void)[] = [];
   const problems: string[] = [];
   const attempt = <T>(read: () => T): T | null => {
@@ -275,17 +312,23 @@ export function unreadCodexGoals(
       return null;
     }
   };
-  for (const home of attempt(() => databaseHomes(env)) ?? []) {
+  homes.push(...(attempt(() => databaseHomes(env)) ?? []));
+  for (const home of homes) {
     const found = attempt(() => unreadIn(root, home, store));
     if (!found) continue;
+    if (found.problem) problems.push(found.problem);
     for (const row of found.rows)
       if (row.updatedAt >= (rows.get(row.threadId)?.updatedAt ?? 0)) rows.set(row.threadId, row);
-    cleared.push(...found.cleared);
+    cleared.push(...found.cleared.map((id) => ({ id, home })));
     saves.push(found.stored);
   }
   return {
     rows: [...rows.values()],
-    cleared: cleared.filter((id) => !rows.has(id)),
+    // Another place can still have the goal of a thread that is gone from this one.
+    cleared: cleared
+      .filter(({ id }) => !rows.has(id))
+      .filter(({ id, home }) => !homes.some((o) => o !== home && loadSeen(root)[o]?.goals[id]))
+      .map(({ id }) => id),
     problem: problems.length > 0 ? `Codex goals could not be read: ${problems.join('; ')}` : null,
     stored: () => {
       for (const save of saves) save();
@@ -294,21 +337,37 @@ export function unreadCodexGoals(
 }
 
 /** {@link unreadCodexGoals} for one place with databases; `null` when nothing is new. */
-function unreadIn(
-  root: string,
-  home: string,
-  store: string,
-): Omit<UnreadCodexGoals, 'problem'> | null {
+function unreadIn(root: string, home: string, store: string): UnreadCodexGoals | null {
   const database = newestDatabase(home, 'goals');
   if (!database) return null;
   const stamp = stampOf(database);
+  const threadsAt = newestDatabase(home, 'state');
+  const threadStamp = threadsAt ? stampOf(threadsAt) : '';
   const saved = loadSeen(root)[home];
-  if (saved?.store === store && saved.stamp === stamp) return null;
+  const undecided = Object.entries(saved?.threads ?? {}).filter(([, { own }]) => own === null);
+  if (
+    saved?.store === store &&
+    saved.stamp === stamp &&
+    (saved.lacking === undefined || saved.lacking === threadStamp) &&
+    undecided.every(([, thread]) => placeOf(root, thread) === null)
+  )
+    return null;
 
   const all = readGoals(database);
-  const known = saved?.threads ?? {};
-  const unknown = all.map(({ threadId }) => threadId).filter((id) => !known[id]);
-  const threads = { ...known, ...lookUp(root, home, unknown) };
+  const threads: Record<string, Thread> = { ...saved?.threads };
+  for (const [id, thread] of undecided) threads[id] = { ...thread, own: placeOf(root, thread) };
+  const missing = () => all.map(({ threadId }) => threadId).filter((id) => !threads[id]);
+  let problem: string | null = null;
+  if (missing().length > 0) {
+    // Without the folder of a session, its goal belongs to no project.
+    try {
+      // @sync-invariant none:local-only a read of files of another program; nothing is written
+      if (!threadsAt) throw new Error(`${home} has goals, but no database of its sessions`);
+      Object.assign(threads, lookUp(root, threadsAt, missing()));
+    } catch (error) {
+      problem = error instanceof Error ? error.message : String(error);
+    }
+  }
   const held = saved?.store === store ? saved.goals : {};
   const mine = all.filter(({ threadId }) => threads[threadId]?.own);
   const goals = Object.fromEntries(
@@ -319,15 +378,20 @@ function unreadIn(
   );
   const rows = mine.filter(({ threadId }) => held[threadId] !== goals[threadId]);
   const cleared = Object.keys(held).filter((id) => !goals[id]);
-  // A thread Codex does not know yet is looked for again.
-  const complete = unknown.every((id) => threads[id]);
   const stored = (): void =>
-    saveSeen(root, home, { store, stamp: complete ? stamp : '', threads, goals });
+    saveSeen(root, home, {
+      store,
+      // A problem is said again by the next read.
+      stamp: problem === null ? stamp : '',
+      ...(missing().length > 0 && { lacking: threadStamp }),
+      threads,
+      goals,
+    });
   if (rows.length === 0 && cleared.length === 0) {
     stored();
-    return null;
+    return problem === null ? null : { rows, cleared, problem, stored };
   }
-  return { rows, cleared, stored };
+  return { rows, cleared, problem, stored };
 }
 
 /**
