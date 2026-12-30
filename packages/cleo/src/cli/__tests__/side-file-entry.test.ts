@@ -1,8 +1,10 @@
 /** `cleo hook side-file`: silence, and whose words name a file (T16578). */
 
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import { type HookIo, runHookCli } from '../hook-entry.js';
-import { personNamed } from '../side-file-entry.js';
+import { limitRun, personNamed } from '../side-file-entry.js';
 
 async function hook(stdin: string, args: readonly string[] = []) {
   let stdout = '';
@@ -27,6 +29,15 @@ describe('cleo hook side-file', () => {
 
   it('refuses a harness it has no answer for', async () => {
     expect(await hook('{}', ['--provider', 'codex'])).toEqual({ code: 1, stdout: '' });
+  });
+});
+
+describe('limitRun', () => {
+  it('ends a process that blocks, which no timer inside it could', async () => {
+    const blocked = spawn(process.execPath, ['-e', 'for (;;) {}'], { stdio: 'ignore' });
+    const ended = once(blocked, 'exit');
+    limitRun(100, blocked.pid);
+    expect(await ended).toEqual([null, 'SIGKILL']);
   });
 });
 

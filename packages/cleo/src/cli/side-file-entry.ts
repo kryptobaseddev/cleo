@@ -11,10 +11,28 @@
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import type { HookJsonValue } from '@cleocode/contracts';
 
 /** Harnesses `cleo hook side-file` answers for. */
 export const SIDE_FILE_PROVIDERS = ['claude-code'] as const;
+
+/** Longest the hook may run, below the harness's own limit of 10 seconds. */
+export const SIDE_FILE_LIMIT_MS = 8_000;
+
+/**
+ * End a process that runs too long. A timer of its own could not: it never
+ * fires while a file system, git or the store blocks. The killed hook has said
+ * nothing and has not exited with a refusal, so the tool or the commit goes on.
+ *
+ * @param ms - how long the process may still run.
+ * @param pid - the process; this one by default.
+ */
+export function limitRun(ms: number = SIDE_FILE_LIMIT_MS, pid: number = process.pid): void {
+  const code =
+    "const { workerData: w } = require('node:worker_threads'); setTimeout(() => process.kill(w.pid, 'SIGKILL'), w.ms)";
+  new Worker(code, { eval: true, workerData: { ms, pid } }).unref();
+}
 
 type JsonObject = { readonly [key: string]: HookJsonValue };
 
