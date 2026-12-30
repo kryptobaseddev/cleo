@@ -797,6 +797,30 @@ describe('session end mailbox (T15648)', () => {
       },
       false,
     ],
+    // AgentMBX 0.5.134: a holder that does not answer leaves the request pending (exit 75).
+    [
+      'by nobody, because the holder does not answer',
+      {
+        exitCode: 75,
+        stdout: JSON.stringify(PENDING_RELEASE),
+        stderr: `Identity request ${RECEIPT.id} submitted`,
+      },
+      false,
+    ],
+    [
+      'by nobody until the request expired',
+      {
+        exitCode: 1,
+        stdout: JSON.stringify({
+          ...RECEIPT,
+          status: 'failed',
+          result: undefined,
+          error: 'identity request expired before execution',
+        }),
+        stderr: `Identity request ${RECEIPT.id} submitted`,
+      },
+      false,
+    ],
     ['by a busy store', { exitCode: 5, stdout: '', stderr: 'agentmbx: STORE_BUSY: locked' }, false],
   ])('T16738: a release refused %s ends the session at the first try only when it is final', async (_, answer, final) => {
     const box = agentmbx();
@@ -809,6 +833,44 @@ describe('session end mailbox (T15648)', () => {
     );
     expect(await storedOpen()).toEqual(final ? HELD : null);
     expect(box.held).toBe(true);
+  });
+
+  it.each([
+    ['frees it', 1],
+    ['ends holding it', 2],
+  ])('T16738: asks once more when AgentMBX could not check the caller, and %s', async (_, refusals) => {
+    const box = agentmbx();
+    box.callerIds = true;
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    const ids: string[] = [];
+    fault.mbx = async (args) => {
+      if (args[1] !== 'release') return runner(args);
+      const id = args[args.indexOf('--request-id') + 1] ?? '';
+      ids.push(id);
+      const saved = readSessionEnd(SID, `session_end:${SID}`, root).savedJson ?? '{}';
+      expect(JSON.parse(saved).mailboxes[0].receiptId).toBe(id);
+      const passing = ids.length <= refusals;
+      if (!passing) box.held = false;
+      const error = 'requester process evidence is unavailable or stale';
+      const receipt = passing
+        ? { ...RECEIPT, id, status: 'failed', result: undefined, error }
+        : { ...RECEIPT, id };
+      return {
+        missing: false,
+        exitCode: passing ? 1 : 0,
+        stdout: JSON.stringify(receipt),
+        stderr: '',
+      };
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(
+      refusals === 1
+        ? { success: true, data: { mailbox: { state: 'released', name: MAILBOX } } }
+        : endedHolding('refuses to release it'),
+    );
+    expect(new Set(ids).size).toBe(2);
+    expect(ids).toHaveLength(2);
+    expect(box.held).toBe(refusals === 2);
   });
 
   it('T16738: keeps the receipt id while a release is in doubt and the mailbox reads as elsewhere', async () => {
