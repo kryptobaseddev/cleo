@@ -145,7 +145,7 @@ export function gatewaySubsystemName(scope: GatewayScope): string {
  *     scope: 'project',
  *     handler: createGatewayHandler(dispatcherConfig),
  *     rpc: { socketPath: '/run/cleo/cleo-gateway-rpc-project.sock' },
- *     http: { port: 7777 },
+ *     http: { port: 7777, token: renewGatewayToken() },
  *   }),
  * );
  * await registry.startAll();        // binds the RPC socket + HTTP server

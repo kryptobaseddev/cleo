@@ -2,6 +2,8 @@
  * SvelteKit server hooks for CLEO Studio.
  *
  * Responsibilities:
+ *   0. Refuse a request for another host, or from a browser that is not signed
+ *      in, before anything else runs (T16144, `$lib/server/access.ts`).
  *   1. Resolve the active project context from the cookie and attach it
  *      to `event.locals.projectCtx` for every page + API load.
  *   2. Refresh the CSRF token cookie on every request so mutation
@@ -12,6 +14,7 @@
  *      `/api/memory/**`, `/api/credentials*`, `/api/setup/**`, and any
  *      other API mutation route). Studio binds to loopback in production —
  *      the guard is belt-and-braces in case it is ever bound to a LAN address.
+ *   4. Forbid every other page to show Studio in a frame (T16144).
  *
  * @task T990
  * @task T15314
@@ -20,6 +23,8 @@
 
 import { useBrainWriterThread } from '@cleocode/core/memory/brain-writer-thread';
 import { type Handle, json } from '@sveltejs/kit';
+import { dev } from '$app/environment';
+import { guardAccess } from '$lib/server/access.js';
 import { isSameOriginRequest, refreshCsrfToken } from '$lib/server/csrf.js';
 import {
   getActiveProjectId,
@@ -48,7 +53,10 @@ function isGuardedApiPath(pathname: string): boolean {
   return pathname === '/api' || pathname.startsWith('/api/');
 }
 
-export const handle: Handle = async ({ event, resolve }) => {
+const answer: Handle = async ({ event, resolve }) => {
+  const refused = guardAccess(event, dev);
+  if (refused !== undefined) return refused;
+
   // --- project context resolution --------------------------------------
   const activeId = getActiveProjectId(event.cookies);
   const ctx = (activeId && resolveProjectContext(activeId)) || resolveDefaultProjectContext();
@@ -77,4 +85,11 @@ export const handle: Handle = async ({ event, resolve }) => {
   }
 
   return resolve(event);
+};
+
+export const handle: Handle = async (input) => {
+  const response = await answer(input);
+  // Appended: a policy that a route sets itself stays, and the browser enforces both.
+  response.headers.append('Content-Security-Policy', "frame-ancestors 'none'");
+  return response;
 };

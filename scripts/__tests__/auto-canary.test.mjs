@@ -76,16 +76,30 @@ describe('one tick', () => {
 
   /** A repository with one tested commit; `failDispatch` makes the next dispatch fail. */
   function world() {
-    const w = { tags: [stable], runs: [], calls: [], failDispatch: false, active: [] };
+    const w = {
+      tags: [stable],
+      runs: [],
+      calls: [],
+      failDispatch: false,
+      active: [],
+      prs: [],
+      versionOnly: [],
+      lastCanaryHours: 5,
+    };
     w.run = (cmd, args) => {
       const line = [cmd, ...args].join(' ');
       w.calls.push(line);
       if (line === 'git tag --list v*') return w.tags.join('\n');
       if (line.startsWith('git for-each-ref'))
-        return w.tags.length > 1 ? String(Date.now() / 1000) : '';
+        return w.tags.length > 1
+          ? String(Date.now() / 1000)
+          : String(Date.now() / 1000 - w.lastCanaryHours * 3600);
       if (line.startsWith('git rev-list'))
         return w.tags.length > 1 ? 'newer' : 'newer\ntested\nolder';
+      if (line.startsWith('gh run list --workflow ci.yml')) return JSON.stringify(w.prs);
       if (line.startsWith('gh run list')) return JSON.stringify(w.active);
+      if (line.startsWith('node scripts/ci-detect-version-only.mjs'))
+        return `version_only=${w.versionOnly.includes(args[2]) && args[1] === `${args[2]}^1`} (reason)`;
       if (line.includes('/ci.yml/runs?')) {
         return JSON.stringify([
           { id: 3, head_sha: 'newer', status: 'completed', conclusion: 'cancelled' },
@@ -155,6 +169,35 @@ describe('one tick', () => {
     w.active = [{ databaseId: 1, status: 'pending', headBranch: 'v2026.12.21' }];
     main(false, w.run);
     expect(w.calls).toHaveLength(1);
+  });
+
+  it('lets the run of a joint pull request go first, and no other one', () => {
+    const w = world();
+    w.prs = [
+      { databaseId: 8, status: 'completed', headBranch: 'train/old' },
+      { databaseId: 9, status: 'queued', headBranch: 'train/new' },
+    ];
+    main(false, w.run);
+    expect(w.tags).toEqual([stable]);
+    w.prs[1] = { databaseId: 9, status: 'in_progress', headBranch: 'task/T1' };
+    main(false, w.run);
+    expect(w.runs).toEqual([canary()]);
+  });
+
+  it('is held back for six hours at most', () => {
+    const w = world();
+    w.prs = [{ databaseId: 9, status: 'queued', headBranch: 'train/new' }];
+    w.lastCanaryHours = 7;
+    main(false, w.run);
+    expect(w.runs).toEqual([canary()]);
+  });
+
+  it('does not release a commit that brings only the version files', () => {
+    const w = world();
+    w.versionOnly = ['tested'];
+    main(false, w.run);
+    expect(w.tags).toEqual([stable]);
+    expect(w.runs).toEqual([]);
   });
 });
 

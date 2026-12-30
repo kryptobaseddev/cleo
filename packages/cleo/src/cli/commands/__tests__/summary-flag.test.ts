@@ -221,6 +221,216 @@ describe('cliOutput — --summary precedence with --output modes', () => {
     return stdoutSpy.mock.calls.map((c) => String(c[0])).join('');
   }
 
+  it('T16669 counts repeated AgentMBX findings without disclosing their subjects or fixes', () => {
+    setSummaryMode(true);
+    const checks = Array.from({ length: 107 }, (_, i) => ({
+      severity: i === 0 ? 'fail' : i < 20 ? 'warn' : 'ok',
+      id: i === 0 ? 'relay-unconfirmed' : i < 20 ? 'stranded-mail' : 'health',
+      subject: 'private mailbox',
+      label: 'x'.repeat(300),
+      fix: 'private repair',
+    }));
+    const data = {
+      check: 'agentmbx',
+      status: 'warning',
+      message: 'private',
+      details: {
+        plan: { version: '0.5.130', action: 'adopt', secondInstalls: [] },
+        agentmbxDoctor: { status: 'fail', checks },
+      },
+    };
+    cliOutput(data, { command: 'doctor', operation: 'doctor.agentmbx.run' });
+    expect(captured()).toBe(
+      'AgentMBX 0.5.130 [warning] | plan=adopt | doctor=fail checks=107 | fail=1 relay-unconfirmed | warn=19 stranded-mail | Details via cleo agentmbx --json\n',
+    );
+    expect(Buffer.byteLength(captured()) * 100).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(data)),
+    );
+    expect(renderSummary(data, 'other').text).toBe('');
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(data, { command: 'doctor', operation: 'doctor.agentmbx.run' });
+    expect(JSON.parse(captured()).data.details.agentmbxDoctor.checks).toEqual(checks);
+  });
+
+  it('T16669 distinguishes an absent host from a failed doctor and counts extra installs', () => {
+    const check = {
+      check: 'agentmbx',
+      status: 'ok',
+      details: { plan: { action: 'absent', version: null, secondInstalls: [] } },
+    };
+    expect(renderSummary(check, 'doctor.agentmbx.run').text).toContain(
+      '[ok] | plan=absent | doctor=not-run',
+    );
+    const details = {
+      plan: { action: 'upgrade-manually', version: '0.3.0', secondInstalls: ['private'] },
+      agentmbxDoctor: null,
+    };
+    expect(renderSummary({ ...check, status: 'error', details }, 'doctor.agentmbx.run').text).toBe(
+      'AgentMBX 0.3.0 [error] | plan=upgrade-manually | additional installs=1 | doctor=unavailable | Details via cleo agentmbx --json',
+    );
+  });
+
+  it('T16669 bounds unique family names and keeps totals on one line', () => {
+    const checks = Array.from({ length: 107 }, (_, i) => ({ id: `issue\n${i}`, severity: 'warn' }));
+    const data = {
+      check: 'agentmbx',
+      status: 'warning',
+      details: { agentmbxDoctor: { status: 'warn', checks } },
+    };
+    const { text } = renderSummary(data, 'doctor.agentmbx.run');
+    expect(text).toContain('checks=107 | warn=107 issue 0, issue 1');
+    expect(text).not.toMatch(/\n|issue 106/);
+    expect(text.length).toBeLessThan(300);
+  });
+
+  it('summarizes a large selected run without repeating its criteria or hiding a failed continuation', () => {
+    setSummaryMode(true);
+    const criteria = Array.from({ length: 254 }, (_, i) => ({
+      id: `C${i + 1}`,
+      essential: i !== 1,
+      status: i === 0 ? 'pass' : 'unknown',
+      statement: `Step ${i + 1}\n${'proof '.repeat(60)}`,
+    }));
+    const live = {
+      goal: 'recovery',
+      status: 'running',
+      runId: 'run-2',
+      proven: 1,
+      total: 254,
+      bound: { stops: 0, sessionID: 'hidden-session' },
+      criteria,
+      cleo: { goal: criteria },
+    };
+    const report = {
+      runtime: 'installed',
+      live,
+      goals: [{ slug: 'recovery' }],
+      continuationWarning: 'No Stop has arrived.\nContinuation unproven.',
+    };
+    cliOutput(report, { command: 'goal status', operation: 'goal.status' });
+    const line = captured().trim();
+    expect(line).toContain('recovery [running] run run-2 | 1/254 proven');
+    expect(line).toContain('driven=unknown stops=0 | open C3 Step 3');
+    expect(line).toContain('No Stop has arrived. Continuation unproven.');
+    expect(line).toContain('Omit --summary');
+    expect(line).not.toMatch(/hidden-session|Step 4|\n/);
+    // T16645: the installed CLI returned 118,157 bytes for a 254-criterion goal.
+    expect(Buffer.byteLength(captured())).toBeLessThan(118_157 / 100);
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(report, { command: 'goal status', operation: 'goal.status' });
+    expect(JSON.parse(captured()).data.live.criteria).toEqual(criteria);
+  });
+
+  it('distinguishes drafts, completed runs and project goal lists', () => {
+    const draft = { runtime: 'not-installed', live: null, goals: [{ slug: 'draft' }] };
+    expect(renderSummary(draft, 'goal.status').text).toContain(
+      'No matching run returned [runtime not-installed]',
+    );
+    const live = { goal: 'done', runId: 'r', status: 'complete', proven: 4, total: 4 };
+    const ended = renderSummary({ ...draft, runtime: 'installed', live }, 'goal.status').text;
+    expect(ended).toContain('done [complete] run r | 4/4 proven');
+    expect(ended).not.toMatch(/open |driven=/);
+    const open = { goals: [{ goal: 'work', status: 'paused', title: 'Plan' }] };
+    expect(renderSummary(open, 'goal.status').text).toBe('work [paused] Plan');
+    const list = { goals: [{ slug: 'work', state: 'waiting', title: 'Plan' }] };
+    expect(renderSummary(list, 'goal.list').text).toBe('work [waiting] Plan');
+  });
+
+  it('T16684 keeps board totals separate from ranked tasks and points to saved plans', () => {
+    const metrics = {
+      totalTasks: 4844,
+      activeEpics: 2,
+      totalEpics: 181,
+      actionable: 3101,
+      blocked: 602,
+      openBugs: 5,
+    };
+    const ready = Array.from({ length: 349 }, (_, i) => ({
+      id: `T${i + 1}`,
+      title: 'Check\nplans',
+      priority: 'high',
+      reasons: ['x'.repeat(160)],
+    }));
+    const data = { metrics, ready };
+    setSummaryMode(true);
+    cliOutput(data, { command: 'plan', operation: 'tasks.plan' });
+    expect(captured()).toBe(
+      '4844 tasks | 2/181 active epics | 3101 actionable | 602 blocked | 5 open bugs | 349 ranked | Top T1 [high] Check plans | Saved plans via cleo plan | Board via cleo next --all\n',
+    );
+    expect(Buffer.byteLength(captured()) * 100).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(data)),
+    );
+    stdoutSpy.mockClear();
+    setSummaryMode(false);
+    cliOutput(data, { command: 'plan', operation: 'tasks.plan' });
+    expect(JSON.parse(captured()).data).toEqual(data);
+  });
+
+  it('T16617 gives a line per plan, one for a single plan and a text for none', () => {
+    const line = {
+      ref: 'read-lab-reports',
+      title: 'Read lab\nreports',
+      state: 'active',
+      progress: { proven: 1, total: 3 },
+      people: ['anna (claude)'],
+      next: { text: 'Name the values', source: 'criterion' },
+      waitsFor: null,
+    };
+    const one =
+      'read-lab-reports [active] Read lab reports | 1/3 | anna (claude) | next Name the values';
+    setSummaryMode(true);
+    cliOutput(
+      { total: 1, plans: [line], plan: line },
+      { command: 'plan', operation: 'tasks.plans' },
+    );
+    expect(captured()).toBe(`${one}\n`);
+    const waits = { ...line, ref: 'b', people: [], waitsFor: { what: 'an answer of the owner' } };
+    expect(
+      renderSummary({ total: 3, plans: [line, waits] }, 'tasks.plans').text.split('\n'),
+    ).toEqual([
+      one,
+      'b [active] Read lab reports | 1/3 | nobody | next Name the values | waits for an answer of the owner',
+      '1 more',
+    ]);
+    expect(renderSummary({ total: 0, plans: [] }, 'tasks.plans').text).toContain('No open plan');
+  });
+
+  it('T16617 tells the step of a changed plan from the open criterion of the locked goal', () => {
+    const live = {
+      goal: 't001',
+      status: 'running',
+      runId: 'r1',
+      proven: 1,
+      total: 2,
+      criteria: [{ id: 'C2', statement: 'Write two', essential: true, status: 'fail' }],
+    };
+    const planChange = { next: 'Write three', read: 'cleo plan marker-plan' };
+    const { text } = renderSummary(
+      { runtime: 'installed', live, goals: [], planChange },
+      'goal.status',
+    );
+    expect(text).toContain('plan changed next Write three cleo plan marker-plan');
+    expect(text).toContain('goal criterion open C2 Write two');
+  });
+
+  it('T16684 shows zeros for an empty board without making up a candidate', () => {
+    const metrics = {
+      totalTasks: 0,
+      activeEpics: 0,
+      totalEpics: 0,
+      actionable: 0,
+      blocked: 0,
+      openBugs: 0,
+    };
+    const { text } = renderSummary({ metrics, ready: [] }, 'tasks.plan');
+    expect(text).toContain(
+      '0 tasks | 0/0 active epics | 0 actionable | 0 blocked | 0 open bugs | 0 ranked',
+    );
+    expect(text).not.toContain('Top');
+  });
+
   it('--summary alone renders 1-line-per-record (envelope mode default)', () => {
     setSummaryMode(true);
     cliOutput(

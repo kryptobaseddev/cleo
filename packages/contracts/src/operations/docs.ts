@@ -168,10 +168,19 @@ export interface DocsAttachmentRow {
    * @task T9638 (T-DOCS-SLUG-3)
    */
   ownerId?: string;
-  /** Owner type (only populated by `docs list --project`). */
+  /** Owner type (populated by `docs list`). */
   ownerType?: AttachmentOwnerType;
-  /** Display title (only populated by fetch/view envelopes, T13352). */
+  /**
+   * Display title: the first heading, else the summary, else the slug or file
+   * name (populated by `docs list` and fetch/view envelopes, T13352, T16616).
+   */
   title?: string;
+  /** Lifecycle state, e.g. `draft` or `superseded` (populated by `docs list`, T16616). */
+  status?: string;
+  /** Set on an earlier version and on a retired doc: a current doc stands before it (T16616). */
+  older?: true;
+  /** The slug of the current doc, when this row is an earlier version of it (T16616). */
+  revisionOf?: string;
   /** Backing blob name, e.g. `spec.md` (only populated by fetch/view envelopes, T13352). */
   blobName?: string;
   /**
@@ -471,6 +480,8 @@ export interface DocsFetchResult {
    * (T14110). Present for slugged docs.
    */
   lineage?: DocsLineage;
+  /** Says which doc was opened when the ref was no slug, id or hash of its own (T16616). */
+  note?: string;
 }
 
 /**
@@ -500,6 +511,16 @@ export interface DocsLineage {
    * doc's own slug when it is current. Read this one instead.
    */
   readonly currentSlug: string;
+  /**
+   * Slug of the removed doc the chain ends in (T16409): {@link currentSlug} was
+   * replaced by it and stays `superseded`, so no doc is current. Absent otherwise.
+   */
+  readonly successorRemoved?: string;
+  /**
+   * True when {@link currentSlug} is itself `superseded`, so no doc is current
+   * (T16409): its successor was removed, or none was ever named. Absent otherwise.
+   */
+  readonly noCurrentDoc?: true;
   /** Task ids the doc serves: its task owners and the tasks its body names. */
   readonly servesTasks: readonly string[];
   /**
@@ -1216,6 +1237,7 @@ export interface DocsDoctorDiagnostic {
     | 'stale-drafts'
     | 'conduit-history-gaps'
     | 'publication-ledger-drift'
+    | 'returned-text'
     | 'old-identity-stuck';
   /** `error` should be fixed promptly; `info` is observational. */
   severity: 'info' | 'warn' | 'error';

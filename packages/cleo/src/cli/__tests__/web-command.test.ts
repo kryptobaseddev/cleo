@@ -9,7 +9,15 @@
  * @task T11980
  */
 
-import { describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+
+const spawn = vi.hoisted(() => vi.fn());
+vi.mock(import('node:child_process'), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, spawn, default: { ...actual, spawn } };
+});
+
 import { buildStudioUrl, openBrowser } from '../commands/web.js';
 import { COMMAND_MANIFEST } from '../generated/command-manifest.js';
 
@@ -40,14 +48,22 @@ describe('buildStudioUrl', () => {
 // ---------------------------------------------------------------------------
 
 describe('openBrowser', () => {
-  it('does not throw for a valid URL', () => {
-    // We cannot assert the browser opens in CI, but the function MUST NOT throw
-    // regardless of whether the platform opener is available.
-    expect(() => openBrowser('http://127.0.0.1:7777')).not.toThrow();
+  // Stubbed: the real opener would open a browser, or be missing (T16144).
+  it.each(['http://127.0.0.1:7777', ''])('survives a missing opener for "%s"', (url) => {
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    spawn.mockReset().mockReturnValue(child);
+    expect(() => openBrowser(url)).not.toThrow();
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(child.unref).toHaveBeenCalledOnce();
+    // Node reports a missing program as an event; without a listener it ends the process.
+    expect(() => child.emit('error', new Error('spawn xdg-open ENOENT'))).not.toThrow();
   });
 
-  it('does not throw for an empty string', () => {
-    expect(() => openBrowser('')).not.toThrow();
+  it('does not throw when the opener cannot be started', () => {
+    spawn.mockReset().mockImplementation(() => {
+      throw new Error('EACCES');
+    });
+    expect(() => openBrowser('http://127.0.0.1:7777')).not.toThrow();
   });
 });
 

@@ -301,6 +301,19 @@ it('keeps a cold project entry point through both real caps, including fetch met
   expect(Buffer.byteLength(JSON.stringify(result.data))).toBeLessThanOrEqual(8192);
 });
 
+it('T16411: keeps the session notes through both caps without a board or a handoff', async () => {
+  const sessionNotes = { authority: 'historical', writtenBy: 'agent', notes: ['Hold the merge'] };
+  const result = await createBudgetEnforcement()(
+    { ...briefingRequest(), params: {} },
+    async () => ({
+      success: true,
+      meta,
+      data: { lastSession: null, sessionNotes, nextTasks: ['x'.repeat(50_000)] },
+    }),
+  );
+  expect(result.data).toMatchObject({ sessionNotes, _capped: { capBytes: 8192 } });
+});
+
 it('keeps the handoff through both caps when the board is unavailable (T15369)', async () => {
   const request = briefingRequest();
   request.params = {};

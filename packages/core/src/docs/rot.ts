@@ -86,6 +86,10 @@ function git(root: string, args: string[]): string {
   return r.stdout;
 }
 
+/** The range comes from the caller; git must not take it for an option such as --output=<file> (T16144). */
+const changedFiles = (root: string, range: string): string =>
+  git(root, ['diff', '--name-only', '--end-of-options', range, '--']);
+
 function lines(out: string): string[] {
   return out.split('\n').filter((l) => l.length > 0);
 }
@@ -257,7 +261,7 @@ export function scanDocsRot(opts: { projectRoot: string; changed?: string }): Do
     .map((p) => scanDoc(root, p));
   const covering = docs.filter((d) => d.covers.length > 0);
   const flagged = opts.changed
-    ? coverageHits(covering, new Set(lines(git(root, ['diff', '--name-only', opts.changed]))))
+    ? coverageHits(covering, new Set(lines(changedFiles(root, opts.changed))))
     : [];
   const stale = findStale(root, covering);
   const duplicates = findDuplicates(docs.filter((d) => d.path.startsWith('docs/')));

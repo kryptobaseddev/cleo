@@ -5,9 +5,9 @@
 import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ResumeLeadView, Session, Task } from '@cleocode/contracts';
-import { formatProjectManifest } from '@cleocode/paths';
+import { formatProjectManifest, WORKTREE_AUTO_REMOVED_FILE } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
@@ -578,6 +578,78 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const warning of [shown.board.warning, shown.resume.warning ?? ''])
       expect(warning).not.toContain('STOP or HOLD');
   });
+});
+
+it('counts the worktrees CLEO removed, however full the board is, and displaces no hold (T16412)', async () => {
+  const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+  const row = (n: number, at: string) => ({
+    at,
+    taskId: `T${n}`,
+    path: `/fixture/worktrees/T${n}`,
+    branch: `task/T${n}`,
+    head: String(n % 10).repeat(40),
+    reason: 'done',
+  });
+  const log = join(root, WORKTREE_AUTO_REMOVED_FILE);
+  for (const size of [40, 380, 420, 500, 12_000]) {
+    fill(size, 'Δ');
+    await save();
+    await rm(log, { force: true });
+    const before = await board();
+    expect(before).not.toHaveProperty('removedWorktrees');
+    await mkdir(dirname(log), { recursive: true });
+    const rows = [row(80, hoursAgo(48)), ...[3, 2, 1, 0].map((h) => row(85 - h, hoursAgo(h)))];
+    await writeFile(log, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n{"torn`);
+    const page = await board();
+    // The one from two days ago is out of the window; the save above is minutes old.
+    expect(page.removedWorktrees, `${size}: ${bytes(before)} bytes before`).toMatchObject({
+      count: 4,
+    });
+    expect(page.removedWorktrees?.newest).toEqual(
+      rows.slice(-3).reverse().slice(0, page.removedWorktrees?.newest.length),
+    );
+    expect(page.handoff).toEqual(before.handoff);
+    expect(page.standingHolds).toEqual(before.standingHolds);
+    expect(bytes(page)).toBeLessThanOrEqual(8192);
+  }
+});
+
+it('names a merged PR whose tasks are still open and displaces no hold and no goal (T16543)', async () => {
+  const goal = {
+    goal: 'release',
+    runId: 'dense',
+    status: 'running',
+    proven: 1,
+    total: 2,
+    counts: { pass: 1, fail: 1 },
+    updatedAt: 123,
+    read: 'cleo goal status',
+  } as const;
+  const runtime = await import('../../goal/runtime.js');
+  vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+  await mkdir(join(root, '.cleo', 'goals'), { recursive: true });
+  const file = join(root, '.cleo', 'merge-sweep.json');
+  const firstAt = new Date(Date.now() - 20 * 60_000).toISOString();
+  for (const size of [40, 12_000]) {
+    fill(size, 'Δ');
+    await save();
+    await rm(file, { force: true });
+    const before = await board();
+    expect(before).not.toHaveProperty('unclosedMerges');
+    await writeFile(
+      file,
+      JSON.stringify({ waiting: { 330: { firstAt, lines: [{ taskId: 'T8', acs: ['AC1'] }] } } }),
+    );
+    const page = await board();
+    if (size === 40) {
+      expect(page.unclosedMerges).toContain('#330 (T8). Run cleo done --from-merge 330');
+      expect(page.goal).toEqual(goal);
+    }
+    expect(page.goal).toEqual(before.goal);
+    expect(page.handoff).toEqual(before.handoff);
+    expect(page.standingHolds).toEqual(before.standingHolds);
+    expect(bytes(page)).toBeLessThanOrEqual(8192);
+  }
 });
 
 it('shows the action, every hold and the crashed sessions of a dense project together (T15916, T15912)', async () => {
