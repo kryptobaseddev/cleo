@@ -27,6 +27,7 @@ import { isGone, type OpenGoal, openGoals } from './current.js';
 import { GOAL_QUIET_MS, goalHarnessHook } from './driver.js';
 import { contractIn, readRun } from './run-file.js';
 import { type GoalTakeover, takeoverGoal } from './runtime.js';
+import type { GoalClaims } from './task-claims.js';
 
 /** Most bytes of a hand-over, the owner's text apart: that one is always whole. */
 export const GOAL_HANDOVER_BYTES = 8192;
@@ -86,6 +87,10 @@ export type ShortHandover = Omit<Handover, 'brief'> & {
 export interface GoalResumeResult {
   /** First: whether the program that continues the goal is in place in this harness (T16655). */
   readonly driver: GoalHarnessHook;
+  /** What the runtime says will not work here, when anything. */
+  readonly limits?: readonly string[];
+  /** Claims on the goal's tasks that were not this session's: moved with the goal, or kept. */
+  readonly claims?: GoalClaims;
   /** The goal's folder. */
   readonly dir: string;
   /** Whether its files came back from the store. */
@@ -297,6 +302,27 @@ export function chooseGoal(
   );
 }
 
+/** Move the claims on the goal's tasks with it. The goal has moved already, so a failure is only named. */
+async function claimsOf(
+  root: string,
+  goal: OpenGoal,
+  run: ReturnType<typeof readRun>,
+): Promise<GoalClaims | undefined> {
+  try {
+    const read = await contractIn(root, goal.slug, join(root, goal.dir), run);
+    const tasks = read?.contract.cleo?.tasks.map(({ id }) => id) ?? [];
+    if (tasks.length === 0) return undefined;
+    const { moveGoalClaims } = await import('./task-claims.js');
+    return await moveGoalClaims(root, tasks);
+  } catch (error) {
+    return {
+      moved: [],
+      kept: [],
+      unread: `${error instanceof Error ? error.message : String(error)}. Look at each task with cleo claim show <id>`,
+    };
+  }
+}
+
 /**
  * Continue an open goal in the calling harness session.
  *
@@ -311,11 +337,15 @@ export async function resumeGoal(
     readonly slug?: string;
     readonly folder?: string;
     readonly from?: string;
+    /** The caller's harness, when the environment names several. */
+    readonly harness?: string;
+    /** The caller's session in it. */
+    readonly session?: string;
     readonly full?: boolean;
   } = {},
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
-  const { folder: wanted, from } = options;
+  const { folder: wanted } = options;
   // A goal of the harness itself goes on in its own session only.
   const named = (await openGoals(root)).filter((goal) => !goal.inHarness);
   const chosen = chooseGoal(named, root, 'resume', options);
@@ -393,7 +423,7 @@ export async function resumeGoal(
   const restored = goal.files ? await restoreGoal(goal.id, root) : null;
   if (restored && !restored.success) return restored;
   const retry = `cleo goal resume ${goal.slug}${wanted ? ` --folder ${shellQuote(join(root, goal.dir))}` : ''}`;
-  const taken = takeoverGoal(root, root, goal.slug, from, retry);
+  const taken = takeoverGoal(root, root, goal.slug, options, retry);
   if (!taken.success) return taken;
   const handover = options.full
     ? taken.data
@@ -411,9 +441,13 @@ export async function resumeGoal(
       ...(driver.file !== null && { hookFile: driver.file }),
     });
   }
+  const claims = await claimsOf(root, goal, run);
+  const { limits = [] } = taken.data;
   const gap = await copyGoalsNow(root);
   return engineSuccess({
     driver,
+    ...(limits.length > 0 && { limits }),
+    ...(claims && { claims }),
     dir: join(root, goal.dir),
     restored: restored !== null,
     notStored: restored?.data.notStored ?? [],

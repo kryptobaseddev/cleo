@@ -23,7 +23,7 @@ import type { ResumeGoal } from '@cleocode/contracts/resume.js';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { getLogger } from '../logger.js';
-import { resolveStoreCleoDir } from '../paths.js';
+import { goalCheckouts, resolveStoreCleoDir } from '../paths.js';
 import { resolveStoreOwnerRoot } from '../project-scope.js';
 import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
@@ -196,7 +196,8 @@ export const isGone = ({ files }: Pick<OpenGoal, 'files'>): boolean =>
 
 /**
  * The open goals of a project, the one the owner set last first. A draft that never
- * ran is no open goal. Every checkout CLEO knows of is read, its archives too.
+ * ran is no open goal. Every checkout of the project is read, its archives too, whether or
+ * not its goals were ever stored.
  *
  * @param root - Real path of the project root.
  * @returns One entry per goal folder, and per stored run whose folder is gone.
@@ -214,7 +215,8 @@ async function goalsToShow(
   type Shown = OpenGoal & { readonly over: boolean; readonly ledger?: number };
   const found: Shown[] = await openInHarness(root);
   const seen = new Set<string>();
-  for (const at of new Set([root, home, ...[...stored.values()].map((row) => row.root)])) {
+  const known = [...stored.values()].map((row) => row.root);
+  for (const at of new Set([root, home, ...goalCheckouts(home), ...known])) {
     if (!existsSync(at)) continue;
     const archives = await archiveDirectories(at);
     for (const { slug, dir } of await goalFolders(at)) {

@@ -34,6 +34,8 @@ export interface GoalClaims {
   readonly moved: readonly { readonly taskId: string; readonly from: string }[];
   /** Tasks another session still holds. */
   readonly kept: readonly KeptGoalClaim[];
+  /** Why the claims could not be looked at, when that failed. The goal has moved all the same. */
+  readonly unread?: string;
 }
 
 /**

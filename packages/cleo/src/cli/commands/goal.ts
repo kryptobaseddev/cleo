@@ -29,6 +29,7 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
+import { callerCheckout } from '@cleocode/core/project-scope';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { emitGoalStatus } from '../lib/emit-goal-status.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
@@ -285,7 +286,7 @@ const statusCommand = defineCommand({
     if (args.open === true) {
       const { listOpenGoals } = await import('@cleocode/core/goal/current.js');
       cliOutput(
-        { goals: await listOpenGoals(getProjectRoot()) },
+        { goals: await listOpenGoals(callerCheckout()) },
         { command: 'goal status', operation: 'goal.status' },
       );
       return;
@@ -339,10 +340,13 @@ const storeCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const projectRoot = getProjectRoot();
+    // The goal runtime calls this in the checkout it works in.
+    const projectRoot = callerCheckout();
     const slug = typeof args.slug === 'string' && args.slug ? args.slug : undefined;
     const revision = Number(args.revision);
-    const { copyGoals, isGoalStored } = await import('@cleocode/core/goal/copy.js');
+    const { COPY_WAIT_MS, copyGoalsEverywhere, isGoalStored } = await import(
+      '@cleocode/core/goal/copy.js'
+    );
     const meta = { command: 'goal store', operation: 'goal.store' };
     if (
       slug &&
@@ -354,14 +358,34 @@ const storeCommand = defineCommand({
       cliOutput({ goals: [], alreadyStored: true }, meta);
       return;
     }
-    const goals = await copyGoals(projectRoot, { ...(slug && { slug }), wait: true });
-    const failed = goals?.filter((goal) => goal.state === 'failed') ?? [];
-    if (goals === null || failed.length > 0 || (slug && goals.length === 0)) {
+    const goals = await copyGoalsEverywhere(projectRoot, {
+      ...(slug && { slug }),
+      wait: COPY_WAIT_MS,
+    });
+    if (goals === null) {
+      const { copyHolder } = await import('@cleocode/core/goal/copy-stamp.js');
+      const busy = copyHolder(projectRoot);
+      const by = busy?.holder
+        ? `process ${busy.holder.pid} on ${busy.holder.host}, since ${new Date(busy.holder.since).toISOString()}`
+        : 'another process';
+      const seconds = busy?.freeInSeconds ?? 1;
+      cliError(
+        `Not stored yet: ${by}, still copies the goals of this project`,
+        'E_GOAL_COPY_BUSY',
+        {
+          retryable: true,
+          fix: `Run the same command again. If that process hangs, the way is free in ${seconds} seconds at the latest.`,
+          details: { holder: busy?.holder ?? null, freeInSeconds: seconds },
+        },
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const failed = goals.filter((goal) => goal.state === 'failed');
+    if (failed.length > 0 || (slug && goals.length === 0)) {
       const message =
-        goals === null
-          ? 'Another process is still copying the goals of this project'
-          : failed.map((goal) => `${goal.slug}: ${goal.problem}`).join('; ') ||
-            `This project has no goal ${slug}`;
+        failed.map((goal) => `${goal.slug}: ${goal.problem}`).join('; ') ||
+        `This project has no goal ${slug}`;
       cliError(message, 'E_GOAL_NOT_STORED', {
         fix: 'Run cleo goal status, then cleo goal store again. The goal files are unchanged.',
         details: { goals },
@@ -374,7 +398,7 @@ const storeCommand = defineCommand({
 });
 
 /**
- * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>] [--full]` — continue an open goal
+ * `cleo goal resume [<slug>] [--folder <dir>] [--from <session>] [--harness <name>] [--full]` — continue an open goal
  * in this harness session. The runtime decides about the take-over; its refusal is passed on
  * with this command where it names its own.
  *
@@ -394,6 +418,12 @@ const resumeCommand = defineCommand({
       description:
         'Session it is taken from; needed when that session was seen in the last 30 minutes',
     },
+    harness: {
+      type: 'string',
+      description:
+        'Your harness (claude, codex, kimi, antigravity), when a shell of one was started from another',
+    },
+    session: { type: 'string', description: 'Your session in it, when no variable names it' },
     full: {
       type: 'boolean',
       description:
@@ -402,10 +432,12 @@ const resumeCommand = defineCommand({
   },
   async run({ args }) {
     const { resumeGoal } = await import('@cleocode/core/goal/resume.js');
-    const result = await resumeGoal(getProjectRoot(), {
+    const result = await resumeGoal(callerCheckout(), {
       ...(typeof args.slug === 'string' && args.slug && { slug: args.slug }),
       ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
       ...(typeof args.from === 'string' && args.from && { from: args.from }),
+      ...(typeof args.harness === 'string' && args.harness && { harness: args.harness }),
+      ...(typeof args.session === 'string' && args.session && { session: args.session }),
       ...(args.full === true && { full: true }),
     });
     if (!result.success) {
@@ -437,7 +469,7 @@ const endCommand = defineCommand({
   },
   async run({ args }) {
     const { endGoal } = await import('@cleocode/core/goal/end.js');
-    const result = await endGoal(getProjectRoot(), {
+    const result = await endGoal(callerCheckout(), {
       slug: String(args.slug),
       ...(typeof args.folder === 'string' && args.folder && { folder: args.folder }),
       ...(typeof args.reason === 'string' && args.reason && { reason: args.reason }),
