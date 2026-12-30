@@ -2254,18 +2254,30 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     } else {
       try {
         const blobMirror = createAttachmentBlobStore(getProjectRoot());
-        const updatedBytes = hasFile
-          ? new Uint8Array(await readFile(resolve(filePath as string)))
-          : new Uint8Array(Buffer.from(inlineContent as string, 'utf-8'));
+        // T16569: the text the update stored, which a merge can make differ from the
+        // submitted one; the mirror must not hold text no version records.
+        const { blobReadBySha } = await import('@cleocode/core/store/blob-ops');
+        const updatedBytes = await blobReadBySha(outcome.result.sha256, projectRoot);
+        // @sync-invariant none:local-only caught just below: without the stored bytes the local mirror is left as it was; nothing is rejected
+        if (!updatedBytes) throw new Error('the updated document has no stored bytes');
         const contentType = hasFile
           ? docsUpdateMimeFromPath(resolve(filePath as string))
           : 'text/plain';
         const store = createAttachmentStore();
         const rows = await store.listAllInProject(projectRoot);
-        // The owners of this document: `attachmentId` can be the row of another one that has the
-        // same text, and its owners get no entry with this name (T16544).
         const ownerIds = Array.from(
-          new Set(rows.filter((row) => row.slug === outcome.result.slug).map((row) => row.ownerId)),
+          new Set(
+            rows
+              // By slug: the text's own row can be another doc's, whose owners get no entry with
+              // this name (T16544). The replaced row keeps its owners, also when it yielded the
+              // slug to another device's.
+              .filter(
+                (row) =>
+                  row.slug === outcome.result.slug ||
+                  row.metadata.id === outcome.result.previousAttachmentId,
+              )
+              .map((row) => row.ownerId),
+          ),
         );
         const mirrorOwnerIds = ownerIds.length > 0 ? ownerIds : [`slug:${outcome.result.slug}`];
         for (const mirrorOwnerId of mirrorOwnerIds) {
