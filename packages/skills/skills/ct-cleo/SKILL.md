@@ -201,7 +201,7 @@ explicit provenance, a snapshot, and a guarded receipt.
 ## Task controls and committed evidence
 
 Explicit `critical` priority on add/update requires a dependency or a nonempty
-`--depends-waiver`; updates check the resulting dependency set. CLI flags, JSON
+`--depends-waiver` (`cleo add` drops one given for another priority, with a warning); updates check the resulting dependency set. CLI flags, JSON
 params, and SDK calls share this policy. Explicit severity changes use the
 project's signing identity: a nonempty `ownerPubkeys` allowlist restricts signers;
 an absent or empty list keeps the existing opt-in policy. Unreadable or malformed
@@ -244,7 +244,7 @@ This internal budget contract does not add a `--token-budget` flag to add/update
 - Task hierarchy, depth/sibling errors, shell quoting, Saga commands, add-batch decomposition, docs policy, and evidence detail live in the on-demand reference; emit `task-creation`, `documents`, and `evidence` when needed. Hierarchy profiles supply unset caps: no profile or `llm-agent-first` is unlimited (0/0), `human-cognitive` is 7 siblings / 3 active; explicit caps, including 0, win. Older scaffolded zero caps can be removed with `cleo upgrade --migrate-hierarchy-defaults` (preview with `--dry-run`); this backs up config and also removes intentional unlimited overrides.
 - For add-batch input, The top-level JSON MUST be an array of task objects, not an object wrapper like `{ "tasks": [...] }`.
 - Dry-run count semantics: `/data/count` and `/data/wouldCreate` predict writes; `/data/insertedCount` must be `0` for dry-run.
-- Mutation output paths: use `/data/created/0`, `/data/updated/0`, and `/data/deleted/0`; never parse legacy full records. `--output id` emits affected IDs once in created/updated/deleted order from these canonical arrays.
+- Mutation output paths: use `/data/created/0`, `/data/updated/0`, and `/data/deleted/0`; never parse legacy full records. `--output id` emits affected IDs once in created/updated/deleted order from these canonical arrays. Take a new number in one form only: `id=$(cleo add 'X' --acceptance "..." --field /data/created/0) || exit 1`. With `--field` or `--output id|count|table|silent` a refused or failed command leaves stdout empty and puts the error on stderr; without the check the script goes on with an empty number. Never search the output for a task number.
 - `cleo delete <id>` soft-archives the task. `--cascade` explicitly archives descendants; `--force` alone orphans and preserves children and permits dependents. Parents with children require one of these controls. Read `deleted[]` (or `--output id`) for all archived IDs, including cascade descendants.
 - Docs path policy and strict preflight: keep docs repo-relative. Do not pass arbitrary external absolute paths. The canonical six-verb docs path is **add, update, fetch, list, remove, publish** (T10516). Use `cleo docs list` for discovery; `cleo docs list-types` (ADVANCED) and `DocKindRegistry` resolve runtime kinds when `list` is insufficient.
 
