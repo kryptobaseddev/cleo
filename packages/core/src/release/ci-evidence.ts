@@ -281,7 +281,13 @@ export interface ResolveCiEvidenceOptions {
   /** Task, gates and criteria the atom is validated for; required (like `pr:`). */
   context?: EvidenceValidationContext;
   /** PR provenance; defaults to {@link resolvePrEvidenceAtom}. */
-  resolvePr?: (prNumber: number, roots: EvidenceRoots) => Promise<PrAtomResolution>;
+  resolvePr?: (
+    prNumber: number,
+    roots: EvidenceRoots,
+    reread: boolean,
+  ) => Promise<PrAtomResolution>;
+  /** Read the PR from GitHub, not from the cache: its text may have changed since (T16532). */
+  rereadPr?: boolean;
   /** Checks reported for one commit SHA; defaults to the GitHub REST API via `gh`. */
   fetchChecks?: (
     sha: string,
@@ -3954,13 +3960,14 @@ export async function resolveCiEvidenceAtom(
     scopeGateSpec.configured && scopeGateSpec.ok ? scopeGateSpec.config : null;
   const pr = await (
     opts.resolvePr ??
-    ((n, r) =>
+    ((n, r, reread) =>
       resolvePrEvidenceAtom(n, r, {
         projectContext,
         readOnly,
+        bypassCache: reread,
         ...(opts.scopeManifestDeps ? { scopeManifestDeps: opts.scopeManifestDeps } : {}),
       }))
-  )(prNumber, roots);
+  )(prNumber, roots, opts.rereadPr === true);
   if (!pr.ok)
     return {
       ok: false,
@@ -4003,6 +4010,9 @@ export async function resolveCiEvidenceAtom(
       { record: !readOnly },
     ));
   const unlinked = checkPrTaskLinkage(linked.prNumber, linked.pr, context, pr.mergedAt, reviewed);
+  // T16532: a cached copy never has the last word on the PR's text.
+  if (unlinked && pr.cacheHit && !opts.rereadPr)
+    return resolveCiEvidenceAtom(prNumber, roots, { ...opts, rereadPr: true });
   if (unlinked) {
     return {
       ok: false,
