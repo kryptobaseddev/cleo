@@ -95,7 +95,7 @@ import { genesisColumn, genesisPhys } from './repair.js';
 import { activeReplica, RECONCILE_DUE_KEY, reconcileDue } from './replica.js';
 import { fieldHlcsOf, type RowMetaFull, type RowMetaRow, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
-import { dropDeviceOnlyChanges, type SealOptions, sealPending } from './sealer.js';
+import { type SealOptions, sealPending } from './sealer.js';
 import { canonicalJson } from './sealer-values.js';
 
 /** Options for {@link reconcileCopy}. */
@@ -161,8 +161,6 @@ export interface ReconcileCopyReport {
   readonly deleted: ReadonlyArray<{ table: string; uid: string }>;
   /** Unsent transactions the new replica took over, to be sent as they were written (rule 1, T16418). */
   readonly resent: number;
-  /** Rows of unsent changes whose table stays on this computer now: left out of what is sent, still here (T16703). */
-  readonly keptHere: ReadonlyArray<{ table: string; rows: number }>;
   /** Rows an older CLEO left with values the stream does not explain, each kept as an open conflict (`received.ts`). */
   readonly undecided: number;
   /** The `rebind` frame (rule 3). */
@@ -275,7 +273,6 @@ export function reconcileCopy(
     // T16418: the unsent changes become this replica's and are sent as they were
     // written. The rows are compared as they stood before them.
     let resent = 0;
-    let keptHere: ReconcileCopyReport['keptHere'] = [];
     let unsent: RewoundUnsent | null = null;
     // Rows edited here after the stream deleted them, with that edit's HLC (T13392).
     const revived = new Map<string, string>();
@@ -289,8 +286,6 @@ export function reconcileCopy(
     if (!merge && replica !== undefined) {
       inheritRetiredTxns(db, o.scope, replica);
       resent = adoptUnsentTxns(db, merged, { scope: o.scope, stream: o.stream, replica });
-      // Taken over, they are in no package any more, so what must stay here can be left out.
-      keptHere = dropDeviceOnlyChanges(db, o.scope);
       unsent = rewindUnsent(db, api, {
         scope: o.scope,
         stream: o.stream,
@@ -691,7 +686,6 @@ export function reconcileCopy(
       replaced,
       deleted,
       resent,
-      keptHere,
       undecided: received?.undecided.size ?? 0,
       frame,
     };

@@ -2878,12 +2878,6 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
   // pushes or pulls; push stays refused until this commits.
   const reconciled = await reconcileOwedCopy(session, db);
   if (reconciled !== null) conn.warnings.push(...leftOutWarnings(reconciled));
-  if (reconciled !== null && reconciled.keptHere.length > 0) {
-    conn.warnings.push({
-      code: 'W_SYNC_KEPT_HERE',
-      message: `an older CLEO had prepared rows to send that stay on this computer now; they are still in the store and were left out: ${reconciled.keptHere.map((k) => `${k.table} ${k.rows}`).join(', ')}`,
-    });
-  }
   if (reconciled !== null && reconciled.undecided > 0) {
     conn.warnings.push({
       code: 'W_SYNC_RECEIVED_UNDECIDED',

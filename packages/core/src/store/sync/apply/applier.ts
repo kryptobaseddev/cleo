@@ -2100,11 +2100,9 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
       withKeyTrade(rc, 'replay_txn', ops, (tc) => {
         holds = [];
         ops.forEach((op, i) => {
-          // Never rewound, so never replayed: an append-only row, or one of a
-          // table that no longer syncs (T16703).
-          if (!c.defs(op.t) || isAppendOnly(c.defs, op)) {
+          if (isAppendOnly(c.defs, op)) {
             settleTrade(tc, tc.trade, op);
-            return;
+            return; // never rewound, so never replayed
           }
           resnapshotOp(tc, l, i, op);
           const had = exists(op);
@@ -2210,7 +2208,7 @@ export function rewindUnsent(
   const streamUids = new Map<string, string>();
   const rewind: UnsequencedTxn[] = [];
   for (const l of [...locals].reverse()) {
-    for (const op of l.ops) if (defs(op.t)) o.sees(op.t, op.u);
+    for (const op of l.ops) o.sees(op.t, op.u);
     const rows = [...footprintOf(db, l.ops, defs).keys()];
     const stays = rows.some((k) => kept.has(k)) || l.ops.some((_, i) => !readRowUndo(db, l.txn, i));
     if (stays) {
