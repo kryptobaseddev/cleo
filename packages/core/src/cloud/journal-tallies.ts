@@ -14,7 +14,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Checkpoint, TableDeltas, TxnRef } from '@cleocode/contracts/cloud';
 import { LedgerTxn } from '@cleocode/contracts/ledger';
+import { conflictIncomingOp, listConflicts } from '../store/sync/conflicts.js';
 import { type InboxStatus, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
+import { readRowMeta } from '../store/sync/row-meta.js';
 import { hasTable } from '../store/sync/schema.js';
 import { deltasOf } from '../store/sync/segments.js';
 import { cursorFromCheckpoint, type Journal } from './journal.js';
@@ -173,43 +175,90 @@ export function journalTallies(
   return { rows, pending, voided, applied };
 }
 
+/** An insert a guard or constraint of this store refused, and what became of it (T16727). */
+export interface RefusedInsert {
+  /** The transaction that declared it. */
+  readonly ref: TxnRef;
+  readonly table: string;
+  readonly uid: string;
+  /** The stream seq of its segment. */
+  readonly seq: number;
+  /** When its conflict was settled, or null while it is open. */
+  readonly settledAt: string | null;
+  /**
+   * `here`: the row holds a value of this insert, so `cleo cloud conflicts
+   * retry` restored it. `deleted`: it was restored and deleted since. `none`:
+   * never landed (still refused, or only acknowledged), or the row is another's.
+   */
+  readonly row: 'here' | 'deleted' | 'none';
+}
+
 /**
- * The inserts at or below `upTo` that this store once refused and holds now
- * (`cleo cloud conflicts retry`, T16727), counted per table. A checkpoint that
- * covers them may have named them voided; the retry itself sends nothing.
+ * The inserts of `stream` this store refused. The same conflict kind also
+ * records updates, deletes and re-keys; they declare no row and are left out.
  *
  * @param db - The store (read only).
  * @param stream - The stream id.
- * @param upTo - The parent checkpoint's `coversSeq`; a later one is in the window.
- * @returns Rows per table.
+ * @returns One entry per refused insert whose transaction is still in the inbox.
  */
-export function restoredInserts(
-  db: DatabaseSync,
-  stream: string,
-  upTo: number,
-): Record<string, number> {
-  const out: Record<string, number> = {};
-  if (!hasTable(db, '_sync_conflict')) return out;
-  const settled = db
-    .prepare(
-      `SELECT DISTINCT tbl, uid FROM _sync_conflict
-        WHERE stream = ? AND seq <= ? AND kind = 'guard' AND resolution = 'op-voided' AND resolved_at IS NOT NULL`,
-    )
-    .all(stream, upTo) as Array<{ tbl: string; uid: string }>;
-  for (const { tbl, uid } of settled) {
-    if (!hasTable(db, tbl)) continue;
-    const row = db.prepare(`SELECT 1 FROM main."${tbl}" WHERE uid = ?`).get(uid);
-    if (row !== undefined) out[tbl] = (out[tbl] ?? 0) + 1;
+export function refusedInserts(db: DatabaseSync, stream: string): RefusedInsert[] {
+  if (!hasTable(db, '_sync_conflict') || !hasTable(db, '_sync_inbox')) return [];
+  const find = db.prepare(
+    'SELECT replica_id, replica_seq, txn_idx FROM _sync_inbox WHERE stream = ? AND seq = ? AND txn_idx = ?',
+  );
+  // Oldest first: an insert refused twice counts as its newest conflict says.
+  const out = new Map<string, RefusedInsert>();
+  for (const c of listConflicts(db, { stream })) {
+    if (c.kind !== 'guard' || c.resolution !== 'op-voided') continue;
+    const at = find.get(stream, c.seq, c.txnIdx) as InboxRef | undefined;
+    if (at === undefined || conflictIncomingOp(db, c).op?.o !== 'I') continue;
+    const { table, uid, seq } = c;
+    const ref = refOf(at);
+    out.set(JSON.stringify([txnRefKey(ref), table, uid]), {
+      ref,
+      table,
+      uid,
+      seq,
+      settledAt: c.resolvedAt,
+      row: rowOfInsert(db, table, uid, c.opHlc),
+    });
   }
-  return out;
+  return [...out.values()];
+}
+
+/** What became of the row an insert at `hlc` would have made. */
+function rowOfInsert(
+  db: DatabaseSync,
+  table: string,
+  uid: string,
+  hlc: string,
+): RefusedInsert['row'] {
+  const meta = readRowMeta(db, table, uid);
+  if (meta === undefined || !hasTable(db, table)) return 'none';
+  if (meta.deleted === 1) return 'deleted';
+  if (db.prepare(`SELECT 1 FROM main."${table}" WHERE uid = ?`).get(uid) === undefined) {
+    return 'none';
+  }
+  const older = meta.fhlc ? Object.values(JSON.parse(meta.fhlc) as Record<string, string>) : [];
+  return meta.hlc === hlc || older.includes(hlc) ? 'here' : 'none';
+}
+
+/** What one checkpoint of a lineage voided and revived, and the segments it added (T16727). */
+export interface CheckpointVoids {
+  /** Its parent's `coversSeq`, or null when the parent is not listed. */
+  readonly after: number | null;
+  readonly upTo: number;
+  readonly createdAt: string;
+  readonly voided: readonly DeclaredTxn[];
+  readonly revived: readonly DeclaredTxn[];
 }
 
 /** What earlier checkpoints of a lineage voided and revived (T16727). */
 export interface VoidedLineage {
   /** Effects still voided: a checkpoint may revive only these (§2.11 §4). */
   readonly voided: readonly DeclaredTxn[];
-  /** Creates already revived, per table. */
-  readonly revived: Readonly<Record<string, number>>;
+  /** Each listed checkpoint, oldest first. */
+  readonly line: readonly CheckpointVoids[];
 }
 
 /**
@@ -219,55 +268,120 @@ export interface VoidedLineage {
  *
  * @param head - The checkpoint to start from (included).
  * @param checkpoints - The stream's verified checkpoints.
- * @returns The voided effects left, and the creates revived.
+ * @returns The voided effects left, and what each checkpoint named.
  */
 export function voidedLineage(head: Checkpoint, checkpoints: readonly Checkpoint[]): VoidedLineage {
   const byId = new Map(checkpoints.map((c) => [c.checkpointId, c]));
-  const line: Checkpoint[] = [];
+  const line: CheckpointVoids[] = [];
+  let voided: DeclaredTxn[] = [];
+  const chain: Checkpoint[] = [];
   for (
     let c: Checkpoint | undefined = head;
     c !== undefined;
     c = c.parentCheckpointId === null ? undefined : byId.get(c.parentCheckpointId)
   ) {
     byId.delete(c.checkpointId);
-    line.unshift(c);
+    chain.unshift(c);
   }
-  let voided: DeclaredTxn[] = [];
-  const revived: Record<string, number> = {};
-  for (const { manifest } of line) {
-    voided = nextVoidedSet(voided, manifest.voided ?? [], manifest.revived ?? []);
-    for (const r of manifest.revived ?? []) {
-      for (const [t, c] of Object.entries(r.deltas)) revived[t] = (revived[t] ?? 0) + c.created;
+  for (const [i, c] of chain.entries()) {
+    const names = { voided: c.manifest.voided ?? [], revived: c.manifest.revived ?? [] };
+    voided = nextVoidedSet(voided, names.voided, names.revived);
+    line.push({
+      ...names,
+      after: chain[i - 1]?.coversSeq ?? (c.parentCheckpointId === null ? 0 : null),
+      upTo: c.coversSeq,
+      createdAt: c.createdAt,
+    });
+  }
+  return { voided, line };
+}
+
+/** How many rows of `table` each still voided transaction may get back, by a shared count. */
+function revivable(
+  table: string,
+  refused: readonly RefusedInsert[],
+  line: readonly CheckpointVoids[],
+): (ref: TxnRef) => { left: number } {
+  const created = (list: readonly DeclaredTxn[]) =>
+    list.flatMap((t) => {
+      const n = t.deltas[table]?.created ?? 0;
+      return n > 0 ? [[txnRefKey(t.ref), n] as const] : [];
+    });
+  const voidedIn = new Map(line.flatMap((c, i) => created(c.voided).map(([ref]) => [ref, i])));
+  const inserts = refused
+    .filter((r) => r.table === table)
+    .map((r) => {
+      const ref = txnRefKey(r.ref);
+      const at =
+        voidedIn.get(ref) ??
+        line.findIndex((c) => c.after !== null && r.seq > c.after && r.seq <= c.upTo);
+      return { ...r, ref, at };
+    })
+    // Restored before the checkpoint was made: it never voided this one.
+    .filter((r) => r.settledAt === null || r.settledAt > (line[r.at]?.createdAt ?? ''));
+  // Up to v2026.12.31 a loss was named by count, on the first transactions of
+  // the window. Such a checkpoint tells only how many inserts it lacked.
+  const byCount = new Set(
+    line.flatMap((c, i) => {
+      const named = new Map(created(c.voided));
+      const own = Map.groupBy(
+        inserts.filter((r) => r.at === i),
+        (r) => r.ref,
+      );
+      return [...own].some(([ref, list]) => list.length > (named.get(ref) ?? 0)) ? [i] : [];
+    }),
+  );
+  const keyOf = (ref: string): string => {
+    const at = voidedIn.get(ref);
+    return at !== undefined && byCount.has(at) ? `#${at}` : ref;
+  };
+  const revived = new Map<string, number>();
+  for (const [ref, n] of line.flatMap((c) => created(c.revived))) {
+    revived.set(keyOf(ref), (revived.get(keyOf(ref)) ?? 0) + n);
+  }
+  const counts = new Map<string, { left: number }>();
+  return (ref) => {
+    const key = keyOf(txnRefKey(ref));
+    let count = counts.get(key);
+    if (count === undefined) {
+      const mine = inserts.filter(
+        (r) => r.settledAt !== null && (byCount.has(r.at) ? `#${r.at}` : r.ref) === key,
+      );
+      // One restored, named and deleted since is done: it leaves the others theirs.
+      const deleted = mine.filter((r) => r.row === 'deleted').length;
+      const here = mine.filter((r) => r.row === 'here').length;
+      count = { left: here - Math.max(0, (revived.get(key) ?? 0) - deleted) };
+      counts.set(key, count);
     }
-  }
-  return { voided, revived };
+    return count;
+  };
 }
 
 /**
  * Explain the difference between the store's rows and the tallies as voided
  * effects of applied transactions: fewer rows than tallied voids declared
  * creates, more rows voids declared deletes, never beyond a transaction's
- * declared counts (§2.11 §4). Rows more that a retry restored revive creates an
- * earlier checkpoint voided, no more than were restored since (T16727). What
- * nothing explains is returned unexplained, and the checkpoint must not be
+ * declared counts (§2.11 §4). Rows more that a retry restored revive the
+ * creates of their own transaction that an earlier checkpoint voided (T16727).
+ * What nothing explains is returned unexplained, and the checkpoint must not be
  * written.
  *
- * shortcut: the applier records no per-op tallies, so a partial void is
- * attributed by count to the window's applied transactions in order, not to
- * the exact op; the server rule (counts within each declared transaction)
- * still holds. Upgrade when the replay records per-op outcomes.
+ * shortcut: a refused insert names its transaction; any other partial void has
+ * no per-op tally, so it is attributed by count to the window's applied
+ * transactions in order; the server rule (counts within each declared
+ * transaction) still holds. Upgrade when the replay records per-op outcomes.
  *
  * @param tallies - The window's tallies.
  * @param local - The store's rows per manifest key.
  * @param keys - The keys to settle (the journal's tables).
- * @param back - What may come back: {@link voidedLineage} and {@link restoredInserts}.
+ * @param back - What may come back: {@link voidedLineage} and {@link refusedInserts}.
  * @returns The tallies with the extra voids, the revived creates, and the keys left unexplained.
  */
 export function settleShortfalls(
   tallies: JournalTallies,
   local: Readonly<Record<string, number>>,
   keys: readonly string[],
-  back?: VoidedLineage & { readonly restored: Readonly<Record<string, number>> },
+  back?: VoidedLineage & { readonly refused: readonly RefusedInsert[] },
 ): { tallies: JournalTallies; revived: DeclaredTxn[]; unexplained: string[] } {
   const rows = { ...tallies.rows };
   const extra = new Map<string, DeclaredTxn>();
@@ -275,30 +389,41 @@ export function settleShortfalls(
   const unexplained: string[] = [];
   for (const table of keys) {
     let diff = (local[table] ?? 0) - (rows[table] ?? 0);
-    let restored = (back?.restored[table] ?? 0) - (back?.revived[table] ?? 0);
+    const mayRevive = back && revivable(table, back.refused, back.line);
     for (const v of back?.voided ?? []) {
-      const created = Math.min(v.deltas[table]?.created ?? 0, diff, restored);
+      const count = mayRevive?.(v.ref) ?? { left: 0 };
+      const created = Math.min(v.deltas[table]?.created ?? 0, diff, count.left);
       if (created <= 0) continue;
       const k = txnRefKey(v.ref);
       const deltas = { ...revived.get(k)?.deltas, [table]: { created, deleted: 0 } };
       revived.set(k, { ref: v.ref, deltas });
       diff -= created;
-      restored -= created;
+      count.left -= created;
       rows[table] = (rows[table] ?? 0) + created;
     }
     const kind = diff < 0 ? 'created' : 'deleted';
-    for (const t of tallies.applied) {
-      if (diff === 0) break;
-      const declared = t.deltas[table]?.[kind] ?? 0;
-      const take = Math.min(declared, Math.abs(diff));
-      if (take === 0) continue;
+    const take = (t: DeclaredTxn, most: number): void => {
       const k = txnRefKey(t.ref);
       const v = extra.get(k) ?? { ref: t.ref, deltas: {} };
       const was = v.deltas[table] ?? { created: 0, deleted: 0 };
-      extra.set(k, { ref: t.ref, deltas: { ...v.deltas, [table]: { ...was, [kind]: take } } });
-      diff += diff < 0 ? take : -take;
-      rows[table] = (rows[table] ?? 0) + (kind === 'created' ? -take : take);
+      const n = Math.min((t.deltas[table]?.[kind] ?? 0) - was[kind], Math.abs(diff), most);
+      if (n <= 0) return;
+      extra.set(k, {
+        ref: t.ref,
+        deltas: { ...v.deltas, [table]: { ...was, [kind]: was[kind] + n } },
+      });
+      diff += diff < 0 ? n : -n;
+      rows[table] = (rows[table] ?? 0) + (kind === 'created' ? -n : n);
+    };
+    if (diff < 0) {
+      // The transactions whose inserts were refused first, so that a retry finds them.
+      const absent = (back?.refused ?? []).filter((r) => r.table === table && r.row === 'none');
+      for (const t of tallies.applied) {
+        const k = txnRefKey(t.ref);
+        take(t, absent.filter((r) => txnRefKey(r.ref) === k).length);
+      }
     }
+    for (const t of tallies.applied) take(t, Number.POSITIVE_INFINITY);
     if (diff !== 0) unexplained.push(table);
   }
   return {

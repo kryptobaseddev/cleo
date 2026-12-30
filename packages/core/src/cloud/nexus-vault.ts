@@ -209,8 +209,9 @@ import {
   type JournalTallies,
   type JournalWindow,
   journalTallies,
+  type RefusedInsert,
   readJournalWindow,
-  restoredInserts,
+  refusedInserts,
   settleShortfalls,
   voidedLineage,
 } from './journal-tallies.js';
@@ -1769,7 +1770,7 @@ async function pushJournalCheckpoint(
         read: {
           window: JournalWindow;
           tallies: JournalTallies;
-          restored: Record<string, number>;
+          refused: RefusedInsert[];
           pin: ReplayPin;
         } | null;
       };
@@ -1800,7 +1801,7 @@ async function pushJournalCheckpoint(
               read = {
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
-                restored: restoredInserts(snapDb, t.streamId, parent.coversSeq),
+                refused: refusedInserts(snapDb, t.streamId),
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
                   snapDb,
@@ -1892,7 +1893,7 @@ async function pushJournalCheckpoint(
         ),
         {
           ...voidedLineage(parent, trustedCheckpoints(journal, checkpoints, key.signers, null)),
-          restored: taken.read.restored,
+          refused: taken.read.refused,
         },
       );
       if (unexplained.length > 0) {
