@@ -164,6 +164,9 @@ export type DocRefResolution =
 /** Docs whose title is read to find the one some words name (T16616). */
 const TITLE_PROBE = 32;
 
+/** A registered kind that the built-in {@link DocKind} union does not list. */
+const PLAN_KIND: string = 'plan';
+
 /** The most nearest-slug candidates a doc-ref miss reports (T14872). */
 export const MAX_DOC_REF_CANDIDATES = 5;
 
@@ -627,7 +630,7 @@ export class DocsReadModel {
    * @returns The same docs in the same order, the guessed ones with `revisionOf`.
    */
   async markLikelyOldPlans(docs: readonly ResolvedDoc[]): Promise<ResolvedDoc[]> {
-    const plans = docs.filter((doc) => doc.kind === 'plan');
+    const plans = docs.filter((doc) => doc.kind === PLAN_KIND);
     const newerNamed = (old: ResolvedDoc) =>
       plans.filter(
         (doc) => doc.slug && doc.ownerId === old.ownerId && doc.createdAt > old.createdAt,
