@@ -191,6 +191,18 @@ describe('docs.list --limit 0 returns every match (T14115)', () => {
       });
       expect(res.success, JSON.stringify(res.error)).toBe(true);
     };
+    // As an update left it before docs had a history.
+    const lost = '# The kept plan, revised\n\nfirst steps\n';
+    const { createAttachmentStore } = await import('@cleocode/core/store/attachment-store');
+    const { id } = await createAttachmentStore().put(
+      Buffer.from(lost, 'utf-8'),
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: lost.length },
+      'task',
+      'T980',
+      'list-test',
+      tempDir,
+      { type: 'plan' },
+    );
     await add('kept', 'The kept plan');
     await add('retired', 'A retired plan');
     const res = await handler.mutate('update', {
@@ -217,14 +229,17 @@ describe('docs.list --limit 0 returns every match (T14115)', () => {
       });
       expect(attachments[0]).not.toHaveProperty('older');
       const older = attachments.slice(1);
-      expect(older).toHaveLength(2);
+      expect(older).toHaveLength(3);
       expect(older.every((row) => row.older === true)).toBe(true);
       expect(older.find((row) => row.slug === 'retired')).toMatchObject({ status: 'superseded' });
-      expect(older.find((row) => row.slug === undefined)).toMatchObject({
-        title: 'The kept plan',
+      const known = older.find((row) => row.title === 'The kept plan');
+      expect(known).toMatchObject({ revisionOf: 'kept' });
+      expect(known).not.toHaveProperty('revisionGuessed');
+      expect(older.find((row) => row.id === id)).toMatchObject({
         revisionOf: 'kept',
+        revisionGuessed: true,
       });
-      expect(hint).toContain('2 row(s) are marked older');
+      expect(hint).toContain('3 row(s) are marked older');
     }
   });
 

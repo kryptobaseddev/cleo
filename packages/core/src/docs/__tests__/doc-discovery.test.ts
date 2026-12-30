@@ -126,6 +126,40 @@ describe('doc discovery (T16616)', () => {
     expect(listed.map((doc) => doc.ownerId)).toEqual(listed.map(() => 'T1'));
   });
 
+  it('guesses an old plan from owner, title and date only, and says it is a guess', async () => {
+    const day = new Map<string, string>();
+    const seed = async (at: string, ...doc: Parameters<typeof add>) => {
+      const { id } = await add(...doc);
+      day.set(id, `2026-05-${at}T00:00:00.000Z`);
+      return id;
+    };
+    const lost = await seed('01', null, '# The north star\n\none\n');
+    await seed('02', 'star-plan', '# The North Star\n\ntwo\n');
+    await seed('03', 'star-plan-2', '# The north star\n\nthree\n');
+    const independent = [
+      await seed('01', null, '# Another plan\n'),
+      await seed('01', null, '# The north star\n\nof someone else\n', 'plan', 'T2'),
+      await seed('09', null, '# The north star\n\nwritten later\n'),
+      await seed('01', null, 'no heading, one\n'),
+      await seed('01', null, '# Handoff\n\none\n', 'note'),
+    ];
+    await seed('02', 'bare-plan', 'no heading, two\n');
+    await seed('02', 'handoff-note', '# Handoff\n\ntwo\n', 'note');
+
+    const model = createDocsReadModel(env.tempDir);
+    const listed = (await model.listProjectDocs()).map((doc) => ({
+      ...doc,
+      createdAt: day.get(doc.id) ?? doc.createdAt,
+    }));
+    const marked = await model.markLikelyOldPlans(listed);
+    expect(marked.map((doc) => doc.id)).toEqual(listed.map((doc) => doc.id));
+    expect(marked.filter((doc) => doc.revisionGuessed)).toMatchObject([
+      { id: lost, revisionOf: 'star-plan-2' },
+    ]);
+    for (const id of independent)
+      expect(marked.find((doc) => doc.id === id)).not.toHaveProperty('revisionOf');
+  });
+
   it('opens the one doc some words name, says so, and lists several', async () => {
     await add('goal-recovery-plan', '# How agents resume\n');
     await add('goal-budget-plan', '# Budgets\n');
