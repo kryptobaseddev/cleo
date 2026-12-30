@@ -229,6 +229,39 @@ export const HAS_SECRET = 'it has a secret this computer could not fetch with it
 export const isLeftOut = (key: InboxKey): boolean => key.seq < 0;
 
 /**
+ * End the waiting of a row {@link stageLeftOut} kept, and of its fields: the
+ * stream deleted it. A delete removes a row whatever the clocks say, so an
+ * insert dated later must not bring it back here alone.
+ *
+ * @param db - The store, inside the applier's transaction.
+ * @param stream - The stream id.
+ * @param row - The deleted row.
+ * @param nowIso - The time.
+ * @returns The positions that wait no more.
+ */
+export function endLeftOut(
+  db: DatabaseSync,
+  stream: string,
+  row: { readonly t: string; readonly u: string },
+  nowIso: string,
+): InboxKey[] {
+  const keys = (
+    db
+      .prepare(
+        `SELECT seq, txn_idx FROM _sync_inbox
+          WHERE stream = ? AND seq < 0 AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})
+            AND json_extract(txn_json, '$.ops[0].t') = ? AND json_extract(txn_json, '$.ops[0].u') = ?`,
+      )
+      .all(stream, ...UNRESOLVED_INBOX_STATUSES, row.t, row.u) as Array<{
+      seq: number;
+      txn_idx: number;
+    }>
+  ).map((k) => ({ stream, seq: Number(k.seq), txnIdx: Number(k.txn_idx) }));
+  markTxns(db, keys, 'applied', { reason: 'the stream deleted the row', nowIso });
+  return keys;
+}
+
+/**
  * Forget what waits up to a position of the stream (T16721): the merged state
  * a reconcile takes over has decided all of it, and what still does not fit is
  * staged anew. Left here, an old insert or delete could apply after it.
