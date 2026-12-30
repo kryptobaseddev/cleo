@@ -188,7 +188,6 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
     ...(st.lastPulledSeq.known ? [`pulled to ${st.lastPulledSeq.value}`] : []),
     ...(st.serverHeadSeq.known ? [`server head ${st.serverHeadSeq.value}`] : []),
     ...(st.incoming?.waiting ? [`${st.incoming.waiting} received, not applied`] : []),
-    ...(st.incoming?.rows ?? []).map((r) => terminalSafe(`waits: ${r.reason}`)),
     ...(st.applyError
       ? [`last apply FAILED at ${st.applyError.at}: ${terminalSafe(st.applyError.message)}`]
       : []),

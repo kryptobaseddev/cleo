@@ -345,7 +345,7 @@ describe('the copy reconcile (T13335, §1.5 N7)', () => {
       adoptedDeletes: 1,
       resent: 0,
       pinned: 2,
-      unresolved: [],
+      unresolved: 0,
       frame: { updates: 1, deletes: 1, inserts: 0, captures: 0 },
     });
     // The store now holds the merged values where the stream is newer.
@@ -412,7 +412,7 @@ describe('the copy reconcile (T13335, §1.5 N7)', () => {
       now: () => ++clock,
     });
     // T5 is the merged state's only delete: kept here, never adopted.
-    expect(report).toMatchObject({ adoptedDeletes: 0, unresolved: [] });
+    expect(report).toMatchObject({ adoptedDeletes: 0, unresolved: 0 });
     // The copy keeps its newer row.
     expect(title(c, 'T5')).toBe('copy title');
     // A clock behind the tombstone (skew, or a fresh replica sealing an
@@ -466,7 +466,7 @@ describe('the copy reconcile (T13335, §1.5 N7)', () => {
       mergedCursor: readStreamCursor(merged, STREAM) ?? START,
       now: () => ++clock,
     });
-    expect(report).toMatchObject({ pinned: 3, unresolved: [] });
+    expect(report).toMatchObject({ pinned: 3, unresolved: 0 });
     expect(title(c, 'T9')).toBe('title T9');
     expect(
       sealPending(c, { scope: 'project', now: () => ++clock, env: {}, allowUnreleased: true })

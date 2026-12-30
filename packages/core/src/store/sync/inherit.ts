@@ -113,7 +113,7 @@ export function inheritRetiredTxns(db: DatabaseSync, scope: TableScope, replica:
   );
 }
 
-/** `_sync_meta` key: the `local_seq` of an older CLEO's `rebind` transaction, which sent those below it of earlier replicas again. */
+/** `_sync_meta` key: inherited transactions below this `local_seq` were sent again by an older CLEO. */
 const RESENT_BELOW_KEY = 'sync.resent_below';
 
 /**
@@ -143,8 +143,7 @@ export function releaseInheritedCaptures(db: DatabaseSync): void {
  *
  * Left `inherited`: a transaction a pushed segment carries or the merged state
  * already holds, a retirement, and what an older CLEO's reconcile sent again
- * in its `rebind` transaction. That one holds only what earlier replicas left:
- * an edit its own replica sealed before it is unsent like any other. The merged state knows only the transactions it
+ * in its `rebind` transaction. The merged state knows only the transactions it
  * pulled after its checkpoint: one the checkpoint already covers counts as
  * unsent and is sent again with its old clocks (T16444).
  *
@@ -166,9 +165,6 @@ export function adoptUnsentTxns(
       WHERE via = 'rebind' AND kind <> 'retire'
      ON CONFLICT (key) DO NOTHING`,
   ).run(RESENT_BELOW_KEY);
-  const below = Number(
-    db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(RESENT_BELOW_KEY)?.value ?? 0,
-  );
   const segments = hasTable(db, '_sync_segment_txn') && hasTable(db, '_sync_segment');
   const unpushed = segments
     ? ` AND NOT EXISTS (SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s
@@ -178,11 +174,11 @@ export function adoptUnsentTxns(
   const unsent = db
     .prepare(
       `SELECT t.txn, t.local_seq AS seq, t.replica FROM _sync_txn t
-        WHERE t.state = 'inherited' AND t.scope = ?1 AND t.kind <> 'retire'
-          AND (t.local_seq >= ?2 OR t.replica = (SELECT r.replica FROM _sync_txn r WHERE r.local_seq = ?2))${unpushed}
+        WHERE t.state = 'inherited' AND t.scope = ? AND t.kind <> 'retire'
+          AND t.local_seq >= (SELECT CAST(value AS INTEGER) FROM _sync_meta WHERE key = ?)${unpushed}
         ORDER BY t.local_seq`,
     )
-    .all(o.scope, below) as Array<{ txn: string; seq: number; replica: string }>;
+    .all(o.scope, RESENT_BELOW_KEY) as Array<{ txn: string; seq: number; replica: string }>;
   const seen = hasTable(merged, '_sync_seen_txn')
     ? merged.prepare('SELECT 1 FROM _sync_seen_txn WHERE stream = ? AND txn = ?')
     : null;
