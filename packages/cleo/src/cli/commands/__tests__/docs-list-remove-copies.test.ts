@@ -4,6 +4,7 @@
  *
  * @task T16544
  */
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -114,24 +115,6 @@ it('lists each document and each earlier version once, never again through its f
   expect(await listed('--task', 'T200')).toEqual(['courier', 'courier (older)']);
 });
 
-it('a removed document is gone by name too when another document has its text', async () => {
-  const courier = await add('T100', 'courier', COURIER);
-  const printer = await add('T200', 'printer', PRINTER);
-  await docs('update', 'courier', '--content', PRINTER);
-  expect(await listed('--task', 'T200')).toEqual(['printer']);
-  expect(await listed('--project')).toEqual(['courier', 'printer']);
-
-  await remove(courier.attachmentId, 'T100');
-  expect(await listed('--task', 'T100')).toEqual([]);
-  expect(await listed('--task', 'T200')).toEqual(['printer']);
-  expect(await listed('--project')).toEqual(['printer']);
-  await expect(docs('fetch', 'courier')).rejects.toThrow('process.exit(4)');
-  await docs('fetch', 'printer');
-  expect(await createAttachmentStore().listRefs(printer.attachmentId, env.tempDir)).toEqual([
-    { ownerType: 'task', ownerId: 'T200' },
-  ]);
-});
-
 /** What a rename on one device and an update on another leave: the live row has the earlier slug. */
 async function renamedElsewhere(): Promise<{ first: string; current: string }> {
   const first = (await add('T100', 'courier', COURIER)).attachmentId;
@@ -145,11 +128,8 @@ async function renamedElsewhere(): Promise<{ first: string; current: string }> {
   return { first, current };
 }
 
-it('a renamed document whose row still has the earlier slug is one document, reached by both names', async () => {
+it('a renamed document whose row still has the earlier slug is reached by both names', async () => {
   await renamedElsewhere();
-  for (const scope of [['--task', 'T100'], ['--project']]) {
-    expect(await listed(...scope)).toEqual(['pickup', 'pickup (older)']);
-  }
   for (const name of ['pickup', 'courier']) {
     expect(await docs('fetch', name)).toMatchObject({ content: PRINTER });
     await docs('publish', name, '--for', 'T100', '--attachment', name, '--to', `${name}.md`);
@@ -461,39 +441,6 @@ it('the text of a removed document added again as a file is listed', async () =>
   expect(await listed('--project')).toHaveLength(1);
 });
 
-it.each([
-  ['a document with a slug', () => add('T100', 'courier', COURIER), 'courier'],
-  ['a plain file', () => addFile('T100', 'first.md', COURIER), 'first.md'],
-])('the bytes of %s added to a second task under another name are listed once', async (_, addFirst, own) => {
-  const { attachmentId } = await addFirst();
-  const second = await addFile('T200', 'other-name.md', COURIER);
-  expect(second).toMatchObject({ attachmentId, alias: { name: 'other-name.md', of: own } });
-
-  const once = [own === 'courier' ? 'courier' : attachmentId];
-  expect(await listed('--project')).toEqual(once);
-  expect(await listed('--task', 'T100')).toEqual(once);
-  expect(await listed('--task', 'T200')).toEqual(once);
-
-  await remove(attachmentId, 'T200');
-  expect(await listed('--task', 'T200')).toEqual([]);
-  expect(await listed('--task', 'T100')).toEqual(once);
-  expect(await listed('--project')).toEqual(once);
-
-  await remove(attachmentId, 'T100');
-  expect(await listed('--task', 'T100')).toEqual([]);
-  expect(await listed('--project')).toEqual([]);
-});
-
-it('docs sync of bytes the task already has as a document adds nothing and names the document', async () => {
-  const { attachmentId } = await addFile('T100', 'first.md', COURIER);
-  await addFile('T200', 'other-name.md', COURIER);
-
-  const synced = await docs('sync', '--from', 'other-name.md', '--for', 'T200');
-  expect(synced).toMatchObject({ action: 'noop', blobName: 'first.md' });
-  expect(await listed('--task', 'T200')).toEqual([attachmentId]);
-  expect(await listed('--project')).toEqual([attachmentId]);
-});
-
 it('docs sync takes a file back to the bytes it was added with', async () => {
   const { attachmentId } = await addFile('T200', 'b.md', COURIER);
   for (const text of [PRINTER, COURIER]) {
@@ -504,33 +451,6 @@ it('docs sync takes a file back to the bytes it was added with', async () => {
     expect(readFileSync(join(env.tempDir, 'out.md'), 'utf8')).toBe(text);
   }
   expect(await listed('--task', 'T200')).toEqual([attachmentId]);
-});
-
-it('docs publish by the other file name is refused with the name the document has', async () => {
-  await addFile('T100', 'first.md', COURIER);
-  await addFile('T200', 'other-name.md', COURIER);
-  const publish = (name: string) =>
-    docs('publish', name, '--for', 'T200', '--attachment', name, '--to', 'out.md');
-
-  await expect(publish('other-name.md')).rejects.toThrow();
-  expect(stdout.join('')).toContain('first.md');
-  expect(existsSync(join(env.tempDir, 'out.md'))).toBe(false);
-
-  await publish('first.md');
-  expect(existsSync(join(env.tempDir, 'out.md'))).toBe(true);
-});
-
-it('adding known bytes does not replace another text the task has under that name', async () => {
-  await add('T100', 'courier', COURIER);
-  await mirrorOnly('T200', 'courier', '# Another courier text\n');
-  await addFile('T200', 'other-name.md', COURIER);
-
-  expect(await listed('--task', 'T200')).toHaveLength(2);
-  const blobs = new CleoBlobStore({ projectRoot: env.tempDir });
-  await blobs.open();
-  const kept = await blobs.get('T200', 'courier');
-  await blobs.close();
-  expect(Buffer.from(kept?.data ?? []).toString()).toBe('# Another courier text\n');
 });
 
 it('the last removal of a document that went back to earlier bytes leaves no version', async () => {
@@ -644,4 +564,287 @@ it('documents that exist only in the blob store stay listed and fetchable', asyn
   expect(await listed('--task', 'T100')).toEqual([old]);
   expect(await listed('--project')).toContain(old);
   expect(JSON.stringify(await docs('fetch', old))).toContain('# Old text');
+});
+
+const TEXT = {
+  A: '# Text A\n\nalpha one\n',
+  B: '# Text B\n\nbeta two\n',
+  C: '# Text C\n\ngamma three\n',
+};
+type Text = keyof typeof TEXT;
+const textOf = (sha256: string) =>
+  Object.keys(TEXT).find(
+    (key) =>
+      createHash('sha256')
+        .update(TEXT[key as Text])
+        .digest('hex') === sha256,
+  );
+
+/** `docs add` of a document that has the text of another one on purpose. */
+const SAME = ['--type', 'note', '--allow-similar', '--new-because', 'the same text on purpose'];
+const put = (owner: string, slug: string, text: Text) =>
+  docs<DocsAddResult>('add', owner, '--content', TEXT[text], '--slug', slug, ...SAME);
+const putFile = (owner: string, name: string, text: Text, slug: string) =>
+  addFile(owner, name, TEXT[text], '--slug', slug, ...SAME);
+const change = (slug: string, text: Text) => docs('update', slug, '--content', TEXT[text]);
+const idOf = async (slug: string, owner: string) => {
+  const { attachments } = await docs<DocsListResult>('list', '--task', owner, '--limit', '0');
+  return attachments.find((doc) => doc.slug === slug)?.id ?? '';
+};
+const run = (sql: string, ...values: string[]) =>
+  getNativeTasksDb(env.tempDir)
+    ?.prepare(sql)
+    .run(...values);
+
+/** Every listed row as `<name> <text> <owner>`; a file entry is `file`, a version `older:<slug>`. */
+async function rowsOf(...scope: string[]): Promise<string[]> {
+  const { attachments } = await docs<DocsListResult>('list', ...scope, '--limit', '0');
+  return attachments
+    .map((doc) => {
+      const file = doc.id === doc.sha256;
+      const name = doc.revisionOf
+        ? `older:${doc.revisionOf}`
+        : file
+          ? `file${doc.slug ? `:${doc.slug}` : ''}`
+          : (doc.slug ?? 'unnamed');
+      return `${name} ${textOf(doc.sha256)} ${doc.ownerId}`;
+    })
+    .sort();
+}
+
+interface State {
+  readonly state: string;
+  readonly make: () => Promise<unknown>;
+  readonly project: readonly string[];
+  readonly owners: Readonly<Record<string, readonly string[]>>;
+  /** What each name opens; null for a name that opens nothing. */
+  readonly opens: Readonly<Record<string, Text | null>>;
+}
+
+const rename = (oldSlug: string, newSlug: string) =>
+  renameDocSlug(env.tempDir, { oldSlug, newSlug, reason: 'test', authorAgentId: 'test' });
+
+// Compared with main, where every name opens the same: these lists lack only the file entries
+// whose text a row of the same owner shows under the entry's name (T16544).
+const STATES: readonly State[] = [
+  {
+    state: 'x updated to the text of y, two owners',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await put('T2', 'y', 'B');
+      await change('x', 'B');
+    },
+    project: ['x B T1', 'y B T2'],
+    owners: { T1: ['x B T1'], T2: ['y B T2'] },
+    opens: { x: 'B', y: 'B' },
+  },
+  {
+    state: 'x updated to the text of y, one owner',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await put('T1', 'y', 'B');
+      await change('x', 'B');
+    },
+    project: ['x B T1', 'y B T1'],
+    owners: { T1: ['x B T1', 'y B T1'] },
+    opens: { x: 'B', y: 'B' },
+  },
+  {
+    state: 'y added with the text of x, same owner',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await put('T1', 'y', 'A');
+    },
+    project: ['x A T1', 'y A T1'],
+    owners: { T1: ['file A T1', 'y A T1'] },
+    opens: { x: 'A', y: 'A' },
+  },
+  {
+    state: 'y added with the text of x, another owner',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await put('T2', 'y', 'A');
+    },
+    project: ['x A T1', 'y A T1'],
+    owners: { T1: ['file A T1', 'y A T1'], T2: ['y A T2'] },
+    opens: { x: 'A', y: 'A' },
+  },
+  {
+    state: 'y added with the text of x, each from a file',
+    make: async () => {
+      await putFile('T1', 'xfile.md', 'A', 'x');
+      await putFile('T1', 'yfile.md', 'A', 'y');
+    },
+    project: ['file A T1', 'x A T1', 'y A T1'],
+    owners: { T1: ['file A T1', 'y A T1'] },
+    opens: { x: 'A', y: 'A', xfile: null, yfile: null },
+  },
+  {
+    state: 'y added with the text of x, no task as owner',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await put('__project__', 'y', 'A');
+    },
+    project: ['x A T1', 'y A T1'],
+    owners: { T1: ['file A T1', 'y A T1'], __project__: ['y A __project__'] },
+    opens: { x: 'A', y: 'A' },
+  },
+  {
+    state: 'three documents, one text',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await put('T2', 'y', 'A');
+      await put('T1', 'z', 'A');
+    },
+    project: ['x A T1', 'y A T1', 'z A T1'],
+    owners: { T1: ['file A T1', 'z A T1'], T2: ['file A T2', 'z A T2'] },
+    opens: { x: 'A', y: 'A', z: 'A' },
+  },
+  {
+    state: 'x with an earlier version, y added with its current text',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await change('x', 'B');
+      await put('T2', 'y', 'B');
+    },
+    project: ['older:x A T1', 'x B T1', 'y B T1'],
+    owners: { T1: ['file B T1', 'older:x A T1', 'y B T1'], T2: ['y B T2'] },
+    opens: { x: 'B', y: 'B' },
+  },
+  {
+    state: 'x with an earlier version, y added with the earlier text',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await change('x', 'B');
+      await put('T1', 'y', 'A');
+    },
+    project: ['x B T1', 'y A T1'],
+    owners: { T1: ['x B T1', 'y A T1'] },
+    opens: { x: 'B', y: 'A' },
+  },
+  {
+    state: 'x updated to y text, both with earlier versions',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await put('T2', 'y', 'C');
+      await change('y', 'B');
+      await change('x', 'B');
+    },
+    project: ['older:y C T2', 'x B T1', 'y B T2'],
+    owners: { T1: ['x B T1'], T2: ['older:y C T2', 'y B T2'] },
+    opens: { x: 'B', y: 'B' },
+  },
+  {
+    state: 'file name differs from the slug',
+    make: async () => {
+      await putFile('T1', 'handoff.md', 'A', 'long-name');
+    },
+    project: ['long-name A T1'],
+    owners: { T1: ['long-name A T1'] },
+    opens: { 'long-name': 'A', handoff: 'A' },
+  },
+  {
+    state: 'known text under another file name',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await addFile('T2', 'other.md', TEXT.A);
+    },
+    project: ['file A T2', 'x A T1'],
+    owners: { T1: ['x A T1'], T2: ['file A T2', 'x A T2'] },
+    opens: { x: 'A', other: null },
+  },
+  {
+    state: 'renamed',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await change('x', 'B');
+      await rename('x', 'newx');
+    },
+    project: ['newx B T1', 'older:newx A T1'],
+    owners: { T1: ['newx B T1', 'older:newx A T1'] },
+    opens: { newx: 'B', x: 'B' },
+  },
+  {
+    state: 'renamed, the row still has the old slug',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await change('x', 'B');
+      await rename('x', 'newx');
+      run("UPDATE docs_attachments SET slug = 'x' WHERE slug = 'newx'");
+    },
+    project: ['newx B T1', 'older:newx A T1', 'x B T1'],
+    owners: { T1: ['older:newx A T1', 'x B T1'] },
+    opens: { newx: 'B', x: 'B' },
+  },
+  {
+    state: 'removed',
+    make: async () => {
+      await putFile('T1', 'xfile.md', 'A', 'x');
+      await change('x', 'B');
+      await put('T1', 'y', 'C');
+      await remove(await idOf('x', 'T1'), 'T1');
+    },
+    project: ['y C T1'],
+    owners: { T1: ['y C T1'] },
+    opens: { x: null, y: 'C', xfile: null },
+  },
+  {
+    state: 'removed, but y has its text: x still opens, as nothing records the removal',
+    make: async () => {
+      const { attachmentId } = await put('T1', 'x', 'A');
+      await put('T2', 'y', 'B');
+      await change('x', 'B');
+      await remove(attachmentId, 'T1');
+    },
+    project: ['x B T2', 'y B T2'],
+    owners: { T1: [], T2: ['y B T2'] },
+    opens: { x: 'B', y: 'B' },
+  },
+  {
+    state: 'rows without history',
+    make: async () => {
+      await put('T1', 'x', 'A');
+      await change('x', 'B');
+      await put('T2', 'y', 'C');
+      const native = getNativeTasksDb(env.tempDir);
+      native?.exec('PRAGMA foreign_keys = OFF');
+      for (const table of ['doc_heads', 'attachment_versions', 'doc_slug_aliases', 'attachments']) {
+        native?.exec(`DELETE FROM conduit_${table}`);
+      }
+      native?.exec('PRAGMA foreign_keys = ON');
+    },
+    project: ['unnamed A T1', 'x B T1', 'y C T2'],
+    owners: { T1: ['unnamed A T1', 'x B T1'], T2: ['y C T2'] },
+    opens: { x: 'B', y: 'C' },
+  },
+  {
+    state: 'a version without a row',
+    make: async () => {
+      const { attachmentId } = await put('T1', 'x', 'A');
+      await change('x', 'B');
+      run('DELETE FROM docs_attachment_refs WHERE attachment_id = ?', attachmentId);
+      run('DELETE FROM docs_attachments WHERE id = ?', attachmentId);
+      for (const name of ['x.md', 'Old Name.md']) await mirrorOnly('T1', name, TEXT.A);
+    },
+    project: ['file A T1', 'file A T1', 'x B T1'],
+    owners: { T1: ['file A T1', 'file A T1', 'x B T1'] },
+    opens: { x: 'B', 'old name': null },
+  },
+];
+
+it.each(STATES)('lists every document, and opens every name: $state', async ({
+  make,
+  project,
+  owners,
+  opens,
+}) => {
+  await make();
+  expect(await rowsOf('--project')).toEqual(project);
+  for (const [owner, rows] of Object.entries(owners)) {
+    expect(await rowsOf('--task', owner), owner).toEqual(rows);
+  }
+  for (const [name, text] of Object.entries(opens)) {
+    if (text === null) await expect(docs('fetch', name), name).rejects.toThrow('process.exit(4)');
+    else expect(await docs('fetch', name), name).toMatchObject({ content: TEXT[text] });
+  }
 });

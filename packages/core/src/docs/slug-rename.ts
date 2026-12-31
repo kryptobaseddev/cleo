@@ -241,20 +241,6 @@ export interface DocRef {
 }
 
 /**
- * Whether a row carries the slug of another doc: neither this one's live slug nor an earlier one,
- * which a rename on one device and an update on another can leave there. A doc that has no row
- * with its slug and whose text stands on such a row was removed: no owner holds it (T16544).
- */
-async function isOtherDocsRow(
-  db: NodeSQLiteDatabase,
-  docUid: string,
-  row: typeof attachments.$inferSelect,
-): Promise<boolean> {
-  if (row.slug === null || isYieldedDocSlug(row.slug, row.uid)) return false;
-  return (await resolveConduitDocUid(db, row.slug)) !== docUid;
-}
-
-/**
  * Resolve a slug, live or an old alias, to its doc (T14288): slug → conduit
  * uid (live slug, then `conduit_doc_slug_aliases`) → head version → content
  * hash → the registry row of that content. One exception on the uid path:
@@ -355,7 +341,7 @@ export async function resolveDocRef(
           .where(eq(attachments.sha256, version.contentHash))
           .get()) ??
         own;
-      if (row && (own || !(await isOtherDocsRow(db, uid, row)))) {
+      if (row) {
         return {
           identity: 'uid',
           slug: liveSlug,
@@ -455,10 +441,7 @@ export async function listDocRefsFromDb(db: NodeSQLiteDatabase): Promise<DocRef[
       : ((own?.sha256 === contentHash ? own : undefined) ?? bySha.get(contentHash) ?? own);
     if (!row || !doc.uid || listed.has(doc.slug) || isYieldedDocSlug(doc.slug, (own ?? row).uid))
       continue;
-    if (!own && (await isOtherDocsRow(db, doc.uid, row))) continue;
     listed.add(doc.slug);
-    // The row's earlier slug names the same doc, which is listed once.
-    if (!own && row.slug) listed.add(row.slug);
     out.push({
       identity: 'uid',
       slug: doc.slug,

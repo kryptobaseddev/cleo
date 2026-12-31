@@ -1750,14 +1750,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             // The legacy store write above remains for slug/refcount/lifecycle
             // support in tasks.db; the mirror keeps manifest.db in sync.
             let backend: AttachmentBackend = 'llmtxt';
-            const fileName = absPath.split(/[\\/]/).pop() ?? meta.sha256.slice(0, 12);
-            let mirrorName = fileName;
             try {
-              const { mirrorNameOf } = await import('@cleocode/core/docs/document-copies');
-              mirrorName = await mirrorNameOf(projectRoot, ownerId, meta.id, meta.sha256, fileName);
               const blobMirror = createAttachmentBlobStore(projectRoot);
               const mirrorResult = await blobMirror.put(ownerId, {
-                name: mirrorName,
+                name: absPath.split(/[\\/]/).pop() ?? meta.sha256.slice(0, 12),
                 data: new Uint8Array(bytes),
                 contentType: mime,
               });
@@ -1774,7 +1770,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                     sha256: meta.sha256,
                     ownerId,
                     ownerType,
-                    label: fileName,
+                    label: absPath.split(/[\\/]/).pop() ?? meta.sha256.slice(0, 12),
                   })
                 : projectionCapture.outcome;
 
@@ -1802,7 +1798,6 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 kind: 'local-file',
                 ownerId,
                 ownerType,
-                ...(mirrorName !== fileName ? { alias: { name: fileName, of: mirrorName } } : {}),
                 // Cast: core returns 'llmtxt'|'legacy'; contracts uses 'legacy'|'llmstxt-v2' (T1529)
                 attachmentBackend: backend as DocsAddResult['attachmentBackend'],
                 ...(slug !== undefined ? { slug } : {}),

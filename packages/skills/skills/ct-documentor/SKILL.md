@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.55.0
+version: 3.56.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.55.0
+  version: 3.56.0
   tier: core
   install: harness
   covers:
@@ -133,6 +133,13 @@ marked `older` and stands last; `revisionOf` names the current doc. For a word, 
 are optional. The local CLI reads the named registered project without
 upgrading it. Use its unique ID if the name is ambiguous. The owner filter
 applies before ranking. A missing project fails the query.
+
+The list leaves out a document's copy in the blob store when a row of the same owner shows
+that text under the document's name; a name that opened the copy still does (`cleo docs fetch`).
+`cleo docs remove <id> --from <OWNER-ID>` takes the document, its earlier versions
+(`versionsRemoved`) and those copies from that owner. A version only this owner had goes to an
+owner who still has the document. It deletes no stored bytes: `blobPurged` is always false, and
+`bytes` says whether they are kept, whether `docs fetch <sha256>` still finds them, and why.
 
 ---
 
