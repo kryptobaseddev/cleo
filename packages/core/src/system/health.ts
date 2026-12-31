@@ -490,20 +490,71 @@ async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
 }
 
 /** How doctor names the backup that brings the tasks back, or why it names none (T16812). */
-function describeTaskBackup({ total, best, passedOver }: TaskBackupSearch): string {
-  if (best === null)
-    return passedOver === null
-      ? `None of its ${total} backup(s) holds a task`
-      : 'No backup that can be used holds a task. Not named, because it cannot be used: ' +
-          `${passedOver}. See every backup: cleo backup list`;
-  const parts = [`Latest with tasks: ${best.backupId} (${best.timestamp}, ${best.tasks} task(s))`];
-  if (best.warnings.length > 0)
+function describeTaskBackup({ total, best, passedOver, unchecked }: TaskBackupSearch): string {
+  const parts: string[] = [];
+  if (best === null) {
+    if (passedOver === null) return `None of its ${total} backup(s) holds a task`;
     parts.push(
-      `Its restore brings the tasks back, but ends as partial: ${best.warnings.join('; ')}`,
+      `No backup that can be used holds a task. Not named, because it cannot be used: ${passedOver}`,
     );
-  if (passedOver !== null) parts.push(`A newer one is not named: ${passedOver}`);
-  parts.push(`Preview the restore: ${best.command} --dry-run (then run it without --dry-run)`);
+  } else {
+    parts.push(
+      `Latest with tasks: ${best.backupId} (${best.timestamp}, ${best.tasks} task(s)` +
+        `${best.ownIdentity ? '' : '; it does not record which project it is of'})`,
+    );
+    if (best.warnings.length > 0)
+      parts.push(
+        `Its restore brings the tasks back, but ends as partial: ${best.warnings.join('; ')}`,
+      );
+    if (passedOver !== null) parts.push(`A newer one is not named: ${passedOver}`);
+  }
+  if (unchecked !== null)
+    parts.push(
+      `${unchecked.count} more that may hold tasks were not checked, because the ones before them ` +
+        `failed (check the newest of them: ${unchecked.command} --dry-run)`,
+    );
+  parts.push(
+    best === null
+      ? 'See every backup: cleo backup list'
+      : `Preview the restore: ${best.command} --dry-run (then run it without --dry-run)`,
+  );
   return parts.join('. ');
+}
+
+/**
+ * Whether a restore put the empty store there (T16812): its record says that it
+ * placed no task, the best backup is the store it replaced, this is still the
+ * file it placed, and no task was made in it since.
+ */
+async function emptiedByRestore(
+  dbPath: string,
+  { best, passedOver }: TaskBackupSearch,
+): Promise<boolean> {
+  if (!best?.backupId.startsWith('pre-restore-') || passedOver !== null) return false;
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const { readStoreRestoreIntentMarker } = await import('../store/restore-marker.js');
+  // By any path: the record stays true when the project moves.
+  const marker = readStoreRestoreIntentMarker(dbPath, true);
+  const intent = marker?.state === 'committed' ? marker.intent : null;
+  if (intent?.tasks !== 0 || intent.restoredAt !== best.timestamp) return false;
+  // The file is staged before the restore records its time; 0 where the disk keeps no birth time.
+  const { birthtimeMs } = statSync(dbPath);
+  if (birthtimeMs === 0 || birthtimeMs > Date.parse(intent.restoredAt)) return false;
+  let store: ReturnType<typeof openCleoDbSnapshot> | undefined;
+  try {
+    store = openCleoDbSnapshot(dbPath, { applyPragmas: false });
+    return (
+      store.db
+        .prepare(
+          "SELECT 1 FROM tasks_audit_log WHERE task_id GLOB 'T[0-9]*' AND julianday(timestamp) > julianday(?) LIMIT 1",
+        )
+        .get(intent.restoredAt) === undefined
+    );
+  } catch {
+    return false;
+  } finally {
+    store?.close();
+  }
 }
 
 /**
@@ -511,7 +562,7 @@ function describeTaskBackup({ total, best, passedOver }: TaskBackupSearch): stri
  * first task leaves a backup without one, so only a backup that holds tasks, or
  * one that cannot be used, is an alert (T16481).
  */
-async function checkEmptyStoreBackups(projectRoot: string): Promise<HealthCheck> {
+async function checkEmptyStoreBackups(projectRoot: string, dbPath: string): Promise<HealthCheck> {
   const name = 'tasks_wipe_guard';
   const { findTaskBackup } = await import('./backup.js');
   const search = await findTaskBackup(projectRoot);
@@ -527,6 +578,15 @@ async function checkEmptyStoreBackups(projectRoot: string): Promise<HealthCheck>
       name,
       status: 'warn',
       message: `tasks.db has 0 tasks, and none of its ${search.total} backup(s) holds one (new project).`,
+    };
+  if (search.best !== null && (await emptiedByRestore(dbPath, search)))
+    return {
+      name,
+      status: 'warn',
+      message:
+        `tasks.db has 0 tasks because a restore put a store without tasks here at ${search.best.timestamp}. ` +
+        `The store it replaced is kept: ${search.best.backupId} (${search.best.tasks} task(s)). ` +
+        `To get it back: ${search.best.command}`,
     };
   return {
     name,
@@ -625,7 +685,7 @@ export async function getSystemHealth(
       const taskCount = await countTasksIn(dbPath, readOnly);
 
       if (taskCount === 0) {
-        checks.push(await checkEmptyStoreBackups(projectRoot));
+        checks.push(await checkEmptyStoreBackups(projectRoot, dbPath));
       } else {
         checks.push({
           name: 'tasks_wipe_guard',

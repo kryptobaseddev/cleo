@@ -140,6 +140,8 @@ export interface StoreRestoreIntent {
   restoredAt: string;
   /** Pre-existing backup images excluded from subsequent automatic recovery. */
   ignoredSnapshots: StoreRepairFile[];
+  /** Tasks in the store that a restore put in place (T16812); absent in older markers. */
+  tasks?: number;
 }
 
 /** A rollback marker prepared before publication and finalized before releasing restore exclusion. */

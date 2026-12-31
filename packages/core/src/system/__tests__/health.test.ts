@@ -502,16 +502,121 @@ describe('the backup that doctor names (T16812)', () => {
       join(backups, `project-info.json.${foreign}`),
       JSON.stringify({ projectId: '11111111-2222-4333-8444-555555555555' }),
     );
-    add(18, 1, { captureErrors: [{ target: 'cleo.db', error: 'refused' }] });
     expect((await check())?.message).not.toContain('--dry-run');
 
     const incomplete = add(17, 1, { docsBytes: { error: 'disk full' } });
     expect((await check())?.message).toMatch(
-      new RegExp(`partial: docs bytes were not captured: disk full.*--id ${incomplete} `),
+      new RegExp(
+        `does not record which project it is of.*partial: docs bytes were not captured: disk full.*--id ${incomplete} `,
+      ),
     );
     const good = add(16, 1);
     writeFileSync(join(backups, `project-info.json.${good}`), JSON.stringify({ projectId: OWN }));
-    expect((await check())?.message).toContain(`--id ${good} --dry-run`);
+    const named = (await check())?.message;
+    expect(named).toContain(`--id ${good} --dry-run`);
+    expect(named).not.toContain('does not record which project');
+  });
+
+  it('takes a store copy that failed or is gone for a possible loss, and a backup made without a store for none', async () => {
+    const meta = (day: number, more: object): string => {
+      const backupId = `snapshot-202612${day}-100000`;
+      const timestamp = `2026-12-${day}T10:00:00.000Z`;
+      writeFileSync(
+        join(backups, `${backupId}.meta.json`),
+        JSON.stringify({ backupId, type: 'snapshot', timestamp, ...more }),
+      );
+      return backupId;
+    };
+    meta(20, { files: ['config.json'] });
+    expect(await check()).toMatchObject({ status: 'warn' });
+
+    const gone = meta(21, { files: ['cleo.db'] });
+    expect(await check()).toMatchObject({
+      status: 'fail',
+      message: expect.stringContaining(`cleo.db is missing from backup ${gone}`),
+    });
+    meta(22, { files: [], captureErrors: [{ target: 'cleo.db', error: 'disk full' }] });
+    expect(await check()).toMatchObject({
+      status: 'fail',
+      message: expect.stringContaining('cleo.db was not captured: disk full'),
+    });
+    const good = add(19, 1);
+    expect((await check())?.message).toMatch(
+      new RegExp(`Latest with tasks: ${good} .*A newer one is not named: .*disk full`),
+    );
+  });
+
+  it('orders session-end snapshots by the stamp in their name, not by the time of the file', async () => {
+    for (const [stamp, tasks, time] of [
+      ['20261210-100000', 1, '2026-12-30'],
+      ['20261211-100000', 2, '2026-12-29'],
+    ] as const) {
+      const file = join(backups, `tasks-${stamp}.db`);
+      store(file, tasks);
+      utimesSync(file, new Date(time), new Date(time));
+    }
+    expect((await check())?.message).toContain('Latest with tasks: session-end-20261211-100000');
+    const newer = add(12, 3);
+    expect((await check())?.message).toContain(`Latest with tasks: ${newer}`);
+  });
+
+  it('stops after a few failed checks and says how many it left', async () => {
+    for (let day = 10; day < 20; day++) {
+      const file = join(backups, `cleo.db.${add(day, 1)}`);
+      const db = new DatabaseSync(file);
+      db.exec('CREATE TABLE other(x BLOB); INSERT INTO other VALUES (randomblob(100000))');
+      db.close();
+      // Damage that only the full check finds.
+      const bytes = readFileSync(file);
+      bytes.fill(0xff, 12_288, 16_384);
+      writeFileSync(file, bytes);
+    }
+    expect(await check()).toMatchObject({
+      status: 'fail',
+      message: expect.stringMatching(
+        /snapshot-20261219-100000: E_RESTORE_SNAPSHOT_CORRUPT.*7 more that may hold tasks were not checked.*--id snapshot-20261216-100000 --dry-run/,
+      ),
+    });
+  });
+
+  it('is a warning while the store is the empty one that a restore put there, and an alert after a loss', async () => {
+    const live = join(projectRoot, '.cleo', 'cleo.db');
+    await rm(live);
+    const full =
+      'CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); CREATE TABLE tasks_audit_log(task_id TEXT, timestamp TEXT);';
+    const make = (path: string, sql = '') => {
+      const db = new DatabaseSync(path);
+      db.exec(full + sql);
+      db.close();
+    };
+    make(live, "INSERT INTO tasks_tasks VALUES ('T1')");
+    const empty = join(backups, 'tasks-20261201-100000.db');
+    make(empty);
+    const { restoreStoreSnapshot } = await import('../../store/restore-store.js');
+    const { kept } = await restoreStoreSnapshot({
+      projectRoot,
+      cwd: projectRoot,
+      snapshot: empty,
+    });
+    expect(await check()).toMatchObject({
+      status: 'warn',
+      message: expect.stringMatching(
+        new RegExp(`a restore put .*cleo restore backup --id ${kept?.backupId}$`),
+      ),
+    });
+
+    const later = new Date(Date.now() + 60_000).toISOString();
+    const db = new DatabaseSync(live);
+    db.exec(`INSERT INTO tasks_audit_log VALUES ('system', '${later}')`);
+    expect(await check()).toMatchObject({ status: 'warn' });
+    db.exec(`INSERT INTO tasks_audit_log VALUES ('T2', '${later}')`);
+    db.close();
+    expect(await check()).toMatchObject({ status: 'fail' });
+
+    // Another file in its place is not what the restore put there.
+    await rm(live);
+    make(live);
+    expect(await check()).toMatchObject({ status: 'fail' });
   });
 
   it('names a backup of the old folder by its file, which --id does not find', async () => {

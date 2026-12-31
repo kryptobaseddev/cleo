@@ -1473,7 +1473,10 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
               'the live docs bytes replaced by a restore (T13708)',
             );
           }
-          const intent = captureStoreRestoreIntent(target, source.path, now.toISOString());
+          const intent = {
+            ...captureStoreRestoreIntent(target, source.path, now.toISOString()),
+            tasks: verification.tasks,
+          };
           const intentMarker = prepareStoreRestoreIntent(target, intent, repairFileHash(staged));
           if (docsFrom !== null)
             for (const file of docsDbPaths(cleoDir))

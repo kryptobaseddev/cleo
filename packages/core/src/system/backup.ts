@@ -607,6 +607,8 @@ export interface BackupEntry {
    * logged a run that left no snapshot. Absent on sidecar backups.
    */
   outcome?: 'written' | 'failed' | 'skipped';
+  /** What the backup should have captured and could not (T13724). */
+  captureErrors?: BackupCaptureError[];
   /** Why a `failed` or `skipped` run left no snapshot. */
   error?: string;
   /**
@@ -616,10 +618,21 @@ export interface BackupEntry {
   restore?: string;
 }
 
-/** A listed backup, and how a restore names its copy of the project store; `null` when it has none. */
+/**
+ * A listed backup, and how a restore names its copy of the project store. `null`
+ * only when its record says that there was no store to copy: a copy that failed or
+ * is gone keeps its name, and the restore says what is wrong with it.
+ */
 interface ListedBackup {
   readonly entry: BackupEntry;
   readonly ref: { readonly backupId: string } | { readonly snapshot: string } | null;
+}
+
+/** When a `YYYYMMDD-HHmmss` stamp was made: local time, as `formatBackupTimestamp` writes it. */
+function stampTime(date: string, time: string): Date {
+  const [year, month, day] = [date.slice(0, 4), date.slice(4, 6), date.slice(6)].map(Number);
+  const [hour, minute, second] = [time.slice(0, 2), time.slice(2, 4), time.slice(4)].map(Number);
+  return new Date(year, month - 1, day, hour, minute, second);
 }
 
 /** The command for a store copy that no `--id` finds. */
@@ -647,15 +660,16 @@ const VACUUM_SNAPSHOT_RE = /^(.+)-(\d{8})-(\d{6})\.db$/;
  * @returns Entries typed {@link SESSION_END_BACKUP_TYPE}, unsorted.
  */
 function readSessionEndSnapshots(projectRoot: string, backupDir: string): ListedBackup[] {
-  const runs = new Map<string, { files: string[]; mtimeMs: number; store: string | null }>();
+  // Ordered by the stamp in the name: a copied folder has the times of the copy (T16812).
+  const runs = new Map<string, { files: string[]; at: Date; store: string | null }>();
   for (const [prefix, snaps] of Object.entries(listSqliteBackupsAll(projectRoot, backupDir))) {
     for (const snap of snaps) {
       const m = VACUUM_SNAPSHOT_RE.exec(snap.name);
       if (!m) continue;
-      const stamp = `${m[2]}-${m[3]}`;
-      const run = runs.get(stamp) ?? { files: [], mtimeMs: snap.mtimeMs, store: null };
+      const [, , date = '', time = ''] = m;
+      const stamp = `${date}-${time}`;
+      const run = runs.get(stamp) ?? { files: [], at: stampTime(date, time), store: null };
       run.files.push(snap.name);
-      run.mtimeMs = Math.max(run.mtimeMs, snap.mtimeMs);
       // The project store's copy (tasks, brain and conduit live in one cleo.db).
       if (prefix === 'tasks') run.store = snap.path;
       runs.set(stamp, run);
@@ -670,7 +684,7 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Listed
       entry: {
         backupId: `${SESSION_END_BACKUP_TYPE}-${stamp}`,
         type: SESSION_END_BACKUP_TYPE,
-        timestamp: new Date(run.mtimeMs).toISOString(),
+        timestamp: run.at.toISOString(),
         files: run.files.sort(),
         scope: 'project',
         outcome: 'written',
@@ -792,6 +806,10 @@ function readMetaSidecarsFromDir(
             files: meta.files ?? [],
           };
           if (meta.note !== undefined) entry.note = meta.note;
+          const failed = Array.isArray(meta.captureErrors)
+            ? meta.captureErrors.filter((e) => typeof e?.target === 'string')
+            : [];
+          if (failed.length > 0) entry.captureErrors = failed;
           if (legacy) entry.legacy = true;
           if (meta.scope === 'project' || meta.scope === 'global') entry.scope = meta.scope;
           // An older sidecar names the store by its labels; they are all cleo.db.
@@ -840,8 +858,14 @@ function listProjectBackups(projectRoot: string): ListedBackup[] {
   const cleoDir = resolveStoreCleoDir(projectRoot);
   const legacyTypes = ['snapshot', 'safety', 'migration'] as const;
   const listed: ListedBackup[] = [];
-  const storeIn = (dir: string, id: string): string | undefined =>
-    [...STORE_FILE_LABELS].map((label) => join(dir, `${label}.${id}`)).find((f) => existsSync(f));
+  /** The store copy of a backup; where it should be, when it is gone or was not captured. */
+  const storeOf = (dir: string, entry: BackupEntry): string | undefined => {
+    const at = (label: string) => join(dir, `${label}.${entry.backupId}`);
+    const there = [...STORE_FILE_LABELS].find((label) => existsSync(at(label)));
+    const recorded = [...entry.files, ...(entry.captureErrors ?? []).map((e) => e.target)];
+    const label = there ?? recorded.find((name) => STORE_FILE_LABELS.has(name));
+    return label === undefined ? undefined : at(label);
+  };
 
   // 1. Canonical directory: `.cleo/backups/sqlite/` — contains entries of
   //    every type (`snapshot`/`safety`/`migration`). Sidecars carry their
@@ -849,7 +873,7 @@ function listProjectBackups(projectRoot: string): ListedBackup[] {
   const canonicalDir = join(cleoDir, 'backups', CANONICAL_BACKUP_SUBDIR);
   for (const entry of readMetaSidecarsFromDir(canonicalDir, 'snapshot', /* legacy */ false)) {
     const { backupId } = entry;
-    listed.push({ entry, ref: storeIn(canonicalDir, backupId) ? { backupId } : null });
+    listed.push({ entry, ref: storeOf(canonicalDir, entry) === undefined ? null : { backupId } });
   }
   // T14150: the session-end VACUUM INTO snapshots (no sidecar), and the runs
   // the session-end worker logged as failed or skipped.
@@ -868,8 +892,9 @@ function listProjectBackups(projectRoot: string): ListedBackup[] {
     if (found.length > 0) legacyFound = true;
     for (const entry of found) {
       // `--id` looks in the canonical directory only (T16812).
-      const snapshot = storeIn(legacyDir, entry.backupId);
-      if (snapshot !== undefined) entry.restore = restoreBySnapshot(snapshot);
+      const snapshot = storeOf(legacyDir, entry);
+      if (snapshot !== undefined && existsSync(snapshot))
+        entry.restore = restoreBySnapshot(snapshot);
       listed.push({ entry, ref: snapshot === undefined ? null : { snapshot } });
     }
   }
@@ -892,28 +917,45 @@ export interface TaskBackupSearch {
     command: string;
     /** What its restore would not bring back. */
     warnings: readonly string[];
+    /** Whether the project identity beside it is this project's; `false` when none is recorded. */
+    ownIdentity: boolean;
   } | null;
   /** The newest one passed over that may hold tasks, and why no restore of it is named. */
   passedOver: string | null;
+  /**
+   * Backups that seem to hold tasks and were not checked, because
+   * {@link MAX_FAILED_CHECKS} before them failed; and how to check the newest.
+   */
+  unchecked: { count: number; command: string } | null;
 }
+
+/** Full checks that may fail before the search stops: each reads a whole store. */
+export const MAX_FAILED_CHECKS = 3;
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /**
- * Whether the project identity captured beside a backup is of another project.
- * Only two minted ids tell: ids of the older forms change when a project moves.
+ * Whose backup it is, by the `project-info.json` that `cleo backup add` captures
+ * beside it. Without that file nothing tells, whatever the kind of the backup: a
+ * session-end or pre-restore copy never has one. Only two minted ids tell a
+ * stranger: ids of the older forms change when a project moves.
  */
-function ofAnotherProject(store: string, backupId: string, own: readonly string[]): boolean {
-  if (!own.every((id) => UUID.test(id))) return false;
+function projectOf(
+  store: string,
+  backupId: string,
+  own: readonly string[],
+): 'this' | 'another' | 'unknown' {
   try {
     const info: unknown = JSON.parse(
       readFileSync(join(dirname(store), `project-info.json.${backupId}`), 'utf-8'),
     );
-    if (typeof info !== 'object' || info === null || !('projectId' in info)) return false;
+    if (typeof info !== 'object' || info === null || !('projectId' in info)) return 'unknown';
     const id = info.projectId;
-    return typeof id === 'string' && own.length > 0 && UUID.test(id) && !own.includes(id);
+    if (typeof id !== 'string' || own.length === 0) return 'unknown';
+    if (own.includes(id)) return 'this';
+    return [id, ...own].every((one) => UUID.test(one)) ? 'another' : 'unknown';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 
@@ -923,7 +965,9 @@ function ofAnotherProject(store: string, backupId: string, own: readonly string[
  *
  * Backups are asked newest first, by their metadata, then by one row; the full
  * check, which reads the whole file, runs only for one that holds tasks, and
- * ends the search when it passes. An incomplete one waits until no complete one is left.
+ * ends the search when it passes, or after {@link MAX_FAILED_CHECKS} that fail. An
+ * incomplete one waits until no complete one is left. A copy that failed or is gone
+ * may have held tasks, so it is passed over with its reason, not taken for an empty one.
  *
  * @param projectRoot - Project root.
  * @returns The backup to name, or why there is none. Writes nothing.
@@ -934,13 +978,22 @@ export async function findTaskBackup(projectRoot: string): Promise<TaskBackupSea
   );
   const identity = readDeclaredProjectIdentity(projectRoot);
   const own = [identity?.projectId, identity?.infoProjectId].filter((id) => id !== undefined);
-  const found = listProjectBackups(projectRoot).filter(({ entry }) => entry.files.length > 0);
+  const found = listProjectBackups(projectRoot).filter(
+    ({ entry, ref }) => entry.files.length > 0 || ref !== null,
+  );
   const passed: { at: string; why: string }[] = [];
+  // An integrity check answers in many lines.
   const passOver = ({ backupId, timestamp }: BackupEntry, why: string) =>
-    passed.push({ at: timestamp, why: `${backupId}: ${why}` });
+    passed.push({
+      at: timestamp,
+      why: `${backupId}: ${why.replace(/\s+/g, ' ').slice(0, 300)}`,
+    });
+  const unchecked: string[] = [];
+  let failed = 0;
   const result = (best: TaskBackupSearch['best']): TaskBackupSearch => ({
     total: found.length,
     best,
+    unchecked: unchecked[0] ? { count: unchecked.length, command: unchecked[0] } : null,
     passedOver:
       passed
         .filter(({ at }) => best === null || at > best.timestamp)
@@ -949,25 +1002,39 @@ export async function findTaskBackup(projectRoot: string): Promise<TaskBackupSea
   const incomplete: (() => Promise<TaskBackupSearch['best']>)[] = [];
   for (const { entry, ref } of found) {
     if (ref === null) continue;
-    const inspect = async (candidate: RestoreCandidate) => {
-      const { tasks, warnings } = await inspectRestoreCandidate(candidate);
-      const { backupId, timestamp } = entry;
-      const command = entry.restore ?? `cleo restore backup --id ${backupId}`;
-      return tasks === 0 ? null : { backupId, timestamp, tasks, command, warnings };
+    const { backupId, timestamp } = entry;
+    const command = entry.restore ?? `cleo restore backup --id ${backupId}`;
+    const inspect = async (candidate: RestoreCandidate, ownIdentity: boolean) => {
+      const { tasks, warnings } = await inspectRestoreCandidate(candidate).catch((error) => {
+        failed++;
+        throw error;
+      });
+      return tasks === 0 ? null : { backupId, timestamp, tasks, command, warnings, ownIdentity };
     };
     try {
       const candidate = readRestoreCandidate(projectRoot, ref);
       if (holdsNoTask(candidate)) continue;
-      if (ofAnotherProject(candidate.source.path, entry.backupId, own)) {
+      const whose = projectOf(candidate.source.path, backupId, own);
+      if (whose === 'another') {
         passOver(entry, 'it is a backup of another project');
         continue;
       }
-      const best = candidate.warnings.length === 0 ? await inspect(candidate) : null;
+      if (failed >= MAX_FAILED_CHECKS) {
+        unchecked.push(command);
+        continue;
+      }
+      const mine = whose === 'this';
+      const best = candidate.warnings.length === 0 ? await inspect(candidate, mine) : null;
       if (best?.warnings.length === 0) return result(best);
       if (best === null && candidate.warnings.length === 0) continue;
       const warnings = best?.warnings ?? candidate.warnings;
       passOver(entry, `it is incomplete: ${warnings.join('; ')}`);
-      incomplete.push(async () => best ?? inspect(candidate));
+      incomplete.push(async () => {
+        if (best !== null) return best;
+        if (failed < MAX_FAILED_CHECKS) return inspect(candidate, mine);
+        unchecked.push(command);
+        return null;
+      });
     } catch (error) {
       passOver(entry, error instanceof Error ? error.message : String(error));
     }
