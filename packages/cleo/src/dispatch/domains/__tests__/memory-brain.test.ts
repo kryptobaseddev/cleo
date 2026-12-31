@@ -409,19 +409,6 @@ describe('MemoryHandler (brain.db backed)', () => {
       );
     });
 
-    it('refuses a taskId that is not a string before core is called (T16190)', async () => {
-      const params = { decision: 'Use TypeScript', rationale: 'Type safety' };
-      vi.mocked(memoryDecisionStore).mockClear();
-      for (const taskId of [123, null, ['T1']]) {
-        const result = await handler.mutate('decision.store', { ...params, taskId });
-        expect(result).toMatchObject({
-          success: false,
-          error: { code: 'E_INVALID_INPUT', message: 'taskId must be a string' },
-        });
-      }
-      expect(memoryDecisionStore).not.toHaveBeenCalled();
-    });
-
     it('should return E_INVALID_INPUT when decision is missing', async () => {
       const result = await handler.mutate('decision.store', { rationale: 'test' });
       expect(result.success).toBe(false);

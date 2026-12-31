@@ -600,6 +600,9 @@ describe('origin of a CLI memory write (T16078)', () => {
         ['T999', 'E_NOT_FOUND'],
         ['t1', 'E_VALIDATION'],
         ['', 'E_VALIDATION'],
+        [123, 'E_INVALID_INPUT'],
+        [null, 'E_INVALID_INPUT'],
+        [['T1'], 'E_INVALID_INPUT'],
       ]) {
         expect(
           await new MemoryHandler().mutate('decision.store', { decision, rationale, taskId }),
