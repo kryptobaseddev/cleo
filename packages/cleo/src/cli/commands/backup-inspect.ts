@@ -36,6 +36,7 @@ import {
   verifyManifestHash,
 } from '@cleocode/core/store/backup-inspect.js';
 import { defineCommand } from '../lib/define-cli-command.js';
+import { terminalSafe } from '../lib/terminal-safe.js';
 import { cliError, cliOutput, humanLine } from '../renderers/index.js';
 
 // ---------------------------------------------------------------------------
@@ -129,7 +130,7 @@ function printInspectReport(
   lines.push('');
   lines.push(`Manifest integrity: [${integrityOk ? 'OK' : 'TAMPERED'}]`);
 
-  humanLine(lines.join('\n'));
+  humanLine(lines.map(terminalSafe).join('\n'));
 }
 
 /** One section of a portable bundle: its stores with their key counts, and its files. */
@@ -155,6 +156,7 @@ function portableSectionLines(
  *
  * @param bundlePath - Path to the bundle file (for display).
  * @param bundleSize - Total byte size of the bundle file on disk.
+ * @param encrypted - Whether the file is encrypted, whatever the manifest says.
  * @param manifest - Parsed manifest.
  * @param integrityOk - Result of the manifest hash check.
  * @task T16801
@@ -162,6 +164,7 @@ function portableSectionLines(
 async function printPortableReport(
   bundlePath: string,
   bundleSize: number,
+  encrypted: boolean,
   manifest: PortableBundleManifest,
   integrityOk: boolean,
 ): Promise<void> {
@@ -172,7 +175,7 @@ async function printPortableReport(
     `Format:         CLEO Backup Bundle v${manifest.manifestVersion}`,
     `Scope:          ${backup.scope}`,
     `Created:        ${backup.createdAt} by cleo v${backup.cleoVersion}`,
-    `Encrypted:      ${backup.encrypted ? 'yes' : 'no'}`,
+    `Encrypted:      ${encrypted ? 'yes' : 'no'}`,
     `Secrets:        ${backup.secretsIncluded ? 'included' : 'left out'}`,
     `Source machine: ${backup.sourceHost}`,
   ];
@@ -183,7 +186,9 @@ async function printPortableReport(
     lines.push(...portableSectionLines(`Project ${project.name}`, project, pickKeyCounts));
   if (skippedProjects.length > 0) lines.push('', 'Projects left out:');
   for (const skipped of skippedProjects) lines.push(`  ${skipped.path} (${skipped.reason})`);
-  humanLine([...lines, '', `Manifest integrity: [${integrityOk ? 'OK' : 'TAMPERED'}]`].join('\n'));
+  lines.push('', `Manifest integrity: [${integrityOk ? 'OK' : 'TAMPERED'}]`);
+  // Names and paths come from the bundle, which may be somebody else's.
+  humanLine(lines.map(terminalSafe).join('\n'));
 }
 
 // ---------------------------------------------------------------------------
@@ -351,24 +356,24 @@ async function reportManifest(
     return;
   }
 
-  let manifest: Record<string, unknown>;
   try {
-    manifest = JSON.parse(manifestContent) as Record<string, unknown>;
+    const manifest = JSON.parse(manifestContent) as Record<string, unknown>;
+    const integrityOk = verifyManifestHash(manifestContent, manifest);
+    const { size } = fs.statSync(displayPath);
+    if (manifest['format'] === 'cleo-portable-bundle') {
+      const portable: PortableBundleManifest = JSON.parse(manifestContent);
+      await printPortableReport(displayPath, size, encrypted, portable, integrityOk);
+    } else {
+      printInspectReport(displayPath, size, encrypted, manifest, integrityOk);
+    }
   } catch (err) {
+    // Not JSON, or a manifest that lacks parts the report needs. Nothing was printed yet.
     const msg = err instanceof Error ? err.message : String(err);
     cliError(`Failed to parse manifest.json: ${msg}`, 71, { name: 'E_MANIFEST_PARSE' });
     process.exitCode = 71;
     return;
   }
 
-  const integrityOk = verifyManifestHash(manifestContent, manifest);
-
-  const { size } = fs.statSync(displayPath);
-  if (manifest['format'] === 'cleo-portable-bundle') {
-    await printPortableReport(displayPath, size, JSON.parse(manifestContent), integrityOk);
-  } else {
-    printInspectReport(displayPath, size, encrypted, manifest, integrityOk);
-  }
   process.exitCode = 0;
 }
 

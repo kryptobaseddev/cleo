@@ -442,6 +442,40 @@ describe('T363 cleo backup inspect', () => {
       expect(fs.readdirSync(tmpDir)).toEqual(before);
     });
 
+    it('answers a manifest without its sections with an error, not a crash', async () => {
+      const bundlePath = path.join(tmpDir, 'broken.cleobundle.tar.gz');
+      const manifest = buildManifest({ format: 'cleo-portable-bundle' });
+      fs.writeFileSync(bundlePath, buildTarGz(manifest));
+      setFormatContext({ format: 'json', source: 'default', quiet: false });
+
+      await runInspect(bundlePath);
+
+      expect(process.exitCode).toBe(71);
+      expect(JSON.parse(stdoutParts.join(''))).toMatchObject({ error: { code: 71 } });
+    });
+
+    it('goes by the file, not by the manifest, and prints no terminal control', async () => {
+      const bundlePath = path.join(tmpDir, 'foreign.cleobundle.tar.gz');
+      const manifest = buildManifest({
+        format: 'cleo-portable-bundle',
+        global: null,
+        projects: [
+          { name: 'x\u001b[2J\nForged: line', originalRoot: '/p', databases: [], files: [] },
+        ],
+        skippedProjects: [],
+      });
+      manifest['backup'] = { scope: 'project', encrypted: true };
+      fs.writeFileSync(bundlePath, buildTarGz(manifest));
+
+      await runInspect(bundlePath);
+
+      const out = stdoutParts.join('');
+      expect(process.exitCode).toBe(0);
+      expect(out).toMatch(/Encrypted: +no/);
+      expect(out).toContain('Project x Forged: line (/p)');
+      expect(out).not.toContain('\u001b');
+    });
+
     it.each([
       ['a wrong passphrase', 'wrong', (_file: string) => {}],
       [

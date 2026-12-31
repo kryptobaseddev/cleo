@@ -377,14 +377,20 @@ export async function decryptFileStream(
   destPath: string,
   passphrase: string,
 ): Promise<void> {
-  const out = fs.createWriteStream(destPath, { mode: 0o600 });
+  // Opened at the first chunk: a source with a bad header leaves destPath untouched.
+  const output: { stream?: fs.WriteStream } = {};
   let authenticated = false;
   try {
-    await decryptFileChunks(srcPath, passphrase, (chunk) => writeWithBackpressure(out, chunk));
+    await decryptFileChunks(srcPath, passphrase, async (chunk) => {
+      output.stream ??= fs.createWriteStream(destPath, { mode: 0o600 });
+      await writeWithBackpressure(output.stream, chunk);
+    });
     authenticated = true;
   } finally {
-    await endStream(out);
-    if (!authenticated) fs.rmSync(destPath, { force: true });
+    if (output.stream) {
+      await endStream(output.stream);
+      if (!authenticated) fs.rmSync(destPath, { force: true });
+    }
   }
 }
 

@@ -11,8 +11,16 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { decryptBundle, encryptBundle, isEncryptedBundle } from '../backup-crypto.js';
+import {
+  decryptBundle,
+  decryptFileStream,
+  encryptBundle,
+  isEncryptedBundle,
+} from '../backup-crypto.js';
 
 describe('backup-crypto', () => {
   const plaintext = Buffer.from('Hello, CLEO backup world! 🌍 Non-ASCII: ñoño café');
@@ -97,5 +105,21 @@ describe('backup-crypto', () => {
     const e2 = encryptBundle(plaintext, passphrase);
     expect(decryptBundle(e1, passphrase).equals(plaintext)).toBe(true);
     expect(decryptBundle(e2, passphrase).equals(plaintext)).toBe(true);
+  });
+});
+
+describe('T16801 decryptFileStream', () => {
+  it('leaves an existing file alone when the source is no encrypted bundle', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-t16801-'));
+    try {
+      const source = path.join(dir, 'source');
+      const target = path.join(dir, 'target');
+      fs.writeFileSync(source, Buffer.alloc(200));
+      fs.writeFileSync(target, 'keep me');
+      await expect(decryptFileStream(source, target, 'pw')).rejects.toThrow('magic mismatch');
+      expect(fs.readFileSync(target, 'utf-8')).toBe('keep me');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
