@@ -83,7 +83,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { PLAIN_NAME } from '../security/input-sanitization.js';
-import { formatBackupTimestamp } from './backup-sidecar.js';
+import { forgetReleasedContent, formatBackupTimestamp } from './backup-sidecar.js';
 import {
   backupDocsBytes,
   DOCS_BYTES_SIDECAR_LABEL,
@@ -1444,6 +1444,8 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     const now = opts.now ?? new Date();
     const sqliteDir = join(cleoDir, 'backups', 'sqlite');
     const keepId = preRestoreId(now);
+    // Before the swap: when this cannot be written, nothing was replaced yet.
+    forgetReleasedContent(sqliteDir);
     // T13708: a backup id restores the docs byte surfaces with the store.
     // Busy docs databases refuse before anything changes, and the live bytes
     // and databases are kept under the undo backup first (outside the

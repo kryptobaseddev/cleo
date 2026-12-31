@@ -54,6 +54,7 @@ import type {
   StoreTableHighWater,
 } from '@cleocode/contracts/db-recovery.js';
 import { getCleoHome } from '@cleocode/paths';
+import { forgetReleasedContent } from './backup-sidecar.js';
 import { inspectStoreRestoreIntent, repairFileHash } from './restore-marker.js';
 import { loadSqliteVecExtension, openNativeDatabase } from './sqlite-native.js';
 
@@ -713,6 +714,12 @@ export function recoverMalformedDb(opts: RecoverMalformedDbOptions): DbRecoveryR
       'CLEO DB auto-recovery failed: restored DB still fails PRAGMA quick_check',
     );
     return result;
+  }
+
+  try {
+    forgetReleasedContent(join(dirname(corruptPath), 'backups', 'sqlite'));
+  } catch (err) {
+    opts.logger.warn({ err, role: opts.role }, 'Released backups stay released after the recovery');
   }
 
   // 5. Compose the result envelope.

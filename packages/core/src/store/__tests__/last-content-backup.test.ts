@@ -20,17 +20,27 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pruneLegacyBackups } from '../../doctor/legacy-backups.js';
-import { createBackup, createGlobalBackup, listSystemBackups } from '../../system/backup.js';
+import {
+  createBackup,
+  createGlobalBackup,
+  keepBackup,
+  listSystemBackups,
+  releaseBackup,
+} from '../../system/backup.js';
 import { cleanupSystem } from '../../system/cleanup.js';
 import {
   droppedContentNotice,
   enforceBackupByteCap,
+  forgetReleasedContent,
   formatBackupTimestamp,
+  keepBackupSet,
   releaseBackupSet,
   rotateBackupDir,
+  whyBackupStays,
 } from '../backup-sidecar.js';
 import { getDualScopeNativeDb, openDualScopeDb } from '../dual-scope-db.js';
-import { getNativeTasksDb, resetDbState } from '../sqlite.js';
+import { restoreStoreSnapshot } from '../restore-store.js';
+import { getDb, getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { listSqliteBackups, vacuumIntoBackup } from '../sqlite-backup.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
 
@@ -152,6 +162,8 @@ describe('rotation of made-up backups', () => {
     const large = backup(20, 100);
     const small = backup(10, 5);
     for (const id of [large, small]) releaseBackupSet(dir, id, 'deleted on purpose');
+    expect(whyBackupStays(dir, small)?.larger).toBe(false);
+    expect(whyBackupStays(dir, large)).toBe(null);
     for (const age of [3, 2, 1]) backup(age, 0);
     rotateBackupDir(dir, 2, 'snapshot');
     expect(left()[0]).toBe(small);
@@ -331,23 +343,33 @@ describe('random histories, judged by what lies on the disk', () => {
           mkdirSync(dir, { recursive: true });
           let at = NOW - 300 * DAY;
           let live = tables.map(() => 100);
-          const known = new Map<string, { at: number; rows: number[] }>();
+          const known = new Map<
+            string,
+            { id: string; at: number; rows: number[]; kept: boolean; givenUp: Set<number> }
+          >();
+          const byAge = () => [...known].sort(([, a], [, b]) => b.at - a.at);
+          /** The larger copy from before a loss, by the rule as a person would read it. */
+          const largerOf = (kind: number) => {
+            const holders = byAge().filter(([, copy]) => (copy.rows[kind] ?? 0) > 0);
+            const left = holders[0]?.[1].rows[kind] ?? 0;
+            const before = holders.slice(1).filter(([, copy]) => {
+              const had = copy.rows[kind] ?? 0;
+              return had >= 4 && had > 2 * left && !copy.givenUp.has(kind);
+            });
+            return before.sort(([, a], [, b]) => (b.rows[kind] ?? 0) - (a.rows[kind] ?? 0))[0];
+          };
           const check = async (what: string, run: () => unknown) => {
             await run();
             const there = readdirSync(dir);
-            const newestFirst = [...known].sort(([, a], [, b]) => b.at - a.at);
+            const newestFirst = byAge();
             tables.forEach((table, kind) => {
               const holders = newestFirst.filter(([, copy]) => (copy.rows[kind] ?? 0) > 0);
               const newest = holders[0];
               if (newest === undefined) return;
-              const most = Math.max(...holders.map(([, copy]) => copy.rows[kind] ?? 0));
               const label = `history ${history}, ${what}, ${table}`;
               expect(there, label).toContain(newest[0]);
-              if (most >= 4 && most > 2 * (newest[1].rows[kind] ?? 0))
-                expect(
-                  there.some((name) => known.get(name)?.rows[kind] === most),
-                  `${label}: ${most}`,
-                ).toBe(true);
+              const larger = largerOf(kind);
+              if (larger !== undefined) expect(there, label).toContain(larger[0]);
             });
             for (const name of known.keys()) if (!there.includes(name)) known.delete(name);
           };
@@ -366,7 +388,7 @@ describe('random histories, judged by what lies on the disk', () => {
                 ] ?? 0,
               );
               if ((live[kind] ?? 0) > 200) live = live.with(kind, 200);
-            } else if (dice < 80) {
+            } else if (dice < 70) {
               const type = ['snapshot', 'migration', 'session'][random(3)] ?? '';
               const id = `${type}-${stamp}`;
               const name = type === 'session' ? `tasks-${stamp}.db` : `cleo.db.${id}`;
@@ -389,6 +411,9 @@ describe('random histories, judged by what lies on the disk', () => {
                   }),
                 );
               known.set(name, {
+                id: type === 'session' ? `session-end-${stamp}` : id,
+                kept: false,
+                givenUp: new Set(),
                 at: Math.floor(at / 1000),
                 rows: damaged ? tables.map(() => 0) : rows(file, tables),
               });
@@ -402,7 +427,7 @@ describe('random histories, judged by what lies on the disk', () => {
                 /(\S+) holds (\d+) (task\(s\)|memory entries|project\(s\))/g,
               )) {
                 // `This backup holds …` speaks of the one just made.
-                if (named === undefined || named === 'backup') continue;
+                if (named === undefined || named === 'backup' || named === '(damaged)') continue;
                 const copy = named.startsWith('session-end-')
                   ? `tasks-${named.slice('session-end-'.length)}.db`
                   : `cleo.db.${named}`;
@@ -410,7 +435,30 @@ describe('random histories, judged by what lies on the disk', () => {
                 const kind = words.findIndex((one) => one === word);
                 expect(rows(join(dir, copy), tables)[kind], said).toBe(Number(count));
               }
-            } else if (dice < 88)
+            } else if (dice < 84) {
+              // Some of: keep or release a backup, or restore, which ends every giving-up.
+              const kind = random(tables.length);
+              const all = [...known];
+              const [, copy] = largerOf(kind) ?? all[random(all.length)] ?? [];
+              if (copy === undefined) continue;
+              for (let n = random(5); n >= 0; n--) {
+                const what = random(4);
+                if (what === 0) {
+                  forgetReleasedContent(dir);
+                  for (const [, one] of all) one.givenUp.clear();
+                } else if (what === 1) {
+                  keepBackupSet(dir, copy.id, 'risky work');
+                  if (!copy.kept) copy.givenUp.clear();
+                  copy.kept = true;
+                } else {
+                  const kinds = tables.map((_, i) => i).filter((i) => largerOf(i)?.[1] === copy);
+                  releaseBackupSet(dir, copy.id, 'done');
+                  if (!copy.kept) for (const one of kinds) copy.givenUp.add(one);
+                  copy.kept = false;
+                }
+              }
+              if (random(2) === 0) live = [...copy.rows];
+            } else if (dice < 89)
               await check(`${step} byte cap`, () => enforceBackupByteCap(dir, 1 + random(60_000)));
             else if (dice < 95)
               await check(`${step} cleanup`, () =>
@@ -465,6 +513,41 @@ describe('backups of a real store', () => {
     expect(said.slice(1)).toEqual([undefined, undefined, undefined]);
     expect(existsSync(join(dir, `cleo.db.${good.backupId}`))).toBe(true);
     expect(listSystemBackups(env.tempDir)).toHaveLength(3);
+  });
+
+  it('takes the end of a keep before a loss for no consent to it, and a restore for the end of one', async () => {
+    const ids = ['T001', 'T002', 'T003', 'T004', 'T005'];
+    await seedTasks(
+      env.accessor,
+      ids.map((id) => ({ id, title: `task ${id}`, type: 'task' })),
+    );
+    const lose = async () => {
+      await getDb(env.tempDir);
+      const db = getNativeTasksDb(env.tempDir);
+      if (db === null) throw new Error('the store is not open');
+      db.exec("PRAGMA foreign_keys=OFF; DELETE FROM tasks_tasks WHERE id <> 'T001'");
+    };
+    const adds = async () => {
+      for (let i = 0; i < 4; i++) await createBackup(env.tempDir, { maxSnapshots: 2 });
+      return existsSync(join(dir, `cleo.db.${backupId}`));
+    };
+    const { backupId } = await createBackup(env.tempDir, {});
+    const release = () => releaseBackup(env.tempDir, { backupId, reason: 'done' });
+    keepBackup(env.tempDir, { backupId, reason: 'risky work' });
+    expect(release()).toMatchObject({ wasKept: true, stays: expect.stringContaining('5 task(s)') });
+    await lose();
+    expect(await adds()).toBe(true);
+
+    // To end a keep after the loss gives nothing up either; to release it once more does.
+    keepBackup(env.tempDir, { backupId, reason: 'looking' });
+    expect(release().stays).toContain('Release it once more');
+    expect(release().stays).toBeUndefined();
+    resetDbState();
+    await restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, backupId });
+    await lose();
+    expect(await adds()).toBe(true);
+    expect(release()).toEqual({ backupId, kept: false, wasKept: false });
+    expect(await adds()).toBe(false);
   });
 
   it('holds against the retention of the session-end snapshots', async () => {

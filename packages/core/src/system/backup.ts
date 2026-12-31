@@ -90,6 +90,7 @@ import {
   releaseBackupSet,
   rotateBackupDir,
   sessionEndKeptReason,
+  whyBackupStays,
 } from '../store/backup-sidecar.js';
 import {
   backupDocsBytes,
@@ -1100,7 +1101,7 @@ export function keepBackup(
  *
  * @param projectRoot - Project root.
  * @param params - The id, why it is released, and its scope.
- * @returns The id, and whether it had been kept.
+ * @returns The id, whether it had been kept, and why it stays nevertheless, when it does (T16817).
  * @throws {CleoError} `NOT_FOUND` for an unknown id; `VALIDATION_ERROR` for the
  *   copy a twin collapse still names, which `cleo doctor twin-collapse` releases.
  * @task T16713
@@ -1108,7 +1109,7 @@ export function keepBackup(
 export function releaseBackup(
   projectRoot: string,
   params: { backupId: string; reason: string; scope?: 'project' | 'global' },
-): { backupId: string; kept: false; wasKept: boolean } {
+): { backupId: string; kept: false; wasKept: boolean; stays?: string } {
   const { dir, known } = rotatingDirOf(projectRoot, params.backupId, params.scope);
   if ([...readMarkerSnapshots(dir).names].some((name) => name.endsWith(`.${params.backupId}`)))
     // @sync-invariant none:input-shape refused before anything is written
@@ -1123,7 +1124,17 @@ export function releaseBackup(
     throw new CleoError(ExitCode.NOT_FOUND, `Backup not found in ${dir}: ${params.backupId}`, {
       fix: 'cleo backup list',
     });
-  return { backupId: params.backupId, kept: false, wasKept: outcome === 'released' };
+  const why = whyBackupStays(dir, params.backupId);
+  return {
+    backupId: params.backupId,
+    kept: false,
+    wasKept: outcome === 'released',
+    ...(why === null
+      ? {}
+      : {
+          stays: `No rotation deletes it all the same: ${why.reason}${why.larger ? '. Release it once more to give that up' : ''}`,
+        }),
+  };
 }
 
 /**

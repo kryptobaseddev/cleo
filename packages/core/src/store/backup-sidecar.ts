@@ -68,7 +68,9 @@ const FUTURE_MS = 24 * 60 * 60 * 1000;
  * When a backup was made, in ms: by its metadata, else by the stamp in its name,
  * else by the file. The one order of all kinds (T16812); a copied folder has the
  * times of the copy, so the file comes last. A time more than a day ahead is
- * passed over; when all are, the backup is older than any other (T16817).
+ * passed over; when all are, the backup is older than any other (T16817). Limit:
+ * so are those made while the clock ran more than a day ahead, once it is right
+ * again; nothing beside them holds the order they were made in.
  *
  * @param backupDir - The folder of the backup.
  * @param backupId - Its id.
@@ -473,6 +475,8 @@ export interface BackupSidecar {
   readonly releasedAt?: string;
   /** Why it was released. */
   readonly releasedReason?: string;
+  /** What was given up with that: the kinds it was the larger backup of, from before a loss (T16817). */
+  readonly releasedKinds?: readonly unknown[];
 }
 
 /**
@@ -524,7 +528,8 @@ export function isBackupSidecar(value: unknown): value is BackupSidecar {
     optional('pinned', 'boolean') &&
     optional('pinnedReason', 'string') &&
     optional('releasedAt', 'string') &&
-    optional('releasedReason', 'string')
+    optional('releasedReason', 'string') &&
+    (record.releasedKinds === undefined || Array.isArray(record.releasedKinds))
   );
 }
 
@@ -655,7 +660,7 @@ export function keepBackupSet(backupDir: string, backupId: string, reason: strin
     const current = readSidecar(backupDir, backupId);
     if (current === null) return null;
     if (current.pinned === true) return current.pinnedReason ?? 'pinned';
-    const { releasedAt: _at, releasedReason: _why, ...kept } = current;
+    const { releasedAt: _at, releasedReason: _why, releasedKinds: _what, ...kept } = current;
     writeBackupSidecar(backupDir, { ...kept, pinned: true, pinnedReason: reason });
   }
   // A rotation that started before the mark can still have removed it.
@@ -666,8 +671,9 @@ export function keepBackupSet(backupDir: string, backupId: string, reason: strin
 }
 
 /**
- * Give a kept backup back to the rotation (T16713), also one that only its larger
- * content kept (T16817); the newest backup with tasks stays all the same. Removes no backup.
+ * Give a kept backup back to the rotation (T16713). Removes no backup. Of one that
+ * nobody kept, but that stays as the larger one from before a loss, it gives that up
+ * (T16817); to end a keep says nothing about a loss, then or later.
  *
  * @param backupDir - The backup directory.
  * @param backupId - The id `cleo backup list` shows.
@@ -680,24 +686,53 @@ export function releaseBackupSet(
   backupId: string,
   reason: string,
 ): 'released' | 'not-kept' | null {
+  const larger = new ContentKeeper(backupDir)
+    .kept()
+    .filter((one) => one.larger && one.copy.id === backupId)
+    .map(({ kind }) => kind);
+  const kinds = [...givenUpKinds(backupDir, backupId), ...larger];
   const stamp = SESSION_END_ID.exec(backupId)?.[1];
   if (stamp !== undefined) {
-    const there = filesOfBackup(backupDir, backupId).length > 0;
-    if (there)
-      writeFileSync(
-        releasedMark(backupDir, stamp),
-        JSON.stringify({ backupId, reason, at: new Date().toISOString() }),
-      );
     if (sessionEndKeptReason(backupDir, stamp) !== null) {
       unlinkSync(sessionEndMark(backupDir, stamp));
       return 'released';
     }
-    return there ? 'not-kept' : null;
+    if (filesOfBackup(backupDir, backupId).length === 0) return null;
+    if (kinds.length > 0)
+      writeFileSync(
+        releasedMark(backupDir, stamp),
+        JSON.stringify({ backupId, reason, at: new Date().toISOString(), releasedKinds: kinds }),
+      );
+    return 'not-kept';
   }
   const current = readSidecar(backupDir, backupId);
   if (current === null) return null;
-  unpinBackup(join(backupDir, `cleo.db.${backupId}`), current.type, reason);
-  return current.pinned === true ? 'released' : 'not-kept';
+  const kept = current.pinned === true;
+  if (!kept && kinds.length === 0) return 'not-kept';
+  const released = unpinBackup(join(backupDir, `cleo.db.${backupId}`), current.type, reason);
+  if (kept) return 'released';
+  writeBackupSidecar(backupDir, { ...released, releasedKinds: kinds });
+  return 'not-kept';
+}
+
+/**
+ * End every giving-up of a larger backup in a folder (T16817): a restore puts tasks
+ * back, so what is lost after it is another loss.
+ *
+ * @param backupDir - The folder of the backups.
+ * @task T16817
+ */
+export function forgetReleasedContent(backupDir: string): void {
+  if (!existsSync(backupDir)) return;
+  for (const name of readdirSync(backupDir)) {
+    if (/^session-end-.*\.released\.json$/.test(name))
+      rmSync(join(backupDir, name), { force: true });
+    if (!name.endsWith('.meta.json')) continue;
+    const sidecar = readSidecar(backupDir, name.slice(0, -'.meta.json'.length));
+    if (sidecar?.releasedKinds === undefined) continue;
+    const { releasedKinds: _what, ...rest } = sidecar;
+    writeBackupSidecar(backupDir, rest);
+  }
 }
 
 /** The files of every backup somebody keeps, sidecar and mark included, by backup id. */
@@ -953,12 +988,21 @@ interface KeptCopy {
 const releasedMark = (backupDir: string, stamp: string): string =>
   join(backupDir, `session-end-${stamp}.released.json`);
 
-/** Whether somebody released the backup, and did not keep it again since. */
-function isReleased(backupDir: string, backupId: string): boolean {
+/** The kinds of content of a backup that somebody gave up ({@link releaseBackupSet}). */
+function givenUpKinds(backupDir: string, backupId: string): readonly unknown[] {
   const stamp = SESSION_END_ID.exec(backupId)?.[1];
-  if (stamp !== undefined) return existsSync(releasedMark(backupDir, stamp));
-  const sidecar = readSidecar(backupDir, backupId);
-  return sidecar?.releasedAt !== undefined && sidecar.pinned !== true;
+  if (stamp === undefined) return readSidecar(backupDir, backupId)?.releasedKinds ?? [];
+  try {
+    const mark: unknown = JSON.parse(readFileSync(releasedMark(backupDir, stamp), 'utf-8'));
+    return typeof mark === 'object' &&
+      mark !== null &&
+      'releasedKinds' in mark &&
+      Array.isArray(mark.releasedKinds)
+      ? mark.releasedKinds
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -1042,7 +1086,7 @@ class ContentKeeper {
         (copy) =>
           copy.at < newest.at &&
           muchLess(this.rows(copy, kind), left) &&
-          !isReleased(dirname(copy.path), copy.id),
+          !givenUpKinds(dirname(copy.path), copy.id).includes(kind),
       )
       .sort((a, b) => this.rows(b, kind) - this.rows(a, kind) || b.at - a.at)
       .find(({ path }) => copyVerified(path));
@@ -1062,6 +1106,23 @@ class ContentKeeper {
     );
     return mine?.reason ?? null;
   }
+}
+
+/**
+ * Why a backup stays for what it holds, whether or not somebody keeps it (T16817).
+ *
+ * @param backupDir - The folder of the backup.
+ * @param backupId - Its id.
+ * @returns The reason, and whether `cleo backup release` can give it up; `null` when it may rotate.
+ * @task T16817
+ */
+export function whyBackupStays(
+  backupDir: string,
+  backupId: string,
+): { reason: string; larger: boolean } | null {
+  const mine = new ContentKeeper(backupDir).kept().filter(({ copy }) => copy.id === backupId);
+  const why = mine.find(({ larger }) => !larger) ?? mine[0];
+  return why === undefined ? null : { reason: why.reason, larger: why.larger };
 }
 
 /** `25 tasks`, or `40 memory entries and 3 projects`. */
@@ -1110,7 +1171,8 @@ export function droppedContentNotice(backupDir: string, backupId: string): strin
       ? `--snapshot ${shellQuote(first.copy.path)}`
       : `--id ${first.copy.id}`;
     const holds = kept.map(
-      ({ copy, kind }) => `${copy.id} holds ${contentText({ [kind]: keeper.rows(copy, kind) })}`,
+      ({ copy, kind, reason }) =>
+        `${copy.id}${reason.startsWith('damaged') ? ' (damaged)' : ''} holds ${contentText({ [kind]: keeper.rows(copy, kind) })}`,
     );
     const larger = kept.find((one) => one.larger)?.copy.id;
     return (
