@@ -1842,6 +1842,45 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     };
   }
 
+  it('a copied stale identity needs independent enrollment without retiring the active original', async () => {
+    const original = await loginToNexusDevice(flow());
+    const originalId = original.device?.deviceId ?? '-';
+    const copied = otherMachine('copied-home');
+    const firstEntry = (await devices.get(API, USER))?.unseal();
+    if (!firstEntry) throw new Error('missing synthetic original device');
+    await copied.devices.update((tx) => tx.set(API, USER, firstEntry));
+    const stale = (await copied.devices.get(API, USER))?.currentBearer() ?? '-';
+
+    // A's legitimate newer login retires the duplicated old credential.
+    const active = await loginToNexusDevice(flow());
+    const activeToken = await storedToken();
+    expect(active.device?.deviceId).toBe(originalId);
+    expect(stale).not.toBe(activeToken);
+    expect((await copied.devices.get(API, USER))?.deviceId).toBe(originalId);
+    const staleResponse = await server.fetch(`${API}/v1/whoami`, {
+      headers: { Authorization: `Bearer ${stale}` },
+    });
+    expect(staleResponse.status).toBe(401);
+
+    // Existing safe baseline: a fresh isolated home, NOT a recovery command.
+    // Future copied-home recovery must preserve the same independent result
+    // while also retaining B's original local project and backup state.
+    const independent = otherMachine('independent-home');
+    const before = server.calls.length;
+    const recovered = await loginToNexusDevice(
+      flow({
+        deviceStore: independent.devices,
+        store: independent.sessions,
+        vaultState: new NexusVaultState(vaultFile(independent.home)),
+      }),
+    );
+    expect(recovered.device?.deviceId).not.toBe(originalId);
+    expect(server.live(originalId).map((c) => c.token)).toEqual([activeToken]);
+    expect(server.live(recovered.device?.deviceId ?? '-')).toHaveLength(1);
+    expect(server.calls.slice(before).some((c) => /sign-out|revoke|\/v1\/projects/.test(c.path))).toBe(false);
+    expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
+  });
+
   it('a fresh account: login mints and escrows the key and certifies the device; what push does first then writes nothing', async () => {
     const result = await loginToNexusDevice(flow());
     const deviceId = result.device?.deviceId ?? '-';
