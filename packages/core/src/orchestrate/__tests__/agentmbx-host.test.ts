@@ -866,7 +866,9 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     expect([ran, asked]).toEqual([[], 0]);
     // Installed: the sign-in still links it, and warns.
     expect(result).toMatchObject({ state: 'failed', installed: true, command: DEAD.path });
-    expect(result?.reason).toMatch(/works now, but may not start again after this computer restarts/);
+    expect(result?.reason).toMatch(
+      /works now, but may not start again after this computer restarts/,
+    );
     expect(result?.fix).toBe(`"${DEAD.path}" ${AGENTMBX_SETUP_ARGS.join(' ')}`);
     // The person's own, whose service is stopped: it runs, so it can be linked.
     const own = await setUp({

@@ -221,7 +221,7 @@ async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult
       const io = new ReadlineWizardIO(process.stdin, process.stderr);
       try {
         return await io.confirm(
-          `${again ? 'Set up AgentMBX on this computer again? The Node or the CLEO it was set up with is gone, so it cannot start. Messages and keys stay.' : 'Set up AgentMBX on this computer?'} It runs a small background service and adds mail tools to the agents found here; every changed file is backed up first.${process.platform === 'darwin' ? ' It also downloads AgentMBX.app to ~/Applications.' : ''}`,
+          `${again ? 'Set up AgentMBX on this computer again? The Node or the CLEO it was set up with is gone, so it does not start, or not after the next restart. Messages and keys stay.' : 'Set up AgentMBX on this computer?'} It runs a small background service and adds mail tools to the agents found here; every changed file is backed up first.${process.platform === 'darwin' ? ' It also downloads AgentMBX.app to ~/Applications.' : ''}`,
           true,
         );
       } finally {
