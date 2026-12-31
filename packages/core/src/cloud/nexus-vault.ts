@@ -177,7 +177,7 @@ import {
   rebindAfterVaultRestore,
   reconcileDue,
 } from '../store/sync/replica.js';
-import { readDeviceRegistry } from '../store/sync/replica-registry.js';
+import { ReplicaRegistry, readDeviceRegistry } from '../store/sync/replica-registry.js';
 import type { ServerRetirement } from '../store/sync/retire.js';
 import { hasTable } from '../store/sync/schema.js';
 import { sealBacklog } from '../store/sync/seal-backlog.js';
@@ -3323,8 +3323,7 @@ async function pushWithSession(
         : {}),
       serverOffsetMs: conn.http.lastServerOffsetMs,
       serverLastReplicaSeq: status?.replica?.lastReplicaSeq ?? null,
-      // This computer's own, not the Nexus device's: a file put back is known by it (T16781).
-      registry: readDeviceRegistry() ?? undefined,
+      registry: ReplicaRegistry.forDevice(conn.deviceId),
       ...(opts.allowUnreleased ? { allowUnreleased: true } : {}),
     });
     // A held group holds back every later capture (§2.9): name it, never stay silent.
@@ -3760,8 +3759,6 @@ async function syncOneStream(
   }
   let push: PushStreamReport;
   try {
-    // Here, not in the push alone: the pull must know the store by its new id, too (T16793).
-    session = await withCompletedRebind(session);
     push = await pushWithSession(session, opts);
   } catch (err) {
     // What blocks the push is the reason the changes wait; the push error stays the result.
@@ -3824,8 +3821,8 @@ async function syncOneStream(
     head: legs.pullSkipped ? null : pull.head,
     ...(apply?.numbers ? { numbers: apply.numbers } : {}),
   });
-  const replica = session.t.replicaId;
-  if (scope === 'project' && mode === 'sync' && replica) {
+  if (scope === 'project' && mode === 'sync') {
+    const replica = session.t.replicaId;
     // A local receipt failure cannot invalidate a committed transfer.
     await import('./project-sync-receipt.js')
       .then(({ recordProjectSync }) =>
