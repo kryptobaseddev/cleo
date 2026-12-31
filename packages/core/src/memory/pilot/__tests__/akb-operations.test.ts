@@ -170,6 +170,10 @@ describe('what each operation gives in CLEO and in AKB', () => {
   const FIFTH = 'observation:O-fifth';
   const OLD = 'decision:D-old';
   const PEER = 'observation:O-peer';
+  const TWICE = 'observation:O-twice';
+  const CONFIG = 'observation:O-config';
+  const DEPOT = 'observation:O-depot';
+  const CONTEXT = 'observation:O-context';
   const SAID = 'Rotate the ledger under a lock\n\nTwo writers met';
 
   const TABLE: readonly Row[] = [
@@ -269,6 +273,17 @@ describe('what each operation gives in CLEO and in AKB', () => {
       }),
       gives: { cleo: [YEAR], akb: [YEAR] },
       wrong: 'no longer replaced',
+    },
+    {
+      operation: 'find',
+      what: 'a short beginning that several words share',
+      verdict: 'different',
+      reason:
+        'Both find the same four memories and order them differently. CLEO has the one first ' +
+        'that says such a word twice, AKB the one with the word that no other memory has.',
+      ask: async ({ cleo, akb }) => ({ cleo: await cleo.find('con'), akb: await akb.find('con') }),
+      gives: { cleo: [TWICE, CONTEXT, CONFIG, DEPOT], akb: [CONTEXT, TWICE, CONFIG, DEPOT] },
+      wrong: ({ cleo }) => ({ akb: { find: (words) => cleo.find(words) } }),
     },
     {
       operation: 'find',
@@ -523,6 +538,10 @@ describe('what each operation gives in CLEO and in AKB', () => {
         ['O-fourth', 'The mirror is a day behind', 6, 'global'],
         ['O-fifth', 'The mirror has another clock', 7, 'global'],
         ['O-peer', 'A numbatmarker for one peer', 8, 'synthetic-peer'],
+        ['O-twice', 'The config names the config that comes next', 8, 'global'],
+        ['O-config', 'A config lies beside each depot in the north', 8, 'global'],
+        ['O-depot', 'Every depot of the south has a config of its own', 8, 'global'],
+        ['O-context', 'The context of a parcel is its route', 8, 'global'],
       ];
     for (const [id, narrative, n, peerId] of notes) {
       await accessor.addObservation({

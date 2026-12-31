@@ -89,6 +89,12 @@ export const MEMORY_AKB_SCHEMA = {
   },
 };
 
+/**
+ * The title of every entry. AKB wants one and searches its words, and the row has none for it:
+ * its kind stands in `kind`, and as a word here it would find every row of that kind.
+ */
+const NO_TITLE = '-';
+
 /** One end of a tie: its name, and the rows it may mean, the best first. */
 interface End {
   readonly name: string;
@@ -660,12 +666,18 @@ export function planAkbEntries(
   }
 
   const idOf = (row: Row): string[] => (AKB_RULES[row.table]?.key ?? []).map((c) => textOf(row, c));
-  const keyOf = (row: Row, kind: string): string => {
+  /**
+   * AKB searches the words of a key too, and completes a word that is asked for by its beginning
+   * alone. It does so for letters only, so behind a digit no beginning reaches the hash. Without
+   * the digit a row was found by what its hash happened to begin with, and by its kind. The hash
+   * covers the table, so no two kinds share a key.
+   */
+  const keyOf = (row: Row): string => {
     const id = (AKB_RULES[row.table]?.key ?? []).map((column) => {
       const value = cellOf(row, column);
       return value instanceof Uint8Array ? Buffer.from(value).toString('hex') : String(value);
     });
-    return `${kind.replace('memory_', '')}.${letters(JSON.stringify([memorySpace(scope), row.table, ...id]))}`;
+    return `0${letters(JSON.stringify([memorySpace(scope), row.table, ...id]))}`;
   };
 
   const made = new Map<Row, MemoryAkbEntry>();
@@ -685,13 +697,13 @@ export function planAkbEntries(
     made.set(row, {
       row,
       id: idOf(row),
-      key: keyOf(row, rule.kind),
+      key: keyOf(row),
       kind: rule.kind,
-      title: rule.kind.replace('memory_', 'Memory '),
+      title: NO_TITLE,
       audience: audienceOf(row, rule),
       from,
       to: to ?? null,
-      ...(heir ? { successor: keyOf(heir, rule.kind) } : {}),
+      ...(heir ? { successor: keyOf(heir) } : {}),
       data: { text, standing, origin: originFor(row) },
     });
   }
@@ -712,9 +724,9 @@ export function planAkbEntries(
       ([row, rule]): MemoryAkbEntry => ({
         row,
         id: idOf(row),
-        key: keyOf(row, rule.kind),
+        key: keyOf(row),
         kind: rule.kind,
-        title: 'Memory tie',
+        title: NO_TITLE,
         audience: 'restricted',
         from: moment(row, rule.start) ?? EPOCH,
         to: null,

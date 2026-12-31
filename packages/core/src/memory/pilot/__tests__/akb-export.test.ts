@@ -489,6 +489,55 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     }
   }, 120_000);
 
+  it('finds nothing by the letters of a key or the name of a kind, which no memory says', async () => {
+    const file = join(pilot, `${scope}.akb`);
+    const store = copyOf(scope);
+    await exportTo(file, scope, store);
+    const { entries } = sourceOf(store, scope).plan;
+    const wordsOf = (text: unknown) =>
+      String(text)
+        .toLowerCase()
+        .match(/[a-z]+/g) ?? [];
+    const words = new Map(entries.map(({ key, data }) => [key, wordsOf(data['text'])]));
+    const says = (key: string, start: string) =>
+      words.get(key)?.some((word) => word.startsWith(start)) ?? false;
+    const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+    await reading(file, async (reader) => {
+      const found = async (start: string) => {
+        const caller = memoryReader(scopeOf(scope), 'personal');
+        const [plain, indexed] = [
+          await reader.search(caller, start, { limit: 200 }),
+          await reader.search(caller, start, { index, limit: 200 }),
+        ];
+        expect(indexed).toEqual(plain);
+        return plain.map(({ key }) => key);
+      };
+      // The control: a beginning that the memories do say is completed.
+      expect((await found('led')).filter((key) => says(key, 'led')).length).toBeGreaterThan(0);
+
+      // What the hash of an open entry begins with, where no text or standing has such a word.
+      const said = entries.flatMap(({ data }) => [
+        ...wordsOf(data['text']),
+        ...wordsOf(data['standing']),
+      ]);
+      const starts = entries
+        .filter(({ audience, to }) => audience !== 'restricted' && to === null)
+        .map(({ key }) => key.slice(-40, -37))
+        .filter((start) => !said.some((word) => word.startsWith(start)));
+      expect(starts.length).toBeGreaterThan(20);
+      for (const start of starts.slice(0, 20))
+        expect([start, await found(start)]).toEqual([start, []]);
+
+      const kinds = ['decision', 'pattern', 'learning', 'observation', 'note', 'document', 'node'];
+      for (const kind of ['memory', ...kinds]) {
+        for (const start of [kind, kind.slice(0, 3)]) {
+          const others = (await found(start)).filter((key) => !says(key, start));
+          expect([start, others]).toEqual([start, []]);
+        }
+      }
+    });
+  }, 120_000);
+
   it('gives every table and every row one of four outcomes (T16556)', async () => {
     const store = copyOf(scope);
     change(store, (db) => ensureSyncSchema(db));

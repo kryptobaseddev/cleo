@@ -498,9 +498,12 @@ describe('ties and dates', () => {
 });
 
 it('names nothing of the row or the project in a key, and keeps projects apart', () => {
-  const one = plan(decision('D001')).entries[0]?.key;
+  const [made] = plan(decision('D001')).entries;
+  const one = made?.key;
   const other = { scope: 'project', projectId: 'synthetic-two' } as const;
-  expect(one).toMatch(/^decision\.[a-z]{40}$/);
+  // The digit keeps AKB from completing the beginning of a word to the letters.
+  expect(one).toMatch(/^0[a-z]{40}$/);
+  expect(made?.title).not.toMatch(/[\p{L}\p{N}]/u);
   expect(planAkbEntries([decision('D001')], other, NOW).entries[0]?.key).not.toBe(one);
   expect(memorySpace(PROJECT)).toMatch(/^project:[a-z]{40}$/);
   expect(memorySpace(PROJECT)).not.toBe(memorySpace(other));
