@@ -119,6 +119,7 @@ describe('owned systemd scope terminal observation', () => {
   it.each([
     ['LoadState=loaded\nActiveState=active\n', 0, 'ActiveState=active'],
     ['LoadState=not-found\nActiveState=active\n', 0, 'ActiveState=active'],
+    ['LoadState=not-found\nActiveState=failed\n', 0, 'ActiveState=failed'],
     ['LoadState=loaded\n', 0, 'ActiveState=unknown'],
     ['LoadState=loaded\nActiveState=inactive\n', 1, 'status=1'],
     ['LoadState=loaded\nActiveState=inactive\nActiveState=active\n', 0, 'ActiveState=unknown'],
@@ -143,6 +144,24 @@ describe('owned systemd scope terminal observation', () => {
     const result = verifyOwnedScopeTerminal(observe, now, pause);
     expect(result.terminal).toBe(false);
     expect(result.detail).toContain('signal=SIGTERM');
+  });
+
+  it('does not accept a terminal manager observation that returns beyond the deadline', () => {
+    let time = 0;
+    const pause = vi.fn();
+    const observe = vi.fn((timeoutMs: number) => {
+      time += timeoutMs + 1;
+      return {
+        status: 0,
+        stdout: 'LoadState=loaded\nActiveState=inactive\n',
+        stderr: '',
+      };
+    });
+    const result = verifyOwnedScopeTerminal(observe, () => time, pause);
+    expect(result.terminal).toBe(false);
+    expect(result.detail).toContain('manager observation exceeded cleanup deadline');
+    expect(observe).toHaveBeenCalledExactlyOnceWith(1000);
+    expect(pause).not.toHaveBeenCalled();
   });
 
   it('does not extend the shared observation timeout when the first query consumes it', () => {
