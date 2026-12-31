@@ -35,6 +35,7 @@ import {
   hasLiveParent,
   isChildSession,
   isImplicitSession,
+  isParentOver,
   isSessionProvenGone,
   leadSessionFix,
   resolveBoundSessionId,
@@ -955,7 +956,15 @@ async function checkHarness(
     const parent =
       session.parentSessionId &&
       session.parentSessionId !== session.id &&
-      (await hasLiveParent(session, projectRoot))
+      (await hasLiveParent(session, projectRoot)) &&
+      !(await isParentOver(
+        session,
+        projectRoot,
+        undefined,
+        leadName && leadName === (session.agentHandle || session.agentIdentifier)
+          ? true
+          : undefined,
+      ))
         ? await getSession(session.parentSessionId, projectRoot)
         : null;
     if (isImplicitSession(session) && !observingWait)

@@ -2718,8 +2718,43 @@ async function withSweepSession<T>(storeRoot: string, fn: () => Promise<T>): Pro
   const { getActiveSessionInfo } = await import('../sessions/session-enforcement.js');
   if ((await getActiveSessionInfo(storeRoot).catch(() => null)) !== null) return fn();
   const sessions = await import('../sessions/index.js');
-  const session = await sessions
-    .startSession(storeRoot, { scope: 'global', name: 'merge-sweep' })
+  const { bindTerminalToSession, createSession, resolveHarnessParent } = await import(
+    '../store/session-store.js'
+  );
+  const { generateSessionId } = await import('../sessions/session-id.js');
+  const { readProcessEntry } = await import('../sessions/terminal-identity.js');
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  // T16711: created, not started. A start binds the caller's conversation, and the sweep runs in
+  // some agent's. It is bound to this process alone: a session nobody holds would block every
+  // plain start, and after a kill the dead process proves that it is gone.
+  const id = generateSessionId();
+  const started = readProcessEntry(process.pid)?.startedAt ?? 'unknown';
+  const session = await getTaskAccessor(storeRoot)
+    .then((accessor) =>
+      accessor.transaction(async () => {
+        const { parentSessionId } = await resolveHarnessParent(id, storeRoot);
+        const created = await createSession(
+          {
+            id,
+            name: 'merge-sweep',
+            status: 'active',
+            scope: { type: 'global' },
+            taskWork: { taskId: null, setAt: null },
+            startedAt: new Date().toISOString(),
+            parentSessionId,
+          },
+          storeRoot,
+        );
+        await bindTerminalToSession(id, storeRoot, [
+          {
+            key: `harness:cleo:${process.pid}@${started}|session:${id}`,
+            source: 'process',
+            kind: 'harness',
+          },
+        ]);
+        return created;
+      }),
+    )
     .catch(() => null);
   // No session could start: run anyway; a write enforcement refuses is a refusal like any other.
   if (session === null) return fn();

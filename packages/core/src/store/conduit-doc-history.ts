@@ -1228,19 +1228,24 @@ export async function writeSectionCrdtState(
 }
 
 /**
- * Rebase every local CRDT state of a document onto a landed version.
+ * Move the local CRDT states that belong to one version onto the version a
+ * local update landed on top of it.
  *
- * Called when an apply lands a new version: the local Loro state is reset
- * onto the landed base (`base_version_uid`) so stale local edits do not
- * silently diverge from the synced history (spec §10).
+ * Only the docs write path calls this. A sync apply does not: it moves the
+ * head and leaves the states on the version they were made for, so a state is
+ * the text of the head only while its `base_version_uid` names the head. A
+ * state of any other version keeps its base and stays recognizably old (T16725).
  *
  * @param projectRoot - Absolute path to the CLEO project root.
  * @param attachmentUid - The doc's immutable uid.
+ * @param fromVersionUid - The version the states belong to; `null` for the
+ *   states of a doc that had no head yet.
  * @param baseVersionUid - The landed version's uid.
  */
 export async function rebaseSectionCrdtStates(
   projectRoot: string,
   attachmentUid: string,
+  fromVersionUid: string | null,
   baseVersionUid: string,
 ): Promise<void> {
   requireNonEmpty('attachmentUid', attachmentUid);
@@ -1249,7 +1254,14 @@ export async function rebaseSectionCrdtStates(
   await db
     .update(sectionCrdtStates)
     .set({ baseVersionUid, updatedAt: new Date().toISOString() })
-    .where(eq(sectionCrdtStates.attachmentUid, attachmentUid))
+    .where(
+      and(
+        eq(sectionCrdtStates.attachmentUid, attachmentUid),
+        fromVersionUid === null
+          ? isNull(sectionCrdtStates.baseVersionUid)
+          : eq(sectionCrdtStates.baseVersionUid, fromVersionUid),
+      ),
+    )
     .run();
 }
 

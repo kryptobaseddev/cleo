@@ -18,6 +18,7 @@ const verdict = (
     generated?: boolean;
     workspace?: boolean;
     vault?: boolean;
+    ignored?: boolean;
     text?: string;
     env?: Record<string, string>;
   } = {},
@@ -81,11 +82,11 @@ describe('classifySideFile', () => {
     '/home/a/.local/share/reviews/pr-41.md',
     '/home/a/kept/lead-v2026.12.28.md',
     '/work/lead-keep/findings.txt',
-  ])('stores the sentences an agent keeps in %s, and lets them through for now', (file) => {
+  ])('only counts the sentences an agent keeps in %s, for now', (file) => {
     const text = `# Run\n\n${SENTENCE}\n`;
     const notes = { reason: 'agent-notes', kind: null };
-    expect(AGENT_NOTES_ACTION).toBe('mirror');
-    expect(verdict(file, { text })).toEqual({ action: 'mirror', ...notes });
+    expect(AGENT_NOTES_ACTION).toBe('count');
+    expect(verdict(file, { text })).toEqual({ action: 'count', ...notes });
     const write = { path: file, repo: null, tracked: false, named: false, text };
     expect(classifySideFile(write, ENV, 'refuse')).toEqual({ action: 'refuse', ...notes });
     // Asked for, not seen, a copy or output, no sentences, or work of its own.
@@ -158,6 +159,41 @@ describe('classifySideFile', () => {
     };
     expect(classifySideFile(write, ENV)).toMatchObject(personal);
     expect(classifySideFile({ ...write, workspace: true }, ENV).action).toBe('refuse');
+  });
+
+  it.each([
+    '.capture/RESUME.md',
+    '.capture/t1/lead-handoff.md',
+    '/home/a/.local/share/keep/T1-plan.md',
+    '/home/a/.cache/x/TODO',
+  ])('refuses %s without a copy, because its folder is private', (file) => {
+    expect(verdict(file)).toMatchObject({ action: 'refuse', reason: 'private-folder' });
+    expect(verdict(file, { named: true }).action).toBe('pass');
+  });
+
+  it('refuses a clear name git ignores without a copy, and copies no page there', () => {
+    const hidden = { reason: 'private-folder' };
+    expect(verdict('RESUME.md', { ignored: true })).toMatchObject({ action: 'refuse', ...hidden });
+    expect(verdict('plan.html', { ignored: true })).toMatchObject({ action: 'count', ...hidden });
+    expect(verdict('.capture/plan.html')).toMatchObject({ action: 'count', ...hidden });
+    expect(verdict('.capture/result.txt', { text: SENTENCE }).action).toBe('count');
+    const nested = { path: '/w/.capture/clone/RESUME.md', repo: '/w/.capture/clone' };
+    expect(classifySideFile({ ...nested, tracked: false, named: false }, ENV)).toMatchObject({
+      action: 'refuse',
+      ...hidden,
+    });
+    for (const root of ['.cleo', '.local/share/cleo']) {
+      const tree = `/home/a/${root}/worktrees/p/T1`;
+      const write = { repo: tree, tracked: false, named: false };
+      const kept = { action: 'refuse', reason: 'tracking-name' };
+      expect(classifySideFile({ ...write, path: `${tree}/RESUME.md` }, ENV)).toMatchObject(kept);
+      expect(classifySideFile({ ...write, path: `${tree}/.x/RESUME.md` }, ENV)).toMatchObject(
+        hidden,
+      );
+    }
+    // CLEO's own worktrees are ordinary checkouts, and a harness keeps its files as before.
+    expect(verdict('/x/.cleo/worktrees/p/T1/RESUME.md').reason).toBe('tracking-name');
+    expect(verdict('.opencode/plans/plan.md', { ignored: true }).action).toBe('mirror');
   });
 
   it('counts a tracked tracking file instead of blocking its edits', () => {

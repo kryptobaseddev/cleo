@@ -36,9 +36,10 @@ import { LedgerActor, LedgerOp, type LedgerTxn, LedgerTxnRetire } from '@cleocod
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import type { SegmentMetaFields } from '../../cloud/signing.js';
 import { ROW_IDENTITY_META_TABLE, ROW_IDENTITY_SYNCED_KEY } from '../row-identity.js';
+import { DEVICE_ONLY_TABLES } from '../table-classification.js';
 import { persistStoreSeq, storeHwm } from './replica.js';
 import { hasTable } from './schema.js';
-import { completeLegacyGroupsBeforePack } from './sealer.js';
+import { completeLegacyGroupsBeforePack, dropDeviceOnlyChanges } from './sealer.js';
 import { canonicalJson } from './sealer-values.js';
 
 /** Encrypts a segment for one stream (the journal client's `sealSegment`). */
@@ -86,20 +87,19 @@ export const SEGMENT_PLAINTEXT_BUDGET = 512 * 1024;
 /** The server's cap on transactions per segment (`MAX_TXNS_PER_SEGMENT`). */
 const MAX_TXNS_PER_SEGMENT = 10_000;
 
+/** A sealed transaction's row, without its ops. */
+type SealedTxnRow = {
+  readonly txn: string;
+  readonly hlc: string;
+  readonly scope: string;
+  readonly via: string;
+  readonly kind: string;
+  readonly actor: string | null;
+  readonly retire_json: string | null;
+};
+
 /** A sealed local transaction as the wire carries it, before {@link BuildSegmentOptions.signTxn} signs it. */
-function ledgerTxnOf(
-  db: DatabaseSync,
-  row: {
-    txn: string;
-    hlc: string;
-    scope: string;
-    via: string;
-    kind: string;
-    actor: string | null;
-    retire_json: string | null;
-  },
-  project: string | null,
-): LedgerTxn {
+function ledgerTxnOf(db: DatabaseSync, row: SealedTxnRow, project: string | null): LedgerTxn {
   let actor: LedgerActor | null = null;
   if (row.actor?.startsWith('{')) {
     const parsed = LedgerActor.safeParse(JSON.parse(row.actor));
@@ -162,7 +162,7 @@ function sumDeltas(parts: readonly TableDeltas[]): TableDeltas {
 }
 
 /**
- * The segment metadata of `txns` (§2.8): op count, HLC range over every
+ * The segment metadata of `txns` (§2.8): op count (at least one per transaction), HLC range over every
  * transaction and op, per-table deltas and per-transaction deltas
  * (segment/v3), at this build's sync schema version.
  *
@@ -176,7 +176,8 @@ export function segmentMetaOf(
   const txnDeltas = txns.map((t, i) => ({ txn: i, deltas: deltasOf(t.ops) }));
   return {
     schemaVersion: SYNC_SCHEMA_VERSION,
-    opCount: txns.reduce((n, t) => n + t.ops.length, 0),
+    // A `retire` changes no row, and the server wants one op or more per transaction (T16699).
+    opCount: txns.reduce((n, t) => n + Math.max(1, t.ops.length), 0),
     hlcMin: hlcs[0] as string,
     hlcMax: hlcs[hlcs.length - 1] as string,
     deltas: sumDeltas(txnDeltas.map((t) => t.deltas)),
@@ -226,6 +227,7 @@ export function buildSegment(db: DatabaseSync, o: BuildSegmentOptions): Persiste
   const budget = o.maxPlaintextBytes ?? SEGMENT_PLAINTEXT_BUDGET;
   db.exec('BEGIN IMMEDIATE');
   try {
+    dropDeviceOnlyChanges(db, o.scope);
     // T13287: complete pre-T13222 partial groups before anything is packed.
     const partial = completeLegacyGroupsBeforePack(db, o.scope, o.nowIso);
     const rows = db
@@ -233,15 +235,7 @@ export function buildSegment(db: DatabaseSync, o: BuildSegmentOptions): Persiste
         `SELECT txn, hlc, scope, via, kind, actor, retire_json FROM _sync_txn
           WHERE state = 'sealed' AND replica = ? ORDER BY local_seq LIMIT ?`,
       )
-      .all(o.replica, MAX_TXNS_PER_SEGMENT) as Array<{
-      txn: string;
-      hlc: string;
-      scope: string;
-      via: string;
-      kind: string;
-      actor: string | null;
-      retire_json: string | null;
-    }>;
+      .all(o.replica, MAX_TXNS_PER_SEGMENT) as SealedTxnRow[];
     const txns: LedgerTxn[] = [];
     let bytes = 0;
     for (const r of rows) {
@@ -375,6 +369,66 @@ export function unpushedSegments(
       )
       .all(stream, replica) as SegmentRow[]
   ).map((r) => toSegment(db, r));
+}
+
+/**
+ * Seal a segment again that an older CLEO packed with a `retire` and counted
+ * too few ops for (T16699). The server refuses such a count each time, so it
+ * holds nothing under this number and the number can carry the same
+ * transactions in new bytes. Every other segment comes back as it is.
+ *
+ * @param db - The store, outside a transaction.
+ * @param seg - A segment of the outbox the server does not hold.
+ * @param o - Project, sealer and signer.
+ * @returns The segment to send.
+ */
+export function withCountedRetire(
+  db: DatabaseSync,
+  seg: PersistedSegment,
+  o: Pick<BuildSegmentOptions, 'project' | 'sealer' | 'signTxn'>,
+): PersistedSegment {
+  if (seg.meta.opCount >= seg.txns.length) return seg;
+  const find = db.prepare(
+    'SELECT txn, hlc, scope, via, kind, actor, retire_json FROM _sync_txn WHERE txn = ?',
+  );
+  const txns = seg.txns.map((txn) =>
+    o.signTxn(seg.stream, ledgerTxnOf(db, find.get(txn) as SealedTxnRow, o.project)),
+  );
+  const meta = segmentMetaOf(txns);
+  const sealed = o.sealer(seg.replicaSeq, segmentPlaintext(txns), meta);
+  const segmentHash = createHash('sha256').update(sealed).digest('hex');
+  db.prepare(
+    `UPDATE _sync_segment SET meta_json = ?, sealed = ?, segment_hash = ?
+      WHERE stream = ? AND replica_id = ? AND replica_seq = ? AND state = 'sealed'`,
+  ).run(canonicalJson(meta), sealed, segmentHash, seg.stream, seg.replica, seg.replicaSeq);
+  return { ...seg, meta, sealed, segmentHash };
+}
+
+/**
+ * How many rows of a segment are of a table that never leaves the device
+ * ({@link DEVICE_ONLY_TABLES}). Only an older release packed any (T16694).
+ *
+ * @param db - The store.
+ * @param scope - Its scope.
+ * @param seg - A segment of its outbox.
+ * @returns The number of rows.
+ */
+export function deviceOnlyRowsIn(
+  db: DatabaseSync,
+  scope: TableScope,
+  seg: PersistedSegment,
+): number {
+  const { n } = db
+    .prepare(
+      `SELECT count(*) AS n FROM (SELECT DISTINCT o.tbl, o.uid FROM _sync_segment_txn m
+         JOIN _sync_op o ON o.txn = m.txn
+        WHERE m.stream = ? AND m.replica_id = ? AND m.replica_seq = ?
+          AND o.tbl IN (SELECT value FROM json_each(?)))`,
+    )
+    .get(seg.stream, seg.replica, seg.replicaSeq, JSON.stringify(DEVICE_ONLY_TABLES[scope])) as {
+    n: number;
+  };
+  return Number(n);
 }
 
 /**

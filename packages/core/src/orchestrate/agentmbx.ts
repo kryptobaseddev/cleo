@@ -92,6 +92,8 @@ export interface MbxSendInput {
   as: string;
   /** Recipient(s) (`--to`), comma-separated. */
   to: string;
+  /** Folder of the CLEO project of a `task:` recipient, which AgentMBX 0.5.115+ requires (`--project`). */
+  project?: string;
   /** Subject line. */
   subject: string;
   /** Message body (`-m`). */
@@ -831,6 +833,7 @@ export function createAgentMbxClient(
           input.as,
           '--to',
           input.to,
+          ...(input.project ? ['--project', input.project] : []),
           '--kind',
           input.kind ?? 'message',
           '--subject',
@@ -2133,6 +2136,8 @@ export const AGENTMBX_CORE_TARGET = '^0.5.64';
 export interface AgentMbxCoreSendInput {
   /** Recipient mailbox(es). */
   to: string | string[];
+  /** Folder of the CLEO project of a `task:` recipient. */
+  project?: string;
   /** Subject line. */
   subject?: string;
   /** Message body. */
@@ -2191,6 +2196,7 @@ export interface AgentMbxCoreMailbox {
       draft: {
         from: string;
         to: string[];
+        project?: string;
         subject: string;
         body: string;
         kind: string;
@@ -2294,6 +2300,7 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
             {
               from: selectedAs,
               to,
+              ...(input.project ? { project: input.project } : {}),
               subject: input.subject,
               body: input.body,
               kind: input.kind ?? 'status',
@@ -2310,6 +2317,7 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
         } else {
           sent = await mailbox.send({
             to: to.length === 1 ? to[0] : to,
+            ...(input.project ? { project: input.project } : {}),
             subject: input.subject,
             body: input.body,
             kind: input.kind ?? 'message',
