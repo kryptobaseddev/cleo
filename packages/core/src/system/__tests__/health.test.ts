@@ -346,6 +346,32 @@ describe('tasks wipe guard counts the live task table (T14858)', () => {
     expect(check?.message).toContain('WIPE ALERT');
   });
 
+  it('warns only when every backup was made before the first task, and names one that has tasks (T16481)', async () => {
+    const backups = join(projectRoot, '.cleo', 'backups', 'sqlite');
+    await rm(join(backups, 'tasks-20261213-153604.db'));
+    const backup = (name: string, sql: string) => {
+      const db = new DatabaseSync(join(backups, name));
+      db.exec(`CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); ${sql}`);
+      db.close();
+    };
+    seed('CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');
+    backup('tasks-20261214-100000.db', '');
+    const fresh = await getSystemHealth(projectRoot);
+    expect(fresh.checks.find((c) => c.name === 'tasks_wipe_guard')).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining('none of its 1 backup(s) holds one'),
+    });
+
+    backup('tasks-20261213-100000.db', "INSERT INTO tasks_tasks VALUES ('T1');");
+    const wiped = await getSystemHealth(projectRoot);
+    expect(wiped.overall).toBe('error');
+    const check = wiped.checks.find((c) => c.name === 'tasks_wipe_guard');
+    expect(check?.status).toBe('fail');
+    expect(check?.message).toContain(
+      `cleo restore backup --snapshot ${join(backups, 'tasks-20261213-100000.db')} --dry-run`,
+    );
+  });
+
   it('warns, without a WIPE ALERT, when the store has no tasks and no backup exists', async () => {
     await rm(join(projectRoot, '.cleo', 'backups', 'sqlite', 'tasks-20261213-153604.db'));
     seed('CREATE TABLE tasks(id TEXT PRIMARY KEY); CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');

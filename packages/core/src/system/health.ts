@@ -347,6 +347,21 @@ export function countStoredTasks(db: {
   return count('tasks') ?? 0;
 }
 
+/** Whether a store backup holds a task. One that cannot be read may, so it counts (T16481). */
+function backupHoldsTasks(path: string): boolean {
+  if (!databaseSyncCtor) return true;
+  try {
+    const db = new databaseSyncCtor(path, { readOnly: true });
+    try {
+      return countStoredTasks(db) > 0;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return true;
+  }
+}
+
 /** Run system health checks (SQLite-first per ADR-006). */
 export async function getSystemHealth(
   projectRoot: string,
@@ -432,20 +447,25 @@ export async function getSystemHealth(
       }
 
       if (taskCount === 0) {
-        // Check whether backups exist with data (indicates possible wipe)
+        // Check whether backups exist with data (indicates possible wipe). A session
+        // that ends before the first task leaves a backup without one (T16481).
         const { listSqliteBackups } = await import('../store/sqlite-backup.js');
         const backups = listSqliteBackups(projectRoot);
-        if (backups.length > 0) {
-          // There are backups — this empty DB is suspicious
-          const latestBackup = backups[0];
+        const latestBackup = backups.find((backup) => backupHoldsTasks(backup.path));
+        if (latestBackup) {
           checks.push({
             name: 'tasks_wipe_guard',
             status: 'fail',
             message:
               `WIPE ALERT: tasks.db has 0 tasks but ${backups.length} backup(s) exist. ` +
-              `Latest: ${latestBackup?.name ?? 'unknown'} (${new Date(latestBackup?.mtimeMs ?? 0).toISOString()}). ` +
-              `Probable data loss — restore via: cleo restore backup --file tasks.db. ` +
-              `See docs/RECOVERY.md for the full procedure. (T724)`,
+              `Latest with tasks: ${latestBackup.name} (${new Date(latestBackup.mtimeMs).toISOString()}). ` +
+              `Probable data loss — preview the restore: cleo restore backup --snapshot ${latestBackup.path} --dry-run (T724)`,
+          });
+        } else if (backups.length > 0) {
+          checks.push({
+            name: 'tasks_wipe_guard',
+            status: 'warn',
+            message: `tasks.db has 0 tasks, and none of its ${backups.length} backup(s) holds one (new project).`,
           });
         } else {
           // No backups — could be a fresh install or genuine empty project

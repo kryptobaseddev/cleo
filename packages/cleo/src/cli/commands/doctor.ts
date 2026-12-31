@@ -14,7 +14,7 @@
  * @task T1868
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { InvariantAuditResult } from '@cleocode/contracts';
 import type { HookMatrixResult } from '@cleocode/core';
@@ -1126,8 +1126,9 @@ export const doctorCommand = defineCommand({
         progress.complete('Health check complete');
 
         // T16481: the exit code comes from the report's failing checks alone.
-        // What follows only spells out sagas and cycles for a human reader.
-        if (!isHumanOutput()) return;
+        // What follows only spells out sagas and cycles for a human reader. It opens
+        // the store, which would create a missing one and hide the error next time.
+        if (!isHumanOutput() || !existsSync(join(getProjectRoot(), '.cleo', 'cleo.db'))) return;
 
         // Saga Hierarchy audit — runs on every default `cleo doctor` invocation
         // so ADR-073 §1.2 I5/I7/depth violations and auto-close drift surface

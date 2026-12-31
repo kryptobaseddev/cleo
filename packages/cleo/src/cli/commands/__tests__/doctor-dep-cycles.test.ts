@@ -9,6 +9,9 @@
  * @task T12886
  */
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const cycles = vi.hoisted(() => ({ scanDependencyCycles: vi.fn() }));
@@ -92,6 +95,18 @@ describe('cleo doctor dep-cycles', () => {
 describe('default cleo doctor run', () => {
   const run = () =>
     runOf(doctorCommand)({ args: {}, rawArgs: [], cmd: { subCommands: undefined } });
+  let project: string;
+
+  beforeEach(() => {
+    project = mkdtempSync(join(tmpdir(), 'cleo-doctor-run-'));
+    mkdirSync(join(project, '.cleo'));
+    writeFileSync(join(project, '.cleo', 'cleo.db'), '');
+    vi.stubEnv('CLEO_ROOT', project);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(project, { recursive: true, force: true });
+  });
 
   it('prints the cycles and repair plan, and leaves the exit code to the report', async () => {
     cycles.scanDependencyCycles.mockResolvedValue(CYCLIC);
@@ -108,6 +123,14 @@ describe('default cleo doctor run', () => {
     expect(printed).toContain('T1 → T2 → T1');
     expect(printed).toContain('cleo update T2 --remove-depends T1');
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it('does not open a store that is missing, which would create it (T16481)', async () => {
+    rmSync(join(project, '.cleo', 'cleo.db'));
+    await run();
+    expect(dispatch.dispatchFromCli).toHaveBeenCalled();
+    expect(saga.auditSagaHierarchy).not.toHaveBeenCalled();
+    expect(cycles.scanDependencyCycles).not.toHaveBeenCalled();
   });
 
   it('audits nothing a second time when the output is JSON', async () => {

@@ -5,4 +5,8 @@ kind: fix
 summary: 'cleo doctor now exits 2 when its overall result is error; it used to exit 0. Scripts that stop on a non-zero exit will notice. Warnings still exit 0.'
 ---
 
-The same holds for `cleo admin health`. Every exit 2 of plain `cleo doctor` now has a failing check in the report: `dependency_cycles` (was a warning), `saga_hierarchy` and `agent_migration_conflicts` (both new), each with a count and the command that shows or mends it. An agent migration conflict now clears once it is mended and `cleo migrate agents-v2` has run again, or when the file is gone. Studio's Project Doctor still shows the report on exit 2.
+**For scripts, CI jobs and command gates that run plain `cleo doctor` or `cleo admin health`:** exit 2 now means that the report says `"overall": "error"`. The envelope is printed as before, with `success: true`. The reason is every entry of `data.checks` with `"status": "fail"`; its message names the command that mends it where there is one. A checkout without a store, for example a fresh clone, is such an error. Warnings exit 0, and a store that cannot be read still exits 3.
+
+Every exit 2 now has a failing check in the report: `dependency_cycles` (was a warning), `saga_hierarchy` and `agent_migration_conflicts` (both new). These three made plain `cleo doctor` exit 2 before, but the JSON did not say so. An agent migration conflict now clears once it is mended and `cleo migrate agents-v2` has run again, or when the file is gone.
+
+A new project no longer gets a false "WIPE ALERT" after a session that ended before the first task: the alert needs a backup that holds tasks, or one that cannot be read. It now names that backup and a restore command that works. Without a bound session, `cleo doctor` no longer creates an empty store where one is missing. Studio's Project Doctor still shows the report on exit 2.
