@@ -89,11 +89,14 @@ describe('rotation of made-up backups', () => {
     expect(left()).toEqual([...empty.slice(2), back]);
   });
 
-  it('takes less than half of twenty or more for a loss, and any smaller drop for none', () => {
+  it('takes less than half of four or more for a loss, and any smaller drop for none', () => {
     for (const [had, has, kept] of [
       [60, 29, true],
       [60, 30, false],
-      [19, 1, false],
+      [19, 9, true],
+      [19, 10, false],
+      [4, 1, true],
+      [3, 1, false],
       [1, 0, true],
     ] as const) {
       for (const name of readdirSync(dir)) rmSync(join(dir, name));
@@ -103,6 +106,19 @@ describe('rotation of made-up backups', () => {
       expect(left().includes(good), `${had} to ${has}`).toBe(kept);
       expect(left()).toHaveLength(kept ? 3 : 2);
     }
+  });
+
+  it('keeps nineteen lost tasks when one new task and some more backups follow, and lose it again', () => {
+    const good = backup(20, 19);
+    for (const age of [9, 8]) backup(age, 0);
+    for (const age of [7, 6, 5]) backup(age, 1);
+    rotateBackupDir(dir, 2, 'snapshot');
+    expect(left()[0]).toBe(good);
+    expect(left()).toHaveLength(3);
+    for (const age of [3, 2, 1]) backup(age, 0);
+    rotateBackupDir(dir, 2, 'snapshot');
+    expect(left()[0]).toBe(good);
+    expect(left()).toHaveLength(3);
   });
 
   it('prefers the many tasks of an older backup to a few that were lost after them', () => {

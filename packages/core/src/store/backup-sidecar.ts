@@ -767,6 +767,9 @@ function firstOpenConflictStamp(backupDir: string): string | null {
 export type BackupContent = Readonly<Partial<Record<'tasks' | 'memory' | 'projects', number>>>;
 
 /** Below this many rows no drop but the one to zero counts as a loss: people do delete tasks. */
+const COUNTED_ROWS = 4;
+
+/** A copy of fewer rows than this, lost in its turn, gives way to an older one of more. */
 const FEW_ROWS = 20;
 
 /** Newer copies that may turn out damaged before a rotation gives up looking for a cover. */
@@ -829,11 +832,11 @@ function recordedContent(backupDir: string, backupId: string): BackupContent | u
 /** The kinds of content, in the order a message names them. */
 const CONTENT_KINDS = ['tasks', 'memory', 'projects'] as const;
 
-/** Whether `now` holds none of something `before` held, or less than half of many. */
+/** Whether `now` holds none of something `before` held, or less than half of {@link COUNTED_ROWS} or more. */
 function contentDropped(before: BackupContent, now: BackupContent): boolean {
   return CONTENT_KINDS.some((kind) => {
     const [had, has] = [before[kind] ?? 0, now[kind] ?? 0];
-    return (had > 0 && has === 0) || (had >= FEW_ROWS && has < had / 2);
+    return (had > 0 && has === 0) || (had >= COUNTED_ROWS && has < had / 2);
   });
 }
 
@@ -913,7 +916,7 @@ function storeCopies(backupDir: string): StoreCopy[] {
 /**
  * Finds the backup that must not go because no newer one makes up for it (T16817):
  * the newest that holds something, while every newer one holds none of it, or
- * less than half of twenty or more. Two such losses in a row leave two of them;
+ * less than half of four or more. Two such losses in a row leave two of them;
  * then a copy of fewer than {@link FEW_ROWS} rows gives way to the older one of
  * more, so at most one backup is kept for this. The newest backup of all is safe too.
  *
@@ -1002,7 +1005,8 @@ class ContentKeeper {
     const isNewest = lost[0] !== undefined && lost[0].id === copies[0]?.id;
     if (isNewest) keep(lost[0]);
     const candidates = isNewest ? lost.slice(1) : lost;
-    keep(candidates.find((copy) => mostRows(this.known(copy)) >= FEW_ROWS) ?? candidates[0]);
+    // Each older one holds more than twice as much, so the last holds the most.
+    keep(candidates.find((copy) => mostRows(this.known(copy)) >= FEW_ROWS) ?? candidates.at(-1));
     // Nothing sound holds anything: what a restore kept, or a damaged copy, may still give some of it.
     if (kept.size === 0)
       keep(
