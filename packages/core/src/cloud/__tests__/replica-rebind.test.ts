@@ -1,5 +1,5 @@
 /**
- * The server half of a rebind at head (T13278; contract v2.28 E31, journal
+ * The server half of a rebind (T13278; contract v2.28 E31, journal
  * spec §3.5 D5): attach the successor, record it in the link, retire the old
  * replica with a signature the server can check, then clear the pending
  * rebind. A refusal keeps it pending.

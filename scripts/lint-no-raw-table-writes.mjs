@@ -350,9 +350,9 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/inbox.ts': {
     _sync_inbox: {
-      count: 3,
+      count: 5,
       reason:
-        'receive inbox (local-only): received transactions staged in stream order with their apply status (T12344); refused-schema rows re-opened per apply (T13719)',
+        'receive inbox (local-only): received transactions staged in stream order with their apply status (T12344); refused-schema rows re-opened per apply (T13719); what the merged state holds unapplied, taken over by a reconcile, which forgets what waited before (T16721)',
     },
   },
   'packages/core/src/store/sync/capture.ts': {
@@ -391,42 +391,32 @@ export const EXEMPT = {
   'packages/core/src/store/sync/inherit.ts': {
     _sync_capture: { count: 1, reason: SEALER },
     _sync_txn: {
-      count: 3,
-      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), and the apply inherits a retired replica's unsequenced transactions (T15148)`,
+      count: 4,
+      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), the apply inherits a retired replica's unsequenced transactions (T15148), and the copy reconcile takes the unsent ones over (T16418)`,
     },
     _sync_segment: {
       count: 1,
       reason:
         'segment outbox (local-only): a rebind marks the segments the old replica never pushed inherited (§1.5 H3, T13278)',
     },
+    _sync_segment_txn: {
+      count: 1,
+      reason:
+        'segment membership (local-only): an unsent transaction the copy reconcile takes over leaves its old segment (T16418)',
+    },
+    _sync_authored: {
+      count: 1,
+      reason: `${SEALER}; an unsent transaction the copy reconcile takes over is authored under its new id (T16418)`,
+    },
+    _sync_meta: {
+      count: 1,
+      reason: `${SYNC_BOOKKEEPING}; the copy reconcile marks up to where unsent transactions were taken over (T16418)`,
+    },
   },
   'packages/core/src/store/sync/rebind.ts': {
     _sync_meta: {
-      count: 5,
-      reason: `${SYNC_BOOKKEEPING}; the rebind at head clears sync.undo_budget_exceeded, records and clears its pending server half, and resets the foreign-touch keys (§3.5 D5, T13278); settleRetireDue consumes the open pass's sync.retire_due (§1.5, T13337)`,
-    },
-    _sync_segment: {
-      count: 1,
-      reason:
-        'segment outbox (local-only): segments the server holds (per the pull cursor) are marked pushed before a rebind, never inherited (T13278)',
-    },
-    _sync_txn: {
-      count: 1,
-      reason: `${SEALER}; a rebind inherits every transaction of the old replica the stream has not sequenced (T13278)`,
-    },
-    _sync_undo: {
-      count: 1,
-      reason:
-        'capture undo (local-only): the rebind at head empties the undo log (§3.5 D5, T13278)',
-    },
-    _sync_row_undo: {
-      count: 1,
-      reason: 'row undo (local-only): the rebind at head empties the undo log (§3.5 D5, T13278)',
-    },
-    _sync_foreign_touch: {
-      count: 1,
-      reason:
-        'foreign-touch index (local-only): reset once the rebind left nothing to rewind (§3.5 Rule 3, T13278)',
+      count: 3,
+      reason: `${SYNC_BOOKKEEPING}; a rebind records and clears its pending server half (T13278); settleRetireDue consumes the open pass's sync.retire_due (§1.5, T13337)`,
     },
   },
   'packages/core/src/store/sync/reconcile.ts': {
@@ -451,6 +441,16 @@ export const EXEMPT = {
       count: 1,
       reason:
         'row meta (local-only): a row the stream never saw loses the meta an inherited seal wrote, so its re-emitted insert seals as an I (T12763)',
+    },
+  },
+  'packages/core/src/store/sync/received.ts': {
+    _sync_capture: {
+      count: 1,
+      reason: `${SEALER}; what an apply received and an older CLEO's rebind left without its frame is consumed, never sent; what the stream does not explain is kept as a conflict (T16418)`,
+    },
+    _sync_ledger: {
+      count: 1,
+      reason: `${SEALER}; the rows of those captures are counted, as a seal would (T16418)`,
     },
   },
   'packages/core/src/store/sync/reconcile-copy.ts': {
@@ -488,9 +488,9 @@ export const EXEMPT = {
   'packages/core/src/store/sync/schema.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
   'packages/core/src/store/sync/repair.ts': {
     _sync_capture: {
-      count: 2,
+      count: 3,
       reason:
-        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) for the sealer to seal (§4.4, T12987)",
+        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) and their clocks (T16418) for the sealer to seal (§4.4, T12987)",
     },
     _sync_frame: {
       count: 1,
@@ -525,17 +525,27 @@ export const EXEMPT = {
       count: 1,
       reason: `${SEALER}; records each minted row this replica sealed an insert of, the collision settle path's origin test (T13399)`,
     },
-    _sync_capture: { count: 2, reason: SEALER },
+    _sync_capture: {
+      count: 3,
+      reason: `${SEALER}; plus the T16694 drop of what an older release recorded of a table that stays here`,
+    },
     _sync_frame: { count: 1, reason: SEALER },
     _sync_ledger: { count: 1, reason: SEALER },
     _sync_meta: { count: 1, reason: SEALER },
     _sync_op: {
-      count: 2,
-      reason: `${SEALER}; plus the one-time T13233 completion of pre-T13222 partial-group ops not yet sent`,
+      count: 5,
+      reason: `${SEALER}; plus the one-time T13233 completion of pre-T13222 partial-group ops not yet sent; plus the T16694 drop of what an older release recorded of a table that stays here`,
     },
     _sync_quarantine: { count: 1, reason: SEALER },
     _sync_row_meta: { count: 4, reason: SEALER },
-    _sync_txn: { count: 1, reason: SEALER },
+    _sync_row_undo: {
+      count: 3,
+      reason: `${SEALER}; the T16694 drop of what an older release recorded of a table that stays here`,
+    },
+    _sync_txn: {
+      count: 3,
+      reason: `${SEALER}; plus the T16694 drop of what an older release recorded of a table that stays here`,
+    },
   },
   'packages/core/src/store/sync/genesis.ts': {
     _sync_meta: {
@@ -609,7 +619,7 @@ export const EXEMPT = {
       reason:
         'foreign-touch index (local-only): rows applied foreign txns touched, for the own-echo fast path; pruned past the oldest unsequenced local txn (T13193)',
     },
-    _sync_meta: { count: 4, reason: SYNC_BOOKKEEPING },
+    _sync_meta: { count: 5, reason: SYNC_BOOKKEEPING },
     _sync_row_undo: {
       count: 3,
       reason:

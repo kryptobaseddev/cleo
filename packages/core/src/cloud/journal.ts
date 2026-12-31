@@ -633,6 +633,8 @@ export class Journal {
        * a crash by this id, T13302). A fresh uuidv7 when absent.
        */
       checkpointId?: string;
+      /** The parts this snapshot has less of on purpose ({@link CreateCheckpointRequest}); not signed. */
+      meansToDrop?: readonly string[];
     },
   ): Promise<Checkpoint> {
     const { streamId, replicaId, deviceId } = this.o;
@@ -693,6 +695,7 @@ export class Journal {
       {
         ...body,
         signature,
+        ...(args.meansToDrop?.length ? { meansToDrop: args.meansToDrop } : {}),
       },
     );
     if (res.checkpoint.checkpointId !== checkpointId || res.checkpoint.signature !== signature) {

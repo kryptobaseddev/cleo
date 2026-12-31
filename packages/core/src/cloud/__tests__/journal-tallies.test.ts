@@ -7,6 +7,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { journalTallies, settleShortfalls, type WindowTxn } from '../journal-tallies.js';
+import { checkManifestV3, windowOf } from '../manifest-check.js';
 
 const STREAM = 'project:p';
 const ref = (replicaId: string, replicaSeq: number) => ({ replicaId, replicaSeq, txn: 0 });
@@ -65,5 +66,29 @@ describe('journalTallies (T12999)', () => {
     ]);
     // More rows than every declared delete explains: refused.
     expect(settleShortfalls(t, { tasks: 8 }, ['tasks']).unexplained).toEqual(['tasks']);
+  });
+
+  it('rows of a table that stays on its device are named pruned, and the server rule holds (T16694)', () => {
+    // An older release counted a goal in its snapshot, and sent a save after it.
+    const tables = { tasks: { rows: 5, hash: 'h' }, tasks_goal: { rows: 2, hash: 'g' } };
+    const older = { coversSeq: 10, manifest: { schemaVersion: 1, tables } };
+    const saved = { tasks_saved_records: { created: 1, deleted: 0 } };
+    const txns: WindowTxn[] = [...window, { seq: 14, ref: ref('d', 0), deltas: saved }];
+    const t = journalTallies(inboxOf([]), STREAM, older, { txns });
+    expect(t.rows).toEqual({ tasks: 6 });
+    expect(t.pruned).toEqual({ tasks_goal: 2, tasks_saved_records: 1 });
+    const verdict = (pruned: Record<string, number>) =>
+      checkManifestV3({
+        parent: older.manifest,
+        next: {
+          schemaVersion: 1,
+          tables: { tasks: { rows: 6, hash: 'n' }, tasks_goal: { rows: 0, hash: 'e' } },
+          ...{ pending: t.pending, voided: t.voided, revived: [], pruned },
+        },
+        window: windowOf(txns),
+        ...{ parentPending: [], voidedBefore: [], maxAcceptedSchemaVersion: 1 },
+      });
+    expect(verdict(t.pruned)).toEqual({ ok: true });
+    expect(verdict({})).toMatchObject({ ok: false, code: 'E_REGRESSION' });
   });
 });

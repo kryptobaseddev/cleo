@@ -17,6 +17,7 @@ import { LedgerTxn } from '@cleocode/contracts/ledger';
 import { type InboxStatus, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
 import { hasTable } from '../store/sync/schema.js';
 import { deltasOf } from '../store/sync/segments.js';
+import { isDeviceOnlyTable } from '../store/table-classification.js';
 import { cursorFromCheckpoint, type Journal } from './journal.js';
 import type { TrustedSigners } from './keys.js';
 import { type DeclaredTxn, type SchemaRise, txnRefKey } from './manifest-check.js';
@@ -92,6 +93,11 @@ export interface JournalTallies {
   readonly voided: DeclaredTxn[];
   /** Applied transactions whose effects all count (candidates for {@link settleShortfalls}). */
   readonly applied: DeclaredTxn[];
+  /**
+   * Rows an older release sent or counted of a table that never leaves its device
+   * (T16694): in no `rows`, and named to the server, whose row rule expects them.
+   */
+  readonly pruned: Record<string, number>;
 }
 
 const OPEN: ReadonlySet<InboxStatus> = new Set(UNRESOLVED_INBOX_STATUSES);
@@ -170,7 +176,13 @@ export function journalTallies(
     if (e === undefined) pending.push(ref);
     else settle(ref, deltasOf(LedgerTxn.parse(JSON.parse(e.txn_json)).ops), e.status);
   }
-  return { rows, pending, voided, applied };
+  const pruned: Record<string, number> = {};
+  for (const [table, n] of Object.entries(rows)) {
+    if (!isDeviceOnlyTable(table)) continue;
+    delete rows[table];
+    if (n > 0) pruned[table] = n;
+  }
+  return { rows, pending, voided, applied, pruned };
 }
 
 /**
