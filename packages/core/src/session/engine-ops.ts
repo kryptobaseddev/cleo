@@ -99,8 +99,10 @@ import {
   checkSessionSelection,
   commitSessionEnd,
   earlierProgramSessions,
+  elsewhereAdvice,
   findNewestEndedSession,
   findSessionStartConflicts,
+  getSession,
   hasActiveSession,
   hasEndInputs,
   isStillSilent,
@@ -615,7 +617,7 @@ async function sessionStartConflictError(
           ? `Run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
             `run '${mine === 'end' ? end : `cleo session resume ${conflictId} && ${end}`}', then 'cleo session start --agent ${shellQuote(agentHandle)}'. ` +
             'If another agent runs under that name, start with a different --agent name.'
-          : `It belongs to another conversation, which may still be running. To work separately, ${await startOwnSession()}`,
+          : `${(blocking[0] && (await elsewhereAdvice(blocking[0], projectRoot))) || 'It belongs to another conversation, which may still be running. '}To work separately, ${await startOwnSession()}`,
         details: { activeSessionId: conflictId, ...counts },
       },
     );
@@ -679,9 +681,22 @@ async function freeEarlierName(projectRoot: string, agent: string): Promise<Sile
     }
     if (silent.size > 0) {
       const newest = [...silent].sort(([, a], [, b]) => b - a);
-      said.push(
-        `Left as they are, silent since before this computer or this program started: ${firstFew(newest.map(([id]) => `'cleo session resume ${id}'`))}. Their tasks stay with them.`,
-      );
+      const here: string[] = [];
+      const elsewhere: string[] = [];
+      for (const [id] of newest) {
+        const session = await getSession(id, projectRoot);
+        const advice = session ? await elsewhereAdvice(session, projectRoot) : '';
+        if (advice) elsewhere.push(advice.trim());
+        else here.push(`'cleo session resume ${id}'`);
+      }
+      if (here.length > 0)
+        said.push(
+          `Left as they are, silent since before this computer or this program started: ${firstFew(here)}. Their tasks stay with them.`,
+        );
+      if (elsewhere.length > 0)
+        said.push(
+          `Left as they are, with their tasks: ${elsewhere.slice(0, EARLIER_SHOWN).join(' ')}${elsewhere.length > EARLIER_SHOWN ? ` And ${elsewhere.length - EARLIER_SHOWN} more.` : ''}`,
+        );
     }
     if (said.length > 0)
       pushWarning({
