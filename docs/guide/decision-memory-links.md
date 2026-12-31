@@ -14,7 +14,7 @@ and retrieve them via BRAIN FTS5 — without filesystem grep.
 cleo memory decision-store \
   --decision "Route docs CLI through single dispatch surface" \
   --rationale "Unified surface reduces agent cognitive overhead and ensures consistent output formats" \
-  --linked-task T11059
+  --linked-task <taskId>
 ```
 
 Output: `{ "id": "D001", "decision": "...", ... }`
