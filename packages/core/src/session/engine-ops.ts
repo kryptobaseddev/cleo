@@ -1057,8 +1057,17 @@ export async function sessionStart(
     }
     const instructionDelivery = await deliveryPromise;
     // T14549: git-tracked .cleo runtime files corrupt the store on checkout/pull.
-    const { trackedCleoRuntimeWarning } = await import('../doctor/cleo-runtime-tracking.js');
-    const storeSafetyWarning = trackedCleoRuntimeWarning(projectRoot);
+    // T16780: neither does a store that no rule keeps out of git stay that way.
+    const { coverUnprotectedStore, trackedCleoRuntimeWarning } = await import(
+      '../doctor/cleo-runtime-tracking.js'
+    );
+    const storeSafetyWarnings = [
+      trackedCleoRuntimeWarning(projectRoot),
+      await coverUnprotectedStore(projectRoot).catch(
+        (error) =>
+          `No rule keeps the CLEO store out of git, and .cleo/.gitignore could not be written: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    ].filter((warning) => warning !== null);
 
     // The latest debrief is available on request. Only the linked successor consumes it.
     let previousHandoff: HandoffData | null = null;
@@ -1133,7 +1142,7 @@ export async function sessionStart(
       ...(previousDebrief && { previousDebrief }),
       ...(previousHandoff && { previousHandoff }),
       instructionDelivery,
-      ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
+      ...(storeSafetyWarnings.length > 0 ? { storeSafetyWarnings } : {}),
       boundTo,
       ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
       // T15876: the conversation stayed with its holder; only this name reaches the new session.
