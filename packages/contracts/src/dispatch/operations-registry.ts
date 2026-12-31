@@ -9436,7 +9436,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'docs',
     operation: 'remove',
     description:
-      'docs.remove (mutate) — remove an attachment ref from an owner; purges blob when refCount reaches zero',
+      'docs.remove (mutate) — take a document and its earlier versions from an owner; no stored bytes are deleted',
     tier: 1,
     idempotent: true,
     sessionRequired: false,
