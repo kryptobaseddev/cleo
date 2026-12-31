@@ -2,7 +2,7 @@
 id: t16148-akb-engine-file
 tasks: [T16148]
 kind: chore
-summary: "the AKB 0.15.2 engine is vendored as one checked file for the memory pilot"
+summary: "the AKB engine is vendored as one checked file for the memory pilot"
 ---
 
 Internal groundwork for the AKB memory export: the engine file is pinned by its digest

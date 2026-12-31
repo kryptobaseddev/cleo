@@ -18,7 +18,11 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getTableName } from 'drizzle-orm';
 import { planSessionPayloadArchive } from '../sessions/session-payload-archive.js';
-import { automaticCopyUsage } from '../store/backup-sidecar.js';
+import {
+  automaticCopyUsage,
+  keptBackupUsage,
+  resolveBackupMaxBytes,
+} from '../store/backup-sidecar.js';
 import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import * as schema from '../store/tasks-schema.js';
 import type { DoctorCheck, HealthCheck } from './health.js';
@@ -143,6 +147,43 @@ export async function storeSizeHealthCheck(projectRoot: string): Promise<HealthC
     status: check.status === 'ok' ? 'pass' : check.status === 'error' ? 'fail' : 'warn',
     message: check.fix ? `${check.message}. ${check.fix}` : check.message,
     ...(check.details ? { details: check.details } : {}),
+  };
+}
+
+/**
+ * `cleo doctor` line on the backups somebody keeps (T16713). No rotation takes
+ * them and they do not count toward its limit, so their size has to be seen here.
+ *
+ * @param backupDirs - The backup directories to count (project and global).
+ * @param limitBytes - Size from which it warns; by default the rotation limit of each directory.
+ * @returns The check, or `null` when nothing is kept.
+ * @task T16713
+ */
+export function keptBackupsHealthCheck(
+  backupDirs: readonly string[],
+  limitBytes?: number,
+): HealthCheck | null {
+  const usage = backupDirs.map((dir) => ({
+    dir,
+    ...keptBackupUsage(dir),
+    limit: limitBytes ?? resolveBackupMaxBytes(dir) ?? Number.POSITIVE_INFINITY,
+  }));
+  const sets = usage.reduce((sum, u) => sum + u.sets, 0);
+  if (sets === 0) return null;
+  const bytes = usage.reduce((sum, u) => sum + u.bytes, 0);
+  const oldest = usage.flatMap((u) => u.oldest ?? []).sort()[0];
+  const full = usage.filter((u) => u.bytes > u.limit);
+  const day = oldest?.replace(/^(\d{4})(\d\d)(\d\d).*$/, '$1-$2-$3');
+  return {
+    name: 'kept_backups',
+    status: full.length > 0 ? 'warn' : 'pass',
+    message:
+      `${sets} kept backup(s), ${mb(bytes)} MB${day === undefined ? '' : `, oldest from ${day}`}; no rotation removes them` +
+      (full.length > 0
+        ? `. More than the limit of the normal history in ${full.map((u) => u.dir).join(', ')}. ` +
+          'See cleo backup list; give one back with cleo backup release <id> --reason "<why>"'
+        : ''),
+    details: { sets, bytes, oldest: oldest ?? null },
   };
 }
 

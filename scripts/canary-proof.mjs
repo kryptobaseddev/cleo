@@ -2,8 +2,9 @@
 /**
  * Find a canary of exactly this commit that installed from npm and passed the
  * sandbox soak, so a stable release need not publish and soak a candidate of
- * the same code again, nor build it again (T16253). Run by release.yml's
- * Build & Verify job.
+ * the same code again, nor build it again (T16253). A candidate tagged beside
+ * main's CI (`-rc.candidate.<n>`) counts the same: it says nothing about CI,
+ * which the stable run checks for itself. Run by release.yml's Build & Verify job.
  *
  * Prints `version=` and `run_id=` lines (step outputs) when a canary is proven,
  * nothing otherwise. It never fails: whatever cannot be read is no proof, and
@@ -20,6 +21,9 @@ import { isMain } from './lib/is-main.mjs';
 
 /** The file release-canary-soak.mjs writes in a canary's Publish job. */
 const RECEIPT = 'canary-soak.json';
+
+/** Tags whose run leaves that file; the group is the version. */
+const PROOF_TAG = /^v(\d+\.\d+\.\d+-(?:canary|rc\.candidate)\.\d+)$/;
 
 /**
  * Why a soak report does not prove a version, or null when it does.
@@ -55,18 +59,21 @@ function gh(args) {
  */
 export function provenCanary(sha, run = gh, log = console.error) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`);
-  const { workflow_runs: runs } = JSON.parse(
-    run([
-      'api',
-      `repos/{owner}/{repo}/actions/workflows/release.yml/runs?head_sha=${sha}&per_page=100`,
-    ]),
-  );
-  for (const r of runs) {
-    // A canary run is started from its tag, so the branch field names the version.
-    const version = /^v(\d+\.\d+\.\d+-canary\.\d+)$/.exec(r.head_branch ?? '')?.[1];
+  const runsWhere = (query) =>
+    JSON.parse(
+      run(['api', `repos/{owner}/{repo}/actions/workflows/release.yml/runs?${query}&per_page=100`]),
+    ).workflow_runs;
+  for (const r of runsWhere(`head_sha=${sha}`)) {
+    // Such a run is started from its tag, so the branch field names the version.
+    const version = PROOF_TAG.exec(r.head_branch ?? '')?.[1];
     if (!version || r.head_sha !== sha) continue;
     if (r.conclusion !== 'success') {
       log(`${version}: run ${r.id} is ${r.conclusion ?? r.status}`);
+      continue;
+    }
+    // Publishing skips a version npm already has, so after a moved tag the soak tested the other commit.
+    if (runsWhere(`branch=v${version}`).some((other) => other.head_sha !== sha)) {
+      log(`${version}: its tag was moved from another commit`);
       continue;
     }
     const dir = mkdtempSync(join(tmpdir(), 'canary-proof-'));

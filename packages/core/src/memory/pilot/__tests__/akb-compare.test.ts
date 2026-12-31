@@ -39,7 +39,7 @@ import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { compareMemoryAkb } from '../akb-compare.js';
-import { loadAkbEngine } from '../akb-engine.js';
+import { AKB_ENGINE_SHA256, loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
 import { MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
 import { memoryOrigin } from '../akb-proof.js';
@@ -566,6 +566,7 @@ describe('a damaged export', () => {
   async function compareWith(
     damage: (entries: readonly MemoryAkbEntry[]) => readonly MemoryAkbEntry[],
     source: (row: MemoryCarriedRow) => MemoryCarriedRow = (row) => row,
+    engineOf: string | null = AKB_ENGINE_SHA256,
   ): Promise<MemoryComparison> {
     const rows: MemoryCarriedRow[] = [];
     const report = exportMemoryTables(paths.project, 'project', (row) => rows.push(source(row)));
@@ -574,7 +575,7 @@ describe('a damaged export', () => {
     const engine = loadAkbEngine('akb');
     const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
     try {
-      const origin = memoryOrigin(scopeOf('project'), DEVICE, report);
+      const origin = { ...memoryOrigin(scopeOf('project'), DEVICE, report), engine: engineOf };
       await writeMemoryEntries(engine, store, origin, damage(entries));
     } finally {
       await store.close();
@@ -595,6 +596,23 @@ describe('a damaged export', () => {
     ...row,
     cells: row.cells.map((cell) => (cell.column === column ? { ...cell, value } : cell)),
   });
+
+  it.each([
+    ['another engine', 'e'.repeat(64), 'e'.repeat(64)],
+    ['an engine it does not name', null, 'one that it does not name'],
+  ])(
+    'fails for a file of %s, though it holds every row as it should',
+    async (_who, by, named) => {
+      const found = await compareWith(
+        (entries) => entries,
+        (row) => row,
+        by,
+      );
+      expect(found).toMatchObject({ proof: { ok: true }, disclosed: [] });
+      expect(found.unproven).toEqual([`engine: the file was made by ${named}`]);
+    },
+    120_000,
+  );
 
   it('fails for a dropped entry', async () => {
     const gone = id('brain_decisions:crlf');

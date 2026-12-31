@@ -85,6 +85,7 @@ import { PROFILE_WAIVED_GATES } from './gate-notes.js';
 import {
   ciProofFor,
   extractTypedGates,
+  mergedGateRemedy,
   mergedGateVerifyCommand,
   probeTypedGateCache,
   type TypedResultDrift,
@@ -882,9 +883,12 @@ function toolAndTypedGateBlockers(
     if (typed.advisory) continue;
     const label = `Typed gate ${typed.alias} (${typed.kind}${typed.req ? ` ${typed.req}` : ''})`;
     const mergeCommit = worktreeScope.getStore()?.typedGateCommit;
-    const mergedRun = mergeCommit
+    const treeRun = mergeCommit
       ? mergedGateVerifyCommand(taskId, context.storeRoot, root, mergeCommit, typed.req)
       : undefined;
+    const index = Number(typed.alias.slice(2)) - 1;
+    const mergedRun =
+      treeRun && mergedGateRemedy(taskId, typed.req ?? String(index), () => treeRun);
     if (typed.status === 'fail') {
       out.push({
         code: 'typed-gate-failed',
@@ -908,7 +912,9 @@ function toolAndTypedGateBlockers(
         next: mergedRun
           ? step(
               mergedRun,
-              'Run this requirement on the merge tree in a clean checkout; any checkout of this project may cache the pass.',
+              mergedRun === treeRun
+                ? 'Run this requirement on the merge tree in a clean checkout; any checkout of this project may cache the pass.'
+                : 'The test file changed after the merge: a reviewer who is not an author confirms that the newer test covers the criterion (packetSha256: cleo review packet), and its green run on main then counts.',
             )
           : typed.fix
             ? step(

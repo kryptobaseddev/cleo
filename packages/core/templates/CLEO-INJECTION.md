@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.75.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.77.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -67,10 +67,10 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 
 | Goal | Command |
 |------|---------|
-| Check session | `cleo session status` (`--session <id>` reads active/ended without rebinding; `--full` for debrief; see `projection`) |
+| Check session | `cleo session status` (`--session <id>` reads active/ended without rebinding; `--full`: debrief) |
 | Resume | `cleo resume` reads the lead handoff; `--board` shows all and may release claims. `cleo briefing` → `_withheldFetch.projectHandoff` |
 | Start session | `cleo session start` (`--scope`/`--name` default) |
-| End session (optional) | `cleo session end` |
+| End (optional) | `cleo session ready`, then `cleo session end` |
 
 Sessions bind to a linked worktree (no env needed), harness, pane, tab, CI job, ssh login, or single-agent harness process (Kimi, aider, …) across `bash -c` calls; in a human tab it runs `cleo session start`. Orchestrators, IDE hosts, `opencode serve` and daemons identify nobody: multi-agent hosts/scripts set `CLEO_SESSION_ID` per agent (`CLEO_AGENT_ID` in long-lived hosts only). `E_SESSION_UNBOUND` → `cleo session start`, `cleo session resume <id>`, `CLEO_SESSION_ID=<id>` or `--session <id>`; one-shot `ssh` exports `CLEO_SESSION_ID`. Claude Code adopts a tab's session; Agent-tool subagents inherit `CLAUDE_CODE_SESSION_ID` (own worktree resolves its session, else set `CLEO_AGENT_ID=<name>`; 2+ named agents live without an own session → `E_SESSION_AMBIGUOUS`).
 <!-- /CLEO-INJECTION:section=session-commands -->
@@ -78,17 +78,17 @@ Sessions bind to a linked worktree (no env needed), harness, pane, tab, CI job, 
 <!-- CLEO-INJECTION:section=output-contract -->
 ## CLI Output Contract (ADR-086)
 
-`cleo` stdout = ONE LAFS envelope per call (single JSON object + `\n`). All logs/progress → stderr. NEVER pipe through `tail`/`jq`/`python` — use flags.
+`cleo` stdout = ONE LAFS envelope per call. Logs → stderr. With `--field` or `--output id` a failure prints nothing there; safe form: `id=$(cleo add 'X' --acceptance "..." --field /data/created/0) || exit 1`. NEVER pipe through `tail`/`jq`/`python` — use flags.
 
 | Need | Flag | Example |
 |------|------|---------|
-| Scalar extract | `--field <jsonpointer>` | mutate: `id=$(cleo add 'X' --acceptance "..." --field /data/created/0)` · read: `st=$(cleo show T123 --field /data/task/status)` |
+| Scalar extract | `--field <jsonpointer>` | `st=$(cleo show T123 --field /data/task/status)` |
 | ID-only pipeline | `--output id` | `cleo list --parent EPIC --output id --limit 0` — **`--limit 0` means EVERY match on BOTH `list` and `find`** (find: open tasks unless `--all`); without it list returns 10, find 20 |
 | Returned/affected count | `--output count` | `cleo list --parent EPIC --status pending --output count` |
 | TSV / silent / 1-line | `--output table` · `--output silent` · `--summary` | `cleo update T123 --status done --output silent` |
 | Suppress stderr / full record | `--quiet` · `--full` | `cleo show T123 --full` |
 
-**READ/MUTATE nesting differs:** mutations are FLAT; reads nest: `cleo show` uses `/data/task/status`, NEVER `/data/status`. A wrong pointer fails with `E_FIELD_NOT_FOUND` and lists the valid ones. `cleo verify` returns its full object at `--field /data/verification`.
+**Mutations are FLAT; reads nest:** `cleo show` uses `/data/task/status`, NEVER `/data/status`. A wrong pointer fails with `E_FIELD_NOT_FOUND` and lists the valid ones. `cleo verify` returns its full object at `--field /data/verification`.
 
 Mutations (`add`, `add-batch`, `update`, `complete`, `delete`, `cancel`, `restore`) return `{count, created[], updated[], deleted[], ids[]}`: use `/data/created/0`, `/data/updated/0`, `/data/deleted/0`, `/data/count` (`ids[]` is deprecated). Deletion is a soft archive: `cleo delete <id> --cascade` includes descendants; `--force` alone orphans children and permits dependents; without either, parents with children are rejected.
 <!-- /CLEO-INJECTION:section=output-contract -->

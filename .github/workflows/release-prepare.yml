@@ -131,8 +131,8 @@ jobs:
       reused-ci-run-url: ${{ steps.tests.outputs.reused_url }}
     steps:
       - uses: actions/checkout@v4
-      # T16445: the nightly macOS suite is red or older than 24 hours: start it
-      # on main now. The release does not wait for it.
+      # T16445: no full macOS suite on main speaks for this commit: start it now.
+      # This workflow does not wait for it; release.yml does (T16450).
       - name: Start the full macOS suite on main when it is due (T16445)
         if: hashFiles('scripts/macos-main-fresh.mjs') != ''
         continue-on-error: true

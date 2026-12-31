@@ -280,6 +280,13 @@ export function startMcpServer(handler: GatewayHandler, opts?: McpServerOptions)
       return;
     }
 
+    if (req?.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+      output.write(`${JSON.stringify(rpcError(null, -32600, 'Invalid Request'))}\n`);
+      return;
+    }
+    // MCP notifications have no id and never receive a reply, even for an unknown method.
+    if (!Object.hasOwn(req, 'id')) return;
+
     handleRequest(handler, req)
       .then((response) => {
         output.write(`${JSON.stringify(response)}\n`);

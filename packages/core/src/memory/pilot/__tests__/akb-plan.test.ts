@@ -17,7 +17,7 @@ import type { BrainDecisionRow } from '../../../store/schema/memory-schema.js';
 import { camelRow } from '../../../store/typed-query.js';
 import { isCurrentMemoryEntry, memoryEligibilityClause } from '../../eligibility.js';
 import { scanObservationSupersedeEdges } from '../../supersede-repair.js';
-import { AKB_RULES, memorySpace, planAkbEntries } from '../akb-plan.js';
+import { AKB_RULES, memorySpace, planAkbEntries, standingOf } from '../akb-plan.js';
 
 const PROJECT = { scope: 'project', projectId: 'synthetic-one' } as const;
 const NOW = new Date('2026-06-01T00:00:00.000Z');
@@ -338,9 +338,20 @@ describe('each table and each kind of row', () => {
   ])('a decision that is %s', (_what, more, standing, from, to, replaced) => {
     const made = plan(decision('a', more), next);
     const { successor, ...found } = entry(made, 'a');
-    expect(found).toMatchObject({ audience: 'internal', from, to, data: { standing } });
+    expect(found).toMatchObject({ audience: 'internal', from, to });
+    expect(standingOf(found.data)).toBe(standing);
     expect(successor).toBe(replaced ? entry(made, 'next').key : undefined);
   });
+});
+
+it.each([
+  [undefined],
+  ['proposed'],
+  [{}],
+  [{ proposed: false }],
+  [{ proposed: true, accepted: true }],
+])('reads no status from %j', (standing) => {
+  expect(standingOf({ standing })).toBeUndefined();
 });
 
 describe('what replaced a row', () => {
@@ -356,9 +367,12 @@ describe('what replaced a row', () => {
       to: '2026-01-02T00:00:00.000Z',
       successor: entry(made, 'two').key,
       audience: 'internal',
-      data: { standing: 'superseded' },
+      data: { standing: { superseded: true } },
     });
-    expect(entry(made, 'two')).toMatchObject({ to: null, data: { standing: 'unverified' } });
+    expect(entry(made, 'two')).toMatchObject({
+      to: null,
+      data: { standing: { unverified: true } },
+    });
   });
 
   it.each<[string, MemoryCarriedRow[]]>([
@@ -368,7 +382,8 @@ describe('what replaced a row', () => {
     ['is less open', [decision('two', { created_at: DAY_2, peer_scope: 'team' })]],
   ])('closes the older one when its successor %s', (_what, others) => {
     const older = entry(plan(decision('one', next('two')), ...others), 'one');
-    expect(older).toMatchObject({ audience: 'restricted', data: { standing: 'superseded' } });
+    expect(older).toMatchObject({ audience: 'restricted' });
+    expect(standingOf(older.data)).toBe('superseded');
     expect(older.successor).toBeUndefined();
   });
 
@@ -498,9 +513,12 @@ describe('ties and dates', () => {
 });
 
 it('names nothing of the row or the project in a key, and keeps projects apart', () => {
-  const one = plan(decision('D001')).entries[0]?.key;
+  const [made] = plan(decision('D001')).entries;
+  const one = made?.key;
   const other = { scope: 'project', projectId: 'synthetic-two' } as const;
-  expect(one).toMatch(/^decision\.[a-z]{40}$/);
+  // The digit keeps AKB from completing the beginning of a word to the letters.
+  expect(one).toMatch(/^0[a-z]{40}$/);
+  expect(made?.title).not.toMatch(/[\p{L}\p{N}]/u);
   expect(planAkbEntries([decision('D001')], other, NOW).entries[0]?.key).not.toBe(one);
   expect(memorySpace(PROJECT)).toMatch(/^project:[a-z]{40}$/);
   expect(memorySpace(PROJECT)).not.toBe(memorySpace(other));

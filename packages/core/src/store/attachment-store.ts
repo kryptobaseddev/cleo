@@ -406,7 +406,8 @@ export interface AttachmentStore {
    *     `linksCleared: true` when graph links an earlier removal left to this owner were
    *     removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
-   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
+   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0); a doc it replaced
+   *     stays superseded (T16409)
    */
   deref(
     attachmentId: string,
@@ -1215,17 +1216,33 @@ export function createAttachmentStore(): AttachmentStore {
             )?.n ?? 0;
 
           if (newCount === 0) {
+            // T16409: other docs' supersession pointers reference this row (a foreign key).
+            const { releaseSupersessionOfRemovedRow } = await import('../docs/supersede.js');
+            const { getProjectRoot } = await import('../paths.js');
+            const lostNames = await releaseSupersessionOfRemovedRow(
+              db,
+              cwd ?? getProjectRoot(),
+              attachmentId,
+            );
             // No refs remain — delete the registry row.
             await db.delete(attachments).where(eq(attachments.id, attachmentId)).run();
 
             nativeDb.prepare('COMMIT').run();
 
+            if (lostNames?.length) {
+              const { pushWarning } = await import('../output.js');
+              for (const warning of lostNames) pushWarning(warning);
+            }
+
             // T14113: a removed doc's body links leave the graph with it
             // (post-commit and best-effort, like the put-path graph refresh).
             if (existing.slug) {
               try {
-                const { syncDocBodyWikilinks } = await import('../docs/wikilinks.js');
+                const { rebuildDocsWikilinks, syncDocBodyWikilinks } = await import(
+                  '../docs/wikilinks.js'
+                );
                 await syncDocBodyWikilinks(existing.slug, [], { projectRoot: cwd });
+                if (lostNames) await rebuildDocsWikilinks({ projectRoot: cwd });
               } catch {
                 // `cleo docs doctor` can re-derive the graph.
               }

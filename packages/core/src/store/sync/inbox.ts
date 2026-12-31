@@ -25,9 +25,12 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { LEDGER_TXN_VERSION, LedgerTxn } from '@cleocode/contracts/ledger';
+import type { TableScope } from '@cleocode/contracts';
+import { LEDGER_TXN_VERSION, type LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
+import { isDeviceOnlyTable } from '../table-classification.js';
 import { withImmediateTransaction } from './clock-store.js';
+import { hasTable } from './schema.js';
 
 /** A transaction's apply status in the inbox. */
 export type InboxStatus =
@@ -113,6 +116,9 @@ type InboxRow = {
  * pruned after a verified checkpoint is never staged again. Counter deltas
  * rely on it.
  *
+ * Ops of a table that never leaves its device are left out: an older release
+ * still sends them, and nothing of them is kept here (T16694).
+ *
  * @param db - The store (the journal schema applied); opens its own
  *   transaction unless the caller holds one.
  * @param stream - The stream id.
@@ -143,7 +149,7 @@ export function stageTxns(
         segment.replicaSeq,
         segment.deviceId,
         segment.schemaVersion,
-        JSON.stringify(txn),
+        JSON.stringify({ ...txn, ops: txn.ops.filter((op) => !isDeviceOnlyTable(op.t)) }),
         txn.hlc,
         nowIso,
       );
@@ -152,6 +158,181 @@ export function stageTxns(
     return staged;
   };
   return db.isTransaction ? run() : withImmediateTransaction(db, run);
+}
+
+/** A row or some fields of the merged state a copy reconcile could not place here (T16721). */
+export interface LeftOutOp {
+  readonly op: LedgerOp;
+  /** The replica that wrote it, and its device when known. */
+  readonly origin: string;
+  readonly deviceId: string;
+  /** Why it did not fit. */
+  readonly reason: string;
+}
+
+/**
+ * Keep what a copy reconcile could not place as received transactions that
+ * wait (T16721): the store takes the merged state's pull position, so the
+ * stream never sends them again, and each apply tries them. They have no
+ * place on the stream, so both their numbers count down from -1, before all it
+ * sends: no segment has such a number. The apply never gives one up
+ * ({@link isLeftOut}).
+ *
+ * @param db - The store, inside the reconcile's transaction.
+ * @param o - The stream, the store's scope, and the time.
+ * @param left - What was left out, one op each.
+ */
+export function stageLeftOut(
+  db: DatabaseSync,
+  o: { readonly stream: string; readonly scope: TableScope; readonly nowIso: string },
+  left: readonly LeftOutOp[],
+): void {
+  if (left.length === 0) return;
+  const first = db
+    .prepare('SELECT min(seq) AS seq FROM _sync_inbox WHERE stream = ? AND seq < 0')
+    .get(o.stream) as { seq: number | null };
+  left.forEach(({ op, origin, deviceId, reason }, i) => {
+    const seq = Number(first.seq ?? 0) - 1 - i;
+    const txn: LedgerTxn = {
+      v: LEDGER_TXN_VERSION,
+      txn: `${origin}:left-out:${-seq}`,
+      hlc: op.h,
+      project: null,
+      scope: o.scope,
+      via: 'rebind',
+      kind: 'repair',
+      actor: null,
+      ops: [op],
+      sig: '',
+    };
+    stageTxns(
+      db,
+      o.stream,
+      {
+        seq,
+        replicaId: origin,
+        replicaSeq: seq,
+        deviceId,
+        schemaVersion: SYNC_SCHEMA_VERSION,
+        txns: [txn],
+      },
+      o.nowIso,
+    );
+    markTxns(db, [{ stream: o.stream, seq, txnIdx: 0 }], 'pending', { reason, nowIso: o.nowIso });
+  });
+}
+
+/** Why a row of a table with secrets waits: it is never applied without its secret (T16757). */
+export const HAS_SECRET = 'it has a secret this computer could not fetch with it';
+
+/** Whether an inbox position is a row {@link stageLeftOut} kept, not a transaction of the stream. */
+export const isLeftOut = (key: InboxKey): boolean => key.seq < 0;
+
+/**
+ * End the waiting of a row {@link stageLeftOut} kept, and of its fields: the
+ * stream deleted it. A delete removes a row whatever the clocks say, so an
+ * insert dated later must not bring it back here alone.
+ *
+ * @param db - The store, inside the applier's transaction.
+ * @param stream - The stream id.
+ * @param row - The deleted row.
+ * @param nowIso - The time.
+ * @returns The positions that wait no more.
+ */
+export function endLeftOut(
+  db: DatabaseSync,
+  stream: string,
+  row: { readonly t: string; readonly u: string },
+  nowIso: string,
+): InboxKey[] {
+  const keys = (
+    db
+      .prepare(
+        `SELECT seq, txn_idx FROM _sync_inbox
+          WHERE stream = ? AND seq < 0 AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})
+            AND json_extract(txn_json, '$.ops[0].t') = ? AND json_extract(txn_json, '$.ops[0].u') = ?`,
+      )
+      .all(stream, ...UNRESOLVED_INBOX_STATUSES, row.t, row.u) as Array<{
+      seq: number;
+      txn_idx: number;
+    }>
+  ).map((k) => ({ stream, seq: Number(k.seq), txnIdx: Number(k.txn_idx) }));
+  markTxns(db, keys, 'applied', { reason: 'the stream deleted the row', nowIso });
+  return keys;
+}
+
+/**
+ * Forget what waits up to a position of the stream (T16721): the merged state
+ * a reconcile takes over has decided all of it, and what still does not fit is
+ * staged anew. Left here, an old insert or delete could apply after it.
+ *
+ * @param db - The store, inside the reconcile's transaction.
+ * @param stream - The stream id.
+ * @param upTo - The merged state's pull position.
+ * @returns The positions forgotten.
+ */
+export function forgetWaitingTxns(db: DatabaseSync, stream: string, upTo: number): InboxKey[] {
+  return (
+    db
+      .prepare(
+        `DELETE FROM _sync_inbox
+          WHERE stream = ? AND seq <= ? AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})
+          RETURNING stream, seq, txn_idx AS txnIdx`,
+      )
+      .all(stream, upTo, ...UNRESOLVED_INBOX_STATUSES) as Array<Record<keyof InboxKey, never>>
+  ).map((k) => ({ stream: String(k.stream), seq: Number(k.seq), txnIdx: Number(k.txnIdx) }));
+}
+
+/**
+ * Take over the received transactions the merged state itself holds
+ * unapplied, such as one of a newer schema (T16721): the store takes its pull
+ * position, so the stream never sends them again.
+ *
+ * @param db - The store, inside the reconcile's transaction.
+ * @param merged - The merged state.
+ * @param stream - The stream id.
+ */
+export function keepWaitingTxns(db: DatabaseSync, merged: DatabaseSync, stream: string): void {
+  if (!hasTable(merged, '_sync_inbox')) return;
+  const cols =
+    'stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, hlc, status, reason, staged_at';
+  const rows = merged
+    .prepare(
+      `SELECT ${cols} FROM _sync_inbox
+        WHERE stream = ? AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})`,
+    )
+    .all(stream, ...UNRESOLVED_INBOX_STATUSES);
+  const ins = db.prepare(
+    `INSERT INTO _sync_inbox (${cols}) VALUES (${cols.replaceAll(/\w+/g, '?')})
+     ON CONFLICT (stream, seq, txn_idx) DO NOTHING`,
+  );
+  for (const row of rows) ins.run(...Object.values(row));
+}
+
+/**
+ * The rows {@link stageLeftOut} kept that still wait, with the reason. Read-only.
+ *
+ * @param db - The store.
+ * @param stream - The stream id.
+ * @returns The rows, oldest first; empty when the store has no inbox.
+ */
+export function leftOutRows(
+  db: DatabaseSync,
+  stream: string,
+): Array<{ table: string; uid: string; reason: string }> {
+  if (!hasTable(db, '_sync_inbox')) return [];
+  return db
+    .prepare(
+      `SELECT json_extract(txn_json, '$.ops[0].t') AS "table", json_extract(txn_json, '$.ops[0].u') AS uid,
+              coalesce(reason, status) AS reason
+         FROM _sync_inbox WHERE stream = ? AND seq < 0
+          AND status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')}) ORDER BY seq DESC`,
+    )
+    .all(stream, ...UNRESOLVED_INBOX_STATUSES) as Array<{
+    table: string;
+    uid: string;
+    reason: string;
+  }>;
 }
 
 const keyOf = (r: InboxRow): InboxKey => ({ stream: r.stream, seq: r.seq, txnIdx: r.txn_idx });
@@ -402,6 +583,24 @@ export function markTxns(
       k.txnIdx,
     );
   }
+}
+
+/**
+ * Received transactions a store has not applied yet, on any stream. Read-only, and no
+ * server is asked: what was not received yet is not counted.
+ *
+ * @param db - The store.
+ * @returns Their number, 0 when the store has no journal.
+ */
+export function unappliedCount(db: DatabaseSync): number {
+  if (!hasTable(db, '_sync_inbox')) return 0;
+  const row = db
+    .prepare(
+      `SELECT count(*) AS n FROM _sync_inbox
+        WHERE status IN (${UNRESOLVED_INBOX_STATUSES.map(() => '?').join(', ')})`,
+    )
+    .get(...UNRESOLVED_INBOX_STATUSES);
+  return Number(row?.n ?? 0);
 }
 
 /**

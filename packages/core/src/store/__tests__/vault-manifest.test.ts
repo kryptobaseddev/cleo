@@ -268,6 +268,13 @@ describe('buildVaultManifest', () => {
 });
 
 describe('compareVaultManifests / sameVaultManifest', () => {
+  it('a table that stays on its device is no difference: an older snapshot still counts it (T16694)', () => {
+    const a = build(projectDb('a')).manifest;
+    const older = { tables: { ...a.tables, tasks_goal: { rows: 2, hash: 'f'.repeat(64) } } };
+    expect(sameVaultManifest(a, older)).toBe(true);
+    expect(compareVaultManifests(a, older).map((d) => d.table)).not.toContain('tasks_goal');
+  });
+
   it('compares table by table over the union of both sides', () => {
     const a = build(projectDb('a')).manifest;
     const b = build(

@@ -30,6 +30,8 @@ const hostOnly = new Map([
     'recent',
     'lessons',
   ].map((op) => ['memory.' + op, 'memory read']),
+  ['goal.list', 'project goal read'],
+  ...['status', 'progress', 'draft.show'].map((op) => ['goal.' + op, 'goal read']),
 ]);
 
 function unique(values, label) {
@@ -86,7 +88,9 @@ export function compareNexusCatalogs(host, wire, listings) {
     if (hostOnly.has(key)) {
       assert.ok(!allowed.has(key) && !full.has(tool), 'review newly exposed ' + tool);
       assert.equal(write, key === 'check.review.verdict', 'changed host access for ' + tool);
-      assert.equal(bound.has(key), write, 'changed session binding for ' + tool);
+      // T16332: goal reads act as the calling session too.
+      const binds = write || hostOnly.get(key) === 'goal read';
+      assert.equal(bound.has(key), binds, 'changed session binding for ' + tool);
     } else if (discovery.has(key)) {
       assert.ok(
         !write && !bound.has(key) && (!full.has(tool) || allowed.has(key)),

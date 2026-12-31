@@ -28,6 +28,7 @@ import type {
   GoalCheck,
   GoalContract,
   GoalCriterion,
+  GoalPlanLink,
   Task,
   TaskSize,
 } from '@cleocode/contracts';
@@ -48,6 +49,7 @@ import {
   resolveGateTimeoutMs,
 } from '../tasks/gate-runner.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
+import { GOAL_ID } from './draft-paths.js';
 
 /** One task and its stored criterion rows, the input of {@link buildGoalDraft}. */
 export interface GoalDraftTask {
@@ -73,9 +75,6 @@ const SIZE_BUDGET: Record<TaskSize, { turns: number; wallMs: number }> = {
   medium: { turns: 40, wallMs: 10_800_000 },
   large: { turns: 80, wallMs: 28_800_000 },
 };
-
-/** CLEO Goal ids: a kebab-case slug that equals the goal directory name. */
-export const GOAL_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** A process command as a shell line: `cd <cwd> && env K=V <words>`. */
 function shellLine(words: readonly string[], cwd?: string, env?: Record<string, string>): string {
@@ -216,7 +215,8 @@ export function goalSlug(ids: readonly string[]): string {
  *
  * @param tasks - The tasks the goal serves, first is the primary.
  * @param invariantCommands - Resolved lint/typecheck command lines.
- * @param opts - Project root (gate cwd and commands resolve against it) and an explicit goal id.
+ * @param opts - Project root (gate cwd and commands resolve against it), an explicit goal id and
+ *   the plan the goal is made from.
  * @returns The contract; every criterion `proves` the AC it came from.
  * @example
  * ```ts
@@ -226,7 +226,7 @@ export function goalSlug(ids: readonly string[]): string {
 export function buildGoalDraft(
   tasks: readonly GoalDraftTask[],
   invariantCommands: readonly string[],
-  opts: { root: string; id?: string },
+  opts: { root: string; id?: string; plan?: GoalPlanLink },
 ): GoalContract {
   const ids = tasks.map((t) => t.task.id);
   const criteria: GoalCriterion[] = [];
@@ -267,7 +267,8 @@ export function buildGoalDraft(
         )
         .join('\n\n'),
     },
-    outcome: `Every acceptance criterion of ${ids.join(', ')} holds and its check proves it`,
+    // Goal compares outcomes independently of intent. Boilerplate blocks unrelated work.
+    outcome: tasks.map(({ task }) => `${task.id}: ${task.title}`).join('\n'),
     scope: { in: [], out: [] },
     non_goals: [`Changes outside the acceptance criteria of ${ids.join(', ')}`],
     constraints: [],
@@ -279,7 +280,8 @@ export function buildGoalDraft(
       check: { kind: 'command', run, expect: { exit: 0 } },
     })),
     cleo: { tasks: ids.map((id) => ({ id })) },
-    protect: ['.cleo/**'],
+    // Not .cleo: CLEO writes there itself, and a goal cannot finish after such a change (T16662).
+    protect: [],
     assumptions: [],
     plan: [],
     budget,
@@ -293,7 +295,7 @@ export function buildGoalDraft(
     },
     verification: { mode: 'host+verifier', max_rejections: 3, read: [] },
     execution: {},
-    meta: {},
+    meta: opts.plan ? { plan: opts.plan } : {},
   };
 }
 
@@ -314,7 +316,7 @@ export function renderGoalYaml(contract: GoalContract): string {
  * Draft a goal for tasks and write it, refusing to overwrite an existing file.
  *
  * @param taskIds - Task ids; the first names the goal.
- * @param opts - Project root and an explicit output path.
+ * @param opts - Project root, an explicit output path and the plan it is made from.
  * @returns The written path and contract, or the refusal.
  * @example
  * ```ts
@@ -324,7 +326,7 @@ export function renderGoalYaml(contract: GoalContract): string {
  */
 export async function draftGoal(
   taskIds: readonly string[],
-  opts: { projectRoot?: string; out?: string } = {},
+  opts: { projectRoot?: string; out?: string; plan?: GoalPlanLink } = {},
 ): Promise<EngineResult<GoalDraftResult>> {
   try {
     const root = realpathSync(opts.projectRoot ?? getProjectRoot());
@@ -368,7 +370,7 @@ export async function draftGoal(
       const r = resolveToolCommand(tool, root);
       return r.ok ? [joinCommandLine([r.command.cmd, ...r.command.args])] : [];
     });
-    const contract = buildGoalDraft(tasks, invariants, { root, id });
+    const contract = buildGoalDraft(tasks, invariants, { root, id, plan: opts.plan });
     let ancestor = dirname(path);
     while (!existsSync(ancestor)) ancestor = dirname(ancestor);
     if (!isWithin(root, realpathSync(ancestor))) refuseOutside();

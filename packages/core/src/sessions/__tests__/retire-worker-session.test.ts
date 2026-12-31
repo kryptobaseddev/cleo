@@ -20,7 +20,12 @@ import type { Session } from '@cleocode/contracts';
 import { computeProjectHash } from '@cleocode/paths';
 import { acquireWorktreeTaskLock, readWorktreeTaskLock } from '@cleocode/worktree';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { markWorkerExited, recordWorker } from '../../orchestrate/worker-records.js';
+import { hooks } from '../../hooks/registry.js';
+import {
+  markWorkerExited,
+  reconcileWorkerExits,
+  recordWorker,
+} from '../../orchestrate/worker-records.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { getSession, setSessionSpawnedBy } from '../../store/session-store.js';
 import { gcSessions } from '../index.js';
@@ -95,6 +100,99 @@ describe('spawned worker sessions are retired with their worker (T14690)', () =>
     // The lead's session and lock are untouched.
     expect((await getSession(LEAD, env.tempDir))?.status).toBe('active');
     expect(readWorktreeTaskLock(hash, 'T1')?.sessionId).toBe(LEAD);
+  });
+
+  describe('claims of a finished worker (T16371)', () => {
+    const dead = () => false;
+    const holder = async (taskId: string) =>
+      (await env.accessor.loadSingleTask(taskId))?.claim?.sessionId;
+    const claim = (taskId: string, sessionId: string) =>
+      env.accessor.claimTask(taskId, { sessionId, agentId: null, mode: 'acquire' });
+    const record = (instanceId: string, taskId: string, pid: number | null) =>
+      recordWorker(
+        {
+          taskId,
+          instanceId,
+          agentId: `spawn-agent-${taskId}`,
+          provider: 'claude-code',
+          pid,
+          pgid: null,
+          worktree: join(env.tempDir, `wt-${taskId}`),
+          leadMailbox: null,
+          sessionId: WORKER,
+        },
+        env.tempDir,
+      );
+    /** Store the stop, then die before the session is ended. */
+    const crashAfterStop = async () => {
+      const spy = vi.spyOn(hooks, 'dispatch').mockImplementationOnce(() => {
+        throw new Error('killed');
+      });
+      await expect(
+        markWorkerExited({ instanceId: 'inst-t2' }, 'complete', env.tempDir),
+      ).rejects.toThrow('killed');
+      spy.mockRestore();
+      expect(await holder('T2')).toBe(WORKER);
+    };
+
+    beforeEach(async () => {
+      // Not `active`: seedTasks gives such a task a claim of the bound test session (T14268).
+      await seedTasks(env.accessor, [
+        { id: 'T2', title: 'Work', type: 'task', status: 'pending', priority: 'medium' },
+        { id: 'T3', title: 'Other', type: 'task', status: 'pending', priority: 'medium' },
+      ]);
+      await seed(LEAD, now);
+      await seed(WORKER, now, LEAD);
+      await claim('T2', WORKER);
+      await record('inst-t2', 'T2', 999_999);
+    });
+
+    it('releases what the worker holds and leaves another session its claim', async () => {
+      await claim('T3', LEAD);
+      await markWorkerExited({ instanceId: 'inst-t2' }, 'complete', env.tempDir);
+      expect(await holder('T2')).toBeUndefined();
+      expect(await holder('T3')).toBe(LEAD);
+
+      await claim('T2', LEAD);
+      await markWorkerExited({ instanceId: 'inst-t2' }, 'complete', env.tempDir);
+      await reconcileWorkerExits(env.tempDir, dead);
+      expect(await holder('T2')).toBe(LEAD);
+    });
+
+    it('releases it on the next status after a crash between stop and release', async () => {
+      await crashAfterStop();
+      await reconcileWorkerExits(env.tempDir, () => true);
+      expect(await holder('T2')).toBe(WORKER);
+      expect(await reconcileWorkerExits(env.tempDir, dead)).toEqual([]);
+      expect(await holder('T2')).toBeUndefined();
+      expect((await getSession(WORKER, env.tempDir))?.status).toBe('orphaned');
+    });
+
+    it('never ends a session that was resumed afterwards', async () => {
+      await markWorkerExited({ instanceId: 'inst-t2' }, 'complete', env.tempDir);
+      const ended = await getSession(WORKER, env.tempDir);
+      if (!ended) throw new Error('worker session missing');
+      await env.accessor.upsertSingleSession({ ...ended, status: 'active', endedAt: undefined });
+      await reconcileWorkerExits(env.tempDir, dead);
+      expect((await getSession(WORKER, env.tempDir))?.status).toBe('active');
+    });
+
+    it('leaves a session alone that was used after the stop', async () => {
+      await crashAfterStop();
+      const used = await getSession(WORKER, env.tempDir);
+      if (!used) throw new Error('worker session missing');
+      const later = new Date(Date.now() + 60_000).toISOString();
+      await env.accessor.upsertSingleSession({ ...used, lastActivity: later });
+      await reconcileWorkerExits(env.tempDir, dead);
+      expect(await holder('T2')).toBe(WORKER);
+    });
+
+    it('leaves a session alone that serves another open worker', async () => {
+      await crashAfterStop();
+      await record('inst-t3', 'T3', null);
+      await reconcileWorkerExits(env.tempDir, dead);
+      expect(await holder('T2')).toBe(WORKER);
+    });
   });
 
   it('AC2: gc --workers dry-runs, then orphans only dead spawned workers and frees their locks', async () => {

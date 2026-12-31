@@ -186,6 +186,12 @@ const backupSubCommand = defineCommand({
         'With --snapshot/--id: project (.cleo/cleo.db, the default) or global (<CLEO_HOME>/cleo.db: the global brain, nexus, agent registry). A global restore needs every cleo process stopped (agent sessions, daemons, Studio): nearly all of them hold the global store open',
       default: 'project',
     },
+    force: {
+      type: 'boolean',
+      description:
+        'With --snapshot/--id: you vouch that no process of any user or container has the store open, when that cannot be checked. A process that is seen is refused all the same',
+      default: false,
+    },
     'confirm-owner-store': {
       type: 'boolean',
       description:
@@ -206,6 +212,7 @@ const backupSubCommand = defineCommand({
           dryRun: args['dry-run'] === true,
           allowExternal: args['allow-external'] === true,
           confirmOwnerStore: args['confirm-owner-store'] === true,
+          assumeStoppedIfUnverifiable: args.force === true,
           cwd: process.cwd(),
         });
         if (result.partial === true) {
@@ -223,7 +230,11 @@ const backupSubCommand = defineCommand({
         cliOutput(result, {
           command: 'restore',
           operation: 'admin.backup.restore-store',
-          ...(result.dryRun ? { message: 'Dry run - no changes made' } : {}),
+          ...(result.dryRun
+            ? {
+                message: `Dry run - no changes made${result.blocked ? `. The real run would be refused now: ${result.blocked.reason}` : ''}`,
+              }
+            : {}),
         });
         return;
       }

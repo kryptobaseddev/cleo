@@ -422,11 +422,12 @@ export type QueryTasksTraverseData = {
 
 export type QueryTasksTraverseResponses = {
     /**
-     * Workgraph result — top-level keys: rootId, direction, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
+     * Workgraph result — top-level keys: truncated, rootId, direction, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
      */
     200: {
         success: true;
         data: {
+            truncated?: true;
             rootId: string;
             direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
             nodes: Array<{
@@ -728,6 +729,7 @@ export type QueryTasksWorkgraphAuditResponses = {
         data: {
             rootId: string;
             hierarchy: {
+                truncated?: true;
                 valid: boolean;
                 violations: Array<{
                     code: 'E_WORKGRAPH_PARENT_TYPE_MATRIX';
@@ -739,6 +741,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                 }>;
             };
             traversal: {
+                truncated?: true;
                 rootId: string;
                 direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
                 nodes: Array<{
@@ -853,6 +856,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                 }>;
             };
             relationEdges?: {
+                truncated?: true;
                 rootId: string;
                 direction: 'out' | 'in' | 'both';
                 edges: Array<{
@@ -1430,6 +1434,39 @@ export type QueryTasksPlanResponses = {
 };
 
 export type QueryTasksPlanResponse = QueryTasksPlanResponses[keyof QueryTasksPlanResponses];
+
+export type QueryTasksPlansData = {
+    body?: {
+        /**
+         * Task id, slug or plain words; every open plan without it
+         */
+        query?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tasks/plans';
+};
+
+export type QueryTasksPlansResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryTasksPlansResponse = QueryTasksPlansResponses[keyof QueryTasksPlansResponses];
 
 export type QueryTasksCompletionListData = {
     body: {
@@ -4581,7 +4618,12 @@ export type QueryAdminStatsResponses = {
 export type QueryAdminStatsResponse = QueryAdminStatsResponses[keyof QueryAdminStatsResponses];
 
 export type QueryAdminContextData = {
-    body?: never;
+    body?: {
+        /**
+         * Session to read the context window of (default: the current one)
+         */
+        session?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/admin/context';
@@ -4957,7 +4999,12 @@ export type QueryToolsSkillListResponses = {
 export type QueryToolsSkillListResponse = QueryToolsSkillListResponses[keyof QueryToolsSkillListResponses];
 
 export type QueryToolsSkillShowData = {
-    body?: never;
+    body?: {
+        /**
+         * Name of the skill
+         */
+        name?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.show';
@@ -5069,7 +5116,12 @@ export type QueryToolsSkillDispatchResponses = {
 export type QueryToolsSkillDispatchResponse = QueryToolsSkillDispatchResponses[keyof QueryToolsSkillDispatchResponses];
 
 export type QueryToolsSkillVerifyData = {
-    body?: never;
+    body?: {
+        /**
+         * Name of the skill, or its folder at the command line
+         */
+        name?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.verify';
@@ -7678,7 +7730,7 @@ export type MutateSessionDirectiveReplaceData = {
         /**
          * Why it changed
          */
-        reason?: string;
+        reason: string;
     };
     path?: never;
     query?: never;
@@ -7911,6 +7963,10 @@ export type MutateOrchestrateSpawnExecuteData = {
          * Verified AgentMBX mailbox for worker reports
          */
         leadMbx?: string;
+        /**
+         * T16374: start a persistent agent under this role name instead of a worker named after the task; leads and orchestrators only
+         */
+        role?: string;
         /**
          * T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn
          */
@@ -10483,7 +10539,60 @@ export type QueryAdminBackupResponses = {
 export type QueryAdminBackupResponse = QueryAdminBackupResponses[keyof QueryAdminBackupResponses];
 
 export type MutateAdminBackupData = {
-    body?: never;
+    body?: {
+        /**
+         * Omit to create a backup; restore, keep and release take backupId, restore.file takes file
+         */
+        action?: 'restore' | 'restore.file' | 'keep' | 'release';
+        /**
+         * Kind of the new backup, a plain name (default: snapshot)
+         */
+        type?: string;
+        /**
+         * Note to keep with the new backup
+         */
+        note?: string;
+        /**
+         * Keep the new backup from every rotation, and why
+         */
+        keep?: string;
+        /**
+         * keep, release: why
+         */
+        reason?: string;
+        /**
+         * ID of the backup to restore, keep or release
+         */
+        backupId?: string;
+        /**
+         * Which backup the ID names: of this project (default) or of the global store
+         */
+        scope?: 'project' | 'global';
+        /**
+         * Restore over data that is already there
+         */
+        force?: boolean;
+        /**
+         * Allow a restore from a worktree to replace the store of the owning project
+         */
+        confirmOwnerStore?: boolean;
+        /**
+         * Backup file to restore (action restore.file)
+         */
+        file?: string;
+        /**
+         * Show what restore.file would do and write nothing
+         */
+        dryRun?: boolean;
+        /**
+         * Directory for the new backup, outside the rotation
+         */
+        destination?: string;
+        /**
+         * Also back up the global store
+         */
+        includeGlobal?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/admin/backup/mutate';
@@ -10651,7 +10760,20 @@ export type MutateAdminInjectGenerateResponses = {
 export type MutateAdminInjectGenerateResponse = MutateAdminInjectGenerateResponses[keyof MutateAdminInjectGenerateResponses];
 
 export type MutateToolsSkillInstallData = {
-    body?: never;
+    body?: {
+        /**
+         * Name to install the skill under
+         */
+        name?: string;
+        /**
+         * Where the skill comes from: library:NAME (default), owner/repo, a GitHub or GitLab URL, @author/name, or a local path at the command line
+         */
+        source?: string;
+        /**
+         * Install for every project (default) or for this one
+         */
+        isGlobal?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.install';
@@ -10679,7 +10801,16 @@ export type MutateToolsSkillInstallResponses = {
 export type MutateToolsSkillInstallResponse = MutateToolsSkillInstallResponses[keyof MutateToolsSkillInstallResponses];
 
 export type MutateToolsSkillUninstallData = {
-    body?: never;
+    body?: {
+        /**
+         * Name of the installed skill
+         */
+        name?: string;
+        /**
+         * Remove the global install (default) or that of this project
+         */
+        isGlobal?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/tools/skill.uninstall';
@@ -19133,3 +19264,199 @@ export type MutateAdminJanitorRunResponses = {
 };
 
 export type MutateAdminJanitorRunResponse = MutateAdminJanitorRunResponses[keyof MutateAdminJanitorRunResponses];
+
+export type QueryGoalListData = {
+    body?: {
+        /**
+         * Only this project goal
+         */
+        slug?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/list';
+};
+
+export type QueryGoalListResponses = {
+    /**
+     * Up to 25 live project goals in slug order, or one named goal. The starter and current holder can differ. Linked files are never followed.
+     */
+    200: {
+        success: true;
+        data: {
+            version: 1;
+            view: 'project';
+            total: number;
+            truncated: boolean;
+            goals: Array<{
+                slug: string;
+                title: string;
+                state: string;
+                harness: string | null;
+                startedBy: string | null;
+                holder: string | null;
+                driven: 'yes' | 'held' | 'no' | 'unknown';
+                lastTurnAt: number | null;
+                quietSince: number | null;
+                progress: {
+                    proven: number;
+                    total: number;
+                } | null;
+            }>;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalListResponse = QueryGoalListResponses[keyof QueryGoalListResponses];
+
+export type QueryGoalStatusData = {
+    body?: {
+        /**
+         * Only goals serving this task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/status';
+};
+
+export type QueryGoalStatusResponses = {
+    /**
+     * goals[] are the drafted goals and the tasks they serve; live is the live run, else the newest finished one, or null.
+     */
+    200: {
+        success: true;
+        data: {
+            runtime: 'installed' | 'not-installed';
+            live: {
+                [key: string]: unknown;
+            } | null;
+            goals: Array<{
+                slug: string;
+                title: string | null;
+                tasks: Array<string>;
+                problem?: string;
+                [key: string]: unknown;
+            }>;
+            continuationWarning?: string;
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalStatusResponse = QueryGoalStatusResponses[keyof QueryGoalStatusResponses];
+
+export type QueryGoalProgressData = {
+    body?: {
+        /**
+         * Only a goal serving this task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/progress';
+};
+
+export type QueryGoalProgressResponses = {
+    /**
+     * run is the live run, else the newest finished one, or null when there is none; next is the first essential criterion not met.
+     */
+    200: {
+        success: true;
+        data: {
+            runtime: 'installed' | 'not-installed';
+            run: {
+                goal: string;
+                runId: string | null;
+                title?: string;
+                status: string;
+                reason?: string | null;
+                harness?: string | null;
+                tasks: Array<string>;
+                turn?: number;
+                proven: number;
+                total: number;
+                criteria: Array<{
+                    id: string;
+                    statement: string;
+                    status: string;
+                    essential: boolean;
+                    invariant: boolean;
+                }>;
+                next: string | null;
+                budgetRatio?: number;
+                blocker?: string | null;
+                updatedAt?: number;
+            } | null;
+            continuationWarning?: string;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalProgressResponse = QueryGoalProgressResponses[keyof QueryGoalProgressResponses];
+
+export type QueryGoalDraftShowData = {
+    body: {
+        /**
+         * Goal slug, as goal.status lists it
+         */
+        slug: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/goal/draft.show';
+};
+
+export type QueryGoalDraftShowResponses = {
+    /**
+     * contract is the goal/v1 contract, or null when an error in issues[] refuses it.
+     */
+    200: {
+        success: true;
+        data: {
+            slug: string;
+            tasks: Array<string>;
+            lock: string;
+            contract: {
+                [key: string]: unknown;
+            } | null;
+            issues: Array<{
+                level: 'error' | 'warning';
+                path: string;
+                message: string;
+            }>;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryGoalDraftShowResponse = QueryGoalDraftShowResponses[keyof QueryGoalDraftShowResponses];

@@ -108,6 +108,8 @@ describe('reaper inactivity proof', () => {
       pgid: null,
       worktree: path,
       leadMailbox: null,
+      lifetime: 'ephemeral',
+      role: 'worker',
       sessionId: null,
       startedAt: new Date().toISOString(),
       stoppedAt: null,

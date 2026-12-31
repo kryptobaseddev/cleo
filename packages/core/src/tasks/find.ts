@@ -826,12 +826,18 @@ export async function taskFind(
       accessor,
     );
 
+    const plans = await plansOf(projectRoot, findResult.results.length);
+    const planOf = (id: string): { plan?: string } => {
+      const plan = plans.get(id);
+      return plan === undefined ? {} : { plan };
+    };
+
     if (options?.verbose || options?.fields) {
       // T15079: the records the search already read whole.
       const fullResults: TaskRecord[] = findResult.results.map((r) => {
         const task = records.get(r.id);
         if (!task) throw new CleoError(ExitCode.GENERAL_ERROR, `Search record missing for ${r.id}`);
-        return { ...taskToRecord(task), match: r.match };
+        return { ...taskToRecord(task), match: r.match, ...planOf(r.id) };
       });
       return engineSuccess({
         results: fullResults,
@@ -860,6 +866,7 @@ export async function taskFind(
           // `cleo find --urgent` see the second urgency axis without a follow-up
           // `cleo show` per row.
           ...(r.severity != null ? { severity: r.severity } : {}),
+          ...planOf(r.id),
         },
       ),
     );
@@ -876,6 +883,17 @@ export async function taskFind(
     // T9940: preserve CleoError LAFS codes; non-CleoError → E_INTERNAL,
     // never the misleading E_NOT_INITIALIZED blanket label.
     return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to search tasks');
+  }
+}
+
+/** The plan slugs of the found tasks (T16616). A docs store that cannot be read never fails a search. */
+async function plansOf(projectRoot: string, found: number): Promise<Map<string, string>> {
+  if (found === 0) return new Map();
+  try {
+    const { plansByTask } = await import('../docs/lineage.js');
+    return await plansByTask(projectRoot);
+  } catch {
+    return new Map();
   }
 }
 

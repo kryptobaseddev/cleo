@@ -44,8 +44,10 @@ describe('ci.yml wiring (T13141)', () => {
     for (const job of [
       'unit-tests',
       'build',
+      'cli-budgets',
       'packed-artifact',
       'post-build-checks',
+      'continuity-parts',
       'continuity-gate',
     ]) {
       expect(ci.jobs[job]?.if, job).toContain("needs.changes.outputs.version_only != 'true'");

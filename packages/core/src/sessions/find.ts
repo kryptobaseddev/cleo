@@ -9,7 +9,12 @@
  * @task T1450 — normalized (projectRoot, params) signature
  */
 
-import type { Session, SessionFindParams, SessionScope } from '@cleocode/contracts';
+import type {
+  Session,
+  SessionFindParams,
+  SessionFindResult,
+  SessionScope,
+} from '@cleocode/contracts';
 import type { NextDirectives } from '../mvi-helpers.js';
 import { sessionListItemNext } from '../mvi-helpers.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -18,6 +23,8 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 export interface MinimalSessionRecord {
   id: string;
   name: string;
+  /** Evidence for disambiguating a parent and child, never permission to take over. */
+  leadCheckpoint?: SessionFindResult['sessions'][number]['leadCheckpoint'];
   parentSessionId?: string;
   agentHandle?: string;
   agentIdentifier?: string;
@@ -83,14 +90,12 @@ export async function findSessions(
   }
 
   // Keep legacy name matches alongside exact agent matches. A newer row may be a child.
-  if (params?.query) {
-    const q = params.query.toLowerCase();
+  const query = params?.query;
+  const named = (s: Session) => s.agentHandle === query || s.agentIdentifier === query;
+  if (query) {
+    const q = query.toLowerCase();
     sessions = sessions.filter(
-      (s) =>
-        s.id.toLowerCase().includes(q) ||
-        s.name.toLowerCase().includes(q) ||
-        s.agentHandle === params.query ||
-        s.agentIdentifier === params.query,
+      (s) => s.id.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || named(s),
     );
   }
 
@@ -103,13 +108,38 @@ export async function findSessions(
       : time(b.startedAt) - time(a.startedAt),
   );
 
+  // A named child can be newer than the lead. Resolve only pairs inside the filtered set.
+  let checkpoint: MinimalSessionRecord['leadCheckpoint'];
+  if (query && sessions.length > 1 && !byEnd && sessions.some(named)) {
+    const active = new Map(sessions.filter((s) => s.status === 'active').map((s) => [s.id, s]));
+    const parents = new Set<string>();
+    for (const child of active.values()) {
+      const parent = child.parentSessionId && active.get(child.parentSessionId);
+      if (parent && parent !== child && (named(parent) || named(child))) parents.add(parent.id);
+    }
+    if (parents.size) {
+      const { matchLeadCheckpoint } = await import('./lead-checkpoint.js');
+      checkpoint = await matchLeadCheckpoint(projectRoot, accessor, parents);
+      if (checkpoint.state === 'recorded') {
+        const { sessionId } = checkpoint;
+        const at = sessions.findIndex((s) => s.id === sessionId);
+        if (at > 0) sessions.unshift(...sessions.splice(at, 1));
+      }
+    }
+  }
+
   // Apply limit
   if (params?.limit && params.limit > 0) {
     sessions = sessions.slice(0, params.limit);
   }
 
   // Project to minimal fields
-  return sessions.map(toMinimal);
+  const records = sessions.map(toMinimal);
+  if (checkpoint && records[0]) {
+    records[0].leadCheckpoint = checkpoint;
+    records[0]._next = { ...records[0]._next, lead: 'cleo session board --lead' };
+  }
+  return records;
 }
 
 /** Project a full Session to a MinimalSessionRecord with _next directives. */

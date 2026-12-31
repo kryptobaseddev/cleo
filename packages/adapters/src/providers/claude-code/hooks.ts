@@ -27,6 +27,7 @@ import {
   applyStopDispatch,
   excludeLocalSettingsFromGit,
   installQuestionObservers,
+  installSideFileHook,
   isStopDispatchHookObject,
   LEGACY_OWNER_PARK_COMMAND,
   LEGACY_SESSION_END_STOP_COMMAND,
@@ -34,6 +35,7 @@ import {
   NATIVE_OWNER_PARK_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_PROMPT_WAIT_COMMAND,
+  NATIVE_SIDE_FILE_COMMAND,
   sessionEndHookObject,
   stopDispatchHookObject,
 } from '../shared/heavy-command-hook-install.js';
@@ -80,6 +82,7 @@ const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_OWNER_ANSWER_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_PROMPT_WAIT_COMMAND,
+  NATIVE_SIDE_FILE_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
@@ -255,7 +258,8 @@ export class ClaudeCodeHookProvider implements AdapterHookProvider {
       }
       // Both fresh installs and upgrades append after the existing file hooks.
       const waitChanged = installQuestionObservers(hooks);
-      return fresh || stopChanged || endChanged || waitChanged;
+      const sideFileChanged = installSideFileHook(hooks);
+      return fresh || stopChanged || endChanged || waitChanged || sideFileChanged;
     });
     if (wrote) excludeLocalSettingsFromGit(projectDir);
   }

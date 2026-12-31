@@ -11,14 +11,19 @@
 import { hash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
+import type {
+  DataAccessor,
+  Session,
+  SessionFindResult,
+  TransactionAccessor,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { SessionJobInspection } from '@cleocode/contracts/operations/session.js';
-import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
+import type { LeadQueueItem, ResumeLeadView } from '@cleocode/contracts/resume.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import type { Warning } from '@cleocode/lafs';
 import { getCleoHome, readDeclaredProjectIdentity } from '@cleocode/paths';
-import { and, desc, inArray, isNotNull, ne, notInArray } from 'drizzle-orm';
+import { and, desc, inArray, isNotNull, ne, notInArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { pushWarning } from '../output.js';
@@ -30,6 +35,7 @@ import {
   hasLiveParent,
   isChildSession,
   isImplicitSession,
+  isParentOver,
   isSessionProvenGone,
   leadSessionFix,
   resolveBoundSessionId,
@@ -117,6 +123,8 @@ const checkpointSchema = z.object({
     .object({
       /** First saves predate this field. A refresh must never reset the action's clock. */
       savedAt: iso.optional(),
+      /** The task writer stamps this note after preparation, possibly in a later second. */
+      noteNumber: z.number().int().positive().optional(),
       note: text.nullable(),
       noteOmitted: z.literal(true).optional(),
       savedNextAction: text,
@@ -210,7 +218,10 @@ type LeadJobRead = Omit<LeadJob, 'command' | 'restartHint'> &
     hold?: typeof HOLD_UNKNOWN;
   };
 /** A checkpoint as its readers get it. The stored one keeps every job's command. */
-type LeadCheckpointRead = Omit<LeadCrashCheckpoint, 'jobs'> & { jobs: LeadJobRead[] };
+type LeadCheckpointRead = Omit<LeadCrashCheckpoint, 'jobs'> & {
+  jobs: LeadJobRead[];
+  workNoteCheck?: ResumeLeadView['workNoteCheck'];
+};
 const HOLD_UNKNOWN = 'hold unknown, check the job';
 
 type LocalFacts = Pick<LeadCrashCheckpoint, 'tasks' | 'prs' | 'workers' | 'jobs'>;
@@ -685,6 +696,7 @@ export async function readDerivedLeadWork(projectRoot: string, stored: LeadCheck
   const work = fit({
     sessionId: stored?.sessionId ?? null,
     intent: stored?.intent ?? null,
+    ...(stored?.workNoteCheck && { workNoteCheck: stored.workNoteCheck }),
     ...facts,
     tasks: await savedAndCurrent(projectRoot, stored, facts.tasks),
     jobs: await jobsUnderPresentHolds(projectRoot, facts.jobs),
@@ -702,6 +714,77 @@ export async function readDerivedLeadWork(projectRoot: string, stored: LeadCheck
   return work;
 }
 
+/** Only a note number and stamp leave the query. A refresh cannot make old intent current. */
+async function checkWorkNotes(
+  root: string,
+  { intent, sessionId, taskId }: Pick<LeadCrashCheckpoint, 'intent' | 'sessionId' | 'taskId'>,
+  focus?: string | null,
+): Promise<ResumeLeadView['workNoteCheck']> {
+  if (!intent?.savedAt) return;
+  try {
+    const task =
+      focus === undefined ? (await getSession(sessionId, root))?.taskWork?.taskId : focus;
+    const direction = [
+      intent.savedNextAction,
+      ...(intent.nextQueue?.map((row) => row.text) ?? []),
+      ...intent.blockers,
+    ].join(' ');
+    const ids = [...new Set([...(task ? [task] : []), ...(direction.match(/\bT\d+\b/g) ?? [])])];
+    const clipped = intent.noteOmitted && intent.savedNextAction.endsWith('…');
+    if (!ids.length && !clipped) return;
+    // Keep the heartbeat bounded even on a pasted task list.
+    const selected = ids.filter((id) => /^T\d{1,16}$/.test(id)).slice(0, 16);
+    const notes = tasks.notesJson;
+    // Older checkpoints kept the note without its UTC stamp, but no ordinal.
+    const legacy =
+      !intent.noteNumber && intent.note && taskId
+        ? sql`when ${tasks.id} = ${taskId} and substr(json_extract(${notes}, '$[#-1]'), 26) = ${intent.note} then 0`
+        : sql``;
+    const rows = await (await getDb(root))
+      .select({
+        id: tasks.id,
+        updated: tasks.updatedAt,
+        number: sql<number | null>`case when ${notes} is null then 0 when json_valid(${notes}) then
+        case ${legacy} when json_type(${notes}) = 'array' then json_array_length(${notes}) end end`,
+        stamp: sql<
+          string | null
+        >`case when json_valid(${notes}) then substr(json_extract(${notes}, '$[#-1]'), 1, 25) end`,
+      })
+      .from(tasks)
+      .where(inArray(tasks.id, selected))
+      .all();
+    let unchecked = ids.length - rows.length;
+    let newer = 0;
+    let first: (typeof rows)[number] | undefined;
+    const saved = intent.savedAt.slice(0, 19).replace('T', ' ');
+    for (const row of rows) {
+      if (row.number === 0 || (row.id === taskId && row.number === intent.noteNumber)) continue;
+      if (!row.number || !row.stamp || !NOTE_STAMP.test(row.stamp)) {
+        unchecked++;
+        continue;
+      }
+      const second = row.stamp.slice(0, 19);
+      if (second < saved) continue;
+      if (second === saved) {
+        // Notes have second precision. A later row edit cannot prove the note came later.
+        if (row.updated && row.updated <= intent.savedAt) continue;
+        unchecked++;
+      } else newer++;
+      if (!first || row.stamp > (first.stamp ?? '')) first = row;
+    }
+    if (!newer && !unchecked && !clipped) return;
+    return {
+      newer,
+      ...(first && {
+        readFirst: `cleo show ${first.id} --recent-notes 1 --before-note ${first.number}`,
+      }),
+      ...(clipped ? { unchecked: null } : unchecked && { unchecked }),
+    };
+  } catch {
+    return { newer: 0, unchecked: null };
+  }
+}
+
 const workReads = {
   tasks: `${CHECKPOINT_READ} --cursor tasks`,
   prs: 'cleo review links',
@@ -713,6 +796,31 @@ const workReads = {
 async function isDirty(accessor: DataAccessor, stored: LeadCrashCheckpoint): Promise<boolean> {
   const marked = iso.safeParse(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_DIRTY_KEY));
   return marked.success && Date.parse(marked.data) >= Date.parse(stored.at);
+}
+
+/** Resolve a named search against the local checkpoint without reading jobs, mail or session history. */
+export async function matchLeadCheckpoint(
+  projectRoot: string,
+  accessor: DataAccessor,
+  parents: ReadonlySet<string>,
+): Promise<NonNullable<SessionFindResult['sessions'][number]['leadCheckpoint']>> {
+  const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
+  if (!stored || !parents.has(stored.sessionId)) {
+    return { state: 'unconfirmed', transferAuthorized: false };
+  }
+  const { sessionId } = stored;
+  const ageMinutes = Math.floor((Date.now() - Date.parse(stored.at)) / 60_000);
+  if (
+    stored.phase === 'active' &&
+    ageMinutes >= 0 &&
+    ageMinutes <= CHECKPOINT_AGING_MINUTES &&
+    !(await isDirty(accessor, stored))
+  ) {
+    const held = await sessionsHeldByBindings([sessionId], projectRoot);
+    if (held.get(sessionId) === 'live-harness')
+      return { sessionId, state: 'recorded', transferAuthorized: false };
+  }
+  return { sessionId, state: 'unconfirmed', transferAuthorized: false };
 }
 
 /** Record that the checkpoint is behind, so the next turn end saves it despite the throttle. */
@@ -749,6 +857,7 @@ export async function readLeadCrashCheckpoint(
   );
   if (!stored) return null;
   const dirty = !previous && (await isDirty(accessor, stored));
+  const workNoteCheck = !previous && (await checkWorkNotes(projectRoot, stored));
   // The same read backs the compact projection and its explicit expansion.
   const { readCurrentOwnerWait } = await import('./owner-wait.js');
   const ownerWait = await readCurrentOwnerWait(projectRoot, previous ? null : waitSeat);
@@ -760,6 +869,7 @@ export async function readLeadCrashCheckpoint(
   const mailbox = process.env['CLEO_LEAD_MAILBOX'];
   const read = {
     ...stored,
+    ...(workNoteCheck && { workNoteCheck }),
     jobs: await jobsUnderPresentHolds(projectRoot, stored.jobs),
     omitted: { ...stored.omitted },
     ownerWait,
@@ -846,7 +956,15 @@ async function checkHarness(
     const parent =
       session.parentSessionId &&
       session.parentSessionId !== session.id &&
-      (await hasLiveParent(session, projectRoot))
+      (await hasLiveParent(session, projectRoot)) &&
+      !(await isParentOver(
+        session,
+        projectRoot,
+        undefined,
+        leadName && leadName === (session.agentHandle || session.agentIdentifier)
+          ? true
+          : undefined,
+      ))
         ? await getSession(session.parentSessionId, projectRoot)
         : null;
     if (isImplicitSession(session) && !observingWait)
@@ -1256,6 +1374,7 @@ const UNVERIFIED_SAVE: Record<HandoffSeat, string> = {
  * @param projectRoot - Project root.
  * @param taskId - Continuation task receiving the note.
  * @param note - Typed lead checkpoint note.
+ * @param noteNumber - Position of the checkpoint in the guarded task update.
  * @param nowMs - Clock.
  * @returns The prepared checkpoint; the class of the save when the caller may not hold the seat,
  *   so the note is saved with that mark and the seat stays as it is; `null` when there is no
@@ -1266,6 +1385,7 @@ export async function prepareLeadCrashCheckpoint(
   projectRoot: string,
   taskId: string,
   note: string,
+  noteNumber: number,
   nowMs = Date.now(),
 ): Promise<PreparedLeadCheckpoint | HandoffSeat | null> {
   const parsed = parseLeadCheckpointNote(note);
@@ -1300,6 +1420,7 @@ export async function prepareLeadCrashCheckpoint(
         taskId,
         intent: {
           savedAt: new Date(nowMs).toISOString(),
+          noteNumber,
           note,
           savedNextAction: parsed.leadHandoff.savedNextAction,
           ...('nextQueue' in parsed.leadHandoff && { nextQueue: parsed.leadHandoff.nextQueue }),
@@ -1541,10 +1662,11 @@ async function bindingNotice(
 /** A receipt limits repeated warnings across short-lived CLI processes. It owns no seat. */
 async function remindLead(
   root: string,
-  checkpoint: Pick<LeadCrashCheckpoint, 'sessionId' | 'intent' | 'prs'>,
+  checkpoint: Pick<LeadCrashCheckpoint, 'sessionId' | 'taskId' | 'intent' | 'prs'>,
   now: number,
   command: boolean,
   output?: AbortSignal,
+  focus?: string | null,
 ) {
   const { sessionId, intent } = checkpoint;
   const address = reminderAddress(root, process.env);
@@ -1569,6 +1691,7 @@ async function remindLead(
   if (legacy && !stamp) return;
   const saved = intent?.savedAt ?? stamp;
   const savedAt = saved ? Date.parse(saved) : null;
+  const work = await checkWorkNotes(root, checkpoint, focus);
   const action =
     legacy?.saved ?? (intent?.note && parseLeadCheckpointNote(intent.note)?.leadHandoff);
   const moved =
@@ -1582,6 +1705,7 @@ async function remindLead(
   if (
     savedAt !== null &&
     !moved &&
+    !work?.readFirst &&
     Math.floor((now - savedAt) / 60_000) <= CHECKPOINT_AGING_MINUTES
   ) {
     if (command && address) {
@@ -1625,7 +1749,9 @@ async function remindLead(
     pushWarning({
       // @sync-invariant none:local-only This is a local reminder, never a change in authority.
       code: 'W_LEAD_ACTION',
-      message: reminderMessage(item),
+      message: work?.readFirst
+        ? `Check the work note first with ${work.readFirst}. ${reminderMessage(item)}`
+        : reminderMessage(item),
     });
   if ((await tryCompareAndSetMetaValue(root, key, previous, { ...item, command })) !== 'written')
     return;
@@ -1642,7 +1768,8 @@ async function remindLead(
  * @param projectRoot - Project root.
  * @param sessionId - Session doing the work.
  * @param options - `external`: a turn end, which also probes PRs and mail; `force`: ignore throttles.
- * @returns What happened. `not-lead` and `seat-held` leave the checkpoint untouched.
+ * @returns What happened. `not-lead` and `seat-held` leave the checkpoint untouched, as does
+ *   `unanswered`: a `command` whose AgentMBX check timed out.
  */
 export async function refreshLeadCrashCheckpoint(
   projectRoot: string,
@@ -1657,7 +1784,9 @@ export async function refreshLeadCrashCheckpoint(
     nowMs?: number;
     reader?: LeadCheckpointExternalReader;
   } = {},
-): Promise<'not-lead' | 'seat-held' | 'throttled' | 'refreshed' | 'superseded' | 'locked'> {
+): Promise<
+  'not-lead' | 'seat-held' | 'unanswered' | 'throttled' | 'refreshed' | 'superseded' | 'locked'
+> {
   const nowMs = options.nowMs ?? Date.now();
   const accessor = await getTaskAccessor(projectRoot);
   // The compare-and-set needs the raw value: parsing may reorder its keys.
@@ -1727,7 +1856,7 @@ export async function refreshLeadCrashCheckpoint(
           await bindingNotice(projectRoot, session, seat),
         );
     }
-    return seat.reason;
+    return options.command && seat.timedOut ? 'unanswered' : seat.reason;
   }
 
   if (options.command)
@@ -1748,10 +1877,11 @@ export async function refreshLeadCrashCheckpoint(
   if (options.command || turnEnd)
     await remindLead(
       projectRoot,
-      { intent, sessionId, prs: local.facts.prs },
+      { intent, sessionId, taskId: stored?.taskId ?? null, prs: local.facts.prs },
       nowMs,
       !!options.command,
       options.output,
+      session.taskWork?.taskId ?? null,
     ).catch(() => undefined);
   // A turn end also compares notes, so a change whose dirty mark hit a lock is still saved.
   if (!external && !localDue && stored && !itemsChanged(stored, local, turnEnd)) {

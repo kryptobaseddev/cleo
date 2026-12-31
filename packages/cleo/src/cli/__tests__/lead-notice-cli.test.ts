@@ -194,13 +194,17 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
 
     it.each([
       0.6, 3,
-    ])('tells a lead without a role that nothing is saved while AgentMBX needs %s s', async (delay) => {
+    ])('reports a skipped automatic checkpoint once when AgentMBX needs %s s', async (delay) => {
       seat('here', delay);
       const runs = [await cleo(LEAD, 'here'), await cleo(LEAD, 'here'), await cleo(LEAD, 'here')];
       expect(runs.flatMap(({ codes }) => codes)).toEqual(['W_LEAD_SEAT_UNVERIFIED']);
-      expect(runs.flatMap(({ told }) => told)[0]?.message).toContain(
-        'not being saved, because AgentMBX did not answer in time',
+      const message = runs.flatMap(({ told }) => told)[0]?.message;
+      expect(message).toContain(
+        'Automatic lead checkpoint skipped because AgentMBX did not answer in time',
       );
+      expect(message).toContain('cleo session board --lead --crash-checkpoint.');
+      expect(message).toContain('unverifiedSave.read');
+      expect(message).not.toContain('--field');
       expect(await saved()).toBeUndefined();
     }, 60_000);
 
@@ -263,10 +267,17 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
     }, 60_000);
 
     it('tells a lead in a shell without a provider id once, and saves nothing', async () => {
-      seat('here', 0.17);
-      const runs = [await cleo(LEAD, null), await cleo(LEAD, null), await cleo(LEAD, null)];
-      expect(runs.flatMap(({ codes }) => codes)).toEqual(['W_LEAD_SEAT_UNVERIFIED']);
-      expect(runs.flatMap(({ told }) => told)[0]?.message).toContain('no single agent session id');
+      // A check without an answer must not silence the next commands (T16398).
+      seat('here', 5);
+      expect((await cleo(LEAD, null)).codes).toEqual([]);
+      seat('here');
+      const heard = [];
+      // An answer slower than the response, as on a busy runner, is told by a later command.
+      for (let i = 0; i < 5 && heard.length === 0; i++)
+        heard.push(...(await cleo(LEAD, null)).told);
+      heard.push(...(await cleo(LEAD, null)).told);
+      expect(heard.map(({ code }) => code)).toEqual(['W_LEAD_SEAT_UNVERIFIED']);
+      expect(heard[0]?.message).toContain('no single agent session id');
       expect(await saved()).toBeUndefined();
       await addSession(OTHER, 'builder');
       // A declared lead hears it without a check, so a stuck AgentMBX cannot hold it up.

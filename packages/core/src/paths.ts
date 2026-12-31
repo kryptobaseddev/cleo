@@ -17,10 +17,12 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -53,6 +55,7 @@ import {
   _resolveMainRepoFromGitlink,
   assertLiveProjectRoot,
   captureProjectScope,
+  checkoutsOf,
   getProjectDisplayName,
   getProjectRoot,
   resolveStoreOwnerRoot,
@@ -2695,4 +2698,103 @@ export function sweepScratch(options: SweepScratchOptions = {}): SweepScratchRes
     else result.kept++;
   }
   return result;
+}
+
+/**
+ * The folder where Claude Code keeps the session files of a project (T16589).
+ *
+ * @param root - Project root.
+ * @param env - Environment that says where Claude Code keeps its files.
+ * @returns The folder, which need not exist.
+ */
+export function claudeSessionFolder(
+  root: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const config = env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude');
+  const real = existsSync(root) ? realpathSync(root) : root;
+  return join(config, 'projects', real.replace(/[^a-zA-Z0-9]/g, '-'));
+}
+
+/**
+ * The folder where Codex keeps its databases and sessions (T16652).
+ *
+ * @param env - Environment that says where Codex keeps its files.
+ * @returns The folder, which need not exist.
+ */
+export function codexHome(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+}
+
+/**
+ * Whether Codex keeps files on this machine (T16652).
+ *
+ * @param env - Environment that says where Codex keeps its files.
+ * @returns `true` when its folder exists: the usual one, or one the environment names for its
+ *   files or its databases.
+ */
+export function hasCodexHome(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const homes = [codexHome(env), codexHome({ HOME: env.HOME }), env.CODEX_SQLITE_HOME];
+  return homes.some((home) => !!home && existsSync(home));
+}
+
+/**
+ * The folders where Kimi keeps its sessions (T16664): the usual one, the one named by the
+ * environment, and the one `cleo goal start` makes for a project.
+ *
+ * @param root - Project root.
+ * @param env - Environment that says where Kimi keeps its files.
+ * @returns Those that exist.
+ */
+export function kimiHomes(
+  root: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  const usual = join(env.HOME || homedir(), '.kimi-code');
+  const homes = [env.KIMI_CODE_HOME || usual, usual, join(root, '.cleo-kimi')];
+  return [...new Set(homes.flatMap((home) => (existsSync(home) ? [realpathSync(home)] : [])))];
+}
+
+/**
+ * Whether a project can have goals that the store does not hold yet (T16589). Cheap:
+ * a caller asks this before it loads the goal modules.
+ *
+ * @param root - Project root.
+ * @returns `true` with a goal store, a goal archive, a Claude Code session folder, Codex or Kimi.
+ */
+export function mayHaveGoals(root: string): boolean {
+  const stores = [...GOAL_STORES, '.cleo/goals-archive', '.opencode/goals-archive'];
+  return (
+    hasCodexHome() ||
+    kimiHomes(root).length > 0 ||
+    sessionCheckouts(root).length > 0 ||
+    checkoutsOf(root).some((dir) => stores.some((path) => existsSync(join(dir, path))))
+  );
+}
+
+/**
+ * The checkouts of a project that Claude Code has sessions of (T16651).
+ *
+ * @param root - Any checkout of the project.
+ * @returns Real paths, the main checkout first when it has some.
+ */
+export function sessionCheckouts(root: string): string[] {
+  return checkoutsOf(root).filter((dir) => existsSync(claudeSessionFolder(dir)));
+}
+
+/** Where a checkout keeps the goals that are not archived. */
+const GOAL_STORES = ['.cleo/goals', '.cleo/goal-store.json', '.opencode/goals'];
+
+/**
+ * The checkouts of a project that have goals of their own (T16656).
+ *
+ * @param root - Any checkout of the project.
+ * @returns Real paths, the main checkout first when it has some.
+ */
+export function goalCheckouts(root: string): string[] {
+  // A broken link counts: the runtime says what is wrong with it.
+  const kept = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  return checkoutsOf(root).filter((dir) => GOAL_STORES.some((path) => kept(join(dir, path))));
 }

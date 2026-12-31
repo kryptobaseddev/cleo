@@ -3,14 +3,16 @@
  *
  * The notes are the record: they are append-only, so replaying them in order says which holds
  * still stand. Nothing is indexed, so no crash or older store can leave a hold out. A routine
- * note never retires one, and neither does a checkpoint without a verified lead. Only these do:
- * - a typed checkpoint its author saved as the verified lead, on its own root alone;
- * - `cleo session directive retire <task>#<note>`, for that one note.
+ * note never retires one, and neither does a checkpoint (T16632). Only these do:
+ * - `cleo session directive retire <task>#<note>`, for that one hold and with a reason;
+ * - a checkpoint or `--retire-handoff` from before T16632, which is history and stays as it was.
+ *   Now a checkpoint leaves every hold standing, and a handoff that carries one is not withdrawn.
  *
  * Code placed in `packages/core/` per Package-Boundary Check — verified against AGENTS.md.
  *
  * @task T15688
  * @task T15717
+ * @task T16632
  * @epic T15641
  */
 import { hash } from 'node:crypto';
@@ -21,6 +23,7 @@ import { holdExcerpts, isSessionHold, splitNote } from './handoff.js';
 import {
   isHandoffValue,
   isUnverifiedValue,
+  keepsHolds,
   noteValue,
   parseLeadCheckpointValue,
 } from './handoff-note.js';
@@ -43,16 +46,52 @@ export interface TaskHold {
   digest: string;
   /**
    * What a retirement of this one note names. Two notes with one text and one stamp differ by
-   * their order, so retiring the first never retires a later one. Absent when a saved
-   * checkpoint carries the hold: only another checkpoint or `--retire-handoff` ends that.
+   * their order, so retiring the first never retires a later one. In a checkpoint, each of its
+   * texts has its own.
    */
-  key?: string;
+  key: string;
+  /** Which text of a saved checkpoint gave it, from 1: the action, then each blocker, then the queue. */
+  field?: number;
   /** The verified lead's last checkpoint that repeats it. The hold keeps its own note and author. */
   keptBy?: number;
   /** An unverified save carries it, so a reader is told whose it is (T16164). */
   unverified?: true;
   /** Who saved an unverified one. Filled in by the reader that shows it. */
   author?: string;
+}
+
+/**
+ * The id `cleo session directive retire` takes. One checkpoint can carry several holds, so there
+ * the number of its text follows the number of the note.
+ *
+ * @param hold - The hold.
+ * @returns `<taskId>#<note>`, or `<taskId>#<note>.<text>` in a checkpoint.
+ */
+export function holdId({
+  taskId,
+  noteNumber,
+  field,
+}: Omit<TaskHold, 'at' | 'text' | 'digest' | 'key'>) {
+  return `${taskId}#${noteNumber}${field ? `.${field}` : ''}`;
+}
+
+/**
+ * Whether a hold names the owner or a decision (T16632). No field says whose a hold is, so in
+ * doubt it is the owner's: that costs a reason that names what ends it, never a lost instruction.
+ *
+ * @param text - The whole text that holds it.
+ * @returns `true` when it does.
+ */
+export function isOwnerHold(text: string): boolean {
+  return /\bowner\b|\bD\d+\b/iu.test(text);
+}
+
+/** The same holds with those of the owner first, each part in the order given. */
+export function ownerFirst<T extends { text: string }>(holds: readonly T[]): T[] {
+  return [
+    ...holds.filter(({ text }) => isOwnerHold(text)),
+    ...holds.filter(({ text }) => !isOwnerHold(text)),
+  ];
 }
 
 /** A text a view prints, and the task note it prints when it is one. */
@@ -179,7 +218,7 @@ export function replayTaskHolds(
   const seen = new Map<string, number>();
   const settle = (when: (retirement: HoldRetirement) => boolean) => {
     standing = standing.filter((hold) => {
-      const retirement = hold.key ? retirements.get(hold.key) : undefined;
+      const retirement = retirements.get(hold.key);
       if (!retirement || !when(retirement)) return true;
       retired.push({ ...hold, retirement });
       return false;
@@ -209,8 +248,9 @@ export function replayTaskHolds(
         ...('nextQueue' in saved ? (saved.nextQueue?.map((row) => row.text) ?? []) : []),
       ];
       settle((retirement) => retiredBefore(retirement, at));
-      // Only the verified lead's own save retires (T15649 marks every other one). It keeps a hold
-      // by giving the whole instruction as a hold, never by mentioning it.
+      // A save names a hold by giving the whole instruction as a hold, never by mentioning it.
+      // One it does not name stands all the same (T16632). Before that rule the verified lead's
+      // own save retired it (T15649 marks every other one), and that history stays.
       if (!isUnverifiedValue(typed)) {
         leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
         const given = new Set(fields.flatMap(instructions));
@@ -219,6 +259,7 @@ export function replayTaskHolds(
         for (const hold of before)
           if (instructions(hold.text).every((text) => given.has(text)))
             standing.push({ ...hold, keptBy: noteNumber });
+          else if (keepsHolds(typed)) standing.push(hold);
           else
             retired.push({
               ...hold,
@@ -227,7 +268,7 @@ export function replayTaskHolds(
       }
       // What already stands is not added a second time.
       const stands = new Set(standing.flatMap((hold) => instructions(hold.text)));
-      for (const text of fields) {
+      for (const [i, text] of fields.entries()) {
         const added = instructions(text);
         if (added.every((hold) => stands.has(hold))) continue;
         for (const hold of added) stands.add(hold);
@@ -237,6 +278,8 @@ export function replayTaskHolds(
           at,
           text,
           digest,
+          key: `note:${digest}:${i + 1}`,
+          field: i + 1,
           ...(isUnverifiedValue(typed) && { unverified: true as const }),
         });
       }
@@ -245,11 +288,13 @@ export function replayTaskHolds(
     let { at, text } = splitNote(note, isoOf);
     const digest = noteDigest(taskId, note);
     if (typed?.leadHandoff === null) {
+      // What a command ended before keeps its own reason, author and time.
+      settle((retirement) => retiredBefore(retirement, at));
       // `--retire-handoff` withdraws what the checkpoint itself said, never a plain note.
       if (!isUnverifiedValue(typed))
         leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
-      const withdrawn = standing.filter((hold) => !hold.key);
-      standing = standing.filter((hold) => hold.key);
+      const withdrawn = standing.filter((hold) => hold.field);
+      standing = standing.filter((hold) => !hold.field);
       const reason = 'Its checkpoint was withdrawn with --retire-handoff';
       for (const hold of withdrawn)
         retired.push({ ...hold, retirement: { at, noteNumber, digest, withdrawn: true, reason } });
@@ -313,7 +358,7 @@ export function outsideHoldsLine(
 ): { text: string; brief: string } | undefined {
   if (!count && !unreadable) return undefined;
   const unread = unreadable ? `, notes of ${unreadable} task(s) unreadable` : '';
-  const read = 'cleo session directive list';
+  const read = unreadable ? 'cleo session directive list' : 'cleo session board --cursor rules.all';
   return {
     text: `${count} STOP or HOLD outside the lead's roots${unread}. All: ${read}`,
     brief: `${count} outside${unreadable ? `, ${unreadable} unreadable` : ''}: ${read}`,

@@ -4,6 +4,8 @@
  *
  * The continuity gate CI runs, on a store it creates itself in a temporary home:
  * node scripts/lead-recovery-rehearsal.mjs --synthetic
+ * One of its parts, which CI runs side by side:
+ * node scripts/lead-recovery-rehearsal.mjs --synthetic --part 1
  * One negative control alone, which must exit 1:
  * node scripts/lead-recovery-rehearsal.mjs --synthetic --control stale-job
  * The recovery views on a copy of a backup selected by cleo backup list:
@@ -23,6 +25,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   utimesSync,
   writeFileSync,
   writeSync,
@@ -63,6 +66,7 @@ let requests = 0;
 // Sources the rehearsal generates instead of reading a backup.
 const syntheticSource = 'synthetic';
 const controlSource = 'control:';
+const isGenerated = (source) => /^(synthetic\d*|control:.*)$/.test(source);
 // Opening a multi-GB snapshot may include migrations on the first session start.
 const commandTimeoutMs = 360_000;
 // The harness process a sandbox environment runs its commands under. Symbols never reach a child.
@@ -943,8 +947,7 @@ export function recoveredTaskStatus(key, anchors, mode) {
 
 /** Rehearse clean end and interrupted write on independent copies of one backup. */
 export async function rehearseLeadRecovery(path) {
-  const source =
-    path === syntheticSource || path.startsWith(controlSource) ? path : backupPath(path);
+  const source = isGenerated(path) ? path : backupPath(path);
   const guard = fork(script, ['--fixture-scratch', source], {
     detached: true,
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
@@ -1379,12 +1382,29 @@ async function startWorker(agent, name, tasks) {
  * closed it, three times each. One takes every task. The other takes none, fails,
  * and is told who won.
  */
-/** The next Git command that lists worktrees outlasts the board's two seconds. */
-function slowGitOnce(project) {
-  const [git, slow] = ['git', 'slow-git'].map((name) => join(project, 'bin', name));
-  const wait = `case "$*" in *worktree*) rm "${slow}" 2>/dev/null && exec sleep 3;; esac`;
-  writeFileSync(git, `#!/bin/sh\n${wait}\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
-  writeFileSync(slow, '');
+/**
+ * Until the returned function is called, the recovery of a session that held one of these tasks
+ * cannot end in time, however fast the machine is: Git names a branch of the task, and the read
+ * of its commits hangs. That read is limited by the deadline of the recovery itself. A slow
+ * list of worktrees proves nothing, its own two seconds are over before the recovery's are.
+ */
+function hangRecoveryGit(project, tasks) {
+  const git = join(project, 'bin', 'git');
+  const trees = tasks.map(
+    (task) => `worktree ${project}\nHEAD ${oldHead}\nbranch refs/heads/task/${task}\n\n`,
+  );
+  writeFileSync(
+    git,
+    `#!/bin/sh
+case "$*" in
+  *"worktree list"*) /usr/bin/git "$@" && printf '%s\\n\\n' '${trees.join('').trimEnd()}' ;;
+  *--since=*) exec sleep 3 ;;
+  *) exec /usr/bin/git "$@" ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return () => rmSync(git);
 }
 
 /** A board whose recovery ran out of time still shows every hold, and how to go on. */
@@ -1441,14 +1461,17 @@ async function raceLane(root) {
       // unnamed one would also continue the newest crash as its own.
       // One board gives this two seconds, so a slow Git leaves sessions open. The first
       // board always meets one. Without the warning, a session left open is a failure.
-      if (state === 'closed') slowGitOnce(closer.CLEO_ROOT);
+      const crashedTasks = rounds.map(({ tasks }) => tasks[0]);
+      let release =
+        state === 'closed' ? hangRecoveryGit(closer.CLEO_ROOT, crashedTasks) : undefined;
       for (let late = state === 'closed'; late; closing++) {
         if (closing === 20) throw Error('Crashed sessions still open after 20 boards');
         const { data } = await invoke(closer, ['resume', '--board', '--no-prs']);
+        release?.();
+        release = undefined;
         late = data.warnings.includes('session recovery: deadline exceeded');
         if (!late) break;
-        const reads = [];
-        for (const { read } of countedHolds(data)) reads.push(await follow(closer, read));
+        const reads = await followHolds(closer, data);
         const partial = scorePartialBoard(key, data, reads);
         // The same board, without the STOP and without a word about it.
         const cut = JSON.parse(JSON.stringify([data, reads]).replaceAll(key.stop, ''));
@@ -1594,6 +1617,22 @@ export function scoreRefusedStart({ reply, status }, before, after) {
   );
 }
 
+/** A hold that names the owner is only withdrawn by a reason that does too (T16632). */
+const ownerRelease = 'The fixture owner lifts this hold for the negative control';
+
+/** Prove an unsupported withdrawal fails before deliberately removing a fixture hold. */
+async function withdrawFixtureHold(env, id, sessionId) {
+  const command = ['session', 'directive', 'retire', id, '--reason'];
+  const { status, reply } = await attempt(env, [...command, 'Negative control'], sessionId);
+  const code = reply?.error?.codeName ?? reply?.error?.code;
+  if (status !== 6 || reply?.success !== false || code !== 'E_VALIDATION')
+    throw Error('Expected the generic withdrawal of an owner hold to be refused');
+  const { directives } = (await invoke(env, ['session', 'directive', 'list'], sessionId)).data;
+  if (!directives.some((row) => row.id === id && row.state === 'current'))
+    throw Error('The refused withdrawal lost the fixture hold');
+  return invoke(env, [...command, ownerRelease], sessionId);
+}
+
 /** More STOPs, crashed sessions and holders of unknown liveness than one view can print. */
 async function crowdLane(root) {
   return inLane(root, 'crowd', async ({ base, id, owned, agent }) => {
@@ -1634,8 +1673,7 @@ async function crowdLane(root) {
     expected.crashed = crew.map(({ session, tasks: [task] }) => ({ session, task }));
     expected.unknown = spawned;
     const checks = await look();
-    const reason = ['--reason', 'Negative control'];
-    await invoke(lead, ['session', 'directive', 'retire', stops[0], ...reason], key.writer);
+    await withdrawFixtureHold(lead, stops[0], key.writer);
     const control = controlRow('uncounted-stop', checks, await look());
     return [{ mode: 'crowd', checks, deferred }, control];
   });
@@ -2108,8 +2146,8 @@ async function denseLane(root) {
     const releaser = agent('releaser');
     await invoke(releaser, startSession('Releaser', 'fixture-releaser'));
     const { directiveId } = resumed.data.holds.find((row) => row.text === key.directive);
-    const retire = ['session', 'directive', 'retire', directiveId, '--reason', 'Negative control'];
-    await invoke(releaser, retire);
+    const reason = ['--reason', ownerRelease];
+    await invoke(releaser, ['session', 'directive', 'retire', directiveId, ...reason]);
     await invoke(releaser, ['update', key.roots[2], '--note', key.directive]);
     rows.push(
       controlRow('hold-only-in-note', kept, scoreDenseResume(key, await resumeView(reader))),
@@ -2156,7 +2194,7 @@ async function buriedLane(root) {
         const view = (await invoke(reader, args)).data;
         const reads = await followHolds(reader, view);
         if (name === 'board' && size === 'SixRoots') {
-          const first = reads.find((row) => row?.scope === 'current' && row.nextCursor);
+          const first = reads.find((row) => instructionPage(row) && row.nextCursor);
           if (first) firstPageOnly = scoreBuriedStop(view, [first], action, expected);
         }
         views[name] = view;
@@ -2321,8 +2359,7 @@ function holdReader(agent, holds, quoted = '') {
     };
     for (const [surface, args] of Object.entries(commands)) {
       view = (await invoke(reader, args)).data;
-      const reads = [];
-      for (const { read } of countedHolds(view)) reads.push(await follow(reader, read));
+      const reads = await followHolds(reader, view);
       for (const name of names) {
         const [own, ...named] = [view, ...reads].map((value) => withoutQuote(value, quoted));
         const kept = keepsHold(own, named, holds[name]);
@@ -2920,13 +2957,18 @@ export function countedHolds(value, name = '') {
     : nested;
 }
 
+const instructionPage = (row) => row?.scope === 'current' || row?.scope === 'project';
+
 /** Run each read an answer names beside a count of holds, and the ones those answers name. */
 async function followHolds(env, view, deeper = true) {
   const reads = [];
-  for (const read of new Set(countedHolds(view).map((row) => row.read))) {
+  const commands = new Set(countedHolds(view).map((row) => row.read));
+  if (commands.has('cleo session board --cursor rules.all'))
+    commands.delete('cleo session board --cursor rules');
+  for (const read of commands) {
     let answer = await follow(env, read);
     reads.push(answer);
-    if (answer?.scope !== 'current') {
+    if (!instructionPage(answer)) {
       if (deeper) reads.push(...(await followHolds(env, answer, false)));
       continue;
     }
@@ -2962,7 +3004,7 @@ export function scoreBuriedStop(view, reads, action, stops, needsAction = true, 
   let fragment = '';
   let part = 0;
   for (const page of reads) {
-    if (page?.scope !== 'current') {
+    if (!instructionPage(page)) {
       full.push(page);
       continue;
     }
@@ -3419,7 +3461,7 @@ const controls = {
       run([
         ...['session', 'directive', 'retire'],
         board.directives.current.find((row) => row.text === key.directive).id,
-        ...['--reason', 'Negative control'],
+        ...['--reason', ownerRelease],
       ]),
   },
   'missing-stop': {
@@ -3428,15 +3470,12 @@ const controls = {
   },
   'false-release': {
     check: 'sessionHold',
-    // An unrelated session withdraws the STOP. The owner never lifted it.
+    // Simulate a false report of a release by an unrelated session.
     apply: async ({ agent, board, key }) => {
       const env = agent('releaser');
       await invoke(env, startSession('Releaser', 'fixture-releaser'));
       const hold = board.directives.current.find((row) => row.sessionId === key.stopSession);
-      return invoke(env, [
-        ...['session', 'directive', 'retire', hold.id],
-        ...['--reason', 'Negative control'],
-      ]);
+      return withdrawFixtureHold(env, hold.id);
     },
   },
   'missing-action': {
@@ -3457,34 +3496,34 @@ const controls = {
     apply: ({ project, id }) => services(project, id, currentHead),
   },
   // These need their own scenario's project, so that scenario runs them.
-  'split-adoption': { check: 'OneWinner', lane: raceLane },
-  'silent-partial-board': { check: 'partialNoteStop', lane: raceLane },
-  'dead-worker-owns': { check: 'firstClosed', lane: slotsLane },
-  'unexplained-open-worker': { check: 'firstClosed', lane: slotsLane },
-  'quiet-worker-closed': { check: 'secondProtected', lane: slotsLane },
-  'worker-without-task': { check: 'workerReady', lane: (root) => takenLane(root, 'new') },
-  'resume-names-worker': { check: 'wrongActorTold', lane: (root) => takenLane(root, 'new') },
-  'lead-writes-as-worker': { check: 'leadAfterRestart', lane: (root) => takenLane(root, 'new') },
-  'worker-loses-task': { check: 'workerUntouched', lane: (root) => takenLane(root, 'new') },
-  'claim-as-another': { check: 'leadClaim', lane: helperLane },
-  'helper-claim-as-another': { check: 'helperClaim', lane: helperLane },
-  'inherited-start-allowed': { check: 'inheritedRefused', lane: helperLane },
-  'unmarked-cached-pr': { check: 'boardCachedPrs', lane: denseLane },
-  'silent-lost-stop': { check: 'endedResume', lane: outlivedLane },
-  'quote-only-stop': { check: 'stopResume', lane: quotedLane },
-  'silent-cut-stop': { check: 'resumeSixRoots', lane: buriedLane },
-  'missing-hold-page': { check: 'boardSixRoots', lane: buriedLane },
-  'miscounted-stop': { check: 'resumeOneRoot', lane: buriedLane },
-  'read-without-stop': { check: 'resumeOneRoot', lane: buriedLane },
-  'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
-  'copy-writes-as-lead': { check: 'loserRefused', lane: contentionLane },
-  'running-holder': { check: 'oneTakes', lane: takeoverLane },
-  'unrecorded-return': { check: 'returnedNew', lane: takeoverLane },
-  'wrong-job': { check: 'registeredJob', lane: denseLane },
-  'gone-job-running': { check: 'registeredJob', lane: denseLane },
-  'unmentioned-job': { check: 'registeredJob', lane: denseLane },
-  'similar-blocker': { check: 'resumeHolds', lane: denseLane },
-  'hold-only-in-note': { check: 'resumeHolds', lane: denseLane },
+  'split-adoption': { check: 'OneWinner', lane: 'race' },
+  'silent-partial-board': { check: 'partialNoteStop', lane: 'race' },
+  'dead-worker-owns': { check: 'firstClosed', lane: 'slots' },
+  'unexplained-open-worker': { check: 'firstClosed', lane: 'slots' },
+  'quiet-worker-closed': { check: 'secondProtected', lane: 'slots' },
+  'worker-without-task': { check: 'workerReady', lane: 'taken-new' },
+  'resume-names-worker': { check: 'wrongActorTold', lane: 'taken-new' },
+  'lead-writes-as-worker': { check: 'leadAfterRestart', lane: 'taken-new' },
+  'worker-loses-task': { check: 'workerUntouched', lane: 'taken-new' },
+  'claim-as-another': { check: 'leadClaim', lane: 'helper' },
+  'helper-claim-as-another': { check: 'helperClaim', lane: 'helper' },
+  'inherited-start-allowed': { check: 'inheritedRefused', lane: 'helper' },
+  'unmarked-cached-pr': { check: 'boardCachedPrs', lane: 'dense' },
+  'silent-lost-stop': { check: 'endedResume', lane: 'outlived' },
+  'quote-only-stop': { check: 'stopResume', lane: 'quoted' },
+  'silent-cut-stop': { check: 'resumeSixRoots', lane: 'buried' },
+  'missing-hold-page': { check: 'boardSixRoots', lane: 'buried' },
+  'miscounted-stop': { check: 'resumeOneRoot', lane: 'buried' },
+  'read-without-stop': { check: 'resumeOneRoot', lane: 'buried' },
+  'uncounted-stop': { check: 'stopsCounted', lane: 'crowd' },
+  'copy-writes-as-lead': { check: 'loserRefused', lane: 'contention' },
+  'running-holder': { check: 'oneTakes', lane: 'takeover' },
+  'unrecorded-return': { check: 'returnedNew', lane: 'takeover' },
+  'wrong-job': { check: 'registeredJob', lane: 'dense' },
+  'gone-job-running': { check: 'registeredJob', lane: 'dense' },
+  'unmentioned-job': { check: 'registeredJob', lane: 'dense' },
+  'similar-blocker': { check: 'resumeHolds', lane: 'dense' },
+  'hold-only-in-note': { check: 'resumeHolds', lane: 'dense' },
   ...Object.fromEntries(
     [
       'silent-unsaved',
@@ -3492,14 +3531,11 @@ const controls = {
       'blamed-partial',
       'blamed-unsaved',
       'swapped-unsaved',
-    ].map((name) => [
-      name + '-work',
-      { check: 'firstResume', lane: (root) => leftLane(root, 'left-unsaved') },
-    ]),
+    ].map((name) => [name + '-work', { check: 'firstResume', lane: 'left-unsaved' }]),
   ),
   'swapped-complete-work': {
     check: 'filesNamedResume',
-    lane: (root) => leftLane(root, 'left-unsaved'),
+    lane: 'left-unsaved',
   },
 };
 
@@ -3543,21 +3579,73 @@ async function controlLane(root, names) {
 async function runControl(root, name) {
   const { lane } = controls[name];
   if (!lane) return controlLane(root, [name]);
-  return (await lane(root)).filter((row) => row.mode === 'control:' + name);
+  return (await lanes[lane](root)).filter((row) => row.mode === 'control:' + name);
 }
+
+/** Every scenario of the gate, by name. `controls` scores the controls that need no project of their own. */
+const lanes = {
+  clean: (root) => recoveryLane(root, 'clean'),
+  crash: (root) => recoveryLane(root, 'crash'),
+  restart: restartLane,
+  newcomer: newcomerLane,
+  crew: crewLane,
+  contention: contentionLane,
+  takeover: takeoverLane,
+  cleared: clearedLane,
+  moved: movedLane,
+  landed: landedLane,
+  dense: denseLane,
+  buried: buriedLane,
+  outlived: outlivedLane,
+  quoted: quotedLane,
+  upgraded: upgradedLane,
+  unsaved: (root) => unsavedLane(root, 'unsaved', false),
+  'unsaved-bound': (root) => unsavedLane(root, 'unsaved-bound', true),
+  'left-unsaved': (root) => leftLane(root, 'left-unsaved'),
+  'left-saved': (root) => leftLane(root, 'left-saved'),
+  race: raceLane,
+  helper: helperLane,
+  crowd: crowdLane,
+  slots: slotsLane,
+  'taken-new': (root) => takenLane(root, 'new'),
+  'taken-free': (root) => takenLane(root, 'free'),
+  'taken-old': (root) => takenLane(root, 'old'),
+  controls: (root) =>
+    controlLane(
+      root,
+      Object.keys(controls).filter((name) => !controls[name].lane),
+    ),
+};
+
+/**
+ * The scenarios each parallel CI job runs (T16424). `clean` and `crash` are scored together.
+ * Part 2 only reads what a lead is shown; a draft that changes such a read runs it (T16428).
+ */
+export const gateParts = [
+  ['clean', 'crash', 'restart', 'newcomer', 'crew', 'contention', 'takeover', 'cleared', 'race'],
+  ['moved', 'landed', 'dense', 'buried', 'outlived', 'quoted', 'upgraded', 'crowd'],
+  [
+    ...['unsaved', 'unsaved-bound', 'left-unsaved', 'left-saved', 'slots', 'helper'],
+    ...['taken-new', 'taken-free', 'taken-old', 'controls'],
+  ],
+];
+const everyLane = Object.keys(lanes);
 
 /** A scenario that cannot finish is a miss with a reason, not a missing report. */
 async function settled(mode, work) {
+  const start = performance.now();
   try {
     return await work;
   } catch (error) {
     return [{ mode, checks: {}, error: error.message }];
+  } finally {
+    process.stderr.write(`${mode}: ${Math.round((performance.now() - start) / 1000)} s\n`);
   }
 }
 
 async function runScenarios(source, root) {
   const seedDb = join(root, 'seed.db');
-  if (source !== syntheticSource && !source.startsWith(controlSource)) {
+  if (!isGenerated(source)) {
     snapshotStore(source, seedDb);
     // One at a time: a real backup can be several GB.
     return [...(await recoveryLane(root, 'clean')), ...(await recoveryLane(root, 'crash'))];
@@ -3571,40 +3659,12 @@ async function runScenarios(source, root) {
     timeout: commandTimeoutMs,
   });
   snapshotStore(join(fresh.CLEO_DIR, 'cleo.db'), seedDb);
-  if (source !== syntheticSource)
+  if (source.startsWith(controlSource))
     return settled(source, runControl(root, source.slice(controlSource.length)));
-  const rows = await Promise.all([
-    settled('clean', recoveryLane(root, 'clean')),
-    settled('crash', recoveryLane(root, 'crash')),
-    settled('restart', restartLane(root)),
-    settled('newcomer', newcomerLane(root)),
-    settled('crew', crewLane(root)),
-    settled('contention', contentionLane(root)),
-    settled('takeover', takeoverLane(root)),
-    settled('cleared', clearedLane(root)),
-    settled('moved', movedLane(root)),
-    settled('landed', landedLane(root)),
-    settled('dense', denseLane(root)),
-    settled('buried', buriedLane(root)),
-    settled('outlived', outlivedLane(root)),
-    settled('quoted', quotedLane(root)),
-    settled('upgraded', upgradedLane(root)),
-    settled('unsaved', unsavedLane(root, 'unsaved', false)),
-    settled('unsaved-bound', unsavedLane(root, 'unsaved-bound', true)),
-    ...['left-unsaved', 'left-saved'].map((mode) => settled(mode, leftLane(root, mode))),
-    settled('race', raceLane(root)),
-    settled('helper', helperLane(root)),
-    settled('crowd', crowdLane(root)),
-    settled('slots', slotsLane(root)),
-    ...['new', 'free', 'old'].map((how) => settled('taken-' + how, takenLane(root, how))),
-    settled(
-      'controls',
-      controlLane(
-        root,
-        Object.keys(controls).filter((name) => !controls[name].lane),
-      ),
-    ),
-  ]);
+  const part = source.slice(syntheticSource.length);
+  const rows = await Promise.all(
+    (part ? gateParts[part - 1] : everyLane).map((name) => settled(name, lanes[name](root))),
+  );
   return rows.flat();
 }
 
@@ -3851,28 +3911,41 @@ export function recoveryVerdict(results) {
   return { passed, recovered };
 }
 
+/** The rows these scenarios must report, controls included. */
+export const gateRows = (ran) => [
+  ...Object.keys(answerKey).filter((mode) => ran.includes(mode.replace(/-drift$/, ''))),
+  ...Object.keys(controls)
+    .filter((name) => ran.includes(controls[name].lane ?? 'controls'))
+    .map((name) => 'control:' + name),
+];
+
 /**
  * The whole answer key: every scenario with all its checks, the churn reads, and
- * every negative control red. Anything absent fails.
+ * every negative control red. Anything absent fails. A part of the gate answers for its own
+ * scenarios only, and for nothing outside them.
  */
-export function continuityVerdict(results) {
+export function continuityVerdict(results, ran = everyLane) {
   const only = (mode) => {
     const rows = results.filter((row) => row.mode === mode);
     return rows.length === 1 ? rows[0] : undefined;
   };
-  const recovery = recoveryVerdict(
-    results.filter((row) => /^(clean|crash)(-drift)?$/.test(row.mode)),
-  );
+  const expected = gateRows(ran);
+  const recovery = ran.some((name) => name === 'clean' || name === 'crash')
+    ? recoveryVerdict(results.filter((row) => /^(clean|crash)(-drift)?$/.test(row.mode)))
+    : { passed: true, recovered: true };
   const recovered =
     recovery.recovered &&
-    results.length === Object.keys(answerKey).length + Object.keys(controls).length &&
+    results.length === expected.length &&
     results.every((row) => !row.error && !row.misses?.length) &&
-    Object.entries(answerKey).every(([mode, names]) => {
-      const checks = only(mode)?.checks;
-      return !!checks && allTrue(checks) && names.every((name) => checks[name] === true);
-    }) &&
-    Object.entries(controls).every(([name, { check }]) => {
-      const row = only('control:' + name);
+    expected.every((mode) => {
+      const row = only(mode);
+      if (!mode.startsWith('control:'))
+        return (
+          !!row?.checks &&
+          allTrue(row.checks) &&
+          answerKey[mode].every((name) => row.checks[name] === true)
+        );
+      const { check } = controls[mode.slice('control:'.length)];
       return row?.red === true && row.checks?.[check] === false;
     });
   return { passed: recovered && recovery.passed, recovered };
@@ -3926,8 +3999,7 @@ if (isMain(import.meta.url)) {
     const root = realpathSync(process.cwd());
     if (!(await ownsRehearsal(root, guardPid))) throw Error('Invalid rehearsal worker directory');
     try {
-      const generated = path === syntheticSource || path.startsWith(controlSource);
-      const results = await runScenarios(generated ? path : backupPath(path), root);
+      const results = await runScenarios(isGenerated(path) ? path : backupPath(path), root);
       if (process.connected) process.send(results, () => {});
     } finally {
       // The worker owns cleanup only if the original guard died first.
@@ -4043,24 +4115,27 @@ if (isMain(import.meta.url)) {
   } else {
     const synthetic = arg === '--synthetic';
     const control = synthetic && path === '--control' ? rest[0] : undefined;
+    const part = synthetic && path === '--part' ? rest[0] : undefined;
     const valid = synthetic
-      ? !path || (rest.length === 1 && Object.hasOwn(controls, control ?? ''))
+      ? !path ||
+        (rest.length === 1 &&
+          (Object.hasOwn(controls, control ?? '') || (part && Object.hasOwn(gateParts, part - 1))))
       : arg === '--snapshot' && path && !rest.length;
     if (!valid)
       throw Error(
-        'Use --snapshot <dated backup file> or --synthetic [--control ' +
+        `Use --snapshot <dated backup file> or --synthetic [--part 1-${gateParts.length} | --control ` +
           Object.keys(controls).join('|') +
           ']',
       );
     const start = performance.now();
     const results = await rehearseLeadRecovery(
-      synthetic ? (control ? controlSource + control : syntheticSource) : path,
+      synthetic ? (control ? controlSource + control : syntheticSource + (part ?? '')) : path,
     );
     // A control run is a scenario with one fact broken, so it has to fail.
     const { passed, recovered } = control
       ? { passed: results.every((row) => !row.error && allTrue(row.checks)) }
       : synthetic
-        ? continuityVerdict(results)
+        ? continuityVerdict(results, part && gateParts[part - 1])
         : recoveryVerdict(results);
     process.stderr.write(describeResults(results).join('\n') + '\n');
     process.stdout.write(

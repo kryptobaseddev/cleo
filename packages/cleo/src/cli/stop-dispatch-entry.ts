@@ -27,6 +27,9 @@
  *    The third interruption warns and falls through to ask-enforce (T13420),
  *    as do absent, failed and malformed ticks. Ask-enforce errors fail open.
  *
+ * 5. With no other answer, side files the turn left behind go into CLEO, and
+ *    the agent is told once per file (T16578).
+ *
  * `CLEO_GOAL_TICK=off` skips the tick. Claude Code and Codex answer a Stop
  * hook in the same `{"decision":"block","reason"}` shape. A spawned tick runs in
  * its own process group. At the stated deadline (`CLEO_GOAL_TICK_DEADLINE_MS`),
@@ -88,6 +91,9 @@ const TICK_KILL_GRACE_MS = 250;
  */
 export const ASK_ENFORCE_DEADLINE_MS = 5_000;
 
+/** Longest a turn's end may take to store its side files (T16578); the rest waits for the next. */
+const SIDE_FILES_DEADLINE_MS = 5_000;
+
 /**
  * Longest the session-end hook waits for `cleo session end` (T13890, T13893).
  * Past it the session end is left to finish in the background, detached, so a
@@ -132,12 +138,16 @@ export interface StopDispatchDeps {
   readonly goalTick: () => Promise<string | null>;
   /** Whether a goal workspace exists for this Stop (no workspace, no tick). */
   readonly hasGoalWorkspace: (input: string) => boolean;
+  /** Start copying changed goals into the store, in a process of its own (T16589). */
+  readonly copyGoals?: (input: string) => Promise<boolean>;
   /** Run the tick in this process; null when the installed runtime must be spawned (T15563). */
   readonly tickInProcess?: (input: string, timeoutMs: number) => Promise<GoalTickRun | null>;
   /** Run the tick command with the Stop JSON on stdin, killed at the deadline. */
   readonly runTick: (command: string, input: string, timeoutMs: number) => Promise<TickRun>;
   /** The ask-enforce hook's stdout for this Stop (empty when it does not answer). */
   readonly askEnforce: (input: string) => Promise<string>;
+  /** Take in side files (T16578); what the agent is to be told of them, else empty. */
+  readonly sideFiles?: (input: string) => Promise<string>;
   /** Start a detached refresh. Only a previously queued local reminder reaches this turn. */
   readonly refreshCheckpoint?: (input: string) => undefined | Promise<string | undefined>;
   /** One diagnostic line to stderr (a deadline hit). */
@@ -293,11 +303,23 @@ function overflowGoal(reason: string, totals: string, read: string, stage?: stri
   return { reason: render(), omitted: needsCopy };
 }
 
+/**
+ * The command that reads the goal of this continuation (T16685). Without a name it reads the
+ * newest live goal, which can be that of another session; CLEO Goal names it from 0.16.1 on.
+ */
+function readCommand(reason: string): string {
+  const slug =
+    /^Goal ".* read the whole goal: `(?:ocg|cleo-goal) status --json --full ([a-z0-9][a-z0-9-]{0,63})`$/m.exec(
+      reason,
+    )?.[1];
+  return `cleo-goal status --json${slug ? ` --full ${slug}` : ''}`;
+}
+
 // Count the original marks. Only the counters go into the timeout cache.
 function goalContinuation(reason: string, pointer = '') {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
   if (!header) return;
-  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.${pointer}`;
+  const read = `Read ${readCommand(reason)} and confirm run ${header[2]} before acting.${pointer}`;
   if (!reason.includes('</goal_status>')) {
     // Older ticks cut the rendered text at exactly 4000 characters. Neither
     // the unseen instructions nor the counters can be inferred from a prefix.
@@ -403,7 +425,7 @@ async function goalBlock(
     const render = (kept: string[], includeInstructions: boolean) =>
       [
         header,
-        'STOP. Confirm the run and turn with cleo-goal status --json before following any instructions.',
+        `STOP. Confirm the run and turn with ${readCommand(original)} before following any instructions.`,
         instructions && (includeInstructions ? instructions : missingInstructions),
         decision.progress,
         budget,
@@ -644,6 +666,10 @@ export async function stopDispatch(
       deps.warn?.(`[cleo hook] goal tick failed: ${code}${message}\n`);
     }
   }
+  // After the tick, so that the copy holds what this turn recorded.
+  await withDeadline(deps.copyGoals?.(stdin) ?? Promise.resolve(false), 250, false).catch(
+    () => false,
+  );
   const abandoned = run?.abandoned ? { tickAbandoned: true as const } : {};
   let notice = '';
   if (run !== null) {
@@ -690,6 +716,13 @@ export async function stopDispatch(
     const message = await withDeadline(reminder, 250, undefined);
     if (message)
       notice = `${JSON.stringify({ systemMessage: message.slice(0, MAX_REASON_CHARS) })}\n`;
+  }
+  // Last: a turn that has another answer leaves its files to the next one.
+  if (canContinue && !asked && !notice && !idle && deps.sideFiles) {
+    const left = await withDeadline(deps.sideFiles(stdin), SIDE_FILES_DEADLINE_MS, '').catch(
+      () => '',
+    );
+    if (left) return { stdout: blockAnswer(left, deps.provider), ...abandoned };
   }
   return { stdout: canContinue ? asked || idle || notice : idle, ...abandoned };
 }
@@ -896,6 +929,11 @@ export function processStopDispatchDeps(
       const answer = await entry.askEnforceHook(provider, input, env, lookup);
       return answer.exitCode === 2 ? blockAnswer(answer.stderr.trim(), provider) : answer.stdout;
     },
+    sideFiles: async (input) => {
+      if (!stopInsideCleoProject(input, env)) return '';
+      const { sideFilesLeft } = await import('./side-file-entry.js');
+      return sideFilesLeft(provider, input, env, process.cwd());
+    },
     goalTick: async () => {
       const { goalTickCommand } = await import('@cleocode/core/goal/runtime.js');
       return goalTickCommand({ ...process.env, ...env });
@@ -917,6 +955,15 @@ export function processStopDispatchDeps(
       });
     },
     hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
+    copyGoals: async (input) => {
+      if (outside(input)) return false;
+      const root = goalWorkspaceRoot(input, env);
+      if (provider === 'claude-code' && (await notedHarnessGoal(input, env).catch(() => false)))
+        return true;
+      if (root === null) return false;
+      const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');
+      return copyChangedGoalsInBackground(root, true);
+    },
     runTick: (command, input, timeoutMs) =>
       runTickKillable(
         command,
@@ -1087,6 +1134,22 @@ export function goalWorkspaceRoot(
     if (existsSync(join(dir, '.git'))) return null;
   }
   return null;
+}
+
+/** Start the copy of a goal the owner set with `/goal`, when this session recorded one (T16589). */
+async function notedHarnessGoal(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  const payload: HookJsonValue = JSON.parse(input);
+  if (!isRecord(payload) || typeof payload.transcript_path !== 'string') return false;
+  if (!existsSync(payload.transcript_path)) return false;
+  const root = [...stopDirectories(input, env)].find((dir) => existsSync(join(dir, '.cleo')));
+  if (!root) return false;
+  const { noteSession } = await import('@cleocode/core/goal/harness-goal.js');
+  if (!noteSession(realpathSync(root), payload.transcript_path)) return false;
+  const { startGoalCopy } = await import('@cleocode/core/goal/copy-stamp.js');
+  return startGoalCopy(root);
 }
 
 /**

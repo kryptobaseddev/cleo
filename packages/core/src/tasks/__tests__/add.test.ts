@@ -11,6 +11,7 @@ import { ExitCode } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setConfigValue } from '../../config.js';
 import { CleoError } from '../../errors.js';
+import { drainWarnings } from '../../output.js';
 import {
   createTestDb,
   seedLegacyTextAcceptance,
@@ -346,9 +347,27 @@ describe('addTask (integration)', () => {
     expect(JSON.parse(entries[0]!.detailsJson!)).toMatchObject({ dependsWaiver });
   });
 
+  it('drops a waiver a non-critical task does not need, with a warning (T16627)', async () => {
+    drainWarnings();
+    const { task } = await addTask(
+      {
+        title: 'Unneeded waiver fixture',
+        description: 'The waiver costs a warning, not the creation',
+        priority: 'high',
+        dependsWaiver: 'No critical-priority context',
+        skipContainmentInvariant: true,
+      },
+      env.tempDir,
+      accessor,
+    );
+    expect(drainWarnings()?.map(({ code }) => code)).toContain('W_DEPENDS_WAIVER_DROPPED');
+    const [entry] = await accessor.queryAuditLog({ taskIds: [task.id], actions: ['task_created'] });
+    expect(JSON.parse(entry!.detailsJson!)).not.toHaveProperty('dependsWaiver');
+  });
+
   it.each([
     { priority: 'critical' as const, dependsWaiver: '' },
-    { priority: 'high' as const, dependsWaiver: 'No critical-priority context' },
+    { priority: 'high' as const, dependsWaiver: ' ' },
   ])('rejects invalid creation waiver without inserting a task: %j', async (input) => {
     await expect(
       addTask(

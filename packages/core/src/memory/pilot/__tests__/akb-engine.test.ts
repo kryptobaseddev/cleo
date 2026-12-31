@@ -38,8 +38,11 @@ import { loadAkbEngine } from '../akb-engine.js';
 const core = fileURLToPath(new URL('../../../../', import.meta.url));
 const LOADER = 'src/memory/pilot/akb-engine.ts';
 const ENGINE = 'vendor/akb/engine-file.mjs';
-const VERSION = '0.15.2';
-const BYTES = 1_236_451;
+/** What the manifest says of the engine, which is also the version in its bytes. */
+const VERSION: string = JSON.parse(readFileSync(join(core, 'vendor/akb/manifest.json'), 'utf8'))[
+  'engine-file.mjs'
+].version;
+const BYTES = 1_252_327;
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -79,7 +82,7 @@ describe('vendored AKB engine (T16148)', () => {
     const bytes = readFileSync(join(core, ENGINE));
     expect(bytes.length).toBe(BYTES);
     expect(hash('sha256', bytes)).toBe(
-      '6cd0b58b05e4d28485d3847196dc5b4c7b236e06cfe7d78909f86f84e33a6f38',
+      '8ba6d78f878e6b4fc77fe14e5c86219f693c162c4bbcd83b41ec5e627fafc236',
     );
     const text = bytes.toString('utf8');
     for (const name of ['akb-core contributors', 'node_modules/ajv', 'node_modules/zod']) {
@@ -320,7 +323,7 @@ describe('AKB pilot stores (T16148)', () => {
         expect(hits.map(({ key }) => key)).toEqual(['notes.heron']);
         return statuses;
       };
-      expect(await statusOf(madeBy('0.15.1'))).toEqual(['rejected']);
+      expect(await statusOf(madeBy('0.0.1'))).toEqual(['rejected']);
       // The control: only the version number differs.
       expect(await statusOf(madeBy(VERSION))).toEqual(['used']);
       expect(await statusOf(fresh)).toEqual(['used']);

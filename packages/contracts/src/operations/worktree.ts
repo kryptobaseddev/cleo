@@ -717,7 +717,7 @@ export interface DisposeWorktreeOptions {
    */
   force?: boolean;
   /**
-   * Someone asked for this one worktree (`cleo worktree destroy`, or a spawn undoing its own):
+   * Someone asked for this one worktree (`cleo worktree destroy`):
    * the `worktree.holdRemoval` setting does not keep it (T16296).
    */
   requested?: boolean;
@@ -1222,6 +1222,34 @@ export interface WorktreeLifecycleAuditEntry {
   success: boolean;
   /** Error message when {@link success} is false. */
   error?: string;
+}
+
+/** One worktree CLEO removed without being asked for that worktree (T16412). */
+export interface WorktreeAutoRemoval {
+  /** ISO-8601 time of the removal. */
+  at: string;
+  /** Task the worktree belonged to, when known. */
+  taskId: string | null;
+  /** Absolute path that is gone. */
+  path: string;
+  /** Branch it was on; `null` for a detached checkout. */
+  branch: string | null;
+  /** Commit it was at. */
+  head: string | null;
+  /** Why it was removed, as the removing path names it (e.g. `done`, `census`). */
+  reason: string;
+}
+
+/** The worktrees CLEO removed by itself, as the lead board shows them (T16412). */
+export interface WorktreeAutoRemovals {
+  /** How many were removed since {@link since}. */
+  count: number;
+  /** Start of the window: 24 hours ago, or the last lead checkpoint when that is older. */
+  since: string;
+  /** The newest ones that fit on the board. */
+  newest: WorktreeAutoRemoval[];
+  /** Project-relative log with every entry. */
+  log: string;
 }
 
 /**

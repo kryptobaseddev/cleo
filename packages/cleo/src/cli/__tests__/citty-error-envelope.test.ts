@@ -115,6 +115,8 @@ describe('gh#1391 — the fix line matches the failure', () => {
 
   it('other citty errors keep the argument hint', () => {
     expect(cittyErrorFix('EARG')).toMatch(/required arguments/);
+    // T16410: an argument error carries the usage of the command that was called.
+    expect(cittyErrorFix('EARG', 'Usage: cleo import <file>')).toBe('Usage: cleo import <file>');
     expect(cittyErrorFix('ESOMETHING')).toMatch(/required arguments/);
   });
 });

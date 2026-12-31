@@ -1,63 +1,15 @@
 /**
  * Read-only global-level health checks (check* functions) for the global
- * CLEO home, injection templates, and orchestrator identity.
+ * CLEO home and injection templates.
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir as getHomedir } from 'node:os';
 import { join } from 'node:path';
 import type { CheckResult } from '@cleocode/contracts/scaffold-diagnostics';
 import { getCleoHome } from '../paths.js';
 import { getTemplateById } from '../templates/registry.js';
 import { REQUIRED_GLOBAL_SUBDIRS } from './global-scaffold.js';
-
-/**
- * Check that the global CLEOOS-IDENTITY.md file is present and non-empty.
- *
- * @returns Check result with status, path details, and self-heal command.
- */
-export function checkGlobalIdentity(): CheckResult {
-  const cleoHome = getCleoHome();
-  const identityPath = join(cleoHome, 'CLEOOS-IDENTITY.md');
-
-  if (!existsSync(identityPath)) {
-    return {
-      id: 'global_identity',
-      category: 'global',
-      status: 'failed',
-      message: 'Global CLEOOS-IDENTITY.md not found — orchestrator persona missing',
-      details: { path: identityPath, exists: false },
-      fix: 'cleo upgrade (auto-deploys identity)',
-    };
-  }
-
-  let size = 0;
-  try {
-    size = statSync(identityPath).size;
-  } catch {
-    /* ignore */
-  }
-
-  if (size === 0) {
-    return {
-      id: 'global_identity',
-      category: 'global',
-      status: 'failed',
-      message: 'Global CLEOOS-IDENTITY.md exists but is empty',
-      details: { path: identityPath, exists: true, size: 0 },
-      fix: 'Delete the empty file, then run cleo upgrade (auto-deploys identity)',
-    };
-  }
-
-  return {
-    id: 'global_identity',
-    category: 'global',
-    status: 'passed',
-    message: 'Global CLEOOS-IDENTITY.md present',
-    details: { path: identityPath, exists: true, size },
-    fix: '',
-  };
-}
 
 /**
  * Check that the global ~/.cleo/ home and its required subdirectories exist.

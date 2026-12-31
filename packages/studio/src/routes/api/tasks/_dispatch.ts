@@ -16,6 +16,8 @@
  * over `/v1`), and falls back to a direct in-process `@cleocode/core` engine
  * call (which produces the SAME mutation envelope — it is the engine the
  * gateway itself dispatches into, never a raw DB write or local state).
+ * The fallback skips the dispatch middleware: no audit row, no session on the
+ * write, and no task/v1 projection for a blocked or pending status (T16144).
  *
  * Dispatch→spawn (T11930) is gateway-ONLY (no core fallback): spawning is real,
  * expensive, and provisions a worktree — it must go through the daemon's
@@ -30,6 +32,7 @@
 
 import { DEFAULT_GATEWAY_URL } from '@cleocode/contracts/gateway/defaults.js';
 import { createCleoClient } from '@cleocode/core/gateway-client';
+import { gatewayAuthHeaders } from '@cleocode/core/gateway-client/token';
 
 /** Successful LAFS envelope. */
 export interface LafsOk<T> {
@@ -125,32 +128,13 @@ export function resolveGatewayBaseUrl(): string {
 /**
  * Build a gateway SDK client pointed at the resolved daemon `/v1` base URL.
  *
+ * A daemon works on one project, and task ids repeat between projects: a daemon
+ * of another one refuses the call, which then counts as unreachable (T16144).
+ *
+ * @param projectRoot - The project selected in the browser.
  * @returns A {@link import('@cleocode/core/gateway-client').CleoClient}.
  */
-export function gatewayClient(): ReturnType<typeof createCleoClient> {
-  return createCleoClient({ baseUrl: resolveGatewayBaseUrl() });
-}
-
-/**
- * Is an error one raised because the gateway daemon is not listening (so a
- * gateway-only operation should surface `E_GATEWAY_UNREACHABLE`, and a
- * fallback-capable operation should fall back to core)?
- *
- * Node's fetch raises a `TypeError` with a `cause` of `ECONNREFUSED` /
- * `ENOTFOUND` / `EAI_AGAIN` when the listener is down.
- *
- * @param e - The thrown value.
- * @returns `true` when the failure looks like an unreachable listener.
- */
-export function isGatewayUnreachable(e: unknown): boolean {
-  if (!(e instanceof Error)) return false;
-  const cause = (e as { cause?: unknown }).cause;
-  const code =
-    cause && typeof cause === 'object' && 'code' in cause
-      ? String((cause as { code: unknown }).code)
-      : '';
-  if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
-    return true;
-  }
-  return /fetch failed|ECONNREFUSED|ENOTFOUND|network|connect/i.test(e.message);
+export function gatewayClient(projectRoot: string): ReturnType<typeof createCleoClient> {
+  const baseUrl = resolveGatewayBaseUrl();
+  return createCleoClient({ baseUrl, headers: gatewayAuthHeaders(baseUrl, projectRoot) });
 }

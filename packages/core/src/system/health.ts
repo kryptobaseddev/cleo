@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, extname, join } from 'node:path';
 import type { DependencyReport } from '@cleocode/contracts';
@@ -22,7 +22,12 @@ import { syncSealerDoctorCheck } from '../doctor/sync-sealer.js';
 import { syncTriggersDoctorCheck } from '../doctor/sync-triggers.js';
 import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
 import { checkGitHooks, type HookCheckResult } from '../hooks.js';
-import { checkCaampBinary, checkGlobalInstructionDelivery, checkInjection } from '../injection.js';
+import {
+  checkCaampBinary,
+  checkGlobalInstructionDelivery,
+  checkHarnessInstructions,
+  checkInjection,
+} from '../injection.js';
 import { findActiveLogFile, resolveLoggerConfig } from '../logger.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import type { HostStepRunner } from '../orchestrate/agentmbx-host.js';
@@ -39,7 +44,6 @@ import {
   checkCleoStructure,
   checkConfig,
   checkGlobalHome,
-  checkGlobalIdentity,
   checkGlobalTemplates,
   checkLogDir,
   checkMemoryBridge,
@@ -341,8 +345,14 @@ export async function getSystemHealth(
     const cycles = checkDependencyCycles(dbPath);
     if (cycles) checks.push(cycles);
     // T14856: flag a bloated store before it aborts a command (read-only).
-    const { storeSizeHealthCheck } = await import('./store-size-check.js');
+    const { keptBackupsHealthCheck, storeSizeHealthCheck } = await import('./store-size-check.js');
     checks.push(await storeSizeHealthCheck(projectRoot));
+    // T16713: kept backups never rotate, so say how much they hold.
+    const kept = keptBackupsHealthCheck([
+      join(cleoDir, 'backups', 'sqlite'),
+      join(getCleoHome(), 'backups', 'sqlite'),
+    ]);
+    if (kept) checks.push(kept);
   }
 
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
@@ -651,6 +661,24 @@ export async function getSystemHealth(
       });
     }
   }
+
+  // T15925: the machine-wide self-check of the last `cleo maintain` passes.
+  const { readStewardChecks, stewardCheckLines } = await import('../memory/maintain-health.js');
+  const selfCheck = stewardCheckLines();
+  const checkStates = Object.values(readStewardChecks());
+  checks.push({
+    name: 'steward_self_check',
+    status: checkStates.some((state) => state.finding)
+      ? 'warn'
+      : checkStates.length > 0
+        ? 'pass'
+        : 'info',
+    message:
+      selfCheck.join('. ') ||
+      (checkStates.length > 0
+        ? `${checkStates.length} self-check(s) found no problem`
+        : 'no self-check has run yet; cleo maintain runs it'),
+  });
 
   // T13787: the owner enrollment behind evidence.overrideCapPerSession —
   // fingerprint, when, which session and terminal — so the owner can spot an
@@ -1145,6 +1173,56 @@ export async function checkGoalRuntime(
   };
 }
 
+/**
+ * Whether each installed harness has the Stop hook that continues a goal (T16655). A missing one
+ * is a warning only while a goal is open that a session could take over there. Read-only.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param providers - Ids of the installed harnesses; detected when omitted.
+ * @returns the `goal_stop_hooks` check, one entry per harness in `details.harnesses`
+ */
+export async function checkGoalStopHooks(
+  projectRoot: string,
+  providers?: readonly string[],
+): Promise<DoctorCheck> {
+  const check = 'goal_stop_hooks';
+  try {
+    const { goalHarnessHook, goalStopHooks } = await import('../goal/driver.js');
+    const { goalHarnessOf } = await import('../goal/start-wiring.js');
+    const { mayHaveGoals } = await import('../paths.js');
+    const ids =
+      providers ?? (await import('@cleocode/caamp')).getInstalledProviders().map(({ id }) => id);
+    const installed = new Set<string | undefined>(ids.map(goalHarnessOf));
+    const harnesses = goalStopHooks(projectRoot)
+      .filter(({ harness }) => installed.has(harness))
+      .map(({ harness }) => goalHarnessHook(projectRoot, harness));
+    const goals = mayHaveGoals(projectRoot)
+      ? await (await import('../goal/current.js')).openGoals(realpathSync(projectRoot))
+      : [];
+    const open = goals.filter((goal) => !goal.inHarness);
+    const missing = harnesses.filter(({ driven }) => driven === 'no');
+    const warn = open.length > 0 && missing.length > 0;
+    return {
+      check,
+      status: warn ? 'warning' : 'ok',
+      message: [
+        open.length > 0
+          ? `Open goals: ${open.map(({ slug }) => slug).join(', ')}.`
+          : 'No open goal.',
+        ...harnesses.map(({ line }) => line),
+      ].join(' '),
+      details: { harnesses },
+      ...(warn && { fix: missing.map(({ harness, fix }) => `${harness}: ${fix}`).join(' | ') }),
+    };
+  } catch (error) {
+    return {
+      check,
+      status: 'warning',
+      message: `Could not check the Stop hooks that continue a goal: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
 async function checkGoalBin(
   projectRoot: string,
   options: { readonly checkUpdates?: boolean },
@@ -1605,7 +1683,6 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   // 5c. Global scaffold checks: home, templates, schemas
   checks.push(mapCheckResult(checkGlobalHome()));
   checks.push(mapCheckResult(checkGlobalTemplates()));
-  checks.push(mapCheckResult(checkGlobalIdentity()));
   checks.push(mapSchemaCheckResult(checkGlobalSchemas()));
 
   // 5d. Project scaffold checks: log dir, structure, git hooks, project-info, injection
@@ -1636,12 +1713,16 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   for (const result of await checkGlobalInstructionDelivery()) {
     checks.push(mapCheckResult(result));
   }
+  // T16622: does every installed harness get CLEO's instructions in this project?
+  checks.push(mapCheckResult(await checkHarnessInstructions(projectRoot)));
   checks.push(mapCheckResult(checkCaampBinary()));
 
   // T13124: is the heavy-command hook in place for every agent harness in use?
   checks.push(...(await checkHeavyCommandHooks(projectRoot)));
   // T13819: the optional CLEO Goal runtime (installed, version, update available).
   checks.push(await checkGoalRuntime(projectRoot));
+  // T16655: a goal stops unnoticed in a harness without the Stop hook that continues it.
+  checks.push(await checkGoalStopHooks(projectRoot));
   // T14980: the host's one AgentMBX install and its doctor report (read-only).
   checks.push(await checkAgentMbxHost());
   // T15015: a signed-in host's AgentMBX account and Nexus presence link (CLI --fix links).

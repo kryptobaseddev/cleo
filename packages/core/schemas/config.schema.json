@@ -29,6 +29,23 @@
         }
       }
     },
+    "sideFiles": {
+      "type": "object",
+      "description": "Files agents keep beside CLEO: state, handoff, plan, to-do (T16578).",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["enforce", "observe", "off"],
+          "description": "enforce (default) stores the text and refuses the clear files, observe only counts, off does nothing. CLEO_SIDE_FILES overrides it."
+        },
+        "exclude": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Folders in which nothing is stored or refused: relative to the project, absolute, or below ~. The global and the project list both count (T16690)."
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "description": "Resource governor and monitor settings (T11994). resources.agentSession sets the spawned agent-session budget (T14227).",

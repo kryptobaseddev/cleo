@@ -42,6 +42,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { gateParts } from '../lead-recovery-rehearsal.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CI_YML = path.join(REPO_ROOT, '.github/workflows/ci.yml');
@@ -192,12 +193,15 @@ describe('T14368 — the built-CLI gates restore the shared build, never rebuild
     }
   });
 
-  it('runs wherever `build` runs, which no longer requires a code change', () => {
-    // T14385 added the draft skip to both; neither is gated on `code`.
+  it('runs wherever `build` runs, except on a session draft, without requiring a code change', () => {
+    // T14385 added the draft skip to both; neither is gated on `code`. T16428: a draft
+    // that changes session reads needs the build for its scenarios, not these gates.
     expect(workflow.jobs.build.if).toBe(
+      "needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true')",
+    );
+    expect(job.if).toBe(
       "needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'",
     );
-    expect(job.if).toBe(workflow.jobs.build.if);
     expect(workflow.jobs.ci.needs).toContain('post-build-checks');
   });
 
@@ -253,12 +257,19 @@ describe('T15793 — verify the Linux build before sharing it', () => {
       expect(step.if).toBe(id === 'build' ? linux : undefined);
       expect(step['continue-on-error']).toBeUndefined();
     }
-    const startup = checks.filter((s) => s.run === 'node scripts/check-cli-startup-graph.mjs');
-    expect(startup).toHaveLength(id === 'build' ? 1 : 0);
-    if (id === 'build') {
-      expect(startup[0].if).toBe(linux);
-      expect(startup[0]['continue-on-error']).toBeUndefined();
-    }
+  });
+
+  it('gate 39 fails its own required job, and no test waits for it (T16610)', () => {
+    const gate = 'node scripts/check-cli-startup-graph.mjs';
+    const users = Object.keys(jobs).filter((id) => jobs[id].steps?.some((s) => s.run === gate));
+    expect(users).toEqual(['cli-budgets']);
+    const { steps, needs } = jobs['cli-budgets'];
+    expect(needs).toEqual(['changes', 'build']);
+    expect(steps.at(-1)).toEqual({ name: expect.stringContaining('gate 39'), run: gate });
+    // The gate refuses a build older than its sources, and the checkout is newer than the artifact.
+    expect(steps.find((s) => s.name === 'Restore shared build output').run).toContain('tar -xzmf');
+    const waiting = Object.keys(jobs).filter((id) => jobs[id].needs?.includes('cli-budgets'));
+    expect(waiting.sort()).toEqual(['ci', 'stop-failed-main']);
   });
 
   it('keeps the required checks and evidence jobs in the CI aggregate', () => {
@@ -273,6 +284,7 @@ describe('T15793 — verify the Linux build before sharing it', () => {
       'typecheck',
       'unit-tests',
       'build',
+      'cli-budgets',
       'build-verify',
       'post-build-checks',
     ]) {
@@ -380,21 +392,51 @@ describe('T14367 — folded sub-minute gates still fail the required CI aggregat
 
 describe('T15656 — a red, skipped or missing Continuity Gate blocks the required CI aggregate', () => {
   const { jobs } = parseYaml(ci);
-  const gate = jobs['continuity-gate'];
+  const gate = jobs['continuity-parts'];
+  const verdict = jobs['continuity-gate'];
   const command = 'node scripts/lead-recovery-rehearsal.mjs --synthetic';
 
   it('is a job of its own on the shared build', () => {
-    expect(gate.name).toBe('Continuity Gate');
+    expect(gate.if).toContain("needs.changes.outputs.code == 'true'");
     expect(gate.needs).toEqual(['changes', 'build']);
-    expect(gate['timeout-minutes']).toBe(20);
+    expect(gate['timeout-minutes']).toBe(30);
     expect(gate['continue-on-error']).toBeUndefined();
     const at = (text) => gate.steps.findIndex((step) => step.run?.includes(text));
     expect(at('build-output.tgz')).toBeGreaterThan(-1);
     expect(at('pnpm install --frozen-lockfile')).toBeGreaterThan(at('build-output.tgz'));
-    expect(gate.steps.at(-1).run).toBe(command);
-    expect(gate.steps.at(-1).if).toBeUndefined();
-    expect(gate.steps.at(-1)['continue-on-error']).toBeUndefined();
+    const run = gate.steps.find((step) => step.run?.startsWith(command));
+    expect(run.run).toBe(command + ' --part ${{ matrix.part }}');
+    expect(run.if).toBeUndefined();
+    expect(run['continue-on-error']).toBeUndefined();
     expect(ci.split(command)).toHaveLength(2);
+  });
+
+  it('runs every part, and is green only when all of them are (T16424)', () => {
+    const parts = JSON.stringify(gateParts.map((_, index) => index + 1)).replaceAll(',', ', ');
+    expect(gate.strategy).toEqual({
+      'fail-fast': false,
+      matrix: {
+        part: `\${{ fromJson(needs.changes.outputs.draft == 'true' && '[2]' || '${parts}') }}`,
+      },
+    });
+    // What a draft that changes a read has to show (T16428).
+    for (const name of ['buried', 'dense', 'quoted']) expect(gateParts[1]).toContain(name);
+    expect(verdict.name).toBe('Continuity Gate');
+    expect(verdict.needs).toEqual(['changes', 'continuity-parts']);
+    // The same reasons to skip as the parts, and no others: a part that never ran turns it red.
+    expect(verdict.if).toBe('always() && ' + gate.if);
+    const [step, ...others] = verdict.steps;
+    expect(others).toEqual([]);
+    for (const [result, status] of [
+      ['success', 0],
+      ['failure', 1],
+      ['cancelled', 1],
+      ['skipped', 1],
+      ['', 1],
+    ]) {
+      const script = step.run.replace('${{ needs.continuity-parts.result }}', result);
+      expect(spawnSync('bash', ['-e', '-c', script]).status, result).toBe(status);
+    }
   });
 
   const code = { code: 'true', scripts: 'false', version_only: 'false', draft: 'false' };
@@ -409,7 +451,9 @@ describe('T15656 — a red, skipped or missing Continuity Gate blocks the requir
     ['missing', undefined, code, 1],
     ['skipped on docs only', 'skipped', docs, 0],
     ['skipped on a version bump', 'skipped', { ...code, version_only: 'true' }, 0],
-    ['skipped on a draft', 'skipped', { ...code, draft: 'true' }, 0],
+    ['skipped on a draft', 'skipped', { ...code, draft: 'true', session_draft: 'false' }, 0],
+    ['skipped on a session draft', 'skipped', { ...code, draft: 'true', session_draft: 'true' }, 1],
+    ['failure on a session draft', 'failure', { ...code, draft: 'true', session_draft: 'true' }, 1],
   ])('aggregate: %s', (_what, result, outputs, expected) => {
     const root = mkdtempSync(path.join(tmpdir(), 'continuity-aggregate-'));
     try {

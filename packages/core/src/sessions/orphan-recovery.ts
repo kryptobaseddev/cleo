@@ -48,6 +48,7 @@ import {
   lockWorkerLeaseForClose,
   readAgentLeasesForCleanup,
 } from '../resources/agent-lease.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import {
   claimTerminalForSession,
   commitUncommittedEnd,
@@ -80,6 +81,7 @@ import {
   conversationKey,
   hintId,
   isBindingProcessLive,
+  KNOWN_HARNESSES,
   resolveTerminalKeys,
   TERMINAL_KEY_SOURCES,
   type TerminalKey,
@@ -296,6 +298,8 @@ export interface OrphanProbeOptions {
   keys?: readonly TerminalKey[];
   /** Judge only this session (an explicit `cleo claim adopt`). */
   onlySessionId?: string;
+  /** Judge only the sessions of this agent (`cleo session start --agent`, T16742). */
+  onlyAgent?: string;
   /** An explicit request: report every session of unknown liveness, however recently active. */
   explicit?: boolean;
   /** Start a new session only: close no orphan and continue none (T15912). */
@@ -346,12 +350,17 @@ interface OrphanFindings {
 /** Slack for the boot-time estimate, so an unsure case keeps the grace window. */
 const BOOT_SLACK_MS = 5000;
 
+/** Whether a key names no process, or that of a known harness. */
+function isHarnessOrNoProcess(key: string): boolean {
+  const program = /^harness:([^:]+):/.exec(key)?.[1];
+  return bindingProcess(key) === null || (program !== undefined && KNOWN_HARNESSES.has(program));
+}
+
 /** When this machine booted, epoch ms, or null when it cannot be read. */
 async function readBootMs(): Promise<number | null> {
   try {
     const { hostBackgroundJobProbe } = await import('./background-jobs.js');
-    const at = hostBackgroundJobProbe.bootAtMs();
-    return Number.isFinite(at) ? at : null;
+    return hostBackgroundJobProbe.bootAtMs();
   } catch {
     return null;
   }
@@ -399,7 +408,14 @@ async function findOrphanedSessions(
     await accessor.loadSessions(
       opts.onlySessionId ? { id: opts.onlySessionId } : { status: 'active' },
     )
-  ).filter((s) => s.status === 'active' && s.id !== opts.callerSessionId);
+  ).filter(
+    (s) =>
+      s.status === 'active' &&
+      s.id !== opts.callerSessionId &&
+      (opts.onlyAgent === undefined ||
+        s.agentHandle === opts.onlyAgent ||
+        s.agentIdentifier === opts.onlyAgent),
+  );
   const found: OrphanFindings = { candidates: [], waiting: [], kept: [], reserved: [] };
   if (active.length === 0) return found;
   const now = opts.now ?? Date.now();
@@ -436,6 +452,12 @@ async function findOrphanedSessions(
     const workerLease = workers.get(session.id);
     if (workerLease === null) {
       reserved.push(session.id);
+      continue;
+    }
+    // T16742: another recorded program, such as the sshd of a single remote call, ends while the
+    // agent works on. When a name is freed, only a known harness that is gone proves an end.
+    if (opts.onlyAgent !== undefined && !keys.every((k) => isHarnessOrNoProcess(k.key))) {
+      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
       continue;
     }
     const harnessGone =
@@ -825,6 +847,45 @@ export async function closeOrphanedSessions(
 }
 
 /**
+ * Free the name of an agent that starts again (T16742). Its sessions whose recorded
+ * harness process is gone are closed: each keeps its record, and its claims wait for
+ * `cleo claim adopt`. Every other one stays as it is. One that nothing can check, and
+ * that shows no sign of life since this computer started, is named as silent: it does
+ * not stop the start. The start time is calculated and can be wrong after a jump of the
+ * clock, so nothing is ended by it.
+ *
+ * @param projectRoot - Project root.
+ * @param agent - The agent's name.
+ * @returns The sessions closed, and when each silent one was last seen, by its id.
+ * @task T16742
+ */
+export async function freeAgentName(
+  projectRoot: string,
+  agent: string,
+): Promise<{ closed: ResumeOrphanSession[]; silent: Map<string, number> }> {
+  const { closed, kept } = await closeOrphans(
+    projectRoot,
+    {
+      onlyAgent: agent,
+      explicit: true,
+      // A process nobody can probe may run: only its confirmed absence is a proof.
+      isHarnessLive: (key) => isBindingProcessLive(key, (pid) => probePidLiveness(pid) !== 'gone'),
+    },
+    null,
+  );
+  const silent = new Map<string, number>();
+  const bootMs = kept.length > 0 ? await readBootMs() : null;
+  if (bootMs !== null) {
+    for (const { sessionId } of kept) {
+      const session = await getSession(sessionId, projectRoot);
+      const seenMs = session ? sessionLastSeenMs(session) : bootMs;
+      if (seenMs < bootMs - BOOT_SLACK_MS) silent.set(sessionId, seenMs);
+    }
+  }
+  return { closed: closed.map(({ view }) => view), silent };
+}
+
+/**
  * Run `work` in one write transaction on the project store, once this process's
  * background writes are done (T15912). One of those writes the global store; run
  * between two steps of `work`, it would wait for a process that holds the global
@@ -1200,6 +1261,9 @@ const CRASHED_TASKS_SHOWN = 20;
 const UNKNOWN_HOLDERS_SHOWN = 3;
 const UNKNOWN_TASKS_SHOWN = 5;
 
+/** Most characters a preview shows of the note of an interrupted end (T16480). */
+const CRASHED_NOTE_SHOWN = 400;
+
 /** Unfinished work whose holder is not known to be live (T15912). */
 export interface HeldWork {
   /** Sessions proven gone. Its count is null when the check failed. */
@@ -1239,13 +1303,41 @@ async function claimedTasks(projectRoot: string) {
 }
 
 /**
+ * The note an interrupted end of a session left, as its recovery would mark it (T16480).
+ * Read-only. Null when there is none, when a handoff already carries it, or when it was
+ * saved within the grace window: saving it renews no activity, so that end may still run.
+ */
+async function interruptedEndNote(projectRoot: string, session: Session, now: number) {
+  // An unreadable note must not hide the crashed sessions.
+  const saved = await soft(() => readUncommittedEnd(session, projectRoot), null);
+  if (!saved || now - Date.parse(saved.savedAt) < ORPHAN_HARNESS_GRACE_MS) return null;
+  const { holdExcerpts, markRecoveredEnd } = await import('./handoff.js');
+  const given = markRecoveredEnd(saved.inputs, session.id, saved.savedAt);
+  const blockers = given.continuation?.blockers ?? [];
+  // The next action is often the first step too.
+  const next = new Set(
+    [given.nextAction, ...(given.continuation?.nextActions ?? [])].filter((step) => step?.trim()),
+  );
+  const note = [
+    given.note,
+    ...[...next].map((step) => `Next: ${step}`),
+    ...blockers.map((blocker) => `Blocker: ${blocker}`),
+  ].join('\n');
+  const texts = [given.note, ...next, ...blockers];
+  const noteHolds = texts.flatMap((text) => holdExcerpts(text ?? '')).length;
+  return { note, ...(noteHolds && { noteHolds }) };
+}
+
+/**
  * Unfinished work whose holder is not known to be live (T15912). Sessions
  * proven gone come with the command that adopts them, or with when they can be
  * adopted while the grace window runs, or with how to continue when the caller
  * itself resolves to one. Holders of unknown liveness are listed apart, with the
  * take-over the store allows once a lease lapsed. A live session is in neither
  * group, unless a lease of its lapsed: then that task is listed with a read, never a
- * take-over (T16207). Read-only: nothing is closed, claimed or adopted.
+ * take-over (T16207). A session proven gone also shows the note of an end that was
+ * interrupted, once the grace window is over and unless the caller acts as that
+ * session (T16480). Read-only: nothing is closed, claimed or adopted.
  *
  * @param projectRoot - Project root.
  * @param probes - Clock and liveness probes (tests).
@@ -1259,9 +1351,13 @@ export async function readHeldWork(
   const read = 'cleo briefing inject --section resume --full';
   try {
     const now = probes.now ?? Date.now();
-    const own = (
-      await resolveBoundSession(projectRoot, undefined, { readOnly: true, skipRestart: true })
-    )?.session.id;
+    const bound = await resolveBoundSession(projectRoot, undefined, {
+      readOnly: true,
+      skipRestart: true,
+    });
+    const own = bound?.session.id;
+    // A caller that names its session uses it. A terminal alone may outlive the crash in it.
+    const inUse = bound?.via === 'terminal' ? undefined : own;
     const found = await findOrphanedSessions(projectRoot, { ...probes, now, explicit: true }, null);
     const byHolder = new Map<string, Awaited<ReturnType<typeof claimedTasks>>>();
     for (const row of await claimedTasks(projectRoot)) {
@@ -1276,9 +1372,14 @@ export async function readHeldWork(
     for (const { session, until } of gone) {
       const tasks = (byHolder.get(session.id) ?? []).map((row) => row.id);
       byHolder.delete(session.id);
-      if (!tasks.length) continue;
+      const end =
+        until === null && session.id !== inUse
+          ? await interruptedEndNote(projectRoot, session, now)
+          : null;
+      if (!tasks.length && !end) continue;
       sessions.push({
         sessionId: session.id,
+        ...end,
         tasks,
         ...(session.id === own
           ? { resume: `cleo session resume ${own}` }
@@ -1291,6 +1392,7 @@ export async function readHeldWork(
     }
     for (const { view } of await orphanRecords(projectRoot, Number.POSITIVE_INFINITY))
       sessions.push({ sessionId: view.sessionId, tasks: view.claims, adopt: view.adopt });
+    sessions.sort((a, b) => Number(!!b.note) - Number(!!a.note));
 
     // A reservation is no proof of life. Only a running worker process is.
     const unproven = new Set([...found.kept.map((k) => k.sessionId), ...found.reserved]);
@@ -1394,10 +1496,15 @@ export function leadDecidesLine(lead: string): string {
  *
  * @param all - What {@link readHeldWork} returned.
  * @param rows - Sessions to keep in each group.
+ * @param noteChars - Characters to keep of each note (T16480).
  * @returns The preview.
  * @task T15912
  */
-export function previewHeldWork(all: HeldWork, rows: number): HeldWork {
+export function previewHeldWork(
+  all: HeldWork,
+  rows: number,
+  noteChars = CRASHED_NOTE_SHOWN,
+): HeldWork {
   const cut = <T extends { tasks: unknown[] }>(row: T, max: number): T => ({
     ...row,
     tasks: row.tasks.slice(0, max),
@@ -1408,7 +1515,13 @@ export function previewHeldWork(all: HeldWork, rows: number): HeldWork {
     ...(crashed && {
       crashedSessions: {
         ...crashed,
-        sessions: crashed.sessions.slice(0, rows).map((row) => cut(row, CRASHED_TASKS_SHOWN)),
+        sessions: crashed.sessions.slice(0, rows).map((row) => {
+          const note = Array.from(row.note ?? '');
+          return {
+            ...cut(row, CRASHED_TASKS_SHOWN),
+            ...(note.length > noteChars && { note: `${note.slice(0, noteChars).join('')}…` }),
+          };
+        }),
       },
     }),
     ...(unknown && {
