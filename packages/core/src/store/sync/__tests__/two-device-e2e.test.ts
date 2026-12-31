@@ -1806,6 +1806,8 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
 
       const from = stream.segments.length;
       const out = await push(a, stream);
+      await pull(b, stream);
+      expect(criteria(b), 'B lost rows that nobody deleted').toBe(19);
       expect(out.heldDeletes).toEqual([{ table: AC, rows: 19, why: 'missing' }]);
       expect(unrecordedDeletes(a.db)).toEqual([]);
       expect(missingRows(a.db, 'project')).toMatchObject([{ table: AC, fetchable: true }]);
