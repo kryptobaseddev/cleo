@@ -1306,8 +1306,12 @@ export async function checkAgentMbxHost(
   runner?: MbxRunner,
   stepRunner?: HostStepRunner,
 ): Promise<DoctorCheck> {
-  const { planHostAgentMbxAdoption, probeAgentMbxHost, readAgentMbxDoctor, AGENTMBX_MANAGED_RANGE } =
-    await import('../orchestrate/agentmbx-host.js');
+  const {
+    planHostAgentMbxAdoption,
+    probeAgentMbxHost,
+    readAgentMbxDoctor,
+    AGENTMBX_MANAGED_RANGE,
+  } = await import('../orchestrate/agentmbx-host.js');
   const probe = await probeAgentMbxHost(runner);
   const plan = await planHostAgentMbxAdoption(probe, stepRunner);
   if (probe.state === 'absent') {

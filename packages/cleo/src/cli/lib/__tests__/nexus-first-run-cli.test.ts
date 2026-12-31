@@ -422,8 +422,13 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
 
   it('links an in-place upgrade without exposing fresh-install undo', async () => {
     const updated = {
-      kind: 'upgrade', state: 'done', installed: true, previousVersion: '0.5.131',
-      version: '0.5.132', reason: null, restart: [],
+      kind: 'upgrade',
+      state: 'done',
+      installed: true,
+      previousVersion: '0.5.131',
+      version: '0.5.132',
+      reason: null,
+      restart: [],
     };
     maintainExistingAgentMbx.mockResolvedValueOnce(updated);
     ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
@@ -431,7 +436,8 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     expect(setUpBundledAgentMbx).not.toHaveBeenCalled();
     expect(envelope().data.agentmbx).toEqual({ ...LINKED, setup: updated });
     const summary = agentMbxLinkSummary({
-      ...LINKED, setup: { ...updated, kind: 'upgrade', state: 'done' },
+      ...LINKED,
+      setup: { ...updated, kind: 'upgrade', state: 'done' },
     });
     expect(summary).toContain('updated in place from 0.5.131 to 0.5.132');
     expect(summary).not.toContain('--uninstall');
@@ -439,8 +445,13 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
 
   it('does not try fresh setup or link after an existing install fails daemon verification', async () => {
     maintainExistingAgentMbx.mockResolvedValueOnce({
-      kind: 'upgrade', state: 'failed', installed: false, previousVersion: '0.5.131',
-      version: '0.5.132', reason: 'daemon not verified', restart: [],
+      kind: 'upgrade',
+      state: 'failed',
+      installed: false,
+      previousVersion: '0.5.131',
+      version: '0.5.132',
+      reason: 'daemon not verified',
+      restart: [],
       fix: 'cleo upgrade agentmbx',
     });
     await login({ yes: true });

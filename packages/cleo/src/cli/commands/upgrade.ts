@@ -34,6 +34,7 @@
 
 import { resolve } from 'node:path';
 import { CleoError, diagnoseUpgrade, runUpgrade, upgradeWorkflows } from '@cleocode/core/internal';
+import { pushWarning } from '@cleocode/core/output';
 import { defineCommand } from 'citty';
 import { cantParses } from '../lib/cant-parses.js';
 import { negatedFlag } from '../lib/negated-flag.js';
@@ -326,16 +327,32 @@ export const upgradeCommand = defineCommand({
       // the managed floor are updated in place, never fresh-installed here.
       const agentmbxMaintenance =
         !isDryRun && result.success && !isCiEnv(process.env)
-          ? await (await import('@cleocode/core/orchestrate/agentmbx-host')).maintainExistingAgentMbx({
+          ? await (
+              await import('@cleocode/core/orchestrate/agentmbx-host')
+            ).maintainExistingAgentMbx({
               confirm: async () => true,
-              onStart: () => process.stderr.write('Updating AgentMBX in place...\n'),
+              onStart: () =>
+                pushWarning({
+                  code: 'W_AGENTMBX_MAINTENANCE_STARTED',
+                  message: 'Updating AgentMBX in place.',
+                  severity: 'info',
+                }),
             })
           : null;
       if (agentmbxMaintenance) {
-        if (agentmbxMaintenance.state === 'done')
-          process.stderr.write(`AgentMBX updated in place to ${terminalSafe(agentmbxMaintenance.version ?? 'unknown')}; no new policy requested. Restart affected harness sessions if needed.\n`);
-        else
-          process.stderr.write(`AgentMBX maintenance incomplete: ${terminalSafe(agentmbxMaintenance.reason ?? 'unknown')}. Next: ${terminalSafe(agentmbxMaintenance.fix ?? 'agentmbx doctor')}\n`);
+        if (agentmbxMaintenance.state === 'done') {
+          pushWarning({
+            code: 'W_AGENTMBX_MAINTENANCE_DONE',
+            message: `AgentMBX updated in place to ${terminalSafe(agentmbxMaintenance.version ?? 'unknown')}; no new policy requested. Restart affected harness sessions if needed.`,
+            severity: 'info',
+          });
+        } else {
+          pushWarning({
+            code: 'W_AGENTMBX_MAINTENANCE_INCOMPLETE',
+            message: `AgentMBX maintenance incomplete: ${terminalSafe(agentmbxMaintenance.reason ?? 'unknown')}. Next: ${terminalSafe(agentmbxMaintenance.fix ?? 'agentmbx doctor')}`,
+            severity: 'warn',
+          });
+        }
       }
       cliOutput(
         {
