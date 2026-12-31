@@ -952,42 +952,153 @@ export async function verifyPackedSchemas(app, env, options = {}) {
   return result.checked;
 }
 
+/** Warnings that a good `cleo init` prints: about the machine, its harnesses or the project. */
+const EXPECTED_INIT_WARNINGS = [
+  // The global hub belongs to the installer's bootstrap; init only reads it.
+  /^Instruction delivery failed: missing-reference: (?!.*node_modules)\S+[\\/]\.agents[\\/]AGENTS\.md$/,
+  /^agent definition \(opencode\) cleo-lead: not installed; .* agent files cannot restrict tools/,
+  /^agent definitions unsupported \(no project agent-file support\): (?!.*\b(claude-code|opencode)\b)/,
+  /^[\w-]+ needs-consent: .* hooks are missing from the user-global /,
+  /^[\w-]+ unsupported: .* CLEO never writes user-global configs /,
+  /^Brownfield detected /,
+];
+
+/** What init reports on a fresh home and repository for the packaged files it installs. */
+const PACKAGED_FILES_INSTALLED = [
+  ['the models catalog', /^models-catalog: seeded /],
+  ['schemas', /^schemas\/ \(/],
+  ['git hooks', /^Installed [1-9]\d* git hooks/],
+  ['issue templates', /^\.github\/ISSUE_TEMPLATE\//],
+  ['agent templates', /project-tier worker templates$/],
+];
+
 /**
  * Require that an installed `cleo init` found every packaged file it read (T16481).
- * Init reports such a miss only as a warning and exits 0.
+ * Init reports a miss only as a warning and exits 0, so a warning that is not
+ * known fails here with its text.
  * @param {string} output - The init envelope.
  * @returns {{created: number, warnings: string[]}} What init reported.
  */
 export function assertPackedInit(output) {
   const { success, data } = JSON.parse(output);
   const warnings = data?.warnings ?? [];
-  const missing = warnings.filter((warning) =>
-    /ENOENT.*node_modules|\b(?:package|templates) not found\b/s.test(warning),
+  const unknown = warnings.filter(
+    (warning) => !EXPECTED_INIT_WARNINGS.some((known) => known.test(warning)),
   );
-  if (missing.length > 0)
-    throw new Error(`Installed cleo init misses packaged files: ${missing.join('; ')}`);
-  // On a fresh home the seed runs, so its line proves that the check saw it.
-  if (!success || !data?.created?.some((line) => line.startsWith('models-catalog: seeded')))
-    throw new Error('Installed cleo init did not seed the models catalog.');
+  if (unknown.length > 0)
+    throw new Error(
+      `Installed cleo init gave warnings that EXPECTED_INIT_WARNINGS does not know: ${unknown.join('; ')}`,
+    );
+  const absent = PACKAGED_FILES_INSTALLED.filter(
+    ([, line]) => !data?.created?.some((created) => line.test(created)),
+  ).map(([name]) => name);
+  if (!success || absent.length > 0)
+    throw new Error(`Installed cleo init did not install: ${absent.join(', ')}`);
   return { created: data.created.length, warnings };
 }
 
 /**
- * Run the installed `cleo init` in a project and home of its own.
+ * Require each file that the trace saw init look for in the installed packages and
+ * that the repository has (T16481). Init has a fallback for some and stays silent,
+ * so its output alone does not tell. A file missing in `dist` is looked for in `src`
+ * and in the `dist` that was packed, which also holds generated files. A lookup that
+ * none of them can serve is an optional one.
+ * @param {ReadonlyArray<{path: string, list?: 'direct' | 'deep'}>} lookups - From
+ *   `lib/package-read-trace.mjs`; paths are `<package>/<file>`.
+ * @param {readonly string[]} tracked - Repository files, as `packages/<package>/<file>`.
+ * @param {(path: string) => boolean} installed - Whether the installed packages have a path.
+ * @param {(path: string) => boolean} built - Whether the packages of the checkout have a path.
+ * @returns {number} How many paths init looked for.
+ */
+export function assertInitLookupsInstalled(lookups, tracked, installed, built) {
+  const files = tracked
+    .filter((file) => file.startsWith('packages/'))
+    .map((file) => file.slice('packages/'.length));
+  const known = new Set(files);
+  for (const file of files)
+    for (let at = file.indexOf('/'); at !== -1; at = file.indexOf('/', at + 1))
+      known.add(file.slice(0, at));
+  const missing = new Set();
+  for (const { path, list } of lookups) {
+    if (!installed(path)) {
+      const source = path.replace(/^([^/]+)\/dist\//, '$1/src/');
+      if (
+        known.has(source) ||
+        known.has(source.replace(/\.js$/, '.ts')) ||
+        // Not `node_modules`: the checkout links there what npm puts elsewhere.
+        (source !== path && built(path))
+      )
+        missing.add(path);
+      continue;
+    }
+    if (!list) continue;
+    // A plain listing shows files and folders; what a folder holds is looked for by itself.
+    const inside = `${path}/`;
+    for (const file of files) {
+      if (!file.startsWith(inside)) continue;
+      const end = list === 'deep' ? -1 : file.indexOf('/', inside.length);
+      const listed = end === -1 ? file : file.slice(0, end);
+      if (!installed(listed)) missing.add(listed);
+    }
+  }
+  if (missing.size > 0)
+    throw new Error(
+      `Installed packages miss files cleo init reads: ${[...missing].join(', ')}. Pack them ("files" in the package.json, or the build). There is no list of exceptions: if one is left out on purpose, init must stop looking for it.`,
+    );
+  return new Set(lookups.map(({ path }) => path)).size;
+}
+
+/**
+ * Run the installed `cleo init` in a git repository and home of its own, and
+ * record what it looks for in the installed packages.
  * @param {string} app - Fresh npm installation containing the CLI.
  * @param {string} root - Owned evidence directory.
  * @param {object} [options] - Bounded process capture options.
- * @returns {Promise<{created: number, warnings: string[]}>} What init reported.
+ * @returns {Promise<{created: number, warnings: string[], lookups: number}>} What init reported.
  */
 export async function verifyPackedInit(app, root, options = {}) {
   const env = packedEnvironment(join(root, 'init'));
+  await runPackedCommand('git', ['init', '-q'], { cwd: env.CLEO_ROOT, env, ...options });
+  const trace = join(root, 'init-lookups');
+  mkdirSync(trace);
+  const tracer = pathToFileURL(join(REPO_ROOT, 'scripts/lib/package-read-trace.mjs')).href;
   const output = await runPackedCommand(
     process.execPath,
     [join(app, 'node_modules', '.bin', 'cleo'), 'init', '--name', 'packed-init'],
-    { cwd: env.CLEO_ROOT, env, timeout: 120_000, ...options },
+    {
+      cwd: env.CLEO_ROOT,
+      env: {
+        ...env,
+        CLEO_PACKAGE_READ_TRACE: trace,
+        NODE_OPTIONS: `${env.NODE_OPTIONS ?? ''} --import=${tracer}`.trim(),
+      },
+      timeout: 120_000,
+      ...options,
+    },
   );
   writeFileSync(join(root, 'init.json'), output);
-  return assertPackedInit(output);
+  const report = assertPackedInit(output);
+  const lookups = readdirSync(trace).flatMap((file) =>
+    readFileSync(join(trace, file), 'utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line)),
+  );
+  const tracked = execFileSync('git', ['ls-files', '-z', '--', 'packages'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  }).split('\0');
+  const scope = join(app, 'node_modules', '@cleocode');
+  return {
+    ...report,
+    lookups: assertInitLookupsInstalled(
+      lookups,
+      tracked,
+      (path) => existsSync(join(scope, path)),
+      (path) => existsSync(join(REPO_ROOT, 'packages', path)),
+    ),
+  };
 }
 
 /**

@@ -118,14 +118,15 @@ function licenseText(pkg) {
       .filter((entry) => name.test(entry.name))
       .map((entry) => readFileSync(join(pkg.dir, entry.name), 'utf8').trim());
   const text = read(/^(licen[sc]e|copying)/i).join('\n\n');
-  if (text) return [text, ...read(/^notice/i)].join('\n\n');
   const inReadme =
     /^.*copyright.*\n\s*permission is hereby granted[\s\S]*?dealings in the\s+software\.?/im.exec(
       read(/^readme/i).join('\n'),
     );
-  if (inReadme) return inReadme[0];
   // The recorded text counts only while the package still declares that licence.
-  return recorded?.license === pkg.license ? recorded.text : '';
+  const known = recorded?.license === pkg.license ? recorded.text : '';
+  const licence = text || inReadme?.[0] || known;
+  // Apache-2.0, section 4(d): a NOTICE travels too. Alone it is no licence.
+  return licence && [licence, ...read(/^[^.]*notice[^.]*(\.(txt|md))?$/i)].join('\n\n');
 }
 
 /** @param {string} text - Text to compare by its words alone. */

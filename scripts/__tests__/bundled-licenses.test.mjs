@@ -118,6 +118,8 @@ describe('writeBundledLicenses', () => {
     };
     expect(add({}, '4.0.23')()).toContain('Copyright 2023 Vercel, Inc.');
     expect(add({ LICENSE: 'Its own text' }, '4.0.23')()).not.toContain('Vercel');
+    expect(add({ NOTICE: 'Its own notice' }, '4.0.23')()).toContain('Its own notice');
+    expect(add({ NOTICE: 'Its own notice' }, '5.0.0')).toThrow(/without a licence text/);
     expect(add({}, '5.0.0')).toThrow(/without a licence text: @ai-sdk\/provider-utils 5\.0\.0/);
     expect(add({}, '4.0.23', 'BUSL-1.1')).toThrow(/without a licence text/);
   });
