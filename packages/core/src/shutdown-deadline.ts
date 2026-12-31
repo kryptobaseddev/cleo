@@ -38,7 +38,7 @@
  *    It does NOT mean the timer only fires on leaks. An unref'd timer still
  *    *fires* if the loop is alive for any other reason when the grace period
  *    elapses — including legitimate unawaited work. `cleo memory observe`
- *    schedules a fire-and-forget embedding whose first call loads a ~22 MB
+ *    schedules a fire-and-forget embedding whose first call loads a ~91 MB
  *    model, which will not finish inside the grace window on a cold cache. So
  *    the backstop can and does cut short work that was going to succeed. That
  *    is an accepted trade: a bounded exit with a named remedy beats an

@@ -2,7 +2,7 @@
  * Local embedding provider using @huggingface/transformers (transformers.js v4).
  *
  * Implements the EmbeddingProvider interface for brain memory vector search.
- * Uses all-MiniLM-L6-v2 (22MB, 384 dimensions) — matches the brain_embeddings
+ * Uses all-MiniLM-L6-v2 (90 MB as fp32, 384 dimensions) — matches the brain_embeddings
  * vec0 table schema. The model loads from the transformers cache, and is
  * downloaded only when `brain.embedding.allowModelDownload` is true (T13716).
  *
@@ -105,7 +105,7 @@ let _loadError: string | null = null;
  * Load the transformers feature-extraction pipeline lazily.
  * Dynamic import prevents the heavy model from loading unless embedding is enabled.
  *
- * This is the ONE place the model is fetched (T13716): it downloads the ~22 MB
+ * This is the ONE place the model is fetched (T13716): it downloads the ~91 MB
  * model only when `brain.embedding.allowModelDownload` is true. Otherwise it
  * loads from the local cache with no network, and an uncached model latches as
  * unavailable, so background callers (the session-end worker, the sentient
@@ -288,7 +288,7 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
    * perfectly healthy when called directly.
    *
    * Availability is therefore capability: this provider can load its pipeline
-   * on demand, and says so until a load actually fails. The ~22 MB first-call
+   * on demand, and says so until a load actually fails. The ~91 MB first-call
    * download is the expected cost of the lazy design, not a reason to refuse
    * to begin.
    *

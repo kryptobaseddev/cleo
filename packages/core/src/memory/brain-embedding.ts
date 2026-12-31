@@ -152,7 +152,7 @@ export async function initDefaultProvider(): Promise<void> {
  * and registering it explicitly took **0 ms** and then produced a real
  * 384-dimension vector.
  *
- * Registration is therefore free: the ~22 MB model download happens on the
+ * Registration is therefore free: the ~91 MB model download happens on the
  * first {@link embedText}, not here. There is no cost argument for making a
  * consumer race a deferred registration it cannot see.
  *

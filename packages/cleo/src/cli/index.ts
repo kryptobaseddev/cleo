@@ -852,7 +852,7 @@ async function teardownCli(): Promise<void> {
   // It is NOT true that only leaks reach it: an unref'd timer still fires
   // when the loop is alive for any reason at that moment, including
   // legitimate unawaited work such as the fire-and-forget BRAIN embedding
-  // scheduled by `cleo memory observe`, whose first call loads a ~22 MB
+  // scheduled by `cleo memory observe`, whose first call loads a ~91 MB
   // model. The backstop's stderr line therefore says what was abandoned
   // and how to recover it, rather than asserting the process was idle.
   armExitBackstop();

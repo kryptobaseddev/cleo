@@ -17,14 +17,20 @@
  * one temporary folder that is removed at the end. Exits with 1 when it could not measure.
  * It only runs when called: CI does not.
  *
- * Usage (after `pnpm run build`): node scripts/bench/memory-evidence.mjs
+ * With --model it then embeds the memories and asks `find` again with embeddings turned off
+ * and on (T16150). The folder holds the files that scripts/lib/embedding-model.mjs lists;
+ * nothing is downloaded. Set before the first run with vectors, T13728's margin and one more:
+ * PASS below. That is no proof on unseen questions, and the last line says why.
+ *
+ * Usage (after `pnpm run build`): node scripts/bench/memory-evidence.mjs [--model <folder>]
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { checkModel, MODEL, makeModelCache, useOnlyCache } from '../lib/embedding-model.mjs';
 import { isMain } from '../lib/is-main.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -95,6 +101,66 @@ export function summarize(lines) {
       ),
     };
   });
+}
+
+/** How many answers of a find are judged: the first page. */
+const TOP = 10;
+/**
+ * What embeddings must bring, fixed on 2026-12-30 before any run with them. Questions in other
+ * words: recall in the first ten and mean reciprocal rank, on over off. Every other question
+ * with an answer: nothing lost. Questions without an answer: at most this share shows
+ * something that it did not show without.
+ */
+export const PASS = { recall: 0.1, mrr: 0.05, shown: 1 / 3 };
+
+/**
+ * Judge the same questions, asked with embeddings off and on, by {@link PASS}.
+ *
+ * @param {{id: string, kind: string, right: string[]}[]} questions
+ * @param {Map<string, string[]>} off - The ids of the hits of each question, best first.
+ * @param {Map<string, string[]>} on
+ */
+export function judge(questions, off, on) {
+  const top = (side, { id }) => side.get(id).slice(0, TOP);
+  const recall = (side, one) =>
+    one.right.filter((id) => top(side, one).includes(id)).length / one.right.length;
+  const reciprocal = (side, one) => {
+    const place = top(side, one).findIndex((id) => one.right.includes(id));
+    return place < 0 ? 0 : 1 / (place + 1);
+  };
+  const mean = (group, value) => group.reduce((sum, one) => sum + value(one), 0) / group.length;
+  const figures = (group) => ({
+    questions: group.length,
+    recall_off: mean(group, (one) => recall(off, one)),
+    recall_on: mean(group, (one) => recall(on, one)),
+    mrr_off: mean(group, (one) => reciprocal(off, one)),
+    mrr_on: mean(group, (one) => reciprocal(on, one)),
+  });
+  const answered = questions.filter(({ right }) => right.length > 0);
+  const others = answered.filter(({ kind }) => kind === 'related_other_words');
+  const plain = answered.filter(({ kind }) => kind !== 'related_other_words');
+  const empty = questions.filter(({ right }) => right.length === 0);
+  const lost = plain.filter(
+    (one) => recall(on, one) < recall(off, one) || reciprocal(on, one) < reciprocal(off, one),
+  );
+  const shown = empty.filter((one) => top(on, one).some((id) => !top(off, one).includes(id)));
+  const other = figures(others);
+  // Sums of tenths are not exact.
+  const reaches = (gain, wanted) => gain >= wanted - 1e-9;
+  const passes = {
+    other_words:
+      reaches(other.recall_on - other.recall_off, PASS.recall) &&
+      reaches(other.mrr_on - other.mrr_off, PASS.mrr),
+    plain: lost.length === 0,
+    without_answer: shown.length <= empty.length * PASS.shown,
+  };
+  return {
+    other_words: other,
+    plain: { ...figures(plain), lost: lost.map(({ id }) => id) },
+    without_answer: { questions: empty.length, shows_new: shown.map(({ id }) => id) },
+    passes,
+    passed: Object.values(passes).every(Boolean),
+  };
 }
 
 const NODE_TYPES = { decision: 'decision', pattern: 'pattern', learning: 'learning' };
@@ -176,7 +242,63 @@ const FIND = {
   tables: ['decisions', 'patterns', 'learnings', 'observations', 'docs'],
 };
 
-async function measure(project) {
+/** Embed the memories, and ask every question with embeddings off, on and off again. */
+async function withVectors(project, questions) {
+  const { memoryFind } = await load('memory/engine-compat');
+  const { populateEmbeddings } = await load('memory/retrieval/observe');
+  const { clearEmbeddingProvider } = await load('memory/brain-embedding');
+  const embedded = await populateEmbeddings(project);
+  assert(embedded.processed > 0, 'no memory was embedded');
+  assert.equal(embedded.skipped + embedded.errors, 0, 'some memories were not embedded');
+  // As in a new process, which has no provider until a search needs the model.
+  clearEmbeddingProvider();
+  const ask = async (enabled) => {
+    const config = JSON.stringify({ brain: { embedding: { enabled } } });
+    writeFileSync(join(process.env.CLEO_DIR, 'config.json'), config);
+    const hits = new Map();
+    const said = new Map();
+    for (const { id, query } of questions) {
+      const { success, data, error } = await memoryFind({ query, ...FIND }, project);
+      assert(success, error?.message);
+      hits.set(
+        id,
+        data.results.map((hit) => hit.id),
+      );
+      said.set(id, data.meaningSearch);
+      const allowed = ['not-needed', enabled ? 'used' : 'disabled'];
+      assert(allowed.includes(data.meaningSearch), `${id} says ${data.meaningSearch}`);
+    }
+    return { hits, said };
+  };
+  const off = await ask(false);
+  const on = await ask(true);
+  // A search leaves a trace in the store. It must not be what makes the difference.
+  assert.deepEqual((await ask(false)).hits, off.hits, 'the same questions gave other hits later');
+  assert([...on.said.values()].includes('used'), 'no question was searched by meaning');
+  const lines = questions.map(({ id, part, kind, right }) => ({
+    surface: 'find by meaning',
+    id,
+    part,
+    kind,
+    right,
+    said: on.said.get(id),
+    off: off.hits.get(id).slice(0, TOP),
+    on: on.hits.get(id).slice(0, TOP),
+  }));
+  return [
+    { model: MODEL.name, commit: MODEL.commit, embedded: embedded.processed, pass_line: PASS },
+    ...lines,
+    judge(questions, off.hits, on.hits),
+    {
+      cannot_show:
+        'Ten questions in other words have an answer, so one of them is 10 points of recall. ' +
+        'Both halves of the set have been read before. The memories are invented and few. ' +
+        'This is not the benchmark on real memory that T13728 asks for.',
+    },
+  ];
+}
+
+async function measure(project, vectors) {
   const set = readSet();
   const { gitHead } = JSON.parse(readFileSync(new URL('build-provenance.json', DIST), 'utf8'));
   assert(gitHead, 'the build names no commit');
@@ -235,11 +357,13 @@ async function measure(project) {
     plain.some(({ place }) => place !== null),
     'no plain question found its entry, so the empty answers mean nothing',
   );
+  const meaning = vectors ? await withVectors(project, set.questions) : [];
   await (await load('store/background-ops')).awaitBackgroundOps();
-  return [run, ...lines, ...summarize(lines)];
+  return [run, ...lines, ...summarize(lines), ...meaning];
 }
 
-async function main() {
+async function main(folder) {
+  const model = folder && (await checkModel(folder));
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-memory-evidence-')));
   const home = process.cwd();
   const stop = (code) => {
@@ -257,7 +381,9 @@ async function main() {
     for (const name of Object.keys(process.env)) delete process.env[name];
     Object.assign(process.env, env, { CLEO_AGENT_ID: 'memory-evidence' });
     process.chdir(env.CLEO_PROJECT_ROOT);
-    for (const line of await measure(env.CLEO_PROJECT_ROOT)) console.log(JSON.stringify(line));
+    if (model) useOnlyCache(makeModelCache(join(root, 'model-cache'), model));
+    for (const line of await measure(env.CLEO_PROJECT_ROOT, Boolean(model)))
+      console.log(JSON.stringify(line));
   } catch (error) {
     console.error(String(error?.stack ?? error).replaceAll(root, '<run>'));
     stop(1);
@@ -265,4 +391,9 @@ async function main() {
   stop(0);
 }
 
-if (isMain(import.meta.url)) await main();
+if (isMain(import.meta.url)) {
+  const [option, folder, ...more] = process.argv.slice(2);
+  const understood = option === undefined || (option === '--model' && folder && !more.length);
+  assert(understood, 'usage: memory-evidence.mjs [--model <folder>]');
+  await main(folder);
+}

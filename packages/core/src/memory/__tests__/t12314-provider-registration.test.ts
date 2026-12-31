@@ -10,7 +10,7 @@
  *
  * Measured against the installed 2026.9.14: provider absent at import;
  * registering it explicitly took 0 ms and then produced a real 384-dimension
- * vector. Registration is free — the ~22 MB model download happens on the
+ * vector. Registration is free — the ~91 MB model download happens on the
  * first embed — so there is no cost argument for making a consumer race a
  * registration it cannot observe.
  *
