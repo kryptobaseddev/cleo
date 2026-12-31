@@ -1,5 +1,5 @@
 /** Launch a reviewed goal through open-goal for the owner, an orchestrator or a lead (T15448). */
-import { spawnSync } from 'node:child_process';
+import { type SpawnOptions, spawn } from 'node:child_process';
 import {
   appendFileSync,
   closeSync,
@@ -27,7 +27,7 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { z } from 'zod';
 import { safeParseJson } from '../store/parsers.js';
 import { readDraft } from './draft-paths.js';
-import { resolveGoalStartBin } from './runtime.js';
+import { killDescendants, resolveGoalStartBin } from './runtime.js';
 import type { GoalRequestRoute, GoalStartDecision } from './start-authority.js';
 import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
 
@@ -222,7 +222,7 @@ const refusalFixes: Readonly<Record<string, string>> = {
   E_CAPABILITY:
     'Use the OpenCode goal_start tool in a session with the CLEO Goal plugin installed.',
   E_WRITE_REFUSED: 'A newer run record exists; check ocg status --json <slug> before retrying.',
-  E_INTERRUPTED: 'Check ocg status --json <slug> before retrying.',
+  E_INTERRUPTED: 'No run was started. To start it: cleo goal start <slug>',
   E_USAGE: 'Upgrade open-goal to 0.13.3 or later.',
   E_INTERNAL: 'Report the open-goal error, then check ocg status --json <slug>.',
 };
@@ -231,6 +231,100 @@ const refusal = z.object({
   code: z.string().regex(/^E_[A-Z_]+$/),
   reason: z.string().min(1),
 });
+
+/** How often a start says what it waits for. */
+const SAY_EVERY_MS = 10_000;
+
+/** How long the engine may take to exit once it has answered, or was told to stop. */
+const EXIT_GRACE_MS = 2_000;
+const STOP_GRACE_MS = 5_000;
+
+/** What the engine's start left behind. */
+interface EngineStart {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly spawnCode: string | null;
+}
+
+/** Whether `stdout` holds the engine's whole answer: one finished JSON line that says ok or not. */
+function answerIn(stdout: string): { ok: boolean } | null {
+  if (!stdout.endsWith('\n')) return null;
+  const body = safeParseJson<{ ok?: unknown } | null>(stdout);
+  return typeof body?.ok === 'boolean' ? { ok: body.ok } : null;
+}
+
+/**
+ * Run the engine's start and wait for its answer, however long the goal's rehearsal takes (T16778).
+ *
+ * An engine that answered has {@link EXIT_GRACE_MS} to exit and is then ended: Node can hang in
+ * `process.exit()` (nodejs/node#64274). Ctrl-C goes to the engine, which ends what it runs and
+ * says that no run was started.
+ */
+function awaitEngineStart(
+  bin: string,
+  args: readonly string[],
+  slug: string,
+  options: SpawnOptions,
+): Promise<EngineStart> {
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let spawnCode: string | null = null;
+    let ending: NodeJS.Timeout | undefined;
+    const begun = Date.now();
+    const saying = setInterval(() => {
+      const seconds = Math.round((Date.now() - begun) / 1000);
+      process.stderr.write(
+        `cleo waits for the goal engine to start ${slug} (${seconds} s). It may be rehearsing the checks of the goal. Ctrl-C ends it.\n`,
+      );
+    }, SAY_EVERY_MS);
+    /** End it hard, with everything it runs, unless it goes by itself first. */
+    const endIn = (ms: number) => {
+      ending ??= setTimeout(() => {
+        // Never by the pid of an engine that is gone: another process may have it.
+        if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+          killDescendants(child.pid);
+          child.kill('SIGKILL');
+        }
+        // Something the engine started may still hold the pipes.
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, ms);
+    };
+    const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+    const stops = signals.map((signal) => {
+      const stop = () => {
+        child.kill(signal);
+        endIn(STOP_GRACE_MS);
+      };
+      process.on(signal, stop);
+      return () => process.off(signal, stop);
+    });
+    child.stdout?.setEncoding('utf8').on('data', (text: string) => {
+      stdout += text;
+      if (!answerIn(stdout)) return;
+      clearInterval(saying);
+      endIn(EXIT_GRACE_MS);
+    });
+    child.stderr?.setEncoding('utf8').on('data', (text: string) => {
+      stderr += text;
+    });
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      spawnCode = error.code ?? error.name;
+    });
+    child.on('exit', () => endIn(EXIT_GRACE_MS));
+    child.on('close', (code) => {
+      clearInterval(saying);
+      clearTimeout(ending);
+      for (const off of stops) off();
+      const answer = answerIn(stdout);
+      const status = spawnCode === null ? (code ?? (answer && (answer.ok ? 0 : 1))) : null;
+      resolve({ status, stdout, stderr, spawnCode });
+    });
+  });
+}
 
 const STDERR_LIMIT = 8 * 1024;
 
@@ -456,15 +550,14 @@ export async function startGoal(
     // Opened before the launch: a start that cannot be recorded does not happen.
     journal = openJournal(projectRoot);
     // The bin sets source=command in admitStart and authority=guardrail in commitStart.
-    const launch = (flags: readonly string[]) => {
+    const launch = async (flags: readonly string[]) => {
       // stderr is captured, not inherited: an older runtime prints prose there.
-      const { status, stdout, stderr, error } = spawnSync(
+      const { status, stdout, stderr, spawnCode } = await awaitEngineStart(
         bin.data,
         ['start', '--json', slug, '--session', session, ...flags],
+        slug,
         {
           cwd: projectRoot,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
           env: {
             ...process.env,
             [GOAL_TICK_PROVIDER_ENV]: provider,
@@ -477,7 +570,7 @@ export async function startGoal(
         },
       );
       // open-goal prints exactly one JSON line on stdout; anything else is unproven.
-      const lines = (stdout ?? '').trim().split('\n');
+      const lines = stdout.trim().split('\n');
       // Exit 2 with stderr only is the usage error of a runtime that has no JSON for it.
       const usage = status === 2 && lines[0] === '' && stderr.trim() !== '';
       const body = usage
@@ -488,8 +581,8 @@ export async function startGoal(
       return {
         status,
         body,
-        stderr: stderr ?? '',
-        spawnCode: error && 'code' in error ? String(error.code) : null,
+        stderr,
+        spawnCode,
         refused: status === 0 ? null : refusal.safeParse(body),
       };
     };
@@ -500,7 +593,7 @@ export async function startGoal(
       delegation: delegation.epicId ? `${delegation.kind}:${delegation.epicId}` : delegation.kind,
       source: provenance.source,
     };
-    let result = launch([
+    let result = await launch([
       '--actor',
       sent.actor,
       '--on-behalf-of',
@@ -513,7 +606,7 @@ export async function startGoal(
     // A usage refusal starts nothing, so a runtime that rejects the flags is safe to ask again.
     const flagsRejected = result.refused?.data?.code === 'E_USAGE';
     const rejectedStderr = flagsRejected ? result.stderr : '';
-    if (flagsRejected) result = launch([]);
+    if (flagsRejected) result = await launch([]);
     const { body, refused } = result;
     // Reported on failure only: a retry that succeeds keeps the rejected attempt quiet.
     const details = {

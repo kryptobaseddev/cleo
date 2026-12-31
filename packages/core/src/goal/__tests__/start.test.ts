@@ -1,5 +1,5 @@
 /** Who may start a goal, what is recorded, and the open-goal JSON boundary (T15448). */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn as spawnChild } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -33,7 +33,7 @@ import { getDb } from '../../store/sqlite.js';
 import { sessions } from '../../store/tasks-schema.js';
 import { startGoal } from '../start.js';
 
-// The real spawnSync, observable: only its stdio shows that stderr is not inherited.
+// The real spawn, observable: only its stdio shows that stderr is not inherited.
 vi.mock('node:child_process', { spy: true });
 
 const draft = readFileSync(
@@ -238,7 +238,7 @@ describe('goal harness and independent verifier routing (T15744)', () => {
   )('refuses an unsupported verifier on %s, then permits explicit delegation', async (source, origin) => {
     vi.stubEnv(source, HARNESS);
     vi.stubEnv('CLEO_HOOK_PROVIDER', 'codex');
-    const spawn = vi.mocked(spawnSync);
+    const spawn = vi.mocked(spawnChild);
     spawn.mockClear();
     const refused = await startAs(LEAD);
     // OpenCode and Kimi are refused before the runtime is asked for a run (T15908).
@@ -1187,7 +1187,7 @@ case "$*" in *--delegation*) exit 2;; esac
 echo '${JSON.stringify(receipt)}'`,
     );
     // An inherited stderr bypasses process.stderr.write, so the spawn itself is checked too.
-    const spawn = vi.mocked(spawnSync);
+    const spawn = vi.mocked(spawnChild);
     spawn.mockClear();
     expect((await startAs(LEAD)).success).toBe(true);
     const starts = spawn.mock.calls.filter(([, args]) => args?.[0] === 'start');
