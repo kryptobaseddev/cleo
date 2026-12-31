@@ -7537,36 +7537,46 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(sql(b, 'SELECT id FROM _sync_conflict')).toEqual([]);
     }, 120_000);
 
+    /** Two journalling computers, and a backup of A's file that can be put back over it. */
+    async function withBackup(beforeBackup = '') {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      const write = (m: Machine, statement: string) =>
+        on(m, async () => (await storeOf(m === a ? aDb : bDb)).exec(statement));
+      if (beforeBackup) await write(a, beforeBackup);
+      const old = a.replicaId;
+      const backup = path.join(base, 'backup.db');
+      await on(a, async () => {
+        (await storeOf(aDb)).exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      });
+      fs.copyFileSync(aDb, backup);
+      const putBack = async () => {
+        _resetDualScopeDbCache();
+        for (const s of ['', '-wal', '-shm']) fs.rmSync(`${aDb}${s}`, { force: true });
+        fs.copyFileSync(backup, aDb);
+        a.replicaId = await on(
+          a,
+          async () =>
+            ensureProjectReplica(await storeOf(aDb), { dbPath: aDb, mode: 'live' }).replicaId,
+        );
+        expect(a.replicaId).not.toBe(old);
+      };
+      return { a, b, old, write, putBack };
+    }
+
     it.each([
       ['the same backup, twice', false],
       ['a backup from before link --rebind', true],
     ])(
       'T16781: %s: the store syncs both ways again',
       async (_what, rebindFirst) => {
-        const { a, aDb, b, bDb } = await journalDevices(true);
-        if (!b || !bDb) throw new Error('no B');
-        const write = (m: Machine, file: string, statement: string) =>
-          on(m, async () => (await storeOf(file)).exec(statement));
-        const old = a.replicaId;
-        const backup = path.join(base, 'backup.db');
-        await on(a, async () => {
-          (await storeOf(aDb)).exec('PRAGMA wal_checkpoint(TRUNCATE)');
-        });
-        fs.copyFileSync(aDb, backup);
-        const putBack = async () => {
-          _resetDualScopeDbCache();
-          for (const s of ['', '-wal', '-shm']) fs.rmSync(`${aDb}${s}`, { force: true });
-          fs.copyFileSync(backup, aDb);
-          a.replicaId = await on(
-            a,
-            async () =>
-              ensureProjectReplica(await storeOf(aDb), { dbPath: aDb, mode: 'live' }).replicaId,
-          );
-          expect(a.replicaId).not.toBe(old);
-        };
+        const { a, b, old, write, putBack } = await withBackup();
+        // Sent after the backup, so the file that is put back is behind its own id.
+        await write(a, insertTask('TA0', 'from A 0'));
+        await sync(a);
         const goesOn = async (n: number) => {
-          await write(a, aDb, insertTask(`TA${n}`, `from A ${n}`));
-          await write(b, bDb, insertTask(`TB${n}`, `from B ${n}`));
+          await write(a, insertTask(`TA${n}`, `from A ${n}`));
+          await write(b, insertTask(`TB${n}`, `from B ${n}`));
           for (const m of [a, b, a, b]) await sync(m);
           for (const m of [a, b]) {
             expect(
@@ -7607,11 +7617,41 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           ).toEqual([{ successor: first }]);
           expect(sql(m, 'SELECT id FROM _sync_conflict'), m.name).toEqual([]);
         }
-        // What A wrote before the backup was put back the second time is there, too.
-        expect(sql(a, "SELECT id FROM tasks_tasks WHERE id = 'TA1'")).toHaveLength(1);
+        // What A sent before the backup was put back is there, too.
+        expect(
+          sql(a, "SELECT id FROM tasks_tasks WHERE id IN ('TA0', 'TA1') ORDER BY id"),
+        ).toHaveLength(2);
       },
       120_000,
     );
+
+    it.each([
+      'uid-A100',
+      'uid-Z100',
+    ])('T16721: an older backup whose unsent task has the number of a row on the stream (%s): none is left out', async (own) => {
+      const hundred = (uid: string, title: string) =>
+        insertTask('T100', title)
+          .replace("'uid-T100'", `'${uid}'`)
+          .replace("'fp-T100'", `'${uid}-fp'`);
+      const { a, b, write, putBack } = await withBackup(hundred(own, 'on A'));
+      await write(b, hundred('uid-M100', 'on B'));
+      for (const m of [a, b, a, b]) await sync(m);
+      const both = (m: Machine) =>
+        sql<{ uid: string; id: string; title: string }>(
+          m,
+          "SELECT uid, id, title FROM tasks_tasks WHERE uid LIKE 'uid-_100' ORDER BY uid",
+        );
+      const shared = both(b);
+      expect(shared.map((r) => r.title).sort()).toEqual(['on A', 'on B']);
+      expect(new Set(shared.map((r) => r.id)).size).toBe(2);
+
+      await putBack();
+      expect(both(a)).toEqual([{ uid: own, id: 'T100', title: 'on A' }]);
+      for (const m of [a, b, a, b]) await sync(m);
+      expect(both(b)).toEqual(shared);
+      expect(both(a)).toEqual(shared);
+      expect(sql(a, "SELECT seq FROM _sync_inbox WHERE status = 'pending'")).toEqual([]);
+    }, 120_000);
 
     /** SQL that change capture does not see: a write outside the journal. */
     const uncaptured = (db: DatabaseSync, statement: string) => {
