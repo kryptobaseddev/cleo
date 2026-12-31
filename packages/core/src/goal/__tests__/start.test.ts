@@ -216,6 +216,23 @@ describe('goal harness and independent verifier routing (T15744)', () => {
     writeFileSync(join(root, 'cleo-goal'), `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`);
   });
 
+  it('T16778: Ctrl-C ends the engine and the rehearsal it runs, and no run exists', async () => {
+    vi.stubEnv('CODEX_THREAD_ID', HARNESS);
+    vi.stubEnv('CLEO_HOOK_PROVIDER', 'codex');
+    writeFileSync(path, readFileSync(path, 'utf8').replaceAll('run: "true"', 'run: "sleep 47.31"'));
+    const rehearsals = () =>
+      execFileSync('ps', ['-A', '-o', 'args='], { ...boundedExecOptions(), encoding: 'utf8' })
+        .split('\n')
+        .filter((line) => line.startsWith('sleep 47.31')).length;
+    const started = startAs(LEAD);
+    await vi.waitFor(() => expect(rehearsals()).toBeGreaterThan(0), { timeout: 30_000 });
+    // What a terminal's Ctrl-C raises here; the signal itself would reach the test runner too.
+    process.emit('SIGINT');
+    expect(await started).toMatchObject({ success: false, error: { code: 'E_INTERRUPTED' } });
+    expect(rehearsals()).toBe(0);
+    expect(existsSync(runFile())).toBe(false);
+  }, 90_000);
+
   it.each(
     providerSessions,
   )('refuses an unsupported verifier on %s, then permits explicit delegation', async (source, origin) => {
@@ -1138,6 +1155,30 @@ echo '${JSON.stringify(receipt)}'`,
     expect(readFileSync(trace, 'utf8')).toMatch(/start --json \S+ --session \S+\n$/);
     expect(records()).toMatchObject([{ type: 'started', note: 'provenance not forwarded' }]);
   });
+
+  it('T16778: takes the answer of an engine that then never exits, and ends it', async () => {
+    // Ends on SIGKILL only, or by itself after 20 seconds.
+    runtime(
+      `trap '' TERM INT
+echo '${JSON.stringify(receipt)}'
+echo $$ > engine.pid
+i=0; while [ $i -lt 40 ]; do /bin/sleep 0.5; i=$((i+1)); done`,
+    );
+    const begun = Date.now();
+    expect((await startAs(LEAD)).success).toBe(true);
+    expect(Date.now() - begun).toBeLessThan(10_000);
+    const pid = Number(readFileSync(join(root, 'engine.pid'), 'utf8'));
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(records()).toMatchObject([{ type: 'started' }]);
+  }, 60_000);
+
+  it('T16778: waits for an engine that is quiet for long, and says what it waits for', async () => {
+    runtime(`/bin/sleep 11; echo '${JSON.stringify(receipt)}'`);
+    expect((await startAs(LEAD)).success).toBe(true);
+    expect(readFileSync(trace, 'utf8')).toMatch(
+      new RegExp(`waits for the goal engine to start ${slug}.*Ctrl-C`),
+    );
+  }, 60_000);
 
   it('retries a stderr-only usage error and keeps the prose of both attempts from the user', async () => {
     runtime(
