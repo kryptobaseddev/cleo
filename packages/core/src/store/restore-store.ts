@@ -145,7 +145,7 @@ export interface StoreRestoreOptions {
   /** Clock (tests). */
   readonly now?: Date;
   /**
-   * Called inside the swap window, after the live sidecars are removed and
+   * Called inside the swap window, after the live sidecars are moved aside and
    * before the rename, with the marker held (tests: a racing open).
    *
    * @internal
@@ -1436,7 +1436,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
 /**
  * After the swap, still under the marker: a `-wal`/`-shm`/`-journal` beside
  * the restored file was created by something that opened the OLD file inside
- * the window (the restore removed every sidecar before the rename). Its pages
+ * the window (the restore moved every sidecar aside before the rename). Its pages
  * belong to the replaced database, so it is removed before anything reads the
  * restored file, and the restore fails loudly (T13258).
  */
