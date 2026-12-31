@@ -1,7 +1,7 @@
 ---
 name: ct-spec-writer
 description: Technical specification writing using RFC 2119 language for clear, unambiguous requirements. Creates protocol specifications, technical requirements, API specifications, and architecture documents with testable requirements and compliance criteria. Use when writing specifications, defining protocols, documenting requirements, or creating API contracts. Triggers on specification tasks, protocol definition needs, or requirement documentation.
-version: 2.2.0
+version: 2.3.0
 protocol: specification
 adrRefs:
   - ADR-014
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.2.0
+  version: 2.3.0
   tier: on-demand
   install: harness
   covers:
@@ -187,6 +187,10 @@ cleo docs add T1234 docs/specs/auth-protocol.md \
 ```bash
 cleo docs publish --for T1234 --to docs/specs/auth-protocol.md
 ```
+
+This publishes the only document of the task. When the task has several, the
+command refuses and lists their names; name the one you mean:
+`cleo docs publish <slug> --for T1234 --to docs/specs/auth-protocol.md`.
 
 Atomic tmp-then-rename. The published file lands in the next commit;
 the SSoT blob remains canonical and continues to track future versions.

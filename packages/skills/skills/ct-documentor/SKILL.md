@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.56.0
+version: 3.57.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.56.0
+  version: 3.57.0
   tier: core
   install: harness
   covers:
@@ -775,6 +775,10 @@ with `--new-because "<why>"`; the reason is ALWAYS logged.
 ```bash
 cleo docs publish --for T1234 --to docs/feature-x.md
 ```
+
+This publishes the only document of the task. When the task has several, the
+command refuses and lists their names; name the one you mean:
+`cleo docs publish <slug> --for T1234 --to docs/feature-x.md`.
 
 Atomic tmp-then-rename. The published file ships in the next commit; the
 SSoT blob remains canonical and continues to track future versions.

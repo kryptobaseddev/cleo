@@ -9781,7 +9781,15 @@ export const OPERATIONS: OperationDef[] = [
         name: 'attachmentId',
         type: 'string' as const,
         required: false,
-        description: 'Attachment to publish',
+        description:
+          'Document to publish to a file: a slug or file name (its current version), or an attachment ID or SHA-256 (that version). Required when the owner has several documents',
+      },
+      {
+        name: 'dryRun',
+        type: 'boolean' as const,
+        required: false,
+        description:
+          'Check a file publication and report what would be written, without writing. File target only',
       },
       {
         name: 'slugOrId',

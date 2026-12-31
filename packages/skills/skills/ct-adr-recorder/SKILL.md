@@ -6,7 +6,7 @@ adrRefs:
   - ADR-053
   - ADR-070
 metadata:
-  version: 1.1.0
+  version: 1.2.0
   tier: on-demand
   install: harness
   covers:
@@ -161,6 +161,10 @@ row (SSoT-of-the-decision). Skipping either is a validation failure.
 ```bash
 cleo docs publish --for T4798 --to docs/adr/ADR-0042.md
 ```
+
+This publishes the only document of the task. When the task has several, the
+command refuses and lists their names; name the one you mean:
+`cleo docs publish <slug> --for T4798 --to docs/adr/ADR-0042.md`.
 
 Atomic tmp-then-rename. The published file lands in the next commit;
 the SSoT blob remains the canonical version-history root.
