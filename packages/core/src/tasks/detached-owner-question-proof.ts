@@ -160,3 +160,56 @@ export async function verifiedDetachedLeadDigest(
     return null;
   }
 }
+
+/** The Stop hook selects instructions, never grants owner authority. */
+export type OwnerAskLane = 'detached' | 'interactive' | 'child' | 'unknown';
+
+/**
+ * Resolve only the current bound actor, not the provider's generic tool list.
+ * A positive detached result reuses the same current holder/record proof as
+ * ask request and relay. A lost proof cannot select the detached route.
+ * Native interaction remains conditional on actual tool availability.
+ */
+export async function resolveOwnerAskLane(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<OwnerAskLane> {
+  if (env.CLEO_AGENT_ROLE === 'worker' || env.CLEO_AGENT_ROLE === 'subagent') return 'child';
+  try {
+    const { getProjectRoot } = await import('../paths.js');
+    const { getSession, isChildSession, resolveBoundSession } = await import(
+      '../store/session-store.js'
+    );
+    const root = getProjectRoot(cwd);
+    const bound = await resolveBoundSession(root, env, { readOnly: true });
+    const session = bound?.session;
+    if (!session || session.status !== 'active') return 'unknown';
+    const records = listLeadRecords(root).filter((record) => record.cleoSessionId === session.id);
+    if (records.length > 1) return 'unknown';
+    const record = records[0];
+    if (record?.mode === 'detached') {
+      const proof = await verifiedDetachedLeadDigest(root, session.id);
+      const current = await getSession(session.id, root);
+      return proof &&
+        current?.status === 'active' &&
+        current.resumeCount === session.resumeCount &&
+        currentDetachedLeadDigest(root, session.id) === proof
+        ? 'detached'
+        : 'unknown';
+    }
+    if (isChildSession(session)) {
+      // An interactive admitted lead is not a worker merely because it has a
+      // logical parent; its native tool remains conditional on actual availability.
+      if (record?.role !== 'lead' || record.mode !== 'interactive') return 'child';
+    }
+    if (record?.mode === 'interactive') {
+      const lead = record.processes.filter((process) => process.role === 'lead');
+      if (lead.length !== 1 || !lead[0]?.startedAt) return 'unknown';
+      const live = probeProcess(lead[0].pid);
+      return live.alive && live.startedAt === lead[0].startedAt ? 'interactive' : 'unknown';
+    }
+    return env.CLEO_AGENT_ROLE === 'lead' || record ? 'unknown' : 'interactive';
+  } catch {
+    return 'unknown';
+  }
+}

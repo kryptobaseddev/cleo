@@ -5,7 +5,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ASK_ENFORCE_PROVIDERS,
   type AskToolLookup,
@@ -138,6 +138,59 @@ describe('askEnforceHook per provider (T13420)', () => {
       '`AskUserQuestion`',
     );
     expect(JSON.parse((await run('codex', msg)).stdout).reason).toContain('`cleo ask');
+  });
+
+  it('does not direct a worker or unknown runtime to a detached receipt route', async () => {
+    const msg = { last_assistant_message: QUESTION };
+    const worker = JSON.parse(
+      (await run('claude-code', msg, { CLEO_AGENT_ROLE: 'worker' })).stdout,
+    ).reason;
+    expect(worker).toContain('Never ask the human');
+    expect(worker).not.toContain('AskUserQuestion');
+    const unknown = JSON.parse((await run('claude-code', msg)).stdout).reason;
+    expect(unknown).toContain('unverified');
+    expect(unknown).not.toContain('--via mbx-owner');
+  });
+
+  it('routes the actual Stop instruction through the bounded current-mode selector', async () => {
+    const module = await import('@cleocode/core/tasks/detached-owner-question-proof.js');
+    const selector = vi.spyOn(module, 'resolveOwnerAskLane');
+    try {
+      const payload = JSON.stringify({ last_assistant_message: QUESTION });
+      const cwd = '/fixture-project';
+      const env = { CLEO_AGENT_ROLE: 'lead' };
+      selector.mockResolvedValueOnce('detached');
+      const detached = JSON.parse(
+        (await askEnforceHook('claude-code', payload, env, LOOKUP, cwd)).stdout,
+      ).reason;
+      expect(selector).toHaveBeenCalledWith(cwd, env);
+      expect(detached).toContain('cleo ask relay');
+      expect(detached).not.toContain('AskUserQuestion');
+      selector.mockResolvedValueOnce('interactive');
+      const interactive = JSON.parse(
+        (await askEnforceHook('claude-code', payload, env, LOOKUP, cwd)).stdout,
+      ).reason;
+      expect(interactive).toContain('AskUserQuestion');
+      expect(interactive).not.toContain('--via mbx-owner');
+      selector.mockImplementationOnce(() => new Promise(() => {}));
+      const timedOut = JSON.parse(
+        (await askEnforceHook('claude-code', payload, env, LOOKUP, cwd)).stdout,
+      ).reason;
+      expect(timedOut).toContain('unverified');
+      expect(timedOut).not.toContain('--via mbx-owner');
+      const calls = selector.mock.calls.length;
+      await askEnforceHook(
+        'claude-code',
+        JSON.stringify({ last_assistant_message: 'Done.' }),
+        env,
+        LOOKUP,
+        cwd,
+      );
+      await askEnforceHook('claude-code', payload, { CLEO_AGENT_ROLE: 'worker' }, LOOKUP, cwd);
+      expect(selector).toHaveBeenCalledTimes(calls);
+    } finally {
+      selector.mockRestore();
+    }
   });
 
   it('allows when the turn called an ask tool, on the second stop, and for cursor errors', async () => {

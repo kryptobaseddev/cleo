@@ -565,14 +565,16 @@ export interface ProviderAskTool {
 }
 
 /**
- * Fallback when a provider has no (known) ask tool: the agent emits ONE LAFS
- * envelope with this operation carrying the payload fields, then stops.
+ * Fallback when a provider has no (known or actually available) ask tool:
+ * park the durable question in CLEO, and continue independent ready work.
  *
  * @public
  */
 export interface HitlRequestFallback {
-  /** LAFS operation name of the envelope. */
+  /** Retained logical request operation, not a standalone stop envelope. */
   operation: 'hitl.request';
+  behavior: 'park-and-continue';
+  command: 'cleo ask';
   /** Payload fields the envelope `data` carries. */
   fields: readonly ['question', 'options', 'recommended'];
   /** Shape of each option entry. */
@@ -587,6 +589,6 @@ export interface HitlRequestFallback {
 export interface ResolvedProviderAskTool extends ProviderAskTool {
   /** Canonical provider id (aliases resolved). */
   providerId: string;
-  /** The `hitl.request` fallback; use it whenever `toolName` is `null`. */
+  /** The durable park-and-continue fallback; a listed tool may also be unavailable at runtime. */
   fallback: HitlRequestFallback;
 }

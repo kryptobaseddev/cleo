@@ -853,14 +853,16 @@ export function providerSupportsById(idOrAlias: string, capabilityPath: string):
 // ── Human-in-the-loop ask tools (T12482) ─────────────────────────────
 
 /**
- * The fallback every agent uses when its provider has no known ask tool: emit
- * ONE LAFS envelope `hitl.request` with `{question, options[{label,
- * description}], recommended}` in `data`, then stop.
+ * The durable question payload when no native ask tool is available. Park with
+ * CLEO and continue independent work; do not emit a standalone envelope or stop.
+ * Native capability is not runtime availability or detached receipt authority.
  *
  * @public
  */
 export const HITL_REQUEST_FALLBACK: HitlRequestFallback = {
   operation: 'hitl.request',
+  behavior: 'park-and-continue',
+  command: 'cleo ask',
   fields: ['question', 'options', 'recommended'],
   optionFields: ['label', 'description'],
 };
