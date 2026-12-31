@@ -1585,6 +1585,27 @@ fn native_stop_does_not_wait_for_ever_for_the_rest_of_an_oversized_payload() {
     assert_eq!(out.expect("the hook must end").status.code(), Some(7));
 }
 
+/// Nor does one that never stops writing (T16789).
+#[test]
+fn native_stop_does_not_follow_a_writer_that_never_pauses() {
+    let f = StopFixture::new();
+    let mut child = f
+        .stop_command(&["hook", "stop"], &f.real_home, &[])
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let chunk = vec![b'a'; 64 * 1024];
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < until && stdin.write_all(&chunk).is_ok() {}
+    });
+    let started = std::time::Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    writer.join().unwrap();
+}
+
 /// Stdin that cannot be read is no empty Stop: Node says so (T16789).
 #[test]
 fn native_stop_hands_an_unreadable_stdin_to_node() {

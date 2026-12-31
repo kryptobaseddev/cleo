@@ -167,30 +167,37 @@ const STOP_REST_MS = 2_000;
 
 /**
  * Read the stdin of a Stop (T16789). Over {@link MAX_STOP_BYTES} the rest is read and dropped, so the
- * harness can finish its write; one that never closes its end is left after {@link STOP_REST_MS}.
+ * harness can finish its write. {@link STOP_REST_MS} after {@link MAX_STDIN_BYTES} the hook goes on
+ * with what it has; reading continues beside it, and does not keep the process alive.
  * After a read error what came is kept, and `{` when nothing came: `readStopPayload` tells both from
  * a whole input.
  *
  * @param stream - Stdin.
  * @returns What was kept.
  */
-export async function readStopStream(stream: Readable): Promise<string> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let rest: NodeJS.Timeout | undefined;
-  try {
-    for await (const chunk of stream) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+export function readStopStream(stream: Readable): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rest: NodeJS.Timeout | undefined;
+    const done = (failed: boolean): void => {
+      clearTimeout(rest);
+      resolve(failed && size === 0 ? '{' : Buffer.concat(chunks).toString('utf-8'));
+    };
+    stream.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (size < MAX_STOP_BYTES) chunks.push(buf);
       size += buf.length;
-      if (size > MAX_STDIN_BYTES) rest ??= setTimeout(() => stream.destroy(), STOP_REST_MS);
-    }
-  } catch {
-    if (size === 0) return '{';
-  } finally {
-    clearTimeout(rest);
-  }
-  return Buffer.concat(chunks).toString('utf-8');
+      if (size > MAX_STDIN_BYTES) {
+        rest ??= setTimeout(() => {
+          if ('unref' in stream && typeof stream.unref === 'function') stream.unref();
+          done(false);
+        }, STOP_REST_MS);
+      }
+    });
+    stream.once('end', () => done(false));
+    stream.on('error', () => done(true));
+  });
 }
 
 /** The real process streams. */

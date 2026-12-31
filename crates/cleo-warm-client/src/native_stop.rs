@@ -238,7 +238,9 @@ fn read_rest_of_stdin(start: Vec<u8>) -> Vec<u8> {
     });
     let mut kept = start;
     let deadline = Instant::now() + STOP_REST_LIMIT;
-    while let Ok(chunk) = received.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    // The clock is checked each time: a writer that never pauses always has a chunk ready.
+    while let Some(left) = deadline.checked_duration_since(Instant::now())
+        && let Ok(chunk) = received.recv_timeout(left)
     {
         if kept.len() < MAX_STOP_BYTES {
             kept.extend_from_slice(&chunk);

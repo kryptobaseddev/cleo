@@ -1976,5 +1976,10 @@ describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
     const stream = new PassThrough();
     stream.write(Buffer.alloc(2 * 1024 * 1024, 97));
     expect(await readStopStream(stream)).toHaveLength(2 * 1024 * 1024);
+    // It still takes what comes, so a slow harness gets no broken pipe.
+    await new Promise<void>((resolve, reject) => {
+      stream.write(Buffer.alloc(1024 * 1024, 97), (err) => (err ? reject(err) : resolve()));
+    });
+    expect(stream.destroyed).toBe(false);
   }, 20_000);
 });
