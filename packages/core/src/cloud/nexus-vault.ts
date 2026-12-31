@@ -177,7 +177,7 @@ import {
   rebindAfterVaultRestore,
   reconcileDue,
 } from '../store/sync/replica.js';
-import { ReplicaRegistry, readDeviceRegistry } from '../store/sync/replica-registry.js';
+import { readDeviceRegistry } from '../store/sync/replica-registry.js';
 import type { ServerRetirement } from '../store/sync/retire.js';
 import { hasTable } from '../store/sync/schema.js';
 import { sealBacklog } from '../store/sync/seal-backlog.js';
@@ -3323,7 +3323,8 @@ async function pushWithSession(
         : {}),
       serverOffsetMs: conn.http.lastServerOffsetMs,
       serverLastReplicaSeq: status?.replica?.lastReplicaSeq ?? null,
-      registry: ReplicaRegistry.forDevice(conn.deviceId),
+      // This computer's own, not the Nexus device's: a file put back is known by it (T16781).
+      registry: readDeviceRegistry() ?? undefined,
       ...(opts.allowUnreleased ? { allowUnreleased: true } : {}),
     });
     // A held group holds back every later capture (§2.9): name it, never stay silent.

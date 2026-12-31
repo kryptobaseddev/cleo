@@ -100,6 +100,7 @@ import {
 } from './reconcile.js';
 import { genesisColumn, genesisPhys } from './repair.js';
 import { activeReplica, RECONCILE_DUE_KEY, reconcileDue } from './replica.js';
+import { recordRetirement, retiredReplicas } from './retire.js';
 import { fieldHlcsOf, type RowMetaFull, type RowMetaRow, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { dropDeviceOnlyChanges, type SealOptions, sealPending } from './sealer.js';
@@ -692,6 +693,10 @@ export function reconcileCopy(
     );
     keepWaitingTxns(db, merged, o.stream);
     writeStreamCursor(db, o.stream, o.mergedCursor, nowIso);
+    // The position jumps over the retirements since the file was written (T16781).
+    for (const r of retiredReplicas(merged, o.stream, { includeUnconfirmed: true }).values()) {
+      recordRetirement(db, o.stream, { ...r, replica: r.replicaId });
+    }
     db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(RECONCILE_DUE_KEY);
     return {
       adoptedFields,
