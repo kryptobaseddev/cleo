@@ -25,6 +25,7 @@
  */
 
 import type { BackgroundJobStatus } from '../jobs.js';
+import type { MeaningSearchStatus } from '../memory/search.js';
 import type { AcceptanceItem } from '../task.js';
 
 // ============================================================================
@@ -786,6 +787,8 @@ export interface AdminContextPullResult {
     memoryTokensUsed: number;
     /** Memory entries excluded due to token budget. */
     memoryEntriesExcluded: number;
+    /** What became of the search by meaning, as in `BudgetedResult` (T16150). */
+    meaningSearch?: MeaningSearchStatus;
   };
 }
 

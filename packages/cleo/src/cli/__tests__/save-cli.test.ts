@@ -75,6 +75,18 @@ describe.skipIf(!existsSync(CLI))('cleo save', () => {
     });
   }, 120_000);
 
+  it('prints the evidence folder of a task, and makes none for an unknown one (T16581)', () => {
+    const text = ['--title', 'A theme', '--description', 'A saga with a screen'];
+    const added = cleo(['saga', 'create', ...text, '--acceptance', 'one|two|three|four|five']);
+    expect(added.status, added.stderr).toBe(0);
+    const id: string = added.json.data.created[0];
+    const { status, json, stderr } = cleo(['save', '--evidence', id]);
+    expect(status, stderr).toBe(0);
+    expect(json.data).toEqual({ taskId: id, path: expect.stringContaining('evidence') });
+    expect(existsSync(json.data.path)).toBe(true);
+    expect(cleo(['save', '--evidence', 'T999999']).status).toBe(4);
+  }, 120_000);
+
   it('lists the files the hook kept apart, and forgets them only with --yes', () => {
     const text = 'kept from the hook';
     const event = {

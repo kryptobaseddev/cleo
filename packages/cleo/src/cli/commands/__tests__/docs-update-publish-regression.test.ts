@@ -266,6 +266,90 @@ describe('Docs update/publish — publish default selects latest blob after upda
     expect(published).toBe(newContent);
   });
 
+  it('T16569: a return to earlier text through core is published, not the version before it', async () => {
+    const handler = new DocsHandler();
+    await handler.mutate('add', { ownerId: 'T203', file: fixture, slug: 'returned-text' });
+    await handler.mutate('update', { slug: 'returned-text', content: '# Between\n\nText B.' });
+    // Studio and plan saves call core, which leaves the owner's file entries as they were.
+    const { updateDocBySlug } = await import('@cleocode/core/docs/docs-update');
+    const back = await updateDocBySlug(tempDir, {
+      slug: 'returned-text',
+      content: '# Old Content\n\nOriginal blob.',
+    });
+    expect(back.ok).toBe(true);
+
+    const publishRes = await handler.mutate('publish', {
+      ownerId: 'T203',
+      toPath: 'docs/returned.md',
+    });
+    expect(publishRes.success, JSON.stringify(publishRes.error)).toBe(true);
+    const { readFile } = await import('node:fs/promises');
+    expect(await readFile(join(tempDir, 'docs/returned.md'), 'utf-8')).toBe(
+      '# Old Content\n\nOriginal blob.',
+    );
+  });
+
+  it('T16569: an earlier text under a name of its own is another document, as docs list shows it', async () => {
+    const handler = new DocsHandler();
+    const text = '# Old Content\n\nOriginal blob.';
+    await handler.mutate('add', { ownerId: 'T204', file: fixture, slug: 'twin-guide' });
+    const { CleoBlobStore } = await import('@cleocode/core/store/llmtxt-blob-adapter');
+    const files = new CleoBlobStore({ projectRoot: tempDir });
+    await files.open();
+    try {
+      await files.attach('T204', 'own-name.md', new TextEncoder().encode(text), 'text/markdown');
+    } finally {
+      await files.close();
+    }
+    const publish = (toPath: string, attachmentId?: string) =>
+      handler.mutate('publish', {
+        ownerId: 'T204',
+        toPath,
+        ...(attachmentId ? { attachmentId } : {}),
+      });
+
+    // The same current text: there is nothing to choose.
+    expect((await publish('docs/same.md')).success).toBe(true);
+
+    await handler.mutate('update', { slug: 'twin-guide', content: '# New\n\nText.' });
+    const refused = await publish('docs/any.md');
+    expect(refused.error).toMatchObject({
+      code: 'E_DOC_AMBIGUOUS',
+      details: { documents: ['own-name.md', 'twin-guide'] },
+    });
+    expect((await publish('docs/own.md', 'own-name.md')).success).toBe(true);
+    const { readFile } = await import('node:fs/promises');
+    expect(await readFile(join(tempDir, 'docs/own.md'), 'utf-8')).toBe(text);
+  });
+
+  it('T16569: a head newer than the synced text is published', async () => {
+    const handler = new DocsHandler();
+    const { readFile } = await import('node:fs/promises');
+    await handler.mutate('add', { ownerId: 'T205', file: fixture, slug: 'synced-then-saved' });
+    await writeFile(fixture, '# Synced\n\nText.', 'utf-8');
+    const synced = await handler.mutate('sync', { ownerId: 'T205', fromPath: fixture });
+    expect(synced.success, JSON.stringify(synced.error)).toBe(true);
+    // Studio and plan saves call core, which leaves the synced entry in place.
+    const { updateDocBySlug } = await import('@cleocode/core/docs/docs-update');
+    const saved = await updateDocBySlug(tempDir, {
+      slug: 'synced-then-saved',
+      content: '# Saved\n\nNewer text.',
+    });
+    expect(saved.ok).toBe(true);
+
+    for (const attachmentId of [undefined, 'synced-then-saved']) {
+      const res = await handler.mutate('publish', {
+        ownerId: 'T205',
+        toPath: 'docs/saved.md',
+        ...(attachmentId ? { attachmentId } : {}),
+      });
+      expect(res.success, JSON.stringify(res.error)).toBe(true);
+      expect(await readFile(join(tempDir, 'docs/saved.md'), 'utf-8')).toBe(
+        '# Saved\n\nNewer text.',
+      );
+    }
+  });
+
   it('RTC-S4-3: explicit attachmentId still works for historical version after updates', async () => {
     const handler = new DocsHandler();
 

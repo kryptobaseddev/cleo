@@ -153,15 +153,15 @@ describe('T9581 — doctor/checks.ts: project-root resolution from subdir', () =
 
   it('checkRootGitignore: reads <rootDir>/.gitignore, not <subdir>/.gitignore', () => {
     // Plant a `.gitignore` with a `.cleo/` entry at the root — the check
-    // looks for ignored `.cleo/` to surface a warning.
+    // names a rule that keeps `.cleo/` out of git, and lets it stand (T16780).
     writeFileSync(join(fixture.rootDir, '.gitignore'), '.cleo/\nnode_modules/\n');
 
     const result = checkRootGitignore(fixture.subDir);
     const detailPath = String((result.details as Record<string, unknown>)['path'] ?? '');
     expect(detailPath).toBe(join(fixture.rootDir, '.gitignore'));
-    // The check should have detected the `.cleo/` blocking line at rootDir,
+    // The check should have found the `.cleo/` line at rootDir,
     // not failed to find a .gitignore in the subdir.
-    expect(result.status).toBe('warning');
+    expect(result.details['rule']).toBe('.gitignore:1:.cleo/');
   });
 
   it('checkCleoGitignore: reads <rootDir>/.cleo/.gitignore, not <subdir>/.cleo/.gitignore', () => {

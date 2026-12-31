@@ -41,9 +41,13 @@ import type { MemoryGraphTraceNode } from '@cleocode/contracts/operations/memory
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 // Text search only: no embedding model decides an answer here.
-vi.mock('../../brain-similarity.js', () => ({
+vi.mock('../../brain-similarity.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../brain-similarity.js')>()),
+  searchesWithProvider: () => true,
   searchSimilar: vi.fn(async () => []),
   searchSimilarWithStatus: vi.fn(async () => ({ results: [] })),
+  searchSimilarAfterWords: vi.fn(async () => ({ results: [] })),
+  searchSimilarOnDemand: vi.fn(async () => ({ status: 'no-vectors', results: [] })),
 }));
 
 import { readMemoryBackendSetting } from '../../../config.js';

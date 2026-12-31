@@ -26,6 +26,7 @@ import type { DataAccessor } from '../../store/data-accessor.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../add.js';
 import {
+  buildWarnMessage,
   callLlmDuplicateReasoning,
   checkDuplicates,
   computeJaccardWordSimilarity,
@@ -515,7 +516,19 @@ describe('addTask with BRAIN duplicate detection', () => {
       // T14867: the fix inspects the likeliest duplicate; the bypass is never
       // handed back as a command an agent would run verbatim.
       fix: 'cleo show T001',
+      // T16150: how the tasks were compared, and why without vectors.
+      message: expect.stringContaining(
+        'Compared by letters and words where not by meaning (no embedding model is loaded in this process).',
+      ),
     });
+  });
+
+  it('a duplicate warning says how the tasks were compared (T16150)', () => {
+    const candidates = [{ id: 'T001', title: 'Epic: Auth API imported', score: 0.88 }];
+    expect(buildWarnMessage(candidates, 'the limit of 25 tasks was reached')).toContain(
+      'Compared by letters and words where not by meaning (the limit of 25 tasks was reached).',
+    );
+    expect(buildWarnMessage(candidates)).not.toContain('Compared by');
   });
 
   it('(d) --force-duplicate bypasses rejection and writes audit log', async () => {

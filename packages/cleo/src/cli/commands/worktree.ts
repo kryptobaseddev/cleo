@@ -14,6 +14,10 @@
  *       `--bindings`: path, branch and task only, no classification (T15084).
  *       `--unexplained`: only worktrees and branches with no known maker or task (T16296).
  *
+ *   cleo worktree create <taskId> [--base <ref>] [--purpose <text>] [--finish]
+ *     — make the worktree and branch of a task at the one known place, or name
+ *       the one it has already (T16743).
+ *
  *   cleo worktree adopt <path> [--source <source>] [--task-id <id>] [--json]
  *     — register an externally-created worktree (e.g. Claude Code Agent
  *       `isolation:worktree`) in the CLEO SSoT so it surfaces in
@@ -143,6 +147,54 @@ const listCommand = defineCommand({
         ...(staleDays !== undefined && !Number.isNaN(staleDays) ? { staleDays } : {}),
       },
       { command: 'worktree-list', operation: 'worktree.list' },
+    );
+  },
+});
+
+/**
+ * `cleo worktree create <task>` — the worktree and branch of a task, made at
+ * the one known place and recorded, instead of a `git worktree add` by hand.
+ * A second call names the existing worktree and makes none.
+ *
+ * @example
+ * ```sh
+ * cleo worktree create T16743 --purpose "review of the fix"
+ * ```
+ *
+ * @task T16743
+ */
+const createCommand = defineCommand({
+  meta: {
+    name: 'create',
+    description:
+      'Make the worktree and branch of a task at the one known place, or name the one it has already.',
+  },
+  args: {
+    taskId: { type: 'positional', description: 'Task it is for (e.g. T16743)', required: true },
+    base: {
+      type: 'string',
+      description:
+        'Branch, tag or commit to start from (default: the default branch of the remote, fetched now)',
+    },
+    purpose: { type: 'string', description: 'What it is for; kept in the lifecycle log' },
+    finish: {
+      type: 'boolean',
+      description: 'Complete a worktree whose making was cut off',
+      default: false,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'create',
+      {
+        taskId: args.taskId,
+        ...(args.base !== undefined ? { base: args.base } : {}),
+        ...(args.purpose !== undefined ? { purpose: args.purpose } : {}),
+        ...(args.finish ? { finish: true } : {}),
+      },
+      { command: 'worktree-create', operation: 'worktree.create' },
     );
   },
 });
@@ -370,7 +422,7 @@ const pruneCommand = defineCommand({
  * cleo worktree destroy T9805
  * cleo worktree destroy T9805 --reason pr-merged --json
  * cleo worktree destroy T9805 --force
- * cleo worktree destroy --path ~/.local/share/cleo/worktrees/<hash>/review-hotfix-2
+ * cleo worktree destroy --path ~/Worktrees.noindex/<project>/review-hotfix-2
  * ```
  *
  * @task T9805
@@ -738,6 +790,7 @@ export const worktreeCommand = defineCommand({
   },
   subCommands: {
     list: listCommand,
+    create: createCommand,
     adopt: adoptCommand,
     prune: pruneCommand,
     destroy: destroyCommand,

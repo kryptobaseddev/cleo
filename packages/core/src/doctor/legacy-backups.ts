@@ -350,6 +350,11 @@ function collectSqliteRotationOverflow(dir: string): string[] {
  * worktree mirror under `<projectRoot>/.cleo/worktrees.json` (sentinel
  * file, not a directory) and the `.git/` tree.
  *
+ * In the CLEO home only the folders CLEO writes backups into are walked: other
+ * folders there (`evidence`, `side-files`, …) hold files of agents, whose names
+ * may look like a backup (T16581). {@link scanLegacyBackups} reads the files
+ * that lie directly in the home on top.
+ *
  * @param projectRoot - Absolute project root.
  * @param cleoHome    - Absolute CLEO home (`getCleoHome()`).
  * @returns Ordered array of directories to walk.
@@ -360,7 +365,7 @@ export function legacyBackupSearchRoots(projectRoot: string, cleoHome: string): 
     join(projectRoot, '.cleo', 'backups', 'safety'),
     join(projectRoot, '.cleo', 'backups', 'snapshot'),
     join(projectRoot, '.cleo', 'backups'),
-    cleoHome,
+    join(cleoHome, 'backups'),
     join(cleoHome, 'nexus'),
   ];
 }
@@ -394,8 +399,14 @@ export function scanLegacyBackups(
 
   const isKept = keptFileTest();
   // Walk every search root and collect filename-pattern matches.
-  for (const root of legacyBackupSearchRoots(projectRoot, cleoHome)) {
-    for (const filePath of walkFiles(root)) {
+  const inHome = safeReaddir(cleoHome)
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(cleoHome, entry.name));
+  for (const files of [
+    inHome,
+    ...legacyBackupSearchRoots(projectRoot, cleoHome).map((root) => walkFiles(root)),
+  ]) {
+    for (const filePath of files) {
       if (seen.has(filePath)) continue;
       if (!isLegacyBackupFilename(basename(filePath))) continue;
       if (isKept(filePath)) continue;

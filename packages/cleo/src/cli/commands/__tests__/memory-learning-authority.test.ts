@@ -362,8 +362,16 @@ describe('native learning CLI', () => {
         },
       ] satisfies admission.MemoryCandidate[];
       expect(await admission.verifyAndStoreBatch(project, candidates)).toMatchObject([
-        { action: 'merged', id: 'L-historical', reason: 'normalized-duplicate' },
-        { action: 'merged', id: row.id, reason: 'normalized-duplicate' },
+        {
+          action: 'merged',
+          id: 'L-historical',
+          reason: 'normalized-duplicate (same text, so not compared by meaning)',
+        },
+        {
+          action: 'merged',
+          id: row.id,
+          reason: 'normalized-duplicate (same text, so not compared by meaning)',
+        },
       ]);
       expect(await admission.storeVerifiedCandidate(project, candidates[0])).toBe('L-historical');
       expect(await reopen('L-historical')).toMatchObject({
@@ -401,15 +409,17 @@ describe('native learning CLI', () => {
   it('T15308 does not persist a default manual confidence 0.2 learning despite a similar candidate', async () => {
     await scoped(async () => {
       vi.mocked(embedding.isEmbeddingAvailable).mockReturnValue(true);
-      const comparison = vi.spyOn(similarity, 'searchSimilar').mockResolvedValue([
-        {
-          id: 'L-related',
-          distance: 0.1,
-          type: 'learning',
-          title: 'Related',
-          text: 'Related claim',
-        },
-      ]);
+      const comparison = vi.spyOn(similarity, 'searchSimilarWithStatus').mockResolvedValue({
+        results: [
+          {
+            id: 'L-related',
+            distance: 0.1,
+            type: 'learning',
+            title: 'Related',
+            text: 'Related claim',
+          },
+        ],
+      });
       const writes: string[] = [];
       const stdout = vi
         .spyOn(process.stdout, 'write')
