@@ -44,6 +44,7 @@ import { eq } from 'drizzle-orm';
 import { resolveCleoDir } from '../paths.js';
 import { collectBlobGarbage, isTombstoned, restoreBlob, unpinBlob } from './blob-keep.js';
 import { listConduitHistorySha256Set, mirrorConduitDocMeta } from './conduit-doc-history.js';
+import { noteRemovedFiles } from './snapshot-files.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
 import { attachments } from './tasks-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
@@ -460,6 +461,10 @@ export async function repairAttachmentStore(opts?: RepairOptions): Promise<Repai
           try {
             await unlink(filePath);
             unpinBlob(cleoDir, sha256);
+            noteRemovedFiles(cleoDir, [
+              filePath,
+              join(cleoDir, 'attachments', 'keep', sha256.slice(0, 2), sha256.slice(2)),
+            ]);
             unreferencedBlobsDeletedCount++;
           } catch {
             // Best-effort — if the file disappears between scan and delete, that's fine

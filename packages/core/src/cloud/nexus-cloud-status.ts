@@ -1268,16 +1268,21 @@ async function refusals(
   apiUrl: string,
   global: CloudStatusGlobalStore,
   stores: ReadonlyArray<{ readonly streamId: string; readonly root: string }>,
+  warnings: CloudWarning[],
 ): Promise<CloudWarning[]> {
-  const { NexusVaultState, snapshotRefusedWarning } = await import('./nexus-vault-state.js');
+  const { filesMissingWarning, NexusVaultState, snapshotRefusedWarning } = await import(
+    './nexus-vault-state.js'
+  );
   const state = opts.vaultState ?? new NexusVaultState();
   const out: CloudWarning[] = [];
   if (existsSync(state.path)) {
     for (const s of stores) {
-      const refused = snapshotRefusedWarning(
-        state.stream(apiUrl, remote.user.id, s.streamId, s.root),
-      );
+      const synced = state.stream(apiUrl, remote.user.id, s.streamId, s.root);
+      const refused = snapshotRefusedWarning(synced);
       if (refused !== null) out.push(refused);
+      // Told, but nothing is refused: the verdict stays (T16798).
+      const missing = filesMissingWarning(synced);
+      if (missing !== null) warnings.push(missing);
     }
   }
   for (const [scope, r] of [
@@ -1473,12 +1478,19 @@ export async function getNexusCloudStatus(
     const summary = summaryOf(remote, local, project, isLocal, sync, global);
     const globalHoldsBack =
       global.attached && holdsBack(sync?.streams.find((s) => s.scope === 'global'));
-    const refused = await refusals(opts, remote, apiUrl, global, [
-      ...(project !== null && projectStreamId
-        ? [{ streamId: projectStreamId, root: project.root }]
-        : []),
-      { streamId: homeStream(remote.user.id), root: getCleoHome() },
-    ]);
+    const refused = await refusals(
+      opts,
+      remote,
+      apiUrl,
+      global,
+      [
+        ...(project !== null && projectStreamId
+          ? [{ streamId: projectStreamId, root: project.root }]
+          : []),
+        { streamId: homeStream(remote.user.id), root: getCleoHome() },
+      ],
+      warnings,
+    );
     warnings.push(...refused);
     const verdict =
       connectionVerdict === 'ok' &&

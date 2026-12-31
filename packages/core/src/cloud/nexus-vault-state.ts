@@ -25,6 +25,7 @@ import type { CloudWarning } from '@cleocode/contracts';
 import { resolveNexusVaultStatePath } from '@cleocode/paths';
 import { z } from 'zod';
 import { withLockSync } from '../store/lock.js';
+import { namedByFolder } from '../store/snapshot-files.js';
 import { initialTrustState, type TrustState } from './keys.js';
 
 const trustStateSchema = z.object({
@@ -75,6 +76,13 @@ const streamStateSchema = z.looseObject({
    * `since` is the first refusal in a row.
    */
   refused: z.object({ since: z.string(), reason: z.string(), fix: z.string() }).optional(),
+  /**
+   * Files a stored snapshot no longer has, until they are back or the person confirms (T16798).
+   * `snapshot` is the last one that has them.
+   */
+  missing: z
+    .object({ since: z.string(), snapshot: z.string(), files: z.array(z.string()) })
+    .optional(),
 });
 
 const accountStateSchema = z.looseObject({
@@ -103,6 +111,20 @@ export function snapshotRefusedWarning(state: VaultStreamState | null): CloudWar
     : {
         code: W_NEXUS_SNAPSHOT_REFUSED,
         message: `no snapshot of this store was accepted since ${r.since}: ${r.reason}. ${r.fix ? `${r.fix} ` : ''}The next \`cleo cloud push\` that goes through clears this.`,
+      };
+}
+
+/** Warning code: the newest snapshot lacks files an earlier one had (T16798). */
+export const W_NEXUS_FILES_MISSING = 'W_NEXUS_FILES_MISSING';
+
+/** The warning about files the newest snapshot lacks, or null (T16798). */
+export function filesMissingWarning(state: VaultStreamState | null): CloudWarning | null {
+  const m = state?.missing;
+  return m === undefined
+    ? null
+    : {
+        code: W_NEXUS_FILES_MISSING,
+        message: `${m.files.length} file(s) are gone from this store and from its newest snapshot, since ${m.since}: ${namedByFolder(m.files)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push --confirm-missing\` ends this warning.`,
       };
 }
 
@@ -342,13 +364,17 @@ export class NexusVaultState {
       gitTracked?: readonly string[];
       files?: Readonly<Record<string, string>>;
       keepRefused?: true;
+      /** What is missing now (T16798); null once confirmed. Without it what was recorded stays, less what is back. */
+      missing?: VaultStreamState['missing'] | null;
     },
   ): void {
-    const { gitTracked, files, keepRefused, ...rest } = value;
+    const { gitTracked, files, keepRefused, missing: given, ...rest } = value;
     this.update((s) => {
       const streams = this.account(s, apiUrl, userId).streams;
       const key = vaultStreamKey(streamId, storeRoot);
       const refused = keepRefused ? streams[key]?.refused : undefined;
+      const missing = given === undefined ? streams[key]?.missing : given;
+      const away = missing?.files.filter((p) => files?.[p] === undefined) ?? [];
       // In the schema's key order, so a later read-modify-write keeps the bytes.
       streams[key] = {
         ...rest,
@@ -358,6 +384,7 @@ export class NexusVaultState {
           : {}),
         ...(files !== undefined ? { files: { ...files } } : {}),
         ...(refused !== undefined ? { refused } : {}),
+        ...(missing && away.length > 0 ? { missing: { ...missing, files: away } } : {}),
       };
     });
   }
