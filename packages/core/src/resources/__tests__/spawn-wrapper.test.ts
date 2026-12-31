@@ -132,6 +132,19 @@ describe('owned systemd scope terminal observation', () => {
     expect(pause.mock.calls.map(([ms]) => ms)).toEqual([25, 50, 100, 200]);
   });
 
+  it('does not trust terminal-looking output from a signalled manager query', () => {
+    const { now, pause } = clock();
+    const observe = vi.fn(() => ({
+      status: null,
+      signal: 'SIGTERM',
+      stdout: 'LoadState=loaded\nActiveState=inactive\n',
+      stderr: '',
+    }));
+    const result = verifyOwnedScopeTerminal(observe, now, pause);
+    expect(result.terminal).toBe(false);
+    expect(result.detail).toContain('signal=SIGTERM');
+  });
+
   it('does not extend the shared observation timeout when the first query consumes it', () => {
     let time = 0;
     const pause = vi.fn();
