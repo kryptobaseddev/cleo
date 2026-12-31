@@ -488,7 +488,7 @@ export const EXEMPT = {
   'packages/core/src/store/sync/schema.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
   'packages/core/src/store/sync/repair.ts': {
     _sync_capture: {
-      count: 3,
+      count: 2,
       reason:
         "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) and their clocks (T16418) for the sealer to seal (§4.4, T12987)",
     },

@@ -78,7 +78,11 @@ import {
 } from '../../store/row-identity.js';
 import type { ApplyReport } from '../../store/sync/apply/applier.js';
 import { retryRefusedInserts } from '../../store/sync/apply/retry-refused.js';
-import { setCaptureEnabled } from '../../store/sync/capture.js';
+import {
+  dropCaptureTriggers,
+  installCaptureTriggers,
+  setCaptureEnabled,
+} from '../../store/sync/capture.js';
 import {
   BARE_ACCOUNTS_TABLE,
   bareTableDigest,
@@ -100,6 +104,7 @@ import { encodeHlc } from '../../store/sync/hlc.js';
 import { stageLeftOut } from '../../store/sync/inbox.js';
 import * as journalPull from '../../store/sync/pull.js';
 import { type PullStreamReport, readStreamCursor } from '../../store/sync/pull.js';
+import { missingRows } from '../../store/sync/repair.js';
 import {
   activeReplica,
   ensureProjectReplica,
@@ -108,6 +113,7 @@ import {
 } from '../../store/sync/replica.js';
 import { readDeviceRegistry } from '../../store/sync/replica-registry.js';
 import { ensureSyncSchema, putSyncMeta } from '../../store/sync/schema.js';
+import { markSuspect } from '../../store/sync/structural.js';
 import { classifyTable, DEVICE_ONLY_TABLES } from '../../store/table-classification.js';
 import { collapseTwinTables, setFreezeBuildForTests } from '../../store/twin-collapse.js';
 import {
@@ -8536,6 +8542,49 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(r?.sent).toBe(0);
     expect(fake.stream(STREAM).segments).toHaveLength(before);
     expect(await on(c, async () => reconcileDue(await storeOf(cDb)))).toBeNull();
+  });
+
+  it('rows a restored store lost to damage come back at the next sync, and no snapshot is written without them (T16720)', async () => {
+    const { m: a } = await journalMachine();
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    expect((await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })))).status).toBe(
+      'joined',
+    );
+    const rows = () =>
+      on(b, async () =>
+        (await storeOf(bDb)).prepare('SELECT * FROM tasks_tasks ORDER BY id').all(),
+      );
+    const want = await rows();
+    const lose = (id: string, more = ''): Promise<void> =>
+      on(b, async () => {
+        const db = await storeOf(bDb);
+        dropCaptureTriggers(db);
+        db.exec(`DELETE FROM tasks_tasks WHERE id = '${id}'; ${more}`);
+        installCaptureTriggers(db, 'project');
+        markSuspect(db, 'project', ['tasks_tasks']);
+      });
+    await lose('T1');
+    const segments = fake.stream(STREAM).segments.length;
+    const report = await on(b, () =>
+      cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })),
+    );
+    expect(report.streams[0]?.status, report.streams[0]?.refused ?? '').toBe('synced');
+    expect(report.warnings.map((w) => w.code)).toContain('W_SYNC_ROWS_RESTORED');
+    expect(await rows()).toEqual(want);
+    expect(await on(b, async () => missingRows(await storeOf(bDb), 'project'))).toEqual([]);
+
+    // A field of the row is newer here than on the stream: nothing holds that value any more.
+    const later = encodeHlc({ phys: Date.now() + 1000, ctr: 0, replica: b.replicaId });
+    await lose(
+      'T2',
+      `UPDATE _sync_row_meta SET hlc = '${later}', fhlc = NULL WHERE uid = 'uid-T2'`,
+    );
+    const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
+    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
+    expect(refused.message).toMatch(/tasks_tasks\/uid-T2: 1 row\(s\) are missing here/);
+    expect(fake.stream(STREAM).segments).toHaveLength(segments);
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
   });
 
   it('every sync names the rows that wait to fit, and no snapshot is written without them (T16721)', async () => {
