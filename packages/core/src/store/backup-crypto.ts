@@ -305,7 +305,7 @@ export async function encryptFileStream(
  * the call rejects.
  *
  * @param srcPath - Encrypted file (version 0x02).
- * @param destPath - Plaintext output file.
+ * @param destPath - Plaintext output file, readable by its owner only.
  * @param passphrase - Passphrase used at encryption time.
  * @throws {Error} On bad magic/version, authentication failure, or I/O failure.
  *
@@ -341,7 +341,7 @@ export async function decryptFileStream(
   const nonce = header.subarray(16 + SALT_SIZE, STREAM_HEADER_SIZE);
   const decipher = crypto.createDecipheriv('aes-256-gcm', deriveKey(passphrase, salt), nonce);
   decipher.setAuthTag(tag);
-  const out = fs.createWriteStream(destPath);
+  const out = fs.createWriteStream(destPath, { mode: 0o600 });
   let authenticated = false;
   try {
     const body = fs.createReadStream(srcPath, {

@@ -42,7 +42,7 @@ import type {
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { extract as tarExtract, list as tarList } from 'tar';
 import { generateProjectHash } from '../nexus/hash.js';
-import { getCleoConfigDir, getCleoHome } from '../paths.js';
+import { allocateScratch, getCleoConfigDir, getCleoHome, releaseScratch } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import {
   decryptFileStream,
@@ -50,7 +50,12 @@ import {
   STREAM_FORMAT_VERSION,
 } from './backup-crypto.js';
 import { type CredentialTargets, reentryFor, unsealCredentials } from './credential-transfer.js';
-import { allSections, computeManifestHash, PortableBundleError } from './portable-bundle.js';
+import {
+  allSections,
+  BUNDLE_STAGING_TTL_MS,
+  computeManifestHash,
+  PortableBundleError,
+} from './portable-bundle.js';
 import {
   isUnderRoot,
   relocateDatabase,
@@ -114,8 +119,6 @@ export interface ImportPortableBundleInput {
    * table count differs from the manifest, instead of returning `lossless: false`.
    */
   requireLossless?: boolean;
-  /** Directory in which to create the staging directory (defaults to the parent of `cleoHome`). */
-  stagingParent?: string;
   /**
    * Called after placement for projects whose global registry row could not be
    * rewritten in a bundled global store (project-only bundles). Receives the
@@ -824,9 +827,12 @@ export async function importPortableBundle(
 ): Promise<PortableImportResult> {
   const cleoHome = path.resolve(input.cleoHome ?? getCleoHome());
   const configHome = path.resolve(input.configHome ?? getCleoConfigDir());
-  const stagingParent = path.resolve(input.stagingParent ?? path.dirname(cleoHome));
-  fs.mkdirSync(stagingParent, { recursive: true });
-  const stagingDir = fs.mkdtempSync(path.join(stagingParent, '.cleo-import-'));
+  // T16795: private, and swept after a kill. Files are copied from here, so it may be another disk.
+  const stagingDir = allocateScratch({
+    owner: 'store/portable-bundle-import',
+    purpose: 'import',
+    ttlMs: BUNDLE_STAGING_TTL_MS,
+  });
 
   try {
     // ----- 1. decrypt + extract, 2. verify --------------------------------
@@ -1007,7 +1013,7 @@ export async function importPortableBundle(
     }
     return result;
   } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    releaseScratch(stagingDir);
   }
 }
 

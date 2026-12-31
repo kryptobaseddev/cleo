@@ -15,8 +15,6 @@
   "packages/core/src/orchestrate/lead-records.ts": 1,
   "packages/core/src/platform.ts": 1,
   "packages/core/src/selfimprove/draft-pr.ts": 1,
-  "packages/core/src/store/portable-bundle-import.ts": 1,
-  "packages/core/src/store/portable-bundle.ts": 1,
   "packages/core/src/store/repair-store.ts": 1,
   "packages/core/src/store/sqlite-native.ts": 1,
   "packages/core/src/store/worktree-build-guard.ts": 1,

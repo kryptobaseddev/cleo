@@ -78,6 +78,7 @@ const doImport = () =>
     bundlePath: bundle(),
     passphrase: 'pw',
     target: path.join(sandbox, 'restored'),
+    cwd: sandbox,
     cleoHome: home,
     configHome: config,
   });

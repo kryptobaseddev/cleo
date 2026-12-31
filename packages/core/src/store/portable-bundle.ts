@@ -56,7 +56,7 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { create as tarCreate } from 'tar';
 import { isEphemeralPath } from '../nexus/registry-hygiene.js';
-import { getCleoConfigDir, getCleoHome } from '../paths.js';
+import { allocateScratch, getCleoConfigDir, getCleoHome, releaseScratch } from '../paths.js';
 import { getProjectDisplayName } from '../project-scope.js';
 import { getCleoVersion } from '../scaffold/ensure-config.js';
 import { encryptFileStream } from './backup-crypto.js';
@@ -781,11 +781,21 @@ export function computeManifestHash(manifest: PortableBundleManifest): string {
 }
 
 /**
+ * How long a sweep spares the staging folder of a bundle whose process still
+ * runs. A killed process loses its folder at the next sweep, whatever this says.
+ */
+export const BUNDLE_STAGING_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
  * Export a portable (manifest v2) bundle.
  *
- * Reads only: every database is snapshotted over a read-only connection and
- * nothing is written outside the output path's directory (staging lives
- * beside the output and is removed on success or failure).
+ * Reads only: every database is snapshotted over a read-only connection. The
+ * snapshots, and the plain archive of an encrypted bundle, lie in a private
+ * scratch folder ({@link BUNDLE_STAGING_TTL_MS}), never beside the output,
+ * which may be a synced or shared folder (T16795). They can be too large for
+ * memory. The folder is removed on success and failure, and after a kill by
+ * the next process that asks for scratch. Beside the output only
+ * `<output>.partial` is written, which holds what the output will hold.
  *
  * @param input - Export options.
  * @returns Export summary.
@@ -815,9 +825,13 @@ export async function exportPortableBundle(
   const outputPath = path.resolve(input.outputPath);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
-  const stagingDir = fs.mkdtempSync(path.join(path.dirname(outputPath), '.cleo-export-'));
+  const stagingDir = allocateScratch({
+    owner: 'store/portable-bundle',
+    purpose: 'export',
+    ttlMs: BUNDLE_STAGING_TTL_MS,
+  });
   const partialPath = `${outputPath}.partial`;
-  const tarPath = encrypt ? `${outputPath}.partial-tar` : partialPath;
+  const tarPath = encrypt ? path.join(stagingDir, 'plain.tar.gz') : partialPath;
   const state: StagingState = {
     stagingDir,
     archivePaths: [],
@@ -934,11 +948,10 @@ export async function exportPortableBundle(
     }
     fs.writeFileSync(path.join(stagingDir, 'checksums.sha256'), `${checksumLines.join('\n')}\n`);
 
-    await tarCreate({ gzip: true, file: tarPath, cwd: stagingDir }, [
-      'manifest.json',
-      'checksums.sha256',
-      ...state.archivePaths,
-    ]);
+    await tarCreate(
+      { gzip: true, file: tarPath, cwd: stagingDir, ...(encrypt ? { mode: 0o600 } : {}) },
+      ['manifest.json', 'checksums.sha256', ...state.archivePaths],
+    );
     if (encrypt && input.passphrase) {
       await encryptFileStream(tarPath, partialPath, input.passphrase);
       fs.rmSync(tarPath, { force: true });
@@ -983,9 +996,8 @@ export async function exportPortableBundle(
         : {}),
     };
   } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    releaseScratch(stagingDir);
     fs.rmSync(partialPath, { force: true });
-    fs.rmSync(tarPath, { force: true });
   }
 }
 
