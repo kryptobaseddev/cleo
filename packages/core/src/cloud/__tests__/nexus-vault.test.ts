@@ -8120,17 +8120,21 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       const refused = await failure(push());
       expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
       expect(refused.message).toContain(`${bytes} (document the-guide)`);
-      expect(refused.fix).toContain('cleo cloud pull --force');
+      expect(refused.fix).toContain('`cleo cloud pull` brings the files back');
       expect(refused.fix).toContain('cleo cloud push --confirm-missing');
       expect(snapshots()).toBe(before);
       const sent = fake.stream(STREAM).segments.flatMap((x) => Object.entries(x.deltas));
       expect(sent.at(-1)).toEqual(['tasks_tasks', { created: 1, deleted: 0 }]);
       expect(await codes()).toContain(REFUSED);
 
-      await on(a, () =>
-        restoreNexusVault(vopts(a, { mode: 'pull', force: true, releaseStore: async () => {} })),
+      put('notes/n1.md', 'edited since');
+      const pulled = await on(a, () =>
+        restoreNexusVault(vopts(a, { mode: 'pull', releaseStore: async () => {} })),
       );
+      expect(pulled).toMatchObject({ status: 'restored', replica: null });
       expect(fs.readFileSync(at(bytes), 'utf8')).toBe('# the guide\n');
+      expect(fs.readFileSync(at('notes/n1.md'), 'utf8')).toBe('edited since');
+      expect(fs.existsSync(at('notes/new.md'))).toBe(true);
       await write(insertTask('T61', 'after'));
       expect((await push()).status).toBe('pushed');
       expect(await codes()).not.toContain(REFUSED);

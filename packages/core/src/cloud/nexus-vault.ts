@@ -666,7 +666,7 @@ async function checkMissingFiles(a: {
       ]
         .filter(Boolean)
         .join('. '),
-      'no snapshot was written, and changes are still sent and received. `cleo cloud pull --force` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before. If they were removed on purpose, run `cleo cloud push --confirm-missing`',
+      `no snapshot was written${isJournalSnapshot(parent) ? ', and changes are still sent and received. `cleo cloud pull` brings the files back from the newest snapshot and replaces nothing that is here' : '. `cleo cloud pull --force` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before'}. If they were removed on purpose, run \`cleo cloud push --confirm-missing\``,
     );
     recordRefusal(conn, t, err);
     throw err;
@@ -4535,8 +4535,10 @@ function keepGlobalConfigLocalKeys(
  * `cleo.db` is never touched. Refused when this store's own files or databases
  * changed since its last sync, unless each change already equals the head's
  * copy (a doc body the journal delivered, T13813); a store that never synced
- * keeps the files it has (T13020). The head is then recorded as synced, so a
- * journal push follows it.
+ * keeps the files it has (T13020). When this store already synced the head, only
+ * what is missing here is placed and nothing is replaced: its own edits are
+ * newer (T16798). The head is then recorded as synced, so a journal push
+ * follows it.
  */
 async function pullVaultOnlyEntries(a: {
   readonly conn: NexusVaultConnection;
@@ -4552,6 +4554,7 @@ async function pullVaultOnlyEntries(a: {
   readonly releaseStore?: () => Promise<void>;
 }): Promise<CloudRestoreResult> {
   const { conn, key, t, journal, target, last, git, synced, warnings } = a;
+  const onlyMissing = last?.checkpointId === target.checkpointId;
   const read = await localManifest(t, git, untrackedComparison(t, git, synced), last?.manifest);
   // Local changes since the last sync, judged against the head once its files are read (T13813).
   const fileChanges =
@@ -4604,7 +4607,7 @@ async function pullVaultOnlyEntries(a: {
             ? [`${k}: ${ownFiles.slice(0, 5).join(', ')}${ownFiles.length > 5 ? ', …' : ''}`]
             : [],
     );
-    if (changed.length > 0) {
+    if (changed.length > 0 && !onlyMissing) {
       throw vaultError(
         'E_NEXUS_VAULT_LOCAL_CHANGES',
         `this store's files or databases changed since its last cloud sync (${changed.slice(0, 8).join(', ')}); pulling the snapshot's would overwrite them`,
@@ -4629,7 +4632,7 @@ async function pullVaultOnlyEntries(a: {
       !staysHere(t, rel) &&
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
-      (last !== undefined || !fs.existsSync(path.join(sectionRoot, rel)));
+      ((last !== undefined && !onlyMissing) || !fs.existsSync(path.join(sectionRoot, rel)));
     for (const f of section?.files ?? []) {
       if (!placeable(f.relPath, t.scope === 'project' && f.gitTracked === true)) continue;
       const dst = path.join(sectionRoot, f.relPath);
