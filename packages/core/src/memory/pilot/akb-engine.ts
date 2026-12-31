@@ -51,7 +51,7 @@ import type {
  * @task T16148
  * @task T16791
  */
-export const AKB_ENGINE_SHA256 = '6cd0b58b05e4d28485d3847196dc5b4c7b236e06cfe7d78909f86f84e33a6f38';
+export const AKB_ENGINE_SHA256 = '8ba6d78f878e6b4fc77fe14e5c86219f693c162c4bbcd83b41ec5e627fafc236';
 
 /** The same place from `src` and from `dist`. */
 const FILE = fileURLToPath(new URL('../../../vendor/akb/engine-file.mjs', import.meta.url));

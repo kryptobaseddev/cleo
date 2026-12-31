@@ -4,8 +4,8 @@
  * An explicit export is the only writer; everything else opens a store read-only.
  *
  * Written by hand and checked by reading against the declarations of
- * `@cleocode/akb-core` 0.15.2 and 0.16.0. That package is not a dependency, because pinning
- * it re-resolved unrelated Zod peers. Check this file again when the pin moves.
+ * `@cleocode/akb-core` 0.16.0. That package is not a dependency, because pinning it
+ * re-resolved unrelated Zod peers. Check this file again when the pin moves.
  * What an entry holds stays `unknown`: check it where it arrives.
  *
  * Types only (arch gate 10): no runtime values are exported from here.
