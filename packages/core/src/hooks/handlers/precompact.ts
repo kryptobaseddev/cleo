@@ -5,12 +5,9 @@
  * any pending in-flight observations to `brain.db` and checkpoints the
  * SQLite WAL *before* Claude Code's context compaction boundary.
  *
- * This handler exists as a pure-TS complement to the shell script at
- * `packages/core/templates/hooks/precompact-safestop.sh`. When the CLEO
- * hook registry is embedded inside a runtime (e.g. the `cleo daemon`,
- * SDK-hosted agents, or tests), the bash shim path is unavailable —
- * this handler guarantees the same flush + WAL-checkpoint behaviour
- * regardless of transport.
+ * It works where the CLEO hook registry is embedded in the process that holds
+ * the pending observations (e.g. the `cleo daemon`, SDK-hosted agents, or
+ * tests). No shell hook does this: a new process has an empty queue (T16411).
  *
  * Key contracts:
  *

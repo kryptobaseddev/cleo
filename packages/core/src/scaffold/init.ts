@@ -9,6 +9,7 @@ import { existsSync, constants as fsConstants } from 'node:fs';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import type { UpgradeFileJournal } from './upgrade-file-journal.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -41,13 +42,16 @@ export async function stripCLEOBlocks(filePath: string): Promise<void> {
 }
 
 /**
- * Remove .cleo/ or .cleo entries from the project root .gitignore.
+ * Remove .cleo/ or .cleo entries from the project root .gitignore. The project's own rule is its
+ * setting, so only an explicit `cleo upgrade --track-cleo-files` calls this (T16780).
  *
  * @param projectRoot - Absolute path to the project root directory
+ * @param journal - Journal that backs the file up before it changes
  * @returns Whether any lines were removed from the .gitignore
  */
 export async function removeCleoFromRootGitignore(
   projectRoot: string,
+  journal?: UpgradeFileJournal,
 ): Promise<{ removed: boolean }> {
   const rootGitignorePath = join(projectRoot, '.gitignore');
   if (!(await fileExists(rootGitignorePath))) {
@@ -55,14 +59,13 @@ export async function removeCleoFromRootGitignore(
   }
   const content = await readFile(rootGitignorePath, 'utf-8');
   const lines = content.split('\n');
-  const filtered = lines.filter((line) => {
-    const trimmed = line.trim();
-    return !/^\/?\.cleo\/?(\*)?$/.test(trimmed);
-  });
+  const { isCleoDirRule } = await import('../doctor/cleo-runtime-tracking.js');
+  const filtered = lines.filter((line) => !isCleoDirRule(line));
   if (filtered.length === lines.length) {
     return { removed: false };
   }
-  await writeFile(rootGitignorePath, filtered.join('\n'));
+  const { writeIfChanged } = await import('./upgrade-file-journal.js');
+  await writeIfChanged(rootGitignorePath, filtered.join('\n'), journal);
   return { removed: true };
 }
 

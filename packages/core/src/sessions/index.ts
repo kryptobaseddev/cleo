@@ -533,6 +533,15 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
     // best-effort
   }
 
+  // T16589: before the snapshot, so it holds the goals. Never throws; what is missing is logged.
+  try {
+    const { mayHaveGoals } = await import('../paths.js');
+    if (mayHaveGoals(projectRoot))
+      await (await import('../goal/copy-stamp.js')).copyGoalsNow(projectRoot);
+  } catch {
+    // best-effort
+  }
+
   // T12508: request the snapshot LAST — after the session row is persisted as
   // ended and the memory bridge has written — so it holds the session's final
   // state. Same path as the CLI (`session/engine-ops.ts` sessionEnd): a
@@ -886,6 +895,7 @@ export async function endStaleSessions(
     idle.map((s) => s.id),
     projectRoot,
     opts.isHarnessLive,
+    { requirePlace: true },
   );
 
   const excluded: Array<{ sessionId: string; reason: SessionEndStaleExclusion }> = [];

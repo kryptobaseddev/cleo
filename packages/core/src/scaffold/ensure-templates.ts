@@ -1,6 +1,5 @@
 /**
- * Global template scaffolding: injection template deployment under the
- * global CLEO home.
+ * Global template scaffolding: the injection template under the global CLEO home.
  */
 
 import { existsSync, readFileSync } from 'node:fs';

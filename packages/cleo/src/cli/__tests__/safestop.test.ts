@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { safestopCommand } from '../commands/safestop.js';
+import { assertKnownFlags } from '../lib/strict-args.js';
 
 describe('safestopCommand (native citty)', () => {
   it('exports a command with the correct name', () => {
@@ -31,9 +32,14 @@ describe('safestopCommand (native citty)', () => {
     expect(args?.['reason'].required).toBe(false);
   });
 
-  it('has --commit, --handoff, --no-session-end, --dry-run args', () => {
+  it('T16411: refuses the removed --commit by name', () => {
+    expect(() => assertKnownFlags(['--commit'], safestopCommand.args, 'safestop')).toThrow(
+      '--commit was removed',
+    );
+  });
+
+  it('has --handoff, --no-session-end, --dry-run args', () => {
     const args = safestopCommand.args as Record<string, { type: string }> | undefined;
-    expect(args?.['commit']).toBeDefined();
     expect(args?.['handoff']).toBeDefined();
     expect(args?.['no-session-end']).toBeDefined();
     expect(args?.['dry-run']).toBeDefined();

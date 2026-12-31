@@ -47,6 +47,18 @@ import {
   uninstallStewardUnit,
 } from '../steward-unit.js';
 
+/** Set while the system refuses the uptime, as a sandbox does (T16665). */
+const sandbox = vi.hoisted(() => ({ refuses: false }));
+
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  const uptime = (): number => {
+    if (sandbox.refuses) throw new Error('uv_uptime returned EPERM');
+    return actual.uptime();
+  };
+  return { ...actual, default: { ...actual, uptime }, uptime };
+});
+
 let root: string;
 let calls: string[];
 let loaded: boolean;
@@ -99,6 +111,7 @@ function makeEnv(platform: NodeJS.Platform, over: Partial<StewardUnitEnv> = {}):
 }
 
 beforeEach(() => {
+  sandbox.refuses = false;
   root = mkdtempSync(join(tmpdir(), 'steward-unit-'));
   calls = [];
   loaded = false;
@@ -551,6 +564,10 @@ describe('T15926: the unit on disk is the one the owner installed', () => {
     expect(stewardUnitBriefingLine(env.stateDir, later)).toContain(
       'no pass has run since the unit',
     );
+    // Without the boot time nobody knows whether the machine was off (T16665).
+    sandbox.refuses = true;
+    expect(stewardUnitBriefingLine(env.stateDir, later)).toBeNull();
+    sandbox.refuses = false;
     // A later init reports the unit unchanged; that must not restart the clock.
     const installedAt = readStewardUnitRecord(env.stateDir)?.installedAt;
     ensureStewardUnit({ env });

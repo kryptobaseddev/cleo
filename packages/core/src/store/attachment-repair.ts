@@ -8,6 +8,8 @@
  *       on disk is absent.  The row is MARKED (lifecycleStatus → 'archived',
  *       summary updated) rather than deleted — metadata is preserved for
  *       url-kind rows that are re-fetchable.  Amendment 2 (adversarial review).
+ *       A superseded row is reported and left as it is: archiving it would make
+ *       a replaced doc look current again (T16409).
  *
  *   (2) **file-without-row** — a blob file on disk has no corresponding row in
  *       the `attachments` table AND is not referenced by any of the doc
@@ -53,6 +55,7 @@ export interface RepairAction {
   /** What happened. */
   readonly kind:
     | 'mark-row-without-file'
+    | 'keep-superseded-row-without-file'
     | 'delete-unreferenced-blob'
     | 'skip-grace-period'
     | 'skip-referenced-blob';
@@ -77,6 +80,8 @@ export interface RepairResult {
   readonly dryRun: boolean;
   /** Rows-without-files found (and marked, or would-mark). */
   readonly rowsWithoutFilesCount: number;
+  /** Superseded rows without a file: reported, and left superseded (T16409). */
+  readonly supersededRowsWithoutFilesCount: number;
   /** Unreferenced blob files deleted (or would-delete). */
   readonly unreferencedBlobsDeletedCount: number;
   /** Blobs skipped because they are still within the grace period. */
@@ -270,16 +275,29 @@ export async function repairAttachmentStore(opts?: RepairOptions): Promise<Repai
 
     // T12535: an older build may have unlinked the file; the keep-link holds it.
     if (!existsSync(filePath) && !restoreBlob(cleoDir, row.sha256, filePath)) {
+      // superseded is absorbing (docs.lifecycle.transitions, T12945), as in `docs doctor`.
+      const superseded = row.lifecycleStatus === 'superseded';
       const action: RepairAction = {
-        kind: 'mark-row-without-file',
+        kind: superseded ? 'keep-superseded-row-without-file' : 'mark-row-without-file',
         sha256: row.sha256,
         attachmentId: row.id,
         filePath,
-        reason: `Blob file absent at expected path; row marked archived to preserve metadata`,
+        reason: superseded
+          ? 'Blob file absent at expected path; the row stays superseded'
+          : 'Blob file absent at expected path; row marked archived to preserve metadata',
       };
       actions.push(action);
 
-      if (!dryRun) {
+      if (!dryRun && superseded) {
+        await appendAuditLine(cwd, {
+          ts: new Date().toISOString(),
+          event: `attachment-repair:${action.kind}`,
+          attachmentId: row.id,
+          sha256: row.sha256,
+          filePath: relative(cwd, filePath),
+          summary: 'Row left superseded; blob file absent',
+        });
+      } else if (!dryRun) {
         // Mark the row: set lifecycleStatus = 'archived', prepend marker to summary
         const existingSummary = row.summary ?? '';
         const newSummary = existingSummary.startsWith(MISSING_FILE_SUMMARY_PREFIX)
@@ -482,12 +500,16 @@ export async function repairAttachmentStore(opts?: RepairOptions): Promise<Repai
   }
 
   const rowsWithoutFilesCount = actions.filter((a) => a.kind === 'mark-row-without-file').length;
+  const supersededRowsWithoutFilesCount = actions.filter(
+    (a) => a.kind === 'keep-superseded-row-without-file',
+  ).length;
   const mutated = !dryRun && (rowsWithoutFilesCount > 0 || unreferencedBlobsDeletedCount > 0);
 
   return {
     mutated,
     dryRun,
     rowsWithoutFilesCount,
+    supersededRowsWithoutFilesCount,
     unreferencedBlobsDeletedCount,
     gracePeriodSkipCount,
     referencedSkipCount,

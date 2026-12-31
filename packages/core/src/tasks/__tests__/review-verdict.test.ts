@@ -589,6 +589,133 @@ describe('recording a verdict (T14122)', () => {
     expect(await reviewVerdictsFor(env.tempDir, 'T001', 8)).toEqual([]);
   });
 
+  describe('a test that changed after the merge (T15622)', () => {
+    const met = { verdict: 'met' as const, reason: 'The newer test still covers it.' };
+    const files = ['src/list.test.ts'];
+    let base: string;
+    const git = (...args: string[]): string =>
+      execFileSync(
+        'git',
+        [
+          ...['user.name=t', 'user.email=t@example.test', 'commit.gpgsign=false'],
+          'core.hooksPath=/dev/null',
+        ]
+          .flatMap((setting) => ['-c', setting])
+          .concat(args),
+        { cwd: env.tempDir, encoding: 'utf-8' },
+      ).trim();
+    /** Commit `content` as the test file, with `trailer` in the message. */
+    const change = (content: string, trailer = ''): string => {
+      mkdirSync(path.join(env.tempDir, 'src'), { recursive: true });
+      writeFileSync(path.join(env.tempDir, files[0]!), content);
+      git('add', files[0]!);
+      git('commit', '--quiet', '-m', `change the test\n\n${trailer}`);
+      return git('rev-parse', 'HEAD');
+    };
+    /** Commit it on a branch and merge that, as a pull request lands. */
+    const land = (content: string, trailer: string): { commit: string; branch: string } => {
+      git('switch', '--quiet', '-c', 'side');
+      const branch = change(content, trailer);
+      git('switch', '--quiet', 'main');
+      git('merge', '--quiet', '--no-ff', '-m', 'Merge side', 'side');
+      git('branch', '-D', 'side');
+      return { commit: git('rev-parse', 'HEAD'), branch };
+    };
+    const later = async (commit: string, from = base, names = files): Promise<ReviewVerdict> => {
+      const deps: ReviewDeps = {
+        ...stubGh([HEAD]),
+        prDiff: async () => ({ diff: DIFF, mergeBaseSha: from }),
+      };
+      const { packetSha256 } = await buildReviewPacket(env.tempDir, 7, 'T001', deps);
+      return recordReviewVerdict(
+        env.tempDir,
+        {
+          ...met,
+          prNumber: 7,
+          taskId: 'T001',
+          ac: 'AC2',
+          packetSha256,
+          laterTest: { commit, files: names },
+        },
+        { deps },
+      );
+    };
+    const claim = () =>
+      env.accessor.claimTask('T001', {
+        sessionId: 'ses_author',
+        agentId: 'agent-author',
+        mode: 'acquire',
+      });
+
+    beforeEach(async () => {
+      git('init', '--quiet', '-b', 'main');
+      base = change('old');
+      await bindTestSession(env);
+    });
+
+    it('refuses who changed it, also on a merged branch, and accepts a third agent', async () => {
+      await claim();
+      const { commit } = land('new', 'Cleo-Agent: agent-changer');
+      vi.stubEnv('CLEO_AGENT_ID', 'agent-changer');
+      await expect(later(commit)).rejects.toThrow(
+        /agent agent-changer\) changed src\/list\.test\.ts/,
+      );
+      expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+
+      vi.stubEnv('CLEO_AGENT_ID', 'agent-reviewer');
+      const accepted = await later(commit.slice(0, 10));
+      expect(accepted.laterTest).toEqual({ commit, files });
+      expect(accepted.authors.agentIds).toEqual(['agent-author', 'agent-changer']);
+      expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([accepted]);
+    });
+
+    it('names the commits that name no session or agent', async () => {
+      await claim();
+      const unnamed = change('by hand');
+      const { commit } = land('new', 'Cleo-Session: ses_changer');
+      const accepted = await later(commit);
+      expect(accepted.laterTest?.commitsWithoutAuthor).toEqual([unnamed]);
+      expect(accepted.authors.sessionIds).toEqual(['ses_author', 'ses_changer']);
+    });
+
+    it('counts who made the same change on another branch, not who only merged main', async () => {
+      await claim();
+      git('switch', '--quiet', '-c', 'side');
+      change('new', 'Cleo-Agent: agent-same');
+      git('switch', '--quiet', 'main');
+      change('new', 'Cleo-Agent: agent-changer');
+      git('merge', '--quiet', '--no-ff', '-m', 'Merge side', 'side');
+      git('switch', '--quiet', '-c', 'late', base);
+      git('commit', '--quiet', '--allow-empty', '-m', 'other work');
+      git('merge', '--quiet', '--no-ff', '-m', 'Merge main\n\nCleo-Agent: agent-merger', 'main');
+      git('switch', '--quiet', 'main');
+      git('merge', '--quiet', '--no-ff', '-m', 'Merge late', 'late');
+      const accepted = await later(git('rev-parse', 'HEAD'));
+      expect([...accepted.authors.agentIds].sort()).toEqual([
+        'agent-author',
+        'agent-changer',
+        'agent-same',
+      ]);
+      expect(accepted.laterTest?.commitsWithoutAuthor).toBeUndefined();
+    });
+
+    it('does not take who changed it for the proven author of the task', async () => {
+      const { commit } = land('new', 'Cleo-Agent: agent-changer');
+      await expect(later(commit)).rejects.toMatchObject({ codeName: 'E_AUTHOR_UNPROVEN' });
+    });
+
+    it('refuses when git cannot read the changes, the commit or the file', async () => {
+      await claim();
+      const { commit, branch } = land('new', 'Cleo-Agent: agent-changer');
+      await expect(later(commit, 'e'.repeat(40))).rejects.toThrow(/could not be read/);
+      await expect(later(branch)).rejects.toThrow(/is not a commit of main/);
+      await expect(later('d'.repeat(40))).rejects.toThrow(/does not have src\/list\.test\.ts/);
+      await expect(later(commit, base, ['src/other.test.ts'])).rejects.toThrow(/does not have/);
+      await expect(later(commit, base, [])).rejects.toThrow(/names no test file/);
+      expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
+    });
+  });
+
   it('fences new and repeated verdicts to the remote claim generation', async () => {
     await env.accessor.claimTask('T001', {
       sessionId: 'ses_remote',

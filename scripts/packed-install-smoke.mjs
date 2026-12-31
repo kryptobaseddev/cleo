@@ -22,6 +22,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -1378,6 +1379,101 @@ export async function runPackedEmbedding(probe, deadlineAt) {
   }
 }
 
+// The synchronous CLI restart blocks the event loop while the old server closes.
+// A pooled connection can still look usable when the new server takes the port.
+async function fetchStudio(url, headers = {}, timeoutMs = 15_000) {
+  try {
+    return await fetch(url, {
+      headers: { ...headers, Connection: 'close' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    const { origin, pathname, search } = new URL(url);
+    const cause = error.cause;
+    const detail = search
+      ? (cause?.code ?? error.name)
+      : [error.message, cause?.code, cause?.message].filter(Boolean).join(' ');
+    throw new Error(`Studio GET ${origin}${pathname} failed: ${detail}`, { cause: error });
+  }
+}
+
+/**
+ * Reproduce a package update against a disposable Studio installation.
+ * @param {string} bundle - Installed studio-dist folder.
+ * @param {number} port - Port of the running loopback Studio.
+ * @param {(name: string, args: string[]) => string} runCli - Installed CLI in the same sandbox.
+ */
+export async function verifyStudioUpdate(bundle, port, runCli) {
+  const origin = `http://127.0.0.1:${port}`;
+  const request = (path, headers) => fetchStudio(origin + path, headers, 5000);
+  const probe = async () => {
+    const response = await request('/api/health');
+    assert.equal(response.status, 200);
+    const health = await response.json();
+    if (health.state === 'outdated')
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+    return health;
+  };
+  const unavailable = async (path, headers) => {
+    const response = await request(path, headers);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(await response.text(), 'CLEO was updated, restart Studio');
+  };
+  for (const [folder, extension] of [
+    ['entry', '.js'],
+    ['assets', '.css'],
+    ['chunks', '.js'],
+  ]) {
+    const prefix = '/_app/immutable/' + folder + '/';
+    const name = readdirSync(join(bundle, 'client', prefix)).find((f) => f.endsWith(extension));
+    assert.ok(name);
+    const path = prefix + name;
+    const file = join(bundle, 'client', path);
+    const parked = file + '.' + randomUUID();
+    const range = { Range: 'bytes=0-8' };
+    renameSync(file, parked);
+    try {
+      await unavailable(path);
+      await unavailable(path, range);
+    } finally {
+      renameSync(parked, file);
+    }
+    const bytes = readFileSync(file);
+    const part = await request(path, range);
+    assert.equal(part.status, 206);
+    assert.deepEqual(Buffer.from(await part.arrayBuffer()), bytes.subarray(0, 9));
+    const restored = await request(path);
+    assert.equal(restored.status, 200);
+    assert.deepEqual(Buffer.from(await restored.arrayBuffer()), bytes);
+  }
+
+  const before = await probe();
+  assert.ok(before.ok && before.run);
+  const handler = join(bundle, 'handler.js');
+  const parked = handler + '.' + randomUUID();
+  renameSync(handler, parked);
+  try {
+    const outdated = { ok: false, run: before.run, state: 'outdated' };
+    await unavailable('/docs');
+    assert.deepEqual(await probe(), outdated);
+    // A new inode at the same path must still retire the old handler.
+    writeFileSync(handler, readFileSync(parked), { flag: 'wx' });
+    await unavailable('/docs');
+    assert.deepEqual(await probe(), outdated);
+    assert.equal(runCli('web-restart', ['web', 'restart', '--field', '/data/url']).trim(), origin);
+    try {
+      const after = await probe();
+      assert.ok(after.ok && after.run && after.run !== before.run);
+      assert.equal((await request('/api/tasks')).status, 401);
+    } catch (error) {
+      throw new Error(`After Studio restart: ${error.message}`, { cause: error });
+    }
+  } finally {
+    renameSync(parked, handler);
+  }
+}
+
 /** Keep deliberate Studio descendants alive until the entire observed scope ends. */
 async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   const scope = observePackedScope();
@@ -1423,9 +1519,12 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         env: runtimeEnv,
         timeout: 45_000,
       });
-      writeFileSync(join(root, `${name}.stdout`), output);
+      // The sign-in URL is single-use and must stay out of uploaded artifacts.
+      if (name !== 'web-start') writeFileSync(join(root, `${name}.stdout`), output);
       return output;
     } catch (error) {
+      if (name === 'web-start')
+        throw new Error(`Studio start failed (exit ${error.status})`, { cause: error });
       writeFileSync(
         join(root, `${name}.stderr`),
         `${error.stdout ?? ''}\n${error.stderr ?? ''}\n${error.message}`,
@@ -1517,14 +1616,28 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     if (!/^T\d+$/.test(taskId)) throw new Error('Canonical task creation returned no exact ID.');
     if (runCli('task-read', ['show', taskId, '--field', '/data/task/title']).trim() !== title)
       throw new Error('Fresh CLI task readback differs.');
-    runCli('web-start', ['web', 'start', '--host', '127.0.0.1', '--port', String(port)]);
+    // Studio answers a signed-in browser only (T16144): use the login URL like one.
+    const loginUrl = runCli('web-start', [
+      'web',
+      'start',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--field',
+      '/data/loginUrl',
+    ]).trim();
+    const login = await fetchStudio(loginUrl);
+    const cookie = login.headers.get('set-cookie')?.split(';')[0];
+    if (login.status !== 200 || !cookie) throw new Error(`Studio login returned ${login.status}`);
+    const locked = await fetchStudio(`http://127.0.0.1:${port}/api/tasks`);
+    if (locked.status !== 401)
+      throw new Error(`Studio answered ${locked.status} to a request without a login`);
     for (const [label, path] of [
       ['health', '/api/health'],
       ['tasks', '/api/tasks'],
     ]) {
-      const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-        signal: AbortSignal.timeout(15_000),
-      });
+      const response = await fetchStudio(`http://127.0.0.1:${port}${path}`, { cookie });
       const bytes = Buffer.from(await response.arrayBuffer());
       writeFileSync(join(root, `${label}.body`), bytes);
       writeFileSync(
@@ -1548,6 +1661,7 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         receipt.health = 'verified-scoped-counts-partial-realms';
       }
     }
+    await verifyStudioUpdate(dirname(entry), port, runCli);
     receipt.studio = 'verified-canonical-task-readback';
   } catch (error) {
     receipt.studio = 'failed';

@@ -59,6 +59,7 @@ type AssertEquals1<T extends 1> = T;
 // ─── Search: BrainCompactHit shape pin ──────────────────────────────
 
 type _BrainCompactHitShape = {
+  byMeaning?: true;
   partial?: true;
   matchedHistoricalIds?: string[];
   id: string;
@@ -111,6 +112,17 @@ type _SearchBrainCompactResultShape = {
   };
   wordsCovered?: { best: number; of: number };
   weakMatch?: true;
+  searchedInstead?: Array<{ word: string; used: string }>;
+  meaningSearch?:
+    | 'used'
+    | 'not-needed'
+    | 'exact-only'
+    | 'unsupported'
+    | 'disabled'
+    | 'no-extensions'
+    | 'no-vectors'
+    | 'model-not-cached'
+    | 'failed';
   results: BrainCompactHit[];
   total: number;
   unavailableScopes?: Array<'project' | 'global'>;
@@ -288,6 +300,7 @@ type _BudgetedResultShape = {
   tokensUsed: number;
   tokensRemaining: number;
   excluded: number;
+  meaningSearch?: SearchBrainCompactResult['meaningSearch'];
 };
 
 type _AssertBudgetedResultPinned = AssertEquals1<Equals<BudgetedResult, _BudgetedResultShape>>;

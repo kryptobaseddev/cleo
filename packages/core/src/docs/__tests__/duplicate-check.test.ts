@@ -184,6 +184,7 @@ describe('the refusal and the override record', () => {
     expect(message).toContain('--new-because');
     expect(fix).toBe('cleo docs fetch release-flow && cleo docs update release-flow');
     expect(markdownTitle('intro\n# Title Here #\nbody')).toBe('Title Here');
+    expect(markdownTitle('```sh\n# install\n```\n\n# The plan\n')).toBe('The plan');
   });
 
   it('records a --new-because override with the doc it resembled', async () => {

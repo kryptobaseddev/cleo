@@ -7,7 +7,7 @@
 
 | Failure | Detection | Recovery |
 |---------|-----------|----------|
-| No output file | `test -f <path>` fails | Re-spawn with clearer instructions |
+| No output on the task | `cleo docs list --task <id>` is empty | Read the manifest entry, the task notes and the PR first, and ask the worker. Its private texts are in the folder of `cleo save --evidence <id>`. Never re-spawn because a file is missing |
 | No manifest entry | `{{RESEARCH_SHOW_CMD}}` fails | Manual entry or re-spawn |
 | Task not completed | Status != done | Orchestrator completes manually |
 | Partial status | `status: partial` | Spawn continuation agent |
@@ -98,6 +98,10 @@ cleo config set retention.autoEndActiveAfterDays 14  # Extend to 2 weeks
 # Validate one task's subagent output
 cleo orchestrate validate T1586
 
-# Validate a specific output file, and that a manifest entry was appended
-cleo orchestrate validate T1586 --file <output-path> --manifest
+# Also check that a manifest entry was appended
+cleo orchestrate validate T1586 --manifest
+
+# See what it recorded, and read one text
+cleo docs list --task T1586
+cleo docs fetch <slug> --content
 ```

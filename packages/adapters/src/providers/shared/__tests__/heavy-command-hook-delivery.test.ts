@@ -57,6 +57,7 @@ import {
   OLDER_CLEO_MARKER_PREFIX,
   planCodexProjectHookMigration,
   sessionEndHookObject,
+  sideFileHookObject,
   stopDispatchHookObject,
   subagentStartHookObject,
 } from '../heavy-command-hook-install.js';
@@ -92,7 +93,7 @@ function useAll(): void {
   mkdirSync(join(project, '.claude'));
   mkdirSync(join(home, '.codex'));
   mkdirSync(join(project, '.opencode'));
-  mkdirSync(join(home, '.kimi'));
+  mkdirSync(join(home, '.kimi-code'));
 }
 
 it('checks private Kimi home permissions only on POSIX when reinstalling Stop', () => {
@@ -326,6 +327,24 @@ describe('Claude question hooks reach new and upgraded projects (T15705)', () =>
     expect(await deliver()).toMatchObject({ status: 'unchanged' });
     expect(readFileSync(local(), 'utf-8')).toBe(settled);
     expect(readFileSync(global, 'utf-8')).toBe('{ "hooks": {} }');
+  });
+
+  it('adds the side-file hook to a project that lacks only that (T16578)', async () => {
+    released();
+    await deliver();
+    const text = readFileSync(local(), 'utf-8');
+    const old = JSON.parse(text);
+    old.hooks.PreToolUse = old.hooks.PreToolUse.filter(
+      (group: { matcher?: string }) => group.matcher !== 'Write|Edit|MultiEdit|Bash',
+    );
+    writeFileSync(local(), JSON.stringify(old));
+    expect(inspect()).toMatchObject({
+      state: 'outdated',
+      detail: expect.stringContaining('its side-file hook is missing'),
+    });
+    expect(await deliver()).toMatchObject({ status: 'updated' });
+    expect(JSON.parse(readFileSync(local(), 'utf-8'))).toEqual(JSON.parse(text));
+    expect(inspect()?.state).toBe('installed');
   });
 
   it('installs them in a fresh project', async () => {
@@ -597,13 +616,15 @@ describe('inspectProjectHeavyCommandHooks', () => {
     expect(state()['claude-code']).toBe('unreadable');
   });
 
-  it('Kimi: unsupported unless the user added the entry to ~/.kimi/config.toml', () => {
-    mkdirSync(join(home, '.kimi'));
+  it("Kimi: unsupported unless the user added the entries to Kimi's config.toml", () => {
+    mkdirSync(join(home, '.kimi-code'));
     expect(state().kimi).toBe('unsupported');
-    writeFileSync(
-      join(home, '.kimi', 'config.toml'),
-      '[[hooks]]\nevent = "PreToolUse"\ncommand = "cleo hook heavy-command --provider kimi"\n',
-    );
+    const entry = (hook: string) =>
+      `[[hooks]]\nevent = "PreToolUse"\ncommand = "cleo hook ${hook} --provider kimi"\n`;
+    const config = join(home, '.kimi-code', 'config.toml');
+    writeFileSync(config, entry('heavy-command'));
+    expect(state().kimi).toBe('outdated');
+    writeFileSync(config, entry('heavy-command') + entry('side-file'));
     expect(state().kimi).toBe('installed');
   });
 
@@ -762,7 +783,7 @@ describe('every hook file stays out of git (T13124, gh#1805)', () => {
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env, userGlobal: true });
     // Every machine-level signal gone: the hook files still count.
     rmSync(join(home, '.codex'), { recursive: true });
-    rmSync(join(home, '.kimi'), { recursive: true });
+    rmSync(join(home, '.kimi-code'), { recursive: true });
     for (const provider of ['claude-code', 'opencode'] as const) {
       expect(detectHeavyHookProvider(provider, project, env).detected, provider).toBe(true);
     }
@@ -790,6 +811,7 @@ describe("Codex's hooks are user-global; project files migrate (T14999)", () => 
   const globalHooks = () => join(home, '.codex', 'hooks.json');
   const read = (file: string) => JSON.parse(readFileSync(file, 'utf-8'));
   const userHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'team-lint-hook' }] };
+  const sideFileGroup = { matcher: 'apply_patch|Bash', hooks: [sideFileHookObject('codex')] };
   /** What an earlier build wrote to a project's .codex/hooks.json. */
   const legacy = (extra: object[] = []) => ({
     hooks: {
@@ -832,7 +854,11 @@ describe("Codex's hooks are user-global; project files migrate (T14999)", () => 
     expect((await sync())?.status).toBe('installed');
     expect((await sync())?.status).toBe('unchanged');
     const config = read(join(codexHome, 'hooks.json'));
-    expect(config.hooks.PreToolUse).toEqual([userHook, heavyCommandHookEntry('codex')]);
+    expect(config.hooks.PreToolUse).toEqual([
+      userHook,
+      heavyCommandHookEntry('codex'),
+      sideFileGroup,
+    ]);
     expect(config.hooks.Stop).toEqual([{ hooks: [stopDispatchHookObject('codex')] }]);
     expect(existsSync(globalHooks())).toBe(false);
     expect(existsSync(projectHooks())).toBe(false);
@@ -843,12 +869,26 @@ describe("Codex's hooks are user-global; project files migrate (T14999)", () => 
     expect(read(join(codexHome, 'hooks.json')).hooks.PreToolUse).toEqual([
       userHook,
       heavyCommandHookEntry('codex'),
+      sideFileGroup,
     ]);
     const inspected = inspectProjectHeavyCommandHooks(project, 'rewrite', {
       env: withHome,
       providers: ['codex'],
     })[0];
     expect(inspected?.state).toBe('installed');
+  });
+
+  it('doctor reports global hooks from before the side-file hook, and only the fix adds it (T16578)', async () => {
+    writeFileSync(globalHooks(), JSON.stringify(legacy()));
+    expect(inspectCodex()?.state).toBe('outdated');
+    await syncProjectHeavyCommandHooks(project, 'rewrite', { env, providers: ['codex'] });
+    expect(read(globalHooks())).toEqual(legacy());
+    await codex();
+    expect(read(globalHooks()).hooks.PreToolUse).toEqual([
+      heavyCommandHookEntry('codex'),
+      sideFileGroup,
+    ]);
+    expect(inspectCodex()?.state).toBe('installed');
   });
 
   it('doctor reports a CLEO-written project file with the dry-run and fix commands; the fix deletes it and its exclude line', async () => {
@@ -923,7 +963,10 @@ describe("Codex's hooks are user-global; project files migrate (T14999)", () => 
     expect(outcome?.remedy).toMatch(/in a team change/);
     expect(readFileSync(projectHooks(), 'utf-8')).toBe(committed);
     // The global install still happened.
-    expect(read(globalHooks()).hooks.PreToolUse).toEqual([heavyCommandHookEntry('codex')]);
+    expect(read(globalHooks()).hooks.PreToolUse).toEqual([
+      heavyCommandHookEntry('codex'),
+      sideFileGroup,
+    ]);
     const inspected = inspectCodex();
     expect(inspected?.state).toBe('outdated');
     expect(inspected?.remedy).toMatch(/in a team change/);

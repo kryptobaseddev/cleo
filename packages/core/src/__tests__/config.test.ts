@@ -339,7 +339,7 @@ describe('readMemoryBackendSetting (T16115)', () => {
     const text = '{"brain":{"autoCapture":true}}';
     await writeProject(text);
     await expect(setConfigValue(key, value, projectDir)).rejects.toThrow(
-      'brain.backend must be "sqlite" or "akb"',
+      'brain.backend must be one of "sqlite", "akb"',
     );
     expect(await readFile(join(projectDir, '.cleo', 'config.json'), 'utf8')).toBe(text);
   });
@@ -353,6 +353,32 @@ describe('readMemoryBackendSetting (T16115)', () => {
     await expect(setConfigValue('brain.backend', 'nonsense', projectDir)).rejects.toThrow();
     await setConfigValue('brain.autoCapture', false, projectDir);
     expect(await getRawConfigValue('brain.autoCapture', projectDir)).toBe(false);
+  });
+
+  it('records who changes the check on side files, and refuses an unknown mode (T16578)', async () => {
+    await writeProject('{}');
+    await expect(setConfigValue('sideFiles.mode', 'false', projectDir)).rejects.toThrow(
+      'sideFiles.mode must be one of enforce, observe, off',
+    );
+    for (const exclude of ['notes', [1], ['']])
+      await expect(setConfigValue('sideFiles.exclude', exclude, projectDir)).rejects.toThrow(
+        'must be a list of folders',
+      );
+    await setConfigValue('sideFiles.exclude', '["notes"]', projectDir);
+    expect(await getRawConfigValue('sideFiles.exclude', projectDir)).toEqual(['notes']);
+    await setConfigValue('sideFiles.mode', 'off', projectDir);
+    await setConfigValue('sideFiles', { mode: 'observe' }, projectDir);
+    const audit = await readFile(join(projectDir, '.cleo', 'audit', 'side-files.jsonl'), 'utf8');
+    expect(
+      audit
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    ).toMatchObject([
+      { scope: 'project', key: 'sideFiles.exclude', from: null, to: ['notes'] },
+      { who: expect.any(String), scope: 'project', from: null, to: 'off' },
+      { scope: 'project', from: 'off', to: 'observe' },
+    ]);
   });
 
   it('adds nothing to the config the CLI shows while it is unset', async () => {

@@ -316,7 +316,7 @@ export function hasDocsBytes(backupDir: string, backupId: string): boolean {
  * @returns Absolute paths of the busy databases.
  */
 export function docsDbsOpenElsewhere(cleoDir: string): string[] {
-  return DOCS_DBS.map((db) => join(cleoDir, db.path)).filter((p) => storeOpenElsewhere(p));
+  return docsDbPaths(cleoDir).filter((p) => storeOpenElsewhere(p));
 }
 
 /**
@@ -430,6 +430,16 @@ export function restoreDocsBytes(
  */
 export function liveDocsDbLabels(cleoDir: string): string[] {
   return DOCS_DBS.filter((db) => existsSync(join(cleoDir, db.path))).map((db) => db.label);
+}
+
+/**
+ * The docs databases a restore of docs bytes replaces.
+ *
+ * @param cleoDir - The project's `.cleo/` directory.
+ * @returns Absolute paths, whether or not the files exist.
+ */
+export function docsDbPaths(cleoDir: string): string[] {
+  return DOCS_DBS.map((db) => join(cleoDir, db.path));
 }
 
 /** What `createBackup` records of the docs capture in `<backupId>.meta.json`. */

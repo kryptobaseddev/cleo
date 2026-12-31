@@ -10,6 +10,7 @@
  */
 
 import { hash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import type { LeadDirective, LeadOutsideHolds, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, asc, eq, inArray, like } from 'drizzle-orm';
@@ -19,7 +20,7 @@ import { CleoError } from '../errors.js';
 import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, isSessionHold } from '../sessions/handoff.js';
 import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
 import { getTaskAccessor } from './data-accessor.js';
-import { getDb, getNativeTasksDb } from './sqlite.js';
+import { bindTasksDomain, getDb, getNativeTasksDb } from './sqlite.js';
 import * as schema from './tasks-schema.js';
 
 export { DIRECTIVE_BUDGET_BYTES };
@@ -343,41 +344,49 @@ export async function listStandingInstructions(
   unreadableTasks?: string[];
 }> {
   const { directives, outside, unreadable } = await readInstructions(projectRoot, taskId);
-  const holds = outside
-    .flatMap((row) => row.standing.map((hold) => ({ ...hold, taskStatus: row.status })))
-    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || a.taskId.localeCompare(b.taskId));
-  const listed = holds.slice(0, OUTSIDE_LISTED);
-  const authors = await readNoteAuthors(projectRoot, listed);
-  const idOf = (hold: { taskId: string; noteNumber: number }) =>
-    `${hold.taskId}#${hold.noteNumber}`;
   const unreadableTasks = [
     ...unreadable,
     ...outside.flatMap((row) => (row.unreadable ? [row.taskId] : [])),
   ];
+  const listed = await outsideInstructions(projectRoot, outside, OUTSIDE_LISTED);
   return {
     directives,
-    ...(holds.length && {
-      outside: {
-        total: holds.length,
-        holds: listed.map((hold) => ({
-          id: idOf(hold),
-          taskId: hold.taskId,
-          taskStatus: hold.taskStatus,
-          text: hold.text,
-          sessionId: authors.get(hold.digest)?.sessionId ?? null,
-          agent: authors.get(hold.digest)?.agent ?? null,
-          createdAt: hold.at ?? '',
-          retire: `cleo session directive retire ${idOf(hold)} --reason "<why>"`,
-        })),
-        ...(holds.length > listed.length && { more: holds.slice(listed.length).map(idOf) }),
-      },
-    }),
+    ...(listed.total && { outside: listed }),
     ...(unreadableTasks.length && { unreadableTasks }),
   };
 }
 
+async function outsideInstructions(
+  projectRoot: string,
+  outside: Awaited<ReturnType<typeof readInstructions>>['outside'],
+  limit: number,
+): Promise<LeadOutsideHolds> {
+  const holds = outside
+    .flatMap((row) => row.standing.map((hold) => ({ ...hold, taskStatus: row.status })))
+    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || a.taskId.localeCompare(b.taskId));
+  const listed = holds.slice(0, limit);
+  const authors = await readNoteAuthors(projectRoot, listed);
+  const { holdId: idOf } = await import('../sessions/task-holds.js');
+  return {
+    total: holds.length,
+    holds: listed.map((hold) => ({
+      id: idOf(hold),
+      taskId: hold.taskId,
+      taskStatus: hold.taskStatus,
+      text: hold.text,
+      sessionId: authors.get(hold.digest)?.sessionId ?? null,
+      agent: authors.get(hold.digest)?.agent ?? null,
+      createdAt: hold.at ?? '',
+      retire: `cleo session directive retire ${idOf(hold)} --reason "<why>"`,
+    })),
+    ...(holds.length > listed.length && { more: holds.slice(listed.length).map(idOf) }),
+  };
+}
+
+type StandingInstruction = LeadDirective | (LeadOutsideHolds['holds'][number] & { outside: true });
+
 // Keep an ordinary instruction whole. A fragment is never a standalone directive.
-function instructionParts(row: LeadDirective) {
+function instructionParts(row: StandingInstruction) {
   if (Buffer.byteLength(JSON.stringify(row)) <= 7400) return [row];
   const { text, ...source } = row;
   const chars = Array.from(text);
@@ -398,21 +407,56 @@ function instructionParts(row: LeadDirective) {
   }));
 }
 
+// One proof per open connection. Never retain instructions or reuse a transactional read.
+const retained = new WeakMap<DatabaseSync, { cursor: string; stamp: string; total: number }>();
+
 /**
- * Page the current instructions only. Follow nextCursor through the final page before
- * retaining its recheckCursor. An unchanged result covers this list, never the lead seat,
- * outside tasks, old instructions or session history. A changed list invalidates every page.
+ * Page current instructions. Only rules.all includes holds outside the lead's roots.
+ * Follow nextCursor through the final page before retaining its recheckCursor. An unchanged
+ * result covers this scope, never the lead seat, old instructions or session history.
  * @returns Null for a malformed or stale cursor.
  * @task T16361
  */
 export async function readDirectivePage(projectRoot: string, cursor: string) {
-  const token = /^rules\.(check|[1-9]\d{0,8})\.([\w-]{43})$/.exec(cursor);
-  if (cursor !== 'rules' && !token) return null;
+  const token = /^rules(?:\.all)?\.(check|[1-9]\d{0,8})\.([\w-]{43})$/.exec(cursor);
+  const includeOutside = cursor.startsWith('rules.all');
+  const prefix = includeOutside ? 'rules.all' : 'rules';
+  if (cursor !== prefix && !token) return null;
   const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
   const project = readDeclaredProjectIdentity(projectRoot)?.projectId;
-  const { directives, unreadable, outside, incomplete } = await readInstructions(projectRoot);
-  const current = directives.filter((d) => d.state === 'current');
+  const tasks = await declaredTasks(projectRoot);
+  const { native } = await bindTasksDomain(projectRoot);
+  const stamp = () => {
+    if (!native.isOpen || native.isTransaction) return null;
+    // The manifest, local writes, peer commits and schema changes can each change the answer.
+    const revision = native
+      .prepare(
+        'SELECT total_changes() AS own, data_version, schema_version FROM pragma_data_version, pragma_schema_version',
+      )
+      .get();
+    return revision && JSON.stringify([projectRoot, project, tasks, revision]);
+  };
+  const before = stamp();
+  const saved = retained.get(native);
+  const name = includeOutside ? ('project' as const) : ('current' as const);
+  if (before && saved?.cursor === cursor && saved.stamp === before)
+    return {
+      scope: name,
+      total: saved.total,
+      transferAuthorized: false as const,
+      unchanged: true as const,
+    };
+  const { directives, unreadable, outside, incomplete } = await readInstructions(
+    projectRoot,
+    undefined,
+    tasks,
+  );
+  const current: StandingInstruction[] = directives.filter((d) => d.state === 'current');
   const outsideCount = outside.reduce((sum, row) => sum + row.standing.length, 0);
+  if (includeOutside && outsideCount) {
+    const { holds } = await outsideInstructions(projectRoot, outside, outsideCount);
+    for (const hold of holds) current.push({ ...hold, outside: true });
+  }
   const unknown = [
     ...unreadable,
     ...outside.filter((row) => row.unreadable).map((row) => row.taskId),
@@ -420,7 +464,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
   const coverageUnknown =
     !project || incomplete || current.some((d) => d.text === unreadableText(d.id));
   const scope = {
-    scope: 'current' as const,
+    scope: name,
     total: current.length,
     transferAuthorized: false as const,
   };
@@ -428,7 +472,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
     'sha256',
     // Bump the version if fragment boundaries change. Offsets count fragments.
     JSON.stringify([
-      'rules-v2',
+      includeOutside ? 'rules-all-v1' : 'rules-v2',
       projectRoot,
       project,
       current,
@@ -439,11 +483,20 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
     'base64url',
   );
   const at = (position: number | 'check') =>
-    `rules.${position}.${hash('sha256', snapshot + '.' + position, 'base64url')}`;
+    `${prefix}.${position}.${hash('sha256', snapshot + '.' + position, 'base64url')}`;
   const offset = token?.[1] === 'check' ? 'check' : Number(token?.[1] ?? 0);
   if (token && cursor !== at(offset)) return null;
-  if (offset === 'check')
-    return unknown.length || coverageUnknown ? null : { ...scope, unchanged: true as const };
+  const remember = () => {
+    const cursor = at('check');
+    if (before && before === stamp())
+      retained.set(native, { cursor, stamp: before, total: scope.total });
+    return cursor;
+  };
+  if (offset === 'check') {
+    if (unknown.length || coverageUnknown) return null;
+    remember();
+    return { ...scope, unchanged: true as const };
+  }
 
   const items: ReturnType<typeof instructionParts>[number][] = [];
   const excerpts = [];
@@ -458,11 +511,17 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
       const cost = Buffer.byteLength(JSON.stringify(item)) + 1;
       // Keep room for the first full item. Previews never advance the cursor.
       if (!token && index === 1 && Buffer.byteLength(JSON.stringify(current)) > 7500) {
-        for (const { taskId, text } of current) {
+        for (const instruction of current) {
+          const { taskId, text } = instruction;
           for (const hold of holdExcerpts(text)) {
             const excerpt = hold.split(/(?<=[.!?])\s/u, 1)[0];
             const read = 'cleo session directive list' + (taskId ? ` --task ${taskId}` : '');
-            const preview = { taskId, excerpt, read };
+            const preview = {
+              taskId,
+              excerpt,
+              read,
+              ...('outside' in instruction && { outside: true }),
+            };
             const size = Buffer.byteLength(JSON.stringify(preview)) + 1;
             if (bytes + cost + size > 7500) {
               excerptsOmitted++;
@@ -503,7 +562,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
         read: `cleo session board --cursor ${nextCursor}`,
       },
     }),
-    ...(!partial && { recheckCursor: at('check') }),
+    ...(!partial && { recheckCursor: remember() }),
   };
 }
 
@@ -511,6 +570,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
 async function readInstructions(
   projectRoot: string,
   taskId?: string,
+  declared?: Awaited<ReturnType<typeof declaredTasks>>,
 ): Promise<{
   directives: LeadDirective[];
   unreadable: string[];
@@ -519,14 +579,15 @@ async function readInstructions(
 }> {
   const directives = await listLeadDirectives(projectRoot, taskId);
   const { ids, roots } =
-    taskId === undefined ? await declaredTasks(projectRoot) : { ids: [taskId], roots: [] };
+    declared ??
+    (taskId === undefined ? await declaredTasks(projectRoot) : { ids: [taskId], roots: [] });
   const [lead] = ids;
   if (!lead) return { directives, unreadable: [], outside: [], incomplete: true };
   const db = await getDb(projectRoot);
   const histories = await noteHolds(db, ids);
   const outside: (TaskHoldHistory & { taskId: string; status: string })[] = [];
   const native = getNativeTasksDb(projectRoot);
-  const { readLeadAction, readOtherNotes, replayTaskHolds, retiredBy } = await import(
+  const { holdId, readLeadAction, readOtherNotes, replayTaskHolds, retiredBy } = await import(
     '../sessions/task-holds.js'
   );
   if (taskId === undefined && native) {
@@ -557,10 +618,11 @@ async function readInstructions(
       ...directives,
       ...holds
         .sort((a, b) => a.taskId.localeCompare(b.taskId) || a.noteNumber - b.noteNumber)
-        .map(({ taskId, noteNumber, at, text, digest, retirement }): LeadDirective => {
+        .map((hold): LeadDirective => {
+          const { taskId, at, text, digest, retirement } = hold;
           const author = authors.get(digest);
           return {
-            id: `${taskId}#${noteNumber}`,
+            id: holdId(hold),
             taskId,
             text,
             state: retirement ? 'retired' : 'current',
@@ -688,6 +750,17 @@ function find(all: readonly LeadDirective[], id: string): LeadDirective {
   );
 }
 
+/** Refuse to end a hold of the owner for a reason that names neither the owner nor a decision (T16632). */
+async function refuseOwnerHold(id: string, text: string, reason: string): Promise<void> {
+  const { isOwnerHold } = await import('../sessions/task-holds.js');
+  if (!isSessionHold(text) || !isOwnerHold(text) || isOwnerHold(reason)) return;
+  // @sync-invariant none:input-shape the reason is judged before anything is written
+  throw new CleoError(ExitCode.VALIDATION_ERROR, `${id} is a hold of the owner: ${text}`, {
+    fix: 'Name the decision that ends it in --reason, for example its id (D123) or what the owner said.',
+    details: { field: 'reason' },
+  });
+}
+
 /**
  * Record a standing directive.
  *
@@ -732,16 +805,18 @@ export async function addLeadDirective(
  * @param projectRoot - Project root.
  * @param input - The directive to replace, its whole new text and why.
  * @returns The new directive and the superseded one.
- * @throws CleoError when the directive is not current, or the text is refused as in {@link addLeadDirective}.
+ * @throws CleoError when the directive is not current, the reason is blank or does not end a hold
+ *   of the owner, or the text is refused as in {@link addLeadDirective}.
  */
 export async function replaceLeadDirective(
   projectRoot: string,
-  input: { id: string; text: string; reason?: string },
+  input: { id: string; text: string; reason: string },
 ): Promise<{ directive: LeadDirective; superseded: LeadDirective }> {
   const text = await required(input.text, 'text');
-  const reason = input.reason === undefined ? undefined : await required(input.reason, 'reason');
+  const reason = await required(input.reason, 'reason');
   const author = await caller(projectRoot, 'replace a directive');
   const db = await getDb(projectRoot);
+  await refuseOwnerHold(input.id, find(readAll(db), input.id).text, reason);
   return db.transaction(
     (tx) => {
       const before = readAll(tx);
@@ -760,38 +835,45 @@ export async function replaceLeadDirective(
   );
 }
 
-/** Retire the hold of one task note (T15688). The note stays; the row names it, who, when and why. */
+/**
+ * Retire one hold of a task note (T15688), also one a checkpoint carries (T16632). The note stays;
+ * the row names it, who, when and why.
+ */
 async function retireTaskNoteHold(
   projectRoot: string,
   taskId: string,
   noteNumber: number,
+  field: number | undefined,
   reason: string,
 ): Promise<{ directive: LeadDirective }> {
-  const id = `${taskId}#${noteNumber}`;
+  const { holdId } = await import('../sessions/task-holds.js');
+  const asked = holdId({ taskId, noteNumber, field });
   const author = await caller(projectRoot, 'retire a hold');
   const db = await getDb(projectRoot);
   const refuse = (code: ExitCode, message: string, fix: string): never => {
-    // @sync-invariant lead.directive.supersede-current only a standing hold of a plain note is retired here
+    // @sync-invariant lead.directive.supersede-current only one standing hold is retired here
     throw new CleoError(code, message, { fix });
   };
   const list = `cleo session directive list --task ${taskId}`;
   const history = (await noteHolds(db, [taskId])).get(taskId);
   if (!history)
     return refuse(ExitCode.NOT_FOUND, `Task ${taskId} not found`, 'cleo find "<title words>"');
-  const hold = history.standing.find((row) => row.noteNumber === noteNumber);
-  if (!hold) {
-    const gone = history.retired.find((row) => row.noteNumber === noteNumber);
-    return gone
-      ? refuse(ExitCode.VERSION_CONFLICT, `The hold in ${id} is already retired`, list)
-      : refuse(ExitCode.NOT_FOUND, `Note ${noteNumber} of ${taskId} holds no STOP or HOLD`, list);
-  }
-  const { key } = hold;
-  if (!key)
+  const named = (row: { noteNumber: number; field?: number }) =>
+    row.noteNumber === noteNumber && (!field || row.field === field);
+  const [hold, ...others] = history.standing.filter(named);
+  if (!hold)
+    return history.retired.some(named)
+      ? refuse(ExitCode.VERSION_CONFLICT, `The hold in ${asked} is already retired`, list)
+      : refuse(ExitCode.NOT_FOUND, `${asked} holds no STOP or HOLD`, list);
+  if (others.length)
     return refuse(
       ExitCode.VALIDATION_ERROR,
-      `The hold in ${id} is part of a saved checkpoint`,
-      `Save a new checkpoint without it, or withdraw that one: cleo update ${taskId} --retire-handoff`,
+      `${asked} carries ${others.length + 1} holds. Name one: ${[hold, ...others].map(holdId).join(', ')}`,
+      list,
     );
+  const { key } = hold;
+  const id = holdId(hold);
+  await refuseOwnerHold(id, hold.text, reason);
   // Notes are append-only, so the key read above still names this note. A second retirement
   // of it by a racing writer changes nothing: the first one counts.
   insert(db, author, { kind: 'retire', taskId, supersedes: key }, { reason });
@@ -805,19 +887,29 @@ async function retireTaskNoteHold(
  * retired.
  *
  * @param projectRoot - Project root.
- * @param input - The directive id, or `<taskId>#<note number>`, and why it no longer applies.
+ * @param input - The directive id, or the hold's own (`<taskId>#<note number>`, with `.<text>` for
+ *   one of several in a checkpoint), and why it no longer applies.
  * @returns The retired directive.
- * @throws CleoError when it does not stand, a checkpoint carries it, or the reason is blank.
+ * @throws CleoError when it does not stand, the id names several, or the reason is blank or names
+ *   no decision for a hold of the owner.
  */
 export async function retireLeadDirective(
   projectRoot: string,
   input: { id: string; reason: string },
 ): Promise<{ directive: LeadDirective }> {
   const reason = await required(input.reason, 'reason');
-  const note = /^(T\d+)#([1-9]\d*)$/.exec(input.id);
-  if (note?.[1]) return retireTaskNoteHold(projectRoot, note[1], Number(note[2]), reason);
+  const note = /^(T\d+)#([1-9]\d*)(?:\.([1-9]\d*))?$/.exec(input.id);
+  if (note?.[1])
+    return retireTaskNoteHold(
+      projectRoot,
+      note[1],
+      Number(note[2]),
+      note[3] ? Number(note[3]) : undefined,
+      reason,
+    );
   const author = await caller(projectRoot, 'retire a directive');
   const db = await getDb(projectRoot);
+  await refuseOwnerHold(input.id, find(readAll(db), input.id).text, reason);
   return db.transaction(
     (tx) => {
       const before = readAll(tx);

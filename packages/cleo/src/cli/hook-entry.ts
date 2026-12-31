@@ -1250,7 +1250,9 @@ const USAGE =
   '       cleo hook ask-enforce [--provider claude-code|codex|copilot-cli|gemini-cli|cursor|opencode|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook stop [--provider claude-code|codex|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook session-end [--provider claude-code]\n' +
-  '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n';
+  '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n' +
+  '       cleo hook side-file [--provider claude-code|codex|kimi|opencode] < pre-tool-use-input.json\n' +
+  '       cleo hook side-file --commit < added-files.txt\n';
 
 /**
  * `cleo hook subagent-start` (T13667): the lean rules for harness-spawned
@@ -1273,10 +1275,54 @@ async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<nu
   return 0;
 }
 
+/**
+ * `cleo hook side-file` (T16578): store the state files a tool is about to write
+ * and refuse the clear ones, in `./side-file-entry.ts`. Fail-open: any error
+ * exits 0 with nothing on stdout, so the tool runs.
+ */
+async function runSideFile(rest: readonly string[], io: HookIo): Promise<number> {
+  const entry = await import('./side-file-entry.js');
+  // Only as a process of its own; in a test it would end the test run.
+  if (io.env === process.env) entry.limitRun();
+  if (rest.includes('--commit')) {
+    try {
+      const reason = await entry.sideFilesCommitted(await io.readStdin(), io.env, io.cwd);
+      if (reason === '') return 0;
+      io.writeStderr(`${reason}\n`);
+      return entry.COMMIT_REFUSED;
+    } catch {
+      return 0; // Fail open.
+    }
+  }
+  const value = providerArg(rest);
+  const provider = entry.SIDE_FILE_PROVIDERS.find((p) => p === value);
+  if (provider === undefined) {
+    io.writeStderr(USAGE);
+    return 1;
+  }
+  try {
+    const answer = await entry.sideFileHook(provider, await io.readStdin(), io.env, io.cwd);
+    if (answer !== '') io.writeStdout(answer);
+  } catch (err) {
+    io.writeStderr(
+      `[cleo hook] side-file skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
+  return 0;
+}
+
 /** The `--provider` value from a hook's arguments (default `claude-code`). */
 function providerArg(rest: readonly string[]): string | undefined {
   const flag = rest.findIndex((a) => a === '--provider' || a.startsWith('--provider='));
   return flag === -1 ? 'claude-code' : (rest[flag]?.split('=')[1] ?? rest[flag + 1]);
+}
+
+/** Say why an owner question that opens now was not saved. */
+function warnQuestionNotSaved(io: HookIo, err: unknown): void {
+  const reason = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
+  io.writeStderr(
+    `CLEO warning: could not save the owner question: ${reason}. Opening without saving it.\n`,
+  );
 }
 
 // A native question is observable before Stop. Only a matching tool from
@@ -1337,11 +1383,9 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
       if (!saved) return 'unbound';
       if (saved === 'empty')
         io.writeStderr('CLEO warning: no owner questions supplied. Opening without saving.\n');
-    } catch {
-      io.writeStderr(
-        'CLEO could not save the owner question. Check the request with cleo ask before retrying.\n',
-      );
-      return 'blocked';
+    } catch (err) {
+      // T16711: a question CLEO cannot save still reaches the owner.
+      warnQuestionNotSaved(io, err);
     }
   } else {
     const answered = await finishAskToolQuestions(
@@ -1374,7 +1418,7 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
 
 /**
  * `cleo hook ask-enforce` (T13420): the Stop hook in `./ask-enforce-entry.ts`.
- * Stop is advisory. A failed pre-dialog write returns 2 to block the ask.
+ * Stop is advisory. Before a dialog, 2 refuses a subagent's question; a failed save only warns.
  */
 async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./ask-enforce-entry.js');
@@ -1399,7 +1443,7 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
           io.writeStderr('Subagents must relay owner questions to the main session.\n');
         return observed === 'parked' ? 0 : 2;
       }
-      if (observed) return observed === 'blocked' ? 2 : 0;
+      if (observed) return 0;
     }
     const lookup = await entry.caampAskToolLookup();
     const answer = await entry.askEnforceHook(provider, stdin, io.env, lookup);
@@ -1407,7 +1451,10 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     if (answer.stderr !== '') io.writeStderr(answer.stderr);
     return answer.exitCode;
   } catch (err) {
-    if (rest.includes('--park')) return 2;
+    if (rest.includes('--park')) {
+      warnQuestionNotSaved(io, err);
+      return 0;
+    }
     io.writeStderr(
       `[cleo hook] ask-enforce skipped: ${err instanceof Error ? err.message : String(err)}\n`,
     );
@@ -1469,6 +1516,9 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
   return 0;
 }
 
+/** Longest the session end waits for its side files once the session is closed. */
+const SIDE_FILES_LEFT_MS = 5_000;
+
 /**
  * `cleo hook session-end` (T13913): the provider's real session-end event
  * ends the CLEO session, bounded and detached. Exits 2 when the end is not
@@ -1480,7 +1530,22 @@ async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<numbe
     io.writeStderr(USAGE);
     return 1;
   }
-  return (await entry.sessionEndHook((line) => io.writeStderr(line))) ? 0 : 2;
+  // T16578: beside the session end, which may take all the time the harness allows.
+  const taken = import('./side-file-entry.js')
+    .then(async ({ sideFilesLeft }) =>
+      sideFilesLeft('claude-code', await io.readStdin(), io.env, io.cwd),
+    )
+    .catch(() => '');
+  const ended = await entry.sessionEndHook((line) => io.writeStderr(line));
+  // What is not stored by now waits for the next session.
+  await new Promise<void>((done) => {
+    const timer = setTimeout(done, SIDE_FILES_LEFT_MS);
+    void taken.then(() => {
+      clearTimeout(timer);
+      done();
+    });
+  });
+  return ended ? 0 : 2;
 }
 
 /**
@@ -1500,6 +1565,7 @@ export async function runHookCli(
   if (name === 'stop') return runStopDispatch(rest, io);
   if (name === 'session-end') return runSessionEnd(rest, io);
   if (name === 'subagent-start') return runSubagentStart(rest, io);
+  if (name === 'side-file') return runSideFile(rest, io);
   if (name !== 'heavy-command') {
     io.writeStderr(USAGE);
     return 1;

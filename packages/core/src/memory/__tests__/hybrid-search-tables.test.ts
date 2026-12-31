@@ -28,7 +28,8 @@ vi.mock('../brain-similarity.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../brain-similarity.js')>();
   return {
     ...actual,
-    searchSimilarWithStatus: async () => ({ results: vectorHits.current }),
+    searchesWithProvider: () => true,
+    searchSimilarAfterWords: async () => ({ results: vectorHits.current }),
   };
 });
 
