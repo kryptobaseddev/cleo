@@ -307,9 +307,9 @@ function holdsProse(text: string): boolean {
  */
 export const AGENT_NOTES_ACTION: 'count' | 'refuse' = 'count';
 
-/** The folder of CLEO's own worktrees, which are ordinary checkouts, up to the worktree. */
+/** The folder of CLEO's own worktrees, which are ordinary checkouts, up to the worktree. The group is what holds CLEO's folder. */
 export const CLEO_WORKTREE =
-  /^.*\/(?:\.cleo|\.local\/share\/cleo|Library\/Application Support\/cleo)\/worktrees\/[^/]+(?:\/|$)/;
+  /^(.*)\/(?:\.cleo|\.local\/share\/cleo|Library\/Application Support\/cleo)\/worktrees\/[^/]+(?:\/|$)/;
 
 /** Whether the file lies where nothing is copied from: git ignores it, or a folder begins with a dot. */
 function isPrivateFolder(write: SideFileWrite): boolean {
