@@ -9,6 +9,6 @@ summary: 'cleo memory trace, related and context show the links that cleo memory
 
 - **Refusal:** `cleo memory link` to an entry that is missing, withdrawn or in another project now fails with `E_NOT_FOUND` (exit code 4) and stores nothing; the message names the entry that replaced a withdrawn one. Before, it reported success.
 - **Not shown:** a link to a withdrawn entry, or to a missing entry or task.
-- **Two decisions with one number:** when two computers gave one number to two decisions, one of them gets a new number at the next sync, but its links keep the old one. The three commands show a link to such a number only when its writer tells which decision it means, so some right links are hidden. `trace` and `related` say in `meta.warnings` how many at the asked node, and Studio's graph leaves the same links out.
+- **Two decisions with one number:** when two computers gave one number to two decisions, one of them gets a new number at the next sync, but its links keep the old one. The three commands show a link to such a number only when its writer tells which decision it means, so some right links are hidden. `trace`, `related` and `context` say in `meta.warnings` how many at the asked node, and Studio's graph leaves the same links out.
 
 `memory graph-neighbors`, `memory graph-show`, graph counts and exports still read stored edges only. The unused `materializeXfkEdges` is removed.

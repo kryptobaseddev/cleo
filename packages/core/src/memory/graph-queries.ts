@@ -173,6 +173,12 @@ const LINK_AT = {
   out: "l.memory_type = substr(?1, 1, instr(?1, ':') - 1) AND l.memory_id = substr(?1, instr(?1, ':') + 1)",
 } as const;
 
+/** SQL condition that no stored live edge of its type already shows the pair of a link `l`. */
+const LINK_ALONE_SQL = `NOT EXISTS (SELECT 1 FROM brain_page_edges AS stored
+          WHERE stored.from_id = l.memory_type || ':' || l.memory_id
+            AND stored.to_id = 'task:' || l.task_id AND stored.edge_type = l.link_type
+            AND ${liveEdgeSql('stored')})`;
+
 /**
  * Count the links at a node that trace, related and context leave out, because two
  * decisions had their number and the row does not tell which one it means.
@@ -192,7 +198,8 @@ export async function countUnclearLinks(projectRoot: string, nodeId: string): Pr
   const means = linkMeansEntrySql(nativeDb);
   if (means === '1') return 0;
   const count = (at: string) =>
-    `(SELECT count(*) FROM main.brain_memory_links AS l WHERE ${at} AND ${LINK_STANDS_SQL} AND NOT ${means})`;
+    `(SELECT count(*) FROM main.brain_memory_links AS l
+      WHERE ${at} AND ${LINK_STANDS_SQL} AND ${LINK_ALONE_SQL} AND NOT ${means})`;
   const row = typedGet<{ n: number }>(
     nativeDb.prepare(`SELECT ${count(LINK_AT.in)} + ${count(LINK_AT.out)} AS n`),
     nodeId,
@@ -208,11 +215,7 @@ function linkEdgesSql(shown: string, direction: 'in' | 'out'): string {
   return `SELECT l.memory_type || ':' || l.memory_id AS from_id, 'task:' || l.task_id AS to_id,
              l.link_type AS edge_type, 1.0 AS weight, 'memory-link' AS provenance, l.created_at
       FROM main.brain_memory_links AS l
-      WHERE ${LINK_AT[direction]} AND ${shown}
-        AND NOT EXISTS (SELECT 1 FROM brain_page_edges AS stored
-          WHERE stored.from_id = l.memory_type || ':' || l.memory_id
-            AND stored.to_id = 'task:' || l.task_id AND stored.edge_type = l.link_type
-            AND ${liveEdgeSql('stored')})`;
+      WHERE ${LINK_AT[direction]} AND ${shown} AND ${LINK_ALONE_SQL}`;
 }
 
 /**

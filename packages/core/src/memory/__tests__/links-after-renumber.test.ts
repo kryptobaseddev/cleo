@@ -145,6 +145,15 @@ describe('a link to a decision number that two devices gave out (T16478)', () =>
       await ask({ nodeId: 'task:T3' }, keeps.root);
       expect(drainWarnings()).toBeUndefined();
     }
+    // A stored edge of the same type shows the pair, so nothing is left out then.
+    keeps.db.exec(`SAVEPOINT edge;
+      INSERT INTO brain_page_nodes (id, node_type, label) VALUES ('task:T2', 'task', 'T2');
+      INSERT INTO brain_page_edges (from_id, to_id, edge_type, weight, provenance)
+        VALUES ('decision:D002', 'task:T2', 'applies_to', 1, 'manual')`);
+    expect(await shown(keeps, 'T2')).toEqual(['own 0']);
+    await memoryGraphRelated({ nodeId: 'task:T2' }, keeps.root);
+    expect(drainWarnings()).toBeUndefined();
+    keeps.db.exec('ROLLBACK TO edge; RELEASE edge');
 
     quiet([keeps, moves]);
     for (const d of [keeps, moves]) {
