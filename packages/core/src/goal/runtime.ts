@@ -112,6 +112,10 @@ export interface GoalRuntimeHealth {
  */
 const killSignal = 'SIGKILL';
 
+/** Whether a call was ended at its time limit. */
+const timedOut = (error: Error | undefined): boolean =>
+  error !== undefined && 'code' in error && error.code === 'ETIMEDOUT';
+
 /** Run a bin; its trimmed stdout, or `null` on any failure. */
 function run(file: string, args: readonly string[], env: Env, timeout: number): string | null {
   try {
@@ -570,12 +574,14 @@ export function exportGoal(
  * refuses to replace a newer run (T16589). Its refusal is passed on as it is.
  *
  * @param projectRoot - Project root.
+ * @param slug - The goal, for the text of a failure.
  * @param file - The bundle file.
  * @param env - Environment for the bin lookup and spawn.
  * @returns Success, or the runtime's own refusal.
  */
 export function importGoal(
   projectRoot: string,
+  slug: string,
   file: string,
   env: Env = process.env,
 ): EngineResult<null> {
@@ -588,19 +594,24 @@ export function importGoal(
     killSignal,
     env: { ...env },
   });
-  if (r.status === 0) return engineSuccess(null);
+  const late = timedOut(r.error);
+  // It answers when the goal is in place, so a hang after that changes nothing.
+  if (r.status === 0 || (late && safeParseJson<{ ok?: boolean }>(r.stdout ?? '')?.ok))
+    return engineSuccess(null);
   // Exit 2 is the runtime's usage page: it has no import yet.
   const said =
     r.status === 2
       ? `${bin} cannot import a goal yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
-      : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
+      : late
+        ? `${bin} import of goal ${slug} did not answer within ${GOAL_TRANSFER_MS} ms`
+        : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
   // @sync-invariant none:local-only the runtime may have written goal files; no cleo.db write
   return engineError('E_GOAL_IMPORT_REFUSED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
     fix:
       r.status === 2
         ? `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`
-        : `Another session may have restored the folder. ${CHECK_GOAL_TRANSFER}`,
+        : `${late ? 'The import may have succeeded' : 'Another session may have restored the folder'}. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
@@ -686,7 +697,7 @@ export function takeoverGoal(
   });
   const answer = safeParseJson<GoalTakeover>(r.stdout ?? '');
   // The runtime answers when the take-over is done, so a hang after that changes nothing.
-  const late = r.error !== undefined && 'code' in r.error && r.error.code === 'ETIMEDOUT';
+  const late = timedOut(r.error);
   if ((r.status === 0 || late) && answer?.ok) return engineSuccess(answer);
   if (answer?.ok === false) {
     const { code, reason, ok: _ok, ...details } = answer;
