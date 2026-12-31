@@ -1437,11 +1437,13 @@ export class NexusDeviceStore {
    */
   async holdForCopiedDeviceRecovery(expected: CopiedDeviceHold): Promise<void> {
     const parsed = copiedDeviceHoldSchema.parse(expected);
+    const directoryIdentity = this.assertRecoveryDirectory();
     // Refuse an absent home before the generic lock path can seed a file.
     if (this.readSealed(true).fingerprint === 'absent') {
       throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
     }
     await this.withLock(async (signal) => {
+      this.assertRecoveryDirectory(directoryIdentity);
       const snap = this.readSealed(true);
       const entries = Object.entries(snap.file.devices).flatMap(([origin, users]) =>
         Object.entries(users).map(([userId, entry]) => ({ origin, userId, entry })),
@@ -1482,6 +1484,7 @@ export class NexusDeviceStore {
       this.writeAtomic(
         { ...snap.file, version: 2, copiedDeviceRecoveryHold: parsed },
         snap.fingerprint,
+        () => this.assertRecoveryDirectory(directoryIdentity),
       );
     }, false);
   }
@@ -1575,7 +1578,7 @@ export class NexusDeviceStore {
       this.seed();
     } else {
       // A recovery hold must not seed or chmod a missing/replaced home.
-      this.assertSafeDirectory();
+      this.assertRecoveryDirectory();
       if (this.readPrivate() === null) {
         throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
       }
@@ -2059,6 +2062,59 @@ export class NexusDeviceStore {
   }
 
   /**
+   * Stricter hold-only path check. Unlike the ordinary v1 writer it never
+   * follows links, tightens permissions, or accepts a writable ancestor.
+   * Walk root to leaf so a rejected component is never traversed by lstat.
+   * Compare directory identities after locking and before the final rename.
+   * Windows reparse/ACL validation is not established: fail closed there.
+   */
+  private assertRecoveryDirectory(expected?: readonly string[]): string[] {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (process.platform === 'win32' || uid === null) {
+      throw new NexusDeviceStoreError(
+        'E_NEXUS_DEVICE_DIR_UNSAFE',
+        'copied-device recovery hold requires a verified non-reparse, owner-only path',
+      );
+    }
+    const chain: string[] = [];
+    for (let dir = dirname(this.location); ; dir = dirname(dir)) {
+      chain.unshift(dir);
+      if (dirname(dir) === dir) break;
+    }
+    const identities = chain.map((dir, index) => {
+      let st: Stats;
+      try {
+        st = lstatSync(dir);
+      } catch {
+        throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
+      }
+      const isHome = index === chain.length - 1;
+      if (
+        st.isSymbolicLink() ||
+        !st.isDirectory() ||
+        (st.mode & 0o022) !== 0 ||
+        (isHome ? st.uid !== uid : st.uid !== uid && st.uid !== 0)
+      ) {
+        throw new NexusDeviceStoreError(
+          'E_NEXUS_DEVICE_DIR_UNSAFE',
+          'copied-device recovery requires owned, non-symlinked, non-writable path components',
+        );
+      }
+      return `${st.dev}:${st.ino}`;
+    });
+    if (
+      expected !== undefined &&
+      (expected.length !== identities.length || expected.some((id, i) => id !== identities[i]))
+    ) {
+      throw new NexusDeviceStoreError(
+        'E_NEXUS_DEVICE_LOCK_COMPROMISED',
+        'the recovery directory identity changed; the hold was not written',
+      );
+    }
+    return identities;
+  }
+
+  /**
    * Before a write: create the CLEO home 0700 if it is missing, check it,
    * and tighten a home the caller owns that is group- or world-writable with
    * `chmod go-w` (the CLEO home is CLEO's own directory). A home reached
@@ -2087,7 +2143,12 @@ export class NexusDeviceStore {
    * fsync the directory so the rename survives a crash. No backup copy is
    * made. On Windows a rename blocked by a scanner (EPERM, EBUSY) is retried.
    */
-  private writeAtomic(state: Record<string, unknown>, expected: string): string {
+  private writeAtomic(
+    state: Record<string, unknown>,
+    expected: string,
+    guard?: () => void,
+  ): string {
+    guard?.();
     const dir = dirname(this.location);
     const tmp = join(dir, `.${basename(this.location)}.${randomBytes(6).toString('hex')}.tmp`);
     try {
@@ -2110,6 +2171,7 @@ export class NexusDeviceStore {
           `${this.location} was changed by another writer while this process held the lock; nothing was written. Retry the command`,
         );
       }
+      guard?.();
       renameWithRetry(tmp, this.location);
     } catch (err) {
       try {
