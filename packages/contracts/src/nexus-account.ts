@@ -445,7 +445,9 @@ export interface NexusAgentMbxSetupResult {
   restart: string[];
   /** The one next step; absent when done. */
   fix?: string;
-  /** Path of the agentmbx command that was installed; absent when nothing was. */
+  /** True when an earlier set-up pointed at deleted files and its command runs again (T16755). */
+  again?: boolean;
+  /** Path of the agentmbx command that was installed; absent when nothing was, and on Windows. */
   command?: string;
   /** The app that was downloaded, on a Mac. `undo` leaves it. */
   app?: string;

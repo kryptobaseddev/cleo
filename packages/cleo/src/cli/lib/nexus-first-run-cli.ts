@@ -216,12 +216,12 @@ async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult
   const elsewhere = asked === 'unattended' && isHomeRedirected();
   const consent = elsewhere ? 'never' : asked;
   const setup = await setUpBundledAgentMbx({
-    confirm: async () => {
+    confirm: async (again) => {
       if (consent !== 'prompt') return consent !== 'never';
       const io = new ReadlineWizardIO(process.stdin, process.stderr);
       try {
         return await io.confirm(
-          `Set up AgentMBX on this computer? It runs a small background service and adds mail tools to the agents found here; every changed file is backed up first.${process.platform === 'darwin' ? ' It also downloads AgentMBX.app to ~/Applications.' : ''}`,
+          `${again ? 'Set up AgentMBX on this computer again? The Node or the CLEO it was set up with is gone, so it cannot start. Messages and keys stay.' : 'Set up AgentMBX on this computer?'} It runs a small background service and adds mail tools to the agents found here; every changed file is backed up first.${process.platform === 'darwin' ? ' It also downloads AgentMBX.app to ~/Applications.' : ''}`,
           true,
         );
       } finally {
@@ -355,16 +355,19 @@ export async function runAgentMbxDoctorFix(): Promise<void> {
  */
 export function agentMbxSetupNote(r: NexusAgentMbxLinkResult | null): string {
   const setup = r?.setup;
-  if (!setup?.command) return '';
+  if (!setup?.undo) return '';
   const agents = setup.restart;
   const parts = [
-    `its command at ${terminalSafe(setup.command)}`,
+    ...(setup.command ? [`its command at ${terminalSafe(setup.command)}`] : []),
     ...(setup.state === 'done' ? ['a background service for this computer only'] : []),
     ...(setup.app ? [`the app ${terminalSafe(setup.app)}`] : []),
     ...(agents.length > 0 ? [`mail tools in ${agents.join(', ')}`] : []),
   ];
-  const installed = `AgentMBX ${terminalSafe(setup.version ?? '')} was installed: ${parts.join(', ')}. To undo it: ${terminalSafe(setup.undo ?? '')}, then delete that command${setup.app ? ' and the app' : ''}`;
-  if (agents.length === 0) return installed;
+  const installed = `AgentMBX ${terminalSafe(setup.version ?? '')} was ${setup.again ? 'set up again' : 'installed'}: ${parts.join(', ')}. To undo it: ${terminalSafe(setup.undo)}${setup.command ? `, then delete that command${setup.app ? ' and the app' : ''}` : ''}`;
+  if (agents.length === 0)
+    return setup.again
+      ? `${installed}. Agents that started before this have mail tools only after a restart`
+      : installed;
   const trust = agents.includes('Codex')
     ? ' Codex asks once whether to trust the new AgentMBX hooks: review and accept them there.'
     : '';
