@@ -2,7 +2,7 @@
 id: t16478-memory-link-edges
 tasks: [T16478]
 kind: fix
-summary: `cleo memory trace` and `related` show the links `cleo memory link` stores
+summary: 'cleo memory trace and related show the links that cleo memory link stores'
 ---
 
 `cleo memory link` reported success, but no graph reader showed the link: it stored a row that nothing turned into a graph edge. A link and its edge are now stored together, by every command that links memory to a task. Removing the link removes that edge, unless another writer also recorded it.
