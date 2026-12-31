@@ -85,7 +85,9 @@ describe('known referenced snapshot blob loss', () => {
     } finally {
       db.close();
     }
-    expect(missingSnapshotDocumentBlobs(dbPath, recorded, new Map([[newPath, newSha]]))).toEqual([]);
+    expect(missingSnapshotDocumentBlobs(dbPath, recorded, new Map([[newPath, newSha]]))).toEqual(
+      [],
+    );
   });
 
   it('accepts a verified equivalent content-addressed byte copy, but not a wrong digest', () => {
@@ -103,7 +105,10 @@ describe('known referenced snapshot blob loss', () => {
       missingSnapshotDocumentBlobs(
         dbPath,
         recorded,
-        new Map([[keep, oldSha], [`${keep}.tomb`, newSha]]),
+        new Map([
+          [keep, oldSha],
+          [`${keep}.tomb`, newSha],
+        ]),
       ),
     ).toHaveLength(1);
   });
