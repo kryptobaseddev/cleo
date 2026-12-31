@@ -28,8 +28,8 @@ import { TERMINAL_KEY_SOURCES, type TerminalKey } from '../terminal-identity.js'
 
 /** Where this process says it runs. */
 const place = vi.hoisted(() => ({ current: 'host' as string | null }));
-vi.mock('../../store/process-place.js', async (original) => ({
-  ...(await original<object>().catch(() => ({}))),
+vi.mock('../../store/writer-lease.js', async (original) => ({
+  ...(await original<object>()),
   processPlace: () => place.current,
 }));
 

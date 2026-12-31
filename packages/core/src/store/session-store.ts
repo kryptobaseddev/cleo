@@ -81,7 +81,6 @@ import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { probePidLiveness } from './pid-alive.js';
-import { processPlace } from './process-place.js';
 import type { tasksAgentInstances } from './schema/cleo-project/runtime.js';
 import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
@@ -90,6 +89,7 @@ import { taskClaimLeaseMs, unownedThresholdMs } from './task-claim.js';
 import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
 import { assertStorePathIsNotWorktreeResident } from './worktree-isolation-guard.js';
+import { processPlace } from './writer-lease.js';
 
 // === CRUD OPERATIONS ===
 

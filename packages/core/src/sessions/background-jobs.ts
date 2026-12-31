@@ -36,7 +36,7 @@ import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
 import { hostBootMs, probePidLiveness } from '../store/pid-alive.js';
-import { rawMachineId } from '../store/process-place.js';
+import { rawMachineId } from '../store/writer-lease.js';
 import { readProcessRow } from './terminal-identity.js';
 
 export { BACKGROUND_JOBS_FILE };
