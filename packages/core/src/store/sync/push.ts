@@ -95,6 +95,8 @@ export interface PushStreamOptions {
   readonly allowUnreleased?: boolean;
   /** Override {@link MAX_DRIFT_MS} (tests). */
   readonly maxDriftMs?: number;
+  /** ` --api-url …` for the commands a refusal names, when the project is linked to another server. */
+  readonly atServer?: string;
   /** Phase A's sealed secrets for the sealer (§2.5, T13467); without them secret groups stay pending. */
   readonly secrets?: SecretSeals;
 }
@@ -288,7 +290,7 @@ export async function pushStream(
     const kept = onServer ? 0 : deviceOnlyRowsIn(db, o.scope, seg);
     if (kept > 0) {
       return empty(o.stream, {
-        refused: `an older CLEO packed ${kept} row(s) of saves or goals into change package ${seg.replicaSeq} of ${o.stream}; they stay on this computer now, so this package and what follows it are not sent. To send the rest without these rows, run \`cleo project link --rebind\` and then \`cleo cloud sync\`. If you do nothing, sending stays stopped, changes of other computers still arrive, and nothing is lost`,
+        refused: `an older CLEO packed ${kept} row(s) of saves or goals into change package ${seg.replicaSeq} of ${o.stream}; they stay on this computer now, so this package and what follows it are not sent. To send the rest without these rows, run \`cleo project link --rebind${o.atServer ?? ''}\` and then \`cleo cloud sync${o.atServer ?? ''}\`. If you do nothing, sending stays stopped, changes of other computers still arrive, and nothing is lost`,
         refusedKind: 'private-rows',
         sealed,
         built,

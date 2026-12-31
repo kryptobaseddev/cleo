@@ -84,6 +84,7 @@ import {
   type Manifest,
   ReplayPin,
 } from '@cleocode/contracts/cloud';
+import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import {
   NEXUS_CLOUD_MAX_PAGES,
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
@@ -103,6 +104,7 @@ import { boundedExecOptions, readDeclaredProjectIdentity } from '@cleocode/paths
 import { extract as tarExtract } from 'tar';
 import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { currentDeviceId } from '../nexus/path-map.js';
 import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
 import { acquireLock, withLock } from '../store/lock.js';
@@ -170,7 +172,7 @@ import {
   rebindAfterVaultRestore,
   reconcileDue,
 } from '../store/sync/replica.js';
-import { ReplicaRegistry } from '../store/sync/replica-registry.js';
+import { ReplicaRegistry, readDeviceRegistry } from '../store/sync/replica-registry.js';
 import type { ServerRetirement } from '../store/sync/retire.js';
 import { hasTable } from '../store/sync/schema.js';
 import { sealBacklog } from '../store/sync/seal-backlog.js';
@@ -212,8 +214,12 @@ import {
   type JournalTallies,
   type JournalWindow,
   journalTallies,
+  ownReplicaIds,
+  type RefusedInsert,
   readJournalWindow,
+  refusedInserts,
   settleShortfalls,
+  voidedLineage,
 } from './journal-tallies.js';
 import { signerKeys, type TrustedSigners } from './keys.js';
 import {
@@ -1669,6 +1675,16 @@ async function goalPartsLeftOut(a: {
   }
 }
 
+/**
+ * Whether a release up to v2026.12.31 made the checkpoint: it named a loss by
+ * count (T16727). Those write vault format 3 at most; the first release that
+ * names the refused transaction writes format 4 (T16694).
+ */
+function namesLossByCount(cp: Checkpoint, t: VaultTarget): boolean {
+  const format = vaultManifestFormat(cp.manifest, hashKeyOf(t.dataKey));
+  return format !== 'unknown' && format <= 3;
+}
+
 /** Whether this store's `sync.push` is on: its vault push checkpoints the journal (T12999). */
 async function journalPushOn(t: VaultTarget): Promise<boolean> {
   const { openNativeDatabase } = await import('../store/sqlite-native.js');
@@ -1855,6 +1871,9 @@ async function pushJournalCheckpoint(
           tallies: JournalTallies;
           pin: ReplayPin;
           leftOut: ReturnType<typeof leftOutRows>;
+          refused: RefusedInsert[];
+          /** The checkpoints this store made, under this replica id or one it succeeded. */
+          own: Set<string>;
         } | null;
       };
       let snap: Taken | null = null;
@@ -1881,10 +1900,24 @@ async function pushJournalCheckpoint(
             const { openNativeDatabase } = await import('../store/sqlite-native.js');
             const snapDb = openNativeDatabase(snapshotPath, { readonly: true, enableWal: false });
             try {
+              const isOwn = ownReplicaIds(
+                snapDb,
+                t.streamId,
+                replicaId,
+                readDeviceRegistry()?.retired({ dbRealpath: fs.realpathSync(t.dbPath) }) ?? [],
+              );
               read = {
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
                 leftOut: leftOutRows(snapDb, t.streamId),
+                refused: refusedInserts(snapDb, t.streamId),
+                own: new Set(
+                  checkpoints
+                    .filter((c) =>
+                      c.replicaId === replicaId ? c.deviceId === conn.deviceId : isOwn(c.replicaId),
+                    )
+                    .map((c) => c.checkpointId),
+                ),
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
                   snapDb,
@@ -1923,7 +1956,7 @@ async function pushJournalCheckpoint(
         // @sync-invariant none:local-only unreachable: a clean snapshot at or past the parent was read
         throw new Error('pushJournalCheckpoint: the snapshot was not read');
       }
-      const { window, pin, leftOut } = taken.read;
+      const { window, pin, own, leftOut } = taken.read;
       if (leftOut.length > 0) {
         // T16721: a snapshot without them would tell every new device they are gone.
         throw vaultError(
@@ -1977,12 +2010,20 @@ async function pushJournalCheckpoint(
         local,
         transition ? await parentLocalRows(journal, parent, key.signers, t) : {},
       );
-      const { tallies, unexplained } = settleShortfalls(
+      const { tallies, revived, unexplained } = settleShortfalls(
         formatPruned.tallies,
         local,
         keys.filter(
           (k) => !isSnapshotAuthoritativeKey(k) && !(authoritative.list?.includes(k) ?? false),
         ),
+        {
+          ...voidedLineage(
+            parent,
+            trustedCheckpoints(journal, checkpoints, key.signers, null),
+            (c) => own.has(c.checkpointId) && namesLossByCount(c, t),
+          ),
+          refused: taken.read.refused,
+        },
       );
       if (unexplained.length > 0) {
         const exemptOnly =
@@ -2036,7 +2077,7 @@ async function pushJournalCheckpoint(
               tables,
               pending: tallies.pending,
               voided: normalRefDeltas(tallies.voided),
-              revived: [],
+              revived: normalRefDeltas(revived),
               pruned: { ...tallies.pruned, ...formatPruned.pruned },
               replayPin: pin,
               ...(authoritative.list !== null ? { snapshotAuthoritative: authoritative.list } : {}),
@@ -2054,7 +2095,7 @@ async function pushJournalCheckpoint(
             throw vaultError(
               'E_NEXUS_VAULT_BEHIND',
               'another device pushed a snapshot while this one was uploading',
-              'run `cleo cloud sync`, then push again',
+              'run `cleo cloud pull`, then push again',
             );
           }
           if (authoritativeOmitted(err)) {
@@ -3267,6 +3308,9 @@ async function pushWithSession(
           return { planRefused };
         }
       },
+      ...(conn.apiUrl !== NEXUS_DEFAULT_API_URL
+        ? { atServer: ` --api-url ${shellQuote(conn.apiUrl)}` }
+        : {}),
       serverOffsetMs: conn.http.lastServerOffsetMs,
       serverLastReplicaSeq: status?.replica?.lastReplicaSeq ?? null,
       registry: ReplicaRegistry.forDevice(conn.deviceId),
