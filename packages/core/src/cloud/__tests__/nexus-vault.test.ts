@@ -217,13 +217,16 @@ import {
 
 /** Restore markers the vault wrote (T13258), recorded and passed through. */
 const markerCalls = vi.hoisted(() => [] as Array<{ dbPath: string; kind: string }>);
+/** The hold ran out while the restore worked (T16797). */
+const markerRanOut = vi.hoisted(() => ({ yes: false }));
 vi.mock('../../store/restore-marker.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../../store/restore-marker.js')>();
   return {
     ...mod,
-    writeRestoreMarker: (dbPath: string, kind: 'restore' | 'vault') => {
-      markerCalls.push({ dbPath, kind });
-      return mod.writeRestoreMarker(dbPath, kind);
+    holdRestoreMarker: (...args: Parameters<typeof mod.holdRestoreMarker>) => {
+      markerCalls.push({ dbPath: args[0], kind: args[1] });
+      const hold = mod.holdRestoreMarker(...args);
+      return markerRanOut.yes ? { ...hold, intact: () => false } : hold;
     },
   };
 });
@@ -2267,6 +2270,20 @@ describe('cloud vault restore and verify across two devices', () => {
       fs.rmSync(marker, { force: true });
       vi.unstubAllEnvs();
     }
+    // Others may have written since the backup: nothing is replaced (T16797).
+    markerRanOut.yes = true;
+    try {
+      const late = await failure(
+        on(a, () => restoreNexusVault(vopts(a, { mode: 'pull', force: true }))),
+      );
+      expect(late.code).toBe('E_NEXUS_VAULT_STORE_BUSY');
+      expect(late.message).toContain('nothing was replaced');
+    } finally {
+      markerRanOut.yes = false;
+    }
+    expect(taskCount(a)).toBe(5);
+    expect(fs.existsSync(marker)).toBe(false);
+
     markerCalls.length = 0;
     const pulled = await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull', force: true })));
     expect(pulled.status).toBe('restored');
