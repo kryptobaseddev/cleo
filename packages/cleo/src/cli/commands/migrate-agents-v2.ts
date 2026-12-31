@@ -27,6 +27,11 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  AGENT_MIGRATION_AUDIT_LOG,
+  AGENT_MIGRATION_CONFLICT_ID,
+  type MigrationAuditEntry,
+} from '@cleocode/core/doctor/agent-migration-conflicts.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { installAgentFromCant } from '@cleocode/core/store/agent-install';
 import {
@@ -40,32 +45,6 @@ import { cliError, cliOutput, humanInfo, humanLine, humanWarn } from '../rendere
 // Types
 // ---------------------------------------------------------------------------
 
-/** Outcome classification for a single .cant file processed by the walker. */
-export type MigrationOutcome = 'registered' | 'skipped' | 'conflict';
-
-/** A single entry in the migration audit log (.cleo/audit/migration-agents-v2.jsonl). */
-export interface MigrationAuditEntry {
-  /** ISO 8601 timestamp when this entry was written. */
-  timestamp: string;
-  /** Outcome of processing this agent. */
-  type: MigrationOutcome;
-  /** Declared agent name extracted from the .cant manifest. */
-  agentName: string;
-  /** Project-relative file path of the scanned .cant file. */
-  filePath: string;
-  /** SHA-256 hex digest of the EXISTING registry row (only present for 'conflict'). */
-  existingSha256?: string;
-  /** SHA-256 hex digest of the file on disk (only present for 'conflict'). */
-  newSha256?: string;
-  /** Human-readable action taken. */
-  action: string;
-  /**
-   * Stable diagnostic ID consumed by `cleo doctor` to surface unresolved
-   * conflicts.
-   */
-  doctor_diagnostic_id?: string;
-}
-
 /** Summary counters returned by the walker. */
 export interface MigrationSummary {
   /** Agents newly registered in signaldock.db. */
@@ -77,16 +56,6 @@ export interface MigrationSummary {
   /** Agents that failed to parse or caused a filesystem error. */
   errors: number;
 }
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/** Stable audit log path (relative to project root). */
-const AUDIT_LOG_RELATIVE = '.cleo/audit/migration-agents-v2.jsonl';
-
-/** Diagnostic ID used in the audit log and surfaced by cleo doctor. */
-const MIGRATE_CONFLICT_DIAGNOSTIC_ID = 'MIGRATE-AGENTS-V2-CONFLICT';
 
 // ---------------------------------------------------------------------------
 // Core walker logic (exported for testing)
@@ -136,7 +105,7 @@ export function extractAgentName(source: string): string | null {
  * @task T1938
  */
 function appendAuditLog(projectRoot: string, entry: MigrationAuditEntry): void {
-  const auditPath = join(projectRoot, AUDIT_LOG_RELATIVE);
+  const auditPath = join(projectRoot, AGENT_MIGRATION_AUDIT_LOG);
   const auditDir = join(auditPath, '..');
   if (!existsSync(auditDir)) {
     mkdirSync(auditDir, { recursive: true });
@@ -249,7 +218,7 @@ export function walkAgentsDir(
           existingSha256,
           newSha256,
           action: 'skipped-conflict-do-not-overwrite',
-          doctor_diagnostic_id: MIGRATE_CONFLICT_DIAGNOSTIC_ID,
+          doctor_diagnostic_id: AGENT_MIGRATION_CONFLICT_ID,
         });
         summary.conflicts++;
       }
@@ -328,47 +297,6 @@ export async function runMigrateAgentsV2(
 }
 
 // ---------------------------------------------------------------------------
-// Doctor diagnostic reader
-// ---------------------------------------------------------------------------
-
-/**
- * Read the migration audit log and return all unresolved conflict entries.
- *
- * @param projectRoot - Absolute path to the project root.
- * @returns Array of conflict entries from the audit log.
- * @task T1938
- */
-export function readMigrationConflicts(projectRoot: string): MigrationAuditEntry[] {
-  const auditPath = join(projectRoot, AUDIT_LOG_RELATIVE);
-  if (!existsSync(auditPath)) return [];
-
-  let raw: string;
-  try {
-    raw = readFileSync(auditPath, 'utf8');
-  } catch {
-    return [];
-  }
-
-  const conflicts: MigrationAuditEntry[] = [];
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const entry = JSON.parse(trimmed) as MigrationAuditEntry;
-      if (
-        entry.type === 'conflict' &&
-        entry.doctor_diagnostic_id === MIGRATE_CONFLICT_DIAGNOSTIC_ID
-      ) {
-        conflicts.push(entry);
-      }
-    } catch {
-      // Malformed line — skip.
-    }
-  }
-  return conflicts;
-}
-
-// ---------------------------------------------------------------------------
 // CLI command definition
 // ---------------------------------------------------------------------------
 
@@ -413,7 +341,9 @@ export const migrateAgentsV2Command = defineCommand({
       humanLine(summaryLine);
 
       if (summary.conflicts > 0) {
-        humanLine(`  Conflicts logged to ${AUDIT_LOG_RELATIVE}. Run 'cleo doctor' for details.`);
+        humanLine(
+          `  Conflicts logged to ${AGENT_MIGRATION_AUDIT_LOG}. Run 'cleo doctor' for details.`,
+        );
       }
 
       cliOutput(
@@ -422,7 +352,7 @@ export const migrateAgentsV2Command = defineCommand({
           skipped: summary.skipped,
           conflicts: summary.conflicts,
           errors: summary.errors,
-          auditLog: summary.conflicts > 0 || summary.errors > 0 ? AUDIT_LOG_RELATIVE : null,
+          auditLog: summary.conflicts > 0 || summary.errors > 0 ? AGENT_MIGRATION_AUDIT_LOG : null,
         },
         { command: 'migrate agents-v2', operation: 'migrate.agents-v2' },
       );

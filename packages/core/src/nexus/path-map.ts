@@ -42,7 +42,7 @@ import { lstat, readdir } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { NexusProjectCheckout } from '@cleocode/contracts';
 import { canonicalizePath, readDeclaredProjectIdentity } from '@cleocode/paths';
-import { and, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, type SQL, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { getStableDeviceId } from '../llm/stable-device-id.js';
 import { projectLocations, projectPaths, projectRegistry } from '../store/schema/nexus-schema.js';
@@ -309,7 +309,12 @@ export function recordProjectCheckout(
     })
     .onConflictDoUpdate({
       target: [projectLocations.projectId, projectLocations.deviceId, projectLocations.path],
-      set: { lastSeen: record.now, state: 'live', ...evidence },
+      set: {
+        lastSeen: record.now,
+        state: 'live',
+        ...evidence,
+        ...firstSeenOfNonce(record),
+      },
     })
     .run();
 
@@ -399,6 +404,18 @@ function confirmedColumns(record: ProjectCheckoutRecord): {
   return {
     ...evidenceColumns(record.evidence),
     ...(record.checkoutNonce ? { checkoutNonce: record.checkoutNonce } : {}),
+  };
+}
+
+/**
+ * `first_seen` starts again when a checkout with another nonce takes the path: it
+ * tells how long this checkout is known there, not an earlier one (T16481).
+ */
+function firstSeenOfNonce(record: ProjectCheckoutRecord): { firstSeen?: SQL<string> } {
+  if (!record.checkoutNonce) return {};
+  const { checkoutNonce, firstSeen } = projectLocations;
+  return {
+    firstSeen: sql<string>`CASE WHEN ${checkoutNonce} = ${record.checkoutNonce} THEN ${firstSeen} ELSE ${record.now} END`,
   };
 }
 
@@ -645,7 +662,11 @@ export function touchProjectLocation(db: PathMapWriter, record: ProjectCheckoutR
   const deviceId = record.deviceId ?? currentDeviceId();
   adoptLocalDeviceRows(db, deviceId);
   db.update(projectLocations)
-    .set({ lastSeen: record.now, ...confirmedColumns(record) })
+    .set({
+      lastSeen: record.now,
+      ...confirmedColumns(record),
+      ...firstSeenOfNonce(record),
+    })
     .where(locationKey(record.projectId, deviceId, record.projectPath))
     .run();
 }

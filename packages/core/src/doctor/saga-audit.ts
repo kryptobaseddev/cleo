@@ -25,8 +25,8 @@
  * doctor CLI converts these into one-line summary rows; the LAFS envelope
  * carries the full structured `SagaAuditResult` payload.
  *
- * Reuses the runtime guards in `packages/core/src/sagas/enforcement.ts`
- * (T10115) so the audit + runtime gate share one definition of "violation".
+ * One read-only query loads the task tree, so the audit sees every saga and
+ * costs milliseconds; `cleo doctor` bases its exit code on it (T16481).
  *
  * @task T10119
  * @saga T10113 — SG-SAGA-FIRST-CLASS
@@ -34,17 +34,10 @@
  * @see ADR-073-above-epic-naming.md §1.2
  */
 
-import type {
-  SagaAuditEntry,
-  SagaAuditResult,
-  SagaAuditViolation,
-  Task,
-} from '@cleocode/contracts';
-import { assertSagaInvariantI7, isSagaInvariantViolationError } from '../sagas/index.js';
-import { resolveSagaMemberIds } from '../sagas/storage.js';
-import { getTaskAccessor } from '../store/data-accessor.js';
-import { taskList } from '../tasks/list.js';
-import { taskShow } from '../tasks/show.js';
+import { existsSync } from 'node:fs';
+import type { SagaAuditEntry, SagaAuditResult, SagaAuditViolation } from '@cleocode/contracts';
+import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
+import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
 
 /**
  * Maximum saga-hierarchy depth permitted by ADR-073 §1.2 (I5/I7 depth
@@ -63,63 +56,65 @@ import { taskShow } from '../tasks/show.js';
  */
 const SAGA_HIERARCHY_MAX_DEPTH = 3;
 
-/**
- * Cast a {@link TaskRecord}-shaped row from `taskList` / `taskShow` to the
- * narrower {@link Task} shape the saga enforcement guards expect.
- *
- * The two types share the relevant fields (`id`, `labels`, `parentId`,
- * `depends`) — only the union-typed columns (status/priority/...) widen
- * in `TaskRecord`. A direct structural narrow is safe here.
- */
-interface TaskLike {
+/** What the audit reads of a task. */
+interface TaskRow {
   id: string;
-  title?: string;
-  type?: string;
-  status?: string;
-  parentId?: string | null;
-  labels?: string[];
-  depends?: string[];
-  relates?: Array<{ taskId: string; type: string }>;
+  title: string;
+  type: string | null;
+  status: string;
+  parentId: string | null;
+}
+
+/**
+ * Every task that is not archived, in list order. Read-only: a missing store is
+ * not created and has none.
+ */
+function readTaskTree(projectRoot: string): TaskRow[] {
+  const dbPath = resolveDualScopeDbPath('project', projectRoot);
+  if (!existsSync(dbPath)) return [];
+  const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
+  try {
+    return snap.db
+      .prepare(
+        `SELECT id, title, type, status, parent_id FROM tasks_tasks
+          WHERE status != 'archived' ORDER BY position, created_at, id`,
+      )
+      .all()
+      .map((row) => ({
+        id: String(row['id']),
+        title: String(row['title'] ?? ''),
+        type: row['type'] === null ? null : String(row['type']),
+        status: String(row['status']),
+        parentId: row['parent_id'] === null ? null : String(row['parent_id']),
+      }));
+  } finally {
+    snap.close();
+  }
 }
 
 /**
  * Walk a saga member's sub-tree and return the maximum hop count
  * encountered relative to the saga root.
  *
- * Iterative BFS so we never blow the stack on a wide tree; bounded by
- * `maxDepth + 1` to short-circuit as soon as an over-budget node is
- * found.
+ * Bounded by `maxDepth + 1`, which also ends a cyclic parent chain.
  *
- * @param projectRoot - Absolute path to the project root.
- * @param rootMemberId - The saga member Epic's task ID (hop 1 from the saga).
+ * @param childrenOf - The children of a task.
+ * @param rootMember - The saga member Epic (hop 1 from the saga).
  * @param maxDepth - The hop-budget; iteration stops one level beyond.
  * @returns The deepest hop count reached. Returns `1` for a leaf member,
  *          `maxDepth + 1` if the tree exceeds the budget.
  */
-async function measureMemberSubtreeDepth(
-  projectRoot: string,
-  rootMemberId: string,
+function measureMemberSubtreeDepth(
+  childrenOf: (id: string) => readonly TaskRow[],
+  rootMember: TaskRow,
   maxDepth: number,
-): Promise<number> {
-  let frontier: string[] = [rootMemberId];
+): number {
+  let frontier: readonly TaskRow[] = [rootMember];
   let depth = 1; // hop 1: the member Epic itself.
-  while (frontier.length > 0 && depth <= maxDepth) {
-    const nextFrontier: string[] = [];
-    for (const id of frontier) {
-      const childResult = await taskList(projectRoot, { parent: id });
-      if (!childResult.success || !childResult.data?.tasks) continue;
-      for (const child of childResult.data.tasks) {
-        const cid = (child as { id?: string }).id;
-        if (typeof cid === 'string') {
-          nextFrontier.push(cid);
-        }
-      }
-    }
-    if (nextFrontier.length === 0) {
-      return depth;
-    }
+  while (depth <= maxDepth) {
+    frontier = frontier.flatMap((task) => childrenOf(task.id));
+    if (frontier.length === 0) return depth;
     depth += 1;
-    frontier = nextFrontier;
   }
   return depth;
 }
@@ -147,105 +142,78 @@ async function measureMemberSubtreeDepth(
  * ```
  */
 export async function auditSagaHierarchy(projectRoot: string): Promise<SagaAuditResult> {
-  // Step 1 — list every saga row via type='saga' (T10638: collapsed from
-  // dual-shape sweep after T10636 migration).
-  const result = await taskList(projectRoot, { type: 'saga' });
-  const sagaRows: TaskLike[] = result.success ? (result.data.tasks as TaskLike[]) : [];
-  if (sagaRows.length === 0) {
-    return { sagas: [], count: 0, driftCount: 0 };
+  const children = new Map<string, TaskRow[]>();
+  const sagaRows: TaskRow[] = [];
+  for (const task of readTaskTree(projectRoot)) {
+    if (task.type === 'saga') sagaRows.push(task);
+    if (!task.parentId) continue;
+    const siblings = children.get(task.parentId);
+    if (siblings) siblings.push(task);
+    else children.set(task.parentId, [task]);
   }
+  const childrenOf = (id: string): readonly TaskRow[] => children.get(id) ?? [];
 
   let totalInvariantViolations = 0;
   let totalDrift = 0;
   const sagas: SagaAuditEntry[] = [];
 
   for (const sagaRow of sagaRows) {
-    if (!sagaRow.id) continue;
-
     const violations: SagaAuditViolation[] = [];
 
     // --- I5 check (sagaRow.parentId IS NULL) ---
     // T10638 (E10.W5): sagas are identified by type='saga'. The I5 invariant —
     // `parentId MUST be NULL` (ADR-073 §1.2) — reduces to a direct field check.
-    const sagaParentId = sagaRow.parentId ?? null;
-    if (sagaParentId !== null && sagaParentId !== '') {
+    if (sagaRow.parentId) {
       violations.push({
         kind: 'I5',
         sagaId: sagaRow.id,
         offendingId: sagaRow.id,
         message:
-          `Saga ${sagaRow.id} violates I5: parentId=${sagaRow.parentId ?? '<null>'}` +
+          `Saga ${sagaRow.id} violates I5: parentId=${sagaRow.parentId}` +
           ` — run \`cleo saga repair ${sagaRow.id}\``,
         repairCommand: `cleo saga repair ${sagaRow.id}`,
       });
     }
 
-    // --- Resolve members via parent_id containment (T10638) ---
-    const accessor = await getTaskAccessor(projectRoot);
-    let memberIds: string[] = [];
-    try {
-      const resolved = await resolveSagaMemberIds(accessor, sagaRow.id);
-      memberIds = resolved ?? [];
-    } finally {
-      await accessor.close();
-    }
-
+    // --- Members via parent_id containment (T10638) ---
+    const members = childrenOf(sagaRow.id);
     let doneCount = 0;
 
-    for (const memberId of memberIds) {
-      const memberShow = await taskShow(projectRoot, memberId);
-      if (!memberShow.success || !memberShow.data?.task) continue;
-      const member = memberShow.data.task as TaskLike;
-
-      if (member.status === 'done') {
-        doneCount += 1;
-      }
+    for (const member of members) {
+      if (member.status === 'done') doneCount += 1;
 
       // --- I7 check (member must NOT be type='saga') ---
-      try {
-        assertSagaInvariantI7(
-          memberId,
-          member.labels ?? [],
-          sagaRow.id,
-          member.type as Task['type'],
-        );
-      } catch (err) {
-        if (isSagaInvariantViolationError(err) && err.diag.invariant === 'I7') {
-          violations.push({
-            kind: 'I7',
-            sagaId: sagaRow.id,
-            offendingId: memberId,
-            message:
-              `Saga ${sagaRow.id} violates I7: member ${memberId} has type=saga` +
-              ` — run \`cleo saga detach ${sagaRow.id} ${memberId}\``,
-            repairCommand: `cleo saga detach ${sagaRow.id} ${memberId}`,
-          });
-        }
+      if (member.type === 'saga') {
+        violations.push({
+          kind: 'I7',
+          sagaId: sagaRow.id,
+          offendingId: member.id,
+          message:
+            `Saga ${sagaRow.id} violates I7: member ${member.id} has type=saga` +
+            ` — run \`cleo saga detach ${sagaRow.id} ${member.id}\``,
+          repairCommand: `cleo saga detach ${sagaRow.id} ${member.id}`,
+        });
       }
 
       // --- depth check (member sub-tree must stay ≤ MAX hops) ---
-      const observedDepth = await measureMemberSubtreeDepth(
-        projectRoot,
-        memberId,
-        SAGA_HIERARCHY_MAX_DEPTH,
-      );
+      const observedDepth = measureMemberSubtreeDepth(childrenOf, member, SAGA_HIERARCHY_MAX_DEPTH);
       if (observedDepth > SAGA_HIERARCHY_MAX_DEPTH) {
         violations.push({
           kind: 'depth',
           sagaId: sagaRow.id,
-          offendingId: memberId,
+          offendingId: member.id,
           message:
-            `Saga ${sagaRow.id} violates depth ladder: member ${memberId} sub-tree exceeds ` +
-            `${SAGA_HIERARCHY_MAX_DEPTH} hops — flatten via \`cleo show ${memberId}\` then ` +
+            `Saga ${sagaRow.id} violates depth ladder: member ${member.id} sub-tree exceeds ` +
+            `${SAGA_HIERARCHY_MAX_DEPTH} hops — flatten via \`cleo show ${member.id}\` then ` +
             `reorganize`,
-          repairCommand: `cleo show ${memberId}`,
+          repairCommand: `cleo show ${member.id}`,
         });
       }
     }
 
     // --- auto-close-drift (soft warning, does NOT count as invariant break) ---
-    const totalMembers = memberIds.length;
-    const sagaStatus = sagaRow.status ?? 'pending';
+    const totalMembers = members.length;
+    const sagaStatus = sagaRow.status;
     if (totalMembers > 0 && doneCount === totalMembers && sagaStatus !== 'done') {
       violations.push({
         kind: 'auto-close-drift',
@@ -268,7 +236,7 @@ export async function auditSagaHierarchy(projectRoot: string): Promise<SagaAudit
 
     sagas.push({
       sagaId: sagaRow.id,
-      title: sagaRow.title ?? '',
+      title: sagaRow.title,
       status: sagaStatus,
       memberCount: totalMembers,
       doneCount,
