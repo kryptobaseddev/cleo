@@ -1023,7 +1023,7 @@ describe('PR-4: references, guards, parent deletes and re-keys (§3.2)', () => {
       ]),
     );
     apply(db);
-    stage(db, segment(R1, [txn('R1:2', [del('p1', h(5))])]));
+    stage(db, segment(R1, [txn('R1:2', [del('p1', h(5), { type: 'epic' })])]));
     expect(apply(db)).toMatchObject({ applied: 1 });
     expect(task(db, 'p1')).toBeUndefined();
     expect(parentOf(db, 'c1')).toBeNull();
@@ -1501,7 +1501,7 @@ describe('T13226 shapes (#1909): journaled SET NULL and parent-keyed child delet
           ...update('c1', h(5, R2), { parent_id: null }),
           b: { parent_id: 'p1' },
         };
-        const d: LedgerOp = { ...del('p1', h(5, R2)), k: { parent_id: 'p1' } };
+        const d: LedgerOp = { ...del('p1', h(5, R2), { type: 'epic' }), k: { parent_id: 'p1' } };
         stage(db, segment(R2, [txn('R2:1', order === 'U-then-D' ? [u, d] : [d, u])]));
         expect(apply(db)).toMatchObject({ applied: 1, conflict: 0, void: 0, pending: 0 });
         expect(listConflicts(db)).toEqual([]);

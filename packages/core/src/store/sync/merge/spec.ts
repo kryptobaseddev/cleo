@@ -29,6 +29,7 @@ export function mergeSpecFor(table: string, columns: readonly string[]): TableMe
     const c = Object.hasOwn(known, name) ? known[name] : undefined;
     if (c === undefined) continue;
     if (c.timestamp) stamps.push(name);
+    if (ROW_NAMES.has(name)) continue;
     const value = defaultOf(c.default);
     if (c.onWire !== false && c.class !== 'portable-secret' && value !== undefined) {
       unsent[name] = value;
@@ -36,6 +37,9 @@ export function mergeSpecFor(table: string, columns: readonly string[]): TableMe
   }
   return { ...(SYNC_MERGE_RULES[table] ?? {}), columns, stamps, unsent };
 }
+
+/** What names a row. An op carries it beside the values, so a before-image may leave it out. */
+const ROW_NAMES: ReadonlySet<string> = new Set(['uid', 'birth_fp']);
 
 /** A column's default as a wire value: NULL when it has none, undefined when SQLite computes it. */
 function defaultOf(sql: string | undefined): LedgerWireValue | undefined {

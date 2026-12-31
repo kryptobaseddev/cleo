@@ -2607,6 +2607,8 @@ describe('no value is lost without a conflict (T16716, T16717)', () => {
     expect(lost(b.db, 'title')).toEqual(['words of A']);
   });
 
+  const SHA = 'c'.repeat(64);
+
   /** Two devices with `ids`, and a way for A to send ops under a new replica id. */
   async function withSuccessor(ids: readonly string[]) {
     const { a, b } = await twoDevices();
@@ -2739,7 +2741,7 @@ describe('no value is lost without a conflict (T16716, T16717)', () => {
     for (const id of ids) write(b.db, retitle(id, `B ${id}`));
     await push(b, stream);
     await pull(b, stream);
-    expect(lost(b.db, 'title')).toEqual([]);
+    expect(conflictKeys(b.db)).toEqual([]);
 
     // The new id sends all 55 again: 50 are on the stream, 5 never left.
     send(
@@ -2760,6 +2762,33 @@ describe('no value is lost without a conflict (T16716, T16717)', () => {
         .sort(),
     );
   }, 120_000);
+
+  it('deletes of rows another computer made open no conflict in a normal pull', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    for (let i = 0; i < 20; i++) {
+      write(
+        a.db,
+        `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+           VALUES ('T${i}', 'task ${i}', 'task', 'pending', 'medium', 'uid-T${i}', 'fp-T${i}');
+         INSERT INTO docs_publications (owner_id, blob_name, published_path, last_blob_sha, published_at)
+           VALUES ('T1', 'doc-${i}', 'docs/${i}.md', '${SHA}', '2026-12-01T10:00:00.000Z')`,
+      );
+    }
+    await push(a, stream);
+    await pull(b, stream);
+    write(b.db, "UPDATE tasks_tasks SET title = title || ' edited' WHERE id < 'T15'");
+    write(b.db, 'DELETE FROM tasks_tasks');
+    write(b.db, 'DELETE FROM docs_publications');
+    await push(b, stream);
+    await pull(b, stream);
+    await pull(a, stream);
+    for (const r of [a, b]) {
+      expect(conflictKeys(r.db)).toEqual([]);
+      expect(r.db.prepare('SELECT count(*) AS n FROM tasks_tasks').get()).toEqual({ n: 0 });
+      expect(r.db.prepare('SELECT count(*) AS n FROM docs_publications').get()).toEqual({ n: 0 });
+    }
+  });
 
   it('a device that takes back 1,000 changes of its own opens no conflict', async () => {
     const { a, b } = await twoDevices();
@@ -2796,7 +2825,6 @@ describe('no value is lost without a conflict (T16716, T16717)', () => {
     }
   }, 120_000);
 
-  const SHA = 'c'.repeat(64);
   const row = {
     docs_attachments: {
       column: 'type',
