@@ -597,7 +597,7 @@ export function importGoal(
   // It answers when the goal is in place, so a hang after that changes nothing.
   const answer = timedOut(r.error) ? safeParseJson<{ ok?: boolean }>(r.stdout ?? '') : null;
   if (r.status === 0 || answer?.ok) return engineSuccess(null);
-  const late = timedOut(r.error) && answer === null;
+  const late = timedOut(r.error) && !answer;
   // Exit 2 is the runtime's usage page: it has no import yet.
   const said =
     r.status === 2
