@@ -39,8 +39,10 @@ import { getDefaultCleoHome } from '@cleocode/paths';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDeviceIdCacheForTests } from '../../../llm/stable-device-id.js';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
+import { AKB_ENGINE_SHA256, loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb } from '../akb-export.js';
 import { planAkbEntries } from '../akb-plan.js';
+import { proveMemoryAkb, readMemoryOrigin, takeBackMemoryRows } from '../akb-proof.js';
 import { openCurrentMemoryExport } from '../akb-read.js';
 import { exportMemoryTables } from '../export.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
@@ -501,6 +503,64 @@ it.each([
   120_000,
 );
 
+const OTHER_ENGINES: ReadonlyArray<readonly [when: string, older: Partial<MemoryExportOrigin>]> = [
+  ['before files named their engine', { engine: null }],
+  ['by another engine', { engine: 'e'.repeat(64) }],
+];
+
+/** Make a file as another engine did, and then one of this engine from the same rows (T16791). */
+async function changeEngine(
+  storePath: string,
+  scope: MemoryStoreScope,
+  file: string,
+  older: Partial<MemoryExportOrigin>,
+): Promise<void> {
+  const options = { backend: 'akb', storePath, scope, file, device: DEVICE } as const;
+  const refusals: MemoryRefusalCounts = {};
+  const ask = async () => {
+    const memory = await openCurrentMemoryExport({ ...options, caller: () => PERSONAL, refusals });
+    opened.push(memory);
+    return memory;
+  };
+  during.origin = (origin) => ({ ...origin, ...older });
+  const old = await exportMemoryToAkb(options);
+  during.origin = (origin) => origin;
+  expect(old.origin).toMatchObject(older);
+  await isWithheld(ask());
+  await isWithheld(ask());
+  expect(refusals).toEqual({ 'file of another engine': 2 });
+
+  // Its checks and the recovery of its rows ask for no answer, so they still read it.
+  const rows: MemoryCarriedRow[] = [];
+  const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
+  const plan = planAkbEntries(rows, scope);
+  const reader = await loadAkbEngine('akb').openStore(file);
+  try {
+    expect(await readMemoryOrigin(reader)).toEqual(old.origin);
+    expect(await proveMemoryAkb(reader, scope, { report, plan })).toMatchObject({ ok: true });
+    expect(await takeBackMemoryRows(reader)).toHaveLength(plan.entries.length);
+  } finally {
+    await reader.close();
+  }
+
+  const { source } = old.origin;
+  const now = { engine: AKB_ENGINE_SHA256, source, replaces: source };
+  expect((await exportMemoryToAkb(options)).origin).toMatchObject(now);
+  const current = String(stores.named[scope.scope].get('brain_decisions:current')?.key['id']);
+  const { key } = entryOf(plan.entries, 'brain_decisions', current);
+  expect((await (await ask()).get(key))?.key).toBe(key);
+  expect(refusals).toEqual({ 'file of another engine': 2 });
+}
+
+it.each(OTHER_ENGINES)(
+  'a file of a project made %s gives no answer, is still read by its checks, and is replaced',
+  async (_when, older) => {
+    const file = join(pilot, `engine-${copies++}.akb`);
+    await changeEngine(sides.east.store, scopeOf('east'), file, older);
+  },
+  120_000,
+);
+
 describe('who and what is asked', () => {
   it('keeps two projects with the same ids apart, also when stores or files are swapped', async () => {
     const west = entryOf(
@@ -675,6 +735,17 @@ describe('why there was no answer is counted for the host (T16557)', () => {
     await isWithheld(open(store, { file, refusals, device: OTHER_DEVICE }));
     await isWithheld(open(store, { file: sides.west.file, refusals }));
     await isWithheld(open(store, { file: join(pilot, 'none.akb'), refusals }));
+    const older = join(pilot, 'older-engine.akb');
+    during.origin = (origin) => ({ ...origin, engine: 'e'.repeat(64) });
+    await exportMemoryToAkb({
+      backend: 'akb',
+      storePath: sides.east.store,
+      scope: scopeOf('east'),
+      file: older,
+      device: DEVICE,
+    });
+    during.origin = (origin) => origin;
+    await isWithheld(open(store, { file: older, refusals }));
     await isWithheld(open(copyOf(sides.east.store, PROJECTS.west), { refusals }));
     caller = undefined;
     for (const [, ask] of routes) await isWithheld(ask(memory));
@@ -696,6 +767,7 @@ describe('why there was no answer is counted for the host (T16557)', () => {
     const current: MemoryRefusalCounts = {
       'not allowed here': 2,
       'file from elsewhere': 2,
+      'file of another engine': 1,
       'unusable file': 1,
       'store of another project': 1,
       'caller not known': 4,
@@ -798,6 +870,14 @@ describe('an export of the global store (T16562)', () => {
     expect((await (await ask()).search(WORD)).map((hit) => hit.key)).toEqual([key]);
     expect(refusals).toEqual({ 'not current': 2 });
   }, 120_000);
+
+  it.each(OTHER_ENGINES)(
+    'gives nothing from a file made %s, still reads it for its checks, and replaces it',
+    async (_when, older) => {
+      await changeEngine(store, GLOBAL, file, older);
+    },
+    120_000,
+  );
 
   it('gives nothing in another home or on another machine, though every file was copied', async () => {
     await put();

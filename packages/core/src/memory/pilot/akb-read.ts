@@ -5,8 +5,8 @@
  * No product code calls it: SQLite answers every live read.
  *
  * Current means that the memory and document tables of CLEO's store have the digest
- * that the file names for its answers, and that the rules of this version made its
- * entries. That digest leaves out the logs of everyday work (`memoryWorkLog`), so it
+ * that the file names for its answers, and that the rules and the engine of this version
+ * made its entries (T16791). That digest leaves out the logs of everyday work (`memoryWorkLog`), so it
  * does not say that the file is a complete copy. It is still taken from every row, so it
  * is taken again only when a sign has moved. The
  * sign is SQLite's `data_version` on a connection that stays open and never writes,
@@ -69,7 +69,7 @@ import type {
 import { CleoError } from '../../errors.js';
 import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
 import { restoreMarkerBlocks } from '../../store/restore-marker.js';
-import { hasUnreadLog, loadAkbEngine } from './akb-engine.js';
+import { AKB_ENGINE_SHA256, hasUnreadLog, loadAkbEngine } from './akb-engine.js';
 import { globalStoreId, type MemoryAkbExportOptions, refuseRealStore } from './akb-export.js';
 import { memorySpace } from './akb-plan.js';
 import { memoryFileAnswers, memoryReader, readHoldings, readMemoryOrigin } from './akb-proof.js';
@@ -144,7 +144,7 @@ function projectOf(storePath: string): unknown {
  * @param options - The store, its export, the device label, and who is asking.
  * @returns The reader. Close it.
  * @throws {CleoError} `E_MEMORY_EXPORT_WITHHELD` when the file, the store, the project,
- *   the device or the caller is not known or does not fit, and when the store has
+ *   the device, the engine or the caller is not known or does not fit, and when the store has
  *   changed since the export. Every call of the reader rejects with it too.
  * @throws When the pilot is off, or the store may be a real one.
  * @example
@@ -205,6 +205,8 @@ export async function openCurrentMemoryExport({
       // @sync-invariant none:local-only a read is refused, and nothing is written
       throw new Refusal('file from elsewhere');
     }
+    // @sync-invariant none:local-only a read is refused, and nothing is written
+    if (origin.engine !== AKB_ENGINE_SHA256) throw new Refusal('file of another engine');
 
     const parts = (): string[] =>
       ['', '-wal', '-shm'].map((part) => identityOf(storePath + part, false));

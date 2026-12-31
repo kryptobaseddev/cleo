@@ -36,6 +36,8 @@ export type MemoryRefusalReason =
   | 'unusable file'
   /** The file names no origin, or that of another store or device. */
   | 'file from elsewhere'
+  /** The file was made by another engine than the pinned one, or does not name its engine. */
+  | 'file of another engine'
   /** Gone, replaced, unreadable, or under a restore. */
   | 'unusable store'
   /** The project record beside the store is missing, damaged or of another project. */

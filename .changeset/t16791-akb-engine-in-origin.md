@@ -1,0 +1,12 @@
+---
+id: t16791-akb-engine-in-origin
+tasks: [T16791]
+kind: fix
+summary: "An export of the AKB memory pilot names the engine that made it, and no other engine answers from it"
+---
+
+Off by default, and no command reaches it. After a change of the pinned engine, an export of
+the older one still counted as current, although its entries, keys or words may differ. Every
+change in a file now names the SHA-256 of its engine. A file of another engine, or one that
+names none, gives no answer, and the refusal is counted as `file of another engine`. Its proof
+and the recovery of its rows still read it, and a new export replaces it.

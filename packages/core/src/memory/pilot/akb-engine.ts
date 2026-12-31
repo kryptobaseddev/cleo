@@ -46,8 +46,14 @@ import type {
   AkbTables,
 } from '@cleocode/contracts/memory/akb-engine.js';
 
-/** Trusted pin, kept in code so that it cannot change together with the file. */
-const SHA256 = '6cd0b58b05e4d28485d3847196dc5b4c7b236e06cfe7d78909f86f84e33a6f38';
+/**
+ * The SHA-256 of the engine file. A trusted pin, kept in code so that it cannot change together
+ * with the file. An export names it, and only the engine that made an export answers from it.
+ *
+ * @task T16148
+ * @task T16791
+ */
+export const AKB_ENGINE_SHA256 = '6cd0b58b05e4d28485d3847196dc5b4c7b236e06cfe7d78909f86f84e33a6f38';
 
 /** The same place from `src` and from `dist`. */
 const FILE = fileURLToPath(new URL('../../../vendor/akb/engine-file.mjs', import.meta.url));
@@ -105,9 +111,9 @@ function runCheckedBytes(): VendoredEngine {
     );
   }
   const found = hash('sha256', bytes);
-  if (found !== SHA256) {
+  if (found !== AKB_ENGINE_SHA256) {
     throw new Error(
-      `The AKB engine at ${file} was changed and was not run: its SHA-256 is ${found}, expected ${SHA256}. Restore the file from Git.`,
+      `The AKB engine at ${file} was changed and was not run: its SHA-256 is ${found}, expected ${AKB_ENGINE_SHA256}. Restore the file from Git.`,
     );
   }
 

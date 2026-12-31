@@ -125,6 +125,11 @@ export interface MemoryExportOrigin {
   /** The mark of the rules that made entries of the rows, or `null` in a file from before there was one. */
   readonly rules: string | null;
   /**
+   * The SHA-256 of the engine file that made it, or `null` in a file from before engines were
+   * named. Another engine may make other entries, keys or words of the same rows.
+   */
+  readonly engine: string | null;
+  /**
    * Which global store it was: a hash, from `globalStoreId`, that another CLEO home or machine
    * does not give. `null` for a project, whose `scope` says it, and when nobody could say.
    */
