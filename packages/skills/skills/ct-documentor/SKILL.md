@@ -1071,7 +1071,7 @@ Record it with `cleo manifest append --entry '<entry JSON>'` (the flat manifest 
 - [ ] `/ct-adr-recorder` invoked when promoting consensus → ADR
 - [ ] `references/reviewing.md` applied for quality validation
 - [ ] Anti-duplication checklist verified
-- [ ] Output file written with "Files NOT Created" section
+- [ ] Output recorded on the task with "Files NOT Created" section
 - [ ] Manifest entry appended
 - [ ] Task completed via `cleo complete`
 

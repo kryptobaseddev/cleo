@@ -54,15 +54,15 @@ packages/agents/
 `cleo-subagent.cant` declares the `cleo-subagent` agent (role `subagent`,
 skills `ct-cleo` and `ct-task-executor`). It defines:
 
-- **RFC 2119 constraints**: output rules OUT-001…OUT-004 (write findings to the
-  output path, append a manifest entry before returning, return a summary
+- **RFC 2119 constraints**: output rules OUT-001…OUT-004 (record findings on
+  the task with `cleo docs add`, append a manifest entry before returning, return a summary
   only) and BASE-001…BASE-008 (one manifest entry, no content in responses,
-  complete the task, output file before manifest entry, start the task before
+  complete the task, output on the task before manifest entry, start the task before
   work, no fabrication, link memory observations to the task, check `success`
   on every LAFS response).
 - **Tool, domain and permission declarations**, plus required, optional and
-  computed tokens (`TASK_ID`, `DATE`, `TOPIC_SLUG`, `OUTPUT_PATH`, …).
-- **Anti-patterns** with their fixes, and `SessionStart` / `PostToolUse` hooks.
+  computed tokens (`TASK_ID`, `DATE`, `TOPIC_SLUG`, …).
+- **Anti-patterns** with their fixes, and a `SessionStart` hook.
 
 ## Canonical Lead and Worker (`definitions/`)
 

@@ -210,9 +210,31 @@ describe('doctor legacy-backups (T10309)', () => {
       expect(roots).toContain(join(projectRoot, '.cleo', 'backups', 'safety'));
       expect(roots).toContain(join(projectRoot, '.cleo', 'backups', 'snapshot'));
       expect(roots).toContain(join(projectRoot, '.cleo', 'backups'));
-      expect(roots).toContain(cleoHomeOverride);
+      // T16581: the home itself is no longer walked, only its backup folders.
+      expect(roots).not.toContain(cleoHomeOverride);
+      expect(roots).toContain(join(cleoHomeOverride, 'backups'));
       expect(roots).toContain(join(cleoHomeOverride, 'nexus'));
     });
+  });
+
+  it('prunes only where CLEO writes backups, never evidence or kept copies of files (T16581)', () => {
+    const theirs = [
+      join(cleoHomeOverride, 'evidence', 'p1', 'T7', 'page.snapshot-1.png'),
+      join(cleoHomeOverride, 'side-files', 'p1', 'notes.db.bak'),
+      join(cleoHomeOverride, 'some-later-folder', 'x.db.bak'),
+    ];
+    const ours = [
+      join(cleoHomeOverride, 'tasks-pre-cleo.db.bak'),
+      join(cleoHomeOverride, 'nexus', 'nexus-pre-cleo.db.bak'),
+      join(cleoHomeOverride, 'backups', 'sqlite', 'brain.db.pre-untrack-1'),
+    ];
+    for (const path of [...theirs, ...ours]) {
+      mkdirSync(join(path, '..'), { recursive: true });
+      seedFileAged(path, 400);
+    }
+    const result = pruneLegacyBackups(projectRoot, { nowMs: FROZEN_NOW_MS, dryRun: false });
+    expect(result.pruned.map((e) => e.path).sort()).toEqual([...ours].sort());
+    expect(theirs.filter((path) => !existsSync(path))).toEqual([]);
   });
 
   describe('scanLegacyBackups', () => {

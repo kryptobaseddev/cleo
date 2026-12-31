@@ -300,8 +300,9 @@ The prompt's `## Lean Change` block follows the effective ct-lean level (T13663)
 `CLEO_LEAN_LEVEL`, then the spawning session's `cleo lean level --session`, then `lean.level`,
 then `full`. At `off` the block is omitted, so set the level before spawning, not after.
 Worker prompts and the SubagentStart hook also carry the scratch rule (T16368): heavy copies on the
-server, one store copy at a time, evidence in one named durable folder, own scratch folder cleaned up
-at the end. `cleo gc --report` shows what large scratch folders hold and what deleting them frees.
+server, one store copy at a time, evidence on the task (`cleo docs add <taskId>`, or the folder
+`cleo save --evidence <taskId>` prints for what is no text), own scratch folder cleaned up at the end.
+A brief names no other folder and asks for no file with a state: `cleo save` keeps that. `cleo gc --report` shows what large scratch folders hold and what deleting them frees.
 
 The spawn provisions the worker's worktree, and its `pnpm install` is admitted through the heavy queue or deferred to the worker; the envelope's `install.status` says which. For a worktree made by hand (a review, a fix without a worker), run `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]`, never `git worktree add`; it names the existing one on a second call (T16743). `cleo orchestrate spawn T1586 --no-install` provisions without installing, and the envelope names the command the worker runs instead (T13524).
 
