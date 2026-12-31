@@ -674,6 +674,7 @@ export async function adoptHostAgentMbx(
     runner?: MbxRunner;
     stepRunner?: HostStepRunner;
     locate?: () => AgentMbxInstallLocation;
+    expectedPlan?: AgentMbxAdoptionPlan;
   } = {},
 ): Promise<AgentMbxAdoptionResult> {
   const runner = runnerOf(opts.runner);
@@ -690,6 +691,10 @@ export async function adoptHostAgentMbx(
     doctor: null,
     ok: plan.steps.length > 0 || plan.action === 'above-range',
   };
+  if (opts.expectedPlan && JSON.stringify(plan) !== JSON.stringify(opts.expectedPlan)) {
+    result.ok = false;
+    return result;
+  }
   if (result.dryRun || plan.steps.length === 0) return result;
   for (const argv of plan.steps) {
     const isDoctor = argv[0] === 'agentmbx' && argv[1] === 'doctor';
@@ -746,6 +751,78 @@ export async function adoptHostAgentMbx(
     }
   }
   return result;
+}
+
+/**
+ * Maintain the one existing AgentMBX install during CLEO login or upgrade.
+ * Only a positively recognized, below-floor global npm install may be updated.
+ * A changed plan is refused; the old identity/store and signed policies remain
+ * in place. No new installation, service takeover or fresh-install undo.
+ */
+export async function maintainExistingAgentMbx(opts: {
+  confirm: (plan: AgentMbxAdoptionPlan) => Promise<boolean>;
+  onStart?: () => void;
+  runner?: MbxRunner;
+  stepRunner?: HostStepRunner;
+  locate?: () => AgentMbxInstallLocation;
+  env?: NodeJS.ProcessEnv;
+  homeRedirected?: () => boolean;
+}): Promise<NexusAgentMbxSetupResult | null> {
+  const env = opts.env ?? process.env;
+  if (env['CLEO_AGENTMBX_DISABLE'] === '1' || env['CLEO_AGENTMBX_BIN']?.trim()) return null;
+  if ((opts.homeRedirected ?? isHomeRedirected)()) return null;
+  let previousVersion: string | null = null;
+  const result = (
+    state: 'done' | 'declined' | 'failed',
+    version: string | null,
+    reason: string | null,
+  ): NexusAgentMbxSetupResult => ({
+    // Existing install: never expose the fresh-install undo command.
+    kind: 'upgrade',
+    previousVersion,
+    state,
+    installed: state === 'done',
+    version,
+    reason,
+    restart: [],
+    ...(state !== 'done' && { fix: 'cleo upgrade agentmbx' }),
+  });
+  try {
+    const { runner } = opts;
+    const preview = await adoptHostAgentMbx({ ...opts, dryRun: true });
+    const plan = preview.plan;
+    previousVersion = plan.version;
+    if (plan.action === 'absent' || plan.action === 'above-range') return null;
+    if (plan.action === 'adopt') {
+      const doctor = await readAgentMbxDoctor(runner);
+      const daemon = doctor.ok ? doctor.report.checks.filter((check) => check.id === 'daemon') : [];
+      return doctor.ok &&
+        doctor.report.version === plan.version &&
+        daemon.length === 1 &&
+        daemon[0]?.severity === 'ok'
+        ? null
+        : result(
+            'failed',
+            plan.version,
+            'AgentMBX is installed, but its matching daemon is not verified. Run agentmbx doctor; no listener was restarted.',
+          );
+    }
+    if (plan.action !== 'upgrade') return result('failed', plan.version, plan.reason);
+    if (!(await opts.confirm(plan)))
+      return result('declined', plan.version, 'Existing AgentMBX update was not approved');
+    opts.onStart?.();
+    const adopted = await adoptHostAgentMbx({ ...opts, expectedPlan: plan });
+    if (!adopted.ok)
+      return result(
+        'failed',
+        adopted.versionAfter,
+        adopted.ran.at(-1)?.stderr ||
+          'AgentMBX upgrade plan changed or daemon verification failed; no automatic retry',
+      );
+    return result('done', adopted.versionAfter, null);
+  } catch (err) {
+    return result('failed', previousVersion, err instanceof Error ? err.message : String(err));
+  }
 }
 
 // ---------------------------------------------------------------------------
