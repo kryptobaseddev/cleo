@@ -21,7 +21,7 @@
  *
  *   off     brain.embedding.enabled is false
  *   rule    as in a new process: the vectors are searched when the words find too little
- *   always  as in a long-running host, which searches them for every question
+ *   host    as in a long-running host, which searches them for every question
  *
  * The folder holds the files that scripts/lib/embedding-model.mjs lists; nothing is downloaded.
  * It counts by question, for each half and group, and judges nothing. A pass line stood here on
@@ -123,7 +123,7 @@ const groupOf = ({ kind, right }) => {
  * Count by question what three ways to ask bring, for each half of the set and each group.
  *
  * @param {{id: string, part: string, kind: string, right: string[]}[]} questions
- * @param {{off: Map<string, string[]>, rule: Map<string, string[]>, always: Map<string, string[]>}} ways -
+ * @param {{off: Map<string, string[]>, rule: Map<string, string[]>, host: Map<string, string[]>}} ways -
  *   The ids of the hits of each question, best first.
  * @param {Set<string>} reached - The questions for which the rule searched the vectors.
  */
@@ -164,19 +164,20 @@ export function tally(questions, ways, reached) {
       rule_searched_vectors: ids(group, ({ id }) => reached.has(id)),
       off: count('off', group),
       rule: count('rule', group),
-      always: count('always', group),
+      host: count('host', group),
     };
   });
 }
 
 /** What the lines about meaning do not say. The set must not be read as more than it is. */
 const CANNOT_SHOW = [
-  'It shows a direction and decides nothing. The set is small, and few of its questions reach the vectors under the rule: see rule_searched_vectors.',
+  'It shows a direction and decides nothing. The set is small, and only 5 of its 28 questions with an answer reach the vectors under the rule: see rule_searched_vectors.',
   'The halves stand apart: the share of words below which a match is weak was tuned on the half "tuning" (T16268), and the half "held_out" has been read since, so neither is unseen.',
   'The memories are invented.',
   'It is not the benchmark of T13728 (cleo docs fetch embeddings-recall-benchmark-2026-10): 50 questions on a copy of real memory, with the vectors always searched. With all four tables embedded, memory find gained 8 points of recall on paraphrases there, under the 10 that it had set, and 0.139 of mean reciprocal rank, over the 0.05. It also asked for no net loss of recall on exact questions, a mean reciprocal rank at most 0.03 lower there, and a warm p95 of at most 500 ms; those held.',
   'The rule was never measured in T13728.',
-  '"always" is how a long-running host ranks: it fuses the vectors with the words for every question and sets no limit of distance, which the rule does. So it differs from the rule in more than when the vectors are searched.',
+  '"host" is how a long-running host ranks: it fuses the vectors with the words for every question and sets no limit of distance, which the rule does. So it differs from the rule in more than when the vectors are searched.',
+  'A new process that searches the vectors for every question, with the limit of distance of the rule, was not measured.',
 ];
 
 const NODE_TYPES = { decision: 'decision', pattern: 'pattern', learning: 'learning' };
@@ -300,7 +301,7 @@ async function withVectors(project, { entries, questions }) {
   // The product's own way in a daemon or Studio, by the switch that starts one.
   process.env[BRAIN_HOST_FLAG] = '1';
   assert(await ensureEmbeddingProvider(project), 'no embedding provider');
-  const always = await ask(['used']);
+  const host = await ask(['used']);
   delete process.env[BRAIN_HOST_FLAG];
   clearEmbeddingProvider();
   // A search leaves a trace in the store. It must not be what makes the difference.
@@ -310,7 +311,7 @@ async function withVectors(project, { entries, questions }) {
   const reached = new Set(
     questions.map(({ id }) => id).filter((id) => rule.said.get(id) === 'used'),
   );
-  const ways = { off: off.hits, rule: rule.hits, always: always.hits };
+  const ways = { off: off.hits, rule: rule.hits, host: host.hits };
   const page = (way, id) => ways[way].get(id).slice(0, TOP);
   return [
     { model: MODEL.name, commit: MODEL.commit, embedded: processed },
@@ -323,7 +324,7 @@ async function withVectors(project, { entries, questions }) {
       rule_searched_vectors: reached.has(id),
       off: page('off', id),
       rule: page('rule', id),
-      always: page('always', id),
+      host: page('host', id),
     })),
     ...tally(questions, ways, reached),
     { cannot_show: CANNOT_SHOW },

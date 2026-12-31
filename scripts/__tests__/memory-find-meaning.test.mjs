@@ -117,7 +117,7 @@ describe('the count by question', () => {
     {
       off: way({ t3: ['A', 'B'], t4: ['X'] }),
       rule: way({ t1: ['X', 'A'], t2: [...Array(10).fill('X'), 'A'], t3: ['A', 'B'], t4: ['X'] }),
-      always: way({ t1: ['A'], t3: ['X', 'A'], t4: ['X', 'Y'], h1: ['A'] }),
+      host: way({ t1: ['A'], t3: ['X', 'A'], t4: ['X', 'Y'], h1: ['A'] }),
     },
     new Set(['t1', 't2']),
   );
@@ -143,7 +143,7 @@ describe('the count by question', () => {
     const [words, others] = lines;
     expect(words.off).toEqual({ found: 0, places: [null, null], ...none });
     expect(words.rule).toEqual({ found: 1, places: [2, null], ...none, more_than_off: ['t1'] });
-    expect(others.always).toEqual({
+    expect(others.host).toEqual({
       found: 1,
       places: [2],
       ...none,
@@ -153,9 +153,9 @@ describe('the count by question', () => {
   });
 
   it('counts what a question without an answer shows, and what it did not show before', () => {
-    const { off, rule, always } = lines[2];
+    const { off, rule, host } = lines[2];
     expect(off).toEqual({ shows_something: 1, shows_what_off_does_not: [] });
     expect(rule).toEqual(off);
-    expect(always).toEqual({ shows_something: 1, shows_what_off_does_not: ['t4'] });
+    expect(host).toEqual({ shows_something: 1, shows_what_off_does_not: ['t4'] });
   });
 });

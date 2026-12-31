@@ -40,8 +40,8 @@ import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 import { percentile } from './hot-commands.mjs';
 
 const MEMORIES = 1_000;
-/** Twice as many as there are arms, or a multiple: each then runs at each place both ways. */
-const ROUNDS = 24;
+/** Rounds for each arm of the run, an even number: each then runs at each place both ways. */
+const ROUNDS_PER_ARM = 4;
 const MOST_MS = 600_000;
 const packages = new URL('../../packages/', import.meta.url);
 const CLI = fileURLToPath(new URL('cleo/dist/cli/index.js', packages));
@@ -180,9 +180,10 @@ async function main(folder) {
     cli('off', off, 'empty');
 
     const loadBefore = loadavg()[0];
+    const rounds = ROUNDS_PER_ARM * arms.length;
     const taken = new Map(arms.map((arm) => [arm, []]));
     const hitsOf = new Map();
-    for (let round = 0; round <= ROUNDS; round++) {
+    for (let round = 0; round <= rounds; round++) {
       for (const arm of inTurn(arms, round)) {
         const { ms, out, traced } = cli(arm.store, ['memory', 'find', arm.query], arm.cache);
         const { meaningSearch, results } = answerOf(out);
@@ -204,7 +205,7 @@ async function main(folder) {
     ];
     console.log(`## memory find in a new process, with the search by meaning and without it
 
-${MEMORIES + 1} synthetic memories · Node ${process.version} on ${process.platform}-${process.arch} · ${ROUNDS} fresh processes for each arm, in turn and every second round backwards · median (least to most) · load of the machine ${loadBefore.toFixed(1)} before and ${loadavg()[0].toFixed(1)} after
+${MEMORIES + 1} synthetic memories · Node ${process.version} on ${process.platform}-${process.arch} · ${rounds} fresh processes for each arm, in turn and every second round backwards · median (least to most) · load of the machine ${loadBefore.toFixed(1)} before and ${loadavg()[0].toFixed(1)} after
 Model: ${model ? `${MODEL.name} at ${MODEL.commit}, copied and checked` : 'none given, so the arm that loads it was left out'}
 
 | Arm | meaningSearch | Hits | Wall (ms) | Peak memory (MiB) |
