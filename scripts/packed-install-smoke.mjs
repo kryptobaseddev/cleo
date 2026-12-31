@@ -955,8 +955,8 @@ export async function verifyPackedSchemas(app, env, options = {}) {
 const EXPECTED_INIT_WARNINGS = [
   // The global hub belongs to the installer's bootstrap; init only reads it.
   /^Instruction delivery failed: missing-reference: (?!.*node_modules)\S+[\\/]\.agents[\\/]AGENTS\.md$/,
-  /^agent definition \([\w-]+\) [\w-]+: not installed; .* agent files cannot restrict tools/,
-  /^agent definitions unsupported \(no project agent-file support\): /,
+  /^agent definition \(opencode\) cleo-lead: not installed; .* agent files cannot restrict tools/,
+  /^agent definitions unsupported \(no project agent-file support\): (?!.*\b(claude-code|opencode)\b)/,
   /^[\w-]+ needs-consent: .* hooks are missing from the user-global /,
   /^[\w-]+ unsupported: .* CLEO never writes user-global configs /,
   /^Brownfield detected /,
@@ -966,7 +966,7 @@ const EXPECTED_INIT_WARNINGS = [
 const PACKAGED_FILES_INSTALLED = [
   ['the models catalog', /^models-catalog: seeded /],
   ['schemas', /^schemas\/ \(/],
-  ['git hooks', /^Installed \d+ git hooks/],
+  ['git hooks', /^Installed [1-9]\d* git hooks/],
   ['issue templates', /^\.github\/ISSUE_TEMPLATE\//],
   ['agent templates', /project-tier worker templates$/],
 ];
@@ -997,17 +997,19 @@ export function assertPackedInit(output) {
 }
 
 /**
- * Require every file that init looked for in the installed packages and that the
- * repository has (T16481). Init has a fallback for some and stays silent, so its
- * output alone does not tell. A lookup that the repository cannot serve either is
- * an optional one; a file missing in `dist` is looked for in `src`.
+ * Require each file that the trace saw init look for in the installed packages and
+ * that the repository has (T16481). Init has a fallback for some and stays silent,
+ * so its output alone does not tell. A file missing in `dist` is looked for in `src`
+ * and in the `dist` that was packed, which also holds generated files. A lookup that
+ * none of them can serve is an optional one.
  * @param {ReadonlyArray<{path: string, list?: 'direct' | 'deep'}>} lookups - From
  *   `lib/package-read-trace.mjs`; paths are `<package>/<file>`.
  * @param {readonly string[]} tracked - Repository files, as `packages/<package>/<file>`.
  * @param {(path: string) => boolean} installed - Whether the installed packages have a path.
+ * @param {(path: string) => boolean} built - Whether the packages of the checkout have a path.
  * @returns {number} How many paths init looked for.
  */
-export function assertInitLookupsInstalled(lookups, tracked, installed) {
+export function assertInitLookupsInstalled(lookups, tracked, installed, built) {
   const files = tracked
     .filter((file) => file.startsWith('packages/'))
     .map((file) => file.slice('packages/'.length));
@@ -1018,7 +1020,14 @@ export function assertInitLookupsInstalled(lookups, tracked, installed) {
   const missing = new Set();
   for (const { path, list } of lookups) {
     if (!installed(path)) {
-      if (known.has(path) || known.has(path.replace('/dist/', '/src/'))) missing.add(path);
+      const source = path.replace(/^([^/]+)\/dist\//, '$1/src/');
+      if (
+        known.has(source) ||
+        known.has(source.replace(/\.js$/, '.ts')) ||
+        // Not `node_modules`: the checkout links there what npm puts elsewhere.
+        (source !== path && built(path))
+      )
+        missing.add(path);
       continue;
     }
     if (!list) continue;
@@ -1032,7 +1041,9 @@ export function assertInitLookupsInstalled(lookups, tracked, installed) {
     }
   }
   if (missing.size > 0)
-    throw new Error(`Installed packages miss files cleo init reads: ${[...missing].join(', ')}`);
+    throw new Error(
+      `Installed packages miss files cleo init reads: ${[...missing].join(', ')}. Pack them ("files" in the package.json, or the build). There is no list of exceptions: if one is left out on purpose, init must stop looking for it.`,
+    );
   return new Set(lookups.map(({ path }) => path)).size;
 }
 
@@ -1080,7 +1091,12 @@ export async function verifyPackedInit(app, root, options = {}) {
   const scope = join(app, 'node_modules', '@cleocode');
   return {
     ...report,
-    lookups: assertInitLookupsInstalled(lookups, tracked, (path) => existsSync(join(scope, path))),
+    lookups: assertInitLookupsInstalled(
+      lookups,
+      tracked,
+      (path) => existsSync(join(scope, path)),
+      (path) => existsSync(join(REPO_ROOT, 'packages', path)),
+    ),
   };
 }
 

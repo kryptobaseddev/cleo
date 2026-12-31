@@ -172,8 +172,9 @@ the commit) and `cleo init`, `cleo upgrade` and `cleo session start` warn about 
 workflows, justfile) into the global CLEO home (T13994, ADR-098); only the deprecated
 `cleo admin scaffold-hub` still does. `cleo init` no longer looks for `CLEOOS-IDENTITY.md`, which
 the package stopped shipping; a file of your own is still read (T16623). A file that `cleo init` reads
-from a package must be in that package: `scripts/packed-install-smoke.mjs` records every lookup and
-fails on one that only the repository has, and on an unknown warning of init (T16481).
+from a package must be in that package: `scripts/packed-install-smoke.mjs` records its lookups
+through Node (not those of a shell, a worker or a native module) and fails on one that only the
+repository or its build has, and on an unknown warning of init (T16481).
 `cleo init` and `cleo upgrade` write the canonical `cleo-lead` and `cleo-worker` agent files
 (`@cleocode/agents` `definitions/`) for every detected provider whose CAAMP registry entry
 declares `agentDefinitions` (Claude Code `.claude/agents/`, OpenCode `.opencode/agents/`); other

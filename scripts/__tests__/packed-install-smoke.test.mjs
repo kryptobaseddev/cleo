@@ -143,6 +143,8 @@ describe('T16481 packed init', () => {
     'skills package not found, skipping core skill installation',
     'Instruction delivery failed: missing-reference: /tmp/app/node_modules/@cleocode/core/templates/CLEO-INJECTION.md',
     'agent definition (opencode) cleo-lead: EACCES: permission denied',
+    'agent definition (claude-code) cleo-lead: not installed; Claude Code agent files cannot restrict tools to an allow-list',
+    'agent definitions unsupported (no project agent-file support): codex, claude-code',
     'a warning that nobody has seen before',
   ])('rejects "%s" with its text', (warning) => {
     expect(() => assertPackedInit(init([...expected, warning]))).toThrow(`know: ${warning}`);
@@ -151,6 +153,10 @@ describe('T16481 packed init', () => {
   it.each(installed)('rejects an init that does not report "%s"', (line) => {
     const created = installed.filter((other) => other !== line);
     expect(() => assertPackedInit(init([], created))).toThrow('did not install');
+    if (/^Installed/.test(line))
+      expect(() => assertPackedInit(init([], [...created, 'Installed 0 git hooks']))).toThrow(
+        'hooks',
+      );
   });
 
   it('refuses a looked-for file that the repository has and the package lacks', () => {
@@ -158,6 +164,7 @@ describe('T16481 packed init', () => {
       'packages/core/templates/cleo-gitignore',
       'packages/core/new-source/rules.json',
       'packages/core/src/llm/catalog.json',
+      'packages/core/src/sessions/journal.ts',
       'packages/core/migrations/tasks/0001/migration.sql',
       'packages/core/schemas/one.json',
       'packages/core/schemas/deep/two.json',
@@ -167,25 +174,31 @@ describe('T16481 packed init', () => {
         lookups,
         tracked,
         (path) => !absent.some((gone) => path === gone || path.startsWith(`${gone}/`)),
+        (path) => ['core/dist/stamp.json', 'core/node_modules/zod'].includes(path),
       );
     const all = [
       { path: 'core/templates/cleo-gitignore' },
       { path: 'core/new-source/rules.json' },
       { path: 'core/dist/llm/catalog.json' },
+      { path: 'core/dist/sessions/journal.js' },
+      { path: 'core/dist/stamp.json' },
       { path: 'core/migrations/tasks', list: 'direct' },
       { path: 'core/schemas', list: 'deep' },
     ];
-    expect(missing(all, [])()).toBe(5);
+    expect(missing(all, [])()).toBe(7);
     for (const gone of [
       'core/templates/cleo-gitignore',
       'core/new-source/rules.json',
       'core/dist/llm/catalog.json',
+      'core/dist/sessions/journal.js',
+      'core/dist/stamp.json',
       'core/migrations/tasks/0001',
       'core/schemas/deep/two.json',
     ])
       expect(missing(all, [gone])).toThrow(`reads: ${gone}`);
-    // Neither the package nor the repository has it: an optional lookup.
-    expect(missing([{ path: 'core/dist/package.json' }], ['core/dist/package.json'])()).toBe(1);
+    // Neither has it, or npm put it elsewhere: an optional lookup.
+    for (const path of ['core/dist/package.json', 'core/node_modules/zod'])
+      expect(missing([{ path }], [path])()).toBe(1);
     // A listing shows a folder; what it holds is looked for by itself.
     const listing = [{ path: 'core/schemas', list: 'direct' }];
     expect(missing(listing, ['core/schemas/deep/two.json'])()).toBe(1);
@@ -198,13 +211,18 @@ describe('T16481 packed init', () => {
     const trace = join(root, 'trace');
     mkdirSync(trace);
     const program = `
-      import { cpSync, existsSync, readdirSync } from 'node:fs';
+      import { cpSync, createReadStream, existsSync, readdirSync } from 'node:fs';
+      import { createRequire } from 'node:module';
       import { readFile } from 'node:fs/promises';
       const at = (path) => ${JSON.stringify(scope)} + '/' + path;
       existsSync(at('templates/gone'));
       readdirSync(at('templates'));
       cpSync(at('templates'), ${JSON.stringify(join(root, 'copy'))}, { recursive: true });
       await readFile(at('templates/here'));
+      createReadStream(at('templates/../stream')).on('error', () => {});
+      existsSync(new URL('file://' + at('url')));
+      await import('file://' + at('dist/imported.js')).catch(() => {});
+      try { createRequire(at('dist/index.js'))('./required.js'); } catch {}
       existsSync(${JSON.stringify(root)});`;
     const tracer = new URL('../lib/package-read-trace.mjs', import.meta.url).href;
     const { status, stderr } = spawnSync(
@@ -222,6 +240,10 @@ describe('T16481 packed init', () => {
         { path: 'core/templates', list: 'direct' },
         { path: 'core/templates', list: 'deep' },
         { path: 'core/templates/here' },
+        { path: 'core/stream' },
+        { path: 'core/url' },
+        { path: 'core/dist/imported.js' },
+        { path: 'core/dist/required.js' },
       ]),
     );
     expect(lines.every((line) => JSON.parse(line).path.startsWith('core/'))).toBe(true);
