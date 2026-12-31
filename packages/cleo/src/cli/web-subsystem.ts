@@ -25,7 +25,7 @@
  * @saga T11243 SG-RUNTIME-UNIFICATION
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -483,20 +483,26 @@ export function createWebSubsystem(
       // Open log file for stdio redirection (O_CREAT | O_APPEND).
       const logFileHandle = await open(logFile, 'a');
 
-      // Spawn the Studio adapter-node server detached.
-      const serverProcess = spawn('node', [webIndexPath], {
-        cwd: studioDir,
-        env: {
-          ...process.env,
-          HOST: host,
-          PORT: String(port),
-          ORIGIN: webOrigin(host, port),
-          CLEO_STUDIO_RUN: run,
-          CLEO_ROOT: process.env['CLEO_ROOT'] ?? process.cwd(),
-        },
-        detached: true,
-        stdio: ['ignore', logFileHandle.fd, logFileHandle.fd],
-      });
+      // Spawn the Studio adapter-node server detached. It has its own copy of the log handle, so
+      // ours closes here, also when the start throws (T16653).
+      let serverProcess: ChildProcess;
+      try {
+        serverProcess = spawn('node', [webIndexPath], {
+          cwd: studioDir,
+          env: {
+            ...process.env,
+            HOST: host,
+            PORT: String(port),
+            ORIGIN: webOrigin(host, port),
+            CLEO_STUDIO_RUN: run,
+            CLEO_ROOT: process.env['CLEO_ROOT'] ?? process.cwd(),
+          },
+          detached: true,
+          stdio: ['ignore', logFileHandle.fd, logFileHandle.fd],
+        });
+      } finally {
+        await logFileHandle.close();
+      }
 
       // Detach from the parent process so the server survives terminal close.
       serverProcess.unref();
@@ -519,8 +525,6 @@ export function createWebSubsystem(
       await rm(pidFile, { force: true });
       await writeFile(pidFile, String(serverProcess.pid));
       await rm(pidFileTmp, { force: true });
-
-      await logFileHandle.close();
 
       const alive = (): boolean =>
         serverProcess.exitCode === null && serverProcess.signalCode === null;

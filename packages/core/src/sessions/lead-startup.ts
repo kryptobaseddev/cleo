@@ -2,7 +2,11 @@
  * Passive startup evidence retained by a host, independently of model tool selection.
  * @task T15596
  */
-import { GOAL_RUN_STATES, RESUME_GOAL_BYTES } from '@cleocode/contracts/goal-runtime.js';
+import {
+  GOAL_RUN_STATES,
+  RESUME_GOAL_BYTES,
+  RESUME_GOAL_LINE_BYTES,
+} from '@cleocode/contracts/goal-runtime.js';
 import type { ResumeGoal, ResumeLeadRead } from '@cleocode/contracts/resume.js';
 import type { ResolvedProject } from '@cleocode/paths';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -79,21 +83,46 @@ const harnessJobs = z.object({
 // Accept counts only. A malformed local observation is a coverage gap, never
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
-const goalRead = z.literal('cleo goal status');
+const goalRead = z.enum(['cleo goal status', 'cleo goal status --open']);
+const goalState = z.enum([...GOAL_RUN_STATES, 'files-missing', 'not-driven', 'unrecognized']);
 const goal: z.ZodType<ResumeGoal> = z
-  .discriminatedUnion('status', [
+  .union([
     z.object({ status: z.literal('none') }),
-    z.object({ status: z.enum(['unknown', 'withheld']), read: goalRead }),
     z.object({
-      status: z.enum(GOAL_RUN_STATES),
-      selection: z.enum(['latest-live', 'latest-finished']).optional(),
+      status: z.literal('unknown'),
+      state: z.string().optional(),
+      read: goalRead,
+    }),
+    // Strict: a goal with a damaged fact must not pass as one whose facts were left out.
+    z.strictObject({ status: goalState, line: z.string().optional(), read: goalRead }),
+    z.object({
+      status: goalState,
+      selection: z.enum(['latest-live', 'latest-open', 'latest-finished']).optional(),
       goal: z.string().min(1),
+      line: z.string().optional(),
+      step: z.string().optional(),
+      text: z.string().optional(),
+      usage: z
+        .object({
+          tokenBudget: count.nullable(),
+          tokensUsed: count,
+          secondsUsed: count,
+          turnBudget: count.optional(),
+          secondsBudget: count.optional(),
+        })
+        .optional(),
+      planChange: z
+        .object({ plan: z.string(), to: z.string(), next: z.string().nullable() })
+        .optional(),
+      from: z.array(z.string()).optional(),
+      became: z.array(z.string()).optional(),
       runId: z.string().min(1),
       proven: count,
       total: count,
       counts: z.record(z.string(), count),
       byCriterion: z.record(z.string().min(1), z.string().min(1)).optional(),
       updatedAt: count,
+      stalledSince: count.optional(),
       next: z
         .object({
           id: z.string().min(1),
@@ -105,7 +134,9 @@ const goal: z.ZodType<ResumeGoal> = z
     }),
   ])
   .refine((row) => {
-    if (Buffer.byteLength(JSON.stringify(row)) > RESUME_GOAL_BYTES) return false;
+    const { line, ...facts } = { line: undefined, ...row };
+    if (Buffer.byteLength(JSON.stringify(facts)) > RESUME_GOAL_BYTES) return false;
+    if (line && Buffer.byteLength(line) > RESUME_GOAL_LINE_BYTES) return false;
     if (!('counts' in row)) return true;
     if ((row.counts['pass'] ?? 0) !== row.proven) return false;
     if (Object.values(row.counts).reduce((a, b) => a + b, 0) !== row.total) return false;
@@ -322,7 +353,7 @@ function projectEvidence(value: Board) {
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
-  if (data.goal?.status === 'unknown' || data.goal?.status === 'withheld') incomplete.push('goal');
+  if (data.goal && data.goal.status !== 'none' && !('runId' in data.goal)) incomplete.push('goal');
   if (data.changedSinceSave?.count === null) incomplete.push('decision changes');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;

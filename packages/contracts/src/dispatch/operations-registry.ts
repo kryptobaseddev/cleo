@@ -865,6 +865,26 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tasks',
+    operation: 'plans',
+    description:
+      'tasks.plans (query) — open plans with state, progress, people, next step and goal, or the plans a task id, slug or words name',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Task id, slug or plain words; every open plan without it',
+        cli: { positional: true },
+      },
+    ],
+  },
+  {
+    gateway: 'query',
+    domain: 'tasks',
     operation: 'completion.list',
     description: 'tasks.completion.list (query) — list typed completion criteria results',
     tier: 1,
@@ -4952,11 +4972,11 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: ['id', 'text'],
+    requiredParams: ['id', 'text', 'reason'],
     params: [
       { name: 'id', type: 'string', required: true, description: 'Current directive id' },
       { name: 'text', type: 'string', required: true, description: 'The whole new instruction' },
-      { name: 'reason', type: 'string', required: false, description: 'Why it changed' },
+      { name: 'reason', type: 'string', required: true, description: 'Why it changed' },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },
@@ -6730,8 +6750,9 @@ export const OPERATIONS: OperationDef[] = [
         name: 'action',
         type: 'string',
         required: false,
-        description: 'Omit to create a backup; restore takes backupId, restore.file takes file',
-        enum: ['restore', 'restore.file'],
+        description:
+          'Omit to create a backup; restore, keep and release take backupId, restore.file takes file',
+        enum: ['restore', 'restore.file', 'keep', 'release'],
       },
       {
         name: 'type',
@@ -6746,16 +6767,28 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Note to keep with the new backup',
       },
       {
+        name: 'keep',
+        type: 'string',
+        required: false,
+        description: 'Keep the new backup from every rotation, and why',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'keep, release: why',
+      },
+      {
         name: 'backupId',
         type: 'string',
         required: false,
-        description: 'ID of the backup to restore',
+        description: 'ID of the backup to restore, keep or release',
       },
       {
         name: 'scope',
         type: 'string',
         required: false,
-        description: 'Which backup to restore: of this project (default) or of the global store',
+        description: 'Which backup the ID names: of this project (default) or of the global store',
         enum: ['project', 'global'],
       },
       {
@@ -12759,5 +12792,81 @@ export const OPERATIONS: OperationDef[] = [
           'Minimum age (ms) of an unregistered process before reap eligibility (default: 600000).',
       },
     ] satisfies ParamDef[],
+  },
+  // T16332 — goal domain: read a project's goals. No start, close or approval here.
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'list',
+    description:
+      'goal.list (query) — live project goals or one named goal in any state, independent of a host session.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'slug', type: 'string', required: false, description: 'Only this project goal' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'status',
+    description:
+      'goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one), without check output.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Only goals serving this task',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'progress',
+    description:
+      'goal.progress (query) — compact progress of the goal run: tasks served, state of each criterion, the next one open, budget and blocker.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Only a goal serving this task',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'draft.show',
+    description:
+      'goal.draft.show (query) — one drafted goal contract with its lock and any issues. Writes nothing.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['slug'],
+    params: [
+      {
+        name: 'slug',
+        type: 'string',
+        required: true,
+        description: 'Goal slug, as goal.status lists it',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
 ];

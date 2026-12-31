@@ -22,6 +22,12 @@ describe('renderFind hidden terminal matches (T14929)', () => {
     );
   });
 
+  it('names the plan of a task that has one (T16616)', () => {
+    const out = renderFind({ results: [{ ...row, plan: 'queue-plan' }], total: 1 }, false);
+    expect(out).toContain('Plan: cleo docs fetch queue-plan');
+    expect(renderFind({ results: [row], total: 1 }, false)).not.toContain('Plan:');
+  });
+
   it('says nothing extra when nothing was hidden', () => {
     expect(renderFind({ results: [row], total: 1 }, false)).not.toContain('hidden');
     expect(renderFind({ results: [], total: 0 }, false)).toBe('No matching tasks found.');

@@ -9,6 +9,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { pruneAuditLog } from '../audit-prune.js';
 import { loadConfig } from '../config.js';
 import { CleoError } from '../errors.js';
+import { readHeldBackups } from '../store/backup-sidecar.js';
 
 export interface CleanupResult {
   target: string;
@@ -78,11 +79,14 @@ export async function cleanupSystem(
         for (const typeDir of readdirSync(backupBaseDir)) {
           const fullDir = join(backupBaseDir, typeDir);
           try {
+            const held = readHeldBackups(fullDir);
             for (const file of readdirSync(fullDir)) {
               if (file.endsWith('.meta.json')) {
                 const metaFilePath = join(fullDir, file);
                 try {
                   const meta = JSON.parse(readFileSync(metaFilePath, 'utf-8'));
+                  // T16713: a kept backup stays until it is released.
+                  if (meta.pinned === true || held.reason(meta.backupId) !== null) continue;
                   if (params.olderThan && meta.timestamp < params.olderThan) {
                     items.push(file.replace('.meta.json', ''));
                     if (!dryRun) {
