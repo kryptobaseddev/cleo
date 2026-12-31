@@ -215,7 +215,7 @@ describe('T14197 — docs full-text index', () => {
     // Fails after the text of the row has left the index.
     native.exec(
       `CREATE TEMP TRIGGER refuse BEFORE DELETE ON main.${DOCS_FTS_ROWS_TABLE} ` +
-        "WHEN OLD.slug <> '' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        "BEGIN SELECT RAISE(ABORT, 'refused'); END",
     );
     await removeDoc('harvest');
     await expect(syncDocsFts(projectRoot)).rejects.toThrow('refused');
@@ -225,6 +225,45 @@ describe('T14197 — docs full-text index', () => {
     native.exec('DROP TRIGGER temp.refuse');
     expect(await syncDocsFts(projectRoot)).toMatchObject({ indexed: 1, removed: 1, total: 2 });
     expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual(['orchard']);
+  });
+
+  it('T16772: a full store shows its own error and is writable once there is room', async () => {
+    for (const slug of ['garden', 'harvest', 'orchard']) await seed(slug, `${slug} parsnips`);
+    await syncDocsFts(projectRoot);
+    await removeDoc('garden');
+    await syncDocsFts(projectRoot);
+    const { native } = await bindTasksDomain(projectRoot);
+    const rows = () => native.prepare(`SELECT rowid, * FROM ${DOCS_FTS_ROWS_TABLE}`).all();
+    const before = rows();
+    const room = native.prepare('PRAGMA max_page_count').get()?.max_page_count;
+    const fill = () => {
+      const free = native.prepare('PRAGMA freelist_count').get()?.freelist_count;
+      native.exec(`INSERT INTO filler VALUES (zeroblob(${Number(free) * 4096}))`);
+      native.exec('PRAGMA max_page_count = 1'); // as small as the store is now
+    };
+    native.exec('CREATE TABLE filler (x BLOB)');
+
+    // Full while a row leaves the index: SQLite rolls back, and the savepoint is gone.
+    await removeDoc('harvest');
+    native.exec(
+      `CREATE TEMP TRIGGER grow BEFORE DELETE ON main.${DOCS_FTS_ROWS_TABLE} ` +
+        'BEGIN INSERT INTO filler VALUES (zeroblob(1000000)); END',
+    );
+    fill();
+    await expect(syncDocsFts(projectRoot)).rejects.toThrow('database or disk is full');
+    native.exec(`PRAGMA max_page_count = ${room}; DROP TRIGGER temp.grow`);
+    await expectWritable();
+    expect(rows()).toEqual(before);
+    expect(await syncDocsFts(projectRoot)).toMatchObject({ removed: 1, total: 1 });
+
+    // Full at the commit: the connection still counts as inside a transaction.
+    await seed('cellar', Array.from({ length: 6000 }, (_, i) => `radish${i}`).join(' '));
+    fill();
+    await expect(syncDocsFts(projectRoot)).rejects.toThrow('database or disk is full');
+    native.exec(`PRAGMA max_page_count = ${room}`);
+    await expectWritable();
+    expect(await syncDocsFts(projectRoot)).toMatchObject({ indexed: 1, total: 2 });
+    expect(await searchDocsFts(projectRoot, 'radish7', 10)).toEqual(['cellar']);
   });
 
   it('T16772: adds, updates, publishes and removes 300 times in one process', async () => {

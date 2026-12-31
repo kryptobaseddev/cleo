@@ -186,8 +186,8 @@ function ensureIndex(native: DatabaseSync): boolean {
  * A contentless FTS5 table keeps its deleted rows in `docs_fts_data` pages numbered from 2^53 on,
  * and SQLite can leave the last such number as the connection's `last_insert_rowid`. Node reads
  * it after every `StatementSync.run()`, on any table, and throws once the statement has taken
- * effect. Only an insert into an ordinary table replaces it, so row 0 comes and goes here. Call it
- * inside the savepoint of the delete, where the write lock is held.
+ * effect. Only an insert into an ordinary table replaces it, and one into a temporary table needs
+ * neither the write lock nor room in the store.
  */
 function narrowLastInsertRowid(native: DatabaseSync): void {
   const last = native
@@ -195,9 +195,31 @@ function narrowLastInsertRowid(native: DatabaseSync): void {
     .get();
   if (!last?.wide) return;
   native.exec(
-    `INSERT INTO ${DOCS_FTS_ROWS_TABLE}(rowid, slug, sha256) VALUES (0, '', ''); ` +
-      `DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = 0`,
+    'CREATE TEMP TABLE IF NOT EXISTS docs_fts_small_rowid (id INTEGER PRIMARY KEY); ' +
+      'INSERT OR REPLACE INTO temp.docs_fts_small_rowid VALUES (0)',
   );
+}
+
+/**
+ * Undo a failed sync and throw its error, also when the clean-up fails. A full store makes SQLite
+ * roll back by itself: the savepoint is gone then, and when its release was the commit the
+ * connection still counts as inside a transaction until a `ROLLBACK` (T16772).
+ */
+function undoSync(native: DatabaseSync, ownTransaction: boolean, error: unknown): never {
+  try {
+    if (native.isTransaction) {
+      native.exec(ownTransaction ? 'ROLLBACK' : 'ROLLBACK TO docs_fts_sync; RELEASE docs_fts_sync');
+    }
+  } catch {
+    // The first error says more.
+  }
+  try {
+    // A rollback does not take the number back.
+    narrowLastInsertRowid(native);
+  } catch {
+    // The first error says more.
+  }
+  throw error;
 }
 
 /**
@@ -290,6 +312,7 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
     }
   }
 
+  const ownTransaction = !native.isTransaction;
   native.exec('SAVEPOINT docs_fts_sync');
   try {
     const removeText = prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
@@ -310,15 +333,7 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
     narrowLastInsertRowid(native);
     native.exec('RELEASE docs_fts_sync');
   } catch (err) {
-    native.exec('ROLLBACK TO docs_fts_sync');
-    try {
-      // A rollback does not take the number back.
-      narrowLastInsertRowid(native);
-    } catch {
-      // The first error says more.
-    }
-    native.exec('RELEASE docs_fts_sync');
-    throw err;
+    undoSync(native, ownTransaction, err);
   }
   return {
     available: true,
