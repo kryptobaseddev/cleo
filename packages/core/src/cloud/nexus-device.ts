@@ -1470,6 +1470,7 @@ export class NexusDeviceStore {
           snap.hold.deviceId === parsed.deviceId &&
           snap.hold.credentialId === parsed.credentialId
         ) {
+          this.confirmRecoveryDirectorySync(() => this.assertRecoveryDirectory(directoryIdentity));
           return;
         }
         throw new NexusDeviceStoreError(
@@ -2186,8 +2187,46 @@ export class NexusDeviceStore {
         `could not write ${this.location}; the previous file is intact: ${detail}`,
       );
     }
-    fsyncDirectory(dir);
+    if (guard !== undefined) {
+      this.confirmRecoveryDirectorySync(guard);
+    } else {
+      fsyncDirectory(dir);
+    }
     return fingerprintOf(this.location);
+  }
+
+  /**
+   * A hold cannot report success after a best-effort directory sync. Failure
+   * after rename leaves a possibly held canonical file and must not roll it
+   * back or downgrade. An exact same-intent retry confirms sync again.
+   */
+  private confirmRecoveryDirectorySync(guard: () => void): void {
+    try {
+      guard();
+      const dir = dirname(this.location);
+      const fd = openSync(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | NO_FOLLOW);
+      try {
+        const opened = fstatSync(fd);
+        const current = lstatSync(dir);
+        if (
+          !opened.isDirectory() ||
+          current.isSymbolicLink() ||
+          opened.dev !== current.dev ||
+          opened.ino !== current.ino
+        ) {
+          throw new Error('recovery directory identity changed');
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      guard();
+    } catch {
+      throw new NexusDeviceStoreError(
+        'E_NEXUS_DEVICE_RECOVERY_HELD',
+        'recovery hold may already be written but directory durability was not confirmed; do not remove or downgrade it',
+      );
+    }
   }
 
   /**
