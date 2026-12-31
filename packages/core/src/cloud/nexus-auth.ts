@@ -606,35 +606,24 @@ export async function getNexusAccountStatus(
         checks.push(checkDevice(d, bearer, opts));
       }
     } catch (err) {
-      // A hold, an unknown format, or corrupt JSON might conceal quarantine.
-      // Do not fall back to a legacy session's network status probe. Valid
-      // v1 stores and ordinary unseal failures retain their old behavior.
-      if (
-        err instanceof NexusDeviceStoreError &&
-        (err.code === 'E_NEXUS_DEVICE_RECOVERY_HELD' ||
-          err.code === 'E_NEXUS_DEVICE_FILE_INVALID' ||
-          err.code === 'E_NEXUS_DEVICE_FILE_NEWER')
-      ) {
-        return [
-          {
-            apiUrl: only ?? resolveNexusApiUrl(),
-            state: 'unverified',
-            email: null,
-            organization: null,
-            expiresAt: null,
-            summary: err.message,
-          },
-        ];
-      }
-      // A device file that cannot be read never hides the session rows (review M1).
-      extra.push({
-        apiUrl: only ?? resolveNexusApiUrl(),
-        state: 'unverified',
-        email: null,
-        organization: null,
-        expiresAt: null,
-        summary: `device credentials unreadable: ${err instanceof Error ? err.message : String(err)}`,
-      });
+      // Any failure to read the canonical device store may conceal a hold
+      // (including permissions, links, invalid format, or generic I/O).
+      // Do not start a legacy session network probe unless that store read
+      // succeeded. A readable v1 store with per-entry unseal warnings is
+      // handled by the loop above and still permits its normal status rows.
+      return [
+        {
+          apiUrl: only ?? resolveNexusApiUrl(),
+          state: 'unverified',
+          email: null,
+          organization: null,
+          expiresAt: null,
+          summary:
+            err instanceof NexusDeviceStoreError
+              ? err.message
+              : 'canonical device credentials could not be verified; legacy status probe withheld',
+        },
+      ];
     }
   }
   for (const s of await store.list()) {
