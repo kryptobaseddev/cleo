@@ -761,7 +761,7 @@ describe('getNexusAccountStatus with device credentials (T12904)', () => {
     expect(row?.state).toBe('signed-in');
   });
 
-  it('an unreadable device store keeps the session rows and names the error (review M1)', async () => {
+  it('corrupt store refuses legacy status because corruption may hide a recovery hold', async () => {
     await store.put(API, {
       token: TOKEN,
       tokenType: 'Bearer',
@@ -772,10 +772,10 @@ describe('getNexusAccountStatus with device credentials (T12904)', () => {
     writeFileSync(devices.location, '{not json');
     const { fetchImpl } = mockNexus();
     const rows = await getNexusAccountStatus({ store, fetch: fetchImpl, deviceStore: devices });
-    expect(rows.map((r) => r.state).sort()).toEqual(['signed-in', 'unverified']);
-    expect(rows.find((r) => r.state === 'unverified')?.summary).toMatch(
-      /device credentials unreadable/,
-    );
+    expect(rows.map((r) => r.state)).toEqual(['unverified']);
+    expect(rows[0]?.summary).toMatch(/not valid JSON/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(readFileSync(devices.location, 'utf-8')).toBe('{not json');
   });
 
   it('a session of another user on the same origin is still shown (review L3)', async () => {
