@@ -60,7 +60,7 @@ function fixture(withEngine = true): string {
 /** Run `code` with `loadAkbEngine` of the package at `root`, in a new process. */
 function run(root: string, code: string) {
   const loader = JSON.stringify(pathToFileURL(join(root, LOADER)).href);
-  const script = `const { loadAkbEngine } = await import(${loader});\n${code}`;
+  const script = `const { hasAkbEngine, loadAkbEngine } = await import(${loader});\n${code}`;
   return spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: root,
     encoding: 'utf8',
@@ -161,6 +161,11 @@ describe('vendored AKB engine (T16148)', () => {
     const result = run(fixture(false), "loadAkbEngine('akb');");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('The published package leaves it out');
+  });
+
+  it.each([true, false])('tells whether the file is there: %s (T16792)', (there) => {
+    const result = run(fixture(there), 'console.log(hasAkbEngine());');
+    expect(result.stdout.trim(), result.stderr).toBe(String(there));
   });
 
   it('is not in the packed file list', () => {

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { configSet } from '../config/engine-ops.js';
 import { getConfigValue as getScopedConfigValue, unsetConfigValue } from '../config/registry.js';
 import {
   getConfigValue,
@@ -29,6 +30,13 @@ vi.mock('node:fs', async (importOriginal) => {
     writeFileSync: vi.fn(actual.writeFileSync),
     renameSync: vi.fn(actual.renameSync),
   };
+});
+
+// T16792: stands in for the file check of a published package; the file stays.
+const build = vi.hoisted(() => ({ installed: false }));
+vi.mock('../memory/pilot/akb-engine.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../memory/pilot/akb-engine.js')>();
+  return { ...actual, hasAkbEngine: () => !build.installed && actual.hasAkbEngine() };
 });
 
 const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
@@ -248,6 +256,7 @@ describe('readMemoryBackendSetting (T16115)', () => {
   });
 
   afterEach(async () => {
+    build.installed = false;
     vi.unstubAllEnvs();
     await rm(tempDir, { recursive: true, force: true });
   });
@@ -353,6 +362,56 @@ describe('readMemoryBackendSetting (T16115)', () => {
     await expect(setConfigValue('brain.backend', 'nonsense', projectDir)).rejects.toThrow();
     await setConfigValue('brain.autoCapture', false, projectDir);
     expect(await getRawConfigValue('brain.autoCapture', projectDir)).toBe(false);
+  });
+
+  it('refuses akb in a build without the engine file, on every way in (T16792)', async () => {
+    build.installed = true;
+    const text = '{"brain":{"autoCapture":true}}';
+    await writeProject(text);
+    await writeGlobal(text);
+    for (const [key, value] of [
+      ['brain.backend', 'akb'],
+      ['brain', { backend: 'akb' }],
+    ] as const) {
+      const refusal = {
+        codeName: 'E_MEMORY_BACKEND_UNAVAILABLE',
+        message: expect.stringMatching(/published package leaves it out.*SQLite answers/),
+      };
+      for (const global of [false, true])
+        await expect(setConfigValue(key, value, projectDir, { global })).rejects.toMatchObject(
+          refusal,
+        );
+      // The gateway and MCP operation.
+      expect(await configSet(projectDir, key, value)).toMatchObject({
+        success: false,
+        error: { code: refusal.codeName, message: refusal.message },
+      });
+    }
+    expect(await readFile(join(projectDir, '.cleo', 'config.json'), 'utf8')).toBe(text);
+    expect(await readFile(join(tempDir, 'global', 'config.json'), 'utf8')).toBe(text);
+
+    await expect(setConfigValue('brain.backend', 'nonsense', projectDir)).rejects.toThrow(
+      'brain.backend must be one of "sqlite", "akb"',
+    );
+    await setConfigValue('brain.backend', 'sqlite', projectDir);
+    expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'sqlite' });
+  });
+
+  it.each([
+    'project',
+    'global',
+  ])('counts akb in the %s config as sqlite in such a build, and other keys still change (T16792)', async (scope) => {
+    build.installed = true;
+    await (scope === 'project' ? writeProject : writeGlobal)('{"brain":{"backend":"akb"}}');
+    const setting = await readMemoryBackendSetting(projectDir);
+    expect(setting.backend).toBe('sqlite');
+    expect(setting.problem).toContain(`brain.backend in the ${scope} config is "akb"`);
+    expect(setting.problem).toContain(`cleo config set brain.backend sqlite --scope ${scope}`);
+    await loadConfig(projectDir);
+    const global = scope === 'global';
+    await setConfigValue('brain.autoCapture', false, projectDir, { global });
+    await setConfigValue('brain.backend', 'sqlite', projectDir, { global });
+    expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'sqlite' });
   });
 
   it('records who changes the check on side files, and refuses an unknown mode (T16578)', async () => {

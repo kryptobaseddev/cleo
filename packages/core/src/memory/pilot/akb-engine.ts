@@ -338,6 +338,17 @@ async function openForExport(
   return guardUpdates(store, engine.AkbError);
 }
 
+/**
+ * Whether the engine file is there. It is in a source checkout and not in the
+ * published package. The file is not read.
+ *
+ * @returns `true` when {@link loadAkbEngine} has a file to check and run.
+ * @task T16792
+ */
+export function hasAkbEngine(): boolean {
+  return existsSync(FILE);
+}
+
 let engine: VendoredEngine | undefined;
 
 /**

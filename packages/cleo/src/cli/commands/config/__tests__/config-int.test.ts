@@ -39,6 +39,13 @@ import { configSetCommand } from '../set.js';
 import { configShowCommand } from '../show.js';
 import { configValidateCommand } from '../validate.js';
 
+// T16792: stands in for the file check of a published package; the file stays.
+const build = vi.hoisted(() => ({ installed: false }));
+vi.mock('@cleocode/core/memory/pilot/akb-engine.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cleocode/core/memory/pilot/akb-engine.js')>();
+  return { ...actual, hasAkbEngine: () => !build.installed && actual.hasAkbEngine() };
+});
+
 // ---------------------------------------------------------------------------
 // Environment isolation — mirrors e3-integration.test.ts
 // ---------------------------------------------------------------------------
@@ -188,6 +195,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  build.installed = false;
   restoreEnv();
   if (projectRoot && existsSync(projectRoot)) {
     rmSync(projectRoot, { recursive: true, force: true });
@@ -313,6 +321,52 @@ describe('cleo config set — integration', () => {
     expect((await set('{"backend":"banana"}', 'project', 'brain')).envelope['success']).toBe(false);
     expect(readFileSync(files.project, 'utf8')).toBe(before);
     expect((await set('{"backend":"akb"}', 'project', 'brain')).envelope['success']).toBe(true);
+  });
+
+  it('refuses akb in an installed build with its own code and stores nothing (T16792)', async () => {
+    build.installed = true;
+    const files = {
+      project: join(projectRoot, '.cleo', 'config.json'),
+      global: getGlobalConfigPath(),
+    };
+    for (const scope of ['project', 'global'] as const) {
+      const set = (value: string) =>
+        invokeCli(configSetCommand as CommandDef, { key: 'brain.backend', value, scope });
+      const refused = await set('akb');
+      expect(refused.exitCode).toBe(6);
+      expect(refused.envelope['error']).toMatchObject({
+        codeName: 'E_MEMORY_BACKEND_UNAVAILABLE',
+        message: expect.stringMatching(/published package leaves it out.*SQLite answers/),
+      });
+      expect(existsSync(files[scope])).toBe(false);
+      expect((await set('banana')).envelope['error']).toMatchObject({
+        codeName: 'E_CONFIG_SET_FAILED',
+      });
+      expect((await set('sqlite')).exitCode).toBeNull();
+    }
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('config show names akb in the %s config of an installed build until it is put back (T16792)', async (scope) => {
+    const run = (cmd: unknown, args: RunArgs) => invokeCli(cmd as CommandDef, args);
+    const warnings = async () => {
+      const { envelope, exitCode } = await run(configShowCommand, { scope: 'merged' });
+      expect(exitCode).toBeNull();
+      return JSON.stringify((envelope['meta'] as { warnings?: unknown }).warnings ?? []);
+    };
+    const set = (value: string) => run(configSetCommand, { key: 'brain.backend', value, scope });
+    expect((await set('akb')).exitCode).toBeNull();
+    expect(await warnings()).not.toContain('W_MEMORY_BACKEND_UNAVAILABLE');
+
+    build.installed = true;
+    const shown = await warnings();
+    expect(shown).toContain('W_MEMORY_BACKEND_UNAVAILABLE');
+    expect(shown).toContain('published package leaves it out');
+    expect(shown).toContain(`cleo config set brain.backend sqlite --scope ${scope}`);
+    expect((await set('sqlite')).exitCode).toBeNull();
+    expect(await warnings()).not.toContain('W_MEMORY_BACKEND_UNAVAILABLE');
   });
 });
 

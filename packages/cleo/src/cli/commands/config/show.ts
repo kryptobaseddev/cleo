@@ -74,6 +74,26 @@ export const configShowCommand = defineCommand({
     try {
       const projectRoot = getProjectRoot();
       const config = await resolveCleoConfig({ scope, projectRoot });
+      const { brain } = config;
+      if (
+        typeof brain === 'object' &&
+        brain !== null &&
+        'backend' in brain &&
+        brain.backend === 'akb'
+      ) {
+        // T16792: loaded only for this value, so no other config pays for the check.
+        const [{ readMemoryBackendSetting }, { pushWarning }] = await Promise.all([
+          import('@cleocode/core/config'),
+          import('@cleocode/core/output'),
+        ]);
+        const { problem } = await readMemoryBackendSetting(projectRoot);
+        if (problem)
+          pushWarning({
+            code: 'W_MEMORY_BACKEND_UNAVAILABLE',
+            message: problem,
+            severity: 'warn',
+          });
+      }
       const result: ConfigShowResult = { scope, config };
       cliOutput(result, {
         command: 'config-show',

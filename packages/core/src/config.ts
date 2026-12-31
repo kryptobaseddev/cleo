@@ -434,14 +434,30 @@ function isPathTaken(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
-/** The backend a value names, if any, and every name there is. Loaded only when the setting is used. */
+/**
+ * The code of the refusal to set `akb` in a build without the engine file.
+ *
+ * @task T16792
+ */
+export const MEMORY_BACKEND_UNAVAILABLE = 'E_MEMORY_BACKEND_UNAVAILABLE';
+
+/** Why `akb` cannot be used in such a build (T16792). */
+const NO_AKB_ENGINE =
+  'this CLEO has no AKB engine. The published package leaves it out, and the memory pilot runs only from a source checkout. SQLite answers.';
+
+/**
+ * The backend a value names, if any, every name there is, and whether this
+ * build can run it. Loaded only when the setting is used.
+ */
 async function memoryBackendOf(
   value: unknown,
-): Promise<{ backend: MemoryBackendName | undefined; names: string }> {
+): Promise<{ backend: MemoryBackendName | undefined; names: string; runs: boolean }> {
   const { MEMORY_BACKEND_NAMES } = await import('@cleocode/contracts/memory/backend.js');
+  const backend = MEMORY_BACKEND_NAMES.find((name) => name === value);
   return {
-    backend: MEMORY_BACKEND_NAMES.find((name) => name === value),
+    backend,
     names: MEMORY_BACKEND_NAMES.map((name) => `"${name}"`).join(', '),
+    runs: backend !== 'akb' || (await import('./memory/pilot/akb-engine.js')).hasAkbEngine(),
   };
 }
 
@@ -450,10 +466,11 @@ async function memoryBackendOf(
  * project config first, then the global one, else `sqlite`.
  *
  * Unlike {@link loadConfig}, which skips an unreadable global config without a
- * word, any file that cannot be read and any other value count as `sqlite` and
- * come back with a `problem`. A link to nowhere and a project file that holds
- * only `null` are unreadable; only a missing file is silently skipped. The
- * problem names no file content, since the global config can hold provider keys.
+ * word, any file that cannot be read, any other value, and `akb` in a build
+ * without the engine file (T16792) count as `sqlite` and come back with a
+ * `problem`. A link to nowhere and a project file that holds only `null` are
+ * unreadable; only a missing file is silently skipped. The problem names no file
+ * content, since the global config can hold provider keys.
  *
  * It is not in {@link DEFAULTS}, so no config output changes while it is unset.
  *
@@ -494,8 +511,13 @@ export async function readMemoryBackendSetting(projectRoot: string): Promise<Mem
           : null;
     }
     if (value === undefined) continue;
-    const { backend, names } = await memoryBackendOf(value);
-    if (backend) return { backend };
+    const { backend, names, runs } = await memoryBackendOf(value);
+    if (backend && runs) return { backend };
+    if (backend)
+      return {
+        backend: 'sqlite',
+        problem: `brain.backend in the ${scope} config is "${backend}", but ${NO_AKB_ENGINE} Put it back: cleo config set brain.backend sqlite --scope ${scope}`,
+      };
     return {
       backend: 'sqlite',
       problem: `brain.backend in the ${scope} config is none of ${names}, so it counts as "sqlite".`,
@@ -662,13 +684,20 @@ export async function setConfigValue(
       ? parsed
       : null;
   if (typeof brain === 'object' && brain !== null && 'backend' in brain) {
-    const { backend, names } = await memoryBackendOf(brain.backend);
+    const { backend, names, runs } = await memoryBackendOf(brain.backend);
     if (!backend)
       // @sync-invariant none:input-shape an unknown backend is refused before any write
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `brain.backend must be one of ${names}. Nothing was changed.`,
         { fix: 'cleo config set brain.backend sqlite' },
+      );
+    if (!runs)
+      // @sync-invariant none:local-only a backend this build cannot run is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `brain.backend cannot be "${backend}": ${NO_AKB_ENGINE} Nothing was changed.`,
+        { codeName: MEMORY_BACKEND_UNAVAILABLE, fix: 'cleo config set brain.backend sqlite' },
       );
   }
   const sideFiles = /^sideFiles(\.|$)/.test(key)
