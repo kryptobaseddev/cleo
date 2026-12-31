@@ -1477,11 +1477,15 @@ class FakeNexus {
       // As cleo-nexus T123: never below what it holds, one per replica.
       const replicaId = m[1] ?? '';
       const lastReplicaSeq = body['lastReplicaSeq'] as number | null;
+      const successor = body['successor'] as string;
+      const stored = this.retirements.get(replicaId);
+      if (stored && (stored.successor !== successor || stored.lastReplicaSeq !== lastReplicaSeq)) {
+        throw new ApiFail(409, 'E_CONFLICT', { reason: 'retired', ...stored });
+      }
       const head = s.segments.filter((x) => x.replicaId === replicaId).at(-1)?.replicaSeq;
       if (head !== undefined && (lastReplicaSeq === null || lastReplicaSeq < head)) {
         throw new ApiFail(409, 'E_CONFLICT', { reason: 'retire-below-head', head });
       }
-      const successor = body['successor'] as string;
       this.retirements.set(replicaId, { successor, lastReplicaSeq });
       return this.ok({
         retirement: {
@@ -7532,6 +7536,82 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(sql(a, "SELECT title FROM tasks_tasks WHERE id = 'T23'")).toHaveLength(1);
       expect(sql(b, 'SELECT id FROM _sync_conflict')).toEqual([]);
     }, 120_000);
+
+    it.each([
+      ['the same backup, twice', false],
+      ['a backup from before link --rebind', true],
+    ])(
+      'T16781: %s: the store syncs both ways again',
+      async (_what, rebindFirst) => {
+        const { a, aDb, b, bDb } = await journalDevices(true);
+        if (!b || !bDb) throw new Error('no B');
+        const write = (m: Machine, file: string, statement: string) =>
+          on(m, async () => (await storeOf(file)).exec(statement));
+        const old = a.replicaId;
+        const backup = path.join(base, 'backup.db');
+        await on(a, async () => {
+          (await storeOf(aDb)).exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        });
+        fs.copyFileSync(aDb, backup);
+        const putBack = async () => {
+          _resetDualScopeDbCache();
+          for (const s of ['', '-wal', '-shm']) fs.rmSync(`${aDb}${s}`, { force: true });
+          fs.copyFileSync(backup, aDb);
+          a.replicaId = await on(
+            a,
+            async () =>
+              ensureProjectReplica(await storeOf(aDb), { dbPath: aDb, mode: 'live' }).replicaId,
+          );
+          expect(a.replicaId).not.toBe(old);
+        };
+        const goesOn = async (n: number) => {
+          await write(a, aDb, insertTask(`TA${n}`, `from A ${n}`));
+          await write(b, bDb, insertTask(`TB${n}`, `from B ${n}`));
+          for (const m of [a, b, a, b]) await sync(m);
+          for (const m of [a, b]) {
+            expect(
+              sql(m, `SELECT id FROM tasks_tasks WHERE id IN ('TA${n}', 'TB${n}') ORDER BY id`),
+            ).toEqual([{ id: `TA${n}` }, { id: `TB${n}` }]);
+          }
+        };
+
+        if (rebindFirst) {
+          const attached = await on(a, () =>
+            attachProjectReplica({
+              apiUrl: API,
+              bearer: a.token,
+              deviceId: a.deviceId,
+              projectId: REMOTE_PROJECT,
+              projectRoot: a.root,
+              cliVersion: '2026.12.35',
+              rebind: true,
+              fetch: fake.fetch,
+            }),
+          );
+          a.replicaId = attached.replica.replicaId;
+          link(a);
+        } else await putBack();
+        await goesOn(1);
+        const first = a.replicaId;
+        expect(fake.retirements.get(old)?.successor).toBe(first);
+
+        await putBack();
+        expect(a.replicaId).not.toBe(first);
+        await goesOn(2);
+        // The first retirement stands, and no store was told of another one.
+        expect(fake.retirements.get(old)?.successor).toBe(first);
+        for (const m of [a, b]) {
+          expect(
+            sql(m, `SELECT successor FROM _sync_retired WHERE replica_id = '${old}'`),
+            m.name,
+          ).toEqual([{ successor: first }]);
+          expect(sql(m, 'SELECT id FROM _sync_conflict'), m.name).toEqual([]);
+        }
+        // What A wrote before the backup was put back the second time is there, too.
+        expect(sql(a, "SELECT id FROM tasks_tasks WHERE id = 'TA1'")).toHaveLength(1);
+      },
+      120_000,
+    );
 
     /** SQL that change capture does not see: a write outside the journal. */
     const uncaptured = (db: DatabaseSync, statement: string) => {

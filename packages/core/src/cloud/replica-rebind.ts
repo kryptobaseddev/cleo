@@ -119,13 +119,16 @@ export async function completeServerRebind(
         owed = retireAtServerHead(db, owed, head);
         continue;
       }
-      // Another Nexus device holds the old id, or none does: this one cannot retire it, and
-      // nothing can be sent under it from here. The announced retire stays unconfirmed.
+      // The old id is retired already (a backup put back twice, T16781), another Nexus device
+      // holds it, or none does. Nothing can be sent under it from here, and this store's own
+      // announcement would be wrong.
       if (
+        reasonOf(err) === 'retired' ||
         reasonOf(err) === 'not-pinned-or-owner' ||
         (err instanceof NexusError && err.code === 'E_NOT_FOUND')
       ) {
-        break;
+        clearPendingRebind(db, owed.to, owed);
+        return owed;
       }
       throw refused('the server refused to retire the old replica', err);
     }
