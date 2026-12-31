@@ -7987,7 +7987,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
       expect(refused.message).toContain('this one has less of zz_vault_files');
       expect(refused.fix).toContain('This one was not stored, so nothing is lost.');
-      expect(refused.fix).toContain('cleo cloud pull --force');
+      expect(refused.fix).toContain('`cleo cloud pull` brings the files back');
       expect(refused.fix).not.toContain('upgrade');
 
       const said = async () => {

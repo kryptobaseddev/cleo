@@ -581,6 +581,12 @@ function recordRefusal(conn: NexusVaultConnection, t: VaultTarget, err: unknown)
   });
 }
 
+/** The command that brings lost files back; a store that syncs keeps everything it has (T16798). */
+const bringsFilesBack = (syncs: boolean): string =>
+  syncs
+    ? '`cleo cloud pull` brings the files back from the newest snapshot and replaces nothing that is here'
+    : '`cleo cloud pull --force` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before';
+
 /** Of a snapshot's files, those only snapshots carry: not git's, not this machine's (T16798). */
 function snapshotsOwn(
   t: VaultTarget,
@@ -691,7 +697,7 @@ async function checkMissingFiles(a: {
       ]
         .filter(Boolean)
         .join('. '),
-      `no snapshot was written${isJournalSnapshot(parent) ? ', and changes are still sent and received. `cleo cloud pull` brings the files back from the newest snapshot and replaces nothing that is here' : '. `cleo cloud pull --force` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before'}. If they were removed on purpose, run \`cleo cloud push --confirm-missing\``,
+      `no snapshot was written${isJournalSnapshot(parent) ? ', and changes are still sent and received' : ''}. ${bringsFilesBack(isJournalSnapshot(parent))}. If they were removed on purpose, run \`cleo cloud push --confirm-missing\``,
     );
     recordRefusal(conn, t, err);
     throw err;
@@ -1715,7 +1721,7 @@ async function appendCheckpoint(a: {
         err instanceof NexusError && (err.code === 'E_REGRESSION' || err.code === 'E_VALIDATION');
       if (countRefusal && attempt === 0) continue;
       if (countRefusal) {
-        throw snapshotRefusedError(err, undefined);
+        throw snapshotRefusedError(err, undefined, false);
       }
       throw err;
     }
@@ -1728,7 +1734,11 @@ async function appendCheckpoint(a: {
 }
 
 /** A snapshot Cleo Nexus refused: its own reason and advice, else `fallback` (T16797). */
-function snapshotRefusedError(err: NexusError, fallback: string | undefined): NexusAccountError {
+function snapshotRefusedError(
+  err: NexusError,
+  fallback: string | undefined,
+  syncs: boolean,
+): NexusAccountError {
   const advice = serverAdvice(err);
   return vaultError(
     'E_NEXUS_VAULT_REFUSED',
@@ -1736,7 +1746,7 @@ function snapshotRefusedError(err: NexusError, fallback: string | undefined): Ne
     advice === null
       ? fallback
       : err.details?.['refusal'] === 'snapshot-drops'
-        ? `${advice} If this copy only lost files, \`cleo cloud pull --force\` brings them back from the newest snapshot: it says first what it replaces, and saves this copy before.`
+        ? `${advice} If this copy only lost files, ${bringsFilesBack(syncs)}.`
         : advice,
   );
 }
@@ -2358,6 +2368,7 @@ async function pushJournalCheckpoint(
               vaultOnlyChanged
                 ? 'nothing was written; this snapshot changed files or databases the journal never carries, and a Cleo Nexus server without snapshot-authoritative keys (T12999) reconciles them against the journal: upgrade the server, then push again (if another device wrote during the push, `cleo cloud sync` first)'
                 : 'nothing was written; another device may have written during the push: run `cleo cloud sync`, then push again',
+              true,
             );
           }
           throw err;
