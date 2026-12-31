@@ -163,7 +163,7 @@ function sumDeltas(parts: readonly TableDeltas[]): TableDeltas {
 }
 
 /**
- * The segment metadata of `txns` (§2.8): op count, HLC range over every
+ * The segment metadata of `txns` (§2.8): op count (at least one per transaction), HLC range over every
  * transaction and op, per-table deltas and per-transaction deltas
  * (segment/v3), at this build's sync schema version.
  *
@@ -177,7 +177,8 @@ export function segmentMetaOf(
   const txnDeltas = txns.map((t, i) => ({ txn: i, deltas: deltasOf(t.ops) }));
   return {
     schemaVersion: SYNC_SCHEMA_VERSION,
-    opCount: txns.reduce((n, t) => n + t.ops.length, 0),
+    // A `retire` changes no row, and the server wants one op or more per transaction (T16699).
+    opCount: txns.reduce((n, t) => n + Math.max(1, t.ops.length), 0),
     hlcMin: hlcs[0] as string,
     hlcMax: hlcs[hlcs.length - 1] as string,
     deltas: sumDeltas(txnDeltas.map((t) => t.deltas)),
