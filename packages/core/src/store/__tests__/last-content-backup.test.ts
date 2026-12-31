@@ -158,7 +158,7 @@ describe('rotation of made-up backups', () => {
     }
   });
 
-  it('lets the larger one go when it is released, never the newest with tasks', () => {
+  it('lets the larger one go when it is released, never the newest with tasks', async () => {
     const large = backup(20, 100);
     const small = backup(10, 5);
     for (const id of [large, small]) releaseBackupSet(dir, id, 'deleted on purpose');
@@ -173,9 +173,9 @@ describe('rotation of made-up backups', () => {
     store(join(dir, `tasks-${stamp(40)}.db`), 70);
     const notice = () => droppedContentNotice(dir, left().at(-1) ?? '');
     for (const id of left().slice(1, -1)) rmSync(join(dir, `cleo.db.${id}`));
-    expect(notice()).toContain(`cleo backup release session-end-${stamp(40)} --reason`);
+    expect(await notice()).toContain(`cleo backup release session-end-${stamp(40)} --reason`);
     releaseBackupSet(dir, `session-end-${stamp(40)}`, 'deleted on purpose');
-    expect(notice()).not.toContain('release');
+    expect(await notice()).not.toContain('release');
   });
 
   it('takes a time more than a day ahead for no time', () => {
@@ -422,7 +422,7 @@ describe('random histories, judged by what lies on the disk', () => {
                   rotateBackupDir(dir, 1 + random(4), type),
                 );
               if (type !== 'snapshot') continue;
-              const said = droppedContentNotice(dir, id) ?? '';
+              const said = (await droppedContentNotice(dir, id)) ?? '';
               for (const [, named, count, word] of said.matchAll(
                 /(\S+) holds (\d+) (task\(s\)|memory entries|project\(s\))/g,
               )) {

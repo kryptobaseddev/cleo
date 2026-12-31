@@ -32,7 +32,6 @@ import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
-import { shellQuote } from '../lib/shell-quote.js';
 import { getLogger } from '../logger.js';
 import {
   openStoreRecoverySnapshot,
@@ -1144,7 +1143,10 @@ function contentText(content: BackupContent): string {
  * @returns The sentences, naming the backups that are kept, or `null`.
  * @task T16817
  */
-export function droppedContentNotice(backupDir: string, backupId: string): string | null {
+export async function droppedContentNotice(
+  backupDir: string,
+  backupId: string,
+): Promise<string | null> {
   try {
     const keeper = new ContentKeeper(backupDir);
     const copies = keeper.all();
@@ -1167,6 +1169,8 @@ export function droppedContentNotice(backupDir: string, backupId: string): strin
     const first = kept[0];
     if (first === undefined) return null;
     const scope = first.kind === 'tasks' ? '' : ' --scope global';
+    // Loaded here: every open of a store loads this module (gate 39).
+    const { shellQuote } = await import('../lib/shell-quote.js');
     const from = first.copy.id.startsWith('session-end-')
       ? `--snapshot ${shellQuote(first.copy.path)}`
       : `--id ${first.copy.id}`;

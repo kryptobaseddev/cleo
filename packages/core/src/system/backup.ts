@@ -566,7 +566,7 @@ export async function createBackup(
     }
   }
 
-  const dropped = opts?.destination ? null : droppedContentNotice(backupDir, backupId);
+  const dropped = opts?.destination ? null : await droppedContentNotice(backupDir, backupId);
   return {
     backupId,
     path: backupDir,
@@ -1391,7 +1391,7 @@ export async function createGlobalBackup(opts?: {
       );
     }
   }
-  const dropped = opts?.destination ? null : droppedContentNotice(backupDir, backupId);
+  const dropped = opts?.destination ? null : await droppedContentNotice(backupDir, backupId);
   return {
     backupId,
     path: backupDir,
