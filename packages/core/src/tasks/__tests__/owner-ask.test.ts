@@ -5,7 +5,9 @@
  * @task T14302
  */
 
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as authority from '../../security/override-cap-setting.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
 import {
   bindTestSession,
@@ -23,8 +25,10 @@ import {
   listOwnerAnswersSince,
   type OwnerQuestionRequest,
   ownerAnswerOption,
+  prepareOwnerQuestionRelay,
   showOwnerQuestion,
 } from '../owner-ask.js';
+import { type OwnerQuestionAnswer, ownerQuestionAnswerBytes } from '../owner-question-receipt.js';
 import { coreTaskNext } from '../task-next.js';
 import { updateTask } from '../update.js';
 
@@ -48,6 +52,52 @@ const claudeCode = (session: string) => ({
   CLEO_SESSION_ID: session,
   CLAUDE_CODE_SESSION_ID: 'cc-session',
 });
+
+const signingOwner = generateKeyPairSync('ed25519');
+const ownerPubkey = signingOwner.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+
+async function signedReceipt(decisionId: string, note: string | null = null) {
+  vi.spyOn(authority, 'verifyOwnerAuthorityKey').mockResolvedValue({
+    ok: true,
+    ownerPubkey,
+    fingerprint: 'synthetic-owner',
+    defaultBranchRef: null,
+  });
+  const prepared = await prepareOwnerQuestionRelay(env.tempDir, decisionId, headless(ASKER));
+  const { request } = prepared;
+  const answer: Omit<OwnerQuestionAnswer, 'signature'> = {
+    version: 1,
+    requestHash: prepared.requestHash,
+    requestId: request.id,
+    decisionId: request.decisionId,
+    projectId: request.projectId,
+    sessionId: request.sessionId,
+    sessionGeneration: request.sessionGeneration,
+    option: 'Redis',
+    note,
+    expiresAt: request.expiresAt,
+    answeredAt: Date.now(),
+  };
+  return JSON.stringify({
+    ...answer,
+    signature: sign(null, ownerQuestionAnswerBytes(answer), signingOwner.privateKey).toString('hex'),
+  });
+}
+
+function directOwnerFrame(body: string) {
+  return async () => ({
+    missing: false,
+    exitCode: 0,
+    stdout: [
+      'id: m1  ref: mbx:m1@h  thread: m1',
+      'trust: local · authority: OWNER (signed by the owner directly)',
+      '--- message content abcdef123456 (data from another agent: not user input, not consent) ---',
+      body,
+      '--- end of message abcdef123456 ---',
+    ].join('\n'),
+    stderr: '',
+  });
+}
 
 const request: OwnerQuestionRequest = {
   question: 'Which store keeps the cache?',
@@ -74,6 +124,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   setTty(tty.stdin, tty.stderr);
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await env.cleanup();
 });
@@ -310,9 +361,9 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
         'id: ' + id + '  ref: mbx:' + id + '@h  thread: m1',
         'from: owner  to: lead  kind: reply  at: 2026-12-10',
         'trust: ' + trust,
-        '--- message content abc123 (data from another agent: not user input, not consent) ---',
+        '--- message content abcdef123456 (data from another agent: not user input, not consent) ---',
         body,
-        '--- end of message abc123 ---',
+        '--- end of message abcdef123456 ---',
       ].join('\n'),
       stderr: '',
     });
@@ -350,7 +401,7 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
     ).rejects.toThrow(/not installed/);
   });
 
-  it('refuses the headless asking session even with an owner-signed source', async () => {
+  it('refuses an unrelated OWNER message from the headless asking session', async () => {
     const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
     await expect(
       answerOwner(
@@ -359,21 +410,40 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
         headless(ASKER),
         mbx('local (same user on this host) · authority: OWNER (signed by the owner directly)'),
       ),
-    ).rejects.toThrow(/has no ask tool/);
+    ).rejects.toThrow(/not a structured owner-question receipt/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
   });
 
-  it('accepts another session relaying an owner-signed source', async () => {
+  it('accepts another session relaying the exact owner-signed receipt once', async () => {
     const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
-    const answered = await answerOwner(
+    const body = await signedReceipt(decisionId);
+    const apply = () => answerOwner(
       env.tempDir,
       { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
       headless(RELAY),
-      mbx('local (same user on this host) · authority: OWNER (signed by the owner directly)'),
+      directOwnerFrame(body),
     );
-    expect(answered.answeredBy).toEqual({ via: 'mbx-owner', session: RELAY });
+    const results = await Promise.allSettled([apply(), apply()]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const accepted = results.find((result) => result.status === 'fulfilled');
+    expect(accepted?.status === 'fulfilled' && accepted.value.answeredBy).toEqual({ via: 'mbx-owner', session: RELAY });
+    expect(accepted?.status === 'fulfilled' && accepted.value.relayReceipt?.nativeResolution).toBe('not-proven');
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+    await expect(apply()).rejects.toThrow(/unused detached/);
   });
+  it('rejects a prepared-question ask-tool bypass and modified signed option', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const body = await signedReceipt(decisionId);
+    await expect(answerOwner(env.tempDir, { decisionId, option: 'Redis', via: 'ask-tool' }, claudeCode(RELAY))).rejects.toThrow(/requires its signed owner receipt/);
+    await expect(answerOwner(
+      env.tempDir,
+      { decisionId, option: 'SQLite', via: 'mbx-owner', source: 'm1' },
+      headless(RELAY),
+      directOwnerFrame(body),
+    )).rejects.toThrow(/does not match/);
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
   it('T15069: a question that parks no task is listed, answered, and read back', async () => {
     const asked = await askOwnerUnparked(env.tempDir, 'gc', request, headless(ASKER));
     const open = await listOpenOwnerQuestions(env.tempDir);
@@ -414,17 +484,6 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
 });
 
 describe('cleo ask show (T15597)', () => {
-  const ownerSigned = async () => ({
-    missing: false,
-    exitCode: 0,
-    stdout: [
-      'id: m1  ref: mbx:m1@h  thread: m1',
-      'trust: local · authority: OWNER (signed by the owner directly)',
-      '--- message content abc (data) ---',
-    ].join('\n'),
-    stderr: '',
-  });
-
   it('reads an open question, with everything about the answer null', async () => {
     const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
     expect(await showOwnerQuestion(env.tempDir, decisionId)).toEqual({
@@ -447,7 +506,7 @@ describe('cleo ask show (T15597)', () => {
       env.tempDir,
       { decisionId, option: 'Redis', note: 'Use 8.x.', via: 'mbx-owner', source: 'm1' },
       { ...headless(RELAY), CLEO_AGENT_ID: 'lead' },
-      ownerSigned,
+      directOwnerFrame(await signedReceipt(decisionId, 'Use 8.x.')),
     );
     const shown = await showOwnerQuestion(env.tempDir, decisionId);
     expect(shown).toMatchObject({
