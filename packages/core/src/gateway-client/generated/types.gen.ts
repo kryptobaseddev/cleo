@@ -15227,9 +15227,13 @@ export type MutateDocsPublishData = {
          */
         toPath?: string;
         /**
-         * Attachment to publish
+         * Document to publish to a file: a slug or file name (its current version), or an attachment ID or SHA-256 (that version). Required when the owner has several documents
          */
         attachmentId?: string;
+        /**
+         * Check a file publication and report what would be written, without writing. File target only
+         */
+        dryRun?: boolean;
         /**
          * Required document reference for PR publication
          */
@@ -17521,6 +17525,51 @@ export type QueryWorktreeListResponses = {
 };
 
 export type QueryWorktreeListResponse = QueryWorktreeListResponses[keyof QueryWorktreeListResponses];
+
+export type MutateWorktreeCreateData = {
+    body: {
+        /**
+         * Task it is for
+         */
+        taskId: string;
+        /**
+         * Branch, tag or commit to start from (default: the default branch of the remote, fetched now)
+         */
+        base?: string;
+        /**
+         * What it is for; kept in the lifecycle log
+         */
+        purpose?: string;
+        /**
+         * Complete a worktree whose making was cut off
+         */
+        finish?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/create';
+};
+
+export type MutateWorktreeCreateResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreeCreateResponse = MutateWorktreeCreateResponses[keyof MutateWorktreeCreateResponses];
 
 export type MutateWorktreePruneData = {
     body?: {

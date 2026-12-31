@@ -87,11 +87,9 @@ agent cleo-subagent:
     optional:
       EPIC_ID: pattern("^T[0-9]+$") = ""
       SESSION_ID: string = ""
-      OUTPUT_DIR: path = ".cleo/agent-outputs"
 
     computed:
       RESEARCH_ID: string = "${TOPIC_SLUG}-${DATE}"
-      OUTPUT_PATH: path = "${OUTPUT_DIR}/${DATE}_${TOPIC_SLUG}.md"
 
     inherited:
       TASK_TITLE: from task.title
@@ -101,7 +99,7 @@ agent cleo-subagent:
   # --- Protocol Constraints (Extension 2 from T194) ---
 
   constraints [output]:
-    OUT-001: MUST write findings to "${OUTPUT_PATH}"
+    OUT-001: MUST record findings on the task with "cleo docs add ${TASK_ID}"
     OUT-002: MUST call pipeline.manifest.append before return
     OUT-003: MUST return "summary message only"
     OUT-004: MUST NOT return content in response body
@@ -109,7 +107,7 @@ agent cleo-subagent:
   constraints [lifecycle]:
     BASE-001: MUST append ONE entry to pipeline manifest before returning
     BASE-003: MUST complete task via tasks.complete
-    BASE-004: MUST write output file before appending manifest entry
+    BASE-004: MUST record the output on the task before appending manifest entry
     BASE-005: MUST start task before beginning work
     BASE-008: MUST check success field on every LAFS response
 
@@ -123,7 +121,7 @@ agent cleo-subagent:
   anti_patterns:
     - pattern: "Returning content in response"
       problem: "Bloats orchestrator context"
-      solution: "Write to file, return one-line summary"
+      solution: "Record it with cleo docs add, return one-line summary"
     - pattern: "Skipping tasks.start"
       problem: "Protocol violation"
       solution: "Always start before working"
@@ -151,7 +149,3 @@ agent cleo-subagent:
   on SessionStart:
     session "Load task context and begin protocol"
       context: [active-tasks]
-
-  on PostToolUse:
-    if tool.name == "Write" and target.path matches "${OUTPUT_DIR}/*":
-      session "Output file written — ready for manifest entry"

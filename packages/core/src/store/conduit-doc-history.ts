@@ -52,7 +52,11 @@ import {
   sectionCrdtStates,
 } from './schema/cleo-project/conduit.js';
 import type { ConduitDocMigrationLedgerRow } from './schema/cleo-project/docs.js';
-import { conduitDocMigrationLedger, docsAttachments } from './schema/cleo-project/docs.js';
+import {
+  conduitDocMigrationLedger,
+  docsAttachmentRefs,
+  docsAttachments,
+} from './schema/cleo-project/docs.js';
 import { getDb, getNativeDb, type NodeSQLiteDatabase } from './sqlite.js';
 
 /**
@@ -520,8 +524,13 @@ export async function resolveRegistryRowDocSlug(
     .where(eq(conduitAttachments.uid, only.uid))
     .get();
   if (!doc?.slug) return own;
-  // A yielded row is a version of the doc whose slug it yielded, of no other.
-  if (own !== null && row.uid != null && own !== yieldedDocSlug(doc.slug, row.uid)) return own;
+  // A yielded row is a version of the doc whose slug it yielded, of no other. The doc can have
+  // been renamed since (T16544).
+  const uid = row.uid;
+  if (own !== null && uid != null && own !== yieldedDocSlug(doc.slug, uid)) {
+    const earlier = (await listConduitDocAliases(db)).get(only.uid) ?? [];
+    if (!earlier.some((slug) => own === yieldedDocSlug(slug, uid))) return own;
+  }
   return doc.slug;
 }
 
@@ -822,6 +831,97 @@ export async function listConduitHistorySha256Set(projectRoot: string): Promise<
   for (const row of versionRows) set.add(row.contentHash);
   for (const row of docRows) set.add(row.contentHash);
   return set;
+}
+
+/**
+ * The docs whose recorded version history names each content hash.
+ *
+ * @param projectRoot - Project root.
+ * @returns Content hash to the uids of the docs that had it as a version.
+ * @task T16544
+ */
+export async function listConduitVersionDocs(
+  projectRoot: string,
+): Promise<Map<string, Set<string>>> {
+  const db = await getDb(projectRoot);
+  const rows = await db
+    .select({
+      doc: conduitAttachmentVersions.attachmentUid,
+      hash: conduitAttachmentVersions.contentHash,
+    })
+    .from(conduitAttachmentVersions)
+    .all();
+  const docs = new Map<string, Set<string>>();
+  for (const { doc, hash } of rows) {
+    if (doc) docs.set(hash, (docs.get(hash) ?? new Set<string>()).add(doc));
+  }
+  return docs;
+}
+
+/**
+ * The earlier slugs of each doc.
+ *
+ * @param projectRoot - Project root or an already open read snapshot.
+ * @returns Doc uid to its old slugs.
+ * @task T16544
+ */
+export async function listConduitDocAliases(
+  projectRoot: string | NodeSQLiteDatabase,
+): Promise<Map<string, string[]>> {
+  const db = await dbForDocRead(projectRoot);
+  const aliases = new Map<string, string[]>();
+  for (const { slug, docUid } of await db.select().from(conduitDocSlugAliases).all()) {
+    aliases.set(docUid, [...(aliases.get(docUid) ?? []), slug]);
+  }
+  return aliases;
+}
+
+/**
+ * An owner of a doc whose version history records these bytes, for a version row that is about
+ * to lose its last owner. Call inside the caller's transaction.
+ *
+ * @param db - The caller's transaction handle.
+ * @param sha256 - Content hash of the version.
+ * @param docUid - The doc being removed: its owners come before those of another doc that had
+ *   the same text.
+ * @returns The owner, or undefined when no doc that still has a row with its slug has one.
+ * @task T16544
+ */
+export async function findOwnerOfVersion(
+  db: NodeSQLiteDatabase,
+  sha256: string,
+  docUid?: string,
+): Promise<Pick<typeof docsAttachmentRefs.$inferSelect, 'ownerType' | 'ownerId'> | undefined> {
+  const docs = await db
+    .selectDistinct({ uid: conduitAttachments.uid, slug: conduitAttachments.slug })
+    .from(conduitAttachmentVersions)
+    .innerJoin(
+      conduitAttachments,
+      eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+    )
+    .where(eq(conduitAttachmentVersions.contentHash, sha256))
+    .orderBy(asc(conduitAttachments.uid))
+    .all();
+  const { resolveDocRef } = await import('../docs/slug-rename.js');
+  for (const { uid, slug } of [
+    ...docs.filter((doc) => doc.uid === docUid),
+    ...docs.filter((doc) => doc.uid !== docUid),
+  ]) {
+    if (!slug) continue;
+    // The doc's own row has its live slug, or an earlier one no other doc has now. A doc can
+    // also resolve to another doc's row with the same text, whose owners are not its own.
+    const own = (await resolveDocRef(db, slug, { quiet: true }))?.ownRow;
+    if (!own?.slug || isYieldedDocSlug(own.slug, own.uid)) continue;
+    if ((await resolveConduitDocUid(db, own.slug)) !== uid) continue;
+    const owner = await db
+      .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
+      .from(docsAttachmentRefs)
+      .where(eq(docsAttachmentRefs.attachmentId, own.id))
+      .orderBy(asc(docsAttachmentRefs.ownerType), asc(docsAttachmentRefs.ownerId))
+      .get();
+    if (owner) return owner;
+  }
+  return undefined;
 }
 
 /**
@@ -1228,19 +1328,24 @@ export async function writeSectionCrdtState(
 }
 
 /**
- * Rebase every local CRDT state of a document onto a landed version.
+ * Move the local CRDT states that belong to one version onto the version a
+ * local update landed on top of it.
  *
- * Called when an apply lands a new version: the local Loro state is reset
- * onto the landed base (`base_version_uid`) so stale local edits do not
- * silently diverge from the synced history (spec §10).
+ * Only the docs write path calls this. A sync apply does not: it moves the
+ * head and leaves the states on the version they were made for, so a state is
+ * the text of the head only while its `base_version_uid` names the head. A
+ * state of any other version keeps its base and stays recognizably old (T16725).
  *
  * @param projectRoot - Absolute path to the CLEO project root.
  * @param attachmentUid - The doc's immutable uid.
+ * @param fromVersionUid - The version the states belong to; `null` for the
+ *   states of a doc that had no head yet.
  * @param baseVersionUid - The landed version's uid.
  */
 export async function rebaseSectionCrdtStates(
   projectRoot: string,
   attachmentUid: string,
+  fromVersionUid: string | null,
   baseVersionUid: string,
 ): Promise<void> {
   requireNonEmpty('attachmentUid', attachmentUid);
@@ -1249,7 +1354,14 @@ export async function rebaseSectionCrdtStates(
   await db
     .update(sectionCrdtStates)
     .set({ baseVersionUid, updatedAt: new Date().toISOString() })
-    .where(eq(sectionCrdtStates.attachmentUid, attachmentUid))
+    .where(
+      and(
+        eq(sectionCrdtStates.attachmentUid, attachmentUid),
+        fromVersionUid === null
+          ? isNull(sectionCrdtStates.baseVersionUid)
+          : eq(sectionCrdtStates.baseVersionUid, fromVersionUid),
+      ),
+    )
     .run();
 }
 

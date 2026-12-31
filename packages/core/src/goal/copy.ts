@@ -810,7 +810,7 @@ export async function restoreGoal(
       }),
       { mode: 0o600 },
     );
-    const imported = importGoal(target, bundle);
+    const imported = importGoal(target, slug, bundle);
     return imported.success
       ? engineSuccess({ root: target, dir: folder, notStored, otherVersions })
       : imported;

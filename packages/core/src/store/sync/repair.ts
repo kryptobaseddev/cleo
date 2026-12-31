@@ -11,9 +11,18 @@
  *
  * For each suspect table it compares the live rows with `_sync_row_meta`:
  * - a live row whose meta `chash` differs: U, carrying the full after-image
- *   (the before-image is unknown; only its hash was kept);
- * - a live row with no meta, or with a tombstone: I;
- * - a live meta row with no live row (an orphan): D.
+ *   (the before-image is unknown; only its hash was kept). Nobody knows when
+ *   the write was made, so each field is dated just above its last journaled
+ *   one (T16418): it still reaches every device nobody else wrote it on, and
+ *   loses, as a recorded conflict, to any later edit or reopen;
+ * - a live row with no meta, or with a tombstone: I, dated as genesis dates an
+ *   existing row, or just above the tombstone, so it loses to a newer value;
+ * - a live meta row with no live row: the row is missing. Nobody recorded its
+ *   deletion, and damage looks the same, so nothing is sent: the table stays
+ *   suspect and the report names the rows (T16720). `cleo doctor sync-journal
+ *   --repair` first brings back what the journal still holds
+ *   (`apply/restore-missing.ts`), and `cleo cloud sync` what the stream holds.
+ *   Nothing here records a deletion.
  *
  * Rows held by a rebase (`held = 1`, §3.5 Rule 5) are skipped, so a held
  * insert never produces a spurious D. The ops are written as captures of one
@@ -46,9 +55,9 @@ import type { TableScope } from '@cleocode/contracts';
 import { rowIdentitySpec, syncedRowsWhere, UID_COLUMN } from '../row-identity-registry.js';
 import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
-import { encodeHlc, MAX_PHYS } from './hlc.js';
+import { encodeHlc, MAX_PHYS, parseHlc, tick } from './hlc.js';
 import { activeReplica } from './replica.js';
-import { readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
+import { fieldHlcsOf, readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
 import { hasTable, streamStarted } from './schema.js';
 import {
   journaledRowImage,
@@ -57,7 +66,7 @@ import {
   sealPending,
   sealPreconditions,
 } from './sealer.js';
-import { decodeEnc, type WireValue } from './sealer-values.js';
+import { canonicalJson, decodeEnc, type WireValue } from './sealer-values.js';
 import { suspectTables } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
 import { CAPTURE_TRIGGER_PREFIX } from './trigger-classes.js';
@@ -109,6 +118,59 @@ export function identityFillAdvice(scope: TableScope): string {
     : open;
 }
 
+/** Whether a table's rows cannot be fetched whole: a project store opens no secrets of the stream. */
+const secretUnreadable = (scope: TableScope, def: CaptureTableDef): boolean =>
+  scope === 'project' && def.secret.size > 0;
+
+/** What is known of a table's missing rows, and what brings them back. */
+function describeMissing(
+  db: DatabaseSync,
+  scope: TableScope,
+  def: CaptureTableDef,
+  plan: RepairPlan,
+): string {
+  const head = `${plan.missing.length} row(s) are missing here and nobody recorded their deletion; nothing was sent for them`;
+  if (secretUnreadable(scope, def)) {
+    return `${head}. They hold a secret this computer cannot fetch, so they stay missing here for now. Other computers keep them and sync goes on, but this store writes no snapshot. A later CLEO brings them back (T16757)`;
+  }
+  const stream = streamStarted(db) ? ', and `cleo cloud sync` what the stream holds' : '';
+  return `${head}. \`${syncJournalRepairCommand(scope)}\` brings back what this store's journal holds${stream}. What cannot be brought back stays reported, and its table marked`;
+}
+
+/** The missing rows of one table ({@link missingRows}). */
+export interface MissingRows {
+  readonly table: string;
+  readonly uids: readonly string[];
+  /** Whether `cleo cloud sync` can bring any of them back from the stream. */
+  readonly fetchable: boolean;
+  /** What is known of them, for a person. */
+  readonly why: string;
+}
+
+/**
+ * The rows that are gone without a recorded deletion, in the tables marked
+ * suspect (T16720). Read-only.
+ *
+ * @param db - The store.
+ * @param scope - The store's scope.
+ * @returns Per table with any, their uids and whether the stream can give them back.
+ */
+export function missingRows(db: DatabaseSync, scope: TableScope): MissingRows[] {
+  return suspectTables(db).flatMap((table) => {
+    const def = captureTableDef(db, scope, table);
+    const plan = planRepair(db, scope, table);
+    if (!def || plan.missing.length === 0) return [];
+    return [
+      {
+        table,
+        uids: plan.missing,
+        fetchable: !secretUnreadable(scope, def) && streamStarted(db),
+        why: describeMissing(db, scope, def, plan),
+      },
+    ];
+  });
+}
+
 /** How many uids a report lists per kind (the counts are always complete). */
 export const REPAIR_SAMPLE_SIZE = 20;
 
@@ -127,8 +189,8 @@ export interface RepairPlan {
   readonly inserts: readonly RepairRow[];
   /** Live rows whose `chash` differs: U. */
   readonly updates: readonly RepairRow[];
-  /** Live meta rows without a live row: D. */
-  readonly deletes: readonly string[];
+  /** Live meta rows without a live row: missing, never journaled as deleted (T16720). */
+  readonly missing: readonly string[];
   /** Live rows without meta in a table never baselined: baselined, no op. */
   readonly unbaselined: readonly RepairRow[];
   /** Rows a rebase holds (skipped). */
@@ -146,7 +208,8 @@ export interface RepairTableResult {
   readonly counts: {
     readonly inserts: number;
     readonly updates: number;
-    readonly deletes: number;
+    /** Rows that are gone without a recorded deletion and were left as they are (T16720). */
+    readonly missing: number;
     readonly baselinedRows: number;
     readonly held: number;
     readonly unidentified: number;
@@ -155,7 +218,8 @@ export interface RepairTableResult {
   readonly sample: {
     readonly inserts: readonly string[];
     readonly updates: readonly string[];
-    readonly deletes: readonly string[];
+    /** All of them: each must be looked at. */
+    readonly missing: readonly string[];
   };
   /** The repair frame written, or null (dry run, nothing to emit, skipped). */
   readonly frame: string | null;
@@ -261,7 +325,7 @@ export function planRepair(
     baselined,
     inserts: [],
     updates: [],
-    deletes: [],
+    missing: [],
     unbaselined: [],
     held: 0,
     unidentified: 0,
@@ -313,18 +377,18 @@ export function planRepair(
     else if (m.deleted === 1) inserts.push(row);
     else if (view.chash(def, uid) !== m.chash) updates.push(row);
   }
-  const deletes: string[] = [];
+  const missing: string[] = [];
   for (const [uid, m] of meta) {
     if (live.has(uid) || m.deleted === 1) continue;
     if (m.held === 1) held += 1;
-    else deletes.push(uid);
+    else missing.push(uid);
   }
   return {
     table,
     baselined,
     inserts,
     updates,
-    deletes,
+    missing,
     unbaselined,
     held,
     unidentified,
@@ -351,14 +415,41 @@ export function keyValues(rk: string): Array<string | number | bigint | Uint8Arr
 }
 
 /**
+ * The clocks of a repair of a row the journal knows (T16418): each field the
+ * least one above what the journal last had for it, issued by `replica`. Null
+ * when the row has no meta.
+ */
+function repairPin(
+  db: DatabaseSync,
+  def: CaptureTableDef,
+  uid: string,
+  replica: string,
+): string | null {
+  const meta = readRowMetaFull(db, def.table, uid);
+  if (!meta) return null;
+  const above = (hlc: string): string => {
+    const last = parseHlc(hlc);
+    return encodeHlc(tick({ ...last, replica }, last.phys));
+  };
+  const fh = Object.entries(fieldHlcsOf(def, meta)).map(([col, hlc]) => [col, above(hlc)]);
+  return canonicalJson({ h: above(meta.hlc), fh: Object.fromEntries(fh) });
+}
+
+/**
  * Write a plan's ops as the captures of one `repair` frame. Runs in the
  * caller's transaction.
  *
  * @returns The frame, or null when the plan emits nothing.
  */
-function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPlan): string | null {
-  const deletes = plan.deletes.filter((uid) => !forgetUnjournaledOrphan(db, def.table, uid));
-  if (plan.inserts.length + plan.updates.length + deletes.length === 0) return null;
+function writeRepairFrame(
+  db: DatabaseSync,
+  scope: TableScope,
+  def: CaptureTableDef,
+  plan: RepairPlan,
+  replica: string,
+  now: number,
+): string | null {
+  if (plan.inserts.length + plan.updates.length === 0) return null;
   const frame = randomUUID();
   const first = (
     db.prepare('SELECT coalesce(max(seq), 0) + 1 AS n FROM main._sync_capture').get() as {
@@ -380,24 +471,19 @@ function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPl
     );
   const ins = fromLive('I', img.insert);
   const upd = fromLive('U', img.update);
-  // An orphan has no live row, so no local key: its rk only has to be unique
-  // per row, and its image is empty (the sealer reads a natural key from meta
-  // and the before-image from the journal, T15089).
-  const del = db.prepare(
-    `INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms, frame, kind) ` +
-      `VALUES (?, 'D', ?, ?, '{}', ${AT_MS_SQL}, ?, 'repair')`,
-  );
   // Undo only for a capture actually inserted: `last_insert_rowid` names it.
   const undo = repairUndo(db, def, frame);
+  const pin = db.prepare('UPDATE _sync_capture SET pin_json = ? WHERE seq = last_insert_rowid()');
   for (const r of plan.updates) {
-    if (upd.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes === 1) undo('U');
+    if (upd.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes !== 1) continue;
+    pin.run(repairPin(db, def, r.uid, replica));
+    undo('U');
   }
+  const genesis = genesisHlcReader(db, scope, def, replica, now);
   for (const r of plan.inserts) {
-    if (ins.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes === 1) undo('I');
-  }
-  for (const uid of deletes) {
-    del.run(def.table, JSON.stringify(['<orphan>', uid]), uid, frame);
-    undo('D');
+    if (ins.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes !== 1) continue;
+    pin.run(repairPin(db, def, r.uid, replica) ?? canonicalJson({ h: genesis(r.rk) }));
+    undo('I');
   }
   return frame;
 }
@@ -437,8 +523,7 @@ export function forgetUnjournaledOrphan(db: DatabaseSync, table: string, uid: st
  * What the repair knows of each row:
  * - I: the row now (`after_full` = its capture image);
  * - U: only the row now. The value before the uncaptured write is lost, so
- *   `before_full` is NULL: the flag a trigger-written U never carries;
- * - D: no live row, only what row meta knows (`before_full` = its key).
+ *   `before_full` is NULL: the flag a trigger-written U never carries.
  * An append-only table keeps neither image, as its triggers do.
  *
  * A rewind restores merge state from `_sync_row_undo`, which the sealer
@@ -449,27 +534,16 @@ function repairUndo(
   db: DatabaseSync,
   def: CaptureTableDef,
   frame: string,
-): (op: 'I' | 'U' | 'D') => void {
+): (op: 'I' | 'U') => void {
   if (metaValue(db, 'undo_enabled') === undefined) return () => {};
-  const images = (op: 'I' | 'U' | 'D'): string => {
-    if (def.appendOnly) return 'NULL, NULL';
-    if (op === 'D') {
-      return '(SELECT m.key_json FROM _sync_row_meta m WHERE m.tbl = c.tbl AND m.uid = c.uid), NULL';
-    }
-    return 'NULL, c.img';
-  };
-  const stmts = new Map(
-    (['I', 'U', 'D'] as const).map((op) => [
-      op,
-      db.prepare(
-        `INSERT INTO _sync_undo (seq, txn_local, kind, tbl, rk, uid, op, before_full, after_full) ` +
-          `SELECT c.seq, ?, 'repair', c.tbl, c.rk, c.uid, c.op, ${images(op)} ` +
-          `FROM _sync_capture c WHERE c.seq = last_insert_rowid()`,
-      ),
-    ]),
+  const images = def.appendOnly ? 'NULL, NULL' : 'NULL, c.img';
+  const stmt = db.prepare(
+    `INSERT INTO _sync_undo (seq, txn_local, kind, tbl, rk, uid, op, before_full, after_full) ` +
+      `SELECT c.seq, ?, 'repair', c.tbl, c.rk, c.uid, c.op, ${images} ` +
+      `FROM _sync_capture c WHERE c.seq = last_insert_rowid()`,
   );
-  return (op) => {
-    stmts.get(op)?.run(frame);
+  return () => {
+    stmt.run(frame);
   };
 }
 
@@ -496,10 +570,28 @@ export function genesisPhys(at: unknown, now: number): number {
 }
 
 /**
- * Baseline live rows that have no meta (§1.2 "genesis of an existing row"):
- * the row's modification column, else its birth column, clamped to
- * `[0, now]`, counter 0, this replica. No op is emitted.
+ * Reads the HLC of a live row the journal does not know (§1.2 "genesis of an
+ * existing row"): its modification column, else its birth column, clamped to
+ * `[0, now]`, counter 0, this replica. Null when the row is gone.
  */
+function genesisHlcReader(
+  db: DatabaseSync,
+  scope: TableScope,
+  def: CaptureTableDef,
+  replica: string,
+  now: number,
+): (rk: string) => string | null {
+  const col = genesisColumn(scope, def.table);
+  const read = db.prepare(
+    `SELECT ${col ? `x.${q(col)}` : 'NULL'} AS at FROM ${q(def.table)} x WHERE ${keyWhere(def)}`,
+  );
+  return (rk) => {
+    const row = read.get(...keyValues(rk)) as { at: string | number | null } | undefined;
+    return row ? encodeHlc({ phys: genesisPhys(row.at, now), ctr: 0, replica }) : null;
+  };
+}
+
+/** Baseline live rows that have no meta, dated by {@link genesisHlcReader}. No op is emitted. */
 function baselineRows(
   db: DatabaseSync,
   scope: TableScope,
@@ -509,20 +601,16 @@ function baselineRows(
   view: SealerRowView,
   now: number,
 ): void {
-  const col = genesisColumn(scope, def.table);
   const natural = rowIdentitySpec(scope, def.table)?.kind !== 'minted';
-  const read = db.prepare(
-    `SELECT ${col ? `x.${q(col)}` : 'NULL'} AS at FROM ${q(def.table)} x WHERE ${keyWhere(def)}`,
-  );
+  const genesis = genesisHlcReader(db, scope, def, replica, now);
   for (const r of rows) {
-    const row = read.get(...keyValues(r.rk)) as { at: string | number | null } | undefined;
-    if (!row) continue;
-    const phys = genesisPhys(row.at, now);
+    const hlc = genesis(r.rk);
+    if (hlc === null) continue;
     const uid = r.uid;
     upsertRowMeta(db, {
       tbl: def.table,
       uid,
-      hlc: encodeHlc({ phys, ctr: 0, replica }),
+      hlc,
       fhlc: null,
       origin: replica,
       actor: null,
@@ -643,7 +731,7 @@ function resultOf(
     counts: {
       inserts: plan.inserts.length,
       updates: plan.updates.length,
-      deletes: plan.deletes.length,
+      missing: plan.missing.length,
       baselinedRows: plan.unbaselined.length,
       held: plan.held,
       unidentified: plan.unidentified,
@@ -651,7 +739,7 @@ function resultOf(
     sample: {
       inserts: plan.inserts.slice(0, REPAIR_SAMPLE_SIZE).map((r) => r.uid),
       updates: plan.updates.slice(0, REPAIR_SAMPLE_SIZE).map((r) => r.uid),
-      deletes: plan.deletes.slice(0, REPAIR_SAMPLE_SIZE),
+      missing: plan.missing,
     },
     frame,
     ledger,
@@ -687,7 +775,8 @@ function verifyAndClear(
         reason: `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`,
       };
     }
-    const left = plan.inserts.length + plan.updates.length + plan.deletes.length;
+    if (plan.missing.length > 0) return { reason: describeMissing(db, scope, def, plan) };
+    const left = plan.inserts.length + plan.updates.length;
     if (left > 0) return { reason: `the rescan still finds ${left} row(s) to repair` };
     const count = (db.prepare(`SELECT count(*) AS n FROM ${q(table)}`).get() as { n: number }).n;
     const ledger = db.prepare('SELECT live, held FROM _sync_ledger WHERE tbl = ?').get(table) as
@@ -782,7 +871,11 @@ export function repairSuspectTables(db: DatabaseSync, opts: RepairOptions): Repa
       const plan = planRepair(db, opts.scope, table);
       if (mark === undefined || plan.skipped !== null) return { plan, frame: null, mark };
       const def = captureTableDef(db, opts.scope, table);
-      return { plan, frame: def ? writeRepairFrame(db, def, plan) : null, mark };
+      return {
+        plan,
+        frame: def ? writeRepairFrame(db, opts.scope, def, plan, replica, now()) : null,
+        mark,
+      };
     });
     if (out.mark === undefined) continue; // cleared by someone else meanwhile
     if (out.plan.skipped !== null) {

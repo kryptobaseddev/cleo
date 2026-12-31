@@ -60,6 +60,7 @@ import {
   type FileStateKeyRule,
   fileStateKeyRule,
   getTableRegistry,
+  isDeviceOnlyTable,
   isFileStateKey,
   isPortableTableClass,
   isSchemaStateTable,
@@ -80,7 +81,10 @@ const { DatabaseSync } = _require('node:sqlite') as {
  * `zz_vault_db_*` and `zz_vault_files` entries (T12967, T12969). 3: a row
  * local by its row-identity spec (no uid, by `localWhenNull` or
  * `localUnlessFirst`) is neither counted nor hashed, as the change journal
- * never carries it (T13808).
+ * never carries it (T13808). 4: what never leaves its device (T16694: the
+ * device-only tables, the goal folders) is not in the snapshot. Nothing hashes
+ * another way, but an older CLEO would take the absence for a deletion and
+ * remove its own goals and saves; it refuses a format it does not know.
  *
  * It is not the manifest's wire `schemaVersion`: that is
  * {@link SYNC_SCHEMA_VERSION}, the stream data numbering the vault shares with
@@ -91,7 +95,10 @@ const { DatabaseSync } = _require('node:sqlite') as {
  * "does not match" ({@link vaultManifestFormat}). Bump it with any change to
  * what a manifest hashes.
  */
-export const VAULT_MANIFEST_FORMAT_VERSION = 3;
+export const VAULT_MANIFEST_FORMAT_VERSION = 4;
+
+/** The first format without the rows local by row-identity spec (T13808). */
+export const VAULT_FORMAT_WITHOUT_LOCAL_ROWS = 3;
 
 /**
  * Manifest key of a snapshot's format record (T13034): which
@@ -659,7 +666,8 @@ export function isVaultForkManifest(manifest: Pick<VaultManifest, 'tables'>): bo
  * table one side does not list and the other lists with 0 rows is the same
  * (an emptied table stays listed on the cloud side); the annotations
  * ({@link isVaultAnnotationKey}: fork label, format record) are not tables
- * and are left out.
+ * and are left out. So is a table that never leaves its device (T16694): a
+ * snapshot of an older release still counts its rows.
  *
  * @param local - This side.
  * @param cloud - The other side.
@@ -670,7 +678,7 @@ export function compareVaultManifests(
   cloud: Pick<VaultManifest, 'tables'>,
 ): VaultTableComparison[] {
   const names = [...new Set([...Object.keys(local.tables), ...Object.keys(cloud.tables)])]
-    .filter((table) => !isVaultAnnotationKey(table))
+    .filter((table) => !isVaultAnnotationKey(table) && !isDeviceOnlyTable(table))
     .sort();
   return names.map((table) => {
     const l = local.tables[table];

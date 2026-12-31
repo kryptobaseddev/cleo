@@ -226,6 +226,15 @@ export const upgradeCommand = defineCommand({
       type: 'string',
       description: 'Update project name in project-info and nexus registry',
     },
+    'track-cleo-files': {
+      type: 'boolean',
+      description:
+        "Remove the project's own .gitignore rule for .cleo/, so project-id, project.json and the other shared CLEO files can be tracked. Without it that rule is left alone",
+    },
+    'github-templates': {
+      type: 'boolean',
+      description: 'Write the missing GitHub issue and pull request templates under .github/',
+    },
     // Global output format flags — read directly from args (no optsWithGlobals in citty)
     json: {
       type: 'boolean',
@@ -300,6 +309,8 @@ export const upgradeCommand = defineCommand({
         projectName,
         migrateHierarchyDefaults: args['migrate-hierarchy-defaults'] === true,
         cantParses,
+        trackCleoFiles: args['track-cleo-files'] === true,
+        githubTemplates: args['github-templates'] === true,
       });
 
       progress.step(4, 'Verifying results');

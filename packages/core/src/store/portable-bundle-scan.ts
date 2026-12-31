@@ -21,6 +21,7 @@ import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { RESTORE_MARKER_SUFFIX } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { TRIGGER_SUSPEND_TABLE, withTriggersSuspended } from './sync/trigger-classes.js';
+import { DEVICE_ONLY_TABLES } from './table-classification.js';
 
 // node:sqlite interop (createRequire — Vitest strips `node:` prefix)
 const _require = createRequire(import.meta.url);
@@ -111,7 +112,7 @@ const AUDIT_SECRET_REL = 'audit/.audit-secret';
 const AUDIT_SECRET_REMEDY =
   'Docs audit checkpoint key (HMAC). Without it, the next read or write of the docs audit trail mints a new key, and checkpoints written under the old key no longer verify on this machine.';
 
-/** Walk rules for a project `.cleo/` directory. */
+/** Walk rules for a project `.cleo/` directory; what leaves the device takes {@link PROJECT_SHARED_RULES}. */
 export const PROJECT_SECTION_RULES: SectionRules = {
   excludedDirs: {
     backups: 'local snapshots (regenerable; the live stores are captured via VACUUM INTO)',
@@ -132,6 +133,35 @@ export const PROJECT_SECTION_RULES: SectionRules = {
         ? AUDIT_SECRET_REMEDY
         : null,
 };
+
+/** Folders of a project's `.cleo/` that never leave the device (T16694): goals with their evidence. */
+const DEVICE_ONLY_DIRS = ['goals', 'goals-archive'];
+
+/** {@link PROJECT_SECTION_RULES} for a copy that leaves the device; a local safety copy keeps every folder. */
+export const PROJECT_SHARED_RULES: SectionRules = {
+  ...PROJECT_SECTION_RULES,
+  excludedDirs: {
+    ...PROJECT_SECTION_RULES.excludedDirs,
+    ...Object.fromEntries(
+      DEVICE_ONLY_DIRS.map((dir) => [
+        dir,
+        'goals with their evidence (they stay on this device; T16694)',
+      ]),
+    ),
+  },
+};
+
+/**
+ * Whether a path is in a folder that never leaves the device. A snapshot of
+ * v2026.12.30 or older can still list one.
+ *
+ * @param relPath - Path relative to the project's `.cleo/`.
+ * @returns `true` when no snapshot may place, compare or remove it.
+ * @task T16694
+ */
+export function isDeviceOnlyPath(relPath: string): boolean {
+  return DEVICE_ONLY_DIRS.some((dir) => relPath.startsWith(`${dir}/`));
+}
 
 /** Secret files in the global CLEO home and what losing each one costs. */
 const GLOBAL_SECRETS: Readonly<Record<string, string>> = {
@@ -186,6 +216,8 @@ export const GLOBAL_HOME_RULES: SectionRules = {
     worktrees: 'agent git worktrees (recreated per machine)',
     'side-files':
       'copies of files agents wrote, kept by the side-file hook; they never leave this computer (T16690)',
+    evidence:
+      'evidence of tasks that is no text; it never leaves this computer, its texts are on the tasks (T16581)',
     'verification-archives': 'archived verification runs (regenerable history, large)',
     _archive: 'archive of superseded state',
     logs: 'logs (machine-local)',
@@ -287,9 +319,17 @@ export function isSqliteFile(absPath: string): boolean {
  * Measure bytes and files under a directory, stopping at a budget.
  *
  * @param absDir - Directory to measure (symlinks are not followed).
+ * @param budget - Entries read at most.
  * @returns Totals and whether the walk completed.
  */
-function measureDir(absDir: string): { bytes: number; fileCount: number; complete: boolean } {
+export function measureDir(
+  absDir: string,
+  budget: number = EXCLUSION_MEASURE_BUDGET,
+): {
+  bytes: number;
+  fileCount: number;
+  complete: boolean;
+} {
   let bytes = 0;
   let fileCount = 0;
   let visited = 0;
@@ -304,7 +344,7 @@ function measureDir(absDir: string): { bytes: number; fileCount: number; complet
     }
     for (const entry of entries) {
       visited += 1;
-      if (visited > EXCLUSION_MEASURE_BUDGET) return { bytes, fileCount, complete: false };
+      if (visited > budget) return { bytes, fileCount, complete: false };
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         stack.push(abs);
@@ -944,6 +984,83 @@ export function clearSnapshotTables(
       }
     });
     if (out.length > 0) db.exec('VACUUM');
+  } finally {
+    db.close();
+  }
+  return out;
+}
+
+/** Journal tables whose rows name in `tbl` the table a kept value belongs to. */
+const JOURNAL_VALUE_TABLES = [
+  '_sync_capture',
+  '_sync_undo',
+  '_sync_row_undo',
+  '_sync_quarantine',
+  '_sync_op',
+  '_sync_conflict',
+];
+
+/**
+ * Take the {@link DEVICE_ONLY_TABLES} out of a SNAPSHOT (never a live store):
+ * their rows, and what its journal still holds of them (T16694). The export
+ * runs it on every database it carries, since an older copy of the store holds
+ * the same rows as the live one.
+ *
+ * @param snapshotPath - A VACUUM snapshot owned by the export staging area.
+ * @returns The tables that lost something, with the count of their rows changed.
+ * @throws {Error} When rows cannot be removed; the caller must not ship the snapshot.
+ * @task T16694
+ */
+export function clearDeviceOnlyTables(snapshotPath: string): ClearedSnapshotTable[] {
+  const deviceOnly = Object.values(DEVICE_ONLY_TABLES).flat();
+  const marks = deviceOnly.map(() => '?').join(', ');
+  const out: ClearedSnapshotTable[] = [];
+  const db = new DatabaseSync(snapshotPath); // schema-guard-exempt: a snapshot copy this step owns; removing device-only rows is DML only
+  try {
+    const present = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => String(r.name)),
+    );
+    const steps = [
+      ...deviceOnly.map((table) => ({ table, where: '1', args: [] as string[], drop: true })),
+      ...JOURNAL_VALUE_TABLES.map((table) => ({
+        table,
+        where: `tbl IN (${marks})`,
+        args: deviceOnly,
+        drop: true,
+      })),
+      // A received transaction stays, without these ops.
+      {
+        table: '_sync_inbox',
+        where: `CASE WHEN json_valid(txn_json) THEN EXISTS (
+          SELECT 1 FROM json_each(txn_json, '$.ops') e WHERE e.value ->> '$.t' IN (${marks})) END`,
+        args: deviceOnly,
+        drop: false,
+      },
+    ].filter(
+      ({ table, where, args }) =>
+        present.has(table) &&
+        db.prepare(`SELECT 1 FROM "${table}" WHERE ${where} LIMIT 1`).get(...args) !== undefined,
+    );
+    if (steps.length === 0) return out;
+    db.exec('PRAGMA secure_delete = ON');
+    inSnapshotWriteBracket(db, () => {
+      for (const { table, where, args, drop } of steps) {
+        const r = drop
+          ? db.prepare(`DELETE FROM "${table}" WHERE ${where}`).run(...args)
+          : db
+              .prepare(
+                `UPDATE "${table}" SET txn_json = json_set(txn_json, '$.ops', json((
+                   SELECT json_group_array(json(e.value)) FROM json_each(txn_json, '$.ops') e
+                    WHERE e.value ->> '$.t' NOT IN (${marks})))) WHERE ${where}`,
+              )
+              .run(...args, ...args);
+        out.push({ table, rows: Number(r.changes) });
+      }
+    });
+    db.exec('VACUUM');
   } finally {
     db.close();
   }

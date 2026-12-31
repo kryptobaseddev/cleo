@@ -1,5 +1,97 @@
 # Changelog
 
+## [2026.12.34] (2026-12-31)
+
+### What is new
+
+This version repairs the sync with Cleo Nexus. It changes no database tables.
+
+- **A damaged store no longer deletes rows on your other computers.** `cleo doctor sync-journal --repair` brings back what this computer's journal still holds, and `cleo cloud sync` what the server holds. A row that nobody can bring back is named and stays marked. This version records no delete for it.
+- **Edits that wait to be sent keep their dates and old values** when a project gets a new id on this computer, and no row from the server is left out. A row that cannot be placed yet waits and is named, and ends as on your other computers, with the exception under Known.
+- **Saves and goals stay on the computer where they were made.** `cleo save` and goals can hold private text; they are no longer sent or put into snapshots. If a package of an earlier version still holds some, sending stops before it and receiving goes on. `cleo project link --rebind`, then `cleo cloud sync`, gets sending going again.
+- **A project store that was moved to another disk can send again,** also when an earlier version was already stuck there. If the first `cleo cloud sync` after the move is refused, run it once more. A store that was put back from a backup is another case: see Known.
+- **After `cleo cloud conflicts retry`** the next snapshot is accepted.
+- **An edit after a sync no longer brings back an older text** of another section of a document.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`.
+3. **Update CLEO on every computer that syncs the same project, and end older CLEO processes.** An older CLEO still sends saves and what goals wait for, and puts goals into snapshots. It cannot read the snapshots this version makes: it can then neither restore nor push one until it is updated, but it still syncs changes.
+4. **Look at your `.gitignore` before and after `cleo upgrade`.** The upgrade can remove your own line that keeps `.cleo/` out of Git, and it writes issue templates to `.github/ISSUE_TEMPLATE`. Put the line back and delete the templates before the next `git add`. In a public repository, wait with `cleo upgrade` until the repair is out. This version does not need it if you ran it with v2026.12.32 or v2026.12.33.
+
+### Known
+
+- **Do not put a project that syncs back from a backup.** If the sync refuses afterwards, run `cleo cloud sync` once more, then `cleo project link` as the message says. After the same backup was put back a second time, the sync can stop for good. What is in the store stays; edits made after the backup and never sent are gone, as with every restore. The repair comes first in the next sync version.
+- **Deletes that an earlier version already recorded for missing rows are still sent.** That can be the case if you ran `cleo doctor sync-journal --repair` with v2026.12.33 or older on a damaged store and have not synced since. Do not sync that project then, and set `CLEO_DISABLE_AUTO_SYNC=1`, because other commands sync by themselves.
+- Do not link a second computer to the same Cleo Nexus project yet.
+- `cleo project link --rebind` does not retire the old id on Cleo Nexus. A CLEO process that still runs from before, or a copy with the old id, could still send a held package with private rows.
+- What earlier versions, up to v2026.12.33, already sent of saves and goals stays, encrypted, on Cleo Nexus and in the stores that received it.
+- A store that never synced and has a lost row nobody can rebuild, or an old mark on a table that no longer syncs, cannot start to sync yet.
+- In a project store, a lost or waiting row of a table with a secret column stays missing and is named.
+- A waiting label, document reference or similar link whose target was deleted waits on. Nothing is lost.
+- While a row is missing or waiting, that store makes no snapshot. The sync of changes goes on.
+- An edit older than a delete on another computer is still dropped without a conflict, and two computers that create the same row can still overwrite each other. The repair follows.
+- Sections that already went back to an older text are not repaired. `cleo docs doctor` names them.
+- `cleo doctor sync-journal --repair` may be used again on a computer with this version, after `cleo backup add`. The warning in the notes of v2026.12.33 ends with that; it still holds for older versions.
+- The other points of the notes of v2026.12.33 still hold. The repair of `mail.release` announced there for the next version is not in this one; it follows.
+
+### Fixed
+
+- Changes not sent yet keep their dates, reasons and old values when a store gets a new replica _(provenance: [T16418](https://github.com/kryptobaseddev/cleo/search?q=T16418&type=commits), [T16721](https://github.com/kryptobaseddev/cleo/search?q=T16721&type=commits))_
+- What agents save with cleo save, file copies of the write hook and stored goals stay on this computer _(provenance: [T16694](https://github.com/kryptobaseddev/cleo/search?q=T16694&type=commits))_
+- A store that got a new id can send again _(provenance: [T16699](https://github.com/kryptobaseddev/cleo/search?q=T16699&type=commits))_
+- Saves and goals an older CLEO had prepared to send no longer stop a moved or restored store from syncing _(provenance: [T16703](https://github.com/kryptobaseddev/cleo/search?q=T16703&type=commits))_
+- Rows lost to damage are no longer deleted on your other computers by a sync repair _(provenance: [T16720](https://github.com/kryptobaseddev/cleo/search?q=T16720&type=commits))_
+- An edit of a document after a sync or a restore no longer puts an older section text back _(provenance: [T16725](https://github.com/kryptobaseddev/cleo/search?q=T16725&type=commits))_
+- A cloud snapshot works again after cleo cloud conflicts retry _(provenance: [T16727](https://github.com/kryptobaseddev/cleo/search?q=T16727&type=commits))_
+
+## [2026.12.33] (2026-12-31)
+
+### What is new
+
+- **A lead that opens its conversation again** and starts with `cleo session start --agent <its name>` is no longer taken for a worker of its own old session, so `cleo goal start` works. If that session stood below one with another name, AgentMBX must name it as the lead. A worker that another agent spawned stays a worker under its own name; see Known for the exceptions.
+- **A backup you ask to keep is kept.** `cleo backup add --keep "<why>"` keeps the new backup, and `cleo backup keep <id> --reason "<why>"` keeps one you already have. No rotation or cleanup of CLEO deletes it, also after 90 days, until `cleo backup release <id> --reason "<why>"`. A plain `cleo backup add` rotates as before.
+- **`cleo login nexus` also sets up AgentMBX,** the mail between agents that comes with CLEO, on a computer that has none, and links it. In a terminal it asks once. **Without a terminal (a script, an agent, ssh) it sets AgentMBX up without asking.** It says what it installed and how to undo it: run the two commands it prints, then delete the AgentMBX command and, on a Mac, the app. With a terminal but redirected error output it installs nothing and names the command. CI installs nothing without `--yes`.
+- **`cleo docs doctor --only <class>`** shows and counts exactly the classes you name, and says what it left out.
+- **Private files inside a repository in a CLEO worktree are recognised.** The check for side files now also asks the ignore rules of the worktree around it.
+- The pilot of the AKB memory engine got its joined tests. It stays off, and nothing changes in use.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`.
+3. Run `cleo upgrade` once in every project where you have not done so since v2026.12.32. This version changes no database tables.
+
+### Known
+
+- `cleo session end` can still fail at the step `mail.release` when the lead of the project changed, or when the agent holds a mailbox of another project. The repair follows in the next version.
+- Some workers or helpers that start again under a fresh name, or under a name whose last session was not a worker's, can still get a session of their own, as a lead has. A lead whose name was last used by a worker takes another name or starts with `cleo orchestrate lead <epicId>`.
+- A container or virtual machine that shares the project store with its host is not told apart from it yet: a start, `cleo resume` or `cleo claim --take-over` there can take a living session of the host for ended.
+- `cleo backup list` does not show every global copy; one it does not show cannot be kept by name.
+- `cleo goal resume` can, very rarely, wait without end for the goal engine; this is older than this version. Stop it with Ctrl-C and look at `cleo goal` before you run it again. The repair follows.
+- `cleo docs list` can still show a document twice. The repair follows.
+- Do not link a second computer to the same Cleo Nexus project yet, and do not restore a project that syncs. Do not run `cleo doctor sync-journal --repair`. The repairs of the sync follow.
+- The other points of the notes of v2026.12.32 still hold, except those named above.
+
+### Added
+
+- The checked reader of the AKB memory pilot answers for the global store too, in the CLEO home and on the machine that the export came from _(provenance: [T16562](https://github.com/kryptobaseddev/cleo/search?q=T16562&type=commits))_
+- cleo login nexus sets up the AgentMBX that comes with CLEO, so a new computer has mail and tools for its agents without another command _(provenance: [T16649](https://github.com/kryptobaseddev/cleo/search?q=T16649&type=commits))_
+- A backup you ask CLEO to keep survives every rotation until you release it _(provenance: [T16713](https://github.com/kryptobaseddev/cleo/search?q=T16713&type=commits))_
+
+### Changed
+
+- The AKB memory pilot names documents whose stored bytes are missing or damaged, and proves which version of a document is the head _(provenance: [T16556](https://github.com/kryptobaseddev/cleo/search?q=T16556&type=commits))_
+- The AKB memory pilot is tested for failure, provider switch and rollback in both stores, and counts why it gave no answer _(provenance: [T16557](https://github.com/kryptobaseddev/cleo/search?q=T16557&type=commits))_
+- Every memory caller is listed, and the AKB pilot's differences and learning are tested _(provenance: [T16558](https://github.com/kryptobaseddev/cleo/search?q=T16558&type=commits))_
+- An ordinary search, fetch or feedback no longer makes an AKB memory export count as outdated _(provenance: [T16567](https://github.com/kryptobaseddev/cleo/search?q=T16567&type=commits))_
+
+### Fixed
+
+- `cleo docs doctor --only <class>` shows only the named classes and counts only them; it says which other classes have findings, how many, and the command that lists them. _(provenance: [T16741](https://github.com/kryptobaseddev/cleo/search?q=T16741&type=commits))_
+- A lead that opens its conversation again (`claude --resume`) is no longer taken for a worker of an old session of its own name, and `cleo goal start` works. A new start inherits the origin of the agent's last session: a helper or spawned worker stays one until AgentMBX proves it the lead of the project, and the answer says so. Limit: one conversation open in two programs at once is not told apart when the first recorded no process. _(provenance: [T16745](https://github.com/kryptobaseddev/cleo/search?q=T16745&type=commits))_
+
 ## [2026.12.32] (2026-12-30)
 
 ### What is new

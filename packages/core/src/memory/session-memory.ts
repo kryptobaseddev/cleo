@@ -12,6 +12,7 @@
 
 import type { BrainObservationType } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import type { DebriefData, DebriefDecision } from '../sessions/handoff.js';
 import type { BrainCompactHit, SearchBrainCompactResult } from './brain-retrieval.js';
 
@@ -70,6 +71,11 @@ export interface SessionMemoryContext {
   recentLearnings: BrainCompactHit[];
   /** Total token estimate for this context */
   tokensEstimated: number;
+  /**
+   * What became of the stored vectors: `exact-only` in a process without an embedding
+   * provider; absent when the context could not be read (T16150).
+   */
+  meaningSearch?: MeaningSearchStatus;
 }
 
 // ============================================================================
@@ -608,6 +614,8 @@ export async function getSessionMemoryContext(
       recentObservations: observationsResult.results,
       recentLearnings: learningsResult.results,
       tokensEstimated,
+      // The decision search has the same options, so its answer is the same.
+      ...(patternsResult.meaningSearch ? { meaningSearch: patternsResult.meaningSearch } : {}),
     };
   } catch {
     return emptyContext;

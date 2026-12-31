@@ -391,6 +391,75 @@ describe('portable bundle v2 (T12318)', () => {
     else expect(fs.readFileSync(path.join(dest, 'RUN', 'warm.token'), 'utf8')).toBe('fixture');
   });
 
+  it('no bundle carries what agents saved or a goal, not even in an old copy of the store; a local safety copy does (T16694)', async () => {
+    const cleo = path.join(projectRoot, '.cleo');
+    for (const name of ['cleo.db', 'tasks.db']) {
+      const db = new DatabaseSync(path.join(cleo, name));
+      db.exec(`CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
+        INSERT INTO tasks_saved_records VALUES ('s1', 'PRIVATE-SAVED-TEXT');
+        CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);
+        INSERT INTO tasks_goal VALUES ('g1', 'PRIVATE-SAVED-TEXT');
+        CREATE TABLE tasks_goal_file (id TEXT PRIMARY KEY, body BLOB);
+        INSERT INTO tasks_goal_file VALUES ('g1/ledger#0', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
+        CREATE TABLE tasks_goal_wait (wait_id TEXT PRIMARY KEY, descriptor BLOB);
+        INSERT INTO tasks_goal_wait VALUES ('w1', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
+        CREATE TABLE tasks_goal_wait_outcome (event_id TEXT PRIMARY KEY, payload BLOB);
+        INSERT INTO tasks_goal_wait_outcome VALUES ('e1', CAST('PRIVATE-SAVED-TEXT' AS BLOB));
+        CREATE TABLE _sync_op (tbl TEXT, body TEXT);
+        INSERT INTO _sync_op VALUES ('tasks_saved_records', 'PRIVATE-SAVED-TEXT'), ('tasks_tasks', 'kept');
+        CREATE TABLE _sync_row_undo (tbl TEXT, kept_json TEXT);
+        INSERT INTO _sync_row_undo VALUES ('tasks_saved_records', 'PRIVATE-SAVED-TEXT');
+        CREATE TABLE _sync_inbox (txn_json TEXT);
+        INSERT INTO _sync_inbox VALUES ('{"txn":"r:1","ops":[{"t":"tasks_saved_records","a":{"text":"PRIVATE-SAVED-TEXT"}},{"t":"tasks_tasks","a":{"n":1.50}}]}'),
+          ('not json');`);
+      db.close();
+    }
+    for (const folder of ['goals', 'goals-archive']) {
+      fs.mkdirSync(path.join(cleo, folder, 'g1'), { recursive: true });
+      fs.writeFileSync(path.join(cleo, folder, 'g1', 'ledger.jsonl'), 'PRIVATE-SAVED-TEXT');
+    }
+    const databases = async (sharesIdentity: boolean): Promise<string[]> => {
+      const label = sharesIdentity ? 'shared' : 'safety';
+      const outputPath = path.join(tmp, `${label}.tar.gz`);
+      const cwd = path.join(tmp, label);
+      fs.mkdirSync(cwd);
+      await exportPortableBundle({
+        ...{ scope: 'project', projectRoot, outputPath, label, cleoHome: home, configHome },
+        sharesIdentity,
+      });
+      await tarExtract({ file: outputPath, cwd });
+      return fs
+        .readdirSync(cwd, { recursive: true, encoding: 'utf8' })
+        .filter((f) => /(?:cleo|tasks)\.db$/.test(f))
+        .map((f) => path.join(cwd, f));
+    };
+    const shared = await databases(true);
+    expect((await archiveEntries(path.join(tmp, 'shared.tar.gz'))).join('\n')).not.toContain(
+      'goals',
+    );
+    expect(shared.map((f) => path.basename(f)).sort()).toEqual(['cleo.db', 'tasks.db']);
+    for (const file of shared) {
+      expect(fs.readFileSync(file).includes('PRIVATE-SAVED-TEXT'), file).toBe(false);
+      const db = new DatabaseSync(file, { readOnly: true });
+      expect(db.prepare('SELECT * FROM _sync_op').all()).toEqual([
+        { tbl: 'tasks_tasks', body: 'kept' },
+      ]);
+      expect(db.prepare('SELECT txn_json AS t FROM _sync_inbox').all()).toEqual([
+        { t: '{"txn":"r:1","ops":[{"t":"tasks_tasks","a":{"n":1.50}}]}' },
+        { t: 'not json' },
+      ]);
+      db.close();
+    }
+    const safety = await databases(false);
+    const kept = (await archiveEntries(path.join(tmp, 'safety.tar.gz'))).join('\n');
+    for (const folder of ['goals', 'goals-archive']) {
+      expect(kept).toContain(`/cleo/${folder}/g1/ledger.jsonl`);
+    }
+    for (const file of safety) {
+      expect(fs.readFileSync(file).includes('PRIVATE-SAVED-TEXT'), file).toBe(true);
+    }
+  });
+
   it('project scope captures the live cleo.db and round-trips losslessly into a new root', async () => {
     const bundle = path.join(tmp, 'out', 'p.cleobundle.tar.gz');
     const exported = await exportPortableBundle({

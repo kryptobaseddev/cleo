@@ -2,7 +2,7 @@
  * `cleo docs doctor` — store health diagnostics + safe repairs — T13447.
  *
  * Audits the CleoDocs store (`cleo.db` `attachments`/`docs_wikilinks` tables
- * plus the on-disk legacy surfaces and the `docs_publications` ledger) for eleven
+ * plus the on-disk legacy surfaces and the `docs_publications` ledger) for
  * known drift classes and, when
  * invoked with `apply: true`, performs the repairs that are safe to run
  * in-place:
@@ -100,6 +100,12 @@
  *                             audited once the import commits; the next run
  *                             then prunes the row. An unadopted doc keeps
  *                             `republish-or-prune` and names `cleo docs migrate`.
+ *   - `reverted-section`    — a section of the current version whose text an
+ *                             earlier version had replaced (T16725): an update
+ *                             after a sync could put an older text back. A
+ *                             restore on purpose looks the same, so it is
+ *                             `info` and has no repair; both texts are in the
+ *                             version history (`cleo docs versions <slug>`).
  *
  * SAFETY: `apply: true` (or `repair: true`) REFUSES to run without a backup receipt
  * ({@link DocsDoctorOptions.backupReceiptPath}) whose mtime is at most
@@ -167,6 +173,7 @@ import { DOCS_VERSIONING_AUDIT_FILE } from './docs-update.js';
 import { assertCheckoutOfProject } from './modernize/guard.js';
 import { deleteDocsPublication, readDocsPublications } from './publications-store.js';
 import { findReturnedDocs, type ReturnedDoc, settleReturnedDoc } from './returned-row.js';
+import { findRevertedSections } from './reverted-sections.js';
 import type { DocRef } from './slug-rename.js';
 import { readDerivedDocWikilinks, rebuildDocsWikilinks, type WikilinkEdge } from './wikilinks.js';
 
@@ -223,7 +230,7 @@ export const DOCS_DOCTOR_ARCHIVE_ORIGIN = 'archived-publication';
 export const DOCS_DOCTOR_REPAIR_AUDIT_FILE = '.cleo/audit/docs-doctor-repairs.jsonl';
 
 /**
- * The ten diagnostic classes {@link runDocsDoctor} checks for.
+ * The diagnostic classes {@link runDocsDoctor} checks for.
  *
  * @task T13447
  */
@@ -240,7 +247,9 @@ export type DocsDoctorDiagnosticKind =
   /** T16705: a doc named by the row of a text it no longer has. */
   | 'returned-text'
   /** T14336: a doc `docs migrate` cannot move off the pre-T14332 identity. */
-  | 'old-identity-stuck';
+  | 'old-identity-stuck'
+  /** T16725: a section whose current text an earlier version had replaced. */
+  | 'reverted-section';
 
 /**
  * One diagnostic class in the report: severity, total offender count, and a
@@ -255,6 +264,8 @@ export interface DocsDoctorDiagnostic {
   readonly severity: 'info' | 'warn' | 'error';
   /** Total offenders found (may exceed `items.length`). */
   readonly count: number;
+  /** Docs this check could not read in full, when there are any (T16725). */
+  readonly notFullyRead?: number;
   /** Capped per-item detail (see {@link DOCS_DOCTOR_MAX_DETAIL_ITEMS}). */
   readonly items: ReadonlyArray<Record<string, unknown>>;
   /** True when `count` exceeded the detail cap. */
@@ -322,7 +333,7 @@ export interface DocsDoctorReport {
   readonly olderThanDays: number;
   /** Backup receipt that authorised this run (null on dry runs). */
   readonly backupReceiptPath: string | null;
-  /** All eleven diagnostics, in declaration order. */
+  /** All diagnostics, in declaration order. */
   readonly diagnostics: readonly DocsDoctorDiagnostic[];
   /** Repair plan (dry run) or executed repairs (apply). */
   readonly repairs: readonly DocsDoctorRepairAction[];
@@ -1532,6 +1543,7 @@ async function scanStore(
   // T14336: docs left on the pre-T14332 identity because the shared uid is held.
   const { planOldMigrateRekeys } = await import('../store/conduit-doc-history.js');
   const { skipped: stuck } = await planOldMigrateRekeys(projectRoot);
+  const { reverted, notFullyRead } = await findRevertedSections(projectRoot);
   const ledgerItems = ledger.slice(0, DOCS_DOCTOR_MAX_DETAIL_ITEMS).map((f) => ({
     ownerId: f.record.ownerId,
     blobName: f.record.blobName,
@@ -1639,6 +1651,14 @@ async function scanStore(
       count: stuck.length,
       items: stuck.slice(0, DOCS_DOCTOR_MAX_DETAIL_ITEMS).map((d) => ({ ...d })),
       truncated: stuck.length > DOCS_DOCTOR_MAX_DETAIL_ITEMS,
+    },
+    {
+      kind: 'reverted-section',
+      severity: 'info',
+      count: reverted.length,
+      ...(notFullyRead > 0 ? { notFullyRead } : {}),
+      items: reverted.slice(0, DOCS_DOCTOR_MAX_DETAIL_ITEMS).map((r) => ({ ...r })),
+      truncated: reverted.length > DOCS_DOCTOR_MAX_DETAIL_ITEMS,
     },
   ];
 

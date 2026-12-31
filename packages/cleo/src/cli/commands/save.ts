@@ -43,6 +43,11 @@ export const saveCommand = defineCommand({
       type: 'string',
       description: 'Who saves (default: CLEO_AGENT_ID, then the bound session)',
     },
+    evidence: {
+      type: 'string',
+      description:
+        'Print the folder for private texts and for evidence of this task that is no text, and make it when missing. It outlasts restarts and never leaves this computer. Any other text goes on the task with cleo docs add, which is synced',
+    },
     show: { type: 'string', description: 'Print one saved state whole, by its id' },
     list: {
       type: 'boolean',
@@ -70,6 +75,23 @@ export const saveCommand = defineCommand({
     const core = await import('@cleocode/core/sessions/save-state.js');
     const project = getProjectRoot();
     const out = { command: 'save', operation: 'state.save' };
+    if (args.evidence !== undefined) {
+      const { taskExists } = await import('@cleocode/core/tasks/show.js');
+      const known = await taskExists(project, args.evidence);
+      if (!known.success || !known.data.exists) {
+        refuse(
+          `No task ${JSON.stringify(args.evidence)} in this project; no folder was made`,
+          4,
+          'E_NOT_FOUND',
+          'cleo find "<words of the task>" --all',
+        );
+        return;
+      }
+      const { evidenceDir } = await import('@cleocode/core/paths.js');
+      const path = evidenceDir(project, args.evidence);
+      cliOutput({ taskId: args.evidence, path }, { ...out, message: path });
+      return;
+    }
     if (args.show !== undefined) {
       const state = await core.readSavedState(project, args.show);
       if (state) cliOutput(state, out);
