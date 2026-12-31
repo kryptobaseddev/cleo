@@ -32,6 +32,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { captureWrapped } from '../packages/core/dist/resources/spawn-wrapper.js';
+import { assertPackedLicenses } from './lib/bundled-licenses.mjs';
 import {
   assertDroppedGrammarsReported,
   containerCommand,
@@ -1943,6 +1944,7 @@ async function main({
       const packedManifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
       if (packedManifest.name !== pkg.name || packedManifest.version !== pkg.version)
         throw new Error(`Packed identity differs for ${pkg.name}`);
+      const bundledPackages = assertPackedLicenses(packageRoot);
       const files = fileHashes(packageRoot).map((file) => ({
         ...file,
         path: file.path.slice(packageRoot.length + 1),
@@ -1954,6 +1956,7 @@ async function main({
         filename,
         bytes: bytes.length,
         sha256: sha256(bytes),
+        bundledPackages,
         files,
       });
       save();
