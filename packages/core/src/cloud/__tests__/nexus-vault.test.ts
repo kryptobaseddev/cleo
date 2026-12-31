@@ -8815,6 +8815,51 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(await on(b, async () => (await storeOf(bDb)).prepare(T1).get())).toEqual(onA);
   });
 
+  it('T16798: journal refetches exact missing bytes before checkpoint, without losing new files', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    await on(a, async () => {
+      setSyncFlag(await storeOf(aDb), 'sync.pull', true, { allowUnreleased: true });
+    });
+    const body = '# journal doc bytes\n';
+    const sha = sha256Hex(Buffer.from(body));
+    const oldPath = path.join(a.root, '.cleo', 'blobs', 'blobs', sha);
+    const newBody = '# different unrelated file\n';
+    const newPath = path.join(a.root, '.cleo', 'blobs', 'blobs', sha256Hex(Buffer.from(newBody)));
+    fs.mkdirSync(path.dirname(oldPath), { recursive: true });
+    fs.writeFileSync(oldPath, body);
+    await on(a, async () => {
+      (await storeOf(aDb)).exec(
+        `INSERT INTO docs_attachments (id, sha256, attachment_json, ref_count, slug, type)
+           VALUES ('doc-loss', '${sha}', '{"kind":"blob","mime":"text/markdown","sha256":"${sha}"}', 0, 'loss-doc', 'note')`,
+      );
+    });
+    const first = await on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+    expect(first.status).toBe('pushed');
+    const head = fake.stream(STREAM).checkpoints.at(-1);
+    const seq = fake.stream(STREAM).segments.length;
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newBody);
+    await on(a, async () => {
+      (await storeOf(aDb)).exec(
+        "UPDATE tasks_tasks SET title = 'changed while snapshot waits' WHERE id = 'T1'",
+      );
+    });
+    const repaired = await on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+    // Existing journal byte refetch repairs the loss before the snapshot
+    // guard runs; this is a healthy new checkpoint, not a concealed loss.
+    expect(repaired.status).toBe('pushed');
+    expect(sha256Hex(fs.readFileSync(oldPath))).toBe(sha);
+    expect(fs.readFileSync(newPath, 'utf8')).toBe(newBody);
+    expect(fake.stream(STREAM).segments.length).toBeGreaterThan(seq);
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).not.toBe(head?.checkpointId);
+    expect(
+      await on(a, async () =>
+        (await storeOf(aDb)).prepare("SELECT sha256 FROM docs_attachments WHERE id = 'doc-loss'").get(),
+      ),
+    ).toEqual({ sha256: sha });
+  });
+
   it('doc bodies travel through cloud sync push and pull, project scope, unrefused legs only (T13721)', async () => {
     const { m: a, dbPath: aDb } = await journalMachine();
     await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
