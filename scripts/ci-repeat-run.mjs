@@ -36,6 +36,7 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { redactWrittenText } from '../packages/utils/src/redact.ts';
+import { canSignalGroup } from './ci-flaky-quarantine.mjs';
 
 /** Most runs one dispatch may ask for. */
 export const MAX_REPEAT_RUNS = 200;
@@ -263,7 +264,7 @@ function runPnpm(args, fd, ms) {
     const timer = setTimeout(() => {
       timeUp = true;
       try {
-        if (child.pid) process.kill(-child.pid, 'SIGKILL');
+        if (canSignalGroup(child.pid)) process.kill(-child.pid, 'SIGKILL');
       } catch {
         // It ended just now; its exit resolves.
       }
