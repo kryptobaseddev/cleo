@@ -387,7 +387,17 @@ describe('adoptHostAgentMbx', () => {
         'version --json': [ok('', 2), ok(versionDoc('0.5.132'))],
         ...OLD_066,
         [AGENTMBX_SETUP_ARGS.join(' ')]: ok('done'),
-        'doctor --json': ok(DOCTOR_WARN, 2),
+        'doctor --json': ok(
+          JSON.stringify({
+            ...JSON.parse(DOCTOR_WARN),
+            version: '0.5.132',
+            checks: [
+              ...JSON.parse(DOCTOR_WARN).checks,
+              { id: 'daemon', severity: 'ok', label: 'matching daemon (receipt not tested)' },
+            ],
+          }),
+          2,
+        ),
       },
       calls,
     );
@@ -413,6 +423,44 @@ describe('adoptHostAgentMbx', () => {
     expect(calls.flat()).not.toContain('--uninstall');
     expect(calls.flat()).not.toContain('takeover');
   });
+
+  it.each(['warn', 'fail', 'missing'] as const)(
+    'does not claim adoption succeeded when the daemon check is %s',
+    async (severity) => {
+      const calls: string[][] = [];
+      const report = {
+        ...JSON.parse(DOCTOR_WARN),
+        version: '0.5.132',
+        checks: [
+          ...JSON.parse(DOCTOR_WARN).checks,
+          ...(severity === 'missing'
+            ? []
+            : [{ id: 'daemon', severity, label: 'daemon version differs from CLI' }]),
+        ],
+      };
+      const result = await adoptHostAgentMbx({
+        runner: fakeRunner(
+          {
+            'version --json': ok(versionDoc('0.5.132')),
+            [AGENTMBX_SETUP_ARGS.join(' ')]: ok('done'),
+            'doctor --json': ok(JSON.stringify(report), 2),
+          },
+          calls,
+        ),
+        stepRunner: async () => {
+          throw new Error('must not run a restart or install');
+        },
+      });
+      expect(result.ok).toBe(false);
+      expect(result.doctor?.version).toBe('0.5.132');
+      expect(result.ran.at(-1)?.exitCode).toBe(1);
+      expect(calls).toEqual([
+        ['version', '--json'],
+        [...AGENTMBX_SETUP_ARGS],
+        ['doctor', '--json'],
+      ]);
+    },
+  );
 
   it('installs nothing on a host without agentmbx, and plans only on --dry-run', async () => {
     const absent = await adoptHostAgentMbx({

@@ -655,7 +655,7 @@ export interface AgentMbxAdoptionResult {
   versionAfter: string | null;
   /** The `agentmbx doctor --json` document after setup, as reported. */
   doctor: AgentMbxDoctorReport | null;
-  /** True when every planned step succeeded (a doctor `warn`/`fail` exit still counts: its document is the answer), or the install is above the tested range and left alone. */
+  /** True when every planned step succeeded and doctor confirms the matching daemon, or an above-range install was left alone. */
   ok: boolean;
 }
 
@@ -695,13 +695,29 @@ export async function adoptHostAgentMbx(
     const isDoctor = argv[0] === 'agentmbx' && argv[1] === 'doctor';
     if (isDoctor) {
       const doc = await readAgentMbxDoctor(runner);
+      const daemon = doc.ok ? doc.report.checks.filter((check) => check.id === 'daemon') : [];
+      // A valid doctor document may report that the old daemon still listens. An upgraded
+      // CLI alone is not a working adoption. Never run a doctor fix command automatically.
+      const confirmed =
+        doc.ok &&
+        doc.report.version === result.versionAfter &&
+        daemon.length === 1 &&
+        daemon[0]?.severity === 'ok';
       result.ran.push({
         command: argv.join(' '),
-        exitCode: doc.ok ? 0 : 1,
-        stderr: doc.ok ? '' : doc.warning,
+        exitCode: confirmed ? 0 : 1,
+        stderr: !doc.ok
+          ? doc.warning
+          : confirmed
+            ? ''
+            : doc.report.version !== result.versionAfter
+              ? 'AgentMBX doctor version differs from the selected install'
+              : daemon.length !== 1
+                ? 'AgentMBX doctor did not verify one matching daemon'
+                : (daemon[0]?.label ?? 'AgentMBX doctor did not verify the matching daemon'),
       });
       result.doctor = doc.ok ? doc.report : null;
-      if (!doc.ok) result.ok = false;
+      if (!confirmed) result.ok = false;
       continue;
     }
     const r =
