@@ -3823,8 +3823,8 @@ async function syncOneStream(
     head: legs.pullSkipped ? null : pull.head,
     ...(apply?.numbers ? { numbers: apply.numbers } : {}),
   });
-  if (scope === 'project' && mode === 'sync') {
-    const replica = session.t.replicaId;
+  const replica = session.t.replicaId;
+  if (scope === 'project' && mode === 'sync' && replica) {
     // A local receipt failure cannot invalidate a committed transfer.
     await import('./project-sync-receipt.js')
       .then(({ recordProjectSync }) =>
