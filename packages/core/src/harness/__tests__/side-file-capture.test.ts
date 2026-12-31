@@ -165,13 +165,19 @@ describe('captureSideFiles', () => {
     expect(saved).toEqual([]);
   });
 
-  it('keeps nothing of a repository inside a folder git ignores', async () => {
-    writeFileSync(join(repo, '.gitignore'), 'clones/\n');
-    const clone = join(repo, 'clones', 'other');
+  it.each([
+    'repo',
+    'home/.cleo/worktrees/p/T1',
+  ])('keeps nothing of a repository inside a folder git ignores: %s', async (place) => {
+    const outer = join(root, place);
+    const clone = join(outer, 'clones', 'other');
     mkdirSync(join(clone, 'sub'), { recursive: true });
+    writeFileSync(join(outer, '.gitignore'), 'clones/\n');
+    execFileSync('git', ['init', '-q', outer]);
     execFileSync('git', ['init', '-q', clone]);
-    expect(await capture({ file_path: join(clone, 'sub', 'RESUME.md'), content: 'x' })).toEqual([
-      { path: join(clone, 'sub', 'RESUME.md'), kind: 'resume' },
+    const path = join(clone, 'sub', 'RESUME.md');
+    expect(await capture({ file_path: path, content: 'x' }, { project: outer })).toEqual([
+      { path, kind: 'resume' },
     ]);
     expect(saved).toEqual([]);
   });
