@@ -125,9 +125,14 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
   bootAtMs: hostBootMs,
 };
 
-// A host label can change during the same boot. Never expose the raw OS identifier.
 let machineId: string | undefined;
-function localMachineId(): string | undefined {
+/**
+ * A hash of this machine's own id. A host label can change during the same boot, and the
+ * raw OS identifier is never exposed.
+ *
+ * @returns The hash, or `undefined` when the machine gives no id.
+ */
+export function localMachineId(): string | undefined {
   if (machineId) return machineId;
   // A missing machine identity cannot verify a record that has one.
   const id = rawMachineId();

@@ -98,6 +98,7 @@ import {
   callerMayTake,
   checkSessionSelection,
   commitSessionEnd,
+  earlierProgramSessions,
   elsewhereAdvice,
   findNewestEndedSession,
   findSessionStartConflicts,
@@ -119,9 +120,9 @@ import {
   type SilentHolders,
   savedSessionEndKey,
   sessionAdoptedEndMessage,
+  sessionOrigin,
   sessionUnboundFix,
   sessionUnboundMessage,
-  silentElsewhere,
   startOwnSession,
   unbindSessionTerminals,
 } from '../store/session-store.js';
@@ -666,6 +667,9 @@ async function freeEarlierName(projectRoot: string, agent: string): Promise<Sile
   try {
     const { freeAgentName } = await import('../sessions/orphan-recovery.js');
     const { closed, silent } = await freeAgentName(projectRoot, agent);
+    // T16745: opened again, the conversation has nobody left from its earlier program.
+    for (const [id, seenMs] of await earlierProgramSessions(agent, projectRoot))
+      silent.set(id, seenMs);
     const said: string[] = [];
     if (closed.length > 0) {
       const held = closed.filter(({ claims }) => claims.length > 0);
@@ -681,20 +685,18 @@ async function freeEarlierName(projectRoot: string, agent: string): Promise<Sile
       const elsewhere: string[] = [];
       for (const [id] of newest) {
         const session = await getSession(id, projectRoot);
-        const away = session && (await silentElsewhere(session, projectRoot));
-        if (away) elsewhere.push(id);
+        const advice = session ? await elsewhereAdvice(session, projectRoot) : '';
+        if (advice) elsewhere.push(advice.trim());
         else here.push(`'cleo session resume ${id}'`);
       }
       if (here.length > 0)
         said.push(
-          `Left as they are, silent since before this computer started: ${firstFew(here)}. Their tasks stay with them.`,
+          `Left as they are, silent since before this computer or this program started: ${firstFew(here)}. Their tasks stay with them.`,
         );
-      if (elsewhere.length > 0) {
-        const { shellQuote } = await import('../lib/shell-quote.js');
+      if (elsewhere.length > 0)
         said.push(
-          `Left as they are, recorded in another container or on another computer: ${firstFew(elsewhere)}. Their tasks stay with them. Continue them there. If that place is gone, 'CLEO_AGENT_ID=${shellQuote(agent)} cleo session end --session <id>' closes one a day after its last sign of life.`,
+          `Left as they are, with their tasks: ${elsewhere.slice(0, EARLIER_SHOWN).join(' ')}${elsewhere.length > EARLIER_SHOWN ? ` And ${elsewhere.length - EARLIER_SHOWN} more.` : ''}`,
         );
-      }
     }
     if (said.length > 0)
       pushWarning({
@@ -774,6 +776,11 @@ export async function sessionStart(
       }
     }
 
+    // T16745: read first, since freeing the name drops bindings, and AgentMBX is asked outside.
+    const origin = await sessionOrigin(
+      projectRoot,
+      params.agentHandle ?? process.env['CLEO_AGENT_ID']?.trim() ?? null,
+    );
     // T16742: an earlier session of this name whose program is gone holds it no longer.
     const earlier: SilentHolders = params.agentHandle
       ? await freeEarlierName(projectRoot, params.agentHandle)
@@ -845,7 +852,16 @@ export async function sessionStart(
         projectRoot,
         undefined,
         silent,
+        origin,
       );
+      if (origin && harnessParent && (origin.spawned || !owner))
+        pushWarning({
+          // @sync-invariant none:local-only the session starts; the line says how a lead proves itself
+          code: 'W_SESSION_HELPER',
+          message: origin.spawned
+            ? `Session ${sessionId} starts as a worker below ${harnessParent}, which was spawned or follows one that was. A spawned worker never leads: ask the lead (cleo session board --lead).`
+            : `Session ${sessionId} starts as a helper${origin.parentId ? ` below ${origin.parentId}` : ''}, as the last session of this agent was one. If you lead this project, claim its lead in AgentMBX under this name (cleo session board --lead shows who holds it), then start again.`,
+        });
       let seatDoubt: string | null = null;
       if (owner === 'unknown' || owner?.adopted) {
         const why =
