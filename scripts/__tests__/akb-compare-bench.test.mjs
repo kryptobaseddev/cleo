@@ -15,6 +15,7 @@ import {
   countersOf,
   FORMS,
   mayAsk,
+  onceEach,
   QUESTIONS,
   relevantTo,
   scoreOf,
@@ -165,7 +166,16 @@ describe('relevance', () => {
 
   it('scores the first ten answers alone', () => {
     const answers = ['learning:L-6', 'pattern:P-3', 'observation:O-2', 'decision:D-5'];
-    const nothing = { relevant: 0, own: 0, first: null, part: 0, without: 0, lost: [], other: 0 };
+    const nothing = {
+      relevant: 0,
+      own: 0,
+      first: null,
+      part: 0,
+      without: 0,
+      lost: [],
+      repeats: 0,
+      other: 0,
+    };
     expect(scoreOf(answers, both, none)).toEqual({
       ...nothing,
       relevant: 1,
@@ -188,6 +198,31 @@ describe('relevance', () => {
     });
   });
 
+  it('counts a node and the memory it repeats once, at the place of the first', () => {
+    // A node has the graph id of its memory. The first pair begins with the node, the second not.
+    const hits = [
+      'learning:L-6',
+      'decision:D-1',
+      'observation:O-2',
+      'decision:D-1',
+      'observation:O-2',
+      '(memory_node)',
+      '(memory_node)',
+    ].map((name) => ({ name }));
+    const names = onceEach(hits);
+    expect(names).toHaveLength(hits.length);
+    expect(scoreOf(names, both, none)).toEqual({
+      relevant: 2,
+      own: 2,
+      first: 2,
+      part: 0,
+      without: 1,
+      lost: [],
+      repeats: 2,
+      other: 2,
+    });
+  });
+
   it('counts a withheld one only as a lost place, relevant or not', () => {
     const withheld = new Map([
       ['decision:D-1', 'held back: synthetic'],
@@ -201,6 +236,7 @@ describe('relevance', () => {
       part: 0,
       without: 1,
       lost: ['decision:D-1', 'pattern:P-3'],
+      repeats: 0,
       other: 0,
     });
     // Only the withheld one is missing on the other side, so nothing is worse there.

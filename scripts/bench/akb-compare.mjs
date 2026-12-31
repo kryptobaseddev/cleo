@@ -18,8 +18,9 @@
  * Where a learning comes from is no subject of it, though CLEO also searches that column.
  * A question for which AKB has fewer relevant memories in its first ten than CLEO is named
  * as a regression. AKB also lists nodes of the graph, and in the global store patterns and
- * learnings, which CLEO's search does not show. So its first ten are judged twice: as it answers,
- * where these take places, and after they are left out. Regressions go by the first of the two.
+ * learnings, which CLEO's search does not show. So its first ten are judged twice. As it answers,
+ * each hit keeps its place, and a node counts as the memory it repeats: once for the two, at the
+ * place of the first. And after all of these are left out. Regressions go by the first view.
  * What one side withholds on purpose, by the quality floor of CLEO's project search or by the
  * export plan, is counted as found for neither side. It is named with its reason and counted
  * beside, also where it takes one of the other side's ten places. A memory that the plan lacks or
@@ -342,17 +343,36 @@ export function withheldBy(memories, { floor, held, audiences }) {
 /** Whether an answer is a memory that CLEO's search of the store shows, and not a kind in brackets. */
 const isMemory = ({ name }) => !name.startsWith('(');
 
+/** What stands at the place of an answer that repeats an earlier one. */
+const REPEAT = '(repeat)';
+
+/**
+ * The names of answers in their order, where a node and the memory it repeats count once.
+ *
+ * @param {{name: string}[]} answers - Both have the graph id of the memory for a name.
+ * @returns {string[]} As many names. The later one of the two only keeps its place.
+ */
+export function onceEach(answers) {
+  const seen = new Set();
+  return answers.map((answer) => {
+    if (!isMemory(answer)) return answer.name;
+    if (seen.has(answer.name)) return REPEAT;
+    seen.add(answer.name);
+    return answer.name;
+  });
+}
+
 /**
  * How relevant the first ten answers of one side are.
  *
  * @param {string[]} answers - Graph ids in their order.
  * @param {{full: Set<string>, part: Set<string>}} relevant - As relevantTo gives it.
  * @param {Map<string, string>} withheld - What a side withholds on purpose, relevant or not, with the reason.
- * @returns {{relevant: number, own: number, first: number | null, part: number, without: number, lost: string[], other: number}}
+ * @returns {{relevant: number, own: number, first: number | null, part: number, without: number, lost: string[], repeats: number, other: number}}
  *   How many are relevant, the place of the first of these, how many are partly relevant and how
  *   many not at all, each of those that both sides would show. "lost" names the others, which take
- *   a place. "own" is how many are relevant with them. "other" are answers that are no memory which
- *   CLEO's search shows.
+ *   a place. "own" is how many are relevant with them. "repeats" are answers that
+ *   repeat an earlier one, and "other" those of what CLEO's search does not show.
  */
 export function scoreOf(answers, { full, part }, withheld) {
   const all = answers.slice(0, FIRST);
@@ -361,15 +381,17 @@ export function scoreOf(answers, { full, part }, withheld) {
   const ten = all.map((name) => (withheld.has(name) ? null : name));
   const relevant = ten.filter((name) => full.has(name)).length;
   const partly = ten.filter((name) => part.has(name)).length;
-  const other = all.filter((name) => !isMemory({ name })).length;
+  const repeats = all.filter((name) => name === REPEAT).length;
+  const other = all.filter((name) => !isMemory({ name })).length - repeats;
   const at = ten.findIndex((name) => full.has(name));
   return {
     relevant,
     own: all.filter((name) => full.has(name)).length,
     first: at < 0 ? null : at + 1,
     part: partly,
-    without: ten.length - relevant - partly - lost.length - other,
+    without: ten.length - relevant - partly - lost.length - repeats - other,
     lost,
+    repeats,
     other,
   };
 }
@@ -463,9 +485,14 @@ async function explain(scope, storePath, file, found, asked, made) {
     const moment = new Date().toISOString();
     const entries = new Map();
     const names = new Map();
+    const nodes = new Map();
     for (const entry of plan.entries) {
       const name = graphName(entry.row);
-      if (name === undefined || entry.row.table === 'brain_page_nodes') continue;
+      if (name === undefined) continue;
+      if (entry.row.table === 'brain_page_nodes') {
+        nodes.set(entry.key, name);
+        continue;
+      }
       entries.set(name, entry);
       names.set(entry.key, name);
     }
@@ -501,12 +528,15 @@ async function explain(scope, storePath, file, found, asked, made) {
       assert(mayAsk(query), 'a used up question is asked (T16469)');
       const hits = await reader.search(memoryReader(scope, 'personal'), query, { limit: ALL });
       return hits.map(({ key, kind, score }) => {
-        const name = names.get(key);
-        const shown = name && compared.includes(name.split(':', 1)[0]);
-        return { name: shown ? name : `(${kind})`, score };
+        const node = nodes.has(key);
+        // A node has the graph id of the memory that it repeats.
+        const name = names.get(key) ?? nodes.get(key);
+        const shown = name && sources.has(name) && compared.includes(name.split(':', 1)[0]);
+        return { name: shown ? name : `(${kind})`, node, score };
       });
     };
-    const searchAkb = async (query) => (await answersOfAkb(query)).filter(isMemory);
+    const isShown = (answer) => isMemory(answer) && !answer.node;
+    const searchAkb = async (query) => (await answersOfAkb(query)).filter(isShown);
 
     const textOf = (name) => wordsOf(String(entries.get(name).data.text));
     /** Why AKB does not list a memory at all. */
@@ -734,8 +764,8 @@ async function explain(scope, storePath, file, found, asked, made) {
       const [cleo, own, shown] = [
         await searchCleo(query, FIRST),
         answers,
-        answers.filter(isMemory),
-      ].map((hits) => hits.slice(0, FIRST).map(({ name }) => name));
+        answers.filter(isShown),
+      ].map((hits) => onceEach(hits.slice(0, FIRST)));
       const alone = (names, others) =>
         names.filter(
           (name) => relevant.full.has(name) && !withheld.has(name) && !others.includes(name),
@@ -1134,15 +1164,18 @@ ${silence}: ${silent[1].join(', ') || 'never'}.`);
 
 The choice of questions leans to AKB: other forms of a word count as the same subject, and six of the ${QUESTIONS.length} questions ask for other forms or misspellings, which this reader of CLEO does not take.
 
-AKB also lists ${others}. CLEO's search of this store does not show them, so they never count as relevant here, whatever they say. A node repeats the beginning of its memory.`);
+AKB also lists ${others}, which CLEO's search of this store does not show. A node repeats the beginning of its memory and counts as that memory.${name === 'global' ? ' Patterns and learnings, and their nodes, never count as relevant here, whatever they say.' : ''}`);
+  const sum = (count) => rows.reduce((total, { own }) => total + count(own), 0);
+  const repeats = sum(({ score }) => score.repeats);
+  const places = sum(({ names }) => names.length);
   const silent = printView(
     'own',
-    `**The first ten of AKB as it answers**, where ${others} take places. Regressions go by this one.`,
+    `**The first ten of AKB as it answers**, where every hit keeps its place. A node and its memory count as one relevant entry, at the place of the first of the two. ${repeats} of ${places} places went to such repeats. Regressions go by this one.`,
     'AKB found nothing at all',
   );
   printView(
     'shown',
-    '**The first ten of AKB after these are left out**, so that later answers move up.',
+    `**The first ten of AKB after ${others} are left out**, so that later answers move up.`,
     'AKB found nothing that is left',
   );
   console.log(`
@@ -1154,10 +1187,10 @@ Places in the first ten lost to withheld ones, relevant or not:${list(byReason(r
 
 Learnings that have an asked subject only as their source, which CLEO searches and AKB's entry does not repeat. They count as partly relevant or as "none" for the side that shows them:${list(rows.filter((one) => one.bySource.length > 0).map((one) => `"${one.query}" ${one.bySource.join(' ')}`))}
 
-"with" and "without withheld" count the relevant memories in the store. "relevant" is how many of the latter stand in the first ten, and "own" adds those that only this side would show. "first" is the place of the first of them. "partly" has some of the subjects asked for, "none" has none or is not current. "lost" is a place that a withheld one takes, and "other" one that ${others} take.
+"with" and "without withheld" count the relevant memories in the store. "relevant" is how many of the latter stand in the first ten, and "own" adds those that only this side would show. "first" is the place of the first of them. "partly" has some of the subjects asked for, "none" has none or is not current. "lost" is a place that a withheld one takes, "repeat" one where AKB shows a node or a memory after the other of the two, and "other" one of anything that CLEO's search of this store never shows.
 
-| question | side | with withheld | without withheld | relevant | own | first | partly | none | lost | other |
-| --- | --- |${' ---: |'.repeat(9)}`);
+| question | side | with withheld | without withheld | relevant | own | first | partly | none | lost | repeat | other |
+| --- | --- |${' ---: |'.repeat(10)}`);
   for (const { query, all, withheld, cleo, own, shown } of rows) {
     for (const [side, { score }] of [
       ['CLEO', cleo],
@@ -1172,6 +1205,7 @@ Learnings that have an asked subject only as their source, which CLEO searches a
         all - withheld.length,
         ...cells,
         score.lost.length,
+        score.repeats,
         score.other,
       ];
       console.log(`| ${row.join(' | ')} |`);
