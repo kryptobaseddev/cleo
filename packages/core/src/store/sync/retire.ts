@@ -138,10 +138,10 @@ export function correctRetireTxn(
  * @param txn - The transaction.
  */
 export function withdrawRetireTxn(db: DatabaseSync, stream: string, txn: string): void {
-  const gone = db
-    .prepare("DELETE FROM _sync_txn WHERE txn = ? AND kind = 'retire' AND state = 'sealed'")
-    .run(txn);
-  if (Number(gone.changes) === 0) return;
+  // `inherited`: the store changed its id again before the server answered.
+  db.prepare(
+    "DELETE FROM _sync_txn WHERE txn = ? AND kind = 'retire' AND state IN ('sealed', 'inherited')",
+  ).run(txn);
   db.prepare('DELETE FROM _sync_retired WHERE stream = ? AND txn = ? AND seq IS NULL').run(
     stream,
     txn,

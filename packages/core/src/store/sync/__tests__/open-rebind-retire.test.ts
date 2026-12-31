@@ -25,6 +25,7 @@ import { inflateRawSync } from 'node:zlib';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateEd25519, verifyEd25519 } from '../../../cloud/crypto.js';
+import { NexusError } from '../../../cloud/http.js';
 import { completeOwedRebinds } from '../../../cloud/replica-rebind.js';
 import { replicaRetireMessage } from '../../../cloud/signing.js';
 import { _resetDeviceIdCacheForTests } from '../../../llm/stable-device-id.js';
@@ -48,12 +49,13 @@ import {
   ensureProjectReplica,
   RECONCILE_DUE_KEY,
   RETIRE_DUE_KEY,
+  rebindReplica,
   rebindRetires,
   retireDue,
   syncOpenPass,
 } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
-import { retiredReplicas } from '../retire.js';
+import { confirmRetirements, recordRetirement, retiredReplicas } from '../retire.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -141,7 +143,7 @@ function write(db: DatabaseSync, id: string): void {
 /** What a fake server stored, in order. */
 type Uploaded = Array<{ replicaId: string; replicaSeq: number; plaintext: Uint8Array }>;
 
-async function push(db: DatabaseSync, uploaded: Uploaded) {
+async function push(db: DatabaseSync, uploaded: Uploaded, online = true) {
   const replica = replicaOf(db);
   return pushStream(db, {
     scope: 'project',
@@ -151,6 +153,7 @@ async function push(db: DatabaseSync, uploaded: Uploaded) {
     sealer: (_seq, plaintext) => Buffer.from(plaintext),
     signTxn: (s, txn) => signTxn(KEY, s, txn),
     upload: async (seg) => {
+      if (!online) throw new Error('offline');
       uploaded.push({ replicaId: replica, replicaSeq: seg.replicaSeq, plaintext: seg.sealed });
       return { seq: uploaded.length, duplicate: false };
     },
@@ -181,7 +184,7 @@ function bind(db: DatabaseSync, path: string) {
 }
 
 /** A connection that answers like cleo-nexus and records each call. */
-function fakeConn() {
+function fakeConn(retiredAlready: readonly string[] = []) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
   return {
     calls,
@@ -199,6 +202,11 @@ function fakeConn() {
         calls.push({ path, body: b });
         if (!path.endsWith('/retirements')) return { replicaId: b['replicaId'] } as T;
         const replicaId = decodeURIComponent(path.split('/replicas/')[1]?.split('/')[0] ?? '');
+        if (retiredAlready.includes(replicaId)) {
+          throw new NexusError('E_CONFLICT', 'already retired differently', 409, 'r', {
+            reason: 'retired',
+          });
+        }
         return {
           retirement: {
             streamId: STREAM,
@@ -360,6 +368,89 @@ describe('open-pass rebinds and retirement (T13337)', () => {
     expect(calls[1]?.body).toMatchObject({ successor, lastReplicaSeq: 0, txnId: retire.txn });
     expect(retireDue(moved)).toBeNull();
     expect(pendingRebind(moved)).toBeNull();
+  });
+
+  /** `link --rebind`, or a new enrolment, of the store at `path`. */
+  const relink = (db: DatabaseSync, path: string) =>
+    rebindReplica(
+      db,
+      { dbPath: path, scope: 'project', mode: 'test', registry: reg() },
+      'device-reenrolled',
+    );
+
+  it('a retire the server refuses is taken back, also when the store has changed its id again since (T16781)', async () => {
+    const db = await author('a');
+    write(db, 'T1');
+    await push(db, []);
+    const old = replicaOf(db);
+    relink(db, storePath('a'));
+    const pending = settleRetireDue(db);
+    expect(pending?.retireTxn).not.toBeNull();
+    relink(db, storePath('a'));
+    expect(
+      db.prepare('SELECT state FROM _sync_txn WHERE txn = ?').get(pending?.retireTxn ?? ''),
+    ).toEqual({ state: 'inherited' });
+
+    const { conn } = fakeConn([old]);
+    await completeOwedRebinds(conn, target('a'), db);
+    expect(pendingRebind(db)).toBeNull();
+    expect(
+      db.prepare('SELECT 1 FROM _sync_txn WHERE txn = ?').get(pending?.retireTxn ?? ''),
+    ).toBeUndefined();
+    // The true one arrives with the stream.
+    const successor = 'the-first-successor';
+    recordRetirement(db, STREAM, {
+      replica: old,
+      successor,
+      lastReplicaSeq: 0,
+      txn: `${successor}:1`,
+      hlc: '0000000000001-000000-x',
+      seq: 7,
+    });
+    const retiredAt = '2026-12-31T00:00:00.000Z';
+    confirmRetirements(db, STREAM, [{ replicaId: old, successor, retiredAt }]);
+    expect(retiredReplicas(db, STREAM).get(old)).toMatchObject({
+      successor,
+      confirmedAt: retiredAt,
+    });
+  });
+
+  it.each([
+    'moved',
+    'put back',
+  ])('after link --rebind the old id ends at its last sent package, also when the store is %s before the next sync (T16747)', async (what) => {
+    let db = await author('a');
+    let path = storePath('a');
+    const uploaded: Uploaded = [];
+    write(db, 'T1');
+    expect((await push(db, uploaded)).pushed).toBe(1);
+    const old = replicaOf(db);
+    flush(db);
+    const backup = readFileSync(path);
+    // Packed as number 1 and held: nobody may deliver it under the old id later.
+    write(db, 'T2');
+    await push(db, uploaded, false).catch(() => undefined);
+    expect(reg().get(old)?.hwm[STREAM]).toBe(1);
+    expect(uploaded).toHaveLength(1);
+    relink(db, path);
+    flush(db);
+    _resetDualScopeDbCache();
+    if (what === 'moved') {
+      mkdirSync(join(dir, 'b', '.cleo'), { recursive: true });
+      copyFileSync(path, storePath('b'));
+      rmSync(join(dir, 'a'), { recursive: true, force: true });
+      path = storePath('b');
+    } else {
+      dropSidecars(path);
+      writeFileSync(path, backup);
+    }
+    db = await reopen(path);
+    expect(bind(db, path)).toMatchObject({ status: 'rebound', retires: true });
+    expect(settleRetireDue(db)).toMatchObject({
+      from: old,
+      to: replicaOf(db),
+      lastReplicaSeq: 0,
+    });
   });
 
   it('a copy rebinds but retires nothing: no retire transaction, nothing pending', async () => {
