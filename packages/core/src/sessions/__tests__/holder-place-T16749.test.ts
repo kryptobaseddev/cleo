@@ -87,7 +87,7 @@ describe('a session recorded in another place (T16749)', () => {
       agentIdentifier: AGENT,
     };
     await env.accessor.upsertSingleSession(session);
-    place.current = 'container';
+    place.current = 'container.1';
     await bindTerminalToSession(HOLDER, env.tempDir, [provider, harness]);
     place.current = 'host';
     place.startedAt = null;
@@ -176,7 +176,7 @@ describe('a session recorded in another place (T16749)', () => {
   });
 
   it('starts in a rebuilt container beside the session of the old one, and ends nothing', async () => {
-    place.current = 'container-2';
+    place.current = 'container.2';
     place.startedAt = now - HOUR;
     await claim();
     const started = await start();
@@ -208,6 +208,34 @@ describe('a session recorded in another place (T16749)', () => {
     expect((await start()).error?.message).toBeUndefined();
   });
 
+  it('never closes it while it holds a lease that runs on, and says until when', async () => {
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'here');
+    vi.stubEnv('CLEO_AGENT_ID', AGENT);
+    await claim();
+    const until = new Date(now + 30 * HOUR).toISOString();
+    getNativeTasksDb(env.tempDir)?.exec(
+      `UPDATE tasks_tasks SET lease_expires_at = '${until}' WHERE id = 'T001'`,
+    );
+    seen(25);
+    const ended = await sessionEnd(env.tempDir, undefined, { sessionId: HOLDER });
+    expect(ended.error?.fix).toContain(until);
+    expect(await status()).toBe('active');
+    expect(await holder()).toBe(HOLDER);
+  });
+
+  it('keeps the name of a session on another computer for a day, also in a fresh container', async () => {
+    getNativeTasksDb(env.tempDir)?.exec(
+      "UPDATE session_terminal_bindings SET key_source = 'process@computer' WHERE key_kind = 'harness'",
+    );
+    place.current = 'container.2';
+    place.startedAt = now - HOUR;
+    seen(2);
+    expect((await start()).error).toMatchObject({ code: 'E_SESSION_CONFLICT' });
+    seen(25);
+    expect((await start()).error?.message).toBeUndefined();
+    expect(await status()).toBe('active');
+  });
+
   it('never closes it for an agent of another name', async () => {
     seen(25);
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'here');
@@ -224,20 +252,20 @@ describe('a session recorded in another place (T16749)', () => {
     expect(await isSessionProvenGone(HOLDER, env.tempDir, undefined, { requirePlace: true })).toBe(
       true,
     );
-    place.current = 'container';
+    place.current = 'container.1';
     expect(await isSessionProvenGone(HOLDER, env.tempDir)).toBe(false);
   });
 
   it('is never replaced as an implicit session of the other place', async () => {
     const implicit = { id: HOLDER, notes: [IMPLICIT_SESSION_NOTE] };
     expect(await isSupersedableImplicit(env.tempDir, implicit, [])).toBe(false);
-    place.current = 'container';
+    place.current = 'container.1';
     expect(await isSupersedableImplicit(env.tempDir, implicit, [])).toBe(true);
   });
 
   it('ends in the place that recorded it once its process is gone', async () => {
     expect(await isSessionProvenGone(HOLDER, env.tempDir)).toBe(false);
-    place.current = 'container';
+    place.current = 'container.1';
     expect(await isSessionProvenGone(HOLDER, env.tempDir)).toBe(true);
     expect((await stale()).ended).toEqual([HOLDER]);
     await claim();
@@ -247,10 +275,10 @@ describe('a session recorded in another place (T16749)', () => {
   });
 
   it('records the place again when its session is bound after an update', async () => {
-    expect(source()).toBe('process@container');
+    expect(source()).toBe('process@container.1');
     forgetPlace();
-    place.current = 'container';
+    place.current = 'container.1';
     await bindTerminalToSession(HOLDER, env.tempDir, [provider, harness]);
-    expect(source()).toBe('process@container');
+    expect(source()).toBe('process@container.1');
   });
 });
