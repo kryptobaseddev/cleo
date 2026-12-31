@@ -104,6 +104,12 @@ export interface GoalRuntimeHealth {
   readonly updateAvailable: boolean;
 }
 
+/**
+ * What ends an engine call at its time limit (T16775). A synchronous call waits until the
+ * child is gone, so one that outlives the default SIGTERM would hold CLEO without end.
+ */
+const killSignal = 'SIGKILL';
+
 /** Run a bin; its trimmed stdout, or `null` on any failure. */
 function run(file: string, args: readonly string[], env: Env, timeout: number): string | null {
   try {
@@ -112,6 +118,7 @@ function run(file: string, args: readonly string[], env: Env, timeout: number): 
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout,
+      killSignal,
       env: { ...env },
     }).trim();
   } catch {
@@ -373,7 +380,11 @@ async function within<T>(
 export function killDescendants(rootPid: number): void {
   let table: string;
   try {
-    table = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf-8', timeout: 3000 });
+    table = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      killSignal,
+    });
   } catch {
     return;
   }
@@ -513,6 +524,7 @@ function runGoalJson<T>(
     cwd,
     encoding: 'utf-8',
     timeout,
+    killSignal,
     env: { ...env },
     ...(maxBuffer && { maxBuffer }),
   });
@@ -571,6 +583,7 @@ export function importGoal(
     cwd: projectRoot,
     encoding: 'utf-8',
     timeout: GOAL_TRANSFER_MS,
+    killSignal,
     env: { ...env },
   });
   if (r.status === 0) return engineSuccess(null);
@@ -665,11 +678,14 @@ export function takeoverGoal(
     cwd: projectRoot,
     encoding: 'utf-8',
     timeout: GOAL_TRANSFER_MS,
+    killSignal,
     maxBuffer: GOAL_EXPORT_BYTES,
     env: { ...env },
   });
   const answer = safeParseJson<GoalTakeover>(r.stdout ?? '');
-  if (r.status === 0 && answer?.ok) return engineSuccess(answer);
+  // The runtime answers when the take-over is done, so a hang after that changes nothing.
+  const late = r.error !== undefined && 'code' in r.error && r.error.code === 'ETIMEDOUT';
+  if ((r.status === 0 || late) && answer?.ok) return engineSuccess(answer);
   if (answer?.ok === false) {
     const { code, reason, ok: _ok, ...details } = answer;
     const said = reason.replace(
@@ -695,7 +711,9 @@ export function takeoverGoal(
   const said =
     r.status === 2
       ? `${bin} cannot take a goal over yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
-      : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
+      : late
+        ? `${bin} ${args.join(' ')} did not answer within ${GOAL_TRANSFER_MS} ms`
+        : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
   // @sync-invariant none:local-only the runtime may have changed the run; no cleo.db write
   return engineError('E_GOAL_TAKEOVER_FAILED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
@@ -807,6 +825,7 @@ async function probeGoalState(
       cwd: projectRoot,
       encoding: 'utf8',
       timeout: Math.max(1, deadline - Date.now()),
+      killSignal,
     });
   }
   const read = goal.readStatus(realpathSync(projectRoot), { slug, env }).then(
