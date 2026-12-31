@@ -259,15 +259,16 @@ describe('what each operation gives in CLEO and in AKB', () => {
     {
       operation: 'find',
       what: 'the beginning of a word',
-      verdict: 'different',
+      verdict: 'equal',
       reason:
-        'The pinned engine compares whole words, so a short beginning finds nothing. A loss of AKB.',
+        'Both find it. AKB looks for beginnings only when nothing else matches, from three ' +
+        'letters on. That is new in 0.16.0: 0.14.0 and 0.15.2 found nothing, a loss of AKB.',
       ask: async ({ cleo, akb }) => ({
         cleo: await cleo.find('arc'),
         akb: await akb.find('arc'),
       }),
-      gives: { cleo: [YEAR], akb: [] },
-      wrong: ({ akb }) => ({ akb: { find: () => akb.find('archive') } }),
+      gives: { cleo: [YEAR], akb: [YEAR] },
+      wrong: 'no longer replaced',
     },
     {
       operation: 'find',
