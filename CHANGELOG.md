@@ -1,5 +1,51 @@
 # Changelog
 
+## [2026.12.33] (2026-12-31)
+
+### What is new
+
+- **A lead that opens its conversation again** and starts with `cleo session start --agent <its name>` is no longer taken for a worker of its own old session, so `cleo goal start` works. If that session stood below one with another name, AgentMBX must name it as the lead. A worker that another agent spawned stays a worker under its own name; see Known for the exceptions.
+- **A backup you ask to keep is kept.** `cleo backup add --keep "<why>"` keeps the new backup, and `cleo backup keep <id> --reason "<why>"` keeps one you already have. No rotation or cleanup of CLEO deletes it, also after 90 days, until `cleo backup release <id> --reason "<why>"`. A plain `cleo backup add` rotates as before.
+- **`cleo login nexus` also sets up AgentMBX,** the mail between agents that comes with CLEO, on a computer that has none, and links it. In a terminal it asks once. **Without a terminal (a script, an agent, ssh) it sets AgentMBX up without asking.** It says what it installed and how to undo it: run the two commands it prints, then delete the AgentMBX command and, on a Mac, the app. With a terminal but redirected error output it installs nothing and names the command. CI installs nothing without `--yes`.
+- **`cleo docs doctor --only <class>`** shows and counts exactly the classes you name, and says what it left out.
+- **Private files inside a repository in a CLEO worktree are recognised.** The check for side files now also asks the ignore rules of the worktree around it.
+- The pilot of the AKB memory engine got its joined tests. It stays off, and nothing changes in use.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`.
+3. Run `cleo upgrade` once in every project where you have not done so since v2026.12.32. This version changes no database tables.
+
+### Known
+
+- `cleo session end` can still fail at the step `mail.release` when the lead of the project changed, or when the agent holds a mailbox of another project. The repair follows in the next version.
+- Some workers or helpers that start again under a fresh name, or under a name whose last session was not a worker's, can still get a session of their own, as a lead has. A lead whose name was last used by a worker takes another name or starts with `cleo orchestrate lead <epicId>`.
+- A container or virtual machine that shares the project store with its host is not told apart from it yet: a start, `cleo resume` or `cleo claim --take-over` there can take a living session of the host for ended.
+- `cleo backup list` does not show every global copy; one it does not show cannot be kept by name.
+- `cleo goal resume` can, very rarely, wait without end for the goal engine; this is older than this version. Stop it with Ctrl-C and look at `cleo goal` before you run it again. The repair follows.
+- `cleo docs list` can still show a document twice. The repair follows.
+- Do not link a second computer to the same Cleo Nexus project yet, and do not restore a project that syncs. Do not run `cleo doctor sync-journal --repair`. The repairs of the sync follow.
+- The other points of the notes of v2026.12.32 still hold, except those named above.
+
+### Added
+
+- The checked reader of the AKB memory pilot answers for the global store too, in the CLEO home and on the machine that the export came from _(provenance: [T16562](https://github.com/kryptobaseddev/cleo/search?q=T16562&type=commits))_
+- cleo login nexus sets up the AgentMBX that comes with CLEO, so a new computer has mail and tools for its agents without another command _(provenance: [T16649](https://github.com/kryptobaseddev/cleo/search?q=T16649&type=commits))_
+- A backup you ask CLEO to keep survives every rotation until you release it _(provenance: [T16713](https://github.com/kryptobaseddev/cleo/search?q=T16713&type=commits))_
+
+### Changed
+
+- The AKB memory pilot names documents whose stored bytes are missing or damaged, and proves which version of a document is the head _(provenance: [T16556](https://github.com/kryptobaseddev/cleo/search?q=T16556&type=commits))_
+- The AKB memory pilot is tested for failure, provider switch and rollback in both stores, and counts why it gave no answer _(provenance: [T16557](https://github.com/kryptobaseddev/cleo/search?q=T16557&type=commits))_
+- Every memory caller is listed, and the AKB pilot's differences and learning are tested _(provenance: [T16558](https://github.com/kryptobaseddev/cleo/search?q=T16558&type=commits))_
+- An ordinary search, fetch or feedback no longer makes an AKB memory export count as outdated _(provenance: [T16567](https://github.com/kryptobaseddev/cleo/search?q=T16567&type=commits))_
+
+### Fixed
+
+- `cleo docs doctor --only <class>` shows only the named classes and counts only them; it says which other classes have findings, how many, and the command that lists them. _(provenance: [T16741](https://github.com/kryptobaseddev/cleo/search?q=T16741&type=commits))_
+- A lead that opens its conversation again (`claude --resume`) is no longer taken for a worker of an old session of its own name, and `cleo goal start` works. A new start inherits the origin of the agent's last session: a helper or spawned worker stays one until AgentMBX proves it the lead of the project, and the answer says so. Limit: one conversation open in two programs at once is not told apart when the first recorded no process. _(provenance: [T16745](https://github.com/kryptobaseddev/cleo/search?q=T16745&type=commits))_
+
 ## [2026.12.32] (2026-12-30)
 
 ### What is new
