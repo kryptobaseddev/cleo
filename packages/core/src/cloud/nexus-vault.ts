@@ -3759,6 +3759,8 @@ async function syncOneStream(
   }
   let push: PushStreamReport;
   try {
+    // Here, not in the push alone: the pull must know the store by its new id, too (T16793).
+    session = await withCompletedRebind(session);
     push = await pushWithSession(session, opts);
   } catch (err) {
     // What blocks the push is the reason the changes wait; the push error stays the result.
