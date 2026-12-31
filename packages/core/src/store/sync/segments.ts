@@ -387,9 +387,7 @@ export function withCountedRetire(
   seg: PersistedSegment,
   o: Pick<BuildSegmentOptions, 'project' | 'sealer' | 'signTxn'>,
 ): PersistedSegment {
-  // Without `txnDeltas` only a count of 0 is refused.
-  const counted = seg.meta.txnDeltas === undefined ? 1 : seg.txns.length;
-  if (seg.meta.opCount >= counted) return seg;
+  if (seg.meta.opCount >= seg.txns.length) return seg;
   const find = db.prepare(
     'SELECT txn, hlc, scope, via, kind, actor, retire_json FROM _sync_txn WHERE txn = ?',
   );
@@ -399,16 +397,11 @@ export function withCountedRetire(
   const meta = segmentMetaOf(txns);
   const sealed = o.sealer(seg.replicaSeq, segmentPlaintext(txns), meta);
   const segmentHash = createHash('sha256').update(sealed).digest('hex');
-  const { stream, replica, replicaSeq } = seg;
-  const { changes } = db
-    .prepare(
-      `UPDATE _sync_segment SET meta_json = ?, sealed = ?, segment_hash = ?
-        WHERE stream = ? AND replica_id = ? AND replica_seq = ? AND state = 'sealed' AND segment_hash = ?`,
-    )
-    .run(canonicalJson(meta), sealed, segmentHash, stream, replica, replicaSeq, seg.segmentHash);
-  if (Number(changes) === 1) return { ...seg, meta, sealed, segmentHash };
-  // Another process sealed it again meanwhile: its bytes stand.
-  return unpushedSegments(db, stream, replica).find((s) => s.replicaSeq === replicaSeq) ?? seg;
+  db.prepare(
+    `UPDATE _sync_segment SET meta_json = ?, sealed = ?, segment_hash = ?
+      WHERE stream = ? AND replica_id = ? AND replica_seq = ? AND state = 'sealed'`,
+  ).run(canonicalJson(meta), sealed, segmentHash, seg.stream, seg.replica, seg.replicaSeq);
+  return { ...seg, meta, sealed, segmentHash };
 }
 
 /**

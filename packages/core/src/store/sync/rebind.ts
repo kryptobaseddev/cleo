@@ -24,7 +24,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { withImmediateTransaction } from './clock-store.js';
 import { activeReplica, RETIRE_DUE_KEY, retireDue } from './replica.js';
-import { correctRetireTxn, queueRetireTxn, withdrawRetireTxn } from './retire.js';
+import { queueRetireTxn } from './retire.js';
 import { GENESIS_CUT_KEY_PREFIX, hasTable } from './schema.js';
 
 /**
@@ -75,13 +75,9 @@ export function pendingRebind(db: DatabaseSync): PendingRebind | null {
  *
  * @param db - The store, outside a transaction.
  * @param to - The replica the completed rebind bound; a newer pending rebind is kept.
- * @param refused - The rebind whose retirement the server did not take, because it has another
- *   one of the old replica, or because that is not this device's (T16781). Every store keeps the
- *   first `retire` it receives, so the queued one, which is not true, is taken back.
  */
-export function clearPendingRebind(db: DatabaseSync, to: string, refused?: PendingRebind): void {
+export function clearPendingRebind(db: DatabaseSync, to: string): void {
   withImmediateTransaction(db, () => {
-    if (refused?.retireTxn) withdrawRetireTxn(db, refused.stream, refused.retireTxn);
     const now = pendingRebind(db);
     if (now !== null && now.to === to) {
       db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(REBIND_PENDING_KEY);
@@ -95,35 +91,6 @@ function writePendingRebind(db: DatabaseSync, pending: PendingRebind): void {
     'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
       'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
   ).run(REBIND_PENDING_KEY, JSON.stringify(pending), pending.at);
-}
-
-/**
- * Take the server's word for the last segment it holds of a retired replica
- * (T16747): a segment whose answer was lost, or one another process still sent
- * under the old id. The `retire` transaction is not packed while the server
- * half is pending, so it can still be corrected.
- *
- * @param db - The store, outside a transaction.
- * @param pending - The pending rebind the server refused.
- * @param head - The last replicaSeq the server holds.
- * @returns The corrected pending rebind.
- */
-export function retireAtServerHead(
-  db: DatabaseSync,
-  pending: PendingRebind,
-  head: number,
-): PendingRebind {
-  return withImmediateTransaction(db, () => {
-    const retire = { replica: pending.from, successor: pending.to, lastReplicaSeq: head };
-    let retireTxn = pending.retireTxn;
-    if (retireTxn === null) {
-      const { scope, stream } = pending;
-      retireTxn = queueRetireTxn(db, { scope, stream, retire, nowMs: Date.now() });
-    } else correctRetireTxn(db, pending.stream, retireTxn, retire);
-    const next = { ...pending, lastReplicaSeq: head, retireTxn };
-    writePendingRebind(db, next);
-    return next;
-  });
 }
 
 /**
@@ -181,22 +148,18 @@ export function settleRetireDue(
     const stream = retireStream(db, due.hwm);
     if (stream === null) return null;
     const now = opts.now?.() ?? new Date();
-    // T16747: only what the server took; if it has more, its refusal says so.
-    const sentOnly = due.endsAtLastSent === true;
     const segmented = hasTable(db, '_sync_segment')
       ? (
           db
             .prepare(
-              `SELECT max(replica_seq) AS s FROM _sync_segment
-                WHERE stream = ? AND replica_id = ?${sentOnly ? " AND state = 'pushed'" : ''}`,
+              'SELECT max(replica_seq) AS s FROM _sync_segment WHERE stream = ? AND replica_id = ?',
             )
             .get(stream, due.from) as { s: number | null }
         ).s
       : null;
-    const candidates = [
-      sentOnly ? undefined : due.hwm[stream],
-      segmented === null ? undefined : Number(segmented),
-    ].filter((v): v is number => v !== undefined);
+    const candidates = [due.hwm[stream], segmented === null ? undefined : Number(segmented)].filter(
+      (v): v is number => v !== undefined,
+    );
     const lastReplicaSeq = candidates.length > 0 ? Math.max(...candidates) : null;
     const retireTxn =
       lastReplicaSeq === null
