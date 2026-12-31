@@ -996,8 +996,8 @@ export async function exportPortableBundle(
         : {}),
     };
   } finally {
-    releaseScratch(stagingDir);
     fs.rmSync(partialPath, { force: true });
+    releaseScratch(stagingDir);
   }
 }
 
