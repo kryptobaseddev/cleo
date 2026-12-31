@@ -89,7 +89,7 @@ it('no brief, skill or always-loaded text sends an agent to a folder or a state 
     });
   // "an output file" names no place either: findings go on the task.
   const own =
-    /durable folder|\bwrit(?:e|ten)\b[^.|\n]{0,60}(?:\boutput file\b|OUTPUT_PATH|\.cleo\/agent-outputs)|\boutput files? (?:written|before|follow)|findings go to output files|\bin output file\b|(?:write|create|leave|put|save)[^.|\n]{0,40}\b(?:hand-?off file|state file|HANDOFF\.md|RESUME\.md)/i;
+    /durable folder|\bwrit(?:e|ten)\b[^.|\n]{0,60}(?:\boutput file\b|OUTPUT_PATH|\.cleo\/agent-outputs)|\boutput files? (?:written|before|follow)|findings go to output files|\bin output file\b|\boutput files?\b[^\n]{0,20}(?:test -f|\+ (?:pipeline_)?manifest|directly)|(?:read|passes?)[^.|\n]{0,30}\.cleo\/agent-outputs|(?:write|create|leave|put|save)[^.|\n]{0,40}\b(?:hand-?off file|state file|HANDOFF\.md|RESUME\.md)/i;
   const shipped = [
     ...texts(join(repo, 'packages/skills/skills')),
     ...texts(join(repo, 'packages/core/templates')),
@@ -110,5 +110,8 @@ it('no brief, skill or always-loaded text sends an agent to a folder or a state 
     expect(text).toContain('cleo docs add');
     expect(text).toMatch(/cleo save(?: "|`)/);
     expect(text).toContain('cleo save --evidence');
+    // One rule for private texts: never into docs, which are synced.
+    expect(text).toMatch(/synced/);
+    expect(text).toMatch(/private/i);
   }
 });

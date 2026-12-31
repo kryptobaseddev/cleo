@@ -14,7 +14,7 @@ Use this protocol block when operating autonomously:
 | ID | Level | Rule |
 |----|-------|------|
 | AUTO-001 | MUST | Spawn ALL subagents (subagents MUST NOT spawn other subagents) |
-| AUTO-002 | MUST | Read manifest `key_findings` for handoff (NOT full output files) |
+| AUTO-002 | MUST | Read manifest `key_findings` for handoff (NOT the full output) |
 | AUTO-003 | MUST | Decomposition is separate from orchestration |
 | AUTO-004 | MUST | Verify manifest entry BEFORE spawning next agent |
 | AUTO-005 | MUST | Compute dependency waves; spawn in wave order |
@@ -39,7 +39,7 @@ Use this protocol block when operating autonomously:
 ### PROHIBITED
 
 - Subagent spawning subagents
-- Reading full output files (use manifest summaries)
+- Reading the full output (use manifest summaries)
 - Using TaskOutput tool to read subagent results (use manifest summaries only)
 - Skipping manifest verification between spawns
 - Continuing past 80% context
