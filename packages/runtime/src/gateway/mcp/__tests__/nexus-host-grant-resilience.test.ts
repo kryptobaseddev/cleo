@@ -29,6 +29,7 @@ function fixture(
   timeout = 100,
 ) {
   let seconds = START;
+  let elapsedMs = 0;
   let calls = 0;
   const src = createNexusHostGrantSource({
     apiUrl: 'https://api.example.invalid',
@@ -36,6 +37,7 @@ function fixture(
     sign: () => 'synthetic-signature',
     nonce: () => 'synthetic-nonce-02468',
     now: () => seconds * 1000,
+    monotonicNow: () => elapsedMs,
     fetchTimeoutMs: timeout,
     fetch: async (_url, init) => {
       calls++;
@@ -46,6 +48,9 @@ function fixture(
     src,
     advance: (delta: number) => {
       seconds += delta;
+    },
+    advanceElapsed: (ms: number) => {
+      elapsedMs += ms;
     },
     calls: () => calls,
     clock: () => seconds,
@@ -235,6 +240,22 @@ describe('relay-direct host grant resilience (T16584 AC3 partial)', () => {
     expect(String(err)).not.toContain('synthetic-private-key');
   });
 
+  it('backwards wall clock cannot extend grant lifetime or strand retry cooldown', async () => {
+    let n = 0;
+    const f = fixture(async (now) => ok(`G${++n}`, now));
+    await f.src.get();
+    f.advance(-12 * HOUR);
+    f.advanceElapsed(24 * HOUR * 1000);
+    expect((await f.src.get()).grant).toBe('G2');
+    expect(f.calls()).toBe(2);
+    let attempts = 0;
+    const failing = fixture(async (now) => (++attempts === 1 ? refuse(503) : ok('RECOVERED', now)));
+    await expect(failing.src.get()).rejects.toMatchObject({ status: 503 });
+    failing.advance(-2 * HOUR);
+    failing.advanceElapsed(15_001);
+    expect((await failing.src.get()).grant).toBe('RECOVERED');
+  });
+
   it('rejects nonfinite or expired response and forced refresh never reuses rejected cached grant', async () => {
     for (const exp of [Number.NaN, START - 1, START + 60]) {
       const f = fixture(async () => ({
@@ -252,5 +273,109 @@ describe('relay-direct host grant resilience (T16584 AC3 partial)', () => {
     await expect(f.src.get(true)).rejects.toMatchObject({ status: 503 });
     await expect(f.src.get()).rejects.toMatchObject({ status: 503 });
     expect(f.calls()).toBe(2);
+  });
+});
+
+class FixtureRelayError extends Error {
+  constructor(
+    readonly status: number,
+    _body: unknown,
+    _what: string,
+  ) {
+    super('synthetic relay refusal');
+  }
+}
+
+function pullFixture(fail: (grant: string, attempts: number) => unknown, sameGrant = false) {
+  let forced = 0,
+    elapsed = 0;
+  let token = 'OLD';
+  const pulls: { grant: string; after?: number; epoch?: string; limit?: number }[] = [];
+  const relay = {
+    RelayError: FixtureRelayError,
+    createStatelessRelayClient: ({ grant }: { grant?: string }) => {
+      if (!grant) throw Error('missing synthetic grant');
+      return {
+        async pull(options: { after?: number; epoch?: string; limit?: number }) {
+          pulls.push({ grant, ...options });
+          const error = fail(grant, pulls.length);
+          if (error) throw error;
+          return { epoch: 'same', head_seq: 0, items: [], last_seq: 0, more: false };
+        },
+        async openItem() {
+          throw Error('no items');
+        },
+        async ackThrough() {
+          throw Error('unexpected ack replay');
+        },
+        async sendEnvelope() {
+          throw Error('unexpected send replay');
+        },
+      };
+    },
+  } as unknown as AgentMbxRelayModule;
+  const mb = createRelayDirectRpcMailbox({
+    relay,
+    relayUrl: 'https://relay.example.invalid',
+    project: 'cleo',
+    host: 'synthetic',
+    as: 'cleo-rpc',
+    hostKey: { privateKey: 'synthetic' },
+    encKey: { privateKey: 'synthetic' },
+    monotonicNow: () => elapsed,
+    grant: async (force) => {
+      if (force) {
+        forced++;
+        if (!sameGrant) token = `NEW-${forced}`;
+      }
+      return { grant: token };
+    },
+  });
+  return {
+    mb,
+    pulls,
+    forced: () => forced,
+    advance: (ms: number) => {
+      elapsed += ms;
+    },
+  };
+}
+
+describe('typed read-only relay refusal recovery', () => {
+  it('typed SDK 401 on pull renews exactly once and repeats the same cursor with a new grant', async () => {
+    const f = pullFixture((grant) =>
+      grant === 'OLD' ? new FixtureRelayError(401, null, 'pull') : null,
+    );
+    expect(await f.mb.list({ limit: 1 })).toEqual([]);
+    expect(f.forced()).toBe(1);
+    expect(f.pulls).toHaveLength(2);
+    expect(f.pulls[0]).toEqual({ ...f.pulls[1], grant: 'OLD' });
+    expect(f.pulls[1]?.grant).toBe('NEW-1');
+  });
+  it('does not refresh on 403 or a generic untyped failure; same grant and repeated 401 never replay indefinitely', async () => {
+    for (const error of [
+      new FixtureRelayError(403, null, 'pull'),
+      Object.assign(new Error('untyped'), { status: 401 }),
+    ]) {
+      const f = pullFixture(() => error);
+      await expect(f.mb.list({ limit: 1 })).rejects.toBe(error);
+      expect(f.forced()).toBe(0);
+      expect(f.pulls).toHaveLength(1);
+    }
+    const unchanged = pullFixture(() => new FixtureRelayError(401, null, 'pull'), true);
+    await expect(unchanged.mb.list({ limit: 1 })).rejects.toMatchObject({
+      status: 401,
+      reason: 'relay-grant-refused',
+    });
+    expect(unchanged.pulls).toHaveLength(1);
+    const repeated = pullFixture(() => new FixtureRelayError(401, null, 'pull'));
+    await expect(repeated.mb.list({ limit: 1 })).rejects.toMatchObject({ status: 401 });
+    await expect(repeated.mb.list({ limit: 1 })).rejects.toMatchObject({ status: 401 });
+    expect(repeated.forced()).toBe(1);
+    expect(repeated.pulls).toHaveLength(3);
+    repeated.advance(30_001);
+    await expect(repeated.mb.list({ limit: 1 })).rejects.toMatchObject({ status: 401 });
+    expect(repeated.forced()).toBe(2);
+    expect(repeated.pulls).toHaveLength(5);
   });
 });

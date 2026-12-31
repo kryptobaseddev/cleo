@@ -134,6 +134,12 @@ export interface RelayDirectKeyPair {
 
 /** The part of the agentmbx/relay module this adapter uses. */
 export interface AgentMbxRelayModule extends AgentMbxTaskModule {
+  /** Exported by agentmbx/relay; older adapters without the typed error do not retry. */
+  RelayError?: new (
+    status: number,
+    body: unknown,
+    what: string,
+  ) => Error & { readonly status: number };
   createStatelessRelayClient(opts: {
     relayUrl: string;
     project: string;
@@ -176,8 +182,10 @@ export interface NexusHostGrantSourceOptions {
   /** Signs a UTF-8 message with the enrolled Ed25519 host key; returns base64 or base64url. */
   sign: (message: string) => string | Promise<string>;
   fetch?: RelayDirectFetch;
-  /** Clock, ms. */
+  /** Wall clock, ms, for the signed host request. */
   now?: () => number;
+  /** Monotonic clock, ms, for expiry duration and retry delays. */
+  monotonicNow?: () => number;
   /** Random nonce (16-128 base64url chars). */
   nonce?: () => string;
   /** Deadline covers signing, response headers and body; defaults to 15s. */
@@ -197,6 +205,7 @@ const GRANT_EXPIRY_MARGIN_SECONDS = 60;
 const GRANT_FETCH_TIMEOUT_MS = 15_000;
 const GRANT_RETRY_MIN_MS = 15_000;
 const GRANT_RETRY_MAX_MS = 300_000;
+const PULL_GRANT_REFRESH_MIN_MS = 30_000;
 
 // Only documented host route reasons are useful in logs. An arbitrary response
 // field may contain a secret; do not let reason/code become an error echo.
@@ -217,6 +226,7 @@ const HOST_GRANT_REASONS = new Set([
   'relay-signing-not-configured',
   'grant-fetch-timeout',
   'invalid-grant-response',
+  'relay-grant-refused',
   'E_FORBIDDEN',
   'E_UNAUTHENTICATED',
   'E_NOT_FOUND',
@@ -255,6 +265,7 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
   get(force?: boolean): Promise<NexusHostGrant>;
 } {
   const now = o.now ?? Date.now;
+  const monotonicNow = o.monotonicNow ?? (() => performance.now());
   const f: RelayDirectFetch = o.fetch ?? ((url, init) => fetch(url, init));
   const base = new URL(o.apiUrl).origin;
   if (!/^[0-9a-f-]{8,64}$/i.test(o.enrolmentId)) {
@@ -265,12 +276,21 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
   let inflight: Promise<NexusHostGrant> | null = null;
   let lastFailure: NexusHostGrantError | null = null;
   let retryAt = 0;
+  let retryAtMonotonic = 0;
+  let cachedAtWall = 0;
+  let cachedAtMonotonic = 0;
   let failures = 0;
   const configuredTimeout = o.fetchTimeoutMs ?? GRANT_FETCH_TIMEOUT_MS;
   const timeoutMs = Number.isSafeInteger(configuredTimeout)
     ? Math.min(60_000, Math.max(1, configuredTimeout))
     : GRANT_FETCH_TIMEOUT_MS;
 
+  // Preserve elapsed lifetime if the system wall clock moves backwards. A freshly
+  // authenticated grant resets the anchor; a bad clock cannot extend an old grant.
+  const cacheNow = (): number =>
+    cached
+      ? Math.max(now(), cachedAtWall + Math.max(0, monotonicNow() - cachedAtMonotonic))
+      : now();
   const usable = (grant: NexusHostGrant | null, at: number): grant is NexusHostGrant =>
     grant !== null && Math.floor(at / 1000) < grant.exp - GRANT_EXPIRY_MARGIN_SECONDS;
   const transient = (err: NexusHostGrantError): boolean =>
@@ -367,9 +387,12 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
         }),
         deadline,
       ]);
+      cachedAtWall = now();
+      cachedAtMonotonic = monotonicNow();
       failures = 0;
       lastFailure = null;
       retryAt = 0;
+      retryAtMonotonic = 0;
       return cached;
     } catch (error) {
       const err =
@@ -377,12 +400,15 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
           ? error
           : new NexusHostGrantError(authorityRefusal(observedStatus) ? observedStatus : 0, null);
       lastFailure = err;
-      const at = now();
+      const at = cacheNow();
       if (!transient(err) || !usable(cached, at)) cached = null;
       failures = Math.min(failures + 1, 6);
-      const delay = Math.min(GRANT_RETRY_MAX_MS, GRANT_RETRY_MIN_MS * 2 ** (failures - 1));
-      retryAt = at + delay;
-      if (cached) retryAt = Math.min(retryAt, (cached.exp - GRANT_EXPIRY_MARGIN_SECONDS) * 1000);
+      let delay = Math.min(GRANT_RETRY_MAX_MS, GRANT_RETRY_MIN_MS * 2 ** (failures - 1));
+      if (cached) delay = Math.min(delay, (cached.exp - GRANT_EXPIRY_MARGIN_SECONDS) * 1000 - at);
+      // Either elapsed clock may release a retry. A backwards wall clock cannot
+      // strand the listener indefinitely in the cooldown.
+      retryAt = now() + delay;
+      retryAtMonotonic = monotonicNow() + delay;
       throw err;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
@@ -391,13 +417,13 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
 
   return {
     async get(force = false): Promise<NexusHostGrant> {
-      const at = now();
+      const at = cacheNow();
       // Forced renewal may follow a relay rejection: do not reuse the old value.
       if (force) cached = null;
       if (!inflight) {
         if (!force && usable(cached, at) && Math.floor(at / 1000) < cached.refreshAfter)
           return cached;
-        if (!force && lastFailure && at < retryAt) {
+        if (!force && lastFailure && now() < retryAt && monotonicNow() < retryAtMonotonic) {
           if (transient(lastFailure) && usable(cached, at)) return cached;
           throw lastFailure;
         }
@@ -407,15 +433,20 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
       }
       try {
         const grant = await inflight;
-        if (!usable(grant, now())) {
-          cached = null;
+        if (cached !== grant || !usable(grant, cacheNow())) {
+          if (cached === grant) cached = null;
           throw new NexusHostGrantError(200, 'invalid-grant-response');
         }
         return grant;
       } catch (err) {
         // An auth/validation refusal is not an outage. Do not serve an old
         // grant after it, or use a grant past its margin on the *new* clock.
-        if (!force && err instanceof NexusHostGrantError && transient(err) && usable(cached, now()))
+        if (
+          !force &&
+          err instanceof NexusHostGrantError &&
+          transient(err) &&
+          usable(cached, cacheNow())
+        )
           return cached;
         throw err;
       }
@@ -447,6 +478,8 @@ export interface RelayDirectRpcMailboxOptions {
   refreshSenderKeys?: (force?: boolean) => Promise<void>;
   /** Minimum interval between forced refreshes for one unknown sender key. */
   pinRefreshIntervalMs?: number;
+  /** Monotonic clock for bounded read-only 401 recovery (tests inject). */
+  monotonicNow?: () => number;
   /** Pull page size (default 50). */
   pullLimit?: number;
   /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
@@ -491,6 +524,12 @@ export function createRelayDirectRpcMailbox(
   /** Reply idempotency: key -> sent item id. */
   const replies = new Map<string, string>();
   let lastGrant: string | null = null;
+  let lastForcedPullRefresh: number | undefined;
+  const monotonicNow = o.monotonicNow ?? (() => performance.now());
+  const typedUnauthorized = (err: unknown): boolean =>
+    typeof o.relay.RelayError === 'function' &&
+    err instanceof o.relay.RelayError &&
+    err.status === 401;
   let client: RelayDirectClient | null = null;
   const pinRetries = new Map<number, RelayDirectPulledItem>();
   const forcedPinRefreshAt = new Map<string, number>();
@@ -499,8 +538,8 @@ export function createRelayDirectRpcMailbox(
     o.pinRefreshIntervalMs ?? NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS,
   );
 
-  async function getClient(): Promise<RelayDirectClient> {
-    const { grant } = await o.grant();
+  async function getClient(force = false): Promise<RelayDirectClient> {
+    const { grant } = await o.grant(force);
     if (!client || grant !== lastGrant) {
       client = o.relay.createStatelessRelayClient({
         relayUrl: o.relayUrl,
@@ -552,8 +591,40 @@ export function createRelayDirectRpcMailbox(
   return {
     async list({ limit: want }): Promise<readonly CleoRpcInboxHeader[]> {
       await o.refreshSenderKeys?.();
-      const c = await getClient();
-      const page = await c.pull({ after: cursor, limit, ...(epoch ? { epoch } : {}) });
+      let c = await getClient();
+      const pullOptions = { after: cursor, limit, ...(epoch ? { epoch } : {}) };
+      let page: RelayDirectPullPage;
+      try {
+        page = await c.pull(pullOptions);
+      } catch (err) {
+        // The stateless SDK exposes typed HTTP errors but the hosted relay has
+        // no verified narrower expiry code. A 401 on this read-only pull may be
+        // a grant rejected before local refresh_after; refresh the same signed
+        // enrolment once, not a 403 or generic failure, and never replay writes.
+        if (!typedUnauthorized(err)) throw err;
+        const failed = c;
+        if (client !== failed) {
+          // Another operation already observed a new grant.
+          c = await getClient();
+        } else {
+          const at = monotonicNow();
+          if (
+            lastForcedPullRefresh !== undefined &&
+            at - lastForcedPullRefresh < PULL_GRANT_REFRESH_MIN_MS
+          )
+            throw new NexusHostGrantError(401, 'relay-grant-refused');
+          lastForcedPullRefresh = at;
+          c = await getClient(true);
+        }
+        if (c === failed) throw new NexusHostGrantError(401, 'relay-grant-refused');
+        try {
+          page = await c.pull(pullOptions);
+        } catch (retryError) {
+          if (typedUnauthorized(retryError))
+            throw new NexusHostGrantError(401, 'relay-grant-refused');
+          throw retryError;
+        }
+      }
       if (epoch !== null && page.epoch !== epoch) {
         // The relay store was restored or rotated: start over from its new epoch.
         resetForEpoch(page.epoch);
