@@ -19,18 +19,19 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   readFileSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 import { DeviceScope } from '@cleocode/contracts/cloud';
 import { getCleoHome } from '@cleocode/paths';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import { nexusCredentialsPath } from '../nexus-credentials.js';
 import {
@@ -201,7 +202,16 @@ describe('public identity metadata', () => {
   });
 });
 
-describe('copied-device hold', () => {
+describe.skipIf(!posix)('copied-device hold', () => {
+  beforeEach(() => {
+    // The hold intentionally rejects even sticky writable ancestors such as
+    // /tmp; use an isolated owner-only directory under the actual home path.
+    dir = mkdtempSync(join(realpathSync(homedir()), '.nexus-hold-test-'));
+    home = join(dir, 'home');
+    location = join(home, 'nexus-device.json');
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
   it('refuses a changed credential and pending operations without writing', async () => {
     const store = new NexusDeviceStore(location);
     const entry = enrolled();
@@ -224,6 +234,50 @@ describe('copied-device hold', () => {
     const pending = readFileSync(location, 'utf-8');
     await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_BUSY');
     expect(readFileSync(location, 'utf-8')).toBe(pending);
+  });
+
+  it('refuses writable homes and ancestors or symlinked homes and ancestors without chmod or byte changes', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    const bytes = readFileSync(location, 'utf-8');
+    const expected = {
+      origin: ORIGIN,
+      userId: USER_A,
+      deviceId: entry.deviceId,
+      credentialId: entry.current.credentialId,
+    };
+    const before = readdirSync(home);
+    for (const component of [home, dir]) {
+      chmodSync(component, 0o770);
+      try {
+        await storeError(
+          store.holdForCopiedDeviceRecovery(expected),
+          'E_NEXUS_DEVICE_DIR_UNSAFE',
+        );
+        expect(statSync(component).mode & 0o777).toBe(0o770);
+        expect(readFileSync(location, 'utf-8')).toBe(bytes);
+        expect(readdirSync(home)).toEqual(before);
+      } finally {
+        chmodSync(component, 0o700);
+      }
+    }
+    const homeLink = join(dir, 'home-link');
+    symlinkSync(home, homeLink, 'dir');
+    const ancestorLink = join(dir, 'ancestor-link');
+    symlinkSync(dir, ancestorLink, 'dir');
+    for (const alias of [homeLink, join(ancestorLink, 'home')]) {
+      await storeError(
+        new NexusDeviceStore(join(alias, 'nexus-device.json')).holdForCopiedDeviceRecovery(expected),
+        'E_NEXUS_DEVICE_DIR_UNSAFE',
+      );
+      expect(readFileSync(location, 'utf-8')).toBe(bytes);
+      expect(readdirSync(home)).toEqual(before);
+    }
+    // Ordinary v1 transactions are intentionally still usable.
+    await store.update((tx) => expect(tx.get(API, USER_A)?.deviceId).toBe(entry.deviceId));
+    expect(readFileSync(location, 'utf-8')).toBe(bytes);
   });
 
   it('refuses to quarantine multiple accounts or a missing device store', async () => {
