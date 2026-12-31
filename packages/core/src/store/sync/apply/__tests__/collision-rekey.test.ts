@@ -1300,6 +1300,8 @@ describe('memory links follow a decision or a task to its new number (T16478)', 
     write(lose, link('D001', 'T3'));
     push(win);
     write(win, link('D001', 'T3'));
+    // Evidence takes the edge over, so it outlives the link.
+    write(win, "UPDATE brain_page_edges SET provenance = 'evidence:verify', weight = 0.5");
     // The loser gives its decision a new number without knowing of that link.
     pull(lose);
     rounds([lose, win, other]);
@@ -1307,6 +1309,12 @@ describe('memory links follow a decision or a task to its new number (T16478)', 
     for (const r of [win, lose, other]) {
       expect(linksOf(r)).toEqual(want);
       expect(edgesOf(r)).toEqual(want);
+      expect(
+        rows(r.db, 'SELECT provenance, weight FROM brain_page_edges ORDER BY from_id'),
+      ).toEqual([
+        { provenance: 'evidence:verify', weight: 0.5 },
+        { provenance: 'memory-link', weight: 1 },
+      ]);
     }
   });
 

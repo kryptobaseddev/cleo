@@ -71,6 +71,7 @@ import { type StagedTxn, stagedTxns } from './inbox.js';
 import { heirOf } from './retire.js';
 import { fieldHlcsOf, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
+import { journaledRowImage } from './sealer.js';
 import {
   followUidAliases,
   markAliasAnnounced,
@@ -583,12 +584,13 @@ export function restoreTakenTies(
     if (db.prepare(`SELECT 1 FROM main.${q(table)} WHERE ${col} = ?`).get(uid)) continue;
     const last = db
       .prepare(
-        `SELECT o.o, o.body FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        `SELECT o.o FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
           WHERE o.tbl = ? AND o.uid = ? AND t.replica = ? AND o.o IN ('I', 'D')
           ORDER BY t.local_seq DESC, o.idx DESC LIMIT 1`,
       )
-      .get(table, uid, opts.replica) as { o: string; body: string } | undefined;
-    const row = last?.o === 'I' ? (JSON.parse(last.body) as LedgerOp).a : undefined;
+      .get(table, uid, opts.replica) as { o: string } | undefined;
+    // With its later updates: another writer can have taken an edge over since.
+    const row = last?.o === 'I' ? journaledRowImage(db, table, uid) : null;
     if (!row) continue;
     const numbers =
       table === 'brain_memory_links'
