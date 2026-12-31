@@ -13,7 +13,7 @@
  * @task T12139
  */
 
-import { runCommand } from 'citty';
+import { type CommandDef, runCommand } from 'citty';
 import { describe, expect, it, vi } from 'vitest';
 import { assertKnownFlags, CLI_GLOBAL_FLAGS, UnknownFlagError } from '../strict-args.js';
 
@@ -103,6 +103,77 @@ describe('the chokepoint actually reaches the guard (T12139)', () => {
     expect(() => assertKnownFlags(['--definitely-not-a-flag'], thunk, 'list')).not.toThrow();
   });
 });
+
+it('refuses stray words and flags on argument-free commands and next before dispatch (T16614, T16678)', async () => {
+  const { COMMAND_TOOL_INDEX } = await import('../../generated/command-dispatches.js');
+  const { buildToolTree } = await import('../tool-tree.js');
+  const { lazyCommand, preflightCommand } = await import('../../lazy-command.js');
+  const renderers = await import('../../renderers/index.js');
+  const commands: Record<string, CommandDef> = {};
+  for (const entry of COMMAND_TOOL_INDEX) {
+    commands[entry.name] =
+      entry.name === 'version' ? await entry.load() : lazyCommand(entry, entry.load);
+  }
+  const { cli } = await buildToolTree();
+  const paths = cli.filter((c) => !c.subcommands.length && c.args?.length === 0).map((c) => c.path);
+  expect(paths).toEqual(expect.arrayContaining(['stop', 'pipeline list', 'version']));
+
+  const error = vi.spyOn(renderers, 'cliError').mockReturnValue(undefined);
+  const refused = new Error('validation stopped dispatch');
+  const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+    throw refused;
+  });
+  try {
+    for (const path of paths) {
+      const argv = path.split(' ');
+      await preflightCommand(commands, argv);
+      await preflightCommand(commands, [...argv, '--field', '/data']);
+      for (const [token, name] of [
+        ['stray', 'E_UNEXPECTED_ARGUMENT'],
+        ['--bogus', 'E_UNKNOWN_FLAG'],
+      ] as const) {
+        error.mockClear();
+        const result = await preflightCommand(commands, [...argv, token]).catch(
+          (cause: unknown) => cause,
+        );
+        expect(result, `${path} ${token}`).toBe(refused);
+        expect(exit).toHaveBeenLastCalledWith(6);
+        expect(error.mock.lastCall?.[0], path).toContain(`cleo ${path}`);
+        expect(error.mock.lastCall?.[2], path).toMatchObject({ name, fix: `cleo ${path} --help` });
+      }
+    }
+    await preflightCommand(commands, ['next', '--count', '2', '--explain', '--field', '/data']);
+    await preflightCommand(commands, ['next', '-n', '3']);
+    for (const args of [
+      ['bogusword'],
+      ['--count', '2', 'bogusword'],
+      ['--explain', '--', 'stray'],
+    ]) {
+      await expect(preflightCommand(commands, ['next', ...args])).rejects.toBe(refused);
+      expect(exit).toHaveBeenLastCalledWith(6);
+      expect(error.mock.lastCall?.[0]).toContain('cleo next, cleo next --count 3');
+      expect(error.mock.lastCall?.[2]).toMatchObject({
+        name: 'E_UNEXPECTED_ARGUMENT',
+        fix: 'cleo next',
+      });
+    }
+    // Words after cleo plan name a plan since T16617; an unknown flag is still refused.
+    await preflightCommand(commands, ['plan', 'show', 'T4873']);
+    await expect(preflightCommand(commands, ['plan', 'lab', '--bogus'])).rejects.toBe(refused);
+    expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
+    await expect(preflightCommand(commands, ['stop', 'T485'])).rejects.toBe(refused);
+    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo stop.');
+    expect(error.mock.lastCall?.[2]?.fix).toBe('cleo stop --help');
+    for (const args of [['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
+      await expect(preflightCommand(commands, ['stop', ...args])).rejects.toBe(refused);
+      expect(error.mock.lastCall?.[2]?.fix).toBe('cleo stop --help');
+    }
+    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo stop.');
+  } finally {
+    exit.mockRestore();
+    error.mockRestore();
+  }
+}, 30_000);
 
 describe('lazy-command wiring (T12139)', () => {
   it('validates child flags against the resolved child schema before any hooks', async () => {

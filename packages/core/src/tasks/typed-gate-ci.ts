@@ -16,7 +16,8 @@
  *
  * A merge commit whose run kept no per-file results is judged by the newest
  * later main commit that did (T16394): it contains the merge, and the proof
- * names it. A gate whose test file changed in between is not proven that way.
+ * names it. A gate whose test file changed in between is proven that way only when a
+ * non-author reviewer judged the changed file to test the criterion still (T15622).
  * A later commit with a red test job, or whose results could not be read, ends
  * the search: an older green run never stands in for it.
  *
@@ -62,6 +63,9 @@ const CI_RESULTS_GUIDE =
 
 /** Newest later main commits looked at for a merge commit without results; each costs a few GitHub calls. */
 const LATER_COMMIT_LIMIT = 3;
+
+/** Every later main commit: one local `git log`, no GitHub call per commit. */
+const ALL_LATER = 100_000;
 
 /** What `gh run download` prints when the run holds no artifact of that name (never uploaded, or expired). */
 const NO_ARTIFACT = /no artifact matches|no valid artifacts found/i;
@@ -354,12 +358,38 @@ export interface TypedGateCiDeps {
   touchingCommits?: typeof listPathTouchingMainCommits;
 }
 
+/** A test file version a non-author reviewer accepted for a criterion (`ReviewVerdict.laterTest`). */
+export interface ReviewedLaterTest {
+  /** The criterion alias (`AC2`). */
+  ac: string;
+  /** The `main` commit the reviewer read the files on. */
+  commit: string;
+  /** The files, relative to the repository root. */
+  files: readonly string[];
+  /** The verdict's id. */
+  verdictId: string;
+}
+
+/** A gate whose test files passed on the later run: only their change keeps it from being proven. */
+export interface ChangedTestGate {
+  /** The gate's requirement, or its acceptance index when it has none. */
+  label: string;
+  /** The criterion alias (`AC2`). */
+  ac: string;
+  /** The later `main` commit whose run would decide. */
+  commit: string;
+  /** The gate's test files, relative to the repository root. */
+  files: readonly string[];
+}
+
 /** What {@link proveTypedGatesByCi} proved, and why it could not look. */
 export interface TypedGateCiResult {
   /** Proof text by {@link typedGateProofKey} (task and requirement). */
   proven: Map<string, string>;
   /** Why a hard typed gate was not proven: its command, the CI setup, or a failed read. */
   problems: string[];
+  /** The gates a review of the changed test would let the newer run prove (T15622). */
+  changed: ChangedTestGate[];
 }
 
 /**
@@ -372,14 +402,16 @@ export interface TypedGateCiResult {
  * own job (`evidence.ciChecks.jobs.tests`, the push list) completed with
  * success on the merge commit. A failed shard's artifact proves nothing. When the
  * merge commit's run kept no results at all, the newest of the last few main
- * commits that kept some decides instead, for test files unchanged since the merge;
- * one with a red test job or unreadable results on the way there proves nothing.
+ * commits that kept some decides instead, for test files unchanged since the merge or
+ * since the `main` commit a reviewer accepted them on; one with a red test job or
+ * unreadable results on the way there proves nothing.
  *
  * @param task - The task as stored.
  * @param storeRoot - CLEO store root (reads `.cleo/project-context.json`).
  * @param repoRoot - Repository work tree for `gh` and package names.
  * @param mergeSha - The merge commit the sweep judges.
  * @param deps - Injected GitHub readers.
+ * @param reviewed - Test files that reviewers accepted as changed after the merge.
  * @returns The proofs, empty when nothing is proven, and why each other gate was not.
  * @example
  * ```ts
@@ -392,9 +424,11 @@ export async function proveTypedGatesByCi(
   repoRoot: string,
   mergeSha: string,
   deps: TypedGateCiDeps = {},
+  reviewed: readonly ReviewedLaterTest[] = [],
 ): Promise<TypedGateCiResult> {
   const proven = new Map<string, string>();
   const problems: string[] = [];
+  const changed: ChangedTestGate[] = [];
   const unproven = (why: string): number => problems.push(`typed gates not proven by CI: ${why}`);
   const open = (task.acceptance ?? []).flatMap((item, index) => {
     if (typeof item === 'string' || item.advisory) return [];
@@ -412,14 +446,14 @@ export async function proveTypedGatesByCi(
     const files = target.files.map((f) => (base ? `${base}/${f}` : f));
     return [{ index, gate: item, files }];
   });
-  if (open.length === 0) return { proven, problems };
+  if (open.length === 0) return { proven, problems, changed };
   const jobs = readCiChecks(storeRoot).jobs?.tests;
   const globs = jobs === undefined ? [] : Array.isArray(jobs) ? jobs : jobs.push;
   if (globs.length === 0) {
     unproven(
       `evidence.ciChecks.jobs.tests in .cleo/project-context.json names no test job (${CI_RESULTS_GUIDE})`,
     );
-    return { proven, problems };
+    return { proven, problems, changed };
   }
   const own = await readCommitResults(mergeSha, globs, repoRoot, deps);
   let judged = { sha: mergeSha, results: own.results };
@@ -436,7 +470,7 @@ export async function proveTypedGatesByCi(
           `merge ${mergeSha.slice(0, 12)} has no per-file test results, and the later main commit ` +
             `${sha.slice(0, 12)} does not prove them: ${stop}`,
         );
-        return { proven, problems };
+        return { proven, problems, changed };
       }
       if (results.length === 0) continue;
       judged = { sha, results };
@@ -447,23 +481,17 @@ export async function proveTypedGatesByCi(
   const at = later
     ? `${judged.sha.slice(0, 12)}, a later main commit that contains merge ${mergeSha.slice(0, 12)}`
     : mergeSha.slice(0, 12);
+  const touching = deps.touchingCommits ?? listPathTouchingMainCommits;
+  let mainCommits: string[] | undefined;
+  /** Whether `main` had the same files on `commit`, a descendant of the merge, as on the judged one. */
+  const sameTests = (commit: string, files: readonly string[]): boolean => {
+    mainCommits ??= (deps.laterCommits ?? newestMainDescendants)(mergeSha, ALL_LATER, repoRoot);
+    const [at, run] = [mainCommits.indexOf(commit), mainCommits.indexOf(judged.sha)];
+    if (at < 0 || run < 0) return false;
+    const [from, to] = at > run ? [commit, judged.sha] : [judged.sha, commit];
+    return at === run || touching(from, to, files, repoRoot)?.length === 0;
+  };
   for (const { index, gate, files } of open) {
-    if (later) {
-      // The later run speaks for the gate only while it ran the same test.
-      const touched = (deps.touchingCommits ?? listPathTouchingMainCommits)(
-        mergeSha,
-        judged.sha,
-        files,
-        repoRoot,
-      );
-      if (touched === null || touched.length > 0) {
-        unproven(
-          `merge ${mergeSha.slice(0, 12)} has no per-file test results, and ${files.join(', ')} ` +
-            `${touched === null ? 'could not be compared with' : 'changed before'} the later run on ${judged.sha.slice(0, 12)}`,
-        );
-        continue;
-      }
-    }
     const min = gate.kind === 'test' && gate.minCount ? gate.minCount : 1;
     const hits = files.map((file) => {
       const hit = judged.results
@@ -471,13 +499,38 @@ export async function proveTypedGatesByCi(
         .find(({ r }) => r?.status === 'passed' && r.failed === 0 && r.passed >= min);
       return hit ? `${file}: ${hit.r!.passed} passing in "${hit.job}" on ${at}` : null;
     });
-    if (hits.every((h) => h !== null))
-      proven.set(typedGateProofKey(task.id, gate, index), hits.join('; '));
+    const passed = hits.every((h) => h !== null);
+    let accepted = '';
+    if (later) {
+      // The later run speaks for the gate only while it ran the same test.
+      const touched = touching(mergeSha, judged.sha, files, repoRoot);
+      const ac = `AC${index + 1}`;
+      const review =
+        touched?.length &&
+        reviewed.find(
+          (r) =>
+            r.ac === ac &&
+            files.every((file) => r.files.includes(file)) &&
+            sameTests(r.commit, files),
+        );
+      if (review)
+        accepted = ` (changed after the merge; accepted for ${ac} on ${review.commit.slice(0, 12)} by verdict ${review.verdictId})`;
+      else if (touched === null || touched.length > 0) {
+        if (touched !== null && passed)
+          changed.push({ label: gate.req ?? String(index), ac, commit: judged.sha, files });
+        unproven(
+          `merge ${mergeSha.slice(0, 12)} has no per-file test results, and ${files.join(', ')} ` +
+            `${touched === null ? 'could not be compared with' : 'changed before'} the later run on ${judged.sha.slice(0, 12)}`,
+        );
+        continue;
+      }
+    }
+    if (passed) proven.set(typedGateProofKey(task.id, gate, index), hits.join('; ') + accepted);
     else if (judged.results.length > 0)
       unproven(
         `no green test job recorded ${files.filter((_, i) => hits[i] === null).join(', ')} as passed ` +
           `with at least ${min} passing test${min === 1 ? '' : 's'}${later ? ` on ${at}` : ''}`,
       );
   }
-  return { proven, problems };
+  return { proven, problems, changed };
 }

@@ -24,6 +24,47 @@ export interface MemoryCaller {
 }
 
 /**
+ * Why a checked reader gave no answer. For the host's own figures: a caller who is
+ * told more than the one refusal learns what it may not.
+ *
+ * @task T16557
+ */
+export type MemoryRefusalReason =
+  /** The pilot is off, its engine did not load, or the store may be a real one. */
+  | 'not allowed here'
+  /** Gone, replaced, not an AKB store, or with a log beside it. */
+  | 'unusable file'
+  /** The file names no origin, or that of another store or device. */
+  | 'file from elsewhere'
+  /** Gone, replaced, unreadable, or under a restore. */
+  | 'unusable store'
+  /** The project record beside the store is missing, damaged or of another project. */
+  | 'store of another project'
+  /** The file, or the CLEO home beside the store, does not say which global store it is. */
+  | 'store not named'
+  /** The file is of the global store of another CLEO home or machine. */
+  | 'store of another home'
+  /** The store has changed since the export, or other rules made the file. */
+  | 'not current'
+  /** The store changed again during every digest. */
+  | 'store never rests'
+  /** The host knows no such caller, failed, or changed its answer during the read. */
+  | 'caller not known'
+  /** The caller asked for a past that it may not have. */
+  | 'history not open'
+  | 'reader closed'
+  /** The engine failed while it read. */
+  | 'read failed';
+
+/**
+ * How often each reason was met. The host makes one, empty, and the reader adds to it:
+ * one for every opening and every call that gets no answer, whatever the store does.
+ *
+ * @task T16557
+ */
+export type MemoryRefusalCounts = Partial<Record<MemoryRefusalReason, number>>;
+
+/**
  * A tie between two entries that the caller may both read now, by their keys.
  *
  * @task T16300

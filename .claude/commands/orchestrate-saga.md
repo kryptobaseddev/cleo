@@ -84,7 +84,7 @@ EXEC: TeamCreate continuous loop, never idle.
 
 WORKTREE (NON-NEGOTIABLE):
 - Orchestrator + teams stay on local main.
-- Worker: `git worktree add -b feat/<Tid>-<slug> ~/.local/share/cleo/worktrees/<projectHash>/<Tid> origin/main` (projectHash via @cleocode/paths — NEVER literal name, NEVER /mnt/projects/* siblings, NEVER .claude/worktrees/).
+- Worker: `cleo worktree create <Tid> --base origin/main` (makes `~/Worktrees.noindex/<project>/<taskId>/` on branch `task/<Tid>` — NEVER `git worktree add`, NEVER /mnt/projects/* siblings, NEVER .claude/worktrees/).
 - Worker's FIRST action: `cd <worktree>` BEFORE any Edit/Write/Bash.
 
 PER-TASK FLOW (one PR/Task):

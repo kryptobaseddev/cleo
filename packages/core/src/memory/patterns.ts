@@ -17,7 +17,7 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { upsertGraphNode } from './graph-auto-populate.js';
 import { computePatternQuality } from './quality-scoring.js';
-import { typedStoreError } from './typed-store-error.js';
+import { NORMALIZED_DUPLICATE, typedStoreError } from './typed-store-error.js';
 
 /** Pattern types from ADR-009. */
 export type PatternType = 'workflow' | 'blocker' | 'success' | 'failure' | 'optimization';
@@ -158,7 +158,7 @@ export async function storePattern(projectRoot: string, params: StorePatternPara
       throw typedStoreError('pattern', {
         action: 'merged',
         id: duplicate.id,
-        reason: 'normalized-duplicate',
+        reason: NORMALIZED_DUPLICATE,
       });
     }
 
@@ -188,7 +188,7 @@ export async function storePattern(projectRoot: string, params: StorePatternPara
       ...updated,
       stored: false as const,
       gateAction: 'merged' as const,
-      gateReason: 'normalized-duplicate',
+      gateReason: NORMALIZED_DUPLICATE,
       examples: mergedExamples,
     };
   }

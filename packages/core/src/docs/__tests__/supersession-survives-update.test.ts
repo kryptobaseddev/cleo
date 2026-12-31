@@ -15,7 +15,7 @@
  * @task T14565
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlobAttachment } from '@cleocode/contracts';
@@ -26,7 +26,7 @@ import { mirrorConduitDocMeta, resolveConduitDocUid } from '../../store/conduit-
 import { yieldedDocSlug } from '../../store/row-identity.js';
 import { closeDb, getNativeDb } from '../../store/sqlite.js';
 import { buildDocProvenanceGraph } from '../build-provenance-graph.js';
-import { publishDocs } from '../docs-ops.js';
+import { publishDocs, syncFromGit } from '../docs-ops.js';
 import { DOCS_VERSIONING_AUDIT_FILE, updateDocBySlug } from '../docs-update.js';
 import { readDocLineage } from '../lineage.js';
 import { listDocRefs, renameDocSlug } from '../slug-rename.js';
@@ -508,7 +508,31 @@ describe('T14565 — supersession edges survive a successor update', () => {
       toPath: 'docs/guide/guide.md',
       projectRoot,
     });
-    expect(published.bytes).toBeGreaterThan(0);
+    expect(readFileSync(published.publishedPath, 'utf8')).toBe('# Guide\n\nv3\n');
     await expectEdge('old-guide', 'guide');
+
+    // T16569: the earlier versions of 'guide' are not documents of their own.
+    await expect(
+      publishDocs({ ownerId: 'T100', toPath: 'docs/guide/any.md', projectRoot }),
+    ).rejects.toMatchObject({
+      codeName: 'E_DOC_AMBIGUOUS',
+      details: { documents: ['guide', 'old-guide'] },
+    });
+  });
+
+  it('T16569: synced text is published for a doc that has no version history yet', async () => {
+    await seed('guide', '# Guide\n\nstored\n');
+    expect(await resolveConduitDocUid(projectRoot, 'guide')).toBeNull();
+    writeFileSync(join(projectRoot, 'guide.md'), '# Guide\n\nsynced\n');
+    await syncFromGit({ ownerId: 'T100', fromPath: 'guide.md', projectRoot });
+    drainWarnings();
+
+    const published = await publishDocs({
+      ownerId: 'T100',
+      toPath: 'docs/guide/guide.md',
+      projectRoot,
+    });
+    expect(readFileSync(published.publishedPath, 'utf8')).toBe('# Guide\n\nsynced\n');
+    expect(drainWarnings()?.map(({ code }) => code)).toEqual(['W_DOC_SYNCED_TEXT_PUBLISHED']);
   });
 });

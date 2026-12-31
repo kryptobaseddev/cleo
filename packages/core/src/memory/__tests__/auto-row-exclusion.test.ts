@@ -23,7 +23,8 @@ function makeDb(): DatabaseSync {
       title TEXT NOT NULL,
       narrative TEXT,
       verified INTEGER,
-      invalid_at TEXT
+      invalid_at TEXT,
+      superseded_by TEXT
     );
   `);
   return db;

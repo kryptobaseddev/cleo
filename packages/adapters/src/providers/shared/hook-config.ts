@@ -54,22 +54,6 @@ export function isCleoHookEntry(entry: unknown, commandIncludes?: string): boole
 }
 
 /**
- * Whether a `hooks.<Event>` value holds a CLEO-owned entry.
- *
- * @param entries - The event's value (non-arrays hold none)
- * @param commandIncludes - Extra substring the CLEO command must contain
- * @returns `true` when a CLEO entry is present
- *
- * @example
- * ```typescript
- * hasCleoHook(hookMap(settings).Stop);
- * ```
- */
-export function hasCleoHook(entries: unknown, commandIncludes?: string): boolean {
-  return Array.isArray(entries) && entries.some((e) => isCleoHookEntry(e, commandIncludes));
-}
-
-/**
  * Return the settings object's `hooks` map, creating an empty one if absent.
  *
  * @param settings - Parsed settings.json

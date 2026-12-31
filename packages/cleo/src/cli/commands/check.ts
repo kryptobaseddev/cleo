@@ -15,7 +15,7 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
-import { cliError } from '../renderers/index.js';
+import { cliError, writeOwnEnvelope } from '../renderers/index.js';
 
 /**
  * Render a {@link PrGateSummary} as a LAFS envelope on stdout plus a
@@ -37,8 +37,8 @@ function emitPrGateSummary(summary: PrGateSummary): void {
     },
     meta: { operation: 'check.pr', timestamp: new Date().toISOString() },
   };
-  // Single stdout write — the canonical LAFS envelope (CLI Output Contract).
-  process.stdout.write(`${JSON.stringify(envelope)}\n`);
+  // Single write — the canonical LAFS envelope (CLI Output Contract).
+  writeOwnEnvelope(envelope, !summary.passed);
   // Human report is formatted in core; single stderr write keeps the CLI thin.
   process.stderr.write(`${formatPrGateSummary(summary)}\n`);
 }
@@ -457,7 +457,7 @@ const checkProvenanceCommand = defineCommand({
       meta: { operation: 'check.provenance' },
     };
 
-    process.stdout.write(`${JSON.stringify(result)}\n`);
+    writeOwnEnvelope(result, strict && untagged.length > 0);
 
     if (strict && untagged.length > 0) {
       process.stderr.write(
@@ -1022,10 +1022,10 @@ const checkArchCommand = defineCommand({
       },
     };
 
-    // ADR-086: exactly one LAFS envelope on stdout, always — the `jsonOnly`
+    // ADR-086: exactly one LAFS envelope, always — the `jsonOnly`
     // branch used to duplicate this identical write, differing only in whether
     // the human summary followed on stderr.
-    process.stdout.write(`${JSON.stringify(envelope)}\n`); // stdout-write-allowed: the single ADR-086 envelope for `check arch` // stdout-discipline-allowed: raw JSON envelope, not rendered output
+    writeOwnEnvelope(envelope, anyFailed);
 
     if (!jsonOnly) {
       // Human-readable summary to stderr so JSON envelope stays clean on stdout

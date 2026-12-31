@@ -84,6 +84,10 @@ const CODEX_OFF_TRANSPORT = {
 const CODEX_GENERATED_TABLES =
   /\n(?:\n?\[mcp_servers\.[A-Za-z0-9_-]+\]\n(?:command = "false"\n|url = "http:\/\/127\.0\.0\.1:9\/"\n)?enabled = false\n)+(?=(?:[ \t]*(?:#.*)?\n)*[ \t]*(?:\[|$))/g;
 
+/** The mailbox run as node with its installed script, first in `args = [...]` (T15081). */
+const CODEX_MAILBOX_SCRIPT =
+  /^[ \t]*args[ \t]*=[ \t]*\[\s*["'][^"'\n]*[\\/]agentmbx[\\/]+bin[\\/]+agentmbx\.js["']/m;
+
 /** A worker's Codex MCP profile: the `-c` overrides and the report of what loads. */
 export interface CodexWorkerMcp {
   /** `-c mcp_servers.<name>.enabled=false` for each configured server outside the profile. */
@@ -140,7 +144,13 @@ export function codexWorkerMcp(
     // A table without a transport defines no server (T16432).
     if (transport === 'command' || transport === 'url') declared.set(name, transport);
     const command = CODEX_COMMAND_LINE.exec(body)?.[1];
-    if (command && basename(command) === 'agentmbx') mailboxes.add(name);
+    if (!command) return;
+    if (
+      basename(command) === 'agentmbx' ||
+      (basename(command) === 'node' && CODEX_MAILBOX_SCRIPT.test(body))
+    ) {
+      mailboxes.add(name);
+    }
   });
   const keep = new Set([...servers, ...mailboxes]);
   const disabled = new Map([...declared].filter(([name]) => !keep.has(name)));

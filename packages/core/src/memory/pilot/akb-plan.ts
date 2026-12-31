@@ -228,6 +228,8 @@ export const AKB_RULES: Readonly<Record<string, EntryRule | TieRule>> = {
     ...MEMORY,
     kind: 'memory_observation',
     says: ['title', 'subtitle', 'narrative'],
+    // Without an end date it still leads to its successor and is never current. The row
+    // comes back as it was, its end unknown (T16365).
     next: ['superseded_by', 'id'],
     audience: 'personal',
   },
@@ -614,10 +616,11 @@ export function planAkbEntries(
       (row.table === 'brain_page_nodes' && !PLAIN_NODES.has(type) && !repeatedBy(row, find));
     if (doubtful) closed.add(row);
   }
-  // The status says so too, as the product reads it (memory/eligibility.ts).
+  // As the product reads it (memory/eligibility.ts): the status says so too, and so does a
+  // successor without a name, which no row can be found by.
   const wasReplaced = (row: Row, rule: EntryRule): boolean =>
     rule.next !== undefined &&
-    (textOf(row, rule.next[0]) !== '' ||
+    (cellOf(row, rule.next[0]) !== null ||
       (rule.status !== undefined && textOf(row, rule.status) === 'superseded'));
   const audienceOf = (row: Row, rule: EntryRule): MemoryAudience => {
     if (closed.has(row)) return 'restricted';

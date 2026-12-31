@@ -42,6 +42,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import type { GatewayStreamEvent } from '@cleocode/contracts/gateway';
+import { cockpitHeaders } from './gateway-headers.js';
 
 /** A live SSE subscription handle. */
 export interface SseSubscription {
@@ -172,6 +173,7 @@ export function subscribeOrchestrateEvents(
     {
       headers: {
         Accept: 'text/event-stream',
+        ...cockpitHeaders(options.baseUrl),
         ...(options.headers ?? {}),
       },
     },
@@ -179,7 +181,11 @@ export function subscribeOrchestrateEvents(
       const status = res.statusCode ?? 0;
       if (status < 200 || status >= 300) {
         res.resume(); // drain so the socket can free.
-        handlers.onError?.(`gateway stream returned HTTP ${status}`);
+        handlers.onError?.(
+          status === 409
+            ? 'the daemon works on another project'
+            : `gateway stream returned HTTP ${status}`,
+        );
         teardown(true);
         return;
       }

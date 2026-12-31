@@ -218,11 +218,11 @@ describe('cliOutput --field <jsonpointer>', () => {
 
     expect(() => cliOutput({ id: 'T123', title: 'x' }, { command: 'show' })).toThrow('__exit__:4');
 
-    // `cliError` in JSON mode (the test default) emits a LAFS error
-    // envelope to stdout. Assert the canonical code so consumers can grep
-    // `"codeName":"E_FIELD_NOT_FOUND"` from the JSON stream.
-    const stdoutText = stdoutSpy.mock.calls.map((c) => c[0] as string).join('');
-    expect(stdoutText).toContain('E_FIELD_NOT_FOUND');
+    // ADR-086 §2.2 (T16627): stdout is made for a shell variable, so it stays
+    // empty and the envelope goes to stderr.
+    expect(stdoutSpy).not.toHaveBeenCalled();
+    const stderrText = stderrSpy.mock.calls.map((c) => c[0] as string).join('');
+    expect(stderrText).toContain('E_FIELD_NOT_FOUND');
   });
 
   it('cleo list --field /data/0/id prints the first task id', () => {

@@ -2316,6 +2316,14 @@ async function validateTestRun(
     typecheckDirs = binding.typecheckDirs ?? [];
     untrackedSetAside = binding.untrackedSetAside ?? [];
   }
+  if (testFiles.length > TEST_RUN_MAX_RECORDED_FILES)
+    pushWarning({
+      // @sync-invariant none:input-shape a warning only; nothing is refused or written
+      code: 'W_TEST_RUN_LIST_CUT',
+      severity: 'warn',
+      message: `test-run:${path} passed ${testFiles.length} test files; only the first ${TEST_RUN_MAX_RECORDED_FILES} names are recorded. cleo complete reads the full list from the report, so keep it unchanged on this device until the task is done.`,
+      context: { path: abs },
+    });
   return {
     ok: true,
     atom: {
@@ -3545,12 +3553,25 @@ function creditRefusal(
     if (paths.length === 0)
       // T14299: name the supported route (T14259): the PR's Closes: line plus a
       // non-author verdict links a criterion that names no file.
-      return `${id}#${criterion.alias} names no file, so PR #${prNumber} cannot be shown to deliver it. List ${id} ${criterion.alias} on the PR's Closes: line and have another session review it: \`cleo review packet ${prNumber} --task ${id}\`, then the merge sweep closes it.`;
+      return `${id}#${criterion.alias} names no file, so PR #${prNumber} cannot be shown to deliver it. Add \`Closes: ${id} ${criterion.alias}\` to the PR's description (an edit after the merge counts), have a session that is not an author review it (\`cleo review packet ${prNumber} --task ${id}\`, then \`cleo review verdict ${prNumber}\`), then run \`cleo merge-close --pr ${prNumber}\`.`;
     const missing = paths.filter((path) => !changed.has(normalizeEvidencePath(path)));
     if (missing.length > 0)
       return `PR #${prNumber} did not change ${missing.join(', ')}, which ${id}#${criterion.alias} names, so it cannot be credited with ${criterion.alias}.`;
   }
   return null;
+}
+
+/**
+ * The refusal of a cached PR whose second reading failed (T16532): offline or
+ * over the GitHub limit, the real reason must not hide behind the failed read.
+ *
+ * @param reason - Why the cached copy does not link the task.
+ * @param prNumber - The PR.
+ * @param failure - Why GitHub could not be read.
+ * @returns The reason with its limit.
+ */
+export function cachedPrRefusal(reason: string, prNumber: number, failure: string): string {
+  return `${reason} This rests on a cached copy of PR #${prNumber}, because GitHub could not be read again: ${failure}`;
 }
 
 /**
@@ -3562,6 +3583,7 @@ function creditRefusal(
  *
  * @param prNumber - PR number (positive integer).
  * @param projectRoot - Absolute path to the project root.
+ * @param reread - Read the PR from GitHub, not from the cache (T16532).
  * @returns Validated atom on success, error on failure.
  *
  * @task T9764
@@ -3571,6 +3593,7 @@ async function validatePrAtom(
   roots: EvidenceRoots,
   context?: EvidenceValidationContext,
   componentPrNumber?: number,
+  reread = false,
 ): Promise<AtomValidation> {
   if (!context) {
     return {
@@ -3599,6 +3622,7 @@ async function validatePrAtom(
   const result = await resolvePrEvidenceAtom(prNumber, roots, {
     projectContext: ctx.loaded ? ctx.context : null,
     ...(context.readOnly ? { readOnly: true } : {}),
+    ...(reread ? { bypassCache: true } : {}),
   });
   if (!result.ok) {
     return { ok: false, reason: result.reason, codeName: result.codeName };
@@ -3636,6 +3660,13 @@ async function validatePrAtom(
     result.mergedAt,
     reviewed,
   );
+  // T16532: a PR's text can be edited after its merge, so a cached copy never has the last word.
+  if (unlinked && result.cacheHit && !reread) {
+    const fresh = await validatePrAtom(prNumber, roots, context, componentPrNumber, true);
+    if (fresh.ok || fresh.codeName !== 'E_EVIDENCE_TOOL_FAILED') return fresh;
+    // GitHub did not answer: the cached refusal stands and says what it rests on.
+    return { ...unlinked, reason: cachedPrRefusal(unlinked.reason, prNumber, fresh.reason) };
+  }
   if (unlinked) return unlinked;
   const changedPaths = linked.pr.changedPaths;
   // T14024: a PR merged straight into its base records its deletions too, so

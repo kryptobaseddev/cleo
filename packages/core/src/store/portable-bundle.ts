@@ -69,6 +69,7 @@ import {
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import {
   CONFIG_HOME_RULES,
+  clearDeviceOnlyTables,
   clearSnapshotColumns,
   clearSnapshotTables,
   countRows,
@@ -79,6 +80,7 @@ import {
   MEMORY_TABLES,
   PRIMARY_STORE_BASENAME,
   PROJECT_SECTION_RULES,
+  PROJECT_SHARED_RULES,
   pickKeyCounts,
   redactCredentials,
   redactJournalSecrets,
@@ -586,6 +588,17 @@ async function stageSection(
         );
       }
     }
+    // T16694: a local safety copy keeps them, or undoing a restore would lose them.
+    if (state.sharesIdentity) {
+      try {
+        clearDeviceOnlyTables(staged);
+      } catch (err) {
+        throw new PortableBundleError(
+          'E_REDACTION_FAILED',
+          `Cannot remove rows that stay on this device from the snapshot of ${path.join(root, relPath)}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     writeSealedCredentials(staged, sealed);
     const counts = countRows(staged);
     const entry: PortableDatabaseEntry = {
@@ -723,7 +736,7 @@ async function stageProject(
     state,
     cleoDir,
     prefix,
-    PROJECT_SECTION_RULES,
+    state.sharesIdentity ? PROJECT_SHARED_RULES : PROJECT_SECTION_RULES,
     'project',
     PRIMARY_STORE_BASENAME,
     gitTracked,

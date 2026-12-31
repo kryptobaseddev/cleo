@@ -73,7 +73,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { LeaseLane, LeaseScope } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, resolveStableDeviceIdPath } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { pushWarning } from '../output.js';
@@ -172,6 +172,9 @@ export const SCHEMA_BOOTSTRAP_PRIORITY = 0;
 
 /** Max wall-clock a single acquire will spin before giving up (ms). */
 const ACQUIRE_DEADLINE_MS = 30_000;
+
+/** Lease TTL of a cold open, unless it extends its claim (ms). */
+export const COLD_OPEN_TTL_MS = 60_000;
 
 /** Backoff between contended claim retries (ms). */
 const CLAIM_RETRY_DELAY_MS = 25;
@@ -672,6 +675,84 @@ function ownOrigin(): HolderOrigin | null {
   return _origin;
 }
 
+/** The inode of the first pid namespace of every Linux kernel (`PROC_PID_INIT_INO`). */
+const FIRST_PID_NAMESPACE = 'pid:[4026531836]';
+
+/**
+ * The identifier the operating system gives this computer. Never store or print it: hash it.
+ *
+ * @returns The identifier, or `undefined` when it cannot be read.
+ */
+export function rawMachineId(): string | undefined {
+  try {
+    const id =
+      process.platform === 'darwin'
+        ? execFileSync(
+            '/usr/sbin/ioreg',
+            ['-rd1', '-c', 'IOPlatformExpertDevice'],
+            boundedExecOptions({
+              encoding: 'utf8',
+              timeout: 1000,
+              stdio: ['ignore', 'pipe', 'ignore'],
+            }),
+          ).match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1]
+        : readFileSync(
+            process.platform === 'linux' ? '/etc/machine-id' : resolveStableDeviceIdPath(),
+            'utf8',
+          ).trim();
+    // systemd writes this word into an image that has not booted yet: it names no computer.
+    return id && id !== 'uninitialized' ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether this process runs in a pid namespace of its own, as in a container. */
+function isContained(): boolean {
+  return (
+    process.platform === 'linux' &&
+    processHostKey() !== null &&
+    readlinkSync('/proc/self/ns/pid') !== FIRST_PID_NAMESPACE
+  );
+}
+
+/**
+ * When the container this process runs in started (T16749). The start of the computer says nothing
+ * about it: a container is rebuilt while the computer runs on.
+ *
+ * @returns Epoch milliseconds, or `null` outside a container or when it cannot be read.
+ */
+export function containerStartMs(): number | null {
+  return isContained() ? estimateProcessStartMs(1) || null : null;
+}
+
+let _place: string | null | undefined;
+
+/**
+ * The place this process runs in, as a hash (T16749). One project store can be used from a
+ * container or a virtual machine and from its host, and a process recorded on one side does not
+ * exist on the other, so its absence there proves nothing. A computer keeps its place across a restart, so a
+ * process recorded before it is proven gone after it. Inside a container the boot and the pid
+ * namespace name the place instead: an image may carry the machine id of another computer, and no
+ * process of a container outlives it.
+ *
+ * Read once, and only when needed: on macOS it starts a program.
+ *
+ * @returns The place, or `null` when it cannot be told. Nothing is then judged by a process.
+ */
+export function processPlace(): string | null {
+  if (_place !== undefined) return _place;
+  // Null when `/proc` does not describe this process, as inside some sandboxes.
+  const host = processHostKey();
+  const machine = host === null || isContained() ? undefined : rawMachineId();
+  _place = machine
+    ? createHash('sha256').update(`cleo-process-place:${machine}`).digest('hex').slice(0, 16)
+    : process.platform === 'linux'
+      ? host
+      : null;
+  return _place;
+}
+
 /** This process's stable holder identity for a lane, with its origin so a reused pid is provable. */
 function makeHolderId(lane: LeaseLane): string {
   const origin = ownOrigin();
@@ -820,6 +901,7 @@ const TTL_WAIT_SLACK_MS = 1_000;
  * When a wait for the holder of `row` ends: `windowMs` after this process first
  * met it, or after `begun` if sooner. A holder that is gone once its TTL passes
  * is waited for until then, so the wait ends in a grant and not in a refusal.
+ * So is one that extended its claim ({@link extendColdOpenClaim}).
  */
 function waitDeadline(
   row: ActiveLeaseRow,
@@ -829,7 +911,8 @@ function waitDeadline(
 ): number {
   const since = blockedSince(row);
   const window = Math.min(since, begun) + windowMs;
-  if (verdict !== 'at-ttl') return window;
+  // T16672: a holder that asked for longer than a cold open gets says how long its work may take.
+  if (verdict !== 'at-ttl' && row.ttl_ms <= COLD_OPEN_TTL_MS) return window;
   return Math.max(window, since + row.ttl_ms + TTL_WAIT_SLACK_MS);
 }
 
@@ -842,7 +925,8 @@ const _announcedWaits = new Set<string>();
 /** Say once on stderr what a wait that has lasted a moment is for, and its longest time. */
 function announceWait(scope: LeaseScope, row: ActiveLeaseRow, deadline: number): void {
   const now = Date.now();
-  const key = `${row.holder_id}:${row.epoch}`;
+  // With the TTL: an extended claim is a longer wait, so it is said again.
+  const key = `${row.holder_id}:${row.epoch}:${row.ttl_ms}`;
   if (_announcedWaits.has(key) || now - blockedSince(row) < WAIT_NOTICE_AFTER_MS) return;
   _announcedWaits.add(key);
   const line =
@@ -2227,6 +2311,39 @@ export async function withColdOpenLease<T>(
     : runColdOpenLease(scope, nativeDb, fn, opts);
 }
 
+/** The claim each cold open holds now, by the handle it opened. */
+const _coldOpenClaims = new WeakMap<
+  DatabaseSync,
+  { readonly scope: LeaseScope; readonly holderId: string; readonly epoch: number }
+>();
+
+/**
+ * Say in the lease how long the cold open on this handle may still take, before work that blocks
+ * for long (T16672). Without it the others give up after {@link ACQUIRE_DEADLINE_MS}, go on
+ * unleased and each do the same work again. A holder that dies is still replaced at once.
+ *
+ * Does nothing on a handle without a claim. A failed update is logged: it costs the others their
+ * wait, never this open.
+ *
+ * @param nativeDb - The handle {@link withColdOpenLease} runs on, outside a transaction.
+ * @param ttlMs - Longest time the work may take, from now.
+ * @task T16672
+ */
+export function extendColdOpenClaim(nativeDb: DatabaseSync, ttlMs: number): void {
+  const claim = _coldOpenClaims.get(nativeDb);
+  if (!claim) return;
+  try {
+    nativeDb
+      .prepare(
+        `UPDATE ${WRITER_LEASES_TABLE} SET ttl_ms = ?, heartbeat_at = ? ` +
+          `WHERE scope = ? AND lane = 'tasks' AND holder_id = ? AND epoch = ? AND active = 1`,
+      )
+      .run(Math.ceil(ttlMs), Date.now(), claim.scope, claim.holderId, claim.epoch);
+  } catch (error) {
+    log().warn({ err: error, scope: claim.scope }, 'cold-open claim could not be extended');
+  }
+}
+
 /** Shared row acquisition; required callers cannot take the compatibility fallback. */
 async function runColdOpenLease<T>(
   scope: LeaseScope,
@@ -2263,7 +2380,7 @@ async function runColdOpenLease<T>(
 
   const lane: LeaseLane = 'tasks';
   const holderId = makeHolderId(lane);
-  const ttlMs = opts?.ttlMs ?? 60_000;
+  const ttlMs = opts?.ttlMs ?? COLD_OPEN_TTL_MS;
   const priority = opts?.priority ?? SCHEMA_BOOTSTRAP_PRIORITY;
 
   // Bounded acquire window — never wait longer than the lease TTL. busy_timeout on
@@ -2282,6 +2399,7 @@ async function runColdOpenLease<T>(
         claim = tryClaimOnce(nativeDb, scope, lane, holderId, ttlMs, opts?.execution, claim);
       if (typeof claim === 'number') {
         epoch = claim;
+        _coldOpenClaims.set(nativeDb, { scope, holderId, epoch });
         if (enqueued) dequeueWaiter(nativeDb, scope, lane, holderId, opts?.execution !== undefined);
         break;
       }
@@ -2341,6 +2459,7 @@ async function runColdOpenLease<T>(
   } finally {
     if (enqueued) dequeueWaiter(nativeDb, scope, lane, holderId, opts?.execution !== undefined);
     if (epoch !== null) {
+      _coldOpenClaims.delete(nativeDb);
       releaseColdOpenClaim(nativeDb, scope, lane, holderId, epoch, opts?.execution !== undefined);
     }
   }

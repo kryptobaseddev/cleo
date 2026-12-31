@@ -170,6 +170,11 @@ export const CLEO_RPC_REMOTE_OPERATIONS: readonly string[] = Object.freeze([
   'memory.learning.find',
   'memory.recent',
   'memory.lessons',
+  'goal.list',
+  // T16332: read a project's goals; bound to the caller's session (below).
+  'goal.status',
+  'goal.progress',
+  'goal.draft.show',
 ]);
 
 /**
@@ -208,6 +213,10 @@ export const CLEO_RPC_SESSION_BOUND_OPERATIONS: readonly string[] = Object.freez
   'pipeline.stage.skip',
   // T14879: a verdict is recorded under the reviewer's own session; never the host's.
   'check.review.verdict',
+  // T16332: a goal is read as the calling session, never as the host's.
+  'goal.status',
+  'goal.progress',
+  'goal.draft.show',
 ]);
 
 /**
@@ -1104,7 +1113,8 @@ export function createCleoRpcHandler(
     opKey: string,
     auth: CleoRpcAuth,
   ): Promise<{ id: string | null; stale: boolean }> => {
-    if (!opts.resolveSession) return { id: null, stale: false };
+    // Even a successful resolver may provision a session. The project view never needs one.
+    if (opKey === 'goal.list' || !opts.resolveSession) return { id: null, stale: false };
     let id: string | null | undefined;
     try {
       id = await opts.resolveSession(req.caller, opKey, auth);

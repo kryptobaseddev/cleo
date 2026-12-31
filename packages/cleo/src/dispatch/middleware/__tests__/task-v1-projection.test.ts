@@ -1,3 +1,4 @@
+import { drainWarnings } from '@cleocode/core/output';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createTaskV1Projection } from '../task-v1-projection.js';
@@ -56,6 +57,32 @@ describe('task/v1 dispatch middleware', () => {
     expect(emit).toHaveBeenCalledOnce();
     expect(emit.mock.calls[0]?.[0]).toBe(req);
     expect(emit.mock.calls[0]?.[1]).toBe(res);
+  });
+
+  it('shows a refused notice with its reason in the answer, and the command still succeeds', async () => {
+    drainWarnings();
+    const middleware = createTaskV1Projection(async () => {
+      throw new Error('agentmbx/core send failed: TASK_PROJECT_REQUIRED: needs one project');
+    });
+    const req = request('complete');
+    const res = response(req);
+    expect(await middleware(req, async () => res)).toBe(res);
+    expect(drainWarnings()).toEqual([
+      {
+        code: 'W_TASK_NOTICE_FAILED',
+        message: expect.stringContaining('TASK_PROJECT_REQUIRED: needs one project'),
+      },
+    ]);
+  });
+
+  it('does not warn when a claim holder has no address, so that no notice was made', async () => {
+    drainWarnings();
+    const middleware = createTaskV1Projection(async () => {
+      throw Object.assign(new Error('no address'), { name: 'UnaddressedHolderError' });
+    });
+    const req = request('claim');
+    await middleware(req, async () => response(req));
+    expect(drainWarnings()).toBeUndefined();
   });
 
   it('does not emit an operation outside the task/v1 matrix', async () => {

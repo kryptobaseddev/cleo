@@ -77,6 +77,7 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import { PLAIN_NAME } from '../security/input-sanitization.js';
 import { formatBackupTimestamp } from './backup-sidecar.js';
 import {
   backupDocsBytes,
@@ -151,9 +152,6 @@ export interface StoreRestoreOptions {
 /** A project store's file sidecars, in the order SQLite reads them. */
 const SIDECARS = ['-wal', '-shm', '-journal'] as const;
 
-/** Backup ids are plain names: no separators, no traversal. */
-const BACKUP_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
 /** Store-file labels a backup may carry, newest name first; all hold the same file. */
 const STORE_LABELS = ['cleo.db', 'tasks.db', 'brain.db'] as const;
 
@@ -206,7 +204,7 @@ function resolveSource(opts: StoreRestoreOptions, cleoDir: string): StoreRestore
   }
   if (opts.backupId !== undefined) {
     const id = opts.backupId;
-    if (!BACKUP_ID.test(id)) {
+    if (!PLAIN_NAME.test(id)) {
       // @sync-invariant none:input-shape a backup id is a plain name
       throw restoreError(ExitCode.INVALID_INPUT, 'E_RESTORE_SOURCE', `invalid backup id: ${id}`);
     }

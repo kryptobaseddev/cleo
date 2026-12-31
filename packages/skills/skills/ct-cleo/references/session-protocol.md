@@ -72,7 +72,7 @@ cleo session directive add "Ship stable releases, not only canaries"   # --task 
 cleo session directive list                                           # with ids and states
 cleo session directive replace <id> "<new text>" --reason "<why>"     # the old one stays listed as superseded
 cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
-cleo session directive retire <taskId>#<note> --reason "<why>"        # the STOP or HOLD of one task note
+cleo session directive retire <taskId>#<note> --reason "<why>"        # one STOP or HOLD of a task note or checkpoint
 ```
 
 An `add` is never refused for size. A read short of room drops each row's source, then its id
@@ -88,10 +88,13 @@ never hide it. `holdsTotal` counts them, the same in every view. `outsideHolds` 
 in one line: on closed tasks, on tasks moved out of the roots, and on those below the source only.
 They do not change `status` or `handoffState`. `cleo session directive list` shows them under
 `outside`, each with the task's status and the command that retires it. `standingHolds` lists those the saved action does not name: check that none covers
-it. Only a checkpoint the verified lead saves on the same task, or the command above, retires one.
-That checkpoint keeps a hold only when an action, blocker or queue line repeats the whole
-instruction as a STOP or HOLD. Mentioning it retires it. Any other checkpoint retires nothing. The save reply lists
-`retiredHolds` first, each with `keep` (add it to the save) and `undo`.
+it. Only the command above retires one. No checkpoint does: a hold it does not name stands beside
+it, so a reworded hold stands twice until you retire the old one. A checkpoint can carry several,
+so there the id ends with the number of the text (`T123#4.2`). The save reply lists what still
+stands beside it under `keptHolds`. For a hold that names the owner or a decision, the reason must
+name the owner or the decision that ends it. `--retire-handoff` needs `--reason` and is refused, with
+the text, while the handoff carries a hold. `cleo resume` shows the holds that name the owner or a
+decision first.
 
 To find holds that predate the directive ledger, the lead board walks a partial index of
 ended sessions, newest first. Each batch starts after the previous end time and session ID.
@@ -192,7 +195,7 @@ stay; `cleo session resume <id>` reopens one.
 
 ### Output Requirements
 
-Subagent output files follow this structure:
+Subagent output, recorded with `cleo docs add`, has this structure:
 
 ```markdown
 # <Title>

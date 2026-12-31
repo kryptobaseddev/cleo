@@ -611,12 +611,16 @@ export async function askOwner(
   }
   const stored = await storeOwnerQuestion(projectRoot, taskId, taskId, request, env);
   const { updateTask } = await import('./update.js');
+  // A task that is blocked already stays so: by an earlier question, which this one follows, or
+  // by something else, whose reason an answer of the owner must not clear.
+  const blocked = task.status === 'blocked';
+  const other = blocked && task.blockedBy && !task.blockedBy.startsWith(ownerDecisionBlock(''));
   await updateTask(
     {
       taskId,
-      status: 'blocked',
+      ...(!blocked && { status: 'blocked' }),
       addLabels: [OWNER_DECISION_LABEL],
-      blockedBy: ownerDecisionBlock(stored.id),
+      ...(!other && { blockedBy: ownerDecisionBlock(stored.id) }),
     },
     projectRoot,
   );
@@ -742,21 +746,30 @@ export async function answerOwner(
   if (taskId !== null) {
     // A late answer still belongs in history. Only its own block can be released.
     const { getTaskAccessor } = await import('../store/data-accessor.js');
-    const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+    const accessor = await getTaskAccessor(projectRoot);
+    let task = await accessor.loadSingleTask(taskId);
     if (task?.status === 'blocked' && task.blockedBy === ownerDecisionBlock(asked.id)) {
       const { updateTask } = await import('./update.js');
+      // Another open question on the task takes the block over (T16696).
+      const other = (await openQuestions(projectRoot)).find((q) => q.contextTaskId === taskId);
       await updateTask(
         {
           taskId,
           expectedUpdatedAt: task.updatedAt ?? undefined,
-          status: 'pending',
-          removeLabels: [OWNER_DECISION_LABEL],
-          clearBlockedBy: true,
+          ...(other
+            ? { blockedBy: ownerDecisionBlock(other.id) }
+            : {
+                status: 'pending' as const,
+                removeLabels: [OWNER_DECISION_LABEL],
+                clearBlockedBy: true,
+              }),
         },
         projectRoot,
       );
-      resumed = taskId;
-    } else if (task?.status === 'blocked') {
+      if (other) task = await accessor.loadSingleTask(taskId);
+      else resumed = taskId;
+    }
+    if (resumed === null && task?.status === 'blocked') {
       stillBlocked = {
         taskId,
         blockedBy: task.blockedBy ?? null,
@@ -899,7 +912,7 @@ function parseOptions(row: BrainDecisionRow): OwnerQuestionOption[] {
 }
 
 /** The question as asked, without the subject and time its D-record adds. */
-function questionText(row: BrainDecisionRow): string {
+function questionText(row: Pick<BrainDecisionRow, 'decision'>): string {
   return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
 }
 
@@ -1055,6 +1068,33 @@ export async function openOwnerQuestionIds(
       .map((row) => ({ id: String(row.id), decision: String(row.decision) }));
     const notes = await Promise.all(rows.map((row) => recheckNote(projectRoot, row)));
     return rows.flatMap((row, i) => (notes[i] === null ? [] : [row.id]));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The tasks an open owner question parks, each with its questions, newest first (T16615).
+ *
+ * @param db - The existing project connection, without initializing the memory domain.
+ * @returns Task id to its questions as asked, or null when they cannot be read.
+ */
+export function openOwnerQuestionTasks(
+  db: DatabaseSync,
+): Map<string, { readonly id: string; readonly question: string }[]> | null {
+  try {
+    const rows = db
+      .prepare(`SELECT id, context_task_id, decision FROM main.brain_decisions WHERE context_phase = ?
+      AND confirmation_state = 'proposed' AND context_task_id IS NOT NULL
+      ${memoryEligibilityClause('decisions')} ORDER BY created_at DESC, id DESC`)
+      .all(OWNER_QUESTION_PHASE);
+    const byTask = new Map<string, { id: string; question: string }[]>();
+    for (const row of rows) {
+      const task = String(row.context_task_id);
+      const question = questionText({ decision: String(row.decision) });
+      byTask.set(task, [...(byTask.get(task) ?? []), { id: String(row.id), question }]);
+    }
+    return byTask;
   } catch {
     return null;
   }

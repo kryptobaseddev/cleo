@@ -98,7 +98,12 @@ describe('gh#1362 / T14103 — CI concurrency', () => {
     }
     // Every job the aggregate requires is watched by a stop job, the shards'
     // own fail-fast or, for `changes`, by everything that needs it.
-    const advisory = ['forge-ts-check', 'flaky-quarantine-budget', 'core-bundle-budget'];
+    const advisory = [
+      'forge-ts-check',
+      'macos-suite-start',
+      'flaky-quarantine-budget',
+      'core-bundle-budget',
+    ];
     const watched = stops.flatMap((id) => jobs[id].needs);
     // T16428: `stop-red-types` is a stop job of pull requests; it never runs on main.
     const notWatched = [...stops, 'stop-red-types', ...advisory, 'changes', 'unit-tests'];

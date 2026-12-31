@@ -97,3 +97,21 @@ describe('nexus projects status — exit code comes from the typed error', () =>
     process.exitCode = undefined;
   });
 });
+
+describe('nexus diff — refs the user did not give (T16144)', () => {
+  it('leaves the defaults to core and passes on a given ref', async () => {
+    mockDispatchRaw.mockResolvedValue({ success: true, data: {} });
+    const diff = (nexusCommand as CommandShape).subCommands?.['diff'] as CommandShape & {
+      args: Record<string, { default?: string }>;
+    };
+    // The CLI parser fills in a declared default as if the user had typed it.
+    expect(diff.args['before']?.default).toBeUndefined();
+    expect(diff.args['after']?.default).toBeUndefined();
+    const sent = async (args: Record<string, unknown>) => {
+      await diff.run?.({ args: { path: '/repo', ...args }, rawArgs: [] });
+      return mockDispatchRaw.mock.lastCall?.[3];
+    };
+    expect(await sent({})).toMatchObject({ beforeRef: undefined, afterRef: undefined });
+    expect(await sent({ before: 'HEAD~1' })).toMatchObject({ beforeRef: 'HEAD~1' });
+  });
+});

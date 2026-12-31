@@ -26,9 +26,10 @@ import type {
   BrainMemoryTier,
   BrainSourceConfidence,
 } from '../store/schema/memory-schema.js';
-import { isEmbeddingAvailable } from './brain-embedding.js';
-import { searchSimilar } from './brain-similarity.js';
-import { autoRowExclusionClause } from './eligibility.js';
+import { isEmbeddingAvailable, whyNoEmbedding } from './brain-embedding.js';
+import { searchSimilarWithStatus } from './brain-similarity.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
+import { NORMALIZED_DUPLICATE } from './typed-store-error.js';
 
 // ============================================================================
 // Types
@@ -95,6 +96,13 @@ export interface GateResult {
   similarity?: number;
   /** Similar or conflicting records requiring sourced caller review; never automatic authority. */
   candidateIds?: string[];
+  /**
+   * Why Check B could not compare by meaning, so only the content hash was compared
+   * (T16150). A one-shot process never loads the embedding model for it. Absent when it
+   * compared, and when it was not due: trusted sources, and candidates decided before it,
+   * whose `reason` says so. For internal use: no store prints it.
+   */
+  vectorUnavailable?: string;
 }
 
 // ============================================================================
@@ -282,7 +290,9 @@ async function hashDedupCheck(
   const kind =
     lesson === undefined ? '' : lesson ? " AND type = 'lesson'" : " AND type != 'lesson'";
   const row = nativeDb
-    .prepare(`SELECT id FROM ${table} WHERE content_hash = ? AND invalid_at IS NULL${kind} LIMIT 1`)
+    .prepare(
+      `SELECT id FROM ${table} WHERE content_hash = ?${memoryEligibilityClause(table)}${kind} LIMIT 1`,
+    )
     .all(hash)[0];
   if (!row) return { matched: false };
   if (typeof row.id !== 'string' || !row.id)
@@ -395,7 +405,7 @@ export async function verifyCandidate(
         return {
           action: 'merged',
           id: hashCheck.id,
-          reason: `exact-duplicate (hash match) of ${hashCheck.id}`,
+          reason: `exact-duplicate (hash match, so not compared by meaning) of ${hashCheck.id}`,
         };
       }
 
@@ -406,7 +416,7 @@ export async function verifyCandidate(
         return {
           action: 'pending',
           id: null,
-          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
+          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}; compared by content hash only, not by meaning, because confidence is checked first`,
         };
       }
 
@@ -414,10 +424,15 @@ export async function verifyCandidate(
       // Check B: Cosine similarity + contradiction (skip for trusted sources)
       // -----------------------------------------------------------------------
       const trusted = isTrustedSource(candidate);
+      let vectorUnavailable: string | undefined;
 
-      if (!trusted && isEmbeddingAvailable()) {
+      if (!trusted && !isEmbeddingAvailable()) {
+        vectorUnavailable = await whyNoEmbedding(scope.worktreeRoot);
+      } else if (!trusted) {
         try {
-          const similar = await searchSimilar(candidate.text, scope.worktreeRoot, 5);
+          const found = await searchSimilarWithStatus(candidate.text, scope.worktreeRoot, 5);
+          const similar = found.results;
+          vectorUnavailable = found.unavailable;
 
           if (similar.length > 0) {
             const nearest = similar[0];
@@ -455,8 +470,9 @@ export async function verifyCandidate(
               };
             }
           }
-        } catch {
+        } catch (err) {
           scope.execution?.assertActive();
+          vectorUnavailable = err instanceof Error ? err.message : String(err);
           // Embedding/similarity check failed — degrade to hash-only (already passed above)
         }
       }
@@ -467,6 +483,7 @@ export async function verifyCandidate(
         action: 'stored',
         id: null,
         reason: 'verified-new',
+        ...(vectorUnavailable ? { vectorUnavailable } : {}),
       };
     } catch (err) {
       // Unavailable verification cannot authorize a new write.
@@ -624,7 +641,7 @@ export async function verifyAndStore(
       scope.execution?.assertActive();
       const row = await writeVerifiedCandidate(scope.worktreeRoot, candidate);
       if (!row.stored) {
-        return { action: 'merged', id: row.id, reason: row.gateReason ?? 'normalized-duplicate' };
+        return { action: 'merged', id: row.id, reason: row.gateReason ?? NORMALIZED_DUPLICATE };
       }
       return { ...gateResult, id: row.id };
     } catch (err) {

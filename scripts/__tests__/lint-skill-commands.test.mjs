@@ -45,6 +45,8 @@ describe('prepareForScan', () => {
 
   it('neutralises glued names and drops marked negative examples', () => {
     expect(prepareForScan('a non-cleo run')).not.toMatch(/\bcleo run/);
+    const flag = 'run `cleo upgrade --track-cleo-files`';
+    expect(prepareForScan(flag)).toBe(flag);
     expect(prepareForScan('cleo docs add T1 f --titel x  # cleo-cmd: negative-example')).toBe('');
   });
 });

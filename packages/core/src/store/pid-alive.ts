@@ -6,6 +6,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { uptime } from 'node:os';
 
 /**
  * Whether a process exists on this machine (`process.kill(pid, 0)`: signal 0
@@ -86,5 +87,22 @@ export function estimateProcessStartMs(pid: number): number {
     return bootEpochMs + (startTicks / clkTck) * 1000;
   } catch {
     return 0;
+  }
+}
+
+/**
+ * When this machine booted, from its uptime and the wall clock.
+ *
+ * A sandbox can refuse the uptime, as that of Codex on macOS does (T16665). Then nothing
+ * is known of the boot: a caller never judges a process, job or session by it.
+ *
+ * @returns Epoch milliseconds, or `null` when the system does not say.
+ */
+export function hostBootMs(): number | null {
+  try {
+    const at = Date.now() - uptime() * 1000;
+    return Number.isFinite(at) ? at : null;
+  } catch {
+    return null;
   }
 }
