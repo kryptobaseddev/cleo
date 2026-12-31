@@ -1175,6 +1175,29 @@ i=0; while [ $i -lt 40 ]; do /bin/sleep 0.5; i=$((i+1)); done`,
     expect(records()).toMatchObject([{ type: 'started' }]);
   }, 60_000);
 
+  it('T16778: does not launch again when a hung engine answered E_USAGE before our hard exit', async () => {
+    runtime(
+      `trap '' TERM INT
+ echo '${JSON.stringify({ ok: false, code: 'E_USAGE', reason: 'unknown flag' })}'
+ i=0; while [ $i -lt 16 ]; do /bin/sleep 0.5; i=$((i+1)); done`,
+    );
+    const result = await startAs(LEAD);
+    expect(result).toMatchObject({ success: false, error: { code: 'E_USAGE' } });
+    expect(harnessSessions()).toEqual([HARNESS]);
+    expect(records()).toMatchObject([{ type: 'refused', code: 'E_USAGE' }]);
+  }, 30_000);
+
+  it('T16778: unexpected signal after a matching receipt is unconfirmed, never another launch', async () => {
+    runtime(`echo '${JSON.stringify(receipt)}'; kill -KILL $$`);
+    const result = await startAs(LEAD);
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_RUNTIME_FAILED', fix: expect.stringContaining('ocg status') },
+    });
+    expect(harnessSessions()).toEqual([HARNESS]);
+    expect(records()).toMatchObject([{ type: 'unconfirmed', runId: null }]);
+  });
+
   it('T16778: waits for an engine that is quiet for long, and says what it waits for', async () => {
     runtime(`/bin/sleep 11; echo '${JSON.stringify(receipt)}'`);
     expect((await startAs(LEAD)).success).toBe(true);
