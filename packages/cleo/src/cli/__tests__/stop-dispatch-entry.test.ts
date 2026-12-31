@@ -26,6 +26,7 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { lockOf } from '@cleocode/core/goal/contract/parse.js';
@@ -1843,12 +1844,10 @@ describe("Codex's user-global Stop hook acts only inside a CLEO project (T14999)
 
 describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
   const SECRET = 'the answer nobody may repeat';
-  /** What the native start hands on: it reads 1 MiB plus one byte (`native_stop.rs`). */
-  const native = (text: string) =>
-    Buffer.from(text)
-      .subarray(0, 1024 * 1024 + 1)
-      .toString('utf8');
-  /** The members in the order each harness writes them: the answer comes last. */
+  /**
+   * The members in the order each harness writes them. Claude Code: the example in its hooks
+   * reference. Kimi: the object its program builds, with members after the answer.
+   */
   const payload = (provider: string, cwd: string, answer: string) =>
     JSON.stringify(
       provider === 'kimi'
@@ -1856,9 +1855,9 @@ describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
             hook_event_name: 'Stop',
             session_id: 's-big',
             cwd,
+            response_text: answer,
             transcript_path: '/t.jsonl',
             stop_hook_active: false,
-            last_assistant_message: answer,
           }
         : {
             session_id: 's-big',
@@ -1904,41 +1903,40 @@ describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
 
   it.each(
     (['claude-code', 'codex', 'kimi'] as const).flatMap((provider) => [
-      [provider, 'through Node', (text: string) => text] as const,
-      [provider, 'through the native start', native] as const,
-      [
-        provider,
-        'cut by an error after 200 KiB',
-        (text: string) => text.slice(0, 200 * 1024),
-      ] as const,
+      [provider, 'over 1 MiB', (text: string) => text] as const,
+      [provider, 'cut after 200 KiB', (text: string) => text.slice(0, 200 * 1024)] as const,
     ]),
-  )('%s, %s: the tick still gets the session, its folder and transcript', async (provider, _, way) => {
+  )('%s, %s: the tick still gets the session, its folder and transcript', async (provider, how, way) => {
     const cwd = project();
     const text = payload(provider, cwd, `${SECRET} `.repeat(60_000));
     expect(Buffer.byteLength(text)).toBeGreaterThan(1024 * 1024);
     const { code, out, err, tick } = await stop(provider, way(text));
     expect(code).toBe(0);
     expect(out).toContain('go on');
+    // Kimi writes these after the answer, so a cut takes them.
+    const lost = provider === 'kimi' && how !== 'over 1 MiB';
     expect(JSON.parse(tick ?? '')).toMatchObject({
       session_id: 's-big',
       cwd,
-      transcript_path: '/t.jsonl',
-      stop_hook_active: false,
+      ...(lost ? {} : { transcript_path: '/t.jsonl', stop_hook_active: false }),
     });
     expect(tick).not.toContain(SECRET);
     expect(err.split('\n').filter((line) => line.includes('Stop input'))).toHaveLength(1);
-    expect(err).toContain('last_assistant_message');
+    expect(err).toContain(provider === 'kimi' ? 'response_text' : 'last_assistant_message');
     expect(out + err).not.toContain(SECRET);
   });
 
-  it('tells the person when the session itself was lost', async () => {
-    const text = JSON.stringify({
-      last_assistant_message: SECRET.repeat(50_000),
-      session_id: 's-big',
-    });
-    const { code, out, err } = await stop('claude-code', native(text));
+  it.each([
+    ['with a goal', true],
+    ['without a goal', false],
+  ])('the session itself was lost, %s: only a goal concerns the person', async (_, goal) => {
+    const cwd = goal ? project() : stateDir;
+    const text = JSON.stringify({ cwd, last_assistant_message: SECRET.repeat(5_000) });
+    const { code, out, err } = await stop('claude-code', text.slice(0, 100_000));
     expect(code).toBe(0);
-    expect(JSON.parse(out)).toEqual({ systemMessage: expect.stringContaining('goal') });
+    if (goal) expect(JSON.parse(out)).toEqual({ systemMessage: expect.stringContaining('goal') });
+    else expect(out).toBe('');
+    expect(err).toContain('did not name the session');
     expect(out + err).not.toContain(SECRET);
   });
 
@@ -1950,17 +1948,33 @@ describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
     expect(err).not.toContain('Stop input');
   });
 
-  it('keeps what it read when reading stdin fails, and drains what is over the limit', async () => {
-    async function* broken() {
-      yield Buffer.from('{"session_id":"s-big",');
+  it('keeps what it read when reading stdin fails, and tells a failed read from an empty one', async () => {
+    async function* broken(...chunks: string[]) {
+      for (const chunk of chunks) yield Buffer.from(chunk);
       throw new Error('EIO');
     }
-    expect(await readStopStream(broken())).toBe('{"session_id":"s-big",');
+    expect(await readStopStream(Readable.from(broken('{"session_id":"s-big",')))).toBe(
+      '{"session_id":"s-big",',
+    );
+    const { err } = await stop('claude-code', await readStopStream(Readable.from(broken())));
+    expect(err).toContain('Stop input');
+    expect(await readStopStream(Readable.from([]))).toBe('');
+  });
+
+  it('drains what is over 16 MiB', async () => {
     let chunks = 0;
     async function* long() {
-      for (; chunks < 40; chunks++) yield Buffer.alloc(64 * 1024, 97);
+      for (; chunks < 40; chunks++) yield Buffer.alloc(1024 * 1024, 97);
     }
-    expect((await readStopStream(long())).length).toBeLessThanOrEqual(1024 * 1024 + 64 * 1024);
+    const kept = (await readStopStream(Readable.from(long()))).length;
+    expect(kept).toBeGreaterThanOrEqual(16 * 1024 * 1024);
+    expect(kept).toBeLessThanOrEqual(17 * 1024 * 1024);
     expect(chunks).toBe(40);
   });
+
+  it('does not wait for ever for the rest from a harness that never closes its end', async () => {
+    const stream = new PassThrough();
+    stream.write(Buffer.alloc(2 * 1024 * 1024, 97));
+    expect(await readStopStream(stream)).toHaveLength(2 * 1024 * 1024);
+  }, 20_000);
 });

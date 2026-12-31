@@ -1046,13 +1046,7 @@ impl StopFixture {
         }
     }
 
-    fn run_stop(
-        &self,
-        args: &[&str],
-        cwd: &Path,
-        stdin_data: &str,
-        extra_env: &[(&str, &str)],
-    ) -> Output {
+    fn stop_command(&self, args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Command {
         use std::process::Stdio;
         let path = format!(
             "{}:{}",
@@ -1077,14 +1071,27 @@ impl StopFixture {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
+        cmd
+    }
+
+    fn run_stop(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        stdin_data: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        let mut child = self.stop_command(args, cwd, extra_env).spawn().unwrap();
+        // Like a harness: writes while it reads the answer, and must get all of it out.
+        let mut stdin = child.stdin.take().unwrap();
+        let data = stdin_data.to_owned();
+        let writer = std::thread::spawn(move || stdin.write_all(data.as_bytes()));
+        let out = child.wait_with_output().unwrap();
+        writer
+            .join()
             .unwrap()
-            .write_all(stdin_data.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+            .expect("the hook must take its whole input");
+        out
     }
 }
 
@@ -1510,35 +1517,86 @@ fn native_stop_falls_back_on_unpaired_surrogates_and_unparseable_stdin_or_transc
     assert!(out_empty.stdout.is_empty());
 }
 
-/// A payload over the 1 MiB limit still reaches Node with its session, folder and transcript, which
-/// every harness writes before the answer (T16789). Node reads them from the cut text.
+/// A Stop over 1 MiB is Node's to decide (T16789): it gets the whole of it, whatever the order of
+/// the members, also when the hook runs outside the project that the input names.
 #[test]
-fn native_stop_hands_node_the_start_of_an_oversized_payload() {
+fn native_stop_hands_an_oversized_payload_to_node_whole() {
     let f = StopFixture::new();
     let goal = f.real_home.join("goal-project");
     std::fs::create_dir_all(goal.join(".cleo/goals")).unwrap();
-    let head = format!(
-        "{{\"session_id\":\"s-big\",\"transcript_path\":\"/t.jsonl\",\"cwd\":\"{}\",",
-        goal.display()
-    );
-    // What is left over fits the pipe, so the writer never blocks.
+    let elsewhere = f.real_home.join("no-goal");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    // Far more than a pipe holds, so a hook that stops reading breaks the writer.
     let payload = format!(
-        "{head}\"last_assistant_message\":\"{}\"}}",
-        "a".repeat(1024 * 1024)
+        "{{\"session_id\":\"s-big\",\"cwd\":\"{}\",\"response_text\":\"{}\",\"transcript_path\":\"/t.jsonl\"}}",
+        goal.display(),
+        "a".repeat(3 * 1024 * 1024)
     );
     for provider in ["claude-code", "codex", "kimi"] {
         let out = f.run_stop(
             &["hook", "stop", "--provider", provider],
-            &goal,
+            &elsewhere,
             &payload,
             &[],
         );
-        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.status.code(), Some(7), "{provider}");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let handed = stdout.split("NODE_STDIN=").nth(1).unwrap().trim_end();
-        assert!(handed.starts_with(&head));
-        assert_eq!(handed.len(), 1024 * 1024 + 1);
+        assert!(handed == payload, "{provider}: Node got {}", handed.len());
     }
+}
+
+/// What is over 16 MiB is read and dropped, so the harness can finish its write (T16789).
+#[test]
+fn native_stop_drops_what_is_over_its_memory_limit() {
+    let f = StopFixture::new();
+    let payload = format!(
+        "{{\"session_id\":\"s-huge\",\"response_text\":\"{}\"}}",
+        "a".repeat(20 * 1024 * 1024)
+    );
+    let out = f.run_stop(&["hook", "stop"], &f.real_home, &payload, &[]);
+    assert_eq!(out.status.code(), Some(7));
+    let kept = out.stdout.len();
+    assert!(
+        (16 * 1024 * 1024..17 * 1024 * 1024).contains(&kept),
+        "{kept}"
+    );
+}
+
+/// A harness that never closes its end does not hold the hook for ever (T16789).
+#[test]
+fn native_stop_does_not_wait_for_ever_for_the_rest_of_an_oversized_payload() {
+    let f = StopFixture::new();
+    let mut child = f
+        .stop_command(&["hook", "stop"], &f.real_home, &[])
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let (hold, released) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&vec![b'a'; 2 * 1024 * 1024]);
+        let _ = released.recv();
+    });
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(child.wait_with_output().unwrap()));
+    let out = answer.recv_timeout(std::time::Duration::from_secs(20));
+    let _ = hold.send(());
+    writer.join().unwrap();
+    assert_eq!(out.expect("the hook must end").status.code(), Some(7));
+}
+
+/// Stdin that cannot be read is no empty Stop: Node says so (T16789).
+#[test]
+fn native_stop_hands_an_unreadable_stdin_to_node() {
+    let f = StopFixture::new();
+    let plain = f.real_home.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let out = f
+        .stop_command(&["hook", "stop"], &plain, &[])
+        .stdin(std::fs::File::open(&plain).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
 }
 
 /// Which session a Stop belongs to is Node's decision (T15876): native names none
