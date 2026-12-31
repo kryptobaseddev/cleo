@@ -1,0 +1,21 @@
+name: Targeted check sync-b
+on:
+  push:
+    branches: ['verify/sync-b-3c682df17a-1906']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.16.0' }
+      - uses: pnpm/action-setup@v4
+        with: { version: '10.30.0', run_install: false }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @cleocode/cant run build:napi
+      - run: pnpm run build
+      - run: pnpm exec vitest run packages/core/src/cloud/__tests__/nexus-vault.test.ts packages/core/src/cloud/__tests__/replica-rebind.test.ts packages/core/src/store/sync/__tests__/open-rebind-retire.test.ts packages/core/src/store/sync/__tests__/replica-retire.test.ts packages/core/src/store/sync/__tests__/two-device-e2e.test.ts packages/core/src/store/sync/__tests__/reconcile-copy.test.ts packages/core/src/store/__tests__/cold-open-at-head-T14210.test.ts
