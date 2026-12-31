@@ -72,9 +72,10 @@ export function halfMadeError(path: string, taskId: string): Error {
  * @param gitRoot - Repository root.
  * @param path - The worktree.
  * @param taskId - Its task.
+ * @returns Tracked files that were gone although the checkout had been complete, now written again.
  * @throws The {@link halfMadeError} when it may still be in the making or cannot be completed.
  */
-export function finishHalfMadeWorktree(gitRoot: string, path: string, taskId: string): void {
+export function finishHalfMadeWorktree(gitRoot: string, path: string, taskId: string): string[] {
   const age = madeSinceMs(path);
   if (age === null || age <= DEFAULT_GIT_TIMEOUT_MS) {
     const error = halfMadeError(path, taskId);
@@ -85,12 +86,15 @@ export function finishHalfMadeWorktree(gitRoot: string, path: string, taskId: st
     throw error;
   }
   let edited: string;
+  let gone: string[] = [];
   try {
     const admin = adminDir(path);
     if (admin !== null && !existsSync(join(admin, 'index'))) {
       // The cut-off checkout never wrote its index; a lock beside it is its own.
       rmSync(join(admin, 'index.lock'), { force: true });
       gitSync(['read-tree', 'HEAD'], path);
+    } else {
+      gone = gitSync(['ls-files', '--deleted'], path).split('\n').filter(Boolean);
     }
     // Without -f a file that is there stays as it is; git then exits with an error.
     gitSilent(['checkout-index', '--all', '--quiet', '--index'], path);
@@ -105,9 +109,13 @@ export function finishHalfMadeWorktree(gitRoot: string, path: string, taskId: st
     const error = halfMadeError(path, taskId);
     const files = edited.split('\n');
     error.message =
-      `${E_WORKTREE_HALF_MADE}: somebody changed ${files.length} file(s) in the half-made worktree of ${taskId} ` +
+      `${E_WORKTREE_HALF_MADE}: ${files.length} file(s) in the half-made worktree of ${taskId} differ from the commit, ` +
       `at ${path}: ${files.slice(0, 10).join(', ')}${files.length > 10 ? ', …' : ''}. Missing files were ` +
-      'filled in; nothing was overwritten. Commit these there, then finish it again.';
+      'filled in' +
+      `${gone.length > 0 ? ` (${gone.slice(0, 10).join(', ')}${gone.length > 10 ? ', …' : ''})` : ''}; ` +
+      'nothing was overwritten. Each is either work of somebody or a file the kill cut off. Compare with ' +
+      '`git diff` there: commit work, take a cut-off file from the commit with `git checkout -- <file>`, then finish again.';
     throw error;
   }
+  return gone;
 }

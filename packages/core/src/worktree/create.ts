@@ -83,14 +83,16 @@ function defaultBase(root: string): { base: Base; note?: string } | null {
 
 /** What a branch left from before holds, against where a new worktree would start. */
 function leftBranchNote(root: string, kept: Base): string {
-  const start = defaultBase(root)?.base;
+  const found = defaultBase(root);
+  const start = found?.base;
   const count = (range: string): string | null => ask(root, 'rev-list', '--count', range);
   const own = start ? count(`${start.commit}..${kept.commit}`) : null;
   const behind = start ? count(`${kept.commit}..${start.commit}`) : null;
   return (
     `The branch ${kept.ref} was there before, at ${kept.commit.slice(0, 10)}` +
     (start && own !== null && behind !== null
-      ? `: ${own} commit(s) of its own, ${behind} behind ${start.ref}`
+      ? `: ${own} commit(s) of its own, ${behind} behind ${start.ref}` +
+        (start.fetched ? '' : ' (not fetched now, so this may be out of date)')
       : '') +
     '. The worktree shows it as it is; nothing was rebased or dropped.'
   );
@@ -155,6 +157,7 @@ function recordFinished(
   opts: CreateTaskWorktreeOpts,
   root: string,
   { path, branch }: LocatedWorktree,
+  gone: readonly string[],
 ): CreateTaskWorktreeResult {
   const { projectRoot, taskId, purpose } = opts;
   const info = join('.cleo', 'project-info.json');
@@ -182,7 +185,11 @@ function recordFinished(
     created: true,
     ...(base ? { base } : {}),
     ...(purpose !== undefined ? { purpose } : {}),
-    note: 'The worktree is complete now. Files named in .worktreeinclude were not copied.',
+    note:
+      'The worktree is complete now. Files named in .worktreeinclude were not copied.' +
+      (gone.length > 0
+        ? ` Deleted before and written again: ${gone.slice(0, 10).join(', ')}${gone.length > 10 ? ', …' : ''}.`
+        : ''),
     ...(existsSync(join(path, 'pnpm-lock.yaml'))
       ? { installCommand: workerInstallCommand(path) }
       : {}),
@@ -226,14 +233,15 @@ export async function createTaskWorktree(
           taskIdFromWorktreeDir(wt.path)) === taskId,
     );
   if (existing?.halfMade) {
+    let gone: string[];
     try {
       // @sync-invariant none:local-only a worktree on this computer is incomplete; no synced row is written
       if (!opts.finish) throw halfMadeError(existing.path, taskId);
-      finishHalfMadeWorktree(root, existing.path, taskId);
+      gone = finishHalfMadeWorktree(root, existing.path, taskId);
     } catch (error) {
       return halfMade(error);
     }
-    return engineSuccess(recordFinished(opts, root, existing));
+    return engineSuccess(recordFinished(opts, root, existing, gone));
   }
   if (existing !== undefined) return existingWorktree(opts, root, existing);
 

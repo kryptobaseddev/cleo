@@ -211,13 +211,16 @@ it('finishing never overwrites a file somebody edited, and names it', async () =
   const finish = () => createTaskWorktree({ projectRoot: root, taskId: 'T42', finish: true });
   const refused = await finish();
   expect(refused).toMatchObject({ success: false, error: { code: 'E_WORKTREE_HALF_MADE' } });
-  expect(JSON.stringify(refused)).toContain('a.txt');
+  const said = JSON.stringify(refused);
+  expect(said).toMatch(/a\.txt.*filled in \(b\.txt\).*cut off.*git diff.*git checkout -- <file>/);
   expect(readFileSync(join(path, 'a.txt'), 'utf-8')).toBe('my work');
   expect(readFileSync(join(path, 'b.txt'), 'utf-8')).toBe('b');
   expect(existsSync(locked)).toBe(true);
 
   git('-C', path, 'commit', '-am', 'my work');
-  expect(await finish()).toMatchObject({ success: true });
+  unlinkSync(join(path, 'b.txt'));
+  const done = await finish();
+  expect(done).toMatchObject({ success: true, data: { note: expect.stringContaining('b.txt') } });
   expect(readFileSync(join(path, 'a.txt'), 'utf-8')).toBe('my work');
 });
 
@@ -240,7 +243,7 @@ it('attaches a branch left from before as it is, with or without commits of its 
   });
   if (!own.success) throw new Error('unreachable');
   expect(own.data.note).toContain('task/T43');
-  expect(own.data.note).toContain('1 commit(s) of its own, 0 behind main');
+  expect(own.data.note).toContain('1 commit(s) of its own, 0 behind main (not fetched now');
   if (plain.success) expect(plain.data.note).toContain('0 commit(s) of its own');
   expect(git('-C', own.data.path, 'rev-parse', 'HEAD')).toBe(work);
 });
