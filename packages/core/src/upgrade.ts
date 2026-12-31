@@ -847,13 +847,56 @@ export async function runUpgrade(
     });
   }
 
+  // ── Step 4a: the project's own rule for .cleo/ (T16780) ──────────
+  // Removed only on request, and then never quietly: an error here is reported.
+  if (options.trackCleoFiles) {
+    const step = { action: 'root_gitignore_cleanup', fix: 'cleo upgrade --track-cleo-files' };
+    try {
+      const root = getProjectRoot(options.cwd);
+      const { ownCleoIgnoreRule } = await import('./doctor/cleo-runtime-tracking.js');
+      if (isDryRun) {
+        const rule = ownCleoIgnoreRule(root);
+        if (rule)
+          actions.push({ ...step, status: 'preview', details: `Would remove the rule ${rule}` });
+      } else {
+        const { removed } = await removeCleoFromRootGitignore(root, journal);
+        const rule = ownCleoIgnoreRule(root);
+        if (rule)
+          actions.push({
+            action: step.action,
+            status: 'error',
+            details: `A rule outside the project's .gitignore still keeps .cleo/ out of git (${rule}). Remove it there by hand.`,
+          });
+        else if (removed)
+          actions.push({
+            action: step.action,
+            status: 'applied',
+            details: '.cleo/ removed from root .gitignore, as asked',
+          });
+      }
+    } catch (err) {
+      actions.push({
+        ...step,
+        status: 'error',
+        details: `The rule for .cleo/ could not be removed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
   // ── Step 4: Gitignore integrity repair ───────────────────────────
   try {
     const projectRoot = getProjectRoot(options.cwd);
     if (isDryRun) {
       // Check current state for dry-run reporting
       const gitignorePath = join(cleoDir, '.gitignore');
-      if (!existsSync(gitignorePath)) {
+      const { ownCleoIgnoreRule } = await import('./doctor/cleo-runtime-tracking.js');
+      if (!options.trackCleoFiles && ownCleoIgnoreRule(projectRoot)) {
+        actions.push({
+          action: 'gitignore_integrity',
+          status: 'skipped',
+          details: 'The project ignores .cleo/ by its own rule',
+        });
+      } else if (!existsSync(gitignorePath)) {
         actions.push({
           action: 'gitignore_integrity',
           status: 'preview',
@@ -867,15 +910,6 @@ export async function runUpgrade(
         });
       }
     } else {
-      if (options.trackCleoFiles) {
-        const { removed } = await removeCleoFromRootGitignore(projectRoot, journal);
-        if (removed)
-          actions.push({
-            action: 'root_gitignore_cleanup',
-            status: 'applied',
-            details: '.cleo/ removed from root .gitignore, as asked',
-          });
-      }
       const gitignoreResult = await ensureGitignore(projectRoot, { journal });
       actions.push({
         action: 'gitignore_integrity',
@@ -889,15 +923,28 @@ export async function runUpgrade(
 
   // T16780: the project's own rule for .cleo/ is its setting. Say once what it leaves out.
   try {
-    const { ownCleoIgnoreNotice, ownCleoIgnoreRule } = await import(
+    const { ownCleoIgnoreNotice, ownCleoIgnoreRule, uncoveredStoreWarning } = await import(
       './doctor/cleo-runtime-tracking.js'
     );
-    const rule = ownCleoIgnoreRule(getProjectRoot(options.cwd));
-    if (rule)
+    const root = getProjectRoot(options.cwd);
+    const rule = options.trackCleoFiles ? null : ownCleoIgnoreRule(root);
+    if (rule) {
+      const { text, shown } = ownCleoIgnoreNotice(root, rule);
       actions.push({
         action: 'root_gitignore',
         status: 'skipped',
-        details: ownCleoIgnoreNotice(rule),
+        details: text,
+        ...(shown && { reason: text }),
+      });
+    }
+    const uncovered = isDryRun ? null : uncoveredStoreWarning(root);
+    if (uncovered)
+      actions.push({
+        action: 'uncovered_store',
+        status: 'skipped',
+        details: 'git would take the CLEO store',
+        reason: uncovered,
+        fix: 'cleo doctor --fix',
       });
   } catch {
     // Advisory; `cleo doctor` says the same.

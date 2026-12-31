@@ -52,6 +52,7 @@ import {
   ownCleoIgnoreRule,
   scanTrackedCleoRuntimeFiles,
   trackedCleoRuntimeWarning,
+  uncoveredStoreWarning,
 } from './doctor/cleo-runtime-tracking.js';
 import { CleoError } from './errors.js';
 import { resolveGitDir, resolveHooksDir } from './git/hooks-install.js';
@@ -1859,7 +1860,9 @@ async function scaffoldInitTarget(
 
   // T16780: the project's own rule for .cleo/ is its setting.
   const ownRule = ownCleoIgnoreRule(projRoot);
-  if (ownRule) warnings.push(ownCleoIgnoreNotice(ownRule));
+  if (ownRule) warnings.push(ownCleoIgnoreNotice(projRoot, ownRule).text);
+  const uncovered = uncoveredStoreWarning(projRoot);
+  if (uncovered) warnings.push(uncovered);
 
   // T441: Deploy starter CANT bundle (team + agents) to project-tier .cleo/cant/
   // This gives the CANT bridge a working team topology on first `cleoos` run.

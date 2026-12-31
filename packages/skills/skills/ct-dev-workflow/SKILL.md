@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.39.0
+version: 3.40.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.39.0
+  version: 3.40.0
   tier: core
   install: harness
   covers:
@@ -146,6 +146,10 @@ The managed pre-commit refuses CLEO runtime state staged at ANY path (T14189):
 naming a `"projectId"`, and `.cleo/config.json` or a byte-identical copy. It lists the
 paths and `git reset -q -- <paths>`; `cleo doctor` runs the same rule (`staged_cleo_state`).
 This repository's `.githooks/pre-commit` calls the template rather than copying it.
+A project may keep all of `.cleo/` out of git by its own rule (T16780): the hook accepts that, and
+`cleo init`, `cleo upgrade` and `cleo doctor --fix` leave the rule. The hook refuses only when
+`.cleo/.gitignore` itself hides CLEO's shared files. `/.cleo/` hides everything; under `/.cleo/*` the
+allow lines of `.cleo/.gitignore` still show files. `cleo upgrade --track-cleo-files` removes the rule.
 
 It also refuses any added or modified `.cleo/` path the shipped `.cleo/.gitignore` EXPLICIT
 DENY rules name (backups, quarantine, logs, caches; T14549). The rules are embedded in the

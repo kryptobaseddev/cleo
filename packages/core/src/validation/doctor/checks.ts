@@ -22,6 +22,7 @@ import {
   ownCleoIgnoreNotice,
   ownCleoIgnoreRule,
   runtimeDenyPatterns,
+  uncoveredStoreWarning,
 } from '../../doctor/cleo-runtime-tracking.js';
 import { checkCloudSyncedProject } from '../../doctor/cloud-sync-folder.js';
 import { inspectProjectIdentity, inspectProjectNameDrift } from '../../doctor/project-identity.js';
@@ -307,7 +308,8 @@ export function checkAgentsMdHub(projectRoot?: string): CheckResult {
 
 /**
  * Report the project's own rule that keeps `.cleo/` out of git (T4641). It is the project's
- * setting, so it passes; the message says what a tracked identity would give (T16780).
+ * setting, so it passes; the message says what a tracked identity would give. A warning only
+ * when git shows files in spite of it (T16780).
  * @task T4641
  * @epic T4637
  */
@@ -315,13 +317,14 @@ export function checkRootGitignore(projectRoot?: string): CheckResult {
   const root = getProjectRoot(projectRoot);
   const path = join(root, '.gitignore');
   const rule = ownCleoIgnoreRule(root);
+  const notice = rule ? ownCleoIgnoreNotice(root, rule) : null;
   return {
     id: 'root_gitignore',
     category: 'configuration',
-    status: 'passed',
-    message: rule ? ownCleoIgnoreNotice(rule) : 'No project rule keeps .cleo/ out of git',
+    status: notice?.shown ? 'warning' : 'passed',
+    message: notice?.text ?? 'No project rule keeps .cleo/ out of git',
     details: { path, ...(rule && { rule }) },
-    fix: null,
+    fix: notice?.shown ? 'Write `/.cleo/` in place of the rule in .gitignore' : null,
   };
 }
 
@@ -357,6 +360,18 @@ export function checkCleoGitignore(projectRoot?: string): CheckResult {
       message: '.cleo/.gitignore not found',
       details: { path: gitignorePath, exists: false },
       fix: 'cleo init --force',
+    };
+  }
+
+  const uncovered = uncoveredStoreWarning(root);
+  if (uncovered) {
+    return {
+      id: 'cleo_gitignore',
+      category: 'configuration',
+      status: 'warning',
+      message: uncovered,
+      details: { path: gitignorePath },
+      fix: 'cleo doctor --fix',
     };
   }
 
