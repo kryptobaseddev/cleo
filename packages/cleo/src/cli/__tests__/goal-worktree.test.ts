@@ -319,6 +319,11 @@ if (process.argv[2] === 'takeover') {
     if (moment === 'before') expect(left).toEqual(before);
     else expect(left).toMatchObject({ runId: before.runId, bound: { sessionID: NEXT } });
 
+    if (moment === 'after')
+      expect(cleo(tree, NEXT, 'goal', 'resume', 'ship-a', ...named).error).toMatchObject({
+        code: 'E_TAKEOVER_HOLDER_CHANGED',
+        fix: expect.stringContaining('repeat without --from: cleo goal resume ship-a'),
+      });
     const again = moment === 'before' ? named : [];
     expect(cleo(tree, NEXT, 'goal', 'resume', 'ship-a', ...again).data).toMatchObject({
       dir: goalIn(tree),
