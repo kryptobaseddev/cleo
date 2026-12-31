@@ -594,10 +594,10 @@ export function importGoal(
     killSignal,
     env: { ...env },
   });
-  const late = timedOut(r.error);
   // It answers when the goal is in place, so a hang after that changes nothing.
-  if (r.status === 0 || (late && safeParseJson<{ ok?: boolean }>(r.stdout ?? '')?.ok))
-    return engineSuccess(null);
+  const answer = timedOut(r.error) ? safeParseJson<{ ok?: boolean }>(r.stdout ?? '') : null;
+  if (r.status === 0 || answer?.ok) return engineSuccess(null);
+  const late = timedOut(r.error) && answer === null;
   // Exit 2 is the runtime's usage page: it has no import yet.
   const said =
     r.status === 2
