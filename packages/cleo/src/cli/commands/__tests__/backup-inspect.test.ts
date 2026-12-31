@@ -12,6 +12,7 @@
  *     "encrypted" advisory and exits 0.
  *   - Inspect on encrypted bundle with CLEO_BACKUP_PASSPHRASE decrypts and
  *     reads the manifest.
+ *   - Inspect on a bundle made by `cleo backup export`, encrypted or not (T16801).
  *   - Inspect on non-existent bundle sets exitCode=4.
  *   - Inspect never writes any file to the project or global tier.
  *
@@ -385,6 +386,88 @@ describe('T363 cleo backup inspect', () => {
         success: false,
         error: { code: 70 },
       });
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Today's bundles, made by `cleo backup export` (T16801)
+  // -------------------------------------------------------------------------
+
+  describe('bundle made by cleo backup export', () => {
+    /** Export a project with two tasks through the real command. */
+    async function exportBundle(encrypt: boolean): Promise<string> {
+      const project = path.join(tmpDir, 'demo');
+      fs.mkdirSync(path.join(project, '.cleo'), { recursive: true });
+      fs.writeFileSync(path.join(project, '.cleo', 'config.json'), '{}');
+      const db = new DatabaseSync(path.join(project, '.cleo', 'cleo.db'));
+      db.exec(
+        "CREATE TABLE tasks_tasks (id TEXT PRIMARY KEY); INSERT INTO tasks_tasks VALUES ('T1'), ('T2')",
+      );
+      db.close();
+      const out = path.join(tmpDir, 'demo.cleobundle.tar.gz');
+      vi.stubEnv('CLEO_ROOT', project);
+      vi.stubEnv('CLEO_BACKUP_PASSPHRASE', 'pw');
+      await runCommand(backupCommand, {
+        rawArgs: ['export', 'demo', '--scope', 'project', '--out', out].concat(
+          encrypt ? ['--encrypt'] : [],
+        ),
+      });
+      expect(fs.existsSync(out), stderrParts.join('') + stdoutParts.join('')).toBe(true);
+      stdoutParts = [];
+      process.exitCode = undefined;
+      return out;
+    }
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it.each([true, false])('shows scope, sections and counts, encrypted: %s', async (encrypt) => {
+      const bundlePath = await exportBundle(encrypt);
+      const before = fs.readdirSync(tmpDir);
+      // A temp folder that is not there: whoever writes into it fails.
+      for (const name of ['TMPDIR', 'TEMP', 'TMP'])
+        vi.stubEnv(name, path.join(tmpDir, 'no-temp-folder'));
+
+      await runInspect(bundlePath);
+
+      const out = stdoutParts.join('');
+      expect(out).toMatch(/Scope: +project/);
+      expect(out).toMatch(new RegExp(`Encrypted: +${encrypt ? 'yes' : 'no'}`));
+      expect(out).toContain('Project demo');
+      expect(out).toMatch(/cleo\.db .*tasks_tasks: 2/);
+      expect(out).toContain('config.json');
+      expect(out).toContain('[OK]');
+      expect(process.exitCode).toBe(0);
+      expect(fs.readdirSync(tmpDir)).toEqual(before);
+    });
+
+    it.each([
+      ['a wrong passphrase', 'wrong', (_file: string) => {}],
+      [
+        'one changed byte at the end of the bundle',
+        'pw',
+        (file: string) => {
+          const bytes = fs.readFileSync(file);
+          // The last byte before the 16-byte tag: far behind the manifest.
+          const at = bytes.length - 17;
+          bytes[at] = (bytes[at] ?? 0) ^ 1;
+          fs.writeFileSync(file, bytes);
+        },
+      ],
+    ])('refuses %s and shows nothing of the content', async (_name, passphrase, change) => {
+      const bundlePath = await exportBundle(true);
+      change(bundlePath);
+      vi.stubEnv('CLEO_BACKUP_PASSPHRASE', passphrase);
+      setFormatContext({ format: 'json', source: 'default', quiet: false });
+
+      await runInspect(bundlePath);
+
+      expect(process.exitCode).toBe(70);
+      const out = stdoutParts.join('');
+      expect(JSON.parse(out)).toMatchObject({ success: false, error: { code: 70 } });
+      expect(out).toContain('authentication failed');
+      expect(out).not.toContain('tasks_tasks');
     });
   });
 
