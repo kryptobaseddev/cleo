@@ -1162,6 +1162,7 @@ echo '${JSON.stringify(receipt)}'`,
       `trap '' TERM INT
 echo '${JSON.stringify(receipt)}'
 echo $$ > engine.pid
+(/bin/sleep 4; echo told > hint) >/dev/null 2>&1 &
 i=0; while [ $i -lt 40 ]; do /bin/sleep 0.5; i=$((i+1)); done`,
     );
     const begun = Date.now();
@@ -1169,6 +1170,8 @@ i=0; while [ $i -lt 40 ]; do /bin/sleep 0.5; i=$((i+1)); done`,
     expect(Date.now() - begun).toBeLessThan(10_000);
     const pid = Number(readFileSync(join(root, 'engine.pid'), 'utf8'));
     expect(() => process.kill(pid, 0)).toThrow();
+    // What it started, such as the hint to copy the goal, may finish.
+    await vi.waitFor(() => expect(existsSync(join(root, 'hint'))).toBe(true), { timeout: 10_000 });
     expect(records()).toMatchObject([{ type: 'started' }]);
   }, 60_000);
 

@@ -280,12 +280,14 @@ function awaitEngineStart(
         `cleo waits for the goal engine to start ${slug} (${seconds} s). It may be rehearsing the checks of the goal. Ctrl-C ends it.\n`,
       );
     }, SAY_EVERY_MS);
-    /** End it hard, with everything it runs, unless it goes by itself first. */
+    let stopped = false;
+    /** End it hard unless it goes by itself first. */
     const endIn = (ms: number) => {
       ending ??= setTimeout(() => {
         // Never by the pid of an engine that is gone: another process may have it.
         if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-          killDescendants(child.pid);
+          // After an answer only the hint to copy the goal can still run, and it may finish.
+          if (stopped) killDescendants(child.pid);
           child.kill('SIGKILL');
         }
         // Something the engine started may still hold the pipes.
@@ -296,6 +298,7 @@ function awaitEngineStart(
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
     const stops = signals.map((signal) => {
       const stop = () => {
+        stopped = true;
         child.kill(signal);
         endIn(STOP_GRACE_MS);
       };
