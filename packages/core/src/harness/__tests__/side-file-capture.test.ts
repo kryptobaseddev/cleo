@@ -292,6 +292,67 @@ describe('captureSideFiles', () => {
     expect(saved).toHaveLength(trees.length);
   });
 
+  it('takes the checkout a submodule names for the project of its worktree (T16765)', async () => {
+    const [tree = ''] = TREES;
+    const folder = join(repo, '.git', 'modules', 'part');
+    mkdirSync(join(repo, '.git', 'modules'));
+    execFileSync('git', ['init', '-q', '--separate-git-dir', folder, join(repo, 'part')]);
+    const checkout = (place: string) =>
+      execFileSync('git', ['--git-dir', folder, 'config', 'core.worktree', place]);
+    checkout('../../../part');
+    worktree('repo/part', tree);
+    const file = { file_path: join(root, tree, 'RESUME.md'), content: 'x' };
+    expect(await capture(file)).toMatchObject([{ id: 'id1' }]);
+    writeFileSync(join(repo, '.gitignore'), 'part/\n');
+    expect(await capture(file)).toEqual([{ path: file.file_path, kind: 'resume' }]);
+    // A checkout that is not one of this repository says nothing.
+    checkout(root);
+    expect(await capture(file)).toEqual([{ path: file.file_path, kind: 'resume' }]);
+    expect(saved).toHaveLength(1);
+  });
+
+  it.each([
+    'vault/app',
+    'private-client/app',
+    'home/Documents/app',
+    'own/app',
+  ])('keeps nothing in a worktree of a project a person keeps to themselves: %s (T16765)', async (project) => {
+    const [tree = ''] = TREES;
+    mkdirSync(join(root, 'vault', '.obsidian'), { recursive: true });
+    mkdirSync(join(repo, '.cleo'));
+    const exclude = [join(root, 'own')];
+    writeFileSync(join(repo, '.cleo', 'config.json'), JSON.stringify({ sideFiles: { exclude } }));
+    repositories({ [project]: '' });
+    worktree(project, tree);
+    expect(await capture({ file_path: join(root, tree, 'RESUME.md'), content: 'x' })).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
+  it('still keeps the work of a session in a worktree of a project below Documents (T16765)', async () => {
+    const [tree = ''] = TREES;
+    repositories({ 'home/Documents/app': '' });
+    worktree('home/Documents/app', tree);
+    const file = { file_path: join(root, tree, 'RESUME.md'), content: 'x' };
+    expect(await capture(file, { project: join(root, tree) })).toMatchObject([{ id: 'id1' }]);
+  });
+
+  it('lets the last rule win for a link, as git does for a folder (T16765)', async () => {
+    repositories({ repo: 'build/\nnotes/\n', keep: '' });
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '!notes/\n');
+    mkdirSync(join(repo, 'sub'));
+    writeFileSync(join(repo, 'sub', '.gitignore'), '!build/\n');
+    const through = (link: string) => {
+      symlinkSync(join(root, 'keep'), join(repo, link));
+      return capture({ file_path: join(repo, link, 'RESUME.md'), content: 'x' });
+    };
+    expect(await through('sub/build')).toMatchObject([{ id: 'id1' }]);
+    for (const link of ['build', 'notes'])
+      expect(await through(link)).toEqual([
+        { path: join(root, 'keep', 'RESUME.md'), kind: 'resume' },
+      ]);
+    expect(saved).toHaveLength(1);
+  });
+
   it('keeps nothing behind a link that a rule for folders names (T16765)', async () => {
     repositories({ repo: 'notes/\nsome/*.md\n', 'repo/docs': 'mine/\n', 'home/keep': '' });
     writeFileSync(join(repo, '.git', 'info', 'exclude'), 'local/\n');
@@ -341,10 +402,10 @@ describe('captureSideFiles', () => {
       };
       // Whether git tracks it, and whether it ignores it.
       expect(await asked({ file_path: join(root, tree, 'RESUME.md'), content: 'x' })).toBe(2);
-      // A link in a repository: the link itself, its one .gitignore, and the other rules.
-      expect(await asked({ file_path: join(repo, 'linked', 'RESUME.md'), content: 'x' })).toBe(5);
+      // A link in a repository: the link itself, and the link as if it were a folder.
+      expect(await asked({ file_path: join(repo, 'linked', 'RESUME.md'), content: 'x' })).toBe(4);
       const append = 'echo a >> linked/TODO.md; ';
-      expect(await asked({ command: append.repeat(10) })).toBe(5);
+      expect(await asked({ command: append.repeat(10) })).toBe(4);
       expect(await asked({ file_path: join(repo, 'a.ts'), content: 'x' })).toBe(0);
       expect(saved).toHaveLength(3);
     },
