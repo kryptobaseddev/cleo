@@ -9,9 +9,13 @@
  */
 
 import { existsSync, lstatSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import type { MemoryBackendSetting } from '@cleocode/contracts/memory/backend.js';
+import type {
+  MemoryBackendName,
+  MemoryBackendSetting,
+} from '@cleocode/contracts/memory/backend.js';
 import { DEFAULT_ORCA_AGENTS } from '@cleocode/contracts/orca-execution.js';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './config/legacy-keys.js';
@@ -26,7 +30,7 @@ import {
   legacyGlobalConfigPaths,
   readGlobalConfigSync,
 } from './llm/global-config-migration.js';
-import { getConfigPath, getGlobalConfigPath } from './paths.js';
+import { getCleoHome, getConfigPath, getGlobalConfigPath } from './paths.js';
 import { atomicWriteJson } from './store/atomic.js';
 import { readJson, saveJson } from './store/json.js';
 import { resolveHierarchyPolicy } from './tasks/hierarchy-policy.js';
@@ -414,9 +418,31 @@ export async function getRawConfig(cwd?: string): Promise<Record<string, unknown
   return readJson<Record<string, unknown>>(getConfigPath(cwd));
 }
 
+/**
+ * The value in effect for a key that no config file sets and {@link DEFAULTS}
+ * leaves out, so that `cleo config get` can show it (T16481).
+ *
+ * @param key - Dot-separated config key.
+ * @returns The value, or `undefined` when unset means there is none.
+ */
+export function unsetConfigValueInEffect(key: string): unknown {
+  return key === 'brain.backend' ? 'sqlite' : undefined;
+}
+
 /** Whether a path names anything at all, a link to nowhere included. */
 function isPathTaken(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
+/** The backend a value names, if any, and every name there is. Loaded only when the setting is used. */
+async function memoryBackendOf(
+  value: unknown,
+): Promise<{ backend: MemoryBackendName | undefined; names: string }> {
+  const { MEMORY_BACKEND_NAMES } = await import('@cleocode/contracts/memory/backend.js');
+  return {
+    backend: MEMORY_BACKEND_NAMES.find((name) => name === value),
+    names: MEMORY_BACKEND_NAMES.map((name) => `"${name}"`).join(', '),
+  };
 }
 
 /**
@@ -468,10 +494,11 @@ export async function readMemoryBackendSetting(projectRoot: string): Promise<Mem
           : null;
     }
     if (value === undefined) continue;
-    if (value === 'sqlite' || value === 'akb') return { backend: value };
+    const { backend, names } = await memoryBackendOf(value);
+    if (backend) return { backend };
     return {
       backend: 'sqlite',
-      problem: `brain.backend in the ${scope} config is neither "sqlite" nor "akb", so it counts as "sqlite".`,
+      problem: `brain.backend in the ${scope} config is none of ${names}, so it counts as "sqlite".`,
     };
   }
   return { backend: 'sqlite' };
@@ -627,6 +654,56 @@ export async function setConfigValue(
       await refuseReviewWorkersCountedWrite(cwd ?? getProjectRoot(), parseConfigValue(value)),
     );
   }
+  const parsed = parseConfigValue(value);
+  // A key below `brain.backend` would make the name an object, never a name (T16481).
+  const brain = /^brain\.backend(\.|$)/.test(key)
+    ? { backend: key === 'brain.backend' ? parsed : undefined }
+    : key === 'brain'
+      ? parsed
+      : null;
+  if (typeof brain === 'object' && brain !== null && 'backend' in brain) {
+    const { backend, names } = await memoryBackendOf(brain.backend);
+    if (!backend)
+      // @sync-invariant none:input-shape an unknown backend is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `brain.backend must be one of ${names}. Nothing was changed.`,
+        { fix: 'cleo config set brain.backend sqlite' },
+      );
+  }
+  const sideFiles = /^sideFiles(\.|$)/.test(key)
+    ? await import('./harness/side-file-setting.js')
+    : null;
+  if (sideFiles) {
+    const { SIDE_FILE_EXCLUDE, SIDE_FILE_SETTING } = sideFiles;
+    const given: Record<string, unknown> =
+      key === 'sideFiles' && typeof parsed === 'object' && parsed !== null
+        ? { ...parsed }
+        : { [key.slice('sideFiles.'.length)]: parsed };
+    const { mode, exclude, ...unknown } = given;
+    if (
+      Object.keys(unknown).length > 0 ||
+      (exclude !== undefined && !sideFiles.isFolderList(exclude))
+    )
+      // @sync-invariant none:input-shape a broken list would exclude nothing without a word
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${SIDE_FILE_EXCLUDE} must be a list of folders; ${SIDE_FILE_SETTING} is the only other setting. Nothing was changed.`,
+        { fix: `cleo config set ${SIDE_FILE_EXCLUDE} '[".capture"]'` },
+      );
+    if (
+      (mode !== undefined || exclude === undefined) &&
+      !sideFiles.SIDE_FILE_MODES.some((known) => known === mode)
+    )
+      // @sync-invariant none:input-shape an unknown mode is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${sideFiles.SIDE_FILE_SETTING} must be one of ${sideFiles.SIDE_FILE_MODES.join(', ')}. Nothing was changed.`,
+        {
+          fix: `cleo config set ${sideFiles.SIDE_FILE_SETTING} ${sideFiles.DEFAULT_SIDE_FILE_MODE}`,
+        },
+      );
+  }
   if (opts?.global) ensureGlobalConfigMigrated();
   const configPath = opts?.global ? getGlobalConfigPath() : getConfigPath(cwd);
 
@@ -644,13 +721,20 @@ export async function setConfigValue(
   migrateLegacyConfigKeys(config);
   const targetKey = resolveLegacyConfigKey(key);
 
-  const parsedValue = parseConfigValue(value);
-
-  setNestedValue(config, targetKey, parsedValue);
+  const changed = sideFiles && key === sideFiles.SIDE_FILE_EXCLUDE ? key : 'sideFiles.mode';
+  const switched = sideFiles && getNestedValue(config, changed);
+  setNestedValue(config, targetKey, parsed);
+  // T16578: recorded before the write, so the check on side files is never turned off unseen.
+  sideFiles?.recordSideFileSwitch(opts?.global ? getCleoHome() : dirname(configPath), {
+    scope: opts?.global ? 'global' : 'project',
+    ...(changed === sideFiles.SIDE_FILE_EXCLUDE && { key: changed }),
+    from: switched,
+    to: getNestedValue(config, changed),
+  });
 
   await saveJson(configPath, config, { mode });
 
-  return { key: targetKey, value: parsedValue, scope: opts?.global ? 'global' : 'project' };
+  return { key: targetKey, value: parsed, scope: opts?.global ? 'global' : 'project' };
 }
 
 // ---------------------------------------------------------------------------

@@ -27,8 +27,8 @@ import { setFormatContext } from '../../format-context.js';
 import { cliOutput } from '../index.js';
 
 /**
- * Drive `cliOutput` with a failing `--field` JSON pointer and capture the LAFS
- * error envelope it writes to stdout. `process.exit` is stubbed to throw a
+ * Drive `cliOutput` with a `--field` JSON pointer and capture what it writes: the value on
+ * stdout, or the LAFS error envelope on stderr with stdout empty (ADR-086 §2.2, T16627). `process.exit` is stubbed to throw a
  * sentinel so the synchronous `cliError(...) → process.exit(4)` path is
  * observable without tearing down the test runner.
  */
@@ -40,13 +40,13 @@ function captureFieldError(
   setFormatContext({ format: 'json', source: 'flag', quiet: false });
   setFieldContext({ field, mvi: 'minimal', mviSource: 'default', expectsCustomMvi: false });
 
-  let captured = '';
-  const stdoutSpy = vi
-    .spyOn(process.stdout, 'write')
-    .mockImplementation((chunk: string | Uint8Array): boolean => {
-      captured += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+  const captured = { stdout: '', stderr: '' };
+  const capture = (name: 'stdout' | 'stderr') =>
+    vi.spyOn(process[name], 'write').mockImplementation((chunk: string | Uint8Array): boolean => {
+      captured[name] += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
       return true;
     });
+  const spies = [capture('stdout'), capture('stderr')];
 
   let exitCode: number | undefined;
   const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
@@ -59,11 +59,13 @@ function captureFieldError(
   } catch (err) {
     if (!(err instanceof Error) || !err.message.startsWith('__process_exit_')) throw err;
   } finally {
-    stdoutSpy.mockRestore();
+    for (const spy of spies) spy.mockRestore();
     exitSpy.mockRestore();
   }
 
-  const line = captured.split('\n').filter((l) => l.trim().length > 0)[0] ?? '{}';
+  if (exitCode !== undefined) expect(captured.stdout).toBe('');
+  const said = exitCode === undefined ? captured.stdout : captured.stderr;
+  const line = said.split('\n').filter((l) => l.trim().length > 0)[0] ?? '{}';
   return { envelope: JSON.parse(line) as Record<string, unknown>, exitCode };
 }
 

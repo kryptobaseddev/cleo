@@ -97,7 +97,7 @@ import {
   type WorkspacePackage,
 } from './affected-packages.js';
 import type { ManifestScoper } from './manifest-scope.js';
-import { MIGRATION_DRY_RUN_KIND } from './test-report-counts.js';
+import { MIGRATION_DRY_RUN_KIND, readTestReport } from './test-report-counts.js';
 
 /** The parts of a vitest (or jest) JSON report the binding reads. */
 export interface TestRunReport {
@@ -199,6 +199,63 @@ export function coveredTestFiles(report: TestRunReport, root: string): string[] 
     return [inside(rel) ? rel.split('\\').join('/') : tr.name];
   });
   return [...new Set(files)].sort();
+}
+
+/**
+ * The test files a recorded `test-run:` passed (T16611). The atom lists at most
+ * {@link TEST_RUN_MAX_RECORDED_FILES} of them; a longer list is read again from the report, whose
+ * sha256 must be the recorded one and whose files must include the recorded ones.
+ *
+ * @param run - The recorded atom.
+ * @param root - The checkout its paths are relative to, when the run's own is gone.
+ * @returns The files, and `cut` when only the recorded short list is known.
+ * @task T16611
+ */
+export function testFilesOfRun(
+  run: Extract<EvidenceAtom, { kind: 'test-run' }>,
+  root: string,
+): { files: string[]; cut: boolean } {
+  const known = run.testFiles ?? [];
+  const count = run.testFileCount ?? known.length;
+  if (count <= known.length) return { files: known, cut: false };
+  for (const path of [run.resolvedPath ?? run.path, run.path]) {
+    let content: Buffer;
+    try {
+      content = readFileSync(resolve(root, path));
+    } catch {
+      continue; // The report is not on this device: the next path, or a cut list.
+    }
+    if (createHash('sha256').update(content).digest('hex') !== run.sha256) continue;
+    const text = content.toString('utf-8');
+    const report = readTestReport(text, { cwd: root });
+    if (!report?.ok) continue;
+    // The report names files of the checkout it ran in, which may be a removed worktree.
+    const first = `/${known[0]}`;
+    const named = (report.report.testResults ?? []).flatMap((r) =>
+      r.name?.endsWith(first) ? [r.name.slice(0, -first.length)] : [],
+    );
+    for (const ranIn of new Set([root, ...named])) {
+      const files = coveredTestFiles(report.report, ranIn);
+      if (files.length === count && known.every((f) => files.includes(f)))
+        return { files, cut: false };
+    }
+  }
+  return { files: known, cut: true };
+}
+
+/**
+ * Why a run whose recorded list was cut cannot be judged here, and what to do (T16611).
+ *
+ * @param run - The recorded atom.
+ * @returns The reason.
+ * @task T16611
+ */
+export function cutTestListReason(run: Extract<EvidenceAtom, { kind: 'test-run' }>): string {
+  return (
+    `test-run:${run.path} passed ${run.testFileCount} test files, but its recorded list was cut to the first ` +
+    `${run.testFiles?.length ?? 0} and the report is not on this device as it was recorded, so the other files are not known; ` +
+    'complete where the report is, or record a fresh test-run of only the test files the change needs, or ci:<pr> once the PR merges'
+  );
 }
 
 function realpathOr(path: string): string {

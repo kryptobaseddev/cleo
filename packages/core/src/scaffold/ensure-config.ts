@@ -328,6 +328,8 @@ async function repairRuleFile(
 /**
  * Create .cleo/.gitignore from the template, or append the template rules an
  * existing file lacks. Idempotent; never drops or reorders the user's lines (T13409).
+ * Does nothing in a project that keeps `.cleo/` out of git by its own rule: the template's
+ * allow rules would show the files that rule hides (T16780).
  *
  * @param projectRoot - Absolute path to the project root directory
  * @param opts - Backup journal (upgrade)
@@ -341,6 +343,15 @@ export async function ensureGitignore(
     ? join(projectRoot, '.cleo')
     : resolveScaffoldCleoDir(projectRoot);
   const gitignorePath = join(cleoDir, '.gitignore');
+  // Loaded lazily: this module is on the startup path of read commands (gate 39).
+  const { ownCleoIgnoreRule } = await import('../doctor/cleo-runtime-tracking.js');
+  const rule = ownCleoIgnoreRule(projectRoot);
+  if (rule)
+    return {
+      action: 'skipped',
+      path: gitignorePath,
+      details: `The project ignores .cleo/ (${rule})`,
+    };
   const templateContent = getGitignoreContent();
 
   if (existsSync(gitignorePath)) {

@@ -249,6 +249,8 @@ export interface CreateWorktreeOptions {
    * @default 'subagent'
    */
   reason?: 'subagent' | 'experiment' | 'parallel-wave';
+  /** What the worktree is for, in the caller's words; kept in the lifecycle log (T16743). */
+  purpose?: string;
   /** Declarative hooks to run after creation. */
   hooks?: WorktreeHook[];
   /** Optional shared project executor injected by CLEO; never imports core into worktree. */
@@ -291,6 +293,14 @@ export interface CreateWorktreeOptions {
    * @task T1927
    */
   forceReset?: boolean;
+  /**
+   * Attach a `task/<taskId>` branch that exists without a worktree as it is,
+   * with whatever commits it has, instead of refusing it with `E_DIRTY_BRANCH`.
+   *
+   * @default false
+   * @task T16743
+   */
+  attachBranch?: boolean;
   /**
    * Sparse-checkout scope pattern (T9807). When set, `createWorktree` runs
    * `git sparse-checkout init --cone` followed by
@@ -386,8 +396,8 @@ export interface CreateWorktreeResult {
   /**
    * Absolute path to the created worktree directory.
    *
-   * Always under `~/.local/share/cleo/worktrees/<projectHash>/<taskId>/`
-   * per D029 canonical layout.
+   * `~/Worktrees.noindex/<project>/<taskId>/` (T14803), or the legacy place
+   * of a worktree that was there before.
    */
   path: string;
   /** Branch name created for this worktree (format: `task/<taskId>`). */
@@ -717,7 +727,7 @@ export interface DisposeWorktreeOptions {
    */
   force?: boolean;
   /**
-   * Someone asked for this one worktree (`cleo worktree destroy`, or a spawn undoing its own):
+   * Someone asked for this one worktree (`cleo worktree destroy`):
    * the `worktree.holdRemoval` setting does not keep it (T16296).
    */
   requested?: boolean;
@@ -1218,10 +1228,40 @@ export interface WorktreeLifecycleAuditEntry {
   conversation?: string;
   /** Free-form reason — e.g. `orphaned-merged`, `dirty-skip`, `index-lock`. */
   reason?: string;
+  /** What the worktree is for, when its maker said so (T16743). */
+  purpose?: string;
   /** Whether the action completed without error. */
   success: boolean;
   /** Error message when {@link success} is false. */
   error?: string;
+}
+
+/** One worktree CLEO removed without being asked for that worktree (T16412). */
+export interface WorktreeAutoRemoval {
+  /** ISO-8601 time of the removal. */
+  at: string;
+  /** Task the worktree belonged to, when known. */
+  taskId: string | null;
+  /** Absolute path that is gone. */
+  path: string;
+  /** Branch it was on; `null` for a detached checkout. */
+  branch: string | null;
+  /** Commit it was at. */
+  head: string | null;
+  /** Why it was removed, as the removing path names it (e.g. `done`, `census`). */
+  reason: string;
+}
+
+/** The worktrees CLEO removed by itself, as the lead board shows them (T16412). */
+export interface WorktreeAutoRemovals {
+  /** How many were removed since {@link since}. */
+  count: number;
+  /** Start of the window: 24 hours ago, or the last lead checkpoint when that is older. */
+  since: string;
+  /** The newest ones that fit on the board. */
+  newest: WorktreeAutoRemoval[];
+  /** Project-relative log with every entry. */
+  log: string;
 }
 
 /**
@@ -1426,6 +1466,57 @@ export interface PreserveWorkerReportsResult {
   skippedCount: number;
   /** Whether {@link PreserveWorkerReportsOpts.dryRun} was set. */
   dryRun: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Create operation (T16743 — a worktree made by hand)
+// ---------------------------------------------------------------------------
+
+/** Options of `cleo worktree create <task>`. */
+export interface CreateTaskWorktreeOpts {
+  /** Project root whose repository gets the worktree. */
+  projectRoot: string;
+  /** Task the worktree and its branch `task/<taskId>` belong to. */
+  taskId: string;
+  /** Branch, tag or commit to start from; the fetched default branch of the remote when absent. */
+  baseRef?: string;
+  /** Complete a worktree whose making was cut off. */
+  finish?: boolean;
+  /** What the worktree is for. */
+  purpose?: string;
+}
+
+/** The worktree of a task: a new one, or the one it had already. */
+export interface CreateTaskWorktreeResult {
+  /** The task. */
+  taskId: string;
+  /** Absolute path of the worktree. */
+  path: string;
+  /** Its branch; `null` for an existing detached worktree. */
+  branch: string | null;
+  /** `false`: the task had this worktree already and nothing was made. */
+  created: boolean;
+  /** The commit it starts from (only when created). */
+  base?: {
+    /** The ref it was taken from. */
+    ref: string;
+    /** Full commit id. */
+    commit: string;
+    /** When that commit was made (ISO-8601). */
+    committedAt: string;
+    /** Whether the remote was asked for its newest state just before. */
+    fetched: boolean;
+  };
+  /** The branch was there before; the worktree shows its old tip. */
+  branchReused?: true;
+  /** Who holds the task lock of an existing worktree. */
+  holder?: { agentId: string | null; sessionId: string | null };
+  /** What the caller must know: an old start, or another base than the one asked for. */
+  note?: string;
+  /** The recorded purpose (only when created). */
+  purpose?: string;
+  /** The command that installs dependencies there, when it needs one. */
+  installCommand?: string;
 }
 
 // ---------------------------------------------------------------------------

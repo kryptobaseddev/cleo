@@ -1,11 +1,16 @@
 /**
  * T16080: a graph projection that failed after `cleo docs update` is on the printed reply,
  * and `docs remove` by content hash can be repeated to finish a failed graph step.
+ * T16754: an update is compared with the document's current text.
  *
  * @task T16080
  */
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DocsListResult } from '@cleocode/contracts/operations/docs';
 import { readAuditLog } from '@cleocode/core/docs/docs-audit';
+import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { getNativeDb } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -75,6 +80,66 @@ it('a failed projection is a warning on a successful docs update reply', async (
   expect(reply.data?.changed).toBe(true);
   const warning = reply.meta?.warnings?.find((w) => w.code === 'W_DOC_GRAPH_PROJECTION_FAILED');
   expect(warning?.message).toContain('edge fault');
+});
+
+it('docs update back to the first text is kept after the document had the text of another one (T16754)', async () => {
+  const docs = async <T>(...rawArgs: string[]): Promise<T> => {
+    stdout = [];
+    await runCommand(docsCommand, { rawArgs });
+    const line = stdout
+      .join('')
+      .split('\n')
+      .find((text) => text.startsWith('{'));
+    const reply = JSON.parse(line ?? '{}') as { success?: boolean; data?: T };
+    expect(reply.success, line).toBe(true);
+    return reply.data as T;
+  };
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+  const first = '# Courier cutoff\n\nParcels leave at noon.\n';
+  const other = '# Printer setup\n\nInstall the driver first.\n';
+  const add = (owner: string, slug: string, content: string) =>
+    docs<{ attachmentId: string }>(
+      ...['add', owner, '--content', content, '--slug', slug, '--type', 'note'],
+    );
+  const update = (content: string) =>
+    docs<{ changed: boolean; sha256: string; previousSha256: string }>(
+      ...['update', 'courier', '--content', content],
+    );
+  /** What fetch, list (by task and project-wide) and the store say of a document. */
+  const expectDoc = async (slug: string, owner: string, text: string, id: string) => {
+    expect(await docs('fetch', slug)).toMatchObject({ content: text });
+    for (const scope of [['--task', owner], ['--project']]) {
+      const { attachments } = await docs<DocsListResult>('list', ...scope, '--limit', '0');
+      expect(attachments.filter((doc) => doc.slug === slug)).toMatchObject([
+        { sha256: sha(text), ownerId: owner },
+      ]);
+    }
+    const store = createAttachmentStore();
+    expect((await store.getExtras(id, env.tempDir))?.slug).toBe(slug);
+    expect(await store.listRefs(id, env.tempDir)).toEqual([{ ownerType: 'task', ownerId: owner }]);
+  };
+
+  const courier = (await add('T100', 'courier', first)).attachmentId;
+  const printer = (await add('T200', 'printer', other)).attachmentId;
+  expect(await update(other)).toMatchObject({ changed: true, sha256: sha(other) });
+
+  // The text it has now: nothing to change, although its own row holds the first text.
+  const same = { changed: false, sha256: sha(other), previousSha256: sha(other) };
+  expect(await update(other)).toMatchObject(same);
+  await expectDoc('courier', 'T100', other, courier);
+  await expectDoc('printer', 'T200', other, printer);
+
+  const back = { changed: true, sha256: sha(first), previousSha256: sha(other) };
+  expect(await update(first)).toMatchObject(back);
+  await expectDoc('courier', 'T100', first, courier);
+  await expectDoc('printer', 'T200', other, printer);
+  for (const [slug, owner, text] of [
+    ['courier', 'T100', first],
+    ['printer', 'T200', other],
+  ] as const) {
+    await docs('publish', slug, '--for', owner, '--attachment', slug, '--to', `${slug}.md`);
+    expect(readFileSync(join(env.tempDir, `${slug}.md`), 'utf8')).toBe(text);
+  }
 });
 
 it('docs remove by content hash finishes a failed graph step when repeated', async () => {
@@ -210,4 +275,177 @@ it('docs remove of a document no owner holds gives the steps that remove it (T16
   expect((again.data as { attachmentId: string }).attachmentId).toBe(attachmentId);
   expect((await docs.mutate('remove', params)).data).toMatchObject({ removed: true });
   expect(native.prepare('SELECT id FROM docs_attachments').all()).toEqual([]);
+});
+
+/** Three unrelated texts, so no add is taken for a near-duplicate of another. */
+const CHAIN = [
+  ['courier', '# Courier cutoff\n\nParcels leave at noon.\n'],
+  ['printer', '# Printer setup\n\nInstall the driver first.\n'],
+  ['garden', '# Garden watering\n\nTomatoes need water every evening.\n'],
+] as const;
+
+/** Add the first `count` texts to T100, each superseding the one before it; returns the row ids. */
+async function addChain(count: number): Promise<string[]> {
+  const docs = new DocsHandler();
+  const ids: string[] = [];
+  for (const [slug, content] of CHAIN.slice(0, count)) {
+    const added = await docs.mutate('add', { ownerId: 'T100', content, slug, type: 'note' });
+    expect(added.success, JSON.stringify(added)).toBe(true);
+    ids.push((added.data as { attachmentId: string }).attachmentId);
+    if (ids.length === 1) continue;
+    const oldSlug = CHAIN[ids.length - 2]?.[0];
+    const replaced = await docs.mutate('supersede', { oldSlug, newSlug: slug });
+    expect(replaced.success, JSON.stringify(replaced)).toBe(true);
+  }
+  return ids;
+}
+
+/** Run `cleo docs remove <ref> --from T100` and parse the printed reply. */
+async function removeByCli(ref: string) {
+  vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new Error(`process.exit(${code})`);
+  });
+  stdout = [];
+  await runCommand(docsCommand, { rawArgs: ['remove', ref, '--from', 'T100'] }).catch(
+    (err: Error) => {
+      if (!err.message.startsWith('process.exit(')) throw err;
+    },
+  );
+  const line = stdout
+    .join('')
+    .split('\n')
+    .find((text) => text.startsWith('{'));
+  return JSON.parse(line ?? '{}') as {
+    success?: boolean;
+    data?: { removed?: boolean };
+    meta?: { warnings?: Array<{ code: string }> };
+    error?: { codeName?: string; message?: string };
+  };
+}
+
+/** The lineage `cleo docs fetch` answers for a slug. */
+async function lineageOf(slug: string) {
+  const fetched = await new DocsHandler().query('fetch', { attachmentRef: slug });
+  expect(fetched.success, JSON.stringify(fetched)).toBe(true);
+  return (fetched.data as { lineage?: Record<string, unknown> }).lineage;
+}
+
+it('docs remove of a successor leaves the replaced document superseded and naming it (T16409)', async () => {
+  const [, printer] = await addChain(2);
+  const native = getNativeDb(env.tempDir)!;
+  const links = () =>
+    native.prepare("SELECT from_id FROM brain_page_edges WHERE edge_type = 'documents'").all()
+      .length;
+  expect(links()).toBe(2);
+
+  const reply = await removeByCli(printer ?? '');
+  expect(reply.success, JSON.stringify(reply)).toBe(true);
+  expect(reply.data?.removed).toBe(true);
+  expect(links()).toBe(1);
+  expect(await lineageOf('courier')).toMatchObject({
+    lifecycleStatus: 'superseded',
+    supersededBy: 'printer',
+    currentSlug: 'courier',
+    successorRemoved: 'printer',
+  });
+
+  // A later write to the replaced document does not forget it.
+  const again = await new DocsHandler().mutate('update', {
+    slug: 'courier',
+    status: 'superseded',
+  });
+  expect(again.success, JSON.stringify(again)).toBe(true);
+  expect(await lineageOf('courier')).toMatchObject({ successorRemoved: 'printer' });
+  expect(native.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+});
+
+it('docs remove inside a chain of three joins its neighbours, then keeps the last name (T16409)', async () => {
+  const [, printer, garden] = await addChain(3);
+
+  expect((await removeByCli(printer ?? '')).success).toBe(true);
+  const joined = await lineageOf('courier');
+  expect(joined).toMatchObject({
+    lifecycleStatus: 'superseded',
+    supersededBy: 'garden',
+    currentSlug: 'garden',
+  });
+  expect(joined).not.toHaveProperty('successorRemoved');
+  expect(await lineageOf('garden')).toMatchObject({
+    supersedes: 'courier',
+    predecessors: ['courier'],
+  });
+
+  expect((await removeByCli(garden ?? '')).success).toBe(true);
+  expect(await lineageOf('courier')).toMatchObject({
+    lifecycleStatus: 'superseded',
+    supersededBy: 'garden',
+    successorRemoved: 'garden',
+  });
+});
+
+it('docs remove of a replaced document leaves its successor in force (T16409)', async () => {
+  const [courier] = await addChain(2);
+  expect((await removeByCli(courier ?? '')).success).toBe(true);
+  const left = await lineageOf('printer');
+  expect(left).toMatchObject({ supersedes: null, supersededBy: null, currentSlug: 'printer' });
+  expect(left?.lifecycleStatus).not.toBe('superseded');
+});
+
+it('docs remove of the start of a chain of three keeps the other two linked (T16409)', async () => {
+  const [courier] = await addChain(3);
+  expect((await removeByCli(courier ?? '')).success).toBe(true);
+  expect(await lineageOf('printer')).toMatchObject({
+    lifecycleStatus: 'superseded',
+    supersedes: null,
+    predecessors: [],
+    currentSlug: 'garden',
+  });
+  expect(await lineageOf('garden')).toMatchObject({ supersedes: 'printer', supersededBy: null });
+});
+
+it('docs remove for one of two owners keeps the supersession until the last one goes (T16409)', async () => {
+  const [, printer] = await addChain(2);
+  const docs = new DocsHandler();
+  const shared = await docs.mutate('add', { ownerId: 'T200', content: CHAIN[1][1] });
+  expect((shared.data as { attachmentId: string }).attachmentId).toBe(printer);
+
+  expect((await removeByCli(printer ?? '')).data?.removed).toBe(false);
+  const kept = await lineageOf('courier');
+  expect(kept).toMatchObject({ supersededBy: 'printer', currentSlug: 'printer' });
+  expect(kept).not.toHaveProperty('successorRemoved');
+
+  const last = await docs.mutate('remove', { attachmentRef: printer, from: 'T200' });
+  expect(last.data, JSON.stringify(last)).toMatchObject({ removed: true });
+  expect(await lineageOf('courier')).toMatchObject({ successorRemoved: 'printer' });
+});
+
+it('docs remove goes through without version history; the replaced document stays superseded (T16409)', async () => {
+  // Rows written straight to the registry have no version history yet.
+  const store = createAttachmentStore();
+  for (const [slug, content] of CHAIN.slice(0, 2)) {
+    const bytes = Buffer.from(content);
+    const blob = {
+      kind: 'blob',
+      storageKey: '',
+      mime: 'text/markdown',
+      size: bytes.length,
+    } as const;
+    await store.put(bytes, blob, 'task', 'T100', 'test', env.tempDir, { slug, type: 'note' });
+  }
+  await new DocsHandler().mutate('supersede', { oldSlug: 'courier', newSlug: 'printer' });
+  const native = getNativeDb(env.tempDir)!;
+  // Foreign keys on, as in production: this is the delete that answered E_INTERNAL.
+  expect(native.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+  const printer = (await store.findBySlug('printer', env.tempDir))?.metadata.id ?? '';
+
+  const reply = await removeByCli(printer);
+  expect(reply.success, JSON.stringify(reply)).toBe(true);
+  expect(reply.data?.removed).toBe(true);
+  expect(reply.meta?.warnings?.map((w) => w.code)).toContain('W_DOC_SUCCESSOR_UNNAMED');
+  expect(await lineageOf('courier')).toMatchObject({
+    lifecycleStatus: 'superseded',
+    supersededBy: null,
+    noCurrentDoc: true,
+  });
+  expect(native.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });

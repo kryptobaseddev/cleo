@@ -5,10 +5,14 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as mbx from '@cleocode/core/orchestrate/agentmbx';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import { createTestDb, seedTasks } from '@cleocode/core/store/__tests__/test-db-helper';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite';
+import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
+import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { expect, it, vi } from 'vitest';
 import { unclaimCommand } from '../../../cli/commands/claim.js';
@@ -17,6 +21,69 @@ import { SessionHandler } from '../session.js';
 
 const output = vi.hoisted(() => vi.fn());
 vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError: vi.fn() }));
+
+it('T16001 returns the eleventh task’s mail through both CLI resume and MCP board', async () => {
+  const env = await createTestDb();
+  try {
+    vi.stubEnv('CLEO_ROOT', env.tempDir);
+    vi.stubEnv('CLEO_DIR', env.cleoDir);
+    await seedTasks(
+      env.accessor,
+      Array.from({ length: 11 }, (_, i) => ({
+        id: `T${300 + i}`,
+        status: 'blocked' as const,
+        position: i,
+        createdAt: '2026-12-01T00:00:00.000Z',
+      })),
+    );
+    const batches: number[] = [];
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(async (args) => {
+      const ok = { missing: false, exitCode: 0, stderr: '' };
+      if (args[0] !== 'search') return { ...ok, stdout: '[]' };
+      const ids = args[2]!.split(',');
+      batches.push(ids.length);
+      const results = ids.map((task) => ({
+        task,
+        message:
+          task !== 'T310'
+            ? null
+            : {
+                id: '01MA8TXKMD2FHB58SV8ABYAGJ3',
+                ts: '2026-12-21T00:00:00Z',
+                from: 'peer@host',
+                subject: 'Review the final change',
+              },
+      }));
+      return { ...ok, stdout: JSON.stringify({ schema: 'mbx.task-search/v1', results }) };
+    });
+    output.mockClear();
+    await runCommand(resumeCommand, { rawArgs: ['--no-prs', '--no-git-page', '--limit', '50'] });
+    const gateway = createGatewayHandler({
+      handlers: new Map([['session', new SessionHandler()]]),
+    });
+    const result = await callTool(gateway, 'cleo_session_board', {
+      prs: false,
+      gitPage: false,
+      limit: 50,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(batches).toEqual([10, 1, 10, 1]);
+    for (const board of [output.mock.calls[0]?.[0], JSON.parse(result.content[0]!.text).data]) {
+      expect(board.tasks.items[10]).toMatchObject({
+        id: 'T310',
+        intent: {
+          sources: expect.arrayContaining([
+            expect.objectContaining({ source: 'mbx', text: 'peer@host: Review the final change' }),
+          ]),
+        },
+      });
+    }
+  } finally {
+    vi.restoreAllMocks();
+    await env.cleanup();
+    vi.unstubAllEnvs();
+  }
+});
 
 it('T15342 checks the same holder on both sides of a real lease renewal', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-resume-claims-')));

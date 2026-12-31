@@ -134,101 +134,6 @@ describe('init creates .cleo/.gitignore', () => {
 });
 
 // ============================================================================
-// Init removes .cleo/ from root .gitignore
-// ============================================================================
-
-describe('init removes .cleo/ from root .gitignore', () => {
-  it('removes .cleo/ line from root .gitignore', async () => {
-    const gitignorePath = join(testDir, '.gitignore');
-    await writeFile(gitignorePath, 'node_modules/\n.cleo/\ndist/\n');
-
-    // Read, filter, write - same logic as removeCleoFromRootGitignore
-    const content = await readFile(gitignorePath, 'utf-8');
-    const lines = content.split('\n');
-    const filtered = lines.filter((line) => {
-      const trimmed = line.trim();
-      return !/^\/?\.cleo\/?(\*)?$/.test(trimmed);
-    });
-    await writeFile(gitignorePath, filtered.join('\n'));
-
-    const result = await readFile(gitignorePath, 'utf-8');
-    expect(result).not.toContain('.cleo/');
-    expect(result).toContain('node_modules/');
-    expect(result).toContain('dist/');
-  });
-
-  it('removes .cleo (without trailing slash) from root .gitignore', async () => {
-    const gitignorePath = join(testDir, '.gitignore');
-    await writeFile(gitignorePath, 'node_modules/\n.cleo\ndist/\n');
-
-    const content = await readFile(gitignorePath, 'utf-8');
-    const lines = content.split('\n');
-    const filtered = lines.filter((line) => {
-      const trimmed = line.trim();
-      return !/^\/?\.cleo\/?(\*)?$/.test(trimmed);
-    });
-    await writeFile(gitignorePath, filtered.join('\n'));
-
-    const result = await readFile(gitignorePath, 'utf-8');
-    expect(result).not.toMatch(/^\.cleo$/m);
-    expect(result).toContain('node_modules/');
-  });
-
-  it('removes /.cleo/ (anchored) from root .gitignore', async () => {
-    const gitignorePath = join(testDir, '.gitignore');
-    await writeFile(gitignorePath, 'node_modules/\n/.cleo/\ndist/\n');
-
-    const content = await readFile(gitignorePath, 'utf-8');
-    const lines = content.split('\n');
-    const filtered = lines.filter((line) => {
-      const trimmed = line.trim();
-      return !/^\/?\.cleo\/?(\*)?$/.test(trimmed);
-    });
-    await writeFile(gitignorePath, filtered.join('\n'));
-
-    const result = await readFile(gitignorePath, 'utf-8');
-    expect(result).not.toContain('/.cleo/');
-    expect(result).toContain('node_modules/');
-  });
-
-  it('preserves .cleo/ sub-path patterns in root .gitignore', async () => {
-    const gitignorePath = join(testDir, '.gitignore');
-    await writeFile(gitignorePath, '.cleo/backups/\n.cleo/*.tmp\n.cleo/\n');
-
-    const content = await readFile(gitignorePath, 'utf-8');
-    const lines = content.split('\n');
-    const filtered = lines.filter((line) => {
-      const trimmed = line.trim();
-      return !/^\/?\.cleo\/?(\*)?$/.test(trimmed);
-    });
-    await writeFile(gitignorePath, filtered.join('\n'));
-
-    const result = await readFile(gitignorePath, 'utf-8');
-    // Sub-path patterns should be preserved
-    expect(result).toContain('.cleo/backups/');
-    expect(result).toContain('.cleo/*.tmp');
-    // But the blanket .cleo/ should be removed
-    expect(result).not.toMatch(/^\.cleo\/$/m);
-  });
-
-  it('handles root .gitignore without .cleo/ (no-op)', async () => {
-    const gitignorePath = join(testDir, '.gitignore');
-    const original = 'node_modules/\ndist/\n';
-    await writeFile(gitignorePath, original);
-
-    const content = await readFile(gitignorePath, 'utf-8');
-    const lines = content.split('\n');
-    const filtered = lines.filter((line) => {
-      const trimmed = line.trim();
-      return !/^\/?\.cleo\/?(\*)?$/.test(trimmed);
-    });
-
-    // Nothing should be filtered
-    expect(filtered.length).toBe(lines.length);
-  });
-});
-
-// ============================================================================
 // Doctor check for root .gitignore
 // ============================================================================
 
@@ -245,27 +150,29 @@ describe('checkRootGitignore', () => {
     expect(result.status).toBe('passed');
   });
 
-  it('warns when root .gitignore contains .cleo/', async () => {
+  // T16780: such a line is the project's setting. It is named, never a warning to remove it.
+  it('names a root .gitignore line .cleo/', async () => {
     await writeFile(join(testDir, '.gitignore'), 'node_modules/\n.cleo/\ndist/\n');
     const result = checkRootGitignore(testDir);
-    expect(result.status).toBe('warning');
-    expect(result.message).toContain('.cleo/');
-    expect(result.fix).toContain('cleo init');
+    expect(result.status).toBe('passed');
+    expect(result.message).toContain('.gitignore:2:.cleo/');
+    expect(result.message).toContain('cleo upgrade --track-cleo-files');
+    expect(result.fix).toBeNull();
   });
 
-  it('warns when root .gitignore contains .cleo (no slash)', async () => {
+  it('names a root .gitignore line .cleo (no slash)', async () => {
     await writeFile(join(testDir, '.gitignore'), '.cleo\n');
     const result = checkRootGitignore(testDir);
-    expect(result.status).toBe('warning');
+    expect(result.details['rule']).toBe('.gitignore:1:.cleo');
   });
 
-  it('warns when root .gitignore contains /.cleo/', async () => {
+  it('names a root .gitignore line /.cleo/', async () => {
     await writeFile(join(testDir, '.gitignore'), '/.cleo/\n');
     const result = checkRootGitignore(testDir);
-    expect(result.status).toBe('warning');
+    expect(result.details['rule']).toBe('.gitignore:1:/.cleo/');
   });
 
-  it('does not warn for .cleo sub-path patterns', async () => {
+  it('does not take .cleo sub-path patterns for such a rule', async () => {
     await writeFile(join(testDir, '.gitignore'), '.cleo/backups/\n.cleo/*.tmp\n');
     const result = checkRootGitignore(testDir);
     expect(result.status).toBe('passed');

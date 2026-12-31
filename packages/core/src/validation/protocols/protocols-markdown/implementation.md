@@ -251,7 +251,7 @@ cleo research add \
 3. Implement changes with provenance tags
 4. Write/update tests
 5. Run validation (tests, lint)
-6. Document changes in output file
+6. Record the changes on the task with `cleo docs add`
 7. Append manifest entry
 8. Complete task (cleo complete T####)
 9. Return completion message

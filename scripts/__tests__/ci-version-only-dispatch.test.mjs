@@ -44,6 +44,7 @@ describe('ci.yml wiring (T13141)', () => {
     for (const job of [
       'unit-tests',
       'build',
+      'cli-budgets',
       'packed-artifact',
       'post-build-checks',
       'continuity-parts',

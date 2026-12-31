@@ -79,7 +79,7 @@
  * @epic T11261
  */
 
-import { cp, mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -131,6 +131,25 @@ await cp(srcDir, destDir, {
   recursive: true,
   filter: (src) => !isExcludedFromPackage(src),
 });
+
+// The adapter bundles sirv, including a stream without an error listener. Check the
+// two integration points at package time so adapter changes cannot drop the guard.
+const handlerPath = join(destDir, 'handler.js');
+const handler = await readFile(handlerPath, 'utf8');
+const send = /res\.writeHead\(code, headers\);\s*fs\.createReadStream\(file, opts\)\.pipe\(res\);/g;
+const exported = /export \{ handler \};/g;
+if (handler.match(send)?.length !== 1 || handler.match(exported)?.length !== 1) {
+  throw new Error('Studio adapter changed. Review its static file and request handlers before packaging.');
+}
+await cp(join(__dirname, 'studio-update-guard.mjs'), join(destDir, 'studio-update-guard.mjs'));
+await writeFile(
+  handlerPath,
+  handler
+    .replace(send, 'sendStudioFile(fs.createReadStream(file, opts), res, code, headers);')
+    .replace(exported, `import { guardStudio, sendStudioFile } from './studio-update-guard.mjs';
+const guardedHandler = guardStudio(handler, import.meta.url);
+export { guardedHandler as handler };`),
+);
 
 /**
  * Walk a directory tree, returning every file path and the total byte size.

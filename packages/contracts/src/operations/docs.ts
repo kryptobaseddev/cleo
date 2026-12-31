@@ -9,7 +9,7 @@
  *   - list       — list attachments for an owner entity
  *   - generate   — generate llms.txt summary for a task/epic, optionally attach as blob
  *   - fetch      — retrieve attachment bytes and metadata by ID or SHA-256
- *   - remove     — remove an attachment ref; purges blob when refCount hits zero
+ *   - remove     — take a document from an owner; no stored bytes are deleted
  *   - update     — UPDATE-in-place via slug (T10161)
  *   - supersede  — atomically flip an older doc to `superseded` and link it to its successor (T10162)
  *
@@ -168,10 +168,19 @@ export interface DocsAttachmentRow {
    * @task T9638 (T-DOCS-SLUG-3)
    */
   ownerId?: string;
-  /** Owner type (only populated by `docs list --project`). */
+  /** Owner type (populated by `docs list`). */
   ownerType?: AttachmentOwnerType;
-  /** Display title (only populated by fetch/view envelopes, T13352). */
+  /**
+   * Display title: the first heading, else the summary, else the slug or file
+   * name (populated by `docs list` and fetch/view envelopes, T13352, T16616).
+   */
   title?: string;
+  /** Lifecycle state, e.g. `draft` or `superseded` (populated by `docs list`, T16616). */
+  status?: string;
+  /** Set on an earlier version and on a retired doc: a current doc stands before it (T16616). */
+  older?: true;
+  /** The slug of the current doc, when this row is an earlier version of it (T16616). */
+  revisionOf?: string;
   /** Backing blob name, e.g. `spec.md` (only populated by fetch/view envelopes, T13352). */
   blobName?: string;
   /**
@@ -471,6 +480,8 @@ export interface DocsFetchResult {
    * (T14110). Present for slugged docs.
    */
   lineage?: DocsLineage;
+  /** Says which doc was opened when the ref was no slug, id or hash of its own (T16616). */
+  note?: string;
 }
 
 /**
@@ -500,6 +511,16 @@ export interface DocsLineage {
    * doc's own slug when it is current. Read this one instead.
    */
   readonly currentSlug: string;
+  /**
+   * Slug of the removed doc the chain ends in (T16409): {@link currentSlug} was
+   * replaced by it and stays `superseded`, so no doc is current. Absent otherwise.
+   */
+  readonly successorRemoved?: string;
+  /**
+   * True when {@link currentSlug} is itself `superseded`, so no doc is current
+   * (T16409): its successor was removed, or none was ever named. Absent otherwise.
+   */
+  readonly noCurrentDoc?: true;
   /** Task ids the doc serves: its task owners and the tasks its body names. */
   readonly servesTasks: readonly string[];
   /**
@@ -838,20 +859,37 @@ export interface DocsRemoveParams {
   from: string;
 }
 
+/** What is left of a removed document's bytes (T16544). */
+export interface DocsRemovedBytes {
+  /** Content hash of the bytes the document had when it was removed. */
+  sha256: string;
+  /** True when this store still holds the bytes. */
+  kept: boolean;
+  /** True when `docs fetch <sha256>` still finds them. */
+  fetchableByHash: boolean;
+  /** Why. */
+  reason: string;
+}
+
 /**
  * Result of `docs.remove`.
  */
 export interface DocsRemoveResult {
-  /** True when the attachment blob was fully purged (refCount hit zero). */
+  /** True when no owner is left, so the document is gone from the registry. */
   removed: boolean;
   /** Attachment ID that was dereferenced. */
   attachmentId: string;
   /** Owner entity ID. */
   from: string;
-  /** Reference count after dereference (0 if blob was purged). */
+  /** Number of owners left. */
   refCountAfter: number;
-  /** True when blob was purged (duplicate of `removed` for clarity). */
+  /** Always false: removing a document deletes no stored bytes. See `bytes`. */
   blobPurged: boolean;
+  /** Attachment IDs of the document's earlier versions taken from the owner with it; one no
+   *  other owner had goes to a remaining owner of the document. */
+  versionsRemoved?: string[];
+  /** What is left of the bytes. */
+  bytes?: DocsRemovedBytes;
   /** Current attachment backend in use. */
   attachmentBackend?: AttachmentBackend;
 }
@@ -1216,11 +1254,15 @@ export interface DocsDoctorDiagnostic {
     | 'stale-drafts'
     | 'conduit-history-gaps'
     | 'publication-ledger-drift'
-    | 'old-identity-stuck';
+    | 'returned-text'
+    | 'old-identity-stuck'
+    | 'reverted-section';
   /** `error` should be fixed promptly; `info` is observational. */
   severity: 'info' | 'warn' | 'error';
   /** Total offenders found (may exceed `items.length`). */
   count: number;
+  /** Docs this check could not read in full, when there are any (T16725). */
+  notFullyRead?: number;
   /** Capped per-item detail. */
   items: ReadonlyArray<Record<string, unknown>>;
   /** True when `count` exceeded the detail cap. */
@@ -1259,8 +1301,10 @@ export interface DocsDoctorResult {
   olderThanDays: number;
   /** Backup receipt that authorised this run (null on dry runs). */
   backupReceiptPath: string | null;
-  /** All ten diagnostics, in declaration order. */
+  /** Every diagnostic, in declaration order; with `only`, the named ones (T16741). */
   diagnostics: readonly DocsDoctorDiagnostic[];
+  /** With `only`: the other classes that have findings, how many, and what lists them (T16741). */
+  leftOut?: { classes: DocsDoctorDiagnostic['kind'][]; findings: number; read: string };
   /** Repair plan (dry run) or executed repairs (apply). */
   repairs: readonly DocsDoctorRepairAction[];
   /** Repairs per class: planned entries and those written (T14174). */

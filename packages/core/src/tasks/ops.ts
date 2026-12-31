@@ -331,10 +331,14 @@ export declare const tasksCoreOps: {
   readonly show: TaskCoreOperation<'show'>;
   readonly list: TaskCoreOperation<'list'>;
   readonly find: TaskCoreOperation<'find'>;
+  readonly traverse: TaskCoreOperation<'traverse'>;
+  readonly 'workgraph.audit': TaskCoreOperation<'workgraph.audit'>;
   readonly tree: TaskCoreOperation<'tree'>;
   readonly rollup: TaskCoreOperation<'rollup'>;
   readonly frontier: TaskCoreOperation<'frontier'>;
   readonly 'completion.evaluate': TaskCoreOperation<'completion.evaluate'>;
+  readonly 'completion.list': TaskCoreOperation<'completion.list'>;
+  readonly 'completion.explain': TaskCoreOperation<'completion.explain'>;
   readonly blockers: TaskCoreOperation<'blockers'>;
   readonly depends: TaskCoreOperation<'depends'>;
   readonly slice: TaskCoreOperation<'slice'>;
@@ -344,6 +348,7 @@ export declare const tasksCoreOps: {
   readonly impact: TaskCoreOperation<'impact'>;
   readonly next: TaskCoreOperation<'next'>;
   readonly plan: TaskCoreOperation<'plan'>;
+  readonly plans: TaskCoreOperation<'plans'>;
   readonly relates: TaskCoreOperation<'relates'>;
   readonly 'complexity.estimate': TaskCoreOperation<'complexity.estimate'>;
   readonly history: TaskCoreOperation<'history'>;

@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.75.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.78.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -39,11 +39,11 @@ Before acting: `cleo briefing inject --section <name>`.
 
 1. `cleo current` or `cleo next` → pick task
 2. `cleo focus {id}` → orient: identity + blockers + ready wave + docs + brain context
-3. Check authority, coverage and source evidence; do the work
-4. Close it. PR work: on a branch, open a PR with body `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). No-PR work: record evidence from `cleo done {id} --plan`. In strict mode before `cleo complete {id}`, a non-author checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
+3. PR work: first `cleo worktree create {id}`. Check authority, coverage and source evidence; do the work
+4. Close it. PR work: open a PR with body `Closes: T#### AC1,AC2` (`Refs:` if partial), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task. No-PR work: record evidence from `cleo done {id} --plan`. In strict mode a non-author first checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
 5. `cleo next` → continue or stop
 
-Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every status), `cleo list --parent <id>` for direct children; never browse with bare `cleo list`. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."` (`--acceptance` is required). Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.
+Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every status), `cleo list --parent <id>` for direct children; never browse with bare `cleo list`. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."`. Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.
 <!-- /CLEO-INJECTION:section=work-loop -->
 
 <!-- CLEO-INJECTION:section=triggers -->
@@ -53,7 +53,7 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 |--------|--------|
 | After `cleo complete <id>` on a non-trivial task | `cleo memory observe "..." --title "..."` with what you learned |
 | Task acceptance criterion contains "test" | Propose a `kind:"test"` gate via `cleo req add` |
-| Stopping or budget ≈ 80% | No handoff: commit or `cleo update <id> --note`; `cleo resume` derives it |
+| Stopping or budget ≈ 80% | No handoff: commit, `cleo save "<state>"`; `cleo resume` derives it |
 | Related tasks ready in parallel | `cleo orchestrate ready <epicId>` lists the wave |
 | Before merging a PR | `cleo done --from-merge <pr> --dry-run` checks its `Closes:`/`Refs:` lines |
 | Before no-PR completion | `cleo done <id> --plan` → evidence → local verdicts (strict) → `cleo complete <id>` |
@@ -67,10 +67,10 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 
 | Goal | Command |
 |------|---------|
-| Check session | `cleo session status` (`--session <id>` reads active/ended without rebinding; `--full` for debrief; see `projection`) |
+| Check session | `cleo session status` (`--session <id>` reads active/ended without rebinding; `--full`: debrief) |
 | Resume | `cleo resume` reads the lead handoff; `--board` shows all and may release claims. `cleo briefing` → `_withheldFetch.projectHandoff` |
 | Start session | `cleo session start` (`--scope`/`--name` default) |
-| End session (optional) | `cleo session end` |
+| End (optional) | `cleo session ready`, then `cleo session end` |
 
 Sessions bind to a linked worktree (no env needed), harness, pane, tab, CI job, ssh login, or single-agent harness process (Kimi, aider, …) across `bash -c` calls; in a human tab it runs `cleo session start`. Orchestrators, IDE hosts, `opencode serve` and daemons identify nobody: multi-agent hosts/scripts set `CLEO_SESSION_ID` per agent (`CLEO_AGENT_ID` in long-lived hosts only). `E_SESSION_UNBOUND` → `cleo session start`, `cleo session resume <id>`, `CLEO_SESSION_ID=<id>` or `--session <id>`; one-shot `ssh` exports `CLEO_SESSION_ID`. Claude Code adopts a tab's session; Agent-tool subagents inherit `CLAUDE_CODE_SESSION_ID` (own worktree resolves its session, else set `CLEO_AGENT_ID=<name>`; 2+ named agents live without an own session → `E_SESSION_AMBIGUOUS`).
 <!-- /CLEO-INJECTION:section=session-commands -->
@@ -78,17 +78,17 @@ Sessions bind to a linked worktree (no env needed), harness, pane, tab, CI job, 
 <!-- CLEO-INJECTION:section=output-contract -->
 ## CLI Output Contract (ADR-086)
 
-`cleo` stdout = ONE LAFS envelope per call (single JSON object + `\n`). All logs/progress → stderr. NEVER pipe through `tail`/`jq`/`python` — use flags.
+`cleo` stdout = ONE LAFS envelope per call. Logs → stderr. With `--field` or `--output id` a failure prints nothing there; safe form: `id=$(cleo add 'X' --acceptance "..." --field /data/created/0) || exit 1`. NEVER pipe through `tail`/`jq`/`python` — use flags.
 
 | Need | Flag | Example |
 |------|------|---------|
-| Scalar extract | `--field <jsonpointer>` | mutate: `id=$(cleo add 'X' --acceptance "..." --field /data/created/0)` · read: `st=$(cleo show T123 --field /data/task/status)` |
+| Scalar extract | `--field <jsonpointer>` | `st=$(cleo show T123 --field /data/task/status)` |
 | ID-only pipeline | `--output id` | `cleo list --parent EPIC --output id --limit 0` — **`--limit 0` means EVERY match on BOTH `list` and `find`** (find: open tasks unless `--all`); without it list returns 10, find 20 |
 | Returned/affected count | `--output count` | `cleo list --parent EPIC --status pending --output count` |
 | TSV / silent / 1-line | `--output table` · `--output silent` · `--summary` | `cleo update T123 --status done --output silent` |
 | Suppress stderr / full record | `--quiet` · `--full` | `cleo show T123 --full` |
 
-**READ/MUTATE nesting differs:** mutations are FLAT; reads nest: `cleo show` uses `/data/task/status`, NEVER `/data/status`. A wrong pointer fails with `E_FIELD_NOT_FOUND` and lists the valid ones. `cleo verify` returns its full object at `--field /data/verification`.
+**Mutations are FLAT; reads nest:** `cleo show` uses `/data/task/status`, NEVER `/data/status`. A wrong pointer fails with `E_FIELD_NOT_FOUND` and lists the valid ones. `cleo verify` returns its full object at `--field /data/verification`.
 
 Mutations (`add`, `add-batch`, `update`, `complete`, `delete`, `cancel`, `restore`) return `{count, created[], updated[], deleted[], ids[]}`: use `/data/created/0`, `/data/updated/0`, `/data/deleted/0`, `/data/count` (`ids[]` is deprecated). Deletion is a soft archive: `cleo delete <id> --cascade` includes descendants; `--force` alone orphans children and permits dependents; without either, parents with children are rejected.
 <!-- /CLEO-INJECTION:section=output-contract -->
@@ -128,10 +128,11 @@ Anti-patterns: completing without running tests · self-attesting without progra
 
 - No time estimates; size `small`, `medium` or `large`
 - Heavy work (tests, typechecks, builds): one at a time via `cleo run --wait --class <test|build|full-build> -- <cmd>` (exit 75: wait, retry). Never wrap `cleo run`/`cleo verify` in another queue or raise heap/workers (`NODE_OPTIONS`, `--maxWorkers`). Prove with single files, `tool:test-affected` or `ci:<pr>`, never a whole suite
-- **Lean change (`ct-lean`).** Smallest complete change: reuse before writing, nothing unrequested, fix roots once, finish every caller and test it breaks. Never cut validation, data safety, security, evidence or the package boundary. Load `ct-lean` before coding
+- **Lean change (`ct-lean`).** Smallest complete change: reuse before writing, nothing unrequested, fix roots once, finish every caller and test it breaks. Never cut validation, data safety, security, evidence or the package boundary. Load it before coding
 - Subagents and teammates of one harness: built-in tool or return the result. Other agents: project AgentMBX (`mbx_*`) first; no mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail. Orca workers' final report: CLEO bridge only
 - Skip full details of other tasks
-- Never read `.cleo/*.db` directly — the store is `.cleo/cleo.db` (prefixed tables); `tasks.db` and `tasks-*.db` snapshots are decoys. Ask the CLI (`cleo doctor superseded-store`)
+- Never read `.cleo/*.db`: the store is `.cleo/cleo.db`, `tasks.db` and `tasks-*.db` are decoys. Ask `cleo doctor superseded-store`
+- Files worth keeping: `cleo docs add` (synced); private or no text: `cleo save --evidence <id>`
 <!-- /CLEO-INJECTION:section=rules -->
 
 <!-- CLEO-INJECTION:section=escalation -->

@@ -40,6 +40,11 @@ export type MemoryScope = 'project' | 'global';
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface BrainCompactHit {
+  /**
+   * One of the stored entries nearest to the question by meaning (T16150), within a
+   * measured distance. This alone does not show that the entry answers it.
+   */
+  byMeaning?: true;
   /** Partial lexical evidence, including a disjunctive full-text hit or a suggested lesson. */
   partial?: true;
   /** Obsolete decision IDs matching the query whose explicit supersededBy chain resolves to this current hit. */
@@ -162,6 +167,18 @@ export interface SearchBrainCompactParams {
   since?: string;
 }
 
+/** What became of the search by meaning; see {@link SearchBrainCompactResult.meaningSearch}. */
+export type MeaningSearchStatus =
+  | 'used'
+  | 'not-needed'
+  | 'exact-only'
+  | 'unsupported'
+  | 'disabled'
+  | 'no-extensions'
+  | 'no-vectors'
+  | 'model-not-cached'
+  | 'failed';
+
 // ── SearchBrainCompactResult ────────────────────────────────────────
 
 /**
@@ -185,11 +202,38 @@ export interface SearchBrainCompactResult {
   wordsCovered?: { best: number; of: number };
   /**
    * `memory find` only: the search found every returned hit by some of the
-   * words only, and none holds enough of them, so ask again in other words or treat the hits as unproven (T16268). An answer in
+   * words only, and none holds enough of them, or hits were found by meaning (T16150), so ask again in other words or treat the hits as unproven (T16268). An answer in
    * other words is marked too. Its absence proves nothing: words cannot tell a
    * missing detail or a missing source.
    */
   weakMatch?: true;
+  /**
+   * `memory find` only: the question found nothing as it was written, so these words
+   * were replaced by the nearest stored ones and the hits answer that (T16467).
+   * `wordsCovered` still counts the words as they were asked. Looked at are the first
+   * 100,000 words of each project index and the start (4,000 characters) of the 2,000
+   * newest main-brain entries; questions of more than ten such words are left alone.
+   */
+  searchedInstead?: Array<{ word: string; used: string }>;
+  /**
+   * Whether stored vectors were searched after the words (T16150).
+   * - `used`: yes. Where the model was loaded for this question, hits that came of it
+   *   carry `byMeaning`; a process with an embedding provider, such as a long-running
+   *   host, ranks them with the others unmarked.
+   * - `not-needed`: the words found enough, so the model was not loaded.
+   * - `exact-only`: the caller did not allow partial matches.
+   * - `unsupported`: lessons, docs, history or one agent alone are searched by words only.
+   * - `disabled`: `brain.embedding.enabled` is false.
+   * - `no-extensions`: SQLite cannot load sqlite-vec here.
+   * - `no-vectors`: nothing is stored for the model.
+   * - `model-not-cached`: the model is not on this machine; a one-shot process never downloads it.
+   * - `failed`: the model was not ready, or it or the query failed.
+   *
+   * The CLI adds a warning with the exact reason when the vectors could not be searched.
+   * Absent when `searchBrainCompact` was asked by date, by words alone, for one agent or
+   * for history, or without a question. A caller that passes on only the hits loses it.
+   */
+  meaningSearch?: MeaningSearchStatus;
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */

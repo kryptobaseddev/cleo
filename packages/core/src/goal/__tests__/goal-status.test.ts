@@ -2,15 +2,16 @@
  * `cleo goal status` (T13821): drafted goals come from their goal.yaml; the
  * live run comes only from `cleo-goal status --json` (an unknown schema
  * version is refused); a missing bin reports `not-installed` with the install
- * commands; runtime internals such as run.json are never read.
+ * commands; a matching run file supplies only the clock for linked criteria.
  *
  * @task T13821
  */
 
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { closeDb } from '../../store/sqlite.js';
 import { draftedGoals, goalStatus } from '../status.js';
 
 let base: string;
@@ -76,6 +77,37 @@ describe('goalStatus (T13821)', () => {
       ].join('\n'),
     );
     goal('later', 'schema: goal/v1\nid: later\ntitle: Later\ncleo: {tasks: [T9]}\n');
+  });
+
+  it('T16670 compares only the selected running goal using its proof links, never the working draft', async () => {
+    const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
+    const live = { ...LIVE, cleo: { goal: [{ statement: 'Old', proves: [ref] }] } };
+    writeFileSync(
+      join(root, '.opencode', 'goals', 'ship-a', 'run.json'),
+      JSON.stringify({
+        runId: LIVE.runId,
+        status: 'aborted',
+        createdAt: LIVE.updatedAt - 2000,
+        updatedAt: LIVE.updatedAt,
+        turn: 0,
+        criteria: {},
+      }),
+    );
+    fakeBin(live);
+    try {
+      const opts = { projectRoot: root, env: { PATH: bin } };
+      expect(await goalStatus({ ...opts, taskId: 'T3' })).toMatchObject({
+        success: true,
+        data: { live, criterionChanges: expect.stringContaining(`1 missing (${ref})`) },
+      });
+      expect(await goalStatus({ ...opts, taskId: 'T9' })).not.toHaveProperty(
+        'data.criterionChanges',
+      );
+      fakeBin({ ...live, status: 'complete' });
+      expect(await goalStatus(opts)).not.toHaveProperty('data.criterionChanges');
+    } finally {
+      closeDb();
+    }
   });
 
   it('drafted goals list the tasks from cleo.tasks and proves', async () => {
@@ -232,6 +264,85 @@ describe('goalStatus (T13821)', () => {
     ];
     for (const extra of quiet)
       expect(await status(extra)).not.toHaveProperty('continuationWarning');
+  });
+
+  it('keeps trust, the first Stop and a held goal apart (T16686)', async () => {
+    const file = join(base, 'codex', 'hooks.json');
+    mkdirSync(dirname(file));
+    const Stop = [{ hooks: [{ type: 'command', command: 'cleo hook stop --provider codex' }] }];
+    writeFileSync(file, JSON.stringify({ hooks: { Stop } }));
+    const trust = (text: string) =>
+      writeFileSync(
+        join(dirname(file), 'config.toml'),
+        `[hooks.state.${JSON.stringify(`${file}:stop:0:0`)}]\n${text}\n[other]\ntrusted_hash = "y"\n`,
+      );
+    const status = async (stops: number, trusted: 'recorded' | 'awaiting', extra: object = {}) => {
+      fakeBin({
+        ...LIVE,
+        // Bound just now: a goal that is quiet for longer gets a step of its own.
+        bound: { harness: 'codex', at: Date.now(), stops, seen: stops > 0 },
+        stopHook: { state: 'installed', trust: trusted, file },
+        ...extra,
+      });
+      const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });
+      if (!r.success) throw new Error(r.error.message);
+      const { continuationWarning: warning, driver } = r.data;
+      return { warning, driver };
+    };
+    const ask = /trust the "cleo hook stop" entry/;
+
+    trust('trusted_hash = "x"');
+    const waiting = await status(0, 'recorded');
+    expect(waiting.driver?.hook).toBe('installed');
+    expect(waiting.warning).toMatch(/no Stop from codex has arrived.*has a trust record.*normal/);
+    expect(waiting.warning).not.toMatch(ask);
+    expect(waiting.driver).not.toHaveProperty('fix');
+
+    const going = await status(1, 'recorded');
+    expect(going.driver?.hook).toBe('delivered');
+    expect(going.warning).toBeUndefined();
+
+    // Without a journal line the file is only what the reader sees, so nothing is claimed.
+    for (const record of ['', 'trusted_hash = "x"\nenabled = false']) {
+      trust(record);
+      const untrusted = await status(0, 'awaiting');
+      expect(untrusted.warning).toMatch(ask);
+      expect(untrusted.warning).not.toContain('has a trust record');
+    }
+
+    trust('trusted_hash = "x"');
+    const paused = await status(0, 'recorded', { status: 'paused' });
+    expect(paused.warning).toBeUndefined();
+    expect(paused.driver).toMatchObject({
+      driven: 'held',
+      line: expect.stringContaining('ship-a is paused, so no host is driving it'),
+    });
+
+    // No turn of its session has ended yet: trust is not what is missing.
+    const unbound = await status(0, 'recorded', { bound: undefined });
+    expect(unbound.warning).toMatch(/is not bound to a session yet.*cleo goal resume ship-a$/);
+  });
+
+  it('never calls an unfinished goal running without saying who drives it (T16503)', async () => {
+    const env = { PATH: bin };
+    fakeBin({ ...LIVE, bound: { harness: 'codex', at: 1700000000000, stops: 0, seen: false } });
+    expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
+      data: {
+        live: { status: 'running' },
+        driver: {
+          driven: 'unknown',
+          lastTurnAt: null,
+          quietSince: 1700000000000,
+          line: expect.stringContaining('No Stop from codex has arrived since 2023-11-14'),
+        },
+      },
+    });
+    fakeBin({ ...LIVE, status: 'waiting' });
+    expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
+      data: { driver: { driven: 'held', line: expect.stringContaining('ship-a is waiting') } },
+    });
+    fakeBin({ ...LIVE, status: 'complete' });
+    expect(await goalStatus({ projectRoot: root, env })).not.toHaveProperty('data.driver');
   });
 
   it('refuses a status schema version it does not recognise', async () => {

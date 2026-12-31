@@ -178,12 +178,12 @@ export function scanTranscriptTail(text: string): {
   return { lastAssistantText, toolCalls };
 }
 
-/** Read at most {@link TRANSCRIPT_TAIL_BYTES} from the end of a file; `''` on any error. */
-export function readTranscriptTail(path: string): string {
+/** Read at most `limit` bytes from the end of a file; `''` on any error. */
+export function readTranscriptTail(path: string, limit = TRANSCRIPT_TAIL_BYTES): string {
   let fd: number | undefined;
   try {
     const size = statSync(path).size;
-    const length = Math.min(size, TRANSCRIPT_TAIL_BYTES);
+    const length = Math.min(size, limit);
     const buf = Buffer.alloc(length);
     fd = openSync(path, 'r');
     readSync(fd, buf, 0, length, size - length);
