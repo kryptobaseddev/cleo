@@ -739,6 +739,13 @@ export async function answerOwner(
     if (!asked || !matchesDetachedRequest(asked, req))
       // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
       throw relayRefusal('The exact pending question changed');
+    await assertDetachedQuestionScope(
+      accessor,
+      projectRoot,
+      req.sessionId,
+      verifiedDetached,
+      req.taskId,
+    );
     await assertNotNativeWaiting(accessor, req);
     const { verifyOwnerAuthorityKey } = await import('../security/override-cap-setting.js');
     const owner = await verifyOwnerAuthorityKey(projectRoot, pending.ownerKey);
@@ -1139,6 +1146,106 @@ async function assertNotNativeWaiting(
     );
 }
 
+/** Strict bounded task-question schema shared by the no-hands runner and CLI. */
+export function parseDetachedOwnerQuestion(value: unknown): OwnerQuestionRequest | null {
+  const parsed = z
+    .object({
+      question: z.string().min(1).max(4000),
+      options: z
+        .array(
+          z
+            .object({
+              label: z.string().min(1).max(120),
+              description: z.string().min(1).max(2000),
+            })
+            .strict(),
+        )
+        .min(2)
+        .max(4),
+      recommended: z.string().min(1).max(120),
+    })
+    .strict()
+    .safeParse(value);
+  if (!parsed.success) return null;
+  try {
+    validateRequest(parsed.data);
+  } catch {
+    return null;
+  }
+  return parsed.data;
+}
+
+/**
+ * Explicit no-hands task-question creation. The familiar generic askOwner API
+ * remains separate, while this route rechecks exact detached lead scope in
+ * the same project transaction that parks the task.
+ */
+export async function askDetachedOwner(
+  projectRoot: string,
+  taskId: string,
+  value: unknown,
+  env: Env = process.env,
+): Promise<AskOwnerResult> {
+  const request = parseDetachedOwnerQuestion(value);
+  if (!request)
+    // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+    throw relayRefusal('Detached task question has an invalid or oversized request shape');
+  const { resolveBoundSession, getSession } = await import('../store/session-store.js');
+  const session = (await resolveBoundSession(projectRoot, env, { readOnly: true }))?.session;
+  if (
+    !session ||
+    session.status !== 'active' ||
+    env.CLEO_AGENT_ROLE === 'worker' ||
+    env.CLEO_AGENT_ROLE === 'subagent'
+  )
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal(
+      'A detached task question needs its active admitted lead session, not a worker',
+    );
+  const { verifiedDetachedLeadDigest, currentDetachedLeadDigest } = await import(
+    './detached-owner-question-proof.js'
+  );
+  const proof = await verifiedDetachedLeadDigest(projectRoot, session.id);
+  // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+  if (!proof) throw relayRefusal('Verified detached lead holder is required');
+  await getBrainAccessor(projectRoot);
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  return accessor.transaction(async () => {
+    const actual = await getSession(session.id, projectRoot);
+    if (!actual || actual.status !== 'active' || actual.resumeCount !== session.resumeCount)
+      // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+      throw relayRefusal('Admitted lead generation changed before parking');
+    await assertDetachedQuestionScope(accessor, projectRoot, session.id, proof, taskId);
+    const parked = await askOwner(projectRoot, taskId, request, env);
+    if (currentDetachedLeadDigest(projectRoot, session.id) !== proof)
+      // @sync-invariant none:local-only local authority or lifetime changed; the enclosing project transaction rolls back
+      throw relayRefusal('Detached lead record changed before parking committed');
+    return parked;
+  });
+}
+
+async function assertDetachedQuestionScope(
+  accessor: Awaited<ReturnType<typeof import('../store/data-accessor.js').getTaskAccessor>>,
+  root: string,
+  sessionId: string,
+  digest: string,
+  taskId: string,
+): Promise<void> {
+  const { currentDetachedLeadScope } = await import('./detached-owner-question-proof.js');
+  const scope = currentDetachedLeadScope(root, sessionId);
+  // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+  if (!scope || scope.digest !== digest) throw relayRefusal('Detached lead admission changed');
+  const task = await accessor.loadSingleTask(taskId);
+  if (
+    !task ||
+    (taskId !== scope.epicId &&
+      !(await accessor.getAncestorChain(taskId)).some(({ id }) => id === scope.epicId))
+  )
+    // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
+    throw relayRefusal('Detached owner question is outside the admitted lead epic');
+}
+
 /** Prepare an exact detached question; no mail is sent and no prompt is resolved. */
 export async function prepareOwnerQuestionRelay(
   projectRoot: string,
@@ -1210,6 +1317,13 @@ export async function prepareOwnerQuestionRelay(
     if (!matchesDetachedRequest(asked, req))
       // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
       throw relayRefusal('Question is not a current detached task question');
+    await assertDetachedQuestionScope(
+      accessor,
+      projectRoot,
+      req.sessionId,
+      detachedProofHash,
+      req.taskId,
+    );
     const task = await accessor.loadSingleTask(taskId);
     if (!task || task.status !== 'blocked' || task.blockedBy !== ownerDecisionBlock(decisionId))
       // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
