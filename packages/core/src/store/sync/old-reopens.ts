@@ -94,15 +94,17 @@ function* unsent(db: DatabaseSync): Generator<TaskChange> {
   // After a replica change they belong to the old id until the reconcile takes
   // them over (`adoptUnsentTxns`), and are sent then.
   const owed = reconcileDue(db) !== null;
+  const below = owed ? resentBelow(db) : 0;
   const inherited = owed
-    ? `OR (t.state = 'inherited' AND t.kind <> 'retire' AND t.local_seq >= ${resentBelow(db)}${
-        inUnsentSegment === ''
-          ? ''
-          : ` AND NOT EXISTS (
+    ? `OR (t.state = 'inherited' AND t.kind <> 'retire'
+             AND (t.local_seq >= ${below} OR t.replica = (SELECT r.replica FROM _sync_txn r WHERE r.local_seq = ${below}))${
+               inUnsentSegment === ''
+                 ? ''
+                 : ` AND NOT EXISTS (
                 SELECT 1 FROM _sync_segment_txn st JOIN _sync_segment s
                     ON st.stream = s.stream AND st.replica_id = s.replica_id AND st.replica_seq = s.replica_seq
                  WHERE st.txn = t.txn AND s.state = 'pushed')`
-      })`
+             })`
     : '';
   const packed = db
     .prepare(
