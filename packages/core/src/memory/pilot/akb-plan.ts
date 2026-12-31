@@ -37,6 +37,7 @@ import type {
   MemoryAudience,
   MemoryCarriedRow,
   MemoryHeldRow,
+  MemoryStanding,
 } from '@cleocode/contracts/memory/akb-export.js';
 import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import { CleoError } from '../../errors.js';
@@ -54,11 +55,18 @@ const text = { type: 'string' };
 const link = { 'x-akb-relation': 'link' };
 const origin = { ...text, 'x-akb-audience': 'restricted' };
 const spaces = ['project', 'shared'];
+/** One name, whose value is true: a {@link MemoryStanding}. */
+const standing = {
+  type: 'object',
+  minProperties: 1,
+  maxProperties: 1,
+  additionalProperties: { const: true },
+};
 const says = (description: string) => ({
   description,
   spaces,
   required: ['text', 'standing', 'origin'],
-  fields: { text, standing: text, origin },
+  fields: { text, standing, origin },
 });
 
 /** The AKB schema of the pilot's files. */
@@ -139,6 +147,28 @@ export function textOf(row: Row, column: string): string {
   const value = cellOf(row, column);
   if (value === null) return '';
   return value instanceof Uint8Array ? Buffer.from(value).toString('utf8') : String(value);
+}
+
+/**
+ * A status as an entry holds it. AKB takes every text as a name but `__proto__`, so that one gets
+ * a mark in front, and so does one that has the mark already.
+ */
+const standingAs = (word: string): MemoryStanding => ({
+  [word.replace(/^~*__proto__$/, '~$&')]: true,
+});
+
+/**
+ * The status that an entry holds, from a plan or as AKB tells it.
+ *
+ * @param data - The data of the entry.
+ * @returns The word, such as `superseded`; none when the entry holds no status.
+ * @task T16322
+ */
+export function standingOf({ standing }: Readonly<Record<string, unknown>>): string | undefined {
+  const held = typeof standing === 'object' && standing !== null ? Object.entries(standing) : [];
+  const [first, ...others] = held;
+  if (first?.[1] !== true || others.length > 0) return undefined;
+  return first[0].replace(/^~(~*__proto__)$/, '$1');
 }
 
 /** Tables that a graph id such as `decision:D001` leads to. */
@@ -594,7 +624,7 @@ export function planAkbEntries(
   const originFor = (row: Row): string => origins.get(row) ?? '';
   for (const [row, rule] of speaking) {
     if (held.has(row)) continue;
-    const said = rule.says.map((column) => readable(textOf(row, column)));
+    const said = [...rule.says, rule.status ?? ''].map((column) => readable(textOf(row, column)));
     if (JSON.stringify([said, originFor(row)]).length > MOST_DATA) {
       held.set(row, 'is too large for one AKB entry');
     }
@@ -690,9 +720,10 @@ export function planAkbEntries(
     const heir = heirs.get(row)?.[0];
     const taken = heir && moment(heir, rule.start);
     if (taken && (!to || taken < to)) to = taken;
-    let standing = (rule.status && readable(textOf(row, rule.status))) || 'unverified';
-    if (ended) standing = 'invalidated';
-    if (wasReplaced(row, rule)) standing = 'superseded';
+    // Names are not read for facts and marks, so only NUL is changed, which AKB takes nowhere.
+    let status = (rule.status && textOf(row, rule.status).replaceAll('\0', ' ')) || 'unverified';
+    if (ended) status = 'invalidated';
+    if (wasReplaced(row, rule)) status = 'superseded';
     const text = entryText(row.table, (column) => textOf(row, column));
     made.set(row, {
       row,
@@ -704,7 +735,7 @@ export function planAkbEntries(
       from,
       to: to ?? null,
       ...(heir ? { successor: keyOf(heir) } : {}),
-      data: { text, standing, origin: originFor(row) },
+      data: { text, standing: standingAs(status), origin: originFor(row) },
     });
   }
 

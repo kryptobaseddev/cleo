@@ -61,7 +61,14 @@ import { fetchBrainEntries } from '../retrieval/fetch.js';
 import { parseIdPrefix } from '../retrieval/timeline.js';
 import { AKB_ENGINE_SHA256, loadAkbEngine } from './akb-engine.js';
 import { type MemoryAkbExportOptions, refuseRealStore } from './akb-export.js';
-import { entryText, graphName, memorySpace, planAkbEntries, textOf } from './akb-plan.js';
+import {
+  entryText,
+  graphName,
+  memorySpace,
+  planAkbEntries,
+  standingOf,
+  textOf,
+} from './akb-plan.js';
 import {
   type Holdings,
   heldRow,
@@ -142,7 +149,7 @@ function plannedRows(plan: MemoryAkbPlan) {
     const found = memories.get(name) ?? nodes.get(name);
     if (!found) return 'deleted';
     if (!found.entry) return 'private';
-    const { standing } = found.entry.data;
+    const standing = standingOf(found.entry.data);
     if (standing === 'superseded') return 'replaced';
     return standing === 'invalidated' ? 'ended' : 'carried';
   };

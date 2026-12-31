@@ -9,7 +9,8 @@ Off by default, and no command reaches it. AKB checks the history of a file in p
 The file format and the schema are the same, but an export that AKB 0.14.0 made is refused
 from now on (T16791), and its saved search index no longer fits: export again. When nothing
 else matches, a search also finds words that begin with the asked one, from three letters
-on. So that no memory is found by its generated key or by the name of its kind, keys are now
-a digit and letters without the kind, and entries have no title. Exports with the earlier
-keys are not current any more. The comparison counts an index that was used, bypassed or
-rejected, and one whose file is missing.
+on. So that no memory is found by its generated key, the name of its kind or its status, keys
+are now a digit and letters without the kind, entries have no title, and the status is a name
+with the value true, such as `{ proposed: true }`. Exports from before are not current any
+more. The comparison counts an index that was used, bypassed or rejected, and one whose file
+is missing.

@@ -44,6 +44,15 @@ export interface MemoryCarriedRow {
 export type MemoryAudience = 'internal' | 'personal' | 'restricted';
 
 /**
+ * How a row stands, such as `{ proposed: true }`: exactly one name. AKB searches the values of
+ * an entry and not the names in it, so no search finds a memory by its status. Read it with
+ * `standingOf` in core (`memory/pilot/akb-plan.ts`), here and in what AKB answers.
+ *
+ * @task T16322
+ */
+export type MemoryStanding = Readonly<Record<string, true>>;
+
+/**
  * How one source row stands in the AKB file.
  *
  * @task T16181
@@ -63,7 +72,7 @@ export interface MemoryAkbEntry {
   readonly to: string | null;
   /** Key of the entry that replaced it. */
   readonly successor?: string;
-  readonly data: Readonly<Record<string, string | readonly string[]>>;
+  readonly data: Readonly<Record<string, string | readonly string[] | MemoryStanding>>;
 }
 
 /**

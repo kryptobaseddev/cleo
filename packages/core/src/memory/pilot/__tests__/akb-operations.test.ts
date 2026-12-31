@@ -285,23 +285,28 @@ describe('what each operation gives in CLEO and in AKB', () => {
     },
     {
       operation: 'find',
-      what: 'the status of a memory, as a whole word and by its beginning',
+      what: 'the beginning of a word that ends in s',
       verdict: 'different',
       reason:
-        'AKB searches every text that it shows, the status too, and its schema cannot leave ' +
-        'one out. CLEO searches the texts. AKB 0.14.0 found the whole word already.',
+        'AKB 0.16.0 takes the last s for a plural and cuts it before it looks for beginnings. ' +
+        'Two letters are left here, too few. A loss of AKB, as with ses for session.',
+      ask: async ({ cleo, akb }) => ({ cleo: await cleo.find('bes'), akb: await akb.find('bes') }),
+      gives: { cleo: [CONFIG], akb: [] },
+      wrong: ({ akb }) => ({ akb: { find: () => akb.find('beside') } }),
+    },
+    {
+      operation: 'find',
+      what: 'the status of a memory, as a whole word and by its beginning',
+      verdict: 'equal',
+      reason:
+        'Neither searches it. AKB searches the values of an entry, so the status is a name ' +
+        'there. As a value it was found, as a whole word with AKB 0.14.0 already.',
       ask: async ({ cleo, akb }) => ({
         cleo: [await cleo.find('proposed'), await cleo.find('pro')],
-        akb: [(await akb.find('proposed')).sort(), (await akb.find('pro')).sort()],
+        akb: [await akb.find('proposed'), await akb.find('pro')],
       }),
-      gives: {
-        cleo: [[], []],
-        akb: [
-          [LOCK, YEAR],
-          [LOCK, YEAR],
-        ],
-      },
-      wrong: ({ cleo }) => ({ akb: { find: (words) => cleo.find(words) } }),
+      gives: { cleo: [[], []], akb: [[], []] },
+      wrong: ({ akb }) => ({ akb: { find: () => akb.find('archive') } }),
     },
     {
       operation: 'find',

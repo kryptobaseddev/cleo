@@ -50,7 +50,14 @@ import { mintedRowUid } from '../../../store/row-identity.js';
 import { ensureSyncSchema } from '../../../store/sync/schema.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
-import { AKB_RULES, MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries, textOf } from '../akb-plan.js';
+import {
+  AKB_RULES,
+  MEMORY_AKB_SCHEMA,
+  memorySpace,
+  planAkbEntries,
+  standingOf,
+  textOf,
+} from '../akb-plan.js';
 import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
@@ -515,11 +522,8 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
       // The control: a beginning that the memories do say is completed.
       expect((await found('led')).filter((key) => says(key, 'led')).length).toBeGreaterThan(0);
 
-      // What the hash of an open entry begins with, where no text or standing has such a word.
-      const said = entries.flatMap(({ data }) => [
-        ...wordsOf(data['text']),
-        ...wordsOf(data['standing']),
-      ]);
+      // What the hash of an open entry begins with, where no text has such a word.
+      const said = entries.flatMap(({ data }) => wordsOf(data['text']));
       const starts = entries
         .filter(({ audience, to }) => audience !== 'restricted' && to === null)
         .map(({ key }) => key.slice(-40, -37))
@@ -534,6 +538,68 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
           const others = (await found(start)).filter((key) => !says(key, start));
           expect([start, others]).toEqual([start, []]);
         }
+      }
+    });
+  }, 120_000);
+
+  it('tells any status as it is, and finds no memory by it', async () => {
+    const statuses = [
+      'completed',
+      'proposed',
+      'v1.2 Final!',
+      ' In Review ',
+      'принято',
+      '完了',
+      '{{a.b}} [unavailable]',
+      '__proto__',
+      '~__proto__',
+      'constructor',
+      'toString',
+    ];
+    const file = join(pilot, `${scope}.akb`);
+    const store = copyOf(
+      scope,
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at) VALUES
+         ('O-says', 'discovery', 'Says', 'completed, proposed and unverified', '2026-03-01 00:00:00')`,
+    );
+    change(store, (db) => {
+      const add = db.prepare(
+        `INSERT INTO brain_decisions
+           (id, type, decision, rationale, confidence, created_at, confirmation_state)
+           VALUES (?, 'process', ?, 'synthetic', 'high', '2026-03-01 00:00:00', ?)`,
+      );
+      for (const [nth, status] of statuses.entries()) {
+        add.run(`D-status-${nth}`, `wallaby number ${nth}`, status);
+      }
+    });
+    const { proof } = await exportTo(file, scope, store);
+    expect(proof).toMatchObject({ ok: true, missing: [], changed: [], extra: [] });
+    const { entries } = sourceOf(store, scope).plan;
+    const keyOf = (id: string) => entries.find((entry) => entry.id.join() === id)?.key ?? '';
+    const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+    await reading(file, async (reader) => {
+      const caller = memoryReader(scopeOf(scope), 'personal');
+      const back = await takeBackMemoryRows(reader);
+      const texts = new Map(entries.map(({ key, data }) => [key, String(data['text'])]));
+      for (const [nth, status] of statuses.entries()) {
+        const id = `D-status-${nth}`;
+        const told = await reader.get(caller, keyOf(id));
+        expect([id, standingOf(told?.data ?? {})]).toEqual([id, status]);
+        const row = back.find((one) => textOf(one, 'id') === id);
+        expect([id, row && textOf(row, 'confirmation_state')]).toEqual([id, status]);
+      }
+      // Only the memory whose text says it, as a whole word and by its beginning.
+      for (const word of ['completed', 'com', 'proposed', 'pro', 'unverified', 'unv']) {
+        for (const saved of [null, index]) {
+          const hits = await reader.search(caller, word, { index: saved, limit: 200 });
+          const keys = hits.map(({ key }) => key);
+          expect([word, keys.includes(keyOf('O-says'))]).toEqual([word, true]);
+          const others = keys.filter((key) => !texts.get(key)?.toLowerCase().includes(word));
+          expect([word, others]).toEqual([word, []]);
+        }
+      }
+      for (const word of ['принято', 'constructor']) {
+        expect([word, await reader.search(caller, word)]).toEqual([word, []]);
       }
     });
   }, 120_000);
@@ -697,9 +763,10 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
       expect((await reader.get(caller, old.key))?.key).toBe(heir.key);
       expect(await reader.get(caller, lost.key)).toBeNull();
       const everything = memoryReader(scopeOf(scope), 'restricted');
-      expect((await reader.get(everything, lost.key))?.data['standing']).toBe('superseded');
+      expect(standingOf((await reader.get(everything, lost.key))?.data ?? {})).toBe('superseded');
       const then = await reader.get(caller, old.key, { at: old.from });
-      expect(then?.data).toMatchObject({ standing: 'superseded', text: old.data['text'] });
+      expect(then?.data['text']).toBe(old.data['text']);
+      expect(standingOf(then?.data ?? {})).toBe('superseded');
     });
   }, 120_000);
 });
@@ -1145,7 +1212,8 @@ describe('the proof', () => {
         const entry = await get(actor, key, opts);
         if (!entry || key === gone.key) return null;
         if (key === text.key) return { ...entry, data: { ...entry.data, text: 'other words' } };
-        if (key === state.key) return { ...entry, data: { ...entry.data, standing: 'other' } };
+        if (key === state.key)
+          return { ...entry, data: { ...entry.data, standing: { other: true } } };
         if (key !== end.key) return entry;
         return { ...entry, valid: { ...entry.valid, to: '2031-01-01T00:00:00.000Z' } };
       };
