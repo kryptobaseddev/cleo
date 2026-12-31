@@ -10,13 +10,17 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  ASKED,
   beginsInVain,
   countersOf,
+  FORMS,
+  mayAsk,
   QUESTIONS,
   relevantTo,
   scoreOf,
   summaryOf,
   timeIndexAlone,
+  WORDS,
   withheldBy,
 } from '../bench/akb-compare.mjs';
 
@@ -28,6 +32,23 @@ describe('the questions', () => {
     expect(QUESTIONS).toHaveLength(14);
     const digest = createHash('sha256').update(JSON.stringify(QUESTIONS)).digest('hex');
     expect(digest).toBe('2664f187e75a77a4a5e67c192e86f53e3f0073b9b922047d17b28014e91a1e01');
+  });
+
+  it('mean what they meant when they were frozen', () => {
+    // The questions with their subjects, the forms of a subject, and the words of the generator.
+    const digest = createHash('sha256')
+      .update(JSON.stringify([ASKED, FORMS, WORDS]))
+      .digest('hex');
+    expect(digest).toBe('63409b6676c4e5cdef67f987dec7d80619cb97a6724ad122f80c7f5d91c09736');
+  });
+
+  it('may not be asked word by word where a word is a used up one', () => {
+    expect(QUESTIONS.every(mayAsk)).toBe(true);
+    const words = new Set(QUESTIONS.flatMap((query) => query.split(' ')));
+    // Counted and not named: they are never printed, not even by a test that fails.
+    const barred = [...words].filter((word) => !mayAsk(word));
+    expect(barred.length).toBe(2);
+    expect(barred.every((word) => !mayAsk(` ${word.toUpperCase()}? `))).toBe(true);
   });
 
   it.each([
@@ -144,7 +165,7 @@ describe('relevance', () => {
 
   it('scores the first ten answers alone', () => {
     const answers = ['learning:L-6', 'pattern:P-3', 'observation:O-2', 'decision:D-5'];
-    const nothing = { relevant: 0, own: 0, first: null, part: 0, without: 0, lost: [] };
+    const nothing = { relevant: 0, own: 0, first: null, part: 0, without: 0, lost: [], other: 0 };
     expect(scoreOf(answers, both, none)).toEqual({
       ...nothing,
       relevant: 1,
@@ -156,6 +177,15 @@ describe('relevance', () => {
     const late = [...Array(10).fill('learning:L-6'), 'decision:D-1'];
     expect(scoreOf(late, both, none)).toEqual({ ...nothing, without: 10 });
     expect(scoreOf([], both, none)).toEqual(nothing);
+    // What is no memory takes a place and counts for nothing else.
+    const nodes = ['(memory_node)', 'decision:D-1', ...Array(9).fill('(memory_node)')];
+    expect(scoreOf(nodes, both, none)).toEqual({
+      ...nothing,
+      relevant: 1,
+      own: 1,
+      first: 2,
+      other: 9,
+    });
   });
 
   it('counts a withheld one only as a lost place, relevant or not', () => {
@@ -171,6 +201,7 @@ describe('relevance', () => {
       part: 0,
       without: 1,
       lost: ['decision:D-1', 'pattern:P-3'],
+      other: 0,
     });
     // Only the withheld one is missing on the other side, so nothing is worse there.
     const sides = [answers, ['observation:O-2']].map((names) => ({
