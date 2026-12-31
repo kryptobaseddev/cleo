@@ -1,4 +1,12 @@
-import { existsSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -376,7 +384,7 @@ describe('tasks wipe guard counts the live task table (T14858)', () => {
     seed('CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');
     const unread = await guard();
     expect(unread).toMatchObject({ status: 'fail' });
-    expect(unread?.message).toContain('tasks-20261213-153604.db: E_RESTORE_SNAPSHOT_CORRUPT');
+    expect(unread?.message).toContain('session-end-20261213-153604: E_RESTORE_SNAPSHOT_CORRUPT');
     expect(unread?.message).not.toContain('--snapshot');
     expect(unread?.message).not.toContain('Latest with tasks');
 
@@ -419,6 +427,145 @@ describe('tasks wipe guard counts the live task table (T14858)', () => {
       name: 'interrupted_restore',
       status: 'fail',
       message: expect.stringContaining(`mv '${aside}' <another folder>`),
+    });
+  });
+});
+
+describe('the backup that doctor names (T16812)', () => {
+  const OWN = 'a1722720-1e62-43dc-87a3-b103490afdaf';
+  let projectRoot: string;
+  let backups: string;
+
+  beforeEach(async () => {
+    projectRoot = await mkdtemp(join(tmpdir(), 'cleo-task-backup-'));
+    backups = join(projectRoot, '.cleo', 'backups', 'sqlite');
+    await mkdir(backups, { recursive: true });
+    await mkdir(join(projectRoot, '.git'));
+    writeFileSync(
+      join(projectRoot, '.cleo', 'project.json'),
+      JSON.stringify({ schemaVersion: 1, id: OWN, name: 'p' }),
+    );
+    store(join(projectRoot, '.cleo', 'cleo.db'), 0);
+  });
+  afterEach(() => rm(projectRoot, { recursive: true, force: true }));
+
+  function store(path: string, tasks: number): void {
+    const db = new DatabaseSync(path);
+    db.exec('CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY)');
+    for (let i = 0; i < tasks; i++) db.exec(`INSERT INTO tasks_tasks VALUES ('T${i}')`);
+    db.close();
+  }
+  /** A backup as `cleo backup add` leaves it, made on `day` of December. */
+  function add(day: number, tasks: number, meta: object = {}, dir = backups): string {
+    const backupId = `snapshot-202612${day}-100000`;
+    store(join(dir, `cleo.db.${backupId}`), tasks);
+    const timestamp = `2026-12-${day}T10:00:00.000Z`;
+    writeFileSync(
+      join(dir, `${backupId}.meta.json`),
+      JSON.stringify({ backupId, type: 'snapshot', timestamp, files: ['cleo.db'], ...meta }),
+    );
+    return backupId;
+  }
+  async function check(name = 'tasks_wipe_guard') {
+    return (await getSystemHealth(projectRoot)).checks.find((c) => c.name === name);
+  }
+
+  it('sees a backup of cleo backup add, and stays a warning while none holds a task', async () => {
+    add(10, 0);
+    expect(await check()).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining('none of its 1 backup(s) holds one'),
+    });
+    const id = add(9, 2);
+    expect(await check()).toMatchObject({
+      status: 'fail',
+      message: expect.stringMatching(
+        new RegExp(`Latest with tasks: ${id} .*2 task.*cleo restore backup --id ${id} --dry-run`),
+      ),
+    });
+    expect(readdirSync(backups).filter((f) => /-(wal|shm|journal)$/.test(f))).toEqual([]);
+
+    await rm(join(projectRoot, '.cleo', 'cleo.db'));
+    expect(await check('tasks_db')).toMatchObject({
+      status: 'fail',
+      message: expect.stringContaining(`not found. Latest with tasks: ${id}`),
+    });
+  });
+
+  it('names no damaged, foreign or storeless backup, and an incomplete one only for want of a complete one', async () => {
+    const damaged = add(20, 1);
+    truncateSync(join(backups, `cleo.db.${damaged}`), 5000);
+    expect((await check())?.message).toContain(`cannot be used: ${damaged}: E_RESTORE_SNAPSHOT_`);
+
+    const foreign = add(19, 1);
+    writeFileSync(
+      join(backups, `project-info.json.${foreign}`),
+      JSON.stringify({ projectId: '11111111-2222-4333-8444-555555555555' }),
+    );
+    add(18, 1, { captureErrors: [{ target: 'cleo.db', error: 'refused' }] });
+    expect((await check())?.message).not.toContain('--dry-run');
+
+    const incomplete = add(17, 1, { docsBytes: { error: 'disk full' } });
+    expect((await check())?.message).toMatch(
+      new RegExp(`partial: docs bytes were not captured: disk full.*--id ${incomplete} `),
+    );
+    const good = add(16, 1);
+    writeFileSync(join(backups, `project-info.json.${good}`), JSON.stringify({ projectId: OWN }));
+    expect((await check())?.message).toContain(`--id ${good} --dry-run`);
+  });
+
+  it('names a backup of the old folder by its file, which --id does not find', async () => {
+    const old = join(projectRoot, '.cleo', 'backups', 'snapshot');
+    await mkdir(old);
+    const id = add(10, 1, {}, old);
+    expect((await check())?.message).toContain(
+      `--snapshot ${join(old, `cleo.db.${id}`)} --dry-run`,
+    );
+  });
+
+  it('counts tasks that a store kept by a restore still has in its WAL', async () => {
+    const id = 'pre-restore-20261221-100000-abc';
+    const live = join(projectRoot, 'live.db');
+    const db = new DatabaseSync(live);
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY)');
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO tasks_tasks VALUES ('T1')");
+    copyFileSync(live, join(backups, `cleo.db.${id}`));
+    copyFileSync(`${live}-wal`, join(backups, `cleo.db-wal.${id}`));
+    db.close();
+    const timestamp = '2026-12-21T10:00:00.000Z';
+    writeFileSync(
+      join(backups, `${id}.meta.json`),
+      JSON.stringify({ backupId: id, type: 'pre-restore', timestamp, files: ['cleo.db'] }),
+    );
+    expect((await check())?.message).toContain(`cleo restore backup --id ${id} --dry-run`);
+  });
+
+  it('does not read in full a backup without tasks', async () => {
+    for (const day of [21, 22]) {
+      const file = join(backups, `cleo.db.${add(day, 0)}`);
+      const db = new DatabaseSync(file);
+      db.exec('CREATE TABLE other(x BLOB); INSERT INTO other VALUES (randomblob(100000))');
+      db.close();
+      // Damage that only the integrity check of the whole file finds.
+      const bytes = readFileSync(file);
+      bytes.fill(0xff, 12_288, 16_384);
+      writeFileSync(file, bytes);
+      expect(() => {
+        const damaged = new DatabaseSync(file, { readOnly: true });
+        try {
+          const row = damaged.prepare('PRAGMA integrity_check').get();
+          if (row?.['integrity_check'] !== 'ok') throw new Error('damaged');
+        } finally {
+          damaged.close();
+        }
+      }).toThrow();
+    }
+    const id = add(20, 1);
+    const { findTaskBackup } = await import('../backup.js');
+    expect(await findTaskBackup(projectRoot)).toMatchObject({
+      total: 3,
+      best: { backupId: id, tasks: 1, command: `cleo restore backup --id ${id}` },
+      passedOver: null,
     });
   });
 });

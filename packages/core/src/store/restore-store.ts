@@ -103,6 +103,7 @@ import {
   copyingInto,
   copyRepairOriginals,
   copyRepairWalView,
+  openCleoDbImmutable,
   openCleoDbSnapshot,
   prepareStoreRestoreIntent,
   repairFileHash,
@@ -257,6 +258,44 @@ function resolveSource(opts: StoreRestoreOptions, cleoDir: string): StoreRestore
   return { kind: 'snapshot', path: real, backupId: null };
 }
 
+/**
+ * What the metadata of a restore source records, without opening a database.
+ *
+ * @returns `warnings`: where the backup falls short, so its restore is partial;
+ *   `storeless`: it holds no store; `undo`: it holds the docs bytes of an undo alone.
+ */
+function readCapture(
+  source: StoreRestoreSource,
+  scope: 'project' | 'global',
+): { warnings: string[]; storeless: boolean; undo: boolean } {
+  const id = source.backupId;
+  if (id === null) return { warnings: [], storeless: false, undo: false };
+  const dir = dirname(source.path);
+  const meta = readRestoreMetadata(dir, id);
+  if (!meta) {
+    // @sync-invariant none:local-only invalid local backup metadata, no files placed
+    throw restoreError(
+      ExitCode.FILE_ERROR,
+      'E_RESTORE_SOURCE',
+      `invalid backup metadata for ${id}`,
+    );
+  }
+  const docsOnly = basename(source.path) === `${DOCS_BYTES_SIDECAR_LABEL}.${id}`;
+  const undo =
+    docsOnly &&
+    scope === 'project' &&
+    id.startsWith('pre-restore-') &&
+    meta.type === 'pre-restore' &&
+    meta.files.length === 0;
+  const errors = meta.captureErrors ?? [];
+  const failed = errors.some((e) => STORE_LABELS.some((label) => label === e.target));
+  const missing = !undo && (docsOnly || basename(source.path) === `${id}.meta.json`);
+  const warnings = errors.map(({ target, error }) => `${target} was not captured: ${error}`);
+  if (missing && !failed) warnings.push(`cleo.db is missing from backup ${id}`);
+  if (scope === 'project') warnings.push(...docsBytesMetaWarnings(dir, id, meta));
+  return { warnings, storeless: missing || failed, undo };
+}
+
 /** The WAL or rollback journal beside `file` that has content, if any: only the main file is ever placed. */
 function pendingSidecar(file: string): string | undefined {
   return [`${file}-wal`, `${file}-journal`].find((p) => existsSync(p) && statSync(p).size > 0);
@@ -359,18 +398,6 @@ function verifySnapshot(
   } finally {
     snap?.close();
   }
-}
-
-/**
- * What a restore from this project snapshot would find, read-only: its number of
- * tasks. Throws the refusal the restore would give (T16481).
- *
- * @param file - Absolute path of the snapshot.
- * @returns Its verification.
- */
-export function inspectRestoreSnapshot(file: string): StoreRestoreVerification {
-  assertSelfContained(file);
-  return verifySnapshot(file);
 }
 
 /**
@@ -653,6 +680,78 @@ async function verifySource(
   } finally {
     releaseScratch(scratch);
   }
+}
+
+/** A project backup as a restore would take it, read from its metadata and names alone. */
+export interface RestoreCandidate {
+  readonly source: StoreRestoreSource;
+  /** Where it falls short: its restore brings the store back and reports the rest as missing. */
+  readonly warnings: readonly string[];
+}
+
+/**
+ * Resolve a project backup as `cleo restore backup` would, opening no database
+ * (T16812). Throws the refusal the restore would give for its name or metadata.
+ *
+ * @param projectRoot - The project.
+ * @param ref - Its id from `cleo backup list`, or its file.
+ * @returns The candidate, for {@link inspectRestoreCandidate}.
+ */
+export function readRestoreCandidate(
+  projectRoot: string,
+  ref: { readonly backupId: string } | { readonly snapshot: string },
+): RestoreCandidate {
+  const cleoDir = dirname(resolveDualScopeDbPath('project', projectRoot));
+  const source = resolveSource({ projectRoot, cwd: projectRoot, ...ref }, cleoDir);
+  const { warnings, storeless, undo } = readCapture(source, 'project');
+  if (storeless || undo) {
+    // @sync-invariant none:local-only a backup without a store; nothing is written
+    throw restoreError(
+      ExitCode.VALIDATION_ERROR,
+      'E_RESTORE_SNAPSHOT_INCOMPLETE',
+      warnings.join('; ') || 'it holds docs bytes only',
+    );
+  }
+  assertSelfContained(source.path);
+  return { source, warnings };
+}
+
+/**
+ * Whether a candidate holds no task, asked cheaply: no integrity check, no copy,
+ * and no file left beside it. `false` also when only the full inspection can tell.
+ *
+ * @param candidate - From {@link readRestoreCandidate}.
+ * @returns `true` only for a store whose task table is empty.
+ */
+export function holdsNoTask({ source }: RestoreCandidate): boolean {
+  if (keptCommits(source.path).length > 0 || !hasSqliteHeader(source.path)) return false;
+  let snap: ReturnType<typeof openCleoDbImmutable> | undefined;
+  try {
+    snap = openCleoDbImmutable(source.path);
+    return snap.db.prepare('SELECT 1 FROM tasks_tasks LIMIT 1').get() === undefined;
+  } catch {
+    return false;
+  } finally {
+    snap?.close();
+  }
+}
+
+/**
+ * Verify a candidate as the restore would, read-only, and count its tasks.
+ * Throws the refusal the restore would give.
+ *
+ * @param candidate - From {@link readRestoreCandidate}.
+ * @returns Its number of tasks, and every warning of a partial restore.
+ */
+export async function inspectRestoreCandidate({
+  source,
+  warnings,
+}: RestoreCandidate): Promise<{ tasks: number; warnings: readonly string[] }> {
+  const { verification, dropped } = await verifySource(source.path, 'project');
+  return {
+    tasks: verification.tasks,
+    warnings: dropped ? [...warnings, droppedCommits(source.path)] : warnings,
+  };
 }
 
 /** The live files as they were kept. */
@@ -1272,34 +1371,10 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       : resolveDualScopeDbPath('global');
   const cleoDir = dirname(target);
   const source = resolveSource(opts, cleoDir);
-  let captureWarnings: string[] = [];
+  const { warnings: captureWarnings, storeless, undo } = readCapture(source, scope);
   if (source.backupId !== null) {
     const id = source.backupId;
-    const meta = readRestoreMetadata(dirname(source.path), id);
-    if (!meta) {
-      // @sync-invariant none:local-only invalid local backup metadata, no files placed
-      throw restoreError(
-        ExitCode.FILE_ERROR,
-        'E_RESTORE_SOURCE',
-        `invalid backup metadata for ${id}`,
-      );
-    }
-    const docsOnly = basename(source.path) === `${DOCS_BYTES_SIDECAR_LABEL}.${id}`;
-    const undo =
-      docsOnly &&
-      scope === 'project' &&
-      id.startsWith('pre-restore-') &&
-      meta.type === 'pre-restore' &&
-      meta.files.length === 0;
-    const errors = meta.captureErrors ?? [];
-    const storeFailed = errors.some((e) => STORE_LABELS.some((label) => label === e.target));
-    const storeMissing = !undo && (docsOnly || basename(source.path) === `${id}.meta.json`);
-    captureWarnings = errors.map(({ target, error }) => `${target} was not captured: ${error}`);
-    if (storeMissing && !storeFailed) captureWarnings.push(`cleo.db is missing from backup ${id}`);
-    if (scope === 'project') {
-      captureWarnings.push(...docsBytesMetaWarnings(dirname(source.path), id, meta));
-    }
-    if (storeMissing || storeFailed) {
+    if (storeless) {
       return {
         scope,
         target,

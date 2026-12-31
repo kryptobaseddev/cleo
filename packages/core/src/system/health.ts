@@ -79,6 +79,7 @@ import {
   checkStagedCleoState,
   checkVitalFilesTracked,
 } from '../validation/doctor/checks.js';
+import type { TaskBackupSearch } from './backup.js';
 import { checkAllDependencies } from './dependencies.js';
 import { checkStorageMigration } from './storage-preflight.js';
 
@@ -430,12 +431,19 @@ async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
     `cleo cloud restore ${shellQuote(readDeclaredProjectIdentity(projectRoot)?.name ?? basename(projectRoot))} ` +
     '(or its id from cleo cloud projects)';
   const linked = existsSync(join(projectRoot, '.cleo', 'nexus-link.json'));
-  if (!isFreshClone(projectRoot))
+  if (!isFreshClone(projectRoot)) {
+    const { findTaskBackup } = await import('./backup.js');
+    const search = await findTaskBackup(projectRoot).catch(() => null);
+    const local = search === null || search.total === 0 ? '' : `. ${describeTaskBackup(search)}`;
+    const cloud = search?.best
+      ? `. The project is also linked to Cleo Nexus, which may hold newer tasks: ${restore}. That refuses once a store here holds data`
+      : `. The project is linked to Cleo Nexus. Run first: ${restore}`;
     return {
       name,
       status: 'fail',
-      message: `tasks.db not found${linked ? `. The project is linked to Cleo Nexus. Run first: ${restore}` : ''}`,
+      message: `tasks.db not found${local}${linked ? cloud : ''}`,
     };
+  }
   const next =
     `If the project is in Cleo Nexus, run first: ${restore}. It refuses once a new store holds ` +
     'data of its own. Otherwise run: cleo init';
@@ -481,53 +489,51 @@ async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
   };
 }
 
+/** How doctor names the backup that brings the tasks back, or why it names none (T16812). */
+function describeTaskBackup({ total, best, passedOver }: TaskBackupSearch): string {
+  if (best === null)
+    return passedOver === null
+      ? `None of its ${total} backup(s) holds a task`
+      : 'No backup that can be used holds a task. Not named, because it cannot be used: ' +
+          `${passedOver}. See every backup: cleo backup list`;
+  const parts = [`Latest with tasks: ${best.backupId} (${best.timestamp}, ${best.tasks} task(s))`];
+  if (best.warnings.length > 0)
+    parts.push(
+      `Its restore brings the tasks back, but ends as partial: ${best.warnings.join('; ')}`,
+    );
+  if (passedOver !== null) parts.push(`A newer one is not named: ${passedOver}`);
+  parts.push(`Preview the restore: ${best.command} --dry-run (then run it without --dry-run)`);
+  return parts.join('. ');
+}
+
 /**
  * The wipe guard for a store with no tasks (T724). A session that ends before the
  * first task leaves a backup without one, so only a backup that holds tasks, or
- * one that cannot be read, is an alert. It names a restore only when that restore
- * would accept the file (T16481).
+ * one that cannot be used, is an alert (T16481).
  */
 async function checkEmptyStoreBackups(projectRoot: string): Promise<HealthCheck> {
   const name = 'tasks_wipe_guard';
-  const { listSqliteBackups } = await import('../store/sqlite-backup.js');
-  const backups = listSqliteBackups(projectRoot);
-  if (backups.length === 0)
+  const { findTaskBackup } = await import('./backup.js');
+  const search = await findTaskBackup(projectRoot);
+  if (search.total === 0)
     return {
       name,
       status: 'warn',
       message:
-        'tasks.db has 0 tasks and no backups exist (fresh install or data loss without backup recovery).',
+        'tasks.db has 0 tasks and no backups of this project exist (fresh install or data loss without backup recovery).',
     };
-  const { inspectRestoreSnapshot } = await import('../store/restore-store.js');
-  const alert = `WIPE ALERT: tasks.db has 0 tasks but ${backups.length} backup(s) exist. `;
-  let unread: string | undefined;
-  for (const backup of backups) {
-    try {
-      if (inspectRestoreSnapshot(backup.path).tasks === 0) continue;
-      return {
-        name,
-        status: 'fail',
-        message:
-          `${alert}Latest with tasks: ${backup.name} (${new Date(backup.mtimeMs).toISOString()}). ` +
-          'Probable data loss — preview the restore: ' +
-          `cleo restore backup --snapshot ${shellQuote(backup.path)} --dry-run (T724)`,
-      };
-    } catch (error) {
-      unread ??= `${backup.name}: ${error instanceof Error ? error.message : String(error)}`;
-    }
-  }
-  if (unread === undefined)
+  if (search.best === null && search.passedOver === null)
     return {
       name,
       status: 'warn',
-      message: `tasks.db has 0 tasks, and none of its ${backups.length} backup(s) holds one (new project).`,
+      message: `tasks.db has 0 tasks, and none of its ${search.total} backup(s) holds one (new project).`,
     };
   return {
     name,
     status: 'fail',
     message:
-      `${alert}None that can be read holds a task, and this one cannot be used: ${unread}. ` +
-      'It may have held your tasks. See every backup: cleo backup list (T724)',
+      `WIPE ALERT: tasks.db has 0 tasks but ${search.total} backup(s) exist. Probable data loss. ` +
+      `${describeTaskBackup(search)} (T724)`,
   };
 }
 
