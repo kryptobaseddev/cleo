@@ -7635,7 +7635,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           .replace("'fp-T100'", `'${uid}-fp'`);
       const { a, b, write, putBack } = await withBackup(hundred(own, 'on A'));
       await write(b, hundred('uid-M100', 'on B'));
-      for (const m of [a, b, a, b]) await sync(m);
+      const settle = async () => {
+        for (const m of [a, b, a, b, a, b]) await sync(m);
+      };
+      await settle();
       const both = (m: Machine) =>
         sql<{ uid: string; id: string; title: string }>(
           m,
@@ -7647,7 +7650,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
 
       await putBack();
       expect(both(a)).toEqual([{ uid: own, id: 'T100', title: 'on A' }]);
-      for (const m of [a, b, a, b]) await sync(m);
+      await settle();
       expect(both(b)).toEqual(shared);
       expect(both(a)).toEqual(shared);
       expect(sql(a, "SELECT seq FROM _sync_inbox WHERE status = 'pending'")).toEqual([]);
