@@ -4,7 +4,7 @@
  * @task T16589
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { type SpawnSyncOptions, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
@@ -53,6 +53,18 @@ import { resumeGoal } from '../resume.js';
 import { goalRowId, minuteOf } from '../run-file.js';
 import { readResumeGoal } from '../runtime.js';
 import { getActiveGoal, getGoalById, listGoals } from '../store.js';
+
+/** Upper bound on a blocking child of this process, where a test shortens CLEO's own. */
+const limit = vi.hoisted(() => ({ ms: Number.POSITIVE_INFINITY }));
+vi.mock('node:child_process', async (original) => {
+  const real = await original<typeof import('node:child_process')>();
+  const spawnSync = (file: string, args: string[], options: SpawnSyncOptions = {}) =>
+    real.spawnSync(file, args, {
+      ...options,
+      ...(options.timeout && { timeout: Math.min(options.timeout, limit.ms) }),
+    });
+  return { ...real, spawnSync };
+});
 
 const OWNER_TEXT = 'Make the shop fast: "really" fast,\n  not just faster. Ünïcode & all.';
 const YAML = [
@@ -259,6 +271,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  limit.ms = Number.POSITIVE_INFINITY;
   closeDb();
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
@@ -1603,6 +1616,42 @@ describe('cleo goal resume (T16589)', () => {
     if (!result.success) expect(result.error.fix).not.toMatch(/Nothing was taken over|npm i/);
     expect(calls().filter((call) => call === 'takeover')).toHaveLength(1);
   });
+
+  /** Ends on SIGKILL only, or by itself after 20 seconds. */
+  const HANGS = "trap '' TERM\ni=0\nwhile [ $i -lt 40 ]; do sleep 0.5; i=$((i+1)); done\n";
+
+  it('T16775: an engine that never answers ends the resume at the limit, with nothing changed', async () => {
+    writeFileSync(join(bin, 'cleo-goal'), `#!/bin/sh\n${HANGS}`, { mode: 0o755 });
+    const before = folder();
+    limit.ms = 1_000;
+    const start = Date.now();
+    const result = await resumeGoal(root, { from: 'native-1' });
+    expect(Date.now() - start).toBeLessThan(10_000);
+    expect(result).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_TAKEOVER_FAILED',
+        message: expect.stringMatching(/ship-a.* did not answer within/),
+        fix: expect.stringContaining('cleo goal status --open'),
+      },
+    });
+    expect(folder()).toEqual(before);
+  }, 60_000);
+
+  it('T16775: a take-over that was answered counts, though the engine then never exits', async () => {
+    const runtime = join(bin, 'cleo-goal');
+    renameSync(runtime, `${runtime}-original`);
+    writeFileSync(runtime, `#!/bin/sh\n"$0-original" "$@"\n${HANGS}`, { mode: 0o755 });
+    limit.ms = 4_000;
+    const start = Date.now();
+    const result = await resumeGoal(root, { from: 'native-1' });
+    expect(Date.now() - start).toBeLessThan(15_000);
+    expect(holder()).toBe('native-2');
+    expect(result).toMatchObject({
+      success: true,
+      data: { gap: expect.stringMatching(/ship-a.* did not answer within/) },
+    });
+  }, 90_000);
 
   it('T16670 warns on briefing, lost files and transfer without revising the contract or proofs', async () => {
     const ref = 'T3#aaaaaaaa-1111-4111-8111-111111111111';
