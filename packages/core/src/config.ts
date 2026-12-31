@@ -443,7 +443,24 @@ export const MEMORY_BACKEND_UNAVAILABLE = 'E_MEMORY_BACKEND_UNAVAILABLE';
 
 /** Why `akb` cannot be used in such a build (T16792). */
 const NO_AKB_ENGINE =
-  'this CLEO has no AKB engine. The published package leaves it out, and the memory pilot runs only from a source checkout. SQLite answers.';
+  'this CLEO has no AKB engine. The published package leaves it out, and the memory pilot runs only from a source checkout, where Git restores a lost engine file. SQLite answers.';
+
+/** What is wrong with `akb` in one config file, and the command that puts it back (T16792). */
+function akbProblemIn(scope: string): string {
+  return `brain.backend in the ${scope} config is "akb", but ${NO_AKB_ENGINE} Put it back: cleo config set brain.backend sqlite --scope ${scope}`;
+}
+
+/**
+ * Why an `akb` in one config file is not used, for whoever prints that file.
+ *
+ * @param scope - The config file that says `akb`.
+ * @returns The reason and the way back, or `undefined` when this build has the engine file.
+ * @task T16792
+ */
+export async function unusedAkbSetting(scope: 'project' | 'global'): Promise<string | undefined> {
+  const { hasAkbEngine } = await import('./memory/pilot/akb-engine.js');
+  return hasAkbEngine() ? undefined : akbProblemIn(scope);
+}
 
 /**
  * The backend a value names, if any, every name there is, and whether this
@@ -513,11 +530,7 @@ export async function readMemoryBackendSetting(projectRoot: string): Promise<Mem
     if (value === undefined) continue;
     const { backend, names, runs } = await memoryBackendOf(value);
     if (backend && runs) return { backend };
-    if (backend)
-      return {
-        backend: 'sqlite',
-        problem: `brain.backend in the ${scope} config is "${backend}", but ${NO_AKB_ENGINE} Put it back: cleo config set brain.backend sqlite --scope ${scope}`,
-      };
+    if (backend) return { backend: 'sqlite', problem: akbProblemIn(scope) };
     return {
       backend: 'sqlite',
       problem: `brain.backend in the ${scope} config is none of ${names}, so it counts as "sqlite".`,

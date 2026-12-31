@@ -39,6 +39,17 @@ vi.mock('@cleocode/core/project-scope', async (importOriginal) => {
   return { ...orig, getProjectRoot: () => currentProjectRoot };
 });
 
+// T16792: what `config show` loads only for akb. A factory runs when its module is first loaded.
+const loaded = vi.hoisted((): string[] => []);
+vi.mock('@cleocode/core/memory/pilot/akb-engine.js', () => {
+  loaded.push('akb-engine');
+  return { hasAkbEngine: () => false };
+});
+vi.mock('@cleocode/core/output', async (importOriginal) => {
+  loaded.push('output');
+  return { ...(await importOriginal<typeof import('@cleocode/core/output')>()) };
+});
+
 // Import AFTER mocks are wired (vi.mock is hoisted, but the bindings the
 // commands close over are captured at import time).
 import { configDriftCheckCommand } from '../drift-check.js';
@@ -104,6 +115,19 @@ describe('cleo config show', () => {
     expect(data).toEqual({ scope: 'project', config: { foo: { bar: 1 } } });
     expect(opts).toMatchObject({ command: 'config-show', operation: 'config.show' });
     expect(mockCliError).not.toHaveBeenCalled();
+  });
+
+  it('loads the check of the memory backend only for akb (T16792)', async () => {
+    const before = [...loaded];
+    expect(before).not.toContain('akb-engine');
+    const show = async (config: object) => {
+      writeFileSync(join(tempRoot, '.cleo', 'config.json'), JSON.stringify(config), 'utf8');
+      await invoke(configShowCommand, { scope: 'project' });
+    };
+    for (const config of [{}, { brain: {} }, { brain: { backend: 'sqlite' } }]) await show(config);
+    expect(loaded).toEqual(before);
+    await show({ brain: { backend: 'akb' } });
+    expect(loaded).toContain('akb-engine');
   });
 
   it('rejects unknown --scope with a typed error envelope', async () => {

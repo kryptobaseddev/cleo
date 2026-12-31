@@ -52,7 +52,6 @@ it('the pilot is given the backend and does not read it', () => {
   const read =
     'readMemoryBackendSetting|["\']brain\\.backend["\']|brain[?!]\\.backend|\\.brain\\.backend';
   expect(shippedFilesNaming(read)).toEqual([
-    'packages/cleo/src/cli/commands/config/show.ts',
     // Names the reader in a comment only.
     'packages/contracts/src/config/types.ts',
     'packages/core/src/config.ts',

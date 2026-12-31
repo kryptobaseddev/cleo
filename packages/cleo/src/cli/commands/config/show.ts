@@ -74,25 +74,19 @@ export const configShowCommand = defineCommand({
     try {
       const projectRoot = getProjectRoot();
       const config = await resolveCleoConfig({ scope, projectRoot });
-      const { brain } = config;
-      if (
-        typeof brain === 'object' &&
-        brain !== null &&
-        'backend' in brain &&
-        brain.backend === 'akb'
-      ) {
+      if (saysAkb(config)) {
         // T16792: loaded only for this value, so no other config pays for the check.
-        const [{ readMemoryBackendSetting }, { pushWarning }] = await Promise.all([
+        const [{ unusedAkbSetting }, { pushWarning }] = await Promise.all([
           import('@cleocode/core/config'),
           import('@cleocode/core/output'),
         ]);
-        const { problem } = await readMemoryBackendSetting(projectRoot);
-        if (problem)
-          pushWarning({
-            code: 'W_MEMORY_BACKEND_UNAVAILABLE',
-            message: problem,
-            severity: 'warn',
-          });
+        // The merged view names every file that says akb: one put back uncovers the other.
+        for (const from of scope === 'merged' ? (['project', 'global'] as const) : [scope]) {
+          if (!saysAkb(await resolveCleoConfig({ scope: from, projectRoot }))) continue;
+          const message = await unusedAkbSetting(from);
+          if (message)
+            pushWarning({ code: 'W_MEMORY_BACKEND_UNAVAILABLE', message, severity: 'warn' });
+        }
       }
       const result: ConfigShowResult = { scope, config };
       cliOutput(result, {
@@ -108,6 +102,13 @@ export const configShowCommand = defineCommand({
     }
   },
 });
+
+/** Whether a config sets `brain.backend` to `akb` (T16792). @internal */
+function saysAkb({ brain }: MergedConfig): boolean {
+  return (
+    typeof brain === 'object' && brain !== null && 'backend' in brain && brain.backend === 'akb'
+  );
+}
 
 /**
  * Validate a string against the `ResolveScope` union. Returns `null` for

@@ -368,6 +368,51 @@ describe('cleo config set — integration', () => {
     expect((await set('sqlite')).exitCode).toBeNull();
     expect(await warnings()).not.toContain('W_MEMORY_BACKEND_UNAVAILABLE');
   });
+
+  it.each([
+    { project: 'sqlite', global: 'akb', named: { project: [], global: ['global'], merged: [] } },
+    {
+      project: undefined,
+      global: 'akb',
+      named: { project: [], global: ['global'], merged: ['global'] },
+    },
+    {
+      project: 'akb',
+      global: 'sqlite',
+      named: { project: ['project'], global: [], merged: ['project'] },
+    },
+    {
+      project: 'akb',
+      global: 'akb',
+      named: { project: ['project'], global: ['global'], merged: ['project', 'global'] },
+    },
+  ])('config show names the file whose akb it prints: project $project, global $global (T16792)', async (given) => {
+    for (const scope of ['project', 'global'] as const) {
+      const value = given[scope];
+      if (value)
+        await invokeCli(configSetCommand as CommandDef, { key: 'brain.backend', value, scope });
+    }
+    build.installed = true;
+    for (const shown of ['project', 'global', 'merged'] as const) {
+      // Without --scope, citty fills in merged.
+      const { envelope } = await invokeCli(configShowCommand as CommandDef, {
+        scope: shown === 'merged' ? undefined : shown,
+      });
+      const { warnings = [] } = envelope['meta'] as {
+        warnings?: { code: string; message: string }[];
+      };
+      const found = warnings.filter(({ code }) => code === 'W_MEMORY_BACKEND_UNAVAILABLE');
+      expect(found.map(({ message }) => message)).toEqual(
+        given.named[shown].map((scope) =>
+          expect.stringMatching(
+            new RegExp(
+              `^brain\\.backend in the ${scope} config is .* cleo config set brain\\.backend sqlite --scope ${scope}$`,
+            ),
+          ),
+        ),
+      );
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
