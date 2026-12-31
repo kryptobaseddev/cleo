@@ -3575,6 +3575,8 @@ export type {
   CloudStatusSummary,
   CloudStatusSync,
   CloudStatusSyncStream,
+  CloudStatusUndoBudget,
+  CloudStatusUndoWaiting,
   CloudStatusVerdict,
   CloudSyncDisabled,
   CloudSyncFact,

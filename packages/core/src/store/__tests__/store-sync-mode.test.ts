@@ -700,7 +700,6 @@ describe('a test process never binds a store outside its isolated roots', () => 
     const db = await open(dbPath);
     expect(() => ensureProjectReplica(db, { dbPath, mode: 'live' })).toThrow(/T15087/);
     expect(() => ensureGlobalReplica(db, { dbPath, mode: 'live' })).toThrow(/T15087/);
-    // rebindReplica runs rebindReplicaWith, the rebind the pull at head makes (rebind.ts).
     expect(() =>
       rebindReplica(db, { dbPath, scope: 'project', mode: 'live' }, 'device-reenrolled'),
     ).toThrow(/T15087/);

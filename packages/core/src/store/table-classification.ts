@@ -1222,10 +1222,11 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'table-classification-draft.md',
   },
   tasks_goal: {
-    class: 'portable-project',
+    class: 'local-only',
     status: 'resolved',
-    source: 'cleo-dev ruling 2026-09-28 (round 2)',
-    note: 'per-agent goal state (turn budget, verdict); an agent resuming on another device needs it. No bare `goal` twin exists',
+    source:
+      'T16694, lead ruling 2026-12-30 (before: cleo-dev ruling 2026-09-28, project; never sent)',
+    note: 'a goal with its criteria and its run (T16589); goal files and evidence do not go to Nexus. No bare `goal` twin exists',
   },
   tasks_goal_file: {
     class: 'local-only',
@@ -1234,16 +1235,16 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     note: 'the bytes of a goal, whose ledger and evidence hold home paths and command output; backups carry them, sync does not until those paths are taken out (T16413)',
   },
   tasks_goal_wait: {
-    class: 'portable-project',
+    class: 'local-only',
     status: 'resolved',
-    source: 'T15869 CLEO/OpenGoal durable-wait contract',
-    note: 'goal waits must survive harness and device transitions without losing the holder or generation fence',
+    source: 'T16694, lead ruling 2026-12-30 (before: T15869, project)',
+    note: 'what a goal run waits for; it stays with the goal, which does not leave the device. v2026.12.30 synced it. Opening it again: T16709',
   },
   tasks_goal_wait_outcome: {
-    class: 'portable-project',
+    class: 'local-only',
     status: 'resolved',
-    source: 'T15869 CLEO/OpenGoal durable-wait contract',
-    note: 'terminal wait observations are portable evidence and must replay once after a restart or device move',
+    source: 'T16694, lead ruling 2026-12-30 (before: T15869, project)',
+    note: 'the observed result of a goal wait is evidence, which does not go to Nexus. v2026.12.30 synced it. Opening it again: T16709',
   },
   tasks_identity_quarantine: {
     class: 'local-only',
@@ -1364,10 +1365,10 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     note: 'the identity recipe version this store derived its uids with, and the sync layer marker; per-store state',
   },
   tasks_saved_records: {
-    class: 'portable-personal',
+    class: 'local-only',
     status: 'resolved',
-    source: 'T16577 saved agent state; lead ruling 2026-12-29',
-    note: 'append-only text agents save or a hook captures, private like sessions; rows merge as a union',
+    source: 'T16694, lead ruling 2026-12-30 (before: T16577, personal)',
+    note: 'what agents save and copies of files a hook made, private folders among them; it leaves the device only when somebody publishes it. v2026.12.29 and .30 synced it',
   },
   tasks_session_handoff_entries: {
     class: 'portable-personal',
@@ -2494,6 +2495,37 @@ export function classifyTable(scope: TableScope, name: string): TableClassificat
   const pending = registry.pending.find((p) => p.table === name);
   if (pending) return { kind: 'pending', scope, table: name, pending };
   return { kind: 'unclassified', scope, table: name };
+}
+
+/**
+ * Tables whose rows leave the device on no way (T16694). Their class
+ * (`local-only`) alone is not enough: a cloud snapshot and a bundle copy the
+ * whole store, and the journal, an older copy of the store or an older release
+ * can still hold or send rows of a table that synced before. Sealing and
+ * packing drop those, the apply leaves them out, and no exported copy has them.
+ */
+export const DEVICE_ONLY_TABLES: Readonly<Record<TableScope, readonly string[]>> = {
+  project: [
+    'tasks_saved_records',
+    'tasks_goal',
+    'tasks_goal_file',
+    'tasks_goal_wait',
+    'tasks_goal_wait_outcome',
+  ],
+  global: [],
+};
+
+const DEVICE_ONLY = new Set(Object.values(DEVICE_ONLY_TABLES).flat());
+
+/**
+ * Whether a table is one of the {@link DEVICE_ONLY_TABLES}, of either store.
+ *
+ * @param name - The table's name, as an op or a snapshot gives it.
+ * @returns `true` when its rows never leave the device.
+ * @task T16694
+ */
+export function isDeviceOnlyTable(name: string): boolean {
+  return DEVICE_ONLY.has(name);
 }
 
 /**

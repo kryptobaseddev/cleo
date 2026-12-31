@@ -104,14 +104,9 @@ describe('saveState', () => {
       links: { tasks: ['T1'], prs: [12], runs: [] },
       current: true,
     });
-    // It travels to the owner's devices only, in the personal stream once sync is readable.
-    expect(classifyTable('project', 'tasks_saved_records')).toMatchObject({
-      class: 'portable-personal',
-    });
-    expect(SYNC_CATALOG.project['tasks_saved_records']).toMatchObject({
-      sync: 'rows',
-      class: 'portable-personal',
-    });
+    // It stays on this device until somebody publishes it (T16694).
+    expect(classifyTable('project', 'tasks_saved_records')).toMatchObject({ class: 'local-only' });
+    expect(SYNC_CATALOG.project['tasks_saved_records']).toBeUndefined();
   });
 
   it('replaces the last state of the same agent and source only, and keeps the history', async () => {
