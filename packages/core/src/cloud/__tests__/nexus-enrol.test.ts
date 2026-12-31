@@ -1877,7 +1877,9 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     expect(recovered.device?.deviceId).not.toBe(originalId);
     expect(server.live(originalId).map((c) => c.token)).toEqual([activeToken]);
     expect(server.live(recovered.device?.deviceId ?? '-')).toHaveLength(1);
-    expect(server.calls.slice(before).some((c) => /sign-out|revoke|\/v1\/projects/.test(c.path))).toBe(false);
+    expect(
+      server.calls.slice(before).some((c) => /sign-out|revoke|\/v1\/projects/.test(c.path)),
+    ).toBe(false);
     expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
   });
 
