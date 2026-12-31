@@ -2056,6 +2056,10 @@ async function main({
       if (packedManifest.name !== pkg.name || packedManifest.version !== pkg.version)
         throw new Error(`Packed identity differs for ${pkg.name}`);
       const bundledPackages = assertPackedLicenses(packageRoot);
+      for (const [folder, packages] of Object.entries(bundledPackages))
+        console.log(
+          `[packed-smoke] licence texts in ${pkg.name}/${folder}: ${packages.length} bundled packages`,
+        );
       const files = fileHashes(packageRoot).map((file) => ({
         ...file,
         path: file.path.slice(packageRoot.length + 1),

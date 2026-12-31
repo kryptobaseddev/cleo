@@ -8,6 +8,10 @@
  *
  * Vite's `build.license` is not enough: it says nothing about a missing text and
  * does not see fonts, stylesheets or what a prebuilt file holds.
+ *
+ * Limits: a prebuilt file hides the packages in it when it has neither a source map
+ * nor a copyright comment. Only @sveltejs/adapter-node is known to, and is listed by
+ * hand below. Libraries compiled into native code are not covered.
  */
 
 import {
@@ -23,6 +27,9 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 /** Name of the notices file each bundle folder carries. */
 export const LICENSES_FILE = 'THIRD-PARTY-LICENSES.txt';
+
+/** The packages the build found, beside {@link LICENSES_FILE}, to compare it with. */
+export const PACKAGES_FILE = 'THIRD-PARTY-PACKAGES.json';
 
 /** One file per package that ships no licence text, or whose copy carries none. */
 const TEXTS = new URL('./bundled-license-texts/', import.meta.url);
@@ -53,6 +60,7 @@ const COPIED_UNMARKED = {
 
 const RULE = '='.repeat(78);
 const LINE = '-'.repeat(78);
+const INNER_NOTICES = 'Notices inside its files:';
 
 /**
  * @typedef {{name: string, version: string, license: string, dir: string}} Package
@@ -67,6 +75,37 @@ function readPackage(dir) {
   const { name, version, license } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   if (!name || !version) throw new Error(`${dir}/package.json names no package and version`);
   return { name, version, license: typeof license === 'string' ? license : 'not declared', dir };
+}
+
+/**
+ * Whether a text grants something: "MIT" or "See https://..." names a licence, but is none.
+ * @param {string} text - Candidate text.
+ * @returns {boolean} True for a licence text or the notice Apache packages ship.
+ */
+const isLicense = (text) =>
+  text.length >= 200 &&
+  /permission is hereby granted|permission to use, copy|redistribution and use|apache license|open font license|free and unencumbered software|public license/i.test(
+    text.replace(/\s+/g, ' '),
+  );
+
+/**
+ * The workspace package a module of this repository belongs to, when the LICENSE of
+ * that package names another copyright holder.
+ * @param {string} file - Absolute module path outside node_modules.
+ * @returns {string | null} Its folder; null when the code is ours alone.
+ */
+function foreignWorkspaceFolder(file) {
+  let dir = dirname(file);
+  while (!existsSync(join(dir, 'package.json'))) {
+    if (dir === dirname(dir)) return null;
+    dir = dirname(dir);
+  }
+  const license = join(dir, 'LICENSE');
+  if (!existsSync(license)) return null;
+  const holders = readFileSync(license, 'utf8').matchAll(/^copyright (?:\(c\)|©)[ \d,-]*(.*)$/gim);
+  return [...holders].some(([, holder]) => holder && !/^CLEO (Contributors|Code)\b/.test(holder))
+    ? dir
+    : null;
 }
 
 /**
@@ -111,22 +150,30 @@ function recordedText(name, version) {
 function licenseText(pkg) {
   const recorded = recordedText(pkg.name, pkg.version);
   if (!pkg.dir) return recorded?.text ?? '';
-  const files = readdirSync(pkg.dir, { withFileTypes: true }).filter((entry) => entry.isFile());
-  /** @param {RegExp} name */
-  const read = (name) =>
-    files
-      .filter((entry) => name.test(entry.name))
-      .map((entry) => readFileSync(join(pkg.dir, entry.name), 'utf8').trim());
-  const text = read(/^(licen[sc]e|copying)/i).join('\n\n');
+  /**
+   * @param {RegExp} name
+   * @param {string} [dir]
+   */
+  const read = (name, dir = pkg.dir) =>
+    readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && name.test(entry.name))
+      .map((entry) => readFileSync(join(dir, entry.name), 'utf8').trim());
+  // LICENSE, LICENCE.md, LICENSE-MIT, MIT-LICENSE.txt, UNLICENSE, COPYING; never code or data.
+  const own = read(
+    /^(?:\w+-)?(?:(?:un)?licen[sc]es?|copying)(?:-\w+(?:\.\d+)*)?(?:\.(?:txt|md|markdown|rst|mit|bsd|apache))?$/i,
+  );
+  for (const entry of readdirSync(pkg.dir, { withFileTypes: true }))
+    if (entry.isDirectory() && /^licen[sc]es$/i.test(entry.name))
+      own.push(...read(/^[^.]+(?:[-.]\d+)*[^.]*(?:\.(?:txt|md))?$/, join(pkg.dir, entry.name)));
   const inReadme =
     /^.*copyright.*\n\s*permission is hereby granted[\s\S]*?dealings in the\s+software\.?/im.exec(
       read(/^readme/i).join('\n'),
     );
   // The recorded text counts only while the package still declares that licence.
   const known = recorded?.license === pkg.license ? recorded.text : '';
-  const licence = text || inReadme?.[0] || known;
+  const license = [own.join('\n\n'), inReadme?.[0] ?? '', known].find(isLicense);
   // Apache-2.0, section 4(d): a NOTICE travels too. Alone it is no licence.
-  return licence && [licence, ...read(/^[^.]*notice[^.]*(\.(txt|md))?$/i)].join('\n\n');
+  return license ? [license, ...read(/^[^.]*notice[^.]*(\.(txt|md))?$/i)].join('\n\n') : '';
 }
 
 /** @param {string} text - Text to compare by its words alone. */
@@ -138,7 +185,13 @@ const words = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
  * @returns {string[]} The comments without their markers.
  */
 function copyrightComments(source) {
-  return (source.match(/^[ \t]*\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*\n?)+/gm) ?? [])
+  // On a line of its own any comment counts. After code, where the marker may stand in a
+  // string or a glob, only `/*!`, a spaced `/*` and a line comment that says copyright do.
+  return (
+    source.match(
+      /^[ \t]*\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*\n?)+|\/\*(?:!|\*?\s)[\s\S]*?\*\/|(?<=[;,{})\]\s])\/\/[^\n"'`]*\bcopyright\b[^\n"'`]*$(?:\n[ \t]*\/\/.*)*/gim,
+    ) ?? []
+  )
     .filter((text) => /\bcopyright\b|@license\b|permission is hereby granted/i.test(text))
     .map((text) =>
       text
@@ -210,7 +263,11 @@ export function writeBundledLicenses(outFile, bundles) {
   for (const [part, files] of Object.entries(bundles)) {
     for (const file of new Set(files)) {
       const folder = packageFolder(file);
-      if (!folder) continue;
+      if (!folder) {
+        const workspace = foreignWorkspaceFolder(file);
+        if (workspace) add(readPackage(workspace), part);
+        continue;
+      }
       const pkg = readPackage(folder);
       const entry = add(pkg, part);
       const copied = COPIED_UNMARKED[pkg.name];
@@ -249,7 +306,7 @@ export function writeBundledLicenses(outFile, bundles) {
       `Used in: ${[...usedIn].join('; ')}`,
       LINE,
       text,
-      ...(notices.size > 0 ? ['', 'Notices inside its files:'] : []),
+      ...(notices.size > 0 ? ['', INNER_NOTICES] : []),
       ...[...notices.values()].flatMap((notice) => ['', notice]),
       '',
     ].join('\n'),
@@ -277,6 +334,20 @@ export function writeBundledLicenses(outFile, bundles) {
       ...sections,
     ].join('\n'),
   );
+  const list = sorted.map(
+    ([
+      ,
+      {
+        pkg: { name, version },
+        usedIn,
+      },
+    ]) => ({
+      name,
+      version,
+      usedIn: [...usedIn],
+    }),
+  );
+  writeFileSync(join(dirname(outFile), PACKAGES_FILE), `${JSON.stringify(list, null, 1)}\n`);
   return sorted.map(([key]) => key);
 }
 
@@ -327,58 +398,83 @@ export function recordBundledModules(folder) {
 }
 
 /**
- * Check the notices of a packed package against the code it really ships: every
- * package a bundler marked in a file, and every font, needs an entry with a text.
+ * Check the notices of a packed package. They must hold, with a real text, exactly the
+ * packages the build listed, and cover what the files show: every package a bundler
+ * marked and every font. Minified files show none, so there the list alone decides.
  * @param {string} root - Folder of the unpacked package.
- * @returns {string[]} The packages found in its files; throws on a missing notice.
+ * @returns {Record<string, string[]>} The packages, as `name version`, by bundle folder; throws on a gap.
  */
 export function assertPackedLicenses(root) {
   const files = readdirSync(root, { withFileTypes: true, recursive: true })
     .filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name));
-  /** @type {Map<string, Map<string, string>>} */
-  const listed = new Map();
+  const inPackage = (/** @type {string} */ path) => path.slice(root.length + 1);
   /** @type {string[]} */
   const problems = [];
-  for (const file of files.filter((path) => basename(path) === LICENSES_FILE)) {
-    /** @type {Map<string, string>} */
-    const texts = new Map();
-    for (const section of readFileSync(file, 'utf8').split(`${RULE}\n`).slice(1)) {
-      const [heading, text] = section.split(`\n${LINE}\n`);
-      const name = heading.split(' ')[0];
-      if (!text?.trim()) problems.push(`${name} has no text in ${file.slice(root.length + 1)}`);
-      texts.set(name, `${texts.get(name) ?? ''}${text ?? ''}`);
+  /** @type {Map<string, Map<string, string>>} */
+  const texts = new Map();
+  /** @type {Record<string, string[]>} */
+  const listed = {};
+  const folders = new Set(
+    files
+      .filter((path) => [LICENSES_FILE, PACKAGES_FILE].includes(basename(path)))
+      .map((path) => dirname(path)),
+  );
+  const studio = join(root, 'studio-dist');
+  if (existsSync(studio)) folders.add(studio);
+  for (const folder of folders) {
+    const shown = inPackage(folder);
+    const absent = [LICENSES_FILE, PACKAGES_FILE].filter((name) => !existsSync(join(folder, name)));
+    if (absent.length > 0) {
+      problems.push(`${shown} has no ${absent.join(' and no ')}`);
+      continue;
     }
-    listed.set(dirname(file), texts);
+    /** @type {{name: string, version: string, usedIn: string[]}[]} */
+    const list = JSON.parse(readFileSync(join(folder, PACKAGES_FILE), 'utf8'));
+    const expected = list.map(({ name, version }) => `${name} ${version}`);
+    for (const part of folder === studio ? ['client', 'server'] : [''])
+      if (!list.some(({ usedIn }) => usedIn.some((use) => use.startsWith(part))))
+        problems.push(`${shown} lists no package${part && ` of its ${part}`}`);
+    /** @type {Map<string, string>} */
+    const sections = new Map();
+    for (const section of readFileSync(join(folder, LICENSES_FILE), 'utf8')
+      .split(`${RULE}\n`)
+      .slice(1)) {
+      const [head, text = ''] = section.split(`\n${LINE}\n`);
+      const title = head.split('\n')[0];
+      const key = /^(\S+ .+) \(.*\)$/.exec(title)?.[1];
+      if (!isLicense(text.split(`\n${INNER_NOTICES}\n`)[0].trim()))
+        problems.push(`${key ?? title} has no licence text in ${shown}`);
+      if (key) sections.set(key, text);
+    }
+    for (const key of expected)
+      if (!sections.has(key)) problems.push(`${key} is not in the notices of ${shown}`);
+    for (const key of sections.keys())
+      if (!expected.includes(key)) problems.push(`${key} is not in the list of ${shown}`);
+    texts.set(folder, sections);
+    listed[shown] = expected;
   }
   /** @param {string} file */
   const noticesFor = (file) => {
     for (let dir = dirname(file); dir.length >= root.length; dir = dirname(dir)) {
-      const texts = listed.get(dir);
-      if (texts) return texts;
+      const sections = texts.get(dir);
+      if (sections) return sections;
     }
     return new Map();
   };
-  const studio = join(root, 'studio-dist');
-  if (existsSync(studio) && !listed.has(studio))
-    problems.push(`studio-dist has no ${LICENSES_FILE}`);
-  /** @type {Set<string>} */
-  const found = new Set();
   for (const file of files) {
-    const shown = file.slice(root.length + 1);
     if (/\.(woff2?|ttf|otf)$/.test(file)) {
       if (![...noticesFor(file).values()].some((text) => /SIL OPEN FONT LICENSE/i.test(text)))
-        problems.push(`${shown} has no font licence`);
+        problems.push(`${inPackage(file)} has no font licence`);
     } else if (/\.[cm]?js$/.test(file)) {
       const marks = readFileSync(file, 'utf8').matchAll(
         /^\s*\/\/(?:#region)? (?:\.\.\/)*node_modules\/(?:\.pnpm\/[^/\s]+\/node_modules\/)?((?:@[^/\s]+\/)?[^/\s]+)\/\S+\.\w+$/gm,
       );
-      for (const name of new Set([...marks].map((mark) => mark[1]))) {
-        found.add(name);
-        if (!noticesFor(file).has(name)) problems.push(`${name} in ${shown} has no licence text`);
-      }
+      const names = new Set([...noticesFor(file).keys()].map((key) => key.split(' ')[0]));
+      for (const name of new Set([...marks].map((mark) => mark[1])))
+        if (!names.has(name)) problems.push(`${name} in ${inPackage(file)} has no licence text`);
     }
   }
   if (problems.length > 0) throw new Error(`Bundled licences: ${problems.join('; ')}`);
-  return [...found].sort();
+  return listed;
 }

@@ -8,6 +8,8 @@ import {
   assertPackedLicenses,
   esbuildModules,
   LICENSES_FILE,
+  PACKAGES_FILE,
+  recordBundledModules,
   writeBundledLicenses,
 } from '../lib/bundled-licenses.mjs';
 
@@ -24,6 +26,10 @@ const put = (path, text) => {
   writeFileSync(join(root, path), text);
   return join(root, path);
 };
+
+/** A real MIT grant with its holder; anything shorter is no licence text. */
+const mit = (holder) =>
+  `MIT License\n\nCopyright (c) 2020 ${holder}\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including the rights to use and copy it. other dealings in the\nSOFTWARE.`;
 
 /** Install a package with one module; `files` adds or replaces files. */
 function install(name, files = {}, manifest = {}) {
@@ -55,18 +61,18 @@ const notices = () => join(root, 'pkg/dist', LICENSES_FILE);
 
 describe('writeBundledLicenses', () => {
   it('lists what the bundler put in, not what is merely imported or installed', async () => {
-    install('used', { LICENSE: 'Used permission text' });
-    install('unused', { LICENSE: 'Unused permission text' }, { sideEffects: false });
+    install('used', { LICENSE: mit('Used permission text') });
+    install('unused', { LICENSE: mit('Unused permission text') }, { sideEffects: false });
     const modules = await bundle(
       "import { value } from 'used'; import { value as other } from 'unused'; console.log(value);",
     );
     expect(writeBundledLicenses(notices(), { dist: modules })).toEqual(['used 1.0.0']);
     expect(readFileSync(notices(), 'utf8')).toContain('Used permission text');
-    expect(assertPackedLicenses(join(root, 'pkg'))).toEqual(['used']);
+    expect(assertPackedLicenses(join(root, 'pkg'))).toEqual({ dist: ['used 1.0.0'] });
   });
 
   it('fails and names the package when one has no text', async () => {
-    install('used', { LICENSE: 'Used permission text' });
+    install('used', { LICENSE: mit('Used permission text') });
     install('bare');
     const modules = await bundle(
       "import { value } from 'used'; import { value as other } from 'bare'; console.log(value, other);",
@@ -78,11 +84,10 @@ describe('writeBundledLicenses', () => {
 
   it('names the packages a prebuilt file holds, from its source map and its comments', () => {
     install('inner', {
-      'README.md':
-        '# inner\n\nCopyright 2019 A. Uthor\n\nPermission is hereby granted, free\nother dealings in the\nSOFTWARE.\n',
+      'README.md': `# inner\n\n${mit('A. Uthor')}\n`,
     });
     const file = install('outer', {
-      LICENSE: 'Outer text',
+      LICENSE: mit('Outer text'),
       'index.js':
         'export const value = 1;\n// Copyright (c) 2020 Someone Else\n// All rights kept\n//# sourceMappingURL=index.js.map\n',
       'index.js.map': JSON.stringify({
@@ -95,14 +100,72 @@ describe('writeBundledLicenses', () => {
     ]);
     const text = readFileSync(notices(), 'utf8');
     expect(text).toContain('Used in: client, in outer');
-    expect(text).toContain('Copyright 2019 A. Uthor');
+    expect(text).toContain('Copyright (c) 2020 A. Uthor');
     expect(text).toContain('Copyright (c) 2020 Someone Else\nAll rights kept');
     rmSync(join(root, 'node_modules/inner'), { recursive: true });
     expect(() => writeBundledLicenses(notices(), { client: [file] })).toThrow(/inner unknown/);
   });
 
+  it('accepts a real text in a text file only, wherever a package keeps it', () => {
+    const write = (files) => () => {
+      rmSync(join(root, 'node_modules'), { recursive: true, force: true });
+      return writeBundledLicenses(notices(), { dist: [install('kept', files)] });
+    };
+    for (const files of [
+      { LICENSE: 'MIT' },
+      { LICENSE: `See https://example.com/license ${'for the terms. '.repeat(20)}` },
+      { 'license.js': `/*\n${mit('Code')}\n*/` },
+      { 'licenses.json': JSON.stringify(mit('Data')) },
+    ])
+      expect(write(files)).toThrow(/without a licence text: kept 1\.0\.0/);
+    for (const name of [
+      'LICENSE',
+      'licence.md',
+      'LICENSE-MIT',
+      'MIT-LICENSE.txt',
+      'UNLICENSE',
+      'COPYING',
+      'LICENSES/MIT.txt',
+    ]) {
+      expect(write({ [name]: mit(`Holder of ${name}`) })()).toEqual(['kept 1.0.0']);
+      expect(readFileSync(notices(), 'utf8')).toContain(`Holder of ${name}`);
+    }
+  });
+
+  it('keeps a notice that follows code on its line', () => {
+    const file = install('packed', {
+      LICENSE: mit('Packer'),
+      'index.js':
+        "const g='src/**/*.ts';/*! Copyright (c) 2021 First */let a=1;/* Copyright 2022 Second */\nlet u='https://x.y';// Copyright 2023 Third\n",
+    });
+    writeBundledLicenses(notices(), { dist: [file] });
+    const text = readFileSync(notices(), 'utf8');
+    for (const holder of ['(c) 2021 First', '2022 Second', '2023 Third'])
+      expect(text).toContain(`\nCopyright ${holder}\n`);
+    expect(text).not.toContain('src/**');
+    expect(text).not.toContain('x.y');
+  });
+
+  it('lists a workspace package whose LICENSE names another holder, and no other', () => {
+    for (const [name, holder] of [
+      ['fork', 'A. Uthor (original)\nCopyright (c) 2026 CLEO Code (fork)'],
+      ['ours', 'CLEO Contributors'],
+    ]) {
+      put(`packages/${name}/package.json`, JSON.stringify({ name, version: '1.0.0' }));
+      put(`packages/${name}/LICENSE`, mit(holder));
+      put(`packages/${name}/src/a/index.js`, 'export {};\n');
+    }
+    const modules = ['fork', 'ours'].map((name) => join(root, 'packages', name, 'src/a/index.js'));
+    expect(writeBundledLicenses(notices(), { dist: modules })).toEqual(['fork 1.0.0']);
+    expect(readFileSync(notices(), 'utf8')).toContain('A. Uthor (original)');
+  });
+
   it('stops when ready-made files with unmarked copies change version', () => {
-    const file = install('@sveltejs/adapter-node', { LICENSE: 'Kit text' }, { version: '99.0.0' });
+    const file = install(
+      '@sveltejs/adapter-node',
+      { LICENSE: mit('Kit text') },
+      { version: '99.0.0' },
+    );
     expect(() => writeBundledLicenses(notices(), { server: [file] })).toThrow(/99\.0\.0 ships/);
   });
 
@@ -117,7 +180,7 @@ describe('writeBundledLicenses', () => {
       };
     };
     expect(add({}, '4.0.23')()).toContain('Copyright 2023 Vercel, Inc.');
-    expect(add({ LICENSE: 'Its own text' }, '4.0.23')()).not.toContain('Vercel');
+    expect(add({ LICENSE: mit('Its own text') }, '4.0.23')()).not.toContain('Vercel');
     expect(add({ NOTICE: 'Its own notice' }, '4.0.23')()).toContain('Its own notice');
     expect(add({ NOTICE: 'Its own notice' }, '5.0.0')).toThrow(/without a licence text/);
     expect(add({}, '5.0.0')).toThrow(/without a licence text: @ai-sdk\/provider-utils 5\.0\.0/);
@@ -125,7 +188,11 @@ describe('writeBundledLicenses', () => {
   });
 
   it('lists the unmarked copies in adapter-node and says what is not covered', () => {
-    const file = install('@sveltejs/adapter-node', { LICENSE: 'Kit text' }, { version: '5.5.4' });
+    const file = install(
+      '@sveltejs/adapter-node',
+      { LICENSE: mit('Kit text') },
+      { version: '5.5.4' },
+    );
     expect(writeBundledLicenses(notices(), { server: [file] })).toEqual([
       '@polka/url in @sveltejs/adapter-node 5.5.4',
       '@sveltejs/adapter-node 5.5.4',
@@ -143,25 +210,92 @@ describe('writeBundledLicenses', () => {
   });
 
   it('adds the full Apache text to a package that ships the short notice', () => {
-    const file = install('short', { LICENSE: 'Licensed under the Apache License, Version 2.0' });
+    const file = install('short', {
+      LICENSE: `Copyright 2023 Someone\n\nLicensed under the Apache License, Version 2.0.\n${'You may not use this file except in compliance with it. '.repeat(3)}`,
+    });
     writeBundledLicenses(notices(), { dist: [file] });
     expect(readFileSync(notices(), 'utf8')).toContain('END OF TERMS AND CONDITIONS');
   });
 });
 
+describe('recordBundledModules', () => {
+  it('records the chunk modules, and the stylesheets of the graph that no chunk names', () => {
+    const script = install('used', { LICENSE: mit('Used') });
+    install('font', { LICENSE: mit('Font'), 'index.css': '@font-face{}' });
+    install('dropped', { LICENSE: mit('Dropped') });
+    const css = join(root, 'node_modules/font/index.css');
+    const plugin = recordBundledModules(join(root, 'record'));
+    expect(plugin.apply).toEqual('build');
+    plugin.generateBundle.call(
+      {
+        environment: { name: 'client' },
+        getModuleIds: () => [script, `${css}?inline`, join(root, 'node_modules/dropped/index.js')],
+      },
+      {},
+      {
+        'a.js': {
+          type: 'chunk',
+          moduleIds: [`\0${script}?commonjs-module`, '\0virtual:x', script],
+        },
+        'a.css': { type: 'asset' },
+      },
+    );
+    const client = JSON.parse(readFileSync(join(root, 'record/client.json'), 'utf8'));
+    expect(client).toEqual([script, css]);
+    expect(writeBundledLicenses(notices(), { client })).toEqual(['font 1.0.0', 'used 1.0.0']);
+  });
+});
+
 describe('assertPackedLicenses', () => {
-  it('rejects a bundled package, a font and a Studio without a notice', async () => {
-    install('used', { LICENSE: 'Used permission text' });
-    install('late', { LICENSE: 'Late permission text' });
+  const check = () => assertPackedLicenses(join(root, 'pkg'));
+  const studio = (name) => join(root, 'pkg/studio-dist', name);
+  /** Write the notices of a Studio with one client and one server package. */
+  const writeStudio = (font = mit('Client')) =>
+    writeBundledLicenses(studio(LICENSES_FILE), {
+      client: [install('in-client', { LICENSE: font })],
+      server: [install('in-server', { LICENSE: mit('Server') })],
+    });
+
+  it('rejects a package a bundler marked and a Studio without notices', async () => {
+    install('used', { LICENSE: mit('Used') });
+    install('late', { LICENSE: mit('Late') });
     const source =
       "import { value } from 'used'; import { value as other } from 'late'; console.log(value, other);";
     const modules = await bundle(source);
     writeBundledLicenses(notices(), { dist: modules.filter((file) => !file.includes('late')) });
-    put('pkg/studio-dist/client/inter.woff2', 'font');
-    const check = () => assertPackedLicenses(join(root, 'pkg'));
+    put('pkg/studio-dist/client/a.js', 'minified');
     expect(check).toThrow(/studio-dist has no THIRD-PARTY-LICENSES\.txt/);
-    expect(check).toThrow(/inter\.woff2 has no font licence/);
     expect(check).toThrow(/late in dist\/index\.js has no licence text/);
     expect(check).not.toThrow(/used in/);
+  });
+
+  it('compares the notices with the list of the build, which minified files need', () => {
+    writeStudio();
+    put('pkg/studio-dist/client/a.js', 'minified');
+    expect(check()).toEqual({ 'studio-dist': ['in-client 1.0.0', 'in-server 1.0.0'] });
+    const text = readFileSync(studio(LICENSES_FILE), 'utf8');
+
+    writeFileSync(studio(LICENSES_FILE), text.replace('in-client 1.0.0', 'in-client 1.0.1'));
+    expect(check).toThrow(/in-client 1\.0\.0 is not in the notices of studio-dist/);
+    expect(check).toThrow(/in-client 1\.0\.1 is not in the list of studio-dist/);
+    writeFileSync(studio(LICENSES_FILE), 'SIL OPEN FONT LICENSE');
+    expect(check).toThrow(/in-server 1\.0\.0 is not in the notices/);
+    for (const empty of ['', 'x']) {
+      writeFileSync(studio(LICENSES_FILE), text.replace(mit('Client'), empty));
+      expect(check).toThrow(/in-client 1\.0\.0 has no licence text in studio-dist/);
+    }
+    writeFileSync(studio(LICENSES_FILE), text);
+    writeFileSync(studio(PACKAGES_FILE), '[]');
+    expect(check).toThrow(/studio-dist lists no package of its client/);
+    rmSync(studio(PACKAGES_FILE));
+    expect(check).toThrow(/studio-dist has no THIRD-PARTY-PACKAGES\.json/);
+  });
+
+  it('asks for a font licence beside a font', () => {
+    put('pkg/studio-dist/client/inter.woff2', 'font');
+    writeStudio();
+    expect(check).toThrow(/studio-dist\/client\/inter\.woff2 has no font licence/);
+    writeStudio(`SIL OPEN FONT LICENSE Version 1.1\n${'Permission and conditions. '.repeat(10)}`);
+    expect(check()).toEqual({ 'studio-dist': ['in-client 1.0.0', 'in-server 1.0.0'] });
   });
 });
