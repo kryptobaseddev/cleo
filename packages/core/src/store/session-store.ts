@@ -1381,29 +1381,39 @@ export function bindingPlace(source: string): 'here' | 'elsewhere' | 'unrecorded
 /**
  * Judge a session whose process was recorded in another place (T16749). Nothing here can prove its
  * end, and a rebuilt container never comes back to say so. It gives way to a new session of its
- * name once it was silent since before this container started, or for {@link SESSION_LIVE_TTL_MS}.
+ * name once it was silent for {@link SESSION_LIVE_TTL_MS}, or, when only containers recorded it,
+ * since before this container started. Closing it waits for the day and for its last lease: a
+ * queued `cleo run` renews a lease without any other sign of life.
  *
  * @param session - The session.
  * @param root - Project root.
  * @returns `null` when no process of it was recorded elsewhere or one runs here; else since when
- *   (epoch ms, possibly in the future) it gives way, and whether it was silent for the full time.
+ *   (epoch ms, possibly in the future) it gives way, and from when it may be closed.
  * @task T16749
  */
 export async function silentElsewhere(
   session: Pick<Session, 'id' | 'startedAt' | 'lastActivity'>,
   root: string,
-): Promise<{ from: number; expired: boolean } | null> {
+): Promise<{ from: number; closes: number } | null> {
   const processes = (
     (await listSessionBindingKeys([session.id], root)).get(session.id) ?? []
   ).filter((k) => bindingProcess(k.key));
-  if (!processes.some((k) => bindingPlace(k.source) === 'elsewhere')) return null;
+  const away = processes.filter((k) => bindingPlace(k.source) === 'elsewhere');
+  if (away.length === 0) return null;
   if (processes.some((k) => isBindingProcessLive(k.key))) return null;
   const seen = sessionLastSeenMs(session);
   const expiry = seen + SESSION_LIVE_TTL_MS;
-  const started = containerStartMs();
+  // Only the place of a container has a dot: boot and pid namespace.
+  const started = away.every((k) => /@.+\./.test(k.source)) ? containerStartMs() : null;
+  const t = schema.tasks;
+  const lease = (await getDb(root))
+    .select({ until: sql<string | null>`max(${t.leaseExpiresAt})` })
+    .from(t)
+    .where(eq(t.claimedBySession, session.id))
+    .get()?.until;
   return {
     from: started !== null && seen < started - 5000 ? Math.min(started, expiry) : expiry,
-    expired: expiry <= Date.now(),
+    closes: Math.max(expiry, lease ? Date.parse(lease) : 0),
   };
 }
 
@@ -1416,12 +1426,13 @@ export async function silentElsewhere(
  * @task T16749
  */
 export async function elsewhereAdvice(session: Session, root: string): Promise<string> {
-  if (!(await silentElsewhere(session, root))) return '';
+  const away = await silentElsewhere(session, root);
+  if (!away) return '';
   const { shellQuote } = await import('../lib/shell-quote.js');
   const name = session.agentIdentifier || session.agentHandle;
   const as = name ? `CLEO_AGENT_ID=${shellQuote(name)} ` : '';
-  const day = new Date(sessionLastSeenMs(session) + SESSION_LIVE_TTL_MS).toISOString();
-  return `${session.id} was recorded in another container or on another computer, so CLEO cannot check it here. Continue it there. If that place is gone, '${as}cleo session end --session ${session.id}' closes it from ${day} on, a day after its last sign of life; its name is free from then too. `;
+  const at = (ms: number) => new Date(ms).toISOString();
+  return `${session.id} was recorded in another container or on another computer, so CLEO cannot check it here. Continue it there. If that place is gone, '${as}cleo session end --session ${session.id}' closes it from ${at(away.closes)} on, a day after its last sign of life and once no lease of its tasks runs. A session of the same name may start beside it from ${at(away.from)} on. `;
 }
 
 /** The `key_source` to store for a key: with the place, when the key names a process. */
@@ -3447,14 +3458,16 @@ async function mailboxObjection(
 
 /**
  * Whether the caller may end, by its id, a session of its own agent name that nothing here can check:
- * recorded in another place and silent for a day, as `cleo session gc --max-age 1` asks too (T16749).
+ * recorded in another place, silent for a day and without a running lease, as
+ * `cleo session gc --max-age 1` asks too (T16749).
  */
 async function mayCloseElsewhere(session: Session, root: string): Promise<boolean> {
   const name = session.agentIdentifier || session.agentHandle;
   const caller = process.env['CLEO_AGENT_ID']?.trim();
   if (session.status !== 'active' || !name || !caller || !(await sameAgent(name, caller)))
     return false;
-  return (await silentElsewhere(session, root))?.expired === true;
+  const away = await silentElsewhere(session, root);
+  return away !== null && away.closes <= Date.now();
 }
 
 /** Verify an explicitly selected session before a resume or end can change it. */
