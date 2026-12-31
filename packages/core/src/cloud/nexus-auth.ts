@@ -53,7 +53,7 @@ import {
   type NexusTokenStore,
   type SealedNexusSession,
 } from './nexus-credentials.js';
-import { NexusDeviceStore, SealedNexusDevice } from './nexus-device.js';
+import { NexusDeviceStore, NexusDeviceStoreError, SealedNexusDevice } from './nexus-device.js';
 
 /** Environment override for the default API origin (e.g. staging). */
 export const NEXUS_API_URL_ENV = 'CLEO_NEXUS_API_URL';
@@ -606,6 +606,18 @@ export async function getNexusAccountStatus(
         checks.push(checkDevice(d, bearer, opts));
       }
     } catch (err) {
+      // Recovery holds intentionally block even a leftover legacy session's
+      // status probe. Other unreadable stores still preserve the old behavior.
+      if (err instanceof NexusDeviceStoreError && err.code === 'E_NEXUS_DEVICE_RECOVERY_HELD') {
+        return [{
+          apiUrl: only ?? resolveNexusApiUrl(),
+          state: 'unverified',
+          email: null,
+          organization: null,
+          expiresAt: null,
+          summary: err.message,
+        }];
+      }
       // A device file that cannot be read never hides the session rows (review M1).
       extra.push({
         apiUrl: only ?? resolveNexusApiUrl(),
