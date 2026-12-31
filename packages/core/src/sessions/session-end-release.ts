@@ -63,6 +63,8 @@ export interface SessionMailboxClaim {
   receipt?: true;
   /** The receipt, and then an explicit unbound read, proved this release. */
   released?: true;
+  /** Shown to be this session's when it was saved. Releases before T16760 saved claims without that. */
+  checked?: true;
   /** Why AgentMBX's answer to the last release was not accepted. */
   refused?: string;
   /** AgentMBX's id for that release: later ends look its receipt up by it. */
@@ -300,7 +302,8 @@ export async function releaseSessionMailbox(
   for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
     // A write under this session's id records its process, whoever made it (T16097).
     if (kind === 'harness' && key.includes('|session:')) continue;
-    const harness = harnessOf(key, kind === 'provider');
+    // Such a provider row stays with a session whose conversation went on as another one (T15649).
+    const harness = harnessOf(key, kind === 'provider' && !key.includes('|session:'));
     if (harness) harnesses.push(harness);
   }
   const at = (one: { cli: string; session: string }): string => `${one.cli}:${one.session}`;
@@ -318,10 +321,23 @@ export async function releaseSessionMailbox(
   ): Promise<string | null> => {
     if (!recorded.has(name))
       return contested ?? contestedBox ?? 'it is not on record as the mailbox of this session';
+    if (
+      leads.some(
+        (lead) => at({ cli: lead.providerCli, session: lead.providerSessionId }) === at(holder),
+      )
+    )
+      return null;
+    const key = providerKeyOf(holder);
+    const owner = key && (await readProviderBinding(key, projectRoot));
+    if (
+      owner &&
+      owner !== session.id &&
+      (await getSession(owner, projectRoot))?.status === 'active'
+    )
+      return `it belongs to active session ${owner}`;
     if (bound.has(at(holder))) return null;
     if (!workerBoxes.has(name) || !acting || at(acting) !== at(holder))
       return 'that conversation is not recorded for this session, and the same name proves nothing';
-    const key = providerKeyOf(holder);
     for (const id of key ? await sessionsOfConversation(key, projectRoot) : [])
       if (id !== session.id && (await getSession(id, projectRoot))?.status === 'active')
         return `session ${id} is active in that conversation`;
@@ -332,7 +348,7 @@ export async function releaseSessionMailbox(
       (one) => one.providerCli === claim.cli && one.providerSessionId === claim.session,
     );
     const doubt =
-      claim.released || claim.receipt
+      claim.checked || claim.released || claim.receipt
         ? null
         : lead?.mailboxProof && lead.mailboxProof.generation !== claim.proof?.generation
           ? 'it is not the claim this lead recorded'
@@ -340,7 +356,7 @@ export async function releaseSessionMailbox(
     // An earlier release took a successor's claim for this session's own (T16760).
     if (doubt)
       left.push(
-        `${claim.name}: an earlier end saved a claim of ${claim.cli} session ${claim.session}, which was not used: ${doubt}`,
+        `${claim.name}: an earlier end saved a claim of ${claim.cli} session ${claim.session}, and this end did not use it: ${doubt}`,
       );
     else claims.push(claim);
   }
@@ -359,14 +375,6 @@ export async function releaseSessionMailbox(
     claims.some((claim) => claim.name === name && !claim.released);
   /** Place a mailbox held outside this session's own conversation: claim it with proof, or leave it. */
   const place = async (name: string, holder: { cli: string; session: string }): Promise<void> => {
-    const key = providerKeyOf(holder);
-    const owner = key && (await readProviderBinding(key, projectRoot));
-    if (owner && owner !== session.id) {
-      if ((await getSession(owner, projectRoot))?.status === 'active') {
-        left.push(`${name} belongs to active session ${owner}`);
-        return;
-      }
-    }
     const doubt = await unproven(name, holder);
     if (doubt) left.push(`${name} is held by ${holder.cli} session ${holder.session}: ${doubt}`);
     else claims.push({ name, cli: holder.cli, session: holder.session });
@@ -381,7 +389,7 @@ export async function releaseSessionMailbox(
     const holder = { cli, session: id };
     const status = await client.status(holder);
     if (!status.ok && absent(status.warning)) {
-      return { state: 'unchecked', reason: status.warning };
+      return { state: 'unchecked', reason: status.warning, ...(left.length > 0 && { left }) };
     }
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
     if (!status.ok) throw refuse(`could not read the mailbox: ${status.warning}`);
@@ -407,7 +415,9 @@ export async function releaseSessionMailbox(
   for (const name of unclear ? [] : names) {
     if (claimed(name)) continue;
     const held = await client.holder(name, projectRoot);
-    if (!held.ok && absent(held.warning)) return { state: 'unchecked', reason: held.warning };
+    if (!held.ok && absent(held.warning)) {
+      return { state: 'unchecked', reason: held.warning, ...(left.length > 0 && { left }) };
+    }
     if (!held.ok) {
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
       if (!held.refusal) throw refuse(`could not read who holds ${name}: ${held.warning}`);
@@ -504,6 +514,7 @@ export async function releaseSessionMailbox(
       continue;
     }
     claim.proof = proof;
+    claim.checked = true;
     if (proof.callerRequestId) claim.receiptId = randomUUID();
   }
   if (claims.length > taken) await save(claims);
@@ -515,13 +526,14 @@ export async function releaseSessionMailbox(
       // @sync-invariant none:local-only unresolved legacy claims cannot borrow today's lease
       throw unprovable(claim, 'the saved claim has no original generation and seat epoch');
     }
+    const base = { name, cli, session: id, proof, checked: true as const };
     let requestId = proof.callerRequestId ? claim.receiptId : undefined;
     if (!claim.receipt && pending.includes(claim)) {
       const found = claim.receiptId
         ? await client.releaseReceipt(claim.receiptId, { cli, session: id }, name, proof)
         : null;
       if (found?.ok && found.value === 'proven') {
-        claims[index] = { name, cli, session: id, proof, receipt: true };
+        claims[index] = { ...base, receipt: true };
         await save(claims);
       } else {
         // Release again only when that operation was explicitly refused or never recorded.
@@ -552,7 +564,7 @@ export async function releaseSessionMailbox(
         // Only a definitive refusal allows a new request against the same lease.
         if (found?.ok && found.value === 'refused' && proof.callerRequestId) {
           requestId = randomUUID();
-          claims[index] = { name, cli, session: id, proof, receiptId: requestId };
+          claims[index] = { ...base, receiptId: requestId };
           await save(claims);
         }
         if (!settled) {
@@ -575,18 +587,15 @@ export async function releaseSessionMailbox(
         // A loaded machine passes this at the next look. Nothing was released, so ask once more.
         if (requestId) {
           requestId = randomUUID();
-          claims[index] = { name, cli, session: id, proof, receiptId: requestId };
+          claims[index] = { ...base, receiptId: requestId };
           await save(claims);
         }
         released = await send();
       }
       claims[index] = released.ok
-        ? { name, cli, session: id, proof, receipt: true }
+        ? { ...base, receipt: true }
         : {
-            name,
-            cli,
-            session: id,
-            proof,
+            ...base,
             refused: released.warning,
             ...(requestId
               ? { receiptId: requestId }
@@ -620,7 +629,7 @@ export async function releaseSessionMailbox(
     if (after.value.name !== null || after.value.state !== 'unbound') {
       // Still bound, so that receipt proves nothing: the next try needs a new one.
       if (after.value.name !== null) {
-        claims[index] = { name, cli, session: id, proof };
+        claims[index] = { ...base };
         await save(claims);
       }
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
@@ -628,7 +637,7 @@ export async function releaseSessionMailbox(
         `AgentMBX does not report this harness session as unbound after releasing ${name} (${after.value.name ?? after.value.state})`,
       );
     }
-    claims[index] = { name, cli, session: id, proof, receipt: true, released: true };
+    claims[index] = { ...base, receipt: true, released: true };
     await save(claims);
   }
   const released = [
