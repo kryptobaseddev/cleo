@@ -181,6 +181,26 @@ function ensureIndex(native: DatabaseSync): boolean {
 }
 
 /**
+ * Give the connection a small `last_insert_rowid` again after a delete from the index (T16772).
+ *
+ * A contentless FTS5 table keeps its deleted rows in `docs_fts_data` pages numbered from 2^53 on,
+ * and SQLite can leave the last such number as the connection's `last_insert_rowid`. Node reads
+ * it after every `StatementSync.run()`, on any table, and throws once the statement has taken
+ * effect. Only an insert into an ordinary table replaces it, so row 0 comes and goes here. Call it
+ * inside the savepoint of the delete, where the write lock is held.
+ */
+function narrowLastInsertRowid(native: DatabaseSync): void {
+  const last = native
+    .prepare(`SELECT last_insert_rowid() > ${Number.MAX_SAFE_INTEGER} AS wide`)
+    .get();
+  if (!last?.wide) return;
+  native.exec(
+    `INSERT INTO ${DOCS_FTS_ROWS_TABLE}(rowid, slug, sha256) VALUES (0, '', ''); ` +
+      `DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = 0`,
+  );
+}
+
+/**
  * Bring the docs index in step with the store: index every slugged text doc
  * whose body the index lacks or holds at another sha256, and drop rows whose
  * slug is gone. Creates (and so rebuilds) the table when it is missing. A
@@ -287,9 +307,16 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
       const title = [doc.summary ?? '', doc.slug.replace(/[-_]+/g, ' ')].join(' ').trim();
       insertText.run(lastInsertRowid, title, body);
     }
+    narrowLastInsertRowid(native);
     native.exec('RELEASE docs_fts_sync');
   } catch (err) {
     native.exec('ROLLBACK TO docs_fts_sync');
+    try {
+      // A rollback does not take the number back.
+      narrowLastInsertRowid(native);
+    } catch {
+      // The first error says more.
+    }
     native.exec('RELEASE docs_fts_sync');
     throw err;
   }

@@ -5,7 +5,7 @@
  * @task T14197
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -22,6 +22,7 @@ import {
   searchDocsFts,
   syncDocsFts,
 } from '../docs-fts.js';
+import { publishDocs } from '../docs-ops.js';
 import { updateDocBySlug } from '../docs-update.js';
 import { findCurrentDocs } from '../lineage.js';
 import { supersedeDoc } from '../supersede.js';
@@ -61,6 +62,29 @@ describe('T14197 — docs full-text index', () => {
       slug,
       type: 'note',
     });
+  }
+
+  async function removeDoc(slug: string, owner = 'T100'): Promise<void> {
+    const store = createAttachmentStore();
+    const doc = await store.findBySlug(slug, projectRoot);
+    expect(await store.deref(doc?.metadata.id ?? slug, 'task', owner, projectRoot)).toEqual({
+      status: 'removed',
+    });
+  }
+
+  /** The index keeps its deleted rows in pages numbered from 2^53 on. */
+  async function deletedPages(): Promise<unknown> {
+    const { native } = await bindTasksDomain(projectRoot);
+    const pages = `SELECT count(*) AS n FROM ${DOCS_FTS_TABLE}_data WHERE id > ${Number.MAX_SAFE_INTEGER}`;
+    return native.prepare(pages).get()?.n;
+  }
+
+  /** Node reads last_insert_rowid after every run() and throws when it is above 2^53. */
+  async function expectWritable(): Promise<void> {
+    const { native } = await bindTasksDomain(projectRoot);
+    expect(native.isTransaction).toBe(false);
+    expect(() => native.prepare('BEGIN IMMEDIATE').run()).not.toThrow();
+    expect(() => native.prepare('ROLLBACK').run()).not.toThrow();
   }
 
   it('quotes every word of the query, so FTS5 syntax in it is inert', () => {
@@ -159,6 +183,82 @@ describe('T14197 — docs full-text index', () => {
     expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual([]);
     expect(await searchDocsFts(projectRoot, 'radishes', 10)).toEqual(['garden']);
   });
+
+  it('T16772: a delete from the index leaves the connection writable', async () => {
+    // One sync puts the three docs in one index segment: the first delete makes the page
+    // of deleted rows, the second one writes to it last.
+    for (const slug of ['garden', 'harvest', 'orchard']) await seed(slug, `${slug} parsnips`);
+    await syncDocsFts(projectRoot);
+    for (const slug of ['garden', 'harvest']) {
+      await removeDoc(slug);
+      expect(await syncDocsFts(projectRoot)).toMatchObject({ removed: 1 });
+      await expectWritable();
+    }
+    expect(await deletedPages()).toBeGreaterThan(0);
+    await seed('cellar', 'radishes');
+    await removeDoc('orchard');
+    expect(await searchDocsFts(projectRoot, 'radishes parsnips', 10)).toEqual(['cellar']);
+    const { native } = await bindTasksDomain(projectRoot);
+    expect(native.prepare(`SELECT slug FROM ${DOCS_FTS_ROWS_TABLE}`).all()).toEqual([
+      { slug: 'cellar' },
+    ]);
+  });
+
+  it('T16772: a delete that fails leaves the index as it was and the connection writable', async () => {
+    for (const slug of ['garden', 'harvest', 'orchard']) await seed(slug, `${slug} parsnips`);
+    await syncDocsFts(projectRoot);
+    await removeDoc('garden');
+    await syncDocsFts(projectRoot);
+    const { native } = await bindTasksDomain(projectRoot);
+    const rows = () => native.prepare(`SELECT rowid, * FROM ${DOCS_FTS_ROWS_TABLE}`).all();
+    const before = rows();
+    // Fails after the text of the row has left the index.
+    native.exec(
+      `CREATE TEMP TRIGGER refuse BEFORE DELETE ON main.${DOCS_FTS_ROWS_TABLE} ` +
+        "WHEN OLD.slug <> '' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    await removeDoc('harvest');
+    await expect(syncDocsFts(projectRoot)).rejects.toThrow('refused');
+    await expectWritable();
+    expect(rows()).toEqual(before);
+    await seed('cellar', 'radishes');
+    native.exec('DROP TRIGGER temp.refuse');
+    expect(await syncDocsFts(projectRoot)).toMatchObject({ indexed: 1, removed: 1, total: 2 });
+    expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual(['orchard']);
+  });
+
+  it('T16772: adds, updates, publishes and removes 300 times in one process', async () => {
+    const live = new Map<string, string>();
+    for (let i = 0; i < 300; i++) {
+      const [oldest = ''] = live.keys();
+      const step = live.size < 6 ? 0 : i % 4;
+      if (step === 0) {
+        live.set(`doc-${i}`, `word${i}`);
+        await seed(`doc-${i}`, `parsnips word${i}`, `T${1000 + i}`);
+      } else if (step === 1) {
+        live.delete(oldest);
+        live.set(oldest, `word${i}`);
+        const content = `parsnips word${i}`;
+        expect((await updateDocBySlug(projectRoot, { slug: oldest, content })).ok).toBe(true);
+      } else if (step === 2) {
+        const ownerId = `T${1000 + Number(oldest.slice(4))}`;
+        const toPath = `published/${oldest}.md`;
+        await publishDocs({ ownerId, attachmentId: oldest, toPath, projectRoot });
+        expect(readFileSync(join(projectRoot, toPath), 'utf8')).toContain(live.get(oldest));
+      } else {
+        live.delete(oldest);
+        await removeDoc(oldest, `T${1000 + Number(oldest.slice(4))}`);
+      }
+      expect(await syncDocsFts(projectRoot)).toMatchObject({ total: live.size });
+    }
+    expect(await deletedPages()).toBeGreaterThan(0);
+    await expectWritable();
+    expect((await searchDocsFts(projectRoot, 'parsnips', 500))?.sort()).toEqual(
+      [...live.keys()].sort(),
+    );
+    const { native } = await bindTasksDomain(projectRoot);
+    expect(native.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+  }, 120_000);
 
   it('AC1: rebuilds from the store when the index is missing', async () => {
     await seed('retention', '# Retention\n\nbackup retention keeps ten snapshots\n');
