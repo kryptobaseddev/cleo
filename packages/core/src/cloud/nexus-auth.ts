@@ -609,14 +609,16 @@ export async function getNexusAccountStatus(
       // Recovery holds intentionally block even a leftover legacy session's
       // status probe. Other unreadable stores still preserve the old behavior.
       if (err instanceof NexusDeviceStoreError && err.code === 'E_NEXUS_DEVICE_RECOVERY_HELD') {
-        return [{
-          apiUrl: only ?? resolveNexusApiUrl(),
-          state: 'unverified',
-          email: null,
-          organization: null,
-          expiresAt: null,
-          summary: err.message,
-        }];
+        return [
+          {
+            apiUrl: only ?? resolveNexusApiUrl(),
+            state: 'unverified',
+            email: null,
+            organization: null,
+            expiresAt: null,
+            summary: err.message,
+          },
+        ];
       }
       // A device file that cannot be read never hides the session rows (review M1).
       extra.push({
