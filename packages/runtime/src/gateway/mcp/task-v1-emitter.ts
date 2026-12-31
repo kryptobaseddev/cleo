@@ -107,7 +107,9 @@ export function createTaskV1ProjectionEmitter(
       draft = projectTaskV1Result(request, response, 1);
     } catch (error) {
       if (!(error instanceof UnaddressedHolderError) || !error.holder) throw error;
-      const address = await options.holderAddress?.(error.holder);
+      // Only a command runs inside the conversation of its caller. A server keeps the conversation
+      // that started it, whoever sends the request.
+      const address = request.source === 'cli' ? await options.holderAddress?.(error.holder) : null;
       if (!address) throw error;
       draft = projectTaskV1Result(request, response, 1, address);
     }
@@ -229,8 +231,8 @@ export async function holderAddressOf(
   }
   const mailbox = listed?.identities.find((row) => row.name === name);
   if (!listed || !mailbox?.registered || mailbox.retired || !mailbox.holder) return null;
-  // A released mailbox still names its last holder.
-  if (mailbox.state === 'available' || mailbox.state === 'conflict') return null;
+  // Any other state may name the last holder of a mailbox that is free now.
+  if (mailbox.state !== 'held') return null;
   const { cli, session_id: session } = mailbox.holder;
   return providerKeyOf({ cli, session }) === caller ? `${name}@${listed.host}` : null;
 }

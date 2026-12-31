@@ -345,6 +345,21 @@ describe('task/v1 local projection emitter', () => {
     expect(asked).toEqual(['cleo-worker', 'cleo-worker']);
   });
 
+  it.each([
+    'rpc',
+    'http',
+    'mcp',
+  ] as const)('gives no address of this computer to a bare name that came over %s', async (source) => {
+    const asked: string[] = [];
+    const { emit, facts } = fixture(undefined, async (name) => {
+      asked.push(name);
+      return `${name}@host-b`;
+    });
+    const req = { ...request(), source };
+    await expect(emit(req, claimedBy('cleo-worker', req))).rejects.toThrow('no verified name@host');
+    expect([asked, facts.size]).toEqual([[], 0]);
+  });
+
   describe('the address of a bare holder (T16708)', () => {
     const mine = { cli: 'claude', session_id: 'mine' };
     const mailbox = {
@@ -374,6 +389,7 @@ describe('task/v1 local projection emitter', () => {
       ['a retired one', [{ ...mailbox, retired: true }]],
       ['one nobody ever held', [{ ...mailbox, state: 'legacy', holder: null }]],
       ['one its holder released', [{ ...mailbox, state: 'available' }]],
+      ['one whose holder only left its name', [{ ...mailbox, state: 'idle' }]],
       ['one whose owner is in dispute', [{ ...mailbox, state: 'conflict' }]],
       [
         'one another conversation holds',
