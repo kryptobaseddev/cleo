@@ -894,6 +894,8 @@ const storedRelay = z
         sessionGeneration: z.number().int().nonnegative(),
         providerId: z.string().min(1),
         question: z.string().min(1),
+        recommended: z.string().min(1),
+        recordHash: z.string().regex(/^[a-f0-9]{64}$/),
         options: z.array(z.object({ label: z.string(), description: z.string() }).strict()),
         issuedAt: z.number().int(),
         expiresAt: z.number().int(),
@@ -913,6 +915,25 @@ function relayRefusal(why: string): CleoError {
   });
 }
 
+function detachedRecordHash(asked: BrainDecisionRow): string {
+  return hash('sha256', JSON.stringify([
+    asked.id,
+    asked.decision,
+    asked.rationale,
+    asked.alternatives,
+    asked.contextTaskId,
+    asked.recorderSessionId,
+  ]));
+}
+
+function detachedRecommendation(asked: BrainDecisionRow): string | null {
+  const prefix = 'Recommended: ';
+  const end = asked.rationale.indexOf('. ' + ASKED_BY);
+  if (!asked.rationale.startsWith(prefix) || end < prefix.length) return null;
+  const recommendation = asked.rationale.slice(prefix.length, end);
+  return parseOptions(asked).some(({ label }) => label === recommendation) ? recommendation : null;
+}
+
 function matchesDetachedRequest(asked: BrainDecisionRow, req: ReceiptRequest): boolean {
   return (
     asked.id === req.decisionId &&
@@ -922,6 +943,8 @@ function matchesDetachedRequest(asked: BrainDecisionRow, req: ReceiptRequest): b
     asked.recorderSessionId === req.sessionId &&
     asked.contextTaskId === req.taskId &&
     questionText(asked) === req.question &&
+    detachedRecommendation(asked) === req.recommended &&
+    detachedRecordHash(asked) === req.recordHash &&
     isDeepStrictEqual(parseOptions(asked), req.options)
   );
 }
@@ -958,6 +981,8 @@ export async function prepareOwnerQuestionRelay(
     const taskId = asked?.contextTaskId;
     if (!actual || actual.status !== 'active' || actual.resumeCount !== session.resumeCount || !asked || !taskId)
       throw relayRefusal('The originating session or parked task is not current');
+    const recommended = detachedRecommendation(asked);
+    if (!recommended) throw relayRefusal('Malformed recommended option');
     const now = Date.now();
     const req: ReceiptRequest = {
       id: randomUUID(),
@@ -968,6 +993,8 @@ export async function prepareOwnerQuestionRelay(
       sessionGeneration: actual.resumeCount ?? 0,
       providerId: actual.providerId ?? 'headless',
       question: questionText(asked),
+      recommended,
+      recordHash: detachedRecordHash(asked),
       options: parseOptions(asked),
       issuedAt: now,
       expiresAt: now + 24 * 60 * 60 * 1000,

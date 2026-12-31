@@ -18,6 +18,9 @@ export interface OwnerQuestionRequest {
   sessionGeneration: number;
   providerId: string;
   question: string;
+  recommended: string;
+  /** Exact persisted decision/rationale/alternatives digest. */
+  recordHash: string;
   options: readonly { label: string; description: string }[];
   issuedAt: number;
   expiresAt: number;
@@ -58,6 +61,8 @@ export function ownerQuestionRequestHash(request: OwnerQuestionRequest): string 
         request.sessionGeneration,
         request.providerId,
         request.question,
+        request.recommended,
+        request.recordHash,
         request.options.map(({ label, description }) => [label, description]),
         request.issuedAt,
         request.expiresAt,
@@ -149,6 +154,8 @@ export function verifyOwnerQuestionAnswer(
     request.expiresAt <= now ||
     request.expiresAt - request.issuedAt > MAX_AGE_MS ||
     !HEX_32.test(currentOwnerPublicKey) ||
+    !HEX_32.test(request.recordHash) ||
+    request.options.filter(({ label }) => label === request.recommended).length !== 1 ||
     !HEX_32.test(answer.requestHash) ||
     !HEX_64.test(answer.signature) ||
     answer.requestHash !== ownerQuestionRequestHash(request) ||

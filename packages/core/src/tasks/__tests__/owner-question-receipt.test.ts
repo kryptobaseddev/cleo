@@ -17,6 +17,8 @@ const request: OwnerQuestionRequest = {
   sessionGeneration: 3,
   providerId: 'claude-code',
   question: 'Which route?',
+  recommended: 'A',
+  recordHash: 'a'.repeat(64),
   options: [
     { label: 'A', description: 'First route' },
     { label: 'B', description: 'Second route' },
@@ -80,6 +82,8 @@ describe('exact detached owner question receipt (cryptographic foundation)', () 
     const answer = receipt();
     for (const changed of [
       { ...request, question: 'Different question' },
+      { ...request, recommended: 'B' },
+      { ...request, recordHash: 'b'.repeat(64) },
       { ...request, taskId: 'T2' },
       { ...request, providerId: 'codex' },
       { ...request, options: [{ label: 'A', description: 'Different meaning' }] },

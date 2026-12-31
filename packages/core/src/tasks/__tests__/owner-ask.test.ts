@@ -493,6 +493,24 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
   });
 
+  it('refuses a receipt if the persisted recommended option changes after preparation', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const body = await signedReceipt(decisionId);
+    const brain = await getBrainAccessor(env.tempDir);
+    const asked = await brain.getDecision(decisionId);
+    expect(asked).not.toBeNull();
+    await brain.updateDecision(decisionId, {
+      rationale: asked!.rationale.replace('Recommended: SQLite.', 'Recommended: Redis.'),
+    });
+    await expect(answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+      headless(RELAY),
+      directOwnerFrame(body),
+    )).rejects.toThrow(/exact pending question changed/);
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
   it('T15069: a question that parks no task is listed, answered, and read back', async () => {
     const asked = await askOwnerUnparked(env.tempDir, 'gc', request, headless(ASKER));
     const open = await listOpenOwnerQuestions(env.tempDir);
