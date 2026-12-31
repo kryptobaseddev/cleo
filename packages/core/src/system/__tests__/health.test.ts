@@ -435,7 +435,7 @@ describe('a project whose store is missing or read-only (T16481)', () => {
     expect(await store()).toMatchObject({
       status: 'warn',
       message: expect.stringMatching(
-        /or everything that git ignores was deleted.*first: cleo cloud restore 'my project' .*cleo init$/,
+        /or everything that git ignores was deleted.*first: cleo cloud restore 'my project' \(or its id from cleo cloud projects\).*cleo init$/,
       ),
     });
 
@@ -452,10 +452,12 @@ describe('a project whose store is missing or read-only (T16481)', () => {
     writeFileSync(join(projectRoot, '.cleo', 'project.json'), JSON.stringify(manifest));
     const home = await mkdtemp(join(tmpdir(), 'cleo-no-store-home-'));
     vi.stubEnv('CLEO_HOME', home);
+    vi.stubEnv('CI', undefined);
     const { getNexusRegistryDb } = await import('../../store/nexus-sqlite.js');
     const { recordProjectCheckout } = await import('../../nexus/path-map.js');
     const db = await getNexusRegistryDb(home);
-    const record = { projectId, projectPath: projectRoot, now: '2026-06-01T00:00:00.000Z' };
+    // Later than the .git of this test, so it is the checkout that had the store.
+    const record = { projectId, projectPath: projectRoot, now: '2999-01-01T00:00:00.000Z' };
 
     // Any command records a clone, doctor too: that proves no store.
     recordProjectCheckout(db, record);
@@ -468,19 +470,23 @@ describe('a project whose store is missing or read-only (T16481)', () => {
       message: expect.stringContaining('The store and its backups are gone'),
     });
 
-    await mkdir(join(projectRoot, '.git', 'logs'));
-    const cloned = (time: string) =>
-      writeFileSync(
-        join(projectRoot, '.git', 'logs', 'HEAD'),
-        `${'0'.repeat(40)} ${'1'.repeat(40)} p <p@example.test> ${Date.parse(time) / 1000} +0000\tclone: from /x\n`,
-      );
-    cloned('2026-05-01T00:00:00.000Z');
-    expect(await store()).toMatchObject({ status: 'fail' });
-    cloned('2026-07-01T00:00:00.000Z');
+    vi.stubEnv('CI', 'true');
+    expect(await store()).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining('CI is set'),
+    });
+    vi.stubEnv('CI', undefined);
+
+    // The .git is younger than the checkout with this nonce: a new clone.
+    const older = { ...record, now: '2020-01-01T00:00:00.000Z' };
+    recordProjectCheckout(db, { ...older, checkoutNonce: 'b'.repeat(32) });
     expect(await store()).toMatchObject({
       status: 'warn',
       message: expect.stringContaining('a new clone'),
     });
+    // The new clone got a store of its own, with its own nonce, and lost it.
+    recordProjectCheckout(db, { ...record, checkoutNonce });
+    expect(await store()).toMatchObject({ status: 'fail' });
 
     const moved = join(home, 'moved');
     await mkdir(join(moved, '.cleo'), { recursive: true });

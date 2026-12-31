@@ -425,7 +425,9 @@ function isFreshClone(projectRoot: string): boolean {
  */
 async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
   const name = 'tasks_db';
-  const restore = `cleo cloud restore ${shellQuote(readDeclaredProjectIdentity(projectRoot)?.name ?? basename(projectRoot))}`;
+  const restore =
+    `cleo cloud restore ${shellQuote(readDeclaredProjectIdentity(projectRoot)?.name ?? basename(projectRoot))} ` +
+    '(or its id from cleo cloud projects)';
   const linked = existsSync(join(projectRoot, '.cleo', 'nexus-link.json'));
   if (!isFreshClone(projectRoot))
     return {
@@ -434,8 +436,8 @@ async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
       message: `tasks.db not found${linked ? `. The project is linked to Cleo Nexus. Run first: ${restore}` : ''}`,
     };
   const next =
-    `If the project is in Cleo Nexus, run first: ${restore} ` +
-    '(it refuses once a new store holds data of its own). Otherwise run: cleo init';
+    `If the project is in Cleo Nexus, run first: ${restore}. It refuses once a new store holds ` +
+    'data of its own. Otherwise run: cleo init';
   const [{ formerStoreAt }, { resolveDualScopeDbPath }, { getStableDeviceId }] = await Promise.all([
     import('../store/relocated-store-guard.js'),
     import('../store/dual-scope-db.js'),
@@ -459,6 +461,13 @@ async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
       name,
       status: 'warn',
       message: `No store here: a new clone. The store that this computer had at this path (known since ${former.since}) is gone with the old folder. ${next}`,
+    };
+  // A CI workspace is made or cleaned anew for each run, so there it is no loss.
+  if (!['', '0', 'false'].includes((process.env['CI'] ?? '').trim().toLowerCase()))
+    return {
+      name,
+      status: 'warn',
+      message: `No store here, and this computer had one at this path (known since ${former.since}). CI is set, so doctor takes this for a new or cleaned workspace. ${next}`,
     };
   return {
     name,

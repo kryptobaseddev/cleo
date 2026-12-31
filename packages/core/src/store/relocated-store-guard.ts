@@ -20,7 +20,7 @@
  * @task T12558
  */
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -103,11 +103,11 @@ export function isRegisteredProjectPath(globalDbPath: string, root: string): boo
 
 /** What the registry of this device knows of a store that is no longer at a path. */
 export interface FormerStore {
-  /** When the location was first recorded (ISO 8601). */
+  /** When this checkout was first recorded at the path (ISO 8601). */
   since: string;
   /** Another location of the same checkout that holds its store now, or `null`. */
   movedTo: string | null;
-  /** The checkout at the path was cloned after the location was recorded. */
+  /** The `.git` at the path was made after that: another checkout stands there now. */
   recloned: boolean;
 }
 
@@ -157,11 +157,11 @@ export function formerStoreAt(
         row.nonce === here.nonce &&
         existsSync(join(row.path, '.cleo', 'cleo.db')),
     );
-    const cloned = clonedAtMs(root);
+    const made = gitDirMadeMs(root);
     return {
       since: here.since,
       movedTo: moved?.path ?? null,
-      recloned: cloned !== null && cloned > Date.parse(here.since),
+      recloned: made !== null && made > Date.parse(here.since),
     };
   } catch {
     return null;
@@ -170,13 +170,10 @@ export function formerStoreAt(
   }
 }
 
-/** When `git clone` made the checkout at `root`, from its first reflog line; `null` when unknown. */
-function clonedAtMs(root: string): number | null {
+/** When the `.git` directory at `root` was made; `null` when the file system does not tell. */
+function gitDirMadeMs(root: string): number | null {
   try {
-    const log = readFileSync(join(root, '.git', 'logs', 'HEAD'), 'utf8');
-    const first = log.slice(0, log.indexOf('\n'));
-    const seconds = / (\d+) [+-]\d{4}\tclone: /.exec(first)?.[1];
-    return seconds === undefined ? null : Number(seconds) * 1000;
+    return statSync(join(root, '.git')).birthtimeMs || null;
   } catch {
     return null;
   }
