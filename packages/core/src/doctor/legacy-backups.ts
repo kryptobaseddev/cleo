@@ -41,7 +41,7 @@ import type {
   LegacyBackupScanResult,
 } from '@cleocode/contracts';
 import { getCleoHome } from '@cleocode/paths';
-import { keptFileTest, readHeldBackups } from '../store/backup-sidecar.js';
+import { keptFileTest, newestBackupsFirst, readHeldBackups } from '../store/backup-sidecar.js';
 
 /**
  * Number of `.cleo/backups/sqlite/<prefix>-*.db` rotation snapshots to
@@ -301,7 +301,7 @@ function mintEntry(
  * Mark `.cleo/backups/sqlite/<prefix>-YYYYMMDD-HHmmss.db` files that
  * exceed the rotation cap as `db-backup-rotation` overflow.
  *
- * Per-prefix sorting is by the stamp in the name (newest first); everything past index
+ * Per-prefix sorting is by age, newest first; everything past index
  * {@link SQLITE_BACKUP_ROTATION_CAP} is overflow.
  *
  * @param dir - Absolute path to `.cleo/backups/sqlite/`.
@@ -323,17 +323,15 @@ function collectSqliteRotationOverflow(dir: string): string[] {
     if (!match || held.reason(`session-end-${match[2]}`) !== null) continue;
     const prefix = match[1];
     if (prefix === undefined) continue;
-    const full = join(dir, entry.name);
     const list = groups.get(prefix) ?? [];
-    list.push(full);
+    list.push(entry.name);
     groups.set(prefix, list);
   }
   const overflow: string[] = [];
   for (const list of groups.values()) {
-    list.sort().reverse();
-    // The last copy of the tasks is no overflow either (T16817).
-    for (const path of list.slice(SQLITE_BACKUP_ROTATION_CAP))
-      if (held.lastContent(basename(path)) === null) overflow.push(path);
+    // A backup that stays for the tasks it holds is no overflow either (T16817).
+    for (const name of newestBackupsFirst(dir, list).slice(SQLITE_BACKUP_ROTATION_CAP))
+      if (held.lastContent(name) === null) overflow.push(join(dir, name));
   }
   return overflow;
 }

@@ -79,6 +79,7 @@ import {
   applyBackupByteCap,
   type BackupContent,
   type BackupSidecar,
+  backupMadeAt,
   backupStampTime,
   droppedContentNotice,
   formatBackupTimestamp,
@@ -639,6 +640,8 @@ export interface BackupEntry {
  * is gone keeps its name, and the restore says what is wrong with it.
  */
 interface ListedBackup {
+  /** When it was made, as every rotation orders it. */
+  readonly at: number;
   readonly entry: BackupEntry;
   readonly ref: { readonly backupId: string } | { readonly snapshot: string } | null;
 }
@@ -689,6 +692,7 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Listed
   };
   const entries = [...runs.entries()].map(
     ([stamp, run]): ListedBackup => ({
+      at: backupMadeAt(backupDir, `${SESSION_END_BACKUP_TYPE}-${stamp}`, run.files[0] ?? ''),
       entry: {
         backupId: `${SESSION_END_BACKUP_TYPE}-${stamp}`,
         type: SESSION_END_BACKUP_TYPE,
@@ -704,7 +708,12 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Listed
       ref: run.store === null ? null : { snapshot: run.store },
     }),
   );
-  return [...entries, ...readSessionEndMisses(projectRoot).map((entry) => ({ entry, ref: null }))];
+  const misses = readSessionEndMisses(projectRoot).map((entry) => ({
+    at: Date.parse(entry.timestamp),
+    entry,
+    ref: null,
+  }));
+  return [...entries, ...misses];
 }
 
 /** Runs the session-end worker logged that left no snapshot (failed, or skipped). */
@@ -862,6 +871,9 @@ export function listSystemBackups(projectRoot: string): BackupEntry[] {
   return listProjectBackups(projectRoot).map(({ entry }) => entry);
 }
 
+/** {@link backupMadeAt} of a backup with a sidecar, which is there when its copies are not. */
+const metaTime = (dir: string, id: string): number => backupMadeAt(dir, id, `${id}.meta.json`);
+
 /** {@link listSystemBackups}, each with the reference a restore takes: the one list of a project's backups. */
 function listProjectBackups(projectRoot: string): ListedBackup[] {
   const cleoDir = resolveStoreCleoDir(projectRoot);
@@ -882,7 +894,8 @@ function listProjectBackups(projectRoot: string): ListedBackup[] {
   const canonicalDir = join(cleoDir, 'backups', CANONICAL_BACKUP_SUBDIR);
   for (const entry of readMetaSidecarsFromDir(canonicalDir, 'snapshot', /* legacy */ false)) {
     const { backupId } = entry;
-    listed.push({ entry, ref: storeOf(canonicalDir, entry) === undefined ? null : { backupId } });
+    const ref = storeOf(canonicalDir, entry) === undefined ? null : { backupId };
+    listed.push({ at: metaTime(canonicalDir, backupId), entry, ref });
   }
   // T14150: the session-end VACUUM INTO snapshots (no sidecar), and the runs
   // the session-end worker logged as failed or skipped.
@@ -904,13 +917,14 @@ function listProjectBackups(projectRoot: string): ListedBackup[] {
       const snapshot = storeOf(legacyDir, entry);
       if (snapshot !== undefined && existsSync(snapshot))
         entry.restore = restoreBySnapshot(snapshot);
-      listed.push({ entry, ref: snapshot === undefined ? null : { snapshot } });
+      const ref = snapshot === undefined ? null : { snapshot };
+      listed.push({ at: metaTime(legacyDir, entry.backupId), entry, ref });
     }
   }
   if (legacyFound) emitLegacyDeprecationWarning();
 
   // Sort newest first.
-  return listed.sort((a, b) => b.entry.timestamp.localeCompare(a.entry.timestamp));
+  return listed.sort((a, b) => b.at - a.at);
 }
 
 /** What the backups of a project offer a store that lost its tasks (T16812). */
@@ -961,26 +975,26 @@ export async function findTaskBackup(projectRoot: string): Promise<TaskBackupSea
   const found = listProjectBackups(projectRoot).filter(
     ({ entry, ref }) => entry.files.length > 0 || ref !== null,
   );
-  const passed: { at: string; why: string }[] = [];
+  const passed: { at: number; why: string }[] = [];
   // An integrity check answers in many lines.
-  const passOver = ({ backupId, timestamp }: BackupEntry, why: string) =>
+  const passOver = ({ at, entry: { backupId } }: ListedBackup, why: string) =>
     passed.push({
-      at: timestamp,
+      at,
       why: `${backupId}: ${why.replace(/\s+/g, ' ').slice(0, 300)}`,
     });
   const unchecked: string[] = [];
   let failed = 0;
-  const result = (best: TaskBackupSearch['best']): TaskBackupSearch => ({
+  const result = (best: TaskBackupSearch['best'], bestAt = 0): TaskBackupSearch => ({
     total: found.length,
     best,
     unchecked: unchecked[0] ? { count: unchecked.length, command: unchecked[0] } : null,
     passedOver:
-      passed
-        .filter(({ at }) => best === null || at > best.timestamp)
-        .sort((a, b) => b.at.localeCompare(a.at))[0]?.why ?? null,
+      passed.filter(({ at }) => best === null || at > bestAt).sort((a, b) => b.at - a.at)[0]?.why ??
+      null,
   });
-  const incomplete: (() => Promise<TaskBackupSearch['best']>)[] = [];
-  for (const { entry, ref } of found) {
+  const incomplete: { at: number; inspect: () => Promise<TaskBackupSearch['best']> }[] = [];
+  for (const listed of found) {
+    const { at, entry, ref } = listed;
     if (ref === null) continue;
     const { backupId, timestamp } = entry;
     const command = entry.restore ?? `cleo restore backup --id ${backupId}`;
@@ -996,7 +1010,7 @@ export async function findTaskBackup(projectRoot: string): Promise<TaskBackupSea
       if (holdsNoTask(candidate)) continue;
       const whose = projectOfBackup(dirname(candidate.source.path), backupId, projectRoot);
       if (whose === 'another') {
-        passOver(entry, 'it is a backup of another project');
+        passOver(listed, 'it is a backup of another project');
         continue;
       }
       if (failed >= MAX_FAILED_CHECKS) {
@@ -1005,23 +1019,26 @@ export async function findTaskBackup(projectRoot: string): Promise<TaskBackupSea
       }
       const mine = whose === 'this';
       const best = candidate.warnings.length === 0 ? await inspect(candidate, mine) : null;
-      if (best?.warnings.length === 0) return result(best);
+      if (best?.warnings.length === 0) return result(best, at);
       if (best === null && candidate.warnings.length === 0) continue;
       const warnings = best?.warnings ?? candidate.warnings;
-      passOver(entry, `it is incomplete: ${warnings.join('; ')}`);
-      incomplete.push(async () => {
-        if (best !== null) return best;
-        if (failed < MAX_FAILED_CHECKS) return inspect(candidate, mine);
-        unchecked.push(command);
-        return null;
+      passOver(listed, `it is incomplete: ${warnings.join('; ')}`);
+      incomplete.push({
+        at,
+        inspect: async () => {
+          if (best !== null) return best;
+          if (failed < MAX_FAILED_CHECKS) return inspect(candidate, mine);
+          unchecked.push(command);
+          return null;
+        },
       });
     } catch (error) {
-      passOver(entry, error instanceof Error ? error.message : String(error));
+      passOver(listed, error instanceof Error ? error.message : String(error));
     }
   }
-  for (const inspect of incomplete) {
+  for (const { at, inspect } of incomplete) {
     const best = await inspect().catch(() => null);
-    if (best !== null) return result(best);
+    if (best !== null) return result(best, at);
   }
   return result(null);
 }
@@ -1039,9 +1056,10 @@ function globalBackupDir(): string {
  * @task T13245
  */
 export function listGlobalBackups(): BackupEntry[] {
-  return readMetaSidecarsFromDir(globalBackupDir(), 'snapshot', false)
+  const dir = globalBackupDir();
+  return readMetaSidecarsFromDir(dir, 'snapshot', false)
     .map((e) => ({ ...e, scope: 'global' as const, contains: e.contains ?? ['global'] }))
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+    .sort((a, b) => metaTime(dir, b.backupId) - metaTime(dir, a.backupId));
 }
 
 /** The rotating directory of a scope, and the check of an id that becomes a file name. */

@@ -70,6 +70,7 @@ import {
 import {
   applyBackupByteCap,
   copyVerified,
+  newestBackupsFirst,
   readHeldBackups,
   resolveAutoBackupMinAgeMs,
 } from './backup-sidecar.js';
@@ -1275,17 +1276,14 @@ function listSqliteBackupsForPrefix(
     if (!existsSync(backupDir)) return [];
 
     const pattern = snapshotPattern(prefix);
-    return (
-      readdirSync(backupDir)
-        .filter((f) => pattern.test(f))
-        .map((f) => ({
-          name: f,
-          path: join(backupDir, f),
-          mtimeMs: statSync(join(backupDir, f)).mtimeMs,
-        }))
-        // Newest first by the stamp in the name: a copied folder has the times of the copy (T16817).
-        .sort((a, b) => b.name.localeCompare(a.name))
-    );
+    return newestBackupsFirst(
+      backupDir,
+      readdirSync(backupDir).filter((f) => pattern.test(f)),
+    ).map((f) => ({
+      name: f,
+      path: join(backupDir, f),
+      mtimeMs: statSync(join(backupDir, f)).mtimeMs,
+    }));
   } catch {
     return [];
   }
@@ -1479,12 +1477,14 @@ export async function vacuumIntoGlobalBackup(
     // A failed capture never costs a prior recovery point.
     try {
       const held = readHeldBackups(backupDir);
-      const existing = readdirSync(backupDir)
-        .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
-        // T16713: one somebody keeps stays and does not count.
-        .filter((name) => held.reason(sessionEndIdOf(name)) === null)
-        // One prefix, so the stamp in the name sorts by age (T16817).
-        .sort()
+      const existing = newestBackupsFirst(
+        backupDir,
+        readdirSync(backupDir)
+          .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
+          // T16713: one somebody keeps stays and does not count.
+          .filter((name) => held.reason(sessionEndIdOf(name)) === null),
+      )
+        .reverse()
         .map((name) => ({ name, path: join(backupDir, name) }));
       while (existing.length > Math.max(0, maxSnaps - 1)) {
         const oldest = existing.shift();

@@ -22,6 +22,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -60,18 +61,45 @@ export function backupStampTime(stamp: string): Date {
   return new Date(part(0, 4), part(4, 6) - 1, part(6, 8), part(9, 11), part(11, 13), part(13, 15));
 }
 
+/** How far a clock may be ahead before a time in the future is no time. */
+const FUTURE_MS = 24 * 60 * 60 * 1000;
+
 /**
  * When a backup was made, in ms: by its metadata, else by the stamp in its name,
  * else by the file. The one order of all kinds (T16812); a copied folder has the
- * times of the copy, so the file comes last.
+ * times of the copy, so the file comes last. A time more than a day ahead is
+ * passed over; when all are, the backup is older than any other (T16817).
+ *
+ * @param backupDir - The folder of the backup.
+ * @param backupId - Its id.
+ * @param file - One of its files.
+ * @returns The time, 0 when nothing tells it.
  */
-function backupMadeAt(backupDir: string, backupId: string, file: string): number {
-  const recorded = Date.parse(readSidecar(backupDir, backupId)?.timestamp ?? '');
-  if (!Number.isNaN(recorded)) return recorded;
+export function backupMadeAt(backupDir: string, backupId: string, file: string): number {
   const stamp = /\d{8}-\d{6}/.exec(backupId)?.[0];
-  return stamp === undefined
-    ? statSync(join(backupDir, file)).mtimeMs
-    : backupStampTime(stamp).getTime();
+  const times = [
+    () => Date.parse(readSidecar(backupDir, backupId)?.timestamp ?? ''),
+    () => (stamp === undefined ? Number.NaN : backupStampTime(stamp).getTime()),
+    () => statSync(join(backupDir, file)).mtimeMs,
+  ];
+  for (const time of times) {
+    const at = time();
+    if (at <= Date.now() + FUTURE_MS) return at;
+  }
+  return 0;
+}
+
+/**
+ * Backup files of one folder, newest first ({@link backupMadeAt}).
+ *
+ * @param backupDir - The folder.
+ * @param names - File names in it.
+ */
+export function newestBackupsFirst(backupDir: string, names: readonly string[]): string[] {
+  return names
+    .map((name) => ({ name, at: backupMadeAt(backupDir, storeCopyId(name) ?? name, name) }))
+    .sort((a, b) => b.at - a.at || b.name.localeCompare(a.name))
+    .map(({ name }) => name);
 }
 
 /**
@@ -618,6 +646,7 @@ export function keepBackupSet(backupDir: string, backupId: string, reason: strin
   if (stamp !== undefined) {
     const present = sessionEndKeptReason(backupDir, stamp);
     if (present !== null) return present;
+    rmSync(releasedMark(backupDir, stamp), { force: true });
     const mark = sessionEndMark(backupDir, stamp);
     const tmp = `${mark}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(tmp, JSON.stringify({ backupId, reason, at: new Date().toISOString() }));
@@ -637,12 +666,13 @@ export function keepBackupSet(backupDir: string, backupId: string, reason: strin
 }
 
 /**
- * Give a kept backup back to the rotation (T16713). Removes no backup.
+ * Give a kept backup back to the rotation (T16713), also one that only its larger
+ * content kept (T16817); the newest backup with tasks stays all the same. Removes no backup.
  *
  * @param backupDir - The backup directory.
  * @param backupId - The id `cleo backup list` shows.
  * @param reason - Why it is released (recorded in the sidecar).
- * @returns `released`, `not-kept` (nothing changed), or `null` when the directory has no such backup.
+ * @returns `released`, `not-kept` (nobody had kept it), or `null` when the directory has no such backup.
  * @task T16713
  */
 export function releaseBackupSet(
@@ -652,17 +682,22 @@ export function releaseBackupSet(
 ): 'released' | 'not-kept' | null {
   const stamp = SESSION_END_ID.exec(backupId)?.[1];
   if (stamp !== undefined) {
+    const there = filesOfBackup(backupDir, backupId).length > 0;
+    if (there)
+      writeFileSync(
+        releasedMark(backupDir, stamp),
+        JSON.stringify({ backupId, reason, at: new Date().toISOString() }),
+      );
     if (sessionEndKeptReason(backupDir, stamp) !== null) {
       unlinkSync(sessionEndMark(backupDir, stamp));
       return 'released';
     }
-    return filesOfBackup(backupDir, backupId).length > 0 ? 'not-kept' : null;
+    return there ? 'not-kept' : null;
   }
   const current = readSidecar(backupDir, backupId);
   if (current === null) return null;
-  if (current.pinned !== true) return 'not-kept';
   unpinBackup(join(backupDir, `cleo.db.${backupId}`), current.type, reason);
-  return 'released';
+  return current.pinned === true ? 'released' : 'not-kept';
 }
 
 /** The files of every backup somebody keeps, sidecar and mark included, by backup id. */
@@ -769,12 +804,6 @@ export type BackupContent = Readonly<Partial<Record<'tasks' | 'memory' | 'projec
 /** Below this many rows no drop but the one to zero counts as a loss: people do delete tasks. */
 const COUNTED_ROWS = 4;
 
-/** A copy of fewer rows than this, lost in its turn, gives way to an older one of more. */
-const FEW_ROWS = 20;
-
-/** Newer copies that may turn out damaged before a rotation gives up looking for a cover. */
-const MAX_DAMAGED_COVERS = 3;
-
 /**
  * Read what a store copy holds: some counts, no full read, no file left beside it.
  *
@@ -812,13 +841,17 @@ export function readBackupContent(path: string): BackupContent {
       projects: rows(['nexus_project_registry']),
     };
   } catch (err) {
-    // SQLITE_CORRUPT and SQLITE_NOTADB speak of the copy; anything else of this process.
-    const code = err instanceof Error && 'errcode' in err ? Number(err.errcode) & 0xff : 0;
-    if (code === 11 || code === 26) return {};
+    if (isDamage(err)) return {};
     throw err;
   } finally {
     db?.close();
   }
+}
+
+/** SQLITE_CORRUPT and SQLITE_NOTADB speak of the file; anything else of this process. */
+function isDamage(err: unknown): boolean {
+  const code = err instanceof Error && 'errcode' in err ? Number(err.errcode) & 0xff : 0;
+  return code === 11 || code === 26;
 }
 
 /** The content a sidecar records, when it records any. */
@@ -832,16 +865,10 @@ function recordedContent(backupDir: string, backupId: string): BackupContent | u
 /** The kinds of content, in the order a message names them. */
 const CONTENT_KINDS = ['tasks', 'memory', 'projects'] as const;
 
-/** Whether `now` holds none of something `before` held, or less than half of {@link COUNTED_ROWS} or more. */
-function contentDropped(before: BackupContent, now: BackupContent): boolean {
-  return CONTENT_KINDS.some((kind) => {
-    const [had, has] = [before[kind] ?? 0, now[kind] ?? 0];
-    return (had > 0 && has === 0) || (had >= COUNTED_ROWS && has < had / 2);
-  });
-}
+type ContentKind = (typeof CONTENT_KINDS)[number];
 
-const mostRows = (content: BackupContent): number =>
-  Math.max(0, ...CONTENT_KINDS.map((kind) => content[kind] ?? 0));
+/** Whether `has` rows are what is left of `had` after a loss: less than half of {@link COUNTED_ROWS} or more. */
+const muchLess = (had: number, has: number): boolean => had >= COUNTED_ROWS && has < had / 2;
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
@@ -913,25 +940,45 @@ function storeCopies(backupDir: string): StoreCopy[] {
     .sort((a, b) => b.at - a.at || a.name.localeCompare(b.name));
 }
 
+/** A backup that stays, and why. */
+interface KeptCopy {
+  readonly copy: StoreCopy;
+  readonly kind: ContentKind;
+  /** The larger one from before a loss: the one that `cleo backup release` lets go. */
+  readonly larger: boolean;
+  readonly reason: string;
+}
+
+/** The mark that somebody gave a session-end run up, whose copies have no sidecar (T16817). */
+const releasedMark = (backupDir: string, stamp: string): string =>
+  join(backupDir, `session-end-${stamp}.released.json`);
+
+/** Whether somebody released the backup, and did not keep it again since. */
+function isReleased(backupDir: string, backupId: string): boolean {
+  const stamp = SESSION_END_ID.exec(backupId)?.[1];
+  if (stamp !== undefined) return existsSync(releasedMark(backupDir, stamp));
+  const sidecar = readSidecar(backupDir, backupId);
+  return sidecar?.releasedAt !== undefined && sidecar.pinned !== true;
+}
+
 /**
- * Finds the backup that must not go because no newer one makes up for it (T16817):
- * the newest that holds something, while every newer one holds none of it, or
- * less than half of four or more. Two such losses in a row leave two of them;
- * then a copy of fewer than {@link FEW_ROWS} rows gives way to the older one of
- * more, so at most one backup is kept for this. The newest backup of all is safe too.
+ * Decides which backups of a folder stay for what they hold (T16817), once and
+ * for the whole pass, before anything is deleted. For each kind of content:
  *
- * Asked about one file, it looks for a newer copy that makes up for it, which is
- * the first one it reads as long as nothing was lost. Only when there is none
- * does it read the others.
+ * - the newest sound backup that holds any of it, always;
+ * - beside it the one that holds the most, when that is {@link COUNTED_ROWS} rows
+ *   or more and over twice as many: the state before a loss, also before one in
+ *   steps. `cleo backup release` lets it go.
+ *
+ * Both may go only when a later pass finds others in their place, so what is on
+ * the disk after any pass holds them. A damaged copy is neither; the check reads
+ * the whole file, once, as its result is recorded.
  */
 class ContentKeeper {
-  private copies: StoreCopy[] | undefined;
-  private readonly contents = new Map<string, BackupContent>();
-  private readonly checks = new Map<string, boolean>();
-  private damaged = 0;
-  private safe: ReadonlyMap<string, StoreCopy> | undefined;
-
   private readonly backupDir: string;
+  private readonly contents = new Map<string, BackupContent>();
+  private copies: StoreCopy[] | undefined;
+  private decided: KeptCopy[] | undefined;
 
   constructor(backupDir: string) {
     this.backupDir = resolve(backupDir);
@@ -956,89 +1003,64 @@ class ContentKeeper {
     return content;
   }
 
-  /** {@link content} of a copy that others are compared with: one that cannot be read makes up for nothing. */
-  private known(copy: StoreCopy): BackupContent {
+  /** Rows of one kind; a copy that cannot be read now stands for nothing (and is not deleted either). */
+  rows(copy: StoreCopy, kind: ContentKind): number {
     try {
-      return this.content(copy);
+      return this.content(copy)[kind] ?? 0;
     } catch {
-      return {};
+      return 0;
     }
   }
 
-  /** Whether the copy is recorded as checked and did not change since: costs no read of it. */
-  private recorded({ path, name }: StoreCopy): boolean {
-    try {
-      const checked = readVerifiedCopies(dirname(path))[name];
-      return checked !== undefined && checked === storeSnapshotIdentity(path).cacheKey;
-    } catch {
-      return false;
-    }
+  kept(): readonly KeptCopy[] {
+    this.decided ??= CONTENT_KINDS.flatMap((kind) => this.decide(kind));
+    return this.decided;
   }
 
-  /** Whether a restore would take the copy: one full read, recorded for every later process. */
-  private sound(copy: StoreCopy): boolean {
-    let sound = this.checks.get(copy.path);
-    if (sound === undefined) {
-      sound = this.recorded(copy) || copyVerified(copy.path);
-      if (!sound) this.damaged++;
-      this.checks.set(copy.path, sound);
+  private decide(kind: ContentKind): KeptCopy[] {
+    const kept: KeptCopy[] = [];
+    const keep = (copy: StoreCopy, reason: string, larger = false) =>
+      kept.push({ copy, kind, larger, reason });
+    const text = (copy: StoreCopy) => contentText({ [kind]: this.rows(copy, kind) });
+    const holders = this.all().filter((copy) => this.rows(copy, kind) > 0);
+    // A store that a restore kept can have commits beside it, so its own file proves little.
+    const isUndo = ({ id }: StoreCopy) => id.startsWith('pre-restore-');
+    const copies = holders.filter((copy) => !isUndo(copy));
+    const newest = copies.find(({ path }) => copyVerified(path));
+    const undo = holders.find(isUndo);
+    if (undo !== undefined && (newest === undefined || undo.at > newest.at))
+      keep(undo, `the store a restore replaced, with ${text(undo)}`);
+    if (newest === undefined) {
+      if (undo === undefined && copies[0] !== undefined)
+        keep(copies[0], `damaged, but no other backup holds ${text(copies[0])} or any`);
+      return kept;
     }
-    return sound;
-  }
-
-  /** The backups to keep: the newest of all, and the one whose content every newer one lost. */
-  kept(): ReadonlyMap<string, StoreCopy> {
-    if (this.safe !== undefined) return this.safe;
-    // A store that a restore kept may have commits beside it that no count sees.
-    const copies = this.all().filter(({ id }) => !id.startsWith('pre-restore-'));
-    const lost: StoreCopy[] = [];
-    let damagedOne: StoreCopy | undefined;
-    for (const copy of copies) {
-      const content = this.known(copy);
-      if (mostRows(content) === 0) continue;
-      if (lost.some((newer) => !contentDropped(content, this.known(newer)))) continue;
-      if (this.sound(copy)) lost.push(copy);
-      else damagedOne ??= copy;
-    }
-    const kept = new Map<string, StoreCopy>();
-    const keep = (copy: StoreCopy | undefined) => copy && kept.set(copy.id, copy);
-    const isNewest = lost[0] !== undefined && lost[0].id === copies[0]?.id;
-    if (isNewest) keep(lost[0]);
-    const candidates = isNewest ? lost.slice(1) : lost;
-    // Each older one holds more than twice as much, so the last holds the most.
-    keep(candidates.find((copy) => mostRows(this.known(copy)) >= FEW_ROWS) ?? candidates.at(-1));
-    // Nothing sound holds anything: what a restore kept, or a damaged copy, may still give some of it.
-    if (kept.size === 0)
-      keep(
-        this.all().find(
-          (copy) => copy !== damagedOne && !copies.includes(copy) && mostRows(this.known(copy)) > 0,
-        ) ?? damagedOne,
-      );
-    this.safe = kept;
+    keep(newest, `the newest backup that holds any: ${text(newest)}`);
+    const left = this.rows(newest, kind);
+    const larger = copies
+      .filter(
+        (copy) =>
+          copy.at < newest.at &&
+          muchLess(this.rows(copy, kind), left) &&
+          !isReleased(dirname(copy.path), copy.id),
+      )
+      .sort((a, b) => this.rows(b, kind) - this.rows(a, kind) || b.at - a.at)
+      .find(({ path }) => copyVerified(path));
+    if (larger !== undefined)
+      keep(larger, `from before a loss: ${text(larger)}, and ${left} in ${newest.id}`, true);
     return kept;
   }
 
   reason(name: string): string | null {
-    const id = storeCopyId(name);
-    if (id === null) return null;
-    const copies = this.all();
-    const copy = copies.find((one) => one.name === name && dirname(one.path) === this.backupDir);
-    if (copy === undefined) return null;
-    const content = this.content(copy);
-    if (mostRows(content) === 0) return null;
-    const makesUp = (one: StoreCopy): boolean => !contentDropped(content, this.known(one));
-    const newer = copies.filter(
-      (one) => one.at > copy.at && one.id !== id && !one.id.startsWith('pre-restore-'),
+    const copy = this.all().find(
+      (one) => one.name === name && dirname(one.path) === this.backupDir,
     );
-    if (newer.some((one) => this.recorded(one) && makesUp(one))) return null;
-    for (const one of newer) {
-      if (!makesUp(one)) continue;
-      if (this.damaged >= MAX_DAMAGED_COVERS) return 'the newer backups are damaged';
-      if (this.sound(one)) return null;
-    }
-    return this.kept().has(id)
-      ? `the newest backup with ${contentText(content)}; the ones after it hold none, or far fewer`
-      : null;
+    if (copy === undefined || Object.values(this.content(copy)).every((rows) => rows === 0))
+      return null;
+    const mine = this.kept().find(
+      ({ copy: { id, path } }) => id === copy.id && dirname(path) === this.backupDir,
+    );
+    return mine?.reason ?? null;
   }
 }
 
@@ -1051,13 +1073,14 @@ function contentText(content: BackupContent): string {
 }
 
 /**
- * What to say when a backup just made holds none, or far fewer, of the tasks an
- * earlier one holds (T16817): said once, by the first `cleo backup add` after the
- * drop, so nobody who deleted tasks on purpose hears it at every backup.
+ * What to say when a backup just made holds none, or less than half, of the tasks
+ * an earlier one holds (T16817): said once, by the first `cleo backup add` after
+ * the drop, so nobody who deleted tasks on purpose hears it at every backup. Asked
+ * after the rotation, so it names what is still there.
  *
  * @param backupDir - The folder of the backup.
  * @param backupId - The backup just made.
- * @returns The sentence, naming the backup that is kept, or `null`.
+ * @returns The sentences, naming the backups that are kept, or `null`.
  * @task T16817
  */
 export function droppedContentNotice(backupDir: string, backupId: string): string | null {
@@ -1067,23 +1090,35 @@ export function droppedContentNotice(backupDir: string, backupId: string): strin
     const at = copies.findIndex(({ id }) => id === backupId);
     const made = copies[at];
     if (made === undefined) return null;
-    const now = keeper.content(made);
-    let dropped = false;
-    for (const older of copies.slice(at + 1)) {
-      if (older.id.startsWith('pre-restore-')) continue;
-      dropped = contentDropped(keeper.content(older), now);
-      if (dropped || older.id.startsWith('snapshot-')) break;
-    }
-    if (!dropped) return null;
-    const kept = [...keeper.kept().values()].find(({ id }) => id !== backupId);
-    if (kept === undefined) return null;
-    const scope = now.tasks === undefined ? ' --scope global' : '';
-    const from = kept.id.startsWith('session-end-')
-      ? `--snapshot ${shellQuote(kept.path)}`
-      : `--id ${kept.id}`;
+    const lost = (kind: ContentKind, had: number): boolean => {
+      const has = keeper.rows(made, kind);
+      return (had > 0 && has === 0) || muchLess(had, has);
+    };
+    const since = copies.slice(at + 1).filter(({ id }) => !id.startsWith('pre-restore-'));
+    const last = since.findIndex(({ id }) => id.startsWith('snapshot-'));
+    const heard = since.slice(0, last < 0 ? undefined : last + 1);
+    const kinds = CONTENT_KINDS.filter((kind) =>
+      heard.some((older) => lost(kind, keeper.rows(older, kind))),
+    );
+    const kept = keeper
+      .kept()
+      .filter(({ copy, kind }) => kinds.includes(kind) && lost(kind, keeper.rows(copy, kind)));
+    const first = kept[0];
+    if (first === undefined) return null;
+    const scope = first.kind === 'tasks' ? '' : ' --scope global';
+    const from = first.copy.id.startsWith('session-end-')
+      ? `--snapshot ${shellQuote(first.copy.path)}`
+      : `--id ${first.copy.id}`;
+    const holds = kept.map(
+      ({ copy, kind }) => `${copy.id} holds ${contentText({ [kind]: keeper.rows(copy, kind) })}`,
+    );
+    const larger = kept.find((one) => one.larger)?.copy.id;
     return (
-      `This backup holds ${contentText(now)}; ${kept.id} holds ${contentText(keeper.content(kept))} and is ` +
-      `kept from rotation. If they were not deleted on purpose: cleo restore backup${scope} ${from} --dry-run`
+      `This backup holds ${contentText(keeper.content(made))}; ${holds.join(', ')}, kept from rotation. ` +
+      `If that is a loss: cleo restore backup${scope} ${from} --dry-run` +
+      (larger === undefined
+        ? ''
+        : `. If it was on purpose, this lets the larger one go: cleo backup release ${larger}${scope} --reason "<why>"`)
     );
   } catch {
     return null;
@@ -1093,9 +1128,9 @@ export function droppedContentNotice(backupDir: string, backupId: string): strin
 /** Which backups a rotation must leave alone ({@link readHeldBackups}). */
 export interface HeldBackups {
   /**
-   * Why a file must stay although newer backups exist: it is the last copy of
-   * what they lack ({@link ContentKeeper}). Ask it about a file that is to be
-   * deleted, not about every file: the answer may read other copies.
+   * Why a file must stay for what it holds ({@link ContentKeeper}). The set is
+   * decided at the first question, so ask before the pass deletes anything, and
+   * only about a file that is to go: the answer reads what the others hold.
    *
    * @param name - The file name.
    */
@@ -1372,6 +1407,9 @@ export function snapshotOpens(path: string): boolean {
 /** Per backup directory: the copies whose content passed, by name, with the file identity checked. */
 const VERIFIED_COPIES_FILE = '.verified-copies.json';
 
+/** Before the identity of a copy whose content failed: it is not read again either (T16817). */
+const DAMAGED = 'damaged:';
+
 /** The recorded checks of a backup directory; empty when missing or unreadable. */
 function readVerifiedCopies(backupDir: string): Record<string, string> {
   try {
@@ -1388,7 +1426,7 @@ function readVerifiedCopies(backupDir: string): Record<string, string> {
  * Whether a database copy holds a readable store: it has a schema and passes
  * `PRAGMA quick_check`, which reads every page ({@link snapshotOpens} reads the
  * schema only and passes a copy with damaged data pages). The check costs one
- * full read of the file, so a pass is recorded in the backup directory with
+ * full read of the file, so the result is recorded in the backup directory with
  * the file's identity (size, times, inode, header) and not repeated, in any
  * process, until the file changes.
  *
@@ -1400,26 +1438,33 @@ export function copyVerified(path: string): boolean {
   if (!snapshotOpens(path)) return false;
   const backupDir = dirname(path);
   const name = basename(path);
-  let db: DatabaseSync | undefined;
-  try {
-    const identity = storeSnapshotIdentity(path).cacheKey;
-    if (readVerifiedCopies(backupDir)[name] === identity) return true;
-    db = openStoreRecoverySnapshot(path);
-    const rows = db.prepare('PRAGMA quick_check').all();
-    if (rows.length !== 1 || rows[0]?.['quick_check'] !== 'ok') return false;
+  const record = (result: string): void => {
     const present = Object.entries(readVerifiedCopies(backupDir)).filter(([file]) =>
       existsSync(join(backupDir, file)),
     );
     try {
       writeFileSync(
         join(backupDir, VERIFIED_COPIES_FILE),
-        JSON.stringify({ ...Object.fromEntries(present), [name]: identity }),
+        JSON.stringify({ ...Object.fromEntries(present), [name]: result }),
       );
     } catch {
       // Not recorded: the next reader checks again.
     }
-    return true;
-  } catch {
+  };
+  let db: DatabaseSync | undefined;
+  let identity: string | undefined;
+  try {
+    identity = storeSnapshotIdentity(path).cacheKey;
+    const known = readVerifiedCopies(backupDir)[name];
+    if (known === identity) return true;
+    if (known === DAMAGED + identity) return false;
+    db = openStoreRecoverySnapshot(path);
+    const rows = db.prepare('PRAGMA quick_check').all();
+    const sound = rows.length === 1 && rows[0]?.['quick_check'] === 'ok';
+    record(sound ? identity : DAMAGED + identity);
+    return sound;
+  } catch (err) {
+    if (identity !== undefined && isDamage(err)) record(DAMAGED + identity);
     return false;
   } finally {
     db?.close();

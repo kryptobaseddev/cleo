@@ -1,6 +1,6 @@
 /**
- * The newest backup that holds the tasks outlives every rotation while the newer
- * ones hold none, or far fewer (T16817), whoever deletes: the count cap, the byte
+ * The newest backup that holds the tasks outlives every rotation, and beside it the
+ * larger one from before a loss (T16817), whoever deletes: the count cap, the byte
  * cap, the session-end retention, `admin cleanup backups` and the legacy prune.
  */
 
@@ -22,10 +22,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pruneLegacyBackups } from '../../doctor/legacy-backups.js';
 import { createBackup, createGlobalBackup, listSystemBackups } from '../../system/backup.js';
 import { cleanupSystem } from '../../system/cleanup.js';
-import { enforceBackupByteCap, formatBackupTimestamp, rotateBackupDir } from '../backup-sidecar.js';
+import {
+  droppedContentNotice,
+  enforceBackupByteCap,
+  formatBackupTimestamp,
+  releaseBackupSet,
+  rotateBackupDir,
+} from '../backup-sidecar.js';
 import { getDualScopeNativeDb, openDualScopeDb } from '../dual-scope-db.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
-import { vacuumIntoBackup } from '../sqlite-backup.js';
+import { listSqliteBackups, vacuumIntoBackup } from '../sqlite-backup.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
 
 const DAY = 86_400_000;
@@ -108,26 +114,95 @@ describe('rotation of made-up backups', () => {
     }
   });
 
-  it('keeps nineteen lost tasks when one new task and some more backups follow, and lose it again', () => {
+  it('keeps nineteen lost tasks when one new task and some more backups follow, and both when it is lost too', () => {
     const good = backup(20, 19);
     for (const age of [9, 8]) backup(age, 0);
-    for (const age of [7, 6, 5]) backup(age, 1);
+    const [, , one] = [7, 6, 5].map((age) => backup(age, 1));
     rotateBackupDir(dir, 2, 'snapshot');
     expect(left()[0]).toBe(good);
     expect(left()).toHaveLength(3);
-    for (const age of [3, 2, 1]) backup(age, 0);
+    const empty = [3, 2, 1].map((age) => backup(age, 0));
     rotateBackupDir(dir, 2, 'snapshot');
-    expect(left()[0]).toBe(good);
-    expect(left()).toHaveLength(3);
+    expect(left()).toEqual([good, one, ...empty.slice(1)]);
   });
 
-  it('prefers the many tasks of an older backup to a few that were lost after them', () => {
-    const many = backup(20, 100);
-    backup(10, 3);
+  it('decides before the pass deletes: tasks lost in steps leave the last and the most, at every place', async () => {
+    const steps = [100, 55, 30, 16, 9, 5, 3, 2, 1, 0, 0];
+    const lay = () => {
+      for (const name of readdirSync(dir)) rmSync(join(dir, name));
+      return steps.map((tasks, i) => backup(200 - i * 5, tasks));
+    };
+    const places: Record<string, () => unknown> = {
+      count: () => rotateBackupDir(dir, 2, 'snapshot'),
+      bytes: () => enforceBackupByteCap(dir, 10_000),
+      cleanup: () =>
+        cleanupSystem(root, { target: 'backups', olderThan: new Date(NOW).toISOString() }),
+      prune: () => pruneLegacyBackups(root, { dryRun: false, nowMs: NOW + 400 * DAY }),
+    };
+    for (const [place, run] of Object.entries(places)) {
+      const ids = lay();
+      await run();
+      expect(left(), place).toContain(ids[0]);
+      expect(left(), place).toContain(ids[8]);
+      expect(left().length, place).toBeLessThan(5);
+    }
+  });
+
+  it('lets the larger one go when it is released, never the newest with tasks', () => {
+    const large = backup(20, 100);
+    const small = backup(10, 5);
+    for (const id of [large, small]) releaseBackupSet(dir, id, 'deleted on purpose');
     for (const age of [3, 2, 1]) backup(age, 0);
     rotateBackupDir(dir, 2, 'snapshot');
-    expect(left()[0]).toBe(many);
+    expect(left()[0]).toBe(small);
     expect(left()).toHaveLength(3);
+
+    const stamp = (age: number) => formatBackupTimestamp(new Date(NOW - age * DAY));
+    store(join(dir, `tasks-${stamp(40)}.db`), 70);
+    const notice = () => droppedContentNotice(dir, left().at(-1) ?? '');
+    for (const id of left().slice(1, -1)) rmSync(join(dir, `cleo.db.${id}`));
+    expect(notice()).toContain(`cleo backup release session-end-${stamp(40)} --reason`);
+    releaseBackupSet(dir, `session-end-${stamp(40)}`, 'deleted on purpose');
+    expect(notice()).not.toContain('release');
+  });
+
+  it('takes a time more than a day ahead for no time', () => {
+    const ahead = backup(-400, 0);
+    const bad = new Date(NOW + 400 * DAY);
+    utimesSync(join(dir, `cleo.db.${ahead}`), bad, bad);
+    const ids = [3, 2, 1].map((age) => backup(age, 5));
+    rotateBackupDir(dir, 2, 'snapshot');
+    expect(left()).toEqual(ids.slice(1));
+
+    const name = (age: number) => `tasks-${formatBackupTimestamp(new Date(NOW - age * DAY))}.db`;
+    for (const age of [-400, 2, 1]) store(join(dir, name(age)), 1);
+    utimesSync(join(dir, name(-400)), bad, bad);
+    expect(listSqliteBackups(root).map((one) => one.name)).toEqual([name(1), name(2), name(-400)]);
+    const listed = listSystemBackups(root);
+    expect(listed.at(-1)?.timestamp).toBe(bad.toISOString().replace(/\.\d+/, '.000'));
+  });
+
+  it('rotates past any number of damaged newer backups, but not the last sound one', () => {
+    const good = backup(50, 7);
+    for (let age = 40; age > 10; age--) {
+      const file = join(dir, `cleo.db.${backup(age, 9, 'snapshot', { holds: { tasks: 9 } })}`);
+      writeFileSync(file, readFileSync(file).fill(0xff, 4096));
+    }
+    rotateBackupDir(dir, 5, 'snapshot');
+    expect(left()[0]).toBe(good);
+    expect(left()).toHaveLength(6);
+  });
+
+  it('does not clean up a kept backup with an older one whose id it begins with', async () => {
+    const id = backup(20, 0);
+    store(join(dir, `cleo.db.${id}-2`), 6);
+    const timestamp = new Date(NOW - 19 * DAY).toISOString();
+    writeFileSync(
+      join(dir, `${id}-2.meta.json`),
+      JSON.stringify({ backupId: `${id}-2`, type: 'snapshot', timestamp, files: ['cleo.db'] }),
+    );
+    await cleanupSystem(root, { target: 'backups', olderThan: new Date(NOW).toISOString() });
+    expect(left()).toEqual([`${id}-2`]);
   });
 
   it('trusts no newer backup that is damaged, or of another project', () => {
@@ -170,7 +245,7 @@ describe('rotation of made-up backups', () => {
     expect(left().length).toBeGreaterThan(1);
     expect(left().length).toBeLessThan(5);
     expect(result.kept.map(({ reason }) => reason).join()).toContain(
-      'the newest backup with 4 task(s)',
+      'the newest backup that holds any: 4 task(s)',
     );
   });
 
@@ -190,11 +265,171 @@ describe('rotation of made-up backups', () => {
     const olderThan = new Date(NOW).toISOString();
     const cleaned = await cleanupSystem(root, { target: 'backups', olderThan });
     expect(cleaned.kept).toEqual([
-      { id: good, reason: expect.stringContaining('the newest backup with 4 task(s)') },
+      { id: good, reason: expect.stringContaining('the newest backup that holds any: 4 task(s)') },
     ]);
     expect(left()).toEqual([good]);
     expect(existsSync(join(dir, `${good}.meta.json`))).toBe(true);
   });
+});
+
+describe('random histories, judged by what lies on the disk', () => {
+  /** Rows of each kind in a file, read without the code under test; none when it is damaged. */
+  function rows(file: string, tables: readonly string[]): number[] {
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(file, { readOnly: true });
+      const open = db;
+      if (open.prepare('PRAGMA integrity_check').get()?.['integrity_check'] !== 'ok')
+        return tables.map(() => 0);
+      return tables.map((t) => Number(open.prepare(`SELECT count(*) AS n FROM ${t}`).get()?.['n']));
+    } catch {
+      return tables.map(() => 0);
+    } finally {
+      db?.close();
+    }
+  }
+
+  for (const [store, tables, holdKeys, words] of [
+    ['project', ['tasks_tasks'], ['tasks'], ['task(s)']],
+    [
+      'global',
+      ['brain_observations', 'nexus_project_registry'],
+      ['memory', 'projects'],
+      ['memory entries', 'project(s)'],
+    ],
+  ] as const)
+    it(`keeps the newest and the largest of each kind through every command: ${store}`, async () => {
+      const root = mkdtempSync(join(tmpdir(), 'cleo-random-backups-'));
+      vi.stubEnv('CLEO_ROOT', undefined);
+      vi.stubEnv('CLEO_DIR', undefined);
+      vi.stubEnv('CLEO_HOME', join(root, 'home'));
+      let seed = 20261231;
+      const random = (n: number): number => {
+        seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+        return Math.floor((seed / 0x80000000) * n);
+      };
+      const templates = new Map<string, string>();
+      const write = (file: string, live: readonly number[]): void => {
+        const key = live.join('-');
+        let template = templates.get(key);
+        if (template === undefined) {
+          template = join(root, `template-${key}.db`);
+          const db = new DatabaseSync(template);
+          tables.forEach((table, i) => {
+            db.exec(`CREATE TABLE ${table}(id INTEGER)`);
+            for (let n = 0; n < (live[i] ?? 0); n++) db.exec(`INSERT INTO ${table} VALUES (${n})`);
+          });
+          db.close();
+          templates.set(key, template);
+        }
+        copyFileSync(template, file);
+      };
+      try {
+        for (let history = 0; history < 12; history++) {
+          const home = join(root, `p${history}`);
+          const dir = join(home, '.cleo', 'backups', 'sqlite');
+          mkdirSync(dir, { recursive: true });
+          let at = NOW - 300 * DAY;
+          let live = tables.map(() => 100);
+          const known = new Map<string, { at: number; rows: number[] }>();
+          const check = async (what: string, run: () => unknown) => {
+            await run();
+            const there = readdirSync(dir);
+            const newestFirst = [...known].sort(([, a], [, b]) => b.at - a.at);
+            tables.forEach((table, kind) => {
+              const holders = newestFirst.filter(([, copy]) => (copy.rows[kind] ?? 0) > 0);
+              const newest = holders[0];
+              if (newest === undefined) return;
+              const most = Math.max(...holders.map(([, copy]) => copy.rows[kind] ?? 0));
+              const label = `history ${history}, ${what}, ${table}`;
+              expect(there, label).toContain(newest[0]);
+              if (most >= 4 && most > 2 * (newest[1].rows[kind] ?? 0))
+                expect(
+                  there.some((name) => known.get(name)?.rows[kind] === most),
+                  `${label}: ${most}`,
+                ).toBe(true);
+            });
+            for (const name of known.keys()) if (!there.includes(name)) known.delete(name);
+          };
+          for (let step = 0; step < 45; step++) {
+            at += (1 + random(5 * 24)) * 3_600_000;
+            const stamp = formatBackupTimestamp(new Date(at));
+            const dice = random(100);
+            if (dice < 25) {
+              // Loss in one step or in several, growth, each kind on its own.
+              const kind = random(tables.length);
+              const now = live[kind] ?? 0;
+              live = live.with(
+                kind,
+                [0, Math.floor(now / 2) + 1, Math.floor(now / 3), now + 1, now * 2, 40][
+                  random(6)
+                ] ?? 0,
+              );
+              if ((live[kind] ?? 0) > 200) live = live.with(kind, 200);
+            } else if (dice < 80) {
+              const type = ['snapshot', 'migration', 'session'][random(3)] ?? '';
+              const id = `${type}-${stamp}`;
+              const name = type === 'session' ? `tasks-${stamp}.db` : `cleo.db.${id}`;
+              const file = join(dir, name);
+              write(file, live);
+              const damaged = random(12) === 0;
+              if (damaged) writeFileSync(file, readFileSync(file).fill(0xff, 4096));
+              if (type !== 'session')
+                writeFileSync(
+                  join(dir, `${id}.meta.json`),
+                  JSON.stringify({
+                    backupId: id,
+                    type,
+                    timestamp: new Date(at).toISOString(),
+                    files: ['cleo.db'],
+                    // Half of them have the count in their record, also of a copy damaged since.
+                    ...(random(2) === 0
+                      ? { holds: Object.fromEntries(holdKeys.map((key, i) => [key, live[i]])) }
+                      : {}),
+                  }),
+                );
+              known.set(name, {
+                at: Math.floor(at / 1000),
+                rows: damaged ? tables.map(() => 0) : rows(file, tables),
+              });
+              if (type !== 'session')
+                await check(`${step} rotate ${type}`, () =>
+                  rotateBackupDir(dir, 1 + random(4), type),
+                );
+              if (type !== 'snapshot') continue;
+              const said = droppedContentNotice(dir, id) ?? '';
+              for (const [, named, count, word] of said.matchAll(
+                /(\S+) holds (\d+) (task\(s\)|memory entries|project\(s\))/g,
+              )) {
+                // `This backup holds …` speaks of the one just made.
+                if (named === undefined || named === 'backup') continue;
+                const copy = named.startsWith('session-end-')
+                  ? `tasks-${named.slice('session-end-'.length)}.db`
+                  : `cleo.db.${named}`;
+                expect(existsSync(join(dir, copy)), said).toBe(true);
+                const kind = words.findIndex((one) => one === word);
+                expect(rows(join(dir, copy), tables)[kind], said).toBe(Number(count));
+              }
+            } else if (dice < 88)
+              await check(`${step} byte cap`, () => enforceBackupByteCap(dir, 1 + random(60_000)));
+            else if (dice < 95)
+              await check(`${step} cleanup`, () =>
+                cleanupSystem(home, {
+                  target: 'backups',
+                  olderThan: new Date(at - random(3) * 10 * DAY).toISOString(),
+                }),
+              );
+            else
+              await check(`${step} prune`, () =>
+                pruneLegacyBackups(home, { dryRun: false, nowMs: NOW + 400 * DAY }),
+              );
+          }
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
 });
 
 describe('backups of a real store', () => {
@@ -225,7 +460,7 @@ describe('backups of a real store', () => {
     const said: (string | undefined)[] = [];
     for (let i = 0; i < 4; i++)
       said.push((await createBackup(env.tempDir, { maxSnapshots: 2 })).dropped);
-    expect(said[0]).toContain(`${good.backupId} holds 1 task(s) and is kept from rotation`);
+    expect(said[0]).toContain(`${good.backupId} holds 1 task(s), kept from rotation`);
     expect(said[0]).toContain(`cleo restore backup --id ${good.backupId} --dry-run`);
     expect(said.slice(1)).toEqual([undefined, undefined, undefined]);
     expect(existsSync(join(dir, `cleo.db.${good.backupId}`))).toBe(true);
@@ -239,7 +474,14 @@ describe('backups of a real store', () => {
     const empty = await createBackup(env.tempDir, {});
     const name = (age: number) => `tasks-${formatBackupTimestamp(new Date(NOW - age * DAY))}.db`;
     mkdirSync(dir, { recursive: true });
+    // Lost in steps: the one task of the store was the last.
     copyFileSync(join(made.path, `cleo.db.${made.backupId}`), join(dir, name(60)));
+    [100, 55, 30, 16, 9, 5, 3].forEach((tasks, i) => {
+      const db = new DatabaseSync(join(dir, name(70 - i)));
+      db.exec('CREATE TABLE tasks_tasks(id INTEGER)');
+      for (let n = 0; n < tasks; n++) db.exec(`INSERT INTO tasks_tasks VALUES (${n})`);
+      db.close();
+    });
     for (const id of [made.backupId])
       for (const file of readdirSync(dir)) if (file.includes(id)) rmSync(join(dir, file));
     for (let age = 1; age < 30; age++)
@@ -247,6 +489,8 @@ describe('backups of a real store', () => {
     await vacuumIntoBackup({ cwd: env.tempDir, mode: 'required' });
     const snapshots = readdirSync(dir).filter((file) => /^tasks-.*\.db$/.test(file));
     expect(snapshots).toContain(name(60));
+    expect(snapshots).toContain(name(70));
+    expect(snapshots).not.toContain(name(69));
     expect(snapshots.length).toBeLessThan(15);
   });
 

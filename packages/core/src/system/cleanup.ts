@@ -103,7 +103,8 @@ export async function cleanupSystem(
                     if (!dryRun) {
                       unlinkSync(metaFilePath);
                       for (const bf of readdirSync(fullDir)) {
-                        if (bf.includes(meta.backupId)) {
+                        // Not `includes`: `<id>-2` is another backup, which may be the one to keep.
+                        if (bf.endsWith(`.${meta.backupId}`)) {
                           try {
                             unlinkSync(join(fullDir, bf));
                           } catch {
