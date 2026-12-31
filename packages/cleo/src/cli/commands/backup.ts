@@ -100,6 +100,11 @@ const addCommand = defineCommand({
       type: 'string',
       description: 'Attach a human-readable note to the backup (recorded in the meta sidecar)',
     },
+    keep: {
+      type: 'string',
+      description:
+        'Keep this backup from every rotation until cleo backup release, and say why (T16713)',
+    },
     global: {
       type: 'boolean',
       description:
@@ -107,6 +112,11 @@ const addCommand = defineCommand({
     },
   },
   async run({ args }) {
+    if (args.keep !== undefined && args.keep.trim() === '') {
+      cliError('--keep needs the reason why the backup is kept', 6, { name: 'E_VALIDATION' });
+      process.exitCode = 6;
+      return;
+    }
     await dispatchFromCli(
       'mutate',
       'admin',
@@ -115,10 +125,72 @@ const addCommand = defineCommand({
         type: 'snapshot',
         note: args.note ?? (args.destination ? `destination:${args.destination}` : undefined),
         includeGlobal: args.global === true,
+        ...(args.keep !== undefined ? { keep: args.keep } : {}),
         ...(typeof args.destination === 'string' ? { destination: args.destination } : {}),
       },
       { command: 'backup' },
     );
+  },
+});
+
+/** The arguments `cleo backup keep` and `cleo backup release` share. */
+const keepArgs = {
+  id: {
+    type: 'positional',
+    description: 'Backup id, as cleo backup list shows it',
+    required: true,
+  },
+  reason: { type: 'string', description: 'Why', required: true },
+  scope: {
+    type: 'string',
+    description: 'project (default) or global: which store the backup is of',
+    default: 'project',
+  },
+} as const;
+
+/** Dispatch `keep` or `release` of one backup (T16713). */
+async function dispatchKeep(
+  action: 'keep' | 'release',
+  args: { id: string; reason: string; scope: string },
+): Promise<void> {
+  await dispatchFromCli(
+    'mutate',
+    'admin',
+    'backup',
+    { action, backupId: args.id, reason: args.reason, scope: args.scope },
+    { command: 'backup' },
+  );
+}
+
+/**
+ * `cleo backup keep <id> --reason "<why>"` — keep a backup from every rotation.
+ *
+ * @task T16713
+ */
+const keepCommand = defineCommand({
+  meta: {
+    name: 'keep',
+    description: 'Keep a backup from every rotation until cleo backup release',
+  },
+  args: keepArgs,
+  async run({ args }) {
+    await dispatchKeep('keep', args);
+  },
+});
+
+/**
+ * `cleo backup release <id> --reason "<why>"` — give a kept backup back to the rotation.
+ *
+ * @task T16713
+ */
+const releaseCommand = defineCommand({
+  meta: {
+    name: 'release',
+    description: 'Give a kept backup back to the rotation; deletes nothing itself',
+  },
+  args: keepArgs,
+  async run({ args }) {
+    await dispatchKeep('release', args);
   },
 });
 
@@ -612,6 +684,8 @@ export const backupCommand = defineCommand({
     // 'create' is an alias for 'add' (citty duplicate-key pattern)
     create: addCommand,
     list: listCommand,
+    keep: keepCommand,
+    release: releaseCommand,
     export: exportCommand,
     import: importCommand,
     inspect: backupInspectSubCommand,
