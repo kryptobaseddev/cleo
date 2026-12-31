@@ -156,6 +156,7 @@ import {
   txnRefKey,
   windowOf,
 } from '../manifest-check.js';
+import { attachProjectReplica } from '../nexus-attach.js';
 import { NexusAccountError } from '../nexus-auth.js';
 import { retiredReplicasAmong, retiredReplicasOfProject } from '../nexus-cloud.js';
 import { nexusCloudActivity } from '../nexus-cloud-activity.js';
@@ -7406,6 +7407,87 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       await sync(a);
       return { a, aDb, genesis, b, bDb };
     }
+
+    it('T16694: link --rebind sends what waits behind a packed private row, without that row, and both computers go on', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const write = (m: Machine, file: string, statement: string) =>
+        on(m, async () => (await storeOf(file)).exec(statement));
+      const trySync = async (m: Machine) => {
+        const r = await on(m, () =>
+          cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
+        );
+        return { ...r.streams[0], warnings: r.warnings };
+      };
+      // As v2026.12.30 left it: a save packed beside an edit, and not sent.
+      await write(a, aDb, insertTask('T20', 'packed beside the save'));
+      await write(a, aDb, insertTask('T21', 'stands for a save'));
+      fake.beforeSegment = {
+        deviceId: a.deviceId,
+        run: async () => {
+          throw new ApiFail(403, 'E_FORBIDDEN');
+        },
+      };
+      expect((await trySync(a)).status).toBe('failed');
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        const changed = db
+          .prepare(
+            `UPDATE _sync_op SET tbl = 'tasks_saved_records', uid = 'save-1',
+               body = json_set(body, '$.t', 'tasks_saved_records', '$.u', 'save-1', '$.a.title', 'PRIVATE')
+              WHERE uid = 'uid-T21'`,
+          )
+          .run();
+        expect(Number(changed.changes)).toBe(1);
+      });
+      await write(b, bDb, insertTask('T22', 'from B meanwhile'));
+      await sync(b);
+      const s = fake.stream(STREAM);
+      const before = s.segments.length;
+      const stopped = await trySync(a);
+      expect(stopped.status).toBe('refused');
+      expect(stopped.refused).toContain('cleo project link --rebind');
+      expect(s.segments).toHaveLength(before);
+      // Receiving goes on.
+      expect(sql(a, "SELECT title FROM tasks_tasks WHERE id = 'T22'")).toHaveLength(1);
+
+      const old = a.replicaId;
+      const attached = await on(a, () =>
+        attachProjectReplica({
+          apiUrl: API,
+          bearer: a.token,
+          deviceId: a.deviceId,
+          projectId: REMOTE_PROJECT,
+          projectRoot: a.root,
+          cliVersion: '2026.12.34',
+          rebind: true,
+          fetch: fake.fetch,
+        }),
+      );
+      expect(attached.replica.reboundFrom).toBe(old);
+      a.replicaId = attached.replica.replicaId;
+      link(a);
+      const again = await trySync(a);
+      expect(again.refused ?? null).toBeNull();
+      expect(again.status).toBe('synced');
+      expect(again.warnings.find((w) => w.code === 'W_SYNC_KEPT_HERE')?.message).toContain(
+        'tasks_saved_records 1',
+      );
+      const sent = s.segments.slice(before);
+      expect(sent.map((x) => x.replicaId)).not.toContain(old);
+      expect(sent.flatMap((x) => Object.keys(x.deltas))).not.toContain('tasks_saved_records');
+
+      await sync(b);
+      expect(sql(b, "SELECT title FROM tasks_tasks WHERE id = 'T20'")).toEqual([
+        { title: 'packed beside the save' },
+      ]);
+      await write(b, bDb, insertTask('T23', 'from B after'));
+      await sync(b);
+      await sync(a);
+      expect(sql(a, "SELECT title FROM tasks_tasks WHERE id = 'T23'")).toHaveLength(1);
+      expect(sql(b, 'SELECT id FROM _sync_conflict')).toEqual([]);
+    }, 120_000);
 
     it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
       const { a, aDb, b, bDb } = await journalDevices(true);

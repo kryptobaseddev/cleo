@@ -217,53 +217,6 @@ describe('attachProjectReplica against the deployed server (review H1)', () => {
     expect(b.rebinds).toBe(0);
   });
 
-  it('gives no new replica id while rows an older CLEO packed wait, and asks before it binds (T16694)', async () => {
-    const waiting = () => {
-      const b = binder();
-      let bound = 0;
-      return {
-        rebinds: () => b.rebinds,
-        bound: () => bound,
-        binder: {
-          ...b,
-          ensure: () => {
-            bound += 1;
-            return b.ensure();
-          },
-          unsentPrivateRows: async () => 2,
-        },
-      };
-    };
-    const asked = waiting();
-    const m = api(ok);
-    const refused = await attachProjectReplica({
-      apiUrl: API,
-      bearer: TOKEN,
-      deviceId: DEVICE,
-      projectId: PROJECT,
-      projectRoot: dir,
-      cliVersion: '2026.10.0',
-      binder: asked.binder,
-      rebind: true,
-      fetch: m.fetch,
-    }).catch((e: unknown) => e);
-    expect(refused).toMatchObject({ code: 'E_NEXUS_SYNC_REFUSED' });
-    expect((refused as NexusAccountError).message).toContain('2 row(s) of saves or goals');
-    expect((refused as NexusAccountError).fix).toContain('changes of other computers still arrive');
-    expect([asked.rebinds(), asked.bound(), m.calls.length]).toEqual([0, 0, 0]);
-
-    // This user's own revoked device holds it, and another computer does: neither advises a new id.
-    for (const details of [{ holderState: 'revoked', holderSameUser: true }, {}]) {
-      const held = waiting();
-      const err = await run(api(() => ({ status: 409, details })).fetch, held.binder).catch(
-        (e: unknown) => e,
-      );
-      expect((err as NexusAccountError).fix).toContain('neither sends nor receives');
-      expect((err as NexusAccountError).fix).not.toContain('--rebind');
-      expect(held.rebinds()).toBe(0);
-    }
-  });
-
   it('--rebind mints a new replica id before attaching, and attaches that one', async () => {
     const m = api(ok);
     const b = binder();

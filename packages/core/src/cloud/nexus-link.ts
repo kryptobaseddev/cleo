@@ -573,13 +573,8 @@ export async function linkProjectToNexus(
       replica = attached.replica;
       warnings.push(...attached.warnings);
     } catch (err) {
-      // A concurrent local ownership change, or a refused rebind, must not clear the existing link.
-      if (
-        err instanceof NexusAccountError &&
-        (err.code === 'E_NEXUS_REPLICA_HOME' || err.code === 'E_NEXUS_SYNC_REFUSED')
-      ) {
-        throw err;
-      }
+      // A concurrent local ownership change must not clear the existing link.
+      if (err instanceof NexusAccountError && err.code === 'E_NEXUS_REPLICA_HOME') throw err;
       const mapped = nexusApiErrorToAccountError(err);
       const code = mapped instanceof NexusAccountError ? mapped.code : 'E_NEXUS_REQUEST_FAILED';
       const fix =

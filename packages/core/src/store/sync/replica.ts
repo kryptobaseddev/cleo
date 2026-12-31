@@ -55,7 +55,6 @@ import {
 } from '@cleocode/paths';
 import { uuidv7 } from '../../cloud/uuidv7.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
-import { DEVICE_ONLY_TABLES } from '../table-classification.js';
 import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
 import {
   clockHealDue,
@@ -617,34 +616,6 @@ function legacyBindingHome(row: ReplicaRow, realpath: string, currentHome: strin
   return owners.size === 1 ? ([...owners][0] ?? null) : null;
 }
 
-/**
- * How many rows of tables that never leave the device wait in the outbox of the
- * active replica, left by an older release: sealed, or in a segment the server
- * has not confirmed. While there are any the store must keep
- * its replica id (T16694; T16747 brings the way out).
- *
- * @param db - The store.
- * @param scope - Its scope.
- * @returns The number of rows.
- */
-export function unsentDeviceOnlyRows(db: DatabaseSync, scope: ReplicaScope): number {
-  const tables = ['_sync_op', '_sync_txn', '_sync_replica', '_sync_segment', '_sync_segment_txn'];
-  if (!tables.every((t) => hasTable(db, t))) return 0;
-  const { n } = db
-    .prepare(
-      `SELECT count(*) AS n FROM (SELECT DISTINCT o.tbl, o.uid FROM _sync_op o
-         JOIN _sync_txn t ON t.txn = o.txn
-        WHERE o.tbl IN (SELECT value FROM json_each(?))
-          AND t.replica = (SELECT replica_id FROM _sync_replica WHERE scope = ? AND retired_at IS NULL)
-          AND (t.state = 'sealed' OR EXISTS (
-            SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s
-              ON s.stream = m.stream AND s.replica_id = m.replica_id AND s.replica_seq = m.replica_seq
-             WHERE m.txn = t.txn AND s.state = 'sealed')))`,
-    )
-    .get(JSON.stringify(DEVICE_ONLY_TABLES[scope]), scope) as { n: number };
-  return Number(n);
-}
-
 /** Compare a project replica with the caller's persisted local identity without minting one. */
 export function projectReplicaBinding(
   db: DatabaseSync,
@@ -662,14 +633,12 @@ export function projectReplicaBinding(
     typeof recorded === 'string'
       ? recorded
       : legacyBindingHome(row, realpathSync(dbPath), currentHome);
-  const unsentPrivateRows = unsentDeviceOnlyRows(db, 'project');
   return {
     boundDeviceId: row.deviceId,
     boundHome,
     currentDeviceId,
     currentHome,
     matches: sameDevice && boundHome === currentHome,
-    ...(unsentPrivateRows > 0 ? { unsentPrivateRows } : {}),
   };
 }
 

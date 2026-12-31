@@ -288,7 +288,7 @@ export async function pushStream(
     const kept = onServer ? 0 : deviceOnlyRowsIn(db, o.scope, seg);
     if (kept > 0) {
       return empty(o.stream, {
-        refused: `an older CLEO packed ${kept} row(s) of saves or goals into change package ${seg.replicaSeq} of ${o.stream}; they stay on this computer now, so this package and what follows it are not sent. If you do nothing, sending stays stopped, changes of other computers still arrive, and nothing is lost. A later CLEO sends the rest without these rows (T16747)`,
+        refused: `an older CLEO packed ${kept} row(s) of saves or goals into change package ${seg.replicaSeq} of ${o.stream}; they stay on this computer now, so this package and what follows it are not sent. To send the rest without these rows, run \`cleo project link --rebind\` and then \`cleo cloud sync\`. If you do nothing, sending stays stopped, changes of other computers still arrive, and nothing is lost`,
         refusedKind: 'private-rows',
         sealed,
         built,

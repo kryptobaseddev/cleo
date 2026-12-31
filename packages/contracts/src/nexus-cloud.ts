@@ -610,8 +610,6 @@ export interface ProjectReplicaBinding {
   readonly currentHome: string;
   /** Whether this home can attach the existing replica. */
   readonly matches: boolean;
-  /** Rows of saves or goals an older CLEO left ready to send; absent when none. A new replica id is refused then (T16694). */
-  readonly unsentPrivateRows?: number;
 }
 
 /** `CloudStatusResult.local` (§4.4): what this machine knows. Locations only, never a secret. */
