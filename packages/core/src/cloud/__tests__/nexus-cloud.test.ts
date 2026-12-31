@@ -1554,6 +1554,17 @@ describe('error mapping table (§4.0.4, contracts)', () => {
     );
   });
 
+  it('requires device identity verification before reenrolled-credential recovery', () => {
+    const error = map(401, 'E_UNAUTHENTICATED', {
+      reason: 'credential-revoked',
+      revokedReason: 'reenrolled',
+    });
+    expect(error.code).toBe('E_NEXUS_NOT_SIGNED_IN');
+    expect(error.fix).toContain('verify this device ID is not in use on another active computer');
+    expect(error.fix).toContain('provision a distinct device identity');
+    expect(error.fix).not.toContain('revoke this device');
+  });
+
   it('maps the other reasons', () => {
     expect(map(401, 'E_UNAUTHENTICATED', { reason: 'session-used' }).code).toBe(
       'E_NEXUS_SESSION_EXPIRED',
