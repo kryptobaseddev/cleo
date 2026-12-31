@@ -441,4 +441,74 @@ describe('T14210 — cold open of a store at head', () => {
       expect(sql).toContain('m.name IN (');
     }
   });
+
+  const PRIVATE_META = "SELECT key FROM _sync_meta WHERE key LIKE '%saved_records%' ORDER BY key";
+  const savedTriggers = (db: DatabaseSync): unknown[] =>
+    db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%_sync_capture%' AND sql LIKE '%tasks_saved_records%'",
+      )
+      .all();
+  const save = (id: string): string =>
+    `INSERT INTO tasks_saved_records (id, kind, agent, source, revision, digest, text, links_json,
+       parts_json, origin_json, visibility, created_at) VALUES
+       ('${id}', 'state', 'lead', 'save', 1, 'd', 'PRIVATE-${id}', '{}', '[]', '{}', 'owner',
+        '2026-12-29T00:00:00.000Z')`;
+  const count = (db: DatabaseSync, table: string, where: string): number =>
+    (db.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${where}`).get() as { n: number }).n;
+
+  it.each([
+    ['from before the table existed', false],
+    ['v2026.12.32 left it: captured, sealed, triggers and the covered key', true],
+  ])('PROBE tasks_saved_records takes no part in sync after the upgrade, %s', async (_n, older) => {
+    const { sealPending } = await import('../sync/sealer.js');
+    await syncOn();
+    let db = await openStore('project');
+    db.exec("INSERT OR REPLACE INTO _sync_meta (key, value, updated_at) VALUES ('undo_enabled', '1', '2026')");
+    if (older) {
+      const like = db
+        .prepare(
+          "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'tasks_tasks' AND name LIKE '\\_sync\\_cap%' ESCAPE '\\' LIMIT 1",
+        )
+        .get() as { sql: string };
+      const name = /TRIGGER\s+(?:IF NOT EXISTS\s+)?"?(\w+)"?/i.exec(like.sql)?.[1] ?? '';
+      const own = name.replace('tasks_tasks', 'tasks_saved_records');
+      expect(own).toContain('tasks_saved_records');
+      db.exec(
+        `CREATE TRIGGER "${own}" AFTER INSERT ON tasks_saved_records BEGIN
+           INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms)
+             VALUES ('tasks_saved_records', 'I', json_object('id', NEW.id), 'u-' || NEW.id,
+                     json_object('text', quote(NEW.text)), 1); END`,
+      );
+      db.exec("INSERT INTO _sync_meta (key, value, updated_at) VALUES ('covered:tasks_saved_records', '2026', '2026')");
+      db.exec(save('old'));
+      expect(count(db, '_sync_capture', "tbl = 'tasks_saved_records'")).toBe(1);
+      expect(savedTriggers(db)).toHaveLength(1);
+    } else {
+      db.exec('DROP TABLE tasks_saved_records');
+      const gone = db
+        .prepare("DELETE FROM __drizzle_migrations WHERE name LIKE '%t16577-saved-records%'")
+        .run();
+      expect(Number(gone.changes)).toBe(1);
+    }
+    await endProcess();
+
+    db = await openStore('project'); // the upgrade
+    expect(count(db, '__drizzle_migrations', "name LIKE '%t16577-saved-records%'")).toBe(1);
+    expect(db.prepare(PRIVATE_META).all()).toEqual(older ? [{ key: 'covered:tasks_saved_records' }] : []);
+    expect(savedTriggers(db)).toEqual([]);
+    db.exec(save('new'));
+    db.exec("INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T9', 't', 'task', 'pending', 'medium')");
+    expect(count(db, '_sync_capture', "tbl = 'tasks_saved_records'")).toBe(older ? 1 : 0);
+    const sealed = sealPending(db, { scope: 'project', allowUnreleased: true });
+    expect(count(db, '_sync_op', "tbl = 'tasks_tasks'"), JSON.stringify(sealed)).toBeGreaterThan(0);
+    for (const t of ['_sync_capture', '_sync_op', '_sync_row_meta'])
+      expect(count(db, t, "tbl = 'tasks_saved_records'"), t).toBe(0);
+    expect(count(db, '_sync_op', "body LIKE '%PRIVATE%'")).toBe(0);
+    expect(count(db, 'tasks_saved_records', '1')).toBe(older ? 2 : 1);
+    await endProcess();
+    expect((await openStore('project')).prepare(PRIVATE_META).all()).toEqual(
+      older ? [{ key: 'covered:tasks_saved_records' }] : [],
+    );
+  }, 120_000);
 });
