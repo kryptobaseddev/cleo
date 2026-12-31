@@ -123,7 +123,7 @@ import {
   scanSection,
   sha256File,
 } from '../store/portable-bundle-scan.js';
-import { writeRestoreMarker } from '../store/restore-marker.js';
+import { holdRestoreMarker, type RestoreMarkerHold } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
 import { localBacklog } from '../store/sync/apply-intent.js';
@@ -4136,18 +4136,18 @@ async function assertStoreQuiescent(
  *
  * @param t - The store.
  * @param releaseStore - Has a process of ours that holds it let go.
- * @returns Lets the store go again.
+ * @returns The hold; `release` lets the store go again.
  */
 async function holdStore(
   t: VaultTarget,
   releaseStore: (() => Promise<void>) | undefined,
-): Promise<() => void> {
-  const release = writeRestoreMarker(t.dbPath, 'vault');
+): Promise<RestoreMarkerHold> {
+  const marker = holdRestoreMarker(t.dbPath, 'vault');
   try {
     await assertStoreQuiescent(t, releaseStore);
-    return release;
+    return marker;
   } catch (err) {
-    release();
+    marker.release();
     throw err;
   }
 }
@@ -4389,7 +4389,7 @@ async function pullVaultOnlyEntries(a: {
           )
       : [];
   const work = tempDir('cleo-vault-pull-');
-  let releaseMarker: (() => void) | null = null;
+  let marker: RestoreMarkerHold | null = null;
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
     const restored = await journal.restoreCheckpointTo(
@@ -4436,7 +4436,7 @@ async function pullVaultOnlyEntries(a: {
       throw vaultError('E_NEXUS_VAULT_VERIFY_FAILED', 'Missing verified snapshot section');
     const { sectionRoot, primaryRel } = sectionScan(t);
     const { section } = preparePortablePlacement(original, sectionRoot, t.scope === 'global');
-    releaseMarker = await holdStore(t, a.releaseStore);
+    marker = await holdStore(t, a.releaseStore);
     const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
@@ -4489,7 +4489,7 @@ async function pullVaultOnlyEntries(a: {
       warnings: [...warnings, ...conn.state.drainWarnings()],
     };
   } finally {
-    releaseMarker?.();
+    marker?.release();
     releaseScratch(work);
   }
 }
@@ -4684,14 +4684,14 @@ async function restoreNexusVaultImpl(
   const work = tempDir('cleo-vault-restore-');
   // T13258: the restore-in-progress marker, held from before the safety backup
   // until the placement is done; every store open refuses meanwhile.
-  let releaseMarker: (() => void) | null = null;
+  let marker: RestoreMarkerHold | null = null;
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
     const restored = await journal.restoreCheckpointTo(target, key.signers, bundlePath, {
       minCoversSeq: opts.checkpointId ? 0 : (synced?.lastCoversSeq ?? 0),
     });
     if (hasLocal) {
-      releaseMarker = await holdStore(t, opts.releaseStore);
+      marker = await holdStore(t, opts.releaseStore);
       opts.onReplace?.({
         scope: t.scope,
         target: t.storeRoot,
@@ -4800,8 +4800,15 @@ async function restoreNexusVaultImpl(
           }
           // Checked again under the lock, with the marker held.
           fs.mkdirSync(path.dirname(t.dbPath), { recursive: true });
-          releaseMarker ??= writeRestoreMarker(t.dbPath, 'vault');
+          marker ??= holdRestoreMarker(t.dbPath, 'vault');
           if (hasLocal) await assertStoreQuiescent(t);
+          if (!marker.intact()) {
+            throw vaultError(
+              'E_NEXUS_VAULT_STORE_BUSY',
+              `the restore held ${t.dbPath} so long that others may have written to it since the safety backup; nothing was replaced`,
+              'run the command again while no other cleo works in this store',
+            );
+          }
           // Keep this machine's own state: local-only tables and columns,
           // credentials (T12966, T12967). A store new to this machine is
           // carried against none, so no machine state of the pusher's arrives
@@ -4871,8 +4878,8 @@ async function restoreNexusVaultImpl(
           }
         }
       } finally {
-        releaseMarker?.();
-        releaseMarker = null;
+        marker?.release();
+        marker = null;
       }
       // Deletions propagate: what the snapshot no longer lists goes (T13004);
       // without a synced snapshot, only --force removes anything (T13020).
@@ -4940,7 +4947,7 @@ async function restoreNexusVaultImpl(
       warnings,
     };
   } finally {
-    releaseMarker?.();
+    marker?.release();
     releaseScratch(work);
   }
 }

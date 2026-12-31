@@ -275,7 +275,7 @@ function tellReplacement(what: VaultReplacement): void {
       : ` ${unsent === null ? 'Changes' : `${unsent} change(s)`} that were not sent yet will be in that backup only.`;
   process.stderr.write(
     terminalSafe(
-      `Replacing the ${what.scope} store in ${what.target} (tasks, files, databases) with snapshot ${snapshot.checkpointId}${by ? ` (${by})` : ''}. A backup of this store is made first.${kept}`,
+      `Replacing the ${what.scope} store in ${what.target} (tasks, files, databases) with snapshot ${snapshot.checkpointId}${by ? ` (${by})` : ''}. A backup of this store is made first.${kept} Until it is done, other cleo commands ${what.scope === 'global' ? 'of every project' : 'in this project'} wait, then refuse.`,
     ) + '\n',
   );
 }

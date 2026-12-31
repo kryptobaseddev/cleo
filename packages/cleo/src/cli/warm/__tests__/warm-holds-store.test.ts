@@ -94,6 +94,7 @@ it('a forced pull ends the warm daemon that holds the store, and says what it re
     opts.onReplace?.({ scope: 'project', target: '/x', snapshot, unsent: 3 });
     expect(written).toMatch(/\/x.*cp-9.*laptop/s);
     expect(written).toContain('3 change(s)');
+    expect(written).toContain('other cleo commands in this project wait');
     return {
       apiUrl: 'https://api.nexus.test',
       scope: 'project',
