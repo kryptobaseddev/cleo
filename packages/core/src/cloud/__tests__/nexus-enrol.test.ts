@@ -1883,6 +1883,54 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
   });
 
+  it('a durable copied-device hold fences restarted readers before auth or vault traffic', async () => {
+    const original = await loginToNexusDevice(flow());
+    const copied = otherMachine('held-copied-home');
+    const entry = (await devices.get(API, USER))?.unseal();
+    if (!entry || !entry.current) throw new Error('missing synthetic original');
+    await copied.devices.update((tx) => tx.set(API, USER, entry));
+    await loginToNexusDevice(flow());
+    const activeToken = await storedToken();
+    const staleResponse = await server.fetch(`${API}/v1/whoami`, {
+      headers: { Authorization: `Bearer ${entry.current.token}` },
+    });
+    expect(staleResponse.status).toBe(401);
+
+    const path = copied.devices.location;
+    const before = JSON.parse(readFileSync(path, 'utf-8'));
+    const expected = {
+      origin: API,
+      userId: USER,
+      deviceId: entry.deviceId,
+      credentialId: entry.current.credentialId,
+    };
+    const receiptStart = server.calls.length;
+    await copied.devices.holdForCopiedDeviceRecovery(expected);
+    const held = readFileSync(path, 'utf-8');
+    expect(JSON.parse(held)).toMatchObject({ version: 2, devices: before.devices });
+    // New store instances model separate processes re-reading durable state.
+    const reopened = new NexusDeviceStore(path, { cleoHome: copied.home });
+    await reopened.holdForCopiedDeviceRecovery(expected);
+    const opts = flow({ deviceStore: reopened, store: copied.sessions });
+    for (const call of [
+      () => reopened.get(API, USER),
+      () => reopened.list(),
+      () => reopened.update(() => undefined),
+      () => loginToNexusDevice(opts),
+      () => upgradeNexusSession(opts),
+      () => ensureNexusDeviceCredential(opts),
+      () => connectNexusVault(opts),
+    ]) {
+      await expect(call()).rejects.toMatchObject({ code: 'E_NEXUS_DEVICE_RECOVERY_HELD' });
+    }
+    expect(reopened.listIdentityMetadata()).toMatchObject([{ deviceId: entry.deviceId }]);
+    expect(readFileSync(path, 'utf-8')).toBe(held);
+    expect(server.calls.slice(receiptStart)).toEqual([]);
+    expect(server.live(original.device?.deviceId ?? '-').map((c) => c.token)).toEqual([
+      activeToken,
+    ]);
+  });
+
   it('a fresh account: login mints and escrows the key and certifies the device; what push does first then writes nothing', async () => {
     const result = await loginToNexusDevice(flow());
     const deviceId = result.device?.deviceId ?? '-';
