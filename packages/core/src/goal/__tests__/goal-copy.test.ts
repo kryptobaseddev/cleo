@@ -1638,6 +1638,23 @@ describe('cleo goal resume (T16589)', () => {
     expect(folder()).toEqual(before);
   }, 60_000);
 
+  it('T16775: an import that never answers names the goal and the next command', async () => {
+    await copyGoals(root);
+    rmSync(goal, { recursive: true });
+    closeDb();
+    writeFileSync(join(bin, 'cleo-goal'), `#!/bin/sh\n${HANGS}`, { mode: 0o755 });
+    limit.ms = 1_000;
+    expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_IMPORT_REFUSED',
+        message: expect.stringMatching(/ship-a.* did not answer within/),
+        fix: expect.stringMatching(/^(?!Another session).*cleo goal status --open/),
+      },
+    });
+    expect(existsSync(goal)).toBe(false);
+  }, 60_000);
+
   it('T16775: a take-over that was answered counts, though the engine then never exits', async () => {
     const runtime = join(bin, 'cleo-goal');
     renameSync(runtime, `${runtime}-original`);
