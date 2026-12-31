@@ -5,9 +5,9 @@
  *
  * CLEO answers with the functions behind its commands, AKB with the checked reader of
  * an export. Each row is asked twice: of both sides, and once more as a negative control
- * that must give another answer. For rights and for validity the control is a changed
- * store: one memory in a copy is no longer private, or no longer replaced, and AKB answers
- * from an export of that copy. In the other rows the control swaps an answer of one side
+ * that must give another answer. For rights, validity and the status the control is a changed
+ * store: one memory in a copy is no longer private, no longer replaced, or says its status in
+ * its text, and AKB answers from an export of that copy. In the other rows the control swaps an answer of one side
  * for a wrong one. That shows that the row can tell the two apart, not what another store
  * would give. The exports here are of a project store; both scopes are compared row by row in
  * akb-compare.test.ts.
@@ -159,6 +159,8 @@ describe('what each operation gives in CLEO and in AKB', () => {
     'no longer replaced':
       'UPDATE brain_decisions SET superseded_by = NULL, invalid_at = NULL, ' +
       "confirmation_state = 'proposed' WHERE id = 'D-old'",
+    'says its status in the text':
+      "UPDATE brain_decisions SET rationale = 'Two writers proposed it' WHERE id = 'D-lock'",
   } as const;
 
   const LOCK = 'decision:D-lock';
@@ -289,7 +291,7 @@ describe('what each operation gives in CLEO and in AKB', () => {
       verdict: 'different',
       reason:
         'AKB 0.16.0 takes the last s for a plural and cuts it before it looks for beginnings. ' +
-        'Two letters are left here, too few. A loss of AKB, as with ses for session.',
+        'Two letters are left here, too few. A loss of AKB, as with ses and obs.',
       ask: async ({ cleo, akb }) => ({ cleo: await cleo.find('bes'), akb: await akb.find('bes') }),
       gives: { cleo: [CONFIG], akb: [] },
       wrong: ({ akb }) => ({ akb: { find: () => akb.find('beside') } }),
@@ -306,7 +308,7 @@ describe('what each operation gives in CLEO and in AKB', () => {
         akb: [await akb.find('proposed'), await akb.find('pro')],
       }),
       gives: { cleo: [[], []], akb: [[], []] },
-      wrong: ({ akb }) => ({ akb: { find: () => akb.find('archive') } }),
+      wrong: 'says its status in the text',
     },
     {
       operation: 'find',
