@@ -4,7 +4,7 @@
 CLEO work: T14459 AC2–4 (owner-question route, park independent work, authenticated
 correlation), T14302 (park-and-continue), T15989 (exact task block), T15699 (native
 wait lifecycle), T16696 (multiple questions), T16821 AC6–7 (deduplicated escalation
-and opaque events). This is a partial implementation; those acceptance criteria are not closed. CI and independent review remain gates.
+and opaque events). This is a partial implementation; those acceptance criteria are not closed. CI, independent review and real staged lead/mobile acceptance remain gates.
 
 ## Known gap
 
@@ -20,14 +20,14 @@ provider response or resume.
 ## Contract and implementation stages
 
 1. Use existing `cleo ask <task>` to persist/park the explicit question. The
-   `cleo ask relay <decisionId>` local preparation entrypoint verifies the active main bound session,
+   `cleo ask relay <decisionId>` local preparation entrypoint verifies the exact active admitted lead session,
    exact proposed D-record, project ID/owner enrollment, provider/generation,
    offered options and matching task hold. Persist a random UUID request ID,
    immutable request hash, issue/expiry (at most 24h), and pending state before
    sending anything. One current request per question; re-render identical
    pending request rather than minting duplicate notices. If the actual native
    provider is waiting, record that separately; don't claim detached resume
-   support. This first route accepts only a positively identified, bound provider whose CAAMP capability is explicitly `none` for native question tools; unknown or native-capable providers are refused even if no wait metadata exists. Existing wait rows use the strict actual lifecycle schema. Continue unrelated work only where the harness supports it.
+   support. This first route accepts only the actual orchestrator-admitted detached Claude lead: the adapter launches `--print --tools ""`, the unique explicit local admission record names its exact CLEO/provider session and process birth, and AgentMBX verifies the current lead role, mailbox holder and pinned generation/seat epoch. Interactive, unknown, ambiguous, stale process/lease, worker and malformed records refuse. The source checks the live holder outside the DB transaction, then rechecks the exact local record/pin and session generation inside it. The remote holder observation is statement-time evidence, not an atomic cross-service lease lock. Generic persisted provider labels or missing native lifecycle metadata are not detached proof. Existing wait rows use the strict actual lifecycle schema. Continue unrelated work only where the harness supports it.
 2. Publish an opaque event/locally authenticated encrypted AgentMBX owner
    question. Do not include question text in public wake payloads. Owner UI
    resolves the current request using authenticated owner identity, displays
@@ -37,11 +37,11 @@ provider response or resume.
    generic approval, and an arbitrary trust label cannot substitute.
 3. The helper in `owner-question-receipt.ts` supplies fixed-order request hash
    and answer bytes with domain separation, strict receipt shape, exact
-   decision/project/session/generation/nonce/option/expiry matching and actual
+   decision/project/session/generation/admitted-detached-proof/nonce/option/expiry matching and actual
    Ed25519 verification. It receives current trusted owner key and current
    persisted request from the local authority layer, never from caller-supplied
    answer metadata. The local consumer separately reads the exact source through AgentMBX CLI and checks direct OWNER trust,
-   matching framed boundary, no unrelated/external taint (including a separate origin header), strict structured
+   matching framed boundary and exact pinned AgentMBX 0.5.132 local/verified-paired-host direct OWNER trust (never legacy unsigned or delegated), no unrelated/external taint (including a separate origin header), strict structured
    body. Do not parse untrusted content as header.
 4. The local consumer uses the project transaction to re-read
    current request and expiry, current owner key and session generation, exact
@@ -57,7 +57,7 @@ provider response or resume.
    status says so. No simulated keypress, default choice, fabricated provider ACK,
    or unrelated approval action.
 
-## Gates before wiring any consumer
+## Gates before release
 
 - Real local project DB fixture with authorized synthetic owner key; unrelated
   signed owner notice and valid receipt for another question/project/session/
@@ -73,10 +73,12 @@ provider response or resume.
 - Existing `--via mbx-owner` now requires a prepared exact receipt in this draft, not header-only authority. Prepared requests must not be bypassable with manually asserted `--via ask-tool`;
   actual native hook matching stays explicit. Document behavior to both agents
   and owner; never default a choice.
-- Owner mobile signer, event delivery/ack, and native acknowledgement are still missing. The local consumer calls the existing enrolled-owner authority resolver; real enrollment and transaction behavior require CI fixtures and staged acceptance. No live owner prompt, grant, mail, or task has been changed.
+- The detached lead no-hands command-runner allow-list still needs narrowly scoped explicit receipt verbs (no manual ask-tool/local authority), and the owner mobile signer, event delivery/ack, and native acknowledgement are still missing. The local consumer calls the existing enrolled-owner authority resolver; real enrollment and transaction behavior require CI fixtures and staged acceptance. No live owner prompt, grant, mail, or task has been changed.
 
 ## Cryptographic fixture
 
 The included Vitest fixture uses real generated Ed25519 owner/foreign keys and
 signed exact/incorrect claims; it covers mismatched binding, altered options,
-wrong owner, expiry, unrelated notice and tampering. It does **not** prove the native provider path. The DB tests exercise concurrent receipt application and prepared ask-tool bypass against the local consumer; execution remains pending.
+wrong owner, expiry, unrelated notice and tampering. It does **not** prove the native provider path. The isolated DB tests exercise concurrent exact receipt application/cold recovery, rollback, prepared ask-tool bypass, and synthetic admitted lead records with actual process birth and mocked holder/enrollment. A real staged lead, owner mobile signer and remote provider acknowledgement remain separate gates.
+
+Focused isolated Vitest run: 38 owner-ask DB tests and 15 receipt crypto tests passed (53/53). The owner enrollment and AgentMBX holder/frame are synthetic fixtures; actual process birth and project SQLite transactions are real. No claim of a live owner receipt or staged provider run.

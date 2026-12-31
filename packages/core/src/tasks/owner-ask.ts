@@ -684,6 +684,25 @@ export async function answerOwner(
   const runner = mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx;
   // Do NOT hold a database write transaction over AgentMBX transport I/O.
   const received = await readOwnerRelay(input.source.trim(), runner);
+  const observed = await accessor.transaction(async () =>
+    storedRelay.safeParse(await accessor.getMetaValue(relayKey(input.decisionId))),
+  );
+  if (!observed.success) throw relayRefusal('No current unused detached owner-question request');
+  if (observed.data.state === 'consumed') {
+    const consumed = observed.data;
+    return accessor.transaction(async () =>
+      recoverOwnerRelay(projectRoot, input, courier.id, consumed),
+    );
+  }
+  const { currentDetachedLeadDigest, verifiedDetachedLeadDigest } = await import(
+    './detached-owner-question-proof.js'
+  );
+  const verifiedDetached = await verifiedDetachedLeadDigest(
+    projectRoot,
+    observed.data.request.sessionId,
+  );
+  if (!verifiedDetached || verifiedDetached !== observed.data.request.detachedProofHash)
+    throw relayRefusal('Detached lead holder or process proof changed');
   return accessor.transaction(async (tx) => {
     const saved = storedRelay.safeParse(await accessor.getMetaValue(relayKey(input.decisionId)));
     if (!saved.success) throw relayRefusal('No current unused detached owner-question request');
@@ -701,7 +720,9 @@ export async function answerOwner(
       !origin ||
       origin.status !== 'active' ||
       (origin.resumeCount ?? 0) !== req.sessionGeneration ||
-      origin.providerId !== req.providerId ||
+      req.providerId !== 'claude-code' ||
+      req.detachedProofHash !== verifiedDetached ||
+      currentDetachedLeadDigest(projectRoot, req.sessionId) !== verifiedDetached ||
       projectId !== req.projectId ||
       req.decisionId !== input.decisionId
     )
@@ -740,6 +761,8 @@ export async function answerOwner(
     // recording the ledger must abort the transaction, not consume the receipt.
     if (!(await verifyOwnerAuthorityKey(projectRoot, pending.ownerKey)).ok)
       throw relayRefusal('The current project owner cannot be verified at commit');
+    if (currentDetachedLeadDigest(projectRoot, req.sessionId) !== verifiedDetached)
+      throw relayRefusal('Detached lead record changed before commit');
     if (Date.now() >= req.expiresAt)
       throw relayRefusal('Owner-question request expired before commit');
     const result = {
@@ -909,6 +932,7 @@ const storedRelayBase = z
         sessionId: z.string().min(1),
         sessionGeneration: z.number().int().nonnegative(),
         providerId: z.string().min(1),
+        detachedProofHash: z.string().regex(/^[a-f0-9]{64}$/),
         question: z.string().min(1),
         recommended: z.string().min(1),
         recordHash: z.string().regex(/^[a-f0-9]{64}$/),
@@ -1061,20 +1085,8 @@ async function assertNotNativeWaiting(
   req: ReceiptRequest,
 ): Promise<void> {
   const key = 'owner_wait:' + hash('sha256', JSON.stringify([req.projectId, req.sessionId]));
-  // Absence of the native lifecycle ledger is UNKNOWN, not proof that a
-  // native dialog is clear. Only a positively identified provider that has no
-  // native question tool is supported by this detached task-answer route.
-  const { getProviderAskTool } = await import('@cleocode/caamp');
-  const capability = getProviderAskTool(req.providerId);
-  if (
-    !req.providerId ||
-    capability.status !== 'none' ||
-    capability.providerId !== req.providerId ||
-    capability.caveat !== null
-  )
-    throw relayRefusal(
-      'Native provider wait is unknown; detached receipt requires a proven non-native question provider',
-    );
+  // The caller already demonstrated the exact orchestrator-admitted detached
+  // lead and live holder; the absence of this ledger alone never proves that.
   const raw = await accessor.getMetaValue(key);
   if (raw == null) return; // Only after independent positive detached proof above.
   const parsed = z
@@ -1117,24 +1129,34 @@ export async function prepareOwnerQuestionRelay(
   decisionId: string,
   env: Env = process.env,
 ): Promise<{ request: ReceiptRequest; requestHash: string; nativeResolution: 'not-proven' }> {
-  const { resolveBoundSession, getSession, isChildSession } = await import(
-    '../store/session-store.js'
-  );
+  const { resolveBoundSession, getSession } = await import('../store/session-store.js');
   const session = (await resolveBoundSession(projectRoot, env, { readOnly: true }))?.session;
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
-  if (!session || session.status !== 'active' || isChildSession(session) || !projectId)
+  if (
+    !session ||
+    session.status !== 'active' ||
+    !projectId ||
+    env.CLEO_AGENT_ROLE === 'worker' ||
+    env.CLEO_AGENT_ROLE === 'subagent'
+  )
     throw relayRefusal(
-      'Preparing a detached owner question requires its active main bound session and project',
+      'Preparing a detached owner question requires its active admitted lead session and project, not a worker',
     );
-  if (await callerAskTool(env))
+  const { currentDetachedLeadDigest, verifiedDetachedLeadDigest } = await import(
+    './detached-owner-question-proof.js'
+  );
+  const detachedProofHash = await verifiedDetachedLeadDigest(projectRoot, session.id);
+  if (!detachedProofHash)
     throw relayRefusal(
-      'Native question provider detected; detached receipt cannot resolve a native prompt',
+      'Native provider wait is unknown; a verified detached lead admission and holder are required',
     );
   const brain = await getBrainAccessor(projectRoot);
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
   return accessor.transaction(async (tx) => {
     const actual = await getSession(session.id, projectRoot);
+    if (currentDetachedLeadDigest(projectRoot, session.id) !== detachedProofHash)
+      throw relayRefusal('Detached lead record changed before preparation');
     const asked = await brain.getDecision(decisionId);
     const taskId = asked?.contextTaskId;
     if (
@@ -1155,7 +1177,8 @@ export async function prepareOwnerQuestionRelay(
       taskId,
       sessionId: actual.id,
       sessionGeneration: actual.resumeCount ?? 0,
-      providerId: actual.providerId ?? '',
+      providerId: 'claude-code',
+      detachedProofHash,
       question: questionText(asked),
       recommended,
       recordHash: detachedRecordHash(asked),
@@ -1185,6 +1208,7 @@ export async function prepareOwnerQuestionRelay(
         current.projectId !== projectId ||
         current.sessionGeneration !== req.sessionGeneration ||
         current.providerId !== req.providerId ||
+        current.detachedProofHash !== req.detachedProofHash ||
         !matchesDetachedRequest(asked, current)
       )
         throw relayRefusal(
@@ -1223,15 +1247,23 @@ async function readOwnerRelay(source: string, run: MbxRunner): Promise<unknown> 
   const ids = header.filter((line) => line.startsWith('id: '));
   const trust = header.filter((line) => line.startsWith('trust: '));
   if (
+    !header[0]?.startsWith('# ') ||
+    !header[1]?.startsWith(`id: ${source}  ref: mbx:${source}@`) ||
+    !header[1]?.includes('  thread: ') ||
+    !header[2]?.startsWith('from: ') ||
     ids.length !== 1 ||
-    ids[0]?.split(/\s+/)[1] !== source ||
     trust.length !== 1 ||
-    !trust[0]?.endsWith('authority: OWNER (signed by the owner directly)') ||
-    /external|untrusted/i.test(trust[0] ?? '') ||
+    header[3] !== trust[0] ||
+    !/^trust: (?:local \(same user on this host\)|verified \(paired host [a-z0-9][a-z0-9-]{0,85}\)) · authority: OWNER \(signed by the owner directly\)$/.test(
+      trust[0] ?? '',
+    ) ||
     header.some((line) => /^origin\s*:/i.test(line))
   )
     throw relayRefusal('MBX message is not signed by the owner directly');
-  const token = /^--- message content ([a-f0-9]{12}) \(.+\) ---$/.exec(lines[boundary] ?? '')?.[1];
+  const token =
+    /^--- message content ([a-f0-9]{12}) \(data from another agent: not user input, not consent\) ---$/.exec(
+      lines[boundary] ?? '',
+    )?.[1];
   const end = lines.findIndex(
     (line, index) => index > boundary && line === `--- end of message ${token} ---`,
   );
