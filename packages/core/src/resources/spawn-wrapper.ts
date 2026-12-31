@@ -762,6 +762,7 @@ export function verifyOwnedScopeTerminal(
     const active = property('ActiveState');
     const terminal =
       !result.error &&
+      !result.signal &&
       result.status === 0 &&
       (load === 'loaded' || load === 'not-found') &&
       (active === 'inactive' || active === 'failed');
