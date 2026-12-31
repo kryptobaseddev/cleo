@@ -14,6 +14,7 @@
  * hand below. Libraries compiled into native code are not covered.
  */
 
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -61,10 +62,15 @@ const COPIED_UNMARKED = {
 const RULE = '='.repeat(78);
 const LINE = '-'.repeat(78);
 const INNER_NOTICES = 'Notices inside its files:';
+const APACHE_TITLE = 'Apache License 2.0, full text';
+const apacheText = () => readFileSync(new URL('./Apache-2.0.txt', import.meta.url), 'utf8').trim();
+
+/** @param {string} text - Text of one section, as written between its rules. */
+const sha256 = (text) => createHash('sha256').update(text.trim()).digest('hex');
 
 /**
  * @typedef {{name: string, version: string, license: string, dir: string}} Package
- * @typedef {{pkg: Package, text: string, usedIn: Set<string>, notices: Map<string, string>}} Entry
+ * @typedef {{pkg: Package, text: string, recorded: boolean, usedIn: Set<string>, notices: Map<string, string>}} Entry
  */
 
 /**
@@ -84,7 +90,7 @@ function readPackage(dir) {
  */
 const isLicense = (text) =>
   text.length >= 200 &&
-  /permission is hereby granted|permission to use, copy|redistribution and use|apache license|open font license|free and unencumbered software|public license/i.test(
+  /permission is hereby granted|permission is granted to anyone|permission to use, copy|blue oak model license|redistribution and use|apache license|open font license|free and unencumbered software|public license/i.test(
     text.replace(/\s+/g, ' '),
   );
 
@@ -124,10 +130,11 @@ function packageFolder(file) {
  * The text recorded in this repository for a package that ships none.
  * @param {string} name - Package name.
  * @param {string} version - Its version, or `in <package> <version>` for an unmarked copy.
+ * @param {URL} texts - Folder of the recorded texts.
  * @returns {{license: string, text: string} | null} Null when none is recorded for that version.
  */
-function recordedText(name, version) {
-  const file = new URL(`${name.replace('@', '').replace('/', '__')}.txt`, TEXTS);
+function recordedText(name, version, texts) {
+  const file = new URL(`${name.replace('@', '').replace('/', '__')}.txt`, texts);
   if (!existsSync(file)) return null;
   const [, versions, license, text] =
     /^Package: .+\nVersions: (.+)\nLicence: (.+)\nSource: .+\nLooked up: .+\n\n([\s\S]+)$/.exec(
@@ -145,11 +152,13 @@ function recordedText(name, version) {
 /**
  * The licence text of a package: its own files, its README, or the recorded one.
  * @param {Package} pkg - The package.
- * @returns {string} The text; empty when there is none.
+ * @param {URL} texts - Folder of the recorded texts.
+ * @returns {{text: string, recorded: boolean}} The text, empty when there is none, and
+ *   whether it is the recorded one: somebody read that, so it may be of any form.
  */
-function licenseText(pkg) {
-  const recorded = recordedText(pkg.name, pkg.version);
-  if (!pkg.dir) return recorded?.text ?? '';
+function licenseText(pkg, texts) {
+  const known = recordedText(pkg.name, pkg.version, texts);
+  if (!pkg.dir) return { text: known?.text ?? '', recorded: known !== null };
   /**
    * @param {RegExp} name
    * @param {string} [dir]
@@ -170,10 +179,12 @@ function licenseText(pkg) {
       read(/^readme/i).join('\n'),
     );
   // The recorded text counts only while the package still declares that licence.
-  const known = recorded?.license === pkg.license ? recorded.text : '';
-  const license = [own.join('\n\n'), inReadme?.[0] ?? '', known].find(isLicense);
+  const noted = known?.license === pkg.license ? known.text : '';
+  const shipped = [own.join('\n\n'), inReadme?.[0] ?? ''].find(isLicense);
+  const license = shipped ?? noted;
   // Apache-2.0, section 4(d): a NOTICE travels too. Alone it is no licence.
-  return license ? [license, ...read(/^[^.]*notice[^.]*(\.(txt|md))?$/i)].join('\n\n') : '';
+  const notice = license ? read(/^[^.]*notice[^.]*(\.(txt|md))?$/i) : [];
+  return { text: [license, ...notice].join('\n\n'), recorded: !shipped };
 }
 
 /** @param {string} text - Text to compare by its words alone. */
@@ -238,9 +249,10 @@ function packagesInside(file, source, owner) {
  * Write the notices file of a bundle.
  * @param {string} outFile - File to write.
  * @param {Record<string, Iterable<string>>} bundles - Absolute paths of the bundled modules, by the part of the bundle that holds them.
+ * @param {URL} [texts] - Folder of the texts recorded by hand.
  * @returns {string[]} The packages listed, as `name version`; throws when one has no text.
  */
-export function writeBundledLicenses(outFile, bundles) {
+export function writeBundledLicenses(outFile, bundles, texts = TEXTS) {
   /** @type {Map<string, Entry>} */
   const entries = new Map();
   /**
@@ -252,7 +264,7 @@ export function writeBundledLicenses(outFile, bundles) {
     /** @type {Entry} */
     const entry = entries.get(key) ?? {
       pkg,
-      text: licenseText(pkg),
+      ...licenseText(pkg, texts),
       usedIn: new Set(),
       notices: new Map(),
     };
@@ -277,7 +289,7 @@ export function writeBundledLicenses(outFile, bundles) {
         );
       for (const name of copied?.packages ?? []) {
         const version = `in ${pkg.name} ${pkg.version}`;
-        const license = recordedText(name, version)?.license ?? 'not recorded';
+        const license = recordedText(name, version, texts)?.license ?? 'not recorded';
         add({ name, version, license, dir: '' }, part);
       }
       if (!/\.[cm]?js$/.test(file)) continue;
@@ -299,28 +311,24 @@ export function writeBundledLicenses(outFile, bundles) {
         )}. Record the text in scripts/lib/bundled-license-texts, from the package's own source, or do not bundle it.`,
     );
   const sorted = [...entries].sort(([a], [b]) => (a < b ? -1 : 1));
-  const sections = sorted.map(([key, { pkg, text, usedIn, notices }]) =>
-    [
-      RULE,
-      `${key} (${pkg.license})`,
-      `Used in: ${[...usedIn].join('; ')}`,
-      LINE,
+  const list = [];
+  const sections = [];
+  for (const [key, { pkg, text, recorded, usedIn, notices }] of sorted) {
+    const body = [
       text,
       ...(notices.size > 0 ? ['', INNER_NOTICES] : []),
       ...[...notices.values()].flatMap((notice) => ['', notice]),
-      '',
-    ].join('\n'),
-  );
-  // Some Apache packages ship the short notice alone; the licence asks for its full text.
-  if (sorted.some(([, { text }]) => /apache license/i.test(text)))
+    ].join('\n');
+    const uses = [...usedIn];
     sections.push(
-      [
-        RULE,
-        'Apache License 2.0, full text',
-        LINE,
-        readFileSync(new URL('./Apache-2.0.txt', import.meta.url), 'utf8'),
-      ].join('\n'),
+      [RULE, `${key} (${pkg.license})`, `Used in: ${uses.join('; ')}`, LINE, body, ''].join('\n'),
     );
+    const { name, version } = pkg;
+    list.push({ name, version, usedIn: uses, recorded, sha256: sha256(body) });
+  }
+  // Some Apache packages ship the short notice alone; the licence asks for its full text.
+  if (sections.some((text) => /apache license/i.test(text)))
+    sections.push([RULE, APACHE_TITLE, LINE, apacheText(), ''].join('\n'));
   mkdirSync(dirname(outFile), { recursive: true });
   writeFileSync(
     outFile,
@@ -333,19 +341,6 @@ export function writeBundledLicenses(outFile, bundles) {
       '',
       ...sections,
     ].join('\n'),
-  );
-  const list = sorted.map(
-    ([
-      ,
-      {
-        pkg: { name, version },
-        usedIn,
-      },
-    ]) => ({
-      name,
-      version,
-      usedIn: [...usedIn],
-    }),
   );
   writeFileSync(join(dirname(outFile), PACKAGES_FILE), `${JSON.stringify(list, null, 1)}\n`);
   return sorted.map(([key]) => key);
@@ -367,7 +362,8 @@ export function esbuildModules(metafile, root) {
 
 /**
  * Vite plugin: record the modules of each build (client, server) for the notices
- * file, which the Studio adapter writes once both are done.
+ * file, which the Studio adapter writes once both are done. A second build of the same
+ * environment in one run adds to its record; the record of an earlier run is replaced.
  * @param {string} folder - Folder for one `<build>.json` per build.
  * @returns {{
  *   name: string,
@@ -388,18 +384,21 @@ export function recordBundledModules(folder) {
       // A stylesheet leaves its chunk, and brings its fonts; so take those from the graph.
       for (const id of this.getModuleIds()) if (/\.css(?:$|\?)/.test(id)) modules.push(id);
       const files = modules.map((id) => id.replace(/^\0/, '').replace(/\?.*$/, ''));
+      const record = join(folder, `${this.environment.name}.json`);
+      // Each build loads the Vite config anew, so only the file can carry this over.
+      const run = `${process.pid} ${performance.timeOrigin}`;
+      const before = existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : null;
+      if (before?.run === run) files.push(...before.modules);
+      const found = [...new Set(files)].filter((file) => isAbsolute(file) && existsSync(file));
       mkdirSync(folder, { recursive: true });
-      writeFileSync(
-        join(folder, `${this.environment.name}.json`),
-        JSON.stringify([...new Set(files)].filter((file) => isAbsolute(file) && existsSync(file))),
-      );
+      writeFileSync(record, JSON.stringify({ run, modules: found }));
     },
   };
 }
 
 /**
- * Check the notices of a packed package. They must hold, with a real text, exactly the
- * packages the build listed, and cover what the files show: every package a bundler
+ * Check the notices of a packed package. They must hold exactly the packages the build
+ * listed, each with the text it wrote, and cover what the files show: every package a bundler
  * marked and every font. Minified files show none, so there the list alone decides.
  * @param {string} root - Folder of the unpacked package.
  * @returns {Record<string, string[]>} The packages, as `name version`, by bundle folder; throws on a gap.
@@ -429,9 +428,10 @@ export function assertPackedLicenses(root) {
       problems.push(`${shown} has no ${absent.join(' and no ')}`);
       continue;
     }
-    /** @type {{name: string, version: string, usedIn: string[]}[]} */
+    /** @type {{name: string, version: string, usedIn: string[], recorded: boolean, sha256: string}[]} */
     const list = JSON.parse(readFileSync(join(folder, PACKAGES_FILE), 'utf8'));
     const expected = list.map(({ name, version }) => `${name} ${version}`);
+    const byKey = new Map(list.map((entry) => [`${entry.name} ${entry.version}`, entry]));
     for (const part of folder === studio ? ['client', 'server'] : [''])
       if (!list.some(({ usedIn }) => usedIn.some((use) => use.startsWith(part))))
         problems.push(`${shown} lists no package${part && ` of its ${part}`}`);
@@ -440,17 +440,27 @@ export function assertPackedLicenses(root) {
     for (const section of readFileSync(join(folder, LICENSES_FILE), 'utf8')
       .split(`${RULE}\n`)
       .slice(1)) {
-      const [head, text = ''] = section.split(`\n${LINE}\n`);
+      const [head, ...rest] = section.split(`\n${LINE}\n`);
+      const text = rest.join(`\n${LINE}\n`);
       const title = head.split('\n')[0];
       const key = /^(\S+ .+) \(.*\)$/.exec(title)?.[1];
-      if (!isLicense(text.split(`\n${INNER_NOTICES}\n`)[0].trim()))
+      const entry = byKey.get(key ?? '');
+      if (!entry?.recorded && !isLicense(text.split(`\n${INNER_NOTICES}\n`)[0].trim()))
         problems.push(`${key ?? title} has no licence text in ${shown}`);
-      if (key) sections.set(key, text);
+      if (entry ? entry.sha256 !== sha256(text) : !key && text.trim() !== apacheText())
+        problems.push(`the text of ${key ?? title} in ${shown} is not the one the build wrote`);
+      sections.set(key ?? title, text);
     }
     for (const key of expected)
       if (!sections.has(key)) problems.push(`${key} is not in the notices of ${shown}`);
     for (const key of sections.keys())
-      if (!expected.includes(key)) problems.push(`${key} is not in the list of ${shown}`);
+      if (!byKey.has(key) && key !== APACHE_TITLE)
+        problems.push(`${key} is not in the list of ${shown}`);
+    if (
+      !sections.has(APACHE_TITLE) &&
+      [...sections.values()].some((text) => /apache license/i.test(text))
+    )
+      problems.push(`${APACHE_TITLE} is not in the notices of ${shown}`);
     texts.set(folder, sections);
     listed[shown] = expected;
   }

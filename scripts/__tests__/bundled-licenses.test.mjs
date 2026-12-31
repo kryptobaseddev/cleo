@@ -2,6 +2,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -132,6 +133,29 @@ describe('writeBundledLicenses', () => {
     }
   });
 
+  it('knows the Zlib and Blue Oak texts, and takes a short one that somebody recorded', () => {
+    const file = install('zlib', {
+      LICENSE: `Copyright 2020 Z\n\n${'This software is provided as-is. '.repeat(6)}Permission is granted to anyone to use this software for any purpose.`,
+    });
+    const oak = install('oak', {
+      LICENSE: `# Blue Oak Model License\n\nVersion 1.0.0\n\n${'Everyone may use it. '.repeat(10)}`,
+    });
+    const fair = install(
+      'fair',
+      { LICENSE: 'Usage of the works is permitted.' },
+      { license: 'Fair' },
+    );
+    const texts = pathToFileURL(join(root, 'texts/'));
+    const write = () => writeBundledLicenses(notices(), { dist: [file, oak, fair] }, texts);
+    expect(write).toThrow(/without a licence text: fair 1\.0\.0 \(Fair; dist\)\./);
+    put(
+      'texts/fair.txt',
+      'Package: fair\nVersions: 1.x\nLicence: Fair\nSource: x\nLooked up: 2026-12-31\n\nUsage of the works is permitted.\n',
+    );
+    expect(write()).toEqual(['fair 1.0.0', 'oak 1.0.0', 'zlib 1.0.0']);
+    expect(assertPackedLicenses(join(root, 'pkg')).dist).toEqual(write());
+  });
+
   it('keeps a notice that follows code on its line', () => {
     const file = install('packed', {
       LICENSE: mit('Packer'),
@@ -240,9 +264,28 @@ describe('recordBundledModules', () => {
         'a.css': { type: 'asset' },
       },
     );
-    const client = JSON.parse(readFileSync(join(root, 'record/client.json'), 'utf8'));
+    const client = JSON.parse(readFileSync(join(root, 'record/client.json'), 'utf8')).modules;
     expect(client).toEqual([script, css]);
     expect(writeBundledLicenses(notices(), { client })).toEqual(['font 1.0.0', 'used 1.0.0']);
+  });
+});
+
+describe('recordBundledModules, twice', () => {
+  it('adds a second build of the run and replaces the record of an earlier run', () => {
+    const record = join(root, 'record/client.json');
+    const files = ['one', 'two'].map((name) => install(name));
+    const build = (file) => {
+      // A new plugin each time, as Vite loads the config for each build.
+      recordBundledModules(join(root, 'record')).generateBundle.call(
+        { environment: { name: 'client' }, getModuleIds: () => [] },
+        {},
+        { 'a.js': { type: 'chunk', moduleIds: [file] } },
+      );
+      return JSON.parse(readFileSync(record, 'utf8')).modules.sort();
+    };
+    put('record/client.json', JSON.stringify({ run: 'earlier', modules: [install('old')] }));
+    expect(build(files[0])).toEqual([files[0]]);
+    expect(build(files[1])).toEqual(files);
   });
 });
 
@@ -289,6 +332,26 @@ describe('assertPackedLicenses', () => {
     expect(check).toThrow(/studio-dist lists no package of its client/);
     rmSync(studio(PACKAGES_FILE));
     expect(check).toThrow(/studio-dist has no THIRD-PARTY-PACKAGES\.json/);
+  });
+
+  it('rejects a text cut in the middle, of a package or of the Apache licence', () => {
+    writeStudio(
+      `Copyright 2023 A\n\nLicensed under the Apache License, Version 2.0.\n${'You may not use it otherwise. '.repeat(8)}`,
+    );
+    check();
+    const text = readFileSync(studio(LICENSES_FILE), 'utf8');
+    for (const [cut, name] of [
+      ['including the rights to use and copy it. ', 'in-server 1\\.0\\.0'],
+      ['You may not use it otherwise. ', 'in-client 1\\.0\\.0'],
+      ['END OF TERMS AND CONDITIONS', 'Apache License 2\\.0, full text'],
+    ]) {
+      expect(text).toContain(cut);
+      writeFileSync(studio(LICENSES_FILE), text.replace(cut, ''));
+      expect(check).toThrow(new RegExp(`text of ${name} in studio-dist is not the one the build`));
+    }
+    const at = text.indexOf(`${'='.repeat(78)}\nApache License 2.0, full text`);
+    writeFileSync(studio(LICENSES_FILE), text.slice(0, at));
+    expect(check).toThrow(/Apache License 2\.0, full text is not in the notices/);
   });
 
   it('asks for a font licence beside a font', () => {

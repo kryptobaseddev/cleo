@@ -26,7 +26,7 @@ const config = {
         const modules = (name) =>
           JSON.parse(
             readFileSync(join(builder.getBuildDirectory('bundled-licenses'), `${name}.json`), 'utf8'),
-          );
+          ).modules;
         writeBundledLicenses(join(out, LICENSES_FILE), {
           client: modules('client'),
           server: [
