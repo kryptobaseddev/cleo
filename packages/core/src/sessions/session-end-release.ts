@@ -32,10 +32,13 @@ import { hasLeadRecords } from '../orchestrate/lead-records-dir.js';
 import {
   getSession,
   isSessionProvenGone,
+  isStillSilent,
   listSessionBindings,
   listSessions,
   readExecutorSnapshot,
   readProviderBinding,
+  readSilentHolders,
+  type SilentHolders,
   sessionsOfConversation,
 } from '../store/session-store.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
@@ -146,12 +149,15 @@ async function leadRecords(projectRoot: string, sessionId: string) {
  *
  * @param projectRoot - Project root.
  * @param session - The session being ended.
+ * @param silent - Sessions it started beside because they were silent, which contest nothing until
+ *   they work again (T16742). Only for a mailbox, which needs its conversation as proof as well.
  * @returns The reason, or null when a lead record names this session or nothing else that may
  *   still run carries the name.
  */
 export async function contestedAgentName(
   projectRoot: string,
   session: ReleasingSession,
+  silent: SilentHolders = new Map(),
 ): Promise<string | null> {
   const names = [session.agentHandle, session.agentIdentifier].flatMap((name) =>
     name ? [name.toLowerCase()] : [],
@@ -167,12 +173,18 @@ export async function contestedAgentName(
     same(other.agentHandle) || same(other.agentIdentifier) || (seatIsSame && other.id === seat);
   const why = (id: string): string =>
     `session ${id} has the same agent name, so what that name holds was left alone: a mailbox or office seat stays held`;
-  const lead = leads.others.find((one) => same(one.mailbox));
-  if (lead) return why(lead.cleoSessionId);
+  for (const lead of leads.others) {
+    if (!same(lead.mailbox)) continue;
+    const holder = silent.has(lead.cleoSessionId)
+      ? await getSession(lead.cleoSessionId, projectRoot)
+      : null;
+    if (!holder || !isStillSilent(silent, holder)) return why(lead.cleoSessionId);
+  }
   for (const other of await listSessions({ active: true }, projectRoot))
     if (
       other.id !== session.id &&
       carries(other) &&
+      !isStillSilent(silent, other) &&
       !(await isSessionProvenGone(other.id, projectRoot))
     )
       return why(other.id);
@@ -188,6 +200,32 @@ export async function contestedAgentName(
     above.push(ancestor.parentSessionId, ancestor.spawnedBySessionId);
   }
   return null;
+}
+
+/**
+ * Name the mailboxes of a session recorded in another place, and touch none (T16749). AgentMBX
+ * here cannot speak for a holder there, and may not even be set up.
+ *
+ * @param projectRoot - Project root.
+ * @param session - The session being ended.
+ * @param pending - Claims an interrupted end of it saved.
+ * @returns The outcome, always `unchecked`.
+ * @task T16749
+ */
+export async function leaveSessionMailbox(
+  projectRoot: string,
+  session: ReleasingSession,
+  pending: readonly SessionMailboxClaim[] = [],
+): Promise<SessionEndMailbox> {
+  const { own } = await leadRecords(projectRoot, session.id);
+  const names = new Set([
+    ...own.flatMap((lead) => lead.mailbox ?? []),
+    ...pending.flatMap((claim) => (claim.released ? [] : claim.name)),
+    ...[session.agentHandle, session.agentIdentifier].flatMap((name) => name ?? []),
+  ]);
+  const reason = 'the session was recorded in another container or on another computer';
+  const left = [...names].map((name) => `mailbox ${name}, if this session held it: ${reason}`);
+  return { state: 'unchecked', reason, ...(left.length > 0 && { left }) };
 }
 
 /**
@@ -274,7 +312,8 @@ export async function releaseSessionMailbox(
   const { own: leads } = await leadRecords(projectRoot, session.id);
   for (const lead of leads)
     harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
-  const contested = await contestedAgentName(projectRoot, session);
+  const silent = await readSilentHolders(session.id, projectRoot);
+  const contested = await contestedAgentName(projectRoot, session, silent);
   if (contested) names.clear();
   // T16364: a worker holds the mailbox its spawn named, not one with its session's name. That name
   // passes the same check, and it counts only where a harness of this session holds it.
@@ -290,7 +329,7 @@ export async function releaseSessionMailbox(
   for (const worker of workers) {
     if (worker.sessionId !== session.id || worker.stoppedAt !== null || !worker.mailbox) continue;
     const box = { ...session, agentHandle: worker.mailbox, agentIdentifier: null };
-    const why = await contestedAgentName(projectRoot, box);
+    const why = await contestedAgentName(projectRoot, box, silent);
     if (why) contestedBox = why;
     else workerBoxes.add(worker.mailbox);
   }

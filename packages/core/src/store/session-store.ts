@@ -774,6 +774,11 @@ export interface SessionEndCommit {
   endedAt: string;
   /** `tasks_schema_meta` key of the content saved before the end; removed by the commit. */
   savedKey: string;
+  /**
+   * The end was allowed only because the session, recorded in another place, was silent and held no
+   * lease (T16749). The commit judges that again: it may have worked or taken a lease since.
+   */
+  elsewhere?: boolean;
   /** Serialise the handoff and debrief once the claims this end releases are known. */
   serialize(claimedTaskIds: string[]): { handoffJson: string; debriefJson: string };
 }
@@ -823,6 +828,16 @@ export async function commitSessionEnd(
         ExitCode.SESSION_NOT_FOUND,
         `Session '${sessionId}' is ${session?.status ?? 'gone'}, no longer active`,
         { fix: `cleo session show ${sessionId}` },
+      );
+    }
+    if (end.elsewhere && !(await mayCloseElsewhere(session, scope.worktreeRoot))) {
+      // @sync-invariant none:local-only the session works on; the transaction writes nothing
+      throw new CleoError(
+        ExitCode.SESSION_UNBOUND,
+        `Session '${sessionId}' showed a sign of life since this end began`,
+        {
+          fix: `${await elsewhereAdvice(session, scope.worktreeRoot)}Look at it with 'cleo session show ${sessionId}'.`,
+        },
       );
     }
     const claimed = () =>
@@ -3494,23 +3509,28 @@ async function mayCloseElsewhere(session: Session, root: string): Promise<boolea
   return away !== null && away.closes <= Date.now();
 }
 
-/** Verify an explicitly selected session before a resume or end can change it. */
+/** Verify an explicitly selected session before a resume or end can change it.
+ * @param closeElsewhere - Set by an end that judges the session again when it commits: also allow
+ *   one recorded in another place, when {@link mayCloseElsewhere} does (T16749).
+ * @returns `true` when only that rule allowed it.
+ */
 export async function checkSessionSelection(
   session: Session,
   root: string,
   operation: 'resume' | 'end',
-): Promise<void> {
+  closeElsewhere = false,
+): Promise<boolean> {
   const connection = getCurrentConnectionSessionId();
   if (connection) {
     if (connection !== session.id) refuseUnbound(`${operation} the session`);
-    return;
+    return false;
   }
   const keys = resolveTerminalKeys();
-  const matches =
+  const own =
     (await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim())) ||
-    (operation === 'resume'
-      ? await mayResume(session, root, keys)
-      : await mayCloseElsewhere(session, root));
+    (operation === 'resume' && (await mayResume(session, root, keys)));
+  const elsewhere = !own && closeElsewhere && (await mayCloseElsewhere(session, root));
+  const matches = own || elsewhere;
   if (!matches || (operation === 'resume' && (await takesOverConversation(session, root, keys)))) {
     // Its own agent would leave the claims or the checkpoint behind (T16259).
     const carries = await wayBack(session, root, keys, process.env['CLEO_AGENT_ID']?.trim());
@@ -3553,7 +3573,9 @@ export async function checkSessionSelection(
       `Cannot resume session ${session.id}: ${objection.reason}`,
       objection.fix,
     );
-  await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);
+  // The caller's conversation is not the one of a session it closes for another place.
+  if (!elsewhere) await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);
+  return elsewhere;
 }
 
 /** A name may outlive a provider id. Never choose among namesakes by recency. */

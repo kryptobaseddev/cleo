@@ -9,6 +9,8 @@
 
 import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MbxRunner } from '../../orchestrate/agentmbx.js';
+import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { drainWarnings } from '../../output.js';
 import { sessionEnd, sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
@@ -16,6 +18,7 @@ import {
   bindTerminalToSession,
   getSession,
   isSessionProvenGone,
+  readSilentHolders,
 } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { hostBackgroundJobProbe } from '../background-jobs.js';
@@ -26,6 +29,7 @@ import {
   judgeClaimHolder,
   reconcileOnResume,
 } from '../orphan-recovery.js';
+import { contestedAgentName } from '../session-end-release.js';
 import { TERMINAL_KEY_SOURCES, type TerminalKey } from '../terminal-identity.js';
 
 /** Where this process says it runs. */
@@ -39,6 +43,29 @@ vi.mock('../../store/writer-lease.js', async (original) => ({
   processPlace: () => place.current,
   containerStartMs: () => place.startedAt,
 }));
+
+/** The `agentmbx` of this place, and what runs while the end prepares its handoff. */
+const fake = vi.hoisted(() => ({
+  mbx: null as MbxRunner | null,
+  meanwhile: null as (() => void) | null,
+}));
+vi.mock('../../orchestrate/agentmbx.js', async (original) => {
+  const real = await original<typeof import('../../orchestrate/agentmbx.js')>();
+  return {
+    ...real,
+    createAgentMbxClient: () => real.createAgentMbxClient(fake.mbx ?? undefined, null),
+  };
+});
+vi.mock('../decisions.js', async (original) => {
+  const real = await original<typeof import('../decisions.js')>();
+  return {
+    ...real,
+    getDecisionLog: (...args: Parameters<typeof real.getDecisionLog>) => {
+      fake.meanwhile?.();
+      return real.getDecisionLog(...args);
+    },
+  };
+});
 
 const HOLDER = 'ses_20261216100000_holder';
 const AGENT = 'shop-lead';
@@ -96,6 +123,7 @@ describe('a session recorded in another place (T16749)', () => {
   });
 
   afterEach(async () => {
+    Object.assign(fake, { mbx: null, meanwhile: null });
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await env.cleanup();
@@ -234,6 +262,95 @@ describe('a session recorded in another place (T16749)', () => {
     seen(25);
     expect((await start()).error?.message).toBeUndefined();
     expect(await status()).toBe('active');
+  });
+
+  /** An AgentMBX that is installed here and was never set up. */
+  const neverSetUp: MbxRunner = async () => ({
+    missing: false,
+    exitCode: 3,
+    stdout: '',
+    stderr: 'agentmbx: mailbox is not initialized; run agentmbx setup',
+  });
+  const recordLead = (sessionId: string) =>
+    writeLeadRecord(env.tempDir, {
+      epicId: 'T900',
+      processes: [],
+      mode: 'interactive',
+      cleoSessionId: sessionId,
+      providerSessionId: 'there',
+      providerCli: 'claude',
+      mailbox: 'epic-lead',
+      mailboxProof: { generation: 'a'.repeat(64), seatEpoch: 0 },
+      tempDir: null,
+      startedAt: '2026-12-16T10:00:00.000Z',
+    });
+
+  it('closes it without AgentMBX, and names the mailbox it leaves', async () => {
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'here');
+    vi.stubEnv('CLEO_AGENT_ID', AGENT);
+    recordLead(HOLDER);
+    seen(25);
+    const calls: string[] = [];
+    fake.mbx = async (args) => {
+      calls.push(args.join(' '));
+      return neverSetUp(args);
+    };
+    const ended = await sessionEnd(env.tempDir, 'closed for good', { sessionId: HOLDER });
+    expect(ended.error?.message).toBeUndefined();
+    expect(ended.data?.warnings?.join(' ')).toContain('epic-lead');
+    expect(ended.data?.mailbox?.state).toBe('unchecked');
+    expect(calls).toEqual([]);
+    expect(await status()).toBe('ended');
+  });
+
+  it('still refuses for a lead recorded here whose mailbox nothing can check', async () => {
+    place.current = 'container.1';
+    recordLead(HOLDER);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'there');
+    vi.stubEnv('CLEO_AGENT_ID', AGENT);
+    fake.mbx = neverSetUp;
+    const ended = await sessionEnd(env.tempDir, undefined, { sessionId: HOLDER });
+    expect(ended.error?.details).toMatchObject({ failedStep: 'mail.release', ended: false });
+    expect(await status()).toBe('active');
+  });
+
+  it.each<[what: string, happens: () => void]>([
+    ['works again', () => seen(0)],
+    [
+      'takes a lease',
+      () =>
+        getNativeTasksDb(env.tempDir)?.exec(
+          `UPDATE tasks_tasks SET lease_expires_at = '${new Date(now + HOUR).toISOString()}' WHERE id = 'T001'`,
+        ),
+    ],
+  ])('never closes it when it %s while the end runs, and leaves no note for it', async (_, happens) => {
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'here');
+    vi.stubEnv('CLEO_AGENT_ID', AGENT);
+    await claim();
+    seen(25);
+    fake.meanwhile = happens;
+    const ended = await sessionEnd(env.tempDir, 'not its note', { sessionId: HOLDER });
+    expect(ended.error?.details).toMatchObject({ failedStep: 'commit', ended: false });
+    expect(ended.error?.fix).toContain(HOLDER);
+    expect(await status()).toBe('active');
+    expect(await holder()).toBe(HOLDER);
+    const saved = getNativeTasksDb(env.tempDir)
+      ?.prepare("SELECT count(*) AS n FROM tasks_schema_meta WHERE key LIKE 'session_end:%'")
+      .get();
+    expect(saved).toEqual({ n: 0 });
+  });
+
+  it('lets a new session give back its own mailbox beside a silent one of its name', async () => {
+    seen(25);
+    const started = await start();
+    expect(started.error?.message).toBeUndefined();
+    const mine = await getSession(started.data?.id ?? '', env.tempDir);
+    if (!mine) throw new Error('no new session');
+    const silent = await readSilentHolders(mine.id, env.tempDir);
+    expect(await contestedAgentName(env.tempDir, mine)).toContain(HOLDER);
+    expect(await contestedAgentName(env.tempDir, mine, silent)).toBeNull();
+    seen(0);
+    expect(await contestedAgentName(env.tempDir, mine, silent)).toContain(HOLDER);
   });
 
   it('never closes it for an agent of another name', async () => {
