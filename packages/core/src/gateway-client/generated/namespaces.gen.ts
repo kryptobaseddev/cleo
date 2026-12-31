@@ -216,6 +216,7 @@ import {
   mutateToolsSkillUninstall,
   mutateUpgradeWorkflows,
   mutateWorktreeAdopt,
+  mutateWorktreeCreate,
   mutateWorktreeDestroy,
   mutateWorktreeForceUnlock,
   mutateWorktreePreserveReports,
@@ -1047,6 +1048,7 @@ export const GENERATED_NAMESPACES = {
   },
   worktree: {
     adopt: mutateWorktreeAdopt,
+    create: mutateWorktreeCreate,
     destroy: mutateWorktreeDestroy,
     forceUnlock: mutateWorktreeForceUnlock,
     list: queryWorktreeList,

@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.60.0
+  version: 4.61.0
   tier: core
   install: harness
   covers:
@@ -300,10 +300,11 @@ The prompt's `## Lean Change` block follows the effective ct-lean level (T13663)
 `CLEO_LEAN_LEVEL`, then the spawning session's `cleo lean level --session`, then `lean.level`,
 then `full`. At `off` the block is omitted, so set the level before spawning, not after.
 Worker prompts and the SubagentStart hook also carry the scratch rule (T16368): heavy copies on the
-server, one store copy at a time, evidence in one named durable folder, own scratch folder cleaned up
-at the end. `cleo gc --report` shows what large scratch folders hold and what deleting them frees.
+server, one store copy at a time, evidence on the task (`cleo docs add <taskId>`, which is synced; private
+texts and what is no text go into the folder `cleo save --evidence <taskId>` prints), own scratch folder cleaned up at the end.
+A brief names no other folder and asks for no file with a state: `cleo save` keeps that. `cleo gc --report` shows what large scratch folders hold and what deleting them frees.
 
-The spawn provisions the worker's worktree, and its `pnpm install` is admitted through the heavy queue or deferred to the worker; the envelope's `install.status` says which. `cleo orchestrate spawn T1586 --no-install` provisions without installing, and the envelope names the command the worker runs instead (T13524).
+The spawn provisions the worker's worktree, and its `pnpm install` is admitted through the heavy queue or deferred to the worker; the envelope's `install.status` says which. For a worktree made by hand (a review, a fix without a worker), run `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]`, never `git worktree add`; it names the existing one on a second call (T16743). `cleo orchestrate spawn T1586 --no-install` provisions without installing, and the envelope names the command the worker runs instead (T13524).
 
 To start a worker from its dependencies' work, `cleo orchestrate spawn T1586 --base task/T1585` creates the task branch from that ref (branch, tag or sha) instead of HEAD; everything else (lock, session, guards) matches a normal spawn. The ref is resolved to a commit first and must exist (`E_WORKTREE_BASE_INVALID`), the primary checkout never moves, and the sha is recorded as `baseSha` in `.cleo/audit/worktree-lifecycle.jsonl`. An existing worktree or branch for the task with another base is refused with `E_WORKTREE_BASE_MISMATCH` and left untouched (T14027). `cleo orchestrate spawn-execute T1586 --base task/T1585` takes the same flag; a provisioning failure under `--base` refuses the spawn instead of running the agent in the project root (T14046). `--include-deps` (T14045) starts the branch from a `--no-ff` merge of each dependency's `task/<id>` branch onto the base (HEAD, or `--base`), built in a temporary worktree under the canonical worktree root: the primary checkout never moves, a dependency with no branch (`E_INCLUDE_DEPS_MISSING`) or one that does not merge cleanly (`E_INCLUDE_DEPS_DIVERGED`) refuses the spawn, and the base and dependency shas are recorded in `.cleo/audit/worktree-integration.jsonl`.
 
@@ -688,16 +689,16 @@ subagent question with thin options gets filled in before you ask, never passed 
 Content flows between subagents via **manifest-mediated handoffs**, NOT through orchestrator context:
 
 ```
-Agent A completes → writes output file + pipeline_manifest entry (via `cleo manifest append`)
+Agent A completes → records its output with `cleo docs add` + pipeline_manifest entry (via `cleo manifest append`)
     ↓
-Orchestrator reads manifest key_findings (3-7 items) + file path
+Orchestrator reads manifest key_findings (3-7 items) + the doc slug (`cleo docs list --task <A's id>`)
     ↓
-Orchestrator spawns Agent B with: key_findings + file path reference
+Orchestrator spawns Agent B with: key_findings + doc slug
     ↓
-Agent B reads the full file directly if details needed
+Agent B reads the full text if details needed: `cleo docs fetch <slug> --content`
 ```
 
-**Rules**: Never read full subagent output. Never use TaskOutput. Always include key_findings + file path in next spawn prompt.
+**Rules**: Never read full subagent output. Never use TaskOutput. Always include key_findings + doc slug in next spawn prompt. A missing file is never a reason to start a worker again: its output is on the task.
 
 > Full handoff architecture and constraints: `references/orchestrator-handoffs.md`
 

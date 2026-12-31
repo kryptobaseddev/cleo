@@ -2,6 +2,9 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import type { GateResult } from './extraction-gate.js';
 
+/** Why a normalized duplicate was merged; the same text leaves nothing to compare by meaning (T16150). */
+export const NORMALIZED_DUPLICATE = 'normalized-duplicate (same text, so not compared by meaning)';
+
 /** A citation may already have committed. A missing target is never a new row. */
 export function typedStoreError(kind: 'learning' | 'pattern', gate: GateResult): CleoError {
   const unavailable = gate.action === 'merged';

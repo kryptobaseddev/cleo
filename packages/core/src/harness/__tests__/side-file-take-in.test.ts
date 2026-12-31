@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -134,6 +135,27 @@ describe('takeInSideFiles', () => {
     const paths = [put('TODO.md', 'A=1'), put('plan.md', 'A=1')];
     expect(await turn()).toEqual([]);
     expect(await sideFilesInCommit(session(), paths, env(), save)).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
+  it('takes in nothing from behind an ignored link (T16759)', async () => {
+    const keep = join(root, 'keep');
+    mkdirSync(keep);
+    execFileSync('git', ['init', '-q', keep]);
+    symlinkSync(keep, join(repo, 'notes'));
+    writeFileSync(join(repo, '.gitignore'), 'notes\n');
+    // A write nobody could see or keep is looked at again when the turn ends.
+    const call = { ...session(), input: { command: 'date > notes/RESUME.md' } };
+    await captureSideFiles(call, env(), save);
+    await captureSideFiles({ ...call, project: null }, env(), save);
+    const path = put('notes/RESUME.md');
+    expect(await turn()).toEqual([]);
+    // The session itself works behind the link.
+    const there = { ...session(), cwd: join(repo, 'notes'), sessionId: 's2' };
+    expect(await takeInSideFiles(there, env(), save)).toEqual([]);
+    expect(await sideFilesInCommit(there, [path], env(), save)).toEqual([
+      { path: join(keep, 'RESUME.md'), kind: 'resume' },
+    ]);
     expect(saved).toEqual([]);
   });
 

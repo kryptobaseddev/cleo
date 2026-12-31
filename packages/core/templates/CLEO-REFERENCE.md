@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.77.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.78.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -266,7 +266,7 @@ Agents return the decision to their coordinator for the human ask tool.
 <!-- CLEO-INJECTION:section=playbooks -->
 ## Worktree-by-Default (T1140 · ADR-055)
 
-`cleo orchestrate spawn` provisions a Git worktree at `<cleoHome>/worktrees/<projectHash>/<taskId>/`. Its required `## Worktree Setup (REQUIRED)` section names the path, branch and `FIRST ACTION: cd '<path>'`. Confine reads/writes/Git operations there. Integrate with `git merge --no-ff` to preserve commit SHAs and authors (ADR-062). Use `--no-worktree` for meta-tasks.
+`cleo orchestrate spawn` provisions a Git worktree at `~/Worktrees.noindex/<project>/<taskId>/`. For one made by hand, `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` uses the same place and records task, maker and purpose; a second call names the existing one. Never `git worktree add`. Its required `## Worktree Setup (REQUIRED)` section names the path, branch and `FIRST ACTION: cd '<path>'`. Confine reads/writes/Git operations there. Integrate with `git merge --no-ff` to preserve commit SHAs and authors (ADR-062). Use `--no-worktree` for meta-tasks.
 
 ## Playbook Domain
 
@@ -287,11 +287,13 @@ Starters (`@cleocode/playbooks`): `rcasd`, `ivtr`, `release`.
 | Goal | Command |
 |------|---------|
 | Attach file/url to task | `cleo docs add <taskId> <repo-relative-file> --type <kind> --slug <slug>` or `--url <url>` |
+| Keep a text that is not private on its task, from outside the repo | `cleo docs add <taskId> --slug <slug> --content - < <file>` |
+| Folder for private texts and for evidence that is no text (screens, recordings, bundles) | `cleo save --evidence <taskId>` makes and prints `<CLEO home>/evidence/<project id>/<taskId>/`. It outlasts restarts and the scratch expiry and stays out of sync, snapshots and bundles, so it is no second copy. No secrets, no customer data, no store copies in it. `cleo docs add` is synced, so a private text goes here, never there. `cleo doctor` shows its size |
 | List task attachments | `cleo docs list --task <id>` |
 | List valid doc kinds | `cleo docs list-types` |
 | Generate llms.txt summary | `cleo docs llm-output --for <taskId> --attach` |
 
-Use current repo-relative paths, never arbitrary external absolute paths (`/tmp`, other checkouts). Publish: `cleo docs publish --for <ownerId> --to <repo-relative-path>`. Runtime kinds: `cleo docs list-types` / `DocKindRegistry`, not stale lists. Document storage success is separate from optional projection verification. Read `data.projection` after `cleo docs add`: retain coverage, diagnostics, captured project identity, deadline, and any job/receipt reference. Pending work can have an unresolved committed outcome; inspect it before explicit resume, never repeat the add blindly. One two-second maintenance budget covers preparation through verification; timer expiry does not preempt synchronous SQLite. Verify exact bytes with `cleo docs fetch <slug>` JSON `data.content` (decoded UTF-8 for text docs, T13352; binary docs carry `data.bytesBase64`) and `data.metadata.sha256`; rendered content can add a newline.
+Use current repo-relative paths, never arbitrary external absolute paths (`/tmp`, other checkouts). Publish: `cleo docs publish [<slug>] --for <ownerId> --to <repo-relative-path>`; an owner with several docs needs the slug. Runtime kinds: `cleo docs list-types` / `DocKindRegistry`, not stale lists. Document storage success is separate from optional projection verification. Read `data.projection` after `cleo docs add`: retain coverage, diagnostics, captured project identity, deadline, and any job/receipt reference. Pending work can have an unresolved committed outcome; inspect it before explicit resume, never repeat the add blindly. One two-second maintenance budget covers preparation through verification; timer expiry does not preempt synchronous SQLite. Verify exact bytes with `cleo docs fetch <slug>` JSON `data.content` (decoded UTF-8 for text docs, T13352; binary docs carry `data.bytesBase64`) and `data.metadata.sha256`; rendered content can add a newline.
 <!-- /CLEO-INJECTION:section=documents -->
 
 <!-- CLEO-INJECTION:section=human-render -->

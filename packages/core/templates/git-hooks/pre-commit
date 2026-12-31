@@ -52,18 +52,24 @@ set +f
 PROTECTED_FILES=".cleo/.gitignore .cleo/project-context.json"
 IGNORED_CORE=""
 
-for f in $PROTECTED_FILES; do
-  if [ -f "$f" ] && git check-ignore -q "$f" 2>/dev/null; then
-    IGNORED_CORE="$IGNORED_CORE $f"
-  fi
-done
+# A project may keep all of .cleo/ out of git by its own rule (T16780). Only a
+# rule in .cleo/.gitignore, which CLEO manages, is damage.
+if ! grep -Eq '^[[:space:]]*/?\.cleo/?\*?\*?[[:space:]]*$' .gitignore 2>/dev/null; then
+  for f in $PROTECTED_FILES; do
+    if [ -f "$f" ] && git check-ignore -q "$f" 2>/dev/null; then
+      case "$(git check-ignore -v "$f" 2>/dev/null)" in
+        .cleo/.gitignore:*) IGNORED_CORE="$IGNORED_CORE $f" ;;
+      esac
+    fi
+  done
+fi
 
 if [ -n "$IGNORED_CORE" ]; then
-  echo "ERROR: Critical CLEO files are being ignored by .gitignore:"
+  echo "ERROR: Critical CLEO files are being ignored by .cleo/.gitignore:"
   echo "$IGNORED_CORE"
   echo ""
   echo "These files MUST be tracked by git for CLEO data integrity."
-  echo "Check .gitignore and .cleo/.gitignore for rules ignoring these files."
+  echo "Check .cleo/.gitignore for rules ignoring these files."
   echo "To fix: remove the ignore rule, then: git add <file>"
   exit 1
 fi

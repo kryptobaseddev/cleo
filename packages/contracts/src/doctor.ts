@@ -114,8 +114,8 @@ export interface PruneResult {
  *
  * - `orphan-cleo-dir`: a `.cleo/` directory found inside a git worktree path
  *   (any worktree, not just those under `.claude/worktrees/`)
- * - `non-canonical-location`: a worktree exists outside the canonical XDG
- *   path (`~/.local/share/cleo/worktrees/<projectHash>/<taskId>/`)
+ * - `non-canonical-location`: a worktree exists outside the known
+ *   places (`~/Worktrees.noindex/<project>/<taskId>/` and the legacy root)
  * - `rogue-worktrees-directory`: `.cleo/worktrees/` exists as a DIRECTORY
  *   (council D009: only a `.json` sentinel file is permitted there)
  */
