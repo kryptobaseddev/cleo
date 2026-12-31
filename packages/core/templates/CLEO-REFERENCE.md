@@ -287,8 +287,8 @@ Starters (`@cleocode/playbooks`): `rcasd`, `ivtr`, `release`.
 | Goal | Command |
 |------|---------|
 | Attach file/url to task | `cleo docs add <taskId> <repo-relative-file> --type <kind> --slug <slug>` or `--url <url>` |
-| Keep a text from outside the repo on its task | `cleo docs add <taskId> --slug <slug> --content - < <file>` |
-| Folder for evidence that is no text (screens, recordings, bundles) | `cleo save --evidence <taskId>` makes and prints `<CLEO home>/evidence/<project id>/<taskId>/`. It outlasts restarts and the scratch expiry and stays out of sync, snapshots and bundles, so it is no second copy. No secrets, no customer data, no store copies in it. `cleo docs add` is synced, so a private text goes here too. `cleo doctor` shows its size |
+| Keep a text that is not private on its task, from outside the repo | `cleo docs add <taskId> --slug <slug> --content - < <file>` |
+| Folder for private texts and for evidence that is no text (screens, recordings, bundles) | `cleo save --evidence <taskId>` makes and prints `<CLEO home>/evidence/<project id>/<taskId>/`. It outlasts restarts and the scratch expiry and stays out of sync, snapshots and bundles, so it is no second copy. No secrets, no customer data, no store copies in it. `cleo docs add` is synced, so a private text goes here, never there. `cleo doctor` shows its size |
 | List task attachments | `cleo docs list --task <id>` |
 | List valid doc kinds | `cleo docs list-types` |
 | Generate llms.txt summary | `cleo docs llm-output --for <taskId> --attach` |

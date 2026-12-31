@@ -46,7 +46,7 @@ export const saveCommand = defineCommand({
     evidence: {
       type: 'string',
       description:
-        'Print the folder for evidence of this task that is no text, and make it when missing. It outlasts restarts and never leaves this computer. A text goes on the task: cleo docs add',
+        'Print the folder for private texts and for evidence of this task that is no text, and make it when missing. It outlasts restarts and never leaves this computer. Any other text goes on the task with cleo docs add, which is synced',
     },
     show: { type: 'string', description: 'Print one saved state whole, by its id' },
     list: {

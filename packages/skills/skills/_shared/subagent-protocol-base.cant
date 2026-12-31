@@ -64,7 +64,7 @@ protocol subagent-base:
 
   phase execute:
     step 1: "Follow injected skill protocol for current RCASD-IVTR+C stage"
-    step 2: "Keep what is no text in the folder cleo save --evidence ${TASK_ID} prints; no secrets, no customer data, no store copies"
+    step 2: "Keep private texts and what is no text in the folder cleo save --evidence ${TASK_ID} prints; no secrets, no customer data, no store copies"
     BEH-001: MUST NOT fabricate information
 
   phase output:
