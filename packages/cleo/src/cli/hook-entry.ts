@@ -89,6 +89,8 @@ import {
 export interface HookIo {
   /** The whole of stdin. */
   readonly readStdin: () => Promise<string>;
+  /** Stdin of a Stop, which keeps its start when it is too long or breaks off (T16789). */
+  readonly readStop?: () => Promise<string>;
   readonly writeStdout: (text: string) => void;
   readonly writeStderr: (text: string) => void;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -156,10 +158,35 @@ async function readProcessStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf-8');
 }
 
+/**
+ * Read the stdin of a Stop (T16789). Over the limit the start is kept and the rest is read and
+ * dropped, so the harness is not cut off while it writes. After a read error what came is kept.
+ * `readStopPayload` tells such a text from a whole one.
+ *
+ * @param stream - Stdin.
+ * @returns What was kept.
+ */
+export async function readStopStream(stream: AsyncIterable<Buffer | string>): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of stream) {
+      if (size > MAX_STDIN_BYTES) continue;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      size += buf.length;
+      chunks.push(buf);
+    }
+  } catch {
+    // The start is worth more than nothing: it names the session.
+  }
+  return Buffer.concat(chunks).toString('utf-8');
+}
+
 /** The real process streams. */
 export function processHookIo(): HookIo {
   return {
     readStdin: readProcessStdin,
+    readStop: async () => (process.stdin.isTTY ? '' : readStopStream(process.stdin)),
     writeStdout: (text) => process.stdout.write(text), // stdout-discipline-allowed: PreToolUse hook protocol, the harness parses this JSON (not LAFS, not rendered output) // stdout-write-allowed: PreToolUse hook protocol output read raw by the harness
     writeStderr: (text) => process.stderr.write(text),
     env: process.env,
@@ -1500,12 +1527,16 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
   }
   const deps = entry.processStopDispatchDeps(provider, io.env);
   try {
-    const stdin = await io.readStdin();
+    const read = entry.readStopPayload(await (io.readStop ?? io.readStdin)(), MAX_STDIN_BYTES);
+    const stdin = read.input;
+    if (read.note !== undefined) io.writeStderr(`[cleo hook] ${read.note}\n`);
     // Stop runs independently of the prompt marker. A lost hint must not
     // leave an escaped question pending or prevent goal/ask enforcement.
     if (provider === 'claude-code') await observeQuestion(stdin, io, true).catch(() => undefined);
     const answer = await entry.stopDispatch(stdin, io.env, deps);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
+    // Only a log would know that a goal of this session is not driven any more (T16789).
+    else if (read.lost) io.writeStdout(`${JSON.stringify({ systemMessage: read.note })}\n`);
     // T15563: an overrun in-process tick would hold the hook open; leave once stdout is flushed.
     if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-discipline-allowed: flushes the hook answer above, writes nothing // stdout-write-allowed: flushes the hook answer above, writes nothing
   } catch (err) {
