@@ -701,7 +701,9 @@ export function takeoverGoal(
         ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
         : code === 'E_TAKEOVER_CALLER'
           ? `Say which harness you are: ${retry}${who.from ? ` --from ${who.from}` : ''} --harness <claude|codex|kimi|antigravity>`
-          : undefined;
+          : code === 'E_TAKEOVER_HOLDER_CHANGED' && who.from && holder
+            ? `If ${holder.sessionID} is your own session, an earlier try took the goal over: repeat without --from: ${retry}. Otherwise ask that session first.`
+            : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
     return engineError(code, said, {
       exitCode: ExitCode.GENERAL_ERROR,
