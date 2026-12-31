@@ -2278,7 +2278,11 @@ async function pushJournalCheckpoint(
           files: syncFiles(files),
           ...(opts.confirmMissing ? { missing: null } : {}),
         });
-        if (opts.confirmMissing) await sayConfirmed(warnings, toldMissing(synced));
+        if (opts.confirmMissing)
+          await sayConfirmed(
+            warnings,
+            toldMissing(synced).filter((p) => !files.has(p)),
+          );
         warnings.push(...conn.state.drainWarnings());
         return {
           apiUrl: conn.apiUrl,
@@ -2588,7 +2592,11 @@ async function pushNexusVaultImpl(
         files: syncFiles(files),
         ...(opts.confirmMissing ? { missing: null } : {}),
       });
-      if (opts.confirmMissing) await sayConfirmed(warnings, toldMissing(synced));
+      if (opts.confirmMissing)
+        await sayConfirmed(
+          warnings,
+          toldMissing(synced).filter((p) => !files.has(p)),
+        );
       warnings.push(...conn.state.drainWarnings());
       return {
         apiUrl: conn.apiUrl,
@@ -4665,12 +4673,11 @@ function keepGlobalConfigLocalKeys(
  * them both ways), so only what snapshots alone carry is pulled: the head's
  * plain files and other databases (the snapshot-authoritative entries).
  * `cleo.db` is never touched. Refused when this store's own files or databases
- * changed since its last sync, unless each change already equals the head's
- * copy (a doc body the journal delivered, T13813); a store that never synced
- * keeps the files it has (T13020). When this store already synced the head, only
- * what is missing here is placed and nothing is replaced: its own edits are
- * newer (T16798). The head is then recorded as synced, so a journal push
- * follows it.
+ * changed since its last sync and the head changed them, too, unless the change
+ * already equals the head's copy (a doc body the journal delivered, T13813). What
+ * only this store edited stays as it is, and what is only gone here is brought
+ * back (T16798). A store that never synced keeps the files it has (T13020). The
+ * head is then recorded as synced, so a journal push follows it.
  */
 async function pullVaultOnlyEntries(a: {
   readonly conn: NexusVaultConnection;
@@ -4686,7 +4693,9 @@ async function pullVaultOnlyEntries(a: {
   readonly releaseStore?: () => Promise<void>;
 }): Promise<CloudRestoreResult> {
   const { conn, key, t, journal, target, last, git, synced, warnings } = a;
-  const onlyMissing = last?.checkpointId === target.checkpointId;
+  // The head's database is the one of this store's last sync: an edit here is the newer one.
+  const headKeeps = (k: string) =>
+    last?.manifest.tables[k]?.hash === target.manifest.tables[k]?.hash;
   const read = await localManifest(t, git, untrackedComparison(t, git, synced), last?.manifest);
   // Local changes since the last sync, judged against the head once its files are read (T13813).
   const fileChanges =
@@ -4702,6 +4711,7 @@ async function pullVaultOnlyEntries(a: {
               k === VAULT_FILES_KEY ||
               // Gone here is no edit to protect: the pull brings it back (T16798).
               (read.manifest.tables[k] !== undefined &&
+                !headKeeps(k) &&
                 read.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash),
           )
       : [];
@@ -4730,9 +4740,16 @@ async function pullVaultOnlyEntries(a: {
     // A changed file the head holds byte for byte (a doc body the journal delivered) is no change to keep,
     // nor is a path the head lacks: the pull never touches it, and it travels in the next snapshot. A file
     // that is only gone here is brought back (T16798).
-    const ownFiles = (fileChanges ?? []).filter(
+    const edited = (fileChanges ?? []).filter(
       (p) => staged.files.has(p) && read?.files.has(p) && read.files.get(p) !== staged.files.get(p),
     );
+    // Edited here, and in the head as it was: the edit is the newer one, and stays.
+    const onlyHere = new Set(
+      edited.filter(
+        (p) => staged.files.get(p)?.slice(0, SYNC_FILE_DIGEST_LENGTH) === synced?.files?.[p],
+      ),
+    );
+    const ownFiles = edited.filter((p) => !onlyHere.has(p));
     const changed = changedKeys.flatMap((k) =>
       k !== VAULT_FILES_KEY
         ? [k]
@@ -4742,7 +4759,7 @@ async function pullVaultOnlyEntries(a: {
             ? [`${k}: ${ownFiles.slice(0, 5).join(', ')}${ownFiles.length > 5 ? ', …' : ''}`]
             : [],
     );
-    if (changed.length > 0 && !onlyMissing) {
+    if (changed.length > 0) {
       throw vaultError(
         'E_NEXUS_VAULT_LOCAL_CHANGES',
         `this store's files or databases changed since its last cloud sync (${changed.slice(0, 8).join(', ')}); pulling the snapshot's would overwrite them`,
@@ -4782,7 +4799,7 @@ async function pullVaultOnlyEntries(a: {
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
       // What a CLEO command removed here on purpose stays away (T16798).
-      (isHere(rel) ? last !== undefined && !onlyMissing : !removed.has(rel));
+      (isHere(rel) ? last !== undefined && !onlyHere.has(rel) : !removed.has(rel));
     for (const f of section?.files ?? []) {
       if (!placeable(f.relPath, t.scope === 'project' && f.gitTracked === true)) continue;
       const dst = path.join(sectionRoot, f.relPath);
@@ -4792,6 +4809,7 @@ async function pullVaultOnlyEntries(a: {
     for (const d of section?.databases ?? []) {
       // The journal carries cleo.db's tables: never replaced here.
       if (d.relPath === primaryRel || !placeable(d.relPath, false)) continue;
+      if (isHere(d.relPath) && headKeeps(vaultDatabaseKey(d.relPath))) continue;
       const dst = path.join(sectionRoot, d.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) }, () => {

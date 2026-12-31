@@ -8267,6 +8267,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect((await push(b)).status).toBe('pushed');
 
       fs.rmSync(path.join(a.root, rel));
+      const edited = path.join(a.root, '.cleo', 'adrs', 'adr-1.md');
+      fs.writeFileSync(edited, '# edited on A\n');
       await on(a, async () => (await storeOf(aDb)).exec(insertTask('T67', 'from A')));
       const refused = await failure(push(a));
       expect(refused.message).toContain('document shared');
@@ -8274,7 +8276,19 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       const pulled = await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
       expect(pulled).toMatchObject({ status: 'restored', replica: null });
       expect(fs.readFileSync(path.join(a.root, rel), 'utf8')).toBe('# shared\n');
+      expect(fs.readFileSync(edited, 'utf8')).toBe('# edited on A\n');
       expect((await push(a)).status).toBe('pushed');
+
+      // Edited on both sides: neither edit is thrown away.
+      await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+      expect(fs.readFileSync(note, 'utf8')).toBe('# edited on A\n');
+      fs.writeFileSync(note, '# edited on B\n');
+      expect((await push(b)).status).toBe('pushed');
+      fs.writeFileSync(edited, '# edited on A again\n');
+      const both = await failure(on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' }))));
+      expect(both.code).toBe('E_NEXUS_VAULT_LOCAL_CHANGES');
+      expect(both.message).toContain('adrs/adr-1.md');
+      expect(fs.readFileSync(edited, 'utf8')).toBe('# edited on A again\n');
       expect(fs.existsSync(note)).toBe(true);
     }, 120_000);
 
