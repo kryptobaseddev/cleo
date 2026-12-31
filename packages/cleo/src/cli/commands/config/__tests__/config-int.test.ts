@@ -26,9 +26,9 @@
  * @adr 076
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { MEMORY_BACKEND_NAMES } from '@cleocode/contracts/memory/backend.js';
 import { getGlobalConfigPath } from '@cleocode/core/paths.js';
 import type { CommandDef } from 'citty';
@@ -370,7 +370,11 @@ describe('cleo config set — integration', () => {
   });
 
   it.each([
-    { project: 'sqlite', global: 'akb', named: { project: [], global: ['global'], merged: [] } },
+    {
+      project: 'sqlite',
+      global: 'akb',
+      named: { project: [], global: ['global'], merged: ['global'] },
+    },
     {
       project: undefined,
       global: 'akb',
@@ -381,12 +385,13 @@ describe('cleo config set — integration', () => {
       global: 'sqlite',
       named: { project: ['project'], global: [], merged: ['project'] },
     },
+    { project: 'sqlite', global: 'sqlite', named: { project: [], global: [], merged: [] } },
     {
       project: 'akb',
       global: 'akb',
       named: { project: ['project'], global: ['global'], merged: ['project', 'global'] },
     },
-  ])('config show names the file whose akb it prints: project $project, global $global (T16792)', async (given) => {
+  ])('config show names every file in the asked scope that says akb: project $project, global $global (T16792)', async (given) => {
     for (const scope of ['project', 'global'] as const) {
       const value = given[scope];
       if (value)
@@ -412,6 +417,25 @@ describe('cleo config set — integration', () => {
         ),
       );
     }
+  });
+
+  it('config show meets an unreadable global config as before (T16792)', async () => {
+    const show = (scope?: string) => invokeCli(configShowCommand as CommandDef, { scope });
+    await invokeCli(configSetCommand as CommandDef, {
+      key: 'brain.backend',
+      value: 'akb',
+      scope: 'project',
+    });
+    mkdirSync(dirname(getGlobalConfigPath()), { recursive: true });
+    writeFileSync(getGlobalConfigPath(), '{"brain":');
+    build.installed = true;
+    // The project alone does not read it.
+    const project = await show('project');
+    expect(project.exitCode).toBeNull();
+    expect(JSON.stringify(project.envelope['meta'])).toContain('--scope project');
+    // The merged view cannot be printed without it, with or without this check.
+    const merged = await show();
+    expect(merged.envelope['error']).toMatchObject({ codeName: 'E_CONFIG_SHOW_FAILED' });
   });
 });
 

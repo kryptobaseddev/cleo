@@ -122,7 +122,8 @@ describe('cleo config show', () => {
     expect(before).not.toContain('akb-engine');
     const show = async (config: object) => {
       writeFileSync(join(tempRoot, '.cleo', 'config.json'), JSON.stringify(config), 'utf8');
-      await invoke(configShowCommand, { scope: 'project' });
+      for (const scope of ['project', 'global', 'merged'])
+        await invoke(configShowCommand, { scope });
     };
     for (const config of [{}, { brain: {} }, { brain: { backend: 'sqlite' } }]) await show(config);
     expect(loaded).toEqual(before);
