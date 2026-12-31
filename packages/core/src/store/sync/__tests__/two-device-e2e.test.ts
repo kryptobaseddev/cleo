@@ -1188,11 +1188,14 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
           'uid-T3',
           "UPDATE tasks_tasks SET parent_id = 'T100' WHERE id = 'T4'",
         );
-        write(a.db, "UPDATE tasks_tasks SET parent_id = 'T1' WHERE id = 'T4'");
+        write(
+          a.db,
+          `${newTask('T90').replace("'task'", "'epic'")} UPDATE tasks_tasks SET parent_id = 'T90' WHERE id = 'T4'`,
+        );
         settle(a);
         await pull(a, stream);
         expect((await waitingAt(a)).map((r) => r.uid)).toEqual(['uid-B100']);
-        expect(parentOf(a, 'T4')).toBe('T1');
+        expect(parentOf(a, 'T4')).toBe('T90');
       });
     });
 
