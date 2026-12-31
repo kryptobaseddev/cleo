@@ -450,6 +450,8 @@ class FakeNexus {
   statusRoute = true;
   /** An HTTP status E3 fails with (a transient server error), or `null`. */
   statusFailure: number | null = null;
+  /** E3 answers for the caller's replica and the stream, all checks good (T16797). */
+  statusInFull = false;
   /**
    * USER's role in the organization a new project is created in. cleo-nexus #35 honours `initialKey`
    * only for the project owner role (org owner or admin): a `member` gets 201 with
@@ -474,7 +476,7 @@ class FakeNexus {
   attachments = new Map<string, { blobSha256: string; sizeBytes: number }>();
   leases = new Map<string, FakeLease>();
   /** replicaId -> its retirement (E31). */
-  retirements = new Map<string, { successor: string; lastReplicaSeq: number | null }>();
+  retirements = new Map<string, { successor: string | null; lastReplicaSeq: number | null }>();
   activity: FakeActivity[] = [];
   /** Every mutating API request (method and path), in order. */
   writes: string[] = [];
@@ -758,6 +760,12 @@ class FakeNexus {
     if (this.statusFailure !== null) throw new ApiFail(this.statusFailure, 'E_INTERNAL');
     const projectId = url.searchParams.get('projectId');
     const visible = projectId !== null && this.registrants.get(projectId) === USER;
+    const replicaId = url.searchParams.get('replicaId');
+    const full =
+      this.statusInFull && projectId !== null && replicaId !== null
+        ? { streamId: `project:${projectId}`, s: this.stream(`project:${projectId}`), replicaId }
+        : null;
+    const retired = this.retirements.get(replicaId ?? '');
     return this.ok({
       serverTime: NOW,
       apiVersion: 'v1',
@@ -781,9 +789,28 @@ class FakeNexus {
               organizationName: visible ? 'Personal' : null,
               role: visible ? (this.writerProjects.has(projectId) ? 'writer' : 'owner') : null,
             },
-      replica: null,
-      stream: null,
-      checks: [],
+      replica: full && {
+        replicaId: full.replicaId,
+        attached: true,
+        attachedElsewhere: false,
+        attachedAt: NOW,
+        lastSyncAt: NOW,
+        presenceAt: NOW,
+        retiredAt: retired ? NOW : null,
+        successor: retired?.successor ?? null,
+      },
+      stream: full && {
+        streamId: full.streamId,
+        headSeq: full.s.headSeq,
+        headCheckpointId: full.s.headCheckpointId,
+        openConflicts: 0,
+        devices: { active: 2, total: 2 },
+      },
+      checks: full
+        ? ['credential.valid', 'device.registered', 'device.active', 'replica.synced'].map(
+            (id) => ({ id, ok: true, required: true, detail: 'ok' }),
+          )
+        : [],
       verdict: 'ok',
     });
   }
@@ -1434,7 +1461,20 @@ class FakeNexus {
           .filter(([k, e]) => (manifest.tables[k]?.rows ?? 0) < e.rows && !meant.includes(k))
           .map(([key]) => key);
         if (shrunk.length > 0) {
-          throw new ApiFail(409, 'E_REGRESSION', { refusal: 'snapshot-drops', shrunk });
+          // As Cleo Nexus words it (its T544).
+          throw new ApiFail(
+            409,
+            'E_REGRESSION',
+            {
+              refusal: 'snapshot-drops',
+              shrunk,
+              fix: {
+                text: 'The newest snapshot has more than this one. This one was not stored, so nothing is lost.',
+                command: 'cleo cloud status',
+              },
+            },
+            `another copy of the project made the newest snapshot, and this one has less of ${shrunk.join(', ')}`,
+          );
         }
       }
       const cp: Checkpoint = {
@@ -7862,6 +7902,167 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect((await on(b, () => push(b))).status).toBe('pushed');
       expect(fake.meantDrops).toEqual([['zz_vault_files']]);
     });
+
+    /** Two computers with one file on the stream; B lost its copy, and Nexus refuses B's snapshot. */
+    async function lostFile() {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+      const push = () => on(b, () => pushNexusVault(vopts(b, { allowUnreleased: true })));
+      const file = (m: Machine) => path.join(m.root, '.cleo', 'adrs', 'adr-1.md');
+      await sync(b);
+      fs.mkdirSync(path.dirname(file(a)), { recursive: true });
+      fs.writeFileSync(file(a), '# one\n');
+      await on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+      await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+      expect(fs.existsSync(file(b))).toBe(true);
+      fake.refuseDrops = true;
+      fake.statusInFull = true;
+      return {
+        b,
+        bDb,
+        file: file(b),
+        push,
+        status: () => on(b, () => getNexusCloudStatus(vopts(b))),
+        verify: () => on(b, () => verifyNexusVault(vopts(b))),
+      };
+    }
+    const REFUSED = 'W_NEXUS_SNAPSHOT_REFUSED';
+
+    it("T16797: a refused snapshot gives the server's reason and fix, and status and verify name it until one goes through", async () => {
+      const { b, bDb, file, push, status, verify } = await lostFile();
+      expect((await status()).verdict).toBe('ok');
+      expect((await verify()).verdict).toBe('match');
+
+      fs.rmSync(file);
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T40', 'from B')));
+      const refused = await failure(push());
+      expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+      expect(refused.message).toContain('this one has less of zz_vault_files');
+      expect(refused.fix).toContain('This one was not stored, so nothing is lost.');
+      expect(refused.fix).toContain('cleo cloud pull --force');
+      expect(refused.fix).not.toContain('upgrade');
+
+      const said = async () => {
+        const [st, v] = [await status(), await verify()];
+        expect(st.verdict).toBe('attention');
+        expect(v.verdict).not.toBe('match');
+        const line = st.warnings.find((w) => w.code === REFUSED)?.message ?? '';
+        expect(line).toContain('this one has less of zz_vault_files');
+        expect(v.remedy).toBe(line);
+        expect(v.warnings.map((w) => w.code)).toContain(REFUSED);
+        return /since (\S+)/.exec(line)?.[1] ?? '';
+      };
+      const since = await said();
+      expect(Math.abs(Date.now() - Date.parse(since))).toBeLessThan(60_000);
+      // Refused again: still since the first time.
+      await failure(push());
+      expect(await said()).toBe(since);
+
+      fs.writeFileSync(file, '# one\n');
+      expect((await push()).status).toBe('pushed');
+      const st = await status();
+      expect(st.warnings.map((w) => w.code)).not.toContain(REFUSED);
+      expect(st.verdict).toBe('ok');
+      expect((await verify()).verdict).toBe('match');
+    }, 120_000);
+
+    it('T16797: after lost files, one forced pull says what it replaces, has the store let go, and the next snapshot goes through', async () => {
+      const { b, bDb, file, push, status } = await lostFile();
+      fs.rmSync(file);
+      await failure(push());
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T41', 'not sent')));
+      const pull = (extra: Record<string, unknown> = {}) =>
+        on(b, () => restoreNexusVault(vopts(b, { mode: 'pull', force: true, ...extra })));
+      const hold = () => {
+        _resetDualScopeDbCache();
+        const db = new DatabaseSync(bDb);
+        db.prepare('SELECT COUNT(*) FROM tasks_tasks').get();
+        return db;
+      };
+      const holder = hold();
+      expect((await failure(pull({ releaseStore: async () => {} }))).code).toBe(
+        'E_NEXUS_VAULT_STORE_BUSY',
+      );
+      expect(fs.existsSync(file)).toBe(false);
+
+      const order: string[] = [];
+      const pulled = await pull({
+        onReplace: (what: {
+          target: string;
+          unsent: number | null;
+          snapshot: { checkpointId: string };
+        }) => {
+          order.push('said');
+          expect(fs.existsSync(file)).toBe(false);
+          expect(what).toMatchObject({
+            target: b.root,
+            unsent: 1,
+            snapshot: { checkpointId: fake.stream(STREAM).headCheckpointId },
+          });
+        },
+        releaseStore: async () => {
+          order.push('released');
+          holder.close();
+        },
+      });
+      expect(order).toEqual(['said', 'released']);
+      expect(pulled.status).toBe('restored');
+      expect(pulled.safetyBackup).not.toBeNull();
+      expect(fs.readFileSync(file, 'utf8')).toBe('# one\n');
+      expect((await status()).warnings.map((w) => w.code)).not.toContain(REFUSED);
+    }, 120_000);
+
+    it('T16797: a retired store names the command that sends what it still holds, and it does', async () => {
+      const { a, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+      await sync(b);
+      const old = b.replicaId;
+      const last = fake
+        .stream(STREAM)
+        .segments.filter((x) => x.replicaId === old)
+        .at(-1);
+      // As its owner retires it on the website: nobody follows it.
+      fake.retirements.set(old, { successor: null, lastReplicaSeq: last?.replicaSeq ?? null });
+      fake.statusInFull = true;
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T42', 'after the retirement')));
+
+      const pushed = await failure(
+        on(b, () => pushNexusVault(vopts(b, { allowUnreleased: true }))),
+      );
+      expect(pushed.message).toContain('retired');
+      expect(pushed.fix).toContain('cleo project link --rebind');
+      const synced = await on(b, () =>
+        cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })),
+      );
+      expect(synced.streams[0]).toMatchObject({ status: 'failed', fix: pushed.fix });
+      const st = await on(b, () => getNexusCloudStatus(vopts(b)));
+      expect(st.verdict).toBe('attention');
+      expect(st.warnings.find((w) => w.code === 'W_NEXUS_REPLICA_RETIRED')?.message).toMatch(
+        /retired .*since .*cleo project link --rebind/s,
+      );
+
+      const attached = await on(b, () =>
+        attachProjectReplica({
+          apiUrl: API,
+          bearer: b.token,
+          deviceId: b.deviceId,
+          projectId: REMOTE_PROJECT,
+          projectRoot: b.root,
+          cliVersion: '2026.12.35',
+          rebind: true,
+          fetch: fake.fetch,
+        }),
+      );
+      b.replicaId = attached.replica.replicaId;
+      link(b);
+      await sync(b);
+      await sync(a);
+      expect(sql(a, "SELECT title FROM tasks_tasks WHERE id = 'T42'")).toEqual([
+        { title: 'after the retirement' },
+      ]);
+    }, 120_000);
 
     it('T13867: a store that reads snapshots only is behind once the journal moves past the head: pull refuses, verify says behind, never up-to-date or match', async () => {
       fake.streamReaderRequired = true;
