@@ -122,11 +122,6 @@ export {
   /** A worker report's path relative to its checkout root (T14694). */
   WORKER_REPORT_PATH,
 } from './worktree-dispose.js';
-export {
-  E_WORKTREE_HALF_MADE,
-  finishHalfMadeWorktree,
-  halfMadeError,
-} from './worktree-half-made.js';
 export { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
 export { applyIncludePatterns, loadWorktreeIncludePatterns } from './worktree-include.js';
 export {

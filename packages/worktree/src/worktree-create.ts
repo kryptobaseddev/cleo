@@ -121,10 +121,9 @@ export function assertCanonicalWorktreeLocation(targetPath: string): void {
   );
 }
 
-import { halfMadeError } from './worktree-half-made.js';
 import { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
 import { applyIncludePatterns, loadWorktreeIncludePatterns } from './worktree-include.js';
-import { locateTaskWorktree } from './worktree-locate.js';
+import { halfMadeError, locateTaskWorktree } from './worktree-locate.js';
 import {
   configureWorktreePnpmStore,
   installWorktreeDependencies,
