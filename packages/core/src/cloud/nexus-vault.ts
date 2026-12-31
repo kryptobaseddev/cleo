@@ -1232,6 +1232,31 @@ async function snapshotManifest(
   return { vault, dbPath, files: digests, localRows: built.localRows };
 }
 
+/** Refuse known referenced-byte loss in the extracted, not the live, store. */
+function assertKnownSnapshotDocumentBlobs(
+  t: VaultTarget,
+  previous: VaultStreamState | null | undefined,
+  dbPath: string,
+  files: ReadonlyMap<string, string>,
+): void {
+  if (t.scope === 'project' && previous?.files !== undefined) {
+    const missing = missingSnapshotDocumentBlobs(dbPath, previous.files, files);
+    if (missing.length > 0) {
+      const preview = missing
+        .slice(0, 10)
+        .map(
+          (item) =>
+            `${item.paths[0]} (document ${JSON.stringify(item.documents[0]?.slice(0, 120))})`,
+        );
+      throw vaultError(
+        'E_NEXUS_VAULT_REFUSED',
+        `snapshot refused: ${missing.length} previously present document blob(s) are still referenced but their verified bytes are missing: ${preview.join('; ')}`,
+        `preserve the current checkout and recover the named bytes from the last known snapshot ${previous.lastCheckpointId}; run \`cleo cloud vault\` to list checkpoints. Do not force this replacement snapshot.`,
+      );
+    }
+  }
+}
+
 /** Export and extract the store into `work`, returning its bundle and vault manifest. */
 async function exportAndRead(
   t: VaultTarget,
@@ -1258,22 +1283,7 @@ async function exportAndRead(
     fs.readFileSync(path.join(extractDir, 'manifest.json'), 'utf8'),
   ) as PortableBundleManifest;
   const { vault, files, dbPath } = await snapshotManifest(extractDir, bundleManifest, t);
-  if (t.scope === 'project' && previous?.files !== undefined) {
-    const missing = missingSnapshotDocumentBlobs(dbPath, previous.files, files);
-    if (missing.length > 0) {
-      const preview = missing
-        .slice(0, 10)
-        .map(
-          (item) =>
-            `${item.paths[0]} (document ${JSON.stringify(item.documents[0]?.slice(0, 120))})`,
-        );
-      throw vaultError(
-        'E_NEXUS_VAULT_REFUSED',
-        `snapshot refused: ${missing.length} previously present document blob(s) are still referenced but their verified bytes are missing: ${preview.join('; ')}`,
-        `preserve the current checkout and recover the named bytes from the last known snapshot ${previous.lastCheckpointId}; run \`cleo cloud vault\` to list checkpoints. Do not force this replacement snapshot.`,
-      );
-    }
-  }
+  assertKnownSnapshotDocumentBlobs(t, previous, dbPath, files);
   return {
     bundlePath,
     vault,
@@ -2405,6 +2415,46 @@ const GenesisSaved = z.object({
   checkpointIds: z.array(z.string()).default([]),
 });
 
+/**
+ * Revalidate an interrupted saved cut before upload. Older CLEO could save a
+ * loss-bearing bundle without the guard. Verify the saved archive itself, copy
+ * it to an owned scratch path (reflink when supported), rebuild its manifest
+ * from the extracted contents, and use exactly that copy for append. Never
+ * substitute the current live DB or delete/re-cut the pending state on refusal.
+ */
+async function inspectSavedGenesisLoss(
+  t: VaultTarget,
+  saved: { bundle: string; meta: string },
+  previous: VaultStreamState,
+): Promise<{ work: string; bundlePath: string; record: z.infer<typeof GenesisSaved> }> {
+  const work = tempDir('cleo-genesis-resume-verify-');
+  try {
+    const record = GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
+    const bundlePath = path.join(work, 'saved.cleobundle.tar.gz');
+    fs.copyFileSync(saved.bundle, bundlePath, fs.constants.COPYFILE_FICLONE);
+    const staging = path.join(work, 'staging');
+    fs.mkdirSync(staging);
+    const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
+    const actual = await snapshotManifest(extractDir, manifest, t);
+    assertKnownSnapshotDocumentBlobs(t, previous, actual.dbPath, actual.files);
+    if (
+      !sameVaultManifest(record.vault, actual.vault) ||
+      !isDeepStrictEqual(record.files, syncFiles(actual.files)) ||
+      !isDeepStrictEqual([...record.gitTracked].sort(), snapshotGitTracked(manifest, t).sort())
+    ) {
+      throw vaultError(
+        'E_NEXUS_VAULT_REFUSED',
+        'the saved genesis bundle differs from its recorded snapshot manifest',
+        'the pending cut and its saved bundle were kept; do not replace them with the current live store',
+      );
+    }
+    return { work, bundlePath, record };
+  } catch (err) {
+    releaseScratch(work);
+    throw err;
+  }
+}
+
 /** Warning code: login or cloud restore left a store the operator disabled off (T14911). */
 export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
 
@@ -2738,10 +2788,21 @@ async function enableSyncPushImpl(
   const git = gitTracking(t);
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
 
-  // T13549: a released push turns on the capture and sealing its cut needs.
-  if (!isSyncFlagOn(db, 'sync.capture')) setCaptureEnabled(db, tableScopeOf(t), true);
-  if (!isSyncFlagOn(db, 'sync.seal')) setSyncFlag(db, 'sync.seal', true);
-  await acquireLease(conn, t, false, 'cleo sync enable push');
+  // A resumed cut is checked against its saved archive, not the current
+  // project. Refuse before acquiring the writer lease or creating a new cut.
+  const checked =
+    resuming && t.scope === 'project' && synced?.files !== undefined
+      ? await inspectSavedGenesisLoss(t, saved, synced)
+      : null;
+  try {
+    // T13549: a released push turns on the capture and sealing its cut needs.
+    if (!isSyncFlagOn(db, 'sync.capture')) setCaptureEnabled(db, tableScopeOf(t), true);
+    if (!isSyncFlagOn(db, 'sync.seal')) setSyncFlag(db, 'sync.seal', true);
+    await acquireLease(conn, t, false, 'cleo sync enable push');
+  } catch (err) {
+    if (checked) releaseScratch(checked.work);
+    throw err;
+  }
   try {
     let cut = cutBefore ?? 0;
     let sealed = 0;
@@ -2829,7 +2890,8 @@ async function enableSyncPushImpl(
       }
     }
 
-    const record = GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
+    const record =
+      checked?.record ?? GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
     // checkpoint/v3 with empty accounting: genesis snapshots the store (§2.11 §10).
     const manifest: Manifest = {
       schemaVersion: SYNC_SCHEMA_VERSION,
@@ -2857,7 +2919,7 @@ async function enableSyncPushImpl(
       signers: key.signers,
       parent,
       manifest,
-      bundlePath: saved.bundle,
+      bundlePath: checked?.bundlePath ?? saved.bundle,
       replicaId,
       files: new Set(Object.keys(record.files)),
       // Recorded before each upload, so a run that dies after the server
@@ -2913,6 +2975,8 @@ async function enableSyncPushImpl(
   } catch (err) {
     await releaseLeaseQuietly(conn, t);
     throw err;
+  } finally {
+    if (checked) releaseScratch(checked.work);
   }
 }
 
