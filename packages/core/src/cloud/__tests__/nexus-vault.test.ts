@@ -488,6 +488,8 @@ class FakeNexus {
   streamReaderRequired = false;
   /** Runs once before the next checkpoint create by `deviceId` (simulates a concurrent author). */
   beforeCheckpoint: { deviceId: string; run: () => Promise<void> } | null = null;
+  /** Runs once while the same device is awaiting a writer lease. */
+  beforeLease: { deviceId: string; run: () => Promise<void> } | null = null;
   /** Runs once after the server stored a checkpoint, before the response reaches the client. */
   afterCheckpoint: { deviceId: string; run: () => Promise<void> } | null = null;
   /** The server's MAX_SCHEMA_VERSION. */
@@ -600,6 +602,16 @@ class FakeNexus {
       ) {
         this.beforeCheckpoint = null;
         await cpHook.run();
+      }
+      const leaseHook = this.beforeLease;
+      if (
+        leaseHook !== null &&
+        leaseHook.deviceId === device.deviceId &&
+        method === 'POST' &&
+        url.pathname.endsWith('/leases')
+      ) {
+        this.beforeLease = null;
+        await leaseHook.run();
       }
       const response = await this.route(device, method, url, body);
       const afterHook = this.afterCheckpoint;
@@ -2394,6 +2406,57 @@ describe('cloud vault snapshot coverage beyond cleo.db (T12969)', () => {
     expect(forced.status).toBe('restored');
     expect(fs.readFileSync(path.join(a.root, '.cleo', 'adrs', 'adr-1.md'), 'utf8')).toBe(
       '# ADR 1, revised\n',
+    );
+  });
+});
+
+describe('snapshot known referenced document-file loss (T16798)', () => {
+  it('refuses a still-referenced lost blob even when an unrelated added file preserves the count', async () => {
+    const { a } = await twoMachines();
+    const old = '# old referenced bytes\n';
+    const newer = '# unrelated new bytes\n';
+    const sha = sha256Hex(Buffer.from(old));
+    const newSha = sha256Hex(Buffer.from(newer));
+    const relative = `blobs/blobs/${sha}`;
+    const oldPath = path.join(a.root, '.cleo', relative);
+    const newPath = path.join(a.root, '.cleo', 'blobs', 'blobs', newSha);
+    fs.mkdirSync(path.dirname(oldPath), { recursive: true });
+    fs.writeFileSync(oldPath, old);
+    exec(
+      a,
+      `CREATE TABLE docs_attachments (id TEXT PRIMARY KEY, sha256 TEXT, slug TEXT, attachment_json TEXT);
+       INSERT INTO docs_attachments VALUES ('doc-old', '${sha}', 'keep-this-doc', '{"kind":"blob"}');`,
+    );
+    const first = await on(a, () => pushNexusVault(vopts(a)));
+    expect(first.status).toBe('pushed');
+    const previous = fake.stream(STREAM).checkpoints.at(-1);
+    expect(previous?.manifest.tables.zz_vault_files?.rows).toBeGreaterThan(0);
+    const blobs = fake.blobs.size;
+    const activityBefore = fake.activity.length;
+
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newer);
+    for (const force of [false, true]) {
+      const refusal = await failure(on(a, () => pushNexusVault(vopts(a, { force }))));
+      expect(refusal.code).toBe('E_NEXUS_VAULT_REFUSED');
+      expect(refusal.message).toContain(relative);
+      expect(refusal.message).toContain('keep-this-doc');
+    }
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(previous?.checkpointId);
+    expect(fake.blobs.size).toBe(blobs);
+    expect(fake.activity.slice(activityBefore).some((e) => e.action === 'lease.acquire')).toBe(
+      false,
+    );
+    expect(fs.readFileSync(newPath, 'utf8')).toBe(newer);
+    expect(sql(a, 'SELECT id FROM docs_attachments')).toEqual([{ id: 'doc-old' }]);
+
+    // Removing the authoritative reference is different from losing bytes.
+    // This guard is not a veto of an ordinary explicit document deletion.
+    exec(a, "DELETE FROM docs_attachments WHERE id = 'doc-old'");
+    const intentional = await on(a, () => pushNexusVault(vopts(a)));
+    expect(intentional.status).toBe('pushed');
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables.zz_vault_files?.rows).toBe(
+      previous?.manifest.tables.zz_vault_files?.rows,
     );
   });
 });
@@ -6850,6 +6913,187 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
+  async function knownBlobBeforeGenesis() {
+    const { m, dbPath } = await journalMachine();
+    const body = '# known-before-genesis document\n';
+    const sha = sha256Hex(Buffer.from(body));
+    const oldPath = path.join(m.root, '.cleo', 'blobs', 'blobs', sha);
+    const newBody = '# unrelated new file\n';
+    const newPath = path.join(m.root, '.cleo', 'blobs', 'blobs', sha256Hex(Buffer.from(newBody)));
+    fs.mkdirSync(path.dirname(oldPath), { recursive: true });
+    fs.writeFileSync(oldPath, body);
+    await on(m, async () => {
+      (await storeOf(dbPath)).exec(
+        `INSERT INTO docs_attachments (id, sha256, attachment_json, ref_count, slug, type)
+           VALUES ('doc-before', '${sha}', '{"kind":"blob","mime":"text/markdown","sha256":"${sha}"}', 0, 'before-genesis', 'note')`,
+      );
+    });
+    await on(m, () => pushNexusVault(vopts(m)));
+    const prior = m.state.stream(API, USER, STREAM, m.root);
+    if (!prior?.lastCheckpointId || !prior.files) throw new Error('missing known prior snapshot');
+    expect(prior.files[`blobs/blobs/${sha}`]).toBe(sha.slice(0, 32));
+    return { m, dbPath, body, sha, oldPath, newBody, newPath, prior };
+  }
+
+  it('T16798: fresh genesis refuses known referenced loss and rolls the cut back', async () => {
+    const { m, dbPath, sha, oldPath, newPath, newBody, prior } = await knownBlobBeforeGenesis();
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newBody);
+    const refused = await failure(on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))));
+    expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+    expect(refused.message).toContain(sha);
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(prior.lastCheckpointId);
+    expect(fake.leases.size).toBe(0);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisCutOf(db, STREAM)).toBeUndefined();
+      expect(genesisPending(db, STREAM)).toBe(false);
+    });
+    const saved = savedGenesisPaths(dbPath);
+    expect(fs.existsSync(saved.bundle)).toBe(false);
+    expect(fs.existsSync(saved.meta)).toBe(false);
+    expect(fs.readFileSync(newPath, 'utf8')).toBe(newBody);
+  });
+
+  it('T16798: resume checks the exact older saved cut, not the repaired live DB or files', async () => {
+    const { m, dbPath, body, sha, oldPath, newPath, newBody, prior } =
+      await knownBlobBeforeGenesis();
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newBody);
+    // Simulate the older client's inventory-blind cut, then an interrupted upload.
+    // Only the synthetic state omits prior files; the preserved snapshot is real.
+    m.state.saveStream(API, USER, STREAM, m.root, {
+      lastCheckpointId: prior.lastCheckpointId ?? '',
+      lastCoversSeq: prior.lastCoversSeq,
+    });
+    fake.beforeCheckpoint = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
+    };
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
+    const cut = await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisPending(db, STREAM)).toBe(true);
+      return genesisCutOf(db, STREAM);
+    });
+    const saved = savedGenesisPaths(dbPath);
+    const bundle = fs.readFileSync(saved.bundle);
+    const meta = fs.readFileSync(saved.meta);
+    const record = JSON.parse(meta.toString('utf8')) as { files: Record<string, string> };
+    expect(record.files[`blobs/blobs/${sha}`]).toBeUndefined();
+    expect(record.files[`blobs/blobs/${sha256Hex(Buffer.from(newBody))}`]).toBeDefined();
+
+    m.state.saveStream(API, USER, STREAM, m.root, {
+      lastCheckpointId: prior.lastCheckpointId ?? '',
+      lastCoversSeq: prior.lastCoversSeq,
+      files: prior.files,
+    });
+    // Repair the live bytes after the cut. The saved archive is still missing
+    // the bytes, so checking the live project would falsely permit it.
+    fs.writeFileSync(oldPath, body);
+    const activity = fake.activity.length;
+    const blobCount = fake.blobs.size;
+    const refused = await failure(on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))));
+    expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+    expect(refused.message).toContain(sha);
+    expect(fake.activity.slice(activity).some((e) => e.action === 'lease.acquire')).toBe(false);
+    expect(fake.blobs.size).toBe(blobCount);
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(prior.lastCheckpointId);
+    expect(fs.readFileSync(saved.bundle)).toEqual(bundle);
+    expect(fs.readFileSync(saved.meta)).toEqual(meta);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisCutOf(db, STREAM)).toBe(cut);
+      expect(genesisPending(db, STREAM)).toBe(true);
+    });
+    expect(fs.readFileSync(oldPath, 'utf8')).toBe(body);
+    expect(fs.readFileSync(newPath, 'utf8')).toBe(newBody);
+  });
+
+  it('T16798: a successor saved cut replaced during lease acquisition is not updated or uploaded', async () => {
+    const { m, dbPath, prior } = await knownBlobBeforeGenesis();
+    fake.beforeCheckpoint = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
+    };
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
+    const saved = savedGenesisPaths(dbPath);
+    const original = fs.readFileSync(saved.bundle);
+    const successorBundle = Buffer.concat([original, Buffer.from('new generation')]);
+    const successorMeta =
+      JSON.stringify({
+        ...JSON.parse(fs.readFileSync(saved.meta, 'utf8')),
+        checkpointIds: [],
+      }) + '\n';
+    fake.beforeLease = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        fs.writeFileSync(saved.bundle + '.new', successorBundle);
+        fs.renameSync(saved.bundle + '.new', saved.bundle);
+        fs.writeFileSync(saved.meta + '.new', successorMeta);
+        fs.renameSync(saved.meta + '.new', saved.meta);
+      },
+    };
+    const previousBlobs = fake.blobs.size;
+    const activity = fake.activity.length;
+    const refused = await failure(on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))));
+    expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+    expect(refused.message).toContain('changed while being checked');
+    expect(fake.activity.slice(activity).some((e) => e.action === 'lease.acquire')).toBe(true);
+    expect(fake.leases.size).toBe(0);
+    expect(fake.blobs.size).toBe(previousBlobs);
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(prior.lastCheckpointId);
+    expect(fs.readFileSync(saved.bundle)).toEqual(successorBundle);
+    expect(fs.readFileSync(saved.meta, 'utf8')).toBe(successorMeta);
+    await on(m, async () => {
+      expect(genesisPending(await storeOf(dbPath), STREAM)).toBe(true);
+    });
+  });
+
+  it.each([
+    'delete-reference',
+    'verified-keep',
+  ] as const)('T16798: resume permits a valid saved cut with %s', async (intent) => {
+    const { m, dbPath, body, sha, oldPath, newPath, newBody } = await knownBlobBeforeGenesis();
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newBody);
+    if (intent === 'delete-reference') {
+      await on(m, async () => {
+        (await storeOf(dbPath)).exec("DELETE FROM docs_attachments WHERE id = 'doc-before'");
+      });
+    } else {
+      const keep = path.join(m.root, '.cleo', 'attachments', 'keep', sha.slice(0, 2), sha.slice(2));
+      fs.mkdirSync(path.dirname(keep), { recursive: true });
+      fs.writeFileSync(keep, body);
+    }
+    fake.beforeCheckpoint = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
+    };
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
+    const cut = await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisPending(db, STREAM)).toBe(true);
+      return genesisCutOf(db, STREAM);
+    });
+    const resumed = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    expect(resumed.status).toBe('resumed');
+    expect(resumed.cut).toBe(cut);
+    expect(fake.leases.size).toBe(0);
+  });
+
   it('a cut that crashed before its bundle was saved is snapshotted at that cut and pushed (T13301)', async () => {
     const { m, dbPath } = await journalMachine();
     const crashed = await on(m, async () =>
@@ -8762,6 +9006,53 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const onA = await on(a, async () => (await storeOf(aDb)).prepare(T1).get());
     expect(onA).toMatchObject({ origin: a.replicaId });
     expect(await on(b, async () => (await storeOf(bDb)).prepare(T1).get())).toEqual(onA);
+  });
+
+  it('T16798: journal refetches exact missing bytes before checkpoint, without losing new files', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    await on(a, async () => {
+      setSyncFlag(await storeOf(aDb), 'sync.pull', true, { allowUnreleased: true });
+    });
+    const body = '# journal doc bytes\n';
+    const sha = sha256Hex(Buffer.from(body));
+    const oldPath = path.join(a.root, '.cleo', 'blobs', 'blobs', sha);
+    const newBody = '# different unrelated file\n';
+    const newPath = path.join(a.root, '.cleo', 'blobs', 'blobs', sha256Hex(Buffer.from(newBody)));
+    fs.mkdirSync(path.dirname(oldPath), { recursive: true });
+    fs.writeFileSync(oldPath, body);
+    await on(a, async () => {
+      (await storeOf(aDb)).exec(
+        `INSERT INTO docs_attachments (id, sha256, attachment_json, ref_count, slug, type)
+           VALUES ('doc-loss', '${sha}', '{"kind":"blob","mime":"text/markdown","sha256":"${sha}"}', 0, 'loss-doc', 'note')`,
+      );
+    });
+    const first = await on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+    expect(first.status).toBe('pushed');
+    const head = fake.stream(STREAM).checkpoints.at(-1);
+    const seq = fake.stream(STREAM).segments.length;
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newBody);
+    await on(a, async () => {
+      (await storeOf(aDb)).exec(
+        "UPDATE tasks_tasks SET title = 'changed while snapshot waits' WHERE id = 'T1'",
+      );
+    });
+    const repaired = await on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+    // Existing journal byte refetch repairs the loss before the snapshot
+    // guard runs; this is a healthy new checkpoint, not a concealed loss.
+    expect(repaired.status).toBe('pushed');
+    expect(sha256Hex(fs.readFileSync(oldPath))).toBe(sha);
+    expect(fs.readFileSync(newPath, 'utf8')).toBe(newBody);
+    expect(fake.stream(STREAM).segments.length).toBeGreaterThan(seq);
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).not.toBe(head?.checkpointId);
+    expect(
+      await on(a, async () =>
+        (await storeOf(aDb))
+          .prepare("SELECT sha256 FROM docs_attachments WHERE id = 'doc-loss'")
+          .get(),
+      ),
+    ).toEqual({ sha256: sha });
   });
 
   it('doc bodies travel through cloud sync push and pull, project scope, unrefused legs only (T13721)', async () => {
