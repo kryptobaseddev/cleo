@@ -228,6 +228,8 @@ export const AKB_RULES: Readonly<Record<string, EntryRule | TieRule>> = {
     ...MEMORY,
     kind: 'memory_observation',
     says: ['title', 'subtitle', 'narrative'],
+    // Without an end date it still leads to its successor and is never current. The row
+    // comes back as it was, its end unknown (T16365).
     next: ['superseded_by', 'id'],
     audience: 'personal',
   },

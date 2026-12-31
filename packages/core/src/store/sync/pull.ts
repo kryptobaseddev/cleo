@@ -28,9 +28,7 @@
  * - advances the cursor.
  *
  * Then the applier applies what is staged, in stream order, own echoes
- * included (they feed the fast path and the scoped rebase, §3.5). A pull
- * that reached the head runs the rebind the undo budget scheduled (D5,
- * `rebind.ts`), when the caller passes the store's open options.
+ * included (they feed the fast path and the scoped rebase, §3.5).
  *
  * The page source is a port ({@link SegmentPuller}): the journal client in
  * production (`cloud/nexus-vault.ts`), a fake in tests.
@@ -48,8 +46,6 @@ import { establishLazySchemas } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { isSyncFlagOn } from './flags.js';
 import { stageTxns } from './inbox.js';
-import { type RebindAtHeadReport, rebindAtHead } from './rebind.js';
-import type { SyncOpenOptions } from './replica.js';
 import { confirmRetirements, recordRetirement, type ServerRetirement } from './retire.js';
 import { ensureSyncSchema, hasTable, healSyncSchema, putSyncMeta } from './schema.js';
 
@@ -178,13 +174,6 @@ export interface PullStreamOptions {
    */
   readonly pruneSeen?: boolean;
   /**
-   * The canonical store's open options: when given and the undo budget
-   * scheduled a rebind (`sync.undo_budget_exceeded`, D5), a pull that reaches
-   * the stream's head runs it ({@link rebindAtHead}, T13278). A pull that is
-   * refused or stops short never does, so the key stays set.
-   */
-  readonly rebind?: Omit<SyncOpenOptions, 'scope'>;
-  /**
    * The server's retirements on this stream (T13366): after staging and
    * before the apply, each recorded retire they match is confirmed
    * ({@link confirmRetirements}). A retire never confirmed changes nothing.
@@ -226,8 +215,6 @@ export interface PullStreamReport {
   readonly head: number;
   /** What the applier did, or null when the pull was refused. */
   readonly apply: ApplyReport | null;
-  /** The rebind this pull ran at head (T13278), or null. */
-  readonly rebind: RebindAtHeadReport | null;
 }
 
 /** A segment the store refuses to stage (a malformed body or a bad transaction signature). */
@@ -579,7 +566,6 @@ export async function pullStream(
       after: readStreamCursor(db, o.stream)?.after ?? o.initialCursor.after,
       head: 0,
       apply: null,
-      rebind: null,
     };
   }
   // T13719: every staged op is planned against this build's schema.
@@ -690,22 +676,6 @@ export async function pullStream(
       ...(secrets ? { secrets } : {}),
     });
   });
-  // D5: the rebind the undo budget scheduled runs only once the stream's
-  // head is reached and nothing was refused (T13278), and every staged
-  // transaction up to it applied: a rebind drops the undo they rebase on (T15192).
-  const atHead = refused === null && cursor.after >= head && apply.deferred === 0;
-  const rebind =
-    o.rebind !== undefined && atHead
-      ? rebindAtHead(db, {
-          ...o.rebind,
-          scope: o.scope,
-          stream: o.stream,
-          cursor,
-          ...(o.apply?.undoBudgetBytes !== undefined
-            ? { undoBudgetBytes: o.apply.undoBudgetBytes }
-            : {}),
-        })
-      : null;
   return {
     stream: o.stream,
     refused,
@@ -717,6 +687,5 @@ export async function pullStream(
     after: cursor.after,
     head,
     apply,
-    rebind,
   };
 }

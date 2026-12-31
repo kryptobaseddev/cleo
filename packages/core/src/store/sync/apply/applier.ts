@@ -65,6 +65,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CloudNumberReport, TableScope } from '@cleocode/contracts';
 import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { LEDGER_TXN_VERSION } from '@cleocode/contracts/ledger/version.js';
+import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { buildAcRowId } from '../../../tasks/ac-identity.js';
 import { yieldedDocSlug } from '../../row-identity.js';
 import {
@@ -74,6 +76,7 @@ import {
   placeOf,
   UID_COLUMN,
 } from '../../row-identity-registry.js';
+import { isDeviceOnlyTable } from '../../table-classification.js';
 import { type CaptureTableDef, captureTableDef } from '../capture.js';
 import {
   announcePlacedRekeys,
@@ -118,8 +121,11 @@ import {
 import { accountRebaseRows, heldOp, holdOp, type KeptRow, txnHasHold, unholdOp } from '../held.js';
 import { encodeHlc, genesisHlc, isWithinSkew, parseHlc } from '../hlc.js';
 import {
+  endLeftOut,
+  HAS_SECRET,
   type InboxKey,
   type InboxStatus,
+  isLeftOut,
   markTxns,
   reopenRefusedSchema,
   type StagedTxn,
@@ -820,15 +826,16 @@ function effect(
       // column it writes with the value the row already holds is not written
       // again: an UPDATE fires the table's guards even when nothing changes,
       // and a write-once table refuses it. Its field HLC still moves with the
-      // row meta below.
+      // row meta below. A merge group is written whole: its capture holds every
+      // member, and one without an intent would be sent as this device's own
+      // new edit (T16418).
+      const differs = (c: string): boolean =>
+        before.fields[c] === undefined ||
+        canonicalJson(before.fields[c].value) !== canonicalJson(out.next.fields[c]?.value ?? null);
+      const groups = mergeGroupsOf(op.t, out.written);
       const changed = !isJournalVia(st.txn.via)
         ? out.written
-        : out.written.filter(
-            (c) =>
-              before.fields[c] === undefined ||
-              canonicalJson(before.fields[c].value) !==
-                canonicalJson(out.next.fields[c]?.value ?? null),
-          );
+        : out.written.filter((c) => (groups.find((g) => g.includes(c)) ?? [c]).some(differs));
       api.writeFields(op.t, op.u, localValues(db, def, out.next, changed, d.refKeys));
       api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
       break;
@@ -1633,13 +1640,17 @@ function adoptNaturalRows(
  * longer has are dropped the same way, from I, U and D images alike: a store
  * that dropped a column never gains it back, so refusing an older peer's op
  * would hold the stream forever. Any other unknown column is still refused.
+ *
+ * An op on a table that never leaves its device ({@link isDeviceOnlyTable}) is
+ * left out whole (T16694). New ones are not staged; an older release staged them.
  */
 function withoutLocalColumns(
   st: StagedTxn,
   defs: (table: string) => CaptureTableDef | null,
 ): StagedTxn {
   const ops = withoutLocalValues(st.txn.ops, defs);
-  return ops.some((op, i) => op !== st.txn.ops[i]) ? { ...st, txn: { ...st.txn, ops } } : st;
+  const same = ops.length === st.txn.ops.length && ops.every((op, i) => op === st.txn.ops[i]);
+  return same ? st : { ...st, txn: { ...st.txn, ops } };
 }
 
 /** The ops of {@link withoutLocalColumns}; one that names no such column is returned as is. */
@@ -1647,22 +1658,24 @@ function withoutLocalValues(
   all: readonly LedgerOp[],
   defs: (table: string) => CaptureTableDef | null,
 ): LedgerOp[] {
-  return all.map((op): LedgerOp => {
-    const def = defs(op.t);
-    const local = new Set([
-      ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
-      ...(def?.retired ?? []),
-    ]);
-    const has = (v: Readonly<Record<string, unknown>> | undefined): boolean =>
-      v !== undefined && Object.keys(v).some((k) => local.has(k));
-    if (!has(op.a) && !has(op.b) && !has(op.fh)) return op;
-    return {
-      ...op,
-      ...(op.a ? { a: omitKeys(op.a, local) } : {}),
-      ...(op.b ? { b: omitKeys(op.b, local) } : {}),
-      ...(op.fh ? { fh: omitKeys(op.fh, local) } : {}),
-    };
-  });
+  return all
+    .filter((op) => !isDeviceOnlyTable(op.t))
+    .map((op): LedgerOp => {
+      const def = defs(op.t);
+      const local = new Set([
+        ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
+        ...(def?.retired ?? []),
+      ]);
+      const has = (v: Readonly<Record<string, unknown>> | undefined): boolean =>
+        v !== undefined && Object.keys(v).some((k) => local.has(k));
+      if (!has(op.a) && !has(op.b) && !has(op.fh)) return op;
+      return {
+        ...op,
+        ...(op.a ? { a: omitKeys(op.a, local) } : {}),
+        ...(op.b ? { b: omitKeys(op.b, local) } : {}),
+        ...(op.fh ? { fh: omitKeys(op.fh, local) } : {}),
+      };
+    });
 }
 
 /** `record` without `keys`. */
@@ -1938,6 +1951,7 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   for (const [txn, i, op] of plan.rewind.flatMap((l) =>
     l.ops.map((o, i) => [l.txn, i, o] as const),
   )) {
+    if (!c.defs(op.t)) continue; // its table no longer syncs (T16703)
     // One held out of its table since comes back under its uid too.
     if (op.o === 'I' && op.bfp && (rowExists(c.api, op.t, op.u) || heldOp(c.db, txn, i))) {
       claims.set(uidClaim(op.t, op.u), op.bfp);
@@ -2094,9 +2108,11 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
       withKeyTrade(rc, 'replay_txn', ops, (tc) => {
         holds = [];
         ops.forEach((op, i) => {
-          if (isAppendOnly(c.defs, op)) {
+          // Never rewound, so never replayed: an append-only row, or one of a
+          // table that no longer syncs (T16703).
+          if (!c.defs(op.t) || isAppendOnly(c.defs, op)) {
             settleTrade(tc, tc.trade, op);
-            return; // never rewound, so never replayed
+            return;
           }
           resnapshotOp(tc, l, i, op);
           const had = exists(op);
@@ -2120,7 +2136,7 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
           resnapshotOp(c, l, i, op);
         });
         const reason = broken.map((v) => `${v.check}: ${v.message}`).join('; ');
-        holds = l.ops.map((_, i) => ({ idx: i, reason }));
+        holds = l.ops.flatMap((op, i) => (c.defs(op.t) ? [{ idx: i, reason }] : []));
       }
       c.db.exec('RELEASE replay_txn');
       // What stays rewound is held until its echo is decided (Rule 5).
@@ -2141,6 +2157,143 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
     }
   });
   return heldTxns;
+}
+
+/** This replica's unsent transactions, rewound ({@link rewindUnsent}). */
+export interface RewoundUnsent {
+  /**
+   * What the unsent transactions that were not rewound write of this row: the
+   * columns, null for the whole row (an insert or delete), undefined for none.
+   */
+  readonly keptFields: (table: string, uid: string) => ReadonlySet<string> | null | undefined;
+  /** Whether a rewound insert keeps its number: the row's key is taken, though no row holds it now. */
+  readonly keyTaken: (
+    table: string,
+    uid: string,
+    row: Readonly<Record<string, unknown>>,
+  ) => boolean;
+  /** The uid the stream still knows a locally re-keyed row by, else `uid` itself. */
+  readonly streamUid: (table: string, uid: string) => string;
+  /** Replay them, once the caller brought the rows to the merged state; `wrote` names the rows it changed. */
+  readonly replay: (wrote: readonly TouchedRow[]) => void;
+}
+
+/**
+ * Rewind this replica's unsent transactions, so the caller can bring the rows
+ * to the merged state under them (T16418). Each is then replayed as it was
+ * written, with its own clocks, actor and before-image: the store ends where
+ * every receiver will, and the echoes decide as after any pull.
+ *
+ * A transaction without row undo is not rewound, and neither is any earlier
+ * one that meets its rows: their echoes are applied in place, merged with the
+ * rows as they are then.
+ *
+ * @param db - The store, inside the apply frame.
+ * @param api - The frame's API.
+ * @param o - Scope, stream, this replica, the time, and `sees`, called with each row they write before anything is rewound.
+ * @returns What the caller needs, and the replay it must run in the same frame.
+ * @task T16418
+ */
+export function rewindUnsent(
+  db: DatabaseSync,
+  api: ApplyApi,
+  o: {
+    readonly scope: TableScope;
+    readonly stream: string;
+    readonly replica: string;
+    readonly nowIso: string;
+    readonly sees: (table: string, uid: string) => void;
+  },
+): RewoundUnsent {
+  const defCache = new Map<string, CaptureTableDef | null>();
+  const defs = (table: string): CaptureTableDef | null => {
+    if (!defCache.has(table)) defCache.set(table, captureTableDef(db, o.scope, table) ?? null);
+    return defCache.get(table) ?? null;
+  };
+  const locals = hasTable(db, '_sync_sequenced')
+    ? followOwnRekeys(db, unsequencedLocalTxns(db))
+    : [];
+  const kept = new Set<string>();
+  const keptCols = new Map<string, Set<string> | null>();
+  const streamUids = new Map<string, string>();
+  const rewind: UnsequencedTxn[] = [];
+  for (const l of [...locals].reverse()) {
+    for (const op of l.ops) if (defs(op.t)) o.sees(op.t, op.u);
+    const rows = [...footprintOf(db, l.ops, defs).keys()];
+    const stays = rows.some((k) => kept.has(k)) || l.ops.some((_, i) => !readRowUndo(db, l.txn, i));
+    if (stays) {
+      for (const k of rows) kept.add(k);
+      for (const op of l.ops) {
+        if (op.o === 'K') continue;
+        const k = rowKey(op.t, op.u);
+        const cols = keptCols.get(k);
+        if (op.o !== 'U') keptCols.set(k, null);
+        else if (cols !== null) {
+          keptCols.set(k, new Set([...(cols ?? []), ...Object.keys(op.a ?? {})]));
+        }
+      }
+    } else rewind.unshift(l);
+    // A re-key stands even when it is rewound.
+    if (stays || l.rekey) {
+      for (const op of l.ops) {
+        if (op.o !== 'K' || !op.nu || op.nu === op.u) continue;
+        const now = rowKey(op.t, op.nu);
+        streamUids.set(rowKey(op.t, op.u), streamUids.get(now) ?? op.nu);
+      }
+    }
+  }
+  const known = new Map(
+    [...streamUids].map(([was, now]) => {
+      const [table = '', uid = ''] = was.split('\u0000');
+      return [rowKey(table, now), uid] as const;
+    }),
+  );
+  const plan: RebasePlan = { rewind, replay: rewind, own: null, locals };
+  const c: OpContext = {
+    db,
+    api,
+    // A replay reads no more of the incoming transaction than the stream and the replica.
+    st: {
+      key: { stream: o.stream, seq: 0, txnIdx: 0 },
+      parts: [],
+      replicaId: o.replica,
+      replicaSeq: 0,
+      deviceId: '',
+      schemaVersion: SYNC_SCHEMA_VERSION,
+      status: 'staged',
+      txn: {
+        v: LEDGER_TXN_VERSION,
+        txn: `${o.replica}:0`,
+        hlc: encodeHlc(genesisHlc(o.replica)),
+        scope: o.scope,
+        project: null,
+        via: 'rebind',
+        kind: 'repair',
+        actor: null,
+        ops: [],
+        sig: '',
+      },
+    },
+    defs,
+    replica: o.replica,
+    nowIso: o.nowIso,
+  };
+  const rw = rewindTxns(c, plan);
+  return {
+    keptFields: (table, uid) => keptCols.get(rowKey(table, uid)),
+    keyTaken: (table, uid, row) => {
+      const col = foldKeyColumn(table);
+      const key = col ? row[col] : undefined;
+      const holder = typeof key === 'string' ? rw.claims.get(keyClaim(table, key)) : undefined;
+      return holder !== undefined && holder !== uid;
+    },
+    streamUid: (table, uid) => known.get(rowKey(table, uid)) ?? uid,
+    replay: (wrote) => {
+      // The echo of an unsent transaction on one of these rows is decided at its stream position.
+      recordForeignTouches(db, wrote, capturePosition(db));
+      replayTxns(c, plan, rw);
+    },
+  };
 }
 
 /** A page holds at most this many ops (§3.5 Rule 3), unless one transaction is larger. */
@@ -2422,6 +2575,8 @@ interface PageContext {
   readonly nowMs: number;
   readonly nowIso: string;
   readonly held: ReadonlySet<string>;
+  /** Of those, the rows a reconcile could not place (T16721). */
+  readonly leftOut: ReadonlySet<string>;
   readonly heldReplicas: ReadonlySet<string>;
 }
 
@@ -2494,6 +2649,54 @@ function aliasWaitingRekeys(x: PageContext, st: StagedTxn): boolean {
   return added;
 }
 
+/** Whether a delete of a row by this store still waits for its place on the stream. */
+function ownDeleteWaits(
+  db: DatabaseSync,
+  row: { readonly t: string; readonly u: string },
+): boolean {
+  if (!hasTable(db, '_sync_op') || !hasTable(db, '_sync_sequenced')) return false;
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+          WHERE o.tbl = ? AND o.uid = ? AND o.o = 'D' AND t.state IN ('sealed', 'segmented')
+            AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn) LIMIT 1`,
+      )
+      .get(row.t, row.u) !== undefined
+  );
+}
+
+/**
+ * What is left to do of a row or fields a reconcile could not place (T16721):
+ * the op without the fields this store holds a value for that is not older, or
+ * why nothing is left. A reference to a row deleted since ends as its foreign
+ * key ended it on the other devices: empty, or the row gone with its parent.
+ */
+function leftOutNow(x: PageContext, op: LedgerOp, def: CaptureTableDef): LedgerOp | string {
+  const { db, api } = x;
+  const meta = api.rowMeta(op.t, op.u);
+  // A field waited on a live row, so a tombstone is later, unless the delete is this
+  // store's own and the stream has not decided it yet.
+  if (op.o === 'U' && meta?.deleted && !ownDeleteWaits(db, op)) return 'the row was deleted';
+  const live = meta && !meta.deleted && rowExists(api, op.t, op.u);
+  const clocks: Readonly<Record<string, string>> = live ? fieldHlcsOf(def, meta) : {};
+  const a: NonNullable<LedgerOp['a']> = {};
+  for (const [col, v] of Object.entries(op.a ?? {})) {
+    if ((clocks[col] ?? '') >= (op.fh?.[col] ?? op.h)) continue;
+    const target = def.refs.get(col);
+    const gone = target && typeof v === 'string' && resolveRef(db, target, v).kind === 'tombstoned';
+    if (gone) {
+      const fk = db
+        .prepare('SELECT on_delete AS act FROM pragma_foreign_key_list(?) WHERE "from" = ?')
+        .get(op.t, col) as { act: string } | undefined;
+      if (fk?.act.toUpperCase() === 'CASCADE') return 'the row it belongs to was deleted';
+    }
+    a[col] = gone ? null : v;
+  }
+  if ((live || op.o === 'U') && Object.keys(a).length === 0) return 'this store has newer values';
+  return { ...op, a };
+}
+
 /**
  * Apply one staged transaction inside its page's frame: the pre-checks,
  * planning, the clock, its ops in one Gate C savepoint, the post-apply
@@ -2503,7 +2706,7 @@ function aliasWaitingRekeys(x: PageContext, st: StagedTxn): boolean {
 function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   const { db, api, defs, opts, nowIso } = x;
   // An own echo the page rewound returns under the numbers its rows have by now.
-  const st: StagedTxn =
+  let st: StagedTxn =
     staged.replicaId === opts.replica
       ? {
           ...staged,
@@ -2524,6 +2727,20 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   if (!isWithinSkew(parseHlc(st.txn.hlc), x.nowMs)) {
     return stop('held-skew', `HLC ${st.txn.hlc} is beyond the skew bound`);
   }
+  let one = isLeftOut(st.key) ? st.txn.ops[0] : undefined;
+  const oneDef = one ? defs(one.t) : null;
+  if (one && oneDef) {
+    const now = leftOutNow(x, one, oneDef);
+    if (typeof now === 'string') {
+      resolveHeldConflicts(db, st.key, nowIso);
+      return stop('applied', now);
+    }
+    one = now;
+    st = { ...st, txn: { ...st.txn, ops: [now] } };
+    if (one.o === 'I' && oneDef.secret.size > 0 && !rowExists(api, one.t, one.u)) {
+      return stop('pending', `${one.t}/${one.u}: ${HAS_SECRET}`, [rowKey(one.t, one.u)]);
+    }
+  }
   // Another device's re-mint does not wait for a live row it moves: the merge
   // orders each field by its HLC, and the transaction ahead may wait for the
   // number it frees (T16060). An own echo keeps its turn: sequenced before an
@@ -2534,6 +2751,8 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   const passes = (o: LedgerOp): boolean => {
     if (!foreign) return false;
     const def = defs(o.t);
+    // A row that could not be placed is gone at once when the stream deletes it (T16721).
+    if (o.o === 'D') return x.leftOut.has(rowKey(o.t, o.u));
     if (o.o === 'K') return !!def && !!o.obfp && liveBirthFp(db, def, o.u) === o.obfp;
     return st.txn.kind === 'remint' && o.o === 'U' && rowExists(api, o.t, o.u);
   };
@@ -2560,7 +2779,9 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
         nowIso,
       );
     }
-    return stop(plan.kind, plan.reason, plan.kind === 'pending' ? plan.holds : []);
+    // A field merges by its own clock, so one that waits holds nothing back (T16721).
+    const holds = plan.kind === 'pending' && one?.o !== 'U' ? plan.holds : [];
+    return stop(plan.kind, plan.reason, holds);
   }
   if (api.clockReceive(opts.replica, st.txn.hlc, x.nowMs).held) {
     return stop('held-skew', 'clock refused the HLC');
@@ -2602,6 +2823,20 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   });
   // Every per-transaction post-apply check, by name (the registry's runtime gates).
   const violations = [...checkTaskTreeShape(db, treeShapePage(st.txn.ops))];
+  if (one && (results.includes('void') || violations.length > 0)) {
+    // The stream does not send it again, so it is never given up: it waits, with the reason.
+    const why =
+      violations[0]?.message ??
+      db
+        .prepare(
+          'SELECT coalesce(rule, kind) AS why FROM _sync_conflict WHERE stream = ? AND seq = ? AND txn_idx = ? ORDER BY id DESC',
+        )
+        .get(st.key.stream, st.key.seq, st.key.txnIdx)?.why;
+    db.exec('ROLLBACK TO apply_txn');
+    db.exec('RELEASE apply_txn');
+    const holds = one.o === 'U' ? [] : [rowKey(one.t, one.u)];
+    return stop('pending', `${one.t}/${one.u}: ${why ?? 'refused here'}`, holds);
+  }
   if (violations.length > 0) {
     db.exec('ROLLBACK TO apply_txn');
     db.exec('RELEASE apply_txn');
@@ -2642,6 +2877,11 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     };
   }
   db.exec('RELEASE apply_txn');
+  for (const op of st.txn.ops) {
+    if (op.o !== 'D' || rowExists(api, op.t, op.u)) continue;
+    for (const key of endLeftOut(db, st.key.stream, op, nowIso))
+      resolveHeldConflicts(db, key, nowIso);
+  }
   const status = txnStatus(results, n);
   if (x.sequencingOn) {
     if (st.replicaId !== opts.replica) {
@@ -2787,6 +3027,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       passes += 1;
       const heldReplicas = new Set<string>();
       const held = new Set<string>(); // rows written by a pending transaction
+      const leftOut = new Set<string>(); // of those, by one a reconcile could not place
       const windows = stagedWindows(db, opts.stream);
       const prepare = (st: StagedTxn) =>
         followUidAliases(
@@ -2897,6 +3138,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
                 nowMs,
                 nowIso,
                 held,
+                leftOut,
                 heldReplicas,
               },
               st,
@@ -2908,7 +3150,10 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
             conflicts += result.n;
             if (rebase && result.applied) rebased += 1;
             if (result.status === 'held-skew') heldReplicas.add(st.replicaId);
-            if (result.status === 'pending') for (const k of result.holds) held.add(k);
+            if (result.status === 'pending') {
+              for (const k of result.holds) held.add(k);
+              if (isLeftOut(st.key)) for (const k of result.holds) leftOut.add(k);
+            }
             if (
               result.status === 'applied' ||
               result.status === 'conflict' ||

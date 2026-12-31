@@ -292,6 +292,12 @@ describe('sqlite-backup global tier', () => {
       const day = String(i + 1).padStart(2, '0');
       writeFileSync(join(backupDir, `nexus-202601${day}-120000.db`), 'fake');
     }
+    // T16713: a global copy somebody keeps stays, and takes no place of the others.
+    const kept = 'nexus-20250101-120000.db';
+    writeFileSync(join(backupDir, kept), 'fake');
+    utimesSync(join(backupDir, kept), new Date('2025-01-01'), new Date('2025-01-01'));
+    const { keepBackupSet } = await import('../backup-sidecar.js');
+    expect(keepBackupSet(backupDir, 'session-end-20250101-120000', 'why')).toBe('why');
 
     const nexusDb = new DatabaseSync(nexusDbPath);
     vi.doMock('../nexus-sqlite.js', () => ({ getNexusNativeDb: () => nexusDb }));
@@ -302,8 +308,9 @@ describe('sqlite-backup global tier', () => {
 
     nexusDb.close();
 
+    expect(existsSync(join(backupDir, kept))).toBe(true);
     const remaining = readdirSync(backupDir).filter(
-      (f) => f.startsWith('nexus-') && f.endsWith('.db'),
+      (f) => f.startsWith('nexus-') && f.endsWith('.db') && f !== kept,
     );
     // The new snapshot was written, meaning 11 stale + 1 new. After rotation,
     // MAX_SNAPSHOTS (10) must be respected.

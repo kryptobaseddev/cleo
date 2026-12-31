@@ -7,7 +7,8 @@
  * ops it would emit) and writes nothing. `--repair` seals pending captures,
  * emits the repair ops in a `repair` frame per table, seals them, verifies
  * the table (a clean rescan, the ledger equal to the count) and clears its
- * suspect key.
+ * suspect key. A row that is gone without a recorded deletion is brought back
+ * from the journal or named, never sent as deleted (T16720).
  *
  * @task T12987
  */
@@ -34,7 +35,7 @@ export const doctorSyncJournalCommand = defineCommand({
     repair: {
       type: 'boolean',
       description:
-        'Seal pending captures, emit I/U/D repair ops for every row of each suspect table in a ' +
+        'Seal pending captures, emit I/U repair ops for every row of each suspect table in a ' +
         'repair frame, seal them, verify (clean rescan, row counter set to the count) and clear the ' +
         'suspect mark. Opens the store like any cleo command, so pending migrations are applied',
     },

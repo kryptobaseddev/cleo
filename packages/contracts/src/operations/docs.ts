@@ -1238,11 +1238,14 @@ export interface DocsDoctorDiagnostic {
     | 'conduit-history-gaps'
     | 'publication-ledger-drift'
     | 'returned-text'
-    | 'old-identity-stuck';
+    | 'old-identity-stuck'
+    | 'reverted-section';
   /** `error` should be fixed promptly; `info` is observational. */
   severity: 'info' | 'warn' | 'error';
   /** Total offenders found (may exceed `items.length`). */
   count: number;
+  /** Docs this check could not read in full, when there are any (T16725). */
+  notFullyRead?: number;
   /** Capped per-item detail. */
   items: ReadonlyArray<Record<string, unknown>>;
   /** True when `count` exceeded the detail cap. */
@@ -1281,8 +1284,10 @@ export interface DocsDoctorResult {
   olderThanDays: number;
   /** Backup receipt that authorised this run (null on dry runs). */
   backupReceiptPath: string | null;
-  /** All ten diagnostics, in declaration order. */
+  /** Every diagnostic, in declaration order; with `only`, the named ones (T16741). */
   diagnostics: readonly DocsDoctorDiagnostic[];
+  /** With `only`: the other classes that have findings, how many, and what lists them (T16741). */
+  leftOut?: { classes: DocsDoctorDiagnostic['kind'][]; findings: number; read: string };
   /** Repair plan (dry run) or executed repairs (apply). */
   repairs: readonly DocsDoctorRepairAction[];
   /** Repairs per class: planned entries and those written (T14174). */

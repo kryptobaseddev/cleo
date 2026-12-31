@@ -162,6 +162,61 @@ const HOMES: Readonly<Record<string, MemoryTableHome>> = {
   conduit_dead_letters: MESSAGING,
 };
 
+const USE = 'counts how memory was used; no word, right, link or end of an entry comes from it';
+const RUNS = 'a ledger or queue of maintenance; what a run changes is in the memory rows';
+const TALK = 'sessions, transcripts and messages; the plan makes no entry of them';
+
+/**
+ * What everyday work writes all the time and no answer depends on, each table with its
+ * reason. A change here does not make an export too old to answer from (T16567). It does
+ * mean that the file is no longer a complete copy, which only the full digest says.
+ * Of `brain_page_edges` only the learned rows are meant, which its plan leaves in SQLite.
+ */
+const WORK_LOGS: Readonly<Record<string, string>> = {
+  brain_retrieval_log: USE,
+  brain_usage_log: USE,
+  brain_plasticity_events: USE,
+  brain_weight_history: USE,
+  brain_modulators: USE,
+  nexus_relation_weights: USE,
+  brain_page_edges: 'learned edges, which AKB never holds; one that turns learned leaves the file',
+  brain_promotion_log: RUNS,
+  brain_consolidation_events: RUNS,
+  brain_backfill_runs: RUNS,
+  brain_observations_staging: RUNS,
+  brain_v2_candidate: RUNS,
+  brain_deriver_queue: RUNS,
+  deriver_queue: RUNS,
+  session_narrative: TALK,
+  brain_session_narrative: TALK,
+  brain_transcript_events: TALK,
+  pi_session_entries: TALK,
+  tasks_sessions: TALK,
+  tasks_session_handoff_entries: TALK,
+  tasks_lead_records: TALK,
+  tasks_saved_records: TALK,
+  conduit_conversations: TALK,
+  conduit_messages: TALK,
+  conduit_message_pins: TALK,
+  conduit_topics: TALK,
+  conduit_topic_messages: TALK,
+  conduit_topic_message_acks: TALK,
+  conduit_topic_subscriptions: TALK,
+  conduit_project_agent_refs: TALK,
+  conduit_delivery_jobs: TALK,
+  conduit_dead_letters: TALK,
+};
+
+/**
+ * Why no answer depends on the rows of a table that stay in SQLite.
+ *
+ * @param table - The physical name.
+ * @returns The reason; none for a table whose every row counts.
+ * @task T16567
+ */
+export const memoryWorkLog = (table: string): string | undefined =>
+  Object.hasOwn(WORK_LOGS, table) ? WORK_LOGS[table] : undefined;
+
 const utc = (...columns: string[]): Record<string, MemoryDateForm> =>
   Object.fromEntries(columns.map((column) => [column, 'utc-text']));
 const EXPIRED = utc('expired_at');
@@ -192,6 +247,7 @@ const MORE_DATES: Readonly<Record<string, Readonly<Record<string, MemoryDateForm
   brain_session_narrative: NARRATIVE,
   // The caller of appendEntry supplies it, unchecked (llm/pi/pi-session-storage.ts).
   pi_session_entries: { ts: 'not-utc' },
+  tasks_saved_records: utc('created_at'),
   tasks_sessions: utc('last_activity'),
   nexus_user_profile: utc('first_observed_at', 'last_reinforced_at'),
   nexus_sigils: utc('created_at', 'updated_at'),
@@ -262,6 +318,13 @@ const OTHER_TABLES: ReadonlySet<string> = new Set(
 /** Families whose members only the sync journal and store recovery create. */
 const INTERNAL_FAMILY = /^_(sync|exodus_recovery)_/;
 
+/** `_sync_row_meta`, where a deleted row leaves its mark (store/sync/tombstones.ts). */
+const DELETION_RECORDS = stays(
+  'sync owns the records of deleted rows, and only a store where sync was set up has them; ' +
+    'without them nothing tells of a deletion, in CLEO as in a store rebuilt from AKB, and ' +
+    'nothing writes rows back today',
+);
+
 const isOther = (table: string): boolean => OTHER_TABLES.has(table) || INTERNAL_FAMILY.test(table);
 
 /**
@@ -291,6 +354,7 @@ export function memoryTablePlan(scope: TableScope, table: string): MemoryTablePl
     const live = twin === undefined ? undefined : memoryTablePlan(scope, twin);
     return live && { ...stays(`frozen copy of ${twin}`), dates: live.dates };
   }
+  if (table === '_sync_row_meta') return { ...DELETION_RECORDS, dates: null };
   if (isOther(table)) return { ...OTHER_DOMAIN, dates: null };
   if (known.kind === 'pattern') {
     // An index shadow follows its index: the longest planned name it extends.

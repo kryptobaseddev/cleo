@@ -1,18 +1,19 @@
 /**
- * The undo-budget rebind at the next pull to head (T13278; journal spec
- * §3.5 Rule 2 D5, §1.5 "Retirement" and N7).
+ * A store that takes a new replica id and retires the old one (journal spec
+ * §1.5 "Retirement" and N7; T13278, T13337, T16418).
  *
  * Real replicas: A authors through the real capture triggers, sealer,
- * segment builder, signatures and push; it goes offline, its undo passes the
- * budget, and the next pull that reaches the head rebinds it, reconciles what
- * it never sent, and retires the old id. B, another replica, pulls the same
- * fake stream. A late segment of the retired replica lands after the retire
- * and applies as history.
+ * segment builder, signatures and push; it goes offline, its store moves, and
+ * its successor sends what the old id never did, as it was written, and
+ * retires the old id. B, another replica, pulls the same fake stream. A late
+ * segment of the retired replica lands after the retire and applies as history.
  *
  * @task T13278
  * @task T12763
+ * @task T16418
  */
 
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -47,9 +48,17 @@ import {
   type StreamCursor,
 } from '../pull.js';
 import { pushStream } from '../push.js';
-import { pendingRebind, REBIND_PENDING_KEY, undoBudgetRebindDue } from '../rebind.js';
+import { settleRetireDue } from '../rebind.js';
 import { decideReconcileField } from '../reconcile.js';
-import { activeReplica, ensureProjectReplica, listReplicas } from '../replica.js';
+import { reconcileCopy } from '../reconcile-copy.js';
+import {
+  activeReplica,
+  ensureProjectReplica,
+  listReplicas,
+  RETIRE_DUE_KEY,
+  rebindReplica,
+  storeHwm,
+} from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import {
   confirmRetirements,
@@ -58,8 +67,8 @@ import {
   withRetirements,
 } from '../retire.js';
 import { readRowMetaFull } from '../row-meta.js';
+import { putSyncMeta } from '../schema.js';
 import { sealPending } from '../sealer.js';
-import { recordUndoBudget, UNDO_BUDGET_EXCEEDED_KEY, undoBudget } from '../sequencing.js';
 import { withTriggersSuspended } from '../trigger-classes.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 
@@ -74,7 +83,7 @@ let clock = Date.now();
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'cleo-rebind-head-'));
+  dir = mkdtempSync(join(tmpdir(), 'cleo-replica-retire-'));
   mkdirSync(join(dir, 'cleo'), { recursive: true });
   vi.stubEnv('CLEO_HOME', join(dir, 'cleo'));
   vi.stubEnv('CLEO_ROOT', undefined);
@@ -226,9 +235,6 @@ function pullOpts(r: Replica, stream: Stream, extra: Partial<PullStreamOptions> 
         allowUnreleased: true,
       });
     },
-    rebind: { dbPath: r.path, mode: 'test' as const, deviceId: r.device, registry: r.registry },
-    // The same budget the tests pass to recordUndoBudget.
-    apply: { undoBudgetBytes: 1 },
     ...extra,
   };
 }
@@ -244,10 +250,59 @@ const title = (db: DatabaseSync, id: string) =>
   )?.title;
 
 /**
- * A replica that pushed T1, went offline, wrote more, failed to push twice
- * (two unsent segments), and passed its undo budget. B has T1.
+ * A's store moves: it takes a new replica id, queues the retire of the old one
+ * as the open pass does, and compares itself with the stream before it pushes.
  */
-async function offlineOverBudget() {
+async function moveStore(a: Replica, stream: Stream) {
+  const hwm = storeHwm(a.db, replicaOf(a));
+  const { previousReplicaId: from, replicaId: to } = rebindReplica(
+    a.db,
+    { dbPath: a.path, scope: 'project', mode: 'test', registry: a.registry },
+    'device-reenrolled',
+  );
+  const at = new Date(++clock).toISOString();
+  const due = { from, to, scope: 'project', reasons: ['file-identity'], hwm, at };
+  putSyncMeta(a.db, RETIRE_DUE_KEY, JSON.stringify(due), at);
+  const pending = settleRetireDue(a.db, { now: () => new Date(++clock) });
+  expect(pending).toMatchObject({ stream: STREAM, from, to });
+  const scratch = join(dir, `scratch-${to}`);
+  mkdirSync(scratch, { recursive: true });
+  const merged = getDualScopeNativeDb(
+    await openDualScopeDbAtPath('project', join(scratch, 'cleo.db'), undefined, {
+      dedicated: true,
+      syncMode: 'off',
+    }),
+  );
+  setSyncFlag(merged, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
+  const pulled = await pullStream(merged, {
+    scope: 'project',
+    stream: STREAM,
+    replica: randomUUID(),
+    pull: stream.pull,
+    verify: () => null,
+    initialCursor: START,
+    now: () => ++clock,
+    env: {},
+    seal: () => {},
+  });
+  expect(pulled.refused).toBeNull();
+  const report = reconcileCopy(a.db, merged, {
+    scope: 'project',
+    stream: STREAM,
+    mergedCursor: readStreamCursor(merged, STREAM) ?? START,
+    now: () => ++clock,
+    env: {},
+    allowUnreleased: true,
+  });
+  expect(report).not.toBeNull();
+  return { from, to, pending, report };
+}
+
+/**
+ * A replica that pushed T1, went offline, wrote more and failed to push twice
+ * (two unsent segments). B has T1.
+ */
+async function offlineWork() {
   const a = await author();
   const b = await open('b', DEV_B);
   const stream = fakeStream();
@@ -263,7 +318,7 @@ async function offlineOverBudget() {
   write(a.db, "UPDATE tasks_tasks SET title = 'late title' WHERE id = 'T1'");
   await expect(push(a, stream, true)).rejects.toThrow('offline');
   // The first unsent segment lands on the stream late, after the retire: its
-  // title is older than the one the reconcile re-emits, a divergent edit.
+  // title is older than the one the successor sends.
   const late = a.db
     .prepare(
       "SELECT sealed, replica_seq AS rs FROM _sync_segment WHERE replica_id = ? AND state = 'sealed' ORDER BY replica_seq LIMIT 1",
@@ -275,36 +330,25 @@ async function offlineOverBudget() {
   a.db.exec("UPDATE tasks_tasks SET status = 'active' WHERE id = 'T2'");
   finishCaptureFrame(a.db, frame);
   a.db.exec('COMMIT');
-  expect(n(a.db, 'SELECT count(*) AS n FROM _sync_undo')).toBeGreaterThan(0);
-  expect(recordUndoBudget(a.db, new Date(++clock).toISOString(), 1).state).toBe('exceeded');
   return { a, b, stream, old, late };
 }
 
-describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
-  it('rebinds, reconciles, retires the old id at head; never re-sends the old outbox; B applies it and a late old segment as history', async () => {
-    const { a, b, stream, old, late } = await offlineOverBudget();
+describe('a store that moved sends its work under the new id and retires the old one (T13278, T16418)', () => {
+  it('B applies what the successor sends, and a late segment of the old id as history', async () => {
+    const { a, b, stream, old, late } = await offlineWork();
 
-    const r = await pullStream(a.db, pullOpts(a, stream));
-    expect(r.refused).toBeNull();
-    const rebind = r.rebind;
-    expect(rebind).not.toBeNull();
-    const successor = replicaOf(a);
+    const undo = () => n(a.db, 'SELECT count(*) AS n FROM _sync_undo');
+    const undoBefore = undo();
+    expect(undoBefore).toBeGreaterThan(0);
+    const { to: successor, pending, report } = await moveStore(a, stream);
     expect(successor).not.toBe(old);
-    expect(rebind).toMatchObject({ previousReplicaId: old, replicaId: successor });
-    // The old replica is retired, its successor named; the device registry agrees.
+    // The old replica is retired, its successor named.
     expect(listReplicas(a.db).find((x) => x.replicaId === old)).toMatchObject({
       successor,
     });
-    expect(a.registry.get(old)?.retireReason).toBe('undo-budget');
-    // The key is cleared by the rebind, and only the server half is pending.
-    expect(undoBudgetRebindDue(a.db)).toBe(false);
-    expect(pendingRebind(a.db)).toMatchObject({
-      stream: STREAM,
-      from: old,
-      to: successor,
-      lastReplicaSeq: 0,
-    });
-    // The old outbox is inherited, its undo gone: only the reconcile's own undo remains.
+    const lastReplicaSeq = pending?.lastReplicaSeq as number;
+    expect(lastReplicaSeq).toBeGreaterThanOrEqual(late.rs);
+    // The old segments never go out; what they carried does, with its undo.
     expect(
       n(
         a.db,
@@ -313,30 +357,33 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
       ),
     ).toBe(2);
     expect(n(a.db, "SELECT count(*) AS n FROM _sync_capture WHERE state = 'inherited'")).toBe(0);
-    expect(n(a.db, "SELECT count(*) AS n FROM _sync_undo WHERE kind <> 'repair'")).toBe(0);
-    expect(rebind?.reconcile).toMatchObject({ inserts: 1, updates: 1, deletes: 0 });
+    expect(undo()).toBe(undoBefore);
+    // The capture was never sealed: the next seal dates and sends it under the new id.
+    expect(report).toMatchObject({ resent: 3, pinned: 0, frame: { frame: null } });
 
-    // Push under the successor: the retire, then the rebind repair. Nothing of the old outbox.
+    // Push under the successor: the old changes as they were written, and the retire.
     const before = stream.segments.length;
     const pushed = await push(a, stream);
     expect(pushed.refused).toBeNull();
     const sent = stream.segments.slice(before);
     expect(sent.every((s) => s.replicaId === successor)).toBe(true);
     const txns = sent.flatMap((s) => decode(s.plaintext));
-    expect(txns[0]).toMatchObject({
-      kind: 'retire',
+    expect(txns.every((t) => t.txn.startsWith(`${successor}:`))).toBe(true);
+    expect(txns.find((t) => t.kind === 'retire')).toMatchObject({
       via: 'rebind',
       ops: [],
-      retire: { replica: old, successor, lastReplicaSeq: 0 },
+      retire: { replica: old, successor, lastReplicaSeq },
     });
-    expect(txns[0]?.txn.startsWith(`${successor}:`)).toBe(true);
-    const repair = txns.find((t) => t.kind === 'repair');
-    expect(repair).toMatchObject({ via: 'rebind' });
-    const byUid = Object.fromEntries((repair?.ops ?? []).map((o) => [o.u, o]));
-    expect(byUid['uid-T2']).toMatchObject({ o: 'I' });
-    expect(byUid['uid-T2']?.a).toMatchObject({ status: 'active' });
-    expect(byUid['uid-T1']).toMatchObject({ o: 'U' });
-    expect(byUid['uid-T1']?.a).toEqual({ title: 'late title', priority: 'high' });
+    const work = txns.filter((t) => t.kind !== 'retire');
+    expect(
+      work.map((t) => [t.kind, ...t.ops.map((o) => [o.o, o.u, Object.keys(o.a ?? {}).sort()])]),
+    ).toEqual([
+      ['write', ['U', 'uid-T1', ['priority', 'title']]],
+      ['write', ['I', 'uid-T2', expect.arrayContaining(['title', 'status'])]],
+      ['write', ['U', 'uid-T1', ['title']]],
+      // The status group travels whole.
+      ['write', ['U', 'uid-T2', ['cancellation_reason', 'cancelled_at', 'completed_at', 'status']]],
+    ]);
     // A late segment of the retired replica lands after the retire.
     stream.append(late.sealed, late.rs, old, DEV_A);
 
@@ -373,34 +420,30 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     };
     const serverRetirements = await serverRetirementsFor(listing, 'project', PROJECT_ID);
     expect(serverRetirements).toEqual([{ replicaId: old, successor, retiredAt: RETIRED_AT }]);
-    const atB = await pullStream(
-      b.db,
-      pullOpts(b, stream, { rebind: undefined, serverRetirements }),
-    );
+    const atB = await pullStream(b.db, pullOpts(b, stream, { serverRetirements }));
     expect(atB.refused).toBeNull();
     expect(retiredReplicas(b.db, STREAM).get(old)).toMatchObject({
       successor,
-      lastReplicaSeq: 0,
+      lastReplicaSeq,
       seq: before + 1,
       confirmedAt: RETIRED_AT,
     });
     expect(title(b.db, 'T1')).toBe('late title');
     expect(title(b.db, 'T2')).toBe('title T2');
-    // The late segment applied as history: no conflict against the reconcile.
+    // The late segment applied as history: no conflict against the same changes.
     expect(n(b.db, 'SELECT count(*) AS n FROM _sync_conflict')).toBe(0);
 
     // A's own retire is confirmed by the E31 answer (completeServerRebind, T13366).
     expect(
       confirmRetirements(a.db, STREAM, [{ replicaId: old, successor, retiredAt: RETIRED_AT }]),
     ).toBe(1);
-    // A pulls its echo: the retire's seq is filled, the repair is sequenced, its undo drained.
-    const echo = await pullStream(a.db, pullOpts(a, stream));
-    expect(echo.rebind).toBeNull();
+    // A pulls its echo: the retire's seq is filled, its work is sequenced, its undo drained.
+    await pullStream(a.db, pullOpts(a, stream));
     expect(retiredReplicas(a.db, STREAM).get(old)?.seq).toBe(before + 1);
     expect(n(a.db, 'SELECT count(*) AS n FROM _sync_undo')).toBe(0);
     expect(n(a.db, 'SELECT count(*) AS n FROM _sync_conflict')).toBe(0);
     expect(title(a.db, 'T1')).toBe('late title');
-    // The ledger counts each live row once (the reconcile's I recounts T2),
+    // The ledger counts each live row once (T2's insert is counted by its seal),
     // once the apply frame's captures are sealed.
     sealPending(a.db, {
       scope: 'project',
@@ -438,10 +481,9 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
   });
 
   it('the changes of one computer are no conflict across its replica change (T16716)', async () => {
-    const { a, stream, old, late } = await offlineOverBudget();
+    const { a, stream, old, late } = await offlineWork();
     write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T1'");
-    expect((await pullStream(a.db, pullOpts(a, stream))).rebind).not.toBeNull();
-    const successor = replicaOf(a);
+    const { to: successor } = await moveStore(a, stream);
     write(a.db, "UPDATE tasks_tasks SET title = 'edited as the successor' WHERE id = 'T2'");
     write(a.db, addTask('T3'));
     write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T3'");
@@ -452,7 +494,7 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     await pullStream(a.db, pullOpts(a, stream));
     // Another device reads the whole stream from its start.
     const c = await open('c', DEV_B);
-    await pullStream(c.db, pullOpts(c, stream, { rebind: undefined, serverRetirements }));
+    await pullStream(c.db, pullOpts(c, stream, { serverRetirements }));
     for (const r of [a, c]) {
       expect(n(r.db, 'SELECT count(*) AS n FROM _sync_conflict')).toBe(0);
       expect(title(r.db, 'T1')).toBeUndefined();
@@ -460,7 +502,7 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     }
   });
 
-  it('a held insert is not sent as deleted at the rebind, so it still lands late (T15709)', async () => {
+  it('a held insert is not sent as deleted when the store moves, so it still lands (T15709)', async () => {
     const a = await author();
     const b = await open('b', DEV_B);
     const stream = fakeStream();
@@ -496,26 +538,24 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
       });
     });
     a.db.exec('COMMIT');
-    recordUndoBudget(a.db, new Date(++clock).toISOString(), 1);
-    const r = await pullStream(a.db, pullOpts(a, stream));
-    expect(r.rebind?.reconcile).toMatchObject({ inserts: 0, deletes: 0 });
+    const { report } = await moveStore(a, stream);
+    expect(report).toMatchObject({ resent: 1, frame: { deletes: 0 } });
     await push(a, stream);
     stream.append(late.sealed, late.rs, old, DEV_A);
     await pullStream(a.db, pullOpts(a, stream));
-    await pullStream(b.db, pullOpts(b, stream, { rebind: undefined }));
+    await pullStream(b.db, pullOpts(b, stream));
     expect(title(b.db, 'T2')).toBe('title T2');
     expect(title(a.db, 'T2')).toBe('title T2');
   });
 
-  it('a row whose unsent insert was sealed, removed before the rebind, is gone everywhere, also when that insert lands late (T15709)', async () => {
-    const { a, b, stream, old, late } = await offlineOverBudget();
+  it('a row whose unsent insert was sealed, removed before the store moved, is gone everywhere, also when that insert lands late (T15709)', async () => {
+    const { a, b, stream, old, late } = await offlineWork();
     write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T2'");
-    const r = await pullStream(a.db, pullOpts(a, stream));
-    expect(r.rebind?.reconcile).toMatchObject({ inserts: 0, deletes: 1 });
+    await moveStore(a, stream);
     await push(a, stream);
     stream.append(late.sealed, late.rs, old, DEV_A); // carries T2's insert
     await pullStream(a.db, pullOpts(a, stream));
-    await pullStream(b.db, pullOpts(b, stream, { rebind: undefined }));
+    await pullStream(b.db, pullOpts(b, stream));
     sealPending(a.db, {
       scope: 'project',
       replica: replicaOf(a),
@@ -534,14 +574,13 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
   });
 
   it('an unconfirmed retire changes nothing: the late segment records its conflicts and the old id still counts (T13366)', async () => {
-    const { a, b, stream, old, late } = await offlineOverBudget();
-    await pullStream(a.db, pullOpts(a, stream));
-    const successor = replicaOf(a);
+    const { a, b, stream, old, late } = await offlineWork();
+    const { to: successor } = await moveStore(a, stream);
     await push(a, stream);
     stream.append(late.sealed, late.rs, old, DEV_A);
 
     // A signed retire, but no server record of it.
-    const atB = await pullStream(b.db, pullOpts(b, stream, { rebind: undefined }));
+    const atB = await pullStream(b.db, pullOpts(b, stream));
     expect(atB.refused).toBeNull();
     expect(retiredReplicas(b.db, STREAM).has(old)).toBe(false);
     expect(retiredReplicas(b.db, STREAM, { includeUnconfirmed: true }).get(old)).toMatchObject({
@@ -577,104 +616,10 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
       liveReplicaHorizon({ [old]: hOld, [successor]: 'z' }, retiredReplicas(b.db, STREAM)),
     ).toBe('z');
   });
-
-  it('only a pull that reaches the head rebinds: the key survives a refused pull and one that stops short', async () => {
-    const { a, stream, old } = await offlineOverBudget();
-    // sync.pull off: refused, nothing pulled, no rebind.
-    const off = await pullStream(a.db, pullOpts(a, stream, { env: { CLEO_SYNC_PULL: '0' } }));
-    expect(off.refusedKind).toBe('pull-off');
-    expect(off.rebind).toBeNull();
-    expect(undoBudgetRebindDue(a.db)).toBe(true);
-    // A page that ends short of the server's head.
-    const short = await pullStream(
-      a.db,
-      pullOpts(a, stream, {
-        pull: async (cursor) => ({ segments: [], cursor, head: cursor.after + 5 }),
-      }),
-    );
-    expect(short.rebind).toBeNull();
-    expect(undoBudgetRebindDue(a.db)).toBe(true);
-    expect(replicaOf(a)).toBe(old);
-    // Undo below the budget does not clear it either: only the rebind does.
-    expect(recordUndoBudget(a.db, new Date(++clock).toISOString()).exceededAt).not.toBeNull();
-    expect(undoBudget(a.db).state).toBe('exceeded');
-    expect(
-      a.db.prepare('SELECT 1 AS x FROM _sync_meta WHERE key = ?').get(UNDO_BUDGET_EXCEEDED_KEY),
-    ).toBeDefined();
-    // Without the store's open options a pull at head leaves it for the cloud to run.
-    const plain = await pullStream(a.db, pullOpts(a, stream, { rebind: undefined }));
-    expect(plain.rebind).toBeNull();
-    expect(undoBudgetRebindDue(a.db)).toBe(true);
-    // The next pull to head with them rebinds.
-    const done = await pullStream(a.db, pullOpts(a, stream));
-    expect(done.rebind?.previousReplicaId).toBe(old);
-    expect(undoBudgetRebindDue(a.db)).toBe(false);
-    expect(readStreamCursor(a.db, STREAM)?.after).toBe(stream.segments.length);
-    expect(
-      a.db.prepare('SELECT 1 AS x FROM _sync_meta WHERE key = ?').get(REBIND_PENDING_KEY),
-    ).toBeDefined();
-  });
-
-  it('a pull to head whose apply deferred transactions does not rebind until they apply (T15192)', async () => {
-    const { a, stream, old, late } = await offlineOverBudget();
-    // The first unsent segment reaches the stream: own echoes to apply at head.
-    stream.append(late.sealed, late.rs, old, a.device);
-    const partial = await pullStream(
-      a.db,
-      pullOpts(a, stream, { apply: { budgetMs: 0, pageOps: 1, undoBudgetBytes: 1 } }),
-    );
-    expect(partial.after).toBe(stream.segments.length);
-    expect(partial.apply?.deferred).toBeGreaterThan(0);
-    expect(partial.rebind).toBeNull();
-    expect(undoBudgetRebindDue(a.db)).toBe(true);
-    expect(replicaOf(a)).toBe(old);
-    // Once every staged transaction applied, the pull at head rebinds.
-    const done = await pullStream(a.db, pullOpts(a, stream));
-    expect(done.apply?.deferred).toBe(0);
-    expect(done.rebind?.previousReplicaId).toBe(old);
-    expect(undoBudgetRebindDue(a.db)).toBe(false);
-  });
-
-  it('a pull to head that drained the undo keeps the replica and clears the key, with newer local work unsent (T15958)', async () => {
-    const a = await author();
-    const stream = fakeStream();
-    write(a.db, addTask('T1'));
-    write(a.db, addTask('T2'));
-    await push(a, stream);
-    const old = replicaOf(a);
-    const budget = undoBudget(a.db).bytes;
-    expect(recordUndoBudget(a.db, new Date(++clock).toISOString(), budget).state).toBe('exceeded');
-    // Written after the push: its echo is not in this pull.
-    write(a.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'");
-    const r = await pullStream(a.db, pullOpts(a, stream, { apply: { undoBudgetBytes: budget } }));
-    expect(r.refused).toBeNull();
-    expect(r.rebind).toBeNull();
-    expect(replicaOf(a)).toBe(old);
-    expect(undoBudgetRebindDue(a.db)).toBe(false);
-    expect(pendingRebind(a.db)).toBeNull();
-    // The unsent write is still this replica's own: it goes out and comes back as an own echo.
-    await push(a, stream);
-    const next = await pullStream(a.db, pullOpts(a, stream));
-    expect(next.apply).toMatchObject({ proven: 1, conflicts: 0 });
-    expect(replicaOf(a)).toBe(old);
-  });
-
-  it('a replica that never landed a segment retires with no journal transaction', async () => {
-    const a = await author();
-    const stream = fakeStream();
-    write(a.db, addTask('T1'));
-    await expect(push(a, stream, true)).rejects.toThrow('offline');
-    recordUndoBudget(a.db, new Date(++clock).toISOString(), 1);
-    const r = await pullStream(a.db, pullOpts(a, stream));
-    expect(r.rebind?.pending).toMatchObject({ lastReplicaSeq: null, retireTxn: null });
-    expect(n(a.db, "SELECT count(*) AS n FROM _sync_txn WHERE kind = 'retire'")).toBe(0);
-    // Its insert is re-emitted under the successor.
-    expect(r.rebind?.reconcile).toMatchObject({ inserts: 1 });
-  });
 });
 
-describe('seen-txn pruning never wedges the rebind paths (T13520)', () => {
-  it("a lost-response retry, a rebind after an upload the server stored but the client never recorded, and a retired replica's late segment re-deliver no txn id", async () => {
+describe('seen-txn pruning never wedges a replica change (T13520)', () => {
+  it("a lost-response retry, a move after an upload the server stored but the client never recorded, and a retired replica's late segment re-deliver no txn id", async () => {
     const a = await author();
     const b = await open('b', DEV_B);
     const stream = fakeStream();
@@ -707,7 +652,7 @@ describe('seen-txn pruning never wedges the rebind paths (T13520)', () => {
       });
     };
     const pullB = async () => {
-      const r = await pullStream(b.db, pullOpts(b, stream, { rebind: undefined, pruneSeen: true }));
+      const r = await pullStream(b.db, pullOpts(b, stream, { pruneSeen: true }));
       expect(r.refused).toBeNull();
       return r;
     };
@@ -745,11 +690,10 @@ describe('seen-txn pruning never wedges the rebind paths (T13520)', () => {
         "SELECT sealed, replica_seq AS rs FROM _sync_segment WHERE replica_id = ? AND state = 'sealed' ORDER BY replica_seq DESC LIMIT 1",
       )
       .get(old) as { sealed: Uint8Array; rs: number };
-    recordUndoBudget(a.db, new Date(++clock).toISOString(), 1);
-    const r = await pullStream(a.db, pullOpts(a, stream));
-    expect(r.rebind?.previousReplicaId).toBe(old);
-    // Step 1: the segment the server holds is pushed, never inherited or re-sent.
-    expect(r.rebind?.segmentsMarkedPushed).toBe(1);
+    const { from, report } = await moveStore(a, stream);
+    expect(from).toBe(old);
+    // The transaction the server holds is not sent again, only the one it never got.
+    expect(report?.resent).toBe(1);
     const before = stream.segments.length;
     expect((await send('ok')).refused).toBeNull();
     expect(stream.segments.slice(before).every((s) => s.replicaId === replicaOf(a))).toBe(true);
