@@ -400,7 +400,7 @@ export function scoreOf(answers, { full, part }, withheld) {
  * What stands out in the scores of a store: where one side finds fewer relevant memories than
  * the other, by question, and where a side finds nothing.
  *
- * @param {{query: string, sides: {names: string[], score: {relevant: number, own: number, lost: string[]}}[], only: string[][], withheld: string[][]}[]} rows -
+ * @param {{query: string, sides: {names: string[], score: {relevant: number, own: number, lost: string[], other?: number}}[], only: string[][], withheld: string[][]}[]} rows -
  *   One for each question, with CLEO first and AKB second. "only" has the relevant ones that the
  *   other side lacks, without any that are withheld. "withheld" has the relevant ones that a side
  *   withholds, each with the reason.
@@ -418,8 +418,10 @@ export function summaryOf(rows) {
     const places = lost.some((one) => one > 0)
       ? `; places lost to withheld ones: CLEO ${lost[0]}, AKB ${lost[1]}${enough ? ', which can explain it' : ''}`
       : '';
+    const never = sides[1].score.other;
+    const taken = never > 0 ? `; ${never} of AKB's places hold what CLEO's search never shows` : '';
     if (akb < cleo) {
-      summary.regressions.push(`${said} (only CLEO: ${only[0].join(' ')}${places})`);
+      summary.regressions.push(`${said} (only CLEO: ${only[0].join(' ')}${places}${taken})`);
     } else if (akb > cleo) {
       summary.gains.push(`${said} (only AKB: ${only[1].join(' ')}${places})`);
     }
@@ -1229,12 +1231,12 @@ function printTimes({ rounds, warm, alone, asked }, cold) {
 Times in milliseconds, the median of ${ROUNDS} rounds with the least and the most, no measure of quality. Neither side is timed with all that a product call does: CLEO without its command, its log of retrieval and its second try, AKB without the checks that the pilot's own reader makes before and after each answer.
 
 - Cold is a fresh process each time, without Node's start and with the file system's cache. "load" is the code each side needs and no other: the modules of CLEO's store and search, or those of the pilot's loader with the check and start of the AKB engine. "first find" asks for ${FIRST} answers, and with the index it includes reading and parsing its file.
-- Warm is one process with both files open, after one pass over the same questions. The sides take turns at going first.
+- Warm is one process with both files open, after one pass over the same questions, and the sides take turns at going first. The rows "AKB asked for 200", "the index alone" and "graph" differ from that, as said below.
 - "find" asks each side for ${FIRST} answers. The reader of AKB has its whole view in memory, also for the searches with the index.
 - "AKB asked for 200" is what the pilot's comparison needs to have ten left after it leaves out what CLEO's search does not show. Each round opens the file anew before it is timed.
 - "the index alone" has a new reader for each round, which is asked only with the index and never loads the view: AKB reported the index as used for every question, or the row gives the reason instead of a time. Opening the reader is not in it, and reading and parsing the index file stands in a row of its own.
-- "fetch" asks for one memory at a time, as AKB takes one key a call. CLEO can take many ids in one call, which is not timed. ${both} memories are given by both sides. Of the other ${cleoAlone + akbAlone + neither} only CLEO gives ${cleoAlone}, only AKB ${akbAlone}, and neither ${neither}: AKB leads from a replaced one to its successor, which does not count as giving it, and one that the export leaves out has no key to ask it for, which takes no time.
-- "graph" is no question that AKB answers by itself here: the pilot's comparison reads all nodes and ties out of the file, once a round, and follows them in memory, all in the time given. CLEO reads its store for each question, and gets the neighbours along ties of every type at once.
+- "fetch" asks for one memory at a time, as AKB takes one key a call. CLEO can take many ids in one call, which is not timed. ${both} memories are given by both sides. Of the other ${cleoAlone + akbAlone + neither} only CLEO gives ${cleoAlone}, only AKB ${akbAlone}, and neither ${neither}: AKB leads from a replaced one to its successor, which does not count as giving it, and one that the export leaves out has no key to ask it for, which takes no time. One that has ended, or a decision that the export closes, is asked for by its key and not given, which does take time.
+- "graph" is no question that AKB answers by itself here: the pilot's comparison reads all nodes and ties out of the file, once a round, and follows them in memory, all in the time given. That time is taken in the comparison before, on a file opened anew each round, and not in turns with CLEO. CLEO reads its store for each question, and gets the neighbours along ties of every type at once.
 
 | what | ${SIDES.join(' | ')} |
 | --- |${' ---: |'.repeat(SIDES.length)}`);

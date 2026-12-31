@@ -272,7 +272,21 @@ describe('relevance', () => {
     ]);
     expect(regressions).toHaveLength(1);
     expect(regressions[0]).toContain('"worse" CLEO 1, AKB 0');
+    expect(regressions[0]).not.toContain('never shows');
     expect(gains).toEqual([]);
+  });
+
+  it('says beside a regression how many places went to what CLEO never shows', () => {
+    const side = (relevant, other) => ({
+      names: [],
+      score: { relevant, own: relevant, lost: [], other },
+    });
+    const { regressions } = summaryOf([
+      { query: 'crowded', sides: [side(3, 0), side(1, 6)], only: [['a:1'], []], withheld: [] },
+    ]);
+    expect(regressions).toEqual([
+      '"crowded" CLEO 3, AKB 1 (only CLEO: a:1; 6 of AKB\'s places hold what CLEO\'s search never shows)',
+    ]);
   });
 
   it('withholds what either side leaves out for a known reason, and names every other gap', () => {
