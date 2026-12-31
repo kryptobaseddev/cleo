@@ -1951,6 +1951,8 @@ describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
   it('keeps what it read when reading stdin fails, and tells a failed read from an empty one', async () => {
     async function* broken(...chunks: string[]) {
       for (const chunk of chunks) yield Buffer.from(chunk);
+      // A stream drops what is still in its buffer when it fails; let the reader take it first.
+      await new Promise((resolve) => setImmediate(resolve));
       throw new Error('EIO');
     }
     expect(await readStopStream(Readable.from(broken('{"session_id":"s-big",')))).toBe(
