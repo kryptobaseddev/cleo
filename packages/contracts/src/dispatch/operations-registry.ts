@@ -865,6 +865,26 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tasks',
+    operation: 'plans',
+    description:
+      'tasks.plans (query) — open plans with state, progress, people, next step and goal, or the plans a task id, slug or words name',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Task id, slug or plain words; every open plan without it',
+        cli: { positional: true },
+      },
+    ],
+  },
+  {
+    gateway: 'query',
+    domain: 'tasks',
     operation: 'completion.list',
     description: 'tasks.completion.list (query) — list typed completion criteria results',
     tier: 1,
@@ -6730,8 +6750,9 @@ export const OPERATIONS: OperationDef[] = [
         name: 'action',
         type: 'string',
         required: false,
-        description: 'Omit to create a backup; restore takes backupId, restore.file takes file',
-        enum: ['restore', 'restore.file'],
+        description:
+          'Omit to create a backup; restore, keep and release take backupId, restore.file takes file',
+        enum: ['restore', 'restore.file', 'keep', 'release'],
       },
       {
         name: 'type',
@@ -6746,16 +6767,28 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Note to keep with the new backup',
       },
       {
+        name: 'keep',
+        type: 'string',
+        required: false,
+        description: 'Keep the new backup from every rotation, and why',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'keep, release: why',
+      },
+      {
         name: 'backupId',
         type: 'string',
         required: false,
-        description: 'ID of the backup to restore',
+        description: 'ID of the backup to restore, keep or release',
       },
       {
         name: 'scope',
         type: 'string',
         required: false,
-        description: 'Which backup to restore: of this project (default) or of the global store',
+        description: 'Which backup the ID names: of this project (default) or of the global store',
         enum: ['project', 'global'],
       },
       {

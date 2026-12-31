@@ -873,6 +873,8 @@ export type {
   GoalHumanEvidence,
   GoalOutcome,
   GoalPathEvidence,
+  GoalPlanLink,
+  GoalPlanView,
   GoalPriority,
   GoalRuntimeHandoff,
   GoalStatusReport,
@@ -884,6 +886,11 @@ export type {
   GoalVerifierEvidence,
   GoalVerifierQuote,
   GoalWorkstream,
+  PlanStartResult,
+  TracedGoal,
+  TracedGoalCriterion,
+  TracedTask,
+  TraceResult,
 } from './goal-contract.js';
 export {
   GOAL_AMEND_CLASSES,
@@ -2374,6 +2381,21 @@ export {
   type PeerIdentity,
   type PeerKind,
 } from './peer.js';
+// === Plans (T16617) ===
+export type {
+  PlanChange,
+  PlanEvent,
+  PlanGoal,
+  PlanHolder,
+  PlanLine,
+  PlanLogEntry,
+  PlanNext,
+  PlanState,
+  PlanStep,
+  PlansParams,
+  PlansResult,
+  PlanView,
+} from './plan.js';
 // === Playbook DSL Types (T889 / T904 / W4-6) ===
 export type {
   ContractViolationRecord,
@@ -2678,6 +2700,7 @@ export type {
   TaskSummary,
 } from './results.js';
 export type {
+  CurrentPlanWork,
   ImplicitSessionStart,
   LeadDirective,
   LeadOutsideHolds,
@@ -2744,6 +2767,7 @@ export type {
 // === Saved agent state (T16577) ===
 export type {
   ResumeSavedStates,
+  SavedCopy,
   SavedState,
   SavedStateLine,
   SavedStateLinks,
@@ -2794,6 +2818,13 @@ export {
   sessionJournalEntrySchema,
   sessionJournalMemorySummarySchema,
 } from './session-journal.js';
+// === Whether a fresh session could go on (T16612) ===
+export type {
+  SessionReady,
+  SessionReadyItem,
+  SessionReadySeat,
+  SessionReadyState,
+} from './session-ready.js';
 // === Skills Hermes Import (T9691 — SG-CLEO-SKILLS Sphere B) ===
 export type {
   SkillImportHermesRequest,
@@ -3059,6 +3090,7 @@ export type {
   RecordProjectionDisclosure,
   TaskMatch,
   TaskRecord,
+  TaskRecordGoalMove,
   TaskRecordRelation,
   TaskRecordRelationCounts,
   ValidationHistoryEntry,
@@ -3500,6 +3532,7 @@ export type {
   NexusAccountUser,
   NexusAgentMbxLinkResult,
   NexusAgentMbxPresenceResult,
+  NexusAgentMbxSetupResult,
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,
@@ -3540,6 +3573,8 @@ export type {
   CloudStatusSummary,
   CloudStatusSync,
   CloudStatusSyncStream,
+  CloudStatusUndoBudget,
+  CloudStatusUndoWaiting,
   CloudStatusVerdict,
   CloudSyncDisabled,
   CloudSyncFact,

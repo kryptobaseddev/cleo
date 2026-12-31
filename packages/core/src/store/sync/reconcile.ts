@@ -8,7 +8,9 @@
  * ({@link decideReconcileField}):
  *
  * 1. changed by an inherited capture or an inherited sealed-but-unpushed op:
- *    emit it at `tick(at_ms)` of that change, under the new replica;
+ *    emit it at `tick(at_ms)` of that change, under the new replica. Only a
+ *    merge join does this; a copy sends those changes as they were written
+ *    (`reconcile-copy.ts`, T16418);
  * 2. untouched, and the local field HLC is below the merged one: adopt the
  *    merged value locally, emitting nothing;
  * 3. otherwise (a local HLC at or above the merged one that no inherited
@@ -17,19 +19,10 @@
  * These are `repair` transactions with `via: 'rebind'`, and they break the
  * per-replica monotonic-HLC promise on purpose (§1.3, K10).
  *
- * {@link reconcileInPlace} is the reconcile of a rebind of the SAME file
- * after a pull to head (the undo-budget rebind, D5): the store itself is the
- * merged state, since the pull applied the stream and rebased the old
- * replica's unsequenced writes over it. Every field no inherited change
- * touched therefore already equals the merged value (rule 2 has nothing left
- * to adopt and rule 3 nothing to explain), and every touched field is rule 1.
- * It writes the touched rows as the captures of one `rebind` frame, read
- * from the live rows (the current value, which is what every replica must
- * converge on, whichever side the rebase let win), at the time of the last
- * inherited change of each row; the sealer seals the frame as one `repair`
- * transaction, `via: 'rebind'`, ticking each op at its row's time. A copy's
- * reconcile against a restored checkpoint (rules 2 and 3 over a scratch
- * store) is a separate pass.
+ * {@link emitRebindFrame} writes the rows as the captures of one `rebind`
+ * frame, read from the live rows, at the time of the last inherited change of
+ * each row; the sealer seals the frame as one `repair` transaction,
+ * `via: 'rebind'`, ticking each op at its row's time.
  *
  * @task T12763
  * @task T13278
@@ -48,6 +41,59 @@ import { readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { undoEnabled } from './sequencing.js';
+import { markSuspect } from './structural.js';
+
+/** A row an unsent `rebind` transaction of an older CLEO could change wrongly ({@link unsentRebindRows}). */
+export interface UnsentRebindRow {
+  readonly table: string;
+  readonly uid: string;
+  /** The fields dated at the rebind, or `*` for a delete. */
+  readonly columns: readonly string[];
+}
+
+/**
+ * The rows whose changes an older CLEO sent again in one `rebind` transaction
+ * that is sealed and not pushed yet (T16418). It dated each field at the
+ * rebind, without the old value, the kind or the actor, so on another device
+ * it can beat a newer edit, or lose a reopen. Values pinned to the clock they
+ * were written with, and inserts of rows nobody else has, are not listed.
+ * Read-only.
+ *
+ * @param db - The store.
+ * @returns The rows, in table and uid order.
+ * @task T16418
+ */
+export function unsentRebindRows(db: DatabaseSync): readonly UnsentRebindRow[] {
+  if (!hasTable(db, '_sync_txn')) return [];
+  const packed =
+    hasTable(db, '_sync_segment_txn') && hasTable(db, '_sync_segment')
+      ? ` OR EXISTS (SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s
+            ON s.stream = m.stream AND s.replica_id = m.replica_id AND s.replica_seq = m.replica_seq
+           WHERE m.txn = t.txn AND s.state = 'sealed')`
+      : '';
+  const rows = new Map<string, UnsentRebindRow>();
+  for (const { body, replica } of db
+    .prepare(
+      `SELECT o.body, t.replica FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        WHERE t.via = 'rebind' AND t.kind <> 'retire' AND o.o IN ('U', 'D') AND (t.state = 'sealed'${packed})
+        ORDER BY o.tbl, o.uid`,
+    )
+    .iterate() as Iterable<{ body: string; replica: string }>) {
+    const op = JSON.parse(body) as LedgerOp;
+    const here = (hlc: string): boolean => parseHlc(hlc).replica === replica;
+    const columns =
+      op.o === 'D'
+        ? here(op.h)
+          ? ['*']
+          : []
+        : Object.keys(op.a ?? {}).filter((c) => here(op.fh?.[c] ?? op.h));
+    if (columns.length === 0) continue;
+    const key = rowKey(op.t, op.u);
+    const known = rows.get(key)?.columns ?? [];
+    rows.set(key, { table: op.t, uid: op.u, columns: [...new Set([...known, ...columns])] });
+  }
+  return [...rows.values()];
+}
 
 /** What the three-way rule does with one differing field (§1.5 N7). */
 export type ReconcileRule = 'emit-tick' | 'adopt-merged' | 'emit-pinned';
@@ -102,7 +148,7 @@ export interface Rekey {
   readonly atMs: number;
 }
 
-/** What {@link reconcileInPlace} did. */
+/** What {@link emitRebindFrame} did. */
 export interface ReconcileReport {
   /** The `rebind` frame the re-emitted rows were captured in, or null when nothing was touched. */
   readonly frame: string | null;
@@ -131,31 +177,6 @@ function physMs(hlc: string): number {
   } catch {
     return 0;
   }
-}
-
-/**
- * Re-emit what the previous replica changed and the stream never saw, as the
- * captures of one `rebind` frame, in the caller's (rebind) transaction
- * (module docs). Afterwards:
- * - the inherited captures are consumed (deleted): their changes now travel
- *   in the frame;
- * - the ledger forgets the row-count effect of the previous replica's
- *   inherited sealed transactions, which the frame's I and D ops count again
- *   when they seal;
- * - while undo is on, each capture gets its undo row (a reconcile repair
- *   keeps its undo until its echo, D1).
- *
- * @param db - The store, inside the rebind transaction.
- * @param o - Scope and the previous (retired) replica.
- * @returns What was re-emitted.
- */
-export function reconcileInPlace(
-  db: DatabaseSync,
-  o: { readonly scope: TableScope; readonly previousReplica: string },
-): ReconcileReport {
-  // @sync-invariant none:local-only programming-error guard: the reconcile commits with its rebind
-  if (!db.isTransaction) throw new Error('reconcileInPlace must run inside the rebind transaction');
-  return emitRebindFrame(db, o.scope, gatherInherited(db, o.scope, o.previousReplica), []);
 }
 
 /** What the previous replica changed and the stream never saw ({@link gatherInherited}). */
@@ -356,6 +377,55 @@ export function gatherInherited(
 }
 
 /**
+ * The rows and fields captures still wait to be sealed for (T16418), such as a
+ * credential no key could seal yet: the sealer sends them later, so a
+ * reconcile leaves them as they are. What an apply wrote is not such a change:
+ * the stream has it already. Read-only.
+ *
+ * @param db - The store.
+ * @param scope - The store's scope.
+ * @returns Per {@link touchedRowKey}: the columns, or null for the whole row.
+ */
+export function waitingFields(
+  db: DatabaseSync,
+  scope: TableScope,
+): ReadonlyMap<string, ReadonlySet<string> | null> {
+  const out = new Map<string, Set<string> | null>();
+  if (!hasTable(db, '_sync_capture')) return out;
+  const rows = db
+    .prepare(
+      `SELECT tbl, op, rk, uid, img FROM _sync_capture
+        WHERE state = 'live' AND kind IS NOT 'apply' ORDER BY seq`,
+    )
+    .all() as Array<{ tbl: string; op: string; rk: string; uid: string | null; img: string }>;
+  for (const c of rows) {
+    const def = captureTableDef(db, scope, c.tbl);
+    if (!def?.identity.includes(UID_COLUMN)) continue;
+    const pair =
+      c.op === 'K'
+        ? (JSON.parse(c.img) as Record<string, [string, string]>)[UID_COLUMN]
+        : undefined;
+    const uid =
+      (pair ? decodeText(pair[1]) : c.uid) ??
+      (
+        db
+          .prepare(`SELECT x.${q(UID_COLUMN)} AS uid FROM ${q(def.table)} x WHERE ${keyWhere(def)}`)
+          .get(...keyValues(c.rk)) as { uid: string | null } | undefined
+      )?.uid;
+    if (!uid) continue;
+    const key = rowKey(c.tbl, uid);
+    // The stream and older transactions know a re-keyed row by its old uid.
+    if (c.op === 'K' && c.uid) out.set(rowKey(c.tbl, c.uid), null);
+    const cols = out.get(key);
+    if (c.op !== 'U') out.set(key, null);
+    else if (cols !== null) {
+      out.set(key, new Set([...(cols ?? []), ...Object.keys(JSON.parse(c.img) as object)]));
+    }
+  }
+  return out;
+}
+
+/**
  * A field the copy reconcile publishes with the HLC the original replica
  * issued (rule 3 of §1.5 N7): the capture carries `pin_json` and the sealer
  * uses `h` as the op's HLC and `fh` as its field HLCs instead of ticking.
@@ -376,12 +446,13 @@ export interface PinnedEmit {
  * touched row from its live state (rule 1), then the `pinned` emits (rule 3,
  * the copy reconcile), and consume what was gathered: the inherited
  * captures are deleted and the ledger forgets the inherited sealed row
- * counts. In the caller's transaction.
+ * counts, which the frame's I and D ops count again. While undo is on, each
+ * capture keeps its undo until its echo (D1). In the caller's transaction.
  *
  * @param db - The store, inside a transaction.
  * @param scope - The store's scope.
  * @param gathered - {@link gatherInherited}'s result.
- * @param pinned - Rule-3 emits; empty for the rebind at head.
+ * @param pinned - Rule-3 emits.
  * @returns What was re-emitted.
  */
 export function emitRebindFrame(
@@ -451,6 +522,12 @@ export function emitRebindFrame(
       if (r.sealedInsert && !r.deleted && readRowMetaFull(db, r.tbl, r.uid)?.held) continue;
       // Step 3 forgot that insert already; the D's seal takes one off again.
       if (r.sealedInsert) forget?.run(-1, r.tbl);
+      // Gone without a recorded deletion: damage looks the same, so nothing is
+      // sent and the repair looks at the table (T16720).
+      if (!r.deletion && !r.deleted) {
+        markSuspect(db, scope, [r.tbl]);
+        continue;
+      }
       // A D with its real before-image (T15089): the inherited delete's own
       // capture, else (sealed) the sealer reads it from the journal. A row the
       // journal never held is forgotten here, never sent with an empty image.

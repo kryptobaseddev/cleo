@@ -231,6 +231,7 @@ describe('TasksHandler', () => {
         'impact',
         'next',
         'plan',
+        'plans',
         'relates',
         'complexity.estimate',
         'history',

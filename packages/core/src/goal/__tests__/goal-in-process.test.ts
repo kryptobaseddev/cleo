@@ -323,6 +323,58 @@ describe('T16416 project goals without a session', () => {
     });
   }, 30_000);
 
+  it('uses each named count and skips the aggregate scan when the runtime supplies counters', async () => {
+    const installed = runtime('exports');
+    const counts = {
+      first: [0, 2],
+      second: [3, 5],
+      unavailable: [null, null],
+      invalid: [8, 2],
+    };
+    for (const slug of Object.keys(counts)) {
+      const dir = join(root, '.cleo/goals', slug);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'run.json'), '{}');
+    }
+    const log = join(aux, 'reads');
+    writeFileSync(
+      join(aux, 'exports/node_modules/@cleocode/goal/dist/status.js'),
+      `
+      import {appendFileSync} from 'node:fs'
+      export async function readStatus(root, {slug}) {
+        appendFileSync(${JSON.stringify(log)},(slug ?? 'aggregate')+'\\n')
+        const [proven,total] = ${JSON.stringify(counts)}[slug]
+        return {schema:'open-goal.status/v1', slug, state:'live', status:'running',
+          runId:'private-'+slug, title:'Title '+slug, proven, total, holds:[],
+          harness:'claude', updatedAt:1, lastTick:null, bound:null, provenance:null}
+      }
+    `,
+    );
+    const opts = { projectRoot: root, env: installed };
+    const result = await listProjectGoals(opts);
+    expect(result).toMatchObject({
+      data: {
+        goals: [
+          { slug: 'first', title: 'Title first', progress: { proven: 0, total: 2 } },
+          { slug: 'invalid', progress: null },
+          { slug: 'second', title: 'Title second', progress: { proven: 3, total: 5 } },
+          { slug: 'unavailable', progress: null },
+        ],
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('private-');
+    expect(await listProjectGoals({ ...opts, slug: 'second' })).toMatchObject({
+      data: { goals: [{ slug: 'second', progress: { proven: 3, total: 5 } }] },
+    });
+    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual([
+      'first',
+      'invalid',
+      'second',
+      'unavailable',
+      'second',
+    ]);
+  });
+
   it('counts all live goals and finds a slug past the cap without borrowing progress', async () => {
     liveGoal();
     const env = runtime('exports');

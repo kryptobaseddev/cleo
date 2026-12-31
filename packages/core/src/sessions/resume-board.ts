@@ -5017,11 +5017,19 @@ async function addLeadFacts(
   // line may fold the sync line, task notes and titles (T16615).
   const plans = await projectPlans(root);
   if (plans) {
-    const some = (shown: number) => ({ ...plans, lines: plans.lines.slice(0, shown) });
+    // The goal and the next step of the first plan outweigh the lines of the others (T16683).
+    const { current, ...leanPlans } = plans;
+    const some = (shown: number) => ({ ...leanPlans, lines: plans.lines.slice(0, shown) });
     const folded = leanerViews(fitted, headsPage).slice(0, 4);
     fitted = fitLeadAddition(
       fitted,
       spare,
+      ...(current
+        ? plans.lines.map((_, i) => ({
+            ...fitted,
+            plans: { ...some(plans.lines.length - i), current },
+          }))
+        : []),
       ...plans.lines.map((_, i) => ({ ...fitted, plans: some(plans.lines.length - i) })),
       ...[1, 0].flatMap((shown) => folded.map((page) => ({ ...page, plans: some(shown) }))),
     );
