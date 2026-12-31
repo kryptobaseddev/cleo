@@ -92,10 +92,13 @@ import {
   parkedCriteria,
   rebuildAcceptanceText,
   remintLostKeyCollisions,
+  repointEarlierLinks,
   repointOwnDecisionText,
+  restoreTakenTies,
   seatCriteria,
   settleLostUidCollisions,
   stagedOps,
+  TIE_TABLES,
   tasksOfCriteria,
   underHeldKeys,
   underLaterKeys,
@@ -3000,6 +3003,8 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   let conflicts = 0;
   let passes = 0;
   let rebased = 0;
+  /** Rows a re-mint of another replica deleted in this call (T16478). */
+  const takenTies: Array<{ table: string; uid: string }> = [];
   let proven = 0;
   let provenUpTo = 0;
   const heldTxns = new Set<string>();
@@ -3135,6 +3140,12 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
               st,
             );
             if (result.applied) wrote(st.txn.ops);
+            if (result.applied && st.txn.kind === 'remint' && st.replicaId !== opts.replica) {
+              for (const op of st.txn.ops) {
+                if (op.o === 'D' && TIE_TABLES.has(op.t))
+                  takenTies.push({ table: op.t, uid: op.u });
+              }
+            }
             if (result.decided) decided.add(result.decided);
             for (const t of result.heldTxns ?? []) heldTxns.add(t);
             if (result.status !== null) last.set(id, result.status);
@@ -3228,6 +3239,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   // keeps them for the next apply on this handle (re-pointing is idempotent).
   const moves = decisionMoves.get(db) ?? [];
   if (repointOwnDecisionText(db, opts, moves) > 0) opts.seal?.();
+  if (restoreTakenTies(db, opts, takenTies) + repointEarlierLinks(db, opts) > 0) opts.seal?.();
   decisionMoves.delete(db);
   // Every other replica that had placed a re-keyed loser announces the
   // re-key, so its earlier references follow the loser too (T13399).

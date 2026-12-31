@@ -444,13 +444,13 @@ describe('Brain Memory Links', () => {
 
       // Every step of a trace searches an index, none scans the links per path.
       let asked = '';
-      const prepare = vi.spyOn(db, 'prepare');
-      prepare.mockImplementation((text) => {
-        asked = text;
-        prepare.mockRestore();
-        return db.prepare(text);
+      const original = db.prepare.bind(db);
+      const prepare = vi.spyOn(db, 'prepare').mockImplementation((text) => {
+        if (text.includes('RECURSIVE')) asked = text;
+        return original(text);
       });
       await traceBrainGraph(tempDir, 'task:T1000', 3, db);
+      prepare.mockRestore();
       const steps = db
         .prepare(`EXPLAIN QUERY PLAN ${asked}`)
         .all('task:T1000', 3)
@@ -479,15 +479,24 @@ describe('Brain Memory Links', () => {
 
     it('hides an edge whose link is gone, as an older release leaves it', async () => {
       const { traceBrainGraph, contextBrainNode } = await import('../graph-queries.js');
+      const { getImpact } = await import('../brain-page-nodes.js');
+      const { memoryGraphNeighbors, memoryGraphShow } = await import('../engine-compat.js');
       const { linkMemoryToTask } = await import('../brain-links.js');
       const { db } = await seed();
+      const from = { nodeId: 'learning:L001' };
       const shown = async () => [
+        (await getImpact(tempDir, 'task:T1000', { direction: 'upstream' })).map((n) => n.id),
+        (await memoryGraphNeighbors(from, tempDir)).data,
+        (await memoryGraphShow(from, tempDir)).data,
         await related('task:T1000'),
         (await traceBrainGraph(tempDir, 'task:T1000', 1)).map((n) => n.id),
         (await contextBrainNode(tempDir, 'task:T1000'))?.inEdges.map((e) => e.fromId),
       ];
       await linkMemoryToTask(tempDir, 'learning', 'L001', 'T1000', 'contradicts');
       expect(await shown()).toEqual([
+        ['task:T1000', 'learning:L001'],
+        expect.objectContaining({ total: 1 }),
+        expect.objectContaining({ edges: [expect.objectContaining({ toId: 'task:T1000' })] }),
         ['in references learning:L001'],
         ['task:T1000', 'learning:L001'],
         ['learning:L001'],
@@ -495,7 +504,14 @@ describe('Brain Memory Links', () => {
       // An older release, or one that synced, removes the link alone.
       db.exec('DELETE FROM main.brain_memory_links');
       expect(db.prepare('SELECT 1 FROM main.brain_page_edges').all()).toHaveLength(1);
-      expect(await shown()).toEqual([[], ['task:T1000'], []]);
+      expect(await shown()).toEqual([
+        ['task:T1000'],
+        { neighbors: [], total: 0 },
+        expect.objectContaining({ edges: [] }),
+        [],
+        ['task:T1000'],
+        [],
+      ]);
     });
 
     it('an edge added by hand takes over the one a link made', async () => {

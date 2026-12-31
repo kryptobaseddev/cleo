@@ -25,6 +25,7 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../../dual-scope-db.js';
+import { edgelessLinksSql } from '../../../memory-accessor.js';
 import { mintRowUid } from '../../../row-identity.js';
 import { setRowUidNative } from '../../../sqlite-data-accessor.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../../capture.js';
@@ -1201,5 +1202,163 @@ describe('docs migrate moves an old-recipe doc onto the shared identity (T14336)
     expect(rows(a.db, 'SELECT doc_uid FROM conduit_doc_migration_ledger')).toEqual([
       { doc_uid: shared.uid },
     ]);
+  });
+});
+
+describe('memory links follow a decision or a task to its new number (T16478)', () => {
+  const taskRow = (id: string, title = id, second = 0) =>
+    `INSERT INTO tasks_tasks (id, title, type, status, priority, created_at)
+       VALUES ('${id}', '${title}', 'task', 'pending', 'medium', '2026-09-01T09:00:0${second}.000Z');`;
+  const decision = (id: string, text: string) =>
+    `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, created_at)
+       VALUES ('${id}', 'technical', '${text}', 'why', 'high', '2026-09-01 09:00:00');`;
+  /** What `memory link` writes; an earlier release wrote no edge. */
+  const link = (id: string, taskId: string, edge = true) =>
+    `INSERT INTO brain_memory_links (memory_type, memory_id, task_id, link_type, created_at)
+       VALUES ('decision', '${id}', '${taskId}', 'applies_to', '2026-09-01 09:00:05');${
+         edge
+           ? `INSERT INTO brain_page_edges (from_id, to_id, edge_type, provenance, created_at)
+       VALUES ('decision:${id}', 'task:${taskId}', 'applies_to', 'memory-link', '2026-09-01 09:00:05');`
+           : ''
+       }`;
+  const linksOf = (r: Replica) =>
+    rows(
+      r.db,
+      `SELECT d.decision || ' > ' || t.title AS v FROM brain_memory_links l
+         JOIN brain_decisions d ON d.id = l.memory_id JOIN tasks_tasks t ON t.id = l.task_id ORDER BY 1`,
+    ).map((l) => l.v);
+  const edgesOf = (r: Replica) =>
+    rows(
+      r.db,
+      `SELECT d.decision || ' > ' || t.title AS v FROM brain_page_edges e
+         JOIN brain_decisions d ON e.from_id = 'decision:' || d.id
+         JOIN tasks_tasks t ON e.to_id = 'task:' || t.id ORDER BY 1`,
+    ).map((e) => e.v);
+  const rounds = (devices: readonly Replica[]) => {
+    for (let n = 0; n < 6; n++) {
+      for (const r of devices) {
+        push(r);
+        const report = pull(r);
+        expect(report.void).toBe(0);
+        // In between, a transaction can wait for the new number.
+        if (n === 5) expect(report.pending).toBe(0);
+      }
+    }
+  };
+  /** Three devices share tasks T1 to T4; two of them make D001. */
+  async function twoOfOneNumber() {
+    const a = await replica(RA);
+    const b = await replica(RB);
+    const other = await replica(RC);
+    write(a, ['T1', 'T2', 'T3', 'T4'].map((id) => taskRow(id)).join(''));
+    push(a);
+    pull(b);
+    pull(other);
+    write(a, decision('D001', 'use a'));
+    write(b, decision('D001', 'use b'));
+    const [win, lose] = fpOf(a, 'brain_decisions') < fpOf(b, 'brain_decisions') ? [a, b] : [b, a];
+    const text = (r: Replica) =>
+      String(rows(r.db, 'SELECT decision AS v FROM brain_decisions')[0]?.v);
+    return { win, lose, other, kept: text(win), moved: text(lose) };
+  }
+
+  it.each(['winner', 'loser'])('each keeps its own links, the %s syncs first', async (first) => {
+    const { win, lose, other, kept, moved } = await twoOfOneNumber();
+    write(win, link('D001', 'T1'));
+    write(lose, link('D001', 'T2'));
+    // Both link their decision to one task: until they meet, that is one row.
+    write(lose, link('D001', 'T3'));
+    write(win, link('D001', 'T3'));
+    // Another device got the loser's decision first and linked that one.
+    push(lose);
+    pull(other);
+    write(other, link('D001', 'T4'));
+    const order = first === 'winner' ? [win, lose, other] : [lose, win, other];
+    rounds(order);
+    const want = [
+      ...['T1', 'T3'].map((t) => `${kept} > ${t}`),
+      ...['T2', 'T3', 'T4'].map((t) => `${moved} > ${t}`),
+    ].sort();
+    for (const r of order) {
+      expect(linksOf(r)).toEqual(want);
+      expect(edgesOf(r)).toEqual(want);
+    }
+    // An unlink by the new number removes the link, and it stays away.
+    write(
+      win,
+      `DELETE FROM brain_memory_links WHERE memory_id = 'D002' AND task_id = 'T2';
+       DELETE FROM brain_page_edges WHERE from_id = 'decision:D002' AND to_id = 'task:T2'`,
+    );
+    rounds(order);
+    for (const r of order) {
+      expect(linksOf(r)).toEqual(want.filter((l) => l !== `${moved} > T2`));
+    }
+  });
+
+  it('a link on its way while the other decision moves is written again', async () => {
+    const { win, lose, other, kept, moved } = await twoOfOneNumber();
+    write(lose, link('D001', 'T3'));
+    push(win);
+    write(win, link('D001', 'T3'));
+    // The loser gives its decision a new number without knowing of that link.
+    pull(lose);
+    rounds([lose, win, other]);
+    const want = [`${kept} > T3`, `${moved} > T3`].sort();
+    for (const r of [win, lose, other]) {
+      expect(linksOf(r)).toEqual(want);
+      expect(edgesOf(r)).toEqual(want);
+    }
+  });
+
+  it('links an earlier release left on the lost number are put right by their device, and not shown until then', async () => {
+    const { win, lose, other, kept, moved } = await twoOfOneNumber();
+    write(win, link('D001', 'T1', false));
+    write(lose, link('D001', 'T2', false));
+    // As an earlier release did: the decision moves, its links do not.
+    lose.db.exec(`
+      CREATE TEMP TRIGGER keep_link BEFORE DELETE ON main.brain_memory_links BEGIN SELECT RAISE(IGNORE); END;
+      CREATE TEMP TRIGGER no_link BEFORE INSERT ON main.brain_memory_links
+        WHEN NEW.memory_id = 'D002' BEGIN SELECT RAISE(IGNORE); END;`);
+    rounds([lose, win, other]);
+    const shown = (r: Replica) =>
+      rows(
+        r.db,
+        `WITH ${edgelessLinksSql(r.db)} SELECT from_id || ' > ' || to_id AS v FROM link_edges ORDER BY 1`,
+      ).map((e) => e.v);
+    for (const r of [win, lose, other]) {
+      expect(linksOf(r)).toEqual([`${kept} > T1`, `${kept} > T2`]);
+      expect(shown(r)).toEqual(['decision:D001 > task:T1']);
+    }
+    lose.db.exec('DROP TRIGGER temp.keep_link; DROP TRIGGER temp.no_link');
+    rounds([lose, win, other]);
+    for (const r of [win, lose, other]) {
+      expect(linksOf(r)).toEqual([`${kept} > T1`, `${moved} > T2`].sort());
+      expect(shown(r)).toEqual(['decision:D001 > task:T1', 'decision:D002 > task:T2']);
+    }
+    // Once is enough: a later sync writes nothing.
+    const segments = published.length;
+    rounds([lose, win, other]);
+    expect(published.length).toBe(segments);
+  });
+
+  it.each([
+    'winner',
+    'loser',
+  ])('a link to a task follows it to its new number, the %s syncs first', async (first) => {
+    const a = await replica(RA);
+    const b = await replica(RB);
+    write(a, decision('D009', 'shared'));
+    push(a);
+    pull(b);
+    write(a, taskRow('T1', 'alpha'));
+    write(b, taskRow('T1', 'beta', 1));
+    write(a, link('D009', 'T1'));
+    write(b, link('D009', 'T1'));
+    const [win, lose] = fpOf(a, 'tasks_tasks') < fpOf(b, 'tasks_tasks') ? [a, b] : [b, a];
+    rounds(first === 'winner' ? [win, lose] : [lose, win]);
+    for (const r of [a, b]) {
+      expect(linksOf(r)).toEqual(['shared > alpha', 'shared > beta']);
+      expect(edgesOf(r)).toEqual(['shared > alpha', 'shared > beta']);
+    }
   });
 });

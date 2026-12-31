@@ -564,6 +564,7 @@ export async function compareMemoryAkb({
       const whole = await timed(timing.graph, 'sqlite', () => askAll(product));
       hideWhatStays(db, plan);
       // A link without an edge stays in SQLite's trace. The proof checks that AKB has its row.
+      // The edge of a removed link counts for neither answer, so AKB fails when it shows one.
       const wanted = await askAll(sqliteGraph(db, root, false));
       const akb = await timed(timing.graph, 'akb', async () =>
         askAll(await akbGraph(reader, everything, held)),

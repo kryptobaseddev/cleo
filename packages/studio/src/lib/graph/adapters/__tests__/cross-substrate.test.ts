@@ -259,8 +259,10 @@ describe('computeBridges — pruned brain_page_edges (T13062)', () => {
   it('emits no bridge for an edge Step 9c pruned to weight 0', () => {
     const db = new DatabaseSync(':memory:');
     db.exec(`
-      CREATE TABLE brain_page_edges (from_id TEXT, to_id TEXT, edge_type TEXT, weight REAL NOT NULL);
-      INSERT INTO brain_page_edges VALUES
+      CREATE TABLE brain_memory_links (memory_type TEXT, memory_id TEXT, task_id TEXT, link_type TEXT);
+      CREATE TABLE brain_page_edges (from_id TEXT, to_id TEXT, edge_type TEXT, weight REAL NOT NULL,
+        provenance TEXT);
+      INSERT INTO brain_page_edges (from_id, to_id, edge_type, weight) VALUES
         ('observation:O-live', 'src/a.ts::run', 'code_reference', 0.6),
         ('observation:O-pruned', 'src/b.ts::run', 'code_reference', 0),
         ('msg:M-live', 'task:T1', 'messages', 0.5),

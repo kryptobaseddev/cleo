@@ -652,6 +652,43 @@ describe('a damaged export', () => {
     }
   }, 120_000);
 
+  it('fails for the edge of a removed link, which AKB would still show (T16478)', async () => {
+    const storePath = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
+    for (const suffix of ['', '-wal']) {
+      const from = `${paths.project}${suffix}`;
+      if (existsSync(from)) copyFileSync(from, `${storePath}${suffix}`);
+    }
+    const asked = id('brain_page_nodes:current');
+    const target = 'task:T-unlinked';
+    const db = new DatabaseSync(storePath);
+    try {
+      db.exec(
+        `INSERT INTO brain_page_nodes (id, node_type, label, quality_score, created_at)
+           VALUES ('${target}', 'task', 'Unlinked', 0.7, '2026-03-01 00:00:00')`,
+      );
+      db.prepare(
+        `INSERT INTO brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
+           VALUES (?, ?, 'applies_to', 1, 'memory-link', '2026-03-01 00:00:00')`,
+      ).run(asked, target);
+    } finally {
+      db.close();
+    }
+    const kept = paths.project;
+    paths.project = storePath;
+    try {
+      const file = join(home, 'akb-pilot', 'removed-link.akb');
+      const scope = scopeOf('project');
+      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: DEVICE });
+      const found = await compare('project', file);
+      expect(found.ok).toBe(false);
+      expect(Object.values(found.trace).flatMap(({ extra }) => extra)).toContain(
+        `${asked} ... ${target}`,
+      );
+    } finally {
+      paths.project = kept;
+    }
+  }, 120_000);
+
   it('fails for a reversed link, which only neighbours can see', async () => {
     const [last, second] = ['last', 'second'].map((name) =>
       id(`brain_page_nodes:observation-superseded-${name}`),

@@ -13,7 +13,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { edgelessLinksSql, linkStandsSql } from '../store/memory-accessor.js';
+import { edgelessLinksSql } from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import type {
   BrainEdgeType,
@@ -190,10 +190,9 @@ export async function traceBrainGraph(
   // One step per table and direction, each an equality that an index of the
   // stored table answers. `link_edges` has no index, so its steps go over the
   // links themselves and look the pair up in it.
-  const shown = `${liveEdgeSql('e')}${followLinks ? ` AND ${linkStandsSql('e')}` : ''}`;
   const steps = [
-    ['e.to_id', `brain_page_edges e ON e.from_id = c.id AND ${shown}`],
-    ['e.from_id', `brain_page_edges e ON e.to_id = c.id AND ${shown}`],
+    ['e.to_id', `brain_page_edges e ON e.from_id = c.id AND ${liveEdgeSql('e')}`],
+    ['e.from_id', `brain_page_edges e ON e.to_id = c.id AND ${liveEdgeSql('e')}`],
     [
       "'task:' || l.task_id",
       `main.brain_memory_links l ON l.memory_type = substr(c.id, 1, instr(c.id, ':') - 1)
@@ -217,7 +216,7 @@ export async function traceBrainGraph(
   const rows = typedAll<RawNode & { depth: number }>(
     nativeDb.prepare(
       `
-    WITH RECURSIVE ${edgelessLinksSql(followLinks)},
+    WITH RECURSIVE ${edgelessLinksSql(followLinks ? nativeDb : undefined)},
     connected(id, depth, path) AS (
       SELECT ?1, 0, ?1
       ${steps.join('\n      ')}
@@ -270,18 +269,18 @@ export async function relatedBrainNodes(
 
   // Outgoing (this node is from_id) and incoming (this node is to_id), from the
   // stored edges and from the memory links that have none.
-  const hops = [`brain_page_edges e WHERE ${linkStandsSql('e')} AND`, 'link_edges e WHERE'].flatMap(
+  const hops = [`brain_page_edges e WHERE ${liveEdgeSql('e')} AND`, 'link_edges e WHERE'].flatMap(
     (from) => [
       `SELECT e.to_id AS id, e.edge_type, e.weight, 'out' AS direction
-     FROM ${from} e.from_id = ?1 AND ${liveEdgeSql('e')} ${edgeFilter}`,
+     FROM ${from} e.from_id = ?1 ${edgeFilter}`,
       `SELECT e.from_id AS id, e.edge_type, e.weight, 'in' AS direction
-     FROM ${from} e.to_id = ?1 AND ${liveEdgeSql('e')} ${edgeFilter}`,
+     FROM ${from} e.to_id = ?1 ${edgeFilter}`,
     ],
   );
   const rows = typedAll<RawNode & { edge_type: string; weight: number; direction: string }>(
     nativeDb.prepare(
       `
-    WITH ${edgelessLinksSql()},
+    WITH ${edgelessLinksSql(nativeDb)},
     found AS MATERIALIZED (${hops.join(' UNION ALL ')})
     ${foundNodesSql('f.edge_type, f.weight, f.direction')}
     ORDER BY weight DESC, quality_score DESC
@@ -345,8 +344,7 @@ export async function contextBrainNode(
   const rawOutEdges = typedAll<RawEdge>(
     nativeDb.prepare(
       `SELECT from_id, to_id, edge_type, weight, provenance, created_at
-       FROM brain_page_edges e WHERE from_id = ? AND ${liveEdgeSql()} AND ${linkStandsSql('e')}
-       ORDER BY weight DESC`,
+       FROM brain_page_edges WHERE from_id = ? AND ${liveEdgeSql()} ORDER BY weight DESC`,
     ),
     nodeId,
   );
@@ -354,8 +352,7 @@ export async function contextBrainNode(
   const rawInEdges = typedAll<RawEdge>(
     nativeDb.prepare(
       `SELECT from_id, to_id, edge_type, weight, provenance, created_at
-       FROM brain_page_edges e WHERE to_id = ? AND ${liveEdgeSql()} AND ${linkStandsSql('e')}
-       ORDER BY weight DESC`,
+       FROM brain_page_edges WHERE to_id = ? AND ${liveEdgeSql()} ORDER BY weight DESC`,
     ),
     nodeId,
   );

@@ -48,18 +48,57 @@ export const MEMORY_LINK_EDGE_PROVENANCE = 'memory-link';
 // ---------------------------------------------------------------------------
 
 /**
+ * SQL for the edge type of a link type. They are the same, so each link has an
+ * edge of its own, except `contradicts`: the reconciler retires the source of
+ * such an edge, and a task cannot disprove a memory entry.
+ *
+ * @param linkType - SQL expression of the link type.
+ * @returns A SQL expression.
+ * @example
+ * ```ts
+ * db.prepare(`SELECT ${linkEdgeTypeSql('l.link_type')} FROM brain_memory_links l`);
+ * ```
+ */
+export function linkEdgeTypeSql(linkType: string): string {
+  return `CASE ${linkType} WHEN 'contradicts' THEN 'references' ELSE ${linkType} END`;
+}
+
+/**
+ * SQL condition that leaves out a stored edge only a memory link stood for once
+ * that link is gone (T16478). An older release removes the link alone, and sync
+ * brings that here.
+ *
+ * @param alias - Table alias of `brain_page_edges` in the query, if any.
+ * @returns A SQL boolean expression with no bind parameters.
+ * @example
+ * ```ts
+ * db.prepare(`SELECT e.to_id FROM brain_page_edges e WHERE e.from_id = ? AND ${linkStandsSql('e')}`);
+ * ```
+ */
+export function linkStandsSql(alias?: string): string {
+  const edge = alias ? `${alias}.` : '';
+  return `(${edge}provenance IS NOT '${MEMORY_LINK_EDGE_PROVENANCE}' OR EXISTS (
+      SELECT 1 FROM main.brain_memory_links AS standing
+      WHERE standing.memory_type = substr(${edge}from_id, 1, instr(${edge}from_id, ':') - 1)
+        AND standing.memory_id = substr(${edge}from_id, instr(${edge}from_id, ':') + 1)
+        AND standing.task_id = substr(${edge}to_id, 6)
+        AND ${linkEdgeTypeSql('standing.link_type')} = ${edge}edge_type))`;
+}
+
+/**
  * SQL condition that keeps only live edges, optionally on a table alias.
  *
  * Dream Step 9c prunes an idle plastic edge by setting its weight to 0 and
  * keeps the row, so the prune stays reversible (D11255). A pruned edge is
  * history, not a relationship: every reader that presents edges as links
  * (traversal, neighbors, context, impact, graph views, bridges) filters with
- * this one rule. Readers that inspect or maintain the rows themselves
+ * this one rule, which also leaves out the edge of a memory link that is gone
+ * ({@link linkStandsSql}). Readers that inspect or maintain the rows themselves
  * (plasticity internals, upsert lookups, doctor, backfill, counts, the
  * weight-change stream) read every row.
  *
  * @param alias - Table alias of `brain_page_edges` in the query, if any.
- * @returns A SQL boolean expression, e.g. `e.weight > 0`.
+ * @returns A SQL boolean expression with no bind parameters.
  * @example
  * ```ts
  * db.prepare(`SELECT from_id, to_id FROM brain_page_edges WHERE ${liveEdgeSql()}`);
@@ -68,5 +107,5 @@ export const MEMORY_LINK_EDGE_PROVENANCE = 'memory-link';
  * @task T13062
  */
 export function liveEdgeSql(alias?: string): string {
-  return alias ? `${alias}.weight > 0` : 'weight > 0';
+  return `${alias ? `${alias}.` : ''}weight > 0 AND ${linkStandsSql(alias)}`;
 }

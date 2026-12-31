@@ -1284,11 +1284,11 @@ export function renameBrainDisplayKeyNative(
  * Point every `decision:<fromId>` reference at `decision:<toId>` (T13405):
  * the decision's page node (minted, so its uid stays), the page edges that
  * name it (natural on the raw ids, so each is re-inserted under its new key
- * and the old row deleted), and the `decision:<id>` evidence atoms in task
+ * and the old row deleted), its memory links likewise (T16478), and the `decision:<id>` evidence atoms in task
  * verification payloads. An atom only matches as a whole token, so `D5`
  * never rewrites `D50`.
  *
- * With `onlyOrigin`, only the edges and atoms that replica wrote are touched
+ * With `onlyOrigin`, only the edges, links and atoms that replica wrote are touched
  * (T13433, T13456): every replica, the re-minting origin included, re-points
  * only its own text, since an atom another replica wrote names whatever that
  * writer had placed under the old key. The writer is the referencing column's
@@ -1315,6 +1315,18 @@ export function repointDecisionReferencesNative(
   const oldNode = `decision:${fromId}`;
   const newNode = `decision:${toId}`;
   const out = repointPageNodeNative(nativeDb, oldNode, newNode, onlyOrigin, renameNode, before);
+  if (hasMainColumn(nativeDb, 'brain_memory_links', 'memory_id')) {
+    const n = moveNaturalRows(
+      nativeDb,
+      'brain_memory_links',
+      'memory_id',
+      fromId,
+      toId,
+      onlyOrigin,
+      before,
+    );
+    if (n > 0) out['brain_memory_links.memory_id'] = n;
+  }
   if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
     const atom = new RegExp(
       `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
@@ -1366,6 +1378,98 @@ function writtenBy(
 }
 
 /**
+ * Write the rows of a table with a natural key that name `from` in `col` again
+ * under `to`: the uid is a function of the raw key, so a new key is a new row.
+ *
+ * With `onlyOrigin`, only what that replica wrote moves. Two replicas can write
+ * one and the same row, and the store keeps the newest writer. When that is the
+ * other one, the row stays as its, and `onlyOrigin` gets its own under `to`
+ * (T16478).
+ *
+ * @returns Rows written under `to`.
+ */
+function moveNaturalRows(
+  nativeDb: DatabaseSync,
+  table: 'brain_page_edges' | 'brain_memory_links',
+  col: string,
+  from: string,
+  to: string,
+  onlyOrigin?: string,
+  before?: number,
+): number {
+  const cols = (
+    nativeDb.prepare(`PRAGMA main.table_info(${table})`).all() as Array<{ name: string }>
+  )
+    .map((c) => c.name)
+    .filter((c) => c !== 'uid');
+  const list = cols.map(quoteIdent).join(', ');
+  const values = cols.map((c) => (c === col ? '?' : quoteIdent(c))).join(', ');
+  const named = `${quoteIdent(col)} = ?${table === 'brain_memory_links' ? " AND memory_type = 'decision'" : ''}`;
+  // The key columns are identity (no field HLC); created_at is written once,
+  // at the row's birth, so its field HLC names the row's writer.
+  const mine = writtenBy(onlyOrigin, table, 'created_at', before);
+  const also =
+    onlyOrigin !== undefined && hasMainColumn(nativeDb, '_sync_op', 'uid')
+      ? {
+          sql: ` OR (SELECT o.o FROM main._sync_op o JOIN main._sync_txn t ON t.txn = o.txn
+                WHERE o.tbl = '${table}' AND o.uid = main.${table}.uid AND t.replica = ?
+                  AND o.o IN ('I', 'D')${before === undefined ? '' : ' AND substr(o.hlc, 1, 13) < ?'}
+                ORDER BY t.local_seq DESC, o.idx DESC LIMIT 1) = 'I'`,
+          args: [onlyOrigin, ...(before === undefined ? [] : [String(before).padStart(13, '0')])],
+        }
+      : { sql: '', args: [] };
+  const moved = Number(
+    nativeDb
+      .prepare(
+        `INSERT OR IGNORE INTO main.${table} (${list}) SELECT ${values} FROM main.${table} WHERE ${named} AND ((1${mine.sql})${also.sql})`,
+      )
+      .run(to, from, ...mine.args, ...also.args).changes,
+  );
+  nativeDb.prepare(`DELETE FROM main.${table} WHERE ${named}${mine.sql}`).run(from, ...mine.args);
+  return moved;
+}
+
+/**
+ * Point the memory links that the writer of `hlc` wrote before it to the decision
+ * `fromId` at `toId` (T16478). For stores of a release that gave the decision its
+ * new number and left its links behind: at `hlc` that writer gave the number up,
+ * so all it wrote before meant the decision that has `toId` now.
+ *
+ * @param nativeDb - The project store.
+ * @param fromId - The number the decision lost.
+ * @param toId - Its number now.
+ * @param hlc - When its device gave it the new number.
+ * @returns Links moved.
+ * @sync-side-effect identity.local-minting links that an earlier re-mint left behind follow the decision (T16478)
+ * @task T16478
+ */
+export function repointEarlierLinksNative(
+  nativeDb: DatabaseSync,
+  fromId: string,
+  toId: string,
+  hlc: string,
+): number {
+  const rows = nativeDb
+    .prepare(
+      `SELECT l.uid FROM main.brain_memory_links l JOIN main._sync_row_meta m ON m.tbl = 'brain_memory_links' AND m.uid = l.uid
+        WHERE l.memory_type = 'decision' AND l.memory_id = ?
+          AND substr(coalesce(json_extract(m.fhlc, '$.created_at'), m.hlc), 22) = substr(?, 22)
+          AND coalesce(json_extract(m.fhlc, '$.created_at'), m.hlc) < ?`,
+    )
+    .all(fromId, hlc, hlc) as Array<{ uid: string }>;
+  for (const { uid } of rows) {
+    nativeDb
+      .prepare(
+        `INSERT OR IGNORE INTO main.brain_memory_links (memory_type, memory_id, task_id, link_type, created_at)
+         SELECT memory_type, ?, task_id, link_type, created_at FROM main.brain_memory_links WHERE uid = ?`,
+      )
+      .run(toId, uid);
+    nativeDb.prepare('DELETE FROM main.brain_memory_links WHERE uid = ?').run(uid);
+  }
+  return rows.length;
+}
+
+/**
  * Rename a page node (minted, so its uid stays) and re-insert the page edges
  * that name it under their new natural key: the graph half of a counter-key
  * re-mint, for `decision:<id>` (T13405) and `task:<id>` (T16060) nodes.
@@ -1403,31 +1507,11 @@ export function repointPageNodeNative(
     );
   }
   if (hasMainColumn(nativeDb, 'brain_page_edges', 'from_id')) {
-    const cols = (
-      nativeDb.prepare('PRAGMA main.table_info(brain_page_edges)').all() as Array<{
-        name: string;
-      }>
-    )
-      .map((c) => c.name)
-      .filter((c) => c !== 'uid');
-    const list = cols.map(quoteIdent).join(', ');
-    // The key columns are identity (no field HLC); created_at is written once,
-    // at the edge's birth, so its field HLC names the edge's writer.
-    const mine = writtenBy(onlyOrigin, 'brain_page_edges', 'created_at', before);
     for (const col of ['from_id', 'to_id']) {
-      const values = cols.map((c) => (c === col ? '?' : quoteIdent(c))).join(', ');
-      // The natural uid is a function of the raw key: a new key is a new row.
-      const moved = Number(
-        nativeDb
-          .prepare(
-            `INSERT OR IGNORE INTO main.brain_page_edges (${list}) SELECT ${values} FROM main.brain_page_edges WHERE ${quoteIdent(col)} = ?${mine.sql}`,
-          )
-          .run(newNode, oldNode, ...mine.args).changes,
+      add(
+        `brain_page_edges.${col}`,
+        moveNaturalRows(nativeDb, 'brain_page_edges', col, oldNode, newNode, onlyOrigin, before),
       );
-      nativeDb
-        .prepare(`DELETE FROM main.brain_page_edges WHERE ${quoteIdent(col)} = ?${mine.sql}`)
-        .run(oldNode, ...mine.args);
-      add(`brain_page_edges.${col}`, moved);
     }
   }
   return out;
